@@ -14,6 +14,7 @@ import json
 import pytest
 
 from ouroboros import review_pool_migration as m
+from ouroboros.kimi_code import BASE_URL as KIMI_URL
 from ouroboros.llm_routing import resolve_target
 from ouroboros.provider_models import (
     ANTHROPIC_DIRECT_DEFAULTS,
@@ -541,6 +542,101 @@ def test_the_wizard_bootstrap_proposes_on_the_api_of_the_only_named_key(tmp_path
     assert [row.get("api_surface") for row in state["connections"]] == [row.get("api_surface") for row in rows]
 
 
+# --- the profile the bootstrap proposes (``initialState``) follows the connections that serve now ----
+# The wizard mirrors it in ``setupProviderProfile``: one enabled named key of a kind is a source, a key the default
+# override switched off is not, and a named OpenAI key's own API surface decides the Responses profile.
+
+_FIXTURE_KEY = "test-key-not-real"
+
+
+def _key(kind, name, **extra):
+    return {"kind": kind, "name": name, "api_key": _FIXTURE_KEY, "enabled": True, **extra}
+
+
+def _initial(settings):
+    from ouroboros.settings_setup_contract import build_initial_setup_state
+
+    return build_initial_setup_state(settings)
+
+
+def test_a_single_named_aimlapi_key_proposes_its_profile_and_defaults():
+    from ouroboros.provider_models import DIRECT_PROVIDER_DEFAULTS
+
+    state = _initial(_doc(_key("aimlapi", "work")))
+    assert (state["providerProfile"], state["connections"][0]["kind"]) == ("aimlapi", "aimlapi")
+    assert state["mainModel"] == DIRECT_PROVIDER_DEFAULTS["aimlapi"]["main"] == "aimlapi::anthropic/claude-sonnet-5.5"
+    assert state["lightModel"] == DIRECT_PROVIDER_DEFAULTS["aimlapi"]["light"]
+    # No separate Vision is proposed (an empty one follows Main); a saved choice stays as saved, as does a saved Main.
+    assert state["visionModel"] == "" and "vision" not in DIRECT_PROVIDER_DEFAULTS["aimlapi"]
+    chosen = _doc(_key("aimlapi", "work"), OUROBOROS_MODEL_VISION=state["lightModel"])
+    assert _initial(chosen)["visionModel"] == state["lightModel"]
+    saved = _initial(_doc(_key("aimlapi", "work"), OUROBOROS_MODEL="openai::gpt-x"))
+    assert (saved["providerProfile"], saved["mainModel"]) == ("aimlapi", "openai::gpt-x")
+
+
+def test_only_a_serving_key_is_a_profile_source():
+    def profile(*rows, **flat):
+        return _initial(_doc(*rows, **flat))["providerProfile"]
+
+    off_builtin = {"kind": "openai", "name": "default", "enabled": False}  # the built-in key's default override, off
+    assert profile(off_builtin, _key("aimlapi", "work"), OPENAI_API_KEY=_FIXTURE_KEY) == "aimlapi"
+    assert profile(_key("deepseek", "off", enabled=False), AIMLAPI_API_KEY=_FIXTURE_KEY) == "aimlapi"
+    assert profile(_key("aimlapi", "off", enabled=False)) == "openrouter"
+    # Several keys of one kind are one kind; a flat key beside a named one of another kind is a multi setup.
+    assert profile(_key("aimlapi", "a"), _key("aimlapi", "b"), AIMLAPI_API_KEY=_FIXTURE_KEY) == "aimlapi"
+    assert profile(_key("aimlapi", "work"), DEEPSEEK_API_KEY=_FIXTURE_KEY) == "direct-multi"
+
+
+def test_openrouter_a_compatible_endpoint_and_a_local_source_rank_as_before():
+    named = _key("aimlapi", "work")
+    assert _initial(_doc(named, OPENROUTER_API_KEY=_FIXTURE_KEY))["providerProfile"] == "openrouter"
+    endpoint = _key("openai-compatible", "lab", base_url="https://models.example.test/v1")
+    assert _initial(_doc(named, endpoint))["providerProfile"] == "openai-compatible"
+    legacy = _doc(named, OPENAI_API_KEY=_FIXTURE_KEY, OPENAI_BASE_URL="https://models.example.test/v1")
+    assert _initial(legacy)["providerProfile"] == "openai-compatible"
+    assert _initial({})["providerProfile"] == "openrouter"
+    assert _initial({"LOCAL_MODEL_SOURCE": "org/model"})["providerProfile"] == "local"
+    assert _initial(_doc(named, LOCAL_MODEL_SOURCE="org/model"))["providerProfile"] == "aimlapi"
+
+
+@pytest.mark.parametrize("profiled", [
+    _key("openai-compatible", "qwen", profile="qwencloud", base_url="https://maas.qwencloudapi.com/compatible-mode/v1"),
+    _key("openai-compatible", "kimi", profile="kimi-code", base_url=KIMI_URL),
+], ids=["qwencloud", "kimi-code"])
+def test_a_profiled_compatible_key_counts_only_when_nothing_else_serves(profiled):
+    """QwenCloud and Kimi Code alike, as ``setupProviderProfile`` and ``exclusive_direct_kind`` count them: beside
+    AI/ML API, flat or named, its profile and defaults are proposed; alone it is a compatible setup, as is a server."""
+    from ouroboros.provider_models import DIRECT_PROVIDER_DEFAULTS
+
+    main = DIRECT_PROVIDER_DEFAULTS["aimlapi"]["main"]
+    for aimlapi in (_doc(profiled, _key("aimlapi", "work")), _doc(profiled, AIMLAPI_API_KEY=_FIXTURE_KEY)):
+        state = _initial(aimlapi)
+        assert (state["providerProfile"], state["mainModel"]) == ("aimlapi", main)
+    assert _initial(_doc(profiled))["providerProfile"] == "openai-compatible"
+    lab = _key("openai-compatible", "lab", base_url="https://models.example.test/v1")
+    assert _initial(_doc(profiled, lab, _key("aimlapi", "work")))["providerProfile"] == "openai-compatible"
+
+
+@pytest.mark.parametrize("surface, profile", [
+    ("responses", "openai-responses"), ("chat_completions", "openai"), ("", "openai")])
+def test_a_named_openai_keys_own_surface_picks_the_openai_profile(surface, profile):
+    from ouroboros.provider_models import OPENAI_RESPONSES_DIRECT_DEFAULTS
+    from ouroboros.settings_setup_contract import model_defaults_for_profile
+
+    row = _key("openai", "work", **({"api_surface": surface} if surface else {}))
+    assert _initial(_doc(row))["providerProfile"] == profile
+    if profile == "openai-responses":
+        assert model_defaults_for_profile(profile)["main"] == OPENAI_RESPONSES_DIRECT_DEFAULTS["main"]
+
+
+@pytest.mark.parametrize("order", [("a", "b"), ("b", "a")])
+def test_several_named_openai_keys_leave_the_surface_unguessed_whatever_their_order(order):
+    rows = {"a": _key("openai", "a", api_surface="responses"), "b": _key("openai", "b")}
+    assert _initial(_doc(*(rows[name] for name in order)))["providerProfile"] == "openai"
+    # The built-in key decides alone, whatever named rows stand beside it.
+    assert _initial(_doc(*(rows[name] for name in order), OPENAI_API_KEY=_FIXTURE_KEY))["providerProfile"] == "openai"
+
+
 # --- several direct kinds and no router: unauthored Light follows Main, Fallbacks stay off (owner 2026-11-22) ---
 
 ANTHROPIC_WORK = {"kind": "anthropic", "name": "work", "api_key": "row-anthropic"}
@@ -808,6 +904,173 @@ def test_a_foreign_save_leaves_roles_unauthored_and_an_operator_variable_wins(mo
     repropose_unedited_slots(settings, document, written={}, shown={})
     assert following_route("light", read=settings.get) == (SUB_MAIN, False)
     assert settings["OUROBOROS_MODEL_FALLBACKS"] == "openai@team::reserve"  # the operator's variable acts (a7)
+
+
+# --- an explicit Main on a removed named row recruits no paid Light or Fallbacks (removed-row QA, 2026-12-12) ---
+
+GONE_MAIN = "openai-compatible@plain::fixture-model"
+PLAIN = {"kind": "openai-compatible", "name": "plain", "base_url": STRAY_URL, "api_key": "row-plain"}
+KIMI = {"kind": "openai-compatible", "name": "kimi-code", "profile": "kimi-code", "base_url": KIMI_URL,
+        "api_key": "fixture-membership"}
+
+
+@pytest.fixture
+def settings_page(tmp_path, monkeypatch):
+    """``(read, post, saved)`` on the real Settings GET and POST over a temp data dir; no save side effect, no network."""
+    import socket
+
+    from starlette.applications import Starlette
+    from starlette.routing import Route
+    from starlette.testclient import TestClient
+
+    from ouroboros import config as cfg
+    from ouroboros.gateway import settings as gateway
+
+    path = tmp_path / "data" / "settings.json"
+    path.parent.mkdir()
+    monkeypatch.setattr(cfg, "DATA_DIR", path.parent, raising=True)
+    monkeypatch.setattr(cfg, "SETTINGS_PATH", path, raising=True)
+    _clear_provider_and_slot_env(monkeypatch)
+    for name in ("_start_supervisor_if_needed_for_request", "_apply_settings_to_env", "_apply_settings_save_side_effects"):
+        monkeypatch.setattr(gateway, name, lambda *_a, **_k: None)
+    real_connect = socket.socket.connect
+
+    def loopback_only(sock, address, *args):  # a UDP connect (the save's route probe) sends nothing
+        if isinstance(address, tuple) and address[0] not in ("127.0.0.1", "::1") and sock.type != socket.SOCK_DGRAM:
+            raise OSError(f"settings_page: no network to {address!r}")
+        return real_connect(sock, address, *args)
+
+    monkeypatch.setattr(socket.socket, "connect", loopback_only)
+    monkeypatch.setattr(socket, "getaddrinfo", lambda host, *_a, **_k: (_ for _ in ()).throw(
+        OSError(f"settings_page: no lookup of {host!r}")))
+    app = Starlette(routes=[Route("/api/settings", gateway.api_settings_get, methods=["GET"]),
+                            Route("/api/settings", gateway.api_settings_post, methods=["POST"])])
+    app.state.drive_root, app.state.repo_dir = path.parent, tmp_path
+    cfg.reset_runtime_mode_baseline_for_tests()
+
+    def read(document=None):
+        if document is not None:
+            path.write_text(json.dumps(document), encoding="utf-8")
+        return client.get("/api/settings").json()
+
+    with TestClient(app) as client:
+        yield read, lambda body: client.post("/api/settings", json=body), lambda: json.loads(path.read_text("utf-8"))
+    cfg.reset_runtime_mode_baseline_for_tests()
+
+
+@pytest.mark.parametrize("access", [{"OPENROUTER_API_KEY": "k-or"}, {"ANTHROPIC_API_KEY": "k-a"}],
+                         ids=["router", "one-direct-kind"])
+def test_an_explicit_main_on_a_removed_row_keeps_unauthored_roles_off_the_remaining_key(settings_page, monkeypatch, access):
+    """Main saved on a named row that is gone (Remove): unauthored Light and Fallbacks show blank and stay off the disk
+    instead of turning into the remaining access's paid ids. A row turned off, a saved value, an operator's variable
+    and a lane ticked local keep what they had; Main moved onto working access brings the proposals back, unsaved."""
+    read, post, saved = settings_page
+    usual = provider_slot_proposals(dict(access))
+    gone = {**access, CONNECTIONS_KEY: [], "OUROBOROS_MODEL": GONE_MAIN}
+    shown = read(gone)
+    assert [shown[key] for key in MODEL_SLOTS] == [GONE_MAIN, "", ""]
+    off = read({**gone, CONNECTIONS_KEY: [{**PLAIN, "enabled": False}]})
+    assert [off[key] for key in MODEL_SLOTS[1:]] == [usual[key] for key in MODEL_SLOTS[1:]]
+    kept = read({**gone, "OUROBOROS_MODEL_LIGHT": OPUS, "USE_LOCAL_FALLBACK": True})
+    assert (kept["OUROBOROS_MODEL_LIGHT"], kept["OUROBOROS_MODEL_FALLBACKS"]) == (OPUS, usual["OUROBOROS_MODEL_FALLBACKS"])
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "openai@team::reserve")
+    assert read(gone)["OUROBOROS_MODEL_FALLBACKS"] == "openai@team::reserve"
+    monkeypatch.delenv("OUROBOROS_MODEL_FALLBACKS")
+    answer = post({**{key: shown[key] for key in MODEL_SLOTS}, "OUROBOROS_MODEL": usual["OUROBOROS_MODEL"]})
+    assert answer.status_code == 200, answer.text
+    assert saved()["OUROBOROS_MODEL"] == usual["OUROBOROS_MODEL"] and not set(MODEL_SLOTS[1:]) & set(saved())
+    assert [read()[key] for key in MODEL_SLOTS] == [usual[key] for key in MODEL_SLOTS]
+
+
+def test_replacing_the_only_named_key_moves_unauthored_roles_with_it(settings_page):
+    """Main, Light and Fallbacks nobody chose follow the only named key. Replacing it in one save, the page posting
+    them back as shown, moves all three onto the new key: none is written, none stays on the old one's name."""
+    read, post, saved = settings_page
+    shown = read({CONNECTIONS_KEY: [WORK]})
+    assert all(shown[key].startswith("openai@work::") for key in MODEL_SLOTS)
+    answer = post({**{key: shown[key] for key in MODEL_SLOTS}, CONNECTIONS_KEY: [HOME]})
+    assert answer.status_code == 200, answer.text
+    assert not set(MODEL_SLOTS) & set(saved())
+    assert all(read()[key].startswith("openai@home::") for key in MODEL_SLOTS)
+
+
+@pytest.mark.parametrize(("row", "main"), [(KIMI, "openai-compatible@kimi-code::k3.1-pro"), (PLAIN, GONE_MAIN)],
+                         ids=["kimi-code", "ordinary"])
+def test_removing_the_row_main_chose_keeps_its_roles_off_the_router(settings_page, monkeypatch, row, main):
+    """Settings › Remove on the row the saved Main runs on (a Kimi Code membership, or an ordinary named key), beside an
+    OpenRouter key: Main stays as chosen and unavailable, unauthored Light and Fallbacks follow it rather than become
+    router ids, a saved blank or choice stays, and Main moved onto the router brings the router's proposals back."""
+    from ouroboros import config as cfg
+
+    read, post, saved = settings_page
+    router = {"OPENROUTER_API_KEY": "k-or"}
+    usual, chose = provider_slot_proposals(dict(router)), {**router, CONNECTIONS_KEY: [row], "OUROBOROS_MODEL": main}
+    before = read(chose)
+    assert [before[key] for key in MODEL_SLOTS[1:]] == (["", ""] if row is KIMI else [usual[key] for key in MODEL_SLOTS[1:]])
+    assert post({CONNECTIONS_KEY: []}).status_code == 200
+    assert saved()[CONNECTIONS_KEY] == [] and saved()["OUROBOROS_MODEL"] == main and not set(MODEL_SLOTS[1:]) & set(saved())
+    shown = read()
+    assert [shown[key] for key in MODEL_SLOTS] == [main, "", ""]
+    assert _resolved_routes(cfg.load_settings(), monkeypatch) == ((main, False), (main, False), [])
+    answer = post({**{key: shown[key] for key in MODEL_SLOTS}, "OUROBOROS_MODEL": usual["OUROBOROS_MODEL"]})
+    assert answer.status_code == 200, answer.text
+    assert not set(MODEL_SLOTS[1:]) & set(saved()) and [read()[key] for key in MODEL_SLOTS] == [usual[key] for key in MODEL_SLOTS]
+    chosen = {"OUROBOROS_MODEL_LIGHT": "", "OUROBOROS_MODEL_FALLBACKS": OPUS}
+    read({**chose, **chosen})
+    assert post({CONNECTIONS_KEY: []}).status_code == 200
+    assert {key: read()[key] for key in chosen} == chosen == {key: saved()[key] for key in chosen}
+
+
+def test_a_labelled_kimi_main_on_the_network_keeps_roles_off_the_paid_key(tmp_path, monkeypatch):
+    """A legacy `` (local)`` label on a network Kimi Code Main is part of its model ID, as the send resolves it: the
+    settings read finds the membership row on Main's own lane and proposes no paid Light or Fallbacks beside it."""
+    from ouroboros.kimi_code import is_kimi_code
+
+    main = "openai-compatible@kimi-code::k3.1-pro (local)"
+    assert is_kimi_code(resolve_target(main, settings={CONNECTIONS_KEY: [KIMI]}))
+    _clear_provider_and_slot_env(monkeypatch)
+    body = settings_read(tmp_path, monkeypatch, {"OUROBOROS_MODEL": main, CONNECTIONS_KEY: [KIMI],
+                                                "OPENROUTER_API_KEY": "fixture-router"})
+    assert _resolved_routes(body, monkeypatch) == ((main, False), (main, False), [])
+
+
+def _named_connections(body):
+    return {row["id"]: row for row in body["_meta"]["connections"] if row["name"]}
+
+
+def test_a_launch_key_reads_launch_backed_saved_or_not_and_an_ordinary_row_does_not(settings_page, monkeypatch):
+    """A named key the operator's launch ``OUROBOROS_CONNECTIONS`` supplies is marked ``launch_backed`` (a flag, no
+    value) while only the launch shows it and after Turn off saved it off; an ordinary named row is not marked."""
+    read, post, saved = settings_page
+    monkeypatch.setenv(CONNECTIONS_KEY, json.dumps([KIMI]))
+    launched = _named_connections(read({"OPENROUTER_API_KEY": "k-or"}))["openai-compatible@kimi-code"]
+    assert (launched["launch_backed"], launched["source"], launched["enabled"]) == (True, "environment", True)
+    answer = post({CONNECTIONS_KEY: [{**KIMI, "enabled": False}]})  # Turn off: the current row, saved off
+    assert answer.status_code == 200, answer.text
+    assert [(row["name"], row.get("enabled")) for row in saved()[CONNECTIONS_KEY]] == [("kimi-code", False)]
+    body = read()
+    off = _named_connections(body)["openai-compatible@kimi-code"]
+    assert (off["launch_backed"], off["source"], off["enabled"]) == (True, "settings", False)
+    assert KIMI["api_key"] not in json.dumps(body["_meta"]["connections"])
+    ordinary = _named_connections(read({CONNECTIONS_KEY: [PLAIN]}))
+    assert set(ordinary) == {"openai-compatible@plain"} and "launch_backed" not in ordinary["openai-compatible@plain"]
+
+
+def test_launch_ids_come_from_the_operators_own_variable_never_our_projection(monkeypatch):
+    from ouroboros import settings_integrity as integrity
+    from ouroboros.provider_connections import launch_connection_ids
+    from ouroboros.settings_setup_contract import build_initial_setup_state
+
+    raw = json.dumps([KIMI, {"kind": "openai", "name": "default", "api_key": "k"}, {"kind": "unknown", "name": "x"}])
+    assert launch_connection_ids({CONNECTIONS_KEY: raw}) == {"openai-compatible@kimi-code"}
+    _clear_provider_and_slot_env(monkeypatch)
+    monkeypatch.setenv(CONNECTIONS_KEY, raw)
+    assert launch_connection_ids() == {"openai-compatible@kimi-code"}
+    shown = build_initial_setup_state({CONNECTIONS_KEY: [KIMI, PLAIN]}, "desktop")
+    assert shown["launchBackedConnections"] == ["openai-compatible@kimi-code"]
+    assert build_initial_setup_state({CONNECTIONS_KEY: [PLAIN]}, "desktop")["launchBackedConnections"] == []
+    monkeypatch.setenv(integrity.PROJECTED_SETTINGS_ENV, json.dumps({CONNECTIONS_KEY: integrity._value_digest(raw)}))
+    assert launch_connection_ids() == set()  # a value this tree mirrored is no launch
 
 
 # --- the wizard's offer map and Start's open slots (gateway/onboarding, G41's propose_models) ---

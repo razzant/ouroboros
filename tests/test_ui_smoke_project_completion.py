@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from functools import partial
+
 import pytest
 
 from tests.test_ui_smoke_playwright import direct_server_with_data  # noqa: F401
@@ -83,10 +85,10 @@ def test_ui_project_completion_pointer_keeps_project_history_scoped(direct_serve
                 assert summary.locator(".message").inner_text().strip() == f"{target_label} · Completed"
                 assert "Release shipped." not in summary_text
                 # The row points at its Project with the one reference: the Project's name, never a
-                # button of its own and never the raw id.
+                # button of its own and never the raw id. It keeps no answer, so it opens the work it ended.
                 reference = summary.locator('[data-intent="open-project"]')
                 assert reference.count() == 1
-                assert reference.get_attribute("aria-label") == f"Open project {project['name']}"
+                assert reference.get_attribute("aria-label") == f"Open this work in {project['name']}"
                 assert "Open Project" not in summary_text
                 assert project["id"] not in summary_text
 
@@ -104,6 +106,9 @@ def test_ui_project_completion_pointer_keeps_project_history_scoped(direct_serve
                 panel.wait_for(state="visible", timeout=30_000)
                 task_card = panel.locator(f'.chat-live-card[data-task-id="{task_id}"]')
                 task_card.wait_for(state="visible", timeout=10_000)
+                # The door lands on that work's card, focused like any exact landing (app.js `landOnAnswer`).
+                page.wait_for_function("id => document.activeElement?.dataset?.rowAddress === `task:${id}`",
+                                       arg=task_id, timeout=10_000)
                 assert task_card.locator(".chat-live-phase").inner_text().strip() == "Done"
                 task_card.locator("[data-live-disclosure]").click()
                 task_card.get_by_text(
@@ -461,15 +466,39 @@ def test_ui_folded_completion_excludes_late_table_focus(direct_server_with_data,
             browser.close()
 
 
+# The held answer as laid out (#4700): its box, the stylesheet's clip, its content, the diagram still waiting with no
+# Copy of its own, and the row's fold marks. CUT is the experiment's condition, MARKED the app's answer to it.
+ANSWER = """row => { const message = row.querySelector(':scope > .message'), css = message && getComputedStyle(message);
+    return message && {connected: row.isConnected, folded: row.classList.contains('is-folded'),
+        clipped: message.hasAttribute('data-fold-clipped'), client: message.clientHeight, content: message.scrollHeight,
+        lineHeight: css.lineHeight, lines: css.getPropertyValue('--project-answer-lines').trim(), maxHeight: css.maxHeight,
+        enhanced: row.dataset.chatMarkdownEnhanced === 'true',
+        held: Boolean(message.querySelector('.md-mermaid[data-mermaid-source]:not(.is-rendered)')),
+        copies: message.querySelectorAll('[data-code-copy]').length,
+        resizing: Boolean(row.closest('[data-resizing]')), laid: row.hasAttribute('data-laid')}; }"""
+IS_CUT = "a => a?.connected && a.client > 0 && a.maxHeight !== 'none' && a.content > a.client + 1 && a.held && !a.copies"
+CUT = f"row => {{ const a = ({ANSWER})(row); return ({IS_CUT})(a) && a; }}"
+MARKED = f"""row => {{ const a = ({ANSWER})(row);
+    return !({IS_CUT})(a) ? 'lost' : a.folded && a.clipped && 'marked'; }}"""
+
+
 @pytest.mark.ui_browser
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
-def test_ui_folded_completion_excludes_delayed_diagram_fallback(direct_server_with_data, engine):  # noqa: F811
-    """A late real Mermaid load failure cannot add a hidden keyboard stop."""
+def test_ui_folded_completion_excludes_delayed_diagram_fallback(direct_server_with_data, engine, tmp_path):  # noqa: F811
+    """A late real Mermaid load failure cannot add a hidden keyboard stop. Cold, with the diagram's script held: once
+    the answer is laid out cut at its fold, that same row is marked folded, the late fallback adds no keyboard stop, and
+    the Project shows the whole answer with an ordinary Copy."""
     pytest.importorskip("playwright.sync_api", reason="Playwright is not installed")
-    import re
+    import json
+    from playwright.sync_api import Error as PlaywrightError
+    from playwright.sync_api import TimeoutError as PlaywrightTimeout
     from playwright.sync_api import expect, sync_playwright
     from ouroboros.projects_registry import create_project
 
+    from tests._shared import producer_evidence_dir
+
+    evidence = producer_evidence_dir(tmp_path / "evidence", "held-fold") / f"fold-{engine}.json"
+    facts = {}
     root = direct_server_with_data["data_dir"]
     project = create_project(root, f"late-diagram-{engine}", name="Diagram report")
     # The fallback is also an implicitly keyboard-focusable overflowing code box.
@@ -489,17 +518,44 @@ def test_ui_folded_completion_excludes_delayed_diagram_fallback(direct_server_wi
         page = browser.new_page(viewport={"width": 1146, "height": 792})
         page.add_init_script("""window.__copied = []; Object.defineProperty(navigator, 'clipboard', {configurable: true,
             value: {writeText: async text => { window.__copied.push(text); }}});""")
-        pending = []
+        pending, node = [], None
         page.route("**/mermaid.min.js", lambda route: pending.append(route))
         try:
             with page.expect_request("**/mermaid.min.js"):
                 page.goto(direct_server_with_data["url"], wait_until="domcontentloaded")
-            row = page.locator('#chat-messages .project-answer[data-task-id="late-diagram"]')
-            expect(row).to_have_class(re.compile(r'\bis-folded\b'))
+            selector = '#chat-messages .project-answer[data-task-id="late-diagram"]'
+            row = page.locator(selector)
+            # The experiment's condition first, on one node: the answer laid out and cut while its diagram is held. Not
+            # met, the fixture or the page failed and the mark is not judged; met, that same node must be marked folded.
+            node = row.element_handle(timeout=10_000)
+            try:
+                facts["cut"] = page.wait_for_function(CUT, arg=node, timeout=10_000).json_value()
+            except PlaywrightTimeout:
+                facts["cut_timeout"] = node.evaluate(ANSWER)
+                raise AssertionError(f"the held answer was never laid out cut at its fold: {facts}") from None
+            assert len(pending) == 1, f"the diagram's script is requested once and held: {len(pending)} held"
+            try:
+                facts["mark"] = page.wait_for_function(MARKED, arg=node, timeout=5_000).json_value()
+            except PlaywrightTimeout:
+                facts["mark"] = "not observed"
+            facts["before_fallback"] = node.evaluate(ANSWER)
+            assert facts["mark"] == "marked" and len(pending) == 1, f"held cut was not marked folded: {facts}, {len(pending)} held"
+
+            def same_folded_mirror(stage):
+                view = facts[stage] = node.evaluate(ANSWER) or {}
+                view.update(sameNode=node.evaluate("(n, selector) => document.querySelector(selector) === n", selector),
+                            visible=node.is_visible())
+                assert all(view.get(key) for key in ("sameNode", "visible", "connected", "folded", "clipped")), (stage, view)
+                assert view["client"] > 0 and view["content"] > view["client"] + 1 and view["maxHeight"] != "none", (stage, view)
+                return view
+
+            same_folded_mirror("before_fallback")
             assert row.locator('[data-code-copy]').count() == 0
             pending.pop().abort()
+            facts["fallback_requested"] = True
             button = row.locator('[data-code-copy]')
             expect(button).to_have_attribute('tabindex', '-1')
+            same_folded_mirror("after_fallback")["copyTabIndex"] = button.get_attribute('tabindex')
             row.locator('.sender').click()
             reference = row.locator('[data-intent="open-project"]')
             for _ in range(12):
@@ -508,20 +564,34 @@ def test_ui_folded_completion_excludes_delayed_diagram_fallback(direct_server_wi
                 if reference.evaluate('n => n === document.activeElement'):
                     break
             expect(reference).to_be_focused()
-            assert row.locator('.message').evaluate('n => n.scrollTop') == 0
+            facts["tab_reached_reference"] = True
+            same_folded_mirror("at_reference")
+            facts["main_scroll_top"] = row.locator('.message').evaluate('n => n.scrollTop')
+            assert facts["main_scroll_top"] == 0
             page.unroute("**/mermaid.min.js")
             page.route("**/mermaid.min.js", lambda route: route.abort())
             reference.click()
             panel = page.locator(f'#panel-pchat-{project["id"]}')
             ordinary = panel.locator('[data-code-copy]')
             expect(ordinary).to_be_visible()
-            assert ordinary.evaluate('n => n.tabIndex') == 0
+            facts["project_copy_tab_index"] = ordinary.evaluate('n => n.tabIndex')
+            assert facts["project_copy_tab_index"] == 0
             ordinary.click()
             expect(ordinary).to_have_text('Copied')
             copied = page.evaluate('() => window.__copied.at(-1)')
             assert copied == panel.locator('.md-code-block pre > code').inner_text()
             assert copied.strip() == diagram_source
+            last = _LONG_ANSWER.rsplit('\n\n', 1)[-1].strip()
+            expect(panel.locator('.chat-bubble.assistant .message').get_by_text(last, exact=True)).to_be_visible()
+            facts["project_exact_copy_and_tail"] = True
         finally:
+            facts["pending"] = len(pending)
+            if node is not None:
+                try:
+                    facts["last_mirror"] = node.evaluate(ANSWER)
+                except PlaywrightError:
+                    facts["last_mirror"] = None  # a lost page is not a measurement of the mirror
+            evidence.write_text(json.dumps(facts, indent=2), encoding="utf-8")
             browser.close()
 
 
@@ -595,6 +665,130 @@ def test_ui_no_answer_ending_keeps_codes_copy_and_project_context(
             page.keyboard.press('Enter')
             expect(page.locator('#project-panel-title')).to_have_text(meta['project_name'])
             (evidence / 'page-errors.json').write_text(json.dumps(list(errors)), encoding='utf-8')
+            assert not errors.unexpected(), errors
+        finally:
+            browser.close()
+
+
+# Seed the real publisher/receipt writers BEFORE the disposable server starts. A fixture sink
+# writes directly to that profile's dialogue store; neither a system banner nor a connector is used.
+# ``typed``: the final event keeps its attempt and origin, as the real builder makes it, so the native sender's
+# receipt proves this attempt's sending in the Project; else an older sender's event, whose receipt confirms nothing.
+# A typed revised finish runs on its own retained fork, as an ordinary Project root does: the page reads it through
+# that child-drive replica of the same attempt and bytes.
+def _finish_project_rows(root, *, typed=False):
+    from collections import deque
+    from ouroboros import dialogue_store, headless
+    from ouroboros.projects_registry import bind_task_to_project, create_project
+    from ouroboros.task_results import load_task_result, write_task_result
+    from ouroboros.terminal_projection import settle_terminal_projection
+    from supervisor import events_chat_delivery as delivery, terminal_delivery as td
+    from supervisor.event_observation import ObservedEventQueue
+    from supervisor.message_bus import log_chat
+    from tests.test_terminal_card_delivery_states import ATTEMPT, _ctx, _stored
+    from tests.test_result_review_cards_browser import _finish_axes, _axes
+
+    project = create_project(root, "finish-room", name="Finish room")
+    room = project["chat_id"]
+    host = _ctx(root, [])
+    host.EVENT_Q = ObservedEventQueue()
+
+    def local_row(chat, text, **kw):
+        row = log_chat("system" if kw["role"] == "system" else "out", chat, 1, text, drive_root=root,
+                       record_type=kw["system_type"], task_id=kw["task_id"], message_meta=kw["progress_meta"],
+                       ts=kw["ts"], require_write=True)
+        written = (row or {}).get("chat_id")  # as the native seam answers (``send_with_budget``): the room it wrote in
+        named = type(written) is int and kw.get("require_write")  # a named delivery's own write
+        return {"chat_id": chat, **({"resolved_chat_id": written} if named else {})}
+
+    host.send_with_budget = local_row
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(delivery, "_DELIVERED_MESSAGE_IDS", deque(maxlen=256))
+        for tid, axes in (("report-revised", _finish_axes("revised")), ("report-pass", _axes("clean-pass"))):
+            bind_task_to_project(root, tid, project["id"], room, origin={"absent": "system"})
+            fields = {"chat_id": room, "project_id": project["id"], "root_task_id": tid, "delegation_role": "root",
+                      "reason_code": "final_message"}
+            if typed and tid == "report-revised":
+                child = headless.prepare_task_drive(root, tid, "forked", project_id=project["id"])
+                write_task_result(child, tid, "completed", _terminal_observed=True, result=f"Answer for {tid}.",
+                                  outcome_axes=axes, terminal_origin="model_final", task_attempt=ATTEMPT, **fields)
+                fields["child_drive_root"] = str(child)
+            event = _stored(root, tid, f"Answer for {tid}.", axes, **fields)
+            if typed and tid == "report-revised":
+                # The fork's drive is taken by copy-back before any card may state a fact of it: the
+                # publication gate (``headless.terminal_task_files_ready``) asks the canonical row
+                # whether it adopted the child's result, and without that adoption the settle below
+                # defers as ``child_files`` and the canonical receipt is never written at all.
+                assert headless.copy_child_task_result(root, {"id": tid, "drive_root": str(child)}) is not None, (
+                    "the canonical row did not take the fork's result by copy-back")
+                canonical = load_task_result(root, tid)
+                assert headless.terminal_task_files_ready(root, {"id": tid, "drive_root": str(child)}, canonical), (
+                    "the canonical row must have adopted the fork's drive before a card may state its sending")
+            if not typed:
+                event.pop("task_attempt", None)
+                event.pop("terminal_origin", None)
+            dialogue_store.append(root, "progress", {"chat_id": room, "task_id": tid, "content": f"Checking {tid}",
+                                                      "ts": "2026-10-01T09:00:00Z", "narration": True})
+            assert td.register_pending_delivery(root, event)
+            assert delivery._handle_send_message(event, host)
+            (receipt,) = td.terminal_answer_receipts(root, tid)["delivered"]
+            assert (receipt["chat_id"], receipt.get("task_attempt"), receipt.get("terminal_origin")) == (
+                (room, ATTEMPT, "model_final") if typed else (room, None, None)), receipt
+            settle_terminal_projection(root, tid, event_queue=host.EVENT_Q)
+            if typed and tid == "report-revised":  # this attempt's receipt binds the sending its Project card states
+                marker = load_task_result(root, tid)["canonical_terminal_projection"]
+                assert marker["answer_sent_to"] == {"chat_id": room, "delivery_id": event["delivery_id"]}, marker
+            mirror = host.EVENT_Q.get_nowait()
+            assert (mirror["delivery_id"], mirror["chat_id"]) == (f"project-completion:{tid}", 1)
+            assert delivery._handle_send_message(mirror, host)
+
+
+@pytest.mark.ui_browser
+@pytest.mark.parametrize("direct_server_with_data, typed", [(partial(_finish_project_rows, typed=typed), typed)
+                                                            for typed in (False, True)],
+                         indirect=["direct_server_with_data"], ids=["legacy", "typed"])
+@pytest.mark.parametrize("engine", ["chromium", "webkit"])
+def test_finish_main_mirror_links_to_its_own_project_card(direct_server_with_data, tmp_path, engine,  # noqa: F811
+                                                          typed):
+    """The Main copy of a Project ending never states the Project's sending; the Project card states what its own
+    receipt proves: sent for a typed receipt of this attempt, also when the page reads the task through its retained
+    fork, and not confirmed for an older sender's untyped one."""
+    from playwright.sync_api import expect, sync_playwright
+
+    from tests._shared import producer_evidence_dir
+    from tests.ui_console_errors import PageErrors
+    from tests.test_result_review_cards_browser import REVISED, UNCONFIRMED, SENT
+
+    mode = "typed" if typed else "legacy"
+    evidence = producer_evidence_dir(tmp_path / "screenshots", "result-review-finish-delivery",
+                                     env="OUROBOROS_BROWSER_EVIDENCE_OUT")
+    evidence.mkdir(parents=True, exist_ok=True)
+    with sync_playwright() as pw:
+        browser = getattr(pw, engine).launch()
+        try:
+            page = browser.new_page(viewport={"width": 1100, "height": 750}, reduced_motion="reduce")
+            errors = PageErrors(page, engine)
+            page.goto(direct_server_with_data["url"], wait_until="domcontentloaded")
+            selector = '#chat-messages [data-system-type="project_completion_summary"].project-answer'
+            revised = page.locator(selector + '[data-task-id="report-revised"]')
+            plain = page.locator(selector + '[data-task-id="report-pass"]')
+            expect(revised.locator('.message')).to_have_text("Answer for report-revised.")
+            expect(revised.locator('.project-answer-limitation')).to_contain_text(REVISED)
+            # The copy's own delivery to Main is no sending of the answer, and the Project's is not this row's to state.
+            expect(revised).not_to_contain_text(SENT)
+            expect(plain.locator('.message')).to_have_text("Answer for report-pass.")
+            expect(plain.locator('.project-answer-limitation')).to_have_count(0)
+            revised.screenshot(path=str(evidence / f"{engine}-{mode}-main-mirror.png"))
+            revised.locator('[data-intent="open-project"]').click()
+            expect(page.locator('#project-panel-title')).to_have_text("Finish room")
+            card = page.locator('#panel-pchat-finish-room .chat-live-card[data-task-id="report-revised"]')
+            expect(card.locator('[data-live-phase]')).to_have_text("Done with warnings")
+            if card.get_attribute('data-expanded') != '1':
+                card.locator('[data-live-disclosure]').click()
+            expect(card).to_contain_text(REVISED)
+            expect(card).to_contain_text(SENT if typed else UNCONFIRMED)
+            expect(card).not_to_contain_text(UNCONFIRMED if typed else SENT)
+            card.screenshot(path=str(evidence / f"{engine}-{mode}-project-source.png"))
             assert not errors.unexpected(), errors
         finally:
             browser.close()

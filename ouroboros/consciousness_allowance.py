@@ -14,7 +14,8 @@ reduced by the ONE money reducer ``_usage_rows._summary``. Both selections are
 addressed ranges (the ``(category, ts_last_epoch)`` and ``(root_task_id,
 ts_last_epoch)`` indexes), so the tick that admits a wake reads the same rows
 with a day of usage history or a month, and a root still at work is read for its
-last day, never its whole life. ``settled_usd`` — the KNOWN spend,
+last day, never its whole life. Rows and attribution are read in bounded
+pages of roots. ``settled_usd`` — the KNOWN spend,
 confirmed prices and disclosed estimates — is the number that decides (owner
 Q4-A, #1487), the same rule as every other money limit: a reservation or the
 upper bound of an unresolved call is shown beside it as ``accounted_usd``
@@ -45,13 +46,16 @@ from __future__ import annotations
 
 import datetime as _dt
 import math
+import sqlite3
 import time
+from operator import itemgetter
 from typing import Any, Dict, Optional, Sequence
 
 from ouroboros._usage_rows import Bucket, _summary, row_ts_epoch, summary_delta
 from ouroboros.runtime_limits import get_consciousness_daily_usd
+from ouroboros.store_capture import can_split_capture
 from ouroboros.usage_ledger import _drive_root
-from ouroboros.usage_origin import cause_label, root_cause
+from ouroboros.usage_origin import cause_label, root_causes
 
 CONSCIOUSNESS_CATEGORIES = frozenset({"consciousness", "consciousness_task"})
 MONEY_ROW_KINDS = frozenset({"attempt", "subscription_session", "external_unmetered"})
@@ -60,13 +64,15 @@ ROOT_HORIZON_SEC = 48 * 3600  # a root is discovered by a consciousness row this
 STATUS_AVAILABLE, STATUS_EXHAUSTED, STATUS_UNKNOWN = "available", "exhausted", "allowance_unknown"
 RESUMED_ALLOWANCE_KEY = "consciousness_allowance_resume"  # the exact grant, last consumed by this own wake
 _MONEY_KIND = "COALESCE(NULLIF(kind, ''), 'attempt') IN ('attempt', 'subscription_session', 'external_unmetered')"
+# A page stays within the SQLite parameter limit without serializing root identities as JSON.
+_ROOT_PAGE = 64
 # The rows that name a consciousness root: root discovery and the forecast's root horizons read exactly these.
 _ROOT_ROWS = ("category IN ('consciousness', 'consciousness_task') "
               f"AND ts_last_epoch >= ? AND root_task_id != '' AND {_MONEY_KIND}")
 
 
 def _window_rows(txn: Any, now_ts: float, *, horizons: bool = False, extra_roots: Sequence[str] = ()) -> tuple:
-    """(roots, their 24 h money rows captured per root for ``decode_attempts``, root causes, and with ``horizons``
+    """(roots, their 24 h money rows captured in batches for ``decode_attempts``, root causes, and with ``horizons``
     each root's newest category row time), addressed selections in one read.
 
     ``extra_roots`` adds explicit consciousness roots (e.g. a long-running wake whose own
@@ -82,20 +88,47 @@ def _window_rows(txn: Any, now_ts: float, *, horizons: bool = False, extra_roots
         root_id = str(raw or "").strip()
         if root_id and root_id not in defaults:
             defaults[root_id] = "own"
-    causes = {root: root_cause(txn, root) or fallback for root, fallback in defaults.items()}
-    roots = sorted(causes)
-    rows = [txn.attempt_rows(f"root_task_id = ? AND ts_last_epoch >= ? AND {_MONEY_KIND}", (root, now_ts - WINDOW_SEC))
-            for root in roots]  # captured here, decoded after the read closed (``allowance_window``)
+    roots = sorted(defaults)
+    causes = {}
+    for start in range(0, len(roots), _ROOT_PAGE):
+        causes.update((root, cause or defaults[root])
+                      for root, cause in root_causes(txn, roots[start:start + _ROOT_PAGE]).items())
+    rows = _root_batches(txn, roots, now_ts)  # captured here, decoded after the read closed (``allowance_window``)
     newest = dict(txn.conn.execute(f"SELECT root_task_id, MAX(ts_last_epoch) FROM attempts WHERE {_ROOT_ROWS} "
                                    "GROUP BY root_task_id", (now_ts - ROOT_HORIZON_SEC,))) if horizons else {}
     return roots, rows, causes, newest
 
 
+def _root_batches(txn: Any, roots: Sequence[str], now_ts: float) -> list:
+    """The 24 h money rows of ``roots`` (in sorted order), one captured selection per page of roots for
+    ``_decode_window``: each root is an addressed range on
+    ``attempts_root_time`` (a store an older body created reads the same rows through its original indexes).
+    One aggregate of a page can pass SQLite's string limit: only that length error halves the page, in the
+    same read; a single root past it, or a lost read transaction, raises (``task_store._pages``)."""
+    captured, start, size = [], 0, _ROOT_PAGE
+    while start < len(roots):
+        page = roots[start:start + size]
+        keys = ",".join("?" for _ in page)
+        try:
+            captured.append(txn.attempt_rows(
+                f"root_task_id IN ({keys}) AND ts_last_epoch >= ? AND {_MONEY_KIND}",
+                (*page, now_ts - WINDOW_SEC), index="attempts_root_time"))
+        except sqlite3.DataError as exc:
+            if len(page) == 1 or not can_split_capture(txn.conn, exc):
+                raise
+            size = max(1, len(page) // 2)
+            continue
+        start += len(page)
+    return captured
+
+
 def _decode_window(captured: Sequence[Any]) -> list:
-    """Decode captured attempt batches into ``(ts_epoch, row)`` pairs after the store read closes."""
+    """Decode captured attempt batches into ``(ts_epoch, row)`` pairs after the store read closes, every batch
+    in ``(root_task_id, seq)`` order: the batches follow the sorted roots, so the window keeps that order."""
     from ouroboros import usage_store
 
-    rows = [row for part in captured for row in usage_store.decode_attempts(part)]
+    rows = [row for part in captured for row in sorted(
+        usage_store.decode_attempts(part), key=itemgetter("root_task_id"))]
     return [(ts, row) for ts, row in ((row_ts_epoch(row), row) for row in rows) if ts is not None]
 
 
@@ -124,6 +157,17 @@ def room_after(window: list, newest: Dict[str, float], limit: float) -> tuple:
         if float(total.render_summary()["settled_usd"]) < limit:
             return exit_at, first
     return None, first
+
+
+def capture_dispatch_allowance(view: Any, root_task_id: str) -> Sequence[Any]:
+    """Capture the same rolling window in the send's book read; reduce after it closes."""
+    return _window_rows(view, time.time(), extra_roots=(root_task_id,))[1]
+
+
+def has_dispatch_allowance(captured: Sequence[Any]) -> bool:
+    limit = float(get_consciousness_daily_usd())
+    spent = float(_summary([row for _at, row in _decode_window(captured)])["settled_usd"])
+    return math.isfinite(limit) and 0 <= spent < limit
 
 
 def allowance_window(

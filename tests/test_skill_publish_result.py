@@ -50,7 +50,7 @@ def _success_result(*, skill: str = "demo", repository: str = REPOSITORY) -> str
         snapshot_hash=SNAPSHOT_HASH,
         scanner={
             "engine": "betterleaks",
-            "version": "1.8.1",
+            "version": "1.10.1",
             "ruleset_sha256": RULESET_SHA256,
         },
         completed_stage="pr_opened",
@@ -74,7 +74,7 @@ def _failed_result(*, skill: str = "demo", status: str = "scanner_blocked",
         snapshot_hash=SNAPSHOT_HASH,
         scanner={
             "engine": "betterleaks",
-            "version": "1.8.1",
+            "version": "1.10.1",
             "ruleset_sha256": RULESET_SHA256,
         },
         completed_stage=completed_stage,
@@ -235,7 +235,7 @@ def test_bounded_result_is_deterministic_parseable_and_exact_about_omissions():
         "snapshot_hash": SNAPSHOT_HASH,
         "scanner": {
             "engine": "betterleaks",
-            "version": "1.8.1",
+            "version": "1.10.1",
             "ruleset_sha256": RULESET_SHA256,
             "raw_config": candidate,
         },
@@ -413,7 +413,7 @@ def test_canonical_unicode_skill_identifier_is_preserved_and_matches_exactly():
         snapshot_hash=SNAPSHOT_HASH,
         scanner={
             "engine": "betterleaks",
-            "version": "1.8.1",
+            "version": "1.10.1",
             "ruleset_sha256": RULESET_SHA256,
         },
         completed_stage="pr_opened",
@@ -686,6 +686,7 @@ def test_foreground_publish_timeout_waits_until_fake_mutator_terminalizes(tmp_pa
         execute_result=lambda name, args: LegacyTextResultAdapter.from_text(
             name, execute(name, args)
         ),
+        get_schema_by_name=lambda _name: None,
     )
     logs = tmp_path / "logs"
     logs.mkdir()

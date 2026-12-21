@@ -5,28 +5,28 @@ import pathlib
 from ouroboros.subagent_metrics import publish
 
 
-def _call_evidence(root, call_id, *, refs=None):
-    """Addressed ledger stamps, never prices, inferred execution time or a log scan."""
-    from ouroboros import store, usage_store
-    from ouroboros.subagent_metrics import CALLS
+def _call_evidence(root, usage_ref):
+    """Addressed ledger stamps of the call's own attempts (``usage_ref``), never prices, inferred execution time
+    or a log scan; a call that names no attempts stays unknown. An administrative close (``abandoned``) is no physical
+    duration. Only what the ledger knows is returned: an unknown never replaces what the call's measurement already
+    holds (``subagent_metrics.keep_measured``)."""
+    from ouroboros import usage_store
     from ouroboros.swarm_receipt import instant
 
     try:
-        if refs is None:
-            with store.open_store(root, write=False) as txn:
-                refs = txn.get_row(CALLS, call_id) or {}
-        ids = refs.get("ledger_attempt_ids") or []
+        ids = (usage_ref or {}).get("ledger_attempt_ids") or []
         if not ids:
             return {}
         with usage_store.read(root, allow_stale=True) as txn:
-            rows = [txn.conn.execute("SELECT state,ts_reserved,ts_dispatched,ts_final,late_receipt FROM attempts WHERE attempt_id=?",
-                                     (attempt,)).fetchone() for attempt in ids]
+            rows = [txn.conn.execute("SELECT state,settle_reason,ts_reserved,ts_dispatched,ts_final,late_receipt "
+                                     "FROM attempts WHERE attempt_id=?", (attempt,)).fetchone() for attempt in ids]
         if any(row is None for row in rows):
             return {}
         spans, queues = [], []
         for row in rows:
             reserve, start, end = (instant(row[key]) for key in ("ts_reserved", "ts_dispatched", "ts_final"))
-            if row["state"] == "settled" and not row["late_receipt"] and start is not None and end is not None and end >= start:
+            timed = row["state"] == "settled" and not row["late_receipt"] and row["settle_reason"] != "abandoned"
+            if timed and start is not None and end is not None and end >= start:
                 spans.append(end - start)
             if reserve is not None and start is not None and start >= reserve:
                 queues.append(start - reserve)
@@ -36,9 +36,7 @@ def _call_evidence(root, call_id, *, refs=None):
                 "duration_basis": "sum_of_physical_dispatch_to_settlement_seconds",
                 "queue": {"basis": "reservation_to_dispatch", "samples": len(queues),
                           "sum_sec": sum(queues), "attempts": len(rows)}}
-        if facts["dispatched"] is None:
-            facts.pop("dispatched")  # Missing ledger clocks cannot erase a directly received response.
-        return facts
+        return {key: value for key, value in facts.items() if value is not None}
     except Exception:
         return {}
 
@@ -58,6 +56,8 @@ def task_execution(root, task, usage):
         call_id = call.get("llm_call_id")
         if not call_id:
             continue
+        attempts = list(call.get("ledger_attempt_ids") or ())
+        usage_ref = {"ledger_attempt_ids": attempts, "observed_attempt_id": call.get("physical_attempt_id")} if attempts else None
         failure = call.get("failure_code")
         received = call.get("model_output_received")
         if not isinstance(received, bool):
@@ -71,11 +71,12 @@ def task_execution(root, task, usage):
             "interrupted": failure == "interrupted", "duration_sec": call.get("duration_sec"),
             "queue": call.get("queue"), "quota": {"failure_code": failure, "reset_at": call.get("reset_at")}
                 if failure else None, "nanny_billing": task.get("supervisor_route"),
-            **_call_evidence(root, call_id),
+            **_call_evidence(root, usage_ref),
             "source_refs": [call.get("response_ref") or {"task_id": task.get("id"), "call_id": call_id}],
             "actor": {"id": "call:" + call_id, "task_id": task.get("id"), "kind": "api_call",
                       "observed_route": dict(call.get("observed_route") or {}), "requested_profile": call.get("requested_profile"),
-                      "start": call.get("started_at"), "end": call.get("ts") if terminal else None, "terminal": terminal}})
+                      "start": call.get("started_at"), "end": call.get("ts") if terminal else None, "terminal": terminal,
+                      **({"usage_ref": usage_ref} if usage_ref else {})}})
 
 
 def session_execution(root, custody, summary, identity, observed):

@@ -213,7 +213,7 @@ def test_a_terminal_answer_reaches_telegram_alone_and_keeps_every_reply(tmp_path
     assert "accepted for delivery to owner chat" in _send_user_message(tool_ctx, "A later ongoing reply.")
     delivery._handle_send_message(events.get_nowait(), host)
     assert _Rec.sent[-1][1] == "A later ongoing reply." and _Rec.edited == []
-    assert plugin._get_silent_msg(api, "", 42) == 0
+    assert sys.modules[plugin.__package__ + ".lib.telegram_state"]._get_silent_msg(api, "", 42) == 0
 
 
 def test_routing_refusal_speaks_in_the_third_person(tmp_path, monkeypatch):
@@ -243,7 +243,8 @@ def test_a_landed_receipt_stays_silent_unless_a_file_was_not_attached(tmp_path, 
     ack["attachment_manifest"].append({"ordinal": 1, "label": "b.pdf", "status": "rejected", "reason": "source_missing"})
     asyncio.run(handle(ack))
     assert [(row[1], row[2]) for row in _Rec.sent] == [("Not attached to the task: b.pdf", "")]
-    assert _Rec.edited == [] and plugin._get_silent_msg(api, "", 42) == 555
+    assert _Rec.edited == []
+    assert sys.modules[plugin.__package__ + ".lib.telegram_state"]._get_silent_msg(api, "", 42) == 555
 
 
 def test_the_not_attached_line_speaks_the_install_language(tmp_path, monkeypatch):
@@ -476,6 +477,172 @@ def test_subagent_progress_edits_one_bubble_not_a_flood(tmp_path, monkeypatch):
     assert "examining vision params" in _Rec.edited[-1][2]  # shows the latest note
 
 
+def _journal_progress(after, read_through, *, run="run-1", child="helper-1", fence=None):
+    return {"chat_id": 1, "text": "Delegated progress", "is_progress": True, "subagent_event": "progress",
+            "subagent_task_id": child, "task_id": child, "delegated_activity": {
+                "v": 1, "task_id": child, "run_id": run, "after_seq": after,
+                "through_seq": read_through if fence is None else fence,
+                "source": {"kind": "run_events", "read_through": read_through},
+                "parts": [{"kind": "message", "text": f"Journal step {read_through}.", "seq": read_through}],
+            }}
+
+
+@pytest.mark.parametrize("opening", ["live", "legacy-card"])
+def test_recovered_older_ranges_do_not_rewind_the_same_telegram_card(tmp_path, monkeypatch, opening):
+    plugin, api = _setup(tmp_path, monkeypatch)
+    handle = plugin._make_outbound(api)
+    live = _journal_progress(8, 12, fence=20)
+    note = {**live, "text": "Helper is checking the result."}
+    note.pop("delegated_activity")
+    if opening == "legacy-card":
+        asyncio.run(handle(note))
+        # The 1.6.9 index stores integer message ids, with no journal position.
+        assert json.loads((api.sd / "subagent_state.json").read_text(encoding="utf-8")) == {
+            "42:helper-1": _Rec.sent[0][3],
+        }
+    asyncio.run(handle(live))
+    [(chat, original, _, mid)] = _Rec.sent
+    assert "Journal step 12." in (_Rec.edited[-1][2] if _Rec.edited else original)
+    asyncio.run(handle(note))
+    assert _Rec.edited[-1][1] == mid and note["text"] in _Rec.edited[-1][2]
+    edits = list(_Rec.edited)
+
+    # A fresh receiver reads the same on-disk map. The run's fence says 20, but
+    # the older recovered ranges actually contain only the steps through 4 and 8.
+    restarted = _load_plugin()
+    monkeypatch.setattr(restarted, "TelegramClient", _Rec)
+    handle = restarted._make_outbound(_Api(api.sd))
+    for event in (_journal_progress(2, 4, fence=20), _journal_progress(6, 8, fence=20)):
+        asyncio.run(handle(event))
+    assert len(_Rec.sent) == 1 and _Rec.edited == edits
+
+    # A different run can start its own sequence at 1 on the same helper card,
+    # without losing the confirmed position of the first run.
+    asyncio.run(handle(_journal_progress(0, 1, run="run-2")))
+    assert len(_Rec.edited) == len(edits) + 1 and _Rec.edited[-1][1] == mid
+    assert "Journal step 1." in _Rec.edited[-1][2]
+    asyncio.run(handle(_journal_progress(0, 2, fence=20)))
+    assert len(_Rec.sent) == 1 and len(_Rec.edited) == len(edits) + 1
+
+    asyncio.run(handle(_journal_progress(12, 13, fence=20)))
+    asyncio.run(handle(_journal_progress(1, 2, run="run-2")))
+    assert len(_Rec.sent) == 1 and len(_Rec.edited) == len(edits) + 3
+    assert _Rec.edited[-2][1] == _Rec.edited[-1][1] == mid
+    assert "Journal step 13." in _Rec.edited[-2][2] and "Journal step 2." in _Rec.edited[-1][2]
+
+    asyncio.run(handle({"chat_id": 1, "text": "Finished comparing.", "is_progress": True,
+                        "subagent_event": "completed", "subagent_task_id": "helper-1"}))
+    assert len(_Rec.sent) == 1 and len(_Rec.edited) == len(edits) + 4
+    assert _Rec.edited[-1][1] == mid and "Finished comparing." in _Rec.edited[-1][2]
+    assert plugin._reply_target(api, "", chat, {"reply_to_message": {"message_id": mid}}) == {
+        "address": "task:helper-1", "child": "helper-1", "card_message_id": mid,
+    }
+    asyncio.run(handle(_journal_progress(2, 4, child="helper-2")))
+    assert len(_Rec.sent) == 2 and _Rec.sent[-1][3] != mid and "Journal step 4." in _Rec.sent[-1][1]
+
+
+@pytest.mark.parametrize("replace", [False, True])
+def test_evicting_reply_reference_does_not_rewind_editable_card(tmp_path, monkeypatch, replace):
+    plugin, api = _setup(tmp_path, monkeypatch)
+    state = sys.modules["tg_sub_test.lib.telegram_state"]
+    monkeypatch.setattr(state, "_MAX_MESSAGE_REFS", 1)
+    handle = plugin._make_outbound(api)
+    asyncio.run(handle(_journal_progress(8, 12)))
+    mid = _Rec.sent[-1][3]
+    if replace:
+        async def missing_card(*_args, **_kwargs):
+            return False
+
+        with monkeypatch.context() as failed_edit:
+            failed_edit.setattr(_Rec, "edit_message_text", missing_card)
+            asyncio.run(handle({"text": "Helper note after edit refusal", "is_progress": True,
+                                "subagent_event": "progress", "subagent_task_id": "helper-1"}))
+        assert _Rec.sent[-1][3] != mid and "Helper note after edit refusal" in _Rec.sent[-1][1]
+        mid = _Rec.sent[-1][3]
+
+    asyncio.run(handle({"text": "Another message in the same Telegram chat."}))
+    assert state._message_ref(api, "", 42, mid) == {}
+    reply = plugin._reply_target(api, "", 42, {"reply_to_message": {"message_id": mid}})
+    assert (reply["address"], reply["card_message_id"]) == ("task:helper-1", mid)
+    sent, edited = list(_Rec.sent), list(_Rec.edited)
+    asyncio.run(handle(_journal_progress(2, 4)))
+    assert _Rec.sent == sent and _Rec.edited == edited
+    asyncio.run(handle(_journal_progress(12, 13)))
+    assert _Rec.sent == sent and len(_Rec.edited) == len(edited) + 1
+    assert _Rec.edited[-1][1] == mid and "Journal step 13." in _Rec.edited[-1][2]
+
+
+def test_card_index_evicts_position_with_its_integer_message_id(tmp_path, monkeypatch):
+    plugin, api = _setup(tmp_path, monkeypatch)
+    path = api.sd / "subagent_state.json"
+    messages = {f"42:helper-{n}": n + 1 for n in range(200)}
+    positions = {key: ["run-1", 12] for key in messages}
+    path.write_text(json.dumps({**messages, "activity_positions": positions}), encoding="utf-8")
+    handle = plugin._make_outbound(api)
+    asyncio.run(handle(_journal_progress(2, 4)))  # the old pair still prevents an edit of helper-1
+    assert _Rec.sent == _Rec.edited == []
+    asyncio.run(handle(_journal_progress(0, 1, child="new-helper")))
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    shown = saved.pop("activity_positions")
+    assert len(saved) == len(shown) == 200 and "42:helper-0" not in saved
+    assert saved.keys() == shown.keys() and all(type(mid) is int for mid in saved.values())
+    assert shown["42:new-helper"] == {"run-1": 1}
+
+
+def test_unconfirmed_edit_and_replacement_do_not_advance_the_card(tmp_path, monkeypatch):
+    plugin, api = _setup(tmp_path, monkeypatch)
+    handle = plugin._make_outbound(api)
+    asyncio.run(handle(_journal_progress(8, 10)))
+    mid = _Rec.sent[0][3]
+
+    async def no_delivery(*_args, **_kwargs):
+        return False
+
+    with monkeypatch.context() as failed:
+        failed.setattr(_Rec, "edit_message_text", no_delivery)
+        failed.setattr(_Rec, "send_message", no_delivery)
+        asyncio.run(handle(_journal_progress(11, 12)))
+    asyncio.run(handle(_journal_progress(10, 11)))
+    assert len(_Rec.sent) == 1
+    [(_, edited_mid, text, _)] = _Rec.edited
+    assert edited_mid == mid and "Journal step 11." in text
+
+
+def test_unknown_outbox_edit_does_not_advance_position_or_send_replacement(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    plugin, api = _setup(tmp_path, monkeypatch)
+    from tg_sub_test.lib.telegram_api import OUTBOUND_JOURNAL, TelegramClient, TelegramTransportError
+    from tg_sub_test.lib.telegram_outbox import Outbox, _Operation
+    from tg_sub_test.lib.telegram_state import _render_subagent_card
+
+    handle = plugin._make_outbound(api)
+    asyncio.run(handle(_journal_progress(8, 10)))
+    mid = _Rec.sent[0][3]
+    event = _journal_progress(11, 12)
+    index = api.sd / "subagent_state.json"
+    before = index.read_bytes()
+    outbox = Outbox(api)
+    monkeypatch.setattr(outbox, "_save", AsyncMock(return_value=True))
+    client = TelegramClient("token")
+    request = AsyncMock(side_effect=TelegramTransportError("connection closed after send"))
+    monkeypatch.setattr(client, "request", request)
+    record = {"parts": []}
+    for _ in range(2):  # one attempt and a replay of the recorded unknown operation
+        token = OUTBOUND_JOURNAL.set(_Operation(outbox, "outbound", event, record))
+        try:
+            asyncio.run(_render_subagent_card(api, client, 42, event, "progress", "en"))
+        finally:
+            OUTBOUND_JOURNAL.reset(token)
+    request.assert_awaited_once()
+    assert [(part["method"], part["state"]) for part in record["parts"]] == [("editMessageText", "unknown")]
+    assert index.read_bytes() == before
+    asyncio.run(handle(_journal_progress(10, 11)))
+    assert len(_Rec.sent) == 1
+    [(_, edited_mid, text, _)] = _Rec.edited
+    assert edited_mid == mid and "Journal step 11." in text
+
+
 def test_edit_message_not_modified_treated_as_success():
     # Identical-text edits ("message is not modified") must read as success so
     # the card render never falls back to posting a duplicate bubble.
@@ -513,7 +680,7 @@ def test_helper_rejection_card_carries_the_owner_sentence(tmp_path, monkeypatch)
     detail = "Subagent not scheduled: the worker pool is unavailable. Do the work inline yourself, or retry after /restart."
     _reject_schedule_task(ctx, tid="kid12345", chat_id=42, delegation_role="subagent", parent_id="root1",
                           root_task_id="root1", role="researcher", result_fields={}, detail=detail,
-                          fallback_message="⚠️ Task kid12345 not scheduled: worker pool unavailable.")
+                          fallback=("Task {task_id} not scheduled: worker pool unavailable.", {"task_id": "kid12345"}))
     assert read_result(tmp_path / "drive", "kid12345")["result"] == detail
     plugin, api = _setup(tmp_path, monkeypatch)
     asyncio.run(plugin._make_outbound(api)(frames[0]))
@@ -536,6 +703,7 @@ def test_rejection_preserves_persistence_qualification(tmp_path, monkeypatch, ow
 
     detail = "Subagent not scheduled: worker pool unavailable. Do the work inline yourself."
     owner = "Task kid12345 not scheduled: worker pool unavailable."
+    fallback = ("Task {task_id} not scheduled: worker pool unavailable.", {"task_id": "kid12345"})
     addendum = (" Another owner now holds this request; nothing was overwritten." if abandoned else
                 " The refusal was not recorded (scheduled_result_authority_unknown); recovery keeps the request.")
     # The owner's sentence keeps the uncertainty and the kept request, without the internal code.
@@ -543,14 +711,14 @@ def test_rejection_preserves_persistence_qualification(tmp_path, monkeypatch, ow
     refusal = Mock(side_effect={"saved": None, "failed": OSError("store unavailable"),
                                 "busy": StoreBusy("current store busy: database is locked", reason="contention")}[persistence])
     monkeypatch.setattr(task_admission, "persist_never_admitted_refusal", refusal)
-    preparation = SimpleNamespace(token="claim-1", refusal_fields=lambda: {},
+    preparation = SimpleNamespace(token="claim-1", crossed=False, refusal_fields=lambda: {},
                                   abandon=Mock(return_value=abandoned), after_refusal=Mock(),
                                   store_gate=lambda operation, **_kwargs: operation())
     sent = []
     ctx = SimpleNamespace(DRIVE_ROOT=tmp_path, send_with_budget=lambda *a, **kw: sent.append((a, kw)))
     kwargs = dict(tid="kid12345", chat_id=42, delegation_role=delegation_role, parent_id="root1",
                   root_task_id="root1", role="researcher", result_fields={}, detail=detail,
-                  fallback_message="⚠️ " + owner if owner_sentence else "", preparation=preparation)
+                  **({"fallback": fallback} if owner_sentence else {}), preparation=preparation)
     if persistence == "busy":
         with pytest.raises(StoreBusy):
             events_schedule_task._reject_schedule_task(ctx, **kwargs)
@@ -571,6 +739,21 @@ def test_rejection_preserves_persistence_qualification(tmp_path, monkeypatch, ow
         assert "scheduled_result_authority_unknown" not in text, "owner words carry no internal code"
     assert chat_id == 42 and text == "⚠️ " + expected
     assert fields["role"] == "system"
+    notice = fields["progress_meta"].get("notice")
+    if owner_sentence:
+        expected_template = fallback[0] + (owner_addendum if failed else "")
+        expected_notice = {"code": "task_schedule_refused", "template": expected_template, "values": fallback[1]}
+        if failed and not abandoned:
+            expected_notice["details"] = "scheduled_result_authority_unknown"
+        assert notice == expected_notice
+        if delegation_role == "subagent" and notice.get("details"):
+            plugin, api = _setup(tmp_path, monkeypatch)
+            frame = {"chat_id": chat_id, "text": text, **fields, **fields["progress_meta"]}
+            asyncio.run(plugin._make_outbound(api)(frame))
+            card = _Rec.sent[0][1]
+            assert "recovery keeps the request" in card and notice["details"] not in card
+    else:
+        assert notice is None
     if delegation_role == "subagent":
         assert fields["system_type"] == "subagent_admission_notice"
         assert fields["progress_meta"]["error"] == expected, "the web card reads this public error field"

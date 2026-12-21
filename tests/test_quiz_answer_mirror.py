@@ -38,7 +38,8 @@ def _answered_project_question(tmp_path, monkeypatch, *, comment="this one", ext
     record_asked(tmp_path, "task-1", quiz_id="q1", chat_id=project["chat_id"], question="Which screen?",
                  options=["A", "B"], assumption="A meanwhile")
     monkeypatch.setattr(message_bus, "DATA_DIR", tmp_path)
-    state.init(tmp_path, 100)
+    state.init(tmp_path)
+    monkeypatch.setenv("TOTAL_BUDGET", "100")
     frames, events = [], []
     bridge = message_bus.LocalChatBridge({})
     bridge._broadcast_fn = frames.append

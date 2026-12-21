@@ -281,7 +281,7 @@ def test_the_inert_class_is_its_closed_names_and_the_older_sets_keep_their_membe
         "query_data", "recent_tasks", "web_search", "chat_history", "vcs_read", "service_status", "service_logs",
         "get_task_result", "list_projects", "memory_read", "search_ui_translations", "schedule_subagent"}
     assert cap.PURE_READ_TOOLS - cap.READ_ONLY_PARALLEL_TOOLS == {
-        "browse_page", "view_image", "github_read", "knowledge_read", "youtube_transcript", "workpad_read"}
+        "inspect_route", "browse_page", "view_image", "github_read", "knowledge_read", "youtube_transcript", "workpad_read"}
 
 
 def test_every_inert_read_is_an_unchecked_silent_call_by_its_real_declarations(tmp_path):
@@ -464,11 +464,12 @@ def test_local_readonly_verify_is_typed_zero_run_only(tmp_path, monkeypatch):
     assert verify_schema["function"]["parameters"]["properties"]["contract_kind"]["enum"] == ["delegation_zero_run"]
     assert "check" not in verify_schema["function"]["parameters"]["properties"]
 
-    blocked = registry.execute(
+    blocked = registry.execute_result(
         "verify_and_record",
         {"contract_kind": "explicit_command", "check": [sys.executable, "-c", "print('must not run')"]},
     )
-    assert "local_readonly_subagent" in blocked
+    assert (blocked.status, blocked.code) == ("blocked", "ACCESS_BLOCKED")
+    assert "LOCAL_READONLY_SUBAGENT_BLOCKED" in blocked.text and "delegation_zero_run" in blocked.text
     assert read_verification_receipts(data, "readonly-actor") == []
 
     allowed = registry.execute(
@@ -505,7 +506,7 @@ def test_local_readonly_verify_is_typed_zero_run_only(tmp_path, monkeypatch):
 
 def test_ordinary_fresh_start_ignores_actor_first_zero_run_receipt_surface(tmp_path):
     from ouroboros.outcomes import verification_receipts_path
-    from ouroboros.tools.delegate_integration import claimed_start_request
+    from ouroboros.delegate_start_claims import claimed_start_request
     from ouroboros.tools.registry import ToolContext
 
     data = tmp_path / "data"
@@ -553,7 +554,7 @@ def test_verify_never_claims_recorded_when_receipt_custody_fails(
     )
 
     assert "receipt_custody_failed" in output
-    assert "no durable receipt was recorded" in output
+    assert "receipt write was not confirmed" in output
     assert "recorded as a receipt" not in output
 
 
@@ -763,8 +764,8 @@ def test_burst_absorb_clause_states_the_prefix_write_cost():
     registry = ToolRegistry(repo_dir=tmp, drive_root=tmp)
     descriptions = {s["function"]["name"]: s["function"]["description"] for s in initial_tool_schemas(registry)}
     description = descriptions["schedule_subagent"]
-    assert "Same-round starts run concurrently" in description
-    assert "Cold parallel starts may cost a full prefix write if priced, either input" in description
+    assert "Same-round starts overlap" in description
+    assert "Either input risks a full cold prefix write" in description
     assert "With mode=any_terminal it returns as soon as the FIRST child finishes" in descriptions["wait_tasks"]
 
 
@@ -885,7 +886,7 @@ def test_enable_tools_loads_a_whole_skill_by_its_name(tmp_path, monkeypatch):
 
 def test_every_catalog_that_names_extract_pdf_text_names_read_archive():
     """The two local file readers share every class; the one deliberate difference is the round-one core set,
-    which read_archive leaves for on-demand loading (read_file's binary refusal names it)."""
+    where read_archive stands in Low and Max (read_file's binary refusal names it) and extract_pdf_text does not."""
     import ouroboros.tool_capabilities as caps
     import ouroboros.consciousness_authority as authority
     import ouroboros.safety as safety
@@ -898,4 +899,19 @@ def test_every_catalog_that_names_extract_pdf_text_names_read_archive():
             "ouroboros.tool_capabilities.LOCAL_READONLY_SUBAGENT_TOOL_NAMES"} <= set(catalogs)
     missing = [name for name, value in catalogs.items() if "read_archive" not in value]
     assert not missing, missing
-    assert "read_archive" not in caps.CORE_TOOL_NAMES and "extract_pdf_text" not in caps.CORE_TOOL_NAMES
+    assert "read_archive" in caps.CORE_TOOL_NAMES and "extract_pdf_text" not in caps.CORE_TOOL_NAMES
+    assert "read_archive" not in caps.NANO_STANDING_SEED
+
+
+def test_skill_discovery_tools_reach_subagents_without_entering_inert_or_standing_seeds():
+    """Subagents can inspect installed skills and connected sources (list_skills, skill_search), while
+    skill_search stays out of INERT_READ_TOOLS (it refreshes caches) and out of standing schema seeds."""
+    import ouroboros.tool_capabilities as caps
+
+    for name in ("list_skills", "skill_search"):
+        assert name in caps.LOCAL_READONLY_SUBAGENT_TOOL_NAMES
+        assert name in caps.ACTING_SUBAGENT_TOOL_NAMES
+    assert "skill_search" not in caps.INERT_READ_TOOLS
+    assert "skill_search" not in caps.STANDARD_STANDING_SEED
+    assert "skill_search" not in caps.NANO_STANDING_SEED
+    assert "skill_install" not in caps.LOCAL_READONLY_SUBAGENT_TOOL_NAMES

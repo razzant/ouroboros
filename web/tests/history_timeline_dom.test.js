@@ -1,8 +1,16 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { bindLiveCardTimeline, buildTimelineItemHtml, selectionInside } from '../modules/chat_activity.js';
-import { createLiveCardTimelineRenderer, createTimelineAnchors, updateLiveTimelineItem } from '../modules/chat_render_batch.js';
-import { historyStamps, mergeHistoricalTimelineItem } from '../modules/chat_history_replay.js';
+import { createLiveCardTimelineRenderer, createTimelineAnchors, timelineScroll, updateLiveTimelineItem } from '../modules/chat_render_batch.js';
+import { historyNodeIsHeld, historyStamps, mergeHistoricalTimelineItem } from '../modules/chat_history_replay.js';
+import { lineReplyFields } from '../modules/chat_row_placement.js';
+import { createChatStatus } from '../modules/chat_status.js';
+import { delegatedLineView, reconcileDelegatedItems } from '../modules/delegated_activity.js';
+import { batch, measure } from '../modules/layout_batch.js';
+import { createRemoteSessions } from '../modules/remote_sessions.js';
+import { notifyRetainedSelectionReleased } from '../modules/selection_lifecycle.js';
+import { createTaskMaps } from '../modules/task_map.js';
+import { installDom, restoreDom } from './chat_dom_fixture.js';
 
 // A real tree (including text nodes), with explicit removal effects on focus.
 // The injected renderer builds JSON trees so this fixture needs no HTML parser.
@@ -24,9 +32,20 @@ class Node {
     get lastElementChild() { return this.children.at(-1); }
     get lastChild() { return this.childNodes.at(-1); }
     get attributes() { return Object.entries(this.attrs).map(([name, value]) => ({ name, value })); }
-    get dataset() { return { liveLineKey: this.attrs['data-live-line-key'], expanded: this.attrs['data-expanded'] }; }
+    get dataset() { return { liveLineKey: this.attrs['data-live-line-key'], expanded: this.attrs['data-expanded'],
+        rowAddress: this.attrs['data-row-address'], pendingRow: this.attrs['data-pending-row'] }; }
     get isConnected() { return this === this.ownerDocument.root || Boolean(this.parentNode?.isConnected); }
     get scrollHeight() { return this.children.length * 20; }
+    // The fixture's geometry: a timeline is a scroll box and each of its lines 20px tall unless a test gives another
+    // height (`heights`, by line key), drawn at its index less than the box's scroll top.
+    getBoundingClientRect() {
+        const parent = this.parentNode, line = parent && parent.children.includes(this);
+        // The header of a Notes line starts at the same top unless the test supplies an inset.
+        if (parent && parent.parentNode === this.ownerDocument.root) return parent.getBoundingClientRect();
+        const height = line ? heights.get(this.dataset.liveLineKey) || 20 : this.clientHeight;
+        const top = (line ? parent.children.indexOf(this) * 20 : 0) - (parent?.scrollTop || 0);
+        return { top, bottom: top + height, height, left: 0, right: 600, width: 600 };
+    }
     hasAttribute(name) { return name in this.attrs; }
     getAttribute(name) { return this.attrs[name] ?? null; }
     setAttribute(name, value) { this.attrs[name] = value; }
@@ -58,12 +77,15 @@ class Node {
 }
 
 const text = (value) => ['#text', {}, value];
+const heights = new Map();
 function rendererFixture(options = {}) {
-    const doc = { activeElement: null, createElement: (name) => new Node(doc, [name]) };
+    const doc = Object.assign(new EventTarget(), { activeElement: null, createElement: (name) => new Node(doc, [name]) });
     const timelineEl = new Node(doc, ['DIV']);
     doc.root = timelineEl;
     const record = { timelineEl, root: { dataset: { expanded: '1' } }, expandedLineKeys: new Set(), items: [] };
     const build = (item) => JSON.stringify(['DIV', { 'data-live-line-key': item.lineKey,
+        ...(item.replyAddress && { 'data-row-address': item.replyAddress }),
+        ...(item.pendingRow && { 'data-pending-row': item.pendingRow }),
         'data-expanded': record.expandedLineKeys.has(item.lineKey) ? '1' : '0' }, [
         ['DIV', { role: 'button', 'aria-expanded': String(record.expandedLineKeys.has(item.lineKey)) }, [
             ['SPAN', { class: 'title' }, [text(item.title || item.lineKey)]],
@@ -71,9 +93,26 @@ function rendererFixture(options = {}) {
         ]],
         ['DIV', { class: 'body' }, [['P', {}, [text(item.body || 'Long narration')]]]],
     ]]);
-    const renderer = createLiveCardTimelineRenderer({ withStableViewport: (fn) => fn(), buildTimelineItemHtml: build, ...options });
+    const renderer = createLiveCardTimelineRenderer({ withStableViewport: (fn) => fn(), buildTimelineItemHtml: (item, record) => { options.whileBuilding?.(item); return build(item, record); }, ...options });
     return { doc, record, ...renderer };
 }
+
+test('the retained timeline node reports both directions of a Reply identity change after its patch', () => {
+    const old = 'row:1@2026-12-21T04:00:00Z#111111111111';
+    const next = 'row:1@2026-12-21T04:01:00Z#222222222222';
+    const changed = [];
+    const f = rendererFixture({ addressed: node => changed.push([node, node.dataset.rowAddress || node.dataset.pendingRow]) });
+    const item = { lineKey: 'service-stop:launch-a', title: 'Service stop', replyAddress: old };
+    f.record.items.push(item);
+    f.renderLiveCardTimeline(f.record);
+    const [shown] = f.record.timelineEl.children;
+    Object.assign(item, { replyAddress: '', pendingRow: 'pending:retry' });
+    f.patchTimelineItemAt(item, f.record);
+    Object.assign(item, { replyAddress: next, pendingRow: '' });
+    f.renderLiveCardTimeline(f.record);
+    assert.equal(f.record.timelineEl.firstElementChild, shown);
+    assert.deepEqual(changed.map(([node, target]) => [node === shown, target]), [[true, 'pending:retry'], [true, next]]);
+});
 
 for (const kind of ['receipt', 'lifecycle', 'terminal', 'activity']) {
 test(`a live ${kind} retains its physical page and exact row through canonical adoption`, () => {
@@ -113,6 +152,7 @@ test(`a live ${kind} retains its physical page and exact row through canonical a
         card.getBoundingClientRect = () => box(-messages.scrollTop, 1200);
         card.getClientRects = () => [card.getBoundingClientRect()];
         card.querySelectorAll = () => f.record.timelineEl.children;
+        f.record.timelineEl.querySelectorAll = selector => selector === '.chat-live-line' ? f.record.timelineEl.children : [];
         card.parentElement = messages;
         f.record.timelineEl.parentElement = card;
         for (const [index, line] of f.record.timelineEl.children.entries()) {
@@ -240,6 +280,84 @@ test('collapsed subagent defers DOM writes and reconciles when opened', () => {
     assert.equal(f.record._timelineDirty, false);
 });
 
+for (const hold of ['selection', 'focus', 'retained selection']) {
+test(`an older delegated fragment leaves the mounted completion under ${hold} until release`, async t => {
+    const words = 'Exact completed words';
+    let renders = 0, retained = null;
+    const f = rendererFixture({ retainedRanges: () => retained, buildTimelineItemHtml(item) {
+        renders += 1;
+        const view = item.activity && delegatedLineView(item);
+        const attrs = { 'data-live-line-key': item.lineKey };
+        if (view?.hidden) return JSON.stringify(['DIV', { ...attrs, hidden: '' }]);
+        const shown = view?.parts.map(part => part.text).join('') || item.headline;
+        return JSON.stringify(['DIV', attrs, [['P', {}, [text(shown)]], ['A', {}, [text('Read source')]]]]);
+    } });
+    const feed = new EventTarget();
+    feed.ownerDocument = f.doc;
+    t.after(f.bindHeldTimelines(feed, () => true));
+    const add = (offset, op, after, through, text) => mergeHistoricalTimelineItem(f.record, {
+        activity: { run_id: 'run-1', after_seq: after, through_seq: through,
+            source: { kind: 'run_events', read_through: through, events: through - after },
+            parts: [{ kind: 'message', actor: 'claude/a01', seq: after + 1, last_seq: through,
+                text, delta: op === 'fragment', speech: { key: 'utterance', op } }] },
+        phase: 'working', headline: 'Speech', dedupeKey: `delegated:run-1:${after}-${through}`,
+    }, { history_id: `progress:${offset}`, history_position: { source: 'progress', offset },
+        ts: `2026-12-15T00:00:0${offset}Z` }, '12:00');
+    add(2, 'complete', 1, 2, words);
+    f.renderLiveCardTimeline(f.record);
+    const completed = f.record.items[0], painted = delegatedLineView(completed);
+    const line = f.record.timelineEl.firstElementChild;
+    const [paragraph, source] = line.children, leaf = paragraph.childNodes[0];
+    let held = hold === 'selection';
+    f.doc.getSelection = () => held ? { isCollapsed: false, rangeCount: 1,
+        getRangeAt: () => ({ startContainer: leaf, endContainer: leaf, startOffset: 0, endOffset: 5,
+            intersectsNode: node => node.contains(leaf) }) } : null;
+    if (hold === 'focus') source.focus();
+    if (hold === 'retained selection') {
+        retained = [[leaf, 0, leaf, 5]];
+        f.doc.createRange = () => ({ setStart() {}, setEnd() {}, collapsed: false,
+            intersectsNode: node => node.contains(leaf) });
+    }
+
+    add(1, 'fragment', 0, 1, 'Draft');
+    f.renderLiveCardTimeline(f.record);
+    assert.equal(leaf.isConnected, true, 'the old completion is still mounted and readable');
+    assert.equal(line.hasAttribute('hidden'), false);
+    assert.equal(line.firstElementChild, paragraph);
+    if (hold === 'focus') assert.equal(f.doc.activeElement, source);
+    assert.deepEqual(f.record.items.map(row => row.historyId), ['progress:1', 'progress:2'], 'both source rows were admitted');
+    reconcileDelegatedItems(f.record); // another reader can ask for the projection without painting it
+    assert.equal(delegatedLineView(completed), painted, 'source readers see the same painted projection');
+    const shown = () => f.record.timelineEl.children.filter(node => !node.hasAttribute('hidden'));
+    assert.deepEqual(shown(), [line], 'the same utterance is not shown at both positions');
+    f.record.items.push({ lineKey: 'ordinary', headline: 'Unrelated note' });
+    f.renderLiveCardTimeline(f.record);
+    const ordinary = f.record.timelineEl.lastElementChild;
+    assert.equal(ordinary.dataset.liveLineKey, 'ordinary', 'a hold does not freeze the whole card');
+    const beforeRetry = renders;
+    const released = () => hold === 'retained selection' ? notifyRetainedSelectionReleased(f.doc)
+        : (hold === 'focus' ? feed : f.doc).dispatchEvent(new Event(hold === 'focus' ? 'focusout' : 'selectionchange'));
+    released();
+    await Promise.resolve();
+    assert.equal(renders, beforeRetry, 'events while the line is still held do not start another reconciliation');
+
+    held = false;
+    retained = null;
+    f.doc.activeElement = null;
+    released();
+    await Promise.resolve();
+    assert.equal(leaf.isConnected, false, 'release permits the pending remap without adding another source');
+    assert.equal(line.hasAttribute('hidden'), true);
+    assert.equal(shown().length, 2);
+    assert.equal(shown()[0].firstElementChild.childNodes[0].nodeValue, words);
+    assert.equal(shown()[1], ordinary);
+    assert.equal(renders, beforeRetry + 3, 'one reconciliation visits the two physical rows and the ordinary note');
+    released();
+    await Promise.resolve();
+    assert.equal(renders, beforeRetry + 3, 'a later release cannot repaint an already settled remap');
+});
+}
+
 test('timeline markup uses a selectable accessible header and exact history attribution', (t) => {
     const prior = globalThis.document;
     globalThis.document = { createElement: () => ({ textContent: '', get innerHTML() { return this.textContent; } }) };
@@ -261,10 +379,97 @@ test('timeline markup uses a selectable accessible header and exact history attr
     assert.doesNotMatch(live, /history-id/);
 });
 
+test('a pending System note owns a row before save and keeps the pressed node through keyed confirmation', t => {
+    const { prior } = installDom();
+    t.after(() => restoreDom(prior));
+    const ts = '2026-12-20T12:00:00Z', source = '1@' + ts;
+    const frame = { role: 'system', is_progress: true, narration: false, system_type: 'owner_pause_notice',
+        pending_row: `pending:progress:${source}#${'f'.repeat(64)}` };
+    const address = `row:${source}#123456789abc`;
+    const attrs = item => {
+        const html = buildTimelineItemHtml({ ...item, headline: 'Review is finishing' }, { groupId: 'task', expandedLineKeys: new Set() });
+        return Object.fromEntries([...html.matchAll(/(data-work-reply-row|data-pending-row|data-row-address)="([^"]+)"/g)]
+            .map(([, key, value]) => [key, value]));
+    };
+    const f = rendererFixture({ buildTimelineItemHtml(item) {
+        return JSON.stringify(['DIV', { ...attrs(item), 'data-live-line-key': item.lineKey }, [['DIV', {}, [text('Review is finishing')]]]]);
+    } });
+    const pending = lineReplyFields(frame);
+    assert.deepEqual(attrs(pending), { 'data-work-reply-row': 'system', 'data-pending-row': frame.pending_row });
+    for (const synthetic of [{ lifecycle_virtual: true }, { lifecycle: { kind: 'skill' } }, { origin_projected: true },
+        { delegated_activity: { run_id: 'run' } }, { narration: true }, { system_type: 'subagent_terminal_notice' }]) {
+        assert.deepEqual(attrs(lineReplyFields({ ...frame, row_address: address, ...synthetic })), {});
+    }
+    const item = { ...pending, lineKey: 'pause' };
+    f.record.items.push(item);
+    f.renderLiveCardTimeline(f.record);
+    const mounted = f.record.timelineEl.firstElementChild, head = mounted.firstElementChild;
+    mounted.setAttribute('data-row-menu-open', '1');
+    head.focus();
+    Object.assign(item, lineReplyFields({ ...frame, row_address: address, stored_history_id: 'progress:12' }));
+    f.patchTimelineItemAt(item, f.record);
+    assert.equal(f.record.timelineEl.firstElementChild, mounted);
+    assert.equal(f.doc.activeElement, head);
+    assert.equal(mounted.getAttribute('data-row-menu-open'), '1');
+    assert.equal(mounted.getAttribute('data-row-address'), address);
+    assert.equal(mounted.getAttribute('data-work-reply-row'), 'system');
+    assert.equal(mounted.hasAttribute('data-pending-row'), false);
+});
+
+test('ported menus and gestures hold only their exact tile, beside focus and selection', () => {
+    const ownerDocument = { activeElement: null };
+    const wrapper = { isConnected: true, dataset: { rowMenuOpen: '1', rowPress: 'lift' }, ownerDocument, contains: () => true };
+    const tile = { isConnected: true, ownerDocument, dataset: {}, parentElement: wrapper, contains: node => node === tile };
+    assert.equal(historyNodeIsHeld(wrapper, null), true);
+    assert.equal(historyNodeIsHeld(tile, null), false, 'the shared wrapper holds no sibling tile');
+    for (const [key, value] of [['rowMenuOpen', '1'], ['rowPress', 'hold'], ['rowPress', 'lift'], ['rowSwipe', 'drag']]) {
+        tile.dataset = { [key]: value };
+        assert.equal(historyNodeIsHeld(tile, null), true, key);
+    }
+    tile.dataset = { rowPress: 'release', rowSwipe: 'settle' };
+    assert.equal(historyNodeIsHeld(tile, null), false);
+    ownerDocument.activeElement = tile;
+    assert.equal(historyNodeIsHeld(tile, null), true);
+    ownerDocument.activeElement = null;
+    const selected = { isCollapsed: false, rangeCount: 1, getRangeAt: () => ({ intersectsNode: node => node === tile }) };
+    assert.equal(historyNodeIsHeld(tile, selected), true);
+});
+
 test('history stamps pair each row and source-only locator with its node', () => {
     const row = { dataset: { historyId: 'progress:4' } }, terminal = { dataset: { sourceHistoryId: 'progress:4' } };
     const root = { querySelectorAll: selector => ({ '[data-history-id]': [row], '[data-source-history-id]': [terminal] })[selector] };
     assert.deepEqual(historyStamps(root), [['progress:4', row], ['progress:4', terminal]]);
+});
+
+test('reused team boxes schedule their map from actual direct children without querying descendants', t => {
+    const { prior, mount, frames } = installDom();
+    const root = document.createElement('article'), timelineEl = document.createElement('div');
+    mount.appendChild(root);
+    root.appendChild(timelineEl);
+    const record = { groupId: 'root', root, timelineEl };
+    const maps = createTaskMaps({ records: new Map([['root', record]]) });
+    t.after(() => { maps.dispose(); restoreDom(prior); });
+    const box = maps.container(record);
+    const wrapped = document.createElement('div'), card = document.createElement('article');
+    card.classList.add('chat-live-card', 'subagent');
+    wrapped.appendChild(card);
+    box.appendChild(wrapped);
+    const findAll = box.querySelectorAll.bind(box);
+    let descendantQueries = 0, popupQueries = 0;
+    box.querySelectorAll = (selector) => {
+        // The fixture contains no open popup. Its hold check is not a child-card lookup.
+        if (selector === '[aria-haspopup][aria-expanded="true"]') { popupQueries++; return []; }
+        descendantQueries++;
+        return findAll(selector);
+    };
+
+    maps.container(record);
+    assert.equal(frames.size, 0, 'nested markup is not its own child card');
+    box.appendChild(card);
+    for (let i = 0; i < 15; i++) maps.container(record);
+    assert.equal(frames.size, 1, 'a direct child queues one paint');
+    assert.equal(descendantQueries, 0, 'finding child cards does not search the subtree');
+    assert.ok(popupQueries <= 1, `reusing a pending frame does not recheck the popup per row (saw ${popupQueries})`);
 });
 
 test('selection crossing a header is protected even with both endpoints outside', () => {
@@ -315,4 +520,164 @@ test('a line disclosure or late full output keeps a pinned timeline where it is;
     f.record.items.push({ lineKey: 'three' });
     f.renderLiveCardTimeline(f.record);
     assert.equal(f.record.timelineEl.scrollTop, 60, 'a new newest line is followed');
+});
+
+test('an open timeline keeps the line it shows when older lines arrive before it or earlier lines are released', () => {
+    const f = rendererFixture({ whileBuilding: item => { if (grow && item.lineKey === 'line-22') heights.set('line-22', 60); } }), el = f.record.timelineEl;
+    const lines = (from, to) => Array.from({ length: to - from }, (_, index) => ({ lineKey: `line-${from + index}` }));
+    const shown = timeline => timeline.children.find(line => line.getBoundingClientRect().bottom > 1)?.dataset.liveLineKey;
+    let layouts = 0, grow = false;
+    const lay = node => { const rect = node.getBoundingClientRect.bind(node); node.getBoundingClientRect = () => { layouts++; return rect(); }; };
+    const render = record => { layouts = 0; f.renderLiveCardTimeline(record); };
+    f.record.items = lines(0, 40);
+    render(f.record);
+    assert.equal(el.scrollTop, 800, 'a fresh timeline opens at its newest line');
+    lay(el); el.children.forEach(lay);
+    el.scrollTop = 410; // the lower half of line-20
+    assert.equal(shown(el), 'line-20');
+    // #5517 delivers a helper's Notes in portions: the next older portion lands before the line being read.
+    f.record.items = [...lines(40, 45), ...f.record.items];
+    render(f.record);
+    const reads = layouts;
+    assert.deepEqual([shown(el), el.scrollTop], ['line-20', 510]);
+    assert.ok(reads <= 11, `bounded box and line reads, not one per line: ${reads}`);
+    el.scrollTop = 530; // the lower half of line-21
+    f.record.items.splice(0, 4); // four released lines before it
+    render(f.record);
+    assert.deepEqual([shown(el), el.scrollTop], ['line-21', 450]);
+    // Losing the anchor keeps the old scroll; growing the kept line does not stop the prepend compensation.
+    f.record.items.splice(22, 1);
+    render(f.record);
+    assert.equal(el.scrollTop, 450);
+    assert.deepEqual([shown(el), el.scrollTop], ['line-22', 450]);
+    f.record.items.unshift({ lineKey: 'older' });
+    grow = true;
+    render(f.record);
+    assert.deepEqual([shown(el), el.scrollTop], ['line-22', 470]);
+    heights.set('line-22', 75);
+    f.record.items.find(item => item.lineKey === 'line-22').body = 'Expanded in place';
+    f.renderLiveCardTimeline(f.record);
+    assert.deepEqual([shown(el), el.scrollTop], ['line-22', 470]);
+    heights.clear();
+});
+
+test('prepending Notes keeps the first line’s text at the same offset when it gains its separator', () => {
+    for (const scale of [1, 1.5]) {
+        const f = rendererFixture(), el = f.record.timelineEl;
+        const box = (top, height, width = 240) => ({ top: top * scale, bottom: (top + height) * scale,
+            height: height * scale, width: width * scale });
+        const geometry = Node.prototype.getBoundingClientRect;
+        // Width holds the wrapped words; only :first-child changes the spacing before these Notes.
+        Node.prototype.getBoundingClientRect = function () {
+            if (this === el) return box(0, 50);
+            const line = this.parentNode === el ? this : this.parentNode?.parentNode === el ? this.parentNode : null;
+            if (!line) return geometry.call(this);
+            const index = el.children.indexOf(line), inset = index && 11;
+            const top = index ? index * 63 - 11 : 0;
+            return this === line ? box(top - el.scrollTop, 63 - 11 + inset)
+                : box(top + inset - el.scrollTop, 52);
+        };
+        try {
+            el.offsetHeight = el.clientHeight = 50;
+            f.record.items = [{ lineKey: 'first' }, { lineKey: 'second' }, { lineKey: 'third' }];
+            f.renderLiveCardTimeline(f.record);
+            el.scrollTop = 6;
+            const first = el.firstElementChild;
+            const textTop = first.firstElementChild.getBoundingClientRect().top;
+            f.record.items.unshift({ lineKey: 'older' });
+            f.renderLiveCardTimeline(f.record);
+            assert.equal(el.children[1], first);
+            assert.equal(first.firstElementChild.getBoundingClientRect().top, textTop);
+            f.record.items.shift();
+            f.renderLiveCardTimeline(f.record);
+            assert.equal(el.firstElementChild, first);
+            assert.equal(first.firstElementChild.getBoundingClientRect().top, textTop);
+        } finally { Node.prototype.getBoundingClientRect = geometry; }
+    }
+});
+
+test('retiring stamps before reconciliation keeps the same visible line at non-unit scale', () => {
+    const f = rendererFixture(), el = f.record.timelineEl;
+    f.record.items = Array.from({ length: 40 }, (_, i) => ({ lineKey: String(i) }));
+    f.renderLiveCardTimeline(f.record);
+    el.scrollTop = 410;
+    el.offsetHeight = el.clientHeight;
+    for (const node of [el, ...el.children]) {
+        const rect = node.getBoundingClientRect.bind(node);
+        node.getBoundingClientRect = () => {
+            const { top, bottom, height } = rect();
+            return { top: top * 1.5, bottom: bottom * 1.5, height: height * 1.5 };
+        };
+    }
+    const scroll = timelineScroll(f.record);
+    assert.equal(scroll.child.dataset.liveLineKey, '20');
+    f.record.items.splice(0, 5);
+    el.children.slice(0, 5).forEach(node => node.remove());
+    f.renderLiveCardTimeline(f.record, { scroll, retiring: true });
+    assert.equal(el.scrollTop, 310);
+    assert.equal(timelineScroll(f.record).child, scroll.child);
+});
+
+test('a timeline at its end stays there while older lines land above it, until a new newest line is followed', () => {
+    const f = rendererFixture(), el = f.record.timelineEl;
+    const lines = (from, to) => Array.from({ length: to - from }, (_, index) => ({ lineKey: `line-${from + index}` }));
+    f.record.items = lines(0, 40);
+    f.renderLiveCardTimeline(f.record);
+    el.scrollTop = 770;
+    f.record.items = [...lines(40, 45), ...f.record.items];
+    f.renderLiveCardTimeline(f.record);
+    assert.deepEqual([el.scrollTop, el.scrollHeight - el.clientHeight], [870, 870]);
+    f.record.items.push({ lineKey: 'newest' });
+    f.renderLiveCardTimeline(f.record);
+    assert.equal(el.scrollTop, 920);
+});
+
+test('an expanded history timeline pins after the known remote label wraps the newest heading', async t => {
+    const { prior, mount } = installDom();
+    t.after(() => restoreDom(prior));
+    const root = document.createElement('div'), timelineEl = document.createElement('div');
+    root.dataset.expanded = '1';
+    mount.appendChild(root);
+    root.appendChild(timelineEl);
+    const item = (lineKey, run_id) => ({ lineKey, activity: { run_id, gaps: [], utterances: [] } });
+    const record = { root, timelineEl, items: [item('earlier', 'remote'), item('local', 'local')] };
+    const records = new Map([['work', record]]);
+    let reads = 0, workPaints = 0;
+    const remote = createRemoteSessions({ page: mount, records, win: null,
+        latest: () => ({ computers: { engines: [{ name: 'vps', label: 'build-box' }] } }),
+        api: { engineConnections: async () => {
+            reads++;
+            return { stop_ledger_read: true, this_computer: 'This computer', connections: [], panic: [],
+                sessions: [{ run_id: 'remote', invocation_id: 'inv-1', computer: 'vps' }],
+                places: [{ run_id: 'remote', computer: 'vps' }, { run_id: 'local', computer: 'local' }] };
+        } } });
+    t.after(() => remote.destroy());
+    const status = createChatStatus({ liveCardRecords: records,
+        withStableViewport: write => batch(write, status.updateRoomWork),
+        paintRoomWork: () => { workPaints++; remote.update(); } });
+    const { renderLiveCardTimeline } = createLiveCardTimelineRenderer({ withStableViewport: write => write(),
+        measureTimelinePin: status.measureTimelinePin,
+        // Use the delegated header's DOM contract. A figure keeps this fixture parser's root and children together.
+        buildTimelineItemHtml: row => `<figure class="chat-live-line" data-live-line-key="${row.lineKey}" data-run-id="${row.activity.run_id}">`
+            + '<div class="chat-live-line-head"><span class="chat-live-line-time">12:00</span></div></figure>' });
+    timelineEl.clientHeight = 30;
+    let top = 0;
+    const newestLabel = () => timelineEl.lastElementChild?.querySelector('.remote-run-place');
+    Object.defineProperties(timelineEl, {
+        scrollHeight: { get: () => timelineEl.children.length * 20 + (newestLabel()?.innerHTML.includes('build-box') ? 18 : 0), set() {} },
+        scrollTop: { get: () => top, set: value => { top = Math.max(0, Math.min(value, timelineEl.scrollHeight - 30)); } },
+    });
+    renderLiveCardTimeline(record);
+    remote.update();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.match(timelineEl.children[0].querySelector('.remote-run-place').innerHTML, /build-box/);
+    assert.match(newestLabel().innerHTML, /This computer/);
+    timelineEl.scrollTop = timelineEl.scrollHeight;
+    workPaints = 0;
+    status.withHistoryRoomUpdate(() => status.withHistoryRoomUpdate(() => batch(() => {
+        record.items.push(item('newest', 'remote'));
+        measure(() => ({ scroll: timelineScroll(record) }), before => renderLiveCardTimeline(record, before));
+    }, status.updateRoomWork)));
+    assert.match(newestLabel().innerHTML, /build-box/);
+    assert.deepEqual([timelineEl.scrollTop, timelineEl.scrollHeight, workPaints, reads], [48, 78, 1, 1]);
 });

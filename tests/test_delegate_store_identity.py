@@ -10,94 +10,18 @@ from types import SimpleNamespace
 import json
 import threading
 
-import httpx
 import pytest
 
 from ouroboros import delegate_collection as body, delegate_custody as c, delegate_custody_current as current
-from ouroboros.config import CLAUDEXOR_MIN_VERSION, CLAUDEXOR_PROTOCOL_MAJOR
-from ouroboros.gateways import claudexor as cx, claudexor_metadata as metadata
+from ouroboros.gateways import claudexor as cx
 from ouroboros.gateways.claudexor import ClaudexorUnavailable
 from tests._delegated_transport_shared import (  # noqa: F401  (autouse fixture applies on import)
+    StoreEngine as Engine,
     _owned_gateway_uses_each_test_transport,
     _select_transport_access,
 )
 from tests.test_builtin_refusal_results import _delegate_registry
 from tests.test_delegate_body_collection import started, terminal
-
-_REAL_GATEWAY = cx.ClaudexorGateway
-
-
-class Engine:
-    """One serving store (``store=""``: an engine that names none) and the runs it holds."""
-
-    def __init__(self, tmp_path, store="store-a"):
-        descriptor = tmp_path / "control-api.json"
-        descriptor.write_text("{}", encoding="utf-8")
-        self.endpoint = cx.DaemonEndpoint("127.0.0.1", 1, "secret-token", str(descriptor),
-                                          metadata.descriptor_stamp(descriptor))
-        self.root, self.store, self.runs, self.posts, self.lose = str(tmp_path), store, {}, [], 0
-        self.control_404 = False  # a control route that answers 404 while the run lives (no store named)
-        self.replace_at_post = ""  # the store changes after the proving handshake, before the POST lands
-
-    def _named(self, request):
-        opted = request.headers.get("x-claudexor-store-identity") == "1"
-        return {"storeId": self.store} if opted and self.store else {}
-
-    def __call__(self, request):
-        path = request.url.path
-        if path == "/v2/handshake":
-            return httpx.Response(200, json={"protocolMajor": CLAUDEXOR_PROTOCOL_MAJOR, "compatible": True,
-                                             "engine": {"version": CLAUDEXOR_MIN_VERSION}, **self._named(request)})
-        if path == "/v2/agent-capabilities":
-            return httpx.Response(200, json={"harnesses": [{"id": "some-route", "enabled": True, "status": "ok",
-                                                            "accessProfilesSupported": ["readonly"]}]})
-        if path == "/v2/quota":
-            return httpx.Response(200, json={"snapshots": []})
-        if path == "/v2/operations":  # no compact wait: each run's detail is read
-            return httpx.Response(200, json={"operations": []})
-        if path == "/v2/projects":
-            return httpx.Response(200, json={"projects": [{"id": "prj-existing", "root": self.root}]})
-        if path == "/v2/runs":
-            self.store, self.replace_at_post = self.replace_at_post or self.store, ""
-            key = request.headers.get("Idempotency-Key")
-            self.posts.append((key, self.store, request.headers.get("x-claudexor-store-identity"),
-                               json.loads(request.read())))
-            run_id = next((rid for rid, (store, k) in self.runs.items() if (store, k) == (self.store, key)),
-                          f"run-{len(self.posts)}")  # the store's own idempotency table
-            self.runs[run_id] = (self.store, key)  # accepted: only its reply below may be lost
-            if self.lose:
-                self.lose -= 1
-                raise httpx.ConnectError("the reply was lost after the POST")
-            return httpx.Response(200, json={"runId": run_id, "runDir": "/tmp/run", **self._named(request)})
-        run_id = path.split("/")[3]
-        held = run_id in self.runs and self.runs[run_id][0] == self.store
-        if path.endswith("/control"):
-            if held and not self.control_404:
-                return httpx.Response(200, json={"accepted": True, "status": "cancelling"})
-            return httpx.Response(404, json={"error": "no such run"})
-        assert request.method == "GET" and path == f"/v2/runs/{run_id}", path
-        if held:
-            return httpx.Response(200, json={"summary": {"runId": run_id, "state": "running"},
-                                             "lastSeq": 1, "pendingInteractions": []})
-        return httpx.Response(404, json={"error": "no such run", "context": {"storeId": self.store} if self.store else {}})
-
-    def gateway(self):
-        gateway = _REAL_GATEWAY(self.endpoint)
-        gateway._client = httpx.Client(base_url="http://127.0.0.1:1", transport=httpx.MockTransport(self),
-                                       headers=dict(gateway._client.headers))
-        gateway.handshake()  # the serving store, as ensure_owned_gateway proves it before every start
-        return gateway
-
-    def absent(self, store):
-        """The exact 404 a run-detail read of ``store`` raises through the production gateway."""
-        self.store, previous = store, self.store
-        try:
-            with pytest.raises(ClaudexorUnavailable) as caught:
-                self.gateway().get_run("run-unknown")
-        finally:
-            self.store = previous
-        return caught.value
-
 
 def runtime(root, factory):
     stop = threading.Event()
@@ -186,6 +110,94 @@ def test_successful_read_binds_store_and_same_store_restart_can_close(tmp_path):
     observer._observe(fresh)
     assert current.run(tmp_path, entry.run_id).settled
     observer._drop_observer_gateway()
+
+
+@pytest.mark.parametrize("kind", ["work", "remote"])
+def test_bound_body_observation_reopens_a_stale_descriptor(tmp_path, monkeypatch, kind):
+    """An addressed body read reattaches A after loss and B, without reading B's colliding run."""
+    import httpx
+
+    from ouroboros import execution_domain, remote_engines
+
+    descriptor, token = tmp_path / "engine.json", tmp_path / "token"
+    token.write_text("synthetic", encoding="utf-8")
+    calls = []
+    port_a, port_b, port_a2 = 47201, 47202, 47203
+    stores = {port_a: "store-a", port_b: "store-b", port_a2: "store-a"}
+    details = {port_a: {"summary": {"runId": "run-one", "state": "running", "effectiveAccess": "readonly"},
+                        "lastSeq": 1, "pendingInteractions": []},
+               port_b: terminal("run-one", "foreign answer"),
+               port_a2: terminal("run-one", "own answer")}
+
+    def publish(port):
+        descriptor.write_text(json.dumps({"host": "127.0.0.1", "port": port, "tokenPath": str(token)}),
+                              encoding="utf-8")
+
+    def respond(request):
+        port, path = request.url.port, request.url.path
+        calls.append((port, request.method, path))
+        if path == "/v2/handshake":
+            return httpx.Response(200, json={"compatible": True, "protocolMajor": cx.CLAUDEXOR_PROTOCOL_MAJOR,
+                "engine": {"version": cx.CLAUDEXOR_MIN_VERSION}, "storeId": stores[port]})
+        assert request.method == "GET", f"unexpected engine effect: {request.method} {path}"
+        if path == "/v2/runs/run-one":
+            return httpx.Response(200, json=details[port])
+        if port == port_b and path == "/v2/runs/run-two":
+            return httpx.Response(200, json=terminal("run-two", "neighbor's answer"))
+        return httpx.Response(404, json={"code": "not_found"})
+
+    client = httpx.Client
+    monkeypatch.setattr(cx.httpx, "Client", lambda **kw: client(**kw, transport=httpx.MockTransport(respond)))
+    if kind == "work":
+        ref = {"kind": "work", "descriptor": str(descriptor), "store": "store-a"}
+        monkeypatch.setattr(execution_domain, "current", lambda: SimpleNamespace(engine_descriptor=str(descriptor)))
+    else:
+        ref = {"kind": "remote", "connection": "synthetic", "ssh_host": "synthetic-host", "engine_home": "/engine",
+               "principal": "synthetic-principal", "store": "store-a"}
+
+        def attached(_name, *, new_work, timeout_sec, attach):
+            assert not new_work  # simulate the published SSH route; never start a tunnel or daemon here
+            gateway = cx.ClaudexorGateway(cx._endpoint_from_descriptor(descriptor))
+            try:
+                gateway.handshake(timeout_sec=timeout_sec)
+            except BaseException:
+                gateway.close()
+                raise
+            gateway.engine_ref = {**ref, "store": gateway.store_identity}
+            return gateway
+
+        monkeypatch.setattr(remote_engines, "engine_connection", lambda *_a, **_kw: ref)
+        monkeypatch.setattr(remote_engines, "gateway", attached)
+    run_a = started(tmp_path, daemon_store_id="store-a", engine_ref=ref, window_started_at="")
+    run_b = started(tmp_path, rid="run-two", daemon_store_id="store-b", engine_ref={**ref, "store": "store-b"},
+                    window_started_at="")
+    observer = runtime(tmp_path, lambda: pytest.fail("a bound run cannot fall back to the owned engine"))
+    try:
+        publish(port_a)
+        observer._observe(run_a)
+        assert observer.observation(run_a.run_id)["run_state"] == "running"
+        old = observer._work.held(run_a)
+        descriptor.unlink()
+        with pytest.raises(ClaudexorUnavailable):
+            observer._observe(run_a)
+        assert not observer.observation(run_a.run_id)["answered"]
+        publish(port_b)
+        observer._observe(run_b)
+        neighbor = observer._work.held(run_b)
+        with pytest.raises(ClaudexorUnavailable):
+            observer._observe(run_a)
+        assert not current.run(tmp_path, run_a.run_id).terminal_source
+        assert observer._work.held(run_b) is neighbor and not neighbor._client.is_closed
+        assert current.run(tmp_path, run_b.run_id).terminal_state == "succeeded"
+        publish(port_a2)
+        observer._observe(run_a)
+        own = current.run(tmp_path, run_a.run_id)
+        assert body._read_source(tmp_path, own, own.terminal_source)["primaryOutput"]["text"] == "own answer"
+        assert old._client.is_closed and observer._work.held(run_a).store_identity == "store-a"
+        assert [call for call in calls if call[2] == "/v2/runs/run-one"] == [
+            (port_a, "GET", "/v2/runs/run-one"), (port_a2, "GET", "/v2/runs/run-one")]
+    finally:
+        observer._drop_observer_gateway()
 
 
 @pytest.mark.parametrize("newer_fault", [False, True])

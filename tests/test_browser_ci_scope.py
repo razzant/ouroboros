@@ -11,6 +11,7 @@ import pytest
 
 from scripts.browser_ci_scope import documentation_only
 from tests import browser_lane
+from tests._shared import suite_python
 
 REPO = Path(__file__).resolve().parents[1]
 WORKFLOWS = REPO / ".github/workflows"
@@ -438,7 +439,7 @@ def _lane_process(tmp_path, name, *options, guarded=True):
            "OUROBOROS_EXPECT_BROWSER_ENGINES": "chromium,webkit"}
     result = subprocess.run(
         [sys.executable, "-I", "-S", str(REPO / "scripts/safe_test.py"), "--temp-parent", str(tmp_path),
-         "--", sys.executable, str(entry)],
+         "--", suite_python(), str(entry)],  # what this session imports, playwright included, without its user site
         cwd=REPO, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180)
     return result, work  # A console code page may not be UTF-8: assertions read ASCII only.
 

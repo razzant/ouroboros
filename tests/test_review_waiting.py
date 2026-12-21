@@ -226,6 +226,36 @@ def test_unreadable_record_cannot_acknowledge_delivery(tmp_path):
     assert not getattr(ctx, "_review_wait_selection", None)
 
 
+def test_a_left_wait_tells_unreadable_from_absent_and_never_masks_a_mutation_failure(tmp_path, monkeypatch):
+    """#3418: absent is ``None``; bytes that cannot be read stay and raise ``ReviewRecordUnreadable`` before any
+    mutation, so the left wait keeps no wait, duty or notice and only a caller that asks is told (a commit gate asks
+    nothing); once the mutation ran, its own failure (a refused continuation choice is a ``ValueError``) propagates
+    unchanged."""
+    from ouroboros import review_pause
+
+    record = _record(tmp_path)
+    record_id, path = record["record_id"], ledger.record_path(tmp_path, record["record_id"])
+
+    def refused(_current):
+        raise ValueError("the recorded choice changed")
+    with pytest.raises(ValueError, match="choice changed") as raised:
+        waiting.revise_readable(tmp_path, record_id, refused)
+    assert type(raised.value) is ValueError, "the mutation's own failure, never reported as an unreadable record"
+    assert ledger.load_record(tmp_path, record_id)["revision"] == record["revision"]
+    ctx = SimpleNamespace(task_id="task-1", drive_root=tmp_path, budget_drive_root=None,
+                          _review_detached_operations=[{"retry_key": "key", "reason": review_pause.HELPER_EVENT}])
+    assert waiting.save_wait(ctx, "rl-absent", {}) is None
+    path.write_text("{broken")
+    kept, said = [], []
+    monkeypatch.setattr(review_pause, "notify_when_settled", lambda *_a, **_kw: kept.append("notice"))
+    monkeypatch.setattr(review_pause, "_owe_left_review", lambda _duty: kept.append("duty"))
+    for surface, degraded in (("commit", None), ("change", said)):
+        assert review_pause.watch_left_review(ctx, surface=surface, retry_key="key", record_id=record_id,
+                                              reissue="the same call", degraded=degraded) is None
+    assert (path.read_text(), kept, getattr(ctx, "_left_review_wait", None)) == ("{broken", [], None)
+    assert len(said) == 1 and said[0].startswith("review_wait_unsaved:") and "could not be read" in said[0], said
+
+
 @pytest.mark.parametrize("author", ["task-1", "foreign-author"])
 def test_delivery_cursor_accepts_only_its_author(tmp_path, author):
     from ouroboros.working_checkpoint import flush_content_acks
@@ -249,11 +279,11 @@ def test_pause_precedes_a_ready_helper(tmp_path, monkeypatch, paused):
                             started_at=1, pause_before_launch=False, retry_state={})
     monkeypatch.setattr(review_pause, "author_paused", lambda _op: paused)
     monkeypatch.setattr(review_pause, "author_hears_mail", lambda: False)
-    monkeypatch.setattr(review_pause, "_author_coordinates", lambda _op: (str(tmp_path), "parent", "parent"))
     monkeypatch.setattr(owner_pause, "launch_lock", lambda *_a: contextlib.nullcontext())
     monkeypatch.setattr(waiting, "wake_reason", lambda *_a, **_kw: "task:child:completed")
+    operation = SimpleNamespace(wait=None, continuation_author=SimpleNamespace(task_id="parent", drive_root=tmp_path))
     with review_pause.receptive_author({"drive_root": tmp_path, "task_id": "parent"}):
-        assert review_pause.author_detaches(SimpleNamespace(wait=None), [entry])
+        assert review_pause.author_detaches(operation, [entry])
     assert entry.pause_before_launch is paused
     assert entry.author_left_for == ("" if paused else "helper_result")
 
@@ -284,6 +314,51 @@ def test_restored_notice_retains_exact_reference_selection_and_seen(tmp_path):
     assert ctx._left_review_wait["seen_outcomes"] == ["wave:operation:outcome"]
     assert ctx._left_review_wait["owner"] == PROCESS_TOKEN
     assert not wake_restored_left_review(ctx), "same restoration must not notify twice"
+
+
+@pytest.mark.parametrize("placement", ["visible", "absent", "unreadable"])
+def test_restored_review_notice_after_lost_append_receipt(tmp_path, monkeypatch, placement):
+    from ouroboros import owner_mailbox, review_pause
+
+    append, holds = owner_mailbox.append_jsonl, owner_mailbox._holds
+    msg_id = "original:custody-ended"
+
+    def lose_receipt(path, row, **kw):
+        assert row["msg_id"] == msg_id
+        if placement != "absent":
+            assert append(path, row, **kw)
+        elif kw.get("outcome") is not None:
+            kw["outcome"]["write_attempted"] = True  # a failed write left no drainable row
+        return False
+
+    def lookup(path, ident):
+        if placement == "unreadable" and ident == msg_id:
+            raise OSError("readback unavailable")
+        return holds(path, ident)
+
+    monkeypatch.setattr(owner_mailbox, "append_jsonl", lose_receipt)
+    monkeypatch.setattr(owner_mailbox, "_holds", lookup)
+    wait = {"owner": "ended-process", "msg_id": "original"}
+    ctx = SimpleNamespace(task_id="parent", drive_root=tmp_path, _left_review_wait=wait)
+    visible = placement == "visible"
+    assert review_pause.wake_restored_left_review(ctx) is visible
+    assert wait["done"] and wait["noticed"] is visible and wait["msg_id"] == msg_id
+    assert "[Review custody]" in wait["notice"]
+    assert ("delivery is unconfirmed" in wait["notice"]) is (placement == "unreadable")
+    assert holds(owner_mailbox._mailbox_path(tmp_path, "parent"), msg_id) is (placement != "absent")
+
+
+def test_left_review_custody_note_distinguishes_free_reads_from_possible_spend():
+    from ouroboros.review_pause import left_review_custody_note
+
+    reissue = "the same unchanged commit_reviewed call"
+    text = left_review_custody_note({"surface": "commit", "reissue": reissue,
+                                     "record_id": "rl-commit", "review_reference": {"record_id": "rl-commit"}})
+    assert reissue in text, text
+    assert "saved verdict costs $0" in text, text
+    assert "may send an unsent review and incur a charge" in text, text
+    assert "first Light reading may also cost" in text, text
+    assert "seat without a recorded outcome stays unknown" in text, text
 
 
 def test_successor_cursor_separates_predecessor_history_and_blocks_past_listeners(tmp_path):

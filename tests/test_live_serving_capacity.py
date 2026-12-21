@@ -1,5 +1,6 @@
 """Serving custody and failed snapshot identity."""
 import asyncio
+import copy
 import json
 from dataclasses import replace
 
@@ -175,6 +176,10 @@ def test_failed_fit_delivery_is_written_once_with_the_delivered_catalog(host_wor
         call.session = SimpleNamespace(selected=input_from_context_plan(host.plan, model=host.turn.native_model,
             selected_tools=host.schemas, output_allowance_tokens=100), send=send, renewal_ready=True)
         call.connected.set()
+        # As an adopted connection has it (``live_connections``): the host's view is bound to the serving session and
+        # shares the call's history and schemas. The host's offer hook answers for that session only.
+        view = host._connection_view = copy.copy(host)
+        view._connection_owner, view._context_session = host, call.session
         rows = [{'role':'user','content':'New exact fact. ' * (10000 if large else 1)}]
         await host.observe_context(rows[0])
         call.failed_preparation_revision = host._history_version

@@ -20,12 +20,14 @@ import hashlib
 import json
 from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
+from ouroboros.context_budget import NATIVE_TOOL_FOLD_HOLD_KEY
 from ouroboros.openai_responses_custody import (
     RESPONSES_CUSTODY_PROJECTION_KEY,
     RESPONSES_PRIVATE_KEYS,
     RESPONSES_RECEIPT_KEY,
     receipt_projection,
     receipt_size_bytes,
+    responses_tool_unit_active,
 )
 from ouroboros.request_wire_contract import canonical_sha256, normalize_endpoint
 
@@ -231,6 +233,12 @@ def native_content_for_replay(
     return copy.deepcopy(content)
 
 
+def native_content_for_exposure(message: Mapping[str, Any]) -> Optional[List[Dict[str, Any]]]:
+    """The bound assistant blocks for read-only comparison against the actual send, never a replay."""
+    validated = _validated_receipt(message)
+    return validated[1] if validated is not None else None
+
+
 def is_replayed_native_content(content: Any) -> bool:
     """Whether this exact physical block list came from a replay receipt."""
     if not isinstance(content, list):
@@ -408,6 +416,22 @@ def physical_custody_projection(value: Mapping[str, Any]) -> Dict[str, Any]:
     return projected
 
 
+def reasoning_receipt_bytes(message: Mapping[str, Any]) -> int:
+    """UTF-8 bytes contributed by ``thinking`` / ``redacted_thinking`` blocks in a validated native Anthropic receipt."""
+    validated = _validated_receipt(message)
+    if validated is None:
+        return 0
+    raw, blocks, _ids = validated
+    encoded = raw.get("content_json")
+    if not isinstance(encoded, str):
+        return 0
+    non_r = [b for b in blocks if not (isinstance(b, Mapping) and str(b.get("type") or "").strip().lower() in {"thinking", "redacted_thinking"})]
+    if len(non_r) == len(blocks):
+        return 0
+    total_bytes = len(encoded.encode("utf-8"))
+    return max(0, total_bytes - (len(_content_json(non_r).encode("utf-8")) if non_r else 0))
+
+
 def context_custody_proxy(value: Mapping[str, Any]) -> Dict[str, Any]:
     """Represent opaque replay bytes by size, without exposing their values."""
     projected = public_custody_projection(value)
@@ -432,8 +456,15 @@ def anthropic_tool_unit_active(
     if validated is None:
         return False
     digest = str(validated[0]["content_sha256"])
-    for later in messages[result_end_index + 1:]:
+    for later in (messages[position] for position in range(result_end_index + 1, len(messages))):
         consumed = later.get(ANTHROPIC_CONSUMED_RECEIPTS_KEY)
         if isinstance(consumed, list) and digest in consumed:
             return False
     return True
+
+
+def native_tool_unit_active(messages: Sequence[Mapping[str, Any]], start: int, end: int) -> bool:
+    """A native exchange is not foldable before consumption, even after its route loses replay rights."""
+    return (messages[start].get(NATIVE_TOOL_FOLD_HOLD_KEY) is True
+            or anthropic_tool_unit_active(messages, start, end)
+            or responses_tool_unit_active(messages, start, end))

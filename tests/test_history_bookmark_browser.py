@@ -5,6 +5,7 @@ import pytest
 
 from ouroboros import dialogue_store
 from tests._shared import producer_evidence_dir
+from tests._task_map_shared import pick_on_map
 
 from tests.test_history_continuity_browser import (
     _bookmark_place, _deep_gesture_history, _nested_full_output_history, _open_nested_full_output, _OFFSET,
@@ -488,6 +489,8 @@ def test_a_live_line_keeps_its_node_through_history_adoption_and_reopens_from_it
             if parent.get_attribute('data-expanded') != '1':
                 parent.locator(':scope > [data-live-summary-button] [data-live-disclosure]').click()
             owner = page.locator(f'{feed} .chat-live-card[data-task-id="{row["task_id"]}"]')
+            if line_kind == 'full-result':  # the line is a helper's: read under its root's map once picked there
+                pick_on_map(page, 'adopt-child', within=feed)
             if owner.get_attribute('data-expanded') != '1':
                 owner.locator(':scope > [data-live-summary-button] [data-live-disclosure]').click()
             line = owner.locator(':scope > [data-live-timeline] > .chat-live-line.expandable').last
@@ -525,6 +528,8 @@ def test_a_live_line_keeps_its_node_through_history_adoption_and_reopens_from_it
             _assert_at_newest(page, feed, 'Live line context 59')
             assert 'could not be restored exactly' not in _history_words(page, feed)
             for card in (parent, owner):
+                if card is owner and line_kind == 'full-result':  # the cold page opens with no helper picked
+                    pick_on_map(page, 'adopt-child', within=feed)
                 if card.get_attribute('data-expanded') != '1':
                     card.locator(':scope > [data-live-summary-button] [data-live-disclosure]').click()
             assert line.get_attribute('data-live-line-key') != live_key, 'cold replay has its source-owned key'
@@ -783,6 +788,8 @@ def test_a_wheel_inside_a_box_supersedes_a_landing_still_reading_and_its_late_an
             child = page.locator(f'{feed} .chat-live-card[data-task-id="nested-child"]')
             for card in (page.locator(f'{feed} .chat-live-card[data-task-id="nested-parent"]'), child):
                 card.wait_for(state='attached')
+                if card is child:  # a helper is read under its root's map once picked there
+                    pick_on_map(page, 'nested-child', within=feed)
                 if card.get_attribute('data-expanded') != '1':
                     card.locator(':scope > [data-live-summary-button] [data-live-disclosure]').click()
             line = child.locator(':scope > [data-live-timeline] > .chat-live-line.expandable')

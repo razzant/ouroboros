@@ -561,6 +561,47 @@ test('a return during the stops it left waits for them, then places the cards be
     assert.deepEqual(orderAtStart.slice(2), ['alpha:main beta:main', 'alpha:main beta:main'], 'placed before the first start');
 });
 
+test('what must end before the cards may move is said: a stop awaiting its acknowledgement, a start under way; nothing once they have ended', async (t) => {
+    // Costs' one body moves between two lists (live_pages.js), and a moved frame reloads: the page says while a frame
+    // of it is still on its way in or out, and that nothing is once it has ended.
+    const stops = [];
+    const gates = [];
+    let gated = false;
+    const { widgets } = stand(t, { tabs: [placed('alpha')], mountTab: async (_state, mount) => {
+        if (gated) await new Promise((resolve) => gates.push(resolve));
+        const frame = document.createElement('iframe');
+        mount.replaceChildren(frame);
+        return () => new Promise((resolve) => stops.push(() => { frame.remove(); resolve(); }));
+    } });
+    assert.equal(widgets.settled(), null, 'nothing shown, nothing to wait for');
+    widgets.show();
+    await flush();
+    assert.equal(widgets.settled(), null, 'a frame that runs is on its way nowhere');
+    // Left: the frame is told to stop and stays in its card until it has answered.
+    widgets.leave();
+    let ended = false;
+    widgets.settled().then(() => { ended = true; });
+    await flush();
+    assert.equal(ended, false, 'its stop is still out');
+    stops.splice(0).forEach((settle) => settle());
+    await flush();
+    assert.deepEqual([ended, widgets.settled()], [true, null], 'stopped: the cards may move');
+    // Left while a start is under way: its frame may still arrive in its card, and is stopped when it does.
+    gated = true;
+    widgets.show();
+    await flush();
+    widgets.leave();
+    ended = false;
+    widgets.settled().then(() => { ended = true; });
+    await flush();
+    assert.equal(ended, false, 'the start it left is still under way');
+    gates.splice(0).forEach((open) => open());
+    await flush();
+    stops.splice(0).forEach((settle) => settle());
+    await flush();
+    assert.deepEqual([ended, widgets.settled()], [true, null]);
+});
+
 test('a start left in flight keeps every card where it is: its frame may already be in its card', async (t) => {
     const gates = [];
     const { state, ws, widgets, host } = stand(t, { tabs: [placed('alpha'), placed('beta')], prefs: { widget_order: ['beta:main', 'alpha:main'] },
@@ -870,6 +911,35 @@ test('a resting card stands as tall as the frame it will get: under the authorâ€
     await flush();
     assert.deepEqual([state.heights.capped, state.heights.roomy, state.heights.fixed], [['320px', '480px'], ['320px', '2000px'], ['600px', '600px']],
         'a return starts at the height the frame will be given, with no jump to it');
+});
+
+// A framed widget's frame is stopped whenever Costs is left and mounted again on return, as an Auto card's on Widgets.
+// Its card keeps what the frame said as Widgets keeps it (widgets.js frameFitAfter, frameRequest), apart from the
+// board's: a growth left between its echo and its stop is the next document's request (forgotten, a follower so left
+// grew 16 px a visit), a stop is its stop, and a height said in two windows is the content's own.
+test('a frame left on Costs is mounted again with what its card keeps, as on Widgets', async (t) => {
+    const policies = [];
+    const { widgets } = stand(t, { tabs: [placed('quota')], mountTab: (state, mount, tab, { policy }) => {
+        const frame = document.createElement('iframe');
+        mount.replaceChildren(frame);
+        policies.push(policy);
+        policy.starting();
+        return () => { frame.remove(); return Promise.resolve(); };
+    } });
+    const visit = async (...reports) => {
+        widgets.show();
+        await flush();
+        const policy = policies.at(-1);
+        const found = [policy.asked?.() ?? null, policy.geometry().height];
+        reports.forEach((report) => policy.measured(...report));
+        widgets.leave();
+        await flush();
+        return found;
+    };
+    const found = [await visit([336, 0, 320], [352, 0, 336, 16]), await visit([352, 16, 352]),
+        await visit([500, 0, 320], [500, 0, 500]), await visit()];
+    assert.deepEqual(found, [[null, 320], [{ height: 352, window: 336, echoed: 16, held: 0 }, 352],
+        [{ height: 352, window: 352, echoed: 0, held: 16 }, 352], [{ height: 500, window: 0, echoed: 0, held: 0 }, 500]]);
 });
 
 test('each card is named by its own authored heading, including overlapping revisions of one key', async (t) => {

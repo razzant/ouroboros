@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import datetime
 import json
 import pathlib
 import threading
@@ -109,6 +110,134 @@ def add_last_task(q, schedule_id, task_id):
     data = q.queue.load_schedule_store(q.root)
     next(row for row in data["tasks"] if row["id"] == schedule_id)["last_task_id"] = task_id
     queue_schedules._write_scheduled_tasks(data, q.root)
+
+
+@pytest.mark.parametrize("mixed", [False, True], ids=["all-quiet", "with-due-row"])
+def test_quiet_schedule_planning_does_not_hold_q(q, monkeypatch, mixed):
+    from supervisor import followup_policy, queue_schedules, schedule_time
+
+    _row(q, "quiet", cron=True)
+    if mixed:
+        _row(q, "due", intent={"kind": "system_repo"})
+    data = queue_schedules.load_schedule_store(q.root)
+    data["tasks"][0]["next_run_at"] = (
+        datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=1)).isoformat()
+    queue_schedules._write_scheduled_tasks(data, q.root)
+    quiet_before = _rows(q)["quiet"]
+    entered, release, guarded = threading.Event(), threading.Event(), []
+    zone, guard = schedule_time.timezone_for_schedule, followup_policy.control_guard
+
+    def slow_zone(row):
+        if row["id"] == "quiet" and not entered.is_set():
+            entered.set()
+            assert release.wait(10)
+        return zone(row)
+
+    @contextlib.contextmanager
+    def watch_controls(root, row):
+        guarded.append(row["id"])
+        with guard(root, row):
+            yield
+
+    def neighbour():
+        with q.queue._queue_lock:
+            assert not release.is_set(), "the neighbour only obtained Q after the slow read was released"
+
+    monkeypatch.setattr(schedule_time, "timezone_for_schedule", slow_zone)
+    # The previous sweep used an import alias for this exact same observation.
+    monkeypatch.setattr(queue_schedules, "_timezone_for_schedule", slow_zone, raising=False)
+    monkeypatch.setattr(followup_policy, "control_guard", watch_controls)
+    scheduler, scheduled, errors = run_off_thread(automatic_pass, "quiet-sweep")
+    competitor = None
+    try:
+        assert entered.wait(5), "the quiet row never reached its date read"
+        competitor, competed, competitor_errors = run_off_thread(neighbour, "independent-queue-reader")
+        assert competed.wait(5) and not competitor_errors, competitor_errors
+    finally:
+        release.set()
+        scheduler.join(10)
+        if competitor is not None:
+            competitor.join(10)
+    assert scheduled.is_set() and not errors, errors
+    assert set(guarded) == ({"due"} if mixed else set())
+    assert _rows(q)["quiet"] == quiet_before
+    assert [task["metadata"]["schedule_id"] for task in q.pending] == (["due"] if mixed else [])
+
+
+def test_mixed_pass_reuses_related_bodies_but_reads_new_stop_under_guard(world, monkeypatch):
+    from supervisor import queue, queue_schedules as schedules
+    from ouroboros import task_results
+    from tests.test_g1_followup_policy import ORIGIN, register, row, stop
+
+    _, root, pending = world
+    related, ready = register(world), register(world, "independent")
+    data = schedules.load_schedule_store(root)
+    data["tasks"][0]["trigger"]["run_at"] = "2099-01-01T00:00:00Z"
+    data["tasks"][0]["followup_hold"] = {"hold_id": "old", "reason": "origin_stopped", "controls": {"restart": "old"}}
+    schedules._write_scheduled_tasks(data, root)
+    entered, release = threading.Event(), threading.Event()
+    real_read, locked_reads = task_results.load_task_result, []
+
+    def read(drive, tid, **kwargs):
+        got = real_read(drive, tid, **kwargs)
+        if tid == ORIGIN:
+            if queue._queue_lock._is_owned():
+                locked_reads.append(tid)
+            elif kwargs.get("signed") and not entered.is_set():
+                entered.set()
+                assert release.wait(10)
+        return got
+
+    monkeypatch.setattr(task_results, "load_task_result", read)
+    thread, done, errors = run_off_thread(automatic_pass, "scheduled-policy-read")
+    try:
+        assert entered.wait(5)
+        # Stop publishes a real cancel intent without changing the prepared origin body.
+        assert stop(root)["followup_stop"]
+        assert queue._queue_lock.acquire(timeout=2), "an unrelated Q consumer waited for the related body"
+        queue._queue_lock.release()
+    finally:
+        release.set()
+        thread.join(10)
+    assert done.is_set() and not errors and not locked_reads
+    assert set(row(root, related["id"])["followup_hold"]["controls"]) == {f"stop:{ORIGIN}"}
+    assert [task["metadata"]["schedule_id"] for task in pending] == [ready["id"]]
+
+
+def test_mixed_pass_replans_after_a_neighbour_edit_concurrent_with_stop(world, monkeypatch):
+    from supervisor import queue, schedule_occurrence, schedule_time
+    from tests.test_g1_followup_policy import ORIGIN, register, row, stop
+
+    _, root, pending = world
+    stopped, neighbour = register(world), register(world, "independent")
+    entered, release = threading.Event(), threading.Event()
+    real = schedule_occurrence.prepare_receipts
+
+    def prepare(*args, **kwargs):
+        if not entered.is_set():
+            entered.set()
+            assert release.wait(10)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(schedule_occurrence, "prepare_receipts", prepare)
+    thread, done, errors = run_off_thread(automatic_pass, "scheduled-mixed-edit")
+    try:
+        assert entered.wait(5)
+        changed = queue.patch_scheduled_task(neighbour["id"], {"name": "Concurrent rename"},
+                                            reason="test concurrent edit", actor="owner:test", drive_root=root)
+        assert changed["status"] == "updated"
+        assert stop(root)["followup_stop"]
+    finally:
+        release.set()
+        thread.join(10)
+    assert done.is_set() and not errors and not pending and schedule_time.pass_due(root, time.time())
+    assert row(root, neighbour["id"])["name"] == "Concurrent rename"
+    assert "occurrence" not in row(root, stopped["id"])
+    automatic_pass()
+    [task] = pending
+    assert task["metadata"]["schedule_id"] == neighbour["id"] and task["metadata"]["schedule_name"] == "Concurrent rename"
+    assert set(row(root, stopped["id"])["followup_hold"]["controls"]) == {f"stop:{ORIGIN}"}
+    assert "occurrence" not in row(root, stopped["id"])
 
 
 def test_held_store_defers_the_pass_while_unrelated_queue_consumers_finish(q, monkeypatch):
@@ -289,6 +418,37 @@ def test_a_busy_followup_policy_read_persists_no_wait_and_no_audit(q, monkeypatc
     assert [t["metadata"]["schedule_id"] for t in q.pending] == ["legacy"]
 
 
+def test_pending_followup_does_not_reload_a_busy_origin_under_q(world, monkeypatch):
+    from ouroboros import task_results
+    from ouroboros.runtime_limits import BODY_MAINTENANCE_INTERVAL_SEC
+    from supervisor import queue, schedule_time
+    from tests.test_g1_followup_policy import ORIGIN, register, row, stop
+
+    _, root, pending = world
+    related = register(world)
+    automatic_pass()
+    [task] = pending
+    before, audits = row(root, related["id"]), len(events(root))
+    checked, reader = [], task_results.load_task_result
+
+    def read(drive, tid, **kw):
+        if tid == ORIGIN:
+            checked.append(queue._queue_lock._is_owned())
+            if checked == [False]:  # only preparation is busy; the store is ready again under Q
+                assert kw.get("signed")
+                raise store.StoreBusy("fixture: origin read busy", reason="contention")
+        return reader(drive, tid, **kw)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(task_results, "load_task_result", read)
+        automatic_pass()
+    assert checked == [False] and row(root, related["id"]) == before and len(events(root)) == audits
+    assert pending == [task] and schedule_time.pass_due(root, time.time() + BODY_MAINTENANCE_INTERVAL_SEC)
+    stop(root)
+    automatic_pass()
+    assert set(row(root, related["id"])["followup_hold"]["controls"]) == {f"stop:{ORIGIN}"}
+
+
 def test_corrupt_and_foreign_receipts_keep_their_typed_holds(q, monkeypatch):
     from supervisor import schedule_occurrence as occurrences
 
@@ -448,7 +608,12 @@ def test_a_closed_door_admits_nothing_and_the_next_generation_admits_the_same_cl
     assert load_task_result(q.root, claim["task_id"]) is None
     monkeypatch.setattr(occurrences, "prepare", real_prepare)
     workers.open_repo_writer_admission()
-    q.queue.init_queue_refs(q.pending, {}, {"value": 0})  # the next generation starts open
+    q.queue.init_queue_refs(q.pending, {}, {"value": 0})  # a rebind in this process ends no Restart door's list
+    if door == "planned_restart":
+        automatic_pass()
+        assert q.pending == [] and q.queue.RETURNS_NAMED == {"door": door}
+        assert _rows(q)["s1"]["occurrence"]["phase"] == "claimed", "the claim still waits"
+        monkeypatch.setattr(q.queue, "RETURNS_NAMED", {})  # the next generation is a new process: it starts open
     automatic_pass()
     [task] = q.pending
     assert task["id"] == claim["task_id"]
@@ -632,7 +797,9 @@ def test_the_planned_restart_names_its_queue_after_closing_automatic_admission(q
     import server
     from supervisor import restart_retention
     from types import SimpleNamespace
+    from tests._workspace_git import restart_checkout
 
+    repo = restart_checkout(q.root, monkeypatch)
     _row(q, "s1", intent={"kind": "system_repo"})
     named = []
     monkeypatch.setattr(restart_retention, "prepare_restart_returns",
@@ -644,7 +811,7 @@ def test_the_planned_restart_names_its_queue_after_closing_automatic_admission(q
     monkeypatch.setattr(server, "_managed_update_pending_kwargs", lambda: {})
     ctx = SimpleNamespace(load_state=lambda: {}, safe_restart=lambda **_kw: (True, "ok"),
                           kill_workers=lambda **_kw: None, persist_queue_snapshot=lambda **_kw: True,
-                          update_state=lambda _fn: None, DRIVE_ROOT=q.root, REPO_DIR=q.root,
+                          update_state=lambda _fn: None, DRIVE_ROOT=q.root, REPO_DIR=repo,
                           RUNNING={}, PENDING=q.queue.PENDING)
     server._perform_supervisor_restart(ctx)
     assert named == [({"door": "planned_restart"}, [])]
@@ -658,7 +825,9 @@ def test_a_planned_restart_that_raises_before_its_exit_reopens_admission(q, monk
     import server
     from supervisor import restart_retention
     from types import SimpleNamespace
+    from tests._workspace_git import restart_checkout
 
+    repo = restart_checkout(q.root, monkeypatch)
     _row(q, "s1", intent={"kind": "system_repo"})
     monkeypatch.setattr(restart_retention, "prepare_restart_returns", lambda *_a, **_k: set())
     monkeypatch.setattr("ouroboros.owner_wait.prepare_owner_wait_handoffs", lambda *_a, **_k: set())
@@ -673,9 +842,9 @@ def test_a_planned_restart_that_raises_before_its_exit_reopens_admission(q, monk
 
     ctx = SimpleNamespace(load_state=lambda: {}, safe_restart=lambda **_kw: (True, "ok"),
                           kill_workers=kill_workers, persist_queue_snapshot=lambda **_kw: True,
-                          update_state=lambda _fn: None, DRIVE_ROOT=q.root, REPO_DIR=q.root,
+                          update_state=lambda _fn: None, DRIVE_ROOT=q.root, REPO_DIR=repo,
                           RUNNING={}, PENDING=q.queue.PENDING)
-    with pytest.raises(RuntimeError):
+    with pytest.raises(RuntimeError, match="worker shutdown raised"):
         server._perform_supervisor_restart(ctx)
     assert exits == [] and q.queue.RETURNS_NAMED == {}
     automatic_pass()

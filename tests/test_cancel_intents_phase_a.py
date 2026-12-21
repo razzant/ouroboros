@@ -185,6 +185,102 @@ def test_request_cancel_refuses_a_retry_leaf_bound_to_a_foreign_root(tmp_path):
 
     assert ci.active_intents(tmp_path) == {}
 
+@pytest.mark.parametrize("cascade", [True, False])
+def test_latch_recovery_does_not_turn_a_physical_retry_close_into_stop(tmp_path, cascade):
+    from ouroboros import obligations, startup_migrations
+
+    root, leaf = "logical-stop", "physical-close"
+    startup_migrations.prepare_startup_state(tmp_path)
+    _write_root_retry_pair(tmp_path, root, leaf, new_status=STATUS_CANCEL_REQUESTED)
+    if cascade:
+        ci.request_cancel(tmp_path, root, source="http_graceful", scope=ci.SCOPE_CASCADE,
+                          requested_stop_policy=ci.STOP_POLICY_FINALIZE)
+        assert ci.claim_intent(tmp_path, root, owner="graceful")
+    ci.request_cancel(tmp_path, leaf, source=ci.PARKED_CLOSE_SOURCE,
+                      parked_close={"token": "exact-session", "group_request": "the-close-group"})
+    path = tmp_path / "state/cancel_intents.json"
+    before = path.read_bytes()
+    obligations.add(tmp_path, "unknowns", f"task:{leaf}", {
+        "reason": "cancel_latch_migration_failed", "task_id": leaf})
+    trail = tmp_path / "logs/supervisor.jsonl"
+    refusals = trail.read_bytes().count(b"retry_lineage_refused")
+    held = None
+    for _ in range(2):
+        startup_migrations.prepare_startup_state(tmp_path)
+        assert path.read_bytes() == before  # group, policy, claim, source, and both physical keys are exact
+        assert ci.active_intent(tmp_path, leaf) is None  # Close never became a second Stop
+        assert bool(obligations.members(tmp_path, "unknowns")) is not cascade
+        if cascade:
+            assert ci.immediate_stop(tmp_path, leaf) is None
+        else:
+            current = obligations.members(tmp_path, "unknowns")[f"cancel-latch:{leaf}"]
+            assert current["claim"] and (held is None or current == held)
+            held = current
+            assert trail.read_bytes().count(b"retry_lineage_refused") == refusals
+
+
+def test_ordinary_boot_keeps_unrecorded_latch_blocked_and_retries(tmp_path, monkeypatch):
+    from ouroboros import obligations, server_maintenance, startup_migrations, store, store_switch, task_store
+
+    tid, gap = "physical-close", "cancel-latch:physical-close"
+    startup_migrations.prepare_startup_state(tmp_path)
+    write_task_result(tmp_path, tid, STATUS_CANCEL_REQUESTED)
+    ci.request_cancel(tmp_path, tid, source=ci.PARKED_CLOSE_SOURCE,
+                      parked_close={"token": "exact-session", "group_request": "the-close-group"})
+
+    write_gap = obligations.record_gap_in
+    refused = []
+
+    def refuse(txn, identity, **facts):
+        write_gap(txn, identity, **facts)
+        if identity == gap:
+            assert txn.get_row("unknowns", gap)["task_id"] == tid
+            refused.append(identity)
+            raise store.StoreBusy("simulated failure before the gap commits")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(obligations, "record_gap_in", refuse)
+        report = startup_migrations.prepare_startup_state(tmp_path, strict=False)
+    assert refused == [gap]
+    assert report["status"] == "unchanged" and report["cancel_latch_recheck_error"] == "StoreBusy"
+    assert ci.active_intent(tmp_path, tid, strict=True) is None and ci.cancel_pending(tmp_path, tid, strict=True)
+    assert gap not in obligations.members(tmp_path, "unknowns")
+    with monkeypatch.context() as boot:
+        boot.setattr(store_switch, "require_published", lambda _root: {"status": "published", "report": report})
+        recovery = server_maintenance._run_startup_task_recovery(
+            tmp_path, tmp_path, skip_live_data=False, prior_worker_pids=set())
+    assert "cancel_latch_recheck_deferred" in recovery["errors"]  # publication does not grant destructive pruning
+
+    assert "cancel_latch_recheck_error" not in startup_migrations.prepare_startup_state(tmp_path)
+    first = obligations.members(tmp_path, "unknowns")[gap]
+    task_store.patch_document(tmp_path, tid, lambda row: {**row, "note": "new revision"})
+    startup_migrations.prepare_startup_state(tmp_path)
+    second = obligations.members(tmp_path, "unknowns")[gap]
+    assert second["claim"] != first["claim"]
+
+    # A real Stop replaces the conditional Close; validation may join it, never mint another.
+    stop = ci.request_cancel(tmp_path, tid, source="http_single")
+    startup_migrations.prepare_startup_state(tmp_path)
+    assert gap not in obligations.members(tmp_path, "unknowns")
+    assert ci.active_intent(tmp_path, tid, strict=True)["request_id"] == stop["request_id"]
+
+
+def test_latch_recovery_observes_completion_under_the_projection_writer_lock(tmp_path, monkeypatch):
+    from ouroboros import startup_migrations
+
+    startup_migrations.prepare_startup_state(tmp_path)
+    write_task_result(tmp_path, "completed-during-lookup", STATUS_CANCEL_REQUESTED)
+    commit_projection = ci.update_json_locked
+    def concurrent_completion(path, mutate, **kwargs):
+        write_task_result(tmp_path, "completed-during-lookup", STATUS_COMPLETED, result="real outcome")
+        return commit_projection(path, mutate, **kwargs)
+
+    monkeypatch.setattr(ci, "update_json_locked", concurrent_completion)
+    startup_migrations.prepare_startup_state(tmp_path)
+    assert not (tmp_path / "state/cancel_intents.json").exists()
+    assert load_task_result(tmp_path, "completed-during-lookup", strict=True)["result"] == "real outcome"
+
+
 def test_request_cancel_reports_a_terminal_retry_leaf_as_already_settled(tmp_path):
     _write_root_retry_pair(
         tmp_path, "finished-old", "finished-new", new_status=STATUS_COMPLETED,
@@ -290,7 +386,8 @@ def _write_pre_7_0_row(root, task_id: str, status: str, **fields):
     (results / f"{task_id}.json").write_text(
         json.dumps({"task_id": task_id, "status": status, **fields}), encoding="utf-8")
 
-def test_boot_migration_admits_the_unstamped_latch_and_quarantines_the_rest(tmp_path):
+@pytest.mark.parametrize("rebuild", [False, True], ids=["boot", "rebuild"])
+def test_boot_migration_admits_the_unstamped_latch_and_quarantines_the_rest(tmp_path, rebuild):
     """ABI-2 carve-out (owner 4A) — the one exception to the Q8=B wholesale
     quarantine. A pre-7.0 result file is UNSTAMPED, so the first ordinary read
     moves it into ``task_results/quarantine/``; this scan therefore stopped
@@ -303,7 +400,10 @@ def test_boot_migration_admits_the_unstamped_latch_and_quarantines_the_rest(tmp_
     _write_pre_7_0_row(tmp_path, "finished", STATUS_COMPLETED, result="pre-7.0")
 
     # Boot's import admits the latch (stamped) and runs the migration itself; a later scan finds nothing new.
-    assert store_import.ensure_current_store(tmp_path)["results"] == 1
+    from ouroboros.startup_migrations import prepare_startup_state
+
+    report = prepare_startup_state(tmp_path, rebuild=rebuild)
+    assert report["results"] == 1 and report["cancel_latches"] == 1
     assert ci.migrate_legacy_cancel_latches(tmp_path) == []
 
     stored = load_task_result(tmp_path, "latched")
@@ -525,7 +625,7 @@ def test_withdraw_intent_retires_only_the_callers_own_withdrawable_row(tmp_path)
 def test_mark_intent_scope_is_widen_only(tmp_path):
     """GR2-1d: single→cascade widens; cascade→single is refused as a no-op plus
     a forensic row (a narrowed record would replay the root alone)."""
-    ci.request_cancel(tmp_path, "w1")
+    original = ci.request_cancel(tmp_path, "w1", source="http_single", stop_action_id="first-press")
     assert ci.active_intent(tmp_path, "w1")["scope"] == ci.SCOPE_SINGLE
     assert ci.mark_intent_scope(tmp_path, "w1", ci.SCOPE_CASCADE) is True
     assert ci.active_intent(tmp_path, "w1")["scope"] == ci.SCOPE_CASCADE
@@ -534,6 +634,9 @@ def test_mark_intent_scope_is_widen_only(tmp_path):
     assert ci.active_intent(tmp_path, "w1")["scope"] == ci.SCOPE_CASCADE
     trail = (tmp_path / "logs" / "supervisor.jsonl").read_text(encoding="utf-8")
     assert "scope_narrow_refused" in trail
+    [changed] = [row for row in map(json.loads, trail.splitlines()) if row.get("event") == "scope_recorded"]
+    assert (changed["task_id"], changed["request_id"], changed["control_id"]) == (
+        "w1", original["request_id"], original["followup_stop"]["control_id"])
 
     # The re-request path is widen-only too: an explicit single re-request over
     # a cascade intent must not narrow the recorded shape.

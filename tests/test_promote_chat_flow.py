@@ -81,6 +81,8 @@ def test_promote_tool_emits_event_with_chat_and_project(tmp_path, monkeypatch):
                                 project_id="racer")
     assert out.startswith("OK: task")
     assert "accepted and durably scheduled" in out
+    # A text turn may wait for the work; only a live call's receipt drops wait_task.
+    assert "Use wait_task/get_task_result if its result is needed in this conversation." in out
     assert len(events) == 1
     evt = events[0]
     assert evt["type"] == "promote_chat_to_task"
@@ -1343,14 +1345,14 @@ def test_restart_drain_uses_generic_queue_heartbeat_not_retired_planning_knob(
 def test_direct_chat_project_thread_skips_letters_home(tmp_path, monkeypatch):
     """A project-thread CONVERSATION (direct chat) is project-scoped for context
     only: it must not block on post-processing or write journal/digest."""
-    from ouroboros.project_lease import running_project_ids
+    from ouroboros.project_lease import lane_holders
 
-    # Sanity: a direct-chat task is never a lease occupant (no project lane),
+    # Sanity: the project scope is context, not a lane: a direct-chat task with no folder holds none,
     # and _is_direct_chat tasks are excluded from letters-home by the pipeline.
     direct = {"id": "d1", "type": "task", "project_id": "racer", "_is_direct_chat": True}
-    # The lease only counts top-level project tasks; a direct-chat task still
-    # carries project_id but the pipeline gates letters-home on _is_direct_chat.
-    assert running_project_ids([{"task": direct}]) == {"racer"}  # context scope is real
+    # The lane is a shared folder's only (#4538); a direct-chat task still carries project_id
+    # (its context scope is real) but the pipeline gates letters-home on _is_direct_chat.
+    assert lane_holders([{"task": direct}], []) == {} and direct["project_id"] == "racer"
     # (full pipeline gating is covered by the agent_task_pipeline branch; this
     # pins the flag the branch reads.)
     assert direct.get("_is_direct_chat") is True
@@ -1708,7 +1710,7 @@ def test_bound_task_heartbeat_routes_to_project_panel(tmp_path):
         RUNNING={"task-hb": {"task": {"id": "task-hb", "type": "task", "chat_id": 1}, "started_at": time.time()}},
         bridge=types.SimpleNamespace(push_log=lambda payload: pushed.append(payload)),
     )
-    _handle_task_heartbeat({"task_id": "task-hb", "phase": "running"}, ctx)
+    _handle_task_heartbeat({"task_id": "task-hb", "phase": "running", "ts": time.time()}, ctx)
     assert pushed
     assert pushed[0]["chat_id"] == project_chat  # binding precedence, not the original main 1
 
@@ -2228,9 +2230,13 @@ def test_handle_steer_task_stale_target_notifies_visibly(tmp_path, monkeypatch):
     ):
         assert cid == room
         # No bridge handed an ACK over, so this row carries the notice and replies to no owner row.
-        assert kwargs == {"role": "system", "system_type": "steer_not_delivered", "task_id": target,
-                          "progress_meta": {"routing_notice_carrier": "system", "reply_to": {}}}
-        assert routing_refusal_cause("steer_task", "needs_manual_target", reason) in text
+        cause = routing_refusal_cause("steer_task", "needs_manual_target", reason)
+        meta = kwargs.pop("progress_meta")
+        notice = meta.pop("notice")
+        assert kwargs == {"role": "system", "system_type": "steer_not_delivered", "task_id": target}
+        assert meta == {"routing_notice_carrier": "system", "reply_to": {}}
+        assert (notice["code"], notice["template"]) == ("routing_refusal", "{title} · " + cause)
+        assert text == notice["template"].format(**notice["values"])
         assert "I'll" not in text and "Couldn't steer task" not in text
     assert drain_owner_entries(tmp_path, "gone") == []
     assert [e["text"] for e in drain_owner_entries(tmp_path, "other")] == ["b"]
@@ -2512,10 +2518,14 @@ def test_steer_refusal_keeps_a_distinct_reason_for_every_other_cause(
     assert receipt["reason"] == reason and receipt["status"] == "needs_manual_target"
     assert len(sent) == 1
     text, kwargs = sent[0]
-    assert routing_refusal_cause("steer_task", "needs_manual_target", reason) in text
+    cause = routing_refusal_cause("steer_task", "needs_manual_target", reason)
     assert "I'll" not in text and "Couldn't steer task" not in text
-    assert kwargs == {"role": "system", "system_type": "steer_not_delivered", "task_id": "target-1",
-                      "progress_meta": {"routing_notice_carrier": "system", "reply_to": {}}}
+    meta = kwargs.pop("progress_meta")
+    notice = meta.pop("notice")
+    assert kwargs == {"role": "system", "system_type": "steer_not_delivered", "task_id": "target-1"}
+    assert meta == {"routing_notice_carrier": "system", "reply_to": {}}
+    assert (notice["code"], notice["template"]) == ("routing_refusal", "{title} · " + cause)
+    assert text == notice["template"].format(**notice["values"])
 
 
 def test_steer_reaches_a_queue_resident_direct_turn(tmp_path, monkeypatch):
@@ -2558,6 +2568,29 @@ def test_the_steer_tool_renders_the_typed_reason_and_still_defaults_without_one(
 
     assert "target_finished" in control_relay._tell_task(ctx, "t1", "go")
     assert "target_not_steerable" in control_relay._tell_task(ctx, "t1", "go")
+
+
+def test_a_tell_refused_because_its_target_ended_names_what_is_recorded_about_it(tmp_path, monkeypatch):
+    """Both directions: a refusal of a target whose record shows it ended (``target_finished``, or the usual
+    ``target_unknown`` once it left the queue) carries the same record facts as forward_to_worker's; a refusal for a
+    target whose record has not ended, or for one with no record, carries none."""
+    from ouroboros.task_results import write_task_result
+    from ouroboros.tools import control_routing, control_relay
+
+    monkeypatch.setattr(control_routing, "_emit_and_wait_for_routing", lambda _ctx, _evt: (
+        "live", {"status": "needs_manual_target", "reason": answers.pop(0)}))
+    ctx = types.SimpleNamespace(pending_events=[], event_queue=None, current_chat_id=1,
+                                task_metadata={}, drive_root=tmp_path)
+    write_task_result(tmp_path, "t1", "completed", chat_id=1, title="Coordinator")
+    write_task_result(tmp_path, "t2", "running", chat_id=1, title="Still going")
+    answers = ["target_finished", "target_unknown", "target_unknown", "target_unknown"]
+    assert control_relay._tell_task(ctx, "t1", "go") == (
+        'TELL_REJECTED: t1: target_finished. Nothing was delivered. Recorded about it: "Coordinator" in Main; '
+        "no continuation is recorded (no Continue or retry).")
+    assert control_relay._tell_task(ctx, "t2", "go") == "TELL_REJECTED: t2: target_unknown. Nothing was delivered."
+    assert control_relay._tell_task(ctx, "t1", "go").startswith(
+        'TELL_REJECTED: t1: target_unknown. Nothing was delivered. Recorded about it: "Coordinator" in Main;')
+    assert control_relay._tell_task(ctx, "t9", "go") == "TELL_REJECTED: t9: target_unknown. Nothing was delivered."
 
 
 def _repair_hint(**kwargs):

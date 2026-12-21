@@ -12,9 +12,9 @@ These tests pin the startup REORDERING and the single wizard host:
   neither may the readiness probe;
 * neither onboarding surface hands a stored credential back out;
 * the desktop host has NO save path of its own: completion is the single atomic
-  `POST /api/onboarding/complete` on every host, and that endpoint authors the
-  fresh-install `OUROBOROS_SAFETY_MODE=light` while the generic save path still
-  cannot lower safety;
+  `POST /api/onboarding/complete` on every host, whose first write saves the
+  fresh-install `OUROBOROS_SAFETY_MODE=light` as any creating write does, while an
+  ordinary save still cannot lower safety;
 * closing the setup window without saving stays non-fatal;
 * both setup entries follow the core they reach: an older core keeps setup in
   its main window, Help reloads only with consent, and two missing pages give a
@@ -43,6 +43,7 @@ from starlette.responses import HTMLResponse, PlainTextResponse, Response
 from starlette.routing import Route
 from starlette.testclient import TestClient
 
+from tests.test_onboarding_complete_endpoint import _stub_setup_read
 
 # --------------------------------------------------------------------------
 # Fake pywebview: the real one is absent in the quick-test lane (same
@@ -302,16 +303,10 @@ def test_closing_the_setup_window_without_saving_is_non_fatal(monkeypatch, caplo
             {}, 8765, open_external_url=launcher._open_external_url,
         )["saved"] is False
     assert "Setup was closed without saving. Launching anyway" in caplog.text
-
-    src = inspect.getsource(launcher.main)
-    call_at = src.index("onboarding = _present_first_run_onboarding(")
-    next_at = src.index('onboarding["restart_required"]')
-    # Between the window and the restart check nothing aborts startup or skips the UI.
-    assert "sys.exit" not in src[call_at:next_at] and "return" not in src[call_at:next_at]
-    assert "closed without saving" not in src
+    # The actual launcher outcome (Main vs terminal two-404 Close) is driven in test_launcher_startup_quit.py.
 
 
-def test_completion_reporting_restart_required_recycles_the_managed_server(monkeypatch):
+def test_setup_bridge_reports_restart_required_on_completion(monkeypatch):
     import launcher
     from ouroboros import launcher_onboarding
 
@@ -326,11 +321,7 @@ def test_completion_reporting_restart_required_recycles_the_managed_server(monke
 
     assert outcome == {"saved": True, "restart_required": True}
     assert all(window.destroyed for window in fake.windows)
-
-    src = inspect.getsource(launcher.main)
-    restart_at = src.index('onboarding["restart_required"]')
-    assert "_request_agent_restart()" in src[restart_at:restart_at + 800]
-    assert "_await_server_ready(port, _shutdown_event, lifecycle_thread)" in src[restart_at:restart_at + 800]
+    # The launcher consumer exercises the recycle and second readiness wait in test_launcher_startup_quit.py.
 
 
 def test_macos_recovery_uses_the_live_window_and_current_gateway_after_setup(monkeypatch):
@@ -637,7 +628,7 @@ def test_terminal_setup_notice_is_not_started_if_quit_arrives_during_render(monk
 
     monkeypatch.setattr(host, "window_page", render)
     host.present_first_run_onboarding({}, 8765, open_external_url=lambda _url: {}, stopping=stop.is_set,
-                                      register_notice=background.register_setup_notice)
+                                      background=background)
     assert not created and not webview.windows
 
 
@@ -729,13 +720,14 @@ def test_quit_during_terminal_notice_registration_closes_it_at_native_readiness(
     monkeypatch.setattr(webview, "start", start)
     try:
         assert host.present_first_run_onboarding({}, 8765, open_external_url=lambda _url: {}, stopping=stop.is_set,
-                                                  register_notice=background.register_setup_notice) is None
+                                                  background=background) is None
     finally:
         finish_teardown.set()
         shown_latch.set()
         if quit_thread.ident is not None:
             quit_thread.join(2)
     assert shown_latch.is_set() and teardown_done.is_set() and not webview.windows
+    assert background._setup_notice is None
 
 
 def _answering(status: int):
@@ -864,12 +856,12 @@ def test_the_desktop_setup_window_cannot_write_settings_at_all(monkeypatch, tmp_
     """D-8 closed: the desktop host has NO save path of its own.
 
     The one deliberately preserved exception was authoring the fresh-install
-    `light` safety coverage. `POST /api/onboarding/complete` now authors it on
-    its own server-side freshness proof (see
+    `light` safety coverage. A fresh install now reads `light` without any writer,
+    and the write that creates the file saves it (see
     `test_a_desktop_shaped_completion_still_authors_light_on_a_fresh_install`
     in tests/test_onboarding_complete_endpoint.py), so the exception is gone and
-    the full->light ratchet is the ONLY rule an ordinary save sees — before and
-    after a settings file exists."""
+    the lowering ratchet is the ONLY rule an ordinary save sees: below `light`
+    before a settings file exists, below `full` once a file omits the level."""
     from ouroboros import config as cfg
     from ouroboros import launcher_onboarding
 
@@ -877,9 +869,9 @@ def test_the_desktop_setup_window_cannot_write_settings_at_all(monkeypatch, tmp_
     monkeypatch.setattr(cfg, "DATA_DIR", tmp_path)
     monkeypatch.delenv("OUROBOROS_SAFETY_MODE", raising=False)
 
-    # Generic (non-owner) save of that lowering: refused on a fresh install.
+    # Generic (non-owner) save of a lowering: refused on a fresh install.
     with pytest.raises(PermissionError, match="OUROBOROS_SAFETY_MODE lowering refused"):
-        cfg.save_settings({"OUROBOROS_SAFETY_MODE": "light", "TOTAL_BUDGET": 10})
+        cfg.save_settings({"OUROBOROS_SAFETY_MODE": "off", "TOTAL_BUDGET": 10})
     assert not (tmp_path / "settings.json").exists()
 
     seen = {}
@@ -901,10 +893,10 @@ def test_the_desktop_setup_window_cannot_write_settings_at_all(monkeypatch, tmp_
     # bytes on disk (if any) came from the endpoint the page posted to.
     assert not (tmp_path / "settings.json").exists()
 
-    # With a settings file present, the ratchet still refuses the same lowering.
+    # With a settings file present that omits the level, `light` is a lowering too.
     (tmp_path / "settings.json").write_text(json.dumps({"TOTAL_BUDGET": 10}), encoding="utf-8")
     with pytest.raises(PermissionError, match="OUROBOROS_SAFETY_MODE lowering refused"):
-        cfg.save_settings({"OUROBOROS_SAFETY_MODE": "off", "TOTAL_BUDGET": 10})
+        cfg.save_settings({"OUROBOROS_SAFETY_MODE": "light", "TOTAL_BUDGET": 10})
 
 
 def test_the_launcher_never_authors_settings_during_first_run(monkeypatch, tmp_path):
@@ -1044,7 +1036,7 @@ def test_local_readiness_across_launcher_and_server_projection(monkeypatch, tmp_
     monkeypatch.setattr(server, "has_startup_ready_provider", capture_readiness)
     monkeypatch.setattr(server, "BOOT", types.SimpleNamespace(reset=lambda: None))
     monkeypatch.setattr(server, "admit_data_root", lambda *_: None)
-    monkeypatch.setattr(server.process_scope, "initialize_installation_scope", lambda *_: None)
+    monkeypatch.setattr(server.server_boot, "prepare_process_scope", lambda *_: None)
     monkeypatch.setattr(server.store_switch, "start", lambda *_a, **_k: None)
     monkeypatch.setattr(server, "bind_body_lifespan", lambda *_a, **_k: None)
     monkeypatch.setattr(server.served_ui, "apply", lambda *_: None)
@@ -1065,7 +1057,8 @@ def test_local_readiness_across_launcher_and_server_projection(monkeypatch, tmp_
 
     assert not path.exists()
     has_source = operator or case == "source-only"
-    assert spawned == [(source if has_source else None, "True" if operator else "False")]
+    # A fresh server inherits the operator's choice. No launcher default stands in for an absent input.
+    assert spawned == [(source if has_source else None, "True" if operator else None)]
     assert (setup_required, observed) == (
         not (operator or case == "cleared-before-spawn"),
         [(operator, source if has_source else "",
@@ -1111,7 +1104,7 @@ def test_server_boot_never_writes_the_settings_file():
     assert applied_at < env_at < baseline_at
 
 
-def test_server_boot_leaves_the_settings_bytes_alone(tmp_path, monkeypatch):
+def test_server_boot_leaves_the_settings_bytes_alone(tmp_path, monkeypatch, request):
     """The behavioural half of the pin above. A REAL lifespan boot over a document
     whose provider normalization reports a change (a product-authored Heavy default
     the normalization clears — the kind of change the retired boot write persisted)
@@ -1159,6 +1152,9 @@ def test_server_boot_leaves_the_settings_bytes_alone(tmp_path, monkeypatch):
     monkeypatch.setattr(srv.uvicorn, "Server", _NoServer)
     monkeypatch.setattr("ouroboros.launcher_bootstrap.ensure_data_skills_seeded", lambda: None)
     monkeypatch.setattr("ouroboros.server_auth.get_configured_network_password", lambda: "")
+    from tests._room_history_lifespan import own_room_history_generations
+
+    own_room_history_generations(monkeypatch, request)  # the reader its live lifespan publishes (#4877)
     before = settings_path.read_bytes()
     before_mtime = settings_path.stat().st_mtime_ns
     running = set(threading.enumerate())
@@ -1192,10 +1188,8 @@ def test_onboarding_page_is_served_without_a_provider_or_a_supervisor(monkeypatc
     """No provider configured, no supervisor in this process at all: the wizard
     host is still reachable, because a gateway without a supervisor is a normal
     runtime state (ARCHITECTURE §2)."""
-    from ouroboros.gateway import onboarding_host
-
     settings_path = tmp_path / "settings.json"
-    monkeypatch.setattr(onboarding_host, "load_settings", lambda: {})
+    _stub_setup_read(monkeypatch, {})
 
     with TestClient(_routes_app(tmp_path)) as client:
         response = client.get("/onboarding")
@@ -1210,16 +1204,12 @@ def test_onboarding_page_is_served_without_a_provider_or_a_supervisor(monkeypatc
 
 
 def test_onboarding_readiness_probe_still_gates_the_blocking_overlay(monkeypatch, tmp_path):
-    from ouroboros.gateway import onboarding_host  # the probe reads the one live Setup derivation
-
-    monkeypatch.setattr(onboarding_host, "load_settings", lambda: {})
+    _stub_setup_read(monkeypatch, {})
     with TestClient(_routes_app(tmp_path)) as client:
         unconfigured = client.get("/api/onboarding")
     assert unconfigured.status_code == 200
 
-    monkeypatch.setattr(
-        onboarding_host, "load_settings", lambda: {"OPENROUTER_API_KEY": "sk-or-v1-configured"}
-    )
+    _stub_setup_read(monkeypatch, {"OPENROUTER_API_KEY": "sk-or-v1-configured"})
     with TestClient(_routes_app(tmp_path)) as client:
         configured = client.get("/api/onboarding")
     assert configured.status_code == 204
@@ -1256,7 +1246,7 @@ def test_the_readiness_probe_never_authors_settings_json(monkeypatch, tmp_path):
     default are both gated on.
     """
     from ouroboros.config import SETTINGS_DEFAULTS
-    from ouroboros.gateway import onboarding_host, settings as gw_settings
+    from ouroboros.gateway import settings as gw_settings
     from ouroboros.server_runtime import apply_runtime_provider_defaults
 
     settings_path = tmp_path / "settings.json"
@@ -1270,7 +1260,7 @@ def test_the_readiness_probe_never_authors_settings_json(monkeypatch, tmp_path):
     _normalized, changed, _keys = apply_runtime_provider_defaults(dict(fresh_local_first))
     assert changed is True
 
-    monkeypatch.setattr(onboarding_host, "load_settings", lambda: dict(fresh_local_first))
+    _stub_setup_read(monkeypatch, fresh_local_first)
     monkeypatch.setattr(
         gw_settings, "save_settings",
         lambda *a, **k: (saves.append(a), settings_path.write_text("{}", encoding="utf-8")),
@@ -1317,9 +1307,7 @@ def test_the_onboarding_page_route_serves_no_stored_credential(monkeypatch, tmp_
     gate at all — it always serves. On a supported non-loopback bind with no
     OUROBOROS_NETWORK_PASSWORD, anything in that page is readable by anyone on
     the LAN, so a stored credential must not be in it."""
-    from ouroboros.gateway import onboarding_host
-
-    monkeypatch.setattr(onboarding_host, "load_settings", lambda: dict(_SECRET_CANARIES))
+    _stub_setup_read(monkeypatch, _SECRET_CANARIES)
     with _onboarding_client(tmp_path) as client:
         response = client.get("/onboarding")
 
@@ -1334,10 +1322,8 @@ def test_the_readiness_probe_body_serves_no_stored_credential(monkeypatch, tmp_p
     stored credential reachable through its wizard body is one that does not
     satisfy that gate — an OpenAI-compatible KEY with no base URL. Same class,
     second route."""
-    from ouroboros.gateway import onboarding_host
-
     stored = {"OPENAI_COMPATIBLE_API_KEY": _SECRET_CANARIES["OPENAI_COMPATIBLE_API_KEY"]}
-    monkeypatch.setattr(onboarding_host, "load_settings", lambda: dict(stored))
+    _stub_setup_read(monkeypatch, stored)
     with _onboarding_client(tmp_path) as client:
         response = client.get("/api/onboarding")
 

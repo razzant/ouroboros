@@ -5,8 +5,8 @@ The real SPA (room_work.js, room_work.css, ui.css) in Chromium and WebKit over t
 awkward names and actions the product really shows. Four oracles; the geometry and material ones are falsified in-test
 (a translucent sheet and a wrong edge must fail them) and the rest by the recorded source mutations:
 
-* geometry: the sheet hangs under the capsules, from the status capsule's left edge to the bar's last control, a gap
-  below the capsule, and follows the bar when it resizes;
+* geometry: the sheet hangs under the capsules, from the status capsule to the bar's last control (at most a reading
+  column wide), a gap below the capsule, and follows the bar when it resizes;
 * material: its own opaque sheet, float shadow and sheet radius, the same whatever its ARIA role, and no pixel of what
   lies under it shows through (a differential screenshot over deliberately loud content), nor through a row's menu;
 * containment: names clamp, targets stay inside the sheet and reachable, nothing overflows sideways;
@@ -24,7 +24,8 @@ from urllib.parse import urlparse
 import pytest
 from PIL import Image, ImageChops
 
-from tests._phone_room_shared import VIEWPORT
+from tests._phone_room_shared import VIEWPORT, boot, offer_update, telegram_page, telegram_sdk
+from tests.test_design_system_gate_browser import seed_page
 from tests.test_room_work_browser import (
     LONGER_NAME, LONG_NAME, PROJECT, Transport, activity, capture, evidence, facts, open_project, progress, quiz_detail,
     reading, room_ui, row as work_row, settle_frames, settle_unfold, subscription_ui, trigger, wait_facts, waited,
@@ -460,6 +461,58 @@ _BOTH_SHEETS = """() => {
 
 def _crosses(a, b):
     return a["left"] < b["right"] and b["left"] < a["right"] and a["top"] < b["bottom"] and b["top"] < a["bottom"]
+
+
+def test_telegram_late_insets_keep_update_below_the_work_list_with_a_row_menu(room_ui):
+    """A row's portal can sit over the list's placement probe as Telegram's status inset arrives without a resize."""
+    page = telegram_page(seed_page, room_ui, 390, 844, telegram_sdk(insets={"bottom": 34}, content={"top": 46}))
+    page.emulate_media(reduced_motion="reduce")  # no dismissal animation to incidentally correct the placement
+    transport = _transport(page)
+    notice = offer_update(page)
+    boot(page, room_ui)
+    page.wait_for_function("document.documentElement.dataset.telegramFullscreen === 'active' && window.__ouroWs.isConnected()")
+    wait_facts(page, "main", lambda f: f["tone"] == "live", "the Main trigger")
+    notice.wait_for()
+    settle_frames(page)
+    natural = page.evaluate(_BOTH_SHEETS)["stack"]
+    assert natural["top"] == pytest.approx(46 + 8, abs=1), natural
+
+    _open_list(page, "main")
+    more = page.locator("#page-chat .rw-shade .rw-row[data-id='rw-live'] .rw-more")
+    menu = page.locator("body > .task-control-menu[role='menu']")
+    more.click()
+    menu.wait_for()
+    page.evaluate("window.__tg.insets({top: 47}, {})")
+    settle_frames(page)
+    frame = f"telegram-late-insets-work-menu-{room_ui['engine']}"
+    capture(page, frame)
+    measured = page.evaluate("""natural => {
+        const sheet = document.querySelector('#page-chat .rw-shade:not(.cx-shade)');
+        const menu = document.querySelector('body > .task-control-menu');
+        const stack = document.getElementById('toast-stack');
+        const s = sheet.getBoundingClientRect(), t = stack.getBoundingClientRect();
+        const x = (Math.max(s.left, natural.left) + Math.min(s.right, natural.right)) / 2;
+        const y = (Math.max(s.top, natural.top + 47) + Math.min(s.bottom, natural.bottom + 47)) / 2;
+        const hits = document.elementsFromPoint(x, y).filter(el => !stack.contains(el));
+        return {sheet: s.toJSON(), stack: t.toJSON(), menu: menu?.getBoundingClientRect().toJSON(), point: [x, y],
+                menuCoversProbe: menu?.contains(hits[0]) && hits.some(el => sheet.contains(el))};
+    }""", natural)
+    evidence(frame, measured)
+    assert measured["sheet"]["top"] == pytest.approx(47 + 46 + 4, abs=1), measured
+    assert measured["menuCoversProbe"], ("the actual portal covers the probe over the actual list", measured)
+    assert notice.is_visible() and measured["stack"]["top"] >= measured["sheet"]["bottom"] + 7, measured
+
+    page.keyboard.press("Escape")
+    menu.wait_for(state="detached")
+    assert notice.is_visible() and page.evaluate(_BOTH_SHEETS)["list"], "Escape closed only the menu"
+    more.click()  # the first row's control remains reachable without dismissing Update
+    menu.wait_for()
+    page.keyboard.press("Escape")
+    menu.wait_for(state="detached")
+    page.keyboard.press("Escape")
+    page.wait_for_function("""() => document.querySelector('#page-chat .rw-shade:not(.cx-shade)').hidden &&
+        Math.abs(document.getElementById('toast-stack').getBoundingClientRect().top - (47 + 46 + 8)) < 1""")
+    assert notice.is_visible() and transport.posts == []
 
 
 @pytest.mark.parametrize("direction", ["ltr", "rtl"])

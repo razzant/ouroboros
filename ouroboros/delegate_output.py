@@ -712,15 +712,30 @@ def acknowledge_staged_output_delivery(ctx: ToolContext, exec_result: Dict[str, 
     _acknowledge_staged_output(ctx, read_view, exec_result.get("result", ""), projected, shown_ranges)
 
 
+def inline_terminal_payload(text: str) -> Optional[Dict[str, Any]]:
+    """An inline answer subject to early credit. Only the acknowledger checks custody and the retained bytes."""
+    if not text or not text.lstrip().startswith("{"):
+        return None
+    try:
+        payload = json.loads(text)
+    except (ValueError, RecursionError):
+        return None
+    delivery = payload.get("output_delivery")
+    if (payload.get("status") == "terminal" and isinstance(delivery, dict)
+            and delivery.get("complete") and not delivery.get("inline_is_preview")):
+        return payload
+    return None
+
+
 def _acknowledge_inline_terminal(ctx: ToolContext, projected: Dict[str, Any]) -> None:
     """Credit body-retained bytes only in a complete actual tool-result view."""
     if projected.get("result_partial"):
         return
     try:
-        payload = json.loads(projected.get("result") or "")
-        delivery = payload.get("output_delivery") or {}
-        if payload.get("status") != "terminal" or not delivery.get("complete") or delivery.get("inline_is_preview"):
+        payload = inline_terminal_payload(projected.get("result") or "")
+        if payload is None:
             return
+        delivery = payload["output_delivery"]
         from ouroboros.delegate_custody_current import run
         from ouroboros.artifacts import read_actor_source_bytes
         from ouroboros.delegate_shared import retry_result_status

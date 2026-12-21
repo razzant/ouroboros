@@ -61,26 +61,26 @@ _WINDOWS_PACKAGE_TOOLS = (
 # memoized in the platform layer.
 _NODE_PROBE_TIMEOUT_SEC = 3.0
 _NODE_DEPENDENT_TOOLS = ("npm", "npx", "pnpm", "yarn")
-_MANIFEST_NAMES = (
-    "package.json",
-    "pyproject.toml",
-    "setup.py",
-    "setup.cfg",
-    "requirements.txt",
-    "requirements-runtime.lock",
-    "uv.lock",
-    "tox.ini",
-    "go.mod",
-    "Cargo.toml",
-    "Makefile",
-)
+_MANIFEST_TYPES = {
+    "package.json": "node",
+    "pyproject.toml": "python",
+    "setup.py": "python",
+    "setup.cfg": "python",
+    "requirements.txt": "python",
+    "requirements-runtime.lock": "manifest",
+    "uv.lock": "manifest",
+    "tox.ini": "python",
+    "go.mod": "go",
+    "Cargo.toml": "rust",
+    "Makefile": "make",
+}
 
 
 def collect_workspace_preflight(workspace_root: pathlib.Path) -> Dict[str, Any]:
     """Collect a compact, read-only snapshot of a target workspace."""
 
     added_dirs = bootstrap_process_path()
-    root = pathlib.Path(workspace_root).resolve(strict=False)
+    root = work_domain.settle(workspace_root)
     manifests = _collect_manifests(root)
     inferred_tools = sorted(set(_infer_tools_from_manifests(manifests)))
     probe_tools = sorted(set(_platform_curated_tools()).union(inferred_tools))
@@ -219,8 +219,12 @@ def package_downloads_root(data_root: Any) -> pathlib.Path:
 # The starting task's drive holds ownership records, never the physical scratch: nesting
 # safe_test beneath that long path breaks AF_UNIX consumers on macOS (PERSISTENCE).
 SESSION_SCRATCH_DIRNAME = "session_scratch_owners"
-# The typed limitation of a full-access start whose scratch could not be made: no grant was ever due.
-SCRATCH_UNAVAILABLE = "scratch_unavailable"
+# The typed limitations of a preparation that FAILED, with what each left its run without: at full access the scratch
+# alone (no grant was ever due), at workspace_write every folder its engine would have been granted.
+SCRATCH_UNAVAILABLE, SERVICE_DIRECTORIES_UNAVAILABLE = "scratch_unavailable", "service_directories_unavailable"
+PREPARATION_FAILURES = {SCRATCH_UNAVAILABLE: "a dedicated scratch directory",
+                        SERVICE_DIRECTORIES_UNAVAILABLE: ("the dedicated scratch directory and download-cache folders "
+                                                          "its engine would have been granted")}
 # Under the canonical root, ``<task_id>/<key>.json`` names each record's folder while its task may still
 # reuse the scratch; the custody pass releases it once that task is over (``release_finished_scratch``).
 OPEN_SCRATCH_DIR = pathlib.Path("state") / "session_scratch"
@@ -242,6 +246,13 @@ class ServiceDirectories(NamedTuple):
     roots: Tuple[str, ...] = ()
     scratch: str = ""
     limitation: str = ""
+
+
+def preparation_failure(limitation: Any) -> str:
+    """The bare code of a preparation that FAILED, from a typed limitation (its detail may name paths) or from a
+    recorded code; "" for a limitation that left nothing due, and for anything else."""
+    code = limitation.partition(":")[0] if isinstance(limitation, str) else ""
+    return code if code in PREPARATION_FAILURES else ""
 
 
 def _route_row(gateway: Any, route_id: str) -> Dict[str, Any]:
@@ -378,15 +389,16 @@ def handoff_owner_unproven(record: pathlib.Path, task: str) -> bool:
     return True
 
 
-def _retire_record(root: pathlib.Path, task_id: str, owner: pathlib.Path) -> bool:
+def _retire_record(root: pathlib.Path, task_id: str, owner: pathlib.Path, *, handoff: List[pathlib.Path] | None = None) -> bool:
     """Hand OWNER's record to the custody trash, then drop OWNER; False when no folder was there. The
     record file itself moves through the drive, private staging (published by the next pass after an
     interruption), then trash, byte for byte. Stage its source task's binding beside it before moving it.
     A child's Keep still counts an unaccepted handoff. Callers serialize relocation with that child's
-    custody lock. A failed binding or move leaves the record where it was."""
+    custody lock. ``handoff``, if supplied, gives an isolated caller the entry containing the moved record:
+    staging after the move, trash after publication. Binding and move failures leave it with OWNER."""
     from ouroboros.force_remove import force_rmtree
     from ouroboros.session_scratch import has_record
-    from ouroboros.task_custody import _STAGING_DIR
+    from ouroboros.task_custody import _STAGING_DIR, _TRASH_DIR
     from ouroboros.utils import atomic_write_json, fsync_folder
 
     if not _plain_directory(owner):
@@ -404,7 +416,11 @@ def _retire_record(root: pathlib.Path, task_id: str, owner: pathlib.Path) -> boo
         except OSError:
             force_rmtree(staged)  # it holds no record yet
             raise
+        if handoff is not None:
+            handoff[:] = [staged]
         _publish_released(root, staged)
+        if handoff is not None:
+            handoff[:] = [root / _TRASH_DIR / staged.name]
     force_rmtree(owner)  # only its preparation lock is left; a survivor names no scratch
     return True
 
@@ -570,7 +586,7 @@ def session_service_directories(gateway: Any, route_id: str, *, access: str, mod
                    for name, _variable in (_CACHE_VARIABLES if granted else ())])
         scratch = _session_scratch(owner, execution, private)
     except (OSError, ValueError, KeyError, TypeError) as exc:
-        return ServiceDirectories(limitation=f"{'service_directories_unavailable' if granted else SCRATCH_UNAVAILABLE}: "
+        return ServiceDirectories(limitation=f"{SERVICE_DIRECTORIES_UNAVAILABLE if granted else SCRATCH_UNAVAILABLE}: "
                                              f"{type(exc).__name__}: {exc}")
     if holder is None:
         _note_open_scratch(data_root, task_id, key, owner)
@@ -582,7 +598,7 @@ def _dependency_files(root: pathlib.Path) -> List[Tuple[str, str]]:
     """``(relative path, sha256)`` of the copy's own manifests and locks, top level and one folder down."""
     from ouroboros.workspace_patch_rules import _ANY_SEGMENT_EXCLUDE_DIRS, _LOCKFILE_MANIFESTS
 
-    names = sorted(set(_MANIFEST_NAMES) | set(_LOCKFILE_MANIFESTS) | set(_LOCKFILE_MANIFESTS.values()))
+    names = sorted(set(_MANIFEST_TYPES) | set(_LOCKFILE_MANIFESTS) | set(_LOCKFILE_MANIFESTS.values()))
     try:
         folders = [root, *sorted(path for path in root.iterdir() if path.is_dir() and not path.is_symlink()
                                  and not path.name.startswith(".") and path.name not in _ANY_SEGMENT_EXCLUDE_DIRS)]
@@ -642,40 +658,36 @@ def _host_tools() -> str:
 
 def session_environment_facts(copy_root: Any, *, data_root: Any, body: bool = False,
                               environment_note: str = SNAPSHOT_ENVIRONMENT_NOTE, write_root: Any = None,
-                              service: ServiceDirectories = ServiceDirectories()) -> str:
+                              service: ServiceDirectories = ServiceDirectories(), remote: bool = False) -> str:
     """The PROJECT ENVIRONMENT facts of one writable session's private copy (#1775).
 
-    Facts, never commands or an install (owner 3B): the copy's own dependency files
-    by digest, whether an environment already exists there, the body's documented
-    bootstrap and own verification launcher by reference (a project without one is a
-    named gap), the shared download cache and what this host process's PATH resolves.
-    The session decides whether a check needs an environment; its native access and
-    PATH may differ. Executable environments stay private per copy; only downloads are
-    shared. A session whose ``write_root`` is a folder below the copy's root still reads
-    the root's dependency files, but its environment is disposable state outside every
-    Git working tree. ``service`` is what the host made for it outside the copy: its
-    disposable scratch, granted by its engine or owned at full access, is then the one such
-    place named, and a typed limitation is said as one. A fact that cannot be gathered is a
+    Facts, never commands or an install (owner 3B): the copy's own dependency files by
+    digest, whether an environment already exists there, the body's documented bootstrap
+    and verification launcher by reference (a project without one is a named gap), the
+    download cache and the host process's PATH tools. A session whose ``write_root`` is a
+    folder below the copy's root still reads the root's dependency files, but keeps its
+    environment outside every Git working tree. ``service`` is what the host made for it
+    outside the copy (``session_service_facts``). A fact that cannot be gathered is a
     named gap, never a reason the session does not start.
     """
     try:
         return _environment_facts(pathlib.Path(copy_root), data_root, body, environment_note,
-                                  pathlib.Path(write_root if write_root is not None else copy_root), service)
+                                  pathlib.Path(write_root if write_root is not None else copy_root), service, remote=remote)
     except Exception as exc:  # e.g. an unreadable folder in the copy
         logging.getLogger(__name__).warning("Session environment facts unavailable", exc_info=True)
-        granted = ("\n" + session_service_facts(service, data_root).rstrip("\n")) if service.scratch else ""
         return (f"\n\nPROJECT ENVIRONMENT facts unavailable ({type(exc).__name__}: {exc}); nothing was "
                 "installed for this session: read the copy's own files and report that gap rather than guess."
-                + granted)
+                + ("\n" + session_service_facts(service, data_root, remote=remote).rstrip("\n")
+                   if service.scratch or service.limitation else ""))
 
 
 def _environment_facts(root: pathlib.Path, data_root: Any, body: bool, environment_note: str,
-                       start: pathlib.Path, service: ServiceDirectories) -> str:
+                       start: pathlib.Path, service: ServiceDirectories, *, remote: bool = False) -> str:
     from ouroboros.delegate_start_instructions import EVIDENCE_DIRNAME, scratch_fact
 
     if start.resolve() != root.resolve():  # started in a folder of its copy, it may write only there
-        environment_note = (f"outside every Git working tree, as disposable process state "
-                            f"({scratch_fact(granted=service.scratch)}), "
+        environment_note = ("outside every Git working tree, as disposable process state "
+                            "(follow this run's execution binding for temporary files), "
                             f"since this session writes only in {start}, a folder of the copy")
     files = _dependency_files(root)
     shown = "; ".join(f"{path} {digest}" for path, digest in files[:_LISTED_DEPENDENCY_FILES])
@@ -689,7 +701,7 @@ def _environment_facts(root: pathlib.Path, data_root: Any, body: bool, environme
               "none known to the host for this project: use its own documentation, and report a gap "
               "rather than guess commands")
     launcher = (f"- Verification launcher: this copy's own {root / 'scripts' / 'safe_test.py'} "
-                f"({scratch_fact(launcher=True, granted=service.scratch)}); its --evidence-dir for evidence the "
+                f"({scratch_fact(launcher=True, granted=service.scratch, remote=remote)}); its --evidence-dir for evidence the "
                 f"host retains is {start / EVIDENCE_DIRNAME}.\n") if body else ""
     return (
         ENVIRONMENT_FACTS_HEADING +
@@ -697,71 +709,85 @@ def _environment_facts(root: pathlib.Path, data_root: Any, body: bool, environme
         f"- Environment in this copy: {state}. Build one only when a check needs it, from this copy's own "
         f"files and {environment_note}; never from or into another checkout's environment; then give the "
         "verification command its absolute interpreter.\n"
-        f"- Bootstrap recipe: {recipe}.\n" + launcher + session_service_facts(service, data_root) +
+        f"- Bootstrap recipe: {recipe}.\n" + launcher + session_service_facts(service, data_root, remote=remote) +
         "- Tools on the host process's PATH at start (your session's PATH may differ; check before relying "
         f"on one): {_host_tools()}."
     )
 
 
-def session_service_facts(service: ServiceDirectories, data_root: Any) -> str:
-    """The lines naming what a writable session may write outside its copy: its engine's grant, the
-    scratch the host owns at full access, or the typed limitation, each scratch declared disposable
-    before use, then the shared download cache, by the very folders a grant permits."""
-    from ouroboros.delegate_start_instructions import DISPOSABLE_SCRATCH, scratch_fact
+def session_service_facts(service: ServiceDirectories, data_root: Any, *, remote: bool = False) -> str:
+    """What a writable session may write outside its copy: its engine's grant, the scratch the host owns at
+    full access, or the typed limitation, then the download cache this run reaches. A failed preparation is said
+    of the host, never of the engine, and names no second place: the run's instructions hold that rule. On a
+    ``remote`` engine each named folder is this run's own on that host, so none is called shared or durable."""
+    from ouroboros.delegate_start_instructions import DISPOSABLE_SCRATCH
+    from ouroboros.deployment_policy import DeploymentPolicyError
 
-    cache = package_downloads_root(data_root)
+    cache, failed = package_downloads_root(data_root), preparation_failure(service.limitation)
     caches = service.roots[1:] if service.roots else [str(cache / name) for name, _variable in _CACHE_VARIABLES]
-    links = "" if sys.platform == "darwin" else "; with it set UV_LINK_MODE=copy so no installed file is shared"
+    assigned = ", ".join(f"{variable}={path}" for (_name, variable), path in zip(_CACHE_VARIABLES, caches)) + (
+        "" if sys.platform == "darwin" else "; with it set UV_LINK_MODE=copy so no installed file is shared")
     held = (f"the scratch {service.scratch} for disposable process state (test temporaries, package-manager "
             f"temporaries through TMPDIR, build output and tool caches, a folder session's environment), "
-            f"{DISPOSABLE_SCRATCH}.")
-    grant = (f"- Writes your engine grants this run outside this copy (execution.auxiliaryWritableRoots): {held} "
-             "The three download-cache folders are listed below.\n" if service.roots else
+            + ("this run's own folder on the engine's host, removed with its host folder and never captured."
+               if remote else f"{DISPOSABLE_SCRATCH}."))
+    grant = (f"- Writes your engine grants this run outside this copy (execution.auxiliaryWritableRoots): {held}\n"
+             if service.roots else
              "- Outside this copy the host made this run's own scratch; no engine grant is sent, since full "
              f"access already reaches it: {held}\n" if service.scratch else
-             f"- Outside this copy: no disposable scratch could be made for this run ({service.limitation}); keep "
-             f"disposable process state outside every Git working tree ({scratch_fact()}), where nothing owns "
-             "or removes it, and report that gap.\n" if service.limitation.startswith(SCRATCH_UNAVAILABLE) else
-             f"- Writes outside this copy: your engine grants this run none ({service.limitation}), so your "
-             "harness may refuse the scratch and download cache named here; when a check needs one and it is "
-             "refused, report that limitation rather than widen access or work around it.\n"
+             f"- Outside this copy: no disposable scratch could be made for this run ({service.limitation}): follow "
+             "your instructions for temporary files, and report that gap.\n" if failed == SCRATCH_UNAVAILABLE else
+             "- Writes outside this copy: " + ("the host could not prepare the folders to grant this run" if failed else
+                                               "your engine grants this run none") + f" ({service.limitation}); if your "
+             "harness refuses one a check needs, report that limitation rather than widen access or work around it.\n"
              if service.limitation else "")
-    return (grant +
-            "- Shared download cache (Ouroboros-owned, shared across sessions; the one durable place outside "
+    absent = "keep any tool caches in disposable scratch outside every Git working tree.\n"
+    if remote:  # what a remote host holds for this run lives and goes with the run (HOST PATH MAP places it)
+        return grant + ("- Download caches on the engine's host: this run's own folders, empty at start, removed with "
+                        f"its host folder and never shared across sessions: {assigned}.\n" if service.roots else
+                        "- Download cache: the Ouroboros host's package-download cache is local to that computer and "
+                        f"is not mounted on this remote engine; {absent}")
+    state = "present" if service.roots else "none was granted to this run"
+    try:  # a managed or unusable domain reaches only what it was granted, never this computer's cache
+        with contextlib.suppress(DeploymentPolicyError):
+            if not service.roots and not work_domain.managed():
+                state = "created on first use"
+                with contextlib.suppress(FileNotFoundError):
+                    state = "present" if stat.S_ISDIR(cache.stat().st_mode) else "not a directory"
+    except OSError as exc:
+        state = "not a directory" if isinstance(exc, NotADirectoryError) else f"not readable here: {type(exc).__name__}"
+    if state not in {"present", "created on first use"}:
+        return f"{grant}- Download cache: {state}; {absent}"
+    return (f"{grant}- Shared download cache (Ouroboros-owned, shared across sessions; the one durable place outside "
             "this copy your package manager may write, through it only; that manager locks it, and it is pruned "
             "only explicitly, with the package manager; never an environment or toolchain location; "
-            + ("granted to this run; " if service.roots else "your full access reaches it; " if service.scratch
+            + ("granted to this run; " if service.roots else
+               "your full access reaches it; " if service.scratch or failed == SCRATCH_UNAVAILABLE
                else "your harness may not permit writing it; ") +
-            f"{'present' if cache.is_dir() else 'created on first use'}): "
-            + ", ".join(f"{variable}={path}" for (_name, variable), path in zip(_CACHE_VARIABLES, caches))
-            + f"{links}.\n")
+            f"{state}): {assigned}.\n")
 
 
-def git_head_basis(root: pathlib.Path) -> Tuple[str, str]:
-    """A readable commit, positively unborn branch, or unknown; a failed probe is never unborn."""
-    def probe(*args):  # a work repository's Git and files are the work domain's
-        return work_domain.run(["git", *args], cwd=str(root), capture_output=True,
-                               text=True, timeout=5, check=False)
+def git_head_basis(root: pathlib.Path, *, work_probe=None) -> Tuple[str, str]:
+    """A readable commit, positively unborn branch, or unknown. An explicit executor probe keeps its unsettled exit."""
+    from ouroboros.git_observation import git_output_line, git_reflog_empty
+
+    def probe(*args):
+        return (work_probe(["git", *args], root) if work_probe is not None else
+                work_domain.run(["git", *args], cwd=str(root), capture_output=True, timeout=5))
 
     try:
         head = probe("rev-parse", "--verify", "HEAD^{commit}")
         if head.returncode == 0 and head.stdout.strip():
-            return head.stdout.strip(), "known"
+            return git_output_line(head.stdout).strip(), "known"
         branch = probe("symbolic-ref", "--quiet", "HEAD")
-        if branch.returncode or not branch.stdout.strip().startswith("refs/heads/"):
-            return "", "unknown"
-        missing = probe("show-ref", "--verify", "--quiet", branch.stdout.strip())
-        history = probe("rev-parse", "--git-path", "logs/HEAD")
-        if missing.returncode == 1 and history.returncode == 0 and history.stdout.strip():
-            log_path = root / history.stdout.strip()
-            try:
-                size = (work_domain.lstat(log_path) if work_domain.is_work(log_path) else log_path.stat()).st_size
-            except FileNotFoundError:
-                size = 0
-            if size == 0:
+        if (not branch.returncode and (ref := git_output_line(branch.stdout)).startswith("refs/heads/") and
+                probe("show-ref", "--verify", "--quiet", ref).returncode == 1):
+            history = probe("rev-parse", "--path-format=absolute", "--git-path", "logs/HEAD")
+            if history.returncode == 0 and git_reflog_empty(root, git_output_line(history.stdout)):
                 return "", "unborn"
-    except (OSError, subprocess.SubprocessError):
-        pass
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        if work_probe is not None and isinstance(exc, work_domain.WorkDomainUnsettled):
+            raise
     return "", "unknown"
 
 
@@ -783,11 +809,21 @@ def _git_snapshot(root: pathlib.Path) -> Dict[str, Any]:
 
 def _collect_manifests(root: pathlib.Path) -> List[Dict[str, Any]]:
     manifests: List[Dict[str, Any]] = []
-    for name in _MANIFEST_NAMES:
+    for name, manifest_type in _MANIFEST_TYPES.items():
         path = root / name
-        if not path.is_file():
+        if work_domain.is_work(path):
+            kind = work_domain.kind(path)
+            if kind == "link":  # Only the executor can say whether the link leads to a regular file.
+                probe = work_domain.run(["test", "-f", str(path)], cwd=root, capture_output=True, timeout=5)
+                if probe.returncode != 1:
+                    probe.check_returncode()
+                    kind = "file"
+            is_file = kind == "file"
+        else:
+            is_file = path.is_file()
+        if not is_file:
             continue
-        entry: Dict[str, Any] = {"path": name, "type": _manifest_type(name), "scripts": []}
+        entry: Dict[str, Any] = {"path": name, "type": manifest_type, "scripts": []}
         if name == "package.json":
             scripts, script_commands = _package_json_scripts(path)
             entry["scripts"] = scripts
@@ -796,20 +832,6 @@ def _collect_manifests(root: pathlib.Path) -> List[Dict[str, Any]]:
             entry["scripts"] = _makefile_targets(path)
         manifests.append(entry)
     return manifests
-
-
-def _manifest_type(name: str) -> str:
-    if name == "package.json":
-        return "node"
-    if name == "go.mod":
-        return "go"
-    if name in {"pyproject.toml", "setup.py", "setup.cfg", "requirements.txt", "tox.ini"}:
-        return "python"
-    if name == "Cargo.toml":
-        return "rust"
-    if name == "Makefile":
-        return "make"
-    return "manifest"
 
 
 def _platform_curated_tools() -> List[str]:
@@ -825,8 +847,10 @@ def _platform_curated_tools() -> List[str]:
 
 def _package_json_scripts(path: pathlib.Path) -> Tuple[List[str], Dict[str, str]]:
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
+        data = json.loads(work_domain.read_text(path))
+    except (work_domain.WorkDomainRefused, work_domain.WorkDomainUnsettled):
+        raise
+    except (OSError, ValueError, RecursionError):
         return [], {}
     scripts = data.get("scripts") if isinstance(data, dict) else {}
     if not isinstance(scripts, dict):
@@ -839,7 +863,9 @@ def _package_json_scripts(path: pathlib.Path) -> Tuple[List[str], Dict[str, str]
 def _makefile_targets(path: pathlib.Path) -> List[str]:
     out: List[str] = []
     try:
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        lines = work_domain.read_text(path, errors="replace").splitlines()
+    except work_domain.WorkDomainUnsettled:
+        raise
     except OSError:
         return out
     for line in lines:

@@ -28,6 +28,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ouroboros import obligations as o
 from ouroboros import store, store_bindings, store_journal, store_task_cards
+from ouroboros.confined_files import confined_directory
 from ouroboros.store import (
     GENERATION, GENERATION_KEY, IMPORT_LOCK_NAME, LOCK_NAME, PUBLISHED, TIER_ENFORCED, TIER_NAME,
     StoreLost, Txn, document_text, supervisor_row, utc_stamp,
@@ -154,10 +155,9 @@ def note_current_stamp(root: Any) -> None:
 
 def ensure_current_store(root: Any, *, with_children: bool = True, rederive: bool = False,
                          body_sha: Optional[str] = None, initialize_journal: bool = False) -> Dict[str, Any]:
-    """Open a published root in one read transaction. Import absent roots once.
-    ``body_sha`` runs the legacy detector; only ``initialize_journal`` authorizes the boot's journal
-    selection before producers start, including compatibility of existing child stores.
-    ``rederive`` is the explicit historical repair, never an ordinary startup."""
+    """Read published roots in one transaction; import absent roots once. Only ``initialize_journal`` chooses
+    journals at boot before producers, including existing child compatibility. ``body_sha`` runs legacy detection;
+    ``rederive`` is explicit historical repair, never ordinary startup."""
     root = pathlib.Path(root)
     path = store.store_path(root)
     started = time.monotonic()
@@ -165,8 +165,10 @@ def ensure_current_store(root: Any, *, with_children: bool = True, rederive: boo
         report, quarantined = _ensure(root, path, rederive=rederive, body_sha=body_sha,
                                       initialize_journal=initialize_journal)
     report["opened_ms"] = round((time.monotonic() - started) * 1000, 3)
-    if initialize_journal and with_children:
-        store_journal.prepare_children(root)
+    if initialize_journal:
+        store_journal.prepare_archive(root)
+        if with_children:
+            store_journal.prepare_children(root)
     emit_quarantine_event(root, quarantined)
     report["drives"] = {}
     importing = report.pop("_import_job", {}) or {}
@@ -198,15 +200,15 @@ def ensure_current_store(root: Any, *, with_children: bool = True, rederive: boo
                 raise
     report["duration_seconds"] = round(time.monotonic() - started, 3)
     supervisor_row(root, "current_store_import", {"phase": report["status"],
-                                                  **{key: value for key, value in report.items() if key not in ("drives", "_bindings")}})
+                                                  **{key: value for key, value in report.items() if key != "drives" and not key.startswith("_")}})
     return report
 
 
 def _ensure(root: pathlib.Path, path: pathlib.Path, *, rederive: bool = False,
             body_sha: Optional[str] = None, initialize_journal: bool = False) -> Tuple[Dict[str, Any], list]:
+    from ouroboros.cancel_intents import cancel_latch_candidates
     from ouroboros.platform_layer import kernel_file_locks_enforced
     from ouroboros.startup_migrations import stamp
-
     state, header = store.probe(root)
     if state == "present":
         if header == TIER_NAME:
@@ -221,6 +223,8 @@ def _ensure(root: pathlib.Path, path: pathlib.Path, *, rederive: bool = False,
             facts = {key: txn.meta(key) for key in ("phase", "generation", "lock_tier", "schema_version",
                      "legacy_results", "last_store_body", "job:legacy_reconcile", "job:current_store_import", "export")}
             derive, bindings = rederive or _flags_need_derivation(txn), store_bindings.boot_state(txn)  # its one read
+            latches = (cancel_latch_candidates(txn) if body_sha is not None and not rederive
+                       and (facts["phase"] or PUBLISHED) == PUBLISHED else {})
         tier_record = _lock_tier(root, facts["lock_tier"])
         tier = tier_record["tier"]
         retiered = {"retiered_from": header} if header != tier else {}
@@ -265,7 +269,10 @@ def _ensure(root: pathlib.Path, path: pathlib.Path, *, rederive: bool = False,
                 report["journal_selected"] = _select_journal(root, path, tier)
             if not store.generation_stamped(root):
                 stamp(root, **{GENERATION_KEY: GENERATION})
-            _latches_into_intents(root, report.pop("latched", []))
+            if rederive:
+                report["cancel_latches"] = _latches_into_intents(root, report.pop("latched", []))
+            if latches:
+                report["_cancel_latches"] = latches  # replay outside the store read, before admission
             return {**report, "lock_tier": tier, **retiered, **flags,
                     "_import_job": facts["job:current_store_import"],
                     "legacy_reconcile": "scheduled" if scheduled else "not_needed"}, quarantined
@@ -406,7 +413,7 @@ def _derive_flag_columns(txn: Txn, *, rederive: bool = False) -> Dict[str, Any]:
 
 
 def _build_and_publish(root: pathlib.Path, path: pathlib.Path, tier: str, *, lock_tier_record: dict) -> Tuple[Dict[str, Any], list]:
-    from ouroboros.startup_migrations import boot_admissions, migrate_cancel_latches, stamp
+    from ouroboros.startup_migrations import boot_admissions, stamp
 
     sets = _read_sets(root)
     sets_baseline = _sets_baseline(sets)  # the same file snapshot, before boot/chain admissions
@@ -441,24 +448,19 @@ def _build_and_publish(root: pathlib.Path, path: pathlib.Path, tier: str, *, loc
             tmp.unlink()
     store.fsync_directory(path.parent)
     stamp(root, **{GENERATION_KEY: GENERATION})  # after publication: a published, unstamped store is still ours
-    _latches_into_intents(root, [task_id for task_id, entry in baseline.items() if entry.get("latch_stamped")])
-    migrate_cancel_latches(root, records=[(task_id, document, "") for task_id, document in records])
+    latches = _latches_into_intents(root, [task_id for task_id, entry in baseline.items() if entry.get("latch_stamped")])
     return {"status": "completed", "lock_tier": tier, "results": len(records), "quarantined": len(quarantined),
-            "refused": len(refused), "sets": len(sets)}, quarantined
+            "refused": len(refused), "sets": len(sets), "cancel_latches": latches}, quarantined
 
 
-def _latches_into_intents(root: pathlib.Path, latched: List[str]) -> None:
-    """The legacy latch rows this import stamped: one typed events row per import, and each
-    becomes a cancel intent (the generation watermark does not gate rows an old body wrote later)."""
-    if not latched:
-        return
+def _latches_into_intents(root: pathlib.Path, latched: List[str]) -> int:
+    """Log the carve-out once, then adopt all indexed latches (even ones stamped before this import)."""
     from ouroboros.cancel_intents import migrate_legacy_cancel_latches
 
-    append_jsonl(root / "logs/events.jsonl", {"ts": utc_now_iso(), "type": "task_result_cancel_latch_admitted",
-                                              "count": len(latched), "task_ids": latched, "reason": "unstamped_pre_7_0"})
-    with store.open_store(root, write=False) as txn:
-        records = [(task_id, txn.load(task_id), "") for task_id in latched]
-    migrate_legacy_cancel_latches(root, records=[record for record in records if record[1]])
+    if latched:
+        append_jsonl(root / "logs/events.jsonl", {"ts": utc_now_iso(), "type": "task_result_cancel_latch_admitted",
+                     "count": len(latched), "task_ids": latched, "reason": "unstamped_pre_7_0"})
+    return len(migrate_legacy_cancel_latches(root))
 
 
 def _custody_rows(root: pathlib.Path, records: List[Record]) -> Tuple[Dict[str, Any], Dict[str, Dict[str, Dict[str, Any]]]]:
@@ -543,15 +545,22 @@ def _read_result(path: pathlib.Path) -> Optional[bytes]:
         raise _unreadable(exc, path) from exc
 
 
-def _stat_result(path: pathlib.Path) -> Optional[Tuple[int, int]]:
-    """``(size, mtime_ns)``, ``None`` when the file is gone; other errors typed as for a read."""
-    try:
-        info = path.stat()
-    except FileNotFoundError:
-        return None
-    except OSError as exc:
-        raise _unreadable(exc, path) from exc
-    return info.st_size, info.st_mtime_ns
+def legacy_result_lstat(root: pathlib.Path, task_id: str) -> os.stat_result:
+    """Recheck a single input of a still-empty drive without creating the directory or following a link."""
+    return task_result_path(root, task_id, create=False).lstat()
+
+
+def legacy_child_result_present(root: pathlib.Path, drive: pathlib.Path, task_id: str) -> bool:
+    """A coarse store probe can skip unreadable loose results; check the exact address without adopting it."""
+    path = task_result_path(drive, task_id, create=False)
+    # Open the drive itself first: a disappeared drive is not an empty result directory.
+    with confined_directory(root, drive.relative_to(root).parts) as directory:
+        try:
+            with directory.child(path.parent.name) as results:
+                results.identity(path.name)
+        except FileNotFoundError:
+            return False
+    return True
 
 
 def _unreadable(exc: OSError, path: pathlib.Path, what: str = "task result") -> store.StoreError:
@@ -560,12 +569,27 @@ def _unreadable(exc: OSError, path: pathlib.Path, what: str = "task result") -> 
     return kind(f"{what} not readable ({name}), import aborted: {path}")
 
 
+def _json_paths(directory: pathlib.Path, what: str) -> List[pathlib.Path]:
+    """Only a missing directory is empty; a failed listing never proves deletion."""
+    try:
+        entries = os.scandir(directory)  # Path.glob can suppress directory read errors
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        raise _unreadable(exc, directory, what) from exc
+    try:
+        with entries:
+            return sorted(pathlib.Path(entry.path) for entry in entries if entry.name.endswith(".json"))
+    except OSError as exc:
+        raise _unreadable(exc, directory, what) from exc
+
+
 def _read_results(root: pathlib.Path):
     records: List[Record] = []
     baseline: Dict[str, Dict[str, Any]] = {}
     quarantined: List[Dict[str, str]] = []
     refused: Dict[str, str] = {}
-    for path in sorted(task_results_dir(root, create=False).glob("*.json")):
+    for path in _json_paths(task_results_dir(root, create=False), "task results"):
         raw = _read_result(path)
         if raw is None:
             continue
@@ -590,15 +614,7 @@ def _read_sets(root: pathlib.Path) -> Dict[str, Dict[str, Dict[str, Any]]]:
     """One complete snapshot: missing files are absent; unreadable or malformed files abort
     typed, leaving their bytes in place and published rows intact for a later retry."""
     sets: Dict[str, Dict[str, Dict[str, Any]]] = {}
-    directory = set_file_path(root, "nonterminal").parent
-    try:
-        with os.scandir(directory) as entries:  # Path.glob can suppress directory read errors
-            paths = sorted(pathlib.Path(entry.path) for entry in entries if entry.name.endswith(".json"))
-    except FileNotFoundError:
-        return sets
-    except OSError as exc:
-        raise _unreadable(exc, directory, "obligation sets") from exc
-    for path in paths:
+    for path in _json_paths(set_file_path(root, "nonterminal").parent, "obligation sets"):
         try:
             value = json.loads(path.read_text(encoding="utf-8"))
             if not isinstance(value, dict) or not all(isinstance(row, dict) for row in value.values()):
@@ -620,14 +636,8 @@ def _quarantined_occupied(root: pathlib.Path, admitted: List[str]) -> Dict[str, 
     """Recover reservations after a quarantine rename outlived an interrupted import/transaction.
     Admitted rows win; deletion backups are evidence of retirement, not refused admission."""
     directory = task_results_dir(root, create=False) / TASK_RESULT_QUARANTINE_DIR
-    try:
-        with os.scandir(directory) as entries:
-            identities = {re.sub(r"\.[0-9a-f]{8}$", "", pathlib.Path(entry.name).stem)
-                          for entry in entries if entry.name.endswith(".json") and not re.search(r"\.deleted-\d{8}T\d{6}Z\.json$", entry.name)}
-    except FileNotFoundError:
-        return {}
-    except OSError as exc:
-        raise _unreadable(exc, directory, "task result quarantine") from exc
+    identities = {re.sub(r"\.[0-9a-f]{8}$", "", path.stem) for path in _json_paths(directory, "task result quarantine")
+                  if not re.search(r"\.deleted-\d{8}T\d{6}Z\.json$", path.name)}
     return {task_id: "quarantined_before_import" for task_id in identities - set(admitted)}
 
 
@@ -702,11 +712,15 @@ def _reconcile(root: pathlib.Path, txn: Txn) -> Tuple[Dict[str, Any], list]:
     baseline_changed = False
     present: Dict[str, Tuple[pathlib.Path, Optional[bytes]]] = {}
     changed: List[str] = []
-    for path in sorted(task_results_dir(root, create=False).glob("*.json")):
+    for path in _json_paths(task_results_dir(root, create=False), "task results"):
         entry = baseline.get(path.stem)
-        stat = _stat_result(path)
-        if stat is None:
+        try:
+            info = path.stat()
+        except FileNotFoundError:
             continue
+        except OSError as exc:
+            raise _unreadable(exc, path) from exc
+        stat = info.st_size, info.st_mtime_ns
         if entry is not None and stat == (entry["size"], entry["mtime_ns"]):
             present[path.stem] = (path, None)  # untouched: not read
             continue
@@ -847,14 +861,14 @@ def export_facts(root: Any) -> Dict[str, Any]:
     with store.open_store(root, write=True, service=True) as txn:  # T1: the plan, durable before the first write
         baseline = txn.meta("baseline") or {}
         task_ids = txn.task_ids()
-        # A discharged set no longer has a SQL row naming it. Overwrite its old export with {}.
-        previous = {name for name in (*REGISTRATION_SETS, HISTORICAL_WINDOWS) if set_file_path(root, name).exists()}
+        ended = (*REGISTRATION_SETS, HISTORICAL_WINDOWS, o.SAFETY_FLAGS)  # a discharged set has no SQL row naming it:
+        previous = {name for name in ended if set_file_path(root, name).exists()}  # its old export becomes {}
         names = sorted(set(txn.set_names()) | set(o.BOOT_SETS) | previous)
         stale = sorted(path.stem for path in task_results_dir(root, create=False).glob("*.json")
                        if path.stem not in task_ids and not (baseline.get(path.stem) or {}).get("refused"))
         manifest = {"status": "writing", "started_at": utc_now_iso(),
                     "results": {task_id: _identity(document_text(txn.load(task_id))) for task_id in task_ids},
-                    "sets": {name: _identity(machine_json(o.members_in(txn, name)))  # the set file in FULL, as atomic_write_json writes it
+                    "sets": {name: _identity(machine_json(o.members_in(txn, name, exporting=True)))  # exact atomic_write_json bytes
                              for name in names},
                     "removed": stale}
         txn.set_meta("export_manifest", manifest)
@@ -872,7 +886,7 @@ def export_facts(root: Any) -> Dict[str, Any]:
             total += len(data)
             entries[task_id] = _baseline_entry(path, data, document)
         for name in names:
-            atomic_write_json(set_file_path(root, name), o.members_in(txn, name), fsync=True)
+            atomic_write_json(set_file_path(root, name), o.members_in(txn, name, exporting=True), fsync=True)
     for task_id in stale:
         task_result_path(root, task_id).unlink(missing_ok=True)
     store.fsync_directory(task_results_dir(root, create=False))

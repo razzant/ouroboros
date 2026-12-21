@@ -7,13 +7,14 @@ schema/indexes and 12,000 wide attempts; it is not a reducer correctness oracle.
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import json
 import os
 from pathlib import Path
 import sqlite3
 from threading import Event
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -186,7 +187,7 @@ def instrument(ctx, monkeypatch, mode="trace"):
 
     def spawn(cmd, **kwargs):
         script = f"from tests.test_query_data_sql_phases import _child_main; _child_main({mode!r}, {str(trace)!r})"
-        # The product's own interpreter (``query_data_sql._interpreter``): the process the parent reaps runs the SQL.
+        # The product's own interpreter (``query_data_sql.child_interpreter``): the process the parent reaps runs the SQL.
         proc = original_spawn([cmd[0], "-c", script, *cmd[3:]], **kwargs)
         children.append(proc)
         return proc
@@ -353,8 +354,16 @@ def test_snapshot_query_releases_source_before_check_and_writer_progresses(tmp_p
     try:
         with ThreadPoolExecutor(max_workers=1) as pool:
             future = pool.submit(call, ctx, "SELECT 1", snapshot=True, timeout_sec=2)
-            end = time.monotonic() + 5
+            # Match the supervisor: registry setup and spawning precede the child's
+            # startup allowance. A completed call cannot still reach the checkpoint.
+            launch_end = time.monotonic() + 10
+            while not children:
+                assert not future.done(), future.result()
+                assert time.monotonic() < launch_end, "SQL child was not launched"
+                _wait(0.01)
+            end = time.monotonic() + sql.STARTUP_SEC
             while not trace.exists() or not any(row.get("ready") == "snapshot_check" for row in read_trace(trace)):
+                assert not future.done(), future.result()
                 assert time.monotonic() < end
                 _wait(0.01)
             assert_writable(ctx)  # While the checked snapshot is still in flight.
@@ -429,39 +438,76 @@ def test_supported_wal_money_query_reads_uncheckpointed_receipt(money):
         assert result["status"] == "ok" and result["data"]["rows"] == [["73491"]], result
 
 
-def test_money_admission_narrows_every_wait_to_remaining_operation_time(tmp_path, monkeypatch):
-    from ouroboros import platform_layer
+@pytest.mark.parametrize("expiry", [False, True], ids=["shorter", "expired"])
+def test_money_admission_narrows_every_wait_to_remaining_operation_time(tmp_path, monkeypatch, expiry):
+    from ouroboros import platform_layer, store_connections
+
     monkeypatch.setattr(platform_layer, "kernel_file_locks_enforced", lambda *_a, **_k: False)
     usage_store.migrate_from_journal(tmp_path)
     usage_store.forget(tmp_path)  # Cold tier/meta path as well as the outer hold.
-    seen, allowance = [], [1.0]
-    real_connection, real_lock = store.connection, usage_store._named_lock
+    now, grants, opens = 100.0, [], []
+    name = usage_store.LOCK_REL.name
+    reserve_inode = store_connections.reserve_sqlite_inode
+    acquire_lock, native_connect = platform_layer.acquire_exclusive_file_lock, sqlite3.connect
+    unlink_lock_path = platform_layer._unlink_lock_path
 
-    def remaining():
-        allowance[0] -= 0.05
-        return allowance[0]
+    def observe_lock(path, **kwargs):
+        assert path == tmp_path / usage_store.LOCK_REL
+        grants.append(("name", kwargs["timeout_sec"]))
+        return acquire_lock(path, **kwargs)
 
-    @contextmanager
-    def connection(path, tier, **kwargs):
-        seen.append(("connection", kwargs["wait_sec"]))
-        with real_connection(path, tier, **kwargs) as conn:
-            yield conn
+    def observe_inode(key, deadline):
+        grants.append(("inode", store_connections.remaining_wait(deadline)))
+        return reserve_inode(key, deadline)
 
-    @contextmanager
-    def lock(*args, **kwargs):
-        seen.append(("name_lock", kwargs["timeout_sec"]))
-        with real_lock(*args, **kwargs):
-            yield
+    def observe_sqlite(*args, **kwargs):
+        opens.append(kwargs["timeout"])
+        return native_connect(*args, **kwargs)
 
-    monkeypatch.setattr(store, "connection", connection)
-    monkeypatch.setattr(usage_store, "_named_lock", lock)
+    def unlink_with_real_time(path, held):
+        # Windows release retries must not run the acquisition poll hook, even
+        # when releasing the blocker from inside the real acquisition loop.
+        with monkeypatch.context() as release:
+            release.setattr(platform_layer, "time", time)
+            unlink_lock_path(path, held)
+
+    def release_on_poll(seconds):
+        nonlocal now
+        assert 0 < seconds < 0.5  # The real name lock had to enter its contention loop.
+        now += 0.5
+        blocker.close()
+        budget.end = now + (0 if expiry else 0.5)
+
+    clock = SimpleNamespace(monotonic=lambda: now, time=time.time, sleep=release_on_poll)
     try:
-        with usage_store.hold(tmp_path, write=False, migrate=False, timeout_sec=1, remaining_sec=remaining):
-            pass
-        assert [kind for kind, _ in seen] == ["name_lock", "connection", "name_lock", "connection"]
-        waits = [wait for _, wait in seen]
-        assert all(0 < wait < 1 for wait in waits)
-        assert all(later < earlier for earlier, later in zip(waits, waits[1:]))
+        with ExitStack() as blocker, monkeypatch.context() as patch:
+            blocker.enter_context(store.name_lock(tmp_path, name, timeout_sec=0))
+            for module in (platform_layer, store, store_connections, sql):
+                patch.setattr(module, "time", clock)
+            patch.setattr(platform_layer, "acquire_exclusive_file_lock", observe_lock)
+            patch.setattr(platform_layer, "_unlink_lock_path", unlink_with_real_time)
+            patch.setattr(store_connections, "reserve_sqlite_inode", observe_inode)
+            patch.setattr(sqlite3, "connect", observe_sqlite)
+            budget = sql._Budget(2.0)
+            lease = usage_store.hold(tmp_path, write=False, migrate=False, timeout_sec=4.0,
+                                     remaining_sec=budget.remaining)
+            if expiry:
+                with pytest.raises(sql.QueryDeadline) as caught, lease:
+                    pytest.fail("began a money read after the outside deadline")
+                assert caught.value.phase == "acquire"
+                assert grants == [("name", 2.0)] and opens == []
+            else:
+                with lease as txn:
+                    assert txn.meta("import")["status"] == "completed"
+                    assert txn.conn.execute("PRAGMA busy_timeout").fetchone()[0] == 0
+                inode = [] if os.name == "nt" else [("inode", 0.5)]
+                assert grants == [("name", 2.0), *inode, ("name", 0.5)]
+                assert opens == [0.0]
+            assert now == 100.5
+        with usage_store.hold(tmp_path, migrate=False) as txn:
+            txn.set_meta("after-bounded-read", True)
+        with usage_store.read(tmp_path) as txn:
+            assert txn.meta("after-bounded-read") is True
     finally:
         store.close_connections_under(tmp_path)
         usage_store.forget(tmp_path)

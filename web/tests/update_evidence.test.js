@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { afterUpdateRows, applyTitle, preflightDescription, preflightEvidenceRows, updateOverReview, updateTarget } from '../modules/update_status.js';
+import { preflightDescription, preflightEvidenceRows, updateOverReview } from '../modules/update_letter_view.js';
+import { afterUpdateRows, applyTitle, updateTarget } from '../modules/update_status.js';
 import { factValueHtml, initUpdates } from '../modules/updates.js';
 import { setup } from './dashboard_dom_fixture.js';
 
@@ -41,36 +42,48 @@ test('confirmation details name failed, absent and green evidence without conver
         { sha: 'bbbb', subject: '#123', reason: 'review_quorum', outcome: 'no review verdict: review quorum' }];
     const own = preflightEvidenceRows({ merge_plan: plan, letter, qualification });
     assert.deepEqual(own[0], { label: 'Commits', value: 'aaaa → bbbb' }, 'the exact range leads its Details');
-    assert.deepEqual(own[1], { label: 'cccc1111', value: `own change\nOuroboros made it on this computer; ${outcome}` });
-    assert.equal(own[2].value, '#123\nOuroboros made it on this computer; no review verdict: review quorum.');
+    // The review history follows once, counted; then this install's own commits by name.
+    assert.deepEqual(own[1], { label: 'Review history',
+        value: 'Went in over a review FAIL or no verdict: 2 commits Ouroboros made on this computer.' });
+    assert.deepEqual(own[2], { label: 'cccc1111', value: `own change\nOuroboros made it on this computer; ${outcome}` });
+    assert.equal(own[3].value, '#123\nOuroboros made it on this computer; no review verdict: review quorum.');
+    assert.equal(rowsText(own).match(/Went in over a review FAIL/g).length, 1, 'counted once');
     assert.doesNotMatch(rowsText(own), /Not read for this range/);
     const over = updateOverReview(qualification);
     assert.equal(over.line, 'Went in over a review FAIL or no verdict: 2 commits Ouroboros made on this computer.');
-    assert.deepEqual(over.names, [`cccc1111 (made on this computer; ${outcome})`,
-        'bbbb (made on this computer; no review verdict: review quorum)']);
+    assert.deepEqual(over.made, [{ label: 'cccc1111', value: `own change\nOuroboros made it on this computer; ${outcome}` },
+        { label: 'bbbb', value: '#123\nOuroboros made it on this computer; no review verdict: review quorum.' }]);
+    assert.deepEqual(over.merges, [], 'a commit that is both counts once, as a commit');
     const at = (sha, review) => ({ sha, subject: sha, receipt: { checks: [], review } });
     assert.equal(updateOverReview({ ...plan, landed_over_review: [], commits: [
         at('m1', { observed: 'FAIL', declared: 'PASS' }), at('m2', { observed: 'QUORUM_FAILED' }), at('m3', { observed: 'unknown' }),
         at('earlier', { observed: 'PASS', relation: 'changes_after_review' }), at('sparse', {}), at('future', { observed: 'LATER' }),
         { sha: 'bare', subject: 'no receipt' }] }).line, 'Went in over a review FAIL or no verdict: 3 merges.');
-    assert.deepEqual(updateOverReview({ ...plan, commits: [at('m1', { observed: 'FAIL' }), at('m3', { observed: 'unknown' })] }).names,
-        ['m1 (merge; review FAIL)', 'm3 (merge; no review verdict recorded)']);
+    assert.deepEqual(updateOverReview({ ...plan, commits: [at('m1', { observed: 'FAIL' }), at('m3', { observed: 'unknown' })] }).merges,
+        [{ label: 'm1', value: 'm1\nMerged over a review FAIL.' }, { label: 'm3', value: 'm3\nMerged with no review verdict recorded.' }]);
     // A range checked before every first-parent receipt was read: the commits behind its body bound are counted as
     // not read, beside what is named and also when nothing is, in the line and in Details alike.
     const unread = (sha) => ({ sha, subject: sha, receipt: null, body_read: false });
     const short = updateOverReview({ ...plan, landed_over_review: [], commits: [at('m1', { observed: 'FAIL' }), unread('o1'), unread('o2'),
         { sha: 'bare', subject: 'read, no receipt', receipt: null, body_read: true }] });
-    assert.equal(short.line, 'Went in over a review FAIL or no verdict: 1 merge. The review receipts of 2 older commits were not read.');
-    assert.equal(short.detail, 'Went in over a review FAIL or no verdict: m1 (merge; review FAIL). The review receipts of 2 older commits were not read.');
-    assert.equal(updateOverReview({ ...plan, landed_over_review: [], commits: [unread('o1')] }).line,
-        'The review receipts of 1 older commit were not read.');
+    assert.equal(short.line, 'Went in over a review FAIL or no verdict: 1 merge.');
+    assert.deepEqual(short.notes, ['The review receipts of 2 older commits were not read.']);
+    const none = updateOverReview({ ...plan, landed_over_review: [], commits: [unread('o1')] });
+    assert.deepEqual([none.line, none.notes], ['', ['The review receipts of 1 older commit were not read.']]);
+    // The confirmation says that once, in its receipts row, never again beside the count.
+    const shortRows = rowsText(preflightEvidenceRows({ merge_plan: plan, letter, qualification: { ...plan, landed_over_review: [],
+        commits: [at('m1', { observed: 'FAIL' }), unread('o1'), unread('o2')] } }));
+    assert.match(shortRows, /Review history: Went in over a review FAIL or no verdict: 1 merge\.\n/);
+    assert.match(shortRows, /Review receipts: 1 of the 3 commits listed here carry one; 2 commit bodies were not read\./);
+    assert.doesNotMatch(shortRows, /older commits? were not read/);
     qualification.landed_over_review = [];
     qualification.commits = [{ sha: 'bbbb', subject: 'green', receipt: { checks: [{ name: 'full_battery', status: 'passed', source: 'author_declared' }], review: { observed: 'PASS', declared: 'PASS' } } }];
     qualification.github.runs[0].conclusion = 'success';
     const green = rowsText(preflightEvidenceRows({ merge_plan: plan, letter, qualification }));
     assert.match(green, /full_battery passed/);
     assert.doesNotMatch(green, /failed|failure|No qualification receipt|FAIL|Review receipts|this computer/);
-    assert.deepEqual(updateOverReview(qualification), { line: '', detail: '', names: [], landed: [] }, 'nothing named is no line, never "clean"');
+    assert.deepEqual(updateOverReview(qualification), { line: '', made: [], merges: [], notes: [] }, 'nothing named is no line, never "clean"');
+    assert.doesNotMatch(green, /Review history/);
     assert.doesNotMatch(green, /also covers/);
     qualification.github.runs[0].covered_shas = ['earlier-merge'];
     assert.match(rowsText(preflightEvidenceRows({ merge_plan: plan, letter, qualification })), /This run also covers: earlier-/);
@@ -88,7 +101,7 @@ test('an update is named by its versions, else by its count of changes, never by
     assert.equal(updateTarget({}), 'unknown');
     const source = (url) => import('node:fs').then((fs) => fs.readFileSync(new URL(url, import.meta.url), 'utf8'));
     return source('../modules/updates.js').then((text) => {
-        assert.match(text, /title: applyTitle\(latestStatus \|\| \{\}, plan\)/, 'the dialog says the versions');
+        assert.match(text, /title: applyTitle\(shownStatus, plan\)/, 'the dialog names the pinned range');
         assert.doesNotMatch(text, /title: `Update \$\{String\(plan\.base_sha\)/, 'no commit pair in the title');
     });
 });
@@ -152,7 +165,8 @@ test('after-update rows keep peak RSS, lifetime CPU, interval share and dispatch
     const source = 'c0ffee'.repeat(6) + 'abcd';
     const after = { source_sha: source, observed_at: '2026-10-21T09:12:05.123456+00:00', scope: 'server_process',
         rss_bytes: 734003200, rss_measure: 'peak', cpu_seconds: 412.5, cpu_percent: 12.3456, cpu_interval_seconds: 600,
-        duty_overruns: { reconcile: 2 }, direct_message_first_dispatch: { task_id: 'turn-task', seconds: 4.567 } };
+        duty_overruns: { reconcile: 2 }, direct_message_first_dispatch: { task_id: 'turn-task', attempt_id: 'turn_1a2b3c4d5e6f',
+            dispatch: 'observed_send', dispatched_at: '2026-10-21T09:10:00.5+00:00', seconds: 4.567, owner_wait_sec: 47.25 } };
     const [before, rows] = sides(afterUpdateRows({ operation_id: 'op', before: null, after }));
     assert.deepEqual(before, [{ head: 'Before the update' }, { label: 'Sample', value: 'unobserved' }]);
     assert.equal(rows[0].head, 'After the update (recorded sample, server process)');
@@ -162,7 +176,7 @@ test('after-update rows keep peak RSS, lifetime CPU, interval share and dispatch
     assert.deepEqual(values(rows), {
         Source: source, Observed: rows[2].value, 'RSS peak': '734 MB', 'CPU time, process lifetime': '7 min',
         'CPU share, sample interval': '12.3 % over 10 min', 'Duty overruns': 'reconcile ×2',
-        'Direct message to first model call': '4.6 s from acceptance · task turn-task',
+        'Direct message to first model call': '47 s from acceptance · handler 4.6 s · task turn-task',
     });
     assert.equal(values(afterUpdateRows({ after: { ...after, cpu_seconds: 17690.78, rss_bytes: 2363.23 * 1048576,
         duty_overruns: { 'custody-maintenance': 1, owner_pause_settlement: 1 } } }).slice(3))['CPU time, process lifetime'], '4 h 55 min');
@@ -186,7 +200,7 @@ test('a zero is a measurement and a missing one stays unobserved; a current RSS 
     assert.deepEqual(values(before), {
         Source: 'a'.repeat(40), Observed: 'unknown time', RSS: '0 bytes', 'CPU time, process lifetime': '0.0 s',
         'CPU share, sample interval': '0.0 % over 0.0 s', 'Duty overruns': 'none',
-        'Direct message to first model call': '0.0 s from acceptance',
+        'Direct message to first model call': 'handler 0.0 s',
     });
     assert.deepEqual(values(after), { Source: 'unknown source', Observed: 'unknown time' });
     assert.doesNotMatch(JSON.stringify(after), /unobserved|\b0\b/);
@@ -196,6 +210,32 @@ test('a zero is a measurement and a missing one stays unobserved; a current RSS 
     // One measured half of the share still says which half is missing.
     const half = sides(afterUpdateRows({ before: { ...missing, cpu_percent: 5 }, after: null }))[0];
     assert.equal(values(half)['CPU share, sample interval'], '5.0 % over unobserved');
+});
+
+test('the first model call names each wait it has; an older sample holds only the handler\'s', () => {
+    const words = (direct) => values(sides(afterUpdateRows({ before: null, after: { direct_message_first_dispatch: direct } }))[1])[
+        'Direct message to first model call'];
+    const recorded = { task_id: '4e15961e', attempt_id: 'turn_602bcfa57861', dispatch: 'observed_send',
+        dispatched_at: '2026-10-21T09:10:12.7+00:00', seconds: 2.04 };
+    // From the message's acceptance, a boot wait included, beside the handler's own wait; never an answer's time.
+    assert.equal(words({ ...recorded, owner_wait_sec: 47.3 }), '47 s from acceptance · handler 2.0 s · task 4e15961e');
+    assert.equal(words({ ...recorded, owner_wait_sec: null, resumed: 'owner_wait' }),
+        'resumed turn, wait from acceptance not measured · handler 2.0 s · task 4e15961e');
+    assert.equal(words({ ...recorded, owner_wait_sec: null }), 'wait from acceptance unknown · handler 2.0 s · task 4e15961e');
+    assert.equal(words({ ...recorded, owner_wait_sec: 2.03 }), 'wait from acceptance unknown · handler 2.0 s · task 4e15961e',
+        'an inverted interval stays unknown even when the displayed seconds coincide');
+    assert.equal(words({ ...recorded, owner_wait_sec: 5.5, dispatch: 'unobserved_call_start' }),
+        "5.5 s from acceptance · handler 2.0 s · send not observed, timed to the call's start · task 4e15961e");
+    assert.equal(words({ ...recorded, owner_wait_sec: 47.3, dispatch: 'engine_dispatch_observed' }),
+        '47 s from acceptance · handler 2.0 s · to observed engine dispatch start · task 4e15961e');
+    assert.equal(words({ ...recorded, dispatch: 'response_only', seconds: null, owner_wait_sec: null }),
+        'Response confirmed, send time unknown · task 4e15961e');
+    // A sample written before the server recorded receipts: its seconds were the handler's, never from acceptance.
+    assert.equal(words({ task_id: 'c41f9e02', attempt_id: 'turn_5a1d2c3b4e5f', accepted_at: 90411.25, dispatched_at: 90413.75,
+        seconds: 2.5 }), 'handler 2.5 s · task c41f9e02');
+    // Without the handler's seconds the side observed no first call: no row, and no zero in its place.
+    assert.equal(words(null), undefined);
+    assert.equal(words({ ...recorded, seconds: null, owner_wait_sec: 3 }), undefined);
 });
 
 test('a long code in a fact offers one break at its middle; words and short codes read as they are', () => {

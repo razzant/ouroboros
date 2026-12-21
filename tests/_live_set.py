@@ -20,7 +20,7 @@ behind it (the driver spawns no worker), as in the turn law's breadth step (test
 
 The six companions the duty table once named as not built (``companions``) are here too, because each of them needs
 what only a live set has: a fence, a saved cold request, a held Continue, a due schedule, an owed notice, an owed
-synthesis.
+synthesis; so does the archive recovery's, a returned successor still owed its archive read.
 """
 
 from __future__ import annotations
@@ -270,7 +270,7 @@ def _passes(meter: Any, srv: Any, client: Any, root: pathlib.Path, stubs: Dict[s
         "state": state,
         "publication": lambda: _publish_as_the_tick_does(queue),
         "assign": assign_tasks,
-        "timeouts": lambda: enforce_task_timeouts(pending_events=()),
+        "timeouts": enforce_task_timeouts,
     })
     return table
 
@@ -623,6 +623,50 @@ def companions(root: pathlib.Path) -> Dict[str, Callable[[], str]]:
                                                  "post_task_synthesis": "pending_once"})
         return "a root synthesis owed with no live owner"
 
+    def owed_archive_read() -> str:
+        """A Restart's returned successor whose shared rolling checkpoint its archive could not answer at boot: it
+        waits under that file's exact digest; the pass expands its part and freezes the whole state once (the
+        write-once source, the witnessed replace)."""
+        import gzip
+        import hashlib
+        import json
+
+        from ouroboros.shared_values import token
+        from ouroboros.working_checkpoint import WORKING_SHARED_FORMAT, checkpoint_path
+
+        task_id = "cur-archive-owed"
+        write_task_result(root, task_id, "running", chat_id=MAIN, text="returned after an unanswered archive read",
+                          root_task_id=task_id)
+        part = json.dumps({"role": "user", "content": "the saved conversation part"}).encode("utf-8")
+        digest = hashlib.sha256(part).hexdigest()
+        blob = root / "observability" / "blobs" / f"{digest}.json.gz"
+        blob.parent.mkdir(parents=True, exist_ok=True)
+        blob.write_bytes(gzip.compress(part))
+        data = json.dumps({"format": WORKING_SHARED_FORMAT, "state": {
+            "task_id": task_id, "task_attempt": 1, "messages": [token(digest)],
+            "working": {"boundary": "post_batch", "seq": 1, "saved_at": ""}}}).encode("utf-8")
+        checkpoint_path(root, task_id, 1, create=True).write_bytes(data)
+        with queue._queue_lock:
+            queue.PENDING.append(_task(task_id, _attempt=2, _working_recovery={
+                "source_kind": "working", "source_task_id": task_id, "from_attempt": 1, "cause": "restart",
+                "pending_rolling_sha256": hashlib.sha256(data).hexdigest()}))
+        return "a returned successor still owed its rolling checkpoint's archive read"
+
+    def watched_read() -> str:
+        """A watch never read yet. Its binding names no real access, so the adapter refuses it without reading
+        anything: the pass records that typed failure, the one table write any answer costs."""
+        queue.upsert_scheduled_task(
+            {"id": "live-watch", "name": "Watched", "enabled": True, "source": "task_followup",
+             "trigger": {"type": "watch", "tool": "read_file", "mode": "change", "interval_minutes": 60, "max_runs": 1,
+                         "label": "A watched file"},
+             "task": {"type": "task", "text": "tell what changed", "chat_id": MAIN,
+                      "metadata": {"resource_intent": {"kind": "system_repo"}}}},
+            writer_kind="owner", writer_metadata={},
+            host_followup={"followup_relation": {"kind": "independent"}, "followup_origin": {"task_id": "", "root_task_id": ""}},
+            host_watch={"arguments": {}, "binding": {"companion": "no access"}})
+        return "a watch whose first read is due"
+
     return {"owner_pause_settlement": fence, "cold-custody": cold_request, "schedule-admission": due_schedule,
             "held_continuation_recheck": held_continue, "pause_notice_replay": owed_notice,
-            "post_task_synthesis_recovery": owed_synthesis}
+            "post_task_synthesis_recovery": owed_synthesis, "archive_recovery": owed_archive_read,
+            "schedule-watch": watched_read}

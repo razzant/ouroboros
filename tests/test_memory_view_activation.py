@@ -119,11 +119,31 @@ def test_the_snapshot_round_trips_through_its_canonical_json(tmp_path):
     assert no_words.owner_words == ""
 
 
+def test_a_default_childs_capture_holds_the_story_floor_its_parent_carried(tmp_path, caplog):
+    """A default child's start reads its parent's level of my story from its own capture, as carried; an integrating
+    focus holds the whole horizon and never takes one (BIBLE P1), a declared child holds no story, and a floor written
+    for other forms is named once in the log and not held."""
+    from ouroboros import context, memory_floor
+
+    shared.world(tmp_path)
+    floor = {"forms": memory_floor.FORMS_VERSION, "sequence": 3, "F5": [[[14, 0, 1], [14, 0, 2]]]}
+    child = {"id": "kid00001", "chat_id": 1, "delegation_role": "subagent", "story_floor": floor}
+
+    def held(task, **kwargs):
+        return context._capture_memory_view(task, tmp_path, None, **kwargs)[1].story_floor
+    assert held(child) == floor
+    assert held({**child, "delegation_role": ""}) == {} and held(child, declared=True) == {}
+    assert held({**child, "story_floor": {**floor, "forms": memory_floor.FORMS_VERSION + 1}}) == {}
+    assert "A carried story floor of other forms is not read" in caplog.text
+
+
 def _old_snapshot_json(snapshot):
     data = dataclasses.asdict(snapshot)
     data.pop("chronicle_sequence")
     if not data["owner_words_sources"]:
         del data["owner_words_sources"]  # no coordinates: preserve the original wire document
+    if not data["story_floor"]:
+        del data["story_floor"]  # no default child's story floor: preserve the original wire document
     return json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
@@ -145,6 +165,28 @@ def test_snapshot_json_keeps_exact_canonical_bytes(name):
     assert mv.snapshot_json(dataclasses.replace(snapshot, chronicle_sequence=99)) == expected
     assert dataclasses.asdict(snapshot) == before
     assert mv.snapshot_json(mv.snapshot_from_json(expected)) == expected
+    # Only a default child's view carries its parent's story floor; it round-trips, and no other view's bytes move.
+    assert "story_floor" not in json.loads(expected)
+    floor = {"forms": 3, "sequence": 7, "F5": [[[14, 1_000, 100], [14, 1_009, 109]]], "F3": ["1001"]}
+    seeded = mv.snapshot_json(dataclasses.replace(snapshot, story_floor=floor))
+    assert json.loads(seeded)["story_floor"] == floor and mv.snapshot_from_json(seeded).story_floor == floor
+    assert mv.snapshot_json(mv.snapshot_from_json(seeded)) == seeded != expected
+
+
+@pytest.mark.parametrize("error,state", [(OSError("busy"), "journal_unreadable"), (MemoryError("no room"), None)])
+def test_a_journal_that_cannot_be_opened_is_named_and_an_out_of_memory_is_never_called_one(error, state):
+    """A view is drawn without my story only where the journal itself refuses; for want of memory none is drawn."""
+    from types import SimpleNamespace
+
+    def refuses():
+        raise error
+
+    store = SimpleNamespace(ensure_activated=refuses)
+    if state is None:
+        with pytest.raises(MemoryError):
+            mv._activation(store)
+    else:
+        assert mv._activation(store)["state"] == state
 
 
 def test_snapshot_json_excludes_local_attributes_and_keeps_payload_unchanged():
@@ -155,7 +197,7 @@ def test_snapshot_json_excludes_local_attributes_and_keeps_payload_unchanged():
     expected, before = _old_snapshot_json(snapshot), dataclasses.asdict(snapshot)
     story, room, groups = snapshot.story, snapshot.room, snapshot.conversations
     snapshot.piece(("probe",), lambda: "not canonical")
-    memory_floor.floor_elements(snapshot)
+    memory_floor.degradable_elements(snapshot)
     object.__setattr__(snapshot.spec, "_not_a_field", object())
     assert "_pieces" in snapshot.__dict__ and "_floor_elements" in snapshot.__dict__
     assert mv.snapshot_json(snapshot) == expected

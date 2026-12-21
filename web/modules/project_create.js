@@ -1,8 +1,7 @@
 // New Project dialog + project row actions (v6.59.0, Phase 3).
 //
 // One modal, four sources (quiz-approved UX): file-less | genesis (fresh managed
-// folder) | attach an existing folder (server-side directory browser — works in
-// web/Docker where no native picker exists; optional init_git attach-snapshot)
+// folder) | attach an existing folder (shared picker; optional init_git attach-snapshot)
 // | clone a git URL (server-side, typed auth_required). The dialog carries the
 // honest trust line: attaching gives the agent write+shell in that folder
 // (notification model — attaching IS the grant; no second confirmation).
@@ -10,7 +9,8 @@
 // its Working folder… dialog (project_folder.js), whose folder browser this dialog shares.
 import { openConfirmDialog } from './confirm_dialog.js';
 import { fmt, translateNow } from './i18n.js';
-import { mountFolderBrowser, openProjectFolderDialog } from './project_folder.js';
+import { EXISTING_FOLDER_HELP, isProjectFolderUnsettled, mountFolderBrowser, openProjectFolderDialog } from './project_folder.js';
+import { revealPastFade } from './scroll_fade.js';
 import { createStatusMark, paintStatusMark } from './status_mark.js';
 import { errorWords, setResult } from './ui_primitives.js';
 import { bindDialogFocus, bindMenu } from './ui_interactions.js';
@@ -21,14 +21,14 @@ const PROJECT_NAME_MAX = 80;
 const SOURCES = [
     ['fileless', 'No folder', 'A chat and research project with no folder of its own: tasks work in their own temporary area.'],
     ['genesis', 'New folder', 'A new folder with a fresh Git repository, under the projects folder.'],
-    ['attach', 'Existing folder…', 'A folder on this computer; Git is optional.'],
+    ['attach', 'Existing folder…', EXISTING_FOLDER_HELP],
     ['clone', 'Clone from Git…', 'A copy of a repository, cloned from its Git URL.'],
 ];
 // A failure's owner words: a typed refusal says what to do; anything else is errorWords' (the raw text in Details).
 const failureWords = (e) => (e?.body?.error_code === 'auth_required'
-    ? { text: 'This repository needs credentials. Set up Git access on this computer, then try again.', tone: 'danger',
+    ? { text: 'Set up Git access where Ouroboros runs the clone. For a managed work container, ask the operator.', tone: 'danger',
         details: errorWords(e).details }
-    : errorWords(e));
+    : errorWords(e, { authored: true }));
 
 export function openNewProjectDialog({ apiClient, onCreated }) {
     const maxNameLength = PROJECT_NAME_MAX;
@@ -57,9 +57,9 @@ export function openNewProjectDialog({ apiClient, onCreated }) {
                         <div class="ui-field">
                             <label class="local-toggle ui-field-inline">
                                 <input class="ui-checkbox" type="checkbox" name="project-init-git" data-np-initgit aria-describedby="new-project-init-git-help">
-                                Initialize Git and commit current files
+                                Initialize Git and commit files, including subfolders
                             </label>
-                            <p class="ui-field-help" id="new-project-init-git-help">If this folder is not a Git repository yet, creates one and saves a snapshot of the current files using a local author identity. An existing repository is left as it is.</p>
+                            <p class="ui-field-help" id="new-project-init-git-help">Commits files in the selected folder and its subfolders locally as Ouroboros. Git ignores apply. Check for secrets: Cyber Pro can include them; other modes filter only some. Existing repositories stay unchanged and must have a commit.</p>
                         </div>
                     </div>
                     <div data-np-clone hidden>
@@ -68,12 +68,12 @@ export function openNewProjectDialog({ apiClient, onCreated }) {
                             <input class="files-modal-input ui-control" data-np-giturl name="project-git-url" type="text" placeholder="https://github.com/user/repo.git or git@github.com:user/repo.git">
                         </label>
                     </div>
-                    <p class="new-project-trust-note" data-np-trust hidden>
-                        The agent gets <strong>read, write and shell</strong> in this folder when working on this project's tasks.
-                    </p>
                     <div class="new-project-error ui-result" data-np-error role="alert"></div>
                 </div>
                 <div class="ui-modal-actions">
+                    <p class="new-project-trust-note" data-np-trust hidden>
+                        The agent gets <strong>read, write and shell</strong> in this folder when working on this project's tasks.
+                    </p>
                     <button type="button" class="btn btn-default" data-np-cancel>Cancel</button>
                     <button type="button" class="btn" data-primary data-np-create>Create project</button>
                 </div>
@@ -83,25 +83,43 @@ export function openNewProjectDialog({ apiClient, onCreated }) {
         let settled = false;
         let disposeFocus = () => {};
 
-        const setError = (result) => setResult(q('[data-np-error]'), typeof result === 'string' ? { text: result, tone: 'danger' } : result || {});
+        const resultNode = q('[data-np-error]');
+        const setError = (result) => setResult(resultNode, typeof result === 'string' ? { text: result, tone: 'danger' } : result || {});
         const browser = mountFolderBrowser(q('[data-np-browser]'), {
             apiClient,
-            onSelect: () => { q('[data-np-trust]').hidden = false; },
-            onError: (e) => setError(failureWords(e)),
+            grant: q('[data-np-trust]'),
+            onSelect: () => { q('[data-np-initgit]').checked = false; setError(''); syncSource(); },
         });
 
         function syncSource() {
             const source = backdrop.querySelector('input[name="np-source"]:checked')?.value || 'fileless';
             q('[data-np-help]').textContent = SOURCES.find(([value]) => value === source)?.[2] || '';
             q('[data-np-attach]').hidden = source !== 'attach';
+            q('[data-np-selected]').hidden = source !== 'attach';
             q('[data-np-clone]').hidden = source !== 'clone';
             q('[data-np-trust]').hidden = !(
                 (source === 'attach' && browser.selected()) || source === 'clone' || source === 'genesis'
             );
-            if (source === 'attach' && !browser.current()) browser.open('');
+            if (source === 'attach') browser.show();
         }
         backdrop.querySelectorAll('input[name="np-source"]').forEach((radio) => {
             radio.addEventListener('change', syncSource);
+        });
+        // The Git choice's field comes clear of the body's real fade, then the box itself, as the shared focus reveal
+        // does, so a field taller than the clear part keeps the box in view and its help reads before the choice is made.
+        // The keyboard reveals it on arrival; a pointer's press focuses the box too, and a body that moves under it
+        // before the release would miss, so a press moves nothing and ticking still reveals it. Nothing moves while a
+        // folder is only viewed or selected, and the focus stays on the box.
+        const revealGit = (box) => {
+            const body = q('.ui-modal-body');
+            revealPastFade(body, box.closest('.ui-field'));
+            revealPastFade(body, box);
+        };
+        q('[data-np-initgit]').addEventListener('focus', (event) => {
+            if (event.target.matches?.(':focus-visible')) revealGit(event.target);
+        });
+        q('[data-np-initgit]').addEventListener('change', (event) => {
+            if (event.target.checked) revealGit(event.target);
         });
 
         const finish = (value) => {
@@ -123,8 +141,9 @@ export function openNewProjectDialog({ apiClient, onCreated }) {
             if (source === 'fileless') payload.no_folder = true;  // the choice the dialog shows, never a default behind it
             if (source === 'genesis') payload.with_workspace = true;
             if (source === 'attach') {
-                if (!browser.selected()) { setError('Pick a folder to attach (Select this folder).'); return; }
+                if (!browser.selected()) { setError('Choose a folder to attach.'); return; }
                 payload.path = browser.selected();
+                payload.from_picker = true;  // the server refuses a path that resolved elsewhere than the one the picker showed
                 payload.init_git = Boolean(q('[data-np-initgit]').checked);
             }
             if (source === 'clone') {
@@ -143,6 +162,7 @@ export function openNewProjectDialog({ apiClient, onCreated }) {
             } catch (e) {
                 if (settled) return;
                 setError(failureWords(e));
+                if (isProjectFolderUnsettled(e)) revealPastFade(q('.ui-modal-body'), resultNode);
                 btn.disabled = false;
                 btn.textContent = 'Create project';
             }

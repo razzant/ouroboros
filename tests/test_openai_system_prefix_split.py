@@ -49,6 +49,7 @@ from ouroboros.llm_attempt import openai_family_model, openai_family_route
 from ouroboros.llm_messages import (
     HOST_CONTEXT_NOTICE_AFTER_TASK,
     HOST_CONTEXT_NOTICE_BEFORE_TASK,
+    SHARED_HEAD_KEY,
     STABLE_PREFIX_BLOCKS_KEY,
     SYSTEM_PREFIX_SPLIT_PLACEMENTS,
     split_leading_system_prefix,
@@ -264,7 +265,9 @@ def test_declared_system_prefix_is_left_whole_on_every_other_family(subtests, mo
             assert all(text in joined for text in (STABLE, MEMORY, EVIDENCE))
             assert _no_notice_on_wire(wire)
             assert _no_declaration_on_wire(wire)
-            assert "wire_layout" not in target
+            # no split shape; direct DeepSeek records only where its fold put each system block
+            recorded = {"system_spans"} if target["provider"] == "deepseek" else set()
+            assert set(target.get("wire_layout") or ()) <= recorded
 
 
 def test_direct_anthropic_candidate_keeps_the_system_whole_and_drops_the_declaration(monkeypatch):
@@ -450,6 +453,86 @@ def test_keep_marked_keeps_only_leading_marked_blocks_as_separate_system_items(s
             assert split_leading_system_prefix(whole, keep_marked=True) == (whole, 0)
 
 
+SHARED = "identity, helpers and connections\n\n"  # resident memory's head with the blank line that joins my story
+STORY = "## My story\n\npage one"
+
+
+def _resident(story: str = STORY, shared: str = SHARED, **declared):
+    """Main's shape: governance, resident memory declaring its shared head, the changing block."""
+    blocks = _system_blocks(memory=shared + story)
+    blocks[1][SHARED_HEAD_KEY] = {"chars": len(shared), "story_whole": True, **declared}
+    return [{"role": "system", "content": blocks, STABLE_PREFIX_BLOCKS_KEY: 2}, {"role": "user", "content": TASK}]
+
+
+def test_resident_memory_goes_as_its_shared_head_and_my_story_in_two_leading_items(subtests, monkeypatch):
+    """Pins ``_item_blocks`` in ``split_leading_system_prefix``: a declared block that declares its shared head
+    (``SHARED_HEAD_KEY``) is sent as two leading system items, head then story, which hold its text between them, so a
+    newly sealed page changes the story's item and nothing before it. With the cut removed the head and the story are
+    one item again and the page changes it whole, identity and connections included, so an item-end cache re-enters
+    at the governance item's end. The other direction: a route whose marks are breakpoints (``keep_marked``), a block
+    that declares no usable head and the local server's projection keep the block in one piece, and a wire that has
+    no reader of the declaration sends what it sends without it (the Anthropic layout reads it for its own cut:
+    ``tests/test_message_cache_boundary.py``)."""
+    from ouroboros.llm_claudexor import _request
+    from ouroboros.llm_messages import project_local_system_prefix
+
+    messages = _resident()
+    before = copy.deepcopy(messages)
+    projected, moved = split_leading_system_prefix(messages)
+
+    assert messages == before and moved == 1
+    assert [message["role"] for message in projected] == ["system", "system", "system", "user", "user"]
+    assert [_system_texts(message) for message in projected[:3]] == [[STABLE], [SHARED], [STORY]]
+    assert projected[3]["content"] == _notice(HOST_CONTEXT_NOTICE_BEFORE_TASK, EVIDENCE) and projected[4] == before[1]
+    # The block's one mark stays at its end and the declaration is spent: neither item claims a head of its own.
+    assert projected[1]["content"] == [{"type": "text", "text": SHARED}]
+    assert projected[2]["content"] == [{"type": "text", "text": STORY, "cache_control": {"type": "ephemeral"}}]
+    assert split_leading_system_prefix(projected) == (projected, 0), "a projected copy is never split again"
+
+    later, _ = split_leading_system_prefix(_resident(STORY + "\n\npage two"))  # a newly sealed page joins the end
+    assert later[:2] == projected[:2] and later[3:] == projected[3:]
+    assert _system_texts(later[2]) == [STORY + "\n\npage two"]
+
+    whole = [[STABLE], [SHARED + STORY]]
+    kept, kept_moved = split_leading_system_prefix(messages, keep_marked=True)
+    assert kept_moved == 1 and [_system_texts(message) for message in kept[:2]] == whole
+    assert kept[1]["content"] == [before[0]["content"][1]] and kept[2]["role"] == "user"
+    undeclared = copy.deepcopy(before)
+    del undeclared[0]["content"][1][SHARED_HEAD_KEY]
+    degenerate = {"none": undeclared, "zero": _resident(chars=0), "all": _resident(chars=len(SHARED + STORY)),
+                  "past": _resident(chars=len(SHARED + STORY) + 1), "bool": _resident(chars=True),
+                  "text": _resident(chars=str(len(SHARED))), "blank head": _resident(shared="\n\n"),
+                  "blank story": _resident(story=" \n")}
+    for name, shape in degenerate.items():
+        with subtests.test(declaration=name):
+            sent, sent_moved = split_leading_system_prefix(shape)
+            assert sent_moved == 1 and [message["role"] for message in sent] == ["system", "system", "user", "user"]
+            assert sent[1]["content"] == [shape[0]["content"][1]], "the block itself, as before"
+
+    # The local server's one system message is another projection: resident memory stays one block there.
+    local, local_moved, _fact = project_local_system_prefix(messages)
+    assert local_moved == 1 and _system_texts(local[0]) == [STABLE, SHARED + STORY]
+
+    # On the wire: the Codex request and direct OpenAI carry the two items; OpenRouter's explicit breakpoints and
+    # the families that never read the declaration send exactly what the same messages send without it.
+    target = _codex_target()
+    wire = _request(target, messages, None, dict(_CODEX_PARAMETERS))["messages"]
+    assert wire[:3] == [{"role": "system", "content": [{"type": "text", "text": text}]} for text in (STABLE, SHARED, STORY)]
+    assert wire[3] == {"role": "user", "content": _notice(HOST_CONTEXT_NOTICE_BEFORE_TASK, EVIDENCE)}
+    assert target["wire_layout"] == {"system_prefix_split": True, "moved_blocks": 1}
+    client = LLMClient(api_key="unused")
+    direct = _build(client, _target(monkeypatch, client, "openai::gpt-6-sol", {"OPENAI_API_KEY": "unused"}), messages)
+    assert direct["messages"][:4] == wire[:4]
+    unread = [route for route in _OTHER_FAMILY_ROUTES if not route[0].startswith("anthropic/")]
+    for model, env in [("openai/gpt-6-sol", _OPENROUTER), *unread]:
+        with subtests.test(model=model, env=env), monkeypatch.context() as monkeypatch:
+            sent = _build(client, _target(monkeypatch, client, model, env), messages)
+            same = _build(client, _target(monkeypatch, client, model, env), undeclared)
+            assert sent == same, "a declared head changes no byte of this route's request"
+            assert SHARED + STORY in json.dumps(sent["messages"], ensure_ascii=False).replace("\\n", "\n")
+    assert messages == before
+
+
 # ---------------------------------------------------------------------------
 # (c) placements
 # ---------------------------------------------------------------------------
@@ -578,6 +661,65 @@ def test_explicit_cache_affinity_still_wins_and_a_reroute_still_rotates(monkeypa
     assert rerouted["extra_body"]["session_id"] != explicit
     assert rerouted["messages"] == pinned["messages"]
     assert pinned["extra_body"]["session_id"] == explicit, "rotation works on the copy it was given"
+
+
+def test_openrouter_session_id_folds_tier_connection_and_soft_ranking(monkeypatch):
+    """OpenRouter sticky session_id isolates serving tiers, named connections, and soft ranking,
+    while staying byte-identical when built-in, untiered, and unranked, and ignoring hard filters."""
+    from ouroboros.openrouter_attribution import openrouter_session_key
+
+    client = LLMClient(api_key="unused")
+    msgs = _declared()
+
+    def build_or(model, *, pref="", routing=None, cache_affinity=""):
+        t = _target(monkeypatch, client, "google/gemini-4-neon", _OPENROUTER)
+        t["usage_model"] = model
+        if pref:
+            t["processing_preference"] = pref
+        if routing is not None:
+            t["provider_routing"] = routing
+        return t, _build(client, t, msgs, cache_affinity=cache_affinity)
+
+    # Zero churn on built-in OpenRouter with omitted tier and no soft ranking.
+    t_none, k_none = build_or("google/gemini-4-neon")
+    base = t_none["openrouter_session_base"]
+    assert k_none["extra_body"]["session_id"] == base
+
+    # Distinct tiers produce distinct keys; returning to default recovers the exact default key.
+    _, k_std = build_or("google/gemini-4-neon", pref="standard")
+    _, k_flex = build_or("google/gemini-4-neon", pref="economy")
+    _, k_fast = build_or("google/gemini-4-neon", pref="fast")
+    _, k_std2 = build_or("google/gemini-4-neon", pref="standard")
+    assert len({k_none["extra_body"]["session_id"], k_std["extra_body"]["session_id"],
+                k_flex["extra_body"]["session_id"], k_fast["extra_body"]["session_id"]}) == 4
+    assert k_std2["extra_body"]["session_id"] == k_std["extra_body"]["session_id"]
+
+    # Named OpenRouter connections partition session keys even for the same underlying model slug.
+    _, k_conn_a = build_or("openrouter@personal-neon::google/gemini-4-neon")
+    _, k_conn_b = build_or("openrouter@other-neon::google/gemini-4-neon")
+    assert len({base, k_conn_a["extra_body"]["session_id"], k_conn_b["extra_body"]["session_id"]}) == 3
+
+    # Soft ranking (sort / preferred_*) folds when order is absent; hard filters and mechanical flags do not.
+    _, k_sort = build_or("google/gemini-4-neon", routing={"sort": "price"})
+    _, k_lat = build_or("google/gemini-4-neon", routing={"preferred_max_latency": 5})
+    _, k_order = build_or("google/gemini-4-neon", routing={"order": ["Google"], "sort": "price"})
+    _, k_hard = build_or("google/gemini-4-neon", routing={"only": ["Google"], "ignore": ["Other"],
+                                                          "allow_fallbacks": False, "require_parameters": True})
+    assert k_sort["extra_body"]["session_id"] != base
+    assert k_lat["extra_body"]["session_id"] not in {base, k_sort["extra_body"]["session_id"]}
+    assert k_order["extra_body"]["session_id"] == base
+    assert k_hard["extra_body"]["session_id"] == base
+
+    # Explicit cache_affinity folds tier too; direct OpenAI prompt_cache_key stays untouched by tier.
+    _, k_aff_none = build_or("google/gemini-4-neon", cache_affinity="plan_review:t1")
+    _, k_aff_flex = build_or("google/gemini-4-neon", pref="economy", cache_affinity="plan_review:t1")
+    assert k_aff_flex["extra_body"]["session_id"] == openrouter_session_key(
+        k_aff_none["extra_body"]["session_id"], service_tier="flex",
+    )
+    direct = {"provider": "openai", "resolved_model": "gpt-5.6-sol", "usage_model": "openai/gpt-5.6-sol"}
+    d_none = client._build_remote_kwargs(dict(direct), msgs, "low", 128, "auto", None, None, skip_capability_fetch=True)
+    d_flex = client._build_remote_kwargs({**direct, "processing_preference": "economy"}, msgs, "low", 128, "auto", None, None, skip_capability_fetch=True)
+    assert d_flex["prompt_cache_key"] == d_none["prompt_cache_key"]
 
 
 def test_direct_openai_keys_a_prompt_without_a_leading_system_by_its_declared_affinity():

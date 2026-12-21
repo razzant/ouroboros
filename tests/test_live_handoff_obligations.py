@@ -345,7 +345,9 @@ def test_handoff_mail_offer_keeps_custody_until_its_write_succeeds(host_world, m
 
 
 @pytest.mark.parametrize('cancel', [False, True])
-def test_failed_offer_restored_before_newer_arrivals(cancel):
+def test_a_failed_offer_is_not_restored_and_newer_arrivals_stay_owed(cancel):
+    """A write that raises or is cancelled may already have reached the engine: the attempted offer is not put back
+    (no replay of its answer), while a row that arrived during the write stays owed for the next boundary."""
     from skills.live_conversation.driver import _Call
     async def scenario():
         older, newer = {'content':'already owned'}, {'content':'arrived during write'}
@@ -360,11 +362,12 @@ def test_failed_offer_restored_before_newer_arrivals(cancel):
                 raise OSError('lost write')
         call = object.__new__(_Call)
         call.pending_offers, call.session, call.attention = [older], Socket(), Attention()
+        call.deferred_tool_outputs, call.pending_context_rows, call.active_responses = [], [], set()
         call.host = SimpleNamespace(renewal_due=lambda: False, state={})
         call.connected = asyncio.Event()
         call.connected.set()
         call.quiet = lambda: True
         with pytest.raises(asyncio.CancelledError if cancel else OSError):
             await call.offer_pending()
-        assert call.pending_offers == [older, newer]
+        assert call.pending_offers == [newer] and call.response_open is False
     asyncio.run(scenario())

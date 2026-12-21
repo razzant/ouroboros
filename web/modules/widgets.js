@@ -144,15 +144,31 @@ export const forgetWidgetSessionState = (key) => { widgetSessionState.delete(key
 const holds = getHolds();
 const stopHoldKey = (tab) => `board:${widgetKey(tab)}`;
 let widgetsWsBridgeBound = false;
-// What the page knows of each framed card's geometry in this page session: the content height its frame last
-// reported (`natural`, at the card's revision; forgotten when the card leaves the list), so a remount — returning to
-// Widgets, Start again — stands at it at once, with `held` (the extra its reporter found it keeps asking for there:
-// widget_frame.js) so its next document stops at the same place instead of growing again, and `at`, the frame's height
-// when that report came (see `heightInfo`); and the refit of the frame mounted now, which re-applies the card's
-// geometry when the owner changes its height or Show all. The frame's own memory is not kept: a remount is a new
-// document.
+// What the page knows of each framed card's geometry in this page session is what its frame's reports said, at the
+// card's revision (widget_frame.js): the last content height (`natural`), so a remount — returning to Widgets, Start
+// again — stands at it at once; the window it was last measured in (`at`, 0 once said in two more than a pixel apart:
+// the content's own, `frameCatch`); the stop made there (`held`, the extra the document keeps asking for); and
+// the extra of the echo that height follows (`echoed`). The next document starts from it (`frameRequest`): it stands
+// on the stop, goes on from a growth left unfinished, or measures anew. Natural height and Reset forget all of it but
+// the content's own height (`fitCard`), a card that leaves the list all of it (`dropCard`). Beside it, the refit of the
+// frame mounted now, which re-applies the card's geometry when the owner changes its height or Show all, and alone
+// writes that memory: a changed card's frame loses it, so a frame still stopping writes nothing. The frame's own
+// memory is not kept: a remount is a new document.
 const frameNatural = new Map();
 const frameRefits = new Map();
+export function frameFitAfter(known, next) {
+    if (!known || known.held || next.held || known.natural !== next.natural) return next;
+    return { ...next, at: Math.abs(next.at - known.at) > 1 ? 0 : next.at };
+}
+// What a card's next document starts from (widget_frame.js `asked`), as that memory keeps it.
+export function frameRequest(fit) {
+    return fit && { height: fit.natural, window: fit.at, echoed: fit.echoed || 0, held: fit.held || 0 };
+}
+// The content's own height (0: none known): one said in two windows and not a stop. A document that follows its
+// window says a new height in every window, so one height said in one window says nothing about any other.
+export function frameCatch(fit) {
+    return fit && !fit.held && fit.at === 0 ? fit.natural : 0;
+}
 // The frame policy of one framed card for its mount (`board` of widget_module.js), set by initWidgets; `starting`
 // is the ledger write the mount calls as its frame gets its document.
 let boardFrameOf = () => null;
@@ -192,6 +208,11 @@ async function callWidgetRoute(tab, spec, values, signal) {
         throw error;
     }
 }
+
+// A kanban card's drag carries a type of its own, new at each dragstart: an engine shows a drag's types (never its data)
+// while it passes over a column, so the type alone proves which gesture it is (#5036).
+const KANBAN_CARD_TYPE = 'application/x-ouroboros-kanban-card';
+let kanbanGestures = 0;
 
 // `input` (a living card showing this widget in a message: `show_card(widget={..., input})`) gives the
 // widget's form fields of the same names their first values; what the owner typed in this page session wins.
@@ -686,31 +707,52 @@ export async function mountDeclarativeWidget(mount, tab, render, { input = null 
         const board = select?.closest('[data-widget-kanban-key]');
         if (board) moveCard(board, select.dataset.widgetKanbanCardId || '', select.value || '');
     });
-    let draggedCardId = '';
+    // A column takes only the drag a card of its own board started here (#5036): that gesture's own type, no file, the
+    // card still on the board as it was taken up: its id (it can be its place: widget_render.js), words, column and the
+    // board's route. Any other drag (a desktop file, words, a card of another board or widget, or one an update moved or
+    // sent elsewhere) is left to whoever takes it, the window a file (window_file_drop.js). The gesture ends at its drop,
+    // at its card's own dragend (heard there: an update may take the card out) and with the mount.
+    let carried = null;  // { type, board, card, id, as }
+    const asTaken = (board, card) => JSON.stringify([card.dataset.widgetKanbanCard || '', card.firstElementChild?.textContent ?? '',
+        card.closest('[data-widget-kanban-col]')?.dataset.widgetKanbanCol ?? '', board.dataset.widgetKanbanRoute || '']);
+    interactions.signal.addEventListener('abort', () => { carried = null; });
+    const carries = (event, board) => {
+        const types = Array.from(event.dataTransfer?.types || []);
+        return Boolean(carried) && types.includes(carried.type) && !types.includes('Files') && carried.board === board
+            && board.contains(carried.card) && asTaken(board, carried.card) === carried.as
+            && !pendingActions.has(`kanban:${board.dataset.widgetKanbanKey}`);
+    };
     listen('dragstart', (event) => {
-        const card = event.target.closest('[data-widget-kanban-card]');
+        carried = null;
+        const card = event.target.closest?.('[data-widget-kanban-card]');
         const board = card?.closest('[data-widget-kanban-key]');
         if (!board) return;
         if (pendingActions.has(`kanban:${board.dataset.widgetKanbanKey}`)) {
             event.preventDefault();
             return;
         }
-        draggedCardId = card.dataset.widgetKanbanCard || '';
+        const id = card.dataset.widgetKanbanCard || '';
+        carried = { type: `${KANBAN_CARD_TYPE}-${++kanbanGestures}`, board, card, id, as: asTaken(board, card) };
+        const gesture = carried;
+        card.addEventListener('dragend', () => { if (carried === gesture) carried = null; }, { once: true, signal: interactions.signal });
         if (event.dataTransfer) {
             event.dataTransfer.effectAllowed = 'move';
-            event.dataTransfer.setData('text/plain', draggedCardId);
+            event.dataTransfer.setData(gesture.type, id);
         }
     });
     for (const type of ['dragover', 'drop']) listen(type, (event) => {
-        const column = event.target.closest('[data-widget-kanban-col]');
+        const at = event.target?.nodeType === 3 ? event.target.parentElement : event.target;  // an engine may name a text node
+        const column = at?.closest?.('[data-widget-kanban-col]');
         const board = column?.closest('[data-widget-kanban-key]');
-        if (!board?.dataset.widgetKanbanRoute) return;
-        event.preventDefault();
-        if (type === 'dragover') {
-            if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
-        } else {
-            moveCard(board, event.dataTransfer?.getData('text/plain') || draggedCardId, column.dataset.widgetKanbanCol || '');
+        if (!board?.dataset.widgetKanbanRoute || !carries(event, board)) return;
+        const gesture = carried;
+        if (type === 'drop') {
+            carried = null;
+            if (event.dataTransfer.getData(gesture.type) !== gesture.id) return;
         }
+        event.preventDefault();
+        if (type === 'dragover') event.dataTransfer.dropEffect = 'move';
+        else moveCard(board, gesture.id, column.dataset.widgetKanbanCol || '');
     });
     renderAll();
     return dispose;
@@ -779,6 +821,17 @@ function disposeWidgetByKey(key) {
     }
 }
 
+// A card whose key left the list: its mounted work stops in order first (a declarative disposer writes its last
+// snapshot on its way out), then its session state and its frame's measurement and refit are forgotten. Returns the
+// stop's settle promise, as `disposeWidgetByKey`.
+function dropCard(key) {
+    const settling = disposeWidgetByKey(key);
+    widgetSessionState.delete(key);
+    frameNatural.delete(key);
+    frameRefits.delete(key);
+    return settling;
+}
+
 // Issue the stop for every mounted card except the keys `keep` answers true for
 // (the frames the owner keeps running while Widgets is hidden; a caller that
 // passes nothing stops them too); resolves once every ordered stop in flight
@@ -821,9 +874,7 @@ function patchWidgetCards(list, previousTabs, nextTabs, contributionVisibility =
     const plan = planWidgetListPatch(previousTabs, nextTabs);
     for (const key of plan.removed) {
         const card = liveCardFor(list, key);
-        const settling = disposeWidgetByKey(key);
-        widgetSessionState.delete(key);
-        frameNatural.delete(key);
+        const settling = dropCard(key);
         if (!card) continue;
         if (settling) retireCard(card, settling);
         else card.remove();
@@ -833,6 +884,7 @@ function patchWidgetCards(list, previousTabs, nextTabs, contributionVisibility =
         const card = liveCardFor(list, key);
         if (card && !plan.changed.includes(key)) continue;
         const settling = disposeWidgetByKey(key);
+        frameRefits.delete(key);
         const fresh = createCardElement(tab, contributionVisibility);
         if (!card) list.append(fresh);
         else if (!settling) card.replaceWith(fresh);
@@ -943,7 +995,6 @@ export function initWidgets(ctx = {}) {
     // A framed card the owner keeps running (effective policy `retain`) holds
     // its frame while Widgets is hidden; every other mounted card is stopped.
     const retainsWhileHidden = (key) => isRetainedWidget(tabByKey(key), uiPreferences);
-    const keptRunning = () => Array.from(widgetDisposers.keys()).filter(retainsWhileHidden);
     // The complete visible key order (`lastTabs` already carries `widget_order`) and the
     // owner's widths: masonry packs the cards by them; no DOM node is ever moved for it.
     const currentWidgetOrder = () => (lastTabs || []).map(widgetKey);
@@ -974,9 +1025,7 @@ export function initWidgets(ctx = {}) {
     // The bottom edge's starting point and catch: the content height on screen and the height its content takes, when
     // that is known apart from the height it is shown at (0 otherwise: no catch rather than a guess). A fixed frame has
     // none (a taller one is a bigger working area); nor has a bounded body taller than what it holds (its scroll height
-    // is then its own height). A frame's report is the content's own only once it has outlived a change of that frame:
-    // a document that follows its window (one that fills it, or asks for margins beyond it) reports anew at every
-    // height, and one report at one height, or the height it stopped at, says nothing about any other.
+    // is then its own height). A frame's report is the content's own only once two windows said it (`frameCatch`).
     function heightInfo(key) {
         const tab = tabByKey(key);
         const card = liveCardFor(list, key);
@@ -985,9 +1034,8 @@ export function initWidgets(ctx = {}) {
             // A stopped card stands at its facade: an edge starts there, with no catch (no frame measures it now).
             if (!frameRefits.has(key)) return { content: facadeHeight(tab), natural: 0 };
             const geometry = geometryOf(tab);
-            const fit = fitOf(tab);
-            const own = fit && !fit.held && Math.abs(geometry.height - fit.at) > 1;
-            const whole = own ? boardFrameGeometry(tab.render, { natural: fit.natural }).height : 0;
+            const caught = frameCatch(fitOf(tab));
+            const whole = caught ? boardFrameGeometry(tab.render, { natural: caught }).height : 0;
             return { content: geometry.height, natural: geometry.auto ? whole : 0 };
         }
         const body = card.querySelector('[data-widget-mount]');
@@ -998,8 +1046,9 @@ export function initWidgets(ctx = {}) {
     // Fit one card to its size now: a running frame takes its geometry (its refit), a stopped one's facade
     // its height, a host-drawn body its bound. The line under a frame shows while it runs, and while it waits to
     // start again on show, so the card keeps its whole height until its frame is back. Natural height or Reset size
-    // (`picked`) on a card that had an owner height, or whose reporter stopped, starts its fit over from the loading
-    // height: a document that fills or follows its window has no height of its own to return to.
+    // (`picked`) starts its fit over from the loading height, unless the card had no owner height and its content's own
+    // height is known (`frameCatch`): a document that fills or follows its window, or was measured in one window only,
+    // has no height of its own to return to.
     function fitCard(key, picked = null) {
         const card = liveCardFor(list, key);
         const tab = tabByKey(key);
@@ -1008,7 +1057,7 @@ export function initWidgets(ctx = {}) {
             fitWidgetCardBody(card, widths.heightOf(key), widths.isExpanded(key));
             return;
         }
-        const fresh = Boolean(picked && (picked.hadHeight || fitOf(tab)?.held));
+        const fresh = Boolean(picked && (picked.hadHeight || !frameCatch(fitOf(tab))));
         if (fresh) frameNatural.delete(key);
         const refit = frameRefits.get(key);
         if (refit) refit({ fresh });
@@ -1038,16 +1087,21 @@ export function initWidgets(ctx = {}) {
     BODY_SIZED.forEach((type) => list.addEventListener(type, refitBodies, true));
     boardFrameOf = (tab, starting) => {
         const key = widgetKey(tab);
+        let mine = null;
         return {
             starting,
+            shown: () => widgetsVisible,
             geometry: () => geometryOf(tab),
-            held: () => fitOf(tab)?.held || 0,
-            measured(natural, held = 0, at = 0) {
-                frameNatural.set(key, { natural, held, at, revision: String(tab.revision ?? '') });
+            asked: () => frameRequest(fitOf(tab)),
+            measured(natural, held = 0, at = 0, echoed = 0) {
+                if (frameRefits.get(key) !== mine) return;
+                frameNatural.set(key, frameFitAfter(fitOf(tab),
+                    { natural, held, at, echoed, revision: String(tab.revision ?? '') }));
                 const card = liveCardFor(list, key);
                 if (card) syncWidgetCardMore(card, { ...geometryOf(tab), expanded: widths.isExpanded(key) && widths.heightOf(key) > 0, h: widths.heightOf(key) });
             },
             attach(refit) {
+                mine = refit;
                 frameRefits.set(key, refit);
                 return () => { if (frameRefits.get(key) === refit) frameRefits.delete(key); };
             },
@@ -1074,11 +1128,14 @@ export function initWidgets(ctx = {}) {
         } else if (!hasCards()) {
             paintShell(lastTabs);
         } else {
-            relayout();
+            // At once: the board's width may have changed while it was hidden (a zoom change), and its first frame
+            // would paint the cards at the old widths, wider than the board.
+            relayout(true);
         }
-        // A frame kept running while Widgets was hidden may have changed with no box to measure in, and below the fold
-        // nothing in it says the page is back: its bounds go to it again, so that it measures anew.
-        keptRunning().forEach((key) => frameRefits.get(key)?.({ shown: true }));
+        // Every frame still mounted was kept running while Widgets was hidden (by the policy it had when the owner left,
+        // whatever was read since), may have changed meanwhile, and below the fold nothing in it says the page is
+        // back. It hears so (widget_module.js `refit`).
+        widgetDisposers.forEach((_, key) => frameRefits.get(key)?.({ shown: true }));
         await syncWidgets(generation);
     }
 
@@ -1097,10 +1154,17 @@ export function initWidgets(ctx = {}) {
 
     // Lifecycle event while Widgets is hidden and frames are kept running: a
     // skill that left the live list (disable / unload / delete) must not keep
-    // its frame alive until the next visit. Stop those frames now, in order;
-    // the card itself goes with the next entry's sync (the list is dirty).
+    // its frame alive until the next visit. Hidden, every frame still mounted is
+    // one the owner left running (by the policy it had then, whatever was read
+    // since). Stop those whose skill is gone now, in order, and forget what every
+    // card gone from that read measured, a stopped one's too (its skill may be
+    // back, unchanged, before the next entry, whose sync then sees no change),
+    // unless Widgets was shown since the read began (the cards on the page are
+    // then the new entry's, whatever their keys, and its own read decides for
+    // them); the card itself goes with the next entry's sync (the list is dirty).
     async function stopVanishedRetainedWidgets() {
-        const kept = keptRunning();
+        const generation = renderGeneration;
+        const kept = Array.from(widgetDisposers.keys());
         if (!kept.length) return;
         let data;
         try {
@@ -1108,9 +1172,9 @@ export function initWidgets(ctx = {}) {
         } catch {
             return;
         }
-        if (widgetsVisible) return;
         const live = new Set((Array.isArray(data.ui_tabs) ? data.ui_tabs : []).map(widgetKey));
-        kept.filter((key) => !live.has(key)).forEach(disposeWidgetByKey);
+        const known = new Set([...kept, ...(lastTabs || []).map(widgetKey)]);
+        if (generation === renderGeneration) Array.from(known).filter((key) => !live.has(key)).forEach(dropCard);
     }
 
     // One list sync: GET /api/widgets (+ preferences), signature compare, keyed
@@ -1152,22 +1216,23 @@ export function initWidgets(ctx = {}) {
                     }
                 } else {
                     cardMenus.close();
-                    // Rebuilding the shell destroys frames, so the ordered stops
-                    // still in flight get their acknowledgement window first.
-                    await disposeMountedWidgets();
-                    if (!isCurrent()) return;
-                    // Same eviction the keyed patch performs for a vanished card,
-                    // for the transition the patch never sees (the last card
-                    // leaving, or the first list arriving): a key that is gone must
-                    // not leave its declarative session state behind, or re-enabling
-                    // the skill would restore values the owner never re-entered (the
-                    // owner's Stop stays: it holds until Start). It runs after
-                    // disposal, because a declarative disposer writes that snapshot
-                    // on its way out.
+                    // Same eviction the keyed patch performs for a vanished card
+                    // (`dropCard`), for the transition the patch never sees (the last
+                    // card leaving, or the first list arriving): a key that is gone
+                    // must not leave its declarative session state or its measurement
+                    // behind, or re-enabling the skill would restore values the
+                    // owner never re-entered (the owner's Stop stays: it holds until
+                    // Start). It is done at once, in the entry that read the list,
+                    // with the stops issued (a declarative disposer writes its
+                    // snapshot as it is stopped, a frame still stopping writes
+                    // nothing); rebuilding the shell destroys frames, so that alone
+                    // waits for the ordered stops' acknowledgement window.
                     const live = new Set(tabs.map(widgetKey));
-                    for (const key of (lastTabs || []).map(widgetKey)) {
-                        if (!live.has(key)) widgetSessionState.delete(key);
-                    }
+                    const gone = (lastTabs || []).map(widgetKey).filter((key) => !live.has(key));
+                    const stopped = disposeMountedWidgets();
+                    gone.forEach(dropCard);
+                    await stopped;
+                    if (!isCurrent()) return;
                     renderShell(list, tabs, contributionVisibility);
                 }
                 lastTabs = tabs;

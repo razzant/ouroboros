@@ -78,10 +78,20 @@ _CHAT_MEDIA_DIGEST_RE = re.compile(r"chat-media-([0-9a-f]{64})\.[a-z0-9]+")
 _DELEGATED_SOURCE_RE = re.compile(r"source_handles/delegated_activity/([A-Za-z0-9][A-Za-z0-9_.-]*-([0-9a-f]{64})\.jsonl)")
 _ACCEPTANCE_SOURCE_RE = re.compile(r"source_handles/context_checkpoints/(acceptance-([0-9a-f]{64})\.json)")
 _ZIP_NON_UNICODE = re.compile(r"[\ud800-\udfff]")
-# An SVG is an image a browser also runs as a document. Its exact bytes, type and static
-# view stay; opened directly it gets the chat-upload inline policy (gateway/files.py):
-# no script or application origin, no sniffing. Other types keep their headers.
-_SVG_POLICY = {"content-security-policy": "sandbox", "x-content-type-options": "nosniff"}
+# A type a browser runs as a document keeps its exact bytes and type and, opened any way, gets
+# no script or application origin and no sniffing (the chat-upload policy, gateway/files.py).
+# An SVG is an image too: its static view stays. A page (HTML, another XML dialect) is a
+# download, as a chat upload of one is. Other types keep their headers.
+_IMAGE_POLICY = {"content-security-policy": "sandbox", "x-content-type-options": "nosniff"}
+_PAGE_POLICY = {**_IMAGE_POLICY, "content-disposition": "attachment"}
+
+
+def _document_policy(name: str) -> Optional[Dict[str, str]]:
+    kind = mimetypes.guess_type(name)[0] or ""
+    if kind == "image/svg+xml":
+        return _IMAGE_POLICY
+    return _PAGE_POLICY if kind == "text/html" or kind.endswith(("/xml", "+xml")) else None
+
 
 Route = Tuple[pathlib.Path, List[str]]  # (directory opened by absolute path, segments below it)
 
@@ -616,4 +626,4 @@ def serve_task_file(drive_root: Any, store: pathlib.Path, relpath: str, name: st
         return json_error("artifact could not be read", 503, reason_code="artifact_unavailable",
                           task_id=task_id, artifact=name)
     return DescriptorResponse(handle, name, observed, str((expected or {}).get("sha256") or "") or None,
-                              headers=_SVG_POLICY if mimetypes.guess_type(name)[0] == "image/svg+xml" else None)
+                              headers=_document_policy(name))

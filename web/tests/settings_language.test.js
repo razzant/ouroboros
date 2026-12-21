@@ -295,6 +295,51 @@ test('import reads the chosen file into the import endpoint and reloads; export 
     assert.equal(toasts.at(-1)[1], 'success');
 }));
 
+for (const oldEntry of [true, false]) {
+    test(`partial Regenerate offers one English toast key (${oldEntry ? 'old code entry' : 'code miss'})`, () => withDocument(async () => {
+        const { applyPayload, createTranslator, pendingMisses } = await import('../modules/i18n.js');
+        const warning = 'Rebuilding translations. Some interface text could not be queued and may stay in English.';
+        const oldKey = 'code:language.regenerate.partial';
+        const retired = 'Старое предупреждение.';
+        const ru = { ...ENGLISH, language: 'ru', english: false, chosen: true };
+        const p = page(), client = fakeClient({ ...ru, revision: 1,
+            entries: oldEntry ? { [oldKey]: { text: retired, provenance: 'generated' } } : {} });
+        const overlay = createTranslator();
+        const painted = [];
+        const dispose = bindLanguageSettings(p.doc, { client, navigatorLanguages: [], toast: (message, kind) => {
+            const parent = { tagName: 'SPAN', childNodes: [] };
+            const node = { nodeType: 3, nodeValue: message, parentElement: parent };
+            parent.childNodes.push(node);
+            overlay.applyTo(node);
+            painted.push({ kind, node, initialKeys: pendingMisses() });
+        } });
+        try {
+            client.regenerateI18n = async () => {
+                client.set({ ...ru, revision: 2, entries: {} });
+                return { ok: true, host_templates_not_requeued: 2 };
+            };
+            await settle();
+            const before = client.calls.length;
+            p.regenerateButton.fire('click');
+            await settle();
+            assert.deepEqual(client.calls.slice(before), [['uiI18n']]);
+            assert.equal(painted.length, 1);
+            const [{ kind, node, initialKeys }] = painted;
+            assert.equal(kind, 'warning');
+            assert.equal(node.nodeValue, warning);
+            assert.deepEqual(initialKeys.filter((key) => [oldKey, retired, warning].includes(key)), [warning]);
+            overlay.applyTo(node);  // the mounted text is re-read after the reset removed generated entries
+            assert.deepEqual(pendingMisses().filter((key) => [oldKey, retired, warning].includes(key)), [warning]);
+            applyPayload({ ...ru, revision: 3, entries: { [warning]: { text: 'Часть фраз ждёт перевода.' } } });
+            overlay.applyTo(node);
+            assert.equal(node.nodeValue, 'Часть фраз ждёт перевода.');
+        } finally {
+            dispose();
+            applyPayload(null);
+        }
+    }));
+}
+
 test('with a real document and window the binder reads once and re-renders on the event without a fetch', () => {
     const win = syncWindow();
     const body = new Stub('body');

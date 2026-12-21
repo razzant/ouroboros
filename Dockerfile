@@ -1,11 +1,11 @@
 # Ouroboros — Docker images for the web UI runtime
 # Usage (recipes: packaging/docker/compose.yaml, explained in docs/DEPLOYMENT.md):
 #   docker build -t ouroboros-web .
-#   docker run --rm -p 127.0.0.1:8765:8765 ouroboros-web
+#   docker compose -f packaging/docker/compose.yaml --profile image up
 #   docker build --target managed --build-context ouroboros-seed=<seed dir> -t ouroboros-managed .
 # The RUN --mount caches and --build-context need BuildKit, Docker's default builder.
 
-FROM ghcr.io/astral-sh/uv:0.12.1 AS uv
+FROM ghcr.io/astral-sh/uv:0.13.13 AS uv
 
 # CPython 3.12.15 and SQLite 3.53.1 from python-build-standalone 20261009:
 # the same install_only_stripped assets as scripts/download_python_standalone.sh.

@@ -124,10 +124,21 @@ def test_panic_sweeps_no_port_and_a_foreign_listener_survives(monkeypatch, tmp_p
 
 def test_requests_precede_settlement_and_persistence_before_hard_exit(monkeypatch, tmp_path):
     """Physical owned-worker requests, not the legacy cooperative callback,
-    precede cleanup and control persistence."""
+    precede cleanup and control persistence. Panic's input is written from acceptance, beside them: held until
+    they are all made, it shows they never wait for it (#5015)."""
     import server
+    from ouroboros import server_control
 
     events, kill_workers = _harness(monkeypatch, tmp_path)
+    write = server_control._write_panic_flag
+
+    def write_beside_requests(root):
+        deadline = time.monotonic() + 5
+        while sum(event[0].endswith("_request") for event in events) < 7 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        write(root)
+
+    monkeypatch.setattr(server_control, "_write_panic_flag", write_beside_requests)
     monkeypatch.setattr(server, "DATA_DIR", tmp_path)
     child = SimpleNamespace(pid=12345, _ouroboros_stop_backstop=None)
     monkeypatch.setattr("multiprocessing.active_children", lambda: [child])

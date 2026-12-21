@@ -373,3 +373,60 @@ def test_the_ledger_lists_a_typed_ok_answer_without_calling_it_a_failure(status,
     ledger = build_verification_ledger(task={}, loop_outcome=outcome, llm_trace=trace, artifact_bundle={})
     assert [entry["status"] for entry in ledger["entries"] if entry["kind"] == "tool_call"] == [status]
     assert ledger["summary"]["has_failures"] is fails
+
+
+def test_outcomes_recovery_uses_typed_artifact_flag():
+    """An output error is recovered by a later typed `artifact_registered` flag on the same output, never by a
+    marker in the (truncatable) result preview; without the flag it stays unresolved (C9.5)."""
+    from ouroboros.outcomes import _classify_tool_errors
+
+    def classify(registered):
+        later = {"tool": "run_command", "is_error": False, "status": "ok",
+                 "args": {"cmd": "build", "outputs": ["dist/app"]}}
+        # Registered: the typed flag with a preview that has no marker. Unregistered: the marker text the
+        # legacy capture once read (``ARTIFACT_OUTPUTS``) in the preview, but no typed flag.
+        later = ({**later, "artifact_registered": True, "result": "ok"} if registered
+                 else {**later, "result": "ARTIFACT_OUTPUTS: dist/app"})
+        return _classify_tool_errors({"tool_calls": [
+            {"tool": "run_command", "is_error": True, "status": "artifact_output_error",
+             "args": {"cmd": "build", "outputs": ["dist/app"]}, "result": "preview truncated, no marker here"},
+            later]})
+
+    recovered, unregistered = classify(True), classify(False)
+    assert recovered["recovered"] and not recovered["unresolved"]
+    assert unregistered["unresolved"] and not unregistered["recovered"]
+
+
+@pytest.mark.parametrize("answered", [
+    {"status": "error", "is_error": True, "result": "provider error"},
+    {"status": "timeout", "is_error": True, "tool_result_code": "TOOL_TIMEOUT"},
+], ids=["error", "caller-wait-ended"])
+def test_an_admitted_repeat_retires_its_hold_and_keeps_its_own_failure(answered):
+    """The typed fact that Safety let the identical MCP call through (``safety_overridden``, written only after
+    admission) retires the held call whatever the tool then answered; that later failure stays its own record. The
+    same answer without the fact never shows the call got past Safety, so the hold stays named."""
+    from ouroboros.outcomes import _classify_tool_errors
+
+    call = {"tool": "mcp_board__post_message", "args": {"channel": "front-desk", "text": "Doors open at nine."}}
+    held = {**call, "is_error": True, "status": "safety_returned"}
+    admitted = _classify_tool_errors({"tool_calls": [held, {**call, **answered,
+                                                            "tool_result_meta": {"safety_overridden": True}}]})
+    [recovery] = admitted["recovered"]
+    assert recovery["status"] == "safety_returned" and recovery["recovered_by_call_index"] == 2
+    assert [item["status"] for item in admitted["unresolved"]] == [answered["status"]]
+    unproven = _classify_tool_errors({"tool_calls": [held, {**call, **answered}]})
+    assert not unproven["recovered"]
+    assert [item["status"] for item in unproven["unresolved"]] == ["safety_returned", answered["status"]]
+
+
+def test_an_mcp_call_without_arguments_is_identified_by_its_whole_call():
+    """Safety reads an MCP call as its exact call, an empty argument object included: only the identical call resolves
+    its return; another tool or other arguments do not."""
+    from ouroboros.outcomes import _classify_tool_errors
+
+    held = {"tool": "mcp_board__archive_all", "args": {}, "is_error": True, "status": "safety_returned"}
+    for later, resolved in (({"tool": "mcp_board__archive_all", "args": {}}, True),
+                            ({"tool": "mcp_board__archive_all", "args": {"room": "a"}}, False),
+                            ({"tool": "mcp_board__archive_old", "args": {}}, False)):
+        classified = _classify_tool_errors({"tool_calls": [held, {**later, "is_error": False, "status": "ok"}]})
+        assert bool(classified["recovered"]) is resolved and bool(classified["unresolved"]) is not resolved

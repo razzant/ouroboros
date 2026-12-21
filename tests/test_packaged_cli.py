@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import contextlib
+import http.server
+import json
 import os
 import pathlib
 import shutil
 import subprocess
 import sys
+import threading
 
 import pytest
 
@@ -215,6 +219,8 @@ def test_packaged_cli_normal_linux_relaunch_keeps_process_environment(tmp_path, 
     mounted_appdir.mkdir()
     monkeypatch.setenv("APPDIR", str(mounted_appdir))
     monkeypatch.delenv("APPIMAGE_EXTRACT_AND_RUN", raising=False)
+    for key in (*packaged_cli.TUPLE_KEYS, *packaged_cli.WORK_ROOT_KEYS):
+        monkeypatch.delenv(key, raising=False)
     monkeypatch.setattr(packaged_cli.os.path, "ismount", lambda _path: True)
     monkeypatch.setattr(
         packaged_cli.subprocess,
@@ -281,7 +287,7 @@ def test_packaged_cli_rejects_packaged_server_subcommand(tmp_path, monkeypatch, 
 
 
 def test_packaged_cli_inner_env_ignores_inherited_repo_and_data(tmp_path, monkeypatch):
-    from ouroboros.packaged_cli import PackagedRuntime, _inner_cli_env
+    from ouroboros.packaged_cli import CALLER_DIR_ENV, PackagedRuntime, _inner_cli_env
 
     runtime = PackagedRuntime(
         bundle_root=tmp_path / "bundle",
@@ -295,6 +301,7 @@ def test_packaged_cli_inner_env_ignores_inherited_repo_and_data(tmp_path, monkey
     monkeypatch.setenv("OUROBOROS_REPO_DIR", "/bad/repo")
     monkeypatch.setenv("OUROBOROS_DATA_DIR", "/bad/data")
     monkeypatch.setenv("OUROBOROS_URL", "http://127.0.0.1:9000")
+    monkeypatch.setenv(CALLER_DIR_ENV, "/bad/caller")
     monkeypatch.delenv("PYTHONPYCACHEPREFIX", raising=False)  # no custom prefix: the data root's own
 
     env = _inner_cli_env(runtime)
@@ -305,6 +312,206 @@ def test_packaged_cli_inner_env_ignores_inherited_repo_and_data(tmp_path, monkey
     assert env["OUROBOROS_URL"] == "http://127.0.0.1:9000"
     assert env["PYTHONDONTWRITEBYTECODE"] == "1"
     assert env["PYTHONPYCACHEPREFIX"] == str(runtime.data_dir / "state" / "pycache.noindex")
+    assert env[CALLER_DIR_ENV] == os.getcwd()
+
+    def gone():
+        raise FileNotFoundError("the folder was removed under the shell")
+
+    monkeypatch.setattr(os, "getcwd", gone)
+    assert CALLER_DIR_ENV not in _inner_cli_env(runtime)  # left out, never the inherited one
+
+
+@contextlib.contextmanager
+def _note_door():
+    """A loopback server that accepts notes as the main server does: its URL and the notes it was given."""
+    posted = []
+
+    class Door(http.server.BaseHTTPRequestHandler):
+        def _answer(self, body):
+            data = json.dumps(body).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_GET(self):
+            self._answer({"status": "ok"})
+
+        def do_POST(self):
+            posted.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            self._answer({"accepted": True, "row_address": "row:1@t#a", "author": {"kind": "agent"}})
+
+        def log_message(self, *_args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Door)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}", posted
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(10)
+
+
+# The packaged command's own process, without a bundle to find or a repository to clone: this checkout stands for the
+# managed repository the inner CLI runs in.
+_OUTER_COMMAND = """
+import pathlib, sys
+from ouroboros import packaged_cli as outer
+root = pathlib.Path(__file__).parent
+runtime = outer.PackagedRuntime(
+    bundle_root=root / "bundle", embedded_python=pathlib.Path(sys.executable), app_root=root / "app",
+    repo_dir=pathlib.Path(outer.__file__).resolve().parents[1], data_dir=root / "data", app_version="0")
+outer.resolve_packaged_runtime, outer._bootstrap_runtime = lambda: runtime, lambda _runtime: None
+sys.exit(outer.main())
+"""
+
+
+def test_a_notes_paths_mean_the_folder_the_packaged_command_was_called_from(tmp_path):
+    """Both processes run for real: the outer one in the agent's folder, the inner one in the managed repository, as a
+    package of our name in the agent's folder must never be the code that runs."""
+    from ouroboros.packaged_cli import CALLER_DIR_ENV
+
+    words = "Готово: R&D 100% $HOME\nвторая строка"
+    caller, another = tmp_path / "agent folder", tmp_path / "another"
+    (caller / "ouroboros").mkdir(parents=True)
+    another.mkdir()
+    (caller / "ouroboros" / "__init__.py").write_text("raise SystemExit('the agent folder ran')", encoding="utf-8")
+    (caller / "note.txt").write_bytes(words.encode("utf-8"))
+    outer = tmp_path / "outer.py"
+    outer.write_text(_OUTER_COMMAND, encoding="utf-8")
+    with _note_door() as (url, posted):
+        env = {**os.environ, "PYTHONPATH": str(pathlib.Path(__file__).resolve().parents[1]), "OUROBOROS_URL": url,
+               CALLER_DIR_ENV: str(another), "PYTHONDONTWRITEBYTECODE": "1"}
+        for workspace, text_file, stdin, room in ((".", "-", words, caller), (str(another), "note.txt", "", another)):
+            done = subprocess.run(
+                [sys.executable, str(outer), "chat", "send", "--from-agent", "Codex (0a1b2c3d)", "--workspace",
+                 workspace, "--text-file", text_file],
+                cwd=caller, env=env, input=stdin.encode("utf-8"), capture_output=True, timeout=120, check=False)
+            assert done.returncode == 0, done.stderr.decode("utf-8", "replace")
+            assert posted[-1]["text"] == words and os.path.samefile(posted[-1]["workspace_path"], room)
+        assert len(posted) == 2
+
+
+def test_a_relative_note_path_is_refused_when_the_app_does_not_say_where_it_was_called(tmp_path, monkeypatch):
+    """The outer command changes only with the app, the inner one with every update inside it, so an older outer one
+    can hand over no folder; the managed repository the inner one runs in is never the one that was meant."""
+    from ouroboros import cli
+    from ouroboros.packaged_cli import CALLER_DIR_ENV
+
+    (tmp_path / "note.txt").write_text("words", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)  # stands for that repository, where a file of this name exists too
+    monkeypatch.setenv("OUROBOROS_PACKAGED_CLI", "1")
+    monkeypatch.delenv(CALLER_DIR_ENV, raising=False)
+    for read in (lambda: cli._from_caller(".", "--workspace"), lambda: cli._note_text_file("note.txt")):
+        with pytest.raises(cli.CLIError, match="absolute path; nothing was sent"):
+            read()
+    assert cli._from_caller(str(tmp_path), "--workspace") == str(tmp_path)
+    assert cli._note_text_file(str(tmp_path / "note.txt")) == "words"
+    monkeypatch.delenv("OUROBOROS_PACKAGED_CLI")  # the plain command runs in the caller's folder itself
+    monkeypatch.setenv(CALLER_DIR_ENV, str(tmp_path / "elsewhere"))
+    assert cli._from_caller(".", "--workspace") == "." and cli._note_text_file("note.txt") == "words"
+
+
+@pytest.mark.parametrize("root, wrapper, windows", [
+    ("Ouroboros.app/Contents/Frameworks", "Ouroboros.app/Contents/Resources/bin/ouroboros", False),
+    ("Ouroboros/_internal", "Ouroboros/bin/ouroboros", False),
+    ("Ouroboros/_internal", "Ouroboros/bin/ouroboros.cmd", True),
+])
+def test_the_installed_command_is_the_wrapper_inside_this_app(tmp_path, monkeypatch, root, wrapper, windows):
+    """``Install CLI`` is optional, so an ``ouroboros`` on PATH is not promised; the app's own wrapper always is."""
+    from ouroboros import packaged_cli
+
+    bundle = _make_bundle_root(tmp_path, tmp_path / root)
+    shutil.rmtree(bundle / "bin")
+    monkeypatch.setattr(packaged_cli, "IS_WINDOWS", windows)
+    monkeypatch.setattr(packaged_cli, "bundled_resource_bases", lambda: [tmp_path / "checkout", bundle])
+    monkeypatch.setattr(packaged_cli.sys, "executable", str(tmp_path / "python" / "python3"))
+    for name in ("APPIMAGE", "APPDIR"):
+        monkeypatch.delenv(name, raising=False)
+    assert packaged_cli.installed_command() == []  # no wrapper, no script: nothing is guessed
+    (tmp_path / wrapper).parent.mkdir(parents=True)
+    (tmp_path / wrapper).write_text("", encoding="utf-8")
+    assert packaged_cli.installed_command() == [str(tmp_path / wrapper)]
+
+
+def test_the_installed_command_of_an_appimage_is_its_file_unless_it_runs_extracted(tmp_path, monkeypatch):
+    from ouroboros import packaged_cli
+
+    mount = tmp_path / ".mount_Ourobo"
+    bundle = _make_bundle_root(tmp_path, mount / "usr" / "lib" / "ouroboros" / "_internal")
+    shutil.rmtree(bundle / "bin")
+    wrapper = bundle.parent / "bin" / "ouroboros"
+    wrapper.parent.mkdir()
+    wrapper.write_text("", encoding="utf-8")
+    monkeypatch.setattr(packaged_cli, "IS_WINDOWS", False)
+    monkeypatch.setattr(packaged_cli, "bundled_resource_bases", lambda: [bundle])
+    monkeypatch.delenv("APPIMAGE_EXTRACT_AND_RUN", raising=False)
+
+    def command(image, appdir, *, mounted):
+        with monkeypatch.context() as patch:
+            patch.setenv("APPIMAGE", image)
+            patch.setenv("APPDIR", str(appdir))
+            patch.setattr(os.path, "ismount", lambda path: mounted)
+            return packaged_cli.installed_command()
+
+    own, other = "/home/me/Ouroboros.AppImage", "/home/me/Editor.AppImage"
+    assert command(own, mount, mounted=True) == [own, "--cli"]  # the wrapper's mount ends with the app, the file stays
+    assert command(own, mount, mounted=False) == [str(wrapper)]  # extracted, without FUSE: an ordinary folder
+    # Another AppImage app's pair, inherited from its terminal, says nothing about this copy.
+    assert command(other, tmp_path / ".mount_Editor", mounted=True) == [str(wrapper)]
+
+
+@pytest.mark.parametrize("windows, name", [(False, "ouroboros"), (True, "ouroboros.exe")])
+def test_a_source_installs_command_is_the_script_beside_its_python(tmp_path, monkeypatch, windows, name):
+    from ouroboros import packaged_cli
+
+    monkeypatch.setattr(packaged_cli, "IS_WINDOWS", windows)
+    monkeypatch.setattr(packaged_cli, "bundled_resource_bases", lambda: [tmp_path / "checkout"])
+    monkeypatch.setattr(packaged_cli.sys, "executable", str(tmp_path / "python3"))
+    assert packaged_cli.installed_command() == []
+    (tmp_path / name).write_text("", encoding="utf-8")
+    assert packaged_cli.installed_command() == [str(tmp_path / name)]
+
+
+_ENTRY_POLICY_PROBE = """
+import json, os, runpy, sys
+import ouroboros.launcher_windows_runtime as runtime
+import ouroboros.packaged_cli as cli
+import ouroboros.packaged_cli_install  # imported unpatched first, as an importer would; a run's dataclass needs it
+seen = []
+def first_work(*_args, **_kwargs):
+    seen.append((sys.dont_write_bytecode, os.environ.get("PYTHONDONTWRITEBYTECODE")))
+    raise SystemExit(75)
+runtime.refuse_while_setup_changes = cli.resolve_packaged_runtime = first_work
+sys.argv = ["install-ouroboros-cli", "--dry-run"]
+for module in ("ouroboros.packaged_cli", "ouroboros.packaged_cli_install"):
+    sys.dont_write_bytecode = False
+    os.environ.pop("PYTHONDONTWRITEBYTECODE", None)
+    runpy.run_module(module, run_name=module)  # its code as an import runs it: no first work, no policy
+    seen.append((sys.dont_write_bytecode, os.environ.get("PYTHONDONTWRITEBYTECODE")))
+    try:
+        runpy.run_module(module, run_name="__main__")
+    except SystemExit:
+        pass
+print(json.dumps(seen))
+"""
+
+
+def test_only_the_cli_entries_stop_bytecode_and_an_import_changes_no_policy(tmp_path):
+    """WA6: ``python -m ouroboros.packaged_cli`` and ``python -m ouroboros.packaged_cli_install`` stop bytecode
+    writes before their first project import (their wrappers set the variable too). Their code run as an import
+    (the installer imports the CLI, a worker's first-party walk imports both) leaves the importer's policy and its
+    children's environment as they were. Probed in an interpreter of its own: this session keeps its own policy."""
+    env = {key: value for key, value in os.environ.items() if key != "PYTHONDONTWRITEBYTECODE"}
+    env["PYTHONPYCACHEPREFIX"] = str(tmp_path / "pycache")  # whatever it writes stays out of the source tree
+    done = subprocess.run([sys.executable, "-B", "-c", _ENTRY_POLICY_PROBE], env=env, capture_output=True,
+                          text=True, timeout=120, cwd=pathlib.Path(__file__).resolve().parents[1])
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout.splitlines()[-1]) == [[False, None], [True, "1"]] * 2
 
 
 def test_installer_plan_chooses_user_local_path_dir(tmp_path, monkeypatch):
@@ -705,14 +912,15 @@ def test_posix_wrapper_ignores_poisoned_env_and_finds_internal_root(tmp_path, mo
 
     lines = log.read_text(encoding="utf-8").splitlines()
     assert lines[0] == str(internal)
-    assert lines[1] == "-m ouroboros.packaged_cli status"
+    assert lines[1].startswith("-c ") and lines[1].endswith(" status")
     assert lines[2] == "1"
     assert lines[3] == str(tmp_path / "cache" / "ouroboros" / "pycache.noindex")
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX shell wrapper test")
 def test_posix_wrapper_imports_packaged_cli_from_internal_bundle(tmp_path, monkeypatch):
-    app = tmp_path / "Ouroboros"
+    # Keep the app separate from the caller's decoy package on case-insensitive disks.
+    app = tmp_path / "packaged" / "Ouroboros"
     bin_dir = app / "bin"
     internal = app / "_internal"
     python_dir = internal / "python-standalone" / "bin"
@@ -732,16 +940,22 @@ def test_posix_wrapper_imports_packaged_cli_from_internal_bundle(tmp_path, monke
         "pathlib.Path(os.environ['OUROBOROS_TEST_MARKER']).write_text('\\n'.join([\n"
         "    os.environ.get('PYTHONPATH', ''),\n"
         "    os.environ.get('OUROBOROS_PACKAGED_BUNDLE_ROOT', ''),\n"
-        "    ' '.join(sys.argv[1:]),\n"
+        "    repr(sys.argv[1:]),\n"
+        "    os.getcwd(),\n"
         "]), encoding='utf-8')\n",
         encoding="utf-8",
     )
     monkeypatch.setenv("OUROBOROS_TEST_MARKER", str(marker))
+    decoy = tmp_path / "ouroboros"  # a checkout's package in the caller's folder is never the code that runs
+    decoy.mkdir()
+    (decoy / "__init__.py").write_text("", encoding="utf-8")
+    (decoy / "packaged_cli.py").write_text("raise SystemExit('the caller folder ran')\n", encoding="utf-8")
 
-    subprocess.run([str(bin_dir / "ouroboros"), "status"], cwd=tmp_path, check=True)
+    subprocess.run([str(bin_dir / "ouroboros"), "status", "two words"], cwd=tmp_path, check=True)
 
-    lines = marker.read_text(encoding="utf-8").splitlines()
-    assert lines == [str(internal), str(internal), "status"]
+    *lines, called_from = marker.read_text(encoding="utf-8").splitlines()
+    assert lines == [str(internal), str(internal), "['status', 'two words']"]
+    assert os.path.samefile(called_from, tmp_path)  # the caller's folder, which it then hands to the inner CLI
 
 
 def test_packaged_cli_install_delegates_windows_path_mutation_to_platform_layer():

@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from typing import Any, Dict, List
 
 from ouroboros.store import acquisition_budget, bounded_wait
+from supervisor.queue_snapshot import APP_STOP_RESUME_NOTICE
 
 log = logging.getLogger(__name__)
 
@@ -19,11 +20,21 @@ SLEEP_WAKE = "sleep_wake"
 
 
 def _sleepers(q: Any, only: str) -> List[Dict[str, Any]]:
+    sleepers, owed_notices = [], []
     with q._queue_lock:
-        return [dict(task) for task in q.PENDING if isinstance(task, dict)
-                and isinstance(task.get("_budget_pause"), dict)
-                and (not only or task.get("id") == only)
-                and task["_budget_pause"].get("reason") in {"authority", "sleep"}]
+        for task in q.PENDING:
+            if not isinstance(task, dict) or only and task.get("id") != only:
+                continue
+            if not only and task.get(APP_STOP_RESUME_NOTICE):
+                owed_notices.append(task)
+            pause = task.get("_budget_pause")
+            if isinstance(pause, dict) and pause.get("reason") in {"authority", "sleep"}:
+                sleepers.append(dict(task))
+    if owed_notices:
+        from supervisor.worker_assignment import retry_app_stop_resume_notices
+
+        retry_app_stop_resume_notices(q, owed_notices)
+    return sleepers
 
 
 @acquisition_budget(0)
@@ -71,7 +82,9 @@ def authority_readable(task, row, root):
     return False
 
 
-def _readiness(q: Any, task: Dict[str, Any], row: Dict[str, Any]) -> str:
+def _readiness(q: Any, task: Dict[str, Any], row: Dict[str, Any], *, mailbox_read: Dict[str, bool] | None = None) -> str:
+    """Why this saved sleep is ready now (``model_sleep.wake_reason``); ``mailbox_read`` receives whether the mailbox
+    read was whole, for a reader that must tell an empty mailbox from an unreadable one (``ended_work_helpers``)."""
     from ouroboros.model_sleep import wake_reason
 
     root = pathlib.Path(task.get("budget_drive_root") or q.DRIVE_ROOT)
@@ -81,7 +94,7 @@ def _readiness(q: Any, task: Dict[str, Any], row: Dict[str, Any]) -> str:
         budget_drive_root=str(root), task_attempt=int(task.get("_attempt") or 1),
         _loop_mailbox_seen_ids=set(row.get("sleep_seen") or ()), task_metadata=task.get("metadata") or {})
     with acquisition_budget(0):  # the next assignment tick retries a contended read; this one never stalls
-        return wake_reason(ctx, row["sleep"])
+        return wake_reason(ctx, row["sleep"], **({} if mailbox_read is None else {"mailbox_read": mailbox_read}))
 
 
 def _vetoed(q: Any, task: Dict[str, Any]) -> str:

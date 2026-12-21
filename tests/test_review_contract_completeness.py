@@ -572,3 +572,55 @@ def test_every_surface_has_a_valid_contract_digest(tmp_path, monkeypatch):
     shared.git(project, "add", "app.py")
     record = review_ledger.load_record(ctx.drive_root, run_review_change(ctx, subject="index", goal="Bump")["record_id"])
     assert record["fingerprints"]["review_contract"] == digests[1]
+
+
+def test_a_framed_body_packet_hashes_its_screen_navigation(monkeypatch):
+    from ouroboros.tools import governance_context as gov
+    from ouroboros.tools.commit_gate import commit_review_contract_fingerprint as fingerprint
+    from tests.review_pool_rosters import set_review_pool
+
+    set_review_pool(monkeypatch, shared.golden_pool())  # one packet and two retrieving seats
+    plain, framed = fingerprint(), fingerprint(packet_frames=True)
+    material = _contract_text(packet_frames=True)
+    assert len(framed) == 64 and plain != framed
+    screen = "`docs/DESIGN.md#How to build a screen`"
+    assert f"{gov.PACKET_LEFT_OUT}: {screen}." in material
+    for inline in ("", "`docs/DESIGN.md#Design bible`, ", "`docs/DESIGN.md#Design bible principles`, "):
+        assert f"Inlined above: {inline}{screen}." in material
+    core = fingerprint(layer="core", packet_frames=True)
+    native_only = gov.navigation_material("body", "retrieving")
+    for name, replacement in (("_DESIGN_SCREEN_GAP", "changed gap"), ("_screen_disclosure", lambda _path: "changed map"),
+                              ("PACKET_LEFT_OUT", "changed fit disclosure")):
+        with monkeypatch.context() as patch:
+            patch.setattr(gov, name, replacement)
+            assert fingerprint(packet_frames=True) not in ("", framed)
+            assert _contract_text(packet_frames=True) != material
+            assert fingerprint() == plain and fingerprint(layer="core", packet_frames=True) == core
+            assert gov.navigation_material("body", "retrieving", packet_frames=True) == native_only
+
+
+def test_what_each_seat_is_told_of_its_means_and_readers_is_inside_its_contract(tmp_path, monkeypatch):
+    """K14: what a packet seat is told of its means, what a retrieving seat is
+    told of a copy that stands alone, the not-text and unread file-line words, and the native seat's readers and its
+    boundary sentence are contract words: each identity holds them, and taking any of them away moves it."""
+    from ouroboros.tools import review_result as rr
+    from ouroboros.tools.commit_gate import commit_review_contract_fingerprint
+
+    _foreign_project(tmp_path, monkeypatch)  # the golden panel: a packet, a session and a native seat
+    text = "\n".join(_strings(rr.result_contract_words()))
+    for words in (rr._PACKET_MEANS, rr._READ_IN_PLACE, "A copy stands alone under its digest name",
+                  "not text: ⟨byte kind⟩, no excerpt; exact copy: ⟨copy⟩", "not UTF-8 text, no excerpt; exact copy: ⟨copy⟩",
+                  "its copy could not be read (⟨error⟩), no excerpt; exact copy: ⟨copy⟩"):
+        assert words in text, words
+    material = review_native_episode.native_material("multi_model_review", "⟨contract⟩")
+    assert {"extract_pdf_text", "read_archive", "extract_video_frames"} <= set(material) and '"not seen"' in material[0]
+    result, change = rr.result_contract_fingerprint(), commit_review_contract_fingerprint()
+    for owner in ("_PACKET_MEANS", "_READ_IN_PLACE"):
+        with monkeypatch.context() as patch:
+            patch.setattr(rr, owner, "")
+            assert rr.result_contract_fingerprint() != result, owner
+    with monkeypatch.context() as patch:
+        patch.setattr(review_native_episode, "_INSPECTION_TOOL_NAMES", tuple(
+            name for name in review_native_episode._INSPECTION_TOOL_NAMES
+            if name not in {"extract_pdf_text", "read_archive", "extract_video_frames"}))
+        assert commit_review_contract_fingerprint() != change, "the readers are inside the native contract"

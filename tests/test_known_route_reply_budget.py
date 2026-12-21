@@ -110,11 +110,13 @@ def test_unbound_helper_uses_known_window_and_its_own_accepted_density(tmp_path,
             first, _ = client.chat([{"role": "user", "content": "a" * 40_000}], MOCK_SLUG, max_tokens=65_536)
             assert ANSWER in str(first)
             density, basis = ce.resolve_main_token_density(ce.canonical_evidence_root(), episode.plan.route_fp,
-                                                           MOCK_SLUG, estimate_tokens=18_100, view_kind="helper")
+                                                           MOCK_SLUG, estimate_tokens=18_100, view_kind="helper",
+                                                           tokenizer=episode.plan.density_scope)
             assert basis == "fresh_route_usage" and density > 1.5
             # A helper observation cannot calibrate a consciousness or ordinary memory view.
             assert ce.resolve_main_token_density(ce.canonical_evidence_root(), episode.plan.route_fp,
-                                                 MOCK_SLUG, estimate_tokens=18_100, view_kind="own_wake")[1] == "cold_estimate"
+                                                 MOCK_SLUG, estimate_tokens=18_100, view_kind="own_wake",
+                                                 tokenizer=episode.plan.density_scope)[1] == "cold_estimate"
             second, _ = client.chat([{"role": "user", "content": "a" * 72_000}], MOCK_SLUG, max_tokens=65_536)
             assert ANSWER in str(second)
     assert not fetched, "helper finalization must not fetch metadata"
@@ -327,7 +329,8 @@ def _measured_density(plan):
 
     for size in (plan.max_projection.estimated_tokens * 2 ** step for step in range(10)):
         record_token_density(canonical_evidence_root(), normalize_model_identity(plan.model), prompt_chars=size * 4,
-                             prompt_tokens=size, route_fp=plan.route_fp, basis=MAIN_DENSITY_BASIS, view_kind=plan.view_kind)
+                             prompt_tokens=size, route_fp=plan.route_fp, basis=MAIN_DENSITY_BASIS, view_kind=plan.view_kind,
+                             tokenizer=plan.density_scope)
 
 
 def test_vllm_reply_alone_over_window_changes_the_next_real_request(tmp_path, monkeypatch):
@@ -424,6 +427,156 @@ def test_a_refused_raised_reply_is_resent_with_its_view_at_the_reserve(tmp_path,
     assert not passes  # memory paid nothing for the host's own raise
 
 
+@pytest.mark.parametrize("scenario", ["range", "typed", "second_refusal", "another_parameter"])
+def test_an_owners_maximum_above_what_the_route_serves_steps_down_once(tmp_path, monkeypatch, scenario):
+    """A fresh 400 rejects the output upper limit: one same-model retry before the configured backup, no input cut.
+
+    A different parameter goes straight to the backup; a second refusal takes the backup without another repair.
+    """
+    from ouroboros import llm_openai_compatible, loop_model_call
+    from ouroboros.capability_evidence import canonical_evidence_root
+    from ouroboros.config import runtime_settings
+    from ouroboros.response_limits import dispatch_target, record_response_ack
+    from tests._usage_store_testing import ledger_rows
+
+    upper = {"range": 393_216, "typed": 128_000, "second_refusal": 65_536}.get(scenario, 393_216)
+    if scenario == "range":
+        field = "max_tokens"
+        error = {"message": f"Invalid max_tokens value, the valid range of max_tokens is [1, {upper}]",
+                 "param": None, "code": "invalid_request_error"}
+    else:
+        field = "max_completion_tokens"
+        monkeypatch.setattr(llm_openai_compatible, "qwencloud_completion_tokens", lambda *_a, **_kw: True)
+        error = {"message": "",  # filled from the physical request below
+                 "param": "max_tokens" if scenario == "another_parameter" else field, "code": "invalid_value"}
+    error["type"] = "invalid_request_error"
+    primary, backup = MOCK_SLUG.split("::")[1], "mock-backup"
+    with ScriptedStubModel(final_answer=ANSWER) as server:
+        handler = server._server.RequestHandlerClass
+
+        class TypedHandler(handler):
+            def _send(self, payload, *, stream=False, status=200):
+                if status == 400:
+                    payload["error"].update({**error, "message": payload["error"]["message"]})
+                return super()._send(payload, stream=stream, status=status)
+        server._server.RequestHandlerClass = TypedHandler
+        first = _episode(tmp_path, monkeypatch, server)
+        target = dispatch_target(MOCK_SLUG, runtime_settings())
+        record_response_ack(canonical_evidence_root(), provider=target["provider"], model=MOCK_SLUG,
+                            base_url=target["base_url"], max_output_tokens=524_288)
+        _measured_density(first.plan)
+        episode = _episode(tmp_path, monkeypatch, server, chat="owner-maximum")
+        settings_file = episode.drive / "settings.json"
+        fallback = f"openai-compatible::{backup}"
+        settings_file.write_text(json.dumps({**json.loads(settings_file.read_text()), "OUROBOROS_MODEL_FALLBACKS": fallback}))
+        monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", fallback)
+        posts, complete = [], server._completion
+
+        def completion(body):
+            posts.append(body)
+            if body["model"] == primary and (body[field] > upper or scenario == "second_refusal"):
+                limit = upper if body[field] > upper else 32_768
+                raise StubHttpError(400, error["message"] or (
+                    f"{field} is too large: {body[field]}. This model supports at most {limit} completion tokens, "
+                    f"whereas you provided {body[field]}."))
+            return complete(body)
+        server._completion = completion
+        passes, apply = [], loop_model_call._apply_refusal_pass
+        monkeypatch.setattr(loop_model_call, "_apply_refusal_pass",
+                            lambda ctx, steps, *a, **kw: passes.append(steps) or apply(ctx, steps, *a, **kw))
+        reserves, reserve_attempt = {}, ua.reserve_attempt
+        def reserve(request):
+            reservation = reserve_attempt(request)
+            reserves[reservation.attempt_id] = request.max_completion_tokens
+            return reservation
+        monkeypatch.setattr(ua, "reserve_attempt", reserve)
+        text, _usage, _ = _run(episode)
+        later = _episode(tmp_path, monkeypatch, server, chat="owner-maximum-later")
+    assert ANSWER in str(text) and not passes
+    expected = [(primary, 524_288)]
+    if scenario != "another_parameter":
+        expected.append((primary, min(131_072, upper)))
+        def same_request(post):
+            # This exact transport samples one host clock per physical attempt. Compare every other wire field.
+            *messages, clock = post["messages"]
+            assert clock["role"] == "user" and clock["content"].startswith("[Host clock at this request:")
+            return {**{key: val for key, val in post.items() if key != field}, "messages": messages}
+        assert same_request(posts[0]) == same_request(posts[1])
+        facts = [row["content"] for row in _unmarked(posts[1]["messages"])
+                 if str(row.get("content")).startswith("[CONTEXT_FACTS]")]
+        assert len(facts) == 1 and "planned reply cap 524,288 (fit reserve 65,536)" in facts[0]
+    if scenario in {"second_refusal", "another_parameter"}:
+        expected.append((backup, 65_536))
+        facts = [row["content"] for row in _unmarked(posts[-1]["messages"]) if "[ATTEMPT FACTS]" in str(row)]
+        assert len(facts) == 1 and f"reply allowance {expected[-2][1]:,}" in facts[0]
+        if scenario == "second_refusal":
+            assert "reply allowance 524,288" not in facts[0]
+    assert [(post["model"], post[field]) for post in posts] == expected
+    rows = [row for row in ledger_rows(episode.drive) if row["task_id"] == episode.task["id"]]
+    assert [reserves[row["attempt_id"]] for row in rows] == [cap for _, cap in expected]
+    assert len({row["attempt_id"] for row in rows}) == len(expected)
+    assert later.plan.window_record.total.tokens == server.window_tokens
+    assert later.plan.window_record.output.tokens == 524_288
+
+
+@pytest.mark.parametrize("control", ["received", "below_reserve", "unreceived", "wallet_metadata", "forwarded_sse", "forwarded_work", "forwarded_charge", "forwarded_prior",
+                                     "forwarded_ambiguous", "forwarded_cited", "forwarded_timeout", "stale", "changed_body", "changed_recipient",
+                                     "old_round", "helper", "one_send", "timeout", "unknown", "small", "body_413", "quota"])
+def test_only_the_bound_ended_attempt_can_offer_the_reduced_reply(monkeypatch, control):
+    from contextlib import nullcontext
+    import httpx
+    from openai import APIStatusError
+    from ouroboros import llm_attempt
+    from ouroboros.request_wire_contract import physical_candidate_sha256
+    from ouroboros.transport_custody import single_physical_send
+
+    sent = {"max_tokens": 131_072 if control == "small" else 524_288, "messages": [{"role": "user", "content": "whole"}]}
+    status = {"body_413": 413, "quota": 429}.get(control, 400)
+    upper = 32_768 if control == "below_reserve" else 393_216
+    body = {"error": {"message": f"Invalid max_tokens value, the valid range of max_tokens is [1, {upper}]",
+                      "code": "invalid_request_error", "type": "invalid_request_error"}}
+    if control.startswith("forwarded_"):
+        upstream = body
+        if control == "forwarded_work":
+            upstream["choices"] = [{"delta": {"content": "partial"}}]
+        if control == "forwarded_charge":
+            upstream["usage"] = {"cost": 0.25}
+        if control == "forwarded_timeout":
+            upstream["error"]["code"] = 504
+        raw = f"data: {json.dumps(upstream)}\n\n"
+        if control == "forwarded_ambiguous":
+            raw += f"data: {json.dumps({'error': {**upstream['error'], 'message': 'another refusal'}})}\n\n"
+        if control == "forwarded_cited":
+            raw = f"previous response:\n{raw}"
+        metadata = {"provider_name": "upstream", "raw": raw}
+        if control == "forwarded_prior":
+            metadata["previous_errors"] = [{"code": 504, "message": "No answer"}]
+        body = {"error": {"code": 400, "message": "Provider returned error", "metadata": metadata}}
+    if control == "wallet_metadata":  # D14: a partial upstream bill can live outside the SDK's error payload.
+        body["openrouter_metadata"] = {"is_byok": True, "upstream_inference_cost": 0.25}
+    error = APIStatusError("provider refusal", response=httpx.Response(status, json=body,
+        request=httpx.Request("POST", "https://provider.invalid/v1/chat/completions")), body=body["error"])
+    if control == "unreceived":
+        error.response = None  # A typed status and a plausible diagnostic cannot replace a received HTTP reply.
+    error.explicit_timeout = control == "timeout"
+    if control == "unknown":
+        error.code = "model_outcome_unknown"
+    physical = SimpleNamespace(recipient="endpoint-a", round_id="old" if control == "old_round" else "now")
+    capture = error.physical_attempt_capture = SimpleNamespace(
+        state="unresolved", provider_status_code=status, provider_error_type=body["error"].get("type", "BadRequestError"),
+        attempt_id="first", max_completion_tokens=sent["max_tokens"], physical_context=physical,
+        candidate_raw_sha256=physical_candidate_sha256({**sent, "messages": []} if control == "changed_body" else sent))
+    monkeypatch.setattr(llm_attempt, "last_physical_attempt_capture",
+                        lambda: SimpleNamespace(attempt_id="other") if control == "stale" else capture)
+    monkeypatch.setattr(llm_attempt, "recipient_scope", lambda _: "endpoint-b" if control == "changed_recipient" else "endpoint-a")
+    context = None if control == "helper" else ua.PhysicalAttemptContext(
+        "owner_max", "max", "fresh_route_usage", "route-a", "now", None, 1_048_576, False, False)
+    guard = single_physical_send(lambda _reservation: None) if control == "one_send" else nullcontext()
+    with ua.bind_physical_attempt_context(context), guard:
+        retry = llm_attempt.plan_reply_reserve_retry({}, sent, error)
+    assert retry == ({**sent, "max_tokens": 131_072} if control in {"received", "forwarded_sse"} else None)
+
+
 @pytest.mark.parametrize("raised", [0, 131_072])
 def test_a_fitted_round_asks_its_measurements_raised_reply_and_otherwise_what_it_asked_before(tmp_path, monkeypatch,
                                                                                                raised):
@@ -451,14 +604,17 @@ def test_a_fitted_round_asks_its_measurements_raised_reply_and_otherwise_what_it
     assert asked == [raised or 65_536]
 
 
-@pytest.mark.parametrize(("output_source", "basis", "kind", "expected"), [
-    ("owner_ack", "fresh_route_usage", "total", 131_072),  # the plan's stated maximum on its typed total: the raise
-    ("legacy_owner_ceiling", "fresh_route_usage", "total", 65_536),  # a legacy ceiling only lowers
-    ("owner_ack", "cold_estimate", "total", 131_072),  # 1M total window leaves >850k room after COLD_START_TOKEN_DENSITY
-    ("owner_ack", "fresh_route_usage", "input", 65_536),  # an input-only window leaves the larger reply's room unknown
+@pytest.mark.parametrize(("output_source", "basis", "kind", "maximum", "expected"), [
+    ("owner_ack", "fresh_route_usage", "total", 131_072, 131_072),  # the stated maximum on its typed total: the raise
+    ("legacy_owner_ceiling", "fresh_route_usage", "total", 131_072, 65_536),  # a legacy ceiling only lowers
+    ("owner_ack", "cold_estimate", "total", 131_072, 131_072),  # 1M leaves >850k room after COLD_START_TOKEN_DENSITY
+    ("owner_ack", "fresh_route_usage", "input", 131_072, 65_536),  # input-only: the larger reply's room unknown
+    ("owner_ack", "fresh_route_usage", "total", 393_216, 393_216),  # the owner's own maximum, past the ceiling
+    ("provider_metadata", "fresh_route_usage", "total", 393_216, 131_072),  # a catalogue's stops at the ceiling
+    ("owner_ack", "fresh_route_usage", "input", 393_216, 65_536),
 ])
 def test_the_measurement_plans_a_raised_reply_only_on_the_plans_own_proof(monkeypatch, output_source, basis, kind,
-                                                                          expected):
+                                                                          maximum, expected):
     """The fit keeps the same reserve either way, so the input it admits does not change with the reply it plans."""
     from dataclasses import replace
 
@@ -470,7 +626,7 @@ def test_the_measurement_plans_a_raised_reply_only_on_the_plans_own_proof(monkey
     at = ce.utc_now_iso()
     limit = WindowLimit(1_048_576, kind, "provider_metadata", at)
     plan = replace(_plan(preferred="max", window=1_048_576), window_record=WindowRecord(
-        "route-a", **{kind: limit}, output=WindowLimit(131_072, "output", output_source, at), reserve=65_536,
+        "route-a", **{kind: limit}, output=WindowLimit(maximum, "output", output_source, at), reserve=65_536,
         declared=(limit,)))
     fit = measure_main_fit(plan, plan.messages_for("max"), None, profile="owner_max", rendered_mode="max",
                            round_id="route-a:round:1")

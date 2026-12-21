@@ -1,6 +1,7 @@
 """Every settlement writer merges against the locked current per-seat record."""
 import concurrent.futures
 import copy
+import json
 import threading
 
 import pytest
@@ -49,6 +50,20 @@ def test_stale_writer_cannot_replace_answer_or_provenance(tmp_path):
     # A genuinely new answer to the still-open seat is accepted.
     settled = ledger.settle_from_collected(tmp_path, original["record_id"], [_raw("b", "b", parts=BOTH, operation_id="b")])
     assert settled["verdict"]["aggregate"] == "PASS"
+
+
+@pytest.mark.parametrize("late_status", ["not_dispatched", "responded"])
+def test_collection_keeps_a_pending_seats_preparation_gap_unless_nothing_was_sent(tmp_path, late_status):
+    pending = _raw("a", "a", "timeout", parts=BOTH, operation_id="a", operation_state="in_flight",
+                   usage={"review_source_delivery": {"service_gap": "scratch_unavailable"}})
+    record = ledger.write_record(tmp_path, ledger.build_commit_gate_record(_facts([pending]), drive_root=tmp_path))
+    assert record["rows"][0]["service_gap"] == "scratch_unavailable"
+    late = _raw("a", "a", late_status, parts=BOTH, operation_id="a",
+                operation_state="settled" if late_status == "responded" else "not_dispatched")
+    settled = ledger.settle_from_collected(tmp_path, record["record_id"], [late])
+    [seat] = settled["rows"]
+    assert not ledger.seat_open(seat)
+    assert seat.get("service_gap") == ("scratch_unavailable" if late_status == "responded" else None)
 
 
 @pytest.mark.parametrize(("status", "role", "writer"), [
@@ -118,16 +133,58 @@ def test_late_owner_settlement_keeps_the_collected_reply_call_refs(tmp_path):
     assert [s for s in historical if s["role"] == "pending" and s["chars"] == len(note)]
 
 
-def test_additional_pending_does_not_hold_counted_pass(tmp_path):
+@pytest.mark.parametrize(("surface", "held"), [("change", "settled"), ("commit_gate", "pending")])
+def test_additional_pending_does_not_hold_counted_pass(tmp_path, surface, held):
+    """#3418 (L): an adviser still open never holds a counted verdict. A change wave's record settles with it and the
+    adviser closes later on the settled record; a commit gate's record stays open until its adviser's answer is in."""
     record = _record(tmp_path)
-    ledger.revise_record(tmp_path, record["record_id"],
-                         lambda row: {**row, "rows": [row["rows"][0], {**row["rows"][1], "additional": True}]})
+    ledger.revise_record(tmp_path, record["record_id"], lambda row: {
+        **row, "surface": surface, "rows": [row["rows"][0], {**row["rows"][1], "additional": True}]})
     settled = ledger.settle_from_collected(tmp_path, record["record_id"], [_raw("a", "a", parts=BOTH, operation_id="a")])
-    assert settled["state"] == "pending" and settled["verdict"]["aggregate"] == "PASS"
-    # The same open seat counted in a fresh record keeps the verdict pending.
+    assert settled["state"] == held and settled["verdict"]["aggregate"] == "PASS", (settled["state"], settled["verdict"])
+    assert ledger.seat_open(settled["rows"][1]) and bool(ledger.open_additional_seats(settled)) is (held == "settled")
+    closed = ledger.settle_from_collected(tmp_path, record["record_id"], [_raw("b", "b", parts=BOTH, operation_id="b")])
+    assert closed["revision"] == settled["revision"] + 1 and not ledger.open_additional_seats(closed)
+    assert closed["state"] == "settled" and closed["verdict"]["aggregate"] == "PASS"
+    # The same open seat counted in a fresh record keeps the record pending, never PASS.
     other = _record(tmp_path)
     pending = ledger.settle_from_collected(tmp_path, other["record_id"], [_raw("a", "a", parts=BOTH, operation_id="a")])
-    assert pending["verdict"]["aggregate"] != "PASS"
+    assert pending["state"] == "pending" and pending["verdict"]["aggregate"] != "PASS"
+
+
+@pytest.mark.parametrize("counted", [True, False])
+def test_a_settled_commit_gate_record_keeps_its_status_across_the_ordinary_repeat(tmp_path, counted):
+    """#5020: a commit gate's record that was written settled — its counted seats closed, an additional reviewer
+    still working — keeps that status. The gate's ordinary repeat of the same attempt, empty or carrying the
+    reviewer's late answer, leaves the state, the verdict, the quorum and the counted seats as they were: the late
+    words arrive there, and no verdict waits for the reviewer."""
+    from tests.test_review_ledger import _plan
+
+    adviser = _raw("b", "b", "in_flight", parts=BOTH, operation_id="op-b", operation_state="in_flight",
+                    late_result_pending=True)
+    raws = [_raw("a", "a", parts=BOTH, operation_id="op-a", operation_state="settled")] * counted + [adviser]
+    plans = [_plan("a", "a", parts=BOTH)] * counted + [_plan("b", "b", parts=BOTH, additional=True)]
+    facts = _facts(raws, rows=plans)
+    expected = ("PASS", "pass") if counted else ("NOT_PERFORMED", "no_counted_reviewers")
+    record = ledger.write_record(tmp_path, ledger.build_commit_gate_record(facts, drive_root=tmp_path))
+    assert record["state"] == "settled", record["state"]
+    assert (record["verdict"]["aggregate"], record["verdict"]["reason"]) == expected
+    assert record["verdict"]["quorum"]["assigned"] == int(counted) and ledger.seat_open(record["rows"][-1])
+
+    # The gate's ordinary repeat of the same attempt, with nothing new, does not reopen the record.
+    fresh = ledger.build_commit_gate_record(facts, record_id=record["record_id"], drive_root=tmp_path).to_dict()
+    again = ledger.revise_record(tmp_path, record["record_id"], lambda r: ledger.settle_pending_payload(r, fresh))
+    assert again["state"] == "settled" and (again["verdict"]["aggregate"], again["verdict"]["reason"]) == expected
+    assert again["verdict"]["quorum"]["assigned"] == int(counted) and ledger.seat_open(again["rows"][-1])
+
+    # The same repeat carrying the reviewer's late answer fills its words; the status and the verdict stay.
+    late = _raw("b", "b", parts=BOTH, operation_id="op-b", operation_state="late_settled")
+    late_facts = _facts([*raws[:-1], late], rows=plans)
+    payload = ledger.build_commit_gate_record(late_facts, record_id=record["record_id"], drive_root=tmp_path).to_dict()
+    closed = ledger.revise_record(tmp_path, record["record_id"], lambda r: ledger.settle_pending_payload(r, payload))
+    assert closed["state"] == "settled" and (closed["verdict"]["aggregate"], closed["verdict"]["reason"]) == expected
+    assert closed["rows"][-1]["status"] == "responded" and closed["rows"][-1]["answers"]
+    assert closed["verdict"]["quorum"]["assigned"] == int(counted)
 
 
 @pytest.mark.parametrize("operation", ["a", "other-producer"])
@@ -179,7 +236,7 @@ def test_a_late_execution_never_borrows_another_waves_projection(tmp_path, monke
 
     monkeypatch.setattr(cfg, "reviewer_slot_last_executions", lambda: pytest.fail("the shared projection was read"))
     record = _record(tmp_path)
-    settled = ledger.settle_from_collected(tmp_path, record["record_id"], [_raw("a", "a", parts=BOTH, operation_id="a", usage={
+    settled = ledger.settle_from_collected(tmp_path, record["record_id"], [_raw("a", "a", parts=BOTH, operation_id="a", cost_usd=None, usage={
         "delegated_route": "codex", "resolved_model": "gpt-served", "delegated_run_id": "run-a"})])
     seat = settled["rows"][0]
     assert seat["status"] == "responded" and seat["effective"]["route"] == "agent_session:codex"
@@ -330,3 +387,301 @@ def test_settled_mixed_record_updates_only_matching_open_additional_adviser(tmp_
     untouched = ledger.settle_from_collected(
         tmp_path, alone["record_id"], [_raw("a1", "m3", "responded", parts=BOTH, operation_id="op-alone")])
     assert untouched["revision"] == alone["revision"] and untouched["rows"][0]["status"] == "pending"
+
+
+@pytest.mark.parametrize("roster", ["counted", "mixed", "advisers-only"])
+def test_a_waves_settlement_merges_a_collector_that_revised_its_reservation_first(tmp_path, monkeypatch, roster):
+    """#3418 step 6: a change, result or skill wave writes its record at the reservation (revision 0). A collector (a
+    departed author's maintenance pass) may revise it just before the wave's own settlement takes the ledger lock; the
+    settlement chooses between replacing its untouched reservation and merging under that same lock, so both answers
+    stay (``review_change._write``). The merge keeps ``build_wave_record``'s counted-seat rule: an adviser still open
+    never holds counted answers (mixed settles PASS, the adviser closes later), while advisers alone hold a change record
+    pending and their aggregate is never PASS."""
+    import contextlib
+
+    from ouroboros.tools.review_change import _write
+    from tests.test_review_ledger import _plan
+
+    seats = {"counted": ("a", "b"), "mixed": ("a", "b", "x"), "advisers-only": ("x", "y")}[roster]
+    plan = {} if roster == "counted" else {"rows": [_plan(s, s, parts=BOTH, additional=s in ("x", "y")) for s in seats]}
+
+    def facts(*answered):
+        return _facts([_raw(seat, seat, parts=BOTH, operation_id=seat) if seat in answered else
+                       _raw(seat, seat, "in_flight", parts=BOTH, operation_id=seat, operation_state="in_flight",
+                            late_result_pending=True) for seat in seats], task_id="author-task", **plan)
+
+    opened = ledger.build_wave_record(facts(), surface="change", drive_root=tmp_path)
+    opened.revision = 0
+    ledger.write_record(tmp_path, opened)
+    first, second = ("x", ()) if roster == "advisers-only" else ("a", ("b",))
+    wave = ledger.build_wave_record(facts(*second), surface="change", record_id=opened.record_id, drive_root=tmp_path)
+    real, collected = ledger._ledger_lock, []
+
+    @contextlib.contextmanager
+    def collector_first(drive_root):
+        if not collected:  # another reader revises the same record just before this writer's turn at the lock
+            collected.append(None)
+            collected[0] = ledger.settle_from_collected(
+                tmp_path, opened.record_id, [_raw(first, first, parts=BOTH, operation_id=first)])
+        with real(drive_root):
+            yield
+
+    monkeypatch.setattr(ledger, "_ledger_lock", collector_first)
+    written, stored = _write(tmp_path, wave)
+    monkeypatch.setattr(ledger, "_ledger_lock", real)
+    record = ledger.load_record(tmp_path, opened.record_id)
+    statuses = {row["seat_id"]: row["status"] for row in record["rows"]}
+    assert stored and collected[0]["revision"] == 1 and written["revision"] == record["revision"] == 2, record
+    assert collected[0]["state"] == "pending", "a seat that holds the record was still open at that collection"
+    if roster == "advisers-only":
+        assert record["state"] == "pending" and record["verdict"]["aggregate"] != "PASS", (record["state"], record["verdict"])
+        assert statuses["x"] == "responded" and ledger.seat_open(next(r for r in record["rows"] if r["seat_id"] == "y"))
+        closed = ledger.settle_from_collected(tmp_path, opened.record_id, [_raw("y", "y", parts=BOTH, operation_id="y")])
+        assert closed["state"] == "settled" and closed["verdict"]["aggregate"] == "NOT_PERFORMED"
+        assert closed["verdict"]["reason"] == "no_counted_reviewers", closed["verdict"]
+        return
+    assert (statuses["a"], statuses["b"]) == ("responded", "responded"), statuses
+    assert record["state"] == "settled" and record["verdict"]["aggregate"] == "PASS", (record["state"], record["verdict"])
+    assert ledger.open_additional_seats(record) == (roster == "mixed")
+    if roster == "mixed":
+        late = ledger.settle_from_collected(tmp_path, opened.record_id, [_raw("x", "x", parts=BOTH, operation_id="x")])
+        assert late["revision"] == 3 and late["state"] == "settled" and late["verdict"]["aggregate"] == "PASS"
+        assert late["verdict"]["per_row"]["x"] == "PASS" and not ledger.open_additional_seats(late)
+
+
+def test_a_roster_an_older_body_wrote_without_per_question_answers_settles_and_keeps_its_recorded_critical(tmp_path):
+    """#3813, after-end collection of a wave an older body recorded: its rows keep no ``answers`` and no operation id,
+    the seat ``old`` already answered with a critical defect the verdict names — ``per_row`` FAIL and ``per_question``
+    FAIL, the decisions a pre-``answers`` body wrote — and three seats were still out; their late answers all pass.
+    Settling them must not read answers the rows never had (base: ``_apply_raw`` raises KeyError), and must keep both
+    recorded FAILs (base: ``reduce_verdict`` re-derives ``unanswered`` for the answerless row and drops them both —
+    Astra) without the missing answers voting or reaching a PASS. An older verdict that kept no decisions at all
+    settles with no invented voice: no FAIL, no PASS, and the recorded critical still rides the verdict."""
+    from tests.test_review_ledger import CRITICAL, _answer
+
+    defect = {**CRITICAL, "reason": "an older body kept this critical defect"}
+    old = _raw("old", "m-old", answers={"change": _answer("change", "FAIL", [defect])})
+    waiting = [_raw(seat, f"m-{seat}", "pending", parts=parts, operation_state="in_flight", late_result_pending=True)
+               for seat, parts in (("s1", ("change",)), ("s2", ("change",)), ("cpl", ("coupling",)))]
+    late = [_raw("s1", "m-s1"), _raw("s2", "m-s2"), _raw("cpl", "m-cpl", parts=("coupling",))]
+
+    def strip_the_modern_blocks(payload, verdict):
+        rows = [{key: value for key, value in row.items() if key not in {"answers", "operation_id"}} for row in payload["rows"]]
+        return {**payload, "rows": rows, "verdict": verdict}
+
+    record = ledger.write_record(tmp_path, ledger.build_wave_record(
+        _facts([old, *waiting], pending=True), surface="change", drive_root=tmp_path))
+    legacy = ledger.revise_record(tmp_path, record["record_id"], lambda payload: strip_the_modern_blocks(
+        payload, {**payload["verdict"], "aggregate": "NOT_PERFORMED",
+                  "critical_findings": [{**defect, "seat_id": "old", "part": "change"}]}))
+    assert legacy["state"] == "pending" and not any("answers" in row for row in legacy["rows"])
+    settled = ledger.settle_from_collected(tmp_path, legacy["record_id"], late)
+    rows = {row["seat_id"]: row for row in settled["rows"]}
+    assert settled["state"] == "settled"
+    assert [ledger.row_verdict(rows[seat]) for seat in ("s1", "s2", "cpl")] == ["PASS"] * 3
+    assert settled["verdict"]["per_row"]["old"] == "FAIL", settled["verdict"]["per_row"]
+    assert settled["verdict"]["per_question"]["change"] == "FAIL", settled["verdict"]["per_question"]
+    assert settled["verdict"]["per_question"]["coupling"] == "PASS"  # the late answers still count normally
+    assert settled["verdict"]["aggregate"] == "FAIL" and settled["verdict"]["reason"] == "critical_findings"
+    assert ledger.row_verdict(rows["old"]) != "PASS"
+    assert defect["reason"] in json.dumps(settled["verdict"]), "the recorded critical stays in the settled verdict"
+    assert ledger.settle_from_collected(tmp_path, legacy["record_id"], late)["revision"] == settled["revision"]
+
+    bare = ledger.revise_record(tmp_path, ledger.write_record(tmp_path, ledger.build_wave_record(
+        _facts([old, *waiting], pending=True, review_wave_id="wave-2"), surface="change", drive_root=tmp_path))["record_id"],
+        lambda payload: strip_the_modern_blocks(payload, {"aggregate": "NOT_PERFORMED",
+                                                           "critical_findings": [{**defect, "seat_id": "old", "part": "change"}]}))
+    settled_bare = ledger.settle_from_collected(tmp_path, bare["record_id"], late)
+    assert settled_bare["state"] == "settled"
+    assert settled_bare["verdict"]["aggregate"] == "NOT_PERFORMED", settled_bare["verdict"]
+    assert settled_bare["verdict"]["per_row"].get("old") not in ("PASS", "FAIL")  # no verdict from a missing answer
+    assert settled_bare["verdict"]["per_question"]["change"] == "unanswered"
+    assert defect["reason"] in json.dumps(settled_bare["verdict"]), "findings survive without decisions too"
+
+
+def test_prior_offered_continuation_keeps_another_seats_recorded_legacy_decisions(tmp_path):
+    """#3813 A5: an explicit Continue reopens a stopped seat of a record an older body wrote. Another closed seat
+    answered FAIL there before the rows carried ``answers``; its recorded ``per_row`` FAIL and the change question's
+    FAIL it fed survive the reopen (base: both re-derive as unanswered), while the successor's own fresh blanks and a
+    modern seat's ordinary answer are reduced as usual."""
+    from ouroboros import review_pause
+    from ouroboros.review_continuation import _Choice, _record_choice, successor_operation_id
+    from tests.test_review_ledger import CRITICAL, _answer
+
+    old = _raw("old", "m-old", answers={"change": _answer("change", "FAIL", [CRITICAL])})
+    stopped = _raw("s1", "m-s1", "error", operation_id="op-s1", operation_state="settled")
+    fine = _raw("s2", "m-s2", operation_id="op-s2")
+    record = ledger.write_record(tmp_path, ledger.build_wave_record(
+        _facts([old, stopped, fine]), surface="change", drive_root=tmp_path))
+    assert record["verdict"]["per_row"]["old"] == "FAIL" and record["verdict"]["per_question"]["change"] == "FAIL"
+    legacy = ledger.revise_record(tmp_path, record["record_id"], lambda payload: {**payload, "rows": [
+        {k: v for k, v in row.items() if not (row["seat_id"] == "old" and k in {"answers", "operation_id"})}
+        for row in payload["rows"]]})
+    successor = successor_operation_id(legacy["record_id"], "s1", "op-s1")
+    reopened = _record_choice(tmp_path, legacy, [_Choice(seat_id="s1", named="op-s1", entry={
+        "operation_id": successor, "supersedes": "op-s1", "surface": "change"})])
+    rows = {row["seat_id"]: row for row in reopened["rows"]}
+    assert rows["s1"]["operation_id"] == successor and ledger.seat_open(rows["s1"]) and reopened["state"] == "pending"
+    verdict = reopened["verdict"]
+    assert verdict["per_row"]["old"] == "FAIL", verdict["per_row"]
+    assert verdict["per_question"]["change"] == "FAIL", verdict["per_question"]
+    assert verdict["per_row"]["s2"] == "PASS" and verdict["per_row"]["s1"] == ledger.row_verdict(rows["s1"])
+    assert ledger.row_verdict(rows["s1"]) not in ("PASS", "FAIL")
+    stale = {"slot_id": "s1", "operation_id": "op-s1", "operation_state": "settled", "status": "responded",
+             "raw_text": "[]", "critical_findings": [{**CRITICAL, "reason": "from the superseded operation"}]}
+    hold = review_pause._settle_left_record({"drive_root": str(tmp_path), "record_id": legacy["record_id"]},
+                                           [review_pause._left_seat("change", "s1", stale, stale)], final=False)
+    assert hold["revision"] == reopened["revision"] and hold["verdict"] == reopened["verdict"]
+    answered = ledger.settle_from_collected(tmp_path, reopened["record_id"], [  # the successor answers as usual
+        _raw("s1", "m-s1", operation_id=successor)])
+    assert answered["state"] == "settled" and answered["verdict"]["per_row"]["s1"] == "PASS", answered["verdict"]
+    assert answered["verdict"]["per_row"]["old"] == "FAIL" and answered["verdict"]["per_question"]["change"] == "FAIL"
+
+
+def test_an_advisers_recorded_decision_never_stands_in_for_a_counted_seat():
+    """#3813: an older body's recorded adviser FAIL stays in ``per_row``; a counted seat nothing was sent for still
+    reduces as NOT_DISPATCHED, never as a quorum that failed."""
+    rows = [{"seat_id": "s1", "parts": ["change"], "status": "not_dispatched"},
+            {"seat_id": "x", "parts": ["change"], "status": "responded", "additional": True}]
+    verdict = ledger.reduce_verdict(rows, recorded=ledger._recorded_decisions({"per_row": {"x": "FAIL"}}, rows))
+    assert (verdict["aggregate"], verdict["reason"]) == ("NOT_DISPATCHED", "nothing_dispatched"), verdict
+    assert verdict["per_row"] == {"s1": "NOT_DISPATCHED", "x": "FAIL"}
+
+
+def test_a_rejoin_projection_never_turns_a_recorded_legacy_fail_into_a_pass(tmp_path):
+    """#3813 C1 (Astra, round 4): a rejoin rebuilds the frozen roster from raw actor records. The closed seat ``old``
+    an older body recorded FAIL carries no ``answers``, no operation id and no ``parsed_items`` — only its typed
+    critical list. Base: the rebuilt row acquires blank modern answers, ``settle_pending_payload`` merges them over the
+    recorded row before ``_recorded_decisions`` looks for legacy seats, and the wave settles PASS while
+    ``critical_findings`` still holds the blocker. The recorded decision survives, and the typed list alone answers FAIL."""
+    from tests.test_review_ledger import CRITICAL, _answer
+
+    defect = {**CRITICAL, "reason": "the recorded blocker"}
+    old = _raw("old", "m-old", answers={"change": _answer("change", "FAIL", [defect])})
+    waiting = [_raw(seat, f"m-{seat}", "pending", parts=parts, operation_state="in_flight", late_result_pending=True)
+               for seat, parts in (("s1", ("change",)), ("s2", ("change",)), ("cpl", ("coupling",)))]
+    record = ledger.write_record(tmp_path, ledger.build_wave_record(
+        _facts([old, *waiting], pending=True), surface="change", drive_root=tmp_path))
+    prior = {**record, "rows": [{k: v for k, v in row.items() if k not in {"answers", "operation_id"}}
+                                for row in record["rows"]]}
+    typed_only = {k: v for k, v in old.items() if k not in {"answers", "parsed_items"}}
+    typed_only["critical_findings"] = [defect]
+    late = [typed_only, _raw("s1", "m-s1"), _raw("s2", "m-s2"), _raw("cpl", "m-cpl", parts=("coupling",))]
+    fresh = ledger.build_wave_record(_facts(late, critical_findings=[{**defect, "seat_id": "old", "part": "change"}]),
+                                     surface="change", drive_root=tmp_path).to_dict()
+    assert ledger.row_verdict(next(r for r in fresh["rows"] if r["seat_id"] == "old")) == "FAIL"  # the typed list answers
+    settled = ledger.settle_pending_payload(prior, fresh)
+    assert settled["state"] == "settled"
+    assert settled["verdict"]["aggregate"] == "FAIL", settled["verdict"]
+    assert settled["verdict"]["per_row"]["old"] == "FAIL" and settled["verdict"]["per_question"]["change"] == "FAIL"
+    assert not any("answers" in row for row in settled["rows"] if row["seat_id"] == "old"), "the recorded row is kept"
+    blank = {**fresh, "rows": [{**r, "answers": {p: ledger._blank_answer(p, "unanswered") for p in ("change", "coupling")}}
+                               if r["seat_id"] == "old" else r for r in fresh["rows"]]}
+    again = ledger.settle_pending_payload(prior, blank)  # a projection that still lost the list cannot PASS it
+    assert again["verdict"]["aggregate"] == "FAIL" and again["verdict"]["per_row"]["old"] == "FAIL", again["verdict"]
+
+
+def _legacy_wave(tmp_path):
+    """A change wave whose seats all wait: ``old``, ``s1`` and ``s2`` on ``change``, ``cpl`` on ``coupling`` — the
+    other three alone reach quorum and coupling — and the raw ``old`` sends with neither ``answers`` nor ``parsed_items``."""
+    waiting = [_raw(seat, f"m-{seat}", "pending", parts=parts, operation_state="in_flight", late_result_pending=True)
+               for seat, parts in (("old", ("change",)), ("s1", ("change",)), ("s2", ("change",)), ("cpl", ("coupling",)))]
+    record = ledger.write_record(tmp_path, ledger.build_wave_record(_facts(waiting, pending=True), surface="change",
+                                                                    drive_root=tmp_path))
+    others = [_raw("s1", "m-s1"), _raw("s2", "m-s2"), _raw("cpl", "m-cpl", parts=("coupling",))]
+    bare = {"slot_id": "old", "model_id": "m-old", "status": "responded", "raw_text": "", "cost_usd": 0.01,
+            "parts": ["change"]}
+    return record, others, bare
+
+
+def _collect_onto_pre_answers_rows(tmp_path, record, raws):
+    """Collect ``raws`` after the pending record's rows lost their ``answers`` (an older body's stored roster)."""
+    pre_answers = {**record, "rows": [{k: v for k, v in row.items() if k != "answers"} for row in record["rows"]]}
+    ledger.revise_record(tmp_path, record["record_id"], lambda now: copy.deepcopy(pre_answers))
+    return ledger.settle_from_collected(tmp_path, record["record_id"], raws)
+
+
+def test_a_typed_critical_item_fails_its_open_pre_answers_row_and_the_wave(tmp_path):
+    """#3813 C1, round 5 (Astra): an actual typed critical item without ``parsed_items`` is the record's answer on any
+    seat. Base and round 4: collected onto an open row an older body stored without ``answers`` it was recorded
+    unanswered, and the wave PASSed through the other seats' quorum and coupling while the blocker stood."""
+    from tests.test_review_ledger import CRITICAL
+
+    record, others, bare = _legacy_wave(tmp_path)
+    typed = {**bare, "critical_findings": [CRITICAL]}
+    collected = _collect_onto_pre_answers_rows(tmp_path, record, [typed, *others])
+    verdict = collected["verdict"]
+    assert collected["state"] == "settled"
+    assert (verdict["per_row"]["old"], verdict["per_question"]["change"], verdict["aggregate"]) == ("FAIL", "FAIL", "FAIL"), verdict
+    old = next(row for row in collected["rows"] if row["seat_id"] == "old")
+    assert old["answers"]["change"]["findings"] == [CRITICAL] and old["critical_count"] == 1
+    fresh = ledger.build_wave_record(_facts([typed, *others]), surface="change", drive_root=tmp_path).to_dict()
+    projected = ledger.settle_pending_payload(record, fresh)  # the same answer through a rejoin's projection
+    assert (projected["verdict"]["per_row"]["old"], projected["verdict"]["aggregate"]) == ("FAIL", "FAIL"), projected["verdict"]
+
+
+@pytest.mark.parametrize("listed", [[], None, "the blocker", {"reason": "the blocker"}, ["the blocker"]],
+                         ids=["empty", "none", "text", "mapping", "untyped-items"])
+def test_a_record_naming_no_typed_critical_item_never_casts_a_pass_vote(tmp_path, listed):
+    """#3813 C1, round 4 (Astra): with neither ``answers`` nor ``parsed_items`` an empty, absent or malformed list is
+    no answer. Base: the key alone made it a legacy answer that PASSed, on a fresh projection and when collected onto
+    a pre-``answers`` open row. The seat is recorded unanswered and never counts among the PASS votes."""
+    record, others, bare = _legacy_wave(tmp_path)
+    malformed = {**bare, "critical_findings": listed}
+    fresh = ledger.build_wave_record(_facts([malformed, *others]), surface="change", drive_root=tmp_path).to_dict()
+    assert ledger.row_verdict(next(r for r in fresh["rows"] if r["seat_id"] == "old")) == "unanswered"
+    projected = ledger.settle_pending_payload(record, fresh)
+    collected = _collect_onto_pre_answers_rows(tmp_path, record, [malformed, *others])
+    for verdict in (projected["verdict"], collected["verdict"]):
+        assert verdict["per_row"]["old"] == "unanswered", verdict
+        assert verdict["quorum"]["parts"]["change"]["responded"] == 2, verdict  # s1 and s2 alone voted
+
+
+@pytest.mark.parametrize("listed", ["typed", "other-seat", [], None, ["the blocker"]],
+                         ids=["typed", "other-seat", "empty", "none", "untyped-items"])
+def test_after_end_replay_carries_only_a_seats_own_typed_critical_items(tmp_path, listed):
+    """#3813 C1 (Astra reread): ``_left_seat`` dropped an older body's typed ``critical_findings`` and
+    ``_settle_left_record`` read its empty words as a failed run, so the wave PASSed through the other three seats while
+    the blocker stood. Now the seat's own typed items FAIL its change answer; a blank, malformed or another seat's list
+    still casts no vote (the change part keeps s1 and s2 alone)."""
+    from ouroboros import review_pause
+    from tests.test_review_ledger import CRITICAL
+    from tests.test_review_seat_outcome import _body
+
+    record, others, bare = _legacy_wave(tmp_path)
+    coupling = json.dumps({"coupling": json.loads(_body())["coupling"]})
+    others = [{**raw, "raw_text": coupling if raw["slot_id"] == "cpl" else "[]\nNO_FINDINGS"} for raw in others]
+    items = {"typed": [CRITICAL], "other-seat": [{**CRITICAL, "seat_id": "s1"}]}.get(listed) if isinstance(
+        listed, str) else listed
+    seats = [review_pause._left_seat("change", raw["slot_id"], raw, raw)
+             for raw in ({**bare, "critical_findings": items}, *others)]
+    settled = review_pause._settle_left_record({"drive_root": str(tmp_path), "record_id": record["record_id"]}, seats,
+                                               final=False)
+    verdict, failed = settled["verdict"], listed == "typed"
+    assert settled["state"] == "settled"
+    assert (verdict["aggregate"], verdict["per_row"]["old"]) == (("FAIL", "FAIL") if failed else ("PASS", "unanswered"))
+    assert verdict["quorum"]["parts"]["change"]["responded"] == (3 if failed else 2), verdict
+    if failed:
+        from ouroboros.review_seat_outcome import room_seat_words
+
+        projected = next(row for row in seats if row["slot_id"] == "old")
+        frozen = next(row for row in settled["rows"] if row["seat_id"] == "old")
+        assert "change FAIL" in room_seat_words(projected, frozen)
+    modern = {**bare, "answers": {}, "critical_findings": [CRITICAL]}  # typed transport: the list is never re-read
+    assert "critical_findings" not in review_pause._left_seat("change", "old", modern, modern)
+
+
+def test_a_complete_paired_reply_keeps_its_real_answers_despite_a_legacy_list(tmp_path):
+    from ouroboros import review_pause
+    from tests.test_review_ledger import CRITICAL
+    from tests.test_review_seat_outcome import _body
+
+    record = _record(tmp_path)
+    raw = {"slot_id": "a", "model_id": "a", "parts": list(BOTH), "operation_id": "a",
+           "operation_state": "settled", "status": "responded", "raw_text": _body(), "critical_findings": [CRITICAL]}
+    seat = review_pause._left_seat("commit", "a", raw, raw)
+    settled = review_pause._settle_left_record({"drive_root": str(tmp_path), "record_id": record["record_id"]},
+                                               [seat], final=False)
+    assert settled["verdict"]["per_row"]["a"] == "PASS"
+    assert settled["rows"][0]["parts_answered"] == list(BOTH)
+    assert (settled["verdict"]["critical_findings"], settled["verdict"]["advisory_findings"]) == ([], [])

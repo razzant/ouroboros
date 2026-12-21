@@ -50,6 +50,11 @@
    "name": "dispatch_read",
    "text": "The task will continue automatically when it can read which tasks are stopped for spending. Its work is saved.",
    "words": null
+  },
+  {
+   "name": "safety_write",
+   "text": "The task could not save a Safety objection. Use Resume to check again. Its work is saved.",
+   "words": null
   }
  ]
 }

@@ -15,7 +15,7 @@ from ouroboros.artifacts import read_actor_source_bytes, store_actor_source_byte
 from ouroboros.outcomes import collect_trace_refs
 from ouroboros.store_import import ensure_current_store
 from ouroboros.task_results import load_task_result, write_task_result
-from tests._store_shared import read_result, result_signature
+from tests._store_shared import read_result, release_store_handles, result_signature
 
 
 def _child(tmp_path, task_id="copyback"):
@@ -523,6 +523,86 @@ def test_a_kept_late_result_list_survives_a_matching_replicas_old_copy(tmp_path)
 
     headless.copy_child_task_result(parent, {'id': tid, 'drive_root': str(stale)})
     assert read_result(parent, tid)['late_attempt_results'] == grown  # a repeated copy adds no duplicate
+
+
+def test_owner_word_copies_do_not_return_while_the_terminal_replica_is_still_readable(tmp_path):
+    from ouroboros.agent_startup_checks import task_result_authority_projection
+    from ouroboros.owner_words import FIELD, ROOM_FIELD
+    from ouroboros.subagent_work_order import compile_external_work_order, work_order_fingerprint
+    from ouroboros.task_status import load_effective_task_result
+
+    parent, child, task = _child(tmp_path)
+    tid = task["id"]
+    lineage = {"task_attempt": 1, "delegation_role": "subagent", "parent_task_id": "parent", "root_task_id": "parent"}
+    words = {FIELD: [{"source": "origin_message", "text": "Tree instruction", "task_id": "parent", "ref": "chat 1 / m1"}],
+             ROOM_FIELD: [{"source": "origin_message", "text": "Room instruction", "task_id": "other", "ref": "chat 2 / m2"}]}
+    write_task_result(parent, tid, "running", child_drive_root=str(child), objective="Check the result", **lineage, **words)
+    write_task_result(child, tid, "completed", result="from the worker", metadata={**words, "worker_fact": 1}, **lineage)
+    assert all(read_result(child, tid)["metadata"][key] == value for key, value in words.items())
+    before = load_effective_task_result(parent, tid, materialize_artifacts=False)
+    brief, fingerprint = compile_external_work_order(before), work_order_fingerprint(before)
+    assert "Tree instruction" in brief and "Room instruction" in brief
+
+    def check(row, *, room_copy=None):
+        assert row["result"] == "from the worker"
+        assert row["metadata"]["worker_fact"] in (1, 2)
+        assert FIELD not in row["metadata"]
+        if room_copy is None:
+            assert ROOM_FIELD not in row["metadata"]
+        else:
+            assert row["metadata"][ROOM_FIELD] == room_copy
+        authority = task_result_authority_projection(row)
+        assert {key: row[key] for key in words} == {key: authority[key] for key in words} == words
+        assert compile_external_work_order(row) == brief and work_order_fingerprint(row) == fingerprint
+
+    headless.copy_child_task_result(parent, task)
+    check(read_result(parent, tid))  # the durable row, independently of the effective overlay
+    check(load_effective_task_result(parent, tid, materialize_artifacts=False))
+    write_task_result(parent, tid, "completed", metadata={**words, "worker_fact": 1, "review_note": "late"})
+    check(read_result(parent, tid))
+    assert read_result(parent, tid)["metadata"]["review_note"] == "late"
+    write_task_result(child, tid, "completed", metadata={**words, "worker_fact": 2})
+    assert read_result(child, tid)["metadata"][ROOM_FIELD] == words[ROOM_FIELD]
+    headless.copy_child_task_result(parent, task)
+    check(read_result(parent, tid))
+    assert read_result(parent, tid)["metadata"]["worker_fact"] == 2
+
+    # A later distinct value is evidence. A stale replica still holds the duplicate, not this value.
+    distinct = [{**words[ROOM_FIELD][0], "attachments": [{"name": "late.txt"}]}]
+    write_task_result(parent, tid, "completed", metadata={"worker_fact": 2, ROOM_FIELD: distinct})
+    check(load_effective_task_result(parent, tid, materialize_artifacts=False), room_copy=distinct)
+    headless.copy_child_task_result(parent, task)
+    check(read_result(parent, tid), room_copy=distinct)
+    release_store_handles(child)  # Windows cannot move a directory with an open SQLite handle.
+    child.rename(tmp_path / "retained-away-from-original-location")
+    check(load_effective_task_result(parent, tid, materialize_artifacts=False), room_copy=distinct)
+
+
+def test_terminal_owner_word_selection_preserves_rejected_attempt_as_its_own_record(tmp_path):
+    from ouroboros.owner_words import FIELD, ROOM_FIELD
+    from ouroboros.task_status import load_effective_task_result
+    from tests._store_shared import seed_result
+
+    parent, child, task = _child(tmp_path)
+    tid = task["id"]
+    lineage = {"delegation_role": "subagent", "parent_task_id": "parent", "root_task_id": "parent"}
+    winning = [{"text": "words for attempt two"}]
+    room = [{"text": "current bound room"}]
+    different = [{"text": "room captured by attempt one"}]
+    write_task_result(parent, tid, "completed", result="attempt two", task_attempt=2, child_drive_root=str(child),
+                      metadata={FIELD: winning, ROOM_FIELD: room}, **lineage, **{FIELD: winning, ROOM_FIELD: room})
+    previous = seed_result(child, tid, {"status": "completed", "result": "attempt one", "task_attempt": 1,
+                                       **lineage, FIELD: [{"text": "attempt one's top-level words"}], ROOM_FIELD: different,
+                                       "metadata": {FIELD: winning, ROOM_FIELD: different}})
+
+    for _ in range(2):
+        headless.copy_child_task_result(parent, task)
+        for row in (read_result(parent, tid), load_effective_task_result(parent, tid, materialize_artifacts=False)):
+            assert (row["result"], row["task_attempt"], row[FIELD], row[ROOM_FIELD]) == ("attempt two", 2, winning, room)
+            assert FIELD not in row["metadata"] and row["metadata"][ROOM_FIELD] == different
+        [rejected] = row["late_attempt_results"]
+        assert rejected["task_attempt"] == 1
+        assert json.loads(read_actor_source_bytes(parent, tid, rejected["source_ref"])) == previous
 
 
 def test_a_kept_ending_keeps_its_own_clock_beside_its_workers_late_one(tmp_path):

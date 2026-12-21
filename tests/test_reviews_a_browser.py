@@ -153,7 +153,7 @@ def test_reviews_a_real_webkit_card_reader_and_history(direct_server_with_data, 
                     response = route.fetch()
                     route.fulfill(response=response, body=response.text() + "\nwindow.__reviewsMain = mainChat;")
 
-                page.route("**/static/app.js", expose_main)
+                page.route("**/static/app.js*", expose_main)  # the core's index names app.js by its version
                 page.goto(url, wait_until="domcontentloaded")
                 page.evaluate("theme => document.documentElement.dataset.theme = theme", theme)
                 card = page.locator(f'.chat-live-card[data-task-id="{TASK}"]')

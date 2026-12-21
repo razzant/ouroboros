@@ -798,6 +798,7 @@ def test_artifact_and_evidence_share_one_retained_allowance(tmp_path, monkeypatc
 @pytest.mark.parametrize('outcome', ['whole', 'short', 'different_folder', 'unread_product'])
 def test_declared_remote_live_files_keep_verified_bytes_and_do_not_release_unread_results(tmp_path, monkeypatch, outcome):
     from ouroboros import delegate_custody, remote_workspace
+    from ouroboros.task_source_views import read_virtual_handle_bytes
 
     def sha(body):
         return hashlib.sha256(body).hexdigest()
@@ -836,7 +837,8 @@ def test_declared_remote_live_files_keep_verified_bytes_and_do_not_release_unrea
 
     monkeypatch.setattr(returns, 'TOTAL_MAX', len(raw) + len(first) + (0 if outcome == 'short' else len(last)))
     monkeypatch.setattr(returns.ReturnBudget, '_free', lambda *_: 2048)
-    monkeypatch.setattr(delegate_custody, 'delegated_capture_dir', lambda *_: tmp_path)
+    capture = tmp_path / 'task_results' / 'artifacts' / 'task' / 'delegated_runs' / 'sample'  # its real address
+    monkeypatch.setattr(delegate_custody, 'delegated_capture_dir', lambda *_: capture)
     monkeypatch.setattr(delegate_custody, 'capture_key', lambda *_: 'sample')
     monkeypatch.setattr(delegate_custody, 'record_patch_disposed', lambda *_a, **kw: disposed.append(kw['disposition']))
     monkeypatch.setattr(remote_workspace, '_bound_host', lambda *_a, **_k: {})
@@ -863,10 +865,10 @@ def test_declared_remote_live_files_keep_verified_bytes_and_do_not_release_unrea
     assert kept['scope_paths'] == [] and kept['manifest_complete'] is True
     same = [row for row in kept['files'] if row.get('source_path') in ('a.txt', 'also-a.txt')]
     assert len(same) == 2 and same[0]['path'] == same[1]['path']
-    assert pathlib.Path(same[0]['path']).read_bytes() == first
+    assert read_virtual_handle_bytes(pathlib.Path(same[0]['path'])) == first  # kept in the task's container
     if outcome == 'short':
         assert block['status'] == 'failed' and not kept['complete'] and kept['gaps'][0]['path'] == 'b.txt'
-        assert not (tmp_path / 'remote_workspace' / 'files' / sha(raw) / 'after-2').exists()
+        assert read_virtual_handle_bytes(capture / 'remote_workspace' / 'files' / sha(raw) / 'after-2') is None
     else:
         assert block['status'] == 'remote_workspace' and kept['complete'] and not kept['gaps']
 

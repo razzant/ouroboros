@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 
 from ouroboros.test_evidence import diagnostic_directory
+from tests._shared import suite_python
 from tests.test_test_storage import REPO, _repo
 
 
@@ -70,9 +71,9 @@ def test_ctrl_c_exports_real_pytest_terminal_results(tmp_path, entry, workers, r
         pytest_args += ['-n', str(workers), '--dist', 'loadfile']
     # The ordinary CLI (`make test`) and the direct launcher; run_tests takes
     # its safe_test evidence parent from the environment, like any nested owner.
-    command = ([sys.executable, str(REPO / 'scripts/run_tests.py'), *pytest_args] if entry == 'run_tests' else
+    command = ([suite_python(), str(REPO / 'scripts/run_tests.py'), *pytest_args] if entry == 'run_tests' else
                [sys.executable, '-I', '-S', str(REPO / 'scripts/safe_test.py'), '--evidence-dir', str(evidence),
-                '--', sys.executable, '-m', 'pytest', *pytest_args])
+                '--', suite_python(), '-m', 'pytest', *pytest_args])
     container = ProcessContainer()
     with (evidence / 'launcher.log').open('wb') as out:
         proc = container.spawn(command, cwd=REPO, stdout=out, stderr=subprocess.STDOUT,

@@ -127,7 +127,7 @@ async def _effect(host, fresh, cached, silent):
     from ouroboros.loop import _append_or_merge_user_content, _measure_tool_result_batch, _resolve_loop_max_rounds
     from ouroboros.loop_tool_execution import process_tool_results
     from ouroboros.realtime_setup import rows_for_engine
-    from ouroboros.tool_call_log import TOOL_NOT_STARTED
+    from ouroboros.tool_call_log import batch_member_not_started
     from ouroboros.tools.tool_discovery import bind_resident_schemas
     from ouroboros.capability_breakage import append_change_row
     async with host._tools_lock:
@@ -181,8 +181,7 @@ async def _effect(host, fresh, cached, silent):
             unit = {"role": "assistant", "content": "", "tool_calls": fresh}
             host.messages.append(unit)
             start = len(host.messages)
-            unreached = [i for i, row in enumerate(results)
-                         if (row.get("result_meta") or {}).get("status") == TOOL_NOT_STARTED]
+            unreached = [i for i, row in enumerate(results) if batch_member_not_started(row)]
             reached = [row for i, row in enumerate(results) if i not in unreached]
             if reached:  # on current history, so the batch's image eviction and projection see what is there now
                 await joined(asyncio.to_thread(process_tool_results, reached, host.messages, host.trace,

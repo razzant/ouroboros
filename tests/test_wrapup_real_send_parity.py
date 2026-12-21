@@ -8,6 +8,7 @@ cost three tasks their final answer in one night. This module drives
 the only place where the two payloads can honestly be compared."""
 from __future__ import annotations
 
+from ouroboros.memory_view_job import canonical_view
 import copy
 import queue
 from types import SimpleNamespace
@@ -252,8 +253,8 @@ def test_every_wire_option_of_the_send_reaches_the_priced_copy():
 @pytest.mark.parametrize("api_surface", ["responses", "chat_completions"])
 @pytest.mark.parametrize("learned", [False, True])
 def test_wrapup_parity_after_learned_responses_effort_repair(monkeypatch, tmp_path, api_surface, learned):
-    import ouroboros.llm_fallback as fallback
     import ouroboros.request_wire_contract as wire
+    from ouroboros import llm_attempt
     from ouroboros.loop_llm_call import MAIN_LOOP_MAX_TOKENS
     from ouroboros.request_wire_recovery import (
         finalize_wire_response, note_wire_send_succeeded, plan_wire_retry_from_exception,
@@ -284,7 +285,7 @@ def test_wrapup_parity_after_learned_responses_effort_repair(monkeypatch, tmp_pa
     # A Responses repair must not leak onto the same model's Chat surface.
     monkeypatch.setenv("OPENAI_API_SURFACE", api_surface)
     finalized, captured = [], {}
-    real_finalize = llm_module._finalized_physical_candidate
+    real_finalize = llm_attempt._finalized_physical_candidate
 
     def finalize(*args, **kwargs):
         payload = real_finalize(*args, **kwargs)
@@ -292,7 +293,7 @@ def test_wrapup_parity_after_learned_responses_effort_repair(monkeypatch, tmp_pa
         return payload
 
     monkeypatch.setattr(llm_module, "_finalized_physical_candidate", finalize)
-    monkeypatch.setattr(fallback, "_finalized_physical_candidate", finalize)
+    monkeypatch.setattr(llm_attempt, "_finalized_physical_candidate", finalize)
 
     def execute(request, send, before_dispatch):
         captured["request"] = request
@@ -633,7 +634,7 @@ def test_pricing_view_does_not_survive_exact_budget_resume(tmp_path, monkeypatch
     import json
     import time
     from ouroboros import budget_pause as bp, capability_evidence as ce, context, context_fit as cf
-    from ouroboros import loop, memory_view as mv, owner_wait, usage_accounting as ua
+    from ouroboros import loop, owner_wait, usage_accounting as ua
     from ouroboros.artifacts import read_actor_source_bytes
     from ouroboros.loop_routes import bind_round_route
     from ouroboros.task_results import write_task_result
@@ -675,7 +676,7 @@ def test_pricing_view_does_not_survive_exact_budget_resume(tmp_path, monkeypatch
     # The narrowing stimulus whole books gave: a resident Body Map of about the same size whose parts and addresses a
     # Low frame carries, its full text one retained read away (the capture's reader: section_root, section_task_id).
     core = replace(booked(cf.ContextCore('Core', 'BIBLE', '', '', 'Identity', 'Facts', '"Assignment"',
-                                         memory_view_json=mv.snapshot_json(snapshot)),
+                                         memory_view=canonical_view(snapshot)),
                           tmp_path, headings=36, body='Whole source book. ' * 53),
                    section_root=str(tmp_path), section_task_id='budget-view')
     assert len(core.body_map) > 36_000 > 20 * len(core.body_map_parts)

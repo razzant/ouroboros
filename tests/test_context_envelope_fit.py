@@ -1,4 +1,5 @@
 """Measured framing and ordinary note shortage share the unchanged window arithmetic."""
+from ouroboros.memory_view_job import canonical_view
 import json
 import math
 from types import SimpleNamespace
@@ -17,7 +18,7 @@ def test_measured_envelope_prices_physical_pressure_without_changing_window(monk
         room['notes'][0]['text'] = 'Held note label. ' + 'n' * 8000
     snap = syn.snapshot(room_facts=room, story=[], conversations=[])
     core = cf.ContextCore('Core', 'BIBLE', '', '', 'Identity', 'Facts', '"Assignment"',
-                          memory_view_json=mv.snapshot_json(snap))
+                          memory_view=canonical_view(snap))
     monkeypatch.setattr(cf, '_route_calibration_ratio', lambda *a, **kw: ratio)
     plan = cf.build_context_fit_plan(None, core, {'id': 'envelope', '_is_direct_chat': True},
         preferred_mode='max', tool_schemas=[], route_resolver=lambda *a, **kw: (
@@ -49,8 +50,8 @@ def test_measured_envelope_prices_physical_pressure_without_changing_window(monk
     margin = window - reserve - math.ceil((estimate + measured - raw) * ratio)
     assert margin >= 0, dict(margin=margin, input=estimate, framing=measured - raw, ratio=ratio)
     assert fitted.window_tokens == window and fitted.output_reserve_tokens == reserve
-    assert fitted.core.memory_view_json == core.memory_view_json
-    assert body in json.dumps(json.loads(core.memory_view_json), ensure_ascii=False)
+    assert fitted.core.memory_view is core.memory_view
+    assert body in mv.snapshot_json(core.memory_view)
 
 
 @pytest.mark.parametrize("effort", ["", "high"])
@@ -64,7 +65,7 @@ def test_a_route_reprojection_counts_the_shown_request_as_its_round_does(monkeyp
                        'required': ['path']}}} for i in range(60)]  # small enough for a custom catalog to carry
     snap = syn.snapshot(room_facts=syn.room('1'), story=[], conversations=[])
     core = cf.ContextCore('Core', 'BIBLE', '', '', 'Identity', 'Facts', '"Assignment"',
-                          memory_view_json=mv.snapshot_json(snap))
+                          memory_view=canonical_view(snap))
     monkeypatch.setattr(cf, '_route_calibration_ratio', lambda *a, **kw: 1.0)
     plan = cf.build_context_fit_plan(None, core, {'id': 'envelope', '_is_direct_chat': True}, preferred_mode='max',
         tool_schemas=tools, reasoning_effort=effort, route_resolver=lambda *a, **kw: (
@@ -115,7 +116,7 @@ def test_program_note_history_keeps_literal_words_as_data(kind):
 
     def fit(content, opening=""):
         core = cf.ContextCore("Core", "BIBLE", "", "", "Identity", "Facts", json.dumps(content),
-                              memory_view_json=mv.snapshot_json(snap), opening_program_address=opening)
+                              memory_view=canonical_view(snap), opening_program_address=opening)
         return cf.build_context_fit_plan(None, core, {"id": "library"}, preferred_mode="max", tool_schemas=[],
             route_resolver=lambda *a, **kw: ({"provider": "fixture", "model": "fixture"},
                 SimpleNamespace(route_fp="", status="confirmed", stale=False, window_tokens=500_000)))

@@ -2,6 +2,7 @@
 finish count as read only what their work was shown whole or read (``memory_reading``), never a row after the act;
 a delegated draft covers only rows and notes its writer was shown or read, and a part only members it held; a finish
 written before the stamp keeps the positional rule. Each guard is pinned in both directions."""
+from ouroboros.memory_view_job import canonical_view
 import contextlib
 import dataclasses
 import re
@@ -9,8 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from ouroboros import (chat_chain, memory_coverage as coverage, memory_reading as reading, memory_view as mv,
-                       memory_view_conversations as conversations)
+from ouroboros import (chat_chain, memory_coverage as coverage, memory_reading as reading, memory_view_conversations as conversations)
 from ouroboros.chronicle_store import ChronicleStore
 from ouroboros.memory_floor import FORMS_VERSION
 from ouroboros.tool_call_log import _ACTIVE_CALL
@@ -51,7 +51,7 @@ def _append(root, *rows):
 def _ctx(snapshot, addressed=()):
     """A work's context after one accepted request whose projection drew ``addressed`` forms."""
     facts = {"floor": {"forms_version": FORMS_VERSION, "addressed": [list(pair) for pair in addressed]}}
-    plan = SimpleNamespace(core=SimpleNamespace(memory_view_json=mv.snapshot_json(snapshot)),
+    plan = SimpleNamespace(core=SimpleNamespace(memory_view=canonical_view(snapshot)),
                            projection=lambda _mode: SimpleNamespace(memory_facts=facts))
     return SimpleNamespace(context_fit_plan=plan, active_context_mode="max", task_metadata={})
 
@@ -104,11 +104,24 @@ def test_a_view_that_held_older_rows_as_a_range_records_only_the_rows_it_held_wh
     assert _room_shown(full, room)["spans"] == [[at[0], at[3]]]
 
 
-def test_spans_join_rows_in_sorted_order_and_a_task_row_between_ends_them():
-    """Display order never widens or empties a span, and a position that is not whole ends a run."""
-    assert reading.runs([33, 28, 29, 30, 32], [33, 28, 29, 30, 32]) == [[28, 33]]
-    assert reading.runs([10, 12, 14], [10, 14]) == [[10, 10], [14, 14]]
-    assert reading.runs([10, 14], [10, 14]) == [[10, 14]]
+def test_a_projected_view_does_not_credit_an_omitted_row_between_whole_rows(tmp_path):
+    _install(tmp_path)
+    room, said, _delivered = _thread()
+    first, omitted, last = rows = [said(20 + n, f'word {n}') for n in range(3)]
+    _append(tmp_path, *rows)
+    store = ChronicleStore(tmp_path)
+    earlier, *_ = publish_covered_page(tmp_path, store, shared.MIND, room, 'The middle word.',
+                                       {'from': _addr(omitted), 'to': _addr(omitted)})
+    assert earlier.ok
+    snap, positions = _own(tmp_path, room)
+    assert set(positions) == {_addr(first), _addr(last)}
+    ctx = _ctx(snap)
+    reading.note_view(ctx)
+    assert store.decide(earlier.record['id'], False, shared.MIND, 'Reopen that word.').ok
+    result, covers, facts, *_ = publish_covered_page(tmp_path, store, HELPER, room, 'The words I saw.',
+                                                    {'to': _addr(last)}, reader=ctx)
+    assert result.ok and covers['rows'] == [chat_chain.source_row_id(row) for row in (first, last)]
+    assert facts['left_open'][coverage.UNREAD_LEFT]['count'] == 1
 
 
 def test_the_recorder_on_a_real_context_plan_stamps_the_whole_rows_and_a_failure_counts_nothing(monkeypatch):
@@ -200,6 +213,45 @@ def test_an_exact_read_counts_only_once_an_accepted_request_carried_it_whole(tmp
     assert _room_shown(ctx, room)["read"] == [[pos[_addr(rows[0])], pos[_addr(rows[2])]]]  # consecutive: one span
 
 
+def test_a_terminal_reader_seals_only_the_rows_it_delivered_across_a_resumed_import(tmp_path, monkeypatch):
+    from ouroboros.memory_sealing import terminal_links
+    from tests.test_memory_view_readers import resume_import_behind_live_rows
+
+    first = shared.msg(_ts(1), 'Page opening.', direction='out')
+    older = _finish(2, '1', 'writer01')
+    middle = shared.msg(_ts(3), 'Between the terminal rows.', direction='out')
+    newer = _finish(4, '1', 'writer01', outcome='finished')
+    unread = shared.msg(_ts(5), 'Outside the read range.')
+    store = resume_import_behind_live_rows(tmp_path, monkeypatch, first, older, [middle, newer, unread])
+    writer = {**shared.MIND, 'task_id': 'writer01', 'focus': {**shared.MIND['focus'], 'task_id': 'writer01'}}
+    page = store.publish_page(room_id='1', text='The opening.', author=writer,
+                              covers={'rows': [chat_chain.source_row_id(first)], 'stream_span': [0, 0]})
+    assert page.ok
+    [line] = terminal_links(tmp_path, store.get(page.record['id']))
+    match = re.search(r"memory_read\(room_id='1', rows=true, from='([^']+)', to='([^']+)'\)", line)
+    assert match and match.groups() == (_addr(older), _addr(newer))
+    start, end = match.groups()
+    delivered = list(chat_chain.iter_room_rows(tmp_path, '1', from_addr=start, to_addr=end))
+    assert [pos for _address, _row, pos in delivered] == [4, 1, 2]
+    assert [pos for _address, row, pos in chat_chain.iter_room_rows(tmp_path, '1') if row['text'] == unread['text']] == [3]
+
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id='h1', current_chat_id=1)
+    text = read(ctx, deliver=False, room_id='1', rows=True, **{'from': start, 'to': end})
+    assert start in text and end in text and middle['text'] in text and unread['text'] not in text
+    want = {'to': _addr(unread)}
+    with pytest.raises(coverage.NotShown):
+        publish_covered_page(tmp_path, store, HELPER, '1', 'Not delivered yet.', want, reader=ctx)
+    reading.note_view(ctx, None, [{'role': 'tool', 'tool_call_id': 'c1', 'content': text}])
+    result, covers, facts, *_ = publish_covered_page(tmp_path, store, HELPER, '1', 'The delivered rows.', want, reader=ctx)
+    assert result.ok and set(covers['rows']) == {address['row_sha256'] for address, _row, _pos in delivered}
+    assert facts['left_open'][coverage.UNREAD_LEFT]['count'] == 1
+    assert _room_shown(ctx, '1')['read'] == [[1, 2], [4, 4]]
+    # The same writer can seal the excluded row once the tool delivers that row itself.
+    read(ctx, call_id='c2', room_id='1', rows=True, **{'from': _addr(unread), 'to': _addr(unread)})
+    result, covers, *_ = publish_covered_page(tmp_path, store, HELPER, '1', 'The remaining word.', want, reader=ctx)
+    assert result.ok and covers['count'] == 1 and covers['rows'] == [chat_chain.source_row_id(unread)]
+
+
 def test_a_row_longer_than_one_page_counts_once_its_windows_reach_its_end(tmp_path, monkeypatch):
     import ouroboros.tools.chronicle as chronicle
 
@@ -252,6 +304,141 @@ def test_a_record_longer_than_one_result_counts_once_its_windows_reach_its_end(t
     assert n > 2 and long_note in reading.record_of(ctx)["nodes"]
 
 
+def test_a_record_is_read_at_one_revision_and_its_windows_never_join_across_two(tmp_path, monkeypatch):
+    """A page of a record read before a correction and its later pages read after it are two partial reads; the
+    record remembers which revision a whole read was of, the one named or the one current then."""
+    import ouroboros.tools.chronicle as chronicle
+
+    _install(tmp_path)
+    store = ChronicleStore(tmp_path)
+    long_note = store.write_note(room_id="1", task_id="t9", text="ab" * 2200, author=shared.MIND).record["id"]
+    short = store.write_note(room_id="1", task_id="t9", text="a short note", author=shared.MIND).record["id"]
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="h1", current_chat_id=1)
+    read(ctx, call_id="s1", node_id=short)
+    assert reading.record_of(ctx)["revisions"][short] == short  # uncorrected: its own id is its revision
+    monkeypatch.setattr(chronicle, "tool_result_limit", lambda _name: 1000)
+
+    def to_the_end(call, start):
+        n = 0
+        while True:
+            n += 1
+            text = read(ctx, call_id=f"{call}{n}", node_id=long_note, start=start)
+            line = next(each for each in text.split("\n") if each.startswith("chars "))
+            if "next_start=" not in line:
+                return
+            start = int(line.split("next_start=")[1].split(" ")[0].rstrip(";"))
+
+    first = read(ctx, call_id="a1", node_id=long_note)
+    resume = int(first.split("next_start=")[1].split(" ")[0].rstrip(";").split("\n")[0])
+    fix = store.correct(long_note, "and one more fact", shared.MIND).record["id"]
+    to_the_end("b", resume)  # the rest, now of the corrected record: its first page was of the older revision
+    assert long_note not in reading.record_of(ctx)["nodes"]
+    to_the_end("c", 0)
+    record = reading.record_of(ctx)
+    assert long_note in record["nodes"] and record["revisions"][long_note] == fix
+    monkeypatch.setattr(chronicle, "tool_result_limit", lambda _name: 100_000)
+    assert store.correct(short, "corrected later", shared.MIND).ok
+    read(ctx, call_id="s2", node_id=short, revision=short)
+    assert reading.record_of(ctx)["revisions"][short] == short  # the revision the read named, not the current one
+
+
+def test_a_start_that_counts_its_older_pages_still_credits_the_accounts_and_pages_it_drew_whole():
+    story = [{"id": "account", "kind": "account"}, {"id": "whole", "kind": "page"}, {"id": "counted", "kind": "page"},
+             {"id": "lead", "kind": "part"}, {"id": "told", "kind": "page", "told_by": "account"}]
+    snapshot = SimpleNamespace(room={}, story=story)
+    gone = {"F5a": ["story"], "F5": ["counted"], "F5l": ["lead"]}
+    assert reading._drawn_records(snapshot, gone) == ["account", "whole"]
+    assert reading._drawn_records(snapshot, {}) == ["account", "whole", "counted", "lead"]
+
+
+def test_a_finished_works_gist_counts_only_for_a_request_that_carried_it_whole(tmp_path):
+    _install(tmp_path)
+    gist = "The count is done. Two crates were short."
+    _append(tmp_path, shared.msg(_ts(20), "Counted it.", direction="out", task_id="done1", root_task_id="done1"),
+            _finish(21, 1, "done1", wake_summary=gist),
+            shared.msg(_ts(22), "Still counting.", direction="out", task_id="open1", root_task_id="open1"))
+    snapshot, text = _view(tmp_path, MAIN_TASK)
+    assert f"«{gist}»" in text
+    clipped = _ctx(snapshot)  # the same view with the gist cut to its first sentence: a work's line, not its telling
+    reading.note_view(clipped, None, [{"role": "system", "content": text.replace(gist, "The count is done.")}])
+    assert reading.record_of(clipped)["gists"] == {}
+    whole = _ctx(snapshot)
+    reading.note_view(whole, None, [{"role": "system", "content": [{"type": "text", "text": text}]}])
+    credited = reading.record_of(whole)["gists"]
+    assert set(credited) == {"done1"} and isinstance(credited["done1"]["pos"], int)  # a work with no gist earns none
+
+
+def test_a_wider_form_of_the_same_capture_is_searched_for_gists_again(tmp_path, monkeypatch):
+    """A narrower route answered first and drew the finished work's gist cut; the wider route then answered on the
+    same capture with other forms and carried the gist whole: it is credited. The same forms again are not searched."""
+    _install(tmp_path)
+    gist = "The count is done. Two crates were short."
+    _append(tmp_path, shared.msg(_ts(20), "Counted it.", direction="out", task_id="done1", root_task_id="done1"),
+            _finish(21, 1, "done1", wake_summary=gist))
+    snapshot, text = _view(tmp_path, MAIN_TASK)
+    searched, real = [], reading._sent_gists
+    monkeypatch.setattr(reading, "_sent_gists", lambda *args: (searched.append(1), real(*args))[1])
+
+    def plan(*forms):
+        made = _ctx(snapshot, forms).context_fit_plan
+        made.core_sha256 = "a" * 64  # one capture, whatever form of it a route's window takes
+        return made
+
+    ctx = _ctx(snapshot)
+    ctx.context_fit_plan = plan(("F1", ("room",)))  # the narrow route's level of the same capture
+    reading.note_view(ctx, None, [{"role": "system", "content": text.replace(gist, "The count is done.")}])
+    assert reading.record_of(ctx)["gists"] == {} and len(searched) == 1
+    ctx.context_fit_plan = plan()  # the wider route returns: the same capture, its whole forms
+    reading.note_view(ctx, None, [{"role": "system", "content": text}])
+    assert set(reading.record_of(ctx)["gists"]) == {"done1"} and len(searched) == 2
+    ctx.context_fit_plan = plan()  # and its next round, the same forms: not searched again
+    reading.note_view(ctx, None, [{"role": "system", "content": text}])
+    assert len(searched) == 2
+
+
+def test_the_gist_credit_runs_once_a_captured_view_and_again_for_a_new_capture(tmp_path, monkeypatch):
+    """The guard is keyed on the plan's own identity (``core_sha256``), not on the object that happens to hold the
+    view: two rounds on one capture search once, whatever string or parsed view each round's plan carries; a new
+    capture is searched again and merges; a plan that carries no identity is credited every round."""
+    _install(tmp_path)
+    gist = "The count is done. Two crates were short."
+    _append(tmp_path, shared.msg(_ts(20), "Counted it.", direction="out", task_id="done1", root_task_id="done1"),
+            _finish(21, 1, "done1", wake_summary=gist))
+    snapshot, text = _view(tmp_path, MAIN_TASK)
+    searched, real = [], reading._sent_gists
+    monkeypatch.setattr(reading, "_sent_gists", lambda *args: (searched.append(1), real(*args))[1])
+
+    def plan(view, identity=None):
+        made = _ctx(view).context_fit_plan  # each call serializes the view anew: another string, the same capture
+        if identity is not None:
+            made.core_sha256 = identity
+        return made
+
+    ctx = _ctx(snapshot)
+    ctx.context_fit_plan = plan(snapshot, "a" * 64)
+    clipped = [{"role": "system", "content": text.replace(gist, "The count is done.")}]
+    reading.note_view(ctx, None, clipped)
+    ctx.context_fit_plan = plan(snapshot, "a" * 64)  # the next round of the same capture
+    reading.note_view(ctx, None, [{"role": "system", "content": text}])
+    assert len(searched) == 1 and reading.record_of(ctx)["gists"] == {}  # one capture: searched once, not once a round
+    # A new capture is another identity: searched again, and what it carried whole is credited.
+    _append(tmp_path, shared.msg(_ts(22), "Weighed it.", direction="out", task_id="done2", root_task_id="done2"),
+            _finish(23, 1, "done2", wake_summary="The weighing is done. One crate was heavy."))
+    later, later_text = _view(tmp_path, MAIN_TASK)
+    ctx.context_fit_plan = plan(later, "b" * 64)
+    reading.note_view(ctx, None, [{"role": "system", "content": later_text}])
+    assert len(searched) == 2 and set(reading.record_of(ctx)["gists"]) == {"done1", "done2"}
+    first = dict(reading.record_of(ctx)["gists"]["done1"])
+    reading.note_view(ctx, None, [{"role": "system", "content": later_text}])
+    assert len(searched) == 2 and reading.record_of(ctx)["gists"]["done1"] == first  # the same capture again: not again
+    # A plan that carries no identity means "credit this round", never "already noted": every round searches.
+    ctx.context_fit_plan = plan(later)
+    assert not hasattr(ctx.context_fit_plan, "core_sha256")
+    reading.note_view(ctx, None, [{"role": "system", "content": later_text}])
+    reading.note_view(ctx, None, [{"role": "system", "content": later_text}])
+    assert len(searched) == 4 and reading.record_of(ctx)["gists"]["done1"] == first  # and crediting again only merges
+
+
 def test_an_idle_request_does_no_reading_work(monkeypatch):
     record = {"pending": [], "rooms": {}, "windows": {}}
     monkeypatch.setattr(reading, "_tool_texts", lambda *a: 1 / 0)
@@ -282,8 +469,12 @@ def test_a_thread_snapshot_names_a_message_by_message_id_id_or_ts(tmp_path):
 
 
 def test_a_record_told_through_an_account_or_shown_as_a_room_count_is_not_drawn_whole():
-    story = [{"id": "whole"}, {"id": "told", "told_by": "acc1"}, {"id": "counted", "kind": "legacy", "room_id": "5"},
-             {"id": "other", "kind": "legacy", "room_id": "6"}]
+    story = [{"id": "whole"}, {"id": "told", "told_by": "acc1"},
+             {"id": "counted", "kind": "legacy", "room_id": "5", "text": "Counted with its room."},
+             {"id": "other", "kind": "legacy", "room_id": "6", "text": "A retold section with its words."},
+             # What the story's renderer prints as one pointer line is not drawn whole: a gap, a section without words.
+             {"id": "gap", "kind": "legacy", "room_id": "6", "gap": "the old cursor file is missing"},
+             {"id": "wordless", "kind": "legacy", "room_id": "6"}]
     snapshot = SimpleNamespace(room={}, story=story)
     assert reading._drawn_records(snapshot, {"F3": ["5"]}) == ["whole", "other"]
 
@@ -690,6 +881,186 @@ def test_three_hundred_stamped_folds_draw_two_lines_not_three_hundred(tmp_path):
     assert len(_room(snapshot, room)["folds"]) == 300
     assert "«Settled question 299.»: 1 words read and folded" in text and text.count("words read and folded") == 2
     assert "299 earlier folds of 299 words read and folded" in text
+
+
+def test_integrator_and_catalogue_materialize_only_needed_place_seals(tmp_path, monkeypatch):
+    from ouroboros import memory_inventory as inventory, memory_view as mv
+    from ouroboros.presence_bindings import conversation_key
+    from ouroboros.presence_runner import presence_chat_id
+    from ouroboros.projects_registry import create_project
+
+    _install(tmp_path)
+    room, said, delivered = _thread()
+    closed, noted = (str(presence_chat_id(conversation_key("github", "me", "repo.1", thread)))
+                     for thread in ("sealed", "noted"))
+    project = create_project(tmp_path, "only-running", name="Seen through running work")
+    running = str(project["chat_id"])
+    seed_result(tmp_path, "still-running", {"status": "running", "project_id": project["id"]})
+
+    def place(where, thread, minute, text, **extra):
+        return shared.msg(_ts(minute), text, chat_id=int(where), source="presence:github",
+                          transport={**BASE, "thread_id": thread, "conversation": {"name": "Fixture repo"}}, **extra)
+
+    reply = shared.msg(_ts(20), "My reply in Main.", direction="out", task_id="seals-gist", reply_attempt=0)
+    dormant = shared.msg(_ts(21), "Sealed ordinary row.", chat_id=int(closed), direction="system", type="project_notice")
+    arrival = place(closed, "sealed", 22, "Sealed Place arrival.", type="place_arrival")
+    gist = _finish(23, closed, "seals-gist", source="presence:github", wake_summary="The finish in the sealed room.",
+                   wake_summary_own=True, terminal_time={"attempt": {"task_attempt": 0}})
+    noted_row = place(noted, "noted", 24, "Sealed note-room arrival.")
+    running_row = place(running, "running", 25, "Sealed Project arrival.")
+    previous, open_word = delivered(26), said(27, "Only the quiet finish considered this.")
+    quiet = _finish(28, room, "seals-quiet", source="presence:github", wake_silent=True, quiet_effective=True)
+    _append(tmp_path, reply, dormant, arrival, gist, noted_row, running_row, previous, open_word, quiet)
+    store = ChronicleStore(tmp_path)
+    assert store.write_note(room_id=noted, task_id="seals-note", text="Keep this room in view.", author=shared.MIND).ok
+    histories = {closed: [dormant, arrival, gist], noted: [noted_row], running: [running_row], room: [previous, quiet]}
+    refs = {where: [chat_chain.source_row_id(row) for row in rows] for where, rows in histories.items()}
+    for where, hashes in refs.items():
+        positions = [pos for address, _row, pos in chat_chain.iter_room_rows(tmp_path, where) if address["row_sha256"] in hashes]
+        assert len(positions) == len(hashes)
+        assert store.publish_page(room_id=where, text="Earlier words stand here.", author=shared.MIND,
+                                  covers={"rows": hashes, "stream_span": [min(positions), max(positions)]}).ok
+    assert inventory.fill_tail(tmp_path, lambda: False)["state"] == "done"
+
+    built, address = set(), inventory._addressed_fact
+    monkeypatch.setattr(inventory, "_addressed_fact", lambda fact: built.add(fact[2]) or address(fact))
+    all_seals = set().union(*refs.values())
+    needed = all_seals - set(refs[closed][:2])
+    scoped, rendered = _view(tmp_path, MAIN_TASK)
+    assert built & all_seals == needed
+    [shown] = [word for word in scoped.room["lane1"] if word["address"] == _addr(reply)]
+    assert shown["gist"]["address"] == _addr(gist) and shown["gist"]["established"] is True
+    assert _rank(scoped, room, open_word) == 1 and open_word["text"] in rendered
+    assert _room(scoped, closed) is None and _room(scoped, noted)["notes"]
+    assert _room(scoped, running)["running_tasks"] == ["still-running"]
+
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="reader01", current_chat_id=1)
+    built.clear()
+    catalogue = _memory_read(ctx, room_id="*")  # the other consumer, through chronicle._groups
+    assert built & all_seals == needed and f"room_id='{noted}'" in catalogue
+    sealed, ordered = {}, set()
+    inventory.open_rows_by_room(tmp_path, sealed=sealed, ordered_seals=ordered)
+    assert [entry[0]["row_sha256"] for entry in sealed[closed]] == refs[closed] and closed in ordered
+
+    full = inventory.open_rows_by_room
+
+    def full_seals(*args, **kwargs):
+        kwargs.pop("sealed_rooms", None)
+        return full(*args, **kwargs)
+
+    monkeypatch.setattr(inventory, "open_rows_by_room", full_seals)
+    unfiltered, full_text = _view(tmp_path, MAIN_TASK)
+    assert mv.snapshot_json(scoped) == mv.snapshot_json(unfiltered) and rendered == full_text
+    assert _memory_read(ctx, room_id="*") == catalogue
+
+
+@pytest.mark.parametrize("where", ["main", "project"])
+@pytest.mark.parametrize("heads", [False, True], ids=["full", "heads"])
+def test_a_sealed_place_schedule_report_does_not_reopen_local_history(tmp_path, monkeypatch, where, heads):
+    """A Place report retains local joins; identical owner answers never cause a repeat reread in Main."""
+    from ouroboros import memory_inventory as inventory, memory_view as mv
+    from ouroboros import memory_sealing
+    from ouroboros.chronicle_heads import HeadPage
+    from ouroboros.chronicle_pages import FactPage
+    from ouroboros.dialogue_provenance import row_provenance
+    from ouroboros.platform_layer import kernel_file_locks_enforced
+    from ouroboros.terminal_projection import _project_row
+
+    rooms, _ = _install(tmp_path)
+    if heads and not kernel_file_locks_enforced(ChronicleStore(tmp_path).lock_path):
+        pytest.skip("two-pass capture requires enforced kernel locks")
+    chat = 1 if where == "main" else rooms["alpha"]
+    place, said, delivered = _thread()
+    bulk = [shared.msg(_ts(30), "да" if where == "main" else f"Older unrelated input {n}.",
+                       chat_id=chat, client_message_id=f"old-input-{n}") for n in range(64)]
+    old = shared.msg(_ts(31), "да", chat_id=chat, sender_label="u7")
+    if where == "project":
+        bulk.append(old)
+    owners = [shared.msg(_ts(minute), "да", chat_id=chat) for minute in (38, 39)]
+    nonowner = shared.msg(_ts(40), "да", chat_id=chat, source="presence:github",
+                          transport={**BASE, "actor": {"platform_actor_id": "u7"}})
+    repeated = [nonowner, {**nonowner, "ts": _ts(41)}, {**nonowner, "ts": _ts(42),
+                           "transport": {**BASE, "actor": {"platform_actor_id": "u8"}}},
+                {**nonowner, "ts": _ts(43), "transport": {**nonowner["transport"],
+                                                         "message": {"media_group_id": "album"}}}]
+    local_reply = shared.msg(_ts(32), "My reply with a sealed gist.", chat_id=chat, direction="out",
+                             task_id="local-tell", root_task_id="local-tell", reply_attempt=0)
+    known, unknown = said(33, "This was read."), said(34, "This was not read.")
+    outward = {**delivered(35), "task_id": "cross-room-finish", "root_task_id": "cross-room-finish"}
+    _append(tmp_path, *bulk, local_reply, known, unknown, outward)
+    position = next(pos for address, _row, pos in chat_chain.iter_room_rows(tmp_path, place)
+                    if chat_chain.format_address(address) == _addr(known))
+    finish = _finish(36, chat, "cross-room-finish", _mark(place, [position, position]))
+    gist = _finish(37, chat, "local-tell", wake_summary="My conclusion from this work.", wake_summary_own=True,
+                   terminal_time={"attempt": {"task_attempt": 0}})
+    scheduled = {"task_id": "local-schedule", "root_task_id": "local-schedule", "delegation_role": "root",
+                 "status": "completed", "result": "A private scheduled report.", "wake_silent": True,
+                 "metadata": {"presence": {"binding_id": "1" * 32, "event": BASE},
+                              "schedule_occurrence": {"schedule_id": "weekly", "token": "slot"}},
+                 "task_contract": {"capability_ceiling": {"skill_name": "fixture-place"}}}
+    report = {**_project_row("local-schedule", scheduled, {}, {"chat_id": chat}), "ts": _ts(44)}
+    assert report["schedule_report_only"] is True and row_provenance(report) == "place"
+    _append(tmp_path, finish, gist, *owners, *(repeated if where == "project" else ()), report)
+    positions = {address["row_sha256"]: pos for address, _row, pos in chat_chain.iter_room_rows(tmp_path, str(chat))}
+    refs = [chat_chain.source_row_id(row) for row in (*bulk, finish, gist, report)]
+    covered = [positions[ref] for ref in refs]
+    assert ChronicleStore(tmp_path).publish_page(room_id=str(chat), text="Older conversation stored here.",
+                author=shared.MIND, covers={"rows": refs, "stream_span": [min(covered), max(covered)]}).ok
+    assert inventory.fill_tail(tmp_path, lambda: False)["state"] == "done"
+
+    revisited, revisited_heads, hydrated = set(), set(), set()
+    full_at, heads_at = FactPage.at_positions, HeadPage.heads_at
+    read_whole = memory_sealing.read_whole
+    monkeypatch.setattr(FactPage, "at_positions", lambda page, wanted: revisited.update(wanted) or full_at(page, wanted))
+    monkeypatch.setattr(HeadPage, "heads_at", lambda page, wanted: revisited_heads.update(wanted) or heads_at(page, wanted))
+    monkeypatch.setattr(memory_sealing, "read_whole",
+                        lambda store, source, wanted: hydrated.update(wanted) or read_whole(store, source, wanted))
+    task = {"id": "other-room", "type": "task", "chat_id": rooms["beta"]}
+
+    def view(*, heads):
+        snapshot = mv.capture_memory_view(tmp_path, task, mv.view_spec_for_task(task, tmp_path), heads=heads)
+        return snapshot, mv.render_room(snapshot)
+
+    scoped, rendered = view(heads=heads)
+    expected = {positions[chat_chain.source_row_id(finish)]}
+    if where == "project":
+        expected.add(positions[chat_chain.source_row_id(old)])
+    assert (revisited_heads if heads else revisited) & set(covered) == expected
+    assert not (revisited if heads else revisited_heads)
+    if heads:
+        ordinary_repeat = expected - {positions[chat_chain.source_row_id(finish)]}  # terminal stays whole in the page
+        assert hydrated and hydrated & set(covered) == ordinary_repeat
+    else:
+        assert not hydrated
+    assert [_rank(scoped, place, row) for row in (known, unknown)] == [1, 2]
+    words = {word["address"]: word for word in _room(scoped, str(chat))["words"]}
+    assert words[_addr(local_reply)]["gist"]["address"] == _addr(gist)
+    assert words[_addr(local_reply)]["gist"]["established"] is True
+    for owner in owners:
+        word = words[_addr(owner)]
+        assert word["owner_side"] is True and "again" not in word and word["line"] == f"{word['head']} да"
+    if where == "project":
+        assert all(words[_addr(row)]["again"] == _addr(old) for row in repeated[:2])
+        assert all("again" not in words[_addr(row)] for row in repeated[2:])  # another speaker, or new body facts
+
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="reader01", current_chat_id=1)
+    catalogue = _memory_read(ctx, room_id="*")
+    owed = _memory_read(ctx, room_id="conversations")
+    readback = _memory_read(ctx, room_id=str(chat), rows=True, **{"from": _addr(bulk[0]), "to": _addr(bulk[0])})
+    assert bulk[0]["text"] in readback
+    full = inventory.open_rows_by_room
+
+    def full_seals(*args, **kwargs):
+        kwargs.pop("sealed_rooms", None)
+        return full(*args, **kwargs)
+
+    monkeypatch.setattr(inventory, "open_rows_by_room", full_seals)
+    revisited.clear()
+    unfiltered, full_text = view(heads=False)
+    assert positions[refs[0]] in revisited  # the unfiltered control does read the old ordinary seals again
+    assert mv.snapshot_json(scoped) == mv.snapshot_json(unfiltered) and rendered == full_text
+    assert _memory_read(ctx, room_id="*") == catalogue
+    assert _memory_read(ctx, room_id="conversations") == owed
 
 
 def test_the_join_of_sealed_replies_stays_flat_as_sealed_rows_grow(tmp_path, monkeypatch):
@@ -1123,3 +1494,29 @@ def test_helper_drafts_awaiting_my_decision_are_counted_with_their_rooms_and_dat
     assert facts["count"] == 3 and facts["in_rooms"] == 1 and facts["oldest"] != "unknown" and facts["rooms"] == [[room, 3]]
     assert "members=true" in waiting_text({"drafts": facts})
     assert "drafts" not in measure([], {}, ())
+
+
+def test_works_that_share_one_summary_are_credited_only_when_the_request_holds_a_gist_for_each(tmp_path):
+    """Two finished works, in two conversations, whose summaries are the same words. A request that carries the
+    gist of one and the other as its bare line does not credit both by that one text; which of them it was the
+    text cannot say, so neither is credited. A request that carries a gist for each credits both."""
+    rooms, _rows = _install(tmp_path)
+    alpha, gist = rooms["alpha"], "Done."
+    _append(tmp_path, shared.msg(_ts(20), "Counted it.", direction="out", task_id="done1", root_task_id="done1"),
+            _finish(21, 1, "done1", wake_summary=gist),
+            shared.msg(_ts(22), "Weighed it.", chat_id=alpha, direction="out", task_id="done2", root_task_id="done2"),
+            _finish(23, alpha, "done2", wake_summary=gist),
+            shared.msg(_ts(24), "Packed it.", direction="out", task_id="done3", root_task_id="done3"),
+            _finish(25, 1, "done3", wake_summary="Packed. Nothing was short."))
+    snapshot, text = _view(tmp_path, MAIN_TASK)
+    far = next(task for group in snapshot.conversations for room in group["rooms"] for task in room["tasks"]
+               if task.get("task") == "done2")
+    assert text.count(f"«{gist}»") == 2 and far["line"] in text and gist not in far["line_without_gist"]
+    both = _ctx(snapshot)
+    reading.note_view(both, None, [{"role": "system", "content": text}])
+    assert set(reading.record_of(both)["gists"]) == {"done1", "done2", "done3"}  # a gist for each: each credited
+    one = _ctx(snapshot)  # the far work as its bare line, as a form that leaves its telling out draws it
+    bare = text.replace(far["line"], far["line_without_gist"])
+    assert bare.count(f"«{gist}»") == 1
+    reading.note_view(one, None, [{"role": "system", "content": bare}])
+    assert set(reading.record_of(one)["gists"]) == {"done3"}  # one copy for two works: neither; the other work stands

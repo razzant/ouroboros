@@ -1,4 +1,5 @@
 """First-send room and a running call's measured window recovery."""
+from ouroboros.memory_view_job import canonical_view
 from dataclasses import replace
 import json
 import math
@@ -168,7 +169,7 @@ def test_running_voice_wall_lowers_the_body_map_before_going_below_tellings(host
     memory = snapshot(story=story, room_facts=room(lane1=[owner]))
     real = host.plan.core
     assert real.body_map_parts and real.section_root and real.section_task_id  # the Map can step to its parts here
-    core = replace(real, memory_view_json=mv.snapshot_json(memory),
+    core = replace(real, memory_view=canonical_view(memory),
                    body_map=real.body_map + '\n\n' + 'chapter opening words ' * 21_000)
     whole = host.plan.projection('max')
     books = {m: cf._governance_blocks(None, core, mode=m) for m in ('max', 'low')}
@@ -231,7 +232,7 @@ def test_a_running_call_in_the_owners_low_takes_the_body_map_before_memory_goes_
     leaves the Map whole; one they cannot pay takes the Map's parts first, and only what is still owed takes memory
     below a telling (BIBLE P1). Here the window holds my tellings beside the whole Map either way: it is the wall's
     return room that would take memory below one."""
-    from ouroboros import context_fit as cf, memory_floor as mf, memory_view as mv
+    from ouroboros import context_fit as cf, memory_floor as mf
     from ouroboros.llm_attempt import main_context_fit_refusal
     from ouroboros.memory_forms import stage_of
     from tests._memory_view_synthetic import pages, room, said, snapshot
@@ -240,7 +241,7 @@ def test_a_running_call_in_the_owners_low_takes_the_body_map_before_memory_goes_
     words = said(1, 'human', 'Keep the route and all my words exactly.', owner_side=True, immune=True)
     story = [*({**page, 'lead_rule': True} for page in pages(7, 20_000)), pages(8, 12_000)[7]]  # seven tellings, one page without
     memory = snapshot(story=story, room_facts=room(lane1=[words]))
-    core = replace(host.plan.core, memory_view_json=mv.snapshot_json(memory))
+    core = replace(host.plan.core, memory_view=canonical_view(memory))
     assert core.body_map_parts and core.section_root and core.section_task_id  # the Map can step to its parts here
     books = {m: cf._governance_blocks(None, core, mode=m) for m in ('max', 'low')}
     view, _ = cf._view_projections(core, books, host.plan.user_content_json, preferred='low', tool_schemas=host.schemas,
@@ -279,7 +280,6 @@ def test_a_running_nano_trial_prices_its_own_reserve_not_lows_reply(host_world, 
     """
     from ouroboros import context_fit as cf
     from ouroboros import memory_floor as mf
-    from ouroboros import memory_view as mv
     from ouroboros.context_budget import RECLAIM_LOW_WATER_DIVISOR
     from ouroboros.llm_attempt import main_context_fit_refusal
     from tests._memory_view_synthetic import pages, room, said, snapshot
@@ -302,7 +302,7 @@ def test_a_running_nano_trial_prices_its_own_reserve_not_lows_reply(host_world, 
     assert host._schemas_mode == 'low'
     owner = said(1, 'human', 'Keep my words exactly.', owner_side=True, immune=True)
     memory = snapshot(story=pages(20, 2_000), room_facts=room(lane1=[owner]))
-    core = replace(host.plan.core, memory_view_json=mv.snapshot_json(memory))
+    core = replace(host.plan.core, memory_view=canonical_view(memory))
     books = {m: cf._governance_blocks(None, core, mode=m) for m in ('max', 'low')}
     view, _ = cf._view_projections(core, books, host.plan.user_content_json, preferred='low', tool_schemas=host.schemas,
         window_tokens=0, known_window=False, output_reserve=65_536, ratio=1)
@@ -480,7 +480,8 @@ def test_nano_wire_reply_pricing_converges_across_digit_and_density_boundaries(h
     # Real local density witness valid for canonical and raw4 (raw4/2), dropping out at raw5: two fixed points
     # (8,192 refused at raw4 vs 5-digit reply fitting at raw5); top-down pricing picks the larger safe one.
     ce.record_token_density(host.ctx.drive_root, host.plan.model, prompt_chars=2 * raw4, prompt_tokens=raw4,
-        route_fp=host.plan.route_fp, basis=ce.MAIN_DENSITY_BASIS, view_kind=host.plan.view_kind)
+        route_fp=host.plan.route_fp, basis=ce.MAIN_DENSITY_BASIS, view_kind=host.plan.view_kind,
+        tokenizer=host.plan.density_scope)
     reply, allowed, raw = check(raw5 + 28_000)
     assert raw == raw5 and reply == allowed > 10_000
 

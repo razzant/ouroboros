@@ -1,4 +1,4 @@
-"""Pinned Betterleaks v1.8.1 contract; CI requires it, local runs may skip."""
+"""Pinned Betterleaks v1.10.1 contract; CI requires it, local runs may skip."""
 
 from __future__ import annotations
 
@@ -39,8 +39,8 @@ _CONTEXT_FIXTURES = {
         "5bc0608c1fbb3d011d8226b72a914421ea93996800c2797b72c2f8c7c3101c5e",
     ),
 }
-_EXPECTED_RULESET_BYTES = 287882
-_EXPECTED_RULESET_SHA256 = "7c34b6ee2980139a97156b9b7e818813c8c13b7bc3d15b11704115f1f7d5027a"
+_EXPECTED_RULESET_BYTES = 337338
+_EXPECTED_RULESET_SHA256 = "289192084924f2db7dd69119c29d0fc1acde28037a472415540f46a137509f23"
 
 
 def _binary() -> pathlib.Path:
@@ -60,14 +60,14 @@ def _binary() -> pathlib.Path:
     candidates = [
         pathlib.Path(configured).expanduser() if configured else None,
         pathlib.Path(managed_state.binary_path) if managed_state is not None and managed_state.ready else None,
-        pathlib.Path.home() / ".claudexor" / "cache" / "betterleaks" / "v1.8.1" / "betterleaks",
+        pathlib.Path.home() / ".claudexor" / "cache" / "betterleaks" / "v1.10.1" / "betterleaks",
     ]
     for candidate in candidates:
         if candidate is not None and candidate.is_file():
             return candidate.resolve()
     if os.environ.get("OUROBOROS_BETTERLEAKS_REQUIRE_REAL") == "1":
-        pytest.fail("required Betterleaks v1.8.1 binary is not provisioned", pytrace=False)
-    pytest.skip("pinned Betterleaks v1.8.1 binary is not provisioned")
+        pytest.fail("required Betterleaks v1.10.1 binary is not provisioned", pytrace=False)
+    pytest.skip("pinned Betterleaks v1.10.1 binary is not provisioned")
 
 
 def _executable(binary: pathlib.Path) -> ScannerExecutable:
@@ -100,7 +100,7 @@ def test_safe_contract_probe_matches_fresh_full_scan(tmp_path):
 
     assert probed.status == "ready"
     assert scanned.status == "clean"
-    assert probed.version == scanned.version == "1.8.1"
+    assert probed.version == scanned.version == "1.10.1"
     assert probed.ruleset_sha256 == scanned.ruleset_sha256
     assert probed.scan_contract_sha256 == scanned.scan_contract_sha256
 
@@ -126,7 +126,7 @@ def test_pinned_engine_version_ruleset_and_contextual_fixture_multiset(tmp_path)
         check=False,
     )
     assert version.returncode == 0
-    assert version.stdout.decode("utf-8").strip() == "1.8.1"
+    assert version.stdout.decode("utf-8").strip() == "1.10.1"
 
     config_path = tmp_path / "host-config.toml"
     config_path.write_bytes(scanner._HOST_CONFIG_BYTES)
@@ -151,6 +151,9 @@ def test_pinned_engine_version_ruleset_and_contextual_fixture_multiset(tmp_path)
     assert shown.returncode == 0
     assert len(shown.stdout) == _EXPECTED_RULESET_BYTES
     assert hashlib.sha256(shown.stdout).hexdigest() == _EXPECTED_RULESET_SHA256
+    # The resolved policy keeps the prior path prefilter and the default rules.
+    assert scanner._PRIOR_PATH_PREFILTER.rstrip(b"\n") in shown.stdout
+    assert rb"bun\.lock" not in shown.stdout
 
     files = {}
     for physical_name, (logical_name, expected_digest) in _CONTEXT_FIXTURES.items():

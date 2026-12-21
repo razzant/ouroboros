@@ -13,7 +13,7 @@ import pathlib
 import queue
 
 from dataclasses import dataclass
-from typing import Any, Dict, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple
 from ouroboros import budget_pause
 from ouroboros import task_pacing
 from ouroboros.context_timing import measured_sections, section_spans, timed
@@ -24,13 +24,8 @@ from ouroboros.context_fit import messages_carry_native_images
 from ouroboros.usage_accounting import BillingAuthorityUnavailable, BudgetExceeded, ControlAuthorityUnavailable
 from ouroboros.utils import json_dumps_utf8
 
-
-from typing import TYPE_CHECKING
-
 if TYPE_CHECKING:  # annotation-only names; lazy under future annotations, never imported at runtime
     from ouroboros.loop_delivery import DeliveryCandidate
-
-if TYPE_CHECKING:  # annotation-only names; lazy under future annotations, never imported at runtime
     from ouroboros.loop_round_limits import _RoundLimitContext
 
 
@@ -59,13 +54,23 @@ def _server_web_allowed_by_task(ctx: Any) -> bool:
 
 
 def _next_round_pays(ctx: Any) -> bool:
-    """A reached global limit stops this loop only when its next round needs paid admission
-    (``usage_accounting.paid_admission`` on the round's route); a $0 subscription or local round
-    continues, and every send still meets its reservation, which refuses a paid one."""
-    from ouroboros.provider_models import provider_for_model
-    from ouroboros.usage_accounting import paid_admission
+    """Whether the reached global limit stops this loop: owner 2A's one question (``usage_admission``) for the next
+    round's own route, tier and server search against the LIVE limit on the task's payer root, so a limit raised
+    mid-task lets it go on, read on the worker's thread; its every send still meets its reservation. A ledger it
+    cannot read is no spent budget: the round goes on and that reservation decides."""
+    from ouroboros.usage_admission import needs_paid_admission
+    from ouroboros.usage_ledger import UsageAccountingError
 
-    return paid_admission(provider_for_model(ctx.active_model, use_local=bool(ctx.active_use_local)), None)
+    tool_ctx = getattr(getattr(ctx, "tools", None), "_ctx", None)
+    route = (str(ctx.active_model or ""), bool(ctx.active_use_local),
+             str(task_pacing.wrapup_model_options(ctx).get("processing_preference") or ""),
+             bool(getattr(ctx, "tool_schemas", None)) and _server_web_allowed_by_task(tool_ctx))
+    root = getattr(tool_ctx, "budget_drive_root", None) or getattr(ctx, "drive_root", None)
+    try:
+        return needs_paid_admission(route, root=root)
+    except UsageAccountingError:
+        log.warning("The total budget could not be read; the next round meets its reservation", exc_info=True)
+        return False
 
 
 def _strict_tree_settled_usd(tree_info: Any, ctx: Any, tool_ctx: Any) -> float:
@@ -107,12 +112,11 @@ def _check_budget_limits(
 
     if budget_remaining_usd is not None and budget_remaining_usd <= 0 and _next_round_pays(ctx):
         from ouroboros.consciousness_hold import own_clock_spending_stop
-        from ouroboros.host_notice import STEPS, fields
+        from ouroboros.host_notice import STEPS, fields, fixed_source
 
         tool_ctx = getattr(getattr(ctx, "tools", None), "_ctx", None)
         own_stop = own_clock_spending_stop(tool_ctx, budget_pause.RAIL_GLOBAL_EXHAUSTED, "global")
-        phrase = ("Background consciousness wake-up stopped when the total budget was spent; unseen observations were kept for the next wake."
-                  if own_stop else "The total budget is spent, so this task stopped before its next paid call.")
+        phrase = fixed_source("budget_exhausted", 2 if own_stop else 1)
         finish_reason = f"{phrase} {STEPS['raise_total_budget']}"
         accumulated_usage["execution_status"] = "cancelled" if own_stop else "failed"
         accumulated_usage["reason_code"] = "budget_exhausted"
@@ -689,9 +693,11 @@ def _handle_authority_unavailable(
     infrastructure interruption keeps the saved work, with no root fence, budget advice
     or paid wrap-up, and never promises that waiting fixes it.
     """
+    from ouroboros.pause_notices import authority_code, authority_interruption_notice
+
     billing = isinstance(exc, BillingAuthorityUnavailable)
     subject = "billing authority" if billing else "dispatch-fence authority"
-    code = f"billing_authority_{exc.kind}" if billing else "control_authority_unreadable"
+    code = f"billing_authority_{exc.kind}" if billing else authority_code(exc.cause)  # a Safety record's own
     if episode is not None:
         _end_episode_budget(episode, ctx.drive_logs, ctx.task_id,
                             limit_ctx.active_model if limit_ctx is not None else "", detail=code)
@@ -704,19 +710,13 @@ def _handle_authority_unavailable(
             scope="task", reason_text=str(exc), cause=exc.cause)
     fact = {"kind": exc.kind, "cause": exc.cause, "root_task_id": getattr(exc, "root_task_id", ""), "detail": str(exc),
             "exact_pause_unavailable": str(usage.get("exact_pause_unavailable") or "")}
+    if save_failure := usage.pop("pause_save_failure", None):
+        fact["pause_save_failure"] = save_failure
     usage.update(execution_status="infra_failed", reason_code=code, billing_authority=fact)
     ctx.llm_trace["billing_authority"] = fact
-    phrase = ("No new paid call was admitted because this task's billing lineage is missing or not its own; this "
-              "is not a budget limit, neither waiting nor a budget change repairs it, and saved work stays retained."
-              if exc.kind == "refused" else
-              f"No new paid call was admitted because this task's {subject} could not be read and its exact pause "
-              "could not be saved; this is not a budget limit, saved work stays retained, and nothing unsaved is "
-              "promised back.")
-    raw = str(exc) if exc.kind == "refused" else f"{exc}; pause: {fact['exact_pause_unavailable'] or 'no actor context'}"
-    message = f"{phrase} ({raw})"  # the record keeps the raw cause; the row says the phrase with it behind Details
-    from ouroboros.host_notice import fields
-
-    usage["host_notice_row"] = {"text": phrase, "record": message, **fields(code, details=raw)}
+    notice = authority_interruption_notice(fact, subject=subject, code=code)
+    usage["host_notice_row"] = notice
+    message = notice["record"]
     if limit_ctx is None:
         _loop()._finalize_task_services(ctx)
         return message, usage, ctx.llm_trace
@@ -731,8 +731,8 @@ def _cleanup_loop_resources(
     ctx: _LoopExitContext,
 ) -> None:
     """Release attempt-scoped executors, services, and delegated runs."""
-    if ctx.trace_ctx is not None:
-        ctx.trace_ctx._execution_trace = ctx.previous_execution_trace
+    if ctx.trace_ctx is not None:  # its web_search's Standard retry sink (``run_llm_loop``) ends with the loop
+        ctx.trace_ctx._execution_trace, ctx.trace_ctx._standard_retry_mark = ctx.previous_execution_trace, None
     # Caller release has already transferred any physical tail before this
     # logical exit. Prune only joined observations; old-attempt tails stay owned.
     try:
@@ -979,11 +979,10 @@ def authored_completion_budget_exhausted(ctx: Any, budget_remaining: float | Non
     """Only actual money exhaustion owns a no-spend stop; prospective reserves do not. A reached global
     limit owns it only on a route whose next round needs paid admission (``_next_round_pays``, the round
     gate's own rule); the root cap binds every route."""
-    if _next_round_pays(ctx):
-        global_remaining = _wrapup_global_remaining()
-        if ((budget_remaining is not None and budget_remaining <= 0)
-                or (global_remaining is not None and global_remaining <= 0)):
-            return True
+    global_remaining = _wrapup_global_remaining()
+    if ((budget_remaining is not None and budget_remaining <= 0)
+            or (global_remaining is not None and global_remaining <= 0)) and _next_round_pays(ctx):
+        return True  # the paid question is asked only once the limit is known reached: a funded loop reads no tariff
     tree = _loop()._loop_tree_accounting(refresh=True, max_age_sec=0.0)
     # The same snapshot's limit is the cap the next call is admitted against — a mid-run
     # work-cap amendment raises it past the start-cached number. The authored early-stop

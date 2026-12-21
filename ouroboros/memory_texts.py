@@ -31,7 +31,7 @@ from typing import Any, Optional
 from ouroboros import knowledge_versions
 from ouroboros.knowledge_edits import (EditRefused, check_arguments, compile_edit_items, edit_items, mode_received,
                                        normalize_arguments)
-from ouroboros.memory_publication import Publication, Refused, publish_text
+from ouroboros.memory_publication import Publication, Refused, publication_refusal, publish_text
 from ouroboros.tools.tool_result import ToolResult, _publish_tool_result, publish_no_effect
 
 MODES = ("overwrite", "edit", "revert")
@@ -279,10 +279,8 @@ def _refusal(ctx: Any, source: TextSource, mode: str, publication: Publication, 
             head = _current(source, publication, head)
         return _answer(ctx, source, head, status="blocked", code="RESOURCE_CONSTRAINT_BLOCKED")
     if reason == "history_unavailable":
-        return _answer(ctx, source, (
-            f"⚠️ RESOURCE_CONSTRAINT_BLOCKED: history_unavailable; current_revision={current!r}. Its history journal "
-            f"could not record this version, so the {source.noun} was not changed; the same call can be retried."),
-            status="blocked", code="RESOURCE_CONSTRAINT_BLOCKED")
+        return _answer(ctx, source, publication_refusal(publication, f"the {source.noun}"),
+                       status="blocked", code="RESOURCE_CONSTRAINT_BLOCKED")
     if reason == "empty_result":
         return _answer(ctx, source, f"⚠️ TOOL_ARG_ERROR: {publication.detail}.", status="error", code="TOOL_ARG_ERROR")
     if reason.endswith("_source_missing"):
@@ -293,8 +291,8 @@ def _refusal(ctx: Any, source: TextSource, mode: str, publication: Publication, 
                 f"{_not_text(source, publication.not_text, current)} Nothing was written.")
     elif reason == "replace_failed":
         text = (f"⚠️ TOOL_ERROR: replace_failed ({publication.detail}): the {source.noun} keeps its previous bytes, "
-                f"current_revision={current!r}; its history row names the version that did not land. The same call "
-                "can be retried.")
+                f"current_revision={current!r}; its history row names the version that did not land. "
+                "Repeating the call can add another history entry.")
     else:  # edit_refused, host_block, version_unavailable: the caller holds the current revision; it is not resent
         text = f"⚠️ TOOL_ERROR: {reason}: {publication.detail.rstrip('.')}. Nothing was written; current_revision={current!r}."
     return _answer(ctx, source, text, status="error", code="TOOL_REPORTED_FAILURE")

@@ -10,9 +10,11 @@ import * as acorn from './vendor/acorn.mjs';
 import { EXTERNAL_LINK_MARK } from '../modules/page_icons.js';
 import { externalLinkHtml } from '../modules/skill_presentation.js';
 import { mountSkillSignIn, signInEditorHtml } from '../modules/skill_sign_in.js';
+import { startFailureCause, startingStatus } from '../modules/host_starting_status.js';
 import {
     applyPayload, createTranslator, currentPayload, englishTag, entryText, flushMisses, fmt, fmtInto,
     localeDirection, lookupString, missKeyFor, pendingMisses, pluralSelectMap, setLanguage, setMissTransport, tr, translateString, tx,
+    patchChromeAttribute, patchChromeText, sentence,
     CODE_PREFIX, EXCLUDE_SELECTOR, SCOPE_SEPARATOR, SKIP_ROOTS, USER_CONTENT,
 } from '../modules/i18n.js';
 
@@ -362,6 +364,12 @@ class El {
 
     get textContent() { return this.childNodes.map((n) => (n.nodeType === 3 ? n.nodeValue : n.textContent)).join(''); }
 
+    get firstChild() { return this.childNodes[0] || null; }
+    get lastChild() { return this.childNodes.at(-1) || null; }
+    get title() { return this.getAttribute('title') ?? ''; }
+    set title(value) { this.setAttribute('title', value); }
+    hasAttribute(name) { return this.getAttribute(name) !== null; }
+
     getAttribute(name) {
         if (name.startsWith('data-')) {
             const key = name.slice(5).replace(/-([a-z])/g, (m, c) => c.toUpperCase());
@@ -545,6 +553,44 @@ test('a scoped word wins only inside its scope and restores like any other', () 
     assert.equal(text(root.childNodes[1]), 'Light');
 });
 
+test('context mode scopes keep option precedence without borrowing another label’s scope order', (t) => {
+    t.after(() => applyPayload(EN));
+    const strip = '.chat-context-strip', option = '[data-mode="low"]';
+    const custom = `${strip} .custom-label`, unrelated = 'Light' + SCOPE_SEPARATOR + option;
+    const key = (scope) => 'Low' + SCOPE_SEPARATOR + scope;
+    const entry = (text) => ({ text, provenance: 'owner' });
+    const entries = {
+        [unrelated]: entry('Clair'),
+        [key(custom)]: entry('Personnalisé'),
+        [key(strip)]: entry('Réduit'),
+        Low: entry('Faible'),
+    };
+    const mode = el('button', {}, el('span', { class: 'custom-label' }, 'Low'));
+    mode.dataset.mode = 'low';
+    el('div', { class: 'chat-context-strip' }, mode);
+    const label = mode.firstChild;
+    const checked = [];
+    const closest = label.closest.bind(label);
+    label.closest = (scope) => { checked.push(scope); return closest(scope); };
+
+    applyPayload({ language: 'fr', entries });
+    assert.equal(translateString('Low', label), 'Personnalisé');
+    assert.deepEqual(checked, [custom]);
+
+    delete entries[key(custom)];
+    delete entries[unrelated];
+    entries[key(option)] = entry('Court');
+    applyPayload({ language: 'fr', entries });
+    assert.equal(translateString('Low', label), 'Court');
+    assert.equal(sentence('Low', { scope: strip }), 'Court');
+    assert.equal(translateString('Low', el('span', {}, 'Low')), 'Faible');
+
+    entries[key(option)] = { text: 'Périmé', provenance: 'generated', source: 'Earlier wording' };
+    applyPayload({ language: 'fr', entries });
+    assert.equal(translateString('Low', label), 'Réduit');
+    assert.equal(sentence('Low', { scope: strip }), 'Réduit');
+});
+
 test('an inline composite translates as one sentence, keeps <code> verbatim, and restores its nodes', () => {
     applyPayload(RU);
     const code = el('code', {}, 'pt-BR');
@@ -592,13 +638,21 @@ function externalLinkFixture(html) {
 test('a Skills external link keeps the scoped pin saved with a typed arrow', (t) => {
     t.after(() => applyPayload(EN));
     const scope = '.skills-sheet';
+    const irrelevant = '.theme-sheet';
     applyPayload({ language: 'fr', english: false, entries: {
+        ['Light' + SCOPE_SEPARATOR + irrelevant]: { text: 'Clair', provenance: 'owner' },
         'Discussion': { text: 'Discussion ordinaire', provenance: 'owner' },
         'Discussion ↗': { text: 'Forum ↗', provenance: 'owner' },
         ['Discussion ↗' + SCOPE_SEPARATOR + scope]: { text: 'Espace de discussion ↗', provenance: 'owner' },
     } });
     const link = () => externalLinkFixture(externalLinkHtml('https://example.com/forum', 'Discussion'));
     const scoped = link();
+    const matched = [];
+    const closest = scoped.closest.bind(scoped);
+    scoped.closest = selector => {
+        if (selector === scope || selector === irrelevant) matched.push(selector);
+        return closest(selector);
+    };
     const ordinary = link();
     const bare = el('span', {}, 'Discussion');
     const mark = scoped.childNodes[1];
@@ -606,6 +660,7 @@ test('a Skills external link keeps the scoped pin saved with a typed arrow', (t)
     const translator = createTranslator();
     translator.applyTo(root);
     assert.deepEqual([text(scoped), text(ordinary), text(bare)], ['Espace de discussion ', 'Discussion ordinaire ', 'Discussion ordinaire']);
+    assert.deepEqual(matched, [scope], 'the earlier spelling is a candidate, the unrelated scope is not');
     assert.equal(scoped.childNodes[1], mark, 'the SVG-bearing mark is untouched; there is no typed arrow');
     translator.applyTo(root);
     assert.equal(text(scoped), 'Espace de discussion ');
@@ -1008,6 +1063,61 @@ test('re-applying the overlay to an unchanged inline composite writes nothing', 
     assert.equal(help.textContent, 'Type a code such as pt-BR or a name.');
 });
 
+test('equal producer paints keep the overlay text and labels; a new source can spell the old translation', (t) => {
+    t.after(() => applyPayload(RU));
+    applyPayload({ ...RU, entries: { Online: { text: 'Working' }, Working: { text: 'В работе' } } });
+    const button = el('button', { 'aria-label': 'Online' }, 'Online');
+    const translator = createTranslator();
+    translator.applyTo(button);
+    const text = button.firstChild;
+    const writes = [];
+    const set = button.setAttribute.bind(button);
+    button.setAttribute = (key, value) => { writes.push(value); set(key, value); };
+    patchChromeAttribute(button, 'aria-label', 'Online');
+    patchChromeText(button, 'Online');
+    assert.equal(button.firstChild, text, 'an equal app paint keeps the translated text node itself');
+    assert.equal(button.textContent, 'Working');
+    assert.deepEqual(writes, []);
+    patchChromeAttribute(button, 'aria-label', 'Working');
+    patchChromeText(button, 'Working');
+    translator.applyTo(button);
+    assert.equal(button.getAttribute('aria-label'), 'В работе');
+    assert.equal(button.textContent, 'В работе');
+    applyPayload({ ...RU, entries: { Working: { text: 'Travail' } } });
+    translator.applyTo(button);
+    assert.equal(button.getAttribute('aria-label'), 'Travail');
+    assert.equal(button.textContent, 'Travail');
+    translator.restore(button);
+    assert.equal(button.getAttribute('aria-label'), 'Working');
+    assert.equal(button.textContent, 'Working');
+});
+
+test('an equal failure badge paint keeps an opaque diagnostic out of translation and readable by Details', (t) => {
+    t.after(() => applyPayload(RU));
+    const error = 'Current facts store could not open';
+    const display = 'Хранилище не открылось';
+    applyPayload({ ...RU, entries: { [error]: { text: display } } });
+    const view = startingStatus({ phase: 'failed', error });
+    const badge = el('span', { class: 'status-badge failed', title: view.title }, view.text);
+    badge.dataset.tone = view.tone;
+    const translator = createTranslator();
+    patchChromeAttribute(badge, 'title', null, view.title);
+    translator.applyTo(badge);
+    patchChromeAttribute(badge, 'title', null, view.title);
+    assert.equal(badge.title, error);
+    // The badge can hold the failure even when no current snapshot supplies it to the Shade.
+    assert.equal(startFailureCause({ badge, ready: false, latest: null }), error);
+    patchChromeAttribute(badge, 'title', null, 'A newer boot failure');
+    translator.applyTo(badge);
+    assert.ok(!pendingMisses().includes('A newer boot failure'));
+    assert.equal(startFailureCause({ badge, ready: false, latest: null }), 'A newer boot failure');
+    badge.dataset.tone = 'online';
+    patchChromeAttribute(badge, 'title', null, '');
+    translator.restore(badge);
+    assert.equal(badge.title, '', 'a language restore cannot bring back the old failure');
+    assert.equal(startFailureCause({ badge, ready: true, latest: null }), null);
+});
+
 
 test('an inline composite the app rewrote keeps the app\'s new content; the old stash is never put back', () => {
     applyPayload({ ...RU, entries: { ...RU_ENTRIES, 'LAN URL: <1>http://192.168.1.10:8765</1>': { text: 'Адрес в сети: <1>http://192.168.1.10:8765</1>' } } });
@@ -1083,7 +1193,7 @@ test('the read behind the first socket open brings an update that landed before 
         applyPayload(RU);
     }
     const source = readFileSync(new URL('../app.js', import.meta.url), 'utf8');
-    const open = source.slice(source.indexOf("ws.on('open', () => {"), source.indexOf("ws.on('close', () => {"));
+    const open = source.slice(source.indexOf("ws.on('open', ({ offerStateRead } = {}) => {"), source.indexOf("ws.on('close', () => {"));
     assert.match(open, /pendingBootRead\(\)\.then\(refreshDictionary\);/, 'app.js re-reads on every open, behind the boot read');
     assert.match(source, /\.then\(\(i18n\) => setLanguage\(i18n\.language, i18n\)\.then\(\(\) => i18n\)\)/, 'and its boot read settles after the payload is applied');
 });

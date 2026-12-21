@@ -165,11 +165,10 @@ html.has-js .hero .line.red > span { white-space: nowrap; }
 .win.w-front img { transform: scale(1.22); transform-origin: 56% 54%; }
 .win.w-phone { left: 2%; top: 22%; width: 14.5%; aspect-ratio: 390 / 844; border-radius: 26px; transform: translate3d(0, 0, 120px) rotateY(calc(16deg + var(--mx) * 5deg)) rotateX(calc(2deg - var(--my) * 3deg)); }
 @keyframes float { 0%, 100% { translate: 0 0; } 50% { translate: 0 -10px; } }
-/* motion that never ends runs only once the pause control is in place (the script sets motion-ready) */
+/* motion that never ends runs once the script is in and the visitor's system allows motion (the script sets motion-ready) */
 html.motion-ready .win.w-back { animation: float 9s ease-in-out infinite; }
 html.motion-ready .win.w-front { animation: float 11s ease-in-out infinite reverse; }
 html.motion-ready .win.w-phone { animation: float 8s ease-in-out infinite; animation-delay: -3s; }
-body.motion-paused .win.w-back, body.motion-paused .win.w-front, body.motion-paused .win.w-phone { animation-play-state: paused; }
 .hero .ticker { position: absolute; left: 0; right: 0; bottom: 0; z-index: 3; }
 
 .ticker { height: 56px; overflow: hidden; background: var(--red); color: var(--white); font-weight: 800; font-size: clamp(15px, 1.5vw, 20px); letter-spacing: -0.02em; }
@@ -178,7 +177,6 @@ html.motion-ready .ticker-track { animation: ticker 46s linear infinite; }
 .ticker-track span { padding: 0 24px; white-space: nowrap; }
 .ticker-track i { width: 6px; height: 6px; border-radius: 50%; background: var(--white); opacity: .8; flex: none; }
 @keyframes ticker { to { transform: translateX(-50%); } }
-body.motion-paused .ticker-track { animation-play-state: paused; }
 
 /* ---------- proof ---------- */
 .proof { padding-top: clamp(64px, 7vw, 96px); padding-bottom: clamp(56px, 6vw, 80px); }
@@ -224,6 +222,17 @@ body.motion-paused .ticker-track { animation-play-state: paused; }
 .shot figcaption b { display: block; font-weight: 800; }
 .black .shot figcaption b { color: var(--white); }
 .white .shot figcaption b { color: var(--ink); }
+
+/* ---------- the showreel: one frame that waits for a press ---------- */
+.frame.film { padding-block: 88px 56px; }
+.film-shot { max-width: min(1280px, max(320px, (100svh - 170px) * 16 / 9)); margin: 0 auto; }
+.film-shot > :not([hidden]) { display: block; }
+/* The poster and the player share the frame's top corners; the caption continues below them. */
+.film-shot > :not(figcaption) { border-radius: var(--radius) var(--radius) 0 0; }
+.film-shot video { width: 100%; height: auto; aspect-ratio: 16 / 9; background: #000; }
+.film-shot > :focus-visible { outline: 3px solid var(--red); outline-offset: -4px; }
+.film-shot figcaption a { color: var(--red-text); font-weight: 700; text-underline-offset: 3px; }
+@media (max-width: 900px) { .frame.film { padding-block: 32px; } }
 
 .logos, .chips { display: flex; flex-wrap: wrap; gap: 10px; margin: clamp(22px, 2.6vw, 32px) 0 0; padding: 0; list-style: none; }
 .logos li, .chips li { display: inline-flex; align-items: center; gap: 10px; min-height: 42px; padding: 0 16px; border-radius: 999px; font-weight: 800; font-size: 15px; background: var(--night-soft); }
@@ -292,14 +301,9 @@ body.motion-paused .ticker-track { animation-play-state: paused; }
 
 @media print {
   .has-js .reveal, .has-js .shot.reveal, .has-js .shot.lean.reveal, .has-js .display.words .w, .has-js .convo.reveal .m, .has-js .convo.reveal .b { opacity: 1 !important; transform: none !important; }
-  .motion, .ticker { display: none; }
+  .ticker { display: none; }
 }
 
-/* ---------- pause control ---------- */
-.motion { position: fixed; right: 16px; bottom: 16px; z-index: 60; min-height: 36px; padding: 0 14px; border: 1px solid rgba(255, 255, 255, 0.2); border-radius: 999px; background: rgba(11, 11, 12, 0.82); color: #fff; font: 600 13px/1 var(--font); cursor: pointer; backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px); box-shadow: 0 2px 8px rgba(0, 0, 0, .35); }
-.motion[hidden] { display: none; }
-/* the control floats over black, white and crimson frames: a white ring inside a dark one shows on all three */
-.motion:focus-visible { outline: 2px solid #fff; outline-offset: 2px; box-shadow: 0 0 0 6px var(--ink); }
 section[tabindex="-1"]:focus { outline: none; }
 
 @media (prefers-reduced-motion: reduce) {
@@ -326,7 +330,8 @@ section[tabindex="-1"]:focus { outline: none; }
   .follow { grid-template-columns: minmax(0, 1fr); }
 }
 @media (max-width: 900px) {
-  .bar { top: 10px; width: calc(100vw - 20px); grid-template-columns: auto 1fr auto; gap: 8px; padding: 6px 6px 6px 12px; }
+  /* without its links the bar is a mark and one button: here it stays at the top of the page and scrolls away with it */
+  .bar { position: absolute; top: 10px; width: calc(100vw - 20px); grid-template-columns: auto 1fr auto; gap: 8px; padding: 6px 6px 6px 12px; }
   .bar-links { display: none; }
   .pill.ghost:not(.big) { display: none; }
   .hero { padding-top: 110px; }

@@ -71,6 +71,51 @@ test('a skill left on over its review is its own part: its own headline alone, o
     assert.equal(again.reviewGateLine, 'Review: skill "weather" left on over review problems');
 });
 
+test('Details names the local replacement that was left on over its review', () => {
+    const record = { groupId: 'work-1', items: [] };
+    assert.equal(syncReviewGateItem(record, { review_overrides: {
+        skills: skills(1, 'weather', 'review_problems', 'candidate_activate'),
+    } }), true);
+    assert.equal(record.reviewGateLine, 'Review: skill "weather" left on over review problems');
+    assert.equal(record.items[0].body,
+        'Ouroboros installed a local replacement for skill "weather" and left it on although its review found problems.');
+});
+
+test('a skill left on again is ordered by its repeat count, whatever its clock read', () => {
+    // review_overrides.note_skill_over_review counts each repeat of a seen skill in `again`, in the same write. The
+    // times are what a coarse clock gives (one tick for every write) and a clock stepped back afterwards.
+    const tick = '2026-11-15T10:03:00+00:00', back = '2026-11-15T10:02:00+00:00';
+    const note = (again, reason, door, at) => ({ count: 1, again, seen: ['weather'],
+        latest: { skill: 'weather', reason, door, task_id: 'work-4', at } });
+    const outcome = { count: 1, latest: { reason: 'critical_findings', task_id: 'work-4', text: 'finding', at: tick } };
+    const reads = [
+        ['the first note', { skills: note(0, 'review_problems', 'after_review', tick) }, true],
+        ["another task's outcome in the same tick", { ...outcome, skills: note(0, 'review_problems', 'after_review', tick) }, true],
+        ['only the door changed, same tick', { ...outcome, skills: note(1, 'review_problems', 'turned_on', tick) }, true],
+        ['only the reason changed, clock stepped back', { ...outcome, skills: note(2, 'no_review_verdict', 'turned_on', back) }, true],
+        ['the same read twice', { ...outcome, skills: note(2, 'no_review_verdict', 'turned_on', back) }, false],
+        ['an older read arriving late', { ...outcome, skills: note(1, 'review_problems', 'turned_on', tick) }, false],
+    ];
+    const record = { groupId: 'work-4', items: [] };
+    for (const [why, fact, news] of reads) assert.equal(syncReviewGateItem(record, { review_overrides: fact }), news, why);
+    assert.equal(record.items.length, 1);
+    assert.equal(record.reviewGateLine,
+        'Review: FAIL or no verdict 1× (latest: critical findings) · skill "weather" left on with no review verdict');
+    assert.ok(record.items[0].body.endsWith('\nOuroboros turned on skill "weather" although no review passed its current files.'));
+    assert.equal(record.items[0].sourceTs, tick, 'the item keeps the real times it was given, dated by the newest');
+    // A fact stored before `again` existed orders its reads by time as before; a malformed `again` counts nothing.
+    const legacy = { groupId: 'work-5', items: [] };
+    const old = (at, door, extra = {}) => ({ skills: { count: 1, seen: ['weather'], ...extra,
+        latest: { skill: 'weather', reason: 'review_problems', door, at } } });
+    assert.equal(syncReviewGateItem(legacy, { review_overrides: old(tick, 'after_review') }), true);
+    assert.equal(syncReviewGateItem(legacy, { review_overrides: old(back, 'turned_on') }), false);
+    for (const bad of [-1, 1.5, '2', null, true]) {
+        assert.equal(syncReviewGateItem(legacy, { review_overrides: old(tick, 'turned_on', { again: bad }) }), false, String(bad));
+    }
+    assert.equal(syncReviewGateItem(legacy, { review_overrides: old('2026-11-15T10:04:00+00:00', 'turned_on') }), true);
+    assert.equal(legacy.items[0].body, 'Ouroboros turned on skill "weather" although its review found problems.');
+});
+
 test('one Details item and one meta phrase, replaced in place; an older read never wins', () => {
     const record = { groupId: 'work-1', items: [], metaEl: { isConnected: true, innerHTML: '' } };
     assert.equal(syncReviewGateItem(record, {}), false);
@@ -121,7 +166,7 @@ test('a live decision marks the work card, never a row or a child card, and Deta
     const id = 'work-1';
     const { prior, mount } = installDom(async (url) => ({ ok: true, json: async () =>
         String(url).startsWith(`/api/tasks/${id}`) ? { task_id: id, status: 'running', review_overrides: fact(11) }
-            : String(url).startsWith('/api/chat/history') ? { messages: [] } : { active_direct_turns: [] } }));
+            : String(url).startsWith('/api/chat/history') ? { profile_scope: PREVIEW_SCOPE, messages: [] } : { active_direct_turns: [] } }));
     const handlers = new Map();
     const ws = { on(type, fn) { handlers.set(type, fn); return () => handlers.delete(type); }, isConnected: () => true, send() {} };
     let instance;
@@ -154,12 +199,16 @@ test('a live decision marks the work card, never a row or a child card, and Deta
 
 test('a page load shows the field from its history row, before Details and without a detail read', async () => {
     // The history endpoint carries the work's fact on its summary row (gateway/history.py); a work without one shows
-    // nothing. Opening the card is not needed, and no card fetches its detail for it.
+    // nothing. Opening the card is not needed, and no card fetches its detail for it. The next read's fact redraws the
+    // same card even when a skill left on again kept its count and its time read the same tick: `again` tells them
+    // apart (review_overrides.note_skill_over_review).
+    const cold = (again, reason) => ({ ...fact(3), continued: continued(1), landed: landed(1),
+        skills: { ...skills(1, 'weather', reason), again, seen: ['weather'] } });
     const rows = ['cold-work', 'plain-work'].flatMap((id) => [
         { task_id: id, chat_id: 1, role: 'system', is_progress: true, content: 'Changed my body', ts: '2026-11-11T09:00:00Z' },
         { task_id: id, chat_id: 1, role: 'system', system_type: 'task_summary', content: 'Finished.',
             task_terminal_status: 'completed', ts: '2026-11-11T09:10:00Z',
-            ...(id === 'cold-work' ? { review_overrides: { ...fact(3), continued: continued(1), landed: landed(1) } } : {}) },
+            ...(id === 'cold-work' ? { review_overrides: cold(1, 'review_problems') } : {}) },
     ]);
     const reads = [];
     const { prior, mount } = installDom(async (url) => ({ ok: true, json: async () => {
@@ -170,10 +219,17 @@ test('a page load shows the field from its history row, before Details and witho
     try {
         instance = chat(mount, { on() { return () => {}; }, isConnected: () => true, send() {} });
         await instance.refreshHistory({ revision: 1 });
-        const meta = (id) => walkCard(globalThis.document.byId.get('chat-messages'), id).querySelector('[data-live-meta]').innerHTML;
-        assert.ok(meta('cold-work').includes(reviewGateLine({ ...fact(3), continued: continued(1), landed: landed(1) })));
-        assert.match(meta('cold-work'), /· landed over it: 1 commit/);
+        const card = (id) => walkCard(globalThis.document.byId.get('chat-messages'), id);
+        const meta = (id) => card(id).querySelector('[data-live-meta]').innerHTML;
+        assert.ok(meta('cold-work').includes(reviewGateLine(cold(1, 'review_problems'))));
+        assert.match(meta('cold-work'), /· landed over it: 1 commit · skill "weather" left on over review problems/);
         assert.doesNotMatch(meta('plain-work'), /Review:/, 'a row without the fact shows no field');
+        const shown = card('cold-work');
+        rows[1].review_overrides = cold(2, 'no_review_verdict');  // the same skill left on again, in the same tick
+        await instance.refreshHistory({ revision: 2 });
+        assert.equal(card('cold-work'), shown, 'the next read redraws the same card');
+        assert.ok(meta('cold-work').includes(reviewGateLine(cold(2, 'no_review_verdict'))));
+        assert.doesNotMatch(meta('cold-work'), /over review problems/);
         assert.deepEqual(reads, [], 'no per-card detail read');
     } finally { instance?.destroy(); restoreDom(prior); }
 });

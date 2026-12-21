@@ -4,9 +4,10 @@ from __future__ import annotations
 import hashlib
 import json
 import pathlib
-import subprocess
+import shutil
 import sys
 import types
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -16,6 +17,124 @@ from tests._extension_loader_shared import (
     _prepare_extension, _mark_isolated_deps_installed,
     _clear_loader_state,  # noqa: F401
 )
+
+
+@pytest.mark.parametrize("isolated", [False, True], ids=["import", "catalog"])
+def test_ordinary_load_lease_covers_validation_and_publication(tmp_path, monkeypatch, isolated):
+    from ouroboros import extension_process_runner as runner
+    from ouroboros.extension_registry_state import live_skill_replacement_guard
+
+    skill, repo, drive = _prepare_extension(
+        tmp_path, "leased_load", "def register(api): pass\n", [],
+        extra_frontmatter="dependencies: [dummy_pkg]\n" if isolated else "",
+    )
+    if isolated:
+        _mark_isolated_deps_installed(drive, skill)
+    observations = []
+
+    def observe(owner, method):
+        original = getattr(owner, method)
+
+        def check(*args, **kwargs):
+            with live_skill_replacement_guard(drive, skill.name) as refusal:
+                observations.append((method, refusal))
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(owner, method, check)
+
+    observe(loader, "compute_content_hash")
+    observe(runner if isolated else loader, "catalog_extension_surfaces" if isolated else "_stage_extension_import_tree")
+    observe(loader.PluginAPIImpl, "_publish_registrations")
+    assert loader.reconcile_extension(skill.name, drive, lambda: {}, repo_path=str(repo))["action"] == "extension_loaded"
+    assert len(observations) == 3 and all(refusal == "skill_in_use" for _, refusal in observations), observations
+    # The same thread's exclusive replacement may still do a synchronous reload (including the real catalog child).
+    loader.unload_extension(skill.name)
+    with live_skill_replacement_guard(drive, skill.name) as refusal:
+        assert not refusal
+        assert loader.load_extension(skill, lambda: {}, drive_root=drive, repo_path=str(repo)) is None
+
+
+def test_ordinary_reload_defers_without_unpublishing_or_caching_a_failure(tmp_path):
+    from ouroboros.extension_registry_state import live_publication, live_skill_replacement_guard
+
+    skill, repo, drive = _prepare_extension(tmp_path, "busy_load", "def register(api): pass\n", [])
+
+    def load():
+        return loader.reconcile_extension(skill.name, drive, lambda: {}, repo_path=str(repo), retry_load_error=True)
+
+    assert load()["action"] == "extension_loaded"
+    published = live_publication(skill.name)
+    assert published
+    with live_skill_replacement_guard(drive, skill.name) as refusal, ThreadPoolExecutor(max_workers=1) as pool:
+        assert not refusal
+        assert pool.submit(load).result(timeout=4)["action"] == "extension_reload_pending"
+        attempted = pool.submit(loader.load_extension, skill, lambda: {}, drive_root=drive, repo_path=str(repo))
+        assert attempted.result(timeout=4) == "skill_replacement_in_progress"
+        assert live_publication(skill.name) == published
+        assert skill.name not in loader._load_failures
+    assert load()["action"] == "extension_already_live"
+
+
+def test_reload_rediscovers_after_a_landing_between_snapshot_and_load(tmp_path, monkeypatch):
+    from ouroboros import skill_install_record
+    from ouroboros.extension_registry_state import live_publication, live_skill_replacement_guard
+
+    skill, repo, drive = _prepare_extension(tmp_path, "late_landing", "def register(api): pass\n", [])
+    capture = skill_install_record.read_skill_activation_projection
+
+    def capture_before_landing(root, discover):
+        snapshot = capture(root, discover)
+        with live_skill_replacement_guard(root, skill.name) as refusal:
+            assert not refusal
+            journal = skill_install_record.activation_journal_path(root, skill.name)
+            journal.parent.mkdir(parents=True)
+            journal.write_text("{}", encoding="utf-8")
+            (skill.skill_dir / "plugin.py").write_text("def register(api): return None\n", encoding="utf-8")
+            current = find_skill(root, skill.name, repo_path=str(repo))
+            save_review_state(root, skill.name, SkillReviewState(status="pass", content_hash=current.content_hash))
+            journal.unlink()
+        return snapshot
+
+    monkeypatch.setattr(skill_install_record, "read_skill_activation_projection", capture_before_landing)
+    assert loader.reload_all(drive, lambda: {}, repo_path=str(repo)) == {skill.name: None}
+    published = live_publication(skill.name)
+    assert published and published["content_hash"] != skill.content_hash
+
+
+@pytest.mark.parametrize("observation_gap", [True, False], ids=["directory-moving", "ordinary-error"])
+def test_generation_adoption_retries_only_a_pre_reload_observation_gap(tmp_path, monkeypatch, observation_gap):
+    from ouroboros import extension_reconcile_queue as queue, skill_install_record
+
+    skill, repo, drive = _prepare_extension(tmp_path, "adopt_retry", "def register(api): pass\n", [])
+    assert loader.reload_all(drive, lambda: {}, repo_path=str(repo)) == {skill.name: None}
+    published = queue.publish_extension_generation(drive)
+    loader.unload_extension(skill.name)
+    monkeypatch.setattr("ouroboros.extension_companion.is_server_process", lambda: False)
+
+    def adopt():
+        return queue.adopt_published_extension_generation(drive, lambda: {}, repo_path=str(repo))
+
+    with monkeypatch.context() as failing:
+        if observation_gap:
+            readings = iter((1, 2, 3, 4))
+            failing.setattr(skill_install_record, "activation_directory_revision", lambda _: (next(readings),))
+            assert adopt()["action"] == "activation_observation_deferred"
+        else:
+            def unexpected(*_a, **_kw):
+                raise RuntimeError("ordinary reload error")
+
+            failing.setattr(loader, "reload_all", unexpected)
+            with pytest.raises(RuntimeError, match="ordinary reload error"):
+                adopt()
+    assert loader._extensions.get(skill.name) is None
+    assert queue.published_extension_generation(drive) == published
+    outcome = adopt()
+    if observation_gap:
+        assert outcome["action"] == "reloaded" and outcome["converged"]
+        assert skill.name in loader._extensions
+    else:
+        assert outcome["action"] == "already_adopted"
+        assert skill.name not in loader._extensions
 
 
 def test_import_tree_reused_and_invalidated_by_code_and_dependencies(tmp_path, monkeypatch):
@@ -58,7 +177,7 @@ def test_import_tree_reused_and_invalidated_by_code_and_dependencies(tmp_path, m
     assert len(copies) == 2
 
 
-def test_shared_tree_sweep_requires_no_current_hash_and_dead_owners(tmp_path, monkeypatch):
+def test_shared_tree_sweep_requires_no_current_identity_and_dead_owners(tmp_path, monkeypatch):
     skill, _, drive = _prepare_extension(tmp_path, "owners", "def register(api): pass\n", [])
     state = skill_state_dir(drive, skill.name)
     tree, _ = staging._stage_extension_import_tree(skill, state_dir=state, entry_path=skill.skill_dir / "plugin.py")
@@ -69,15 +188,44 @@ def test_shared_tree_sweep_requires_no_current_hash_and_dead_owners(tmp_path, mo
     staging._sweep_stale_extension_imports(drive, skill.name)
     assert tree.exists()  # creator dead, but a different worker uses these bytes
     monkeypatch.setattr("ouroboros.platform_layer.pid_is_alive", lambda pid: False)
-    staging._sweep_stale_extension_imports(drive, skill.name, keep_hashes=[skill.content_hash])
+    staging._sweep_stale_extension_imports(drive, skill.name, current=skill)
     assert tree.exists()  # retain the current payload across boots
     staging._sweep_stale_extension_imports(drive, skill.name)
     assert not tree.exists()
 
 
+def test_sweep_reclaims_a_displaced_equal_hash_installation_after_its_last_owner_exits(tmp_path, monkeypatch):
+    skill, repo, drive = _prepare_extension(tmp_path, "same_release", "def register(api): pass\n", [])
+    state = skill_state_dir(drive, skill.name)
+
+    def stage(loaded):
+        tree, _ = staging._stage_extension_import_tree(loaded, state_dir=state, entry_path=loaded.skill_dir / "plugin.py")
+        staging.release_extension_import_tree(tree)
+        return tree
+
+    old = stage(skill)
+    previous = skill.skill_dir.with_name(".previous")
+    skill.skill_dir.rename(previous)
+    shutil.copytree(previous, skill.skill_dir)
+    (skill.skill_dir / "new-empty-directory").mkdir()
+    landed = find_skill(drive, skill.name, repo_path=str(repo))
+    assert landed.content_hash == skill.content_hash
+    current = stage(landed)
+    assert old != current and (current / "skill" / "new-empty-directory").is_dir()
+
+    peer = 888888
+    (old / "owners" / str(peer)).touch()
+    monkeypatch.setattr("ouroboros.platform_layer.pid_is_alive", lambda pid: pid == peer)
+    assert loader.reload_all(drive, lambda: {}, repo_path=str(repo)) == {skill.name: None}
+    assert old.is_dir() and current.is_dir()
+    monkeypatch.setattr("ouroboros.platform_layer.pid_is_alive", lambda _pid: False)
+    assert loader.reload_all(drive, lambda: {}, repo_path=str(repo)) == {skill.name: None}
+    assert not old.exists() and current.is_dir() and previous.is_dir()
+
+
 def test_trees_under_the_earlier_two_digest_name_are_not_reused_and_leave_by_the_existing_sweep(tmp_path, monkeypatch):
     """Earlier generations' ``sha256-<content>-<runtime>`` trees are never taken for the one-digest name; the sweep
-    keeps each while its payload is current or one of its owners lives, then reclaims it: no migration or reaper."""
+    keeps an older identity only while one of its owners lives: no migration or reaper."""
     skill, repo, drive = _prepare_extension(tmp_path, "renamed", "def register(api): pass\n", [])
     dead = {777001, 777003}  # the earlier server, and the worker that used only the idle tree
 
@@ -102,7 +250,7 @@ def test_trees_under_the_earlier_two_digest_name_are_not_reused_and_leave_by_the
 
     current = reload()
     assert current.name == staging.extension_import_identity(skill) and len(copies) == 1  # neither was reused
-    assert len(held.name) - len(current.name) == 65 and held.is_dir() and idle.is_dir()  # the payload is current
+    assert len(held.name) - len(current.name) == 65 and held.is_dir() and not idle.exists()
     (skill.skill_dir / "plugin.py").write_text("def register(api): return None\n", encoding="utf-8")
     changed = find_skill(drive, "renamed", repo_path=str(repo))
     save_review_state(drive, "renamed", SkillReviewState(status="pass", content_hash=changed.content_hash))
@@ -129,16 +277,7 @@ def test_catalog_reload_counts_and_declared_input_invalidation(tmp_path, monkeyp
             extra_frontmatter=f"dependencies: [dummy_pkg]\ncatalog_inputs:\n  settings: [{label_keys[name]}]\n  environment: [LANG]\n",
         )
         _mark_isolated_deps_installed(drive, skill)
-    children = []
-    popen = subprocess.Popen
-
-    def counted(cmd, *args, **kwargs):
-        if "ouroboros.extension_process_runner" in cmd:
-            payload = json.loads(pathlib.Path(cmd[-1]).read_text(encoding="utf-8"))
-            children.append(payload["skill_name"])
-        return popen(cmd, *args, **kwargs)
-
-    monkeypatch.setattr(subprocess, "Popen", counted)
+    children = _catalog_children(monkeypatch)
     settings = {label_keys["first"]: "one", label_keys["second"]: "one"}
 
     def reload():
@@ -213,15 +352,17 @@ def _on_the_server(monkeypatch, drive, repo, settings, name):
 
 
 def _catalog_children(monkeypatch) -> list:
-    """The catalog children spawned from now on, by skill."""
-    children, popen = [], subprocess.Popen
+    """Count launches without replacing Popen: containment needs its identity to retire each child."""
+    from ouroboros import extension_process_runner as runner
 
-    def counted(cmd, *args, **kwargs):
+    children, launch = [], runner.contained_popen
+
+    def counted(popen_cls, cmd, *args, **kwargs):
         if "ouroboros.extension_process_runner" in cmd:
             children.append(json.loads(pathlib.Path(cmd[-1]).read_text(encoding="utf-8"))["skill_name"])
-        return popen(cmd, *args, **kwargs)
+        return launch(popen_cls, cmd, *args, **kwargs)
 
-    monkeypatch.setattr(subprocess, "Popen", counted)
+    monkeypatch.setattr(runner, "contained_popen", counted)
     return children
 
 

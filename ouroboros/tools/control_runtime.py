@@ -13,7 +13,6 @@ from ouroboros.tools.tool_result import ToolResult, _publish_tool_result, comple
 
 import inspect
 import logging
-import os
 
 from ouroboros.tools.registry import ToolContext, ToolEntry
 from ouroboros.utils import run_cmd, utc_now_iso
@@ -151,6 +150,7 @@ def _restart_receipt_failure(ctx: ToolContext, receipt: dict, text: str) -> str:
         status="blocked" if refused else "unavailable",
         code="LEGACY_BLOCKED" if refused else "LEGACY_UNAVAILABLE", text=text,
         meta={"request_id": receipt["request_id"], "restart_status": receipt["status"],
+              **({"operation_outcome": "unknown"} if not refused else {}),
               **({"refusal": receipt["refusal"]} if receipt.get("refusal") else {})},
     ))
 
@@ -299,16 +299,13 @@ def _set_tool_timeout(ctx: ToolContext, seconds: int) -> str:
     # Only this field is written: the runtime mode and every other saved value stay as they are on
     # disk (an owner's pending next-boot mode included), so the agent cannot change its Access or
     # lower a ratcheted mode here, and the process environment takes the field alone.
-    from ouroboros.gateway.owner_settings import (
-        _owner_update_settings,
-        fields_on_saved_document,
-        settings_document_mutation,
-    )
+    from ouroboros.config import apply_settings_to_env
+    from ouroboros.gateway.owner_settings import _owner_update_settings, fields_on_saved_document, settings_document_mutation
 
-    key = "OUROBOROS_TOOL_TIMEOUT_SEC"
+    fields = {"OUROBOROS_TOOL_TIMEOUT_SEC": timeout_sec}
     with settings_document_mutation():
-        _owner_update_settings(fields_on_saved_document({key: timeout_sec}))
-        os.environ[key] = str(timeout_sec)  # under the same lock as the commit
+        _owner_update_settings(fields_on_saved_document(fields))
+        apply_settings_to_env(fields, keys=fields)
     return f"OK: OUROBOROS_TOOL_TIMEOUT_SEC set to {timeout_sec}s and applied immediately."
 
 
@@ -371,15 +368,15 @@ CHAT_HISTORY_SCHEMA = {
     "parameters": {"type": "object", "properties": {
         "count": {"type": "integer", "default": 100, "description": "How many rows to return. With words, the first of the requested order; otherwise the latest."},
         "offset": {"type": "integer", "default": 0, "description": "How many rows to skip in that order. Without words, skip that many from the latest."},
-        "search": {"type": "string", "default": "", "description": "Text filter"},
-        "provider": {"type": "string", "default": "", "description": "Exact transport provider"},
-        "account_id": {"type": "string", "default": "", "description": "Exact transport account ID"},
-        "conversation_id": {"type": "string", "default": "", "description": "Exact transport conversation ID"},
-        "thread_id": {"type": "string", "default": "", "description": "Exact transport thread ID"},
-        "actor_id": {"type": "string", "default": "", "description": "Exact platform actor ID"},
-        "date_from": {"type": "string", "default": "", "description": "Inclusive ISO-8601 lower timestamp bound"},
-        "date_to": {"type": "string", "default": "", "description": "Inclusive ISO-8601 upper timestamp bound"},
-        "snapshot": {"type": "string", "default": "", "description": "Opaque snapshot returned by the first page; reuse it with offset to refuse shifted/mixed pages"},
+        "search": {"type": "string", "default": "", "description": "Ignores case; not with words, room_id, voice or order. Without dates it reads every row."},
+        "provider": {"type": "string", "default": "", "description": "Transport provider"},
+        "account_id": {"type": "string", "default": "", "description": "Transport account ID"},
+        "conversation_id": {"type": "string", "default": "", "description": "Transport conversation ID"},
+        "thread_id": {"type": "string", "default": "", "description": "Transport thread ID"},
+        "actor_id": {"type": "string", "default": "", "description": "Platform actor ID"},
+        "date_from": {"type": "string", "default": "", "description": "Inclusive ISO-8601 start"},
+        "date_to": {"type": "string", "default": "", "description": "Inclusive ISO-8601 end"},
+        "snapshot": {"type": "string", "default": "", "description": "Opaque token of the first page; reuse with offset to refuse shifted/mixed pages"},
         "words": {"type": "array", "items": {"type": "string"}, "description": WORDS_DESCRIPTION},
         "room_id": {"type": "string", "description": "With words: one room's chat id (1 is Main)."},
         "voice": {"type": "string", "enum": ["owner"], "description": "With words: only rows of my human's own words, a card they answered included."},
@@ -440,11 +437,9 @@ def _update_scratchpad(ctx: ToolContext, content: str, replaces: list | None = N
     from ouroboros.knowledge import focus_signature
     from ouroboros.tool_access import canonical_data_root
 
-    # One working memory, every room (P1): the scratchpad is the same file in
-    # the main chat, in a project room, and in an external conversation, so a
-    # project-scoped turn writes it like any other turn. The root follows the
-    # same precedence as _chat_history, so a forked execution drive still
-    # remembers into the canonical root the next context reads.
+    # One working memory, every room (P1): the scratchpad is the same file in the main chat, in a project room and in
+    # an external conversation, so a project-scoped turn writes it like any other turn. The root follows _chat_history's
+    # same precedence, so a forked execution drive still remembers into the canonical root the next context reads.
     mem = Memory(drive_root=canonical_data_root(ctx))
     mem.ensure_files()
     # The accepting focus, signed by the host; never a model name standing for authorship.
@@ -646,10 +641,9 @@ def _send_user_message(ctx: ToolContext, text: str, reason: str = "", destinatio
 
         chat_id, system_type = WEB_UI_CHAT_ID, MAIN_NOTICE_TYPE
     else:
-        # Discriminates the row from a bare final on history replay: the
-        # client treats an UNtyped assistant row with a task_id as the task's
-        # last word and would finalize a still-running live card. Persisted
-        # via log_chat(record_type=...) exactly like media rows.
+        # Discriminates the row from a bare final on history replay: the client treats an UNtyped assistant row with a
+        # task_id as the task's last word and would finalize a still-running live card. Persisted like media rows via
+        # log_chat(record_type=...).
         system_type = "proactive_message"
 
     relay = {}
@@ -693,30 +687,36 @@ def _send_user_message(ctx: ToolContext, text: str, reason: str = "", destinatio
                 f"RELAY_RETURN_UNRESOLVED: originating message {relay['source']['address']} is unavailable in room {chat_id}. Nothing was sent."
             ), meta={"reason_code": "RELAY_RETURN_UNRESOLVED"}))
         reply_meta = {"reply_to": resolved, "reply_to_relay": relay["relay_id"]}
-    from ouroboros.tools.owner_delivery import deliver_owner_event, publish_delivery_receipt, stamp_lineage
+    from ouroboros.mermaid_repair import authoring_step, delivered_text, unshown
+    from ouroboros.tools.owner_delivery import deliver_owner_event, own_words, publish_delivery_receipt, stamp_lineage
     from ouroboros.utils import append_jsonl
     event = stamp_lineage(ctx, {
         "type": "send_message",
         "chat_id": chat_id,
-        "text": text,
+        "text": text if relay else delivered_text(ctx, text, field="message", step=authoring_step(ctx, emission=True)),
         "format": "markdown",
         "is_progress": False,
         "system_type": system_type,
         "progress_meta": reply_meta,
         "ts": utc_now_iso(),
-    })  # the producer before the debt and the dispatch: a replayed answer is the same work's
+    }, said=None if relay else own_words(ctx, "send_user_message", "text", text))  # the producer, before the debt
+    text = event["text"]  # and the dispatch; the call's own words shown unchanged name their author, a relay's none
     if relay:
         # A relay's answer is owed before the queue sees it (the terminal outbox, as Presence Main contact is):
         # a send that fails after enqueue is retried under this id, and the open return retires only once owed.
         # My human's Reply to a work is owed one answer: its id is the accepted relay's alone, so a Continue or retry
         # still holding it meets the first answer as registered (words, author, source row) and sends nothing new.
         from supervisor.terminal_delivery import register_pending_delivery
-        from ouroboros.tool_access import canonical_data_root
+        from ouroboros.terminal_outbox import answer_stands  # canonical_data_root: imported where the relay was selected
 
         once = relay.get("work_reply") is True
         event["delivery_id"] = f"relay-return:{relay['relay_id']}" + ("" if once else f":{getattr(ctx, 'task_id', '') or ''}")
         standing = _first_answer_witness(ctx, event) if once else {}
-        if not register_pending_delivery(canonical_data_root(ctx), event, **({"standing": standing} if once else {})):
+        owed = unshown([text], lambda: answer_stands(canonical_data_root(ctx), event["delivery_id"], standing if once else None),
+                       unreadable=(OSError, ValueError))  # unread (None) tells no answer: nothing repaired, owed or sent
+        if owed:  # keyed by the answer's own id: a retry of the same words reads the first repair's row, buying none
+            text = event["text"] = delivered_text(ctx, text, field="message", step=event["delivery_id"])
+        if owed is None or not register_pending_delivery(canonical_data_root(ctx), event, **({"standing": standing} if once else {})):
             return publish_no_effect(ctx, ToolResult(status="unavailable", code="CAPABILITY_UNAVAILABLE", text=(
                 f"⚠️ RELAY_RETURN_NOT_OWED: the answer to relay {relay['relay_id']} could not be recorded for delivery. "
                 "Nothing was sent and the relay stays open; retry the same words."), meta={"reason_code": "RELAY_RETURN_NOT_OWED"}))
@@ -770,26 +770,30 @@ def _is_first_answer_row(row: object, *, chat_id: int, delivery_id: str, relay_i
 
 
 def _first_answer_witness(ctx: ToolContext, event: dict) -> dict:
-    """``register_pending_delivery``'s ``standing`` for my human's Reply to a work. Its answer is saved in history under
-    its own name, the delivery id (``row_client_message_id``), so one indexed read (``rows_by_client_id``) still finds
-    a genuine ``relay_reply`` for this Reply in its source room after the outbox's bounded registry forgot it:
-    ``recorded`` True on a verified row, False only on an empty read over complete gap-free chat history from the
-    originating Reply onward, None on any doubt (unreadable, incomplete, truncated or non-matching rows under that id in
-    the room). A row in history is the answer kept there, never a transport receipt."""
-    from ouroboros import chat_chain, dialogue_store
+    """Outbox registration standing for a Reply: recover the kept answer by its delivery ID after outbox expiry.
+    See ``first_answer_recorded``; a saved answer is not a transport receipt."""
     from ouroboros.tool_access import canonical_data_root
 
     meta = event.get("progress_meta") if isinstance(event.get("progress_meta"), dict) else {}
     did = meta["row_client_message_id"] = str(event.get("delivery_id") or "")
-    chat_id = event.get("chat_id")
-    relay_id = str(meta.get("reply_to_relay") or "")
+    chat_id, relay_id = event.get("chat_id"), str(meta.get("reply_to_relay") or "")
     reply_to = meta.get("reply_to") if isinstance(meta.get("reply_to"), dict) else {}
-    reply_address = str(reply_to.get("address") or "")
-    reply_sha256 = str(reply_to.get("row_sha256") or "")
-    if (not did or type(chat_id) is not int or chat_id <= 0
-            or not relay_id or not reply_address or reply_to.get("unresolved")):
+    reply_address, reply_sha256 = str(reply_to.get("address") or ""), str(reply_to.get("row_sha256") or "")
+    if reply_to.get("unresolved"):
         return {"recorded": None}
-    root = canonical_data_root(ctx)
+    return {"recorded": first_answer_recorded(canonical_data_root(ctx), did, chat_id, relay_id, reply_address, reply_sha256)}
+
+
+def first_answer_recorded(root: object, did: str, chat_id: object, relay_id: str, reply_address: str,
+                          reply_sha256: str = "", *, retry_busy: bool = False) -> bool | None:
+    """``_first_answer_witness``'s history read, also the settlement's (``unanswered_owner_mail``): True on a verified
+    row, False only on an empty read over complete gap-free history from the Reply onward, None on any doubt.
+    ``retry_busy``: a busy store (``StoreBusy``) is owed a repeat by the caller instead of ``None`` doubt."""
+    from ouroboros import chat_chain, dialogue_store
+    from ouroboros.store import StoreBusy
+
+    if not did or type(chat_id) is not int or chat_id <= 0 or not relay_id or not reply_address:
+        return None
     try:
         coverage = None
         try:
@@ -797,22 +801,24 @@ def _first_answer_witness(ctx: ToolContext, event: dict) -> dict:
             source_seq = resolution.get("seq") if source_row is not None and isinstance(resolution, dict) else None
             lower = source_seq + 1 if type(source_seq) is int and source_seq >= 0 else 0
             coverage = dialogue_store.range_coverage(root, "chat", lower=lower)
-        except Exception:
+        except Exception as exc:
+            if retry_busy and isinstance(exc, StoreBusy):
+                raise
             log.warning("History coverage unreadable for %s: negative witness will stay unknown", did, exc_info=True)
         rows = dialogue_store.rows_by_client_id(root, did, chat_id=chat_id, limit=_FIRST_ANSWER_WITNESS_LIMIT)
-        if any(_is_first_answer_row(
-            getattr(entry, "row", None), chat_id=chat_id, delivery_id=did,
-            relay_id=relay_id, reply_address=reply_address, reply_sha256=reply_sha256,
-        ) for entry in rows):
-            return {"recorded": True}
+        if any(_is_first_answer_row(getattr(entry, "row", None), chat_id=chat_id, delivery_id=did, relay_id=relay_id,
+                                    reply_address=reply_address, reply_sha256=reply_sha256) for entry in rows):
+            return True
         if rows or not isinstance(coverage, dict) or not coverage.get("imported") or coverage.get("gaps"):
             log.warning("History witness for %s is inconclusive (rows=%d, coverage=%s); standing is unknown",
                         did, len(rows), coverage)
-            return {"recorded": None}
-        return {"recorded": False}
-    except Exception:
+            return None
+        return False
+    except Exception as exc:
+        if retry_busy and isinstance(exc, StoreBusy):
+            raise
         log.warning("History unreadable for %s: its first answer's standing is unknown", did, exc_info=True)
-        return {"recorded": None}
+        return None
 
 
 def _relay_answered(ctx: ToolContext, relay: dict, delivery_id: str, earlier: str = "") -> str:
@@ -968,11 +974,9 @@ def _update_identity(ctx: ToolContext, content: str | None = None, expected_revi
     from ouroboros.tool_access import canonical_data_root
     from ouroboros.tool_access_reads import canonical_runtime_reader
 
-    # One identity, every room (P1): who I am does not change with the room I
-    # am speaking in, so a project room or an external conversation revises the
-    # same continuous file. The root follows the same precedence as
-    # _chat_history, so a forked execution drive still writes the identity the
-    # canonical root reads back; it is resolved after the arguments parse.
+    # One identity, every room (P1): who I am does not change with the room I am speaking in, so a project room or an
+    # external conversation revises the same continuous file. The root follows _chat_history's same precedence, so a
+    # forked execution drive still writes the identity the canonical root reads back; resolved after the arguments parse.
     def located():
         root = canonical_data_root(ctx)
         return identity_source(root, "Canonical identity reader:\n" + canonical_runtime_reader(
@@ -1004,10 +1008,9 @@ def _update_world(ctx: ToolContext, content: str | None = None, expected_revisio
     from ouroboros.memory_texts import Deferred, world_source, write_text
     from ouroboros.tool_access import canonical_data_root
 
-    # One map, every room and every drive (P1): like identity, the canonical root
-    # is the one the context reads back, so a forked child drive or Light mode
-    # keeps what it learned instead of writing a copy that dies with the task; the
-    # forked drive's copy (what a child's read_file opens) follows each publication.
+    # One map, every room and every drive (P1): like identity, the canonical root is the one the context reads back,
+    # so a forked child drive or Light mode keeps what it learned instead of writing a copy that dies with the task;
+    # the forked drive's copy (what a child's read_file opens) follows each publication.
     source = Deferred("world", "world map", True, lambda: world_source(
         canonical_data_root(ctx), str(getattr(ctx, "repo_dir", "") or ""), getattr(ctx, "drive_root", None)))
     return write_text(ctx, source, content=content, mode=mode, expected_revision=expected_revision, old_str=old_str,
@@ -1207,7 +1210,8 @@ def _set_next_wakeup(ctx: ToolContext, seconds: int | None = None, at: str | Non
 
 
 def _switch_model(ctx: ToolContext, model: str = "", effort: str = "", primary: str = "",
-                  owner_words: str = "", scope: str = "work", project_id: str = "", model_as_typed: bool = False) -> str:
+                  owner_words: str = "", scope: str = "work", project_id: object = "", model_as_typed: bool = False,
+                  route_options: object = None, route_scope: str = "work", route: str = "", why: str = "", match_model: str = "") -> str:
     """LLM-driven model/effort switch (Constitution P5: LLM-first).
 
     Stored in ToolContext, applied on the next LLM call in the loop. ``primary``
@@ -1224,6 +1228,9 @@ def _switch_model(ctx: ToolContext, model: str = "", effort: str = "", primary: 
     """
     from ouroboros.config import EFFORT_SCALE
     from ouroboros.llm import LLMClient
+    from ouroboros.tools.control_route_options import (
+        commit_route_options, run_cited_switch_with_route_options, switch_model_route_options_args_error,
+    )
     available = LLMClient().available_models()
     changes = []
 
@@ -1232,44 +1239,46 @@ def _switch_model(ctx: ToolContext, model: str = "", effort: str = "", primary: 
     requested_effort = str(effort or "").strip().lower()
     if requested_effort and requested_effort not in EFFORT_SCALE:
         return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=(f"⚠️ Unknown effort: {effort}. Valid: {', '.join(EFFORT_SCALE)}")))
-    from ouroboros.tools.control_models import cited_switch, refuse, tactical_switch_refusal
+    from ouroboros.tools.control_models import cited_switch_outcome, refuse, tactical_switch_refusal
 
-    if scope not in {"work", "room", "new", "main"} or (project_id and scope != "room"):
-        return refuse(ctx, "scope must be work, room, new or main; project_id belongs to room only.")
+    if ro_arg_err := switch_model_route_options_args_error(route_options, route_scope, route):
+        return refuse(ctx, ro_arg_err)
+    if scope not in {"work", "room", "new", "main"} or ((project_id or match_model) and scope != "room"):
+        return refuse(ctx, "scope must be work, room, new or main; project_id and match_model belong to room only.")
     if (owner_words or scope != "work") and primary:
         return refuse(ctx, "primary return/wait acts on this work; omit owner_words, scope and project_id.")
+    ro_kw = dict(route_options=route_options, route_scope=route_scope, route=route, why=why)
     if owner_words or scope != "work":
-        return cited_switch(ctx, model=model, owner_words=owner_words, scope=scope, project_id=project_id,
-                            effort=requested_effort, model_as_typed=model_as_typed)
+        return run_cited_switch_with_route_options(ctx, cited_switch=cited_switch_outcome, refuse=refuse, model=model, owner_words=owner_words, scope=scope, project_id=project_id, effort=requested_effort, model_as_typed=model_as_typed, ro_kw=ro_kw, match_model=match_model)
     requested_primary = str(primary or "").strip().lower()
-    route = getattr(ctx, "primary_route", None)
+    route_rec = getattr(ctx, "primary_route", None)
     if requested_primary and (requested_primary not in ("return", "wait") or model):
-        return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=(
-            "⚠️ primary must be 'return' or 'wait', without model.")))
-    if requested_primary and not (isinstance(route, dict) and route.get("model")):
-        return _publish_tool_result(ctx, ToolResult(status="unavailable", code="CAPABILITY_UNAVAILABLE", text=(
-            "⚠️ This turn has no recorded primary route to return to.")))
+        return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=("⚠️ primary must be 'return' or 'wait', without model.")))
+    if requested_primary and not (isinstance(route_rec, dict) and route_rec.get("model")):
+        return _publish_tool_result(ctx, ToolResult(status="unavailable", code="CAPABILITY_UNAVAILABLE", text=("⚠️ This turn has no recorded primary route to return to.")))
 
     from ouroboros import route_choice
+    ro_note = ""
     if requested_primary:
         from ouroboros.owner_model import primary_action, primary_target
         t_model, t_local, t_role = primary_target(ctx)
         if refusal := tactical_switch_refusal(ctx, t_model, t_local, role=t_role):
             return refuse(ctx, refusal)
+        if route_options is not None:
+            ro_note, ro_err = commit_route_options(ctx, target_model=t_model, target_local=t_local, target_role=t_role, **ro_kw)
+            if ro_err:
+                return refuse(ctx, ro_err)
         changes.append(primary_action(ctx, requested_primary))
         ctx._switch_role = None  # a return names its own role (``active_role_override``)
     elif model:
         from ouroboros.model_slots import local_lane_label
-
         # Main's or Light's local route as `resolve_model` prints it (`X (local)`) names that role's own lane: an
         # empty Light on the local runtime shares Main's id, so only the label tells the two apart. A bare id is
         # read as before.
-        printed = {local_lane_label(*route): route for route in map(route_choice.following_route, ("light", "main"))
-                   if route[1]}
+        printed = {local_lane_label(*rt): rt for rt in map(route_choice.following_route, ("light", "main")) if rt[1]}
         if model not in available and model not in printed:
             offered = [*available, *(label for label in printed if label not in available)]  # every name it takes
             return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=(f"⚠️ Unknown model: {model}. Available: {', '.join(offered)}")))
-
         use_local = False
         if model in printed:
             model, use_local = printed[model]
@@ -1281,20 +1290,27 @@ def _switch_model(ctx: ToolContext, model: str = "", effort: str = "", primary: 
             from ouroboros.config import get_fallback_models
             if model in get_fallback_models() and runtime_setting("USE_LOCAL_FALLBACK", "").lower() in ("true", "1"):
                 use_local = True
-
         if refusal := tactical_switch_refusal(ctx, model, use_local):
             return refuse(ctx, refusal)
-        ctx.active_model_override = model
-        ctx.active_use_local_override = use_local
+        # Commit fallible route_options BEFORE mutating model/effort so a refused write never half-applies.
+        if route_options is not None:
+            ro_note, ro_err = commit_route_options(ctx, target_model=model, target_local=use_local, **ro_kw)
+            if ro_err:
+                return refuse(ctx, ro_err)
+        ctx.active_model_override, ctx.active_use_local_override = model, use_local
         ctx.route_wait_on_primary, ctx.active_role_override = False, None  # an explicit route ends a declared wait
         ctx._lead_return_from = None  # it also cancels the requested return's held fallback fact
         ctx.route_choice = route_choice.explicit("switch_model")  # the mind's own route: Settings no longer move it
         # On a server engine its sends carry the role this switch was judged in (``tactical_switch_refusal``: the
         # primary's), never a held fallback's: the next rebind takes it (``loop_routes``); no return is requested.
         from ouroboros.provider_models import claudexor_engine
-        judged = str(route.get("role") or "") if isinstance(route, dict) else ""
+        judged = str(route_rec.get("role") or "") if isinstance(route_rec, dict) else ""
         ctx._switch_role = judged if judged and claudexor_engine(model, use_local=use_local) else None
         changes.append(f"model={local_lane_label(model, use_local)}")
+    elif route_options is not None:
+        ro_note, ro_err = commit_route_options(ctx, **ro_kw)
+        if ro_err:
+            return refuse(ctx, ro_err)
 
     effort_note = ""
     if requested_effort:
@@ -1302,16 +1318,15 @@ def _switch_model(ctx: ToolContext, model: str = "", effort: str = "", primary: 
         if applied:
             ctx.active_effort_override = applied
             changes.append(f"effort={applied}")
-
     if not changes:
-        if effort_note:
-            return effort_note
-        return (f"Current available models: {', '.join(available)}. Pass model and/or effort to switch, "
-                "or primary='return'/'wait' to go back to this turn's primary route.")
-
+        if ro_note:
+            return f"{effort_note}\n{ro_note}".strip() if effort_note else ro_note
+        return effort_note or (f"Current available models: {', '.join(available)}. Pass model and/or effort to switch, "
+                               "or primary='return'/'wait' to go back to this turn's primary route.")
     if (requested_primary or model) and ctx.active_model_override != getattr(ctx, "active_model", None):
         ctx._pending_handover_reason = "mind_switch"
-    return f"OK: switching to {', '.join(changes)} on next round." + (f" {effort_note}" if effort_note else "")
+    summary = f"OK: switching to {', '.join(changes)} on next round." + (f" {effort_note}" if effort_note else "")
+    return f"{summary}\n{ro_note}" if ro_note else summary
 
 
 def _effort_switch(ctx: ToolContext, requested: str) -> tuple[str, str]:
@@ -1405,6 +1420,7 @@ def _finish_task(ctx: ToolContext, action: str, answer: str | None = None,
     if error:
         return publish_no_effect(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR",
                                                  text="ERROR: COMPLETION_ARGUMENT: " + error))
+    # Staged as written; its diagrams are repaired once the answer is chosen and kept (``loop._first_display``).
     return _stage_checked_completion(ctx, request, source="finish_task", reply_later=False)
 
 
@@ -1557,11 +1573,11 @@ def checked_completion_request(ctx: ToolContext | None, request: dict, *, allow_
 
 
 def _stage_checked_completion(ctx: ToolContext, checked: dict, *, source: str, reply_later: bool) -> str:
-    import copy
     import json
 
-    staged = {**checked, "source": source, "reply_later": reply_later,
-              "observation": copy.deepcopy(getattr(ctx, "_completion_observation", {}))}
+    from ouroboros.loop_completion_schema import staged_selection
+
+    staged = staged_selection(ctx, checked, source=source, reply_later=reply_later)
     previous = getattr(ctx, "_completion_request", None)
     if previous is not None and previous.get("observation") == staged["observation"] and previous != staged:
         ctx._completion_conflict = True

@@ -342,17 +342,25 @@ def test_budget_exhaustion_after_a_definite_refusal_pauses_before_dispatch(world
     workers.assign_tasks()
     assert sent == [] and task["admitted_dispatch"] == "none"
     monkeypatch.setattr("supervisor.state.budget_remaining", lambda *_a, **_k: 0.0)
+    monkeypatch.setattr("ouroboros.usage_admission.global_limit_refusals",  # the tick's answer: its route pays
+                        lambda works, **_k: dict.fromkeys(works, True))
     workers.assign_tasks()
     assert task["_budget_pause"]["status"] == "paused_before_dispatch" and task["_budget_pause"]["replay_safe"]
     assert load_task_result(root, task["id"])["status"] == "scheduled"
 
 
-def test_restore_drops_contention_for_reconcile_and_holds_positive_possible(world, monkeypatch):
+@pytest.mark.parametrize("returning", [False, True])
+def test_restore_drops_contention_for_reconcile_and_holds_positive_possible(world, monkeypatch, returning):
+    from ouroboros import delegate_recovery
     from supervisor import schedule_occurrence as occurrences
 
     _, root, pending = world
     registered, task = admitted(world)
-    with held_store(root):
+    assert task["admitted_dispatch"] == "none"
+    with monkeypatch.context() as boot, held_store(root), store.acquisition_budget(0.2):
+        if returning:
+            boot.setattr(delegate_recovery, "restart_receipt", lambda _root, *, look=None: {
+                "returns": {"queue_ids": [task["id"]]}, "restriction": {}, "unproved": None})
         assert occurrences.restore_verdict(copy.deepcopy(task)) == "busy"
         assert restore([task]) == [], "contention at boot is not a manual hold"
     pending.clear()
@@ -367,7 +375,7 @@ def test_restore_drops_contention_for_reconcile_and_holds_positive_possible(worl
 @pytest.mark.parametrize("prior", ["fresh", "held_unknown", "project_held"])
 def test_legacy_no_first_dispatch_rows_recover_under_their_stop_rule(world, monkeypatch, prior):
     """A row an old launcher left at ``possible`` whose own receipt proves no first handoff."""
-    from supervisor import restart_retention
+    from ouroboros import delegate_recovery
     from supervisor.events_budget import HOLD_SAVED_WORK, hold_budget_row
     from supervisor.task_admission import revalidate_project_holds
 
@@ -383,7 +391,8 @@ def test_legacy_no_first_dispatch_rows_recover_under_their_stop_rule(world, monk
     [stopped] = restore([legacy])
     assert stopped["admitted_dispatch"] == "none"
     assert hold_reason(stopped) == HOLD_SAVED_WORK, "an application stop holds it like any never-started row"
-    monkeypatch.setattr(restart_retention, "fresh_return_transaction", lambda _root: {"queue_ids": [task["id"]]})
+    monkeypatch.setattr(delegate_recovery, "restart_receipt",  # this boot's one look returns it
+                        lambda _root, *, look=None: {"returns": {"queue_ids": [task["id"]]}, "restriction": {}, "unproved": None})
     [returned] = restore([legacy])
     assert returned["admitted_dispatch"] == "none" and hold_reason(returned) is None
     if prior == "project_held":
@@ -434,7 +443,7 @@ def test_legacy_discriminator_keeps_every_other_possible_unknown(world, monkeypa
 def test_a_receipt_busy_at_boot_is_rechecked_without_another_boot(world, monkeypatch, stop, truth):
     """The snapshot says possible and the receipt is busy: this stop's own rule applies under the
     Project custody that re-reads the receipt each tick. Proven unsent recovers; possible stays held."""
-    from supervisor import restart_retention, schedule_occurrence as occurrences
+    from supervisor import schedule_occurrence as occurrences
     from supervisor.events_budget import HOLD_OWNER_RESTART, HOLD_SAVED_WORK
     from supervisor.task_admission import revalidate_project_holds
     from ouroboros import delegate_recovery
@@ -446,8 +455,9 @@ def test_a_receipt_busy_at_boot_is_rechecked_without_another_boot(world, monkeyp
     if truth == "possible":
         assert occurrences.record_dispatch_possible(task)
     legacy = {**copy.deepcopy(task), "admitted_dispatch": "possible"}
-    if stop == "returning":
-        monkeypatch.setattr(restart_retention, "fresh_return_transaction", lambda _root: {"queue_ids": [task["id"]]})
+    if stop == "returning":  # this boot's one look returns it
+        monkeypatch.setattr(delegate_recovery, "restart_receipt",
+                            lambda _root, *, look=None: {"returns": {"queue_ids": [task["id"]]}, "restriction": {}, "unproved": None})
     if stop == "owner_restart":
         transaction = delegate_recovery.prepare_owner_restart(root)
         monkeypatch.setattr(delegate_recovery, "_PROCESS_GENERATION", transaction["generation"] + "-successor")
@@ -496,6 +506,8 @@ def unsent_launch(world, monkeypatch):
 def test_a_budget_stop_before_the_put_claims_no_prior_dispatch(world, monkeypatch):
     root, pending, workers, sent, task = unsent_launch(world, monkeypatch)
     monkeypatch.setattr("supervisor.state.budget_remaining", lambda *_a, **_k: 0.0)
+    monkeypatch.setattr("ouroboros.usage_admission.global_limit_refusals",  # the tick's answer: its route pays
+                        lambda works, **_k: dict.fromkeys(works, True))
     workers.assign_tasks()
     assert sent == [] and pending == [task]
     assert task["_budget_pause"]["status"] == "paused_before_dispatch" and task["_budget_pause"]["replay_safe"]
@@ -522,11 +534,154 @@ def test_a_deadline_before_the_put_terminalizes_without_dispatch_and_retires_the
     assert task["id"] not in worker_assignment._COMMITTED_UNSENT, "its row left the queue: the witness goes too"
 
 
+@pytest.mark.parametrize("winner", ["before_marks", "after_marks", "stale_bindings", "put", "replacement", "stop"])
+def test_move_and_physical_put_use_one_room_folder_and_lease(world, tmp_path, monkeypatch, winner):
+    """Run the real assignment, receipt, bind and send over a manually stepped admission lane."""
+    from ouroboros import obligations, projects_registry as registry
+    from ouroboros.project_lease import lane_holders
+    from ouroboros.project_placement import move_task_to_project, placement_basis
+    from supervisor import workspace_preparation
+
+    world, workers, sent = _assignment_world(world, monkeypatch)
+    _, root, pending = world
+    destination = tmp_path / "destination"
+    destination.mkdir()
+    room = registry.create_project(root, "room", working_dir=str(destination))
+    task = queue.enqueue_task({"id": "move-put", "type": "task", "chat_id": 1, "text": "move me"})
+    write_task_result(root, task["id"], "scheduled", result="accepted")
+    jobs, moved = [], []
+    generation = SimpleNamespace(launches_closed=lambda: False, wait_store=lambda fn, **_: fn(),
+                                 submit=lambda fn, _lane: jobs.append(fn) or True)
+    monkeypatch.setattr(workspace_preparation, "current_generation", lambda: generation)
+    monkeypatch.setattr("supervisor.message_bus.get_bridge", lambda: SimpleNamespace(broadcast=lambda _frame: None))
+
+    def move():
+        moved.append(move_task_to_project(root, task["id"], room["id"], origin={"absent": "mid_task_no_origin"},
+                                         basis=placement_basis(root, task["id"], room["id"]),
+                                         running=workers.RUNNING, pending=pending, initiated_by="owner"))
+
+    real_started, original_read = obligations.drive_started, queue.bindings_before_q
+
+    def started(drive, candidate):
+        real_started(drive, candidate)
+        if not moved and winner in {"after_marks", "replacement", "stop"}:
+            assert worker_assignment._unsent(task) is not None
+            if winner == "replacement":
+                with queue._queue_lock:
+                    pending[:] = [{**task, "_attempt": 2}]
+            elif winner == "stop":
+                with queue._queue_lock:
+                    task["_owner_hold"] = {"reason": "owner_hold"}
+            move()
+
+    @contextlib.contextmanager
+    def read(*args, **kwargs):
+        with original_read(*args, **kwargs):
+            if kwargs.get("fresh") and not moved and winner == "stale_bindings":
+                move()  # already observed the old map, but still before the final Q hold
+            yield
+
+    monkeypatch.setattr(obligations, "drive_started", started)
+    monkeypatch.setattr(queue, "bindings_before_q", read)
+    workers.assign_tasks()
+    assert not sent and len(jobs) == 1 and pending == [task]
+    if winner == "before_marks":
+        move()
+    jobs.pop()()
+    if winner == "put":
+        assert len(sent) == 1
+        move()
+        launched = sent[0][1]
+        assert not launched.get("project_id") and not launched.get("workspace_root") and launched["chat_id"] == 1
+        assert not workers.RUNNING[task["id"]]["task"].get("project_id")
+        return
+    assert not sent and moved and moved[0]["status"] == "delivered"
+    if winner == "replacement":
+        assert len(pending) == 1 and pending[0]["_attempt"] == 2
+        assert pending[0] is not task and not pending[0].get("placement_applied_at")
+        assert worker_assignment._unsent(pending[0]) is None
+        return
+    if winner == "stop":
+        assert task.get("_owner_hold") and worker_assignment._unsent(task) is not None
+        return
+    if winner in {"after_marks", "stale_bindings"}:
+        assert worker_assignment._unsent(task) is not None
+    workers.RUNNING["other"] = {"task": {"id": "other", "root_task_id": "other", "workspace_mode": "external",
+                                        "workspace_root": str(destination)}}
+    workers.assign_tasks()
+    assert not sent and not jobs and not task.get("placement_applied_at")
+    del workers.RUNNING["other"]
+    workers.assign_tasks()
+    assert len(jobs) == 1
+    jobs.pop()()
+    [(wid, launched)] = sent
+    assert launched["project_id"] == room["id"] and launched["chat_id"] == room["chat_id"]
+    workspace = {"root": str(destination), "mode": "external"}
+    assert launched["workspace_root"] == workspace["root"] and launched["workspace_mode"] == workspace["mode"]
+    assert launched["task_contract"]["workspace"] == workspace
+    assert launched["metadata"]["placement_applied_at"] == moved[0]["binding"]["bound_at"]
+    assert launched["placement_applied_at"] == moved[0]["binding"]["bound_at"]
+    with queue._queue_lock:
+        assert lane_holders(workers.RUNNING.values(), pending)[("folder", str(destination), "acting")] == {task["id"]}
+    assert not pending and worker_assignment._unsent(task) is None
+
+
+@pytest.mark.parametrize("interruption", ["generation_stop", "placement"])
+def test_legacy_snapshot_only_launch_does_not_pass_for_an_addressed_commit(world, tmp_path, monkeypatch, interruption):
+    from ouroboros import obligations, projects_registry
+    from ouroboros.project_placement import move_task_to_project, placement_basis
+    from supervisor import workspace_preparation
+
+    world, workers, sent = _assignment_world(world, monkeypatch)
+    _, root, pending = world
+    dest = tmp_path / "placed"
+    dest.mkdir()
+    room = projects_registry.create_project(root, "room", working_dir=str(dest))
+    row_ = queue.enqueue_task({"id": "legacy-move", "type": "task", "chat_id": 0, "text": "move"})
+    row_.pop("_project_scope_none")  # an old queue row before this evidence was stamped
+    assert task_admission.project_dispatch_projection(row_) is None
+    write_task_result(root, row_["id"], "scheduled")
+    jobs, paused, intruded = [], [], []
+    gen = SimpleNamespace(launches_closed=lambda: bool(paused), wait_store=lambda fn, **_: fn(),
+                          submit=lambda fn, _lane: jobs.append(fn) or True)
+    monkeypatch.setattr(workspace_preparation, "current_generation", lambda: gen)
+    monkeypatch.setattr("supervisor.message_bus.get_bridge", lambda: SimpleNamespace(broadcast=lambda _frame: None))
+    started = obligations.drive_started
+
+    def between_commit_and_put(drive, candidate):
+        started(drive, candidate)
+        if intruded:
+            return
+        intruded.append(True)
+        assert snapshot_row(root, candidate["id"])["admitted_dispatch"] == "possible"
+        if interruption == "generation_stop":
+            paused.append(True)
+        else:
+            outcome = move_task_to_project(root, row_["id"], room["id"], origin={"absent": "mid_task_no_origin"},
+                                           basis=placement_basis(root, row_["id"], room["id"]),
+                                           running=workers.RUNNING, pending=pending)
+            assert outcome["status"] == "delivered"
+
+    monkeypatch.setattr(obligations, "drive_started", between_commit_and_put)
+    workers.assign_tasks()
+    jobs.pop()()
+    assert not sent and pending == [row_] and worker_assignment._unsent(row_) is None
+    if interruption == "generation_stop":
+        assert not jobs and paused
+        return
+    workers.assign_tasks()
+    jobs.pop()()
+    [(_, packet)] = sent
+    assert packet["project_id"] == room["id"] and packet["workspace_root"] == str(dest)
+    assert load_task_result(root, row_["id"], strict=True)["admitted_dispatch_mark"]
+
+
 def test_the_witness_carries_its_pre_commit_deadline_claim(world, monkeypatch):
     """A saved successor's exact non-put claim survives a failed later step, under launch admission."""
     _, root, pending = world
     _, task = admitted(world)
-    claim_ = {"task_id": task["id"], "claim": {"marker": "pre-commit"}}
+    claim_ = {"task_id": task["id"]}
+    before = load_task_result(root, task["id"], strict=True)
     real_persist = queue.publish_queue_snapshot
     monkeypatch.setattr(queue, "publish_queue_snapshot",
                         lambda **kw: False if kw.get("reason") == "worker_launch_claimed" else real_persist(**kw))
@@ -537,6 +692,10 @@ def test_the_witness_carries_its_pre_commit_deadline_claim(world, monkeypatch):
                         lambda _q, candidate, unsubmitted=None: seen.append(unsubmitted) or unsubmitted is not None)
     assert claim(task, []) is False
     assert seen == [claim_], "only the in-admission check runs, with the claim taken before the commit"
+    stored = load_task_result(root, task["id"], strict=True)
+    assert seen[0]["claim"]["status"] == before["status"]
+    assert seen[0]["claim"].get("admitted_dispatch_attempt") == before.get("admitted_dispatch_attempt")
+    assert seen[0]["dispatch_mark"] == stored["admitted_dispatch_mark"]
 
 
 def test_an_unknown_project_commit_never_resolves_on_an_earlier_mark(world, monkeypatch):

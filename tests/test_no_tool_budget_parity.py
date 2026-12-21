@@ -154,6 +154,11 @@ def test_eligible_monetary_stops_preserve_exact_continuation(tmp_path, monkeypat
     limit.accumulated_usage["rounds"] = completed_rounds
     limit.llm_trace = {}
     monkeypatch.setattr(loop, "_forced_final_answer", lambda *_a, **_k: pytest.fail("paid budget final"))
+    if rail == "global":  # spent where the loop's paid stop reads money (#5062): the live limit, not the 0.0 alone
+        from tests._usage_store_testing import fresh_tariff_reads
+
+        fresh_tariff_reads(monkeypatch)  # no catalog prices the round's route: unknown, so it pays
+        monkeypatch.setattr("ouroboros.settings_setup_contract.resolve_total_budget_usd", lambda: 0.0)  # live: spent
     try:
         with pytest.raises(budget_pause.BudgetPauseRequested):
             if rail == "global":

@@ -11,6 +11,7 @@ point to it instead of repeating it. Real container lifecycle: tests/system_e2e
 
 from __future__ import annotations
 
+import html
 import json
 import os
 import pathlib
@@ -84,20 +85,77 @@ def test_the_compose_carrier_is_the_one_executable_recipe():
         assert service["profiles"] == [name], "one profile per volume set"
         assert service["restart"] == "on-failure" and service["init"] is True
         assert service["ports"] == ["127.0.0.1:8765:8765"]
-    for guide in ("Dockerfile", "docs/DEPLOYMENT.md"):  # their plain `docker run` publishes on loopback too
-        published = re.findall(r"docker run [^\n]*?-p (\S+)", (REPO / guide).read_text(encoding="utf-8"))
-        assert published and all(port.startswith("127.0.0.1:") for port in published), guide
     image = services["image"]
-    assert image["environment"]["OUROBOROS_LAUNCH_INTENT"] == "automatic"
-    assert image["environment"]["OUROBOROS_DATA_DIR"] == "/data"
+    env = image["environment"]
+    assert env["OUROBOROS_LAUNCH_INTENT"] == "automatic"
+    assert env["OUROBOROS_DATA_DIR"] == "/data"
     for key in ("OUROBOROS_SUBAGENT_PROJECTS_ROOT", "OUROBOROS_SUBAGENT_WORKTREE_ROOT", "OUROBOROS_DELIVERABLES_ROOT"):
-        assert image["environment"][key].startswith("/work/")
+        assert env[key].startswith("/work/")
+    # Files opens the work volume, not the image's code tree /app, as the managed image opens its work root.
+    assert env.get("OUROBOROS_FILE_BROWSER_DEFAULT") == "/work"
+    assert sorted(image["volumes"]) == ["image-data:/data", "image-home:/home/ouroboros", "image-work:/work"]
+    roots = [pathlib.PurePosixPath(env[key]) for key in (
+        "OUROBOROS_DATA_DIR", "OUROBOROS_SUBAGENT_PROJECTS_ROOT", "OUROBOROS_SUBAGENT_WORKTREE_ROOT",
+        "OUROBOROS_DELIVERABLES_ROOT", "HOME", "OUROBOROS_FILE_BROWSER_DEFAULT")]
+    targets = [pathlib.PurePosixPath(volume.split(":")[1]) for volume in image["volumes"]]
+    assert all(any(root.is_relative_to(target) for target in targets) for root in roots), "a root left the volumes"
+    assert all(any(root.is_relative_to(target) for root in roots) for target in targets), "a volume holds no root"
     assert services["managed"]["volumes"] == ["managed:/ouroboros"]
     split = [volume.split(":", 1)[1] for volume in services["managed-split"]["volumes"]]
     assert split == ["/ouroboros/body", "/ouroboros/data", "/ouroboros/work", "/ouroboros/home"]
     assert not any(target.startswith("/ouroboros/body/repo") for target in split)
     assert all(volume.split(":", 1)[0] in recipe["volumes"] for service in services.values()
                for volume in service["volumes"])
+
+
+_DOORS = ("README.md", "Dockerfile", "docs/DEPLOYMENT.md", "site/index.html", "docs/index.html")
+# A `docker run` followed by a flag is a command wherever it stands (after sudo or an assignment too); prose naming
+# `docker run` is followed by a backtick or a word, and stays quiet.
+_DOCKER_RUN = re.compile(r"\bdocker[ \t]+(?:container[ \t]+)?run[ \t]+-")
+_REFUSES_UNSET = re.compile(r'OUROBOROS_NETWORK_PASSWORD="\$\{OUROBOROS_NETWORK_PASSWORD:\?')
+_PASSES_ON = re.compile(r"(?:-e|--env)[ =]OUROBOROS_NETWORK_PASSWORD(?=\s|$)")
+
+
+def _publications(text: str) -> list:
+    """(published port, protected) for each -p/--publish on a docker line, continuations joined, quotes stripped.
+    Before a compose subcommand `-p` names a project; after `run`/`up`/`create` (and on a plain docker line) it
+    publishes, a bare container port included (Docker then maps it on every interface). Protected: the command refuses
+    to start without the person's own password (`:?`) and passes it on with a valueless `-e`; a printed one is every
+    reader's."""
+    found = []
+    for line in text.replace("\\\n", " ").splitlines():
+        if "docker " in line:
+            protected = bool(_REFUSES_UNSET.search(line) and _PASSES_ON.search(line))
+            head, *tail = re.split(r"\s(?:run|up|create)\s", line, maxsplit=1)
+            scope = tail[0] if tail and "compose" in head else line
+            values = (raw.strip("'\"") for raw in re.findall(r"(?:^|\s)(?:-p|--publish)[ =](\S+)", scope))
+            found += [(value, protected) for value in values if re.search(r"\d(?:/(?:tcp|udp|sctp))?$", value)]
+    return found
+
+
+def test_every_door_prints_the_recipe_and_publishes_on_loopback_or_behind_a_password():
+    """A door prints the Compose recipe, whose named volumes keep memory, settings and history, never a `docker run`
+    command, whose container loses them; a publication off 127.0.0.1 refuses to start without the person's password."""
+    old = "docker run --rm -p 8765:8765 \\\n  -e OUROBOROS_NETWORK_PASSWORD='choose-a-password' \\\n  ouroboros-web"
+    assert _DOCKER_RUN.search(old) and _publications(old) == [("8765:8765", False)]  # the old README door is caught
+    prose = "| 7.14.0 | **fix:** doors print the recipe; unlike a bare `docker run`, it keeps memory |"
+    assert not _DOCKER_RUN.search(prose)  # a changelog row or a sentence that names the command is no command
+    # A printed password protects nothing, compose's own `-p lab2` names a project, a quoted mapping loses its quotes.
+    printed = ("OUROBOROS_NETWORK_PASSWORD='shared' docker compose -p lab2 -f packaging/docker/compose.yaml run "
+               "-e OUROBOROS_NETWORK_PASSWORD -p \"127.0.0.1:8765:8765\" -p 192.168.1.20:8765:8765 image")
+    assert _publications(printed) == [("127.0.0.1:8765:8765", False), ("192.168.1.20:8765:8765", False)]
+    # A bare container port publishes on every interface; an assignment or sudo before a plain launch hides nothing.
+    assert _publications("docker compose -f packaging/docker/compose.yaml run --rm -p 8765 image") == [("8765", False)]
+    assert all(_DOCKER_RUN.search(cmd) for cmd in ("sudo docker run --rm ouroboros-web",
+                                                   'X="${X:?}" docker run --rm -p 8765:8765 ouroboros-web'))
+    doors = {door: html.unescape((REPO / door).read_text(encoding="utf-8")) for door in _DOORS}
+    for door, text in doors.items():
+        assert not _DOCKER_RUN.search(text), door
+        assert all(value.startswith("127.0.0.1:") or protected for value, protected in _publications(text)), door
+    for door in ("README.md", "site/index.html", "docs/index.html", "Dockerfile"):  # where a newcomer starts
+        assert "docker compose -f packaging/docker/compose.yaml --profile image up" in doors[door], door
+    published = [value for value, _protected in _publications(doors["docs/DEPLOYMENT.md"])]
+    assert any(not value.startswith("127.0.0.1:") for value in published), "Exposure publishes further, guarded"
 
 
 def _free_port() -> int:

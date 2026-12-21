@@ -186,6 +186,36 @@ def test_a_missing_or_unreadable_receipt_is_a_new_fact(tmp_path, monkeypatch, da
     assert area.is_dir() and not fresh.patch_disposed
 
 
+def test_a_receipt_retained_while_a_junction_was_walked_is_not_the_receipt_of_its_gap(tmp_path, monkeypatch):
+    """The custody reader's inputs carry the same witness. A receipt of ordinary files retained under the rule
+    before #4923 still stands for its unchanged checkout; one retained while an empty junction was walked as a
+    folder (no gap) is not the receipt of the checkout that now records it, so a new generation is."""
+    from tests.test_delegated_verification_scratch import _Junctions
+
+    entry, area, _ = _prepared(tmp_path)
+    empty = tmp_path.with_name(tmp_path.name + "-empty")
+    empty.mkdir()
+
+    def walked(patch):  # the rule before #4923: only a symlink is a link
+        patch.setattr(named, "_linked_stat", lambda info: stat.S_ISLNK(info.st_mode))
+
+    with monkeypatch.context() as patch:
+        walked(patch)
+        body.collect_terminal(tmp_path, entry.run_id, detail=terminal(entry.run_id))
+    entry = current.run(tmp_path, entry.run_id)
+    ordinary = body.saved_named_evidence(tmp_path, entry)[1]
+    assert ordinary["status"] == "retained" and ordinary["gaps"] == []
+    assert named.run_named_evidence(tmp_path, entry)["evidence_dir"] == ordinary["evidence_dir"]
+    _Junctions(monkeypatch).make(empty, area / checking.EVIDENCE_DIRNAME / "linked-empty")
+    with monkeypatch.context() as patch:
+        walked(patch)
+        old = named.run_named_evidence(tmp_path, entry)
+    assert old["status"] == "retained" and old["gaps"] == [] and old["evidence_dir"] != ordinary["evidence_dir"]
+    new = named.run_named_evidence(tmp_path, entry)
+    assert new["evidence_dir"] not in (old["evidence_dir"], ordinary["evidence_dir"])
+    assert new["gaps"] == [{"path": f"{checking.EVIDENCE_DIRNAME}/linked-empty", "reason": "evidence_symlink"}]
+
+
 def test_transient_capture_retries_once_in_the_next_generation(tmp_path, monkeypatch):
     entry, area, _ = _prepared(tmp_path)
     copy = shutil.copyfileobj

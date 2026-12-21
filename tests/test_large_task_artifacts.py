@@ -8,7 +8,7 @@ import zipfile
 
 import pytest
 
-from ouroboros import artifacts
+from ouroboros import artifact_storage, artifacts
 from tests._store_shared import read_result, result_signature
 from tests._workspace_git import git_repository
 
@@ -99,8 +99,8 @@ def test_source_replacement_keeps_previous_destination(tmp_path, monkeypatch, re
         except OSError:
             pytest.skip("symlinks unavailable")
         source = link
-    monkeypatch.setattr(artifacts, "clone_file", lambda *a: False)  # the streamed path is what this proves
-    original_stream = artifacts.stream_artifact_file
+    monkeypatch.setattr(artifact_storage, "clone_file", lambda *a: False)  # the streamed path is what this proves
+    original_stream = artifact_storage.stream_artifact_file
     replacement_refusals = []
 
     def replaced_during_copy(path, sink=None, **kwargs):
@@ -118,7 +118,7 @@ def test_source_replacement_keeps_previous_destination(tmp_path, monkeypatch, re
                 return sink.write(chunk)
         return original_stream(path, ReplacingSink(), **kwargs)
 
-    monkeypatch.setattr(artifacts, "stream_artifact_file", replaced_during_copy)
+    monkeypatch.setattr(artifact_storage, "stream_artifact_file", replaced_during_copy)
     with pytest.raises(OSError) as caught:
         artifacts.copy_artifact_file(source, target)
     if replacement_refusals:
@@ -323,9 +323,10 @@ def test_input_manifest_tamper_and_changed_file_never_fall_back_to_preview(tmp_p
     Path(rows[-1]["abs_path"]).write_text("changed input")
     copied, error = _materialize_child_attachment_manifest(authority, drive, "child", owner_drive=drive, owner_task_id="original")
     assert not copied and "verification" in error
+    from tests._source_store_helpers import corrupt_retained_source
+
     ref = authority["attachment_manifest_ref"]
-    path = artifacts.task_artifact_dir_path(drive, "original") / ref["path"]
-    path.write_bytes(b"[]")
+    corrupt_retained_source(drive, "original", ref, b"[]")
     with pytest.raises(ValueError, match="verification"):
         artifacts.resolve_attachment_manifest(drive, "original", authority)
 
@@ -1007,17 +1008,24 @@ def test_acknowledged_owner_inputs_survive_copyback_retry_mailbox_cleanup_and_gc
     write_task_result(child, task_id, "completed", result="done", task_contract=contract, artifact_status="ready")
     task = {"id": task_id, "drive_root": str(child)}
     original_copy = artifacts.copy_artifact_file
+    original_store = artifacts.store_actor_source_bytes
 
     def unavailable_copy(source, destination, **kwargs):
         path = Path(source)
-        if ((failure == "file" and path.name == "late-0.txt")
-                or (failure == "manifest" and path.suffix == ".json")):
+        if failure == "file" and path.name == "late-0.txt":
             raise OSError("controlled owner input copy failure")
         return original_copy(source, destination, **kwargs)
 
+    def unavailable_store(drive_root, tid, *, category, source_id, data, extension, **kwargs):
+        if failure == "manifest" and tid == task_id and source_id == "attachments" and Path(drive_root).resolve() == parent.resolve():
+            raise OSError("controlled owner input copy failure")
+        return original_store(drive_root, tid, category=category, source_id=source_id, data=data, extension=extension, **kwargs)
+
     with monkeypatch.context() as patch:
-        if failure in {"file", "manifest"}:
+        if failure == "file":
             patch.setattr(artifacts, "copy_artifact_file", unavailable_copy)
+        elif failure == "manifest":
+            patch.setattr(artifacts, "store_actor_source_bytes", unavailable_store)
         elif failure == "mailbox":
             def unreadable(*args, **kwargs):
                 raise PermissionError("controlled mailbox read failure")

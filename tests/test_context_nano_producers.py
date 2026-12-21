@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from ouroboros import context_sections, memory_floor
+from ouroboros import context_sections, memory_floor, section_floor
 from ouroboros.section_floor import HostSection
 from tests import _nano_context_fixture as shape
 from tests.test_section_floor import _core, _plan, _text, _host_facts
@@ -36,7 +36,7 @@ def test_capture_failure_keeps_producer_full(tmp_path, monkeypatch):
     def unavailable(*_a, **_kw):
         raise OSError('fixture retention unavailable')
     roomy = _plan(_core(tmp_path, parts), 2_000_000)
-    monkeypatch.setattr(memory_floor, 'retain_section', unavailable)
+    monkeypatch.setattr(section_floor, 'retain_section', unavailable)
     plan = roomy.reproject_for_route(window_tokens=8193, known_window=True, ratio=1,
                                     output_reserve=8192, tool_schemas=[])
     assert not _host_facts(plan)
@@ -118,10 +118,9 @@ def test_roster_advice_stays_whole_and_skill_legend_factors_exact_repeats(tmp_pa
         # The compact form keeps each skill's purpose and trigger (owner 2.11.2026), tools stay the full form's.
         assert text.count('(behavior, v1, advisory): Skill capability description.') == 8
         assert text.count('  Trigger: When requested.') == 8
-    # #4818: the tool names live in Connections (Block B); block C's full form keeps a count pointer per skill.
-    pointer = '  Tools: 3 registered tools (listed in Connections)'
-    assert skills.full_text.count(pointer) == 8 and pointer not in skills.operative_view
-    assert all('ext_skill_0_tool_0' not in text for text in (skills.full_text, skills.operative_view))
+    # #4831: where a skill's tools are is each focus's own Connections map and tool list; block C names none of it.
+    assert all('registered tool' not in text and 'ext_skill_0_tool_0' not in text
+               for text in (skills.full_text, skills.operative_view))
 
 
 def test_runtime_unrecognized_shapes_remain_whole():

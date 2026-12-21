@@ -31,7 +31,7 @@ def rows_for_engine(rows: list[dict], *, vision: bool, fresh=False, owner_mode='
     reader = any(schema.get('function', {}).get('name') == 'view_image' for schema in schemas)
     rows = render_image_placeholders(rows, reader_available=reader)
     if vision:
-        return project_wire_messages(rows, delivery_marks=True)
+        return _held_marks(rows, project_wire_messages(rows, delivery_marks=True))
     out = []
     for row in rows:
         content = row.get("content")
@@ -40,7 +40,19 @@ def rows_for_engine(rows: list[dict], *, vision: bool, fresh=False, owner_mode='
             row = {**row, "content": [_image_caption(p, texts) if isinstance(p, dict) and p.get("type") == "image_url"
                                       else p for p in content]}
         out.append(row)
-    return project_wire_messages(out, delivery_marks=True)
+    return _held_marks(out, project_wire_messages(out, delivery_marks=True))
+
+
+def _held_marks(rows, projected):
+    """A source row of my held notes keeps its exact binding (``HOST_TEXT_SHA_KEY``) as a Live delivery mark: the
+    adapter's own delivery record then names which of them a provider holds (``live_context_view``). Each bundled
+    adapter's provider mapping strips it with every host key."""
+    from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, HOST_TEXT_SHA_KEY
+    from ouroboros.held_note_sources import SOURCE_ROWS_KIND
+    for row, out in zip(rows, projected):
+        if row.get(HOST_CONTEXT_KIND_KEY) == SOURCE_ROWS_KIND and isinstance(row.get(HOST_TEXT_SHA_KEY), str):
+            out[HOST_TEXT_SHA_KEY] = row[HOST_TEXT_SHA_KEY]
+    return projected
 
 
 def _image_caption(part: dict, texts: set) -> dict:
@@ -55,11 +67,8 @@ def input_from_context_plan(plan, *, model: str, selected_tools: list[dict],
                             output_allowance_tokens: int, messages: list[dict] | None = None,
                             tool_reader: bool = True) -> RealtimeInput:
     """Seal a complete ordinary projection; do not select a new mode, tools or window."""
-    if plan.core is None or not plan.core.memory_view_json:
+    if plan.core is None or plan.core.memory_view is None:
         raise RealtimeSetupError("missing_memory_view", "the ordinary host capture must include MemoryViewSnapshot")
-    from ouroboros.memory_view import snapshot_from_json
-
-    snapshot_from_json(plan.core.memory_view_json)  # malformed captures are not whole-view evidence
     if plan.initial_mode not in {"max", "low", "nano"}:
         raise RealtimeSetupError("context_mode", "the host must select an ordinary context mode")
     if plan.initial_mode == "nano" and plan.nano_projection is None:
@@ -73,12 +82,14 @@ def input_from_context_plan(plan, *, model: str, selected_tools: list[dict],
     if type(output_allowance_tokens) is not int or output_allowance_tokens < 1:
         raise RealtimeSetupError("output_allowance", "the host must supply its positive output allowance")
     from ouroboros.llm_messages import project_wire_messages
+    from ouroboros.memory_view_job import view_sha256
+
     return RealtimeInput(
         model=model, messages_json=canonical_json(
             project_wire_messages(plan.messages_for(plan.initial_mode) if messages is None else messages)),
         tools_json=canonical_json(selected_tools), output_allowance_tokens=output_allowance_tokens,
         mode=plan.initial_mode, core_sha256=plan.core_sha256,
-        memory_view_sha256=sha256(plan.core.memory_view_json),
+        memory_view_sha256=view_sha256(plan.core.memory_view),
     )
 
 
@@ -252,17 +263,21 @@ def call_ending(reason, status, detail="", notice=None, *, opened=True):
     """A call's terminal words and usage: one home for the ending every refusal and End share.
 
     ``opened`` is false when no session ever opened (the End came during preparation)."""
-    if notice is not None:
-        words = notice["record"]
-    elif reason == "not_connected":  # nobody joined: one short notice, no transcript to point at
-        words = f"The call did not start: {detail.rstrip('.')}."
-    elif reason == "finished" and not opened:
-        words = CALL_ENDED_UNSTARTED
-    else:
-        words = (CALL_ENDED if status in ("ok", "cancelled") or not detail
-                 else f"Call ended: {detail.rstrip('.')}. Its transcript is in this room.")
-    usage = {"terminal_origin": "host_notice", "execution_status": status, "reason_code": reason}
-    return words, ({**usage, "host_notice_row": notice} if notice is not None else usage)
+    if notice is None:
+        from ouroboros.host_notice import phrase
+
+        if reason == "not_connected":  # nobody joined: no transcript to point at
+            words, said = phrase("call_not_connected", "The call did not start: {detail}.", detail=detail.rstrip('.'))
+        elif reason == "finished" and not opened:
+            words, said = phrase("call_ended", CALL_ENDED_UNSTARTED)
+        elif status in ("ok", "cancelled") or not detail:
+            words, said = phrase("call_ended", CALL_ENDED)
+        else:
+            words, said = phrase("call_ended_detail", "Call ended: {detail}. Its transcript is in this room.",
+                                 detail=detail.rstrip('.'))
+        notice = {"text": words, "record": words, **said}
+    return notice["record"], {"terminal_origin": "host_notice", "execution_status": status, "reason_code": reason,
+                              "host_notice_row": notice}
 
 
 def _renewal_window(record, facts):
@@ -307,7 +322,8 @@ def observe_live_input(host, raw_usage):
 def _session_density(host, plan, estimate):
     from ouroboros.capability_evidence import resolve_main_token_density
     return (resolve_main_token_density(host.ctx.drive_root, plan.route_fp, plan.model,
-                                      estimate_tokens=estimate, view_kind=plan.view_kind)
+                                      estimate_tokens=estimate, view_kind=plan.view_kind,
+                                      tokenizer=getattr(plan, "density_scope", ""))
             if host.model.facts.basis == "provider" else (1.0, "cold_estimate"))
 
 
@@ -424,14 +440,18 @@ def measure_session_wire(host, plan, messages, schemas, factory, options, *, _ro
     capacity = window.total_equivalent if window.usable is not None else None
     deficit = max(0, measured + reserve - capacity) if capacity is not None else None
     target = fit.measurement.target_total_tokens
-    target_deficit = max(0, measured + reserve - target) if target is not None else None
-    largest_deficit = max(target_deficit or 0, deficit or 0)
+    target_input = (min(target, window.usable) if window.usable is not None else target) if (
+        fit.measurement.profile == "owner_low" and target is not None) else None
+    target_deficit = (max(0, measured - target_input) if target_input is not None
+                      else max(0, measured + reserve - target) if target is not None else None)
+    largest_deficit = max(0 if target_input is not None else (target_deficit or 0), deficit or 0)
     margin = reclaim_low_water_margin(target, window.boundary) if largest_deficit else 0
     measurement = replace(fit.measurement, estimated_input_tokens=measured, raw_input_tokens=raw,
         measurement_density=ratio, measurement_basis=basis, response_reserve_tokens=reserve,
         window=window_projection(window), window_boundary_tokens=window.boundary, window_record=replace(window, floor=None),
         capacity_total_tokens=capacity, capacity_deficit_tokens=deficit,
         required_book_tokens=book, reply_allowance_tokens=selected.output_allowance_tokens,
+        target_input_tokens=target_input,
         target_deficit_tokens=target_deficit, low_water_margin_tokens=margin, reclaim_goal_tokens=largest_deficit + margin)
     fit = replace(fit, measurement=measurement, predicted_capacity_miss=bool(deficit),
                   action='send_target_miss' if target_deficit else 'send')
@@ -515,6 +535,7 @@ def session_candidate(host, factory, options, *, observation_fp=None):
     from ouroboros.context_fit import estimate_context_prompt_tokens
     from ouroboros.context_measurement import reclaim_low_water_margin
     from ouroboros.context_window import WindowLimit, WindowRecord, resolve_window
+    from ouroboros.density_identity import realtime_scope
     from ouroboros.llm_attempt import main_context_fit_refusal
 
     plan, facts = host.plan, host.model.facts
@@ -527,7 +548,9 @@ def session_candidate(host, factory, options, *, observation_fp=None):
     scope = host.turn.observation_fingerprint() if observation_fp is None else observation_fp
     record = WindowRecord(scope, total=limit, reserve=reserve,
                           declared=(limit,) if limit else ())
-    plan = replace(plan, route_fp=scope, window_witness_bound=bool(scope), window_record=record, window_tokens=window, status="confirmed" if known else "unprobeable", stale=False,
+    plan = replace(plan, route_fp=scope, window_witness_bound=bool(scope), window_record=record, window_tokens=window,
+                   status="confirmed" if known else "unprobeable", stale=False,
+                   density_scope=realtime_scope(host.turn.route, host.turn.native_model),
                    working_reserve_tokens=facts.working_reserve_tokens, window_basis=facts.basis)
     record = resolve_window(plan, reserve, root=host.ctx.drive_root, bound=plan.window_witness_bound)
     window, known = record.total_equivalent, record.usable is not None
@@ -537,7 +560,7 @@ def session_candidate(host, factory, options, *, observation_fp=None):
     from ouroboros.context_source_view import emergency_address_view
     from ouroboros.context_budget import ContextReclaimRequest, REFUSAL_PASSES
     from ouroboros.context_compaction import context_reclaim_transcript_sha256
-    from ouroboros.context_renewal import renewal_view, physical_window_cut
+    from ouroboros.context_renewal import actor_readers, current_accounts, renewal_view, physical_window_cut
     from ouroboros.review_history_view import materialize_change_parts
     from ouroboros.capability_breakage import _TOLD, write_start_notice
     from ouroboros.tools.tool_discovery import update_resident_notice
@@ -588,6 +611,11 @@ def session_candidate(host, factory, options, *, observation_fp=None):
     room_attempted = False
     room_facts = not options.resume_handle
     return_room, floor_attempted = 0, False
+    if getattr(host, '_sequential_opening', False):
+        # What my held notes owe joins the provisional candidate before start room, admission and recovery see it.
+        from ouroboros.live_context_view import fit_opening_held_notes
+        current = fit_opening_held_notes(host, plan, current, lambda candidate: measure_session_wire(
+            host, plan, candidate, schemas, factory, options, _room_fact=room_facts)[2]['fit']['measurement'])
     while True:
         rows = [*current, *extra]
         sent_rows = list(current)
@@ -634,8 +662,8 @@ def session_candidate(host, factory, options, *, observation_fp=None):
                   and ordinary_free is not None and ordinary_free < return_room)
         if refusal is None and not top_up:
             if room_facts:
-                published = _publish_room_reader(host, plan, current, sent_rows, schemas, factory, options, evidence)
-                session, request, evidence, physical_window = published
+                session, request, evidence, physical_window = _publish_room_reader(
+                    host, plan, current, sent_rows, schemas, factory, options, evidence)
             if schema_mode != host._schemas_mode or schemas != host.schemas:
                 host._reselect_tools(schema_mode, selected=schemas)
                 if told is not None:
@@ -701,8 +729,20 @@ def session_candidate(host, factory, options, *, observation_fp=None):
                     drive_root=host.ctx.drive_root, task_id=host.ctx.task_id, measure=measure,
                     usable_input=usable, density=ratio)
             elif rung == "physical_cut":
-                current, receipt = physical_window_cut(current, drive_root=host.ctx.drive_root,
-                    task_id=host.ctx.task_id, measure=measure, usable=usable, density=ratio)
+                def fine(candidate):  # ``measure`` unrounded: the sealed request's characters (the larger of its rows'
+                    sealed = []  # and its wire's) over four, at the density admission takes for this candidate's size
+                    session, _, sealing, _ = measure_session_wire(host, plan, candidate, schemas, factory, options,
+                                                                  canonical_rows=sealed, _room_fact=room_facts)
+                    rows = rows_for_engine(sealed or candidate, vision=host.model.vision,
+                                           fresh=not options.resume_handle, owner_mode=plan.preferred_mode,
+                                           schemas=schemas)
+                    chars = max(estimate_context_prompt_tokens([*rows, *extra], schemas, chars=True),
+                                estimate_context_prompt_tokens([session.wire], chars=True))
+                    return chars / 4 * sealing['fit']['measurement']['measurement_density']
+                view, receipt = physical_window_cut(current_accounts(host.ctx, current), drive_root=host.ctx.drive_root,
+                    task_id=host.ctx.task_id, measure=measure, usable=usable, density=ratio,
+                    readers=actor_readers(host.ctx), fine=fine)
+                current = view if receipt else current
             else:
                 reclaim = ContextReclaimRequest(route_fp=plan.route_fp,
                     round_id=f"{host.ctx.task_id}:call:{host.connection_number}",
@@ -721,23 +761,24 @@ def session_candidate(host, factory, options, *, observation_fp=None):
         if room_facts:
             room_facts = False  # refusal evidence names no unpublished prior-view reader
             continue
-        # Sample the hub at the definitive refusal, before recording it or unwinding the lease.
-        owner_ended = host.hub.ended_by_owner
-        from ouroboros.observability import persist_physical_candidate
-        detail = CONTEXT_CAPACITY_DETAIL
-        if book_only:
-            from ouroboros.context_view_facts import required_book_fact
-            detail = required_book_fact({}, {"book": book, "capacity": measurement['capacity_total_tokens'],
-                "reserve": measurement['response_reserve_tokens'], "tokens": measured}).strip()
-            evidence['detail'] = detail
-        evidence.update(reason="context_capacity", refusal=refusal,
-                        deficit_tokens=max(1, -refusal["free_tokens"] + 1))
-        receipt = persist_physical_candidate(host.ctx.drive_root, task_id=host.ctx.task_id,
-            attempt_id=f"call-{host.turn.spec.call_id}-{host.connection_number}-refused",
-            candidate=session.wire, candidate_facts=evidence)
-        event = {"type": "call.fit_refused", **evidence, "manifest_ref": receipt["manifest_ref"]}
-        host.trace["fit_refusal"] = event
-        host.observe("host", canonical_json(event))
-        error = RealtimeSetupError("context_capacity", detail)
-        error.owner_ended_before_refusal = owner_ended
-        raise error
+        break
+    # Sample the hub at the definitive refusal, before recording it or unwinding the lease.
+    owner_ended = host.hub.ended_by_owner
+    from ouroboros.observability import persist_physical_candidate
+    detail = CONTEXT_CAPACITY_DETAIL
+    if book_only:
+        from ouroboros.context_view_facts import required_book_fact
+        detail = required_book_fact({}, {"book": book, "capacity": measurement['capacity_total_tokens'],
+            "reserve": measurement['response_reserve_tokens'], "tokens": measured}).strip()
+        evidence['detail'] = detail
+    evidence.update(reason="context_capacity", refusal=refusal,
+                    deficit_tokens=max(1, -refusal["free_tokens"] + 1))
+    receipt = persist_physical_candidate(host.ctx.drive_root, task_id=host.ctx.task_id,
+        attempt_id=f"call-{host.turn.spec.call_id}-{host.connection_number}-refused",
+        candidate=session.wire, candidate_facts=evidence)
+    event = {"type": "call.fit_refused", **evidence, "manifest_ref": receipt["manifest_ref"]}
+    host.trace["fit_refusal"] = event
+    host.observe("host", canonical_json(event))
+    error = RealtimeSetupError("context_capacity", detail)
+    error.owner_ended_before_refusal = owner_ended
+    raise error

@@ -33,7 +33,9 @@ _MAX_GROUP_WRITES = 4  # bound group disk waits before the next Bot API poll
 
 
 class InjectNotAccepted(RuntimeError):
-    """The host proves this attempt did not enter the dialogue store."""
+    """This attempt sent nothing or the host proves it did not enter the dialogue store."""
+
+    reply_observation: dict | None = None  # a Reply whose source was seen before its host lookup could finish
 
 
 def saved_server(api) -> tuple[str, str | None]:
@@ -152,6 +154,14 @@ class PollCursor:
         if (key := update_key(update)) and (uid := int(update.get("update_id") or 0)) > 0:
             self._early.setdefault(self.base, {})[key] = uid
 
+    def settle_cancelled_callbacks(self, updates, handled, select) -> None:
+        """A cancelled press is terminal, but does not confirm an intervening queue item."""
+        handled = set(handled)
+        for update in updates:
+            if (update.get("callback_query") and type(update.get("update_id")) is int and select(update)
+                    and update_key(update) not in handled and not self.is_replay(update)):
+                self.remember_early(update)
+
     def held_target(self, update: dict):
         key = update_key(update)
         return next((held["target"] for held in self._held.values() if key and held.get("key") == key), None)
@@ -203,7 +213,7 @@ class PollCursor:
 
 
 async def _owner_panic_behind_groups(api, client, updates, cursor, pinned_chat, lang, *, authorize, is_panic,
-                                     on_group) -> bool:
+                                     on_group, panic_is_current=None) -> bool:
     """Whether a private Panic of the bound owner, not handled before, waits in this batch behind a group update.
     The owner authorizer decides who sent it; with a bound owner it only compares ids (no binding, no reply), and
     without one no group consent can exist, so group work delays nothing."""
@@ -215,15 +225,34 @@ async def _owner_panic_behind_groups(api, client, updates, cursor, pinned_chat, 
     for update in updates:
         if group_chat(update) is not None:
             behind_group = True
-        elif behind_group and is_panic(update) and not cursor.is_replay(update) and await authorize(
-                api, client, update, pinned_chat, lang):
+        elif (behind_group and not update.get("callback_query") and is_panic(update)
+              and (panic_is_current is None or panic_is_current(update))
+              and not cursor.is_replay(update) and await authorize(api, client, update, pinned_chat, lang)):
             return True
     return False
 
 
+def forwarded_control(text: str) -> str:
+    """Which forwarded commands server.py handles globally. The host still checks authority."""
+    text = text.strip().lower()
+    return next((verb for verb in ("/bg", "/evolve", "/status", "/restart") if text.startswith(verb)),
+                "/review" if text == "/review" or text.startswith("/review ") else "")
+
+
+def forwarded_starts_work(text: str) -> bool:
+    """Which forwarded controls start work. Match server.py's effect cases, not its authority."""
+    verb = forwarded_control(text)
+    if verb in ("/bg", "/evolve"):
+        parts = text.lower().split(None, 2)
+        action = parts[1] if len(parts) > 1 else ""
+        return action in ("start", "on", "1") if verb == "/bg" else action not in ("off", "stop", "0")
+    return verb in ("/review", "/restart")
+
+
 async def handle_poll_batch(api, client, updates, cursor, binding, generation, pinned_chat, max_updates, command_mode,
                             lang, *, authorize, is_panic, on_message, on_callback, on_group=None,
-                            group_period=None) -> tuple[bool, str]:
+                            group_period=None, panic_is_current=None, is_mind_switch=None,
+                            starts_work=None) -> tuple[bool, str]:
     """Confirm updates in order. An already received Panic alone may pass a limit or an acceptance gap.
 
     ``on_group`` takes a group or supergroup update (lib/telegram_group_feed.py) before the owner authorizer, which
@@ -240,9 +269,28 @@ async def handle_poll_batch(api, client, updates, cursor, binding, generation, p
 
     offset, handled, deferred = cursor.offset, [], False
     groups_wait = await _owner_panic_behind_groups(api, client, updates, cursor, pinned_chat, lang,
-                                                   authorize=authorize, is_panic=is_panic, on_group=on_group)
+                                                   authorize=authorize, is_panic=is_panic, on_group=on_group,
+                                                   panic_is_current=panic_is_current)
     frozen = False  # a group update of this batch was left: no later item may confirm past it
     group_writes, group_deferred = 0, False
+    panic_seen = False
+    mind_cancelled_for = None
+
+    async def owner_panic_ahead(index, owner, language, *, retiring=False):
+        # The same unconfirmed batch can come back after immediate exit, with no cursor save. A retained Panic
+        # still supersedes earlier Start controls, but only a fresh one takes priority over ordinary Replies.
+        if not owner:
+            return False  # a lookahead may compare a binding, never establish one
+        for candidate in updates[index + 1:]:
+            if (not candidate.get("callback_query") and group_chat(candidate) is None and is_panic(candidate)
+                    and (retiring or (panic_is_current(candidate) and not cursor.is_replay(candidate)))
+                    and await authorize(api, client, candidate, owner, language)):
+                return True
+        return False
+
+    async def switch_superseded(index, owner, language):
+        return panic_seen or await owner_panic_ahead(index, owner, language, retiring=True)
+
     for index, update in enumerate(updates):
         if not binding.current(generation):
             break
@@ -260,6 +308,11 @@ async def handle_poll_batch(api, client, updates, cursor, binding, generation, p
                 group_deferred |= cursor.defer_group(update, group_period)
             if replay:
                 handled.append(key)
+            elif (not group and pinned_chat and starts_work and starts_work(update, command_mode)
+                  and await authorize(api, client, update, pinned_chat, lang)
+                  and await owner_panic_ahead(index, pinned_chat, lang, retiring=True)):
+                cursor.remember_early(update)  # retire this control without confirming the intervening ordinary Reply
+                cursor.retire_target(key)
             continue
         authorized_chat, confirmed, target = None, (offset, len(handled)), cursor.held_target(update)
 
@@ -269,8 +322,15 @@ async def handle_poll_batch(api, client, updates, cursor, binding, generation, p
 
         def resolve_target(read):
             nonlocal target
-            if target is None:
-                target = read()
+            try:
+                if target is None:
+                    target = read()
+                elif "pending_source" in target or "saved_target" in target:
+                    target = read(target)  # recheck acceptance only for a saved observation, never a decided card
+            except InjectNotAccepted as exc:
+                if exc.reply_observation is not None:
+                    target = exc.reply_observation
+                raise
             return target
 
         try:
@@ -294,26 +354,43 @@ async def handle_poll_batch(api, client, updates, cursor, binding, generation, p
                 continue
             pinned_chat = authorized_chat
             if update.get("callback_query"):
-                lang = await on_callback(api, client, update, pinned_chat, command_mode, lang, confirm)
+                kwargs = {"panic_ahead": lambda: switch_superseded(index, pinned_chat, lang)} if panic_is_current else {}
+                lang = await on_callback(api, client, update, pinned_chat, command_mode, lang, confirm, **kwargs)
             else:
-                await on_message(api, client, update, update_id, command_mode, lang, reply_target=resolve_target)
-        except TelegramBindingChanged:
+                panic = is_panic(update)
+                current_panic = panic_is_current and panic and panic_is_current(update)
+                if current_panic:
+                    panic_seen = True
+                superseded = not panic and starts_work and starts_work(update, command_mode) and await owner_panic_ahead(
+                    index, pinned_chat, lang, retiring=True)
+                if not superseded:  # otherwise settle this update's identity without forwarding the command
+                    if (not panic and panic_is_current and not panic_seen
+                            and (update.get("message") or {}).get("reply_to_message")
+                            and await owner_panic_ahead(index, pinned_chat, lang)):
+                        # A received owner Panic must not wait for the Reply's lookup to complete.
+                        raise InjectNotAccepted("A received Telegram Panic takes priority over this Reply")
+                    await on_message(api, client, update, update_id, command_mode, lang, reply_target=resolve_target)
+                if current_panic:
+                    mind_cancelled_for = authorized_chat
+        except (TelegramBindingChanged, InjectNotAccepted) as exc:
+            changed = isinstance(exc, TelegramBindingChanged)
             if confirmed is not None:
                 offset, handled = confirmed[0], handled[:confirmed[1]]
+                if not held and target is not None and update_id > 0:
+                    cursor.hold_target(update, target)
+                    deferred = True  # save even if rotation interrupted the only update of the batch
+                if not changed:
+                    deferred = True
+                    api.log("info", "A Telegram update is waiting to be delivered again.")
+                    continue
                 api.log("info", "Telegram bot token changed while an update was handled; it stays unconfirmed.")
-            else:
+            elif changed:
                 cursor.retire_target(key)
                 api.log("info", "Telegram bot token changed after an update was applied; its reply was not sent.")
-            break
-        except InjectNotAccepted:
-            if confirmed is not None:
-                offset, handled = confirmed[0], handled[:confirmed[1]]
-                deferred = True
-                if not held and target is not None and update_id > 0:  # a reply's found card, past a frozen group too
-                    cursor.hold_target(update, target)
-                api.log("info", "The host did not record a Telegram update; it will be delivered again.")
-                continue
-            api.log("warning", "Telegram update was not accepted after its local effect; it is not retried.")
+            else:
+                api.log("warning", "Telegram update was not accepted after its local effect; it is not retried.")
+            if changed:
+                break
         except Exception as exc:
             api.log("warning", f"Telegram update processing failed ({type(exc).__name__}).")
             if authorized_chat:
@@ -324,6 +401,10 @@ async def handle_poll_batch(api, client, updates, cursor, binding, generation, p
         cursor.retire_target(key)
         if early:
             cursor.remember_early(update)
+    if mind_cancelled_for and is_mind_switch is not None:
+        # The ordinary ingress has already invalidated the panel. Retire only its
+        # undelivered controls from this batch, by identity, without advancing the offset.
+        cursor.settle_cancelled_callbacks(updates, handled, lambda row: is_mind_switch(row, mind_cancelled_for))
     if updates and (handled or deferred or offset != cursor.offset or group_deferred):
         cursor.save(offset, handled)
     return deferred, lang

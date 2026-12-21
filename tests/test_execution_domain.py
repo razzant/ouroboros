@@ -757,6 +757,200 @@ def test_model_operations_keep_the_owned_engine_while_the_work_engine_serves_run
 
 
 @posix_host
+def test_cursor_context_catalog_uses_work_store_but_ordinary_and_raw_reads_use_owned(env, monkeypatch):
+    from starlette.applications import Starlette
+    from starlette.routing import Route
+    from starlette.testclient import TestClient
+
+    from ouroboros import claudexor_daemon as daemon
+    from ouroboros.gateway.models import api_model_catalog
+    from ouroboros.settings_setup_contract import build_setup_contract
+
+    env.manage(section(env))
+    owned_port, owned_home = 47222, env.root / "owned"
+    for descriptor, port, token in (
+        (owned_home / "daemon" / "control-api.json", owned_port, "owned-token"),
+        (env.admin / "work-engine.json", WORK_PORT, "work-token"),
+    ):
+        descriptor.parent.mkdir(parents=True, exist_ok=True)
+        token_path = descriptor.with_name(descriptor.stem + ".token")
+        token_path.write_text(token, encoding="utf-8")
+        descriptor.write_text(json.dumps({"host": "127.0.0.1", "port": port, "tokenPath": str(token_path)}),
+                              encoding="utf-8")
+
+    asked, engine_clients = [], []
+    model_path = "/v2/harnesses/cursor/models"
+
+    def answer(request):
+        port, path, params = request.url.port, request.url.path, dict(request.url.params)
+        is_work = port == WORK_PORT
+        assert port in (WORK_PORT, owned_port)
+        assert request.headers["Authorization"] == ("Bearer work-token" if is_work else "Bearer owned-token")
+        asked.append((port, request.method, path, params))
+        if path == "/v2/handshake":
+            return httpx.Response(200, json={"compatible": True, "protocolMajor": wire.CLAUDEXOR_PROTOCOL_MAJOR,
+                "engine": {"version": wire.CLAUDEXOR_MIN_VERSION}, "servingMode": "normal",
+                "storeId": STORE if is_work else "store-owned"})
+        if path == "/v2/operations":
+            return httpx.Response(200, json={"operations": [{"method": "GET", "path": "/v2/harnesses/:id/models",
+                "parameters": [{"name": "view", "location": "query", "enum": ["accounts"]},
+                               {"name": "includeModelContexts", "location": "query", "enum": ["true"]}]}]})
+        if path == model_path:
+            extra = "work-only" if is_work else "owned-only"
+            pin = params.get("credentialProfileId")
+            if pin and pin not in ("same-id", extra):
+                return httpx.Response(409, json={"code": "model_account_unavailable", "message": "Unknown profile"})
+            profiles = [pin] if pin else ["same-id", extra]
+            return httpx.Response(200, json={"harnessId": "cursor", "partial": False, "accounts": [
+                {"credentialProfileId": profile, "availability": "available", "catalog": {
+                    "models": [{"id": "work-model" if is_work else "owned-model"}],
+                    **({"modelContexts": [{"selector": "context/1m/work-model-xhigh", "context": "1m",
+                        "modelId": "work-model-xhigh", "effort": "xhigh"}]} if "includeModelContexts" in params else {}),
+                }} for profile in profiles]})
+        if path == "/v2/model-sources":
+            return httpx.Response(200, json={"sources": [{"id": "owned-raw", "label": "Raw", "credentialHarness": "codex"}]})
+        pytest.fail(f"Unexpected engine request: {request.method} {path}")
+
+    client_factory = httpx.Client
+
+    def mock_loopback(**kwargs):
+        client = client_factory(**kwargs, transport=httpx.MockTransport(answer))
+        engine_clients.append(client)
+        return client
+
+    monkeypatch.setattr(wire.httpx, "Client", mock_loopback)
+    monkeypatch.setattr("ouroboros.harness_program_facts.engine_ready", lambda _: None)
+    monkeypatch.setattr(daemon, "attach_home", lambda: None)
+    monkeypatch.setattr(daemon, "owned_config_dir", lambda: owned_home)
+    monkeypatch.setattr(daemon, "get_owned_daemon", lambda: SimpleNamespace(_remember_stop_targets=lambda _: None))
+    monkeypatch.setattr(daemon, "ensure_owned_gateway", lambda **_: pytest.fail("a catalog read must not start an engine"))
+
+    assert build_setup_contract("web")["nativeSessionAccountScope"] == "work"
+    assert not asked, "Settings can identify the engine scope without any engine read"
+    with TestClient(Starlette(routes=[Route("/api/model-catalog", api_model_catalog)])) as client:
+        for pin in ("", "same-id"):
+            params = {"harness_id": "cursor", "contexts": "1", **({"credential_profile_id": pin} if pin else {})}
+            payload = client.get("/api/model-catalog", params=params).json()
+            row = payload["session_catalog"]
+            assert not payload["errors"] and (row["context_account_scope"], row["model_contexts"]) == ("work", "declared")
+            accounts = row["model_catalog"]["accounts"]
+            assert [account["credentialProfileId"] for account in accounts] == ([pin] if pin else ["same-id", "work-only"])
+            assert all(account["catalog"]["modelContexts"][0]["selector"] == "context/1m/work-model-xhigh"
+                       for account in accounts)
+            assert {model["id"] for model in row["models"]} == {"work-model"}
+        rejected = client.get("/api/model-catalog?harness_id=cursor&credential_profile_id=owned-only&contexts=1").json()
+        row = rejected["session_catalog"]
+        assert row["context_account_scope"] == "work" and row["models"] == [] and "model_catalog" not in row
+        assert rejected["errors"][0]["code"] == "model_account_unavailable"
+        ordinary = client.get("/api/model-catalog?harness_id=cursor&credential_profile_id=same-id").json()["session_catalog"]
+        assert ordinary["models"][0]["id"] == "owned-model"
+        assert "context_account_scope" not in ordinary and "model_contexts" not in ordinary
+        assert client.get("/api/model-catalog?view=sources").json()["model_sources"][0]["id"] == "owned-raw"
+
+    assert [(port, method, params) for port, method, path, params in asked if path == model_path] == [
+        (WORK_PORT, "GET", {"view": "accounts", "includeModelContexts": "true"}),
+        (WORK_PORT, "GET", {"view": "accounts", "credentialProfileId": "same-id", "includeModelContexts": "true"}),
+        (WORK_PORT, "GET", {"view": "accounts", "credentialProfileId": "owned-only", "includeModelContexts": "true"}),
+        (owned_port, "GET", {"view": "accounts", "credentialProfileId": "same-id"}),
+    ]
+    assert [port for port, _, path, _ in asked if path == "/v2/model-sources"] == [owned_port]
+    assert all(method == "GET" or path == "/v2/handshake" for _, method, path, _ in asked)
+    assert engine_clients and all(client.is_closed for client in engine_clients)
+
+
+@posix_host
+@pytest.mark.parametrize("failure,expected", [("unconfigured", "work_engine_unconfigured"),
+    ("undiscovered", "daemon_not_discovered"), ("unidentified", "work_engine_identity_unproven")])
+def test_work_context_catalog_refusal_never_reads_owned_store(env, monkeypatch, failure, expected):
+    from ouroboros import claudexor_daemon as daemon
+    from ouroboros.gateway.claudexor_accounts import session_model_catalog
+
+    env.manage(section(env, engine=failure != "unconfigured"))
+    calls = work_engine(env, monkeypatch, store="") if failure == "unidentified" else []
+
+    def forbidden(**_):
+        pytest.fail("an unconfirmed work engine must never read or start the owned engine")
+
+    monkeypatch.setattr(daemon, "read_owned_gateway", forbidden)
+    monkeypatch.setattr(daemon, "ensure_owned_gateway", forbidden)
+    payload = session_model_catalog("cursor", "same-id", contexts=True)
+    assert payload["session_catalog"] == {"id": "cursor", "model_families": "unread", "model_contexts": "unread",
+        "context_account_scope": "work", "models": [], "models_error": expected}
+    error, = payload["errors"]
+    assert error["code"] == expected and str(env.admin) not in error["error"]
+    assert [path for _, path, _ in calls] == (["/v2/handshake"] if failure == "unidentified" else [])
+
+
+@posix_host
+@pytest.mark.parametrize("declares_route", [True, False], ids=["route-scoped", "older-engine"])
+def test_auto_context_offers_read_scopes_a_mixed_roster_to_session_accounts(env, monkeypatch, declares_route):
+    """A mixed Cursor roster's api-key account never answers the opted offers read (the engine keeps its rows
+    generation-free), so Auto would never confirm every subscription's windows. Where the serving operation
+    declares the ``route`` filter, the unpinned read asks ``local_session`` and the key account's row is gone; an
+    engine without the declaration keeps today's mixed answer, and a pinned read stays unscoped either way."""
+    from ouroboros.gateway.claudexor_accounts import session_model_catalog
+
+    env.manage(section(env))
+    (env.admin / "work-engine.token").write_text("work-token", encoding="utf-8")
+    (env.admin / "work-engine.json").write_text(json.dumps(
+        {"host": "127.0.0.1", "port": WORK_PORT, "tokenPath": str(env.admin / "work-engine.token")}),
+        encoding="utf-8")
+    asked = []
+    model_path = "/v2/harnesses/cursor/models"
+
+    def offer(profile, *, key=False):
+        return {"credentialProfileId": profile, "availability": "unknown" if key else "available",
+                "catalog": (None if key else {"models": [{"id": "native-model"}], "modelContexts": [
+                    {"selector": "context/1m/native-model-xhigh", "context": "1m",
+                     "modelId": "native-model-xhigh", "effort": "xhigh"}]}),
+                **({"problem": {"code": "model_catalog_unavailable"}} if key else {})}
+
+    def answer(request):
+        path, params = request.url.path, dict(request.url.params)
+        asked.append((path, params))
+        if path == "/v2/handshake":
+            return httpx.Response(200, json={"compatible": True, "protocolMajor": wire.CLAUDEXOR_PROTOCOL_MAJOR,
+                "engine": {"version": wire.CLAUDEXOR_MIN_VERSION}, "servingMode": "normal", "storeId": STORE})
+        if path == "/v2/operations":
+            parameters = [{"name": "view", "location": "query", "enum": ["accounts"]},
+                          {"name": "includeModelContexts", "location": "query", "enum": ["true"]}]
+            if declares_route:
+                parameters.append({"name": "route", "location": "query", "enum": ["local_session", "api_key"]})
+            return httpx.Response(200, json={"operations": [{"method": "GET",
+                "path": "/v2/harnesses/:id/models", "parameters": parameters}]})
+        if path == model_path:
+            assert params["view"] == "accounts"
+            if pin := params.get("credentialProfileId"):
+                return httpx.Response(200, json={"harnessId": "cursor", "partial": False,
+                    "accounts": [offer(pin)]})
+            profiles = ["same-id"] if params.get("route") == "local_session" else ["same-id", "key"]
+            return httpx.Response(200, json={"harnessId": "cursor", "partial": False,
+                "accounts": [offer(profile, key=profile == "key") for profile in profiles]})
+        pytest.fail(f"Unexpected engine request: {request.method} {path}")
+
+    client = httpx.Client
+    monkeypatch.setattr(wire.httpx, "Client", lambda **kw: client(**kw, transport=httpx.MockTransport(answer)))
+    monkeypatch.setattr("ouroboros.harness_program_facts.engine_ready", lambda _: None)
+
+    auto = session_model_catalog("cursor", "", contexts=True)
+    assert not auto["errors"] and auto["session_catalog"]["model_contexts"] == "declared"
+    accounts = auto["session_catalog"]["model_catalog"]["accounts"]
+    assert [account["credentialProfileId"] for account in accounts] == (
+        ["same-id"] if declares_route else ["same-id", "key"])
+    assert {model["id"] for model in auto["session_catalog"]["models"]} == {"native-model"}
+
+    pinned = session_model_catalog("cursor", "same-id", contexts=True)
+    assert not pinned["errors"]
+    assert [account["credentialProfileId"] for account in pinned["session_catalog"]["model_catalog"]["accounts"]] == [
+        "same-id"]
+
+    reads = [params for path, params in asked if path == model_path]
+    assert reads[0] == {"view": "accounts", "includeModelContexts": "true",
+                        **({"route": "local_session"} if declares_route else {})}
+    assert reads[1] == {"view": "accounts", "credentialProfileId": "same-id", "includeModelContexts": "true"}
+
+
+@posix_host
 def test_review_seats_start_on_the_work_engine_and_recover_on_their_own(env, monkeypatch):
     from ouroboros import claudexor_daemon
 
@@ -1267,6 +1461,8 @@ def test_a_skill_bound_mcp_server_starts_its_verified_work_copy_in_the_pinned_ex
     reviewed payload's verified work copy with the container's node, that copy as its folder and the row's variables,
     and a copy the work domain changed is replaced first. A domain naming no staging_root, and a skill changed since
     its binding, start nothing anywhere. The faked Docker CLI stands in for the container: no daemon runs here."""
+    import asyncio
+    import contextlib
     import shutil
 
     from ouroboros import config, mcp_client, skill_mcp, work_domain
@@ -1316,7 +1512,20 @@ def test_a_skill_bound_mcp_server_starts_its_verified_work_copy_in_the_pinned_ex
     assert not docker.records() and not list(docker.tmp.glob("*.pid"))  # every group confirmed ended, then retired
     seen, real, scope = [], domain.attached_launch, "OURO_TASK_SCOPE_" + "b" * 32
     monkeypatch.setattr(domain, "attached_launch", lambda *args: seen.append(args) or real(*args))
-    mcp_client._transport_factory(manager.server_config("demo_mcp"), {scope: "1"})  # a task session's start, not entered
+
+    @contextlib.asynccontextmanager
+    async def no_process(*_args):
+        yield None
+
+    async def task_start():  # enter the task session's transport without spawning a process
+        transport = mcp_client._transport_factory(manager.server_config("demo_mcp"), {scope: "1"})
+        assert seen == []  # constructing the transport must not prepare a launch before entering the lease
+        async with transport:
+            pass
+
+    with monkeypatch.context() as unspawned:  # later starts use the real transport again
+        unspawned.setattr(mcp_client, "_stdio_with_diagnostics", no_process)
+        asyncio.run(task_start())
     (argv, cwd, started), = seen  # the row's variables and the task's marker over its skill's script environment
     assert (argv, cwd) == (["node", str(home / "scripts" / "server.mjs")], str(home))
     assert {key: started[key] for key in ("WITNESS", scope, "OUROBOROS_SKILL_NAME", "OUROBOROS_SKILL_STATE_DIR")} == {

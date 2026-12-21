@@ -13,6 +13,7 @@ from types import SimpleNamespace
 import pytest
 
 from tests._bindings import save_bindings
+from tests._safety_fixtures import legacy_living_form as _legacy_living_form
 from ouroboros import dialogue_store as ds, owner_words as ow
 from ouroboros.chat_chain import format_address, row_address
 from ouroboros.project_dialogue import build_owner_message_ref
@@ -217,37 +218,63 @@ def test_one_message_is_one_row_whichever_carrier_names_it(tmp_path, carrier):
 
 
 @pytest.mark.parametrize("reader", ["helper", "writer", "evidence"])
-def test_two_identified_instructions_in_the_same_words_stay_two(tmp_path, reader):
-    """Astra R3 :35: two owner turns approve two assignments with the same "Yes."; create → update → fire keeps both
-    ids, and the helper's words, the page writer and the terminal evidence each keep two rows."""
+def test_two_identified_instructions_in_the_same_words_stay_two(tmp_path, monkeypatch, reader):
+    """Two owner turns approve different assignments with the same "Yes." Each reader can tell which is current."""
     from ouroboros.loop_messages import _initialize_owner_directives
     from ouroboros.review_evidence_sections import _accept_owner_directives
     from ouroboros.tools.followup import _handle_schedule_followup, _manage_schedules
     from supervisor import queue as schedules
     from tests.test_owner_words_carried import _owner_root
+    from tests.test_schedule_edit_words import _own_install
 
-    ctx = _owner_root(tmp_path, {"origin_message_ref": {"chat_id": 1, "client_message_id": "first-yes"}})
-    _initialize_owner_directives(ctx, [{"role": "user", "content": "Yes."}])
-    assert _handle_schedule_followup(ctx, relation="independent", objective="Check staging.",
-                                     cron="0 9 * * 1").startswith("FOLLOWUP_SCHEDULED")
-    [registered] = schedules.list_scheduled_tasks(ctx.drive_root)["tasks"]
-    ctx.task_metadata["origin_message_ref"]["client_message_id"] = "second-yes"
-    del ctx._owner_directives
-    _initialize_owner_directives(ctx, [{"role": "user", "content": "Yes."}])
-    assert json.loads(_manage_schedules(ctx, action="update", schedule_id=registered["id"],
-                                       objective="Check production.", reason="Owner approved the change."))["ok"]
-    [updated] = schedules.list_scheduled_tasks(ctx.drive_root)["tasks"]
+    root = _owner_root(tmp_path).drive_root
+    _own_install(monkeypatch, root)
+
+    def turn(client_id, ts):
+        row = _stored(root, "Yes.", client_id, ts=ts)
+        ref = build_owner_message_ref(chat_id=1, client_message_id=client_id, ts=ts, text=row["text"])
+        ctx = _owner_root(tmp_path, {"origin_message_ref": ref, "origin_message_text": row["text"]})
+        ctx.current_chat_id = 1
+        _initialize_owner_directives(ctx, [{"role": "user", "content": row["text"]}])
+        return ctx, row
+
+    first, first_row = turn("first-yes", TS)
+    assert _handle_schedule_followup(first, relation="independent", objective="Check staging.",
+                                     owner_words="Yes.", cron="0 9 * * 1").startswith("FOLLOWUP_SCHEDULED")
+    [registered] = schedules.list_scheduled_tasks(root)["tasks"]
+    second, _ = turn("second-yes", "2026-09-30T05:42:00+00:00")
+    assert json.loads(_manage_schedules(second, action="update", schedule_id=registered["id"],
+                                       objective="Check the report.", reason="Owner approved the change.",
+                                       owner_words="Yes."))["ok"]
+    [updated] = schedules.list_scheduled_tasks(root)["tasks"]
+    [prior] = updated["prior_owner_corpus"]
+    assert (prior["client_message_id"], prior["content"]) == ("first-yes", "Yes.")
     successor = schedules._task_from_schedule(updated)
-    assert [row["client_message_id"] for row in successor["metadata"]["owner_corpus"]] == ["first-yes", "second-yes"]
-    live = SimpleNamespace(task_id="next-run", task_metadata=successor["metadata"])
+    assert [row["client_message_id"] for row in successor["metadata"]["owner_corpus"]] == ["second-yes"]
+    run_id = successor["id"]
+    live = SimpleNamespace(task_id=run_id, task_metadata=successor["metadata"])
     _initialize_owner_directives(live, [{"role": "user", "content": successor["text"]}])
     if reader == "helper":
-        words = [(row["text"], row["ref"]) for row in ow.governing_words_for_schedule(live)[ow.FIELD]]
+        packet = ow.governing_words_for_schedule(live)
+        words, history = packet[ow.FIELD], packet[ow.SCHEDULE_FIELD]
     elif reader == "evidence":
-        words = [(row["content"], row["client_message_id"]) for row in _accept_owner_directives(live, None, "next-run")]
+        rows = _accept_owner_directives(live, None, run_id)
+        words = [{"text": row["content"], "ref": f"chat 1 / {row['client_message_id']}"}
+                 for row in rows if row.get("source") in ow.OWNER_WORD_SOURCES]
+        history = [row for row in rows if row.get("source") == ow.SCHEDULE_TEXT]
     else:
-        words = [(row["text"], row["ref"]) for row in ow.task_owner_words(ctx.drive_root, "next-run", task=successor)[0]]
-    assert [text for text, _identity in words] == ["Yes.", "Yes."] and len({identity for _text, identity in words}) == 2
+        words = ow.task_owner_words(root, run_id, task=successor)[0]
+        history = ow.task_schedule_items(successor)
+        current_text = ow.render_owner_words(words, audience="writer")
+        prior_text = ow.render_schedule_text(history, audience="writer")
+        assert "second-yes" in current_text and "first-yes" not in current_text
+        assert "earlier consent does not authorize the current text" in prior_text
+    [active] = words
+    assert active["text"] == "Yes." and "second-yes" in active["ref"]
+    [earlier] = [row["content"] for row in history if row.get("supplier") == ow.PRIOR_ASSIGNMENT_SOURCE]
+    assert ("chat 1 / first-yes" in earlier or format_address(row_address(first_row)) in earlier)
+    assert "Yes." in earlier and "earlier consent does not authorize the current text" in earlier
+    assert "second-yes" not in earlier
 
 
 def test_rows_without_any_id_still_repeat_only_by_their_words():
@@ -427,6 +454,127 @@ def test_a_selected_source_and_the_door_keep_their_own_identities_for_two_genera
     assert [(row["ref"], row["ts"], row["text"]) for row in rows] == [
         ("chat 1 / msg-c", c["ts"], c["text"]), ("chat 1 / msg-b", b["ts"], b["text"]),
         ("chat 1 / msg-a", a["ts"], a["text"])]
+
+
+@pytest.mark.parametrize("carrier", ["verified-answer", "legacy-reading-only", "bound-snapshot-only",
+                                     "rival-binding", "rival-detail", "rebuilt-row", "missing-kind"])
+def test_a_selected_late_quiz_comment_keeps_only_proven_mail_kind(tmp_path, monkeypatch, carrier):
+    """Selection and Continue keep the bound question and comment; only an attested kind supplies a Safety cite."""
+    from ouroboros.loop_messages import _initialize_owner_directives
+    from ouroboros.owner_mailbox import KIND_OWNER_TEXT
+    from ouroboros.owner_relay import held_owner_messages, owner_row_address, owner_row_source, retain_owner_message
+    from ouroboros.safety_evidence import locate_safety_quote
+    from ouroboros.task_results import write_task_result
+    from ouroboros.tools import control_routing
+    from ouroboros.tools.tool_context import ToolContext
+    from supervisor.continuation_admission import admit_continuation
+    from tests._budget_pause_exact_helpers import _install_queue
+    from tests._owner_continue_helpers import NONCE, _interrupted
+    from tests.test_safety_focus_bundle import _sources
+
+    has_snapshot = carrier != "legacy-reading-only"
+    asker, quiz = "chart-asker", "legend-choice"
+    comment, detail = "Wait until the labels are checked.", "For the printout only."
+    card = {"quiz_id": quiz, "question": "Which legend should the chart use?", "options": ["Blue and gold"],
+            "option_details": [detail], "answered_index": 0, "comment": comment, "state": "answered",
+            "answered_at": "2026-09-30T05:42:00+00:00", "answered_after_terminal": True}
+    late = {"task_id": asker, "quiz_id": quiz}
+    if has_snapshot:
+        late["answer_snapshot"] = {"task_id": asker, "quiz": card}
+    origin = _stored(tmp_path, "Compare the two charts.", "opening")
+    row = ds.append(tmp_path, "chat", {"direction": "in", "source": "web", "chat_id": 1, "text": comment,
+                                      "client_message_id": f"quiz_late_answer:{asker}:{quiz}", "late_answer": late,
+                                      "ts": "2026-09-30T05:42:03+00:00"}).row
+    ref, _ = owner_row_source(row)
+    origin_ref, origin_words = owner_row_source(origin)
+    teller = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="teller", current_task_type="task",
+                         task_metadata={"origin_message_ref": origin_ref, "origin_message_text": origin_words})
+    teller.current_chat_id = 1
+    assert retain_owner_message(teller, row) is not None
+    if not has_snapshot:
+        # The old reader retained its exact answer reading by value. Its quiz is now unreadable; the old
+        # corpus still supplies the question and comment, but it never recorded the delivery kind.
+        teller._owner_directives = [{"source": "owner_mailbox", "content": comment, "row_sha256": ref["row_sha256"],
+                                     "quiz_id": quiz, "source_task_id": asker, "reply_to": ow.answered_card_reply(card, asker)}]
+
+    emitted = []
+    monkeypatch.setattr(control_routing, "_emit_and_wait_for_routing",
+                        lambda _ctx, event, **_kw: (emitted.append(event) or "test", {"status": "scheduled"}))
+    monkeypatch.setattr(control_routing, "_promotion_pool_disabled_from_snapshot", lambda _ctx: "")
+    assert control_routing._start_task(teller, "Check the chart legend", title="Legend", workspace="none",
+                                       owner_source=owner_row_address(row)).startswith("OK: task")
+    [event] = emitted
+    assert event["source_ref"] == ref
+    receiver = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id=event["task_id"], current_task_type="task",
+                           task_metadata={"origin_message_ref": event["source_ref"], "origin_message_text": event["source_text"],
+                                          "origin_message_snapshot": event["origin_message_snapshot"],
+                                          "owner_corpus": event["owner_corpus"], "objective_author": event["objective_author"]})
+    _initialize_owner_directives(receiver, [{"role": "user", "content": event["objective"]}])
+    assert owner_row_address(row) in held_owner_messages(receiver, defer_persist=True)
+    bundle = _sources(receiver)
+    [reading] = [item for item in bundle["occasion"]["sources"] if item.get("content") == comment]
+    assert reading["source"] == "owner_mailbox" and reading["ts"] == row["ts"] and reading["carried"] is True
+    assert reading["reply_to"]["address"] == f"quiz {quiz} of task {asker}"
+    assert reading.get("mail_kind") == (KIND_OWNER_TEXT if has_snapshot else None)
+    assert locate_safety_quote(comment, bundle)["kind"] == ("owner" if has_snapshot else "unconfirmed")
+    assert locate_safety_quote(detail, bundle)["kind"] == "quoted_context"
+
+    # The receiving store may hold the start's snapshots by value but not the original chat or asking task.
+    drive = tmp_path / "successor-store" if carrier == "bound-snapshot-only" else tmp_path
+    drive.mkdir(exist_ok=True)
+    _, _, workers = _install_queue(drive, monkeypatch)
+    predecessor = receiver.task_id
+    metadata, held = dict(receiver.task_metadata), {}
+    kind = reading.get("mail_kind")
+    if carrier.startswith("rival-"):
+        selected, *rest = metadata["owner_corpus"]
+        bad = ({"quiz_id": "other-legend", "reply_to": {**selected["reply_to"],
+                                                        "address": f"quiz other-legend of task {asker}"}}
+               if carrier == "rival-binding" else
+               {"reply_to": {**selected["reply_to"], "text": selected["reply_to"]["text"].replace(detail, "For every copy.")}})
+        metadata["owner_corpus"] = [{**selected, **bad}, *rest]
+        kind = None
+    elif carrier == "rebuilt-row":
+        held[owner_row_address(row)] = {**row, "_owner_corpus_rebuilt": True}
+        kind = None
+    elif carrier == "missing-kind":
+        selected, *rest = metadata["owner_corpus"]
+        metadata["owner_corpus"] = [{k: v for k, v in selected.items() if k != "mail_kind"}, *rest]
+        kind = None
+    _interrupted(drive, predecessor, chat_id=1, metadata=metadata, origin_message_ref=ref,
+                 origin_message_text=comment, owner_mailbox={"read_complete": True, "rows": []}, held_owner_messages=held)
+    for nonce in (NONCE, "press-0002-abcdef"):
+        ack = admit_continuation(predecessor, action_nonce=nonce)
+        assert ack.get("ok"), ack
+        [successor] = workers.PENDING
+        assert successor["text"].count(comment) == 1
+        assert successor["text"].count(card["question"]) == 1 and successor["text"].count(detail) == 1
+        ctx = ToolContext(repo_dir=tmp_path, drive_root=drive, task_id=successor["id"], current_task_type="task",
+                          task_metadata=successor["metadata"])
+        _initialize_owner_directives(ctx, [{"role": "user", "content": successor["text"]}])
+        [seeded] = [item for item in ctx._owner_directives if item.get("row_sha256") == ref["row_sha256"]]
+        assert seeded["source"] == "owner_mailbox" and seeded["content"] == comment
+        assert seeded["reply_to"] == reading["reply_to"]
+        continued = _sources(ctx)
+        [seen] = [item for item in continued["occasion"]["sources"] if item.get("content") == comment]
+        assert seen["reply_to"] == reading["reply_to"] and seen["ts"] == row["ts"]
+        assert seen.get("mail_kind") == kind
+        assert locate_safety_quote(comment, continued)["kind"] == ("owner" if kind else "unconfirmed")
+        assert locate_safety_quote(detail, continued)["kind"] == "quoted_context"
+        if carrier in {"verified-answer", "rival-binding", "rival-detail", "missing-kind"}:
+            ctx.current_chat_id = 1
+            emitted.clear()
+            assert control_routing._start_task(ctx, "Check the printed legend", title="Print", workspace="none").startswith("OK: task")
+            [inherited] = emitted
+            assert inherited["source_ref"] == ref
+            first = inherited["owner_corpus"][0]
+            assert (first["row_sha256"], first["content"], first["reply_to"]) == (ref["row_sha256"], comment, reading["reply_to"])
+            assert first.get("mail_kind") == kind
+        predecessor = successor["id"]
+        workers.PENDING.clear()
+        write_task_result(drive, predecessor, "cancelled", result="interrupted",
+                          cancel_origin={"source": "snapshot_restore", "reason": "server_shutdown"},
+                          owner_mailbox={"read_complete": True, "rows": []})
 
 
 @pytest.mark.parametrize("legacy", [False, True], ids=["named", "legacy"])
@@ -738,10 +886,16 @@ def test_a_legacy_form_keeps_its_identity_and_data_without_offering_a_citation()
               "pressed_label": "Save", "submitted_values": values}
     original = {"source": "owner_card_input", "msg_id": "elm-submission", "source_task_id": "elm-desk",
                 "content": unrecorded_entry_text("Save"), "reply_to": target}
-    for alternative in ({}, {"source_task_id": "reed-desk"}, {"content": "elm grove"},
-                        {"reply_to": {**target, "card_id": "card_fedcba9876543210"}},
+    for alternative in ({}, {"content": "elm grove"},
                         {"reply_to": {**target, "submitted_values": {"single": "elm grove\nreed bed"}}}):
         assert ow.merged_corpus([original], [{**original, **alternative}]) == [original]
+    other_card = "card_fedcba9876543210"
+    # A contradictory identity must not be hidden by a shared delivery label, even with the old Reply address.
+    for unrelated in ({"source_task_id": "reed-desk"}, {"reply_to": {**target, "card_id": other_card}},
+                      {"source_task_id": "reed-desk", "reply_to": {**target, "address": f"card {card_id} of task reed-desk"}},
+                      {"reply_to": {**target, "card_id": other_card, "address": f"card {other_card} of task elm-desk"}}):
+        different = {**original, **unrelated}
+        assert ow.merged_corpus([original], [different]) == [original, different]
     other = {**original, "msg_id": "second-elm-submission"}
     assert ow.merged_corpus([original], [other]) == [original, other]
     addressed = {**original, "client_message_id": "elm-inbox", "chat_id": "7"}
@@ -751,6 +905,31 @@ def test_a_legacy_form_keeps_its_identity_and_data_without_offering_a_citation()
     assert ow.merged_corpus([addressed], [another_room]) == [addressed, another_room]
     anonymous = {**original, "msg_id": ""}
     assert ow.merged_corpus([anonymous], [dict(anonymous)]) == [anonymous]
+    different_anonymous = {**anonymous, "reply_to": {**target, "submitted_values": {"from": "another grove"}}}
+    assert ow.merged_corpus([anonymous], [different_anonymous]) == [anonymous, different_anonymous]
+    boolean, number = [{**anonymous, "reply_to": {**target, "submitted_values": {"plot": {"selected": value}}}}
+                       for value in (True, 1)]
+    assert ow.merged_corpus([boolean], [dict(boolean)]) == [boolean]
+    [first, second] = ow.merged_corpus([boolean], [number])
+    assert first["reply_to"]["submitted_values"]["plot"]["selected"] is True
+    assert type(second["reply_to"]["submitted_values"]["plot"]["selected"]) is int
+    parent = SimpleNamespace(task_id="elm-parent", task_metadata={}, _owner_directives=[first, second])
+    reader = SimpleNamespace(task_id="elm-helper", task_metadata=ow.governing_words_for_schedule(parent))
+    [first, second] = ow.safety_sources(reader)
+    assert first["reply_to"]["submitted_values"]["plot"]["selected"] is True
+    assert type(second["reply_to"]["submitted_values"]["plot"]["selected"]) is int
+
+    # Matching delivery aliases or rendered labels cannot join two different proved submissions or lend a clock.
+    proved = {**addressed, "answer_submission": "a" * 64, "row_sha256": "c" * 64}
+    stamped = {**addressed, "answer_submission": "b" * 64, "row_sha256": "d" * 64,
+               "answer_accepted_at": "2026-11-20T12:00:00+00:00",
+               "reply_to": {**target, "submitted_values": {"from": "another grove"}}}
+    for first, second in ((addressed, stamped), (proved, stamped), (stamped, addressed), (stamped, proved)):
+        assert ow.merged_corpus([first], [second]) == [first, second]
+    raw_only = [{key: value for key, value in row.items() if key != "answer_submission"} for row in (proved, stamped)]
+    assert ow.merged_corpus(raw_only[:1], raw_only[1:]) == raw_only
+    twin = {**proved, "row_sha256": "e" * 64, "answer_accepted_at": stamped["answer_accepted_at"]}
+    assert ow.merged_corpus([proved], [twin]) == [{**proved, "answer_accepted_at": stamped["answer_accepted_at"]}]
 
     rows = ow.merged_corpus([addressed], [same_client])
     [row] = rows
@@ -759,3 +938,424 @@ def test_a_legacy_form_keeps_its_identity_and_data_without_offering_a_citation()
     ctx = SimpleNamespace(task_id="elm-reader", task_metadata={}, _owner_directives=rows)
     for text in ("grove", "reed bed", "grove\nreed", "Save"):
         assert not ow.owner_words_contain(ctx, text) and ow.cited_owner_basis(ctx, text)[0] is None
+
+
+@pytest.mark.parametrize("carrier", ["start", "restored", "inherited"])
+@pytest.mark.parametrize("conflict", [None, "asker", "card", "reply"])
+def test_legacy_card_alias_preserves_conflicting_evidence_at_its_consumers(carrier, conflict):
+    from ouroboros.answer_facts import unrecorded_entry_text
+    from ouroboros.loop_messages import _initialize_owner_directives
+
+    card_id = "card_0123456789abcdef"
+    target = {"card_id": card_id, "address": f"card {card_id} of task elm-desk", "form": True,
+              "pressed_label": "Save", "submitted_values": {"plot": "elm grove"}}
+    first = {"source": "owner_card_input", "msg_id": "elm-delivery", "source_task_id": "elm-desk",
+             "content": unrecorded_entry_text("Save"), "reply_to": target}
+    second = {**first, **{
+        None: {}, "asker": {"source_task_id": "reed-desk"},
+        "card": {"reply_to": {**target, "card_id": "card_fedcba9876543210"}},
+        "reply": {"reply_to": {**target, "address": f"card {card_id} of task reed-desk"}},
+    }[conflict]}
+
+    def evidence(row):
+        reply = row["reply_to"]
+        return row["source_task_id"], reply["card_id"], reply["address"], reply["submitted_values"]
+
+    incoming = [first, second]
+    expected = [evidence(row) for row in incoming if row is first or conflict]
+    ctx = SimpleNamespace(task_id="reader", task_metadata={})
+    if carrier == "start":
+        ctx.task_metadata = {"objective_author": {"kind": "task"}, "owner_corpus": incoming}
+        _initialize_owner_directives(ctx, [{"role": "user", "content": "Drafted work"}])
+        assert [evidence(row) for row in ctx._owner_directives] == expected
+    elif carrier == "restored":  # Already-seeded directives exercise the Safety reader independently of the writer.
+        ctx._owner_directives = incoming
+    else:
+        parent = SimpleNamespace(task_id="caller", task_metadata={}, _owner_directives=incoming)
+        ctx.task_metadata = ow.governing_words_for_schedule(parent)
+        assert len(ctx.task_metadata[ow.FIELD]) == len(expected)
+
+    identities = {}
+    readings = ow.safety_sources(ctx, _private=True, _ids=identities)
+    assert [evidence(row) for row in readings] == expected
+    assert all(not {"row_sha256", "answer_submission", "answer_accepted_at", "cited_by_this_call"} & row.keys()
+               for row in readings)
+    assert bool(identities) is (conflict is None), "a disputed delivery alias cannot name either reading"
+
+
+def test_drafted_start_keeps_a_legacy_button_citation_once_without_certifying_it():
+    from ouroboros.loop_messages import _initialize_owner_directives
+    from ouroboros.tools.control_routing import _attach_drafted_objective
+
+    card_id, label = "card_0123456789abcdef", "Catalogue the blue reeds"
+    press = {"source": "owner_press", "content": label, "msg_id": "first-press", "source_task_id": "elm-desk",
+             "reply_to": {"card_id": card_id, "address": f"card {card_id} of task elm-desk",
+                          "form": False, "pressed_label": label}}
+    another = {**press, "msg_id": "second-press"}
+    parent = SimpleNamespace(task_id="caller", task_metadata={}, _owner_directives=[press, another])
+    cite, error = ow.cited_owner_basis(parent, label)
+    assert not error and cite["msg_id"] == press["msg_id"]
+    event = {}
+    _attach_drafted_objective(parent, event, owner_basis=cite)
+    assert event["owner_corpus"] == [{**press, "basis": "cited", "cited": label}, another]
+
+    child = SimpleNamespace(task_id="new-work", task_metadata=event)
+    _initialize_owner_directives(child, [{"role": "user", "content": "Drafted work"}])
+    first, second = ow.safety_sources(child, _private=True)
+    assert first["basis"] == "cited" and first["cited"] == label and "cited" not in second
+    assert all(row["source"] == "owner_press" and not {"row_sha256", "answer_accepted_at", "answer_submission"} & row.keys()
+               for row in (first, second))
+    assert not ow.owner_words_contain(child, label)
+
+
+@pytest.mark.parametrize("reverse", [False, True], ids=["matching-first", "other-first"])
+@pytest.mark.parametrize("conflict", [None, "asker", "card"], ids=["matching", "wrong-asker", "wrong-card"])
+def test_a_held_card_only_dates_its_own_legacy_reading(tmp_path, monkeypatch, reverse, conflict):
+    from ouroboros.answer_facts import ANSWER_ACCEPTED_AT, ANSWER_SUBMISSION, card_input
+    from ouroboros.card_store import owner_press_text, press_snapshot, record_submission, write_card
+    from ouroboros.owner_relay import owner_row_address, owner_row_identity
+
+    accepted = "2026-09-30T05:41:00+00:00"
+    monkeypatch.setattr("ouroboros.card_store.utc_now_iso", lambda: accepted)
+    card = write_card(tmp_path, chat_id=1, task_id="elm-desk", title="Choose a plot", fallback_text="Choose a plot",
+                      kind="components", body={"components": []})
+    card_id = card["card_id"]
+    stored = record_submission(tmp_path, card_id, request_id="plot-1", action_id="save", label="Save",
+                               values={"plot": "1"}, once=False, revision=1)["submission"]
+    physical = {"direction": "in", "chat_id": 1, "ts": TS,
+                "client_message_id": f"card_input:{card_id}:plot-1",
+                "text": owner_press_text("Save", stored["values"]),
+                "card_press": {"task_id": "elm-desk", "card_id": card_id, "request_id": "plot-1",
+                               "submission": press_snapshot(stored)}}
+    # A legacy reader already used the neutral display for unrecorded form fields but did not carry the clock or digest.
+    address = owner_row_address(physical)
+    reading = card_input(physical, tmp_path)
+    plain = {key: value for key, value in reading.items() if key not in (ANSWER_ACCEPTED_AT, ANSWER_SUBMISSION)}
+    matching = {**plain, "msg_id": address}
+    other = dict(matching)
+    if conflict:
+        card_facts = _legacy_living_form("1", asker="reed-desk" if conflict == "asker" else "elm-desk",
+                                        card_id="card_fedcba9876543210" if conflict == "card" else card_id)
+        other.update(source_task_id=card_facts["source_task_id"],
+                     reply_to={**card_facts["reply_to"], "form": True})
+    pair = [matching, other]
+    ctx = SimpleNamespace(task_id=ROOT, task_metadata={}, drive_root=tmp_path,
+                          _owner_directives=pair[::-1] if reverse else pair,
+                          _held_owner_messages={address: physical})
+    # Read the directives as the caller does, without adding the held chat row as a second, independent source.
+    rows = [row for row in ow.directive_owner_rows(ctx) if row["source"] == ow.OWNER_CARD_INPUT]
+    assert len(rows) == (2 if conflict else 1)
+    [proved] = [row for row in rows if row.get("row_sha256")]
+    assert (proved["answer_input"]["card_id"], proved["answer_input"]["source_task_id"]) == (card_id, "elm-desk")
+    assert proved["row_sha256"] == owner_row_identity(physical)["row_sha256"]
+    assert proved["ts"] == TS and proved[ANSWER_ACCEPTED_AT] == accepted
+    if conflict:
+        [unproved] = [row for row in rows if not row.get("row_sha256")]
+        assert unproved["answer_input"]["source_task_id"] == other["source_task_id"]
+        assert unproved["answer_input"]["card_id"] == other["reply_to"]["card_id"]
+        assert not unproved["ts"] and ANSWER_ACCEPTED_AT not in unproved and ANSWER_SUBMISSION not in unproved
+
+
+@pytest.mark.parametrize("reader", ["start", "helper", "safety"])
+def test_legacy_deliveries_with_one_alias_keep_both_recorded_timestamps(reader):
+    from ouroboros.answer_facts import unrecorded_entry_input
+    from ouroboros.loop_messages import _initialize_owner_directives
+
+    stamps = [TS, "2026-09-30T05:42:00+00:00"]
+    first = unrecorded_entry_input(_legacy_living_form("1"))
+    rows = [{**first, "msg_id": "card_input:card_0123456789abcdef:plot-1", "ts": ts} for ts in stamps]
+    assert ow.merged_corpus(rows[:1], rows[1:]) == rows
+    ctx = SimpleNamespace(task_id=ROOT, task_metadata={})
+    if reader == "start":
+        ctx.task_metadata = {"objective_author": {"kind": "task"}, "owner_corpus": rows}
+        _initialize_owner_directives(ctx, [{"role": "user", "content": "Catalogue the plots"}])
+        seen = ctx._owner_directives
+    else:
+        ctx._owner_directives = rows
+        seen = ow.governing_words_for_schedule(ctx)[ow.FIELD] if reader == "helper" else ow.safety_sources(ctx)
+    assert [row["ts"] for row in seen if row["source"] == ow.OWNER_CARD_INPUT] == stamps
+
+
+def test_a_helper_reads_both_typed_values_from_legacy_forms_without_delivery_ids():
+    rows = [_legacy_living_form(value) for value in ("1", 1)]
+    parent = SimpleNamespace(task_id=ROOT, task_metadata={}, _owner_directives=rows)
+    helper = SimpleNamespace(task_id="helper", task_metadata=ow.governing_words_for_schedule(parent))
+    readings = [row for row in ow.safety_sources(helper) if row["source"] == ow.OWNER_CARD_INPUT]
+    assert [row["reply_to"]["submitted_values"] for row in readings] == [{"plot": "1"}, {"plot": 1}]
+    assert all(not row.get("msg_id") and "entered_fields" not in row["reply_to"] for row in readings)
+
+
+def _legacy_forwarded_form_receipt(card_id, value):
+    from ouroboros.card_store import owner_press_text
+
+    # The old owner_text forwarding route carried the client id structurally and retained the mailbox clock.
+    client = f"card_input:{card_id}:legacy"
+    values = {"plot": value}
+    return {"kind": "owner_text", "msg_id": f"{client}:{ROOT}", "client_message_id": client,
+            "ts": "2026-09-30T05:43:00+00:00", "text": owner_press_text("Save", values),
+            "card_press": {"card_id": card_id, "task_id": "elm-desk", "request_id": "legacy",
+                           "submission": {"title": "Choose a plot", "label": "Save", "form": True, "values": values}}}
+
+
+def _interrupt_with_form_mail(tmp_path, receipt, **fields):
+    from ouroboros.owner_mailbox import _mailbox_path
+    from ouroboros.task_results import load_task_result
+    from tests._owner_continue_helpers import _interrupted
+
+    # The terminal writer captures the mailbox itself. Use the old writer's exact line on disk.
+    if receipt:
+        path = _mailbox_path(tmp_path, ROOT)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(receipt) + "\n", encoding="utf-8")
+    _interrupted(tmp_path, ROOT, **fields)
+    mail = load_task_result(tmp_path, ROOT)["owner_mailbox"]
+    assert mail["read_complete"] and [json.loads(line) for line in mail["rows"]] == ([receipt] if receipt else [])
+
+
+@pytest.mark.parametrize("carrier", ["start", "terminal"])
+@pytest.mark.parametrize(("named", "with_receipt"), [
+    pytest.param(True, False, id="one-alias-two-times"),
+    pytest.param(False, False, id="anonymous-typed-values"),
+    pytest.param(True, True, id="one-alias-two-times-with-mail"),
+])
+def test_legacy_form_occurrences_survive_two_continues(tmp_path, monkeypatch, carrier, named, with_receipt):
+    from ouroboros.answer_facts import ANSWER_ACCEPTED_AT, ANSWER_SUBMISSION, card_input, unrecorded_entry_text
+    from ouroboros.card_store import owner_press_text, press_snapshot, record_submission, write_card
+    from ouroboros.loop_messages import _initialize_owner_directives
+    from ouroboros.owner_relay import owner_row_identity
+    from ouroboros.post_task_synthesis import capture_task_inputs
+    from ouroboros.task_results import load_task_result, write_task_result
+    from supervisor.continuation_admission import admit_continuation
+    from tests._budget_pause_exact_helpers import _install_queue
+    from tests._owner_continue_helpers import NONCE
+
+    _, _, workers = _install_queue(tmp_path, monkeypatch)
+    card = write_card(tmp_path, chat_id=7, task_id="elm-desk", title="Choose a plot", fallback_text="Choose a plot",
+                      kind="components", body={"components": []})
+    card_id = card["card_id"]
+    stamps = (TS, "2026-09-30T05:42:00+00:00") if named else (None, None)
+    values = ("1", "1") if named else ("1", 1)
+    receipt = _legacy_forwarded_form_receipt(card_id, "1") if with_receipt else None
+    alias = receipt["msg_id"] if receipt else f"card_input:{card_id}:legacy" if named else None
+    alias_fields = {"msg_id": alias} if alias else {}
+    if receipt:
+        alias_fields["client_message_id"] = receipt["client_message_id"]
+    forms = [{**_legacy_living_form(value, card_id=card_id), **alias_fields, **({"ts": ts} if ts else {})}
+             for value, ts in zip(values, stamps)]
+    letter = {"source": "owner_mailbox", "msg_id": "letter-1", "content": "Keep the map with the report."}
+    accepted = record_submission(tmp_path, card_id, request_id="current", action_id="save", label="Save",
+                                 values={"plot": "later"}, entered=[], once=False, revision=1)["submission"]
+    physical = {"direction": "in", "chat_id": 7, "ts": accepted["at"], "text": owner_press_text("Save", accepted["values"]),
+                "client_message_id": f"card_input:{card_id}:current", "card_press": {"task_id": "elm-desk",
+                "card_id": card_id, "request_id": "current", "submission": press_snapshot(accepted)}}
+    strong = {**card_input(physical, tmp_path), "row_sha256": owner_row_identity(physical)["row_sha256"],
+              "msg_id": (alias if named and not receipt else physical["client_message_id"]), "ts": physical["ts"]}
+    # Both readings and an actual accepted form survive. Exact repeats across carriers do not grow the corpus.
+    rows = [*forms, dict(forms[0]), letter, dict(letter), strong]
+    if carrier == "start":
+        _interrupt_with_form_mail(tmp_path, receipt, metadata={"owner_corpus": rows})
+    else:
+        inputs = capture_task_inputs(SimpleNamespace(_owner_directives=rows), {"id": ROOT}, tmp_path, [])
+        _interrupt_with_form_mail(tmp_path, receipt, review_evidence={"task_inputs": inputs})
+
+    def check_retained(corpus):
+        legacy = [row for row in corpus if row.get("reply_to", {}).get("card_id") == card_id
+                  and not row.get(ANSWER_SUBMISSION)]
+        assert [(row.get("msg_id") or None, row.get("ts") or None,
+                 json.dumps(row["reply_to"]["submitted_values"]["plot"])) for row in legacy] == [
+                     (alias, ts, json.dumps(value)) for value, ts in zip(values, stamps)]
+        assert all(not {"row_sha256", ANSWER_ACCEPTED_AT, "cited", "words"} & row.keys()
+                   and "entered_fields" not in row["reply_to"] for row in legacy)
+        [current] = [row for row in corpus if row.get("row_sha256") == strong["row_sha256"]]
+        assert (current[ANSWER_SUBMISSION], current[ANSWER_ACCEPTED_AT]) == (strong[ANSWER_SUBMISSION], accepted["at"])
+        assert [row["content"] for row in corpus if row.get("msg_id") == letter["msg_id"]] == [letter["content"]]
+
+    predecessor = ROOT
+    for hop in range(2):
+        nonce = f"{NONCE}-{hop}"
+        ack = admit_continuation(predecessor, action_nonce=nonce)
+        assert ack["ok"], ack
+        successor = ack["successor_task_id"]
+        assert admit_continuation(predecessor, action_nonce=nonce)["successor_task_id"] == successor
+        [queued] = [row for row in workers.PENDING if row["id"] == successor]
+        metadata = load_task_result(tmp_path, successor)["metadata"]
+        later = metadata["continuation"]["owner_sources"]["later"]
+        check_retained(later)
+        check_retained(metadata["owner_corpus"])
+        notice = unrecorded_entry_text("Save")
+        assert queued["text"].count(notice) == (3 if receipt else 2)
+        if receipt:
+            for stamp in stamps:
+                assert f"- {stamp} Host record: {notice}" in queued["text"]
+            assert f"- received {receipt['ts']} Host record: {notice}" in queued["text"]
+            [kept] = [row for row in metadata["owner_corpus"] if row.get("msg_id") == alias and row.get(ANSWER_SUBMISSION)]
+            assert kept["ts"] == kept["received"] == receipt["ts"] and ANSWER_ACCEPTED_AT not in kept
+            assert kept["source"] == ow.OWNER_CARD_INPUT and kept["reply_to"]["submitted_values"] == {"plot": "1"}
+            [exact] = [row["exact_row"] for row in later if row.get("msg_id") == alias and row.get(ANSWER_SUBMISSION)]
+            assert json.loads(exact) == receipt
+        ctx = SimpleNamespace(task_id=successor, task_metadata=metadata, drive_root=tmp_path)
+        _initialize_owner_directives(ctx, [{"role": "user", "content": queued["text"]}])
+        assert all(row["source"] == ow.OWNER_CARD_INPUT for row in ctx._owner_directives
+                   if row.get("reply_to", {}).get("card_id") == card_id and not row.get(ANSWER_SUBMISSION))
+        assert not ow.owner_words_contain(ctx, "1")
+        inputs = capture_task_inputs(ctx, queued, tmp_path, [])
+        check_retained(inputs["owner_requirements_and_decisions"])
+        workers.PENDING.clear()
+        write_task_result(tmp_path, successor, "cancelled", result="interrupted", review_evidence={"task_inputs": inputs},
+                          cancel_origin={"source": "snapshot_restore", "reason": "server_shutdown"})
+        predecessor = successor
+
+
+@pytest.mark.parametrize(("carrier", "proof", "mail"), [
+    pytest.param("start", "rival", "embedded", id="start-same-client-request"),
+    pytest.param("terminal", "rival", "embedded", id="terminal-same-client-request"),
+    pytest.param("start", "alias", "embedded", id="start-bare-alias-only"),
+    pytest.param("terminal", "alias", "embedded", id="terminal-bare-alias-only"),
+    pytest.param("late-client", "rival", "embedded", id="client-only-on-later-copy"),
+    pytest.param("early-client", "rival", "embedded", id="client-only-on-earlier-copy"),
+    pytest.param("start", "rival", "reference", id="start-reference-only-mail"),
+    pytest.param("terminal", "rival", "reference", id="terminal-reference-only-mail"),
+    pytest.param("late-client", "match", "reference", id="matching-reference-and-later-copy"),
+])
+def test_continue_checks_legacy_form_rivals_against_exact_forwarded_mail(tmp_path, monkeypatch, carrier, proof, mail):
+    from ouroboros.card_store import record_submission, write_card
+    from ouroboros.task_results import load_task_result
+    from supervisor.continuation_admission import admit_continuation
+    from tests._budget_pause_exact_helpers import _install_queue
+    from tests._owner_continue_helpers import NONCE
+
+    _, _, workers = _install_queue(tmp_path, monkeypatch)
+    card_id = "card_0123456789abcdef"
+    value = "1" if proof == "match" else 1
+    if mail == "reference":
+        card = write_card(tmp_path, chat_id=7, task_id="elm-desk", title="Choose a plot", fallback_text="Choose a plot",
+                          kind="components", body={"components": []})
+        card_id = card["card_id"]
+        record_submission(tmp_path, card_id, request_id="legacy", action_id="save", label="Save",
+                          values={"plot": value}, once=False, revision=1)
+    receipt = _legacy_forwarded_form_receipt(card_id, value)
+    if mail == "reference":
+        del receipt["card_press"]["submission"]
+    form = {**_legacy_living_form("1", card_id=card_id), "msg_id": receipt["msg_id"], "ts": TS}
+    addressed = {**form, "client_message_id": receipt["client_message_id"]}
+    row = form if proof == "alias" else addressed
+    started, captured = {"start": ([row], []), "terminal": ([], [row]),
+                         "late-client": ([form], [addressed]), "early-client": ([addressed], [form])}[carrier]
+    _interrupt_with_form_mail(tmp_path, receipt, metadata={"owner_corpus": started},
+                              review_evidence={"task_inputs": {"owner_requirements_and_decisions": captured}})
+
+    ack = admit_continuation(ROOT, action_nonce=NONCE)
+    if proof == "rival":
+        assert ack == {"ok": False, "error": "owner_source_missing", "gaps": ["owner_message_identity_conflict"]}
+        assert not workers.PENDING and "continued_by" not in load_task_result(tmp_path, ROOT)
+    else:
+        assert ack["ok"], ack
+        successor = load_task_result(tmp_path, ack["successor_task_id"])
+        forms = [row for row in successor["metadata"]["owner_corpus"] if row.get("msg_id") == receipt["msg_id"]]
+        assert {row["ts"]: json.dumps(row["reply_to"]["submitted_values"]) for row in forms} == {
+            TS: '{"plot": "1"}', receipt["ts"]: json.dumps({"plot": value})}
+        assert len(forms) == 2 and all(row["source"] == ow.OWNER_CARD_INPUT and "words" not in row for row in forms)
+
+
+@pytest.mark.parametrize(("carrier", "rival"), [
+    pytest.param("reference", False, id="current-matching"),
+    pytest.param("reference", True, id="current-typed-rival"),
+    pytest.param("pre-stamp", False, id="pre-stamp-matching"),
+    pytest.param("pre-stamp", True, id="pre-stamp-typed-rival"),
+    pytest.param("partial", False, id="enriched-empty-form-matching"),
+    pytest.param("partial", True, id="enriched-empty-form-rival"),
+    pytest.param("unknown-kind", False, id="unresolved-old-press-without-form-evidence"),
+])
+def test_continue_compares_new_reading_with_chained_reference_only_mail(tmp_path, monkeypatch, carrier, rival):
+    from ouroboros.answer_facts import ANSWER_ACCEPTED_AT, ANSWER_SUBMISSION
+    from ouroboros.card_store import record_submission, write_card
+    from ouroboros.task_results import load_task_result, write_task_result
+    from supervisor.continuation_admission import admit_continuation
+    from tests._budget_pause_exact_helpers import _install_queue
+    from tests._owner_continue_helpers import NONCE
+
+    _, _, workers = _install_queue(tmp_path, monkeypatch)
+    card = write_card(tmp_path, chat_id=7, task_id="elm-desk", title="Choose a plot", fallback_text="Choose a plot",
+                      kind="components", body={"components": []})
+    card_id = card["card_id"]
+    embedded = carrier in ("partial", "unknown-kind")
+    values = {} if embedded else {"plot": "1"}
+    accepted = (record_submission(tmp_path, card_id, request_id="legacy", action_id="save", label="Save",
+                                  values=values, once=False, revision=1)["submission"]
+                if carrier != "unknown-kind" else None)
+    receipt = _legacy_forwarded_form_receipt(card_id, "1")
+    if embedded:
+        receipt["text"] = "Save"
+        receipt["card_press"]["submission"] = {"label": "Save", "values": {}}
+    else:
+        del receipt["card_press"]["submission"]
+    _interrupt_with_form_mail(tmp_path, receipt)
+    first = admit_continuation(ROOT, action_nonce=NONCE)
+    assert first["ok"], first
+    predecessor = first["successor_task_id"]
+    metadata = load_task_result(tmp_path, predecessor)["metadata"]
+    [kept] = [row for row in metadata["continuation"]["owner_sources"]["later"] if row.get("exact_row")]
+    assert json.loads(kept["exact_row"]) == receipt
+    assert kept["ts"] == kept["received"] == receipt["ts"]
+    if accepted is not None:
+        assert kept[ANSWER_ACCEPTED_AT] == accepted["at"]
+        assert kept["reply_to"]["form"] is True and kept["reply_to"]["submitted_values"] == values
+    else:
+        assert kept["reply_to"].get("form") is None and "submitted_values" not in kept["reply_to"]
+
+    if carrier == "pre-stamp":
+        # The pre-stamp writer kept exact_row on later, and seeded the same typed reading in owner_corpus.
+        [seed] = [row for row in metadata["owner_corpus"] if row.get("msg_id") == receipt["msg_id"]]
+        assert seed["reply_to"] == kept["reply_to"] and "exact_row" not in seed
+        for row in (kept, seed):
+            del row[ANSWER_SUBMISSION], row[ANSWER_ACCEPTED_AT]
+
+    form = {**_legacy_living_form(1, card_id=card_id), "msg_id": receipt["msg_id"],
+            "client_message_id": receipt["client_message_id"], "ts": TS}
+    form["reply_to"]["submitted_values"] = {"plot": 1} if rival or accepted is None else values
+    workers.PENDING.clear()
+    write_task_result(tmp_path, predecessor, "cancelled", result="interrupted", metadata=metadata,
+                      review_evidence={"task_inputs": {"owner_requirements_and_decisions": [form]}},
+                      cancel_origin={"source": "snapshot_restore", "reason": "server_shutdown"})
+    assert not load_task_result(tmp_path, predecessor)["owner_mailbox"]["rows"]
+
+    def unexpected_card_lookup(*_args):
+        pytest.fail("Continue already retained the exact forward and its resolved form facts")
+
+    monkeypatch.setattr("ouroboros.card_store.load_card", unexpected_card_lookup)
+    second = admit_continuation(predecessor, action_nonce=f"{NONCE}-again")
+    if rival:
+        assert second == {"ok": False, "error": "owner_source_missing", "gaps": ["owner_message_identity_conflict"]}
+        assert not workers.PENDING and "continued_by" not in load_task_result(tmp_path, predecessor)
+    else:
+        assert second["ok"], second
+        successor = load_task_result(tmp_path, second["successor_task_id"])
+        rows = successor["metadata"]["continuation"]["owner_sources"]["later"]
+        [forward] = [row for row in rows if row.get("exact_row")]
+        [legacy] = [row for row in rows if row.get("msg_id") == receipt["msg_id"] and not row.get("exact_row")]
+        assert json.loads(forward["exact_row"]) == receipt and forward["ts"] == forward["received"] == receipt["ts"]
+        for key in (ANSWER_SUBMISSION, ANSWER_ACCEPTED_AT):
+            assert (key in forward, forward.get(key)) == (key in kept, kept.get(key))
+        assert forward["reply_to"] == kept["reply_to"]
+        assert legacy["ts"] == TS and legacy["reply_to"]["submitted_values"] == form["reply_to"]["submitted_values"]
+        assert not {ANSWER_SUBMISSION, ANSWER_ACCEPTED_AT, "received", "words"} & legacy.keys()
+
+
+def test_continue_refuses_rival_legacy_form_data_under_one_physical_identity(tmp_path, monkeypatch):
+    from ouroboros.answer_facts import unrecorded_entry_input
+    from ouroboros.chat_chain import source_row_id
+    from ouroboros.task_results import load_task_result
+    from supervisor.continuation_admission import admit_continuation
+    from tests._budget_pause_exact_helpers import _install_queue
+    from tests._owner_continue_helpers import NONCE, _interrupted
+
+    _, _, workers = _install_queue(tmp_path, monkeypatch)
+    physical = _stored(tmp_path, "Save", "one-physical-reading")
+    rows = [{**unrecorded_entry_input(_legacy_living_form(value)), "row_sha256": source_row_id(physical), "ts": TS}
+            for value in ("1", 1)]
+    _interrupted(tmp_path, ROOT, owner_mailbox={"read_complete": True, "rows": []},
+                 metadata={"owner_corpus": rows[:1]},
+                 review_evidence={"task_inputs": {"owner_requirements_and_decisions": rows[1:]}})
+    assert admit_continuation(ROOT, action_nonce=NONCE) == {
+        "ok": False, "error": "owner_source_missing", "gaps": ["owner_message_identity_conflict"]}
+    assert not workers.PENDING and "continued_by" not in load_task_result(tmp_path, ROOT)

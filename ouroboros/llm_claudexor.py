@@ -18,34 +18,43 @@ import threading
 import time
 from typing import Any
 
-from ouroboros import _usage_wait, config, context_fit
+from ouroboros import _usage_wait, claudexor_credit_dispatch, config, context_fit
 from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, HOST_TEXT_SHA_KEY, ROW_ONLY_HOST_KEYS
-from ouroboros._usage_response import model_operation_usage as _usage, preserve_round_finish, provider_cost_value
+from ouroboros._usage_response import model_operation_usage as _usage, preserve_round_finish
 from ouroboros.anthropic_native_custody import scrub_native_custody
 from ouroboros.claudexor_daemon import ensure_owned_gateway, owned_engine_version, read_owned_gateway
+from ouroboros.claudexor_model_recovery import capture_flags, lookup_credit_operation, operation_dispatch_facts
+from ouroboros.credit_admission_evidence import FIELD as CREDIT_ADMISSIONS, from_dispatch
 from ouroboros.deadline_utils import llm_transport_timeout_sec
-from ouroboros.gateways.claudexor import (ClaudexorUnavailable, engine_at_least, model_failure_evidence_supported,
-                                          operation_query_supported, _READ_TIMEOUT_SEC)
-from ouroboros.gateways.claudexor_metadata import current_engine, model_gateway
+from ouroboros.failure_classification import claudexor_no_model_work
+from ouroboros.kimi_code import ECHO_OWNER_KEY
+from ouroboros.gateways.claudexor import ClaudexorUnavailable, engine_at_least, _READ_TIMEOUT_SEC
+from ouroboros.gateways.claudexor_metadata import current_engine, model_gateway, remembered_engine
 from ouroboros.llm_attempt import (
     _PhysicalSendNotStarted, _attempt_request, _candidate_before_dispatch, effort_request_facts, physical_attempt_headroom)
-from ouroboros.llm_capability_policy import model_catalog as model_catalog, catalog_admits_model as catalog_admits_model
+from ouroboros.llm_capability_policy import (
+    catalog_admits_model as catalog_admits_model, model_catalog as model_catalog, read_optional_operations)
 from ouroboros.send_clock import stamp_clock_note
 from ouroboros.llm_substitution import (
-    AccountRotation, CapabilityRetry, SubstitutionBudget, capability_refusal_text, substitution_fact, send_account)
+    CONTINUATION_ENGINE_KEY, AccountRotation, CapabilityRetry, SubstitutionBudget,
+    _PROCESSING_REPLACEMENT, _processing_replacement_key, replacing_processing_repair as replacing_processing_repair,
+    binds_continuations, capability_refusal_text, clear_avoided_profiles, sought_continuation, substitution_fact, send_account)
 from ouroboros.model_wait import (ModelWaitInterrupted, accepted_operation_scope, current_model_wait,
-                                  dispatch_deadline_remaining_sec, prepared_call_scope)
+                                  dispatch_deadline_remaining_sec, model_wait_reason, prepared_call_scope)
 from ouroboros.observability import persist_call, update_call_manifest_metadata
 from ouroboros.context_timing import host_step, mark, span_since, timed
 from ouroboros.owner_pause import launch_admission, OwnerPauseRefused, model_handed_off
 from ouroboros.transport_custody import (LegacyResumeSend, ProcessingNotStarted, ProviderNotDispatched,
-                                         is_processing_refusal, single_physical_send_active, single_send_claim)
+                                         is_processing_refusal, note_standard_retry_answer, single_physical_send_active,
+                                         single_send_claim, standard_retry_attempt)
 from ouroboros.tool_result_record import TOOL_RESULT_RECORD_KEY
+from ouroboros.physical_attempt_context import defer_api_review_paid_stamp
 from ouroboros.review_history_view import REVIEW_HISTORY_MESSAGE_KEY, REVIEW_CONTEXT_INDEX_KEY
 from ouroboros.usage_accounting import (
-    PhysicalAttemptPreparationFailed, current_physical_attempt_context, current_usage_scope,
+    PhysicalAttemptCapture, PhysicalAttemptPreconditionFailed, PhysicalAttemptPreparationFailed,
+    current_physical_attempt_context, current_usage_scope,
     execute_physical_attempt, execute_physical_attempt_async, last_physical_attempt_capture)
-from ouroboros.utils import append_jsonl, read_json_dict, sanitize_tool_result_for_log, utc_now_iso
+from ouroboros.utils import append_jsonl, sanitize_tool_result_for_log, utc_now_iso
 
 log = logging.getLogger(__name__)
 _PROCESSING_PREFERENCES: dict = {}  # each source's processingPreferences per exact engine build and source id
@@ -70,7 +79,8 @@ def serving_engine_version(engine: str = "") -> str:
 
 
 def model_sources(*, processing_view: bool = False, engine: str = "") -> dict:
-    """Expose declared model sources and their credential owners, without a routing table."""
+    """Expose declared model sources and their credential owners, without a routing table. The accounts view is
+    optional: where it is not offered the legacy listing answers."""
     gateway = metadata_gateway(engine)
     try:
         if processing_view:
@@ -79,7 +89,7 @@ def model_sources(*, processing_view: bool = False, engine: str = "") -> dict:
             except ImportError:
                 pass  # An older host facade keeps its strict legacy request.
             else:
-                if account_catalog_supported(gateway.operations(), "/v2/model-sources"):
+                if account_catalog_supported(read_optional_operations(gateway.operations), "/v2/model-sources"):
                     return gateway.list_model_sources(view="accounts")
         return gateway.list_model_sources()
     finally:
@@ -152,6 +162,9 @@ class ClaudexorModelError(RuntimeError):
         self.status_code = 0 if unknown else int(context.get("httpStatus") or 0)
         self.reset_at = str(context.get("resetsAt") or "")
         self.retryable = False if unknown else problem.get("retryable") is True
+        from ouroboros.failure_classification import claudexor_error_fields
+        self.failure, self.failure_cause, self.retry_after_sec, self.other_clean_accounts_available = (
+            claudexor_error_fields(problem, unknown=unknown))
         if self.code == "response_rejected":
             # Reconstructed process-boundary errors retain the same local
             # rejection: no unknown outcome or same-request wire repair.
@@ -221,12 +234,36 @@ def presence_refusal_unstarted(error: Exception, round_idx: int) -> bool:
     Never fall back to the process-local last capture: it may belong to an
     earlier attempt. The caller separately accumulates this over fallback routes.
     """
-    from ouroboros.usage_accounting import PhysicalAttemptCapture
-
     capture = getattr(error, "physical_attempt_capture", None)
     return (round_idx == 1 and isinstance(error, ClaudexorModelNotDispatched)
             and getattr(error, "presence_all_operations_not_started", False) is True
             and isinstance(capture, PhysicalAttemptCapture) and capture.state == "released")
+
+
+def record_quota_refusal(previous, error, *, all_unstarted=None, preparation=None):
+    """Keep only released, positively unstarted sends with a transport-owned quota cause."""
+    capture = getattr(error, "physical_attempt_capture", None)
+    if preparation is not None:
+        current = preparation.physical_attempt_capture
+        if capture is not None and getattr(capture, "attempt_id", None) != current.attempt_id:
+            previous = None
+        error.physical_attempt_capture = capture = current
+        if not isinstance(error, ClaudexorModelError):  # Async cancellation keeps the capture, not a quota fact.
+            return previous
+    if all_unstarted is not None:
+        released = isinstance(error, ClaudexorModelNotDispatched) and (
+            capture.state if preparation is not None else getattr(capture, "state", None)) == "released"
+        error.presence_all_operations_not_started = all_unstarted and released
+    if (previous is not None and isinstance(error, ClaudexorModelNotDispatched)
+            and model_wait_reason(error, caller_reason=False) == "quota"
+            and getattr(error, "presence_all_operations_not_started", False) is True
+            and (not error.operation_id or getattr(error, "dispatch_not_started", False) is True)
+            and isinstance(capture, PhysicalAttemptCapture) and capture.state == "released" and capture.attempt_id):
+        previous = (*previous, capture.attempt_id)
+    else:
+        previous = None
+    error.unstarted_quota_attempt_ids = previous
+    return previous
 
 
 # Only ordinary members of harness-codex's response-diagnostics.ts vendorCodes (#3547).
@@ -251,7 +288,10 @@ DIAGNOSTIC_VENDOR_TYPES = {
     "resource_unavailable": "The provider reported that a requested resource was unavailable.",
     "request_timeout": "The provider reported that the request timed out.",
     "server_error": "The provider reported a server error.",
+    "server_is_overloaded": "The provider reported server overload.",
     "server_overloaded": "The provider reported server overload.",
+    "overloaded_error": "The provider reported server overload.",
+    "service_unavailable_error": "The provider reported server overload.",
 }
 
 
@@ -268,8 +308,8 @@ def diagnostic_vendor_type(error: object) -> str:
 CODEX_CONTENT_POLICY_VENDOR_CODE = "cyber_policy"  # engine-owned typed vendor code
 CODEX_CONTENT_POLICY_CODES = ("provider_failed", "provider_content_refused")
 CODEX_CONTENT_POLICY_DENIED = "codex_content_policy_denied"
-CODEX_CONTENT_POLICY_WORDS = "a Codex content-policy denial (the request was received and declined, so it is not sent again)"
-CODEX_CONTENT_POLICY_DISPLAY = "Codex content-policy denial of this request (received and settled; not sent again)."
+CODEX_CONTENT_POLICY_WORDS = "a Codex content-policy denial (the request was received and declined)"
+CODEX_CONTENT_POLICY_DISPLAY = "A model declined this request under the Codex content policy."
 
 
 def _proved_codex_content_policy_denial(problem: Any, result: Any, detail: Any, capture: Any) -> bool:
@@ -286,7 +326,7 @@ def _proved_codex_content_policy_denial(problem: Any, result: Any, detail: Any, 
 
 
 def codex_content_policy_denial(error: object) -> bool:
-    """A settled typed Codex denial ends the request without retry, alternate or account penalty."""
+    """A settled typed Codex denial ends this model's request (no retry, no account penalty); the work walk goes on."""
     return isinstance(error, ClaudexorModelError) and error.content_policy_denial is True
 
 
@@ -307,21 +347,14 @@ def _ends_on_content_denial(error: ClaudexorModelError, capability: CapabilityRe
 
 
 def propagate_model_error(error: Exception) -> None:
-    """Preserve control/resource waits and unknown custody across helper fallbacks.
-
-    A confirmed ordinary provider refusal still belongs to the helper's existing
-    retry or disclosed-unavailable path, just as it does for direct API calls.
-    """
-    from ouroboros.model_wait import ModelWaitInterrupted, model_wait_reason
+    """Preserve control/resource waits and unknown custody across helper fallbacks."""
     from ouroboros.transport_custody import outcome_unknown_on_chain
 
-    if isinstance(error, ModelWaitInterrupted):
+    if isinstance(error, ModelWaitInterrupted) or (
+            isinstance(error, ClaudexorModelError) and (
+                error.code in {"model_outcome_unknown", "model_operation_interrupted"}
+                or model_wait_reason(error) or outcome_unknown_on_chain(error))):
         raise error
-    if isinstance(error, ClaudexorModelError):
-        if (error.code in {"model_outcome_unknown", "model_operation_interrupted"}
-                or model_wait_reason(error)
-                or outcome_unknown_on_chain(error)):
-            raise error
 
 
 class ModelTurnState:
@@ -374,9 +407,6 @@ def turn_engine_identity(gateway) -> str:
     return json.dumps([str(ref.get(key) or "") for key in keys])
 
 
-# The host's own record, in a remote answer's continuation route, of the engine that issued it (its identity's parts):
-# it stays with the transcript and its checkpoints and is removed from every send copy (``_request``).
-CONTINUATION_ENGINE_KEY = "_host_engine"
 # The round's own scratch on its target (as its requested effort is), never part of a send copy: the identity that issued
 # the newest continuation its messages carry on the target's connection, proven before any upload whether or not the
 # caller keeps a turn slot (a reviewer's tool rounds keep none: ``_ModelInvocation.bind_engine_identity``).
@@ -476,7 +506,7 @@ def _request(target: dict, messages: list, tools: list | None, parameters: dict)
         if isinstance(issuer, list) and issuer and issuer[0] == str(target.get("connection") or ""):
             issued = json.dumps(issuer)
         for name in ("_context_capsule", "acceptance_observation", "_acceptance_observation", "review_feedback",
-                     DISPLAY_KEY,
+                     DISPLAY_KEY, ECHO_OWNER_KEY,
                      "reasoning", "reasoning_details", "reasoning_content", "response_id", "stop_reason", "_stable_prefix_blocks",
                      HOST_CONTEXT_KIND_KEY, HOST_TEXT_SHA_KEY, *ROW_ONLY_HOST_KEYS, TOOL_RESULT_RECORD_KEY, REVIEW_HISTORY_MESSAGE_KEY,
                      REVIEW_CONTEXT_INDEX_KEY, "_review_image_id", "cache_control"):  # the seal's row mark too
@@ -554,8 +584,10 @@ def _wire_ordered_tools(tools: list | None) -> list:
 class _ModelInvocation:
     """Custody of one temporary gateway and one caller-identified operation."""
 
-    def __init__(self, target: dict, payload: dict, parameters: dict):
+    def __init__(self, target: dict, payload: dict, parameters: dict, *, included_only: bool = False):
         self.target, self.payload = target, payload
+        standard = parameters.get("_processing_submission") == "standard"
+        self.standard_retry = standard_retry_attempt() if standard else None
         self.model_turn_state = parameters.get("model_turn_state")
         self.role = str(parameters.get("model_role") or "")
         self.output_reserve = int(parameters.get("max_tokens") or 0)
@@ -571,28 +603,35 @@ class _ModelInvocation:
         self.task_id = ""
         self.capture = None
         self.detail: dict = {}
+        self.credit_observation: dict = {}
         self.poll_control = parameters.get("model_poll_control")
         self.operation_observer = parameters.get("model_operation_observer")
         self.last_observation: dict = {}
         self.request_manifest_ref: dict = {}
         self.interrupt_reason = ""
         self.create_attempted = False
-        self.capture_failure_evidence = False
-        self.capture_effort_evidence = False
+        self.row_engine = None  # the engine build whose binding of its row this send rests on (``binds_row``)
+        self.posted = False  # its create was handed to a gateway: from then on it may be accepted
+        self.native_credit_boundary = payload.get("source") == "codex" and not (
+            target.get("connection") or target.get("settings_test"))
+        self.create_stamp = None
+        self.create_options: dict = {}
+        self.credit_operations: list | None = [] if self.native_credit_boundary and not included_only else None
         self.defer_close = False
         self.io_active = False
         self.io_lock = threading.Lock()
         self.outage_episode = None
 
-    def check_control(self, *, starting=False):
+    def check_control(self, *, starting=False, before_create=False):
         """The caller supplies deadline/cancel policy; this seam transports it. Once a create may have been
         accepted, a helper's send window no longer applies: only the caller's own deadlines and controls end it."""
         with accepted_operation_scope() if self.create_attempted else contextlib.nullcontext():
             reason = self.interrupt_reason or (self.poll_control() if self.poll_control else None)
             if not reason:
                 waiter = current_model_wait()
-                reason = waiter.control_reason() if waiter is not None else None
-        if not reason and starting and not self.create_attempted:
+                if waiter is not None:
+                    reason = waiter.control_reason(strict_current=True) if before_create else waiter.control_reason()
+        if not reason and (starting or before_create) and not self.create_attempted:
             # The first create is this route's send, so a caller's bound holds here even with no wait owner to
             # read it. A repeated create only rejoins its idempotent operation; a running one is never cancelled.
             remaining = dispatch_deadline_remaining_sec()
@@ -621,12 +660,14 @@ class _ModelInvocation:
         cls = ClaudexorModelError if self.create_attempted else ClaudexorModelNotDispatched
         error = cls(problem, model_role=self.role, operation_id=self.operation_id,
                     route=(self.detail.get("dispatch") or {}).get("route"))
+        self.bind_credit_error(error)
         error.control_reason = reason
         if self.capture is not None:
             error.physical_attempt_capture = self.capture
         raise error from None
 
-    def prepare(self, reservation, *, canonical_bytes: bytes, sha256: str, size_bytes: int):
+    def open(self, reservation) -> None:
+        """Reach this call's engine, its recipient consented and its identity bound, before any byte of its request."""
         self.invocation_id = reservation.attempt_id
         self.root = reservation.drive_root
         scope = current_usage_scope()
@@ -648,7 +689,8 @@ class _ModelInvocation:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         raise ClaudexorUnavailable("daemon_not_answering", "Call deadline elapsed before model creation")
-                    operations = timed("daemon.operations", self.gateway.operations, timeout_sec=remaining)
+                    operations = read_optional_operations(  # two optional evidence flags; refusals are handled below
+                        lambda: timed("daemon.operations", self.gateway.operations, timeout_sec=remaining))
                     break
                 except ClaudexorUnavailable as error:
                     # No model create has been attempted. Wait on this call's
@@ -662,18 +704,50 @@ class _ModelInvocation:
                     time.sleep(min(config.CLAUDEXOR_MODEL_POLL_INTERVAL_SEC, max(0, deadline - time.monotonic())))
             self.admit_role()  # what this call carries must be consented for the recipient reached
             self.bind_engine_identity()  # before any byte of this request reaches the engine
-            # Freeze capabilities before the one create attempt.
-            self.capture_failure_evidence = model_failure_evidence_supported(operations)
-            self.capture_effort_evidence = operation_query_supported(operations, method="POST",
-                path="/v2/model-operations", name="captureEffortEvidence", value="true")
+            self.create_options = capture_flags(operations)
+            if self.credit_operations is not None:
+                self.credit_operations = operations
+        except ClaudexorUnavailable as error:
+            raise ClaudexorModelNotDispatched({"code": error.code, "message": str(error)}, model_role=self.role) from None
+
+    def binds_row(self, reservation) -> bool:
+        """Whether the engine this very send reaches is known to dispatch it only to the account of the row it carries
+        (``llm_substitution.binds_continuations``), asked once that engine is open and before the send is checked: to an
+        engine not known to, it is a request that rests on no row. Its create stays there (``hold_row_engine``)."""
+        self.open(reservation)
+        reached = remembered_engine(self.gateway)
+        self.row_engine = reached if binds_continuations(reached) else None
+        return self.row_engine is not None
+
+    def hold_row_engine(self) -> None:
+        """Before each create of a send that rests on its row (``binds_row``): only that engine build creates it, as
+        proven now for the gateway the create goes through (``remembered_engine``). Before any was handed over nothing
+        was sent: a fresh attempt opens the engine anew. One handed over may be accepted, and only that build rejoins
+        it: none proven yet is the same control outage, another build leaves the outcome unknown."""
+        if self.row_engine is None or (reached := remembered_engine(self.gateway)) == self.row_engine:
+            return
+        if not self.posted:
+            raise self.error({"code": "daemon_descriptor_changed",
+                              "message": "The engine this send was checked on was replaced before its create."})
+        if reached is None:
+            raise ClaudexorUnavailable("daemon_unreachable", "No current normal handshake names the engine yet")
+        raise self.error({"code": "model_engine_replaced", "message": "Another engine build stands where this operation "
+                          "may have been created; it is not asked to create it."}, unknown=True, rejoinable=True)
+
+    def prepare(self, reservation, *, canonical_bytes: bytes, sha256: str, size_bytes: int):
+        if self.gateway is None:
+            self.open(reservation)
+        else:
+            self.check_control()  # opened before this send was checked (``binds_row``)
+        try:
             self.request_ref = timed("daemon.upload", self.gateway.upload_model_request, canonical_bytes, sha256=sha256,
                                      size_bytes=size_bytes, idempotency_key=self.invocation_id)
             self.request_manifest_ref = persist_call(self.root, task_id=self.task_id, call_id=f"{self.invocation_id}_model_request",
                          call_type="llm_claudexor_request", payload=self.payload, keep_raw=True,
                          manifest={"invocation_id": self.invocation_id, "request_ref": self.request_ref,
-                                   "model_role": self.role, **self.engine_binding(),
-                                   "capture_failure_evidence": self.capture_failure_evidence,
-                                   "capture_effort_evidence": self.capture_effort_evidence})["manifest_ref"]
+                                   "model_role": self.role, **self.engine_binding(), **self.create_options,
+                                   **({} if self.standard_retry is None
+                                      else {"standard_retry": self.standard_retry})})["manifest_ref"]
             host_step("daemon_upload")
         except ClaudexorUnavailable as error:
             raise ClaudexorModelNotDispatched({"code": error.code, "message": str(error)}, model_role=self.role) from None
@@ -733,20 +807,22 @@ class _ModelInvocation:
         delivered HTTP bytes nor provider reasoning. A control hole rejoins the
         same operation. Activity is presentation only, separate from custody.
         """
-        if accepted:
+        evidence = {} if self.credit_observation else from_dispatch(self.detail, self.operation_id)
+        if accepted or evidence:
+            self.credit_observation.update(evidence)
             try:
                 # Only this operational request manifest is updated. The
                 # ledger's immutable physical-candidate manifest is untouched.
-                self.request_manifest_ref = update_call_manifest_metadata(
-                    self.root, task_id=self.task_id, call_id=f"{self.invocation_id}_model_request",
-                    metadata={"operation_id": self.operation_id,
-                              "capture_failure_evidence": self.capture_failure_evidence,
-                              "capture_effort_evidence": self.capture_effort_evidence})
+                self.update_request_metadata(operation_id=self.operation_id, **evidence)
             except Exception as error:
                 self.request_manifest_ref = {}
                 log.warning("Model custody checkpoint unavailable: %s", type(error).__name__)
         if self.operation_observer is not None:
             detail, dispatch = self.detail, (self.detail.get("dispatch") or {}).get("state")
+            evidence = dispatch if self.operation_id and (
+                (dispatch == "started" and not phase and detail.get("state") == "running")
+                or (dispatch == "response_received" and phase in ("", "response_received"))
+            ) else None
             if not phase:
                 phase = ("preparing" if not self.operation_id else
                     "response_ready" if (detail.get("response") or {}).get("state") == "ready" else
@@ -762,6 +838,10 @@ class _ModelInvocation:
             observation = {"operation_id": self.operation_id, "invocation_id": self.invocation_id,
                            "request_ref": copy.deepcopy(self.request_ref),
                            "request_manifest_ref": copy.deepcopy(self.request_manifest_ref), "model_activity": activity}
+            if evidence:
+                # Keep timing evidence out of the presentation phases. A response may arrive between polls;
+                # the engine's start and response facts do not date provider delivery.
+                observation["dispatch_evidence"] = evidence
             if observation == self.last_observation:
                 return
             try:
@@ -770,13 +850,32 @@ class _ModelInvocation:
             except Exception as error:
                 log.warning("Model custody observer unavailable: %s", type(error).__name__)
 
-    def error(self, problem: dict | None, detail: dict | None = None, *, unknown: bool = False, rejoinable: bool = False):
-        route = ((detail or {}).get("dispatch") or {}).get("route") or {}
+    def update_request_metadata(self, **metadata) -> None:
+        self.request_manifest_ref = update_call_manifest_metadata(
+            self.root, task_id=self.task_id, call_id=f"{self.invocation_id}_model_request", metadata=metadata)
+
+    def error(self, problem: dict | None, detail: dict | None = None, *, unknown: bool = False,
+              rejoinable: bool = False, result: dict | None = None):
+        dispatch = (detail or {}).get("dispatch") or {}
         cls = ClaudexorModelError if unknown else ClaudexorModelNotDispatched
         if not unknown:  # an engine refusal on a limit asks the subscription census for a read
             _note_limit_failure(problem)
-        return cls(problem or {"code": "model_operation_failed", "message": "The engine returned no model result."}, model_role=self.role,
-                   operation_id=self.operation_id, route=route, unknown=unknown, same_operation_recoverable=rejoinable)
+        error = cls(problem or {"code": "model_operation_failed", "message": "The engine returned no model result."}, model_role=self.role,
+                   operation_id=self.operation_id, route=(result or {}).get("route") or dispatch.get("route") or {}, unknown=unknown,
+                   same_operation_recoverable=rejoinable)
+        if unknown and self.posted and "credit_approval" in self.create_options:
+            error.new_generation_forbidden = True
+        error.provider_response_received = dispatch.get("state") == "response_received"
+        not_started = bool(self.operation_id and detail and detail.get("id") == self.operation_id
+                           and detail.get("state") == "failed" and dispatch.get("state") == "not_started"
+                           and (result is None or result.get("outcome") == "failed"))
+        error.dispatch_not_started = not_started and dispatch.get("startedAt") is None
+        if not unknown and not_started and result is not None:
+            account = self.payload["account"]
+            pin = account["profileId"] if account.get("mode") == "pin" else ""
+            if _proved_non_delivery(detail, result, self.payload, pin):
+                error.non_delivery_operation, error.non_delivery_pin = self.operation_id, pin
+        return self.bind_credit_error(error)
 
     def receive(self) -> dict:
         from ouroboros.model_concurrency import model_call_slot
@@ -785,25 +884,35 @@ class _ModelInvocation:
 
     def _receive(self) -> dict:
         outage_started = None
-        detail: dict = {}
         while True:
             self.check_control()
+            unbound = not self.operation_id
+            lookup = unbound and self.posted and "credit_approval" in self.create_options
             try:
-                if not self.operation_id:
+                if unbound:
                     self.observe_operation()
-                    self.check_control(starting=True)
-                    detail = timed("daemon.create", self.gateway.create_model_operation, self.request_ref,
-                        idempotency_key=self.invocation_id,
-                        **({"capture_failure_evidence": True} if self.capture_failure_evidence else {}),
-                        **({"capture_effort_evidence": True} if self.capture_effort_evidence else {}))
+                    if self.credit_operations and not self.posted:
+                        self.create_options.update(claudexor_credit_dispatch.freeze_raw_approval(self))
+                    self.hold_row_engine()
+                    options = {**{key: value for key, value in self.create_options.items() if value},
+                               "idempotency_key": self.invocation_id}
+                    if lookup:
+                        self.check_control()
+                        detail = lookup_credit_operation(self.gateway, self.request_ref,
+                                                         timeout_sec=min(self.timeout, _READ_TIMEOUT_SEC), **options)
+                    else:
+                        claudexor_credit_dispatch.admit_raw_create(self)
+                        self.posted = True
+                        detail = timed("daemon.create", self.gateway.create_model_operation, self.request_ref, **options)
+                        host_step("create_operation")
                     self.operation_id = detail["id"]
-                    host_step("create_operation")
-                    self.detail = detail
-                    self.observe_operation(accepted=True)
                 else:
                     detail = self.gateway.get_model_operation(self.operation_id, timeout_sec=min(self.timeout, _READ_TIMEOUT_SEC))
                 self.detail = detail
-                self.observe_operation()
+                self.observe_operation(accepted=unbound)
+                answered = (detail.get("dispatch") or {}).get("state") == "response_received"
+                if self.standard_retry is not None and answered:
+                    note_standard_retry_answer()  # the engine's typed answer on this very operation, whatever its body
                 if self.outage_episode is not None:
                     self._control_outage(recovered=True)
                 if detail.get("state") not in {"queued", "running"}:
@@ -821,9 +930,7 @@ class _ModelInvocation:
                     if (detail.get("dispatch") or {}).get("state") == "not_started":
                         if _legacy_auth_reply_conflicts(detail, result):
                             raise self.error(result.get("problem"), detail, unknown=True)
-                        error = self.error(result.get("problem"), detail)
-                        error.route = copy.deepcopy(result.get("route") or error.route)
-                        raise error
+                        raise self.error(result.get("problem"), detail, result=result)
                     if result.get("outcome") == "unknown" or (detail.get("dispatch") or {}).get("state") == "unknown":
                         raise self.error(result.get("problem"), detail, unknown=True)
                     if (detail.get("dispatch") or {}).get("state") != "response_received" or result.get("outcome") not in {"completed", "incomplete", "failed"}:
@@ -831,29 +938,29 @@ class _ModelInvocation:
                     return result
                 outage_started = None
             except ClaudexorUnavailable as error:
-                if not self.operation_id:  # the create POST's own typed answer: a limit asks the census for a read
+                if not self.operation_id and not lookup:
                     _note_limit_failure(getattr(error, "problem", None))
-                if not self.operation_id and error.code == "model_request_invalid":
-                    # This exact create refusal is minted by the engine only
-                    # after its idempotency lookup proves no accepted command,
-                    # and before enqueue. A GET or an arbitrary 4xx cannot mint
-                    # non-dispatch authority for an earlier accepted request.
-                    raise self.error({"code": error.code, "message": str(error),
-                                      "context": {"httpStatus": error.status_code}}) from None
+                    if error.code == "model_request_invalid":  # only create proves absence after its key check
+                        raise self.error({"code": error.code, "message": str(error),
+                                          "context": {"httpStatus": error.status_code}}) from None
+                    if self.posted and "credit_approval" in self.create_options:
+                        self.observe_operation(phase="rejoining")
+                        continue  # Any subsequent POST is lookup only.
+                transient = error.code == "daemon_unreachable" or 500 <= error.status_code < 600
+                if lookup and not self.operation_id and (400 <= error.status_code < 500 or not transient):
+                    self.check_control()
+                    raise self.error({"code": error.code, "message": str(error)}, unknown=True) from None
                 self.observe_operation(phase="rejoining")
                 # A failed read after creation is never a provider connect failure.
                 # Drop its causal HTTP chain at this boundary: even ConnectError
                 # means only the local control read failed, not inference un-sent (a refused read, 404 too).
-                if error.code != "daemon_unreachable" and not 500 <= error.status_code < 600:
-                    if self._control_outage():  # rejoin by operation id OR the same create idempotency key
-                        continue
-                    raise self.error({"code": error.code, "message": str(error)}, detail, unknown=True, rejoinable=self.create_attempted) from None
-                if outage_started is None:
-                    outage_started = time.monotonic()
                 if self._control_outage():
                     continue
+                if not transient:
+                    raise self.error({"code": error.code, "message": str(error)}, self.detail, unknown=True, rejoinable=self.create_attempted) from None
+                outage_started = outage_started or time.monotonic()
                 if time.monotonic() - outage_started >= self.timeout:
-                    raise self.error({"code": "model_control_unreachable", "message": "Control connection lost; the same model operation may still finish."}, detail, unknown=True, rejoinable=True) from None
+                    raise self.error({"code": "model_control_unreachable", "message": "Control connection lost; the same model operation may still finish."}, self.detail, unknown=True, rejoinable=True) from None
             time.sleep(min(config.CLAUDEXOR_MODEL_POLL_INTERVAL_SEC, self.timeout))
 
     def _control_outage(self, *, recovered: bool = False) -> bool:
@@ -904,12 +1011,19 @@ class _ModelInvocation:
                 manifest={"operation_id": self.operation_id, "invocation_id": self.invocation_id,
                           "response_ref": self.response_ref, "model_role": self.role,
                           "operation_state": self.detail.get("state"),
-                          "dispatch_state": (self.detail.get("dispatch") or {}).get("state")},
+                          "dispatch_state": (self.detail.get("dispatch") or {}).get("state"),
+                          **self.credit_observation},
             )
         except Exception as error:
             # The caller keeps the useful result and the engine keeps its bytes.
             # Lack of local durable custody withholds ACK, never the paid answer.
             self.retention_error = type(error).__name__
+
+    def bind_credit_error(self, error: ClaudexorModelError) -> ClaudexorModelError:
+        if self.credit_observation:
+            error.credit_invocation_id = self.invocation_id
+            error.credit_observation = self.credit_observation
+        return error
 
     def acknowledge(self) -> dict:
         custody = {"state": "pending", "operation_id": self.operation_id, "response_ref": self.response_ref,
@@ -924,14 +1038,31 @@ class _ModelInvocation:
             custody["reason"] = error.code if isinstance(error, ClaudexorUnavailable) else type(error).__name__
         return custody
 
+    def _result_rejection(self, result: dict) -> str | None:
+        """Classify transport rejection once for reply delivery and density evidence."""
+        problem = result.get("problem") or {}
+        if (result.get("outcome") == "failed" or self.detail.get("state") == "cancelled"
+                or not isinstance(problem, dict) or _processing_failure(result)):
+            return "operation"
+        return None if isinstance(result.get("message"), dict) else "message"
+
     def extract_usage(self, result: dict) -> tuple[dict, float | None, bool]:
         usage, cost, final = _usage(result, effort_request_facts(self.target, self.payload))
-        # Settlement reads this row before the caller decides anything, and the
-        # density witness must know whose tokenizer it measured: a generation
-        # another model produced teaches nothing about the requested one. The
-        # ENGINE decided that, here as everywhere; the host compares no models.
+        usage.update(self.credit_observation)
+        # A received refusal still carries usage and price, but cannot teach
+        # density. The engine owns substitution; matching route fields qualify
+        # density only, and only for a reply this transport can return.
         if substitution_fact(result):
             usage["claudexor"] = {"served_other_model": True}
+        elif self._result_rejection(result) is None and isinstance(route := result.get("route"), dict):
+            from ouroboros.density_identity import remote_engine_scope
+
+            engine = self.target.get("_density_engine")
+            # A route receipt from a newly pointed engine still belongs to that send, not its old fit's key.
+            same_engine = not self.target.get("connection") or (
+                bool(engine) and engine == remote_engine_scope(getattr(self.gateway, "engine_ref", None)))
+            usage["_density_route_confirmed"] = same_engine and (route.get("source"), route.get("model")) == (
+                self.target.get("source"), self.target.get("resolved_model"))
         if "processing" not in usage and self.target.get("processing_preference"):
             options = self.payload.get("options") or {}
             usage["processing"] = {
@@ -960,7 +1091,8 @@ class _ModelInvocation:
                      **({"wire_layout": dict(self.target["wire_layout"])} if isinstance(self.target.get("wire_layout"), dict) else {}),
                      claudexor={"operation_id": self.operation_id, "model_role": self.role,
                                 "requested_profile": str((self.payload.get("account") or {}).get("profileId") or ""),
-                                **_dispatch_facts(self.payload, self.detail, result),
+                                **({CREDIT_ADMISSIONS: copy.deepcopy(usage[CREDIT_ADMISSIONS])} if CREDIT_ADMISSIONS in usage else {}),
+                                **operation_dispatch_facts(self.payload, self.detail, result),
                                 "route": copy.deepcopy(route), "cost_evidence": copy.deepcopy(result.get("cost")),
                                 "outcome": result.get("outcome"), "problem": copy.deepcopy(result.get("problem")),
                                 "requested_options": copy.deepcopy(self.payload.get("options") or {}),
@@ -981,7 +1113,8 @@ class _ModelInvocation:
             error.model_result = copy.deepcopy(result)
             error.route = copy.deepcopy(route)
             raise
-        if result.get("outcome") == "failed" or self.detail.get("state") == "cancelled" or _processing_failure(result):
+        rejection = self._result_rejection(result)
+        if rejection == "operation":
             problem = ({"code": "model_operation_cancelled", "message": "The engine cancelled this model operation."}
                        if self.detail.get("state") == "cancelled" else result.get("problem") or {})
             identity = {"model_role": self.role, "operation_id": self.operation_id, "route": route}
@@ -996,16 +1129,16 @@ class _ModelInvocation:
             error.physical_attempt_capture = self.capture
             error.usage = usage
             error.provider_response_received = (self.detail.get("dispatch") or {}).get("state") == "response_received"
-            raise error
+            raise self.bind_credit_error(error)
         message = result.get("message")
-        if not isinstance(message, dict):
+        if rejection == "message":
             error = ClaudexorModelError(result.get("problem") or {
                 "code": "response_rejected", "message": "The terminal provider response contained no usable model message."},
                 model_role=self.role, operation_id=self.operation_id, route=route)
             error.stream_rejected = error.stream_incomplete = True
             error.physical_attempt_capture = self.capture
             error.usage = usage
-            raise error
+            raise self.bind_credit_error(error)
         if result.get("outcome") == "incomplete":
             problem = result.get("problem")
             context = problem.get("context") if isinstance(problem, dict) else None
@@ -1020,6 +1153,7 @@ class _ModelInvocation:
             # ordinary call admission reads this (``loop_output_exhaustion``). The finish stays unstated, as before.
             usage["claudexor"]["stateless_completed"] = True
         message = copy.deepcopy(message)
+        message.pop(ECHO_OWNER_KEY, None)  # only Kimi's own reply carries the host's echo stamp (kimi_code), never a body
         bind_continuation_engine(message, turn_engine_identity(self.gateway))
         return message, usage
     async def offload(self, function, *args):
@@ -1057,23 +1191,6 @@ class _ModelInvocation:
             gateway.close()
 
 
-def _dispatch_facts(payload: dict, detail: dict, result: dict) -> dict:
-    """What the engine's own operation record says of this send's account and start, beside the round's receipt: the
-    profile the send preferred, the engine's ``routing.selectionReason``, and ``engine_until_dispatch_ms``, the time
-    until dispatch started by the engine's record (``startedAt`` to ``dispatch.startedAt``; the dispatch mark precedes
-    the vendor request's bytes, so it is no wire time). An absent field adds nothing."""
-    from ouroboros.deadline_utils import parse_deadline_ts
-
-    preferred = (payload.get("account") or {}).get("preferredProfileId")
-    reason = (result.get("routing") or detail.get("routing") or {}).get("selectionReason")
-    started, dispatched = (parse_deadline_ts(value) for value in (detail.get("startedAt"),
-                                                                    (detail.get("dispatch") or {}).get("startedAt")))
-    return {**({"preferred_profile": str(preferred)} if preferred else {}),
-            **({"selection_reason": reason} if isinstance(reason, str) and reason else {}),
-            **({"engine_until_dispatch_ms": round((dispatched - started).total_seconds() * 1000)}
-               if started and dispatched and dispatched >= started else {})}
-
-
 def _reset_native(payload: dict, error: ClaudexorModelNotDispatched, invocation: _ModelInvocation) -> dict | None:
     from ouroboros.llm_messages import reset_native_payload
 
@@ -1107,14 +1224,20 @@ def _accounted_request(invocation: _ModelInvocation):
     account = invocation.payload.get("account") or {}
     request = timed("candidate.measure", _attempt_request, invocation.target, invocation.payload)
     pin = account.get("profileId") if account.get("mode") == "pin" else ""
-    witness = f"pin:{pin}" if pin else "auto"
-    request = replace(request, route_is_loopback=False,
-                      force_unknown_reservation=True, max_completion_tokens=invocation.output_reserve,
-                      physical_context=with_dispatch_account(request.physical_context, witness))
+    plain = replace(request, route_is_loopback=False,
+                    force_unknown_reservation=True, max_completion_tokens=invocation.output_reserve,
+                    physical_context=with_dispatch_account(request.physical_context, f"pin:{pin}" if pin else "auto"))
+    # Neither names the account (a pinned profile may be signed in anew, Auto picks one as the send goes), nor do
+    # ``preferredProfileId`` and the turn slot: only the row a Max seeks binds it, as these final messages carry it.
+    row = sought_continuation(invocation.payload.get("messages"))
+    request = replace(plain, physical_context=with_dispatch_account(plain.physical_context, "", row)) if row else plain
     before, handed = _candidate_before_dispatch(invocation.payload, request, prepare=invocation.prepare), mark()
 
     def reserved(reservation):  # the ledger reserved this attempt between the hand-over and this call
         span_since("candidate.reserve", handed)
+        if row and not invocation.binds_row(reservation):
+            # An engine not known to bind that row: the same bytes are checked, once, as the plain send they are.
+            return _candidate_before_dispatch(invocation.payload, plain, prepare=invocation.prepare)(reservation)
         return before(reservation)
     return request, reserved
 
@@ -1125,35 +1248,31 @@ def _retry_preparation(target: dict, payload: dict, parameters: dict, error: Cla
     The engine's new account receipt replaces provisional discovery. Pass the
     sanitized send copy to ordinary callers; Main re-applies an attested
     continuation reset to its canonical source before rebuilding its vision view.
+    If the original preparation cannot be rebound, decline the optional repair;
+    the caller keeps the exact provider refusal, not a task-control interruption.
     """
     values = {**parameters, "messages": payload["messages"], "tools": payload["tools"],
               "model": target["usage_model"], "use_local": False}
     waiter = current_model_wait()
     if waiter is None:
         if current_physical_attempt_context() is not None:
-            raise ModelWaitInterrupted("model_wait_reprepare_required", role=parameters.get("model_role", ""), cause=error)
+            return None
         return values  # Bare helpers have no captured Main fit to replace.
     values["_model_observed_route"] = {**error.route, "source": target["source"], "model": target["resolved_model"]}
     if error.code == "invalid_continuation" and getattr(getattr(error, "physical_attempt_capture", None), "state", None) == "released":
         # A processing-only repair may also report another account. Only the
         # typed no-start native reset authorizes Main to scrub its source copy.
         values["_model_observed_route"]["_native_reset"] = True
-    return waiter.reprepare(parameters.get("model_role", ""), values)
+    try:
+        return waiter.reprepare(parameters.get("model_role", ""), values)
+    except ModelWaitInterrupted as exc:
+        if exc.control_reason != "model_wait_reprepare_required" or getattr(exc, "held_native_continuation", False):
+            raise
+        return None
 
 
 def _processing_failure(result: dict) -> bool:
     return (result.get("problem") or {}).get("code") == "processing_unavailable"
-
-
-def _no_model_work_in_result(result: dict) -> bool:
-    """A typed no-start receipt may omit usage and costs, but cannot contradict them or an answer."""
-    usage, cost = result.get("usage"), result.get("cost")
-    return (result.get("message") is None and not result.get("modelMismatch")
-            and (usage is None or (isinstance(usage, dict) and all(
-                count is None or (type(count) is int and count == 0) for count in usage.values())))
-            and (cost is None or (isinstance(cost, dict) and all(
-                cost.get(key) is None or provider_cost_value(cost[key]) == 0
-                for key in ("cashUsd", "estimatedUsd", "valuationUsd")))))
 
 
 def _legacy_auth_reply_conflicts(detail: dict, result: dict | None = None) -> bool:
@@ -1167,7 +1286,42 @@ def _legacy_auth_reply_conflicts(detail: dict, result: dict | None = None) -> bo
     return (detail.get("state") != "failed" or stated.get("code") not in (None, "auth_changed")
             or any(flag is not None and flag is not False for flag in started)
             or (result is not None and (result.get("outcome") != "failed" or problem.get("code") != "auth_changed"
-                                        or result.get("nativeContinuation") is not None or not _no_model_work_in_result(result))))
+                                        or result.get("nativeContinuation") is not None or not claudexor_no_model_work(result))))
+
+
+def _proved_non_delivery(detail: dict, result: dict, request: dict, pin: str) -> bool:
+    """A live retry needs consistent receipts, not a label or the accounting release alone.
+
+    The caller binds the terminal not-started operation first. Its ``startedAt`` may date
+    an upload; older engines need not carry ``requestDelivery`` beside the typed result.
+    """
+    if result.get("nativeContinuation") is not None or not claudexor_no_model_work(result):
+        return False
+    for problem, expected in ((detail.get("problem"), (None, "transport_not_delivered")),
+                              (result.get("problem"), ("transport_not_delivered",))):
+        if problem is None and None in expected:
+            continue
+        if not isinstance(problem, dict) or problem.get("code") not in expected:
+            return False
+        ctx = problem.get("context")
+        if ctx is None:
+            continue
+        if not isinstance(ctx, dict) or (ctx.get("generationStarted") is not None and ctx["generationStarted"] is not False):
+            return False
+        delivery = ctx.get("requestDelivery")
+        if delivery is not None and (not isinstance(delivery, dict) or delivery.get("state") != "not_delivered"
+                or delivery.get("responseReceived") is not False or delivery.get("generationStarted", False) is not False):
+            return False
+    routes = (detail["dispatch"].get("route"), result.get("route"))
+    if any(route is not None and not isinstance(route, dict) for route in routes):
+        return False
+    for field, wanted in (("source", request["source"]), ("model", request["model"]),
+                          ("credentialProfileId", pin or None), ("accountFingerprint", None)):
+        values = [route[field] for route in routes if route and route.get(field) is not None]
+        if values and (any(not isinstance(value, str) or value != values[0] for value in values)
+                       or (wanted is not None and wanted != values[0])):
+            return False
+    return True
 
 
 def _proved_processing_refusal(result: dict) -> bool:
@@ -1181,7 +1335,7 @@ def _proved_processing_refusal(result: dict) -> bool:
     return (result.get("outcome") == "failed" and context.get("generationStarted") is False
             and context.get("processingFallback") == "standard"
             and context.get("processingRefusal") in {"capacity", "unsupported"}
-            and _no_model_work_in_result(result)
+            and claudexor_no_model_work(result)
             and (result.get("appliedOptions") or {}).get("serviceTier") is None
             and processing.get("observed") in {None, "unknown"} and not processing.get("observedNative"))
 
@@ -1202,7 +1356,8 @@ def _processing_repair(target: dict, payload: dict, parameters: dict, invocation
     repaired.add("processing")
     updated = {**payload, "options": {**options, "processingPreference": "standard"}}
     parameters = {**parameters, "_processing_submission": "standard"}
-    return updated, parameters, _retry_preparation(target, updated, parameters, error)
+    prepared = _retry_preparation(target, updated, parameters, error)
+    return (updated, parameters, prepared) if prepared is not None else None
 
 
 def _unstarted_repair(target: dict, payload: dict, parameters: dict, invocation: _ModelInvocation,
@@ -1214,11 +1369,12 @@ def _unstarted_repair(target: dict, payload: dict, parameters: dict, invocation:
     return None: the caller's refusal path."""
     capture = getattr(error, "physical_attempt_capture", None)
     claim = single_send_claim()
+    # The engine's receipt that this invocation's own operation failed before any dispatch.
+    error.no_start_operation = (invocation.operation_id if getattr(error, "dispatch_not_started", False)
+                                and error.operation_id == invocation.operation_id else "")
     if claim is not None and not (
         isinstance(claim, LegacyResumeSend) and claim.auth_reissue and error.code == "auth_changed"
-        and error.operation_id and error.operation_id == invocation.operation_id == invocation.detail.get("id")
-        and invocation.detail.get("state") == "failed" and (invocation.detail.get("dispatch") or {}).get("state") == "not_started"
-        and claim.owns_attempt(invocation.task_id, invocation.invocation_id, capture)
+        and error.no_start_operation and claim.owns_attempt(invocation.task_id, invocation.invocation_id, capture)
     ):
         return None
     if claim is None and "native" not in repaired and (updated := _reset_native(payload, error, invocation)) is not None:
@@ -1229,6 +1385,8 @@ def _unstarted_repair(target: dict, payload: dict, parameters: dict, invocation:
         return None
     repaired.add(cause)
     prepared = _retry_preparation(target, *repair, error)
+    if prepared is None:
+        return None
     if cause == "auth":
         append_jsonl(invocation.root / "logs" / "events.jsonl", {"ts": utc_now_iso(), "type": "model_operation_reissued",
             "cause": error.code, "task_id": invocation.task_id, "model_role": invocation.role, "operation_id": invocation.operation_id})
@@ -1240,18 +1398,29 @@ def chat_claudexor(target: dict, messages: list, tools: list | None, **parameter
     target = prepare_processing_target(target)
     payload = _request(target, messages, tools, parameters)
     retry_preparation, repaired = None, set()
+    if ((replacement := _PROCESSING_REPLACEMENT.get()) is not None
+            and getattr(current_physical_attempt_context(), "rendered_mode", None) == "low"):
+        _PROCESSING_REPLACEMENT.set(None)  # one use, even if the authorized route or configured preference changed
+        if (not single_physical_send_active() and "standard" in target.get("processing_preferences", [])
+                and "serviceTier" not in payload["options"]
+                and replacement == _processing_replacement_key(target, payload, str(parameters.get("model_role") or ""))):
+            repaired.add("processing")
+            payload["options"]["processingPreference"] = "standard"
+            parameters = {**parameters, "_processing_submission": "standard"}
     substitution, rotation, capability = SubstitutionBudget(ClaudexorModelError), AccountRotation(), CapabilityRetry()
     all_operations_not_started = True
+    quota_attempt_ids = ()
     for _preparation in range(5 + substitution.redos + rotation.CEILING):
-        invocation = _ModelInvocation(target, payload, parameters)
+        invocation = _ModelInvocation(target, payload, parameters, included_only="included_only" in repaired)
         try:
             with prepared_call_scope(retry_preparation or {}) as prepared:
                 if prepared:  # a rebuilt call reserves its own ask (``loop_model_call._reprepare_waiting_main``)
                     invocation.payload = payload = _request(target, prepared["messages"], prepared.get("tools"), prepared)
                     invocation.output_reserve = int(prepared.get("max_tokens") or invocation.output_reserve)
                 request, before = _accounted_request(invocation)
-                result = execute_physical_attempt(request, invocation.receive, extractor=invocation.extract_usage, before_dispatch=before,
-                                                  late_owner=_usage_wait.late_transport_custody(invocation))
+                with defer_api_review_paid_stamp(invocation.native_credit_boundary) as invocation.create_stamp:
+                    result = execute_physical_attempt(request, invocation.receive, extractor=invocation.extract_usage,
+                        before_dispatch=before, late_owner=_usage_wait.late_transport_custody(invocation))
                 all_operations_not_started = False  # even a discarded substituted response ran
                 invocation.capture = last_physical_attempt_capture()
                 if capability.original is not None:
@@ -1263,10 +1432,14 @@ def chat_claudexor(target: dict, messages: list, tools: list | None, **parameter
                         payload = _request(target, payload["messages"], payload["tools"], {**(prepared or parameters), "_no_account_preference": True})
                         continue
                     adopt_turn_state((prepared or parameters).get("model_turn_state"), invocation.payload, result)
-                return capability.disclose(rotation.disclose(substitution.disclose(invocation.finish(result))))
+                out = capability.disclose(rotation.disclose(substitution.disclose(invocation.finish(result))))
+                clear_avoided_profiles(target, parameters)
+                return out
         except ClaudexorModelNotDispatched as error:
-            all_operations_not_started &= getattr(getattr(error, "physical_attempt_capture", None), "state", None) == "released"
-            error.presence_all_operations_not_started = all_operations_not_started
+            if claudexor_credit_dispatch.reprepare_included_only(invocation, error, repaired):
+                continue  # same prepared route, new attempt ID and ordinary admission
+            quota_attempt_ids = record_quota_refusal(quota_attempt_ids, error, all_unstarted=all_operations_not_started)
+            all_operations_not_started = error.presence_all_operations_not_started
             if invocation.response_ref:
                 invocation.acknowledge()
             strict = single_physical_send_active()
@@ -1285,7 +1458,8 @@ def chat_claudexor(target: dict, messages: list, tools: list | None, **parameter
             payload, parameters, retry_preparation = repair
         except ClaudexorModelError as error:
             all_operations_not_started = False
-            if _ends_on_content_denial(error, capability) or single_physical_send_active():
+            if (getattr(error, "new_generation_forbidden", False)
+                    or _ends_on_content_denial(error, capability) or single_physical_send_active()):
                 raise
             if is_processing_refusal(error):
                 repair = None if capability.ends_chain(error) else _processing_repair(
@@ -1304,12 +1478,14 @@ def chat_claudexor(target: dict, messages: list, tools: list | None, **parameter
                 raise
             retry_preparation, parameters, payload = rotation.reask(parameters, payload)
         except PhysicalAttemptPreparationFailed as error:
+            capture = getattr(error, "physical_attempt_capture", None)
+            if (isinstance(error, PhysicalAttemptPreconditionFailed) and "processing" in repaired
+                    and getattr(capture, "state", None) == "released" and capture.attempt_id == error.attempt_id
+                    and capture.submitted_processing_mode == "standard"):
+                error.processing_replacement = _processing_replacement_key(target, invocation.payload, invocation.role)
             cause = error.__cause__
             if isinstance(cause, ClaudexorModelError):
-                cause.physical_attempt_capture = error.physical_attempt_capture
-                all_operations_not_started &= (isinstance(cause, ClaudexorModelNotDispatched)
-                                               and error.physical_attempt_capture.state == "released")
-                cause.presence_all_operations_not_started = all_operations_not_started
+                record_quota_refusal(quota_attempt_ids, cause, all_unstarted=all_operations_not_started, preparation=error)
                 raise cause from None
             capability.unsent(error)
             raise
@@ -1319,76 +1495,10 @@ def chat_claudexor(target: dict, messages: list, tools: list | None, **parameter
 
 
 def recover_model_attempt(drive_root, row: dict, *, gateway_factory=None):
-    """Read retained receipts offline; without terminal facts (custody's ``TERMINAL_STATES``, ``interrupted`` too), read the
-    exact operation. Missing/live/unknown custody defers, unknown dispatch abandons at unknown price; never create or cancel.
-    An operation created on a remote engine is read only there: ``gateway_factory(request)`` opens its recorded engine (the
-    caller's own probe policy, Retry-After included), else ``run_gateway`` does."""
-    from ouroboros.delegate_custody import TERMINAL_STATES
-    from ouroboros.observability import call_manifest_path, read_call_payload
-    task_id, attempt_id = str(row.get("task_id") or ""), str(row.get("attempt_id") or "")
-    call_id = f"{attempt_id}_model_response"
-    manifest, payload = {}, {}
-    try:
-        manifest, payload, _ = read_call_payload(drive_root, task_id=task_id, call_id=call_id)
-    except FileNotFoundError:
-        pass
-    if manifest and manifest.get("invocation_id") != attempt_id:
-        return None
-    request = read_json_dict(call_manifest_path(drive_root, task_id, f"{attempt_id}_model_request")) or {}
-    if request and (request.get("invocation_id") != attempt_id or request.get("task_id") != task_id):
-        return None
-    operation_id = manifest.get("operation_id") or request.get("operation_id")
-    if not operation_id or (request.get("operation_id") and request["operation_id"] != operation_id):
-        return None
-    operation_state, dispatch_state = manifest.get("operation_state"), manifest.get("dispatch_state")
-    image = request.get("request_kind") == "image"
-    raw = payload.get("result_json_utf8") if isinstance(payload, dict) else None
-    from ouroboros.execution_domain import is_remote_ref, run_gateway
+    """Restart reconciliation of one model operation (``claudexor_model_recovery``), on this engine's owned reader."""
+    from ouroboros.claudexor_model_recovery import recover_model_attempt as recover
 
-    gateway, remote = None, is_remote_ref(request.get("engine_ref"))
-    try:
-        if (operation_state not in TERMINAL_STATES or not dispatch_state
-                or (raw is None and (image or dispatch_state == "response_received"))):
-            # The engine this operation was created on, never another (``remote_engines``).
-            gateway = ((gateway_factory or (lambda bound: run_gateway(bound, read_owned_gateway)))(request) if remote
-                       else (gateway_factory or read_owned_gateway)())
-            detail = gateway.get_model_operation(operation_id, timeout_sec=_READ_TIMEOUT_SEC)
-            operation_state = detail.get("state")
-            dispatch_state = (detail.get("dispatch") or {}).get("state")
-            if operation_state not in TERMINAL_STATES:
-                return None
-            response = detail.get("response") or {}
-            response_ref = response.get("ref") or manifest.get("response_ref") or {}
-            if raw is None and response.get("state") == "ready":
-                raw = gateway.get_model_result(operation_id, expected_ref=response_ref,
-                                               timeout_sec=_READ_TIMEOUT_SEC, raw_bytes=True).decode("utf-8")
-            payload = {"result_json_utf8": raw} if raw is not None else {"operation": detail}
-            persist_call(drive_root, task_id=task_id, call_id=call_id,
-                         call_type="llm_claudexor_response", payload=payload, keep_raw=True,
-                         manifest={"operation_id": operation_id, "invocation_id": attempt_id,
-                                   "response_ref": response_ref, "operation_state": operation_state,
-                                   "dispatch_state": dispatch_state,
-                                   "request_kind": request.get("request_kind", "chat")})
-            # Image ACK belongs to its artifact consumer AFTER ledger reconciliation.
-            # Terminal maintenance retains the receipt but cannot claim artifact custody.
-            if not image and raw is not None and response.get("state") == "ready":
-                try:
-                    gateway.acknowledge_model_result(operation_id, response_ref["sha256"])
-                except Exception:
-                    log.debug("Recovered model response retained without ACK", exc_info=True)
-        if dispatch_state == "not_started":
-            return "released", {}, None, False
-        if raw is None or (not image and dispatch_state != "response_received"):
-            return "abandoned", {}, None, False
-        result = json.loads(raw)
-        outcomes = {"completed", "failed", "unknown"} if image else {"completed", "incomplete", "failed"}
-        if not isinstance(result, dict) or result.get("outcome") not in outcomes:
-            return "abandoned", {}, None, False
-        usage, cost, final = _usage(result, row.get("effort"), request_kind=request.get("request_kind", "chat"))
-        return "settled", usage, cost, final
-    finally:
-        if gateway is not None and (gateway_factory is None or remote):
-            gateway.close()
+    return recover(drive_root, row, gateway_factory=gateway_factory, owned=read_owned_gateway)
 
 
 async def chat_claudexor_async(target: dict, messages: list, tools: list | None, **parameters: Any) -> tuple[dict, dict]:
@@ -1399,8 +1509,9 @@ async def chat_claudexor_async(target: dict, messages: list, tools: list | None,
     retry_preparation, repaired = None, set()
     substitution, rotation, capability = SubstitutionBudget(ClaudexorModelError), AccountRotation(), CapabilityRetry()
     all_operations_not_started = True
+    quota_attempt_ids = ()
     for _preparation in range(5 + substitution.redos + rotation.CEILING):
-        invocation = _ModelInvocation(target, payload, parameters)
+        invocation = _ModelInvocation(target, payload, parameters, included_only="included_only" in repaired)
         try:
             with prepared_call_scope(retry_preparation or {}) as prepared:
                 if prepared:  # a rebuilt call reserves its own ask (``loop_model_call._reprepare_waiting_main``)
@@ -1414,9 +1525,9 @@ async def chat_claudexor_async(target: dict, messages: list, tools: list | None,
                 async def receive():
                     return await invocation.offload(invocation.receive)
 
-                result = await execute_physical_attempt_async(
-                    request, receive, extractor=invocation.extract_usage, before_dispatch=prepare,
-                    late_owner=_usage_wait.late_transport_custody(invocation))
+                with defer_api_review_paid_stamp(invocation.native_credit_boundary) as invocation.create_stamp:
+                    result = await execute_physical_attempt_async(request, receive, extractor=invocation.extract_usage,
+                        before_dispatch=prepare, late_owner=_usage_wait.late_transport_custody(invocation))
                 all_operations_not_started = False
                 invocation.capture = last_physical_attempt_capture()
                 if capability.original is not None:
@@ -1428,10 +1539,14 @@ async def chat_claudexor_async(target: dict, messages: list, tools: list | None,
                         payload = _request(target, payload["messages"], payload["tools"], {**(prepared or parameters), "_no_account_preference": True})
                         continue
                     adopt_turn_state((prepared or parameters).get("model_turn_state"), invocation.payload, result)
-                return capability.disclose(rotation.disclose(substitution.disclose(await invocation.offload(invocation.finish, result))))
+                out = capability.disclose(rotation.disclose(substitution.disclose(await invocation.offload(invocation.finish, result))))
+                clear_avoided_profiles(target, parameters)
+                return out
         except ClaudexorModelNotDispatched as error:
-            all_operations_not_started &= getattr(getattr(error, "physical_attempt_capture", None), "state", None) == "released"
-            error.presence_all_operations_not_started = all_operations_not_started
+            if claudexor_credit_dispatch.reprepare_included_only(invocation, error, repaired):
+                continue  # same prepared route, new attempt ID and ordinary admission
+            quota_attempt_ids = record_quota_refusal(quota_attempt_ids, error, all_unstarted=all_operations_not_started)
+            all_operations_not_started = error.presence_all_operations_not_started
             if invocation.response_ref:
                 await invocation.offload(invocation.acknowledge)
             strict = single_physical_send_active()
@@ -1450,7 +1565,8 @@ async def chat_claudexor_async(target: dict, messages: list, tools: list | None,
             payload, parameters, retry_preparation = repair
         except ClaudexorModelError as error:
             all_operations_not_started = False
-            if _ends_on_content_denial(error, capability) or single_physical_send_active():
+            if (getattr(error, "new_generation_forbidden", False)
+                    or _ends_on_content_denial(error, capability) or single_physical_send_active()):
                 raise
             if is_processing_refusal(error):
                 repair = None if capability.ends_chain(error) else _processing_repair(
@@ -1471,11 +1587,7 @@ async def chat_claudexor_async(target: dict, messages: list, tools: list | None,
         except PhysicalAttemptPreparationFailed as error:
             cause = error.__cause__
             if isinstance(cause, (ClaudexorModelError, asyncio.CancelledError)):
-                cause.physical_attempt_capture = error.physical_attempt_capture
-                all_operations_not_started &= (isinstance(cause, ClaudexorModelNotDispatched)
-                                               and error.physical_attempt_capture.state == "released")
-                if isinstance(cause, ClaudexorModelError):
-                    cause.presence_all_operations_not_started = all_operations_not_started
+                record_quota_refusal(quota_attempt_ids, cause, all_unstarted=all_operations_not_started, preparation=error)
                 raise cause from None
             capability.unsent(error)
             raise

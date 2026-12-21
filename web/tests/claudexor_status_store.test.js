@@ -24,8 +24,9 @@ import {
     READ_OK,
     READ_TRANSPORT,
     READ_UNREAD,
+    LOCATION_REFUSAL_SENTENCE,
     accountCapabilityMarks,
-    accountLoginConfirmed,
+    accountLoginOutcome,
     accountRows,
     capabilityMarksReadFailedAt,
     bindStatusSurface,
@@ -153,20 +154,15 @@ test('unreachable is NOT stopped: only a genuinely stopped daemon gets the stopp
         assert.deepEqual(readsFor(payloadOf({ state })),
             { catalog: READ_NOT_READ, accounts: READ_NOT_READ, quota: READ_NOT_READ },
             `${state} genuinely means nobody was asked`);
-        // The CALM sentence, and it stops at what this state establishes:
-        // nobody asked. WHY nobody asked — a stopped daemon, a runtime awaiting
-        // repair, a foreign daemon on the stale port, an ownership problem — is
-        // the tab banner's job, because only the daemon state can tell those
-        // apart and `foreign_daemon` lands here with a daemon that IS running.
-        assert.match(statusUnavailableNote(READ_NOT_READ).text, /daemon was not asked/);
+        // The facet note names the missing observation; the service line explains why.
+        assert.match(statusUnavailableNote(READ_NOT_READ).text, /were not read for this view/);
         assert.doesNotMatch(statusUnavailableNote(READ_NOT_READ).text, /could not be read/);
     }
     // …and the WORDING per state, which is what the owner actually reads.
     const wording = (state) => statusUnavailableNote(
         facetReadState(payloadOf({ state }), FACET_ACCOUNTS), { facet: FACET_ACCOUNTS }).text;
-    // A stopped daemon is the calm branch — and it still names no diagnosis:
-    // "was not asked" is all this read state establishes.
-    assert.match(wording('stale'), /daemon was not asked/);
+    // A stopped daemon leaves a calm facet gap, not a failed request.
+    assert.match(wording('stale'), /were not read for this view/);
     assert.doesNotMatch(wording('stale'), /not running/);
     // A global refusal is the coarse state, not the calm one: a read that DID
     // happen and did not land must never be dressed as a read nobody
@@ -284,12 +280,9 @@ test('a surface renders more than one facet, and the note names the second gap t
 
 test('each unavailable read state has ONE shared sentence, and an ok read has none', () => {
     const down = statusUnavailableNote(READ_NOT_READ);
-    // NOT READ = never asked. It is NOT a diagnosis: a runtime that needs
-    // repair, a foreign daemon and an ownership problem all land here, and
-    // once the backend stamps `reads` per facet a RUNNING daemon can leave
-    // one facet unasked. Naming a cause here would be a lie in all four cases.
-    assert.match(down.text, /daemon was not asked/);
-    assert.doesNotMatch(down.text, /is not running/);
+    // Not read includes both unasked and superseded reads; do not name either cause.
+    assert.match(down.text, /were not read for this view/);
+    assert.doesNotMatch(down.text, /is not running|was not asked|never checked|could not be read/);
     assert.match(down.text, /saved choices are unchanged/);
     assert.doesNotMatch(down.text, /not in discovery/);
 
@@ -306,7 +299,7 @@ test('each unavailable read state has ONE shared sentence, and an ok read has no
     const coarse = statusUnavailableNote(READ_INDETERMINATE);
     assert.match(coarse.text, /did not finish answering/);
     assert.doesNotMatch(coarse.text, /not running/);
-    // All four are distinct: "nobody asked", "the request died", "this read
+    // All four are distinct: "no current reading", "the request died", "this read
     // refused", "the answer did not complete and we cannot say which read".
     assert.equal(new Set([down.text, dead.text, refused.text, coarse.text]).size, 4);
 
@@ -321,7 +314,7 @@ test('each unavailable read state has ONE shared sentence, and an ok read has no
     // The note names the facet it is about, so three surfaces can share it.
     // D-10: the subject is "agents", not "coding agents" — the same
     // subscriptions build presentations and run arbitrary tasks.
-    assert.match(statusUnavailableNote(READ_NOT_READ, { facet: FACET_CATALOG }).text, /your agents were never checked/);
+    assert.match(statusUnavailableNote(READ_NOT_READ, { facet: FACET_CATALOG }).text, /Your agents were not read for this view/);
     assert.doesNotMatch(statusUnavailableNote(READ_NOT_READ, { facet: FACET_CATALOG }).text, /coding/);
     assert.match(statusUnavailableNote(READ_NOT_READ, { facet: FACET_QUOTA }).text, /subscription limits/);
 
@@ -331,7 +324,7 @@ test('each unavailable read state has ONE shared sentence, and an ok read has no
     assert.ok('action' in down);
 });
 
-test('a store over a stopped daemon reports every facet as never-read', async () => {
+test('a store over a stopped daemon reports every facet as not read', async () => {
     const store = createClaudexorStatusStore({
         fetchImpl: async () => okResponse(STOPPED), doc: fakeDoc(),
     });
@@ -352,9 +345,9 @@ test('the store says the right sentence for EVERY daemon state it can be served'
     // and the panel announced a daemon that was not running.
     const cases = [
         ['running', READ_OK, null],
-        ['stale', READ_NOT_READ, /daemon was not asked/],
-        ['not_provisioned', READ_NOT_READ, /daemon was not asked/],
-        ['foreign_daemon', READ_NOT_READ, /daemon was not asked/],
+        ['stale', READ_NOT_READ, /were not read for this view/],
+        ['not_provisioned', READ_NOT_READ, /were not read for this view/],
+        ['foreign_daemon', READ_NOT_READ, /were not read for this view/],
         ['unreachable', READ_INDETERMINATE, /did not finish answering/],
         ['error', READ_INDETERMINATE, /did not finish answering/],
         ['', READ_INDETERMINATE, /did not finish answering/],
@@ -830,7 +823,7 @@ test('subscribers are notified with the settled view, and one broken listener ca
 // The payload projection lives with the payload.
 // ---------------------------------------------------------------------------
 
-test('accountRows and accountLoginConfirmed read the wire shape from ONE place', () => {
+test('accountRows and accountLoginOutcome read the wire shape from ONE place', () => {
     // Every account is a named registry row (#244): an old client's
     // `harnessAccounts` carrier beside them is never projected, so no row
     // with an empty id exists to confirm a login.
@@ -840,10 +833,76 @@ test('accountRows and accountLoginConfirmed read the wire shape from ONE place',
     } };
     const rows = accountRows(payload);
     assert.deepEqual(rows.map((r) => [r.harness, r.profile_id, r.kind]), [['claude', 'work', 'profile']]);
-    assert.equal(accountLoginConfirmed(payload, 'codex', ''), false);
-    assert.equal(accountLoginConfirmed(payload, 'claude', 'work'), true);
-    assert.equal(accountLoginConfirmed(payload, 'claude', 'other'), false);
-    assert.equal(accountLoginConfirmed({}, 'codex', ''), false);
+    assert.equal(accountLoginOutcome(payload, 'codex', ''), '');
+    assert.equal(accountLoginOutcome(payload, 'claude', 'work'), 'passed');
+    assert.equal(accountLoginOutcome(payload, 'claude', 'other'), '');
+    assert.equal(accountLoginOutcome({}, 'codex', ''), '');
+});
+
+// Claudexor #793 (synthetic rows shaped like its pair capture): Google refuses a signed-in Antigravity account where the
+// engine runs. Only the typed reason on the account's OWN status says so; the row carries Google's fixed words.
+const refusedStatus = (over = {}) => ({ profile_id: 'abroad', harness_id: 'agy', availability: 'available',
+    verification: 'failed', verification_source: 'vendor', verification_reason: 'unsupported_location',
+    detail: `${LOCATION_REFUSAL_SENTENCE} Last checked 2026-12-10T09:00:00Z.`, last_verified_at: null, ...over });
+const agyRoster = (status, profile = {}) => ({ profiles: { profiles: [{ profile: { harness_id: 'agy', profile_id: 'abroad',
+    display_name: 'Agy abroad', credential_kind: 'config_dir_login', enabled: true, ...profile }, status, identity: null }] } });
+
+test('an Antigravity row says Google refused it where it runs only from the typed reason on its own status (#793)', () => {
+    const [row] = accountRows(agyRoster(refusedStatus()));
+    // The fixed sentence, never the detail that grows the check time as the observation ages.
+    assert.equal(row.location_refusal, LOCATION_REFUSAL_SENTENCE);
+    assert.equal(accountLoginOutcome(agyRoster(refusedStatus()), 'agy', 'abroad'), 'refused');
+    // Dated when Google was asked (the engine's probe start), and not stale: the same refusal, never a confirmed login.
+    const dated = agyRoster(refusedStatus({ last_verified_at: '2026-12-13T08:00:00.000Z', stale: false }));
+    assert.equal(accountRows(dated)[0].location_refusal, LOCATION_REFUSAL_SENTENCE);
+    assert.equal(accountLoginOutcome(dated, 'agy', 'abroad'), 'refused');
+    for (const [why, payload] of [
+        ['a stale observation is no current answer', agyRoster(refusedStatus({ stale: true, last_verified_at: '2026-12-13T08:00:00.000Z' }))],
+        ['an older engine: no reason, the same words', agyRoster(refusedStatus({ verification_reason: undefined, detail: LOCATION_REFUSAL_SENTENCE }))],
+        ['another reason', agyRoster(refusedStatus({ verification_reason: 'unsupported_region' }))],
+        ['failed alone', agyRoster(refusedStatus({ verification_reason: null }))],
+        ['unavailable', agyRoster(refusedStatus({ availability: 'unavailable' }))],
+        ['the local store', agyRoster(refusedStatus({ verification_source: 'local_store' }))],
+        ['passed', agyRoster(refusedStatus({ verification: 'passed' }))],
+        ['another profile\'s status', agyRoster(refusedStatus({ profile_id: 'home' }))],
+        ['a status without its address', agyRoster(refusedStatus({ profile_id: undefined, harness_id: undefined }))],
+        ['another harness', agyRoster(refusedStatus({ harness_id: 'codex' }), { harness_id: 'codex' })],
+        ['an empty profile id', agyRoster(refusedStatus({ profile_id: '' }), { profile_id: '' })],
+    ]) {
+        assert.deepEqual(accountRows(payload).map((r) => r.location_refusal), [''], why);
+    }
+    // The re-check's outcome is the addressed row's: a sibling's refusal or a passed login elsewhere decides nothing.
+    const mixed = { profiles: { profiles: [...agyRoster(refusedStatus()).profiles.profiles,
+        { profile: { harness_id: 'agy', profile_id: 'home', enabled: true },
+            status: { profile_id: 'home', harness_id: 'agy', availability: 'available', verification: 'passed', verification_source: 'vendor' } }] } };
+    assert.deepEqual(['abroad', 'home', 'gone', ''].map((id) => accountLoginOutcome(mixed, 'agy', id)), ['refused', 'passed', '', '']);
+});
+
+test('the store dates the roster by its own dispatch: newer() counts only an accepted read begun after the ticket', async () => {
+    // The sign-in re-check (#793) takes a ticket when the job is seen settled. A read already on its way, a failed one
+    // and one the host discarded as crossing (`not_read` from a running engine over a held roster) never answer it.
+    const answers = [];
+    const store = createClaudexorStatusStore({ doc: fakeDoc(), fetchImpl: () => new Promise((resolve) => { answers.push(resolve); }) });
+    const status = (accounts) => okResponse({ ...RUNNING, reads: { catalog: 'ok', accounts, quota: 'ok' } });
+    const first = store.refresh();
+    await flush();
+    const since = store.ticket();
+    answers.shift()(status('ok'));
+    await first;
+    assert.equal(store.newer('accounts', since), false, 'a read begun before the ticket');
+    for (const accounts of ['failed', 'not_read']) {
+        const read = store.refresh({ afterCurrent: true });
+        await flush();
+        answers.shift()(status(accounts));
+        await read;
+        assert.equal(store.newer('accounts', since), false, accounts);
+    }
+    const read = store.refresh({ afterCurrent: true });
+    await flush();
+    answers.shift()(status('ok'));
+    await read;
+    assert.equal(store.newer('accounts', since), true);
+    store.dispose();
 });
 
 test('a unified payload gets every row from profiles — no synthetic natives', () => {
@@ -865,8 +924,8 @@ test('a unified payload gets every row from profiles — no synthetic natives', 
             [['codex', 'codex-default', 'profile', true], ['codex', 'work', 'profile', false]]);
         // The verify-race addresses the migrated row by its REAL id; the empty
         // address resolves nothing.
-        assert.equal(accountLoginConfirmed(payload, 'codex', 'codex-default'), true);
-        assert.equal(accountLoginConfirmed(payload, 'codex', ''), false);
+        assert.equal(accountLoginOutcome(payload, 'codex', 'codex-default'), 'passed');
+        assert.equal(accountLoginOutcome(payload, 'codex', ''), '');
     }
 });
 
@@ -1600,7 +1659,7 @@ test('a passive answer that served nothing retires a Refresh reading even beside
     passive = passiveOf(NOT_RUNNING); // then it stops before the next lifecycle read
     await store.observe();
     assert.equal(store.resourceAction(target).resourceRead, false, 'the quiet answer hid a later failure from the reading');
-    assert.match(store.unavailableNote(FACET_ACCOUNTS).text, /daemon was not asked/, 'the lifecycle read\'s unread facet still speaks');
+    assert.match(store.unavailableNote(FACET_ACCOUNTS).text, /were not read for this view/, 'the lifecycle read\'s unread facet still speaks');
     store.dispose();
 });
 
@@ -1625,7 +1684,7 @@ test('a facet held as answered is not kept quiet: a later passive failure beside
     store.dispose();
 });
 
-test('an answer the host discarded keeps the held facet; a daemon nobody asked still says so', async () => {
+test('an answer the host discarded keeps the held facet; an actually unasked read still reports a gap', async () => {
     let passive = passiveOf(), full = loginPolicyStatus(['codex']);
     const store = createClaudexorStatusStore({ doc: null, fetchImpl: async url =>
         okResponse(url.includes('view=quota') ? passive : full) });
@@ -1642,7 +1701,7 @@ test('an answer the host discarded keeps the held facet; a daemon nobody asked s
     for (const name of [FACET_CATALOG, FACET_ACCOUNTS, FACET_QUOTA]) assert.equal(store.facet(name), READ_OK, name);
     full = STOPPED_STATUS; passive = passiveOf(NOT_RUNNING);
     await store.refresh(); await store.observe();
-    assert.match(store.unavailableNote(FACET_ACCOUNTS).text, /daemon was not asked/);
+    assert.match(store.unavailableNote(FACET_ACCOUNTS).text, /were not read for this view/);
     store.dispose();
 });
 

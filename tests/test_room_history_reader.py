@@ -4,6 +4,8 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import os
+import sys
 import threading
 from concurrent.futures import Future
 from pathlib import Path
@@ -36,6 +38,9 @@ def reader(monkeypatch):
 
 
 def test_actual_reader_reuses_bytes_and_reports_fallback(isolated_runtime, reader, caplog, monkeypatch):  # noqa: F811
+    from ouroboros.gateway.history_attribution import drain
+
+    drain()  # the process's window: this case counts only its own reads
     root = isolated_runtime
     confirm_first_use(root)
     import_all(root)
@@ -93,6 +98,147 @@ def test_actual_reader_reuses_bytes_and_reports_fallback(isolated_runtime, reade
         assert (await get(cursor=after)) == (rejected, ["server"])
         assert await get() == (child_skill, ["server"])
         assert caplog.text.count("room_history_reader_fallback cause=connection_lost") == 1
+
+    asyncio.run(exercise())
+    # Finished work by reader path, apart from the GET groups: five reads before the child started and
+    # two after it was lost built in the server; the eight sent to it completed, the 409 refusal included.
+    paths = drain()["read_paths"]
+    assert (paths["server"]["n"], paths["child"]["n"]) == (7, 8)
+    assert all(bucket["total_ms"] >= bucket["max_ms"] >= 0 for bucket in paths.values())
+    assert drain() == {}
+
+
+def test_actual_reader_waits_for_short_queue_contention_and_falls_back_on_timeout(
+    isolated_runtime, reader, monkeypatch, caplog,  # noqa: F811
+):
+    from ouroboros.gateway import state
+    from supervisor import queue, queue_snapshot
+
+    root = isolated_runtime.resolve()
+    confirm_first_use(root)
+    import_all(root)
+    dialogue_store.append(root, "chat", {"direction": "in", "text": "kept", "chat_id": 1,
+                                         "ts": "2026-11-25T19:00:00Z"})
+    monkeypatch.setattr(queue_snapshot, "saved_queue_decision", lambda: False)
+    endpoint = make_chat_history_endpoint(root)
+
+    async def get(path):
+        observed = []
+        token = history_reader.READ_PATH.set(observed.append)
+        try:
+            response = await endpoint(SimpleNamespace(query_params={}))
+        finally:
+            history_reader.READ_PATH.reset(token)
+        assert (response.status_code, observed) == (200, [path])
+        return response.body
+
+    async def contended_get(position, *, sustained=False):
+        loop = asyncio.get_running_loop()
+        caller = threading.get_ident()
+        arm, tried, fallback = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        held, capture_thread = threading.Event(), None
+        lock, capture, inline = queue._queue_lock, history_live.capture, reader._fallback
+        acquire, attempts = lock.acquire, []
+
+        def observe_capture(*args):
+            nonlocal capture_thread
+            assert threading.get_ident() != caller
+            capture_thread = threading.get_ident()
+            try:
+                return capture(*args)
+            finally:
+                capture_thread = None
+
+        def observe_acquire(blocking=True, timeout=-1):
+            if threading.get_ident() == capture_thread:
+                attempts.append(timeout)
+                if len(attempts) == position:
+                    loop.call_soon_threadsafe(arm.set)
+                    assert held.wait(5), "the test must own Q before the capture tries"
+                    if not blocking:
+                        # Keep Q held until the old nonblocking path has actually missed.
+                        result = acquire(blocking=False)
+                        loop.call_soon_threadsafe(tried.set)
+                        return result
+                    assert not acquire(blocking=False), "observe real contention before releasing Q"
+                    loop.call_soon_threadsafe(tried.set)
+            return acquire(blocking, timeout)
+
+        def observe_fallback(*args):
+            loop.call_soon_threadsafe(fallback.set)
+            return inline(*args)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(history_live, "capture", observe_capture)
+            patch.setattr(lock, "acquire", observe_acquire)
+            patch.setattr(reader, "_fallback", observe_fallback)
+            patch.setattr(history_live, "_QUEUE_WAIT_SECONDS", 0.05 if sustained else 3.0, raising=False)
+            task = asyncio.create_task(get("server" if sustained else "child"))
+            try:
+                await asyncio.wait_for(arm.wait(), 5)
+                with lock:
+                    held.set()
+                    await asyncio.wait_for((fallback if sustained else tried).wait(), 5)
+            finally:
+                held.set()
+                body = await task
+        assert len(attempts) == 2 and 0 < attempts[1] <= attempts[0]
+        return body
+
+    async def exercise():
+        expected = await get("server")
+        assert b"kept" in expected
+        reader.start(root, Path(__file__).resolve().parents[1])
+        assert await asyncio.to_thread(reader.ready.wait, 8), reader._failure
+        # Use the unwrapped lock for this read: the supervisor and the Q I/O inventory
+        # both derive their lexical site from the actual acquisition frame.
+        queue._queue_lock.drain()
+        assert await get("child") == expected
+        sites = queue._queue_lock.drain()["hold_by_site"]
+        for site in ("ouroboros/presence_recovery.py in copy_queue_custody_inputs",
+                     "ouroboros/gateway/state.py in copy_activity_inputs"):
+            assert sites.get(site, {}).get("count") == 1, sites
+
+        caplog.clear()
+        assert await contended_get(1) == expected  # Presence custody sample
+        assert await contended_get(2) == expected  # active-owner sample
+        assert "room_history_reader_fallback" not in caplog.text
+        assert await contended_get(2, sustained=True) == expected
+        assert "room_history_reader_fallback cause=live_queue_timeout" in caplog.text
+
+        # Advance the acquisition clock between the two phases. With no time
+        # left, an available second Q lease still admits the child immediately.
+        acquire = queue._queue_lock.acquire
+        clock, waits = [10.0], []
+
+        def observe_wait(blocking=True, timeout=-1):
+            waits.append((blocking, timeout))
+            clock[0] += 5
+            return acquire(blocking, timeout)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(history_live, "time", SimpleNamespace(monotonic=lambda: clock[0], time=history_live.time.time))
+            patch.setattr(queue, "_monotonic", lambda: clock[0])
+            patch.setattr(queue._queue_lock, "acquire", observe_wait)
+            assert await get("child") == expected
+            assert waits == [(True, 0.5), (False, -1)]
+            waits.clear()
+            history_live.capture(root, {"cursor": None, "around": "old row"})
+            assert waits == [(False, -1)], "looking up an anchor must never wait for the queue"
+
+        # With Q available, a real gap from the owner census still falls back
+        # without calling it a lock timeout.
+        original = state._presence_turns_snapshot_safe
+
+        def incomplete(*args, availability, **kwargs):
+            if availability is not None:
+                availability["complete"] = False
+            return original(*args, availability=availability, **kwargs)
+
+        monkeypatch.setattr(state, "_presence_turns_snapshot_safe", incomplete)
+        caplog.clear()
+        assert (json.loads(await get("server"))["messages"][0]["text"]) == "kept"
+        assert "room_history_reader_fallback cause=live_inputs_unavailable" in caplog.text
 
     asyncio.run(exercise())
 
@@ -195,6 +341,7 @@ def test_smart_update_retires_reader_before_checkout_without_fencing_history(
     monkeypatch.setattr(git_ops, "DRIVE_ROOT", root)
     monkeypatch.setattr(control, "_index_lock_precondition", lambda: None)
     monkeypatch.setattr(control, "_quiesce_repo_writers", lambda reason: [])
+    monkeypatch.setattr("supervisor.queue_snapshot.saved_queue_ready", lambda: True)  # no loop in this fixture
     plan = {"available": True, "kind": "conflicting", "base_sha": "before", "target_sha": "after"}
     monkeypatch.setattr(update_merge, "plan_managed_update_merge", lambda **kwargs: plan)
     monkeypatch.setattr(update_merge, "acquire_update_lock", object)
@@ -245,6 +392,229 @@ def test_smart_update_retires_reader_before_checkout_without_fencing_history(
     asyncio.run(exercise())
 
 
+@pytest.fixture
+def reader_checkout(tmp_path, isolated_runtime, reader, monkeypatch):  # noqa: F811
+    from starlette.applications import Starlette
+    from starlette.testclient import TestClient
+
+    import server
+    from ouroboros import config, server_restart, startup_historical_audit
+    from ouroboros.gateway import update_progress
+    from ouroboros.gateway.history_attribution import drain
+    from ouroboros.gateway.router import _room_reading_routes
+    from supervisor import git_ops
+    from tests._workspace_git import git, seeded_repository
+    from tests.test_update_dirty_stash import _point_at
+
+    root = isolated_runtime.resolve()
+    # Even callers running just this file must not inherit a real Git index, hooks, or a remote.
+    for key in tuple(os.environ):
+        if key.startswith("GIT_"):
+            monkeypatch.delenv(key)
+    for key, value in {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+                       "GIT_ALLOW_PROTOCOL": "", "HOME": str(root), "USERPROFILE": str(root)}.items():
+        monkeypatch.setenv(key, value)
+    repo = seeded_repository(tmp_path.resolve() / "reader-checkout", {
+        "BIBLE.md": b"Fixture constitution\n", "fixture_runtime.py": b"VALUE = 'original'\n",
+    })
+    branch = git(repo, "symbolic-ref", "--short", "HEAD").decode().strip()
+    _point_at(monkeypatch, root.parent, repo, branch)
+    for module, name, value in (
+        (config, "REPO_DIR", repo), (server, "REPO_DIR", repo), (server, "DATA_DIR", root),
+        (server_restart, "DATA_DIR", root), (git_ops, "BRANCH_STABLE", "fixture-stable"),
+        (git_ops, "REMOTE_URL", ""), (server, "_LAUNCHER_MANAGED", True),
+        (server, "_LAUNCHER_MANAGED_REPO_DIR", str(repo)),
+    ):
+        monkeypatch.setattr(module, name, value)
+    monkeypatch.setenv("OUROBOROS_REPO_DIR", str(repo))
+    monkeypatch.setenv("OUROBOROS_MANAGED_BY_LAUNCHER", "1")
+    monkeypatch.setenv("OUROBOROS_MANAGED_REPO_DIR", str(repo))
+    for key in ("OUROBOROS_EXTERNAL_HOST_UPDATE", "OUROBOROS_DEPLOYMENT_POLICY", "OUROBOROS_DISABLE_MANAGED_UPDATES"):
+        monkeypatch.delenv(key, raising=False)
+    # Exercise both production boot doors, not a service lifespan, installed smoke, or update feed.
+    monkeypatch.setattr(server, "setup_remote_if_configured", lambda *_: None)
+    monkeypatch.setattr(server, "_boot_stopping", lambda: False)
+    monkeypatch.setattr(server, "_wait_for_supervisor_update_finalize", lambda: True)
+    monkeypatch.setattr(server, "_request_restart_exit", lambda: pytest.fail("fixture must not request restart"))
+    monkeypatch.setattr(server.body_adoption, "settle_on_boot", lambda *_a, **_kw: None)
+    outcomes = []
+    monkeypatch.setattr(server.server_boot, "publish_boot_stash_notice", lambda result, **_kw: outcomes.append(result))
+    monkeypatch.setattr(server.server_boot, "run_boot_update_check", lambda *_a, **_kw: None)
+    monkeypatch.setattr(update_progress, "finalizer_finished", lambda *_a, **_kw: None)
+    monkeypatch.setattr(git_ops, "sync_runtime_dependencies", lambda **_kw: (True, "fixture"))
+    monkeypatch.setattr(git_ops, "import_test", lambda: {"ok": True})
+    monkeypatch.setattr(server_restart, "restart_preflight", lambda *_: "")  # no legacy store switch in this fixture
+
+    confirm_first_use(root)
+    import_all(root)
+    text = "Synthetic room history: строка"
+    dialogue_store.append(root, "chat", {"direction": "in", "chat_id": 1, "text": text,
+                                        "ts": "2026-11-25T19:00:00Z"})
+    reader.bind(root)  # the lifespan binds the generation before either door or start()
+    spawn, launched = startup_historical_audit.spawn_maintenance_job, []
+    sources = Path(__file__).resolve().parents[1]
+
+    def spawn_in_fixture(data_root, repo_dir, purpose, *, extra_env, **kwargs):
+        assert (data_root, repo_dir, purpose) == (root, repo, history_reader.PURPOSE)
+        # Only import sources come from the code under test. Git, cwd and runtime roots stay disposable.
+        process = spawn(root, repo, purpose, extra_env={**extra_env, "PYTHONPATH": str(sources)}, **kwargs)
+        launched.append(process)
+        return process
+
+    monkeypatch.setattr(startup_historical_audit, "spawn_maintenance_job", spawn_in_fixture)
+
+    def start():
+        reader.start(root, repo, check_checkout=True)
+        # A retired generation refuses a late start synchronously. Observe its real fallback,
+        # rather than waiting for a readiness event it can never publish.
+        if reader._thread is not None:
+            assert reader.ready.wait(8), reader._failure
+        return reader._process
+
+    route, = (route for route in _room_reading_routes(root) if route.path == "/api/chat/history")
+    with TestClient(Starlette(routes=[route])) as client:
+        def get():
+            used = []
+            token = history_reader.READ_PATH.set(used.append)
+            try:
+                result = client.get("/api/chat/history?chat_id=1&reason=navigate")
+            finally:
+                history_reader.READ_PATH.reset(token)
+            assert result.status_code == 200 and any(row.get("text") == text for row in result.json()["messages"])
+            return result.content, used
+
+        try:
+            yield SimpleNamespace(root=root, repo=repo, branch=branch, server=server, reader=reader,
+                                  launched=launched, outcomes=outcomes, get=get, start=start)
+        finally:
+            drain()
+
+
+def _reader_before_checkout(world, start_first):
+    inline, used = world.get()
+    assert used == ["server"] and not world.launched
+    process = world.start() if start_first else None
+    if start_first:
+        assert process is not None and world.get() == (inline, ["child"])
+    return inline, process
+
+
+def _assert_reader_survived(world, inline, previous):
+    process = previous if previous is not None else world.start()
+    body, used = world.get()
+    assert body == inline
+    reader = world.reader
+    if used != ["child"]:
+        assert used == ["server"] and reader._stopped and reader._reported_fallback == "checkout_changing"
+        if previous is None:
+            assert process is None and not world.launched
+        else:
+            assert previous.poll() is not None and world.launched == [previous]
+        raise AssertionError("INERT_READER_RETIRED")
+    assert process is not None and world.launched == [process]
+    assert process.poll() is None and reader.pid == process.pid
+
+
+def _assert_boot_rescue(world, path, data):
+    [rescue] = (world.root / "archive" / "rescue").glob("*/rescue_meta.json")
+    assert (rescue.parent / "untracked" / path.name).read_bytes() == data
+    meta = json.loads(rescue.read_bytes())
+    assert meta["reason"] == "bootstrap" and meta["untracked"]["copied_files"] == 1
+    return rescue.parent
+
+
+@pytest.mark.parametrize("start_first", [True, False], ids=["already-live", "late-start"])
+def test_inert_reader_survives_same_head_bootstrap_rescue(reader_checkout, start_first):
+    from supervisor import update_merge
+    from tests._workspace_git import git
+
+    world = reader_checkout
+    head = git(world.repo, "rev-parse", "HEAD")
+    path, data = world.repo / "owner-note.txt", b"untracked fixture\x00\n"
+    path.write_bytes(data)
+    marker = update_merge._update_tx_marker_path()
+    assert not marker.exists()
+    inline, process = _reader_before_checkout(world, start_first)
+
+    ok, message = world.server._bootstrap_supervisor_repo({})
+    assert ok, message
+    assert git(world.repo, "rev-parse", "HEAD") == head and not git(world.repo, "status", "--porcelain")
+    assert not path.exists() and not marker.exists()
+    _assert_boot_rescue(world, path, data)
+    _assert_reader_survived(world, inline, process)
+
+
+@pytest.mark.parametrize("start_first", [True, False], ids=["already-live", "late-start"])
+def test_inert_reader_survives_clean_boot_and_managed_stash_restore(reader_checkout, monkeypatch, start_first):
+    from supervisor import update_merge
+    from tests._workspace_git import git
+
+    world = reader_checkout
+    pre = git(world.repo, "rev-parse", "HEAD").decode().strip()
+    name = "owner-note.txt" if sys.platform == "win32" else "owner\nnote.txt"
+    path, data = world.repo / name, b"saved fixture\x00\n"
+    path.write_bytes(data)
+    status, stash, error = update_merge.stash_local_changes_for_update("reader-boot")
+    assert status == "ok" and stash, error
+    assert update_merge.create_rescue_local_ref(stash)
+    git(world.repo, "commit", "-qm", "landed update", "--allow-empty")
+    landed = git(world.repo, "rev-parse", "HEAD").decode().strip()
+    update_merge.write_update_tx({"attempt_id": "reader-boot", "phase": "pending_boot_smoke",
+                                  "pre_update_branch": world.branch, "pre_update_sha": pre,
+                                  "target_sha": landed, "merge_commit": landed,
+                                  "pre_restart_smoke": "passed", "stash_sha": stash})
+    marker = update_merge._update_tx_marker_path()
+    marker_before = marker.read_bytes()
+    inline, process = _reader_before_checkout(world, start_first)
+
+    ok, message = world.server._bootstrap_supervisor_repo({})
+    assert ok, message
+    assert not path.exists() and marker.read_bytes() == marker_before
+    if start_first:
+        assert world.get() == (inline, ["child"])  # clean bootstrap itself is not the destructive step
+    monkeypatch.setattr(world.server, "_bootstrap_ok", ok)
+    assert world.server._boot_managed_update_tasks()
+    [outcome] = world.outcomes
+    assert outcome.get("finalized") and outcome.get("stash_restore_status") == "restored", outcome
+    assert not marker.exists() and not update_merge.active_update_tx()
+    assert path.read_bytes() == data
+    assert git(world.repo, "rev-parse", "HEAD").decode().strip() == landed
+    assert git(world.repo, "status", "--porcelain", "-z") == b"?? " + os.fsencode(name) + b"\0"
+    assert git(world.repo, "rev-parse", "rescue-local-" + stash[:12]).decode().strip() == stash
+    assert stash.encode() in git(world.repo, "stash", "list", "--format=%H").splitlines()
+    _assert_reader_survived(world, inline, process)
+
+
+def test_mixed_bootstrap_reaps_live_reader_before_reset_and_serves_inline(reader_checkout, monkeypatch):
+    from supervisor import git_ops
+    from tests._workspace_git import git
+
+    world = reader_checkout
+    code, extra = world.repo / "fixture_runtime.py", world.repo / "owner-note.txt"
+    original, changed, data = code.read_bytes(), b"VALUE = 'edited'\n", b"untracked fixture\n"
+    inline, process = _reader_before_checkout(world, True)
+    code.write_bytes(changed)
+    extra.write_bytes(data)
+    run, mutations = git_ops._run_git_resilient, []
+
+    def observe_before_write(cmd, *, cwd, **kwargs):
+        assert Path(cwd).resolve() == world.repo
+        assert process.poll() is not None and not world.reader.live_children()
+        if not mutations:
+            assert code.read_bytes() == changed and extra.read_bytes() == data
+        mutations.append(cmd)
+        return run(cmd, cwd=cwd, **kwargs)
+
+    monkeypatch.setattr(git_ops, "_run_git_resilient", observe_before_write)
+    ok, message = world.server._bootstrap_supervisor_repo({})
+    assert ok, message
+    assert mutations and code.read_bytes() == original and not extra.exists()
+    rescue = _assert_boot_rescue(world, extra, data)
+    assert b"+VALUE = 'edited'" in (rescue / "changes.diff").read_bytes()
+    assert not git(world.repo, "status", "--porcelain")
+    assert world.get() == (inline, ["server"]) and world.launched == [process]
+
+
 @pytest.mark.parametrize("review_state", ["open", "closed_local", "previous_session"])
 def test_real_child_replays_project_evidence_managed_wait_and_paused_review_owner(
     isolated_runtime, reader, monkeypatch, review_state,  # noqa: F811
@@ -266,7 +636,7 @@ def test_real_child_replays_project_evidence_managed_wait_and_paused_review_owne
     seed_result(root, "project-live", {**task, "root_task_id": "project-live", "status": "running", "tool_calls": 2})
 
     role = deployment_policy.CHECKER_ROLE
-    monkeypatch.setattr(deployment_policy, "managed_model_roles", lambda: frozenset({role}))
+    monkeypatch.setattr(deployment_policy, "checker", lambda: deployment_policy.Checker("fixture-model"))
     dialogue_store.append(root, "progress", {"type": "task_model_wait", "task_id": "checker-author",
                                             "chat_id": chat, "ts": stamp, "role": role, "wait_id": "checker-fixture",
                                             "revision": 1, "task_attempt": 1, "state": "waiting", "is_progress": False})
@@ -324,6 +694,142 @@ def test_real_child_replays_project_evidence_managed_wait_and_paused_review_owne
             else:
                 broken_evidence = {row.get("task_id") for row in broken if row.get("system_type") == "task_evidence"}
                 assert (paused in broken_evidence) is (review_state != "open")
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("surface", ["detail", "child"])
+def test_real_reader_and_detail_keep_the_root_open_while_its_answer_is_held(
+    isolated_runtime, reader, monkeypatch, surface,  # noqa: F811
+):
+    from collections import OrderedDict
+
+    from ouroboros import dialogue_retry, store
+    from ouroboros.gateway.tasks import api_task_get
+    from ouroboros.task_finalization import OWED_UNREGISTERED, UNREGISTERED_FINAL_DELIVERY, register_final_answer_owed
+    from ouroboros.task_results import load_task_result, new_task_id, write_task_result
+    from ouroboros.terminal_time import task_attempt_witness
+    from supervisor import progress_delivery, terminal_delivery
+    from supervisor.event_observation import ObservedEventQueue
+    from tests._store_shared import seed_result
+
+    root = isolated_runtime.resolve()
+    confirm_first_use(root)
+    import_all(root)
+    monkeypatch.setattr(progress_delivery, "_fences", {})
+    for key, value in {"_rows": OrderedDict(), "_bytes": 0, "_in_flight": None,
+                       "_offer_seq": 0, "_requested": threading.Event(), "_wake": None}.items():
+        monkeypatch.setattr(dialogue_retry, key, value)
+    uninsured, legacy, historical, retired, stale, registered, skipped = (new_task_id() for _ in range(7))
+
+    def answer(tid):
+        return {"task_id": tid, "task_attempt": 7, "chat_id": 1, "type": "send_message",
+                "role": "assistant", "text": "Final words", "delivery_id": terminal_delivery.delivery_id_for(tid, "Final words")}
+
+    fields = {"chat_id": 1, "task_attempt": 7, "result": "Final words", "delegation_role": "root",
+              "terminal_origin": "model_final", "root_phase_checkpoint": {"post_task_synthesis": "completed"}}
+    usage = {}
+    with store.name_lock(root, "terminal_deliveries.json.lock", timeout_sec=0), store.acquisition_budget(0):
+        assert register_final_answer_owed({"id": uninsured}, answer(uninsured), env_drive_root=root,
+                                          result_usage=usage) == OWED_UNREGISTERED
+    assert usage[UNREGISTERED_FINAL_DELIVERY]["delivery_id"] == answer(uninsured)["delivery_id"]
+    write_task_result(root, uninsured, "completed", **fields, **usage)
+    write_task_result(root, legacy, "completed", **fields)
+    # Old markers without publication debt, and the marker of a prior attempt on a real transition.
+    seed_result(root, historical, {**fields, "status": "completed", UNREGISTERED_FINAL_DELIVERY: {
+        "delivery_id": answer(historical)["delivery_id"], "task_attempt": 7}})
+    seed_result(root, retired, {**fields, "status": "completed", "canonical_terminal_projection_origin": "terminal_transition",
+        "canonical_terminal_projection": {"summary_id": f"task-terminal:{retired}"}, UNREGISTERED_FINAL_DELIVERY: {
+        "delivery_id": answer(retired)["delivery_id"], "task_attempt": 7}})
+    write_task_result(root, stale, "completed", **fields, **{UNREGISTERED_FINAL_DELIVERY: {
+        "delivery_id": answer(stale)["delivery_id"], "task_attempt": 6}})
+    # The worker can register and queue F before task_done or even its own live send is dispatched.
+    assert terminal_delivery.register_pending_delivery(root, answer(registered))
+    assert terminal_delivery.register_pending_delivery(root, answer(skipped))
+    write_task_result(root, registered, "completed", **fields)
+    write_task_result(root, skipped, "completed", **{key: value for key, value in fields.items() if key != "root_phase_checkpoint"})
+    assert not load_task_result(root, registered).get("canonical_terminal_projection_ready")
+    assert not load_task_result(root, skipped).get("canonical_terminal_projection_ready")
+    assert terminal_delivery.register_pending_delivery(root, answer(retired))  # cannot reopen an already published legacy card
+    tasks = (uninsured, legacy, historical, retired, stale, registered, skipped)
+    for tid in tasks:
+        dialogue_store.append(root, "progress", {"chat_id": 1, "task_id": tid, "task_attempt": 7,
+                              "text": "Existing step", "role": "assistant", "ts": "2026-12-01T00:00:00Z",
+                              "direction": "out", "is_progress": True, "narration": True})
+
+    # A markerless legacy send kept behind a real retained step, with no registry handoff yet.
+    earlier = {"chat_id": 1, "task_id": legacy, "text": "Owed step", "role": "assistant", "direction": "out",
+               "is_progress": True, "ts": "2026-12-01T00:00:01Z"}
+    assert dialogue_retry.retain_progress(root, earlier, lineage=(legacy,))
+    key = progress_delivery.delivery_key(root, answer(legacy))
+    assert progress_delivery.hold(key, answer(legacy), {}, (legacy,), root=root)
+    assert {row["task_id"] for row in terminal_delivery.pending_deliveries(root)} == {registered, skipped, retired}
+    endpoint, wire = make_chat_history_endpoint(root), ObservedEventQueue()
+
+    async def history_phase(expected, path):
+        used = []
+        token = history_reader.READ_PATH.set(used.append)
+        try:
+            response = await endpoint(SimpleNamespace(query_params={"chat_id": "1"}))
+        finally:
+            history_reader.READ_PATH.reset(token)
+        assert (response.status_code, used) == (200, [path])
+        steps = {row["task_id"]: row for row in json.loads(response.body)["messages"] if row.get("text") == "Existing step"}
+        assert set(steps) == set(tasks)
+        assert {tid for tid, row in steps.items() if row.get("task_phase") == "finalizing"} == expected
+        for tid, row in steps.items():
+            if tid in expected:
+                assert row["outcome_final"] is False
+            else:
+                # An older progress row may carry status without the complete ending facts of the newest carrier.
+                assert row["task_terminal_status"] == "completed" and row.get("outcome_final") is not False
+
+    async def detail_phase(expected):
+        for tid in tasks:
+            req = SimpleNamespace(path_params={"task_id": tid}, query_params={},
+                                  app=SimpleNamespace(state=SimpleNamespace(drive_root=root)))
+            response = await api_task_get(req)
+            assert response.status_code == 200
+            body = json.loads(response.body)
+            assert body["status"] == "completed" and UNREGISTERED_FINAL_DELIVERY not in body
+            assert body.get("task_phase") == ("finalizing" if tid in expected else None)
+
+    async def read_phase(expected):
+        if surface == "detail":
+            await detail_phase(expected)
+        else:
+            await history_phase(expected, "child")
+
+    async def exercise():
+        held = {uninsured, legacy, registered, skipped}
+        if surface == "child":
+            reader.start(root, Path(__file__).resolve().parents[1])
+            assert await asyncio.to_thread(reader.ready.wait, 8), reader._failure
+        await read_phase(held)  # no producer-side or bus-side globals in the history child
+        wire.put(answer(uninsured))
+        assert wire.delivery_outstanding(answer(uninsured)["delivery_id"])
+        await read_phase(held)
+        wire.release_delivery(wire.get_nowait()["delivery_id"])
+        capture = history_live.capture
+        if surface == "child":
+            with monkeypatch.context() as bad:
+                bad.setattr(history_live, "capture", lambda *args: {**capture(*args), "held_terminal_answers": []})
+                await history_phase(held - {legacy}, "child")  # only the legacy fence needs the actual IPC witness
+
+        # A frozen live observation may predate this confirmed Project publication of the same attempt.
+        # Seed just that receipt; the real sender and first-effect closure have their own progress-writer tests.
+        assert dialogue_retry.drain() == 1
+        progress_delivery.forget(key, answer(legacy))
+        for tid in held:
+            event = answer(tid)
+            dialogue_store.append(root, "chat", {**event, "direction": "out", "ts": "2026-12-01T00:00:02Z"})
+            result = load_task_result(root, tid)
+            seed_result(root, tid, {**result, "canonical_terminal_projection": {
+                "attempt": task_attempt_witness(result), "summary_kind": "terminal_root_projection",
+                "summary_id": f"task-terminal:{tid}", "token": "fixture-delivery"}})
+        with monkeypatch.context() as old:
+            old.setattr(history_live, "capture", lambda *args: {**capture(*args), "held_terminal_answers": [(legacy, 7)]})
+            await read_phase(set())
 
     asyncio.run(exercise())
 
@@ -909,14 +1415,20 @@ def test_cancelled_inline_history_is_counted_with_the_decoded_kind(tmp_path, rea
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task
-            [row] = drain()["groups"]
+            window = drain()
+            [row] = window["groups"]
             assert (row["mode"], row["status"], row["n"], row["bytes"]) == ("after", "none", 1, 0)
+            assert "read_paths" not in window, "the inline build is still in progress"
         finally:
             release.set()
             if not task.done():
                 await task
 
     asyncio.run(exercise())
+    # asyncio.run joins the default executor, including the abandoned inline build.
+    window = drain()
+    assert window["read_paths"]["server"]["n"] == 1
+    assert "groups" not in window
 
 
 @pytest.mark.parametrize("where, lost", [("pending", False), ("lane", True), (None, False)])
@@ -1100,8 +1612,9 @@ def test_live_lane_rows_share_one_nonblocking_queue_lease(tmp_path, monkeypatch)
         assert not lock.held
         return [{"activity_id": "inline", "chat_id": 1}]
 
-    def presence(_root, *, availability, listed):
+    def presence(_root, *, availability, listed, authors):
         assert not lock.held
+        assert authors is None, "the live lane read pre-probes no authors; Presence observes its own fallback"
         assert listed == {"inline", "carried"}
         return []
 
@@ -1109,13 +1622,13 @@ def test_live_lane_rows_share_one_nonblocking_queue_lease(tmp_path, monkeypatch)
     monkeypatch.setattr(state, "_presence_turns_snapshot_safe", presence)
     availability = {"complete": True}
     direct, _, _, running, _, _ = state.copy_activity_inputs(
-        tmp_path, owners_only=True, availability=availability, queue_nowait=True)
+        tmp_path, owners_only=True, availability=availability, queue_deadline=0.0)
     assert [row["activity_id"] for row in direct] == ["inline", "carried"]
     assert [item[0] for item in running] == ["carried"] and availability["complete"]
     assert lock.calls == [False] and not lock.held
     lock.held = True
     with pytest.raises(RuntimeError, match="live activity inputs unavailable"):
-        state.copy_activity_inputs(tmp_path, owners_only=True, queue_nowait=True)
+        state.copy_activity_inputs(tmp_path, owners_only=True, queue_deadline=0.0)
     assert lock.calls == [False, False] and lock.held
 
 
@@ -1224,19 +1737,38 @@ def test_delayed_publication_read_cannot_clear_a_new_handoff(continuing_switch, 
 
 
 @pytest.mark.parametrize("outcome", ["declined", "accepted", "rolled_back", "rollback_unknown", "deferred"])
-def test_replace_resumes_only_its_own_confirmed_continuation(continuing_switch, monkeypatch, outcome):
+def test_replace_resumes_only_its_own_confirmed_continuation(continuing_switch, monkeypatch, tmp_path, outcome):
     from ouroboros import store_switch
     from ouroboros.gateway import control
     from supervisor import git_ops, update_merge
+    from tests.test_git_lock_owners import _commit, _git, _repo
 
     world = continuing_switch
     expected = world.get()
-    state, restarts = {}, []
-    plan = {"available": True, "kind": "conflicting", "base_sha": "before", "target_sha": "after"}
+    repo = _repo(tmp_path)
+    base = _git(repo, "rev-parse", "HEAD")
+    target = _commit(repo, "replacement", {
+        "ouroboros/store_bindings.py": "# fixture with task bindings\n",
+        "ouroboros/task_source_store.py": "# OBSERVABILITY_BLOB_CATEGORY\n",
+    })
+    _git(repo, "reset", "--hard", base)
+    state, restarts, checkouts = {}, [], []
+    plan = {"available": True, "kind": "conflicting", "base_sha": base, "target_sha": target,
+            "target_ref": "fixture"}
+    monkeypatch.setattr(git_ops, "REPO_DIR", repo)
     monkeypatch.setattr(git_ops, "DRIVE_ROOT", world.root)
+
+    def prepare(strategy, *, expected_base_sha, expected_target_sha, arm_intent):
+        assert (strategy, expected_base_sha, expected_target_sha, arm_intent) == ("replace", base, target, False)
+        return True, {"update_intent": {"target_sha": target}}
+
+    def checkout(branch, *, reason, unsynced_policy):
+        checkouts.append((branch, reason, unsynced_policy))
+        return True, "updated"
+
     monkeypatch.setattr(git_ops, "_write_update_intent", lambda _arg: None)
-    monkeypatch.setattr(git_ops, "prepare_managed_update", lambda *a, **kw: (True, {"update_intent": {}}))
-    monkeypatch.setattr(git_ops, "checkout_and_reset", lambda *a, **kw: (True, "updated"))
+    monkeypatch.setattr(git_ops, "prepare_managed_update", prepare)
+    monkeypatch.setattr(git_ops, "checkout_and_reset", checkout)
     monkeypatch.setattr(store_switch, "switch_needs", lambda *_: {"facts": outcome == "deferred"})
     monkeypatch.setattr(store_switch, "_hand_off_stores", lambda _root: "")
     monkeypatch.setattr(update_merge, "plan_managed_update_merge", lambda **kw: plan)
@@ -1247,13 +1779,20 @@ def test_replace_resumes_only_its_own_confirmed_continuation(continuing_switch, 
     monkeypatch.setattr(update_merge, "update_restart_smoke", lambda: {"ok": not outcome.startswith("roll")})
     monkeypatch.setattr(update_merge, "rollback_managed_update", lambda _why: (outcome == "rolled_back", "restored"))
     monkeypatch.setattr(update_merge, "mark_update_tx_gate_blocked", lambda *a: None)
-    monkeypatch.setattr(control, "_index_lock_precondition", lambda: None)
     monkeypatch.setattr(control, "_quiesce_repo_writers", lambda _why: [])
     monkeypatch.setattr(control, "_respawn_workers_after_failed_update", lambda: None)
     monkeypatch.setattr(control, "_request_restart", lambda _req: restarts.append(True) or outcome == "accepted")
-    response = control._apply_replace_recovery_fenced(None, expected_base_sha="before", expected_target_sha="after")
+    response = control._apply_replace_recovery_fenced(None, expected_base_sha=base, expected_target_sha=target)
+    assert response.status_code == {"rolled_back": 409, "rollback_unknown": 500}.get(outcome, 200)
+    if outcome == "deferred":
+        assert checkouts == []
+        intent = store_switch.read_switch_intent(world.root)
+        assert (intent["door"], intent["target_sha"], intent["attempt_id"]) == (
+            "update_replace", target, state["attempt_id"],
+        )
+    else:
+        assert checkouts == [(git_ops.BRANCH_DEV, "ui_update_apply", "rescue_and_reset")]
     if outcome in {"accepted", "rollback_unknown"}:
-        assert response.status_code == (200 if outcome == "accepted" else 500)
         assert world.get()[0] == 503 and world.store._HANDED_OFF
     else:
         assert world.get() == expected
@@ -1263,12 +1802,14 @@ def test_replace_resumes_only_its_own_confirmed_continuation(continuing_switch, 
 
 
 @pytest.mark.parametrize("outcome", ["confirmed", "not_applied", "unknown", "exit_follows"])
-def test_boot_smoke_rollback_pairs_history_with_its_actual_exit(continuing_switch, monkeypatch, outcome):
+def test_boot_smoke_rollback_pairs_history_with_its_actual_exit(continuing_switch, monkeypatch, tmp_path, outcome):
     import server
     from ouroboros import store_switch
     from supervisor import git_ops, update_merge
+    from tests._workspace_git import git_repository
 
     world = continuing_switch
+    repo = git_repository(tmp_path / "repo")
     expected = world.get()
     tx = {"pre_update_sha": "1" * 40}
     exits = []
@@ -1281,6 +1822,7 @@ def test_boot_smoke_rollback_pairs_history_with_its_actual_exit(continuing_switc
         return {"rolled_back": ok, **facts}
 
     monkeypatch.setattr(server, "DATA_DIR", world.root)
+    monkeypatch.setattr(server, "REPO_DIR", repo)
     monkeypatch.setattr(server, "_wait_for_supervisor_update_finalize", lambda: True)
     monkeypatch.setattr(server.body_adoption, "settle_on_boot", lambda *a, **kw: None)
     monkeypatch.setattr(server, "_request_restart_exit", lambda: exits.append(True))
@@ -1291,7 +1833,7 @@ def test_boot_smoke_rollback_pairs_history_with_its_actual_exit(continuing_switc
     monkeypatch.setattr(update_merge, "finalize_managed_update_on_boot", finalizer)
     monkeypatch.setattr(update_merge, "rollback_managed_update_on_boot", lambda _why: results[outcome])
     monkeypatch.setattr(update_merge._g, "DRIVE_ROOT", world.root)
-    monkeypatch.setattr(update_merge._g, "REPO_DIR", world.root)
+    monkeypatch.setattr(git_ops, "REPO_DIR", repo)
     monkeypatch.setattr(git_ops, "advance_recovery_point", lambda _ready: None)
     monkeypatch.setattr(git_ops, "compute_managed_update_status", lambda **_kw: {})
     monkeypatch.setattr(store_switch, "_hand_off_stores", lambda _root: "")

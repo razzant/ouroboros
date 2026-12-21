@@ -11,7 +11,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import pathlib
-from typing import Any, Dict, Set
+from typing import Any, Collection, Dict, Set
 
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -122,13 +122,14 @@ async def api_skill_source_probe(request: Request) -> JSONResponse:
     return JSONResponse(await asyncio.to_thread(probe_source, request_drive_root(request), **location))
 
 
-def _write_sources(request: Request, change: Any, audit: Dict[str, Any]) -> JSONResponse:
+def _write_sources(request: Request, change: Any, audit: Dict[str, Any], *, folder_edits: Collection[str] = (),
+                   remove_folder: bool = False) -> JSONResponse:
     from ouroboros.gateway.owner_settings import owner_audit
     from ouroboros.skill_sources import SkillSourceError, load_sources, save_sources
 
     try:
         rows, touched = change(load_sources())
-        saved = save_sources(rows)
+        saved = save_sources(rows, folder_edits=folder_edits, remove_folder=remove_folder)
     except SkillSourceError as exc:
         return JSONResponse({"ok": False, "code": "invalid_source", "error": str(exc)}, status_code=400)
     owner_audit(request, "skill_sources", audit)
@@ -186,7 +187,7 @@ def _refresh_after_change(drive_root: pathlib.Path, response: JSONResponse) -> N
 
 
 async def api_skill_source_change(request: Request) -> JSONResponse:
-    from ouroboros.skill_sources import with_changed_source
+    from ouroboros.skill_sources import LOCAL_ID, with_changed_source
 
     source_id = str(request.path_params.get("source_id") or "")
     body = await request_json_or(request, {})
@@ -198,17 +199,20 @@ async def api_skill_source_change(request: Request) -> JSONResponse:
     if "confirmed" in body and not isinstance(body.get("confirmed"), bool):
         return json_error("confirmed must be a boolean", 400)
     changes = {key: body.get(key) for key in ("name", "trust", "confirmed") if key in body}
+    folder_edits = tuple(key for key, value in changes.items() if value is not None) if source_id == LOCAL_ID else ()
     return await _settings_write(request, lambda req: _write_sources(
         req, lambda rows: (with_changed_source(rows, source_id, **changes), source_id),
-        {"change": "edit", "source": source_id, **{k: v for k, v in changes.items() if k != "name"}}))
+        {"change": "edit", "source": source_id, **{k: v for k, v in changes.items() if k != "name"}},
+        folder_edits=folder_edits))
 
 
 async def api_skill_source_remove(request: Request) -> JSONResponse:
-    from ouroboros.skill_sources import without_source
+    from ouroboros.skill_sources import LOCAL_ID, without_source
 
     source_id = str(request.path_params.get("source_id") or "")
     return await _settings_write(request, lambda req: _write_sources(
-        req, lambda rows: (without_source(rows, source_id), None), {"change": "remove", "source": source_id}))
+        req, lambda rows: (without_source(rows, source_id), None), {"change": "remove", "source": source_id},
+        remove_folder=source_id == LOCAL_ID))
 
 
 async def api_skill_source_refresh(request: Request) -> JSONResponse:
@@ -248,7 +252,8 @@ async def api_skill_catalog(request: Request) -> JSONResponse:
 
 def _search(drive_root: pathlib.Path, repo_dir: pathlib.Path, query: str, source: str, *, sort: str = "",
             cursor: str = "") -> Dict[str, Any]:
-    from ouroboros.skill_source_catalog import catalog_view, matches_words, registry_browse, registry_items
+    from ouroboros.skill_source_catalog import catalog_view, registry_browse, registry_items
+    from ouroboros.skill_source_search import merge_ranked_items, rank_items
     from ouroboros.skill_sources import load_sources
 
     rows = load_sources()
@@ -260,14 +265,18 @@ def _search(drive_root: pathlib.Path, repo_dir: pathlib.Path, query: str, source
             return {"items": [], "registry_error": f"{named_registry['name']}: {exc}"[:300]}
         return {"items": page["items"], **({"next_cursor": page["next_cursor"]} if page["next_cursor"] else {})}
     view = catalog_view(drive_root, rows=rows, refresh=True, repo_dir=repo_dir)
-    items = [item for item in view["items"] if (not source or item["source_id"] == source) and matches_words(item, query)]
-    out: Dict[str, Any] = {"items": items}
+    scoped = [item for item in view["items"] if not source or item["source_id"] == source]
+    local_items, _mode = rank_items(scoped, query, allow_partial=False)
+    reg_items: list[Dict[str, Any]] = []
+    out: Dict[str, Any] = {"items": local_items}
     for row in rows:
         if row["kind"] == "registry" and query.strip() and (not source or source == row["id"]):
             try:
-                items.extend(registry_items(row, query.strip()))
+                reg_items.extend(registry_items(row, query.strip()))
             except Exception as exc:
                 out["registry_error"] = f"{row['name']}: {exc}"[:300]
+    if reg_items:
+        out["items"] = reg_items if named_registry is not None else merge_ranked_items(local_items, reg_items, query)[0]
     return out
 
 
@@ -301,7 +310,8 @@ def _after_install(drive_root: pathlib.Path, repo_dir: pathlib.Path) -> Any:
 
     def after(result: Dict[str, Any]) -> None:
         if result.get("needs_review") and result.get("name"):
-            start_review(drive_root, result["name"], repo_dir=repo_dir)
+            start_review(drive_root, result["name"], digest=result.get("digest", ""), repo_dir=repo_dir,
+                         expected_update=result.get("pending_update"))
 
     return after
 
@@ -413,7 +423,7 @@ async def api_skill_uninstall(request: Request) -> JSONResponse:
     try:
         result = await run_lifecycle_job(
             kind="uninstall", target=name, source="skills", message=f"Uninstalling {name}",
-            runner=lambda: run_blocking_preserving_cancellation(uninstall_installed, drive_root, name))
+            runner=lambda: run_blocking_preserving_cancellation(uninstall_installed, drive_root, name, explicit=True))
     except SkillInstallError as exc:
         return _refusal(exc)
     return JSONResponse(result)

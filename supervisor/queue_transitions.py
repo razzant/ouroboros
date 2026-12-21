@@ -1,11 +1,7 @@
 """Queue-owned lifecycle TRANSITIONS that are not cancellation custody.
 
-Extracted from ``supervisor/task_lifecycle.py`` for the module-size gate (the
-same boundary that produced ``terminal_delivery.py`` and
-``delegate_containment.py``): custody grew when the Poltergeist cancel redesign
-landed, and the clusters here never touch it. They share one property — each
-is a queue-owned transition or read-side view of a task's ADMISSION or
-QUIESCENCE state, driven entirely through the queue module:
+Each cluster here is a queue-owned transition or read-side view of a task's
+ADMISSION or QUIESCENCE state, driven entirely through the queue module:
 
 - the acceptance FENCE (open/inspect/seal a root so no new subtask is admitted
   while its acceptance review runs),
@@ -29,7 +25,8 @@ import copy
 import logging
 import pathlib
 import threading
-from typing import Any, Dict, List, Optional, Tuple
+from functools import partial
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ouroboros.post_task_checkpoint import post_task_synthesis_in_flight
 from ouroboros.utils import utc_now_iso
@@ -395,7 +392,7 @@ def pending_member_replay_safe(q: Any, member: Dict[str, Any]) -> Tuple[bool, st
         from supervisor.task_admission import working_resume_refusal
 
         try:
-            basis = working_resume_refusal(member, q.DRIVE_ROOT)
+            basis = working_resume_refusal(member, q.DRIVE_ROOT, explain_handoff=True)
         except (OSError, ValueError, TypeError, KeyError):
             log.warning("Saved work Resume evidence unavailable for %s", member.get("id"), exc_info=True)
             basis = "resume_evidence_unavailable"
@@ -416,11 +413,9 @@ def pending_member_replay_safe(q: Any, member: Dict[str, Any]) -> Tuple[bool, st
                      and pause.get("physical_calls") == 0 and pause.get("cause") == "owner_pause")
     if not (never_started(member) or legacy_saved_zero or prestart_zero or returned_before_body(member)):  # #2555
         return False, "dispatch_outcome_unknown", "dispatch_unconfirmed"
-    member_id = str(member.get("id") or "")
     cost_fields = q.reconstruct_task_cost(
-        member_id, fields=True,
-        drive_root=pathlib.Path(member.get("budget_drive_root") or q.DRIVE_ROOT),
-    )
+        str(member.get("id") or ""), fields=True,
+        drive_root=pathlib.Path(member.get("budget_drive_root") or q.DRIVE_ROOT))
     if cost_fields.get("cost_accounting_status") != "available":
         return False, "accounting_unavailable", ""
     retry_lineage = bool(
@@ -434,20 +429,27 @@ def pending_member_replay_safe(q: Any, member: Dict[str, Any]) -> Tuple[bool, st
     ), "replay_unsafe", ""
 
 
-def resume_budget_paused_task(task_id: str, *, selected_by: str = "", expected_panic_hold_id: str = "") -> Dict[str, Any]:
+def resume_budget_paused_task(task_id: str, *, selected_by: str = "", expected_panic_hold_id: str = "",
+                              request_id: str = "", record_child_answer: Optional[Callable[[dict], None]] = None) -> Dict[str, Any]:
     from ouroboros.owner_pause import paused_gap
     from ouroboros.delegate_resume import with_resume_decisions
     from ouroboros.pause_notices import gap_fact
     from ouroboros.work_stop import resume_asked, resume_outcome
+    from supervisor.task_admission import remaining_project_hold
 
     gap = paused_gap(_queue_module().DRIVE_ROOT, task_id)  # read before this Resume ends that Pause
-    answered = resume_asked(_queue_module(), task_id, selected_by=selected_by)  # and the control it answers about
+    answered = resume_asked(_queue_module(), task_id, selected_by=selected_by, request_id=request_id)
     seen: List[Dict[str, str]] = []  # what this Resume's own census found; the Pause's record keeps its own
     outcome = with_resume_decisions(task_id, lambda: _resume_budget_paused_task(
         task_id, selected_by=selected_by, gaps=seen, expected_panic_hold_id=expected_panic_hold_id),
         child=bool(selected_by), panic_selection=bool(expected_panic_hold_id))
     gap = {"membership_gaps": gap_fact(seen, gap.get("membership_gaps"))} if seen else gap
-    return answered(resume_outcome({**outcome, **gap} if outcome.get("ok") else outcome))
+    if outcome.get("ok") or outcome.get("error") == "task_not_budget_paused":
+        outcome = {**outcome, **remaining_project_hold(task_id)}
+    outcome = resume_outcome({**outcome, **gap} if outcome.get("ok") else outcome)
+    if record_child_answer is not None:
+        record_child_answer(outcome)  # before the target's latest answer becomes a readable fallback
+    return answered(outcome)
 
 
 def _resume_budget_paused_task(task_id: str, *, selected_by: str = "", expected_panic_hold_id: str = "",
@@ -462,11 +464,13 @@ def _resume_budget_paused_task(task_id: str, *, selected_by: str = "", expected_
     """
     from ouroboros.control_actor import control_actor, observed_control_stop, resume_author
     from ouroboros.delegate_resume import names_start
+    from ouroboros.usage_origin import payer_root
     from ouroboros.work_stop import SELECTION_KEY, clear_refusal, release_refusal, selection_record, unsafe_replay_response
     from supervisor.budget_resume import (
         observe_panic_resume_money, panic_resume_refusal, panic_selection_lock, panic_working_resume_refusal,
     )
     from supervisor.park_confirmation import confirmed_during_resume_observation
+    from supervisor.restart_retention import RETAIN_OWNER_PAUSE, RETAIN_SLEEP, park_saved_pause, pause_retention, settling_pause
     q = _queue_module()
     task_id = str(task_id or "").strip()
     if not task_id:
@@ -484,6 +488,8 @@ def _resume_budget_paused_task(task_id: str, *, selected_by: str = "", expected_
         if refusal := release_refusal(observed_control_stop(
                 q.DRIVE_ROOT, located, budget=q.BUDGET_ROOT_FENCES), resume_author()):
             return refusal
+        if settling_pause(located):  # its source is still being saved: nothing to grant until it is
+            return {"ok": False, "error": "pause_source_settling"}
     if located is None:
         # A member parked WARM under the owner's Pause (its stack retained while a
         # started critic finishes) wakes on the fence; the owner's own Resume and
@@ -515,13 +521,11 @@ def _resume_budget_paused_task(task_id: str, *, selected_by: str = "", expected_
             from supervisor.budget_resume import repark_after_active_start
             if refusal := repark_after_active_start(q, located):
                 return refusal
+        result_root = pathlib.Path(payer_root(located or {}, q.DRIVE_ROOT))  # its payer: its saved pause, its money
         if located is not None and not located.get("_budget_pause"):
-            from supervisor.restart_retention import pause_retention, park_saved_pause, RETAIN_SLEEP, RETAIN_OWNER_PAUSE
-
-            retention_root = pathlib.Path(located.get("budget_drive_root") or q.DRIVE_ROOT)
             attempt = int(located.get("_attempt") or 1)
-            if pause_retention(retention_root, task_id, attempt) in {RETAIN_SLEEP, RETAIN_OWNER_PAUSE}:
-                parked = park_saved_pause(located, attempt, retention_root, pause_source="explicit_resume")
+            if pause_retention(result_root, task_id, attempt) in {RETAIN_SLEEP, RETAIN_OWNER_PAUSE}:
+                parked = park_saved_pause(located, attempt, result_root, pause_source="explicit_resume")
                 if not parked or not parked.get("_budget_pause"):
                     return {"ok": False, "error": "sleep_retention_unwritable"}
                 located.update(parked)
@@ -530,7 +534,6 @@ def _resume_budget_paused_task(task_id: str, *, selected_by: str = "", expected_
                     return {"ok": False, "error": "snapshot_not_persisted"}
         exact = bool(located is not None and isinstance(located.get("_budget_pause"), dict)
                      and located["_budget_pause"].get("exact_continuation"))
-        result_root = pathlib.Path((located or {}).get("budget_drive_root") or q.DRIVE_ROOT)
         located_state = copy.deepcopy(located)
         needs_selection = located is not None and budget_pause_fact(located) is not None
     if exact:
@@ -553,7 +556,7 @@ def _resume_budget_paused_task(task_id: str, *, selected_by: str = "", expected_
     if expected_panic_hold_id and located_state is not None:
         panic_money = observe_panic_resume_money(q, located_state, result_root, task_id,
                                                   exact=exact, external=external)
-    with q._queue_lock, contextlib.ExitStack() as held:
+    with contextlib.ExitStack() as after_grant, q._queue_lock, contextlib.ExitStack() as held:
         task = next((item for item in q.PENDING if str(item.get("id") or "") == task_id), None)
         wake = bool((external or {}).get("wake_allowance"))
         refusal, locked_tree = held.enter_context(panic_selection_lock(q, task, expected_panic_hold_id, selected_by, wake=wake))
@@ -571,8 +574,8 @@ def _resume_budget_paused_task(task_id: str, *, selected_by: str = "", expected_
             if task is not located or (task != located_state and not confirmed_during_resume_observation(
                     result_root, located_state, task, selected_by=selected_by)):
                 return {"ok": False, "error": "selection_authority_changed"}
-            return grant_exact_budget_resume(task, pause, selected_by=selected_by, external=external,
-                                             panic_only=bool(expected_panic_hold_id), panic_money=panic_money)
+            return grant_exact_budget_resume(task, pause, after_grant=after_grant, selected_by=selected_by,
+                                             external=external, panic_only=bool(expected_panic_hold_id), panic_money=panic_money)
         if expected_panic_hold_id and (refusal := panic_working_resume_refusal(q, task, result_root, task_id, panic_money)):
             return refusal
         if observation is not None:
@@ -673,7 +676,7 @@ def _resume_budget_paused_task(task_id: str, *, selected_by: str = "", expected_
         from ouroboros.task_results import STATUS_SCHEDULED, write_task_result
 
         write_task_result(
-            pathlib.Path(task.get("budget_drive_root") or q.DRIVE_ROOT),
+            pathlib.Path(payer_root(task, q.DRIVE_ROOT)),
             task_id,
             STATUS_SCHEDULED,
             reason_code="",
@@ -699,25 +702,10 @@ def _resume_budget_paused_task(task_id: str, *, selected_by: str = "", expected_
     return {"ok": True, "task_id": task_id, "same_generation": True}
 
 
-def _live_project_task_ids(
-    drive_root: object, project_id: str, *, roots_only: bool = False,
-    covering: Optional[set] = None,
-) -> list[str]:
-    """Snapshot queued/running tasks associated with one fenced Project.
-
-    ``roots_only`` (GR5-5) keeps only the tasks with NO live ancestor in the
-    associated set — the deletion cascades those roots and their descendants
-    fall with their trees, instead of every child getting a redundant cascade
-    of its own (and its own summary message beside the root's). An orphan
-    child whose ancestors are all settled has no live ancestor in the set, so
-    it stays and gets its own cascade.
-
-    ``covering`` (GR7-3, re-entered cancel passes only) further keeps only the
-    roots that ARE a member of that set or cover one through lineage — a
-    settled root that is merely winding down must not be re-cascaded (each
-    re-mint delivers a duplicate owner summary), while the root over a
-    genuinely stuck/new task still is.
-    """
+def _live_project_tasks(
+    drive_root: object, project_id: str, *, known: set[str] | frozenset[str] = frozenset(),
+) -> tuple[dict[str, dict], set[str]]:
+    """One queue census; a still-live legacy descendant keeps observed membership if its ancestor left."""
     from ouroboros.projects_registry import project_task_bindings
 
     q = _queue_module()
@@ -737,7 +725,7 @@ def _live_project_task_ids(
             continue
         by_id[task_id] = task
         lineage = (task_id, str(task.get("parent_task_id") or ""), str(task.get("root_task_id") or ""))
-        if str(task.get("project_id") or "") == project_id or any(
+        if task_id in known or str(task.get("project_id") or "") == project_id or any(
             isinstance(bindings.get(candidate), dict)
             and str(bindings[candidate].get("project_id") or "") == project_id
             for candidate in lineage
@@ -756,24 +744,7 @@ def _live_project_task_ids(
             ):
                 associated.add(task_id)
                 changed = True
-    if roots_only:
-        associated = {
-            task_id for task_id in associated
-            if not _has_live_ancestor_in_set(by_id, task_id, associated)
-        }
-        if covering is not None:
-            associated = {
-                task_id for task_id in associated
-                if task_id in covering or any(
-                    _has_live_ancestor_in_set(by_id, member, {task_id})
-                    for member in covering
-                )
-            }
-    return sorted(
-        associated,
-        key=lambda task_id: bool(str(by_id.get(task_id, {}).get("parent_task_id") or "")),
-        reverse=True,
-    )
+    return by_id, associated
 
 
 def _has_live_ancestor_in_set(
@@ -902,20 +873,10 @@ def evolution_stop_report(outcomes: Dict[str, List[str]]) -> tuple[List[str], bo
     STILL LIVE (custody failure or a refused intent write) makes the stop
     INCOMPLETE — returned as ``(lines, incomplete)``.
     """
-    lines: List[str] = []
-    if outcomes.get("cancelled"):
-        lines.append("🛑 Stopped evolution task(s): " + ", ".join(outcomes["cancelled"]))
-    settled = [*outcomes.get("already_settled", []), *outcomes.get("not_found", [])]
-    if settled:
-        lines.append("ℹ️ Already settled (nothing left to cancel): " + ", ".join(settled))
-    still_live = [*outcomes.get("failed", []), *outcomes.get("intent_write_failed", [])]
-    if still_live:
-        lines.append(
-            "⚠️ Evolution stop INCOMPLETE — still live: " + ", ".join(still_live)
-            + ". These tasks were kept (cancellation could not be made durable or "
-            "the teardown failed); retry the stop or cancel them individually."
-        )
-    return lines, bool(still_live)
+    from supervisor.evolution_lifecycle import evolution_stop_notices
+
+    lines, incomplete = evolution_stop_notices(outcomes)
+    return [text for text, _ in lines], incomplete
 
 
 # GR6-1c wind-down bounds: a durably-settled task still in the live maps is a
@@ -946,51 +907,66 @@ def settled_status_of(row: Any) -> str:
 
 
 def task_subtree_is_live(task_id: str, *, ignore_intents: bool = False, count_runs: bool = True) -> bool:
-    """Cheap liveness check the HTTP Stop asks only for a settled or row-less cascade target.
+    """Cheap liveness check the HTTP Stop asks only for a settled or row-less cascade target."""
+    return bool(task_subtree_live_reason(task_id, ignore_intents=ignore_intents, count_runs=count_runs))
 
-    True when the task itself is queued/running, when it still has live
-    descendants in the queue, when THIS process still runs its paid post-task
-    synthesis (the direct-chat turn's in-flight key), when its live review
-    operation still owns paid work, when custody holds an open run or an accepted
-    lookup-only start of this subtree, or when it
-    holds an ACTIVE durable cancel intent (or the legacy ``cancel_requested``
-    status latch of pre-redesign files) — the intent's settle still has honest
-    work to do. Everything else is inactive and must keep today's 404 contract.
 
-    ``ignore_intents=True`` is the PHYSICAL variant for the cascade
-    postcondition (GR2-1e): the root's own cascade intent now survives until
-    that postcondition passes, so the postcondition must judge queue/durable
-    liveness only — counting the coordination intent itself would make the
-    check circular and the cascade unable to ever report success.
+def _task_pending_locked(q, task_id: str) -> bool:
+    return any(isinstance(row, dict) and str(row.get("id") or "") == task_id for row in q.PENDING)
 
-    ``count_runs=False`` asks whether anything besides the tree's open delegated
-    runs is live: a cascade whose only remaining work is runs whose cancel is in
-    flight is pending, not a cascade that cancelled nothing.
+
+def _task_running_locked(q, workers, task_id: str) -> bool:
+    return task_id in q.RUNNING or any(worker.busy_task_id == task_id for worker in workers.WORKERS.values())
+
+
+def single_stop_miss_queue_blocked(task_id: str) -> bool:
+    """Check the saved queue, then live ownership of this id: restore may have published it meanwhile."""
+    from supervisor import workers
+    from supervisor.queue_publication import saved_queue_blocks_absence
+
+    if saved_queue_blocks_absence():
+        return True
+    q = _queue_module()
+    with q._queue_lock:
+        return _task_pending_locked(q, task_id) or _task_running_locked(q, workers, task_id)
+
+
+def task_subtree_live_reason(task_id: str, *, ignore_intents: bool = False, count_runs: bool = True,
+                             witnessed_carrier: Optional[Callable[[str, Any], str]] = None) -> str:
+    """First live part in queue, synthesis, review, bound-run, intent order; none keeps the 404 contract.
+
+    Cascades omit their own intents from the physical check so they can settle. ``count_runs=False``
+    separates a run-only wait from other work. The optional diagnostic matches the pass's witnessed
+    carriers under Q: only when they account for all live queue blockers does it refine their label.
     """
     q = _queue_module()
     task_id = str(task_id or "").strip()
     if not task_id:
-        return False
+        return ""
     with q._queue_lock:
-        self_running = task_id in q.RUNNING
-        self_pending = any(
-            isinstance(task, dict) and str(task.get("id") or "") == task_id
-            for task in q.PENDING
-        )
-        descendants = [
-            str(row.get("task_id") or "")
+        def witnessed(tid):
+            return witnessed_carrier(tid, q.RUNNING.get(tid)) if witnessed_carrier is not None else ""
+
+        self_pending = _task_pending_locked(q, task_id)
+        live = ([(task_id, "running", witnessed(task_id))] if task_id in q.RUNNING else []) + [
+            (row["task_id"], "descendant", witnessed(row["task_id"]) if row["status"] == "running" else "")
             for row in _live_descendants_locked(q, task_id, exclude_task_id=task_id)
         ]
     if self_pending:
-        return True
+        return "queued"
     # A row whose DURABLE result already settled is a worker winding down, not
     # live work: its own finalizer owns the removal, and counting it as live would
     # make a cascade fail its postcondition and answer 503 for the documented
     # natural-completion race. The durable reads happen OUTSIDE the queue lock.
-    if self_running and not _settled_status(q.DRIVE_ROOT, task_id):
-        return True
-    if any(tid and not _settled_status(q.DRIVE_ROOT, tid) for tid in descendants):
-        return True
+    queue_reason = cooperative_wait = ""
+    for tid, reason, witnessed_live in live:
+        if not _settled_status(q.DRIVE_ROOT, tid):
+            queue_reason = queue_reason or reason
+            if not witnessed_live:
+                return queue_reason
+            cooperative_wait = cooperative_wait or witnessed_live
+    if cooperative_wait:
+        return cooperative_wait
     # The direct-chat turn's paid post-task synthesis is PHYSICAL liveness with
     # no queue row at all (GR6-1): the row settled and the turn's loop returned
     # while the in-process thread still bills. Custody refuses it as "still
@@ -998,32 +974,33 @@ def task_subtree_is_live(task_id: str, *, ignore_intents: bool = False, count_ru
     # that refusal against the stored ``completed`` alone, settles the root's
     # cascade intent and the per-stage gate loses the Stop it was waiting on.
     if post_task_synthesis_in_flight(q.DRIVE_ROOT, task_id):
-        return True
+        return "post_task_synthesis"
     from ouroboros.review_operation import task_has_live_review_operation
 
-    if task_has_live_review_operation(q.DRIVE_ROOT, task_id):
-        return True
+    unsure: list[str] = []
+    if task_has_live_review_operation(q.DRIVE_ROOT, task_id, unsure=unsure):
+        return "review_controller_unverified" if unsure else "review_operation"
     from ouroboros.delegate_custody_current import cascade_work_open
 
     # A run open in custody is physical work until custody records it settled, so an unconfirmed
     # cancel keeps the cascade's postcondition unmet; unreadable custody raises like the review read.
     if count_runs and cascade_work_open(q.DRIVE_ROOT, task_id):
-        return True
+        return "delegated_run"
     if ignore_intents:
-        return False
+        return ""
     try:
         from ouroboros.cancel_intents import has_active_intent
         from ouroboros.task_results import STATUS_CANCEL_REQUESTED, load_task_result
 
         if has_active_intent(q.DRIVE_ROOT, task_id):
-            return True
+            return "cancel_intent"
         existing = load_task_result(q.DRIVE_ROOT, task_id) or {}
-        return str(existing.get("status") or "") == STATUS_CANCEL_REQUESTED
+        return "cancel_requested" if str(existing.get("status") or "") == STATUS_CANCEL_REQUESTED else ""
     except Exception:
-        return False
+        return ""
 
 
-def _live_retry_target_locked(q: Any, task_id: str, *, results) -> Tuple[str, str]:
+def _live_retry_target_locked(q: Any, task_id: str, *, results=None, prepared=None) -> Tuple[str, str]:
     """Resolve an old root id to its one validated live retry leaf.
 
     A live row is not lineage authority by itself: ingress fields can be stale
@@ -1037,7 +1014,7 @@ def _live_retry_target_locked(q: Any, task_id: str, *, results) -> Tuple[str, st
     other task is its own physical id, and its live worker rewriting the row
     between preparation and this lock changes nothing about who owns it (a
     retry admitted meanwhile is still caught below as a live root-shaped row
-    outside the prepared chain).
+    outside the prepared chain). ``prepared`` alone is for a signed row with no retry links.
     """
     requested = str(task_id or "").strip()
     if not requested:
@@ -1058,7 +1035,7 @@ def _live_retry_target_locked(q: Any, task_id: str, *, results) -> Tuple[str, st
 
     from ouroboros.task_results import resolve_task_lineage
 
-    requested_result = results.prepared(requested)
+    requested_result = prepared if prepared is not None else results.prepared(requested)
     requested_shape = (
         requested_result
         if requested_result
@@ -1204,7 +1181,7 @@ def task_has_live_ownership(task_id: str, *, ignore_review_operation: str = '', 
 
 
 def _task_ownership_reason(task_id: str, *, ignore_review_operation: str = '', ownership=None) -> str:
-    """Ownership's existing conservative check, preserving its uncertainty for settlement."""
+    """Ownership's existing conservative check, preserving its uncertainty for settlement and display."""
     q = _queue_module()
     from supervisor import workers
 
@@ -1213,7 +1190,7 @@ def _task_ownership_reason(task_id: str, *, ignore_review_operation: str = '', o
         return ""
     from supervisor.task_ownership import BUSY, UNCHANGED, TaskOwnershipRead, prepare_retry_chain
     from ouroboros.store import StoreBusy
-    from ouroboros.presence_runner import presence_turn_owned
+    from ouroboros.presence_runner import presence_turn_ownership
     from ouroboros.review_operation import task_has_live_review_operation
     from ouroboros.owner_pause import FENCE_REQUESTED, FENCE_PAUSED, FENCE_RELEASED
 
@@ -1224,12 +1201,12 @@ def _task_ownership_reason(task_id: str, *, ignore_review_operation: str = '', o
         return ownership.load(tid)
 
     try:
-        current = read(task_id)
+        current, unsure = read(task_id), []
         if task_has_live_review_operation(q.DRIVE_ROOT, task_id, exclude_owner_id=ignore_review_operation,
-                                          result_loader=read):
-            return "task_live"
-        if presence_turn_owned(current, task_id, drive_root=q.DRIVE_ROOT):
-            return "task_live"  # no queue map holds it; its runner reads the intent (#2012)
+                                          result_loader=read, unsure=unsure):
+            return "review_unconfirmed" if unsure else "task_live"
+        if (presence := presence_turn_ownership(current, task_id, drive_root=q.DRIVE_ROOT)) is not False:
+            return "presence_unconfirmed" if presence is None else "task_live"
         fence = current.get("owner_pause") or {}
         if not isinstance(fence, dict) or (fence and fence.get("state") not in
                                            {FENCE_REQUESTED, FENCE_PAUSED, FENCE_RELEASED}):
@@ -1241,11 +1218,7 @@ def _task_ownership_reason(task_id: str, *, ignore_review_operation: str = '', o
         checked = ownership.recheck(accessed)
         if checked != UNCHANGED:
             return "store_busy" if checked == BUSY else "liveness_unknown"
-        if task_id in q.RUNNING:
-            return "task_live"
-        if any(
-            worker.busy_task_id == task_id for worker in workers.WORKERS.values()
-        ):
+        if _task_running_locked(q, workers, task_id):
             return "task_live"
         # Direct turns and post-task synthesis still spend after a durable terminal row.
         if workers.direct_chat_turn(task_id) is not None:
@@ -1260,24 +1233,15 @@ def _task_ownership_reason(task_id: str, *, ignore_review_operation: str = '', o
             retry_target, _retry_settled_status = _live_retry_target_locked(q, task_id, results=ownership)
         except Exception as exc:
             return "store_busy" if isinstance(exc, StoreBusy) or isinstance(exc.__cause__, StoreBusy) else "liveness_unknown"
-        return "task_live" if (
-            retry_target != task_id
-            and (
-                retry_target in q.RUNNING
-                or any(
-                    worker.busy_task_id == retry_target
-                    for worker in workers.WORKERS.values()
-                )
-            )
-        ) else ""
+        return "task_live" if retry_target != task_id and _task_running_locked(q, workers, retry_target) else ""
 
 
-def task_settlement_liveness(task_id: str) -> Optional[bool]:
+def task_settlement_liveness(task_id: str, *, ownership=None) -> Optional[bool]:
     """The probe a destructive custody settlement asks (``task_custody.settle_child_drive``):
     True while ``task_has_live_ownership`` holds or the id waits in PENDING, None while a
     reap of this task (its slot or a queued/deferred reap job) makes absence inconclusive
     or the queue cannot be read, False only for proven absence. StoreBusy retains the
-    distinct busy cause. Callers without live maps cannot prove absence."""
+    distinct busy cause. Drive-family proofs can supply signed ownership reads, never a cached liveness verdict."""
     q = _queue_module()
     from supervisor import task_reaper, workers
 
@@ -1289,8 +1253,7 @@ def task_settlement_liveness(task_id: str) -> Optional[bool]:
         from ouroboros.store import StoreBusy
 
         locked = q._queue_lock._is_owned()
-        reads = settlement_reads(q.DRIVE_ROOT, task_id, locked=locked)
-        if reads is None:
+        if (reads := ownership or settlement_reads(q.DRIVE_ROOT, task_id, locked=locked)) is None:
             return None
         if not locked:
             _task_ownership_reason(task_id, ownership=reads)  # Prepare before the mutation lock.
@@ -1300,14 +1263,14 @@ def task_settlement_liveness(task_id: str) -> Optional[bool]:
                 raise StoreBusy("ownership re-check found the store busy", reason="contention")
             if reason == "liveness_unknown":
                 return None
-            if reason or any(str(row.get("id") or "") == task_id for row in q.PENDING):
+            if reason or _task_pending_locked(q, task_id):
                 return True
             with q._reap_queue.mutex:
                 jobs = [*q._reap_queue.queue, *task_reaper._deferred_reap_jobs]
             if any(worker.reaping and worker.busy_task_id == task_id for worker in workers.WORKERS.values()) \
                     or any(isinstance(job, dict) and str(job.get("task_id") or "") == task_id for job in jobs):
                 return None  # a reap of this task is queued or holds its slot: its process may live
-        if not locked:
+        if not locked and ownership is None:
             settlement_reads(q.DRIVE_ROOT, task_id, locked=False, prepared=reads)
         return False
     except StoreBusy:
@@ -1353,8 +1316,8 @@ def run_project_deletion(
     q = _queue_module()
     first_pass = True
     try:
+        by_id, live_ids = _live_project_tasks(drive_root, project_id)
         while True:
-            live_ids = _live_project_task_ids(drive_root, project_id)
             if not live_ids:
                 complete_project_deletion(drive_root, project_id)
                 _broadcast_projects_changed(project_id, chat_id)
@@ -1363,34 +1326,26 @@ def run_project_deletion(
             nonsettled_before = {
                 tid for tid in live_ids if not _settled_status(drive_root, tid)
             }
-            # GR5-5: cascade only the LINEAGE ROOTS of the live set — each
-            # root's cascade tears down its whole subtree and delivers the
-            # tree's ONE summary; cascading every child too ran redundant
-            # cascades and delivered per-child summaries beside the root's.
-            # A child whose root intent write failed stays covered by the
-            # next round / the quiescence fail-closed path below.
-            # GR7-3: a RE-ENTERED pass targets only the roots covering the
-            # non-settled members — a settled root winding down is never
-            # re-cascaded (each re-mint would deliver a duplicate summary).
-            for task_id in _live_project_task_ids(
-                drive_root, project_id, roots_only=True,
-                covering=None if first_pass else nonsettled_before,
-            ):
+            # One cascade per lineage root (including an orphan child). On re-entry,
+            # only roots over genuinely live members: winding down earns no new receipt.
+            roots = (tid for tid in live_ids if not _has_live_ancestor_in_set(by_id, tid, live_ids))
+            for task_id in sorted(roots, key=lambda tid: bool(by_id[tid].get("parent_task_id")), reverse=True):
+                if not first_pass and task_id not in nonsettled_before and not any(
+                    _has_live_ancestor_in_set(by_id, member, {task_id}) for member in nonsettled_before
+                ):
+                    continue
                 try:
-                    # Durable intent FIRST (owner batch-4 1=A): a crash between
-                    # here and the settle leaves the watchdog an owner for the
-                    # teardown instead of a live task under a deleted project.
-                    # ``allow_settled_target`` for a settled-but-LIVE root
-                    # (GR6-1c): a durably-completed root still in RUNNING is a
-                    # legitimate cascade root — without the flag no intent is
-                    # minted and a crash leaves its children unfenced.
                     from ouroboros.cancel_intents import SCOPE_CASCADE, request_cancel
-
-                    request_cancel(
+                    record = partial(
+                        request_cancel,
                         drive_root, task_id, reason=f"project {project_id} deleted",
                         source="project_delete", scope=SCOPE_CASCADE,
-                        allow_settled_target=task_has_live_ownership(task_id),
                     )
+                    intent = record()
+                    if intent.get("already_settled"):
+                        if not (task_has_live_ownership(task_id) or task_subtree_is_live(task_id)):
+                            continue
+                        intent = record(allow_settled_target=True)
                 except Exception:
                     # FAIL-CLOSED (AR2-1): no teardown without the durable intent.
                     # The task stays live this round; if the intent write keeps
@@ -1404,7 +1359,7 @@ def run_project_deletion(
                     errors.append(f"{task_id}: cancel_intent_write_failed")
                     continue
                 try:
-                    q.cancel_task_by_id(task_id)
+                    q.cancel_task_by_id(intent["task_id"])
                 except Exception as exc:
                     errors.append(f"{task_id}: {type(exc).__name__}: {exc}")
             first_pass = False
@@ -1415,13 +1370,11 @@ def run_project_deletion(
             # VISIBLY instead of spinning forever.
             wind_down_rounds = 0
             while True:
-                remaining = _live_project_task_ids(drive_root, project_id)
-                if not remaining:
-                    complete_project_deletion(drive_root, project_id)
-                    _broadcast_projects_changed(project_id, chat_id)
-                    return
+                by_id, live_ids = _live_project_tasks(drive_root, project_id, known=live_ids)
+                if not live_ids:
+                    break
                 stuck = {
-                    tid for tid in remaining if not _settled_status(drive_root, tid)
+                    tid for tid in live_ids if not _settled_status(drive_root, tid)
                 }
                 if stuck:
                     if nonsettled_before and stuck >= nonsettled_before:
@@ -1429,13 +1382,13 @@ def run_project_deletion(
                         # re-entering it would loop on the same refusal.
                         detail = "; ".join(errors) if errors else "cancel_task_by_id left tasks live"
                         raise RuntimeError(
-                            f"Project deletion did not quiesce ({', '.join(sorted(remaining))}): {detail}"
+                            f"Project deletion did not quiesce ({', '.join(sorted(live_ids))}): {detail}"
                         )
                     break  # stuck/new non-settled work → re-enter the cancel pass
                 if wind_down_rounds >= _WIND_DOWN_MAX_ROUNDS:
                     detail = "; ".join(errors) if errors else "cancel_task_by_id left tasks live"
                     raise RuntimeError(
-                        f"Project deletion did not quiesce ({', '.join(sorted(remaining))}): "
+                        f"Project deletion did not quiesce ({', '.join(sorted(live_ids))}): "
                         f"settled task(s) never left the live maps after "
                         f"{wind_down_rounds} wind-down re-checks; {detail}"
                     )

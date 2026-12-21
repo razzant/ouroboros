@@ -18,8 +18,10 @@ import { bindEnterSubmit, bindMenu } from './ui_interactions.js';
 import { controlIcon, fluentIcon } from './page_icons.js';
 import { renderMobileNavToggle } from './page_header.js';
 import { createComposerOwnerControls } from './composer_owner_controls.js';
-import { attachChatInputSizing } from './chat_input_sizing.js';
+import { attachChatInputSizing, revealCaret } from './chat_input_sizing.js';
 import { showToast } from './toast.js';
+import { haptic } from './haptics.js';
+import { setResult } from './ui_primitives.js';
 import { fmt, tr, translateString } from './i18n.js';
 import { bindComposerPlus } from './composer_plus.js';
 import { bindComposerChips } from './composer_chips.js';
@@ -33,6 +35,9 @@ const CHAT_INPUT_HISTORY_KEY = 'ouro_chat_input_history';
 const MESSAGE_PLACEHOLDER = 'Message Ouroboros...';
 /** Said once when another window changed the room's model after a pick here: nothing goes out on either model. */
 export const NEW_WORK_CHANGED = 'The model here was changed in another window, so nothing was sent. Check the model, then send.';
+/** Said when Send waited for a change of the room's Model, Effort, Context or Subagents that did not land: the owner
+ *  cancelled it, or its save was refused (that control's own notice says which). Nothing went out. */
+export const SETTINGS_NOT_SAVED = 'A change here was cancelled or not saved, so nothing was sent. Check it, then send.';
 // The host icons a "+" item may name (`icon`); other names draw from the control glyphs a skill may name.
 const PLUS_ICONS = {
     attach: fluentIcon('attach', 16, 'regular'),
@@ -40,8 +45,9 @@ const PLUS_ICONS = {
 };
 
 /** The composer inside the room's `.chat-input-wrap`; chat.js mounts it and namespaces its `chat-*` ids in a Project.
- * The field (`.chat-field`) is one object: a staged reply's strip (chat_reply.js puts it before the text row) and the
- * text row with "+", the words, the mic slot and Send. */
+ * The field (`.chat-field`) is one object: a staged reply's strip (chat_reply.js puts it before the text row), a failed
+ * Send's line (empty until then) and the text row with "+", the words, the mic slot and Send. The words' box also holds
+ * what the field says while a file is dragged over the window (window_file_drop.js writes it). */
 export function composerMarkup() {
     return `
                 <div id="chat-attachment-preview" class="chat-attachment-preview scroll-fade-y scroll-fade-x"></div>
@@ -53,12 +59,16 @@ export function composerMarkup() {
                     <span class="chat-composer-chips" data-composer-chips hidden></span>
                 </div>
                 <div class="chat-field">
+                    <p class="ui-status chat-send-failure scroll-fade-y" id="chat-send-failure" role="alert"></p>
                     <div class="chat-text-row">
                         <button class="chat-plus-btn ui-hit-area" id="chat-plus" type="button" data-composer-plus aria-label="More actions" aria-haspopup="menu" aria-expanded="false" title="More actions">
                             ${fluentIcon('add', 18, 'regular')}
                         </button>
                         <input type="file" id="chat-file-input" class="chat-file-input-hidden" accept="*/*" multiple>
-                        <textarea id="chat-input" placeholder="${MESSAGE_PLACEHOLDER}" rows="1" autocorrect="on" autocapitalize="sentences" spellcheck="true"></textarea>
+                        <div class="chat-text-box">
+                            <textarea id="chat-input" placeholder="${MESSAGE_PLACEHOLDER}" rows="1" autocorrect="on" autocapitalize="sentences" spellcheck="true"></textarea>
+                            <span class="chat-drop-hint" aria-hidden="true" data-i18n-skip></span>
+                        </div>
                         <span class="chat-voice-slot" data-composer-voice hidden></span>
                         <div class="chat-send-group">
                             <button class="chat-send-inline ui-hit-area" id="chat-send" title="Send message">Send</button>
@@ -80,6 +90,10 @@ export function createPlusMenu({ button, hostItems = [] }) {
     const doc = button.ownerDocument;
     let sections = [];
     let current = null;  // { menu, binding }
+    // While a file drag lights the field (window_file_drop.js), its words stand on a line of their own above a typed
+    // draft, the field risen by it (style.css): an open menu keeps clear of them, and comes back to "+" at the end.
+    const words = button.parentElement?.querySelector?.('.chat-drop-hint');
+    const keepClear = () => (words?.closest?.('.drag-active') ? words : null);
 
     function item(spec) {
         const node = doc.createElement('button');
@@ -142,13 +156,24 @@ export function createPlusMenu({ button, hostItems = [] }) {
             event.stopPropagation();
             binding.close({ reason: 'escape' });
         };
-        const binding = bindMenu(menu, { anchor: button, align: 'start', initialFocus: focus, onClose: () => {
+        let lights = null;
+        const binding = bindMenu(menu, { anchor: button, align: 'start', initialFocus: focus, keepClear, onClose: () => {
+            lights?.disconnect();
             doc.removeEventListener('keydown', onKey, true);
             menu.remove();
             button.setAttribute('aria-expanded', 'false');
             if (current?.menu === menu) current = null;
         } });
         doc.addEventListener('keydown', onKey, true);
+        // The light's words take their line above a typed draft and the field grows by it; words dictated or pasted
+        // meanwhile grow the draft under them, and the light's end takes the line away: while open, the menu takes its
+        // place again at each change of the text row's size.
+        const line = words?.closest?.('.chat-text-row');
+        const Watch = doc.defaultView?.ResizeObserver;
+        if (line && Watch) {
+            lights = new Watch(() => binding.reposition());
+            lights.observe(line, { box: 'border-box' });
+        }
         current = { menu, binding };
     }
 
@@ -190,6 +215,7 @@ export function createComposer({ page, byId, ws, replies, chatSessionId, isMain,
     const sendBtn = byId('send');
     const plusBtn = byId('plus');
     const fileInput = byId('file-input');
+    const failure = byId('send-failure');
     let destroyed = false, cognitionRead = false;
     let ownerControls = null;  // the room's capsules, made below: the Send word asks its Model before then too
     // A Panic attempt (chat_activity.js raises ouro:panic once its frame is sent) ends this page's own
@@ -227,9 +253,38 @@ export function createComposer({ page, byId, ws, replies, chatSessionId, isMain,
         keepDraftVersion();
     }
     function changeComposition() {
+        clearFailure();
         savedDraft.fork(input.value);
         invalidateDraft();
         syncSendWord();  // a staged or dropped Reply changes what Send would do
+    }
+
+    // A Send that failed and can be tried again says so on the field's own line, above its text row and below a staged
+    // reply, at any height of the room (DESIGN "Status and chips", its channels): the words and files stay for Send to
+    // try again, the focus and the keyboard stay where they were, and the field names the line as its state. Words the
+    // line cannot show at once scroll in it (style.css), each failure from its first word. The next attempt, an edit, a
+    // staged or dropped Reply or file, or the room's end clears it. A Send the owner made that did not go through
+    // (`felt`) is felt once inside Telegram, as an error toast is (haptics.js `error`); a message held back by another
+    // window's change, or by a settings save whose own notice already spoke, is not felt again.
+    function sendFailed(words, { felt = false } = {}) {
+        if (!failure) return;
+        if (felt) haptic('error');
+        input.closest('.chat-text-row')?.before(failure);
+        setResult(failure, { text: words, tone: 'danger' });
+        failure.scrollTop = 0;
+        describeField(true);
+    }
+    function clearFailure() {
+        if (!failure?.textContent) return;
+        setResult(failure, {});
+        describeField(false);
+    }
+    // The failure's line joins what the field announces (a staged reply's quote, chat_reply.js) and leaves it again.
+    function describeField(failed) {
+        const ids = (input.getAttribute('aria-describedby') || '').split(/\s+/).filter((id) => id && id !== failure.id);
+        if (failed) ids.push(failure.id);
+        if (ids.length) input.setAttribute('aria-describedby', ids.join(' '));
+        else input.removeAttribute('aria-describedby');
     }
 
     // Staged files, their thumbnails and object URLs, and the upload on Send ("+" waits while it runs).
@@ -240,6 +295,17 @@ export function createComposer({ page, byId, ws, replies, chatSessionId, isMain,
     const attachmentPreview = byId('attachment-preview');
     let disposePreviewFade = () => {};
     if (attachmentPreview) disposePreviewFade = bindScrollFade(attachmentPreview, { axis: 'both' });
+    // A failed Send's words past its line's height wear the same cue where more waits, and only while they do is the
+    // line a keyboard stop of its own (WebKit gives a scrolling box none), still the field's alert and description.
+    const disposeFailureFade = bindScrollFade(failure, { stop: true });
+    // A tap on that line over a phone's keyboard leaves the field its focus and the keyboard up, as × does
+    // (chat_attachments.js); a drag still scrolls it, and with no such keyboard a press still selects its words.
+    failure?.addEventListener('mousedown', (event) => {
+        const doc = input.ownerDocument;
+        if (event.button === 0 && doc?.activeElement === input && doc.body?.classList.contains('keyboard-open')) {
+            event.preventDefault();
+        }
+    });
 
     // Search this chat is the pointer's way to the room's search (Ctrl+F or Cmd+F on a keyboard; chat_search.js).
     const plusMenu = createPlusMenu({ button: plusBtn, hostItems: [
@@ -254,7 +320,8 @@ export function createComposer({ page, byId, ws, replies, chatSessionId, isMain,
         attachments.stage(files);
     });
 
-    bindComposerFileTargets({ page, inputArea: byId('input-area'), input, stagePendingFiles: attachments.stage });
+    const releaseFileTargets = bindComposerFileTargets({ page, inputArea: byId('input-area'), input,
+        hint: page.querySelector('.chat-drop-hint'), isMain, stagePendingFiles: attachments.stage });
 
     const inputHistory = loadChatInputHistory(sessionStorage, CHAT_INPUT_HISTORY_KEY);
     let inputHistoryIndex = inputHistory.length;
@@ -333,15 +400,26 @@ export function createComposer({ page, byId, ws, replies, chatSessionId, isMain,
             return;
         }
         if (sendBtn.disabled) return;  // guard against Enter re-entry during async upload
+        clearFailure();  // this attempt's own result says what happened now
         const generation = panicGeneration, stopped = () => destroyed || generation !== panicGeneration;
         // Submit owns one draft, even if the next draft is made during a save or upload.
         const version = draftVersion, sentEdit = textEdits, revision = savedDraft.revision(), reply = replies.echoRow();
         const staged = replies.frameField(reply?.reply_to || null);
         const files = attachments.snapshot(), hasAttachments = files.length > 0;
         if (!text && !hasAttachments) return;
+        // The model the capsule shows as Send is pressed, before a settings save or upload: the host gives an
+        // original to that model only (another window may move the room's model meanwhile).
+        const shownRecipient = hasAttachments ? ownerControls.model?.shownRoute() || null : null;
         if (ownerControls.hasPendingSave()) {  // the room's settings land before the next message
             setSendBusy(true, 'Saving');
-            try { if (!(await ownerControls.pendingSave())) return; } finally { setSendBusy(false); }
+            let saved = false;
+            try { saved = await ownerControls.pendingSave(); } finally { setSendBusy(false); }
+            // A change that did not land stops the message, and the field says so at once whatever room the page's
+            // notices have; after a Panic attempt or the room's end it says nothing.
+            if (!saved) {
+                if (!stopped()) sendFailed(tr('chat.settings_not_saved', SETTINGS_NOT_SAVED));
+                return;
+            }
         }
         // Each await can be crossed by a Panic attempt or the room's end: the submitted message
         // stops before further sending, and the newer draft made meanwhile stays untouched.
@@ -354,14 +432,14 @@ export function createComposer({ page, byId, ws, replies, chatSessionId, isMain,
         const picked = newWorkFor(text, reply?.reply_to);
         if (picked?.changed && !picked.quoted) {  // the draft stays, nothing goes on either model
             newWork.drop();
-            showToast(tr('chat.new_work_changed', NEW_WORK_CHANGED), 'info');
+            sendFailed(tr('chat.new_work_changed', NEW_WORK_CHANGED));
             return;
         }
         let uploadedAttachments = [];
         if (hasAttachments) {
             // Upload at Send; offline queuing orphans files.
             if (ws.ws?.readyState !== WebSocket.OPEN) {
-                showToast('Cannot attach file while offline. Reconnect and try again.', 'error');
+                sendFailed('Cannot attach file while offline. Reconnect and try again.', { felt: true });
                 return;
             }
             setSendBusy(true, files.length > 1 ? 'Uploading files' : 'Uploading');
@@ -370,7 +448,7 @@ export function createComposer({ page, byId, ws, replies, chatSessionId, isMain,
                 uploadedAttachments = await attachments.upload(() => !stopped() && ws.ws?.readyState === WebSocket.OPEN, files);
             } catch (e) {
                 await cleanupUploadedAttachments(e.uploaded || []);
-                if (!stopped()) showToast('Upload error: ' + e.message, 'error');
+                if (!stopped()) sendFailed('Upload error: ' + e.message, { felt: true });
                 return;  // staged files and their previews remain so the user can retry
             } finally {
                 setSendBusy(false);
@@ -393,13 +471,14 @@ export function createComposer({ page, byId, ws, replies, chatSessionId, isMain,
             ...(hasAttachments ? { attachments: uploadedAttachments.map(({ filename, display_name, mime }) => ({ filename, display_name, mime })) } : {}),
             ...staged,
             ...(picked ? { new_work: picked.token } : {}),
+            ...(shownRecipient ? { attachment_recipient: shownRecipient } : {}),
             ...clientSurfaceField(),
         };
         const requireConnection = hasAttachments;
         const result = ws.send(frame, requireConnection ? { queue: false } : undefined);
         if (result?.status !== 'sent' && (requireConnection || result?.status !== 'queued')) {
+            sendFailed(requireConnection ? 'Connection lost before send. Reconnect and try again.' : 'Message not sent.', { felt: true });
             await cleanupUploadedAttachments(uploadedAttachments.filter(item => !item.reused));
-            showToast(requireConnection ? 'Connection lost before send. Reconnect and try again.' : 'Message not sent.', 'error');
             return;
         }
         if (picked) newWork.sent(result.clientMessageId, picked.token);  // the host's word says whether it was spent
@@ -529,6 +608,7 @@ export function createComposer({ page, byId, ws, replies, chatSessionId, isMain,
     // Typing, and every change this module makes on another's behalf, keeps the recall's draft, the height and the
     // room's draft current.
     function onInput() {
+        clearFailure();
         textEdits += 1;
         savedDraft.save(input.value);
         invalidateDraft();
@@ -569,7 +649,9 @@ export function createComposer({ page, byId, ws, replies, chatSessionId, isMain,
             onInput();
             input.dispatchEvent?.(new Event('change', { bubbles: true }));
         },
-        /** Insert words at the caret, replacing a selection, and leave the caret after them in the focused field. */
+        /** Insert words at the caret, replacing a selection, and leave the caret after them in the focused field, its
+         *  line in sight: words put in mid-draft push it down past the field's end, where no edit of the reader's
+         *  own would leave it. */
         insertAtCursor(text) {
             const words = String(text ?? '');
             const start = input.selectionStart ?? input.value.length;
@@ -578,11 +660,13 @@ export function createComposer({ page, byId, ws, replies, chatSessionId, isMain,
             input.focus({ preventScroll: true });
             input.setSelectionRange(start + words.length, start + words.length);
             onInput();
+            revealCaret(input);
             input.dispatchEvent?.(new Event('change', { bubbles: true }));
         },
         // After a send, once the feed shows it: the emptied field's height and the room's dock.
         resize: resizeChatInput,
         remeasureInput: inputSizing.remeasureViewport,
+        fit: () => ownerControls?.fit(),
         seedInputHistory,
         // The room's Model, Subagents, Context and Effort readback, from Main's state or the named Project.
         syncState(data) {
@@ -619,12 +703,15 @@ export function createComposer({ page, byId, ws, replies, chatSessionId, isMain,
         hasPendingWork: () => attachments.count > 0 || attachments.busy,
         destroy() {
             destroyed = true;
+            clearFailure();
             handedBack?.disconnect();
             globalThis.removeEventListener?.('ouro:panic', onPanicStop);
             for (const dispose of contributed) dispose();
             plusMenu.destroy();
             attachments.destroy();
+            releaseFileTargets();
             disposePreviewFade();
+            disposeFailureFade();
             ownerControls.destroy();
             inputSizing.dispose();
         },

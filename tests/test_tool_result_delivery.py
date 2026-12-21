@@ -5,9 +5,9 @@ is delivered as one candidate-aware projection: every result is measured whole
 inside the round's real transcript, and when the frame cannot hold the batch
 each result keeps its complete text as an exact readable source while the model
 sees a head+tail view with exact ranges, the typed facts and the source
-address. Requested forms spend the frame's free room; unsolicited bodies share
-the reclaim-low-water eighth. Nothing here is a tool-name or path exemption and
-nothing invents a cap when the frame is unknown.
+address. Requested forms spend the frame's free room; unasked bodies share
+the eighth, with successful file pages using spare window room on first show.
+No tool-name or path exemption; no invented cap when the frame is unknown.
 """
 from __future__ import annotations
 
@@ -16,7 +16,6 @@ import importlib
 import inspect
 import json
 import math
-import pathlib
 from types import SimpleNamespace
 
 import pytest
@@ -26,7 +25,6 @@ from ouroboros.context_budget import RECLAIM_LOW_WATER_DIVISOR
 from ouroboros.loop_tool_execution import (
     _truncate_tool_result,
     handle_tool_calls,
-    process_tool_results,
 )
 from ouroboros.tool_capabilities import (
     DEFAULT_TOOL_RESULT_LIMIT,
@@ -37,6 +35,8 @@ from ouroboros.tool_capabilities import (
 from ouroboros.tool_result_delivery import (
     FULL_SOURCE_MARKER,
     FULL_SOURCE_UNAVAILABLE,
+    PAGE_CUT_NOTICE,
+    PAGE_CUT_UNSAVED,
     RESULT_VIEW_BASIS,
     RESULT_VIEW_MARKER,
     project_tool_result_batch,
@@ -45,41 +45,11 @@ from ouroboros.tool_result_delivery import (
 )
 from ouroboros.tools.core import _read_file
 from ouroboros.tools.core_file_tools import _render_line_slice
-from ouroboros.tools.registry import ToolContext
 from ouroboros.tools.tool_result import ToolResult
-from tests._tool_result_delivery_shared import measured_fit
+from tests._tool_result_delivery_shared import deliver as _deliver, delivery_ctx as _ctx, measured_fit, result_row as _row
 
 
 # --- fixtures and helpers -------------------------------------------------
-
-def _ctx(tmp_path: pathlib.Path, task_id: str = "delivery-task") -> ToolContext:
-    repo = tmp_path / "repo"
-    repo.mkdir(exist_ok=True)
-    return ToolContext(repo_dir=repo, drive_root=tmp_path, task_id=task_id)
-
-
-def _row(call_id, tool, result, *, args=None, is_error=False, meta=None, typed=None):
-    row = {
-        "fn_name": tool,
-        "tool_call_id": call_id,
-        "result": result,
-        "is_error": is_error,
-        "tool_args": dict(args or {}),
-        "args_for_log": dict(args or {}),
-        "result_meta": dict(meta if meta is not None else {"status": "ok"}),
-    }
-    if typed is not None:
-        row["tool_result"] = typed
-    return row
-
-
-def _deliver(ctx, rows, fit, messages=None):
-    messages = list(messages or [])
-    trace = {"tool_calls": []}
-    process_tool_results(rows, messages, trace, lambda *_a, **_k: None,
-                         SimpleNamespace(_ctx=ctx), fit_candidate=fit, tool_schemas=[])
-    return messages, trace
-
 
 def _marker_json(content: str, marker: str):
     for line in content.split("\n"):
@@ -380,6 +350,120 @@ def test_small_whole_text_is_byte_identical_and_a_view_never_grows():
     assert split_allowance(20, (30, 10), 1_000) == (15, 5)    # one that must shrink keeps its proportions
 
 
+@pytest.mark.parametrize("window, explicit", [(None, True), (28_000, True), (28_000, False)],
+                         ids=["unknown-explicit", "known-explicit", "known-automatic"])
+def test_measured_frame_does_not_write_a_source_for_a_whole_render(tmp_path, monkeypatch, window, explicit):
+    """A zero-width trial can already show whole bytes beside a cut needing a saved source."""
+    store, writes, calls = artifacts.store_actor_source_bytes, [], []
+
+    def track(*args, **kwargs):
+        writes.append(kwargs["source_id"])
+        return store(*args, **kwargs)
+
+    monkeypatch.setattr(artifacts, "store_actor_source_bytes", track)
+    short = "é\r\n" * 130
+    giant = "head\r\n" + "y" * 120_000 + "\rTAIL"
+    batch = [_row("short", "run_command", short, args={"view_head_chars": 0} if explicit else {},
+                  is_error=True, meta={"tool_result_status": "error", "exit_code": 17}),
+             _row("giant", "run_command", giant, args={"view_head_chars": 8} if window is None else {})]
+    rows, receipt = project_tool_result_batch(
+        batch, [], [], drive_root=tmp_path, task_id="mixed", policy="measured_frame",
+        fit_candidate=measured_fit(window=window, reserve=4_096, calls=calls),
+    )
+    assert writes == ["giant"] and [row["tool_call_id"] for row in rows] == ["short", "giant"]
+    assert rows[0] == batch[0]
+    messages = [{"role": "tool", "tool_call_id": row["tool_call_id"], "content": row["result"]} for row in rows]
+    assert measured_fit(window=window, reserve=4_096)(messages, []) == receipt["fit"]
+    assert len(calls) == receipt["measurements"]
+    view = _view_json(rows[1]["result"])
+    assert view["delivery"]["unasked_results"] == sum("view_head_chars" not in row["tool_args"] for row in batch)
+    assert artifacts.read_actor_source_bytes(tmp_path, "mixed", rows[1]["result_source_ref"]) == giant.encode()
+    (lo, hi), = view["omitted_ranges"]
+    args = {k: v for k, v in view["read_omitted"].items() if k != "tool"}
+    ctx = _ctx(tmp_path, "mixed")
+    assert "y" * 100 in _read_file(ctx, **args)
+    assert (ctx.last_read_view["source_start_char"], ctx.last_read_view["source_end_char"]) == (lo, hi)
+
+
+@pytest.mark.parametrize("head", [2_400, 0], ids=["whole-at-requested-width", "zero-width-needs-source"])
+def test_unknown_window_source_write_depends_on_requested_width(tmp_path, monkeypatch, head):
+    store, writes = artifacts.store_actor_source_bytes, []
+
+    def track(*args, **kwargs):
+        writes.append(kwargs["source_id"])
+        return store(*args, **kwargs)
+
+    monkeypatch.setattr(artifacts, "store_actor_source_bytes", track)
+    text = "x" * 2_500
+    row = _row("x", "run_command", text, args={"view_head_chars": head})
+    (delivered,), receipt = project_tool_result_batch(
+        [row], [], [], drive_root=tmp_path, task_id="exact-width", policy="measured_frame",
+        fit_candidate=measured_fit(window=None),
+    )
+    assert receipt["status"] == "capacity_unknown"
+    if head:
+        # The marker costs more than the 100 omitted characters at this width.
+        assert writes == [] and delivered == row and receipt["partial"] == []
+    else:
+        assert writes == ["x"] and delivered["result_partial"] is True
+        assert _view_json(delivered["result"])["omitted_ranges"] == [[0, len(text)]]
+        assert artifacts.read_actor_source_bytes(tmp_path, "exact-width", delivered["result_source_ref"]) == text.encode()
+
+
+def test_measured_frame_keeps_storage_and_reader_outcomes_that_can_reprice_a_neighbor(tmp_path, monkeypatch):
+    from ouroboros.tool_result_delivery import omitted_read
+
+    store = artifacts.store_actor_source_bytes
+    rows = [_row(i, "list_files", text, meta={"tool_result_status": "ok", "tool_result_code": "OK"})
+            for i, text in [("x", "1" * 2_500), ("y", "2" * 120_000)]]
+    projections = {}
+    for mode in ("saved", "refused", "failed"):
+        writes, calls = [], []
+
+        def track(*args, **kwargs):
+            writes.append(kwargs["source_id"])
+            if mode == "failed" and kwargs["source_id"] == "x":
+                raise OSError("cannot save x")
+            return store(*args, **kwargs)
+
+        def readers(text, ref, omitted):
+            if mode == "refused" and ref["path"].rsplit("/", 1)[-1].startswith("x-"):
+                return None, None
+            return omitted_read(text, ref, omitted), ref["read"]["arguments"]
+
+        monkeypatch.setattr(artifacts, "store_actor_source_bytes", track)
+        delivered, receipt = project_tool_result_batch(
+            rows, [], [], drive_root=tmp_path, task_id=mode, policy="measured_frame",
+            fit_candidate=measured_fit(window=28_000, reserve=4_096, calls=calls), reader_available=readers,
+        )
+        assert writes == ["x", "y"]
+        assert len(calls) == receipt["measurements"]
+        projections[mode] = [row["result"] for row in delivered]
+    saved, refused, failed = (projections[mode] for mode in ("saved", "refused", "failed"))
+    assert saved[0] == rows[0]["result"]  # Whole at the kept width, but its source still mattered.
+    assert "read" not in _source_ref(refused[0]) and "read_omitted" not in _view_json(refused[0])
+    assert FULL_SOURCE_UNAVAILABLE in failed[0]
+    assert len({tuple(map(tuple, _view_json(view[1])["shown_ranges"])) for view in (saved, refused, failed)}) == 3
+
+
+@pytest.mark.parametrize("name, page", [("run_command", False), ("read_file", True)])
+def test_canonical_source_is_longer_than_an_unsaved_cut_even_when_no_reads_are_offered(tmp_path, name, page):
+    from ouroboros.tool_result_delivery import omitted_read, persist_result_source
+
+    text = "abcdef\n" * 500
+    ref = persist_result_source(tmp_path, "size-example", "x", text)
+    assert ref
+    kwargs = dict(head_chars=8, tail_chars=4, tool_name=name, page=page,
+                  facts={"is_error": not page, "status": "ok" if page else "error", "code": "X" * 110},
+                  delivery={"limiters": ["explicit_view", "physical_pressure"], "unasked_results": 12_345})
+    unsaved = render_result_view(text, **kwargs)[0]
+    assert _view_json(unsaved)["delivery"]["source_status"] == "source_unavailable"
+    for reader in (False, True, lambda *_: (None, None), lambda t, r, o: (omitted_read(t, r, o), None),
+                   lambda _t, r, _o: (None, r["read"]["arguments"])):
+        saved = render_result_view(text, source_ref=ref, reader_available=reader, **kwargs)[0]
+        assert _view_json(saved)["delivery"]["source_status"] == "ready" and len(saved) > len(unsaved)
+
+
 def test_even_the_minimum_request_not_fitting_is_named_and_sources_are_kept(tmp_path):
     ctx = _ctx(tmp_path)
     rows = [_row(f"r{i}", "run_command", "z" * 50_000 + f"\nEND{i}", args={"cmd": ["x"]}) for i in range(3)]
@@ -464,6 +548,54 @@ def test_handle_tool_calls_delivers_through_the_measured_frame(tmp_path):
     assert "HEAD\n" in messages[-1]["content"] and "\nTAIL" in messages[-1]["content"]
     assert trace["tool_calls"][0]["result_partial"] is True
     assert trace["tool_result_delivery"][0]["round_id"] is None or isinstance(trace["tool_result_delivery"][0]["round_id"], str)
+
+
+@pytest.mark.parametrize(("args", "has_byte", "has_literal"), [
+    ({}, True, True),
+    ({"search": "\udcff"}, True, False),
+    ({"search": r"\udcff"}, False, True),
+    ({"words": ["needle"]}, True, True),
+    ({"words": ["needle\udcff"]}, True, True),
+], ids=["unfiltered", "byte", "literal", "words", "words-delimiter"])
+def test_chat_history_delivers_exact_byte_spellings_through_the_measured_frame(
+    tmp_path, monkeypatch, args, has_byte, has_literal,
+):
+    from ouroboros import dialogue_store
+    from ouroboros.loop_tool_execution import StatefulToolExecutor
+    from ouroboros.tool_result_record import read_tool_result_record
+    from ouroboros.tools.registry import ToolRegistry
+
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(tmp_path))
+    ctx = _ctx(tmp_path)
+    byte_text = "needle café \udcff (keeps C:\\notes)"
+    literal_text = r"needle café \udcff (keeps C:\notes)"
+    for index, text in enumerate((byte_text, literal_text)):
+        dialogue_store.append(tmp_path, "chat", {
+            "ts": f"2026-08-21T09:0{index}:00Z", "direction": "in", "chat_id": 1, "text": text,
+        })
+    tools = ToolRegistry(repo_dir=ctx.repo_dir, drive_root=tmp_path)
+    tools.set_context(ctx)
+    logs = tmp_path / "logs"
+    logs.mkdir(exist_ok=True)
+    call = {"id": "history", "type": "function",
+            "function": {"name": "chat_history", "arguments": json.dumps(args)}}
+    messages = [{"role": "assistant", "content": "", "tool_calls": [call]}]
+    trace, measurements = {"tool_calls": []}, []
+    errors = handle_tool_calls([call], tools, logs, ctx.task_id, StatefulToolExecutor(), messages, trace,
+                               lambda _text: None, fit_candidate=measured_fit(window=20_000, calls=measurements))
+    assert errors == 0 and measurements and not trace["tool_calls"][0].get("result_partial")
+    reply = messages[-1]
+    record = read_tool_result_record(reply)
+    assert record["state"] == "recorded" and record["facts"]["status"] == "ok"
+    label = "[JSON literal] "
+    header, body = reply["content"].split("\n\n", 1)
+    total = int(has_byte) + int(has_literal)
+    assert (f"total={total};" in header if "words" in args else header.startswith(f"Showing {total} of {total} "))
+    lines = body.split("\n")
+    decoded = [json.loads(line[len(label):]) for line in lines if line.startswith(label)]
+    assert len(decoded) == int(has_byte)
+    assert not decoded or decoded[0].endswith(byte_text)
+    assert any(line.endswith(literal_text) for line in lines) is has_literal
 
 
 def test_truncate_tool_result_compat_invents_no_cap_without_an_allowance():
@@ -676,3 +808,1175 @@ def test_range_recovery_respects_pageable_tool_and_loaded_reader(tool, reader):
         assert 'Do not rerun' in text
     assert ('Read the exact source above' in text) is reader
     assert ('read_omitted' in view) is reader
+
+
+# --- a file page in the measured frame ----------------------------------------
+
+def _scene(lines: int = 471, marker: int = 243) -> str:
+    """The saved 9B scene's shape: one supplier code in the middle of an ordinary long file."""
+    ordinary = "    value_{0:03d} = compute({0}, scale=SCALE)  # ordinary line\n"
+    return "".join("    raise PartError('B-214')  # the supplier code the answer needs\n" if n == marker
+                   else ordinary.format(n) for n in range(1, lines + 1))
+
+
+def _page(cid, content, *, where=None, tool="read_file", args=None, typed=True, view=True, status="ok",
+          opened="active_workspace", target=None):
+    """A file read as its reader returns it: the rendered text and, when ``typed``, the producer's typed result,
+    whose ``read_view`` names a real file under ``where`` (the test's own folder), or ``target``, opened through
+    the ``opened`` root, as ``_stamp_read_view`` does."""
+    extent = {}
+    text = _render_line_slice("active_workspace:scene.py", content, extent=extent)
+    keys = ("body_start", "body_chars", "source_start_char", "source_end_char", "complete_chars", "complete_sha256",
+            "range_basis", "source_masked", "display_map")
+    read_view = {"opened_root": opened, **{key: extent[key] for key in keys if key in extent}}
+    if where is not None or target is not None:
+        target = target or where / "repo" / "scene.py"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+        read_view["target"] = str(target)
+    result = ToolResult(status=status, code="OK" if status == "ok" else "TOOL_REPORTED_FAILURE", text=text,
+                        meta={"read_view": read_view} if view else {})
+    return text, _row(cid, tool, text, args=args or {"path": "scene.py"}, is_error=status != "ok",
+                      **({"typed": result} if typed else {}))
+
+
+def _page_ctx(tmp_path, task_id, owner=None):
+    ctx = _ctx(tmp_path, task_id)
+    if owner:
+        ctx._pending_owner_dialogue = [dict(owner)]
+    return ctx
+
+
+def _window_for(tmp_path, make_rows, reserve, room, owner=None):
+    """The measured whole batch on the same transcript (no bound: the frame only measures), plus reserve and room."""
+    probe = []
+    _deliver(_page_ctx(tmp_path, "near-p", owner), make_rows(), measured_fit(reserve=reserve, calls=probe))
+    return probe[0]["estimated_input_tokens"] + reserve + room
+
+
+@pytest.mark.parametrize("room,whole", [(1, True), (0, True), (-1, False)])
+def test_an_unasked_file_page_is_whole_whenever_the_window_holds_it(tmp_path, room, whole):
+    """The 9B case: a plain read of a 471-line file, past the unasked eighth but inside the window beside the
+    owner's late words (and the rows the next send adds, none here), arrives whole with its middle line and saves
+    no copy. One token short, only the window cuts it, and its first line says so above the producer's header."""
+    owner = {"role": "user", "content": "Which supplier code does the parser raise?"}
+    content, reserve = _scene(), 2_000
+    text = _page("page", content)[0]
+    window = _window_for(tmp_path, lambda: [_page("page", content, where=tmp_path)[1]], reserve, room, owner)
+    assert math.ceil(window / RECLAIM_LOW_WATER_DIVISOR) < len(text) // 4  # past the unasked eighth
+    calls = []
+    messages, trace = _deliver(_page_ctx(tmp_path, "near-r", owner), [_page("page", content, where=tmp_path)[1]],
+                               measured_fit(window=window, reserve=reserve, calls=calls, tail=0))
+    delivered = next(m["content"] for m in messages if m.get("tool_call_id") == "page")
+    assert owner in messages
+    assert measured_fit(window=window, reserve=reserve)(messages, [])["estimated_input_tokens"] + reserve <= window
+    if whole:
+        assert delivered == text and "B-214" in delivered
+        assert "tool_result_delivery" not in trace and "result_partial" not in trace["tool_calls"][0]
+        assert not _source_dir(tmp_path, "near-r").exists()
+        return
+    receipt = trace["tool_result_delivery"][0]
+    assert receipt["status"] == "projected" and receipt["recovery_required"] is False
+    assert len(calls) == receipt["measurements"]  # the delivered request was measured independently above
+    first, second = delivered.split("\n", 2)[:2]
+    assert first.startswith(PAGE_CUT_NOTICE) and second.startswith("# active_workspace:scene.py")
+    source_view = trace["tool_calls"][0]["result_source_view"]
+    assert source_view["delivery"]["limiters"] == ["physical_pressure"]  # the window, not the unasked share
+    assert source_view["delivery"]["selection"] == "automatic" and source_view["requested"] is False
+    assert "cut_reason" not in source_view and _shown_chars(source_view) > len(text) // 2
+
+
+@pytest.mark.parametrize("saved", [True, False], ids=["saved", "unsaved"])
+def test_a_page_the_window_cuts_says_so_and_its_omitted_part_reads_back(tmp_path, monkeypatch, saved):
+    """Past the window the page keeps a head and a tail at exact positions of its saved copy, its first line says
+    so, and the omitted part (here the needed line) is one exact read away; without a copy, the line says that."""
+    content, reserve = _scene(), 2_000
+    text = _page("page", content)[0]
+    window = _window_for(tmp_path, lambda: [_page("page", content, where=tmp_path)[1]], reserve, -(len(text) // 16))
+    if not saved:
+        def _boom(*_a, **_k):
+            raise OSError("disk full")
+        monkeypatch.setattr(artifacts, "store_actor_source_bytes", _boom)
+    ctx = _page_ctx(tmp_path, "near-r")
+    messages, trace = _deliver(ctx, [_page("page", content, where=tmp_path)[1]],
+                               measured_fit(window=window, reserve=reserve, tail=0))
+    delivered = messages[0]["content"]
+    view = _view_json(delivered)
+    (h0, h1), (t0, t1) = view["shown_ranges"]
+    assert h0 == 0 and view["omitted_ranges"] == [[h1, t0]] and t1 == view["complete_chars"] == len(text)
+    assert _shown_chars(view) > len(text) // 2 and "B-214" not in delivered and text[t0:] in delivered
+    assert trace["tool_result_delivery"][0]["status"] == "projected"
+    if not saved:
+        assert delivered.startswith(PAGE_CUT_UNSAVED + "\n" + text[:h1]) and PAGE_CUT_NOTICE not in delivered
+        assert FULL_SOURCE_UNAVAILABLE in delivered and "read_omitted" not in view
+        assert trace["tool_calls"][0]["result_source_status"] == "source_unavailable"
+        return
+    assert delivered.startswith(PAGE_CUT_NOTICE + "; read_omitted in RESULT_VIEW_JSON reads the omitted part.]\n"
+                                + text[:h1])
+    assert artifacts.read_actor_source_bytes(tmp_path, ctx.task_id, _source_ref(delivered)).decode("utf-8") == text
+    args = dict(view["read_omitted"])
+    assert args.pop("tool") == "read_file" and "B-214" in _read_file(ctx, **args)
+    assert ctx.last_read_view["source_start_char"] == h1 and ctx.last_read_view["source_end_char"] == t0
+
+
+@pytest.mark.parametrize("tool,args,typed,view,status", [
+    ("read_file", None, True, True, "ok"),
+    ("gateway", None, True, True, "ok"),
+    ("call_tool", {"name": "read_file", "arguments": {"path": "scene.py"}}, True, False, "ok"),
+    ("read_file", None, False, True, "ok"),
+    ("read_file", None, True, True, "error"),
+    ("run_command", {"cmd": ["cat", "scene.py"]}, False, True, "ok"),
+], ids=["read", "gateway", "unresolved-gateway", "untyped-read", "failed-read", "command"])
+def test_only_a_typed_successful_page_takes_room_past_the_unasked_share(tmp_path, tool, args, typed, view, status):
+    """The producer's typed read_view decides. An admitted call_tool read runs as read_file itself: its row is
+    built from the executor's own resolution, and the reader's typed result rides it. The same text without that
+    view (an untyped or failed read, a gateway envelope that stayed its own, a command printing the file) keeps the
+    unasked share and no page line."""
+    content = _scene()
+    if tool == "gateway":
+        from ouroboros.tools.tool_discovery import resolve_gateway_call
+
+        call = resolve_gateway_call({"id": "page", "type": "function", "function": {
+            "name": "call_tool", "arguments": json.dumps({"name": "read_file", "arguments": {"path": "scene.py"}})}})
+        assert call["via"] == "call_tool"
+        tool, args = call["function"]["name"], json.loads(call["function"]["arguments"])
+        assert tool == "read_file"
+
+    def rows():
+        return [_page("page", content, where=tmp_path, tool=tool, args=args, typed=typed, view=view,
+                      status=status)[1]]
+
+    text = rows()[0]["result"]
+    window = _window_for(tmp_path, rows, 2_000, 100)
+    messages, trace = _deliver(_page_ctx(tmp_path, "near-r"), rows(),
+                               measured_fit(window=window, reserve=2_000, tail=0))
+    delivered = messages[0]["content"]
+    if typed and view and status == "ok":
+        assert delivered == text and "tool_result_delivery" not in trace
+        return
+    assert delivered != text and not delivered.startswith("[Partial view")
+    assert trace["tool_calls"][0]["result_source_view"]["delivery"]["limiters"] == ["unsolicited_share"]
+
+
+def test_pages_share_what_the_window_leaves_and_other_output_keeps_its_share(tmp_path):
+    """Two pages, a large log and a tiny result in a window that cannot hold them: the tiny result stays whole, the
+    log keeps the share it has beside untyped reads (their page lines aside), and typed pages split the rest
+    equally, each saying it is cut."""
+    content, shown = _scene(), {}
+    for typed in (True, False):
+        rows = [_page(cid, content, where=tmp_path, typed=typed)[1] for cid in ("p1", "p2")] + [
+            _row("log", "run_command", "x" * 400_000, args={"cmd": ["x"]}),
+            _row("tiny", "run_command", "ok", args={"cmd": ["y"]})]
+        calls = []
+        messages, trace = _deliver(_page_ctx(tmp_path, "pair-t" if typed else "pair-u"), rows,
+                                   measured_fit(window=14_000, reserve=1_000, calls=calls, tail=0))
+        receipt = trace["tool_result_delivery"][0]
+        assert receipt["status"] == "projected" and len(calls) == receipt["measurements"]
+        assert measured_fit(window=14_000, reserve=1_000)(messages, [])["estimated_input_tokens"] + 1_000 <= 14_000
+        by_id = {m.get("tool_call_id"): m["content"] for m in messages}
+        assert by_id["tiny"] == "ok" and all(by_id[cid].startswith(PAGE_CUT_NOTICE) is typed for cid in ("p1", "p2"))
+        shown[typed] = {cid: _shown_chars(_view_json(by_id[cid])) for cid in ("p1", "p2", "log")}
+    assert abs(shown[True]["p1"] - shown[True]["p2"]) <= 2
+    assert shown[True]["p1"] > 4 * shown[False]["p1"]  # the window, past the share they keep as untyped reads
+    assert shown[True]["log"] >= shown[False]["log"] * 0.97  # other output is not displaced
+
+
+@pytest.mark.parametrize("ordinary", ["a", "\\"], ids=["flat", "escaped"])
+def test_a_page_beside_dense_output_is_priced_as_sent_not_at_the_batch_rate(tmp_path, ordinary):
+    """A page beside a large log whose characters cost more on the wire (escaped backslashes): the window holds the
+    whole page next to the log's delivered view, so the page arrives whole and saves no copy; the log keeps its own
+    unasked share. (Priced at the batch's mixed rate, the escaped case cut the page to 24,911 of 31,035 chars.)"""
+    text, page = _page("page", _scene(), where=tmp_path)
+    calls = []
+    messages, trace = _deliver(_page_ctx(tmp_path, f"mixed-{ord(ordinary)}"),
+                               [page, _row("log", "run_command", ordinary * 400_000, args={"cmd": ["x"]})],
+                               measured_fit(window=14_000, reserve=1_000, calls=calls, tail=0))
+    by_id = {m.get("tool_call_id"): m["content"] for m in messages}
+    assert by_id["page"] == text and "B-214" in by_id["page"]
+    assert measured_fit(window=14_000, reserve=1_000)(messages, [])["estimated_input_tokens"] + 1_000 <= 14_000
+    receipt = trace["tool_result_delivery"][0]
+    assert receipt["status"] == "projected" and len(calls) == receipt["measurements"]
+    rows_by_id = {row["tool_call_id"]: row for row in trace["tool_calls"]}
+    assert "result_partial" not in rows_by_id["page"] and [p["tool_call_id"] for p in receipt["partial"]] == ["log"]
+    assert "unsolicited_share" in rows_by_id["log"]["result_source_view"]["delivery"]["limiters"]
+    saved = [path.read_bytes() for path in _source_dir(tmp_path, f"mixed-{ord(ordinary)}").rglob("*") if path.is_file()]
+    assert saved and text.encode("utf-8") not in saved  # the log's copy only
+
+
+def test_chosen_page_forms_stay_exact_beside_an_unasked_page_that_grows(tmp_path):
+    """Explicit and zero views of a typed page keep their exact chosen ranges, with the page line; the unasked page
+    beside them takes the room they leave, whole here."""
+    content = _scene()
+    rows = [_page(cid, content, where=tmp_path, args=args)[1] for cid, args in (
+        ("asked", {"path": "scene.py", "view_head_chars": 600, "view_tail_chars": 200}),
+        ("zero", {"path": "scene.py", "view_head_chars": 0, "view_tail_chars": 0}), ("plain", None))]
+    text = rows[2]["result"]
+    messages, trace = _deliver(_page_ctx(tmp_path, "forms"), rows, measured_fit(window=14_000, reserve=1_000, tail=0))
+    assert trace["tool_result_delivery"][0]["status"] == "projected"
+    by_id = {m.get("tool_call_id"): m["content"] for m in messages}
+    assert by_id["plain"] == text and "B-214" in by_id["plain"]
+    asked, zero = _view_json(by_id["asked"]), _view_json(by_id["zero"])
+    assert asked["shown_ranges"] == [[0, 600], [len(text) - 200, len(text)]] and zero["shown_ranges"] == []
+    assert by_id["asked"].startswith(PAGE_CUT_NOTICE) and by_id["zero"].startswith(PAGE_CUT_NOTICE)
+    rows_by_id = {row["tool_call_id"]: row for row in trace["tool_calls"]}
+    assert rows_by_id["asked"]["result_source_view"]["requested"] is True
+    assert "explicit_view" in rows_by_id["zero"]["result_source_view"]["delivery"]["limiters"]
+
+
+def test_low_keeps_other_output_in_its_share_while_a_page_takes_the_window(tmp_path):
+    """Low's input-only target never blinds the page: it arrives whole from the window, with no saved copy, while
+    the log beside it keeps the eighth. With only a target (no known window) the page keeps the old share."""
+    content = _scene()
+
+    def rows():
+        return [_page("page", content, where=tmp_path)[1],
+                _row("log", "run_command", "x" * 60_000, args={"cmd": ["x"]})]
+
+    text = rows()[0]["result"]
+    window = measured_fit(window=40_000, reserve=2_000, tail=0)
+
+    def low(messages, schemas):
+        return {**window(messages, schemas), "target_input_tokens": 30_000}
+
+    messages, trace = _deliver(_page_ctx(tmp_path, "low-k"), rows(), low)
+    receipt = trace["tool_result_delivery"][0]
+    assert receipt["status"] == "projected" and messages[0]["content"] == text
+    allowance = receipt["unsolicited_allowance_tokens"]
+    assert receipt["page_growth_tokens"] > 0 and allowance >= receipt["unsolicited_body_tokens"] > 0
+    assert "unsolicited_share" in trace["tool_calls"][1]["result_source_view"]["delivery"]["limiters"]
+    saved = [path.read_bytes() for path in _source_dir(tmp_path, "low-k").rglob("*") if path.is_file()]
+    assert saved and text.encode("utf-8") not in saved  # the log's copy, none of the whole page
+    messages, trace = _deliver(_page_ctx(tmp_path, "low-u"), rows(), measured_fit(target=8_000, reserve=1_000))
+    receipt = trace["tool_result_delivery"][0]
+    assert receipt["status"] == "capacity_unknown" and receipt["requested_room_tokens"] is None
+    assert messages[0]["content"].startswith(PAGE_CUT_NOTICE)
+    assert "physical_pressure" not in trace["tool_calls"][0]["result_source_view"]["delivery"]["limiters"]
+
+
+@pytest.mark.parametrize("saved_tail", [37, None, 4_000], ids=["fits", "unknown", "too-large"])
+def test_a_cut_page_can_only_grow_at_the_price_of_its_actual_reader(tmp_path, saved_tail):
+    """Price the retained view after a binding rules out both reads. A changed quote can undo only the growth."""
+    from ouroboros.context_fit import estimate_context_prompt_tokens
+
+    text, row = _page("page", _scene(), where=tmp_path)
+    priced = []
+
+    def fit(messages, schemas):
+        raw = int(estimate_context_prompt_tokens(messages, schemas))
+        rendered = messages[-1]["content"]
+
+        def price(pending=0):
+            priced.append(rendered)
+            tokens = saved_tail if "no read of this copy" in rendered else 100
+            return None if tokens is None else (tokens, 1.0)
+
+        return dict(estimated_input_tokens=raw, raw_input_tokens=raw, response_reserve_tokens=1_000,
+                    capacity_total_tokens=7_000, measurement_density=1.0, send_tail=price)
+
+    rows, receipt = project_tool_result_batch([row], [], [], drive_root=tmp_path, task_id="read",
+        fit_candidate=fit, policy="measured_frame", reader_available=lambda *_: (None, None))
+    shown = rows[0]["result"]
+    view = rows[0]["result_source_view"]
+    assert "read_omitted" not in view and "no read of this copy" in shown
+    assert len(shown) < len(text) and rows[0]["result_source_status"] == "ready"
+    assert any("no read of this copy" in value for value in priced)
+    assert receipt["fit"]["estimated_input_tokens"] == fit([{"role": "tool", "tool_call_id": "page",
+                                                          "content": shown}], [])["estimated_input_tokens"]
+    if saved_tail == 37:
+        assert receipt["send_tail_tokens"] == 37 and receipt["page_growth_tokens"] > 0
+        assert receipt["fit"]["estimated_input_tokens"] + 1_000 + saved_tail <= 7_000
+    else:
+        assert "page_growth_tokens" not in receipt
+        assert "unsolicited_share" in view["delivery"]["limiters"]
+        assert len(shown) < max(map(len, priced))
+
+
+@pytest.mark.parametrize(
+    "view,room,density,anchored",
+    [
+        (True, 0, 1, False), (True, 1_000, 1, False),
+        (False, 0, 1, False), (True, 0, 1.5, False),
+        (True, 0, 2, True),
+    ],
+    ids=["edge", "room", "untyped", "dense-edge", "anchored-edge"],
+)
+def test_mains_next_send_fits_beside_a_page_grown_to_the_window(
+        tmp_path, monkeypatch, view, room, density, anchored):
+    """Main's own wiring (``loop._dispatch_tool_batch``): a page grown to the window's edge leaves room for the rows
+    Main's next send adds (its seal, facts row and clock line), priced by their one producer and only for a page past
+    its share. At the edge the page keeps most of itself with its address; with room it stays whole; other output
+    never asks for that price. In each case the next send is admitted as it goes."""
+    from dataclasses import replace
+
+    from ouroboros import loop, loop_round_limits, task_pacing
+    from ouroboros.context_fit import _physical_context_for_fit, bounded_prompt_tokens_for_payload
+    from ouroboros.llm_attempt import AttemptRequest, main_context_fit_refusal
+    from ouroboros.llm_messages import project_wire_messages
+    from ouroboros.loop_messages import append_context_facts
+    from ouroboros.loop_round_limits import _RoundLimitContext
+    from ouroboros.loop_tool_execution import StatefulToolExecutor
+    from ouroboros.send_clock import pending_clock_row_tokens
+    from ouroboros import capability_evidence
+    from ouroboros.context_anchor import InputAnchor, record_input_anchor
+    from ouroboros.send_clock import MainSendClock, SendClockPolicy, stamp_clock_note
+    from tests._context_fit_fixtures import _plan, _projection
+
+    reads = {"wallet": 0, "tree": 0}
+    headroom = 41.0
+
+    def wallet():
+        reads["wallet"] += 1
+        return {"status": "known", "remaining_usd": headroom, "limit_usd": 50.0}
+
+    def tree(**_kwargs):
+        reads["tree"] += 1
+        return {"settled_usd": 2.0, "accounted_usd": 2.0, "root_limit_usd": 50.0}
+
+    monkeypatch.setattr(task_pacing, "shared_wallet_observation", wallet)
+    monkeypatch.setattr(loop, "_loop_tree_accounting", tree)
+    probes, measure_trial = [], loop_round_limits._measure_trial_candidate
+    markers = []
+
+    def observe(*args, **kwargs):
+        trial = measure_trial(*args, **kwargs)
+        probes.append(trial.measurement)
+        markers.append(getattr(args[0], "_pending_trace_calls", None))
+        return trial
+
+    monkeypatch.setattr(loop_round_limits, "_measure_trial_candidate", observe)
+    # Set a route density even for the anchored case: that price would miss the preparation offset.
+    if density != 1:
+        monkeypatch.setattr("ouroboros.context_measurement.start_density", lambda *a, **k: (density, "fresh_route_usage"))
+    text, row = _page("page", _scene(), where=tmp_path, view=view)
+    call = {"id": "page", "type": "function", "function": {"name": "read_file", "arguments": '{"path": "scene.py"}'}}
+
+    def plan(window):
+        return replace(_plan(preferred="nano", window=window), nano_projection=_projection("nano"),
+                       output_reserve_tokens=1_000)
+
+    messages = [*plan(80_000).messages_for("nano"), {"role": "user", "content": "Which supplier code is raised?"},
+                {"role": "assistant", "content": None, "tool_calls": [call]}]
+    shown = {"role": "tool", "tool_call_id": "page", "content": text}
+    wide = plan(80_000)
+    usage, anchor = {"execution_id": "e"}, None
+    clock = pending_clock_row_tokens({}, task_type="task")
+    if anchored:
+        monkeypatch.setattr(capability_evidence, "canonical_evidence_root", lambda: tmp_path)
+        prior = loop._measure_main_context_view(
+            wide, messages[:-1], [], "nano", "high", "e:round:1", usage=usage)
+        transcript = prior["raw_input_tokens"]
+        # A synthetic accepted wire had preparation overhead beyond the clock.
+        # A density-only estimate must not accidentally match the anchor price.
+        prepared = transcript + clock + 37
+        accepted = 2 * prepared
+        usage.update(_context_raw_input_tokens=transcript,
+                     _last_round_cache_usage={"round": 1, "provider": wide.provider, "model": wide.model,
+                                              "prompt_tokens": accepted})
+        record_input_anchor(usage, wide, round_idx=1, estimate_tokens=prepared)
+        anchor = InputAnchor(accepted, prepared, round=1, transcript_tokens=transcript)
+
+    whole = loop._measure_main_context_view(
+        wide, [*messages, shown], [], "nano", "high", "e:round:1", usage=usage)
+    frame = plan(whole["estimated_input_tokens"] + whole["response_reserve_tokens"] + room)
+    trace, slot, logs = {"tool_calls": []}, _ctx(tmp_path, "t"), tmp_path / "logs"
+    logs.mkdir()
+    slot.context_fit_plan, slot.active_context_mode, slot.active_effort = frame, "nano", "high"
+    slot._accumulated_usage, slot._execution_trace, slot.messages = usage, trace, messages
+    tools = SimpleNamespace(CODE_TOOLS=set(), _ctx=slot, get_timeout=lambda _name: 10,
+                            execute_result=lambda _name, _args: row["tool_result"])
+    limit = _RoundLimitContext(messages, SimpleNamespace(), frame.model, "high", 1, logs, "t", 1, None, usage, "task",
+                               False, None, drive_root=tmp_path, tools=tools, llm_trace=trace, tool_schemas=[],
+                               emit_progress=lambda *_a, **_k: None)
+    if density != 1:
+        quoted = loop._next_send_tail(limit, [*messages, shown], whole["estimated_input_tokens"])
+        assert quoted is not None and probes, "Main did not price the trial send"
+        added, rate = quoted
+        trial = probes.pop()
+        assert rate == trial.measurement_density
+        if anchored:
+            assert trial.reprojection_anchor == anchor
+            expected = accepted + 2 * (trial.raw_input_tokens - transcript)
+            assert trial.estimated_input_tokens == expected == whole["estimated_input_tokens"] + added
+            assert expected != 2 * (trial.raw_input_tokens + clock)
+        else:
+            assert whole["estimated_input_tokens"] + added == math.ceil(
+                (trial.raw_input_tokens + clock) * density)
+    previous = {"round": 1, "wallet": {"status": "no_global_limit"}, "tree": None}
+    usage["_round_money_observation"] = previous
+    before_batch = dict(reads)
+    markers.clear()
+    slot.task_contract = {"answer_protocol": "final_answer_line"}
+    loop._latch_final_answer_marker(trace, "FINAL ANSWER: 42")
+    loop._dispatch_tool_batch(limit, tools, [call], StatefulToolExecutor(), None)
+    assert markers == [1] * len(probes)
+    assert usage["_round_money_observation"] is previous
+    assert reads == {key: count + int(view) for key, count in before_batch.items()}
+    after_batch, headroom = dict(reads), 38.0
+    priced, delivered = len(probes), next(m["content"] for m in messages if m.get("tool_call_id") == "page")
+    nxt = loop._RoundModelCallContext(  # the next round's own send, measured and admitted as it goes
+        llm=SimpleNamespace(), messages=list(messages), tools=tools, context_fit_plan=frame, active_model=frame.model,
+        tool_schemas=[], active_effort="high", max_retries=1, drive_logs=logs, task_id="t", round_idx=2,
+        event_queue=None, accumulated_usage=dict(usage), task_type="task", active_use_local=False,
+        active_context_mode="nano", drive_root=tmp_path)
+    loop.seal_task_transcript(nxt.messages)
+    assert append_context_facts(nxt)
+    assert "1 later tool calls" in nxt.messages[-1]["content"]
+    assert reads == {key: count + 1 for key, count in after_batch.items()}
+    observed = nxt.accumulated_usage["_round_money_observation"]
+    assert observed["round"] == 2 and observed["wallet"]["remaining_usd"] == headroom
+    fit = loop._measure_round_main_fit(nxt, automatic_pass_used=False)
+    physical = _physical_context_for_fit(fit, frame)
+    assert physical.capacity_total_tokens is not None
+    payload = {"messages": project_wire_messages(nxt.messages), "tools": []}
+    if anchored:
+        m = fit.measurement
+        assert m.reprojection_anchor == anchor and physical.measurement_density == 2
+        assert m.estimated_input_tokens == accepted + 2 * (m.raw_input_tokens - transcript)
+        assert probes and all(p.reprojection_anchor == anchor for p in probes)
+        with MainSendClock(SendClockPolicy()).bound():
+            payload = stamp_clock_note(payload, fresh_source=True)
+        size = bounded_prompt_tokens_for_payload(payload, 0)
+    else:
+        size = bounded_prompt_tokens_for_payload(payload, 0) + clock
+
+    raw = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()
+    digest = hashlib.sha256(raw).hexdigest()
+    request = AttemptRequest(
+        model=nxt.active_model, provider="test", prompt_tokens_estimate=size,
+        prompt_tokens_bounded_estimate=size, max_completion_tokens=1_000,
+        candidate_measurement_kind="canonical_json_v1", candidate_raw_size_bytes=len(raw),
+        candidate_context_size_bytes=len(raw), candidate_context_sha256=digest,
+        candidate_raw_sha256=digest, physical_context=physical)
+    assert main_context_fit_refusal(request) is None
+    if anchored:
+        # The very same candidate must be refused when its admitted room falls below its count.
+        ceiling = replace(physical, capacity_total_tokens=2 * size + 999, window_record=None)
+        assert main_context_fit_refusal(replace(request, physical_context=ceiling)) is not None
+    if not view:  # other output keeps its unasked share and never asks for that price
+        assert priced == 0 and delivered != text and not delivered.startswith("[Partial view")
+        assert "unsolicited_share" in trace["tool_calls"][0]["result_source_view"]["delivery"]["limiters"]
+    elif room:  # the page and the next send's rows both fit: whole, without a copy, at one price
+        assert priced == 1 and delivered == text and "B-214" in delivered and "tool_result_delivery" not in trace
+    else:  # the page gives back the room those rows need and keeps most of itself, with its address
+        receipt = trace["tool_result_delivery"][0]
+        assert priced >= 2 and receipt["status"] == "projected" and receipt["recovery_required"] is False
+        assert delivered.startswith(PAGE_CUT_NOTICE) and _shown_chars(_view_json(delivered)) > len(text) * 3 // 4
+        assert trace["tool_calls"][0]["result_source_view"]["delivery"]["limiters"] == ["physical_pressure"]
+
+
+def test_the_page_line_is_counted_in_its_view_and_changes_no_range_or_reader():
+    """The line belongs to the delivered view (its length counted), says exactly what is retained and readable, and
+    leaves every range, digest and reader unchanged; voice's compat cut renders it too, with no new budget."""
+    text = _page("page", _scene())[0]
+    ref = {"root": "artifact_store", "path": "exact/page.txt", "read": {"tool": "read_file"}}
+    plain, plain_view = render_result_view(text, head_chars=900, tail_chars=300, tool_name="read_file",
+                                           source_ref=ref, page=False)
+    marked, view = render_result_view(text, head_chars=900, tail_chars=300, tool_name="read_file", source_ref=ref)
+    assert marked == PAGE_CUT_NOTICE + "; read_omitted in RESULT_VIEW_JSON reads the omitted part.]\n" + plain
+    assert view == {**plain_view, "text_chars": len(marked)} and view["read_omitted"]["start_char"] == 900
+    unread, unread_view = render_result_view(text, head_chars=900, tail_chars=300, tool_name="read_file",
+                                             source_ref=ref, reader_available=False)
+    assert unread.startswith(PAGE_CUT_NOTICE + ".]\n" + text[:900]) and "read_omitted" not in unread_view
+    unsaved = render_result_view(text, head_chars=900, tail_chars=300, tool_name="read_file")[0]
+    assert unsaved.startswith(PAGE_CUT_UNSAVED + "\n" + text[:900]) and FULL_SOURCE_UNAVAILABLE in unsaved
+    assert render_result_view(text, head_chars=len(text), tail_chars=0, tool_name="read_file") == (text, None)
+    voiced = _truncate_tool_result(text, "read_file", {"path": "scene.py"}, allowance_chars=2_000)
+    assert voiced.startswith((PAGE_CUT_NOTICE, PAGE_CUT_UNSAVED)) and RESULT_VIEW_MARKER in voiced
+    command = _truncate_tool_result(text, "run_command", {"cmd": ["cat"]}, allowance_chars=2_000)
+    assert RESULT_VIEW_MARKER in command and not command.startswith("[Partial view")
+
+
+@pytest.mark.parametrize("saved", [True, False], ids=["saved", "unsaved"])
+@pytest.mark.parametrize("page_text,edge,plain,prefix,window,reserve", [
+    ("version = 1\n", 16_000, 160_000, 23_200, 8_000, 1_000), ("ok\n", 25_000, 400_000, 240_000, 80_000, 8_192),
+], ids=["neon", "astra"])
+def test_a_tiny_whole_page_leaves_the_log_beside_it_to_its_share(
+        tmp_path, monkeypatch, saved, page_text, edge, plain, prefix, window, reserve):
+    """A page no longer than its own cut view is whole at its share and is no page to grow; the log beside it, denser
+    at both ends than on average, settles into its eighth as before (a give-back once stalled on such a page and left
+    the log over the window, minimum_view_unfit). A copy that fails to save changes nothing of that."""
+    if not saved:
+        def _boom(*_a, **_k):
+            raise OSError("disk full")
+        monkeypatch.setattr(artifacts, "store_actor_source_bytes", _boom)
+    small, page = _page("small", page_text, where=tmp_path)
+    log = _row("log", "run_command", "\\" * edge + "a" * plain + "\\" * edge, args={"cmd": ["x"]})
+    calls = []
+    messages, trace = _deliver(_page_ctx(tmp_path, "tiny"), [page, log],
+                               measured_fit(window=window, reserve=reserve, calls=calls, tail=0),
+                               [{"role": "user", "content": "x" * prefix}])
+    receipt = trace["tool_result_delivery"][0]
+    assert next(m["content"] for m in messages if m.get("tool_call_id") == "small") == small
+    assert receipt["status"] == "projected" and receipt["recovery_required"] is False
+    assert len(calls) == receipt["measurements"] and "page_growth_tokens" not in receipt
+    assert receipt["unsolicited_body_tokens"] <= receipt["unsolicited_allowance_tokens"]
+    assert measured_fit(window=window, reserve=reserve)(messages, [])["estimated_input_tokens"] + reserve <= window
+    assert trace["tool_calls"][1]["result_source_status"] == ("ready" if saved else "source_unavailable")
+
+
+def test_a_page_grows_into_what_the_batch_leaves_once_the_rest_has_settled(tmp_path):
+    """The escaped ends of a chosen command view price the unasked rest at nothing, so the first allocation hands the
+    log and the page all they have and both must shrink. The page grows only after that, into the room the settled
+    batch leaves: whole, with its middle line. The chosen ends stay exact, and the log keeps the share it has beside
+    an untyped read of the same text."""
+    content, log_shown = _scene(), {}
+    for typed in (True, False):
+        text, page = _page("page", content, where=tmp_path, typed=typed)
+        rows = [_row("chosen", "run_command", "\\" * 4_000 + "a" * 400_000 + "\\" * 4_000,
+                     args={"cmd": ["x"], "view_head_chars": 4_000, "view_tail_chars": 4_000}),
+                _row("log", "run_command", "b" * 120_000, args={"cmd": ["y"]}), page]
+        calls = []
+        messages, trace = _deliver(_page_ctx(tmp_path, f"settle-{typed}"), rows,
+                                   measured_fit(window=80_000, reserve=8_192, calls=calls, tail=0),
+                                   [{"role": "user", "content": "a" * 170_000}])
+        receipt, by_id = trace["tool_result_delivery"][0], {m.get("tool_call_id"): m["content"] for m in messages}
+        assert receipt["status"] == "projected" and len(calls) == receipt["measurements"]
+        assert measured_fit(window=80_000, reserve=8_192)(messages, [])["estimated_input_tokens"] + 8_192 <= 80_000
+        chosen = _view_json(by_id["chosen"])
+        total = chosen["complete_chars"]
+        assert chosen["shown_ranges"] == [[0, 4_000], [total - 4_000, total]]
+        assert (by_id["page"] == text) is typed and ("B-214" in by_id["page"]) is typed
+        log_shown[typed] = _shown_chars(_view_json(by_id["log"]))
+    assert log_shown[True] >= log_shown[False] * 0.97  # other output is not displaced
+
+
+@pytest.mark.parametrize("case", ["whole", "chosen", "settled"])
+def test_a_mixed_batch_does_not_spend_a_density_change_as_body_room(tmp_path, monkeypatch, case):
+    """A 30k witness at 1.2 stops applying above 60k raw. That discount on the prefix is not room for a log."""
+    from dataclasses import replace
+
+    from ouroboros import capability_evidence as ce, loop
+    from tests._context_fit_fixtures import _plan, _projection
+
+    frame = replace(_plan(preferred="nano", window=80_000), nano_projection=_projection("nano"),
+                    output_reserve_tokens=8_192, view_kind="owner_turn",
+                    density_scope="tokenizer-v1:endpoint:synthetic")
+    witness = {"prompt_chars": 120_000, "prompt_tokens": 36_000,
+               "route_fp": frame.route_fp, "basis": ce.MAIN_DENSITY_BASIS,
+               "view_kind": frame.view_kind, "observed_at": ce.utc_now_iso()}
+    monkeypatch.setattr(ce, "_DENSITY_MEMO", {})
+    monkeypatch.setattr(ce, "_read", lambda _root: {"token_density": {frame.density_scope: {"pairs": [witness]}}})
+    if case == "whole":
+        prefix, log = 235_000, "b" * 24_000
+        text, page = _page("page", "a" * 24_000, where=tmp_path)
+    elif case == "chosen":
+        prefix, log = 158_000, "b" * 60_000
+        text, page = _page("page", _scene(lines=900, marker=450), where=tmp_path,
+                           args={"path": "scene.py", "max_lines": 900})
+    else:
+        prefix, log = 180_000, "\\" * 20_000 + "b" * 60_000 + "\\" * 20_000
+        text = "\\" * 8_000 + "a" * 8_000 + "\\" * 8_000
+        page = _row("page", "run_command", text,
+                    args={"cmd": ["y"], "view_head_chars": 8_000, "view_tail_chars": 8_000})
+
+    calls = []
+
+    def fit(messages, schemas):
+        measured = loop._measure_main_context_view(frame, messages, schemas, "nano", "", "round:1")
+        calls.append(measured)
+        return {**measured, "send_tail": lambda pending: (0, measured["measurement_density"])}
+
+    messages, trace = _deliver(_page_ctx(tmp_path, case),
+        [page, _row("log", "run_command", log, args={"cmd": ["x"]})], fit,
+        [*frame.messages_for("nano"), {"role": "user", "content": "x" * prefix}])
+    whole, minimum = calls[:2]
+    assert minimum["measurement_density"] == 1.2 and whole["measurement_density"] == 1.0
+    assert minimum["raw_input_tokens"] <= 60_000 < whole["raw_input_tokens"]
+    assert minimum["anchor_input_tokens"] is whole["anchor_input_tokens"] is None
+    by_id = {row["tool_call_id"]: row["content"] for row in messages if "tool_call_id" in row}
+    assert by_id["log"] != log
+    receipt = trace["tool_result_delivery"][0]
+    allowance = receipt["unsolicited_allowance_tokens"]
+    assert receipt["status"] == "projected" and len(calls) == receipt["measurements"]
+    assert 0 < receipt["unsolicited_body_tokens"] <= allowance
+    if case == "settled":
+        # A shortened command and the log still cross the witness boundary after the first render.
+        trial, baseline = calls[5:7]
+        assert _view_json(by_id["page"])["shown_ranges"] == [[0, 8_000], [len(text) - 8_000, len(text)]]
+        assert len(calls) > 7
+    else:
+        trial, baseline = whole, minimum if case == "whole" else calls[2]
+        assert by_id["page"] == text
+    assert trial["measurement_density"] == 1.0 and baseline["measurement_density"] == 1.2
+    assert trial["estimated_input_tokens"] + 8_192 <= 80_000
+    assert trial["estimated_input_tokens"] - baseline["estimated_input_tokens"] <= allowance
+    assert trial["raw_input_tokens"] - baseline["raw_input_tokens"] > allowance
+    sent = fit(messages, [])
+    assert sent["estimated_input_tokens"] + sent["response_reserve_tokens"] <= sent["capacity_total_tokens"]
+
+
+@pytest.mark.parametrize("case", ["one-witness", "two-witnesses", "mixed", "cut-unsaved-low", "send-crosses-step",
+                                  "short-page"])
+def test_growing_a_file_reprices_ordinary_output_on_the_candidate_kept(tmp_path, monkeypatch, case):
+    """The newer 0.65 witness expires at 52k raw. At 1.25 the same log no longer fits the eighth."""
+    from dataclasses import replace
+    from datetime import datetime, timedelta, timezone
+
+    from ouroboros import capability_evidence as ce, loop
+    from tests._context_fit_fixtures import _plan, _projection
+
+    frame = replace(_plan(preferred="nano", window=80_000), nano_projection=_projection("nano"),
+                    output_reserve_tokens=8_192, view_kind="owner_turn",
+                    density_scope="tokenizer-v1:endpoint:synthetic")
+    now = datetime.now(timezone.utc)
+
+    def witness(raw, tokens, age):
+        return dict(prompt_chars=4 * raw, prompt_tokens=tokens, route_fp=frame.route_fp,
+                    basis=ce.MAIN_DENSITY_BASIS, view_kind=frame.view_kind,
+                    observed_at=(now - timedelta(seconds=age)).isoformat())
+
+    pairs = [witness(26_000, 16_900, 5)]
+    if case in ("send-crosses-step", "short-page"):
+        pairs = [witness(27_280, 17_732, 5)]
+    if case != "one-witness":
+        pairs.insert(0, witness(34_000, 42_500, 60))
+    monkeypatch.setattr(ce, "_DENSITY_MEMO", {})
+    monkeypatch.setattr(ce, "_read", lambda _root: {"token_density": {frame.density_scope: {"pairs": pairs}}})
+    tail = 0
+    if case == "cut-unsaved-low":
+        def no_store(*args, **kwargs):
+            raise OSError("disk full")
+
+        monkeypatch.setattr(artifacts, "store_actor_source_bytes", no_store)
+        tail = 30_000
+
+    text, page = _page("page", "a" * 48_000, where=tmp_path)
+    log = "\\" * 25_000 + "b" * 400_000 + "\\" * 25_000
+    if case == "short-page":
+        text, page = _page("page", "ok\n", where=tmp_path)
+        log = "\\" * 5_000 + "b" * 70_000 + "\\" * 5_000
+    rows = [page, _row("log", "run_command", log, args={"cmd": ["x"]})]
+    if case == "mixed":
+        rows += [_row("tiny", "run_command", "ok", args={"cmd": ["y"]}),
+                 _row("chosen", "run_command", "c" * 12_000,
+                      args={"cmd": ["z"], "view_head_chars": 1_500, "view_tail_chars": 500})]
+    trials, crossings = [], []
+
+    def fit(messages, schemas):
+        measurement = loop._measure_main_context_view(frame, messages, schemas, "nano", "", "round:1")
+
+        def price(pending=0):
+            if case not in ("send-crosses-step", "short-page"):
+                return tail, measurement["measurement_density"]
+            # The extra facts can change the comparable witness after the ordinary share has settled.
+            extra = {"role": "user", "content": "x" * 1_072}
+            sent = loop._measure_main_context_view(frame, [*messages, extra], schemas, "nano", "", "round:1")
+            if sent["measurement_density"] > measurement["measurement_density"]:
+                crossings.append(sent["raw_input_tokens"])
+            return sent["estimated_input_tokens"] - measurement["estimated_input_tokens"], sent["measurement_density"]
+
+        if case == "cut-unsaved-low":
+            measurement.update(target_input_tokens=20_000, target_total_tokens=None)
+        trials.append(messages)
+        return {**measurement, "send_tail": price}
+
+    prefix = 177_440 if case == "short-page" else 132_000
+    messages, trace = _deliver(_page_ctx(tmp_path, "final-price"), rows, fit,
+        [*frame.messages_for("nano"), {"role": "user", "content": "x" * prefix}])
+    receipt = trace["tool_result_delivery"][0]
+    by_id = {row["tool_call_id"]: row["content"] for row in messages if "tool_call_id" in row}
+    log_view = _view_json(by_id["log"])
+    empty = next(row["content"] for trial in trials for row in trial
+                 if row.get("tool_call_id") == "log" and RESULT_VIEW_MARKER in row["content"]
+                 and not _view_json(row["content"])["shown_ranges"]
+                 and _view_json(row["content"])["delivery"] == log_view["delivery"])
+    assert len(trials) == receipt["measurements"]
+    # Independently reprice the log, holding every other byte fixed at delivery.
+    sent = fit(messages, [])
+    beside = fit([{**row, "content": empty} if row.get("tool_call_id") == "log" else row for row in messages], [])
+    tail, rate = sent["send_tail"]()
+    cost = math.ceil(sent["raw_input_tokens"] * rate) - math.ceil(beside["raw_input_tokens"] * rate)
+    assert 0 < cost <= receipt["unsolicited_allowance_tokens"] == 10_000
+    assert receipt["unsolicited_body_tokens"] == cost
+    assert sent["estimated_input_tokens"] + 8_192 + tail <= 80_000
+    if case in ("one-witness", "two-witnesses"):
+        assert by_id["page"] == text and rate == (1.25 if case == "two-witnesses" else 1.0)
+    elif case in ("send-crosses-step", "short-page"):
+        assert by_id["page"] == text and crossings
+    elif case == "mixed":
+        assert by_id["page"] == text and by_id["tiny"] == "ok"
+        assert _view_json(by_id["chosen"])["shown_ranges"] == [[0, 1_500], [11_500, 12_000]]
+    else:
+        assert by_id["page"].startswith(PAGE_CUT_UNSAVED) and FULL_SOURCE_UNAVAILABLE in by_id["log"]
+        assert receipt["target_excess_tokens"] > 0
+
+
+@pytest.mark.parametrize("chosen", [False, True])
+def test_next_send_bounds_a_log_that_would_return_early(tmp_path, chosen):
+    text, page = _page("page", "ok\n", where=tmp_path)
+    rows = [page, _row("log", "run_command", "b" * 12_000, args={"cmd": ["x"]})]
+    if chosen:
+        rows.append(_row("chosen", "run_command", "c" * 7_000,
+                         args={"cmd": ["y"], "view_head_chars": 7_000, "view_tail_chars": 0}))
+    quotes = []
+
+    def fit(messages, schemas):
+        raw = sum(len(row["content"]) for row in messages)
+        before = math.ceil(raw * 0.65)
+
+        def price(pending=0):
+            quotes.append(raw)
+            rate = 1.25 if raw + 2_000 >= 50_000 else 0.65
+            return math.ceil((raw + 2_000) * rate) - before, rate
+
+        return dict(raw_input_tokens=raw, estimated_input_tokens=before, measurement_density=0.65,
+                    response_reserve_tokens=8_192, capacity_total_tokens=80_000, send_tail=price)
+
+    initial = [{"role": "user", "content": "x" * (32_000 if chosen else 39_000)}]
+    messages, trace = _deliver(_page_ctx(tmp_path, "early"), rows, fit, initial)
+    shown = {r["tool_call_id"]: r["content"] for r in messages if "tool_call_id" in r}
+    assert shown["page"] == text and (not chosen or shown["chosen"] == "c" * 7_000)
+    view = _view_json(shown["log"])
+    floor, _ = render_result_view("b" * 12_000, head_chars=0, tail_chars=0, tool_name="run_command",
+                                  source_ref=_source_ref(shown["log"]), facts=view["facts"], delivery=view["delivery"])
+    raw = sum(len(r["content"]) for r in messages)
+    assert raw in quotes and view["shown_ranges"]
+    rate = 1.25 if raw + 2_000 >= 50_000 else 0.65
+    marginal = math.ceil(raw * rate) - math.ceil((raw - len(shown["log"]) + len(floor)) * rate)
+    receipt = trace["tool_result_delivery"][0]
+    assert 0 < marginal <= receipt["unsolicited_allowance_tokens"] == 10_000
+    assert receipt["unsolicited_body_tokens"] == marginal
+
+
+@pytest.mark.parametrize("extra, grows, log", [
+    pytest.param(10_000, True, "b" * 15_000, id="spare-room"),
+    pytest.param(29_000, False, "b" * 15_000, id="growth-rejected"),
+    pytest.param(29_000, False, "ok", id="irreducible-log"),
+    pytest.param(29_000, False, None, id="page-only"),
+])
+def test_a_rejected_page_growth_shares_the_eighth_at_the_next_sends_rate(tmp_path, extra, grows, log):
+    """Only a successful growth exempts the file from the log's allowance. Both renderings cross the density step."""
+    text, page = _page("page", "a" * 11_000 + "MIDDLE" + "a" * 11_000)
+    batch = [page] if log is None else [page, _row("log", "run_command", log, args={"cmd": ["x"]})]
+    initial = [{"role": "user", "content": "x" * 10_000}]
+    whole_quotes = []
+
+    def density(raw):
+        return 0.65 if raw < 48_000 else 1.25
+
+    def fit(messages, schemas):
+        raw = sum(len(m["content"]) for m in messages)
+        before = math.ceil(raw * density(raw))
+
+        def price(pending):
+            rate = density(raw + extra)
+            wire = math.ceil((raw + extra) * rate)
+            if messages[1]["content"] == text:
+                whole_quotes.append(wire + 8_192)
+            return wire - before, rate
+
+        return dict(raw_input_tokens=raw, estimated_input_tokens=before, measurement_density=density(raw),
+                    send_tail=price, response_reserve_tokens=8_192, capacity_total_tokens=80_000)
+
+    rows, receipt = project_tool_result_batch(
+        batch, initial, [],
+        drive_root=tmp_path, task_id="mixed-growth", fit_candidate=fit, policy="measured_frame")
+    assert len(rows) == len(batch)
+    assert whole_quotes and (min(whole_quotes) <= 80_000) is grows
+    assert ("page_growth_tokens" in receipt) is grows and (rows[0]["result"] == text) is grows
+    assert ("MIDDLE" in rows[0]["result"]) is grows
+    raw = len(initial[0]["content"]) + sum(len(row["result"]) for row in rows)
+    rate = density(raw + extra)
+    assert math.ceil((raw + extra) * rate) + 8_192 <= 80_000
+    removed = 0
+    for i, (row, full) in enumerate(zip(rows, (text, log))):
+        if (i == 0 and grows) or (i == 1 and log == "ok"):
+            assert row["result"] == full
+            continue
+        view = row["result_source_view"]
+        assert view["shown_ranges"]
+        floor, _ = render_result_view(full, head_chars=0, tail_chars=0, tool_name=row["fn_name"], page=i == 0,
+                                      source_ref=row["result_source_ref"], facts=view["facts"], delivery=view["delivery"])
+        removed += len(row["result"]) - len(floor)
+    expected = math.ceil(raw * rate) - math.ceil((raw - removed) * rate)
+    assert 0 < expected == receipt["unsolicited_body_tokens"] <= receipt["unsolicited_allowance_tokens"] == 10_000
+
+
+@pytest.mark.parametrize("extra, log, chosen_chars", [
+    pytest.param(10_000, None, 10_000, id="pair-fits"),
+    pytest.param(29_000, None, 10_000, id="pair-overflows"),
+    pytest.param(10_000, "b" * 2_000, 10_000, id="triple-fits"),
+    pytest.param(29_000, "b" * 2_000, 10_000, id="triple-second-shortcut"),
+    pytest.param(29_000, "ok", 1_000, id="triple-first-shortcut"),
+])
+def test_rejected_whole_page_beside_a_chosen_form_keeps_the_send_price(tmp_path, extra, log, chosen_chars):
+    """The chosen form stays whole; both whole-return shortcuts must price the batch as sent."""
+    text, page = _page("page", "a" * 6_500 + "MIDDLE" + "a" * 6_500)
+    chosen = "c" * chosen_chars
+    command = _row("chosen", "run_command", chosen,
+                   args={"cmd": ["x"], "view_head_chars": len(chosen), "view_tail_chars": 0})
+    batch = [page, command]
+    if log is not None:
+        batch.append(_row("log", "run_command", log, args={"cmd": ["y"]}))
+    initial = [{"role": "user", "content": "x" * (24_000 - chosen_chars)}]
+    quotes = []
+
+    def rate(raw):
+        return 0.65 if raw < 48_000 else 1.25
+
+    def fit(messages, schemas):
+        raw = sum(len(m["content"]) for m in messages)
+        before = math.ceil(raw * rate(raw))
+
+        def price(pending):
+            after = math.ceil((raw + extra) * rate(raw + extra))
+            if messages[1]["content"] == text:
+                quotes.append(after + 8_192)
+            return after - before, rate(raw + extra)
+
+        return dict(raw_input_tokens=raw, estimated_input_tokens=before, measurement_density=rate(raw),
+                    send_tail=price, response_reserve_tokens=8_192, capacity_total_tokens=80_000)
+
+    rows, receipt = project_tool_result_batch(batch, initial, [], drive_root=tmp_path,
+        task_id="chosen-page", fit_candidate=fit, policy="measured_frame")
+    assert rows[1]["result"] == chosen and quotes
+    raw = len(initial[0]["content"]) + sum(len(row["result"]) for row in rows)
+    density = rate(raw + extra)
+    assert math.ceil((raw + extra) * density) + 8_192 <= 80_000
+    if extra == 10_000:
+        assert max(quotes) <= 80_000 and [row["result"] for row in rows] == [row["result"] for row in batch]
+        return
+    assert min(quotes) > 80_000 and "MIDDLE" not in rows[0]["result"]
+    assert rows[0]["result_source_view"]["shown_ranges"] and "page_growth_tokens" not in receipt
+    assert receipt["fit"]["send_tail_tokens"] == math.ceil((raw + extra) * density) - math.ceil(raw * rate(raw))
+    removed = 0
+    for row, original in zip(rows[::2], [text, log]):
+        if original == "ok":
+            assert row["result"] == original
+            continue
+        view, ref = row["result_source_view"], row["result_source_ref"]
+        assert artifacts.read_actor_source_bytes(tmp_path, "chosen-page", ref) == original.encode()
+        floor, _ = render_result_view(original, head_chars=0, tail_chars=0, tool_name=row["fn_name"],
+                                      page=row["fn_name"] == "read_file", source_ref=ref,
+                                      facts=view["facts"], delivery=view["delivery"])
+        removed += len(row["result"]) - len(floor)
+    charge = math.ceil(raw * density) - math.ceil((raw - removed) * density)
+    assert 0 < charge == receipt["unsolicited_body_tokens"] <= receipt["unsolicited_allowance_tokens"] == 10_000
+
+
+@pytest.mark.parametrize("chosen_chars, log", [(10_000, "a\r\nb"), (20_000, "a\r\nb"), (20_000, None)])
+@pytest.mark.parametrize("extra", [10_000, 29_000])
+def test_the_next_send_is_priced_even_when_only_the_chosen_body_has_width(tmp_path, chosen_chars, log, extra):
+    text, page = _page("page", "ok")
+    chosen = "c" * chosen_chars
+    batch = [page, _row("chosen", "run_command", chosen,
+                       args={"cmd": ["x"], "view_head_chars": chosen_chars, "view_tail_chars": 0})]
+    if log is not None:
+        batch.append(_row("log", "run_command", log, args={"cmd": ["y"]}))
+    initial = [{"role": "user", "content": "x" * (39_004 - chosen_chars - len(log or ""))}]
+    quotes = []
+
+    def fit(messages, schemas):
+        raw = sum(len(m["content"]) for m in messages)
+        before = math.ceil(0.65 * raw)
+
+        def price(pending):
+            after = math.ceil((raw + extra) * 1.25)
+            quotes.append((pending, after + 8_192))
+            return after - before, 1.25
+
+        return dict(raw_input_tokens=raw, estimated_input_tokens=before, measurement_density=0.65,
+                    send_tail=price, response_reserve_tokens=8_192, capacity_total_tokens=80_000)
+
+    rows, receipt = project_tool_result_batch(batch, initial, [], drive_root=tmp_path,
+        task_id="minimum-page", fit_candidate=fit, policy="measured_frame")
+    assert [row["result"] for row in rows] == [text, chosen] + ([] if log is None else [log])
+    total = math.ceil((39_004 + len(text) + extra) * 1.25) + 8_192
+    assert (len(batch), total) in quotes
+    if total > 80_000:
+        assert receipt["status"] == "minimum_view_unfit" and receipt["recovery_required"]
+    else:
+        assert receipt["status"] == "complete" and not receipt.get("recovery_required")
+
+
+@pytest.mark.parametrize("ordinary", ["a", "\\"], ids=["flat", "escaped"])
+def test_a_page_the_window_cuts_beside_dense_output_takes_the_room_it_leaves(tmp_path, ordinary):
+    """A page longer than the window grows at its own measured cost, not at the batch's mixed rate, so beside a
+    denser log the batch ends within one percent of the window rather than thousands of tokens short of it."""
+    page = _page("page", _scene(lines=2_000), where=tmp_path)[1]
+    calls = []
+    messages, trace = _deliver(_page_ctx(tmp_path, f"room-{ord(ordinary)}"),
+                               [page, _row("log", "run_command", ordinary * 400_000, args={"cmd": ["x"]})],
+                               measured_fit(window=14_000, reserve=1_000, calls=calls, tail=0))
+    receipt, by_id = trace["tool_result_delivery"][0], {m.get("tool_call_id"): m["content"] for m in messages}
+    sent = measured_fit(window=14_000, reserve=1_000)(messages, [])["estimated_input_tokens"] + 1_000
+    assert 14_000 - 140 < sent <= 14_000 and receipt["page_growth_tokens"] > 0
+    assert receipt["status"] == "projected" and len(calls) == receipt["measurements"]
+    assert by_id["page"].startswith(PAGE_CUT_NOTICE)
+    rows_by_id = {row["tool_call_id"]: row for row in trace["tool_calls"]}
+    assert rows_by_id["page"]["result_source_view"]["delivery"]["limiters"] == ["physical_pressure"]
+    assert "unsolicited_share" in rows_by_id["log"]["result_source_view"]["delivery"]["limiters"]
+
+
+@pytest.mark.parametrize("price", [None, lambda pending: None], ids=["no-price", "unpriced-send"])
+def test_a_page_whose_next_send_is_not_priced_keeps_the_unasked_share(tmp_path, price):
+    """Where the caller prices none of the rows its next send adds (Live, waits, a GigaChat route) or cannot price
+    them this time, an unasked page keeps the eighth as before, though the window would hold it whole."""
+    content = _scene()
+
+    def rows():
+        return [_page("page", content, where=tmp_path)[1]]
+
+    plain = measured_fit(window=_window_for(tmp_path, rows, 2_000, 100), reserve=2_000)
+
+    def fit(messages, schemas):
+        return {**plain(messages, schemas), **({"send_tail": price} if price else {})}
+
+    messages, trace = _deliver(_page_ctx(tmp_path, "unpriced"), rows(), fit)
+    assert messages[0]["content"].startswith(PAGE_CUT_NOTICE)
+    assert "page_growth_tokens" not in trace["tool_result_delivery"][0]
+    assert trace["tool_calls"][0]["result_source_view"]["delivery"]["limiters"] == ["unsolicited_share"]
+
+
+@pytest.mark.parametrize("saved,with_tiny", [(True, False), (True, True), (False, True)],
+                         ids=["single", "batch", "unsaved"])
+def test_unpriced_page_receipt_counts_its_ordinary_body(tmp_path, monkeypatch, saved, with_tiny):
+    """A tiny neighbor has zero removable cost. That is not the cost of the batch if the page never grew."""
+    if not saved:
+        def no_store(*_args, **_kwargs):
+            raise OSError("disk full")
+
+        monkeypatch.setattr(artifacts, "store_actor_source_bytes", no_store)
+    text, page = _page("page", _scene(), where=tmp_path)
+    rows = [page]
+    if with_tiny:
+        rows.append(_row("tiny", "run_command", "ok", args={"cmd": ["x"]}))
+    plain = measured_fit(window=14_000, reserve=1_000)
+
+    def measure(messages, schemas):
+        fit = plain(messages, schemas)
+        raw = fit["raw_input_tokens"]
+        rate = 1.0 if raw < 800 else 1.25
+        return {**fit, "measurement_density": rate, "estimated_input_tokens": math.ceil(raw * rate),
+                "send_tail": lambda pending: None}
+
+    messages, trace = _deliver(_page_ctx(tmp_path, "unpriced-receipt"), rows, measure)
+    receipt, page_trace = trace["tool_result_delivery"][0], trace["tool_calls"][0]
+    view = _view_json(messages[0]["content"])
+    assert view["shown_ranges"] and view["delivery"]["limiters"] == ["unsolicited_share"]
+    assert page_trace["result_source_status"] == ("ready" if saved else "source_unavailable")
+    assert [row["content"] for row in messages[1:]] == (["ok"] if with_tiny else [])
+    assert receipt["status"] == "projected" and "page_growth_tokens" not in receipt
+    floor, _ = render_result_view(text, head_chars=0, tail_chars=0, tool_name="read_file",
+                                  source_ref=page_trace.get("result_source_ref"), facts=view["facts"],
+                                  delivery=view["delivery"], page=True)
+    baseline = measure([{**messages[0], "content": floor}, *messages[1:]], [])
+    sent = measure(messages, [])
+    assert baseline["measurement_density"] == 1.0 and sent["measurement_density"] == 1.25
+    expected = sent["estimated_input_tokens"] - math.ceil(baseline["raw_input_tokens"] * 1.25)
+    assert receipt["unsolicited_body_tokens"] == expected
+    assert 0 < expected <= receipt["unsolicited_allowance_tokens"]
+
+
+@pytest.mark.parametrize("prefix", [28_000, 44_000], ids=["second-address", "window"])
+def test_failed_page_storage_rechecks_the_batch_without_trial_addresses(tmp_path, monkeypatch, prefix):
+    """A shorter failure notice picks a denser witness. A whole neighbor can now need its own saved copy."""
+    _, first = _page("a", "a" * 30_000)
+    original, neighbor = _page("b", "b" * 2_500)
+    batch = [first, neighbor] if prefix == 28_000 else [first]
+    store = artifacts.store_actor_source_bytes
+
+    def refuse_first(*args, **kwargs):
+        if kwargs["source_id"] == "a":
+            raise OSError("cannot store this page")
+        return store(*args, **kwargs)
+
+    def fit(messages, schemas):
+        raw = prefix + sum(len(m["content"]) for m in messages)
+        rate = 1.5 if prefix + 2_000 < raw < threshold else 1.0
+        return dict(raw_input_tokens=raw, estimated_input_tokens=math.ceil(raw * rate), measurement_density=rate,
+                    send_tail=lambda pending: None, response_reserve_tokens=8_192, capacity_total_tokens=80_000, accepted=True)
+
+    def project(task):
+        return project_tool_result_batch(batch, [], [], drive_root=tmp_path, task_id=task,
+                                         fit_candidate=fit, policy="measured_frame")
+
+    threshold = 0
+    clean, control = project("clean")
+    threshold = control["fit"]["raw_input_tokens"] - 128
+    assert len(batch) == 1 or clean[1]["result"] == original
+    monkeypatch.setattr(artifacts, "store_actor_source_bytes", refuse_first)
+    rows, receipt = project("rollback")
+    assert rows[0]["result"].startswith(PAGE_CUT_UNSAVED) and "page_growth_tokens" not in receipt
+    assert receipt["status"] == "projected" and 0 < receipt["unsolicited_body_tokens"] <= 10_000
+    price = fit([{"content": row["result"]} for row in rows], [])
+    assert price["estimated_input_tokens"] == receipt["fit"]["estimated_input_tokens"] <= 80_000 - 8_192
+    if len(rows) == 2:
+        assert rows[1]["result_source_status"] == "ready"
+        ref = _source_ref(rows[1]["result"])
+        assert artifacts.read_actor_source_bytes(tmp_path, "rollback", ref, retained=False) == original.encode()
+
+
+@pytest.mark.parametrize("opened", ["task_drive", "artifact_store", "runtime_data", "own_artifacts"])
+def test_a_page_a_host_reader_may_credit_keeps_the_unasked_share(tmp_path, opened):
+    """A read the host may credit as seen before any send keeps the eighth: a staged delegated answer is read through
+    a host store, and a held or woken exact source (``delegate_output.credit_exact_source``) lies in this task's own
+    artifact folder, whatever root opened it."""
+    task, content = "host-store", _scene()
+    own = artifacts.task_artifact_dir_path(tmp_path, task) / "source_handles" / "tool_results" / "held.txt"
+    root, target = ("active_workspace", own) if opened == "own_artifacts" else (opened, None)
+
+    def rows():
+        return [_page("page", content, where=tmp_path, opened=root, target=target)[1]]
+
+    window = _window_for(tmp_path, rows, 2_000, 100)
+    messages, trace = _deliver(_page_ctx(tmp_path, task), rows(), measured_fit(window=window, reserve=2_000, tail=0))
+    assert messages[0]["content"].startswith(_page("page", content)[0].splitlines()[0])
+    assert _view_json(messages[0]["content"])["read_omitted"]["tool"] == "read_file"
+    assert trace["tool_calls"][0]["result_source_view"]["delivery"]["limiters"] == ["unsolicited_share"]
+
+
+def test_a_cut_page_names_no_read_its_actor_cannot_make(tmp_path):
+    """A Presence actor whose ceiling reads the workspace but not the retained copies is told the copy exists and is
+    handed no call it cannot make (``source_reader``); the page still takes the window, and says it is cut."""
+    from tests._tool_result_delivery_shared import read_ceiling
+
+    content, reserve = _scene(), 2_000
+    text = _page("page", content)[0]
+    window = _window_for(tmp_path, lambda: [_page("page", content, where=tmp_path)[1]], reserve, -(len(text) // 16))
+    ctx = _page_ctx(tmp_path, "ceiling")
+    ctx.task_contract = {"capability_ceiling": read_ceiling(roots=("active_workspace",))}
+    messages, trace = _deliver(ctx, [_page("page", content, where=tmp_path)[1]],
+                               measured_fit(window=window, reserve=reserve, tail=0))
+    delivered = messages[0]["content"]
+    assert delivered.startswith(PAGE_CUT_NOTICE + ".]\n") and "no read of this copy" in delivered
+    assert "read_omitted" not in _view_json(delivered) and "read" not in _source_ref(delivered)
+    assert trace["tool_calls"][0]["result_source_view"]["delivery"]["limiters"] == ["physical_pressure"]
+
+
+@pytest.mark.parametrize("bindings,omitted_ok,start_ok", [
+    ({}, True, True), ({"max_chars": 190}, False, True), ({"start_line": 2}, False, False),
+    ({"root": "task_drive"}, False, False), (None, True, False),
+    ({"end_line": 1}, False, True), ({"end_char": 5}, False, False),
+    ({"end_line": len(_page("page", _scene())[0].splitlines())}, True, True),
+], ids=["granted", "bound-short-page", "bound-later-line", "bound-other-root", "bound-omission",
+        "end-line-conflict", "end-char", "end-line-fit"])
+def test_a_cut_page_under_a_ceiling_names_each_read_its_dispatch_makes(tmp_path, bindings, omitted_ok, start_ok):
+    """A ceiling can permit a read from the start and not the omitted span, or the reverse."""
+    from ouroboros.tools.registry_core import _presence_bound_args
+    from tests._tool_result_delivery_shared import read_ceiling
+
+    content, reserve = _scene(), 2_000
+    text = _page("page", content)[0]
+    window = _window_for(tmp_path, lambda: [_page("page", content, where=tmp_path)[1]], reserve, -(len(text) // 16))
+    if bindings is None:
+        initial, _ = _deliver(_page_ctx(tmp_path, "initial"), [_page("page", content, where=tmp_path)[1]],
+                              measured_fit(window=window, reserve=reserve, tail=0))
+        bindings = {"start_char": _view_json(initial[0]["content"])["omitted_ranges"][0][0]}
+    ctx = _page_ctx(tmp_path, "bound")
+    ctx.task_contract = {"capability_ceiling": read_ceiling(bindings=bindings.items(),
+                                                           roots=("artifact_store", "task_drive"))}
+    messages, trace = _deliver(ctx, [_page("page", content, where=tmp_path)[1]],
+                               measured_fit(window=window, reserve=reserve, tail=0))
+    delivered, view = messages[0]["content"], _view_json(messages[0]["content"])
+    assert trace["tool_calls"][0]["result_source_view"]["delivery"]["limiters"] == ["physical_pressure"]
+    assert trace["tool_result_delivery"][0]["recovery_required"] is False and "B-214" not in delivered
+    source = _source_ref(delivered)
+    assert ("read_omitted" in view) is omitted_ok and ("read" in source) is start_ok
+    assert ("no read of this copy" in delivered) is (not omitted_ok and not start_ok)
+    assert ("read_omitted" in delivered.splitlines()[0]) is omitted_ok
+    if omitted_ok:
+        args = dict(view["read_omitted"])
+        assert args.pop("tool") == "read_file"
+        effective, refusal = _presence_bound_args(ctx, "read_file", dict(args))
+        assert not {"end_line", "end_char"} & args.keys()
+        assert not refusal and effective == {**args, **bindings} and "B-214" in _read_file(ctx, **effective)
+        (start, end), = view["omitted_ranges"]
+        assert ctx.last_read_view["source_start_char"] == start and ctx.last_read_view["source_end_char"] == end
+    if start_ok:
+        args = source["read"]["arguments"]
+        effective, refusal = _presence_bound_args(ctx, "read_file", dict(args))
+        assert not {"end_line", "end_char"} & args.keys()
+        assert not refusal and effective == {**args, **bindings}
+        read = _read_file(ctx, **effective)
+        assert "TOOL_ARG_ERROR" not in read
+        if bindings.get("end_line") == 1:  # only the original header, not the first line of the file
+            assert ctx.last_read_view["source_end_char"] == len(text.splitlines(keepends=True)[0])
+        else:
+            assert "value_001" in read
+        assert ctx.last_read_view["source_start_char"] == 0
+        if "max_chars" in bindings:
+            assert ctx.last_read_view["source_end_char"] == bindings["max_chars"]
+
+
+def test_a_page_whole_on_its_saved_copy_keeps_no_cut_of_its_stand_in(tmp_path, monkeypatch):
+    """A page measured as a cut on its stand-in address that renders whole on its saved copy (here forced: the
+    anti-growth floor) is published whole with none of that cut's partial flag, source or view, and the batch is
+    priced as delivered. The initial whole measurement can be reused; the last trial may be a different view."""
+    from ouroboros import loop_tool_execution, tool_result_delivery as delivery
+
+    kept = {}
+
+    def observe(*args, **kwargs):
+        rows, receipt = project_tool_result_batch(*args, **kwargs)
+        kept.update(receipt["fit"])
+        return rows, receipt
+
+    monkeypatch.setattr(loop_tool_execution, "project_tool_result_batch", observe)
+
+    real = delivery.render_result_view
+
+    def floor_on_saved(text, **kwargs):
+        ref = kwargs.get("source_ref") or {}
+        if ref and (artifacts.task_artifact_dir_path(tmp_path, "floor") / ref["path"]).is_file():
+            return text, None
+        return real(text, **kwargs)
+
+    content, reserve = _scene(), 2_000
+    text = _page("page", content)[0]
+    window = _window_for(tmp_path, lambda: [_page("page", content, where=tmp_path)[1]], reserve, -(len(text) // 16))
+    monkeypatch.setattr(delivery, "render_result_view", floor_on_saved)
+    calls = []
+    messages, trace = _deliver(_page_ctx(tmp_path, "floor"), [_page("page", content, where=tmp_path)[1]],
+                               measured_fit(window=window, reserve=reserve, calls=calls, tail=0))
+    row, receipt = trace["tool_calls"][0], trace["tool_result_delivery"][0]
+    assert messages[0]["content"] == text and receipt["partial"] == []
+    assert not {"result_partial", "result_source_ref", "result_source_status", "result_source_view"} & row.keys()
+    assert len(calls) == receipt["measurements"] and receipt["recovery_required"] is True
+    assert kept["estimated_input_tokens"] == measured_fit(window=window)(messages, [])["estimated_input_tokens"]
+
+
+def test_page_growth_keeps_only_a_measured_fit_priced_on_the_candidate_kept():
+    """``_grow_pages`` on a route whose density is 1.2 below 10,000 raw tokens and 1.0 above. Growth aims from the
+    settled batch at the denser rate, so its first aim fits; the plain token difference (6,400 for 32,000 chars)
+    would have aimed into the dense step at 11,865 tokens. The kept candidate is a measured one, with the rows of
+    the next send priced on it. Without that price, or without room, the settled batch stays."""
+    from ouroboros.tool_result_delivery import _grow_pages
+
+    tried = []
+
+    def measure(chars, price=True):
+        raw = 6_000 + chars // 4
+        density = 1.2 if raw < 10_000 else 1.0
+        return {"estimated_input_tokens": math.ceil(raw * density), "raw_input_tokens": raw,
+                "measurement_density": density, "send_tail": (lambda: (50 + chars // 1_000, density)) if price else (lambda: None)}
+
+    def attempt(price):
+        def at(chars):
+            tried.append(chars[0])
+            return measure(chars[0], price), chars[0] - 8_000
+        return at
+
+    chars, kept = _grow_pages({0: (8_000, 40_000)}, measure(8_000), 11_200, attempt(True))
+    assert tried == [40_000, 13_033] and chars == {0: 13_033}
+    assert kept["estimated_input_tokens"] == 11_110 and kept["send_tail_tokens"] == 63  # 11,173 <= 11,200
+    tried.clear()
+    assert _grow_pages({0: (8_000, 40_000)}, measure(8_000), 11_200, attempt(False)) is None and tried == [40_000]
+    assert _grow_pages({0: (8_000, 40_000)}, measure(8_000), 9_640, attempt(True)) is None  # no room past the rows
+
+
+@pytest.mark.parametrize("provider,own_send,priced", [
+    ("openai", True, True), ("gigachat", True, False), ("openai", False, False)], ids=["main", "gigachat", "no-send"])
+def test_only_mains_own_batch_on_a_counted_route_prices_its_next_send(monkeypatch, provider, own_send, priced):
+    """Only Main's own batch prices the rows its next send adds, and not on GigaChat, whose adapter re-encodes each
+    function result past this count. A send that cannot be measured is unpriced (None), never free: no page grows
+    past its share then, and the batch is delivered all the same."""
+    from ouroboros import loop
+
+    monkeypatch.setattr(loop, "_measure_main_context_view", lambda *_a, **_k: {"estimated_input_tokens": 10})
+    ctx = SimpleNamespace(context_fit_plan=SimpleNamespace(provider=provider))
+    fit = loop._measure_tool_result_batch(ctx, [], [], round_id="r", next_send=SimpleNamespace() if own_send else None)
+    assert callable(fit.get("send_tail")) is priced
+    if priced:  # this bare round cannot be measured: unknown, not zero
+        assert fit["send_tail"]() is None
+    assert loop._next_send_tail(SimpleNamespace(tools=SimpleNamespace(_ctx=SimpleNamespace())), [], 10) is None

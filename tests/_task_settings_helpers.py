@@ -9,6 +9,7 @@ from tests._socket_seal import block_network_except_socketpair
 @pytest.fixture(autouse=True)
 def isolated_runtime(tmp_path, monkeypatch):
     # Env alone does not rebind already imported supervisor writers.
+    from ouroboros.settings_integrity import PROJECTED_PROPOSALS_ENV, PROJECTED_SETTINGS_ENV
     from supervisor import git_ops, queue, state, workers
 
     root = tmp_path / "app"
@@ -19,15 +20,19 @@ def isolated_runtime(tmp_path, monkeypatch):
                         ("REPO_DIR", repo), ("SETTINGS_PATH", data / "settings.json"),
                         ("HOME", root / "home")):
         monkeypatch.setattr(config, name, value)
-    for key in set(config.SETTINGS_DEFAULTS) | set(config.RETIRED_COMMA_LIST_SETTING_KEYS):
+    for key in set(config.SETTINGS_DEFAULTS) | set(config.RETIRED_SETTING_KEYS) | set(config.RETIRED_COMMA_LIST_SETTING_KEYS):
         monkeypatch.delenv(key, raising=False)
-    monkeypatch.delenv(config.SETTINGS_INTEGRITY_ENV, raising=False)
+    # The new install inherits neither the values nor the projection records describing them.
+    for key in (config.SETTINGS_INTEGRITY_ENV, PROJECTED_SETTINGS_ENV, PROJECTED_PROPOSALS_ENV):
+        monkeypatch.delenv(key, raising=False)
     monkeypatch.delenv("OUROBOROS_MODEL_FALLBACK", raising=False)
     monkeypatch.setenv("OUROBOROS_APP_ROOT", str(root))
     monkeypatch.setenv("OUROBOROS_DATA_DIR", str(data))
     monkeypatch.setenv("OUROBOROS_SETTINGS_PATH", str(config.SETTINGS_PATH))
     monkeypatch.setenv("OUROBOROS_REPO_DIR", str(repo))
-    state.init(data, 200.0)
+    state.init(data)  # the global limit resolves to the product default: no saved TOTAL_BUDGET, none in the env
+    # Each test admits work to its own queue. Restoring references cannot undo appends to a shared list.
+    queue.init_queue_refs([], {}, {"value": 0})
     queue.init(data)
     for module in (git_ops, workers):
         monkeypatch.setattr(module, "DRIVE_ROOT", data)

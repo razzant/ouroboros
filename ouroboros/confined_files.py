@@ -56,8 +56,8 @@ DIR_FLAGS = (os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLL
              | getattr(os, "O_CLOEXEC", 0))
 FILE_FLAGS = (os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
               | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOCTTY", 0))
-# A root held only to stat and open its entries needs search permission alone, as a path walk does (``--x``):
-# ``O_SEARCH`` (macOS, BSD) or Linux's ``O_PATH``; 0 where neither exists, and the root opens as ``DIR_FLAGS``.
+# A directory held only to stat and open its entries needs search permission alone (``--x``):
+# ``O_SEARCH`` (macOS, BSD) or Linux's ``O_PATH``; 0 where neither exists (use ``DIR_FLAGS`` there).
 _SEARCH = getattr(os, "O_SEARCH", 0) or getattr(os, "O_PATH", 0)
 SEARCH_DIR_FLAGS = _SEARCH and _SEARCH | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
 # A confined open exists on this platform: the POSIX descent or the Windows handle proof.
@@ -156,8 +156,8 @@ class ConfinedDirectory:
     """Held directory, descended only by plain names. The root is host-owned and may
     be a configured junction; descendants never follow links. No path is reopened.
     A child must be closed before its parent (use ExitStack for a multi-part walk).
-    ``search_only`` holds the root for ``open``/``open_for_read``/``child`` alone, never a listing: POSIX by a
-    search descriptor, Windows by a handle without ``FILE_LIST_DIRECTORY`` (``_Win32Files.open_root``).
+    ``search_only`` holds a directory for metadata and relative opens, not for a listing: POSIX by a search
+    descriptor where available, Windows by a handle without ``FILE_LIST_DIRECTORY``.
     """
 
     def __init__(self, root: Any = None, *, search_only: bool = False, _parent: Any = None, _name: str = "") -> None:
@@ -166,12 +166,13 @@ class ConfinedDirectory:
         if _parent is not None and not native_name(_name):
             raise OSError(errno.EINVAL, "not a plain directory component")
         if self.api:
-            handle = (self.api.open_relative(_parent.handle, _name, directory=True) if _parent is not None
-                      else self.api.open_root(str(root), search_only=search_only))
+            handle = (self.api.open_root(str(root), search_only=search_only) if _parent is None else
+                      self.api.open_relative(_parent.handle, _name, directory=True, metadata=search_only))
         elif POSIX_CONFINED:
-            # Only the configured root may follow a link, never a descendant.
-            handle = (os.open(_name, DIR_FLAGS, dir_fd=_parent.handle) if _parent is not None else
-                      os.open(root, (search_only and SEARCH_DIR_FLAGS) or DIR_FLAGS & ~os.O_NOFOLLOW))
+            # The directory type is required even with O_PATH; only the configured root may follow a link.
+            flags = (search_only and SEARCH_DIR_FLAGS) or DIR_FLAGS
+            handle = (os.open(_name, flags | os.O_NOFOLLOW, dir_fd=_parent.handle) if _parent is not None else
+                      os.open(root, flags & ~os.O_NOFOLLOW))
         else:
             raise OSError(errno.ENOTSUP, "confined directory reads unavailable")
         self.handle = handle
@@ -184,8 +185,8 @@ class ConfinedDirectory:
             handle, self.handle = self.handle, None
             self.api.close(handle) if self.api else os.close(handle)
 
-    def child(self, name: str) -> "ConfinedDirectory":
-        return ConfinedDirectory(_parent=self, _name=name)
+    def child(self, name: str, *, search_only: bool = False) -> "ConfinedDirectory":
+        return ConfinedDirectory(search_only=search_only, _parent=self, _name=name)
 
     def revision(self) -> tuple:
         """Held directory identity/mtime for read caches; never stat its pathname again."""
@@ -311,14 +312,19 @@ class ConfinedDirectory:
             verify(os.stat(name, dir_fd=self.handle, follow_symlinks=False))
             os.rename(name, slot, src_dir_fd=self.handle, dst_dir_fd=target.handle)
 
-    def entries(self, *, include_links: bool = False) -> list[tuple[str, bool]]:
+    def entries(self, *, include_links: bool = False, limit: int | None = None) -> list[tuple[str, bool]]:
         """Directories and regular files with directory hints; opens recheck kind. Links,
         FIFOs, sockets and devices are no walk's material. Metadata can observe them all."""
+        from itertools import islice
+
+        if limit == 0:
+            return []
         if self.api:
-            return self.api.entries(self.handle, include_links=include_links)
+            return self.api.entries(self.handle, include_links=include_links, **({"limit": limit} if limit is not None else {}))
         with os.scandir(self.handle) as entries:
-            return [(entry.name, entry.is_dir(follow_symlinks=False)) for entry in entries
-                    if include_links or entry.is_dir(follow_symlinks=False) or entry.is_file(follow_symlinks=False)]
+            rows = ((entry.name, entry.is_dir(follow_symlinks=False)) for entry in entries
+                    if include_links or entry.is_dir(follow_symlinks=False) or entry.is_file(follow_symlinks=False))
+            return list(rows if limit is None else islice(rows, limit))
 
 
 def real_directory(path: Any) -> bool:
@@ -333,12 +339,17 @@ def real_directory(path: Any) -> bool:
 
 
 @contextlib.contextmanager
-def confined_directory(root: Any, parts: Any = ()):
-    """Hold the root and every directory component until the caller finishes."""
+def confined_directory(root: Any, parts: Any = (), *, search_ancestors: bool = False, search_only: bool = False):
+    """Hold every component; opt in to search handles for ancestors or the entire walk."""
+    if search_ancestors:
+        parts = tuple(parts)
     with contextlib.ExitStack() as held:
-        directory = held.enter_context(ConfinedDirectory(root))
-        for name in parts:
-            directory = held.enter_context(directory.child(name))
+        search_root = search_only or (search_ancestors and bool(parts))
+        directory = held.enter_context(ConfinedDirectory(root, search_only=search_root))
+        for depth, name in enumerate(parts, 1):
+            search_child = search_only or (search_ancestors and depth < len(parts))
+            child = directory.child(name, search_only=True) if search_child else directory.child(name)
+            directory = held.enter_context(child)
         yield directory
 
 
@@ -635,7 +646,7 @@ class _Win32Files:
         return (info.volume, (info.index_high << 32) | info.index_low,
                 ((info.times[5] << 32) | info.times[4]) * 100)
 
-    def entries(self, handle: int, *, include_links: bool = False) -> list[tuple[str, bool]]:
+    def entries(self, handle: int, *, include_links: bool = False, limit: int | None = None) -> list[tuple[str, bool]]:
         """FileDirectoryInformation through the held handle; never FindFirstFile(path)."""
         import struct
 
@@ -661,8 +672,11 @@ class _Win32Files:
                 if length % 2 or offset + 64 + length > len(raw):
                     raise OSError("invalid directory name extent")
                 name = raw[offset + 64:offset + 64 + length].decode("utf-16-le", "surrogatepass")
-                if native_name(name) and (include_links or not attributes & self.ATTRIBUTE_REPARSE_POINT):
-                    result.append((name, bool(attributes & self.ATTRIBUTE_DIRECTORY)))
+                reparse = bool(attributes & self.ATTRIBUTE_REPARSE_POINT)
+                if native_name(name) and (include_links or not reparse):
+                    result.append((name, not reparse and bool(attributes & self.ATTRIBUTE_DIRECTORY)))
+                    if limit is not None and len(result) >= limit:
+                        return result
                 if not following:
                     break
                 if following < 64 + length or offset + following >= len(raw):

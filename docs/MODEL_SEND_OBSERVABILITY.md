@@ -14,7 +14,7 @@ From a **separate matching source checkout** without an adoption pointer, run `p
 
 If the selected body exceeds the 16 MiB default, or its sealed record (manifest) 2 MiB, the reader reports that size (the body also its redacted reference, the path relative to DATA) without printing a partial body. `--attempt ID --max-bytes N` only raises bounds: the request's to N, the record's too above 2 MiB. `over_limit` names the one N that admits both; `manifest_over_limit` can name only the record's size, so that run opens the record and learns the request's, and a request larger than the record then names its own N. Integrity verification still comes before output. A recorded candidate can have been released without dispatch. The reader never replaces a missing selection with a subsequent attempt and never reads the raw blob. A file trace names the captured `prompts/SYSTEM.md` SHA-256 when the leading system message still carries its exact normalized text. When the same prepared text carries the captured `BIBLE.md` at its governance boundary, its digest and location are recorded too. Witnesses travel beside physical context and are not ledger fields: only the manifest keeps validated `file_trace` rows. New rows give character ranges in the prepared text before redaction; older rows need not give a range. Unsupported layouts (including native top-level `system`), unmatched content and missing witnesses leave a gap; an unopened seal reports `not_read`. Digests describe the files at capture, not today's files. There are no offsets in the redacted JSON and no provider input receipt.
 
-An attempt without a ledger-bound capture reference reports `not_linked` (trace `not_read`), even if failed preparation left a manifest on disk; a usage-reported row (a live conversation's), `receipt_only` (trace `not_recorded`). Inspection declines an export-marked usage store without completing its handoff. SQLite may use its ordinary sidecars and locks. A packed body is read from its task's own pack first; the shared evidence index is only read, never rebuilt (the packing pass rebuilds it). A read that must consult it and finds it missing or damaged leaves `observability/packs/.index.sqlite.damaged` for that pass, and a place that cannot be learned now is `evidence_unavailable`, never a loss. None of this changes the recorded request or accounting rows. Diagnostics and the redacted body may still contain private text or paths.
+An attempt without a ledger-bound capture reference reports `not_linked` (trace `not_read`), even if failed preparation left a manifest on disk; a usage-reported row (a live conversation's), `receipt_only` (trace `not_recorded`). Inspection declines an export-marked usage store without completing its handoff. SQLite may use its ordinary sidecars and locks. The [evidence reader](PERSISTENCE.md#shared-idioms-the-vocabulary-the-rows-use) tries call containers first and leaves index repair to maintenance. `evidence_unavailable` means placement cannot be established now. Inspection leaves the recorded request and accounting rows unchanged. Diagnostics and the redacted body may still contain private text or paths.
 
 The optional bundled **Beautiful Context** skill (off by default; enable in Extensions → Browse) opens a locally selected report in an isolated widget frame on Widgets, not from a server archive route. On a supported Windows WebView2 shell, Dashboard › Logs also offers **Open recent requests**: a separate offline window finds attempts in the bounded recent Main or Project dialogue and usage indexes, then reads the selected sealed copy. The opener gets only status. There is no background indexer, raw-body selector, HTTP route or file export on that path. To open a report in a browser, generate one with the retained reader in a separate source checkout containing it, from a private local shell:
 
@@ -79,7 +79,7 @@ response-assembly truth is covered transitively by the next round's
 |---|---|---|
 | Canonical digest of the exact send copy (`canonical_json_v1`: sort_keys, compact separators, `ensure_ascii=False`, `allow_nan=False`, `default=str`) | `llm_attempt._attempt_request` / `_canonical_candidate_bytes` | The canonical form and its versioned basis (`candidate_measurement_kind`) |
 | Pre-dispatch identity re-check: digests re-derived from the closed-over candidate and compared with the reservation's expected identity; drift refuses dispatch (`PhysicalAttemptPreparationFailed: physical candidate changed before dispatch`) | `llm_attempt._candidate_before_dispatch` | Exact raw/context comparison without rebuilding token, clock or image observations; Claudexor uploads the validated canonical bytes with their measured hash and length |
-| Durable candidate manifest + redacted CAS blob, written before dispatch, with two labelled digest domains (`canonical_json_v1_pre_redaction` facts vs `observability_json_v1_post_default_redaction_cas` blob); the blob is a request view stored once — its messages and tool schemas are parts, its skeleton placement is spliced back into the exact whole on read (`shared_values`, PERSISTENCE observability row), so the CAS digest and size are the whole's | `observability.persist_physical_candidate` / `persist_call` | The sealed record carrier |
+| Durable candidate manifest + redacted CAS blob, written before dispatch, with two labelled digest domains (`canonical_json_v1_pre_redaction` facts vs `observability_json_v1_post_default_redaction_cas` blob); the request view deduplicates message and tool-schema parts; readers splice them into its skeleton to recover the exact whole whose digest and size the CAS names (`shared_values`, PERSISTENCE) | `observability.persist_physical_candidate` / `persist_call` | The sealed record carrier |
 | Attempt lifecycle `reserved → dispatched → settled|unresolved` / `reserved → released`, short-lock append + sequence replay | `usage_accounting` | The join target for the reverse direction |
 | Anthropic native custody projection (opaque provider-native content replaced before persistence; disclosed as `anthropic_native_custody_projected`) | `anthropic_native_custody.physical_custody_projection` | Prototype of a typed exclusion |
 | Secret redaction with per-hit `RedactionRecord`s, worked out once per part of a request view and reused by the task's other records (`redaction.part_fact`) | `redaction._redact_text` + rules | Prototype of a typed exclusion |
@@ -171,21 +171,28 @@ book-file identities. A carrier digest binds a block to one supported placement;
 changed or ambiguous carriers keep their selected groups but no physical range.
 A send laid out for explicit cache marks records the sent blocks holding each
 canonical one (`system_parts`); a block is looked for only there, and one sent in
-two parts gets two ranges (`prepared_text`, `continued_text`).
+two parts gets two ranges (`prepared_text`, `continued_text`). A send that keeps
+each stable block as a leading system item and cuts resident memory at its
+declared head gets the same two ranges in two neighbouring items, bound by the
+block's digest.
 On a local route only the send's insertion fact in the sealed manifest
 (`local_notice`) attests the host's notice: a block whose head ends the system
 item and whose rest sits inside the notice gets the same two ranges, and the
 first turn the notice opened is located by that fact alone, never by text that
-reads like a notice. The person's own server is sent
-the system item as one string; the ranges its sender gave each block in it, each
-with the block's role (`system_spans`: A, D, B or C, kept beside that fact),
+reads like a notice. The person's own server, the built-in model, native
+Ollama, GigaChat and direct DeepSeek are sent the system item as one string
+(a native Ollama system message that carries a non-text part is not sent as
+one string and records no ranges);
+the ranges its sender gave each block in it, each
+with the block's role (`system_spans`: A, D, B or C, kept in that manifest),
 locate each block at its own range and only in its own role (a range with no
 recorded role locates nothing), and the stable blocks that fact counts before C
 (`stable_blocks`) make C's head the range after them, at the end of the string.
 A route whose server refused the ordinary turn order is sent the copy whose
 turns alternate (`usage.wire_layout.alternating_turns`: its merges, and the
-indices of its joined turns and its one-space bridges before the send's clock
-line joins or follows its last turn). The places that copy made, the clock
+indices of its joined turns, its one-space bridges and the notes it keeps turns
+of their own, `apart`, before the send's clock line joins or follows its last
+turn). The places that copy made, the clock
 line's included (`joined_turns`, kept beside the notice fact), locate no row,
 even where their bytes read like one (`position_unverified`); every other row is
 located at its own place in the copy.
@@ -239,11 +246,41 @@ violation.
 | `transport_envelope` | HTTP headers, auth, SDK-added transport fields (user-agent, idempotency keys, `stream` flag where the SDK owns it) | Below the seam by construction; carries secrets and transport identity, not model-visible content | class-level row (no per-call enumeration) |
 | `provider_side_transform` | Server-side effects the host cannot observe pre-flight: prompt-cache application, provider truncation/normalization | Not host-controlled; the seam is the LAST host-controlled point, not the last point | class-level row |
 
-Delegated/harness model calls (`agent_session` executor lanes) are a
-lane-level instance of `provider_side_transform`: the host never holds the
-final wire bytes, so those lanes carry a disclosed
-`model_send_seal: unobserved` limit (same honesty pattern as the scope
-session's `read_provenance_expected` fact) rather than a fake seal.
+Delegated model calls lack wire evidence (`model_send_seal: unobserved`). The seal hashes in order, before
+redaction, what the final candidate shows: each assistant turn with its calls and bound results in the wire's own
+form (call IDs, the serial function lane's names and JSON results, or Responses items); on direct Anthropic its
+role/block stream, where adjacent roles coalesce and their blocks do not. Counts in older manifests prove no
+order: the reader checks their own retained projection, leaving masked rows and blocks unknown.
+Complete shown text, calls and every result prove a unit. A typed or bare part that says only its text is text;
+any other shown part is content. A route-only part neither proves nor withholds a unit: a reasoning carrier
+(native Ollama `thinking` counts as canonical `reasoning`; a flat copy of ordered OpenRouter text details is no
+carrier of its own), a known reasoning block or thought part, a consumed native turn's exact form. Inspect and
+an applied fold name one `replay_field` of a shown unit whose part was `omitted` from the send, `unbound` (an
+identical part of another row binds the sent copy to no one row) or `unknown` (the record counted none, or
+counted a text-bearing part under an older encoding). Units with identical shown parts prove together or not at
+all, and one sent copy that may be either a shown part or a route-only one of the same bytes proves neither.
+A consumed native reply is proven by its exact replay, or by its text and calls when they hold all it showed in
+its order: a server block, a citation, another filled field or text shown after a call exists only in the
+replay, and no identical row borrows that flat copy. A route change discards the replay but not this verdict: a
+host mark stays on the working row through a save, a restore and a return. An intact incomplete reply can prove
+the words actually kept, never an unfinished call or its missing ending. A host display can match its shown
+text or its exact intact container. An active native tool turn stays raw, yet claims its own sent copy beside
+an identical unit.
+When an adopted working view discards a bound native search receipt, `context_renewal._lost_native_source` saves
+supported result, source and citation fields in order as redacted, one-line JSON in its task's artifact store.
+This is an internal actor-readable projection, not a public, complete or unredacted copy of the provider reply.
+The working row keeps its source or a typed gap. `compact_context(inspect=true)` lists it beside its paged units,
+offering `read_file` only when the actual admitted arguments can reach the projection. An open cursor can page
+through the same line. A fixed zero cursor can request the whole file once; it cannot advance if delivery clips it.
+The file's positions precede the scrub; inspection locates the row in the observed view. Opaque content, replay IDs,
+signatures, queries and reasoning stay out. Unknown shapes and partial entries are disclosed, not reconstructed.
+Saving or listing the projection proves neither exposure nor replay and does not change folding or model sends.
+Restored older physical observations re-check the same attempt under its task ID;
+only verified working recovery can name the predecessor. Live delivery evidence
+already proves its own rows and is not replaced by an earlier send. An unproved
+explicit fold or note replacement leaves the view unchanged. A legacy queued keep
+list that might represent a tail fold requires the same complete tool evidence
+unless a unique acknowledged choice after the saved prefix proves it was ordinary; inspection alone selects nothing.
 
 ## 5. Divergence classes and their canonicalization contract
 
@@ -344,12 +381,14 @@ only; nothing decides by them.
   `request_record`, `physical_candidate`, `daemon_upload`, `create_operation`
   (CPU null: it ends on the model sender's thread).
 - `host_steps.sections_ms`: wall ms of each record's `redact`, `blobs` and
-  `manifest_write` (a manifest waits on no lock); `context_facts`;
-  `daemon.gateway|operations|upload|create`; `event_put`; `total` (the window);
-  `prologue` and `prologue.*`: host work measured before the window opened and
-  carried once, a start's restore, route rebind and tools, a retained answer's
-  post-batch `delivery_evidence` read and an authored view's receipt transfer
-  (`source_retention`), in one receipt.
+  `manifest_write` (no manifest lock); `context_facts`;
+  `daemon.gateway|operations|upload|create`; `event_put`; `total` (the window).
+  Each `*.blobs` includes its share of four cross-record totals: `blobs.lock`
+  (container acquisition), `blobs.sql` (open and writes), `blobs.commit`
+  (COMMIT) and `blobs.loose` (gzip fallback, when used). Do not add them twice.
+  The receipt carries the earlier `prologue` and `prologue.*` spans once: restore,
+  route rebind and tools, post-batch `delivery_evidence` reads and
+  `source_retention` for an authored view's receipt transfer.
 - `host_steps.rusage`: the process's voluntary and involuntary context
   switches, major faults and block writes since the batch's end; absent on
   Windows.
@@ -370,7 +409,7 @@ text only until a work has it narrowed for its window. On Anthropic routes the b
 as those two texts. A whole story keeps the mark at its end; a narrowed one goes after the
 changing context's common opening, and the mark other works can use ends the head on a
 work's first request and that opening on later ones
-(`llm_messages._cache_declared_system_context`; ARCHITECTURE §6.1 "Prompt caching"). The
+(`llm_messages._cache_declared_system_context`; ARCHITECTURE §6.6 "Prompt caching"). The
 order and the cuts are the transport's: the canonical messages, and with them the
 comparison below, do not see them; `sent` records them. Before
 a Main candidate is dispatched, the host compares it with
@@ -472,7 +511,8 @@ A consciousness wake reads the 24-hour view once and carries its cache writes as
 fact row of its message (`consciousness_view.cache_writes_text`): the calls that wrote,
 their tokens, the writes' share of recorded cost and every class in this view's order,
 without its detail. Dollars appear where the install holds a price list for the call's
-route (`pricing.display_tariffs`); any other call is counted as unsplit, and a route
+route (`pricing.display_tariffs`, or the `OUROBOROS_MANUAL_PRICING` tariff the call pinned,
+`manual_pricing.py`); any other call is counted as unsplit, and a route
 that reports no write count leaves no row. It is a fact for the mind's own judgment;
 nothing decides by it.
 The tariff is read without a fetch: what the process holds, else the install's

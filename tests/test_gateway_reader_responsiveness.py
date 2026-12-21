@@ -1,4 +1,4 @@
-"""Slow read-only consumers must leave the server loop available to other work."""
+"""Slow gateway reads must leave the server loop available to other work."""
 
 import asyncio
 import json
@@ -8,11 +8,10 @@ from types import SimpleNamespace
 import pytest
 
 from ouroboros.gateway import control, logs, schedules
+from tests._schedule_inputs import _bind, _write
 
 
-
-
-@pytest.mark.parametrize("surface", ["updates", "logs", "schedules"])
+@pytest.mark.parametrize("surface", ["updates", "logs", "schedules", "schedule-edit"])
 def test_slow_reader_does_not_hold_event_loop(monkeypatch, tmp_path, surface):
     entered, release = threading.Event(), threading.Event()
     request = SimpleNamespace(path_params={"name": "events"}, query_params={},
@@ -29,6 +28,27 @@ def test_slow_reader_does_not_hold_event_loop(monkeypatch, tmp_path, surface):
     elif surface == "logs":
         monkeypatch.setattr(logs, "read_rotated_jsonl_entries", blocked_read)
         endpoint = logs.api_logs_tail
+    elif surface == "schedule-edit":
+        _bind(monkeypatch, tmp_path)
+        trigger = {"type": "once", "run_at": "2099-01-01T00:00:00+00:00"}
+        _write(tmp_path, [{
+            "id": "digest", "source": "task_followup", "trigger": trigger, "enabled": True,
+            "followup_relation": {"kind": "independent"}, "followup_origin": {"task_id": "origin"},
+            "task": {"text": "Summarize the notes", "chat_id": 0},
+        }])
+
+        async def edit():
+            return {"id": "digest", "trigger": trigger,
+                    "task": {"text": "Summarize the new notes", "project_id": "notes"}}
+
+        def blocked_lookup(_root, task_id, *, strict):
+            assert task_id == "origin" and strict
+            blocked_read()
+            return {"metadata": {"resource_intent": {"kind": "room_default", "project_id": "notes"}}}
+
+        monkeypatch.setattr("ouroboros.task_results.load_task_result", blocked_lookup)
+        request.json = edit
+        endpoint = schedules.api_schedules_upsert
     else:
         from supervisor import followup_policy, queue
 
@@ -46,10 +66,12 @@ def test_slow_reader_does_not_hold_event_loop(monkeypatch, tmp_path, surface):
         finally:
             release.set()
         response = await read
-        assert response.status_code == 200
-        assert json.loads(response.body) == (
-            {"name": "events", "entries": []} if surface == "logs" else {"available": False}
-        )
+        assert response.status_code == 200, response.body
+        body = json.loads(response.body)
+        if surface == "schedule-edit":
+            assert body["ok"] and body["schedule"]["task"]["text"] == "Summarize the new notes"
+        else:
+            assert body == ({"name": "events", "entries": []} if surface == "logs" else {"available": False})
 
     asyncio.run(scenario())
 

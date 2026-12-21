@@ -7,6 +7,7 @@ import { tr } from './i18n.js';
 import { escapeHtmlText as escapeHtml } from './utils.js';
 import { META_PART_SEPARATOR } from './harness_presentation.js';
 import { placeLabelOnce } from './chat_media.js';
+import { writeTextInPlace } from './selection_lifecycle.js';
 import { capitalized, heardFactWord, listWords, sameWords, wakeFactWord } from './consciousness_words.js';
 
 /** @typedef {import('./place_contract_types.js').PlaceOrigin} PlaceOrigin */
@@ -74,7 +75,7 @@ function placeOriginRows(origin) {
  *  stands under the card's name, before its episodes and its latest line. Each part is one span that moves to the
  *  next line whole, as the card's meta line does, and an authored part carries its own `data-i18n-authored`. True
  *  when the DOM changed. */
-export function paintOrigin(record) {
+export function paintOrigin(record, retained) {
     const anchor = record?.episodesEl;
     if (!anchor?.ownerDocument || !anchor.parentNode) return false;
     const parts = record.isSubagent ? [] : placeOriginParts(record.placeOrigin, record.titleEl?.textContent || '');
@@ -89,14 +90,27 @@ export function paintOrigin(record) {
     }
     if (record.originWords === words && el.hidden === !words) return false;
     record.originWords = words;
-    el.replaceChildren(...parts.map((part, index) => {
-        const span = anchor.ownerDocument.createElement('span');
-        span.textContent = index < parts.length - 1 ? part.text + SEP : part.text;
-        if (part.authored) span.dataset.i18nAuthored = '';
+    // A locale change usually changes one phrase. Do not replace the adjacent authored spans.
+    const current = [...el.children];
+    const sameShape = current.length === parts.length && parts.every((part, i) =>
+        Object.hasOwn(current[i].dataset, 'i18nAuthored') === part.authored);
+    const spans = parts.map((part, index) => {
+        const span = sameShape ? current[index] : anchor.ownerDocument.createElement('span');
+        const line = index < parts.length - 1 ? part.text + SEP : part.text;
+        writeTextInPlace(span, line, retained);
+        if (!sameShape && part.authored) span.dataset.i18nAuthored = '';
         return span;
-    }));
+    });
+    if (!sameShape) el.replaceChildren(...spans);
     el.hidden = !words;
     return true;
+}
+
+/** Refresh the card's existing origin presentation before its keyed Details are painted. */
+export function resayOrigin(record, retained) {
+    if (!record.placeOrigin || record.isSubagent) return;
+    record.originRows = placeOriginRows(record.placeOrigin);
+    paintOrigin(record, retained);
 }
 
 /** Fold a carrier's origin facts into its card's record: a schedule's name and the host's `place_origin` (a row, a
@@ -106,8 +120,29 @@ export function paintOrigin(record) {
  *  a fact or the line changed. */
 export function noteOrigin(record, detail, place = detail?.place_origin) {
     if (!record) return false;
-    const named = Boolean(detail?.schedule_name) && record.scheduleName !== detail.schedule_name;
-    if (named) record.scheduleName = detail.schedule_name;
+    const sched = detail?.schedule_name || detail?.scheduleName;
+    const named = Boolean(sched) && record.scheduleName !== sched;
+    if (named) record.scheduleName = sched;
+    const init = typeof detail?.initiator === 'string' ? detail.initiator.trim() : '';
+    const initChanged = Boolean(init) && record.initiator !== init;
+    if (initChanged) record.initiator = init;
+    const conv = detail?.convertible_to_project ?? detail?.convertibleToProject;
+    const authoritativeConv = conv === true || record.convertibleToProject !== true
+        || detail?.terminal === true || detail?.outcome_final === true;
+    const convChanged = typeof conv === 'boolean' && authoritativeConv && record.convertibleToProject !== conv;
+    if (convChanged) record.convertibleToProject = conv;
+    const mainSent = (detail?.main_message_sent ?? detail?.mainMessageSent) === true;
+    const sentChanged = mainSent && !record.mainMessageSent;
+    if (sentChanged) record.mainMessageSent = true;
+    const repOnly = (detail?.schedule_report_only ?? detail?.scheduleReportOnly) === true;
+    const repChanged = repOnly && !record.scheduleReportOnly;
+    if (repChanged) record.scheduleReportOnly = true;
+    const quietEff = detail?.quietEffective ?? detail?.quiet_effective;
+    const quietChanged = typeof quietEff === 'boolean' && record.quietEffective !== quietEff;
+    if (quietChanged) record.quietEffective = quietEff;
+    const matCause = detail?.materialCause;
+    const matChanged = typeof matCause === 'boolean' && record.materialCauseHeld !== matCause;
+    if (matChanged) record.materialCauseHeld = matCause;
     const origin = record.isSubagent ? null : placeOriginOf(place);
     const placed = Boolean(origin) && JSON.stringify(origin) !== JSON.stringify(record.placeOrigin || null);
     if (placed) {
@@ -115,5 +150,49 @@ export function noteOrigin(record, detail, place = detail?.place_origin) {
         record.originRows = placeOriginRows(origin);
     }
     const painted = Boolean(record.placeOrigin) && paintOrigin(record);
-    return named || placed || painted;
+    return named || initChanged || convChanged || sentChanged || repChanged || quietChanged || matChanged || placed || painted;
+}
+
+/** Single UI consumer of the server's ``convertible_to_project`` truth (pure predicate with pre-census fallback). */
+export function isCardConvertible(record, work = null) {
+    if (!record || record.isSubagent) return false;
+    if (typeof work?.convertible_to_project === 'boolean') return work.convertible_to_project;
+    if (typeof record.convertibleToProject === 'boolean') return record.convertibleToProject;
+    const quiet = typeof record.quietEffective === 'boolean'
+        ? record.quietEffective : record.historicalTerminal?.quiet_effective === true;
+    return !record.placeOrigin && record.initiator !== 'consciousness'
+        && !record.scheduleReportOnly && !record.scheduleName && !quiet;
+}
+
+const UNCLEAN_BG_SELECTOR = '.model-fallback, .chat-live-card.subagent[data-finished="0"]';
+
+/** Stamp ``data-bg-foldable="1"`` on a clean completed background Main root card for unified stacking in chat_relay_deck.js. */
+export function syncBackgroundFoldable(record, isMain) {
+    const root = record?.root;
+    if (!root) return false;
+    const phase = record.phaseEl?.classList;
+    const remainderKey = `candidate-remainder|${record.groupId}`;
+    const hasRemainder = Array.isArray(record.items) && record.items.some((item) => item?.dedupeKey === remainderKey);
+    const blockedByCause = typeof record.materialCauseHeld === 'boolean' ? record.materialCauseHeld : Boolean(record.causeHeld);
+    const cleanDone = Boolean(isMain && !record.isSubagent && root.dataset.portal !== '1'
+        && record.finished && root.dataset.finished === '1'
+        && phase?.contains('done') && !phase.contains('warn') && !phase.contains('error') && !phase.contains('cancelled')
+        && !blockedByCause && !record.cancelRunBtn?.isConnected && !record.resumeRunBtn?.isConnected
+        && !isCardConvertible(record)
+        && !record.reviewGateTotal && !record.reviewGateLine
+        && !record.historyRetentionProblem && !hasRemainder
+        && !record.historicalUnavailable && !record.historicalUnconfirmed && !root.dataset.receipt
+        && !root.querySelector?.(UNCLEAN_BG_SELECTOR));
+    const quiet = typeof record.quietEffective === 'boolean'
+        ? record.quietEffective : record.historicalTerminal?.quiet_effective === true;
+    const positiveBg = Boolean(record.placeOrigin)
+        || record.initiator === 'consciousness'
+        || Boolean(record.scheduleName)
+        || quiet
+        || record.scheduleReportOnly === true;
+    const wanted = cleanDone && positiveBg;
+    if (wanted === (root.dataset.bgFoldable === '1')) return false;
+    if (wanted) root.dataset.bgFoldable = '1';
+    else delete root.dataset.bgFoldable;
+    return true;
 }

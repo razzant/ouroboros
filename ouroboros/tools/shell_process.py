@@ -8,8 +8,7 @@ reads an in-process turn's Stop now (``communicate_or_stop``), the
 PYTHONPATH scrubbing that keeps an external workspace from shadow-importing
 Ouroboros, the single normalized per-command timeout resolution (which the
 loop's outer wait reuses, ``command_timeout_for_call``) with the refusal a spent
-task bound gives before any child starts, the return-code and complete
-stdout/stderr rendering with the result of a child that never returned
+task bound gives before any child starts, the result of a child that never returned
 (``unfinished_command_result``), and the probe that decides whether a
 resolved cwd is reachable through the workspace executor. The
 run_command/run_script handlers and the tool descriptors stay with
@@ -27,12 +26,14 @@ import sys
 import threading
 import time
 import weakref
-from contextlib import contextmanager
-from typing import Any, Callable, List, Mapping, Optional
+from contextlib import contextmanager, nullcontext, suppress
+from typing import Any, Callable, Mapping, Optional
 
 from ouroboros.platform_layer import kill_process_tree, request_process_tree_kill, scrub_repo_from_pythonpath, subprocess_new_group_kwargs
 from ouroboros.process_identity import process_kernel_birth
-from ouroboros.process_containment import awaited_remains, consumed_on_a_fresh_sample, seconds_left, settled_remains
+from ouroboros.process_containment import (
+    STOP_POLL_SEC, awaited_remains, consumed_on_a_fresh_sample, seconds_left, settled_remains,
+)
 from ouroboros.platform_layer import (
     IS_WINDOWS,
     WINDOWS_CREATE_SUSPENDED,
@@ -43,10 +44,10 @@ from ouroboros.platform_layer import (
     observe_child_exit,
     retained_child_group,
     resume_process,
-    terminate_job,
 )
 from ouroboros.config import SETTINGS_DEFAULTS, load_settings, runtime_environ
-from ouroboros.owned_shutdown import stop_begun
+from ouroboros.owned_shutdown import stop_begun, stop_deadline
+from ouroboros.tools.process_facts import _format_process_output, _publish_unfinished_process_facts, _service_memory_note
 from ouroboros.tools.registry import ToolContext
 from ouroboros.deadline_utils import deadline_clamped_timeout_sec, deadline_expired
 from ouroboros.workspace_executor import executor_ref_from_ctx
@@ -61,6 +62,7 @@ _subprocess_lock = threading.Lock()
 _panic_requested = False
 _spawning_subprocesses = 0  # admitted starts not yet published, or published into a stop not yet handed over
 _start_settled = threading.Condition()  # guards only that count and its admission check; never held across I/O
+_quiet_frontier: Optional[tuple[float, float]] = None  # ordinary generation deadline, time the registry settled
 _FINALIZING = threading.local()  # the restart exit's thread inside ``exit_finalization``
 _RUN_SHELL_DEFAULT_TIMEOUT_SEC = 360
 
@@ -85,26 +87,32 @@ class CommandStopped(subprocess.SubprocessError):
 def unfinished_command_result(ctx: Any, ended: subprocess.SubprocessError, timeout_sec: int, tool: Optional[str], *,
                               root: str, cwd: Any) -> str:
     """The result of a run_command/run_script child that never returned, after its handler published the process
-    facts. A timeout keeps its legacy text, typed ``TOOL_TIMEOUT`` by the adapter. Stop now (``CommandStopped``) is
-    the calling ``tool``'s typed ``SHELL_ERROR``, never a success: the host killed the command; everything it wrote
-    is kept, masked, beside whether its exit was observed."""
-    if isinstance(ended, CommandStopped):
-        from ouroboros.tools.tool_result import _publish_process_result
+    facts: the calling ``tool``'s typed ``TOOL_TIMEOUT`` for its timeout, its ``SHELL_ERROR`` for Stop now
+    (``CommandStopped``), never a success. The command's streams follow, masked; an unread stream proves no silence.
+    The termination request and the exit observation speak for themselves."""
+    from ouroboros.tools.tool_result import _publish_process_result
 
+    requested = getattr(ended, "kill_requested", None)
+    request = ("could not confirm a termination request" if requested is False else
+               "sent a termination request" if requested is True else "attempted termination")
+    if isinstance(ended, CommandStopped):
         seen = ("its exit was observed" if ended.exit_observed
                 else "its exit was NOT observed, so whether it still runs is unknown")
         return _publish_process_result(ctx, "SHELL_ERROR", (
-            f"⚠️ SHELL_ERROR ({tool or 'run_command'}): Stop now ended this turn while the command ran; the host sent "
-            f"its process tree the timeout's own kill and {seen}{_oom_note(ended)} (root={root}, cwd={cwd}).\n\n"
+            f"⚠️ SHELL_ERROR ({tool or 'run_command'}): Stop now ended this turn while the command ran; the host "
+            f"{request} and {seen}{_oom_note(ended)} (root={root}, cwd={cwd}).\n\n"
             f"{_format_process_output(ended.output, ended.stderr)}"))
-    return (
-        f"⚠️ TOOL_TIMEOUT (run_command): command exceeded the per-command timeout of {timeout_sec}s "
-        f"and the host killed what it could still reach of its process tree{_oom_note(ended)}; a background child may survive untracked (root={root}, cwd={cwd}). NOTE: this is the per-command "
+    seen = "exit observed" if getattr(ended, "exit_observed", False) else "exit unconfirmed"
+    wrote = (_format_process_output(_stream_text(ended.output), _stream_text(ended.stderr)) if ended.output is not None
+             or ended.stderr is not None else "The wait kept no output; whether it wrote any is unknown.")
+    return _publish_process_result(ctx, "TOOL_TIMEOUT", (
+        f"⚠️ TOOL_TIMEOUT ({tool or 'run_command'}): command exceeded the per-command timeout of {timeout_sec}s "
+        f"and the host {request}{_oom_note(ended)}; {seen}. A detached child may survive (root={root}, cwd={cwd}). "
+        f"NOTE: this is the per-command "
         f"FOREGROUND timeout, NOT the task deadline. For genuinely long-running compute (training, "
         f"sampling, large builds/downloads), start it with start_service and poll "
         f"service_status/service_logs while you do other work{_service_memory_note()}, or pass an explicit timeout_sec=<seconds> "
-        f"(only the task's own deadline or budget narrows it) — and preserve a best-effort deliverable before the task deadline."
-    )
+        f"(only the task's own deadline or budget narrows it) — and preserve a best-effort deliverable before the task deadline.\n\n{wrote}"))
 
 
 def _oom_note(ended: Any) -> str:
@@ -114,14 +122,6 @@ def _oom_note(ended: Any) -> str:
 
     fact = getattr(ended, "memory_oom", None)
     return f"; separately, {_memory_reason(fact)}" if isinstance(fact, dict) else ""
-
-
-def _service_memory_note() -> str:
-    """Where commands get their own memory group, a service does not: say so beside the advice to start one."""
-    from ouroboros import command_memory
-
-    return (" (a service has no memory group of its own here: a runaway one can take the room of the whole runtime)"
-            if command_memory.isolating() else "")
 
 
 def turn_stop_reader(ctx: Any) -> Optional[Callable[[], Optional[bool]]]:
@@ -159,35 +159,66 @@ def turn_control_reader(ctx: Any) -> Optional[Callable[[], Optional[bool]]]:
     return read
 
 
-def communicate_or_stop(proc: subprocess.Popen, timeout: Optional[float], stop: Optional[Callable[[], Any]] = None,
-                        end: Optional[Callable[[], Any]] = None) -> tuple:
-    """The one command wait. Without ``stop`` it is ``proc.communicate(timeout)``, as before. With a reader
-    the same requested timeout is waited in slices of the in-flight control cadence
-    (``config.CLAUDEXOR_MODEL_POLL_INTERVAL_SEC``); its deadline raises ``TimeoutExpired`` for the caller's
-    own kill. Only a reader answering True stops: ``end()`` stops the work through the caller's own kill
-    (False: it could not confirm the backend's end), the output is read with a 5 s bound and
-    ``CommandStopped`` is raised. An unknown read (``None``) stops nothing and claims no absent Stop."""
-    if stop is None:
-        return proc.communicate(timeout=timeout)
+def communicate_or_stop(proc: subprocess.Popen, timeout: Optional[float], stop: Optional[Callable[[], Any]],
+                        end: Optional[Callable[[], Any]] = None, *, tracked: bool = False, input_data=None,
+                        cleanup_timeout: float = 5, caller_cleans_read_errors: bool = False) -> tuple:
+    """Wait once or in control slices. Only an observed Stop ends the wait early. On interruption, ask the backend
+    first; kill, drain and retire the tracked CLI within one allowance, retaining streams and exit evidence.
+    ``caller_cleans_read_errors`` delegates only the initial read error; a failed tracked drain can still wait for its root."""
     from ouroboros import config
 
-    deadline = None if timeout is None else time.monotonic() + timeout
-    while True:
-        part = config.CLAUDEXOR_MODEL_POLL_INTERVAL_SEC
+    deadline = time.monotonic() + timeout if stop is not None and timeout is not None else None
+    seen, stopped, last = (None, None), False, None  # per stream, the latest an expired wait carried (POSIX keeps what it read)
+    while not (stopped := stop is not None and stop() is True):
+        part = config.CLAUDEXOR_MODEL_POLL_INTERVAL_SEC if stop is not None else timeout
+        if deadline is not None:
+            part = min(part, seconds_left(deadline))
+        incoming, input_data = input_data, None
         try:
-            return proc.communicate(timeout=part if deadline is None else min(part, max(0.0, deadline - time.monotonic())))
-        except subprocess.TimeoutExpired:
-            if deadline is not None and time.monotonic() >= deadline:
-                raise subprocess.TimeoutExpired(proc.args, timeout) from None
-        if stop() is True:
+            return proc.communicate(timeout=part, **({"input": incoming} if incoming is not None else {}))
+        except subprocess.TimeoutExpired as expired:
+            seen = _kept_streams(expired, seen)
+            if stop is None or (deadline is not None and not seconds_left(deadline)):
+                last = expired
+                break
+        except Exception as exc:
+            if not tracked or caller_cleans_read_errors:
+                raise
+            last = exc
             break
-    confirmed = end() if end is not None else None
     try:
-        output, stderr = proc.communicate(timeout=5)
-    except subprocess.TimeoutExpired as exc:  # a descendant outside the group may still hold a pipe
-        output, stderr = exc.output, exc.stderr
-    output, stderr = (value.decode(errors="replace") if isinstance(value, bytes) else value or "" for value in (output, stderr))
-    raise CommandStopped(proc.args, output, stderr, exit_observed=proc.poll() is not None and confirmed is not False)
+        confirmed = end() if end is not None else None
+    except Exception:
+        confirmed = False  # a failed backend control cannot stop the CLI's independent cleanup
+        log.warning("Command backend exit is unconfirmed", exc_info=True)
+    stop_by = time.monotonic() + cleanup_timeout
+    requested = (_held(proc).get("_ouroboros_kill_requested") or _kill_process_group(proc, deadline=stop_by)) if tracked else None
+    try:
+        output, stderr = proc.communicate(timeout=seconds_left(stop_by))
+    except subprocess.TimeoutExpired as late:  # a descendant outside the group may still hold a pipe
+        output, stderr = _kept_streams(late, seen)
+    except Exception:  # the read is best effort: what earlier waits carried stays
+        log.debug("No output read after the command's end", exc_info=True)
+        output, stderr = seen
+        if tracked and not _panic_requested and (left := seconds_left(stop_by)):
+            with suppress(OSError, subprocess.TimeoutExpired):
+                proc.wait(timeout=left)
+    exited = retire_tracked(proc, deadline=stop_by) if tracked else proc.poll() is not None
+    if isinstance(last, subprocess.TimeoutExpired):
+        last.args, last.timeout, last.output, last.stderr = (last.cmd, timeout), timeout, output, stderr
+    seen_exit = exited and confirmed is not False
+    ended = CommandStopped(proc.args, _stream_text(output), _stream_text(stderr), exit_observed=seen_exit) if stopped else last
+    ended.kill_requested, ended.exit_observed, ended.local_exit_observed = requested, seen_exit, exited
+    raise ended
+
+
+def _kept_streams(expired: subprocess.TimeoutExpired, seen: tuple) -> tuple:
+    """Per stream, what ``expired`` carried, else what an earlier wait did: one stream never replaces the other."""
+    return tuple(now if now is not None else before for now, before in zip((expired.output, expired.stderr), seen))
+
+
+def _stream_text(value: Any) -> str:
+    return value.decode("utf-8", errors="replace") if isinstance(value, (bytes, bytearray)) else value or ""
 
 
 @contextmanager
@@ -208,17 +239,13 @@ def tracked_start():
     global _spawning_subprocesses
     finalizing = getattr(_FINALIZING, "active", False)
     with _start_settled:
-        refusal = ("Emergency Stop has retired command admission" if _panic_requested else
-                   "this server generation's stop has begun: command admission is closed"
-                   if stop_begun() and not finalizing else "")
-        if not refusal:
-            _spawning_subprocesses += 1
-    if refusal:
-        raise CommandAdmissionClosed(refusal)
+        if _panic_requested or (not finalizing and stop_begun()):
+            raise CommandAdmissionClosed("Emergency Stop has retired command admission" if _panic_requested else
+                                         "this server generation's stop has begun: command admission is closed")
+        _spawning_subprocesses += 1
     stopping: list = []
 
     def publish(proc):
-        _record_group(proc)  # before Panic can name it: its request then reaches the whole tree
         _active_subprocesses.add(proc)
         if _panic_requested or (stop_begun() and not finalizing):
             stopping.append(proc)
@@ -235,13 +262,14 @@ def tracked_start():
     finally:
         try:
             for proc in stopping:  # Panic only requests; the ordinary stop's tree kill is synchronous
-                request_process_tree_kill(proc) if _panic_requested else _kill_process_group(proc)
+                request_process_tree_kill(proc) if _panic_requested else _kill_process_group(proc, deadline=stop_deadline())
         except Exception:
             log.warning("A child published into a stop was not stopped by its starter; it stays tracked",
                         exc_info=True)
         finally:
             with _start_settled:
                 _spawning_subprocesses -= 1
+                _record_quiet_frontier()
                 _start_settled.notify_all()
 
 
@@ -366,7 +394,7 @@ def _tracked_subprocess_run(cmd, **kwargs):
         if proc is None:
             confirmed()
         else:
-            retire_tracked(proc)
+            retire_tracked(proc, deadline=(deadline if deadline is not None else time.monotonic()) if lease is not None else None)
         if lease is not None:
             facts = lease.finish(proc.pid if proc is not None else 0)
             if proc is not None:
@@ -374,18 +402,15 @@ def _tracked_subprocess_run(cmd, **kwargs):
         raise
     ended = None
     try:
-        stdout, stderr = communicate_or_stop(proc, timeout, lease.watch(stop) if lease is not None else stop,
-                                             lambda: _kill_process_group(proc))
+        stdout, stderr = communicate_or_stop(proc, timeout, lease.watch(stop) if lease is not None else stop, tracked=True)
         ended = subprocess.CompletedProcess(original, proc.returncode, stdout, stderr)
         return ended
-    except (subprocess.TimeoutExpired, CommandStopped) as interrupted:
+    except Exception as interrupted:
         ended = interrupted
-        if isinstance(interrupted, subprocess.TimeoutExpired):
-            _kill_process_group(proc)
-            proc.wait(timeout=5)
         raise
-    finally:  # after this wait's own group kill its members may still be exiting: retirement re-reads briefly
-        retire_tracked(proc, killed=isinstance(ended, (subprocess.TimeoutExpired, CommandStopped)) or None)
+    finally:
+        if not hasattr(ended, "exit_observed"):
+            retire_tracked(proc)  # interrupted communication already tried under its own bound
         if lease is not None:
             attach_memory_facts(ended, lease.finish(proc.pid), proc)  # after retire_tracked: the kernel's counts
         if proc.poll() is not None:
@@ -450,9 +475,6 @@ def execute_local_gated(executor, cmd, cwd, deadline, *, env, target, drive_root
         return ended
     except (subprocess.TimeoutExpired, CommandStopped) as interrupted:
         ended = interrupted
-        if isinstance(interrupted, subprocess.TimeoutExpired):
-            kill_process_tree(proc)
-            proc.wait(timeout=5)
         raise
     finally:
         we._FOREGROUND.pop(proc, None)
@@ -577,18 +599,30 @@ def contained_popen(popen_cls, *args, **kwargs):
     return _ContainedPopen(*args, **{**kwargs, "creationflags": kwargs.get("creationflags", 0) | WINDOWS_CREATE_SUSPENDED})
 
 
-def _record_group(proc) -> None:
-    """Publish the containment witness established at birth by ``contained_popen``."""
-    # A raw Popen or a numeric PGID is not a retained containment witness.
-    # contained_popen establishes the group at birth, including fast exits.
-    if _held(proc).get("_ouroboros_group_held"):
-        proc._ouroboros_pgid = proc.pid
+def _request_group_kill(proc, *, busy=None, deadline=None, wait=0.0) -> bool:
+    if not retained_child_group(proc, kill=True, busy=busy, wait=wait, kill_before=deadline):
+        return False
+    _held(proc)["_ouroboros_kill_requested"] = True  # request received by the kernel; not exit evidence
+    return True
 
 
-def _kill_process_group(proc):
-    """Kill a subprocess tree through the tree owner (a tracked Windows child: its own Job)."""
-    _held(proc)["_ouroboros_kill_requested"] = True  # this owner's own kill: its retirement may settle (retire_tracked)
-    kill_process_tree(proc)
+def _kill_process_group(proc, *, deadline=None) -> Optional[bool]:
+    """Request this tree's end. Only a POSIX witness's busy refusal can retry, and only with a caller's deadline."""
+    held = _held(proc)
+    if "_ouroboros_group_held" in held:
+        busy = []
+        return _request_group_kill(proc, busy=busy) or bool(
+            busy and not _panic_requested and (left := seconds_left(deadline))
+            and _request_group_kill(proc, deadline=deadline, wait=left))
+    if IS_WINDOWS and (held.get("_ouroboros_job") is not None or held.get("_ouroboros_containment_attempted")):
+        requested = request_process_tree_kill(proc, exit_code=held.get("_ouroboros_stop_exit", (1,))[0])["requested"]
+        if requested:
+            held["_ouroboros_kill_requested"] = True
+        return requested
+    from ouroboros import platform_layer
+
+    platform_layer.kill_process_tree(proc)  # ordinary Popen, outside retained-witness custody
+    return None
 
 
 def _tree_remains(proc, *, live_groups: Optional[dict[int, bool]] = None, wait: float = 0.0) -> Optional[bool]:
@@ -606,13 +640,12 @@ def _tree_remains(proc, *, live_groups: Optional[dict[int, bool]] = None, wait: 
         if live_groups is not None:
             return live_groups.get(held["_ouroboros_pgid"])
         return process_group_has_live_members(held["_ouroboros_pgid"])
-    if held.get("_ouroboros_job") is None:
-        return None
-    return job_has_running_member(held["_ouroboros_job"])
+    job = held.get("_ouroboros_job")
+    return job_has_running_member(job) if job is not None else None
 
 
 def retire_tracked(proc, *, live_groups: Optional[dict[int, bool]] = None, killed: Optional[bool] = None,
-                   deadline: Optional[float] = None) -> bool:
+                   deadline: Optional[float] = None, notify: bool = True) -> bool:
     """Release only an exited root AND a measured empty tree; otherwise retain it.
 
     A task-group record is discovery, not transfer of this live OS witness.
@@ -620,43 +653,66 @@ def retire_tracked(proc, *, live_groups: Optional[dict[int, bool]] = None, kille
     keep this registry alive; stop/idle probes and Linux spawn retries retire
     naturally ended trees. Spawn retries wait for the owner's first attempt,
     so publication bookkeeping can still read the retained leader's identity.
-    ``deadline`` is the ordinary stop's: only inside it does retirement wait for the handle's other owner.
+    Bounded callers share their cleanup deadline. Panic's settle pass does not ``notify``.
     """
     held = _held(proc)
     if live_groups is None:
         held["_ouroboros_retirement_pending"] = True
-    if proc.poll() is None:
+    if (returncode := proc.poll()) is None:
         return False
-    own = held.get("_ouroboros_kill_requested") or proc.poll() == -9  # this registry's kill, or a root dead of SIGKILL
+    own = held.get("_ouroboros_kill_requested") or returncode == -9
     def sample():  # the batch's snapshot, or this moment's read inside what the ordinary stop's deadline still allows
         return (_tree_remains(proc, live_groups=live_groups) if live_groups is not None else settled_remains(
-            lambda: _tree_remains(proc, wait=seconds_left(deadline)), held, bool(own if killed is None else killed)))
+            lambda: _tree_remains(proc, wait=seconds_left(deadline)), held, bool(own if killed is None else killed), deadline))
     if not consumed_on_a_fresh_sample(
             sample, lambda busy: retained_child_group(proc, release=True, measured=True, busy=busy),
             lambda left: retained_child_group(proc, wait=left), held, deadline):
         return False  # not measured empty, its other owner still there, or its release refused: kept, unsettled
     held["_ouroboros_tree_settled"] = True
-    _active_subprocesses.discard(proc)
+    if release := held.pop("_ouroboros_release_payload", None):
+        release()
+    wake_stop = notify and stop_begun() and not _panic_requested
+    with _start_settled if wake_stop else nullcontext():
+        _active_subprocesses.discard(proc)
+        if wake_stop:
+            _record_quiet_frontier()
+            _start_settled.notify_all()
     return True
 
 
-def _end_tree(proc) -> None:
-    """Request a held group/Job's end even after root exit. Unknown Job membership
-    is no obstacle to terminating that owned Job; no numeric fallback for lost groups."""
+def _record_quiet_frontier() -> None:
+    """With admission closed, stamp the frontier under the start condition, before waking the stop owner."""
+    global _quiet_frontier
+    if not (_panic_requested or _spawning_subprocesses or _active_subprocesses) and (bound := stop_deadline()) is not None:
+        if _quiet_frontier is None or _quiet_frontier[0] != bound:
+            _quiet_frontier = (bound, time.monotonic())
+
+
+def tracked_commands_quiet_by(deadline: float) -> bool:
+    """Read the one published frontier, never infer earlier quiescence from an empty late registry."""
+    proof = _quiet_frontier
+    return proof is not None and proof[0] == deadline and proof[1] <= deadline
+
+
+def _end_tree(proc) -> bool:
+    """Request the owned tree even after root exit. Return True only for a busy POSIX witness."""
     if "_ouroboros_group_held" in _held(proc):
-        _kill_process_group(proc)
+        busy = []
+        _request_group_kill(proc, busy=busy)
+        return bool(busy)
     elif (job := _held(proc).get("_ouroboros_job")) is not None:
-        if job_has_running_member(job) is not False:
-            terminate_job(job)  # the handle is authority even when the membership read failed
+        if job_has_running_member(job) is not False:  # an unread membership does not invalidate this handle
+            _kill_process_group(proc)
     elif proc.poll() is None:
         _kill_process_group(proc)
+    return False
 
 
 def kill_all_tracked_subprocesses(*, request_only=False, deadline=None):
     """Request owned kills without waiting for a lock (Panic), or stop the tracked children (ordinary cleanup).
 
-    The ordinary stop kills its snapshot through the tree owner (``_end_tree``). With the generation stop's
-    ``deadline`` (admission is already closed) it also waits, until then, for starts still in flight and for a
+    Request every member of a snapshot before waiting; only a busy retained witness can be retried. With the generation
+    stop's ``deadline`` (admission is already closed) it waits until then for starts in flight and for a
     handle's lock its child's own starter is on (``awaited_remains``, ``retire_tracked``), stops what they published,
     and confirms and retires each exit; without one it adds no wait. An exit is the root's and, measured, its
     contained tree's (``_tree_remains``): a dead root whose descendants may still hold its pipes has not exited. Only
@@ -667,32 +723,63 @@ def kill_all_tracked_subprocesses(*, request_only=False, deadline=None):
     if request_only:
         _panic_requested = True
         return [request_process_tree_kill(proc) for proc in _active_subprocesses.copy()]
-    procs = list(_active_subprocesses.copy())  # whole-set copies and updates: no publisher waits on this stop
-    for proc in procs:
-        _end_tree(proc)
+
+    def request(procs):
+        busy = [proc for proc in procs if _end_tree(proc)]
+        while busy and not _panic_requested and seconds_left(deadline):
+            still_busy = []
+            for index, proc in enumerate(busy):
+                if _panic_requested:
+                    return
+                # Share even the final slice: an early lock cannot spend the later witnesses' whole budget.
+                left = seconds_left(deadline)
+                wait = min(STOP_POLL_SEC, left / (len(busy) - index)) if len(busy) > 1 else left
+                refused = []
+                _request_group_kill(proc, deadline=deadline, wait=wait, busy=refused)
+                if refused:
+                    still_busy.append(proc)
+            busy = still_busy
+
+    procs = list(_active_subprocesses.copy())  # no publisher waits on this stop
+    request(procs)
     if deadline is not None:
         with _start_settled:
-            _start_settled.wait_for(lambda: not _spawning_subprocesses, max(0.0, deadline - time.monotonic()))
-        late = [proc for proc in _active_subprocesses.copy() if proc not in procs]
-        for proc in late:  # its starter already handed it to the tree kill; this stop confirms the exit
-            _end_tree(proc)
+            _record_quiet_frontier()
+            _start_settled.wait_for(lambda: not _spawning_subprocesses, seconds_left(deadline))
+            unpublished = _spawning_subprocesses  # before the snapshot: a start can be in both, never neither
+            late = _active_subprocesses.difference(procs)
+        request(late)
         procs += late
     alive = [proc for proc in procs if not (  # killed=False: the stop's deadline is its only wait, no settle window
-        _exit_observed(proc, deadline) and retire_tracked(proc, killed=False, deadline=deadline))]
-    with _start_settled:
-        unpublished = _spawning_subprocesses
+        _exit_observed(proc, deadline)
+        and retire_tracked(proc, killed=False, deadline=deadline, notify=deadline is not None))]
+    if deadline is None:
+        with _start_settled:
+            unpublished = _spawning_subprocesses
     if alive or unpublished:
         return {"state": "unconfirmed", "pids": sorted(proc.pid for proc in alive), "unpublished": unpublished}
     return None
 
 
 def _exit_observed(proc, deadline) -> bool:
-    try:
-        if deadline is not None:
+    if IS_WINDOWS and deadline is not None:  # the root's native handle is waitable; do not replace it with polling
+        try:
             proc.wait(timeout=seconds_left(deadline))
-    except subprocess.TimeoutExpired:
-        return False
-    return proc.poll() is not None and awaited_remains(lambda wait: _tree_remains(proc, wait=wait), deadline) is False
+        except subprocess.TimeoutExpired:
+            return False
+
+    def pause(wait):
+        until = min(deadline, time.monotonic() + wait)
+        held = _held(proc)
+        with _start_settled:
+            while not held.get("_ouroboros_tree_settled") and (left := seconds_left(until)):
+                _start_settled.wait(left)
+            return bool(held.get("_ouroboros_tree_settled"))
+
+    def remains(wait):
+        return True if proc.poll() is None else _tree_remains(proc, wait=wait)
+
+    return awaited_remains(remains, deadline, pause) is False
 
 
 def unsettled_tracked_children() -> Optional[dict]:
@@ -701,7 +788,8 @@ def unsettled_tracked_children() -> Optional[dict]:
     starter, not confirmed). Linux batches exited held groups into one census; macOS/Windows keep per-handle paths."""
     from ouroboros.process_containment import process_groups_have_live_members
 
-    procs = list(_active_subprocesses.copy())
+    with _start_settled:
+        unpublished, procs = _spawning_subprocesses, list(_active_subprocesses.copy())
     batched = [proc for proc in procs
                if _held(proc).get("_ouroboros_pgid") and _held(proc).get("_ouroboros_group_held")
                and not _held(proc).get("_ouroboros_tree_settled") and proc.poll() is not None]
@@ -718,11 +806,9 @@ def unsettled_tracked_children() -> Optional[dict]:
         else:
             retired = retire_tracked(proc, killed=False)  # this probe adds no wait
         if not retired:
-            alive.append(proc.pid)
-    alive.sort()
-    with _start_settled:
-        unpublished = _spawning_subprocesses
-    return {"state": "unconfirmed", "pids": alive, "unpublished": unpublished} if alive or unpublished else None
+            alive.append(proc)
+    pids = sorted(proc.pid for proc in alive if not _held(proc).get("_ouroboros_tree_settled"))
+    return {"state": "unconfirmed", "pids": pids, "unpublished": unpublished} if pids or unpublished else None
 
 
 def maintain_tracked_children() -> None:
@@ -772,11 +858,7 @@ def _shell_env_for_cwd(ctx: ToolContext, work_dir: pathlib.Path) -> dict:
         wd = pathlib.Path(work_dir).resolve(strict=False)
     except Exception:
         return env
-    try:
-        in_repo = wd == system_repo or wd.is_relative_to(system_repo)
-    except AttributeError:  # pragma: no cover - py<3.9
-        in_repo = str(wd) == str(system_repo) or str(wd).startswith(str(system_repo) + os.sep)
-    if in_repo:
+    if wd == system_repo or wd.is_relative_to(system_repo):
         return env
     return scrub_repo_from_pythonpath(env, system_repo)
 
@@ -792,11 +874,6 @@ def command_bound_spent(ctx: ToolContext | None) -> bool:
 
     execution_left = explicit_execution_window_remaining(ctx)
     return deadline_expired(ctx) or (execution_left is not None and execution_left <= 0)
-
-
-def command_bound_refusal_text(tool_name: str) -> str:
-    return (f"⚠️ TASK_DEADLINE_BLOCKED ({tool_name}): this task's deadline or execution budget is already "
-            "spent, so no command was started. Finalize with the verified work so far.")
 
 
 def _longest_command_wait() -> tuple[int, str]:
@@ -850,7 +927,8 @@ def command_start_refusal(ctx: ToolContext | None, tool_name: str, override_sec:
     (``command_bound_spent``), or its timeout asks for a wait this platform cannot represent
     (``_longest_command_wait``), a non-finite one included. A representable timeout is never narrowed here."""
     if command_bound_spent(ctx):
-        return command_bound_refusal_text(tool_name)
+        return (f"⚠️ TASK_DEADLINE_BLOCKED ({tool_name}): this task's deadline or execution budget is already "
+                "spent, so no command was started. Finalize with the verified work so far.")
     requested, source = _requested_command_timeout(_RUN_SHELL_DEFAULT_TIMEOUT_SEC, override_sec)
     longest, bound = _longest_command_wait()
     if 0 < requested <= longest:  # compared as parsed: a JSON integer may lie past any float, NaN compares false
@@ -909,29 +987,6 @@ def command_timeout_for_call(tool_name: str, args: Mapping[str, Any], ctx: ToolC
     return _resolve_effective_timeout(_RUN_SHELL_DEFAULT_TIMEOUT_SEC, ctx, override_sec=args.get("timeout_sec"))
 
 
-# R5 (node-runtime sprint): the render moved to the typed process-facts SSOT
-# (signal naming, lived_ms/resolved_runtime disclosure); the historical private
-# spelling stays importable here for call sites and tests.
-from ouroboros.tools.process_facts import describe_returncode as _describe_returncode  # noqa: E402, F401 — historical private spelling for call sites and tests
-
-
-def _format_process_output(stdout: str, stderr: str) -> str:
-    """The complete labelled output with its diagnostic copies masked.
-
-    No bound is applied here: the producer's whole text reaches the exact-source delivery
-    (``tool_result_delivery``), which keeps it readable and bounds only what the mind is shown."""
-    from ouroboros.tools.process_facts import redact_process_data
-
-    stdout_text = redact_process_data(str(stdout or ""))
-    stderr_text = redact_process_data(str(stderr or ""))
-    parts: List[str] = []
-    if stdout_text.strip():
-        parts.append(f"STDOUT:\n{stdout_text}")
-    if stderr_text.strip():
-        parts.append(f"STDERR:\n{stderr_text}")
-    return "\n\n".join(parts) if parts else "STDOUT:\n(empty)"
-
-
 def _executor_can_run_cwd(ctx: ToolContext, work_dir: pathlib.Path) -> bool:
     """Whether the command goes to the executor; an unmapped cwd runs on the host only when host fallback is
     permitted (never for managed or docker_exec, whose dispatch refuses via ``ExecutorPathRefused``)."""
@@ -943,57 +998,3 @@ def _executor_can_run_cwd(ctx: ToolContext, work_dir: pathlib.Path) -> bool:
         return True
     except Exception:
         return executor_ref.forbids_host_fallback
-
-def _publish_finished_process_facts(ctx, res, started_ts) -> int:
-    """Typed process facts (R5) for a returned child, measured structurally —
-    never re-derived from prose. Returns the child's lifetime in ms."""
-    from ouroboros.tools.process_facts import (
-        active_resolved_runtime,
-        publish_process_facts,
-    )
-
-    lived_ms = max(0, int((time.monotonic() - started_ts) * 1000))
-    publish_process_facts(
-        returncode=getattr(res, "returncode", None),
-        started_ts=started_ts,
-        resolved_runtime=active_resolved_runtime(ctx),
-        memory_oom=getattr(res, "memory_oom", None),
-    )
-    return lived_ms
-
-
-def _publish_unfinished_process_facts(
-    ctx, started_ts, *, timed_out: bool = False, spawn_error: BaseException | None = None, killed: bool = False,
-    memory_oom=None,
-) -> None:
-    """Typed facts for a child with no returncode (timeout / pre-exec failure).
-
-    There is no exit code to publish here — that is exactly the case the typed
-    family names instead of leaving silent: ``timed_out`` (with the host kill
-    that enforces the deadline) for a child the deadline stopped, and
-    ``pre_exec_failure`` carrying the platform's exception class for a child
-    that never reached exec. Duration and the attested substituted runtime ride
-    along as before.
-
-    An ``OSError`` from the spawn is what a PRE-EXEC failure looks like
-    (FileNotFoundError, PermissionError, ...): the command never ran and the
-    exception class is the honest typed cause. Any other exception is a
-    host-side failure AROUND the run and claims no pre-exec cause. ``memory_oom`` is the
-    kernel's OOM count for the command's memory leaf, independent of the host's kill."""
-    from ouroboros.tools.process_facts import (
-        active_resolved_runtime,
-        publish_process_facts,
-    )
-
-    publish_process_facts(started_ts=started_ts,
-                          resolved_runtime=active_resolved_runtime(ctx),
-                          timed_out=timed_out,
-                          # The deadline is enforced BY the host killing the
-                          # subprocess tree, so a timeout is always also a host
-                          # kill — the one fact a Windows kill can still carry. A Stop now kill
-                          # (``killed``) is claimed only once its exit was observed.
-                          killed_by_host=timed_out or killed,
-                          pre_exec_failure=(
-                              type(spawn_error).__name__
-                              if isinstance(spawn_error, OSError) or getattr(spawn_error, "memory_oom", None) else ""),
-                          memory_oom=memory_oom or getattr(spawn_error, "memory_oom", None))

@@ -18,6 +18,7 @@ from ouroboros import review_checking as rc
 from ouroboros.gateway.history_reader import HistoryReader, PURPOSE as HISTORY_READER_PURPOSE
 from ouroboros.process_containment import ProcessContainer
 from ouroboros.test_environment import isolated_environment, retain_tree
+from tests._shared import suite_python
 from tests._usage_store_testing import ledger_rows
 from tests.test_recovered_capture import ANSWER, EVIDENCE, Engine, prepared
 
@@ -88,7 +89,7 @@ def running(scratch, generation, entrypoint="script", ingress="pipe", broken_str
     try:
         with (gates / "console.log").open("wb") as log:
             proc = container.spawn(
-                [sys.executable, "-u", str(REPO / "tests" / "_server_capture_exit.py"),
+                [suite_python(), "-u", str(REPO / "tests" / "_server_capture_exit.py"),
                  str(scratch), generation, entrypoint], cwd=REPO, env=env,
                 stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT,
             )
@@ -124,6 +125,23 @@ def request_stop(proc, ingress):
         proc.stdin.close()
     else:
         proc.send_signal(signal.SIGINT if ingress == "sigint" else signal.SIGTERM)
+
+
+def assert_update_check_wired(gates):
+    """Without a provider the serving lifespan still starts the 6 h check: its own stop and the three
+    restart events, none set, reach the background-services step of the real executable."""
+    wired = json.loads((gates / "update-check-wired.json").read_text(encoding="utf-8"))
+    assert wired["checks"] == 4 and wired["kinds"] == ["Event"] * 4
+    assert wired["set"] == [False] * 4 and wired["warm_daemon"] is True
+    return wired
+
+
+def assert_update_check_stopped(gates, wired):
+    """The lifespan's own exit set the very body stop it had been handed (the first event), read again
+    after the fact: the same objects as at wiring, by identity, not events rebuilt for the report."""
+    at_exit = json.loads((gates / "update-check-at-exit.json").read_text(encoding="utf-8"))
+    assert at_exit["ids"] == wired["ids"] and len(at_exit["set"]) == 4
+    assert at_exit["set"][0] is True
 
 
 def reader_exit_witness(ready, began, stopped):
@@ -248,6 +266,7 @@ def stop_before_release(proc, gates, ingress, *, imported=False, expected_code=N
         code = None
     began = json.loads((gates / "stop-began.json").read_text())
     stopped = json.loads((gates / "owned-stop.json").read_text())
+    assert_update_check_stopped(gates, json.loads((gates / "update-check-wired.json").read_text(encoding="utf-8")))
     ready = json.loads((gates / "reader-ready.json").read_text())
     reader, unexpected = reader_exit_witness(ready, began, stopped)
     observation = {"ingress": ingress, "imported": imported,
@@ -326,6 +345,7 @@ def test_executable_quit_preserves_owed_capture_for_next_generation(tmp_path, en
                      proc, timeout=45)
             # The server names its own process: on Windows proc.pid can be a venv launcher in front of it.
             server_pid = json.loads((gates / "ready.json").read_text(encoding="utf-8"))["pid"]
+            assert_update_check_wired(gates)
             assert json.loads((gates / "ordinary-entered.json").read_text(encoding="utf-8"))["pid"] != server_pid
             assert json.loads((gates / "review-entered.json").read_text(encoding="utf-8"))["pid"] == server_pid
             pending()
@@ -395,6 +415,7 @@ def test_imported_main_leaves_exit_and_exceptions_to_caller(tmp_path, ingress):
         with running(tmp_path, "held", "imported", ingress) as (proc, gates):
             wait_for(lambda: all((gates / name).exists() for name in (*CAPTURE_ENTERED, "reader-ready.json")),
                      proc, timeout=60)
+            assert_update_check_wired(gates)
             stop_before_release(proc, gates, ingress, imported=True)
             if ingress == "pipe":
                 assert json.loads((gates / "main-returned.json").read_text())["result"] == 0
@@ -447,7 +468,7 @@ def test_executable_does_not_turn_early_failures_into_success(tmp_path, entrypoi
     container = ProcessContainer(lifeline=True, overload=True)
     proc = None
     try:
-        proc = container.spawn([sys.executable, "-c", script, entrypoint, *args], cwd=REPO, env=env,
+        proc = container.spawn([suite_python(), "-c", script, entrypoint, *args], cwd=REPO, env=env,
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         output, _ = proc.communicate(timeout=20)
         assert proc.returncode == code, output.decode(errors="replace")

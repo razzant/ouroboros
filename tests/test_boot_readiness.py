@@ -10,6 +10,7 @@ through an explicit event, not by blocking HTTP.
 
 from __future__ import annotations
 
+import json
 import threading
 import time
 
@@ -88,7 +89,7 @@ def test_the_coordinator_records_every_step_and_stops_between_steps_only():
         order.append("b")
         raise ValueError("bad")
 
-    run_boot_steps([("a", lambda: order.append("a")), ("b", failing), ("c", lambda: order.append("c"))], stop=stop, document=doc)
+    run_boot_steps([("a", lambda: order.append("a")), ("b", failing), ("c", lambda: order.append("c"))], stop=stop.is_set, document=doc)
     assert order == ["a", "b", "c"], "a failed step never hides the next one"
     states = {row["name"]: (row["state"], row["error"]) for row in doc.snapshot()["steps"]}
     assert states == {"a": ("done", None), "b": ("failed", "ValueError: bad"), "c": ("done", None)}
@@ -96,7 +97,7 @@ def test_the_coordinator_records_every_step_and_stops_between_steps_only():
 
     doc, order = BootDocument(), []
     doc.serving()
-    run_boot_steps([("a", lambda: (order.append("a"), stop.set())), ("b", lambda: order.append("b"))], stop=stop, document=doc)
+    run_boot_steps([("a", lambda: (order.append("a"), stop.set())), ("b", lambda: order.append("b"))], stop=stop.is_set, document=doc)
     assert order == ["a"], "a stop set during a step ends the walk before the next step"
     assert doc.snapshot(supervisor_done=True)["phase"] == "serving", "a stopped boot never claims its steps are done"
 
@@ -175,7 +176,15 @@ def native_head_start():
 
 
 @pytest.fixture
-def boot_app(tmp_path, monkeypatch, request, native_head_start):
+def native_boot_update():
+    """The real ``server._boot_managed_update_tasks``, read before ``boot_app`` replaces it."""
+    import server as srv
+
+    return srv._boot_managed_update_tasks
+
+
+@pytest.fixture
+def boot_app(tmp_path, monkeypatch, request, native_head_start, native_boot_update):
     """The real ASGI app on a temp root, the lifespan's patch helper of the extension tests.
 
     Its supervisor is each test's stand-in, so a provider-ready lifespan here starts no native event-bus
@@ -189,7 +198,7 @@ def boot_app(tmp_path, monkeypatch, request, native_head_start):
     srv.app.app.state.drive_root = drive_root
     srv.app.app.state.repo_dir = tmp_path / "repo"
     _patch_lifespan_for_drive_root_test(monkeypatch, srv, {}, request)
-    monkeypatch.setattr(srv, "_boot_managed_update_tasks", lambda: None)
+    monkeypatch.setattr(srv, "_boot_managed_update_tasks", lambda *_: None)
     monkeypatch.setattr("ouroboros.config.get_skills_repo_path", lambda: "")
     monkeypatch.setattr(srv.server_boot, "prepare_event_queue", lambda *_a, **_kw: None)
     monkeypatch.setattr(srv.server_boot, "_head_start", None)
@@ -235,7 +244,7 @@ def test_interrupted_reset_serves_recovery_without_opening_the_old_profile(boot_
     monkeypatch.setattr(srv.served_ui, "apply",
                         lambda app, settings: applied.append(settings) or real_apply(app, settings))
     monkeypatch.setattr(srv, "admit_data_root", lambda path: None)
-    monkeypatch.setattr(srv.process_scope, "initialize_installation_scope", lambda path: None)
+    monkeypatch.setattr(srv.server_boot, "prepare_process_scope", lambda path: None)
     monkeypatch.setattr(srv.store_switch, "start", lambda *a, **kw: pytest.fail("opened the old store"))
     monkeypatch.setattr(onboarding_host, "_live_setup", lambda *a: pytest.fail("opened first-run setup"))
     # The held boot still retries the previous generation's stops, as every start does; a double stands in here.
@@ -265,7 +274,8 @@ def test_interrupted_reset_serves_recovery_without_opening_the_old_profile(boot_
             assert response.json()["saved"] is False and response.json()["code"] == "reset_interrupted"
         assert not (root / "settings.json").exists(), "a held boot authored no replacement profile"
         assert client.get("/api/reset").json()["status"] == "interrupted"
-        assert reason in boot_notice(srv.app.app.state) and "not saved" in boot_notice(srv.app.app.state)
+        text, said = boot_notice(srv.app.app.state)
+        assert reason in text and "not saved" in text and said == {}
         # The held boot applies exactly one read-only UI choice, even a disabled or custom main interface.
         assert loads == [{}], "the held boot requests no settings migration"
         assert applied == [{"OUROBOROS_UI_DIR": selected}]
@@ -290,6 +300,52 @@ def test_a_boot_held_for_reset_retries_the_previous_stops_through_their_owners(t
     # No task runs in a held boot, and the installation's own engine daemon is never among what ends.
     assert calls == [("stops", tmp_path),
                      ("ledger", tmp_path, {"running_task_ids": set(), "retained_purposes": {CUSTODY_PURPOSE}})]
+
+
+def test_refused_restart_receipt_remains_refused_across_lifespan_reentry(boot_app, monkeypatch):
+    """No Uvicorn or providers: the real lifespan must not cross its pre-serve boundary the second time."""
+    import asyncio
+    import os
+
+    from ouroboros import delegate_recovery as dr, process_scope, remote_stops, server_entrypoint, server_liveness
+    from ouroboros.delegate_restart_records import active_path
+    from supervisor.restart_retention import prepare_restart_returns
+    from tests.test_saved_queue_custody import _unreadable
+
+    srv, root = boot_app
+    monkeypatch.setattr(srv, "BOOT", server_liveness.BootDocument())
+    monkeypatch.setattr(srv, "_supervisor_ready", threading.Event())
+    monkeypatch.setattr(srv, "_extensions_ready", threading.Event())
+    monkeypatch.setenv(dr._RECEIVER_ENV, "")
+    monkeypatch.delenv(dr.PLANNED_RESTART_TRANSACTION_ENV, raising=False)
+    prepare_restart_returns(root, {}, [], transaction_id="receipt")
+    assert dr.acknowledge_observed_restart_exit(root, supervisor_pid=os.getpid(), exit_code=42)
+    (root / "state/panic_stop.flag").write_bytes(b"panic")
+    events = []
+    monkeypatch.setattr(process_scope, "initialize_installation_scope", lambda root: events.append("saved panic"))
+    monkeypatch.setattr(remote_stops, "close_forwards", lambda root: events.append("local forwards") or {})
+    monkeypatch.setattr(srv, "load_settings", lambda **kw: pytest.fail("the refused entry may not reach settings"))
+
+    async def entry():
+        with pytest.raises(server_entrypoint.ServerAdmissionRefused, match="Restart return could not be received"):
+            async with srv.lifespan(srv.app.app):
+                pytest.fail("lifespan should not yield")
+
+    server_entrypoint.release_admission_for_tests()
+    try:
+        with monkeypatch.context() as fault:
+            _unreadable(fault, active_path(root))
+            asyncio.run(entry())
+        asyncio.run(entry())  # the files read now, but this is not a newly admitted process
+        assert events == ["saved panic", "local forwards"]
+        assert dr.active_restart_transaction(root)["status"] == "normal_exit_acknowledged"
+        server_entrypoint.release_admission_for_tests()
+        assert server_entrypoint.admit_data_root(root, wait_sec=0)
+        srv.server_boot.prepare_process_scope(root)  # new admission, with both local Panic duties still in front
+        assert events == ["saved panic", "local forwards"] * 2
+        assert dr.active_restart_transaction(root)["status"] == "return_bound"
+    finally:
+        server_entrypoint.release_admission_for_tests()
 
 
 def _ready_supervisor(srv) -> bool:
@@ -346,6 +402,17 @@ def test_health_answers_with_the_phase_while_slow_boot_steps_still_run(boot_app,
     srv, drive_root = boot_app
     stops_release, stops_entered = threading.Event(), threading.Event()
     reload_release, reload_entered = threading.Event(), threading.Event()
+    early_coordinator_step = threading.Event()
+    step_started = srv.BOOT.step_started
+    usage_boot = []
+    migrate = srv.usage_store.migrate_from_journal
+    test_thread, boot_stopping = threading.current_thread(), srv._boot_stopping
+
+    def observe_step(name):
+        # The store publication callback may cut over the dialogue independently.
+        if name not in {"owned_stops", "dialogue_cutover"} and not stops_release.is_set():
+            early_coordinator_step.set()
+        step_started(name)
 
     def slow_stops(_root):
         stops_entered.set()
@@ -357,8 +424,26 @@ def test_health_answers_with_the_phase_while_slow_boot_steps_still_run(boot_app,
         assert reload_release.wait(30)
         return {}
 
+    def observe_usage(root, **kwargs):
+        if kwargs.get("initialize_journal"):
+            usage_boot.append((root, kwargs.get("stop_requested")))
+        return migrate(root, **kwargs)
+
+    def sample_with_global_stop(stopping, value):
+        # Only this synchronous probe sees the override; boot threads keep the real predicate.
+        def test_stop(*, include_restart=True):
+            if threading.current_thread() is test_thread:
+                return value
+            return boot_stopping(include_restart=include_restart)
+
+        with monkeypatch.context() as controls:
+            controls.setattr(srv, "_boot_stopping", test_stop)
+            return stopping()
+
+    monkeypatch.setattr(srv.BOOT, "step_started", observe_step)
     monkeypatch.setattr(srv, "finish_unconfirmed_stops", slow_stops)
     monkeypatch.setattr(extension_loader, "reload_all", slow_reload)
+    monkeypatch.setattr(srv.usage_store, "migrate_from_journal", observe_usage)
     monkeypatch.setattr(srv, "has_startup_ready_provider", lambda _settings: True)
     monkeypatch.setattr(srv, "_start_supervisor_if_needed", lambda _settings: _ready_supervisor(srv))
     try:
@@ -368,8 +453,9 @@ def test_health_answers_with_the_phase_while_slow_boot_steps_still_run(boot_app,
             boot = body["boot"]
             assert set(boot) == CONTRACT_KEYS and body["status"] == "ok" and body["runtime_version"]
             assert boot["phase"] == "serving" and boot["error"] is None
-            assert [row["name"] for row in boot["steps"]] == ["owned_stops"]
-            assert boot["steps"][0]["state"] == "running" and boot["steps"][0]["ended_at"] is None
+            coordinator_steps = [row for row in boot["steps"] if row["name"] != "dialogue_cutover"]
+            assert [row["name"] for row in coordinator_steps] == ["owned_stops"]
+            assert coordinator_steps[0]["state"] == "running" and coordinator_steps[0]["ended_at"] is None
             assert boot["tasks_ready"] is False
             stops_release.set()
             assert reload_entered.wait(10), "the steps run in order up to the extension reload"
@@ -377,18 +463,180 @@ def test_health_answers_with_the_phase_while_slow_boot_steps_still_run(boot_app,
             boot = _wait(lambda: (b := _health(client)["boot"])["dialogue_ready"] and b, what="dialogue_ready during the reload")
             states = {row["name"]: row["state"] for row in boot["steps"]}
             assert states["owned_stops"] == "done" and states["extensions"] == "running"
+            assert states["usage_store"] == "done"
             assert boot["phase"] == "serving", "the dialogue opened at the store's publication, before the slow steps ended"
             assert boot["tasks_ready"] is False, "readiness waits for the extensions (the first tick's subscribers)"
             reload_release.set()
             final = _wait(lambda: (b := _health(client)["boot"])["phase"] == "ready" and b, what="phase ready")
+            assert not early_coordinator_step.is_set(), "a later step started while owned_stops was held"
             states = {row["name"]: row["state"] for row in final["steps"]}
             assert states["extensions"] == "done" and states["store"] == "done" and states["supervisor_outcome"] == "done"
             assert final["tasks_ready"] is True and final["dialogue_ready"] is True
             state = client.get("/api/state").json()
             assert state["supervisor_ready"] is True and state["boot"]["phase"] == "ready"
+            [(usage_root, stopping)] = usage_boot
+            assert usage_root == drive_root and callable(stopping) and stopping() is False
+            assert sample_with_global_stop(stopping, True) is True
+        # The callback keeps its own lifespan's stop after the global generation is cleared.
+        assert srv._body_stop is None
+        assert sample_with_global_stop(stopping, False) is True
     finally:
         stops_release.set()
         reload_release.set()
+
+
+@pytest.mark.parametrize("stop_kind", ["panic", "exit_signal", "body_stop"])
+def test_a_stop_latched_during_usage_preparation_bars_later_boot_steps(boot_app, monkeypatch, stop_kind):
+    from starlette.testclient import TestClient
+
+    from ouroboros import server_control, server_liveness
+
+    srv, drive_root = boot_app
+    monkeypatch.setattr(srv, "_exit_signalled", threading.Event())
+    monkeypatch.setattr(srv.store_switch, "start", lambda *_a, **_kw: None)
+    monkeypatch.setattr(srv.store_switch, "when_ready", lambda *_a: None)
+    observations, later = [], []
+
+    def exercise(steps, *, stop):
+        # The real coordinator sees the real lifespan stop predicate; later steps record
+        # attempted admission instead of starting any process or service.
+        names = [name for name, _ in steps]
+        successors = [(name, lambda name=name: later.append(name))
+                      for name in names[names.index("usage_store") + 1:]]
+        assert "services" in dict(successors) and "extensions" in dict(successors)
+        with monkeypatch.context() as latch:
+            latch.setattr(server_control, "_restart_stop_requested", False)
+
+            def interrupted(root, *, initialize_journal, stop_requested):
+                observations.append((root, initialize_journal, stop_requested()))
+                assert not srv._body_stop.is_set(), "the ASGI lifespan is still serving"
+                if stop_kind == "panic":
+                    latch.setattr(server_control, "_restart_stop_requested", True)
+                elif stop_kind == "exit_signal":
+                    srv._exit_signalled.set()  # signal/launcher Quit: irreversible before ASGI teardown
+                    assert not srv._body_stop.is_set()
+                else:
+                    srv._body_stop.set()
+                observations.append(stop_requested())
+
+            latch.setattr(srv.usage_store, "migrate_from_journal", interrupted)
+            server_liveness.run_boot_steps([("usage_store", dict(steps)["usage_store"]), *successors], stop=stop)
+
+    monkeypatch.setattr(srv, "start_boot_coordinator", exercise)
+    with TestClient(srv.app) as client:
+        assert observations == [(drive_root, True, False), True]
+        assert later == []
+        boot = _health(client)["boot"]
+        assert boot["phase"] == "serving" and boot["tasks_ready"] is False
+        assert [(row["name"], row["state"]) for row in boot["steps"]] == [("usage_store", "done")]
+
+
+def test_an_owner_message_is_accepted_durably_during_same_root_usage_index_preparation(boot_app, monkeypatch):
+    from starlette.testclient import TestClient
+
+    from ouroboros.runtime_limits import USAGE_DISPLAY_LOCK_TIMEOUT_SEC
+    from ouroboros.store_access import bounded_wait, published_usage_reads
+    from ouroboros.usage_ledger import UsageLockUnavailable
+    from supervisor import queue, state
+    from tests._dialogue import chat_rows
+
+    srv, root = boot_app
+    # Boot an existing SQLite ledger with a cold tier cache, as on a new process.
+    usage = srv.usage_store
+    marker = [2, 7]
+    state.save_state({"usage_ledger_high_water_seq": marker}, drive_root=root)
+    usage.migrate_from_journal(root)
+    path = root / usage.STORE_REL
+    assert str(path) not in usage._READY
+    monkeypatch.setattr(srv, "DATA_DIR", root)
+    monkeypatch.setattr(state, "DRIVE_ROOT", root)
+    monkeypatch.setattr(queue, "DRIVE_ROOT", root)
+    monkeypatch.setattr("ouroboros.settings_setup_contract.resolve_total_budget_usd", lambda: 10.0)
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.setattr(srv, "has_startup_ready_provider", lambda _settings: True)
+
+    entered, release = threading.Event(), threading.Event()
+    ensure_index, cutover = usage._ensure_read_index, srv._dialogue_cutover
+    start_coordinator = srv.start_boot_coordinator
+    coordinators = []
+
+    def usage_only(steps, *, stop):
+        coordinators.append(start_coordinator([("usage_store", dict(steps)["usage_store"])], stop=stop))
+
+    def hold_index(index_root, index_path, tier, name, ddl, **kwargs):
+        if not entered.is_set():
+            assert index_root == root and index_path == path
+            entered.set()  # reached after migrate_from_journal really acquired the usage process lock
+            assert release.wait(30), "test did not release index preparation"
+        return ensure_index(index_root, index_path, tier, name, ddl, **kwargs)
+
+    def gated_cutover(dialogue_root):
+        assert dialogue_root == root and entered.wait(15)
+        cutover(dialogue_root)
+
+    monkeypatch.setattr(usage, "_ensure_read_index", hold_index)
+    monkeypatch.setattr(srv, "_dialogue_cutover", gated_cutover)
+    monkeypatch.setattr(srv, "start_boot_coordinator", usage_only)
+    try:
+        with TestClient(srv.app) as client:
+            try:
+                assert entered.wait(15)
+                lock = usage._process_lock(path)
+                if lock.acquire(blocking=False):
+                    lock.release()
+                    pytest.fail("usage migration did not hold the same-root process lock")
+                boot = _wait(lambda: (b := _health(client)["boot"])["dialogue_ready"] and b,
+                             timeout=10, what="dialogue accepted while usage migration owns the lock")
+                assert boot["phase"] == "serving" and boot["tasks_ready"] is False
+                assert {row["name"]: row["state"] for row in boot["steps"]}["usage_store"] == "running"
+
+                # A browser awaits its initial /api/state read before dialing /ws. Observe the actual
+                # acquisition door while the migration owns the real lock; stop a regressed 45s read
+                # at the door so the negative control does not have to wait for the migration's watchdog.
+                acquisitions, real_tier = [], usage._tier_for_hold
+
+                def observe_tier(read_root, wait_sec, migrate, remaining_sec):
+                    if read_root == root:
+                        acquisitions.append((wait_sec, bounded_wait(wait_sec), migrate, published_usage_reads()))
+                        if wait_sec > USAGE_DISPLAY_LOCK_TIMEOUT_SEC:
+                            raise UsageLockUnavailable("unexpected exact read during browser startup", reason="contention")
+                    return real_tier(read_root, wait_sec, migrate, remaining_sec)
+
+                with monkeypatch.context() as observe:
+                    observe.setattr(usage, "_tier_for_hold", observe_tier)
+                    response = client.get("/api/state")
+                assert response.status_code == 200, response.text
+                payload = response.json()
+                assert payload["budget_limit"] == 10.0 and payload["spent_usd"] is None
+                assert payload["accounting"]["available"] is False
+                assert payload["evolution_state"]["cost_accounting_status"] == "unavailable"
+                assert payload["evolution_state"]["budget_remaining_usd"] is None
+                assert {row["name"]: row["state"] for row in payload["boot"]["steps"]}["usage_store"] == "running"
+                assert len(acquisitions) >= 3 and all(
+                    0 <= wait <= nominal <= USAGE_DISPLAY_LOCK_TIMEOUT_SEC and not migrate and published
+                    for nominal, wait, migrate, published in acquisitions), acquisitions
+                assert any(wait == 0.0 for _, wait, _, _ in acquisitions[2:]), acquisitions
+                with client.websocket_connect("/ws") as socket:
+                    socket.send_json({"type": "chat", "content": "accept before usage is ready", "chat_id": 1,
+                                      "client_message_id": "chat-during-usage-index", "sender_session_id": "s1"})
+                    echo = socket.receive_json()
+                    if echo.get("type") == "connection_profile":
+                        echo = socket.receive_json()
+                assert echo["role"] == "user" and echo["ingress_accepted"] is True
+                assert echo["client_message_id"] == "chat-during-usage-index"
+                rows = [r for r in chat_rows(root) if r.get("client_message_id") == "chat-during-usage-index"]
+                assert [r["text"] for r in rows] == ["accept before usage is ready"]
+                saved = json.loads((root / "state" / "state.json").read_text(encoding="utf-8"))
+                assert saved["session_openrouter_settled_snapshot"] is None
+                assert saved["openrouter_ledger_settled_usd"] is None
+                assert saved["usage_ledger_high_water_seq"] == marker
+                assert client.post("/api/tasks", json={"description": "pooled work"}).status_code == 503
+            finally:
+                release.set()
+    finally:
+        for coordinator in coordinators:
+            coordinator.join(15)
+            assert not coordinator.is_alive()
 
 
 def test_an_owner_message_is_accepted_durably_while_recovery_still_runs_and_a_task_start_still_waits(boot_app, monkeypatch):
@@ -488,7 +736,7 @@ def test_the_generation_thread_itself_waits_for_the_extensions_event(monkeypatch
     import server as srv
 
     entered = threading.Event()
-    monkeypatch.setattr(srv, "_run_supervisor", lambda _settings: entered.set())
+    monkeypatch.setattr(srv, "_run_supervisor", lambda _settings, *, body_stop: entered.set())
     monkeypatch.setattr(srv, "has_startup_ready_provider", lambda _settings: True)
     monkeypatch.setattr(srv, "_supervisor_thread", None)
     srv._extensions_ready.clear()
@@ -504,38 +752,83 @@ def test_the_generation_thread_itself_waits_for_the_extensions_event(monkeypatch
             thread.join(timeout=5)
 
 
+def test_a_provider_saved_during_providerless_recovery_owns_readiness(boot_app, monkeypatch):
+    """A settings save starts a supervisor while the providerless boot still recovers: readiness is that
+    generation's alone, never the providerless boot's late latch over a restore that still waits (#5136)."""
+    from starlette.testclient import TestClient
+
+    srv, _drive_root = boot_app
+    provider, recovering, released, decided, held = [False], *(threading.Event() for _ in range(4))
+    monkeypatch.setattr(srv, "has_startup_ready_provider", lambda _settings: provider[0])
+    monkeypatch.setattr(srv, "_run_startup_task_recovery", lambda *_a, **_k: recovering.set() or released.wait(30))
+    monkeypatch.setattr(srv.server_boot, "recover_dialogue", lambda *_a: decided.set())
+    monkeypatch.setattr(srv, "_run_supervisor", lambda _settings, *, body_stop: held.wait(30) and _ready_supervisor(srv))
+    monkeypatch.setattr(srv, "_supervisor_thread", None)
+    try:
+        with TestClient(srv.app) as client:
+            assert recovering.wait(10), "the providerless boot recovers once its extensions registered"
+            provider[0] = True
+            assert srv.app.app.state.start_supervisor_if_needed({}) is True  # the real door a settings save calls
+            released.set()
+            assert decided.wait(10) and not srv._supervisor_ready.wait(1.0), "the started generation owns readiness"
+            assert _health(client)["boot"]["tasks_ready"] is False
+            held.set()
+            _wait(lambda: _health(client)["boot"]["tasks_ready"], what="tasks_ready from the started supervisor")
+    finally:
+        released.set()
+        held.set()
+        if srv._supervisor_thread is not None:
+            srv._supervisor_thread.join(timeout=5)
+
+
 # --- the notice a frame gets before the dialogue opened -------------------------------------
 
-def test_the_initialization_notice_says_why_the_message_was_not_saved(monkeypatch):
+def test_the_initialization_notice_says_why_the_message_was_not_saved(monkeypatch, tmp_path):
     import types
 
     from starlette.applications import Starlette
     from starlette.routing import WebSocketRoute
     from starlette.testclient import TestClient
 
+    from ouroboros import i18n_memory, server_control
     from ouroboros.gateway.ws import ws_endpoint
     from ouroboros.server_liveness import BOOT, boot_notice
     from supervisor import message_bus
 
     monkeypatch.setattr(message_bus, "try_get_bridge", lambda: None)
+    calls = []
+    monkeypatch.setattr(server_control, "request_panic", lambda _bridge, payload, **_kw: calls.append(payload) or True)
+
+    async def confirmed(**_kw):
+        return True
+
+    monkeypatch.setattr(server_control, "panic_input_confirmed", confirmed)
+    for name in ("current_language", "cached_memory", "record_missing"):
+        monkeypatch.setattr(i18n_memory, name, lambda *_a, **_kw: calls.append("i18n"))
     BOOT.reset()
     BOOT.serving()
     state = types.SimpleNamespace(supervisor_ready_event=threading.Event(), supervisor_init_done_event=threading.Event(),
                                   get_supervisor_error=lambda: None)
-    assert "still being prepared" in boot_notice(state) and "not saved" in boot_notice(state)
     app = Starlette(routes=[WebSocketRoute("/ws", ws_endpoint)])
+    app.state.drive_root = tmp_path
     app.state.supervisor_ready_event = state.supervisor_ready_event
     app.state.supervisor_init_done_event = state.supervisor_init_done_event
     app.state.get_supervisor_error = state.get_supervisor_error
     try:
         with TestClient(app) as client, client.websocket_connect("/ws") as socket:
             socket.send_json({"type": "chat", "content": "hello", "chat_id": 3, "client_message_id": "cm-early"})
+            socket.send_json({"type": "command", "cmd": "/panic"})
             reply = socket.receive_json()
+            assert socket.receive_json() == {"type": "panic_accepted", "persisted": True}
+        assert calls == ["/panic"], "notice and Panic reached without any i18n read, lookup, or write"
         assert reply["system_type"] == "initialization_notice" and reply["client_message_id"] == "cm-early"
         assert reply["chat_id"] == 3 and "still being prepared" in reply["content"]
+        assert reply["notice"]["code"] == "boot_pending" and "line" not in reply["notice"]
         state.get_supervisor_error = lambda: "Supervisor init failed: boot dependency refused"
-        notice = boot_notice(state)
-        assert notice.startswith("⚠️ Startup failed") and "boot dependency refused" in notice
+        text, said = boot_notice(state)
+        assert text.startswith("⚠️ Startup failed") and "boot dependency refused" in text
+        assert said["notice"]["values"] == {"error": "Supervisor init failed: boot dependency refused"}
+        assert "boot dependency refused" not in said["notice"]["template"]
     finally:
         BOOT.reset()
 
@@ -549,8 +842,6 @@ def test_the_dialogue_cutover_runs_before_the_dialogue_opens_and_a_failure_stays
 
     source = inspect.getsource(server.lifespan)
     assert source.index("_dialogue_cutover(lifespan_drive_root)") < source.index("_open_dialogue(settings")
-    # The lifespan's own steps are the boot owners that choose an existing store's journal (store_journal).
-    assert "usage_store.migrate_from_journal(lifespan_drive_root, initialize_journal=True)" in source
     BOOT.reset()
     calls = []
     monkeypatch.setattr(dialogue_import, "cutover", lambda root, **kwargs: calls.append((root, kwargs)))
@@ -589,6 +880,7 @@ def test_a_busy_dialogue_store_is_named_instead_of_initialization(busy):
 
     asyncio.run(_accept_chat_after(Socket(), None, accept, client_message_id="cm-1", chat_id=3))
     assert sent and sent[0]["client_message_id"] == "cm-1" and sent[0]["system_type"] == "initialization_notice"
+    assert sent[0]["notice"]["code"] == ("ws_store_busy" if busy else "ws_initializing")
     assert ("dialogue store is busy" in sent[0]["content"]) is busy
     assert ("still initializing" in sent[0]["content"]) is (not busy)
 
@@ -931,6 +1223,7 @@ def test_providerless_history_boot_keeps_unavailable_checkout_on_inline_path(
 
     from ouroboros.gateway import history_reader
     from supervisor import update_merge
+    from tests._room_history_lifespan import wait_for_room_history_stop
 
     srv, root = providerless_history_boot_app
     monkeypatch.setattr(srv, "has_startup_ready_provider", lambda _settings: False)
@@ -957,6 +1250,8 @@ def test_providerless_history_boot_keeps_unavailable_checkout_on_inline_path(
         assert response.status_code == 200, response.text
         if phase == "probe_error":
             assert "room_history_reader_fallback cause=checkout_probe_failed" in caplog.text
+    # Exit asks it to stop; the launch thread can still be reaping. This test owns the outer wait.
+    assert wait_for_room_history_stop(instance) == ""
     assert not instance.live_children()
 
 
@@ -1091,6 +1386,633 @@ def test_stop_before_supervisor_init_closes_the_step_without_releasing_update_fi
     assert not init_done.is_set() and not rec.ready.is_set() and server._supervisor_error is None
     assert rec.ticks == 0 and not rec.stop.waits and not rec.alerts
     assert rec.watchdog_stops and all(stop.is_set() for stop in rec.watchdog_stops)
+
+
+@pytest.mark.parametrize("stop_at", [
+    "read_stop", "read_panic", "read_notice", "after_apply", "before_ready", "no_stop"])
+def test_a_successful_queue_retry_still_obeys_stops_before_apply_and_spawn(tmp_path, monkeypatch, stop_at):
+    """The second read returns real saved rows. Stop/Panic during that read or its success notice preserves both
+    files without recording a decided restore. Stop after application keeps the restored rows but bars worker spawn;
+    one after the spawn still ends the generation before readiness, its watchdog stopped."""
+    import os
+    import socket
+    import subprocess
+    from multiprocessing.process import BaseProcess
+    from pathlib import Path
+
+    import server
+    from ouroboros import server_boot, server_control, server_liveness, usage_store
+    from ouroboros.installation_stop import held_input
+    from ouroboros.server_liveness import BootDocument
+    from ouroboros.task_results import STATUS_SCHEDULED, write_task_result
+    from supervisor import queue_snapshot
+    from tests._budget_pause_exact_helpers import _install_queue
+    from tests.test_server_shutdown import _supervisor_harness
+
+    queue_pkg, _state, workers = _install_queue(tmp_path, monkeypatch)
+    usage_store.migrate_from_journal(tmp_path)  # seed admission needs the real ledger before the harness stubs migration
+    rec = _supervisor_harness(monkeypatch, tmp_path, ["stop"], restore_saved_queue=True)
+    queue_pkg.init_queue_refs(workers.PENDING, workers.RUNNING, workers.QUEUE_SEQ_COUNTER_REF)
+    monkeypatch.setattr(queue_snapshot, "_RESTORE_FAILED", {})
+    monkeypatch.setattr(queue_snapshot, "_RESTORED", set())
+    monkeypatch.setattr(queue_snapshot, "_RESTORING", {})
+    doc, init_done = BootDocument(), threading.Event()
+    monkeypatch.setattr(server, "BOOT", doc)
+    monkeypatch.setattr(server_liveness, "BOOT", doc)
+    monkeypatch.setattr(server_liveness, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(server, "_supervisor_init_done", init_done)
+    monkeypatch.setattr(server_boot, "_head_start", None)
+    monkeypatch.setattr(server, "REPO_DIR", tmp_path / "repo")
+    monkeypatch.setattr(server, "_open_dialogue", lambda *_a, **_kw: None)
+    monkeypatch.setattr(server.store_switch, "require_published", lambda *_a: None)
+    monkeypatch.setattr("ouroboros.store_import.note_current_stamp", lambda *_a: None)
+    path, reads = queue_pkg.QUEUE_SNAPSHOT_PATH, []
+    ids = {"saved-a", "saved-b"}
+    for tid in sorted(ids):
+        row = queue_pkg.enqueue_task({"id": tid, "type": "task", "chat_id": 0, "root_task_id": tid, "text": tid})
+        assert "_admission_blocked" not in row and row["admitted_dispatch"] == "none", row
+        write_task_result(tmp_path, tid, STATUS_SCHEDULED)
+    assert queue_pkg.persist_queue_snapshot(reason="seed") is True
+    saved = path.read_bytes()
+    assert {row["id"] for row in json.loads(saved)["pending"]} == ids
+    workers.PENDING.clear()  # a fresh generation can recover only what the queue actually published
+    # An empty legacy handover receipt is still a file: only a decided restore can consume it.
+    fragment = path.with_name("direct_roots.json")
+    direct = b'{"roots": [], "incomplete": false}'
+    fragment.write_bytes(direct)
+    real_read = Path.read_bytes
+
+    def read(candidate):
+        if candidate != path:
+            return real_read(candidate)
+        if not reads:
+            reads.append("denied")
+            raise PermissionError(13, "transient queue access")
+        raw = real_read(candidate)
+        if reads == ["denied"]:
+            assert raw == saved, "the first error must not change the bytes the retry reads"
+            if stop_at == "read_stop":
+                rec.stop.set()
+            if stop_at == "read_panic":
+                monkeypatch.setattr(server_control, "_restart_stop_requested", True)
+        reads.append("read")
+        return raw
+
+    if stop_at == "read_notice":
+        real_notice = server_boot.SavedQueueWait.__call__
+
+        def stop_after_notice(waiter, code, detail):
+            proceeded = real_notice(waiter, code, detail)
+            if code == "read":
+                rec.stop.set()  # even a successful callback may have taken long enough for a Stop
+            return proceeded
+
+        monkeypatch.setattr(server_boot.SavedQueueWait, "__call__", stop_after_notice)
+
+    def init_queue(*, drive_root, restore_owed, **_kw):
+        assert drive_root == tmp_path and restore_owed is True  # its restore runs next
+        queue_pkg.init(drive_root, restore_owed=restore_owed)
+        queue_pkg.init_queue_refs(workers.PENDING, workers.RUNNING, workers.QUEUE_SEQ_COUNTER_REF)
+
+    def unexpected_effect(*_args, **_kw):
+        pytest.fail("the queue witness attempted a real process or network effect")
+
+    def signal_process(pid, signum):
+        if (pid, signum) != (os.getpid(), 0):  # a synthetic, non-signaling check for this pytest process only
+            unexpected_effect()
+
+    spawned = []
+    monkeypatch.setattr(Path, "read_bytes", read)
+    monkeypatch.setattr(workers, "init", init_queue)
+    monkeypatch.setattr(workers, "spawn_workers", lambda: spawned.append({task["id"] for task in workers.PENDING}))
+    monkeypatch.setattr(workers, "kill_workers", lambda **_kw: rec.stop.set() if stop_at == "after_apply" else None)
+    monkeypatch.setattr(server, "_run_startup_task_recovery", lambda *_a, **_kw: dict(unresolved=[], protected=[], errors=[]))
+    monkeypatch.setattr(server, "_startup_worker_pids", lambda _root: set())
+    for name in ("_start_preparation_generation", "_startup_environment_review_notice", "publish_supervisor_load"):
+        monkeypatch.setattr(server, name, lambda *_a, **_kw: None)
+    for name in ("start_queue_writer", "stop_queue_writer", "tick_publisher_started"):
+        monkeypatch.setattr(queue_pkg, name, lambda: None)
+    monkeypatch.setattr("ouroboros.server_process.record_applied_restart_settings", lambda *_a: None)
+    monkeypatch.setattr("supervisor.first_meeting.admit_first_meeting", lambda _root: None)
+    monkeypatch.setattr("supervisor.panic_choice.bind_launcher_start",
+                        lambda _handler: rec.stop.set() if stop_at == "before_ready" else None)
+    monkeypatch.setattr(subprocess.Popen, "__init__", unexpected_effect)
+    monkeypatch.setattr(BaseProcess, "start", unexpected_effect)
+    monkeypatch.setattr(os, "kill", signal_process)
+    if hasattr(os, "killpg"):
+        monkeypatch.setattr(os, "killpg", unexpected_effect)
+    monkeypatch.setattr(socket.socket, "bind", unexpected_effect)
+    monkeypatch.setattr(socket.socket, "connect", unexpected_effect)
+    monkeypatch.setattr(socket, "getaddrinfo", unexpected_effect)
+
+    server._run_supervisor({})
+
+    assert reads[:2] == ["denied", "read"] and server._supervisor_error is None, (reads, server._supervisor_error)
+    assert queue_pkg.PENDING is workers.PENDING and queue_pkg.RUNNING is workers.RUNNING
+    steps = {row["name"]: row for row in doc.snapshot()["steps"]}
+    assert "wait" not in steps["startup:queue_restore"]
+    if stop_at == "no_stop":
+        assert spawned == [ids] and init_done.is_set() and rec.ready.is_set() and rec.ticks == 1
+    else:
+        assert steps["supervisor"]["error"] == "stopped before init"
+        assert spawned == ([ids] if stop_at == "before_ready" else []), spawned
+        assert not init_done.is_set() and not rec.ready.is_set() and rec.ticks == 0
+    if stop_at.startswith("read_"):
+        assert real_read(path) == saved and real_read(fragment) == direct
+        assert not workers.PENDING and held_input(tmp_path) is None
+        assert queue_pkg.persist_queue_snapshot(reason="stop") is None and real_read(path) == saved
+    else:
+        assert not fragment.exists() and {task["id"] for task in workers.PENDING} == ids
+        assert {row["id"] for row in json.loads(real_read(path))["pending"]} == ids
+    assert rec.watchdog_stops and all(stop.is_set() for stop in rec.watchdog_stops)
+
+
+def test_the_saved_queue_wait_is_named_once_past_a_brief_failure_and_cleared_when_it_reads(tmp_path, monkeypatch):
+    """A read failure briefer than 1.5 s shows nowhere; a longer one is named on its running step by its code alone,
+    again when its cause changes or the loss warning cleared it. Main gets one row per cause only the owner ends and
+    the loss warning, never a retry; ``read`` clears the step's wait and closes in Main what this boot left (#5136)."""
+    from types import SimpleNamespace
+
+    from ouroboros import server_boot
+    from ouroboros.server_liveness import BootDocument
+    from supervisor import schedule_notes
+
+    doc, sent, slept, clock = BootDocument(), [], [], [100.0]
+
+    def sleep(sec):
+        slept.append(sec)
+        clock[0] += sec
+
+    monkeypatch.setattr(schedule_notes, "owner_chat_id", lambda _root: 7777)  # a transport id a Project can share
+    monkeypatch.setattr(server_boot, "time", SimpleNamespace(monotonic=lambda: clock[0], sleep=sleep))
+    monkeypatch.setattr(server_boot, "_saved_queue_notice",
+                        lambda chat, code, detail, **_kw: sent.append((chat, code, detail)) or True)
+    monkeypatch.setattr(server_boot, "_held_boot_stops", lambda root, holding: None)
+    monkeypatch.setattr(server_boot, "_defer_update_for_saved_queue", lambda stopping, **_: None)
+    monkeypatch.setattr(server_boot, "_owner_step", lambda code, *_held: f"step:{code}")
+    doc.step_started("startup:queue_restore")
+    live = [clock[0], {}, time.thread_time(), None]
+    wait = server_boot.SavedQueueWait(live, lambda: False, doc, drive_root=tmp_path)
+    cause, newer = "state/queue_snapshot.json: PermissionError (EACCES)", "state/queue_snapshot.json: _schema_version 9"
+    copy = "state/queue_snapshot.corrupt-1.json"
+    named = lambda: doc.snapshot()["steps"][0].get("wait")  # noqa: E731
+    for _ in range(5):
+        assert wait("unreadable", cause) and named() is None
+    assert sent == [] and sum(slept) == pytest.approx(1.55) and max(slept) <= 0.1
+    assert wait("unreadable", cause) and wait("unreadable", cause)
+    assert named() == {"code": "unreadable"} and sent == [], "a cause Ouroboros retries is the status alone"
+    assert wait("newer", newer) and named() == {"code": "newer", "step": "step:newer"} and sent == [(1, "newer", newer)]
+    assert wait("unreadable", cause) and wait("set_aside", copy) and named() is None and wait.set_aside == copy
+    assert wait("unreadable", cause) and named() == {"code": "unreadable"}, "named afresh once the warning cleared it"
+    assert wait("newer", newer) and wait("read", "") and named() is None and wait.set_aside == ""
+    assert sent == [(1, "newer", newer), (1, "set_aside", copy), (1, "read", "")], "each row once, then closed"
+    wait, sent[:] = server_boot.SavedQueueWait(live, lambda: False, doc, drive_root=tmp_path), []
+    assert wait("set_aside", copy) and wait("read", "") and sent == [(1, "set_aside", copy), (1, "read", "")]
+    doc.step_waiting("startup:queue_restore", {"code": "unreadable"})
+    doc.step_ended("startup:queue_restore")
+    assert named() is None, "a step that ended waits on nothing"
+
+    # Time spent in the first denied read also counts. A long scheduled sleep reports live slices.
+    doc.step_started("startup:queue_restore")
+    wait = server_boot.SavedQueueWait(live, lambda: False, doc, drive_root=tmp_path)
+    clock[0] += wait.QUIET_SEC + 1
+    wait._pause = wait.CAP_SEC
+    assert wait("unreadable", cause) and named() == {"code": "unreadable"}
+    assert 0 <= clock[0] - live[0] <= 0.11 and live[1]["phase"] == wait.PHASE
+
+
+def test_a_main_row_the_wait_did_not_store_is_retried_as_one_row_and_only_a_stored_one_is_closed(tmp_path, monkeypatch):
+    """A cause only the owner ends is shown once its strict append stored it: each later look retries it with the same
+    timestamp, so a retry stays one row, and ``read`` closes only what Main holds. The first named wait starts the
+    stops that need no queue, once per boot, held until the steps that read the restart's receipts end (#5136)."""
+    from types import SimpleNamespace
+
+    from ouroboros import server_boot
+    from ouroboros.server_liveness import BootDocument
+
+    doc, sent, clock, stops, stored = BootDocument(), [], [100.0], [], [False]
+    monkeypatch.setattr(server_boot, "time", SimpleNamespace(
+        monotonic=lambda: clock[0], sleep=lambda sec: clock.__setitem__(0, clock[0] + sec)))
+    monkeypatch.setattr(server_boot, "_saved_queue_notice", lambda chat, code, detail, **kw: sent.append(
+        (code, kw.get("ts"), kw.get("step"), detail, chat)) or stored[0])
+    monkeypatch.setattr(server_boot, "_held_boot_stops", lambda root, holding: stops.append((root, holding)))
+    monkeypatch.setattr(server_boot, "_defer_update_for_saved_queue", lambda stopping, **_: None)
+    monkeypatch.setattr(server_boot, "_owner_step", lambda code, *_held: f"step:{code}")
+    doc.step_started("startup:queue_restore")
+    wait = server_boot.SavedQueueWait([clock[0], {}, time.thread_time(), None], lambda: False, doc, drive_root=tmp_path)
+    clock[0] += wait.QUIET_SEC
+    assert wait("damaged", "d") and wait("damaged", "different later detail")
+    wait._stops.join(5)
+    assert [root for root, _ in stops] == [tmp_path] and stops[0][1](), "held while the wait is named"
+    assert len(sent) == 2 and sent[0] == sent[1] and sent[0][1] and sent[0][2] == "step:damaged"
+    assert wait("read", "") and len(sent) == 2, "nothing stored, nothing to close"
+    assert stops[0][1](), "reading the file is not yet a completed restore"
+    stored[0] = True
+    assert wait("damaged", "d") and wait("damaged", "d") and wait("read", "")
+    assert [row[0] for row in sent] == ["damaged"] * 3 + ["read"] and sent[2] == sent[0]
+    assert len(stops) == 1
+    assert stops[0][1](), "a decided queue still holds them: its restart receipt may wait yet (R4-15)"
+    wait.release()
+    assert not stops[0][1](), "released once the receipts' steps end: the boot's own sweep goes on"
+
+
+@pytest.mark.parametrize("panic_input", [{}, {"id": "panic-1"}, None], ids=["none", "unreceived", "unreadable"])
+def test_the_stops_a_waiting_boot_owes_need_no_queue_and_judge_no_current_owner(tmp_path, monkeypatch, panic_input):
+    """While the saved queue waits, the previous generation's processes end with every current owner unknown. Only a
+    Panic input read as one closes controls and mints remote stops; the first failed intent retries, but the model
+    cancel does not. An unreadable input mints nothing. The real receipt remains the restore's to take (#5136)."""
+    from types import SimpleNamespace
+
+    from ouroboros import installation_stop, process_custody, remote_stops, server_boot
+    from ouroboros.claudexor_daemon import CUSTODY_PURPOSE
+    from supervisor import state
+
+    calls, clock, holding, left, failing = [], [0.0], [True], [2, 1, 0], ["record_owed_stops"]
+    monkeypatch.setattr(server_boot, "time", SimpleNamespace(
+        monotonic=lambda: clock[0], sleep=lambda sec: clock.__setitem__(0, clock[0] + sec)))
+    monkeypatch.setattr(process_custody, "reap_orphaned_processes",
+                        lambda root, **kw: calls.append(("reap", root, kw)) or [])
+    monkeypatch.setattr(installation_stop, "door_input", lambda root: panic_input)
+    monkeypatch.setattr(installation_stop, "hold_input", lambda *a: calls.append(("received", a)))
+    monkeypatch.setattr(state, "update_state_for", lambda root, fn, **kw: calls.append(("controls", clock[0])))
+    monkeypatch.setattr(remote_stops, "remote_configured", lambda root: True)
+    monkeypatch.setattr(remote_stops, "panic_stop_work", lambda root: calls.append(("unattached", root)))
+
+    def step(name):
+        def run(root, **kw):
+            calls.append((name, clock[0]))
+            if name in failing:
+                failing.remove(name)
+                raise OSError("custody busy")
+            return {"operation": "refused"}
+        run.__name__ = name
+        return run
+
+    for name in ("record_owed_stops", "cancel_open_model_operations"):
+        monkeypatch.setattr(remote_stops, name, step(name))
+    monkeypatch.setattr(remote_stops, "deliver_owed_stops", lambda root, delivered, **kw: calls.append(
+        ("deliver", clock[0])) or (left.pop(0) if left else holding.__setitem__(0, False) or 0))
+
+    server_boot._held_boot_stops(tmp_path, lambda: holding[0])
+    assert calls[0] == ("reap", tmp_path, {"running_task_ids": None, "retained_purposes": {CUSTODY_PURPOSE}})
+    delivered = [("deliver", 0.0), ("deliver", 60.0), ("deliver", 180.0)]
+    if panic_input:
+        assert calls[1:] == [("controls", 0.0), ("record_owed_stops", 0.0), delivered[0], ("cancel_open_model_operations", 0.0),
+                             ("record_owed_stops", 60.0), *delivered[1:]]
+    else:
+        assert calls[1:] == delivered + ([("deliver", 420.0)] if panic_input is None else []), "never minted"
+
+
+def test_held_boot_sends_only_owed_remote_stops_and_never_treats_a_group_as_complete(tmp_path, monkeypatch):
+    """The held boot's delivery (#5136): only what already owes Emergency Stop's stop is asked, through an attach,
+    until its engine accepts it; an empty task group proves no absence, a start whose POST never left asks no engine,
+    one side that cannot be read keeps the other's stops, and an installation that never reached a remote engine
+    reads nothing."""
+    from types import SimpleNamespace
+
+    from ouroboros import execution_domain, remote_stops
+
+    ref, fault = {"connection": "lab"}, {"reason": remote_stops.PANIC_STOP_UNCONFIRMED}
+    runs = [SimpleNamespace(run_id="r1", engine_ref=ref, containment_fault=fault),
+            SimpleNamespace(run_id="r2", engine_ref=ref, containment_fault=None)]
+    starts = [{"invocation_id": "i1", "containment_fault": fault, "remote_start_phase": "posting"},
+              {"invocation_id": "i2", "containment_fault": fault, "remote_start_phase": "staging"}]
+    words, asked, delivered = {"run": ["requested", "accepted"], "start": ["not_found", "accepted", "accepted"]}, [], set()
+    monkeypatch.setattr(remote_stops, "_open_remote_runs", lambda root: runs)
+    monkeypatch.setattr(remote_stops, "_open_remote_starts", lambda root: starts)
+    monkeypatch.setattr(execution_domain, "recorded_ref", lambda record: ref)
+    monkeypatch.setattr(remote_stops, "_best_effort_stop", lambda kind, identity, got, **kw: asked.append(
+        (kind, identity, got, kw)) or words[kind].pop(0))
+
+    assert remote_stops.deliver_owed_stops(tmp_path, delivered) == 0 and asked == []
+    tmp_path.joinpath(*remote_stops.TUNNEL_HOME).mkdir(parents=True)
+    attach = {"attach": True, "timeout_sec": 30.0}
+    assert remote_stops.deliver_owed_stops(tmp_path, delivered, active=lambda: False) == 0 and asked == []
+    assert remote_stops.deliver_owed_stops(tmp_path, delivered) == 2
+    assert asked == [("run", "r1", ref, attach), ("start", "i1", ref, attach)]
+    assert remote_stops.deliver_owed_stops(tmp_path, delivered) == 1, "an empty group is asked again"
+    assert asked[2:] == asked[:2] and len(delivered) == 1
+    assert remote_stops.deliver_owed_stops(tmp_path, delivered) == 1
+    assert asked[4:] == [asked[1]], "the accepted run is not re-sent, but more members might join an accepted group"
+
+    delivered.clear()
+    words["start"].append("accepted")
+    monkeypatch.setattr(remote_stops, "_open_remote_runs", lambda root: (_ for _ in ()).throw(OSError("custody")))
+    with pytest.raises(OSError):
+        remote_stops.deliver_owed_stops(tmp_path, delivered)
+    assert asked[5:] == [("start", "i1", ref, attach)], "an unreadable side keeps the other's stops"
+
+
+def test_a_newer_queue_under_a_pending_update_names_a_step_its_owner_can_take(monkeypatch):
+    """Update refuses while its transaction is active, and only this boot's restore would finish it: the newer
+    queue's Main row then names restoring a compatible queue. A deployment its administrator replaces asks that
+    administrator, as the engine floor does (R4-21); a failed read keeps the step already said (#5136)."""
+    from ouroboros import deployment_policy, server_boot
+    from supervisor import update_merge
+
+    monkeypatch.setattr(deployment_policy, "body_replacement_refusal", lambda: "")
+    monkeypatch.setattr(update_merge, "active_update_tx", lambda: {})
+    assert server_boot._owner_step("newer") == "update_ouroboros"
+    monkeypatch.setattr(deployment_policy, "body_replacement_refusal", lambda: "Managed by your organization.")
+    assert server_boot._owner_step("newer") == "deploy_newer_ouroboros"
+    monkeypatch.setattr(update_merge, "active_update_tx", lambda: {"phase": "pending_boot_smoke"})
+    assert server_boot._owner_step("newer") == "restore_saved_queue"
+    assert server_boot._owner_step("damaged") == "restore_saved_queue"
+    monkeypatch.setattr(update_merge, "active_update_tx", lambda: (_ for _ in ()).throw(OSError("marker unreadable")))
+    assert server_boot._owner_step("newer", "restore_saved_queue") == "restore_saved_queue", "the step already said"
+    assert server_boot._owner_step("newer") == "update_ouroboros"
+
+
+def test_a_newer_queues_step_is_asked_at_each_look_and_a_changed_one_is_said_again(tmp_path, monkeypatch):
+    """R4-22: the landed update's marker can read absent at the first look and present at a later one, so a newer
+    queue's step turns from update_ouroboros to restore_saved_queue while the start waits. The status and Main follow
+    the step it asks now, one row per cause and step; a failed read keeps the step already said (#5136)."""
+    import itertools
+    from types import SimpleNamespace
+
+    from ouroboros import deployment_policy, server_boot, utils
+    from ouroboros.server_liveness import BootDocument
+    from supervisor import update_merge
+
+    doc, sent, clock, marker, stamps = BootDocument(), [], [100.0], [{}], itertools.count()
+    monkeypatch.setattr(utils, "utc_now_iso", lambda *_a, **_kw: f"stamp-{next(stamps)}")
+    monkeypatch.setattr(server_boot, "time", SimpleNamespace(
+        monotonic=lambda: clock[0], sleep=lambda sec: clock.__setitem__(0, clock[0] + sec)))
+    monkeypatch.setattr(server_boot, "_saved_queue_notice", lambda chat, code, detail, **kw: sent.append(
+        (code, kw.get("step"), kw.get("ts"))) or True)
+    monkeypatch.setattr(server_boot, "_held_boot_stops", lambda root, holding: None)
+    monkeypatch.setattr(server_boot, "_defer_update_for_saved_queue", lambda stopping, **_: None)
+    monkeypatch.setattr(deployment_policy, "body_replacement_refusal", lambda: "")
+
+    def active_update_tx():
+        if isinstance(marker[0], Exception):
+            raise marker[0]
+        return marker[0]
+
+    monkeypatch.setattr(update_merge, "active_update_tx", active_update_tx)
+    doc.step_started("startup:queue_restore")
+    wait = server_boot.SavedQueueWait([clock[0], {}, time.thread_time(), None], lambda: False, doc, drive_root=tmp_path)
+    clock[0] += wait.QUIET_SEC
+    named = lambda: doc.snapshot()["steps"][0].get("wait")  # noqa: E731
+    assert wait("newer", "v9") and named() == {"code": "newer", "step": "update_ouroboros"}
+    marker[0] = {"phase": "pending_boot_smoke"}
+    assert wait("newer", "v9") and named() == {"code": "newer", "step": "restore_saved_queue"}
+    marker[0] = OSError("marker unreadable")
+    assert wait("newer", "v9") and named() == {"code": "newer", "step": "restore_saved_queue"}, "a failed read keeps it"
+    assert sent == [("newer", "update_ouroboros", "stamp-0"), ("newer", "restore_saved_queue", "stamp-1")], \
+        "the corrected step is a row of its own, never a retry of the first one's"
+
+
+def test_the_delegated_works_restore_waits_for_the_restart_records_on_its_own_step(tmp_path, monkeypatch):
+    """R4-03: a restart record the delegated work's restore cannot read yet holds the start on that step, named there
+    as ``restart_record`` (never as the queue, and no row in Main), under the boot's one wait and the stops it holds;
+    the hold ends with the step (#5136)."""
+    from types import SimpleNamespace
+
+    from ouroboros import delegate_recovery, server_boot
+    from ouroboros.server_liveness import BootDocument
+
+    doc, clock, reads, holds = BootDocument(), [100.0], [], []
+    monkeypatch.setattr(server_boot, "time", SimpleNamespace(
+        monotonic=lambda: clock[0], sleep=lambda sec: clock.__setitem__(0, clock[0] + sec)))
+    monkeypatch.setattr(server_boot, "_saved_queue_notice", lambda *_a, **_kw: pytest.fail("a row in Main"))
+    monkeypatch.setattr(server_boot, "_defer_update_for_saved_queue", lambda stopping, **_: None)
+    monkeypatch.setattr(server_boot, "start_held_boot_stops", lambda root, holding: holds.append(holding) or object())
+    monkeypatch.setattr(server_boot.SavedQueueWait, "QUIET_SEC", 0)
+    named = lambda: next(row.get("wait") for row in doc.snapshot()["steps"]  # noqa: E731
+                         if row["name"] == "startup:delegate_pre_adopt")
+
+    def pre_adopt(root, pending):
+        assert root == tmp_path and pending == [{"id": "t1"}]
+        reads.append(named())
+        if len(reads) < 4:
+            raise PermissionError(13, "restart record")
+
+    monkeypatch.setattr(delegate_recovery, "pre_adopt_planned_handoffs", pre_adopt)
+    doc.step_started("startup:queue_restore")
+    wait = server_boot.SavedQueueWait([clock[0], {}, time.thread_time(), None], lambda: False, doc, drive_root=tmp_path)
+    assert wait("read", ""), "the queue was read: the restore's own step ends"
+    doc.step_ended("startup:queue_restore")
+    doc.step_started("startup:delegate_pre_adopt")
+    server_boot.restore_delegated_work(tmp_path, [{"id": "t1"}], wait, lambda: False)
+    assert reads == [None] + [{"code": "restart_record"}] * 3, reads
+    assert len(holds) == 1 and not holds[0](), "the stops held for it end with the step"
+    doc.step_ended("startup:delegate_pre_adopt")
+    assert named() is None
+
+
+def test_a_restart_receipt_that_cannot_be_spent_keeps_an_earlier_panics_stops_going(tmp_path, monkeypatch):
+    """R4-15: a readable queue under an earlier, unreceived Panic is applied, but its restart receipt cannot be spent
+    yet. The start waits on ``restart_record`` while the stops that Panic owes, which need no receipt, are delivered;
+    the model is cancelled once and the Panic stays unreceived for the boot's own recovery. The hold ends only with
+    the step that releases it (#5136)."""
+    import threading
+
+    from ouroboros import delegate_recovery as dr, process_custody, remote_stops, server_boot
+    from ouroboros.installation_stop import door_input, write_panic_input
+    from ouroboros.server_liveness import BootDocument
+    from supervisor import queue_snapshot, restart_returns, restart_retention as rr
+    from tests._budget_pause_exact_helpers import _install_queue
+    from tests.test_restart_saved_work import _ack, _working_run
+
+    queue, _, workers = _install_queue(tmp_path, monkeypatch)
+    _working_run(tmp_path, workers, "kept")
+    assert rr.prepare_restart_returns(tmp_path, workers.RUNNING, [], transaction_id="original") == {"kept"}
+    assert queue.persist_queue_snapshot(reason="first_stop") is True
+    _ack(tmp_path, "original")
+    monkeypatch.setenv(dr._RECEIVER_ENV, "")
+    monkeypatch.delenv(dr.PLANNED_RESTART_TRANSACTION_ENV, raising=False)
+    dr.receive_restart_return(tmp_path)
+    workers.RUNNING.clear()
+    queue_snapshot._RESTORED.clear()
+    queue.init(tmp_path, restore_owed=True)
+    write_panic_input(tmp_path)
+    panic = door_input(tmp_path)
+    assert panic, "an earlier Panic this start has not received"
+
+    events, waits, lock, doc = [], [], threading.Lock(), BootDocument()
+
+    def note(name, result=None):
+        with lock:
+            events.append(name)
+        return result
+
+    spend = restart_returns.consume_return_transaction
+
+    def consume(root, row):
+        waits.append(doc.snapshot()["steps"][0].get("wait"))
+        with lock:
+            delivered = "delivered" in events
+        if not delivered:
+            raise OSError("fixture: the restart receipt cannot be written yet")
+        note("receipt_spent")
+        return spend(root, row)
+
+    monkeypatch.setattr(process_custody, "reap_orphaned_processes", lambda root, **_kw: [])
+    monkeypatch.setattr(remote_stops, "remote_configured", lambda root: True)
+    monkeypatch.setattr(remote_stops, "record_owed_stops", lambda root: note("recorded"))
+    monkeypatch.setattr(remote_stops, "deliver_owed_stops", lambda root, delivered, **_kw: note("delivered", 0))
+    monkeypatch.setattr(remote_stops, "cancel_open_model_operations", lambda root, **_kw: note("model_cancel"))
+    monkeypatch.setattr(restart_returns, "consume_return_transaction", consume)
+    monkeypatch.setattr(server_boot, "_defer_update_for_saved_queue", lambda stopping, **_: False)
+    monkeypatch.setattr(server_boot.SavedQueueWait, "QUIET_SEC", 0)
+    deadline = time.monotonic() + 10  # a hold that ended at the read would never deliver: the wait gives up here
+    doc.step_started("startup:queue_restore")
+    wait = server_boot.SavedQueueWait([time.monotonic(), {}, time.thread_time(), None],
+                                      lambda: time.monotonic() > deadline, doc, drive_root=tmp_path)
+    restored = queue.restore_pending_from_snapshot(waiting=wait)
+
+    assert restored is not None and "receipt_spent" in events, (restored, events)
+    assert events.index("delivered") < events.index("receipt_spent"), events
+    assert waits[0] is None and {"code": "restart_record"} in waits[1:], "named as the records' wait, not the queue's"
+    assert dr._read_restart_transaction(tmp_path, "original")["returns_restored_at"], "spent once it could be"
+    assert "kept" in {row["id"] for row in workers.PENDING}
+    held = wait._stops
+    wait.release()
+    held.join(5)
+    assert not held.is_alive()
+    assert events.count("model_cancel") == 1, events
+    assert door_input(tmp_path) == panic, "the wait received no Panic: the boot's own recovery does"
+
+
+def test_a_lifespan_entered_again_waits_for_its_own_supervisor_before_its_update_is_judged(
+        boot_app, monkeypatch, native_boot_update):
+    """R4-08: services start the update finalizer before the extensions let this lifespan's supervisor start. A
+    lifespan entered again in one process forgets the earlier generation's init outcome first, so that generation's
+    failed init is no second failure of this one: the finalizer judges the outcome this generation's supervisor gives
+    (#5136)."""
+    from starlette.testclient import TestClient
+
+    from ouroboros import body_adoption, extension_loader
+    from ouroboros.gateway import update_progress
+    from supervisor import git_ops, git_ops_updates, update_merge
+
+    srv, _drive_root = boot_app
+    judged, (reload_release, reload_entered, started) = [], (threading.Event() for _ in range(3))
+
+    def slow_reload(_root, _reader, *, repo_path=None):
+        reload_entered.set()
+        assert reload_release.wait(30)
+        return {}
+
+    def supervisor(_settings):
+        started.set()
+        return _ready_supervisor(srv)
+
+    monkeypatch.setattr(extension_loader, "reload_all", slow_reload)
+    monkeypatch.setattr(srv, "has_startup_ready_provider", lambda _settings: True)
+    monkeypatch.setattr(srv, "_start_supervisor_if_needed", supervisor)
+    monkeypatch.setattr(srv, "_boot_managed_update_tasks", native_boot_update)
+    monkeypatch.setattr(git_ops_updates, "colab_checkout_kind", lambda _repo: "")
+    monkeypatch.setattr(update_merge, "finalize_managed_update_on_boot", lambda **kw: judged.append(kw) or {})
+    monkeypatch.setattr(body_adoption, "settle_on_boot", lambda *_a, **_kw: None)
+    monkeypatch.setattr(git_ops, "advance_recovery_point", lambda *_a, **_kw: None)
+    monkeypatch.setattr(srv.server_boot, "run_boot_update_check", lambda *_a, **_kw: None)
+    monkeypatch.setattr(update_progress, "_boot_settled", threading.Event())
+    monkeypatch.setattr(update_progress, "_boot_deferred", [])
+    monkeypatch.setattr(update_progress, "notify_changed", lambda: None)
+    # The lifespan before this one, in this process: its supervisor's init failed.
+    srv._supervisor_init_done.set()
+    monkeypatch.setattr(srv, "_supervisor_error", "Supervisor init failed: the earlier lifespan's")
+    monkeypatch.setattr(srv, "_bootstrap_ok", False)
+    try:
+        with TestClient(srv.app):
+            assert reload_entered.wait(10), "services ran: the finalizer is out, the supervisor not yet started"
+            assert not srv._supervisor_init_done.is_set()
+            assert srv._supervisor_error is None and srv._bootstrap_ok is None
+            assert not started.is_set()
+            time.sleep(0.6)  # past the finalizer's own 0.5 s look at the outcome
+            assert judged == [], "the earlier generation's failure is not this one's"
+            reload_release.set()
+            assert started.wait(10), "the supervisor starts once the extensions ended"
+            _wait(lambda: judged, what="the finalizer's judgement of this generation")
+            assert judged == [{"supervisor_ready": True}]
+    finally:
+        reload_release.set()
+        for thread in threading.enumerate():
+            if thread.name == "boot-managed-update":
+                thread.join(10)
+
+
+def test_only_the_boot_that_loaded_the_pending_updates_commit_can_defer_its_checks(monkeypatch):
+    from ouroboros import server_boot, server_process
+    from ouroboros.gateway import update_progress
+    from supervisor import update_merge
+
+    tx = {"attempt_id": "bound", "phase": "pending_boot_smoke", "merge_commit": "b" * 40}
+    published = []
+    monkeypatch.setattr(update_progress, "defer_boot", lambda stopped, **kw: published.append(kw["queue_tx"]))
+    status = ["valid"]
+    monkeypatch.setattr(update_merge, "read_update_tx_strict", lambda: (status[0], tx))
+    monkeypatch.setattr(server_process, "server_source_baseline", lambda: "a" * 40)
+    server_boot._defer_update_for_saved_queue(lambda: False)
+    monkeypatch.setattr(server_process, "server_source_baseline", lambda: tx["merge_commit"])
+    for phase, read, stopped in [("applying_replace", "valid", False), ("pending_boot_smoke", "future", False),
+                                 ("pending_boot_smoke", "valid", True), ("pending_boot_smoke", "valid", False)]:
+        tx["phase"], status[0] = phase, read
+        server_boot._defer_update_for_saved_queue(lambda: stopped)
+    assert published == [(tx["attempt_id"], tx["merge_commit"])]
+
+
+def test_an_old_asgi_finalizer_cannot_take_the_successors_init_outcome(boot_app, monkeypatch, native_boot_update):
+    """Leave A inside the init wait until B clears the global stop and publishes a known bad init."""
+    from contextlib import nullcontext
+
+    from starlette.testclient import TestClient
+
+    from ouroboros.gateway import update_progress
+    from supervisor import git_ops, git_ops_updates, update_merge
+
+    srv, _ = boot_app
+    first, judged, after_release, initializing_b = [], [], [], threading.Event()
+    first_waiting, release_first = threading.Event(), threading.Event()
+    real_wait = srv.server_boot.wait_init_outcome
+
+    def wait_init(done, stopping):
+        if first:
+            return real_wait(done, stopping)
+        first.append(threading.current_thread())
+        first_waiting.set()
+        assert release_first.wait(20), "test did not release A"
+        after_release.append((done.is_set(), srv._supervisor_stop.is_set()))
+        return done.is_set() and not stopping()
+
+    def initialize(_settings):
+        if not initializing_b.is_set():
+            return False  # A never produced an init verdict
+        srv._supervisor_error = "B failed its own startup"
+        srv._bootstrap_ok = False
+        srv._supervisor_init_done.set()
+        return True
+
+    monkeypatch.setattr(srv, "has_startup_ready_provider", lambda _: True)
+    monkeypatch.setattr(srv, "_start_supervisor_if_needed", initialize)
+    monkeypatch.setattr(srv, "_boot_managed_update_tasks", native_boot_update)
+    monkeypatch.setattr(srv.store_switch, "capture_history_handoff", nullcontext)
+    monkeypatch.setattr(srv.server_boot, "wait_init_outcome", wait_init)
+    monkeypatch.setattr(srv.server_boot, "run_boot_update_check", lambda *_a, **_kw: None)
+    monkeypatch.setattr(srv.body_adoption, "settle_on_boot", lambda *_a, **_kw: None)
+    monkeypatch.setattr(git_ops, "advance_recovery_point", lambda *_: None)
+    monkeypatch.setattr(git_ops_updates, "colab_checkout_kind", lambda _: "")
+    monkeypatch.setattr(update_merge, "finalize_managed_update_on_boot", lambda **kw: judged.append(kw) or {})
+    monkeypatch.setattr(update_progress, "notify_changed", lambda: None)
+    try:
+        with TestClient(srv.app):
+            assert first_waiting.wait(10), "A never reached finalization"
+        initializing_b.set()
+        with TestClient(srv.app):
+            _wait(lambda: judged, what="B's own finalization")
+            assert judged == [{"supervisor_ready": False}]
+            release_first.set()
+            first[0].join(10)
+            assert not first[0].is_alive()
+            assert after_release == [(True, False)], "A saw the shared init set and the shared stop cleared"
+            assert judged == [{"supervisor_ready": False}], "A counted B's failed init as a second verdict"
+    finally:
+        release_first.set()
+        for thread in threading.enumerate():
+            if thread.name == "boot-managed-update":
+                thread.join(10)
 
 
 def test_stop_during_queue_rpc_and_concurrent_first_callers_share_the_attempt(tmp_path, monkeypatch, fresh_bus):

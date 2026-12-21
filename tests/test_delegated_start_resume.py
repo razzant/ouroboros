@@ -508,7 +508,9 @@ def test_the_addressed_read_keeps_unknown_until_the_answer_proves_its_run_and_st
             foreign.setattr(engine, "_named", lambda _request: {"storeId": "replacement"})
             substitute = engine.gateway()  # another serving store answers for the same run name
             try:
-                assert json.loads(_read_run(ctx, rid, gateway=substitute))["reason"] == "run_identity_mismatch"
+                before = list(engine.paths)
+                assert json.loads(_read_run(ctx, rid, gateway=substitute))["reason"] == "run_store_mismatch"
+                assert engine.paths == before  # the handshake, not a foreign run reply, identifies the mismatch
             finally:
                 substitute.close()
         assert run(tmp_path, rid).resume_start_state == "unknown" and not _rows(tmp_path, custody.START_STATE_OBSERVED)
@@ -1092,7 +1094,8 @@ def test_discovery_after_task_done_observes_the_writer_and_releases_the_ended_tr
     _consume(tmp_path, workers, monkeypatch)
     write_task_result(tmp_path, "root-1", "completed", result="Delivered before discovery")
     ctx = SimpleNamespace(DRIVE_ROOT=tmp_path, WORKERS=workers.WORKERS, append_jsonl=append_jsonl,
-                          RUNNING=workers.RUNNING, persist_queue_snapshot=queue.persist_queue_snapshot)
+                          RUNNING=workers.RUNNING, bridge=SimpleNamespace(push_log=lambda _frame: None),
+                          persist_queue_snapshot=queue.persist_queue_snapshot)
     events._handle_task_done({"task_id": "root-1", "status": "completed", "worker_id": 0,
                               "_files_prepared_attempt": 1}, ctx)
     owner_pause_control.settle_requested_owner_pauses(queue)

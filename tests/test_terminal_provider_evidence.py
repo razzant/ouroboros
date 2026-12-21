@@ -18,11 +18,11 @@ from ouroboros.context_view_facts import FALLBACK_PRESEND_SIZE_KEY, SIZE_REFUSAL
 from ouroboros.host_notice import notice_line
 from ouroboros.llm import LLMClient
 from ouroboros.loop_llm_call import call_llm_with_retry
-from ouroboros.loop_transport import deciding_failure, server_refusal_cause
+from ouroboros.loop_transport import deciding_failure, provider_terminal_fallback_text, server_refusal_cause
 from ouroboros.outcomes import derive_loop_outcome, public_task_result
 from ouroboros.projects_registry import create_project
 from ouroboros.terminal_projection import completion_notice
-from supervisor.terminal_delivery import project_terminal_result_event
+from supervisor.terminal_delivery import delivery_id_for, project_terminal_result_event
 from tests._ollama import TARGET as OLLAMA_TARGET
 from tests._ollama import OllamaHTTP, install_http as install_http
 from tests._store_shared import seed_result
@@ -32,12 +32,18 @@ from tests._native_model_testing import (
     MODEL, ROUTE, ROUTE_B, ROUTE_C, _bounded_creates, _capacity_main, _reply, _run_denial_loop,
     live_wait as live_wait, main_call as main_call, result, setup as setup,
 )
+from tests.test_host_notice import chat as chat
 
 
 @pytest.mark.parametrize("wire", ["http-503", "sse-504", "responses-failed", "content-filter"])
 def test_unpriced_http_or_stream_fault_and_unsent_fallback(main_call, monkeypatch, tmp_path, wire):  # noqa: F811
     ctx, gateway, owner, events, _decide, _observations = main_call
-    tools = _capacity_main(monkeypatch, ctx, owner, fallback_window=150_000)
+    # The fallback admits the shown Max view at the switch, where the required handbook may still yield, and holds
+    # neither its trial nor the books pass's Low view beside that handbook. Those two edges stand one handbook
+    # (82,000 tokens) apart, and the switch prices the standing tool schemas too: the window sits about half a
+    # handbook above the view without it, so a residency change moves neither edge across it, and the modes asserted
+    # below name the path. (At 150,000 tokens the switch's line stood within the five paired reads' weight.)
+    tools = _capacity_main(monkeypatch, ctx, owner, fallback_window=191_000)
     primary = "openai::primary-test"
     monkeypatch.setenv("OUROBOROS_MODEL", primary)
     monkeypatch.setenv("OPENAI_API_KEY", "synthetic")
@@ -87,6 +93,7 @@ def test_unpriced_http_or_stream_fault_and_unsent_fallback(main_call, monkeypatc
                                             else ["unresolved"]) * count + ["released"] * 2
     assert all(row["model"] == rows[-1]["model"] != rows[0]["model"]
                and row["reason"] == "before_dispatch_failed:PhysicalAttemptPreconditionFailed" for row in rows[count:])
+    assert [row["physical_context"]["rendered_mode"] for row in rows[count:]] == ["max", "low"]
     assert all(row.get("amount") is None for row in rows[:count])
     assert usage[SIZE_REFUSAL_KEY]["basis"] == "known_window_prediction"
     assert outcome["reason_code"] == "provider_unavailable"
@@ -119,23 +126,15 @@ def test_unpriced_http_or_stream_fault_and_unsent_fallback(main_call, monkeypatc
     _check_project_history(tmp_path, ending)
 
 
-@pytest.mark.parametrize("cooling", [False, True])
-def test_native_timeout_retains_the_frame_without_any_alternative_send(main_call, monkeypatch, cooling):  # noqa: F811
+def test_native_timeout_retains_the_frame_without_any_alternative_send(main_call, monkeypatch):  # noqa: F811
     import requests
-
-    from ouroboros import fallback_cooldown
-    from ouroboros.model_slots import route_binding
 
     ctx, gateway, owner, events, *_ = main_call
     tools = _capacity_main(monkeypatch, ctx, owner, fallback_window=150_000)
     primary = "anthropic::claude-test"
     monkeypatch.setenv("OUROBOROS_MODEL", primary)
     monkeypatch.setenv("ANTHROPIC_API_KEY", "synthetic")
-    if cooling:
-        binding = route_binding(MODEL, False, "fallback:0")
-        monkeypatch.setattr(fallback_cooldown, "is_cooling_down", lambda *args: args == binding)
-    else:
-        monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "")
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "")
     monkeypatch.setattr(pricing, "_fetch_live_rows", lambda *_a, **_kw: [])
     ctx.context_fit_plan = replace(ctx.context_fit_plan, model=primary, provider="anthropic", model_route={})
     tools._ctx.context_fit_plan, tools._ctx.task_model_override = ctx.context_fit_plan, primary
@@ -208,27 +207,100 @@ def test_response_framing_and_confirmed_outcome(tmp_path, monkeypatch, wire):
         assert not fact.get("reported_stream_timeout")
 
 
-PHRASE = "The model provider reported overload. Any files written so far are preserved."
-NOTICE = "⚠️ " + PHRASE + "\nThe task's Logs keep the host's record of this failure."
+def test_server_terminal_phrases_offer_only_closed_text_on_send_and_regenerate(chat, monkeypatch):
+    from ouroboros import ui_translation
+    from ouroboros.gateway import ui_i18n
+    from ouroboros.primary_route_observation import terminal_display_cause
+    from supervisor import message_bus
 
-
-def test_salvage_notice_retains_the_task_details_pointer_in_translation(tmp_path):
-    event = project_terminal_result_event(
-        tmp_path, {"id": "root", "chat_id": 1}, "root", result_text="Partial output",
-        terminal_origin="host_salvage", provider_cause="server_is_overloaded", provider_notice=NOTICE,
+    root = chat.root
+    monkeypatch.setattr(i18n_memory, "current_language", lambda: "ru")
+    monkeypatch.setattr(ui_translation, "on_language_event", lambda *_: None)
+    monkeypatch.setattr(ui_i18n, "_LANGUAGE_HOOKS", [])
+    raw = "Synthetic provider evidence /private/only-in-details"
+    unsent = {FALLBACK_PRESEND_SIZE_KEY: {"skipped": [{"route": "synthetic-private-route", "words": raw}]}}
+    base = {"failure_code": "provider_transient", "attempt_custody_state": "unresolved", "attempt_end_known": True}
+    overload = {"status_code": 503, "provider_code": "overloaded_error"}
+    cases = (
+        (overload, {}, "provider_overloaded", "The model provider reported overload."),
+        ({"status_code": 503}, unsent, "provider_server_error",
+         "The model provider returned a server error. The last alternative was not sent."),
+        ({"status_code": 503, "diagnostic_vendor_type": "server_overloaded",
+          "provider_display": {"_last_llm_provider_message": raw}}, {}, "provider_overloaded",
+         "The provider reported server overload."),
+        ({"reported_stream_timeout": True}, {FALLBACK_PRESEND_SIZE_KEY: {"trailing_skip": True}},
+         "provider_server_timeout", "The model provider reported a server timeout. The request's outcome and cost "
+         "are unconfirmed. The last alternative was not sent because the request did not fit its context window."),
+        ({"reported_stream_timeout": True, "attempt_custody_state": "settled"}, {}, "provider_server_timeout",
+         "The model provider reported a server timeout. The request's outcome is unconfirmed."),
     )
-    source = {**event, **event["progress_meta"]}
-    full = source["text"]
-    assert full == PHRASE + " Intermediate output is saved in the task details."
-    translated = "Провайдер перегружен. Файлы сохранены."
-    translated_full = translated + " Промежуточный вывод сохранён в подробностях задачи."
+
+    sources = []
+    for overrides, usage, code, intro in cases:
+        usage = {**usage, "_last_llm_failure": {**base, **overrides}}
+        notice = provider_terminal_fallback_text(usage, is_context_overflow=False, is_transport_wait=False,
+                                                waited_sec=0, is_deadline_exhausted=False)
+        cause = terminal_display_cause(usage, None)
+        phrase = intro + " Any files written so far are preserved."
+        assert notice.splitlines()[0] == "⚠️ " + phrase
+        for origin in ("host_notice", "host_salvage"):
+            before = len(chat.frames)
+            result = "Exact saved model output" if origin == "host_salvage" else notice
+            event = project_terminal_result_event(root, {"id": "root", "chat_id": 1}, "root", result_text=result,
+                                                  terminal_origin=origin, provider_cause=cause, provider_notice=notice)
+            full = phrase + " Intermediate output is saved in the task details." if origin == "host_salvage" else phrase
+            assert event["delivery_id"] == delivery_id_for("root", result)
+            assert event["terminal_origin"] == origin and event.get("terminal_record", result) == result
+            message_bus.send_with_budget(1, event["text"], role=event["role"], system_type=event.get("system_type", ""),
+                                         progress_meta=event["progress_meta"], local_only=True)
+            [frame] = [frame for frame in chat.frames[before:] if frame.get("notice")]
+            assert frame["content"] == frame["notice"]["line"] == full
+            assert frame["notice"]["code"] == code and frame["role"] == "system"
+            assert "template" not in frame["notice"] and "parts" not in frame["notice"]
+            assert frame["notice"]["details"] == notice.split("\n", 1)[1]
+            sources.append(frame)
+
+    # The same saved-output suffix follows *every* closed incident line, including non-server refusals.
+    for cause in ('required_book', 'required_book_unsent', 'codex_content_policy_denied'):
+        event = project_terminal_result_event(root, {"id": "root", "chat_id": 1}, "root", result_text="draft",
+                                              terminal_origin="host_salvage", provider_cause=cause, provider_notice=raw)
+        code = 'model_content_policy_denial' if cause == 'codex_content_policy_denied' else 'context_capacity'
+        assert event['progress_meta']['notice']['code'] == code
+        assert event['text'].endswith(' Intermediate output is saved in the task details.')
+        message_bus.send_with_budget(1, event['text'], role='system', system_type='terminal_incident',
+                                     progress_meta=event['progress_meta'], local_only=True)
+        frame = chat.frames[-1]
+        assert frame['notice']['details'] == raw and frame['content'] == event['text']
+        sources.append(frame)
+
+    # A typed code with arbitrary legacy prose may still render as System, but never offers its text.
+    message_bus.send_with_budget(1, raw, role="system", progress_meta={"notice": {"code": "provider_overloaded"}},
+                                 local_only=True)
+    expected = {frame["content"] for frame in sources}
+    pending = dict(i18n_memory.take_pending(root, "ru", 50))
+    step_key = 'code:notice.step.required_book'
+    step = pending.pop(step_key)['context']['source']
+    assert set(pending) == expected and all(row["count"] == 1 for row in pending.values())
+    assert all(row["context"]["source"] == key for key, row in pending.items())
+
     def seed(doc):
-        i18n_memory.apply_generated(doc, {PHRASE: {"text": translated}, full: {"text": translated_full}}, model="test")
+        translations = {key: {"text": "Перевод: " + key} for key in expected}
+        translations[step_key] = {"source": step, "text": "Следующий шаг."}
+        i18n_memory.apply_generated(doc, translations, model="fixture")
         return doc
 
-    i18n_memory.update_memory(tmp_path, "ru", seed, create=True)
-    final = notice_line(source, "ru", drive_root=tmp_path)
-    assert final == translated_full
+    i18n_memory.update_memory(root, "ru", seed, create=True)
+    for frame in sources:
+        suffix = ' Следующий шаг.' if frame['notice'].get('step') else ''
+        assert notice_line(frame, "ru", drive_root=root) == "Перевод: " + frame["content"] + suffix
+        assert notice_line({**frame, "role": "assistant"}, "ru", drive_root=root) == frame["content"]
+
+    response = ui_i18n._regenerate_sync(root, {"language": "ru"})  # no further send
+    pending = dict(i18n_memory.take_pending(root, "ru", i18n_memory.MAX_PENDING))
+    assert response.status_code == 200 and json.loads(response.body)["removed"] == len(expected) + 1
+    assert expected | {step_key} <= set(pending) and raw not in json.dumps(pending, ensure_ascii=False)
+    assert "synthetic-private-route" not in json.dumps(pending, ensure_ascii=False)
+    assert all(notice_line(frame, "ru", drive_root=root) == frame["notice"]["line"] for frame in sources)
 
 
 def _check_project_history(tmp_path, ending, *, short=None):
@@ -416,7 +488,7 @@ def _ollama_alternatives(monkeypatch, install_http, mode, *, main_window=None):
 
 @pytest.mark.parametrize("mode", ["old-first", "old-last", "missing-maximum", "interleaved", "paid-last"])
 def test_server_reply_survives_actual_ollama_metadata_and_window_skips(main_call, monkeypatch, install_http, mode):
-    from ouroboros import fallback_cooldown
+    from ouroboros import failure_classification
 
     ctx, gateway, owner, events, *_ = main_call
     tools = _capacity_main(monkeypatch, ctx, owner, fallback_window=150_000, third=True)
@@ -424,7 +496,7 @@ def test_server_reply_survives_actual_ollama_metadata_and_window_skips(main_call
     old_last = mode == "old-last"
     model = OLLAMA_TARGET["requested_model"]
     paid = mode in {"interleaved", "paid-last"}
-    sent_c = fallback_cooldown.attempts_per_model() if paid else 0
+    sent_c = failure_classification.attempts_per_model() if paid else 0
     gateway.results = [_received_failure(ROUTE, 503)] * 6 + [_received_failure(ROUTE_C, 504)] * sent_c
     gateway.dispatch = ["response_received"] * len(gateway.results)
     _bounded_creates(monkeypatch, gateway, len(gateway.results))

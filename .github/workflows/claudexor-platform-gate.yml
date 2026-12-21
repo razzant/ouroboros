@@ -89,10 +89,13 @@ on:
     paths:
       - 'ouroboros/gateways/**'
       - 'ouroboros/claudexor_daemon.py'
+      - 'ouroboros/claudexor_ca.py'
       - 'ouroboros/harness_maintenance.py'
       - 'ouroboros/harness_program_facts.py'
       - 'ouroboros/claudexor_runtime.py'
       - 'ouroboros/claudexor_runtime_retention.py'
+      - 'ouroboros/claudexor_served_runtime.py'
+      - 'ouroboros/engine_pin_policy.py'
       - 'ouroboros/claudexor_node_seed.py'
       - 'ouroboros/node_runtime.py'
       - 'ouroboros/claudexor_runtime_pin.json'
@@ -132,10 +135,13 @@ on:
     paths:
       - 'ouroboros/gateways/**'
       - 'ouroboros/claudexor_daemon.py'
+      - 'ouroboros/claudexor_ca.py'
       - 'ouroboros/harness_maintenance.py'
       - 'ouroboros/harness_program_facts.py'
       - 'ouroboros/claudexor_runtime.py'
       - 'ouroboros/claudexor_runtime_retention.py'
+      - 'ouroboros/claudexor_served_runtime.py'
+      - 'ouroboros/engine_pin_policy.py'
       - 'ouroboros/claudexor_node_seed.py'
       - 'ouroboros/node_runtime.py'
       - 'ouroboros/claudexor_runtime_pin.json'
@@ -427,7 +433,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           # Lockstep pair: must equal pin.node_version in ouroboros/claudexor_runtime_pin.json.
-          node-version: '24.22.3'
+          node-version: '24.24.0'
       - name: Stage the host-owned bundled Node layout
         run: |
           set -euo pipefail

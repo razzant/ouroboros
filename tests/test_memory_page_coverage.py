@@ -1,7 +1,9 @@
 """#3742: addressed row reads and selected-task pages, with the same exact sources."""
 from __future__ import annotations
 
+import contextlib
 import json
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -9,10 +11,12 @@ from ouroboros import chat_chain as cc
 from ouroboros import chronicle_task_coverage as task_coverage
 from ouroboros import dialogue_store as ds
 from ouroboros.chronicle_store import ChronicleStore
+from ouroboros.deadline_utils import parse_deadline_ts
 from ouroboros.tools import chronicle
 from ouroboros.tools.registry import ToolContext
 from tests import _dialogue
 from tests._bindings import save_bindings
+from tests._chronicle_pages import read_everything
 
 
 def _say(root, index, text, *, chat_id=1, direction="out", **extra):
@@ -201,11 +205,11 @@ def test_task_page_refuses_unavailable_bindings_then_seals_both_rows(tmp_path, m
     with monkeypatch.context() as broken:
         broken.setattr(store_bindings, "_current", busy)
         with pytest.raises(StoreBusy, match="bindings temporarily unavailable"):
-            chronicle._chronicle_write(ctx, **args)
+            chronicle._chronicle_write(read_everything(ctx), **args)
     assert store.room_head(str(room)) == head
     assert store.sealed_row_refs(str(room)) == sealed
 
-    written = json.loads(chronicle._chronicle_write(ctx, **args))
+    written = json.loads(chronicle._chronicle_write(read_everything(ctx), **args))
     assert written["ok"] and written["rows"] == 2
     assert store.get(written["node_id"])["covers"]["rows"] == [cc.source_row_id(opening), cc.source_row_id(work)]
 
@@ -284,7 +288,7 @@ def test_task_reads_and_pages_skip_the_unrelated_prefix_and_keep_sealing_and_the
     written = []
     for covers in ({"from": at, "to": at}, {"task_ids": [task]}, {"task_ids": [task]}):
         decoded.clear()
-        written.append(json.loads(chronicle._chronicle_write(ctx, kind="page", room_id=str(chat),
+        written.append(json.loads(chronicle._chronicle_write(read_everything(ctx), kind="page", room_id=str(chat),
                                                              text="The selected work was completed.", covers=covers)))
         assert not any("unrelated prefix" in body for body in decoded), covers
     monkeypatch.undo()
@@ -349,10 +353,10 @@ def test_a_task_page_seals_imported_rows_whatever_time_their_address_shows(tmp_p
     assert {a["row_sha256"] for a, _m, _p in memory_inventory.open_room_rows(tmp_path, "1")} == set(shas)
     ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="root0001", current_chat_id=1)
     args = {"kind": "page", "room_id": "1", "text": "Both steps of the task.", "covers": {"task_ids": [task]}}
-    written = json.loads(chronicle._chronicle_write(ctx, **args))
+    written = json.loads(chronicle._chronicle_write(read_everything(ctx), **args))
     assert written["ok"] and written["rows"] == 2, written
     assert store.get(written["node_id"])["covers"]["rows"] == shas
-    again = json.loads(chronicle._chronicle_write(ctx, **args))
+    again = json.loads(chronicle._chronicle_write(read_everything(ctx), **args))
     assert again["ok"] is False and again["reason"] == "already_sealed", again
     assert again["conflict_ids"] == [written["node_id"]]
 
@@ -420,7 +424,7 @@ def test_a_text_revised_during_a_task_selection_seals_no_identity_it_lost(tmp_pa
         monkeypatch.setattr(memory_inventory, "_active_frontier", lambda store: {"pos": 1})
 
     def page(covers):
-        return json.loads(chronicle._chronicle_write(ctx, kind="page", room_id="1", text="The step and its caption.",
+        return json.loads(chronicle._chronicle_write(read_everything(ctx), kind="page", room_id="1", text="The step and its caption.",
                                                      covers=covers))
 
     if beside == "sealed":
@@ -565,33 +569,52 @@ def test_a_projects_other_openings_are_not_read_for_a_period_or_a_pages_end(tmp_
 
 @pytest.mark.parametrize("saved", ["exact", "client", "checksum"])
 def test_an_opening_whose_time_is_an_object_is_held_and_ends_the_project(tmp_path, saved):
-    """An archived opening's list time is written "[1]" but filed under "". Only the old client-id probe finds it
-    in this fixture. Both the task page's rows and its persisted room end agree with the ordinary room read."""
+    """An archived opening's list time is written "[1]" but filed under "". The sole binding with an exact ref needs
+    neither a client id nor another binding's probe. The task page and its room end agree with the ordinary reader."""
     from ouroboros.projects_registry import create_project
 
     _dialogue.confirm_first_use(tmp_path)
     project = create_project(tmp_path, "archived-opening")
     room = int(project["chat_id"])
     work = {"ts": "2026-11-29T00:01:00Z", "chat_id": room, "direction": "out", "text": "the work", "task_id": "t-keep"}
-    opening = {"ts": [1], "chat_id": 1, "direction": "in", "text": "open the archive", "client_message_id": "archived"}
-    _dialogue.seed(tmp_path, live={"chat": [work, opening]})
+    opening = {"ts": [1], "chat_id": 1, "direction": "in", "text": "open the archive",
+               "client_message_id": "archived" if saved == "client" else ""}
+    twin = {**opening, "ts": "[1]"}  # same words and printed time, another original
+    _dialogue.seed(tmp_path, live={"chat": [work, opening, *([twin] if saved == "exact" else [])]})
     _dialogue.import_all(tmp_path)
     written = cc.row_address(opening)["ts"]
     assert (written, cc.row_slot(opening)) == ("[1]", (1, ""))
     ref = {"exact": _owner_ref(opening), "client": _owner_ref(opening, exact=False), "checksum": _checksum_ref(opening)}
     _bindings(tmp_path, project, {"t-keep": {**ref[saved], "ts": written}})
     whole = _whole(tmp_path, room)
-    assert [row["text"] for _address, row, _pos in whole] == ["the work"] + (
-        ["open the archive"] if saved == "client" else [])
+    assert [row["text"] for _address, row, _pos in whole] == ["the work", "open the archive"]
+    assert whole[-1][0]["row_sha256"] == cc.source_row_id(opening)
     end = max(pos for _address, _row, pos in whole)
     assert cc.last_room_position(tmp_path, str(room)) == end
     ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="root0001", current_chat_id=room)
-    page = json.loads(chronicle._chronicle_write(ctx, kind="page", room_id=str(room),
+    page = json.loads(chronicle._chronicle_write(read_everything(ctx), kind="page", room_id=str(room),
                                                text="The work and its visible opening.", covers={"task_ids": ["t-keep"]}))
     assert page["ok"], page
     record = ChronicleStore(tmp_path).get(page["node_id"])
     assert record["covers"]["rows"] == [address["row_sha256"] for address, _row, _pos in whole]
     assert record["metadata"]["terminal_after_pos"] == end
+    if saved == "exact":
+        import urllib.parse
+
+        from ouroboros.gateway import recall
+
+        query = [("words", "open the archive")]
+        status, scoped, _mode = recall.answer(tmp_path, [*query, ("room_id", str(room))])
+        assert status == 200 and scoped["total"] == 1, scoped
+        hit, = scoped["rows"]
+        assert hit["address"].endswith(whole[-1][0]["row_sha256"])
+        status, global_read, _mode = recall.answer(tmp_path, query)
+        assert status == 200 and global_read["total"] == 2
+        assert [row for row in global_read["rows"] if str(room) in row["rooms"]] == [hit]
+        parts = urllib.parse.urlsplit(hit["reopen"]["path"])
+        status, reopened, _mode = recall.answer(tmp_path, urllib.parse.parse_qsl(parts.query))
+        assert status == 200 and reopened["row"]["address"] == hit["address"]
+        assert set(reopened["row"]["rooms"]) == {"1", str(room)}
 
 
 def test_task_read_uses_the_rooms_joint_opening_probes_for_an_archived_stamp(tmp_path):
@@ -617,6 +640,15 @@ def test_task_read_uses_the_rooms_joint_opening_probes_for_an_archived_stamp(tmp
         ("archived opening", 0), ("other opening", 2),
     ]
     assert list(cc.iter_room_rows(tmp_path, str(room), task_ids=["t-unbound"])) == whole[:1]
+
+    from ouroboros.dialogue_recall import search
+    from ouroboros.dialogue_words import parse
+    from ouroboros.memory import Memory
+
+    found = search(Memory(tmp_path), parse(["archived opening"]), room=room, filters={})
+    address = cc.format_address(whole[0][0])
+    assert found["observed"] == 1 and [hit["address"] for hit in found["hits"]] == [address]
+    assert list(cc.iter_room_rows(tmp_path, str(room), from_addr=address, to_addr=address)) == whole[:1]
 
 
 def test_a_period_reads_past_the_first_batch_of_candidates(tmp_path, monkeypatch, decodes):
@@ -646,6 +678,344 @@ def test_a_period_reads_past_the_first_batch_of_candidates(tmp_path, monkeypatch
         period = {"from": stamp(first), "to": stamp(last)}
         assert list(cc.iter_room_rows(tmp_path, str(room), period=period)) == expected, period
         assert len(expected) == len(decodes) == held and len(probes) == 2, period
+
+
+@pytest.fixture
+def stamp_lookups(monkeypatch):
+    """The coordinates whose stamp a period read looks up in the table, one lookup each (``chat_chain._STAMPS``)."""
+    looked, real = [], ds.transaction
+
+    class Recording:
+        def __init__(self, conn):
+            self.conn = conn
+
+        def execute(self, sql, params=()):
+            if sql == cc._STAMPS:
+                looked.extend(json.loads(params[1]))
+            return self.conn.execute(sql, params)
+
+        def __getattr__(self, name):
+            return getattr(self.conn, name)
+
+    @contextlib.contextmanager
+    def recording(*args, **kwargs):
+        with real(*args, **kwargs) as conn:
+            yield Recording(conn)
+
+    monkeypatch.setattr(ds, "transaction", recording)
+    return looked
+
+
+_FORMS = ("Z", "micro", "+03:00", "naive", "unreadable")
+
+
+def _stamp(minute, form="Z"):
+    """Minute ``minute`` of 29 Nov 2026 (UTC) in one of the forms a store holds; the unreadable one has no time."""
+    moment = datetime(2026, 11, 29, tzinfo=timezone.utc) + timedelta(minutes=minute)
+    return {"Z": moment.strftime("%Y-%m-%dT%H:%M:%SZ"), "micro": moment.isoformat(timespec="microseconds"),
+            "+03:00": moment.astimezone(timezone(timedelta(hours=3))).isoformat(),
+            "naive": moment.replace(tzinfo=None).isoformat(), "unreadable": "not a time"}[form]
+
+
+def _long_main(count):
+    """``count`` rows a minute apart in rotating stamp forms: every fifth in chat 2, every 37th without a chat id and
+    every 41st in an A2A chat."""
+    return [{"ts": _stamp(index, _FORMS[index % len(_FORMS)]), "direction": "out", "text": f"row {index}",
+             **({} if index % 37 == 0 else {"chat_id": -42 if index % 41 == 0 else 2 if index % 5 == 0 else 1})}
+            for index in range(count)]
+
+
+def _in(period, entries):
+    after, before = parse_deadline_ts(period["from"]), parse_deadline_ts(period["to"])
+    return [entry for entry in entries
+            if (moment := parse_deadline_ts(entry[1].get("ts"))) is not None and after <= moment <= before]
+
+
+def test_a_late_period_reads_main_stamps_in_stored_order(tmp_path, decodes, stamp_lookups):
+    """#3742: Main's dense walk does not look up each stamp individually. Rows stored late with stamps inside the
+    period keep their stored order; every stamp form uses the same parser, and only selected bodies are decoded."""
+    late = [{"ts": _stamp(1160 + index % 3, "+03:00"), "chat_id": 1, "direction": "in", "text": f"late {index}"}
+            for index in range(12)]
+    _dialogue.seed(tmp_path, live={"chat": [*_long_main(1200), *late]})
+    _dialogue.import_all(tmp_path)
+    whole = _whole(tmp_path, 1)
+    for period, least in (({"from": _stamp(1140), "to": _stamp(1180)}, 40),  # a chat-less row at 1147, A2A at 1148
+                          ({"from": _stamp(1160, "+03:00"), "to": _stamp(1160, "naive")}, 5)):
+        expected = _in(period, whole)
+        stamp_lookups.clear()
+        decodes.clear()
+        assert list(cc.iter_room_rows(tmp_path, "1", period=period)) == expected and len(expected) >= least, period
+        assert len(decodes) == len(expected) and not stamp_lookups, period
+
+
+def test_a_period_whose_rows_come_early_answers_its_first_row_from_few_bodies(tmp_path, monkeypatch, decodes):
+    """The first body page does not wait for the full scalar walk or decode that scalar page's worth of bodies."""
+    _dialogue.seed(tmp_path, live={"chat": _long_main(1200)})
+    _dialogue.import_all(tmp_path)
+    period = {"from": _stamp(150), "to": _stamp(1300)}
+    expected = _in(period, _whole(tmp_path, 1))
+    decodes.clear()
+    statements = _stamp_statements(monkeypatch)
+    reader = cc.iter_room_rows(tmp_path, "1", period=period)
+    assert next(reader) == expected[0]
+    assert len(decodes) <= cc._FIRST_ROWS and statements == [cc._ORDERED_STAMPS]
+    assert [expected[0], *reader] == expected
+
+
+@pytest.mark.parametrize("in_period", [40, 224], ids=["sparse", "dense"])
+def test_a_task_period_answers_its_first_row_without_buffering_later_bodies(
+    tmp_path, monkeypatch, decodes, in_period,
+):
+    rows = [{"ts": _stamp(i if i < in_period else i + 1000), "chat_id": 1,
+             "direction": "out", "text": f"work {i}", "task_id": "fixture"} for i in range(450)]
+    _dialogue.seed(tmp_path, live={"chat": rows})
+    _dialogue.import_all(tmp_path)
+    period = {"from": _stamp(0), "to": _stamp(in_period - 1)}
+    expected = _in(period, _whole(tmp_path, 1))
+    assert len(expected) == in_period
+    decodes.clear()
+    statements = _stamp_statements(monkeypatch)
+    reader = cc.iter_room_rows(tmp_path, "1", period=period, task_ids=["fixture"])
+    assert next(reader) == expected[0]
+    assert len(decodes) == cc._FIRST_ROWS and statements == [cc._STAMPS]
+    assert [expected[0], *reader] == expected
+
+
+def test_a_projects_period_looks_up_each_candidate_only_once(tmp_path, decodes, stamp_lookups):
+    """A Project's own rows carry its task, so its lineage keys name them again. The sparse probe union reads each
+    candidate stamp once and still includes the lineage rows written in a different room."""
+    from ouroboros.projects_registry import create_project
+
+    _dialogue.confirm_first_use(tmp_path)
+    project = create_project(tmp_path, "long-room")
+    room = int(project["chat_id"])
+    opening = {"ts": _stamp(0), "chat_id": 1, "direction": "in", "text": "an opening", "client_message_id": "opening"}
+    own = [{"ts": _stamp(index, _FORMS[index % 4]), "chat_id": room, "direction": "out", "text": f"work {index}",
+            "task_id": "t-keep"} for index in range(1, 900)]
+    elsewhere = [{"ts": _stamp(index), "chat_id": 1, "direction": "out", "text": f"told Main {index}",
+                  "task_id": "t-keep"} for index in range(880, 900)]
+    _dialogue.seed(tmp_path, live={"chat": [opening, *own, *elsewhere]})
+    _dialogue.import_all(tmp_path)
+    _bindings(tmp_path, project, {"t-keep": _owner_ref(opening)})
+    period = {"from": _stamp(870), "to": _stamp(899)}
+    expected = _in(period, _whole(tmp_path, room))
+    stamp_lookups.clear()
+    decodes.clear()
+    assert list(cc.iter_room_rows(tmp_path, str(room), period=period)) == expected and len(expected) >= 20
+    assert len(decodes) <= len(expected) + len(elsewhere)
+    assert len(stamp_lookups) == len(set(stamp_lookups)) == len(own) + len(elsewhere)
+
+
+def _stamp_statements(monkeypatch, fail_at=None, error=None):
+    statements, transaction = [], ds.transaction
+
+    class Connection:
+        def __init__(self, conn):
+            self.conn = conn
+
+        def execute(self, sql, params=()):
+            if sql in (cc._STAMPS, cc._ORDERED_STAMPS):
+                statements.append(sql)
+                if len(statements) == fail_at:
+                    raise error
+            return self.conn.execute(sql, params)
+
+        def __getattr__(self, name):
+            return getattr(self.conn, name)
+
+    @contextlib.contextmanager
+    def recording(*args, **kwargs):
+        with transaction(*args, **kwargs) as conn:
+            yield Connection(conn)
+
+    monkeypatch.setattr(ds, "transaction", recording)
+    return statements
+
+
+@pytest.mark.parametrize(("room", "task_id"), [(1, ""), (501, ""), (1, "fixture")])
+def test_a_period_keeps_both_captured_rows_before_a_stamp_failure(tmp_path, monkeypatch, room, task_id):
+    """A sparse page of matches is enough for a small reply; a longer read still observes the same typed failure."""
+    rows = [{"chat_id": room, "ts": _stamp(index + 1 if index not in (0, 1, 220) else 0),
+             "direction": "out", "task_id": "fixture", "text": f"message {index} " + "a" * 600}
+            for index in range(230)]
+    _dialogue.seed(tmp_path, live={"chat": rows})
+    _dialogue.import_all(tmp_path)
+    period = {"from": _stamp(0), "to": _stamp(0)}
+    bounds = {"period": period, "task_id": task_id}
+    expected = _in(period, _whole(tmp_path, room))
+    assert len(expected) == 3
+    page = chronicle._read_rows(tmp_path, str(room), bounds, 0, 1000)
+    assert "message 0 " in page and f"next: from={cc.format_address(expected[1][0])}" in page
+    error = ds.StoreBusy("fixture contention on the second stamp page")
+    with monkeypatch.context() as patch:
+        statements = _stamp_statements(patch, fail_at=2, error=error)
+        reader = cc.iter_room_rows(tmp_path, str(room), period=period, task_ids=[task_id] if task_id else None)
+        assert [next(reader), next(reader)] == expected[:2]
+        with pytest.raises(ds.StoreBusy) as raised:
+            next(reader)
+        assert raised.value is error and len(statements) == 2
+    with monkeypatch.context() as patch:
+        _stamp_statements(patch, fail_at=2, error=error)
+        assert chronicle._read_rows(tmp_path, str(room), bounds, 0, 1000) == page
+    with monkeypatch.context() as patch:
+        _stamp_statements(patch, fail_at=2, error=error)
+        with pytest.raises(ds.StoreBusy) as raised:
+            chronicle._read_rows(tmp_path, str(room), bounds, 0, 20_000)
+        assert raised.value is error
+
+
+def test_a_period_in_main_with_many_small_chats_uses_bounded_scalar_pages(tmp_path, monkeypatch, decodes):
+    rows = [{"chat_id": chat, "ts": _stamp(chat % 20), "direction": "out", "text": f"ordinary {chat}"}
+            for chat in range(1, 1102)]
+    rows += [{"ts": _stamp(0, "+03:00"), "direction": "in", "text": "old stamp, stored last"}]
+    _dialogue.seed(tmp_path, live={"chat": rows})
+    _dialogue.import_all(tmp_path)
+    period = {"from": _stamp(0), "to": _stamp(0)}
+    expected = _in(period, _whole(tmp_path, 1))
+    assert len(expected) > 50 and expected[-1][1]["text"] == "old stamp, stored last"
+    statements = _stamp_statements(monkeypatch)
+    decodes.clear()
+    assert list(cc.iter_room_rows(tmp_path, "1", period=period)) == expected
+    assert statements == [cc._ORDERED_STAMPS] * (len(rows) // cc._PROBES + 1)
+    assert len(decodes) == len(expected)
+
+
+def test_a_period_in_mixed_main_probes_only_the_projects_in_each_page(tmp_path, monkeypatch, decodes):
+    from ouroboros import projects_registry
+
+    _dialogue.confirm_first_use(tmp_path)
+    projects = [{"id": f"fixture-{i}", "chat_id": 100_000 + i} for i in range(1100)]
+    monkeypatch.setattr(projects_registry, "list_reserved_projects", lambda *_args, **_kwargs: projects)
+    rows = []
+    for i in range(5 * len(projects)):
+        chat = 1 if i % 5 < 3 else projects[i // 5]["chat_id"]
+        row = {"chat_id": chat, "ts": _stamp(i), "direction": "out", "text": f"row {i}"}
+        if i % 25 == 3:
+            row.update(direction="in", source="skill:telegram", client_message_id=f"tg:{chat}:{i}")
+        rows.append(row)
+    rows[5420].pop("chat_id")
+    rows[5421]["chat_id"] = -42
+    rows[5424]["logical_room_chat_id"] = 1  # a room:1 appearance without a Telegram key
+    _dialogue.seed(tmp_path, live={"chat": rows})
+    _dialogue.import_all(tmp_path)
+    upper = ds.stream_end(tmp_path, "chat")
+    chat = projects[-1]["chat_id"]
+    outside = ds.append(tmp_path, "chat", {
+        "chat_id": chat, "ts": _stamp(len(rows)), "direction": "in", "source": "skill:telegram",
+        "client_message_id": f"tg:{chat}:last", "text": "outside the captured end",
+    })
+    period = {"from": _stamp(5420), "to": _stamp(len(rows))}
+    expected = _in(period, _whole(tmp_path, 1))
+    assert outside.seq == upper and expected[-1][1]["text"] == "outside the captured end"
+    expected = expected[:-1]
+    assert [row["text"] for _, row, _ in expected[:5]] == [
+        "row 5420", "row 5422", "row 5424", "row 5425", "row 5426",
+    ]
+    assert "row 5428" in [row["text"] for _, row, _ in expected]  # a Telegram bridge in a reserved chat
+
+    bridge_keys, probe = [], ds._probe_seqs
+
+    def record(conn, stream, keys, **bounds):
+        keys = tuple(keys)
+        bridge_keys.append(sum(column == "telegram_inbound_chat" for column, _ in keys))
+        return probe(conn, stream, keys, **bounds)
+
+    monkeypatch.setattr(ds, "_probe_seqs", record)
+    statements = _stamp_statements(monkeypatch)
+    decodes.clear()
+    assert list(cc.iter_room_rows(tmp_path, "1", period=period, upper=upper)) == expected
+    pages = (len(rows) + cc._PROBES - 1) // cc._PROBES
+    assert statements == [cc._ORDERED_STAMPS] * pages
+    # Each reserved chat has one contiguous run, and at most one run straddles a page boundary.
+    assert len(bridge_keys) <= pages and sum(bridge_keys) <= len(projects) + pages - 1
+    assert len(decodes) == len(expected)
+
+
+def test_a_period_in_sparse_main_keeps_bridged_rows_without_walking_project_history(tmp_path, monkeypatch, decodes):
+    from ouroboros.projects_registry import create_project
+
+    _dialogue.confirm_first_use(tmp_path)
+    project = create_project(tmp_path, "busy-project")
+    chat = int(project["chat_id"])
+    rows = [{"chat_id": chat, "ts": _stamp(0), "direction": "out", "text": f"project only {index}"}
+            for index in range(1200)]
+    bridge = {"chat_id": chat, "ts": _stamp(0), "direction": "in", "source": "skill:telegram",
+              "client_message_id": f"tg:{chat}:1", "text": "bridge in a Project chat"}
+    main = {"chat_id": 1, "ts": _stamp(0), "direction": "out", "text": "ordinary Main row"}
+    _dialogue.seed(tmp_path, live={"chat": [*rows[:10], bridge, *rows[10:], main]})
+    _dialogue.import_all(tmp_path)
+    period = {"from": _stamp(0), "to": _stamp(0)}
+    expected = _in(period, _whole(tmp_path, 1))
+    assert [row["text"] for _, row, _ in expected] == [bridge["text"], main["text"]]
+    statements = _stamp_statements(monkeypatch)
+    decodes.clear()
+    assert list(cc.iter_room_rows(tmp_path, "1", period=period)) == expected
+    assert statements == [cc._ORDERED_STAMPS, cc._STAMPS] and len(decodes) == 2
+
+
+@pytest.mark.parametrize("dense_suffix", [False, True], ids=["sparse-throughout", "sparse-then-dense"])
+def test_a_period_resamples_main_after_each_full_indexed_page(tmp_path, monkeypatch, dense_suffix):
+    from types import SimpleNamespace
+    from ouroboros import projects_registry
+
+    size = 8
+    projects = [{"id": f"fixture-{i}", "chat_id": 100_000 + i} for i in range(32)]
+    _dialogue.confirm_first_use(tmp_path)
+    monkeypatch.setattr(projects_registry, "list_reserved_projects", lambda *_a, **_k: projects)
+    monkeypatch.setattr(cc, "_PROBES", size)
+    rows = [{"chat_id": projects[0]["chat_id"], "ts": _stamp(0), "direction": "out", "text": f"prefix {i}"}
+            for i in range(size)]
+    for i in range(5 * size if dense_suffix else 18 * 2 * size):
+        chat = projects[i % len(projects)]["chat_id"]
+        own = i % 4 < 3 if dense_suffix else i % (2 * size) == 2 * size - 1
+        row = {"chat_id": 1 if own else chat, "ts": _stamp(0), "direction": "out", "text": f"suffix {i}"}
+        if dense_suffix and i % size == 3:
+            row.update(direction="in", source="skill:telegram", client_message_id=f"tg:{chat}:{i}")
+        elif dense_suffix and i % size == 7:
+            row["logical_room_chat_id"] = 1
+        rows.append(row)
+    _dialogue.seed(tmp_path, live={"chat": rows})
+    _dialogue.import_all(tmp_path)
+    expected = _whole(tmp_path, 1)
+    assert len(expected) == (5 * size if dense_suffix else 18)
+
+    bridge_counts, probe, transaction = [], ds._probe_seqs, ds.transaction
+    active = 0
+
+    @contextlib.contextmanager
+    def leases(*args, **kwargs):
+        nonlocal active
+        with transaction(*args, **kwargs) as conn:
+            active += 1
+            try:
+                yield conn
+            finally:
+                active -= 1
+
+    def load(raw):
+        page = json.loads(raw)
+        if isinstance(page, list) and page and isinstance(page[0], list) and len(page[0]) == 3:
+            assert active == 0, "ordered stamp page decoded under the dialogue lease"
+            page.reverse()  # the aggregate's element order is not the reader's contract
+        return page
+
+    def record(conn, stream, keys, **bounds):
+        keys = tuple(keys)
+        bridge_counts.append(sum(column == "telegram_inbound_chat" for column, _ in keys))
+        return probe(conn, stream, keys, **bounds)
+
+    monkeypatch.setattr(ds, "transaction", leases)
+    monkeypatch.setattr(ds, "_probe_seqs", record)
+    monkeypatch.setattr(cc, "json", SimpleNamespace(loads=load, dumps=json.dumps))
+    statements = _stamp_statements(monkeypatch)
+    assert list(cc.iter_room_rows(tmp_path, "1", period={"from": _stamp(0), "to": _stamp(0)})) == expected
+    ordered, indexed = cc._ORDERED_STAMPS, cc._STAMPS
+    if dense_suffix:
+        assert statements[:3] == [ordered, indexed, ordered] and statements.count(indexed) == 1
+        assert bridge_counts.count(len(projects)) == 1
+        assert all(count <= size for count in bridge_counts if count != len(projects))
+    else:
+        assert statements == [ordered, indexed] * 3
 
 
 def test_a_rooms_end_behind_another_rooms_rows_takes_few_reads(tmp_path, monkeypatch, decodes):

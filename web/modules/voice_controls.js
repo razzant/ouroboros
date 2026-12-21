@@ -12,6 +12,7 @@ import { controlIcon } from './page_icons.js';
 import { showToast } from './toast.js';
 import { bindMenu } from './ui_interactions.js';
 import { bindScrollFade } from './scroll_fade.js';
+import { revealCaret } from './chat_input_sizing.js';
 import { copyTextWithToast } from './ui_helpers.js';
 import { setDictationOffer } from './composer_plus.js';
 import { createDictation } from './dictation.js';
@@ -86,8 +87,11 @@ export function bindVoiceControls({ composer, speech = getSpeech(), notice = (te
     function closeOffer() {
         disposeOfferFade?.();
         disposeOfferFade = null;
-        offer?.remove();
+        if (!offer) return;
+        offer.remove();
         offer = null;
+        // The room and the page's notices read the composer again without it, as when it came (composer_fold.js, toast.js).
+        wrap.closest?.('#chat-input-area, .chat-input-area')?.dispatchEvent?.(new Event('ouro:composer-reserve'));
     }
 
     /** The words of a transcription whose draft changed meanwhile: the owner puts them in, or copies them. */
@@ -101,12 +105,19 @@ export function bindVoiceControls({ composer, speech = getSpeech(), notice = (te
         note.className = 'voice-offer-note';
         note.textContent = tr('voice.offer.note', 'The draft changed while this was transcribed.');
         const words = doc.createElement('p');
-        words.className = 'voice-offer-text scroll-fade-y';
+        words.className = 'voice-offer-words';
         words.setAttribute('aria-live', 'polite');
+        // The owner's own words, as Insert and Copy take them: the page's translation passes them by (i18n.js), never
+        // the note or the actions around them.
+        words.setAttribute('data-i18n-authored', '');
         words.textContent = text;
+        // The note and the words scroll as one body: where the sheet would reach under the bar, one row keeps to its band.
+        const body = doc.createElement('div');
+        body.className = 'voice-offer-text scroll-fade-y';
+        body.append(note, words);
         const wordsFrame = doc.createElement('div');
         wordsFrame.className = 'scroll-fade-focus-frame';
-        wordsFrame.append(words);
+        wordsFrame.append(body);
         const actions = doc.createElement('div');
         actions.className = 'voice-offer-actions';
         actions.append(
@@ -120,15 +131,22 @@ export function bindVoiceControls({ composer, speech = getSpeech(), notice = (te
                 text: tr('voice.offer.copy', 'Copy'), onPress: () => { closeOffer(); void copy(text); } }),
             button(doc, { className: 'voice-offer-close', label: tr('voice.offer.discard', 'Discard dictated text'),
                 icon: 'close', onPress: closeOffer }));
-        panel.append(note, wordsFrame, actions);
+        panel.append(wordsFrame, actions);
+        // Escape leaves the offer for the draft, its focus coming back to where typing goes on, that line in sight.
         panel.addEventListener('keydown', (event) => {
-            if (event.key === 'Escape') { event.stopPropagation(); closeOffer(); input.focus?.({ preventScroll: true }); }
+            if (event.key !== 'Escape') return;
+            event.stopPropagation();
+            closeOffer();
+            input.focus?.({ preventScroll: true });
+            revealCaret(input);
         });
         wrap.append(panel);
         offer = panel;
-        // A long transcription scrolls inside its own bounded line; the cue follows the words waiting past its edge,
+        // The room reads the sheet against the band under its bar at once (composer_fold.js syncShortRoom, via chat.js).
+        wrap.closest?.('#chat-input-area, .chat-input-area')?.dispatchEvent?.(new Event('ouro:composer-reserve'));
+        // A long transcription scrolls inside its own bounded body; the cue follows the words waiting past its edge,
         // and only while they overflow does the body become a named keyboard stop ahead of Insert/Copy/Discard.
-        disposeOfferFade = bindScrollFade(words, { region: tr('voice.offer.words', 'Dictated words') });
+        disposeOfferFade = bindScrollFade(body, { region: tr('voice.offer.words', 'Dictated words') });
     }
 
     function stopMeter() {

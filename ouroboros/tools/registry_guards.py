@@ -12,6 +12,7 @@ import pathlib
 
 from typing import TYPE_CHECKING
 
+from ouroboros.tool_policy import miss_form, miss_label
 from ouroboros.tools.tool_result import ToolResult
 
 if TYPE_CHECKING:  # annotation-only imports (inert at runtime)
@@ -161,15 +162,15 @@ def _subagent_and_update_guard_result(
             "write inside its assigned write root and run shell/services "
             f"there, but may not call first-party tool {name!r}. It cannot "
             "commit the live body, run review gates/runtime/skills lifecycle, grant "
-            "itself tools, or write identity or scratchpad (chronicle pages and parts only "
+            "itself tools, or write identity or scratchpad (chronicle tellings, pages and parts only "
             "as its own drafts); the parent applies isolated patches "
             "or verifies shared external files and is the sole live-body committer."
         ))
     if acting_subagent and entry is None and (ext_tool or is_mcp) and acting_tool_grants is not None and name not in acting_tool_grants:
         return ToolResult(status="blocked", code="ACCESS_BLOCKED", text=(
             "⚠️ ACTING_SUBAGENT_TOOL_NOT_GRANTED: extension/MCP tool "
-            f"{name!r} is not in this acting subagent's external_tool_grants. "
-            "The parent must grant dynamic tools explicitly per child."
+            f"{miss_label(name)} is not in this acting subagent's external_tool_grants. "
+            f"The parent must grant dynamic tools explicitly per child.{miss_form(name)}"
         ))
     # Cover the full repo-mutating surface explicitly (CODE_TOOLS ∪ _REPO_MUTATION_TOOLS):
     # write_file/edit_text AND shell/process tools (run_command/run_script/
@@ -311,7 +312,12 @@ def _disabled_tools(ctx: Any) -> frozenset:
     manifest are byte-identical to an owner turn's and the provider prompt cache
     prefix is shared (owner decision В31=B). The model then sees tools it may not
     call and gets the typed refusal instead; the wake message names the level.
+
+    A retained list still withholds its names, but cannot replace the current
+    tool exclusions of the task's recorded Observe level after an upgrade.
     """
+    from ouroboros.consciousness_authority import LEVEL_OBSERVE, disabled_tools_for, is_observe_origin
+
     metadata = getattr(ctx, "task_metadata", {}) if isinstance(getattr(ctx, "task_metadata", {}), dict) else {}
     contract = metadata.get("task_contract") if isinstance(metadata.get("task_contract"), dict) else {}
     if not contract and isinstance(getattr(ctx, "task_contract", None), dict):
@@ -321,6 +327,8 @@ def _disabled_tools(ctx: Any) -> frozenset:
         raw = source.get("disabled_tools") if isinstance(source, dict) else None
         if isinstance(raw, (list, tuple)):
             names.update(str(n).strip() for n in raw if str(n).strip())
+    if is_observe_origin(metadata):
+        names.update(disabled_tools_for(LEVEL_OBSERVE))
     # D10 compatibility: `claude_code_edit` was retired; saved contracts that
     # withheld the external coding gateway keep withholding its SUCCESSOR — the
     # delegated coding session's start verb. The dead name stays in the set
@@ -357,6 +365,7 @@ def disabled_tools_dispatch_only(ctx: Any) -> bool:
 _GITHUB_TOKEN_TOOLS = frozenset({"github_read", "github_write", "pr_merge", "submit_skill_to_hub"})
 _NETWORK_BUILTIN_TOOLS = _WEB_TOOLS | _GITHUB_TOKEN_TOOLS | {
     "vcs_pull_ff", "generate_image", "list_image_models", "recover_image", "remote_mcp_sign_in",
+    "list_video_models", "generate_video", "recover_video",
 }
 
 
@@ -554,7 +563,7 @@ def _capability_resource_guard_result(
             code="RESOURCE_CONSTRAINT_BLOCKED",
             text=(
                 "⚠️ RESOURCE_CONSTRAINT_BLOCKED: task_contract.allowed_resources.network=false "
-                f"blocks external tool {name!r}."
+                f"blocks external tool {miss_label(name)}.{miss_form(name)}"
             ),
         )
     return None

@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+from contextlib import nullcontext
 from typing import Any, Callable, Dict, Iterable, Iterator, List, NamedTuple, Optional, Tuple
 
 from ouroboros import store, store_task_cards
@@ -56,8 +57,8 @@ def exists(root: Any, task_id: str) -> bool:
         return txn.row(str(task_id), "task_id") is not None
 
 
-def receipt_anchor(root: Any, task_id: str) -> Optional[Tuple[str, bool]]:
-    """``(root_task_id, root_has_swarm_receipt)`` of one task without decoding a body.
+def receipt_anchor(root: Any, task_id: str) -> Optional[Tuple[str, bool, Optional[int]]]:
+    """Root id, receipt presence and optional revision in one snapshot, without decoding a body in Python.
 
     The root is the task's typed column, else the body's ``metadata.root_task_id``,
     else the task itself; ``None`` for an absent task. A publication hook asks this
@@ -70,9 +71,14 @@ def receipt_anchor(root: Any, task_id: str) -> Optional[Tuple[str, bool]]:
         if record is None:
             return None
         root_id = str(record["root_id"])
-        receipt = txn.conn.execute("SELECT json_type(body, '$.swarm_receipt') AS kind FROM task_bodies WHERE task_id = ?",
-                                   (root_id,)).fetchone()
-    return root_id, bool(receipt is not None and receipt["kind"] not in (None, "null"))
+        receipt = txn.conn.execute(
+            "SELECT json_type(body, '$.swarm_receipt') AS kind, "
+            "CASE WHEN json_type(body, '$.swarm_receipt.revision')='integer' "
+            "THEN json_extract(body, '$.swarm_receipt.revision') END AS revision "
+            "FROM task_bodies WHERE task_id = ?", (root_id,)).fetchone()
+    if receipt is None or receipt["kind"] in (None, "null"):
+        return root_id, False, None
+    return root_id, True, receipt["revision"]
 
 
 def result_text_at(root: Any, task_id: str, write_seq: int) -> Optional[str]:
@@ -85,6 +91,24 @@ def result_text_at(root: Any, task_id: str, write_seq: int) -> Optional[str]:
     return row[0] if row else None
 
 
+def manifest_rows_at(root: Any, pins: Dict[str, int]) -> Dict[str, List[Dict[str, Any]]]:
+    """Only the kind, path and digest used in capture selection, at each display view's pinned revision."""
+    from ouroboros.workspace_capture_result import _CAPTURE_FILES
+
+    if not pins:
+        return {}
+    kinds = json.dumps(sorted(_CAPTURE_FILES | {"workspace_capture_history"}))
+    with open_store(root, write=False) as txn:
+        captured = capture(txn.conn, "SELECT t.task_id, '' || (SELECT json_group_array(json_object("
+                           "'kind', json_extract(a.value, '$.kind'), 'path', json_extract(a.value, '$.path'), "
+                           "'sha256', json_extract(a.value, '$.sha256'))) FROM json_each(b.body, '$.artifacts') AS a "
+                           "WHERE CASE WHEN a.type = 'object' THEN json_extract(a.value, '$.kind') END "
+                           "IN (SELECT value FROM json_each(?))) AS manifest FROM json_each(?) AS pin "
+                           "JOIN tasks AS t ON t.task_id = pin.key AND t.write_seq = pin.value "
+                           "JOIN task_bodies AS b ON b.task_id = t.task_id", (kinds, json.dumps(pins)), ("task_id", "manifest"))
+    return {task_id: json.loads(rows) for task_id, rows in captured.tuples()}
+
+
 def signature(root: Any, task_id: str, *, txn: Optional[Txn] = None) -> Optional[Tuple[int, str]]:
     """``(write_seq, updated_at)``: changes on every write; ``None`` for an absent task. The key
     the memos compare that used to compare a result file's stat."""
@@ -94,22 +118,29 @@ def signature(root: Any, task_id: str, *, txn: Optional[Txn] = None) -> Optional
         return signature(root, task_id, txn=txn)
 
 
-def signatures(root: Any, task_ids: Iterable[str]) -> Dict[str, Tuple[int, Any]]:
+def signatures(root: Any, task_ids: Iterable[str], *, tree_ids: Iterable[str] = (),
+               txn: Optional[Txn] = None) -> Dict[str, Tuple[int, Any]]:
     """Each stored task's ``signature`` in ONE read, typed columns only: what a memo over many rows compares.
-    An id the store does not hold is absent."""
+    An id the store does not hold is absent. For a tree proof include new indexed
+    root or parent edges to the known closure; the first new edge suffices."""
     ids = sorted({str(task_id) for task_id in task_ids if str(task_id or "").strip()})
     if not ids:
         return {}
-    with open_store(root, write=False) as txn:
-        captured = capture(txn.conn, "SELECT task_id, write_seq, updated_at FROM tasks WHERE task_id IN "
-                           "(SELECT value FROM json_each(?))", (json.dumps(ids),),
-                           ("task_id", "write_seq", "updated_at"))
+    trees, args = sorted(set(tree_ids)), (json.dumps(ids),)
+    select = "SELECT task_id, write_seq, updated_at FROM tasks WHERE "
+    sql = select + "task_id IN (SELECT value FROM json_each(?))"
+    if trees:
+        sql += (" UNION " + select + "root_task_id IN (SELECT value FROM json_each(?))"
+                " UNION " + select + "parent_task_id IN (SELECT value FROM json_each(?))")
+        args += (json.dumps(trees), args[0])
+    with open_store(root, write=False) if txn is None else nullcontext(txn) as reader:
+        captured = capture(reader.conn, sql, args, ("task_id", "write_seq", "updated_at"))
     return {str(task_id): (seq, updated) for task_id, seq, updated in captured.tuples()}
 
 
 def terminal_writes_since(root: Any, counter: int) -> List[str]:
     """The task ids whose rows were written terminal after the terminal-write counter stood at COUNTER
-    (``obligations.task_written`` stamps each such row with the counter's new value, ``terminal_seq``),
+    (``obligations.terminal_written`` stamps each such row with the counter's new value, ``terminal_seq``),
     in that order, through the ``tasks_terminal_seq`` index: what a pass keyed on the counter looks at
     again, never the rows it did not move."""
     with open_store(root, write=False) as txn:
@@ -117,6 +148,16 @@ def terminal_writes_since(root: Any, counter: int) -> List[str]:
                            "WHERE terminal_seq>?", (int(counter),), ("task_id", "terminal_seq"))
     ordered = captured.rows(key=lambda record: (record["terminal_seq"], record["task_id"]))
     return [record["task_id"] for record in ordered]
+
+
+def terminal_write_page(root: Any, since: int, through: int, limit: int) -> List[Tuple[str, int]]:
+    """Newest terminal row writes in ``(since, through]``; bound the index before capturing anything.
+    The writer gives each terminal write a unique counter, so the last row's predecessor is the next upper bound."""
+    with open_store(root, write=False) as txn:
+        page = capture(txn.conn, "SELECT task_id, terminal_seq FROM tasks INDEXED BY tasks_terminal_seq "
+                       "WHERE terminal_seq>? AND terminal_seq<=? ORDER BY terminal_seq DESC LIMIT ?",
+                       (since, through, limit), ("task_id", "terminal_seq"))
+    return sorted(page.tuples(), key=lambda row: row[1], reverse=True)
 
 
 def delete_document(root: Any, task_id: str) -> bool:
@@ -256,6 +297,12 @@ def patch_handoff(root: Any, task_id: str, kind: str, op_id: str,
         return None if updated is DELETE_ROW else updated
 
 
+def handoff_row(root: Any, task_id: str, op_id: str) -> Optional[Any]:
+    """One operation row as recorded (``patch_handoff``), None when absent; a read transaction, no body decoded."""
+    with open_store(root, write=False) as txn:
+        return txn.handoff(str(task_id), str(op_id))
+
+
 def put_handoffs(root: Any, task_id: str, kind: str, rows: Dict[str, Any], *, only_absent: bool = False) -> None:
     """Upsert several operation rows of one projection in one transaction (``LookupError`` as above).
     ``only_absent`` keeps a row already recorded, decided inside the same write."""
@@ -286,9 +333,9 @@ _SEEN: Dict[Tuple[str, Callable[[Dict[str, Any]], bool]], Dict[str, Tuple[tuple,
 _SEEN_LOCK = threading.Lock()
 
 
-def owing_documents(root: Any, statuses: Iterable[str], owes: Callable[[Dict[str, Any]], bool]) -> List[Dict[str, Any]]:
-    """The documents among STATUSES (``list_documents``' selection) that ``owes`` selects, in task-id order, each a
-    caller's own copy. A recurring pass asks with the same ``owes``: a row whose stamp (``write_seq``, ``updated_at``:
+def owing_documents(root: Any, statuses: Iterable[str], owes: Callable[[Dict[str, Any]], bool]) -> List[Tuple[tuple, Dict[str, Any]]]:
+    """The signed documents among STATUSES that ``owes`` selects, in task-id order, as (stamp, private body).
+    A recurring pass asks with the same ``owes``: a row whose stamp (``write_seq``, ``updated_at``:
     every write moves it) stands since this process last read it is not read again, so an unchanged selection costs
     one indexed read of the stamps. ``owes`` is a pure function of the document; what only time or another process
     can change is the caller's to judge on each row it gets. A read that fails keeps nothing."""
@@ -313,7 +360,7 @@ def owing_documents(root: Any, statuses: Iterable[str], owes: Callable[[Dict[str
             kept[task_id] = (stamps[task_id], document if owes(document) else None)
     with _SEEN_LOCK:
         _SEEN[key] = kept
-    return [copy.deepcopy(kept[task_id][1]) for task_id in sorted(kept) if kept[task_id][1] is not None]
+    return [(stamp, copy.deepcopy(document)) for _, (stamp, document) in sorted(kept.items()) if document is not None]
 
 
 def filtered_list_candidates(root: Any, statuses: Iterable[str], limit: Optional[int]) -> List[Dict[str, Any]]:
@@ -548,15 +595,17 @@ def origin_documents(root: Any, origin: str) -> Tuple[Dict[str, Dict[str, Any]],
 # builds a page from display views and from full documents and requires the same page.
 DISPLAY_DROPPED: Tuple[str, ...] = (
     "trace_refs", "review_evidence", "artifacts", "result", "trace_summary", "governing_owner_words",
-    "work_order_room_words", "park_task", "swarm_receipt", "promotion_intent", "held_owner_messages",
+    "governing_schedule_text", "work_order_room_words", "park_task", "swarm_receipt", "promotion_intent", "held_owner_messages",
+    "_update_quiz_post_answer",
     "verification_ledger", "plan_review_state", "acceptance_debt", "mutation_evidence", "context",
     "continuation_narrative", "origin_message_text", "owner_mailbox", "subagent_availability", "plan_record",
     "review_status", "schedule_admission", "task_acceptance_review_accounting", "review_thread_releases",
-    "delegated_result_taken", "payload_release", "read_spans",
+    "delegated_result_taken", "payload_release", "read_spans", "admitted_opening_ref",  # the wake reads it whole
     *(f"metadata.{key}" for key in (
         "task_contract", "main_routing_manifest", "governing_owner_words", "work_order_room_words", "routing_contract",
         "project_routing_manifest", "subagent_envelope", "owner_corpus", "origin_message_text", "wake_observation",
-        "project_last_task_result", "current_chat", "workspace_preflight", "workspace_copy", "late_answer")),
+        "project_last_task_result", "current_chat", "workspace_preflight", "workspace_copy", "late_answer",
+        "governing_schedule_text")),
 )
 DISPLAY_KEPT: Dict[str, Tuple[str, ...]] = {
     "artifact_bundle": ("status",), "task_contract": ("deadline_at", "capability_ceiling"),
@@ -698,6 +747,26 @@ def task_drive_status(root: Any, task_ids: Iterable[str]) -> Dict[str, Tuple[str
     return {str(task_id): (str(status or ""), str(drive or "")) for task_id, status, drive in captured.tuples()}
 
 
+def process_scope_outcomes(root: Any, task_ids: Iterable[str]) -> tuple[int, list[dict]]:
+    """Addressed scope outcomes and their store revision, without loading answers.
+
+    The canonical store may never adopt this row (e.g. cancellation). Absence is
+    legal; a damaged stored body or outcome is not evidence that the scope ended.
+    """
+    with open_store(root, write=False) as txn:
+        revision = txn.revision()
+        raw = capture(txn.conn,
+                      "SELECT '' || CASE WHEN json_valid(b.body) THEN CASE WHEN json_extract(b.body, '$.task_id')=t.task_id "
+                      "AND json_type(b.body, '$.status')='text' THEN CASE COALESCE(json_type(b.body, '$.process_scope'), 'null') "
+                      "WHEN 'object' THEN json_extract(b.body, '$.process_scope') WHEN 'null' THEN '{}' END "
+                      "END END AS outcome FROM tasks t LEFT JOIN task_bodies b USING (task_id) "
+                      "WHERE t.task_id IN (SELECT value FROM json_each(?))", (json.dumps(sorted(task_ids)),), ("outcome",))
+    rows = [json.loads(text) for (text,) in raw.tuples()]
+    if any(not isinstance(row, dict) for row in rows):
+        raise ValueError("invalid process scope outcome")
+    return revision, rows
+
+
 def collection_flags(root: Any, task_ids: Iterable[str]) -> Dict[str, Tuple[Optional[bool], Optional[bool]]]:
     """Each stored task's derived ``(review_collection_pending, plan_collection_pending)`` in ONE read, no body
     decoded: what ``obligations.review_collection_pending`` and ``plan_record.collection_pending`` answered for its
@@ -779,6 +848,50 @@ _TREE_SQL = ",".join(f"t.{name}" for name in _TREE_ROW)
 _LINKS = ("parent_task_id", "retry_task_id", "superseded_by")
 
 
+class UnderivedTreeRows(NamedTuple):
+    stamps: dict
+    rows: dict
+    faults: dict
+    roots: dict
+
+
+_UNDERIVED_TREE = "FROM tasks AS t INDEXED BY tasks_underived_root WHERE t.root_task_id IS NULL"
+
+
+def underived_tree_rows(root: Any, known: Optional[UnderivedTreeRows] = None) -> UnderivedTreeRows:
+    """One off-lock legacy lookup per drive pass; refresh only changed source rows for a move.
+
+    The old writers left NULL roots even for live children. Read those bodies once,
+    not once per possible root, and retain only lineage facts and their revisions.
+    """
+    columns = (*_TREE_ROW, "write_seq", "updated_at")
+    with open_store(root, write=False) as txn:
+        records = capture(txn.conn, f"SELECT {_TREE_SQL},t.write_seq,t.updated_at {_UNDERIVED_TREE}", (), columns).rows()
+        stamps = {row["task_id"]: (row["write_seq"], row["updated_at"]) for row in records}
+        if known is not None and stamps == known.stamps:
+            return known
+        changed = [row for row in records if known is None or known.stamps.get(row["task_id"]) != stamps[row["task_id"]]]
+        ids = [row["task_id"] for row in changed]
+        pages = [page for _ids, page in _pages(txn, ids, _BODY_PAGE, ("task_id", "body", "body_hex"))]
+    _, rows, faults = _validated("", {}, _with_bodies(changed, pages))
+    if known is not None:
+        rows.update({tid: known.rows[tid] for tid in stamps.keys() - rows.keys()})
+        faults.update({tid: fault for tid, fault in known.faults.items() if tid in stamps and
+                       stamps[tid] == known.stamps[tid]})
+    roots: dict = {}
+    for tid, row in rows.items():
+        if row["root_task_id"] is not None:
+            roots.setdefault(row["root_task_id"], {})[tid] = row
+    return UnderivedTreeRows(stamps, rows, faults, roots)
+
+
+def underived_tree_unchanged(txn: Txn, known: UnderivedTreeRows) -> bool:
+    """Move barrier: a narrow index read, no legacy bodies or history replay under Q."""
+    rows = txn.conn.execute(f"SELECT t.task_id,t.write_seq,t.updated_at {_UNDERIVED_TREE} LIMIT ?",
+                            (len(known.stamps) + 1,))
+    return {tid: (seq, updated) for tid, seq, updated in rows} == known.stamps
+
+
 def _validated(tree_id: str, selected: Dict[str, dict], captured: list) -> Tuple[dict, dict, dict]:
     """``(members, rows, faults)`` once each CAPTURED body is validated as its own row's object:
     ``rows`` hold the root each captured row may be read with (``None``: unknown)."""
@@ -835,7 +948,8 @@ def _keyed(captured: Captured) -> Dict[str, dict]:
 
 
 def tree_facts(root: Any, tree_id: str, *, descendants: bool = False,
-               queue_rows: Iterable[dict] = (), linked: Iterable[str] = ()) -> TreeCensus:
+               queue_rows: Iterable[dict] = (), linked: Iterable[str] = (),
+               underived: Optional[UnderivedTreeRows] = None) -> TreeCensus:
     """Typed membership; a row whose root rests on its own record is validated alone.
 
     The indexed root column selects the tree. An underived (NULL) root, and this tree's
@@ -850,18 +964,23 @@ def tree_facts(root: Any, tree_id: str, *, descendants: bool = False,
     Descendant selection closes over the indexed parent chain, including bridges present only in
     the queue snapshot; a row reached so is a member by ancestry, and a damaged one stays named
     (linked) beside it. Durable rows win over queue rows. The caller still applies its own
-    depth/ancestry rule to this selected superset.
+    depth/ancestry rule to this selected superset. Drive settlement can supply its pass's
+    ``underived`` selection and rechecks that witness before moving. Damaged rows tied to
+    neither the indexed tree nor its links do not hold an unrelated drive.
     """
     from ouroboros.store_hot_facts import VERSION
 
     tree_id = str(tree_id)
     with open_store(root, write=False) as txn:
         flagged = int(txn.meta("schema_version") or VERSION) >= VERSION  # control_valid exists
-        where = "t.root_task_id IS NULL" + (" OR (t.root_task_id=? AND t.control_valid=0)" if flagged else "")
-        params = (tree_id,) if flagged else ()
+        conditions, params = ([] if underived is not None else ["t.root_task_id IS NULL"]), ()
+        if flagged:
+            conditions.append("(t.root_task_id=? AND t.control_valid=0)")
+            params = (tree_id,)
         # The rows first, then their bodies by pages of ids: every underived body of an install still deriving
         # them, in one aggregate, could pass SQLite's string limit.
-        records = capture(txn.conn, f"SELECT {_TREE_SQL} FROM tasks AS t WHERE {where}", params, _TREE_ROW).rows()
+        where = " OR ".join(conditions)
+        records = capture(txn.conn, f"SELECT {_TREE_SQL} FROM tasks AS t WHERE {where}", params, _TREE_ROW).rows() if where else []
         ids = [record["task_id"] for record in records]
         bodies = [page for _ids, page in _pages(txn, ids, _BODY_PAGE, ("task_id", "body", "body_hex"))]
         selected = capture(txn.conn, f"SELECT {_TREE_SQL} FROM tasks AS t WHERE t.root_task_id=?", (tree_id,),
@@ -869,10 +988,17 @@ def tree_facts(root: Any, tree_id: str, *, descendants: bool = False,
         handoffs = capture(txn.conn,  # a damaged handoff ties nothing
                            "SELECT task_id FROM task_handoffs WHERE task_id IN (SELECT value FROM json_each(?)) AND "
                            "CASE WHEN json_valid(facts) THEN json_extract(facts, '$.root_task_id') END=?",
-                           (json.dumps(ids), tree_id), ("task_id",))
+                           (json.dumps([*ids, *(underived.faults if underived is not None else ())]), tree_id), ("task_id",))
         if descendants:  # the closure's anchors are these rows: decoded inside this one snapshot
             ties = {*map(str, linked), *(row[0] for row in handoffs.tuples())}
             members, rows, faults = _validated(tree_id, _keyed(selected), _with_bodies(records, bodies))
+            if underived is not None:
+                from collections import ChainMap
+
+                ties.update(faults)  # this statement selected flagged rows by the very root they claimed
+                members = {**underived.roots.get(tree_id, {}), **members}
+                rows = ChainMap(rows, underived.rows)
+                faults = {**underived.faults, **faults}
             queued = {}
             for row in queue_rows:
                 tid = str(row.get("task_id") or row.get("id") or "")
@@ -902,7 +1028,10 @@ def tree_facts(root: Any, tree_id: str, *, descendants: bool = False,
                 new = reached - anchors - members.keys()
                 members.update({tid: row for tid, row in queued.items() if tid in reached and tid not in members})
                 if not new:
-                    return TreeCensus(members, _tied(tree_id, members, rows, faults, ties))
+                    unresolved = _tied(tree_id, members, rows, faults, ties)
+                    if underived is not None:
+                        unresolved = {tid: fact for tid, fact in unresolved.items() if fact["linked"]}
+                    return TreeCensus(members, unresolved)
                 anchors.update(reached)
     ties = {*map(str, linked), *(row[0] for row in handoffs.tuples())}
     members, rows, faults = _validated(tree_id, _keyed(selected), _with_bodies(records, bodies))
@@ -1014,10 +1143,12 @@ def _classify_collection(root: Any, column: str, predicate: Callable[[dict], boo
 
 
 def _collection_candidates(root: Any, column: str, predicate: Callable[[dict], bool],
-                           stop: Optional[Callable[[], bool]]) -> Iterable[str]:
+                           stop: Optional[Callable[[], bool]],
+                           on_unavailable: Optional[Callable[[store.StoreError], None]] = None) -> Iterable[str]:
     """Known work first, then bounded legacy classification through the existing maintenance owner.
     Column/predicate belong to the two callers below. No transaction spans a yield;
-    every candidate's authority is re-read by its collector."""
+    every candidate's authority is re-read by its collector. A store error that ends the scan
+    stays soft, but a caller can observe it to distinguish an interrupted scan from exhaustion."""
     stopped = stop or (lambda: False)
     try:
         with open_store(root, write=False) as txn:
@@ -1033,15 +1164,19 @@ def _collection_candidates(root: Any, column: str, predicate: Callable[[dict], b
                     break
                 after = identities[-1]
                 yield from identities if pending == 1 else _classify_collection(root, column, predicate, identities, stopped)
-    except store.StoreError:
-        return  # failed acquisition/classification leaves the same candidates owed
+    except store.StoreError as exc:
+        if on_unavailable is not None:
+            on_unavailable(exc)
 
 
 def reclassify_review_collection(root: Any, task_id: str) -> bool:
     """Write back a ``review_collection_pending`` 1 the current predicate no longer selects (a row an older
     body flagged for its acceptance collection, which nothing rewrites now). Changes no body or write_seq;
-    a racing body writer wins. True when the column was cleared."""
-    from ouroboros.obligations import review_collection_pending
+    a racing body writer wins. A closed row's clear is its terminal write (``obligations.terminal_written``),
+    in the same transaction: the row became packable, and a census that already passed it (a recorded
+    position, a whole census's saved place) looks again only at the rows written since. True when the
+    column was cleared."""
+    from ouroboros.obligations import review_collection_pending, terminal_written
 
     with open_store(root, write=False) as txn:
         stamp = txn.row(str(task_id), "write_seq", "review_collection_pending")
@@ -1049,8 +1184,11 @@ def reclassify_review_collection(root: Any, task_id: str) -> bool:
     if body is None or review_collection_pending(json.loads(body)):
         return False
     with open_store(root, write=True) as txn:
-        return txn.conn.execute("UPDATE tasks SET review_collection_pending=0 WHERE task_id=? AND write_seq=? "
-                                "AND review_collection_pending=1", (str(task_id), stamp[0])).rowcount == 1
+        if txn.conn.execute("UPDATE tasks SET review_collection_pending=0 WHERE task_id=? AND write_seq=? "
+                            "AND review_collection_pending=1", (str(task_id), stamp[0])).rowcount != 1:
+            return False
+        terminal_written(txn, str(task_id), txn.row(str(task_id), "status"))
+        return True
 
 
 def review_collection_candidates(root: Any, *, stop: Optional[Callable[[], bool]] = None) -> Iterable[str]:
@@ -1061,12 +1199,13 @@ def review_collection_candidates(root: Any, *, stop: Optional[Callable[[], bool]
     yield from _collection_candidates(root, "review_collection_pending", review_collection_pending, stop)
 
 
-def plan_collection_candidates(root: Any, *, stop: Optional[Callable[[], bool]] = None) -> Iterable[str]:
-    """Possible pending plan seats; their record and ended-task reader keep authority."""
+def plan_collection_candidates(root: Any, *, stop: Optional[Callable[[], bool]] = None,
+                               on_unavailable: Optional[Callable[[store.StoreError], None]] = None) -> Iterable[str]:
+    """Possible pending plan seats; an optional observer gets the store error that ended a scan."""
     from ouroboros.plan_record import PLAN_RECORD_KEY, collection_pending
 
     yield from _collection_candidates(root, "plan_collection_pending",
-                                     lambda row: collection_pending(row.get(PLAN_RECORD_KEY)), stop)
+                                     lambda row: collection_pending(row.get(PLAN_RECORD_KEY)), stop, on_unavailable)
 
 
 def inventory(root: Any) -> List[Dict[str, Any]]:

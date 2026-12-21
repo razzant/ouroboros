@@ -23,7 +23,7 @@ from __future__ import annotations
 import logging
 import os
 import threading
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from json import dumps as json_dumps, loads as json_loads
 from dataclasses import fields
@@ -51,9 +51,19 @@ _NUDGE = "delegate_run_nanny_nudge_injected"
 _ATTEMPTS = ("delegate_run_start_requested", "delegate_run_start_blocked", "delegate_run_configured_startup_fault")
 
 
+class _Parsed(dict):
+    """A row parsed from text for this decode alone: no reducer, cache or shared record holds it."""
+
+
+def _parsed(text):
+    facts = json_loads(text)
+    return _Parsed(facts) if type(facts) is dict else facts  # any other value fails in ``_decode`` as before
+
+
 def _decode(raw):
     from ouroboros.delegate_custody import RunCustody
-    raw = deepcopy(raw)  # Reducer mutations must not also mutate the comparison snapshot.
+    if type(raw) is not _Parsed:
+        raw = deepcopy(raw)  # Reducer mutations must not also mutate the comparison snapshot.
     entry = RunCustody(**{f.name: raw[f.name] for f in fields(RunCustody) if f.name in raw})
     entry.verified_source_ranges = [tuple(pair) for pair in entry.verified_source_ranges]
     entry.output_reader_receipts = tuple(tuple(pair) for pair in entry.output_reader_receipts)
@@ -144,6 +154,27 @@ def has_runs(root) -> bool:
     """Whether custody holds any run at all: one row probed, nothing decoded."""
     with store.open_store(root, write=False) as txn:
         return txn.conn.execute("SELECT 1 FROM custody_runs LIMIT 1").fetchone() is not None
+
+
+def historical_runs(root):
+    """Yield (run id, body) for the initial ID set, in order. Only its covering index is read at once.
+    PERSIST releases the store before decoding the ID capture or any page; a missing body invalidates discovery."""
+    with store.open_store(root, write=False) as txn:
+        raw = txn.conn.execute("SELECT json_group_array(run_id) FROM custody_runs").fetchone()[0]
+    # Restore BINARY order off-lock, including NULL first so an unaddressable row still fails the page check.
+    ids = sorted(json_loads(raw), key=lambda rid: (rid is not None, rid))
+    page_size = 128
+    for start in range(0, len(ids), page_size):
+        page = ids[start:start + page_size]
+        rows = runs(root, "run_id IN (SELECT value FROM json_each(?))", (json_dumps(page),))
+        if len(rows) != len(page):
+            raise store.StoreLost("Historical custody changed during discovery")
+        yield from rows.items()
+
+
+def historical_review_task_ids(root) -> set[str]:
+    """Review owners among the run ids present when discovery started."""
+    return {entry.task_id for _, entry in historical_runs(root) if entry.task_id and entry.review_owned}
 
 
 # The held rows are a few current runs among every closed one. Under the planner statistics the maintenance
@@ -243,18 +274,33 @@ def open_held_runs(root):
     return held_runs(root, _MAYBE_OPEN)
 
 
+def _capture_open_work(root):
+    with store.open_store(root, write=False) as txn:
+        held = _capture_held(txn, root, _MAYBE_OPEN)
+        starts = txn.conn.execute("SELECT id, facts FROM obligations WHERE set_name='custody_open' "
+                                  "AND id GLOB 'invocation:*' ORDER BY id").fetchall()
+    return held, starts
+
+
+def open_held_and_pending(root):
+    """One snapshot for a reader of both sides of STARTED, including review starts; unreadable rows raise."""
+    from ouroboros.delegate_pending import current_rows
+
+    held, starts = _capture_open_work(root)
+    return _read_held(root, *held), current_rows(root, [json_loads(row["facts"]) for row in starts])
+
+
 def open_work_custody(root):
     """Activity's open runs and ordinary unbound starts at the same read boundary.
 
     Closed/refused history is not fetched. STARTED removes the request and inserts the run in one commit.
-    An unbound request is not an observed run; only a lookup-only decision in the open set supplies Stop custody.
+    An unbound request is not an observed run and supplies no Stop custody, lookup-only decision or not.
+    Starts are filed by their tree and, once accepted, by each saved successor whose Resume accepted them.
     """
     from ouroboros.delegate_registration_policy import review_owned_source
+    from ouroboros.delegate_resume import resume_holders
 
-    with store.open_store(root, write=False) as txn:
-        held = _capture_held(txn, root, _MAYBE_OPEN)
-        rows = txn.conn.execute("SELECT id, facts FROM obligations WHERE set_name='custody_open' "
-                                "AND id GLOB 'invocation:*' ORDER BY id").fetchall()
+    held, rows = _capture_open_work(root)
     starts, unreadable = {}, False
     for row in rows:
         try:
@@ -274,7 +320,10 @@ def open_work_custody(root):
             unreadable = True
             continue
         decisions = facts.get("resume_decisions")
-        starts.setdefault(tree, []).append((invocation, isinstance(decisions, dict) and bool(decisions)))
+        accepted = isinstance(decisions, dict) and bool(decisions)
+        # A Continue whose own Resume accepted its predecessor's start carries it too (``resume_holders``).
+        for holder in (tree, *(resume_holders(facts, tree) if accepted else ())):
+            starts.setdefault(holder, []).append((invocation, accepted))
     return _read_held(root, *held), starts, unreadable
 
 
@@ -284,16 +333,43 @@ def _any_of(*terms: str) -> str:
     return "run_id IN (" + " UNION ".join(f"SELECT run_id FROM custody_runs WHERE {term}" for term in terms) + ")"
 
 
-def health_runs(root, task_id: str = ""):
-    """The rows the context's delegated-run lines can name, in ONE read and ``run_id`` order:
+def _health_rows(root, task_id: str = "") -> Dict[str, str]:
+    """The rows the context's delegated-run lines can name, as text, in ONE read and ``run_id`` order:
     the reader's own runs, every held run (an undisposed patch is held) and every run whose
     output may be unread. A superset: the callers' own predicates decide, as over ``runs``."""
     terms, legacy, params = [HELD_WHERE, "unlikely(output_unread=1)"], f"state=? OR {_MAYBE_UNREAD}", (HELD,)
     if task_id:
         terms, legacy, params = ["task_id=?", *terms], f"task_id=? OR {legacy}", (str(task_id), HELD)
     with store.open_store(root, write=False) as txn:
-        raw = txn.custody_raw_rows(*_selected(txn, _any_of(*terms), legacy, params))
-    return _decode_all({rid: json_loads(text) for rid, text in raw.items()})
+        return txn.custody_raw_rows(*_selected(txn, _any_of(*terms), legacy, params))
+
+
+def health_runs(root, task_id: str = ""):
+    """Eager reference for selection and parity checks. Context builds use ``visit_health_runs``."""
+    return _decode_all({rid: json_loads(text) for rid, text in _health_rows(root, task_id).items()})
+
+
+def visit_health_runs(root, task_id: str, visit) -> int:
+    """Visit one decoded run at a time after one selected read. Return the row count (#4646).
+
+    Fresh JSON belongs to this reader alone; it needs no recursive copy. Preserve the full reader's
+    error order: the first JSON error, otherwise the first row conversion error. The caller must
+    wait for a successful return before publishing anything collected by ``visit``.
+    """
+    rows = _health_rows(root, task_id)
+    texts = iter(rows.items())
+    for run_id, text in texts:
+        facts = _parsed(text)
+        try:
+            entry = _decode(facts)
+        except Exception:  # saving the error in a local would retain these rows through its traceback
+            for _, later in texts:
+                json_loads(later)  # a later row's malformed JSON is the failure instead
+            raise
+        del facts
+        visit(run_id, entry)
+        del entry
+    return len(rows)
 
 
 def run(root, run_id: str):
@@ -368,35 +444,6 @@ def _cascade_members(txn, target):
         "JOIN tasks AS t INDEXED BY tasks_parent ON t.parent_task_id=branch.id) SELECT id FROM branch", (target,))}
 
 
-def _cascade_requests(txn, target, members):
-    from ouroboros.store_hot_facts import VERSION, own_document, tree_requests
-
-    if int(txn.meta("schema_version") or VERSION) >= VERSION:
-        tree, role = txn.row(target, "root_task_id", "delegation_role") or (None, None)
-        if not tree or (tree == target and role != "root"):
-            # The derived root defaults to the task itself. An old helper that never
-            # stated a root can still own a request indexed under its actual tree.
-            document, _ = own_document(target, txn.body_text(target))
-            if document:
-                meta = document.get("metadata")
-                tree = document.get("root_task_id") or (meta.get("root_task_id") if isinstance(meta, dict) else None)
-            else:
-                tree = None
-        if isinstance(tree, str) and tree:
-            # A request without a stated root is indexed by its owner. The empty
-            # bucket includes damaged requests whose owner cannot be read.
-            for _, _, facts in tree_requests(txn, tree, "", *members):
-                yield facts
-            return
-    # Without a tree index or lineage, only the open requests themselves can
-    # answer. Never infer absence from an unreadable or missing task result.
-    for row in txn.conn.execute(
-        "SELECT facts FROM obligations WHERE set_name='custody_open' AND "
-        "CASE WHEN json_valid(facts) THEN json_type(facts, '$.resume_decisions')='object' ELSE 1 END"
-    ):
-        yield json_loads(row[0])
-
-
 def _cascade_runs(txn, target, members):
     owners = "task_id IN (SELECT value FROM json_each(?))"
     where, params = _selected(txn,
@@ -421,22 +468,13 @@ def cascade_open_runs(root, target):
 
 
 def cascade_work_open(root, target):
-    """One snapshot across pending → STARTED, for both Stop admission and its physical postcondition."""
+    """One snapshot of the tree's open bound runs, for both Stop admission and its physical postcondition.
+    An accepted start no run answers is a fact on its task, not Stop custody: no engine run exists to cancel and
+    only a later lookup can answer it, so a Stop that counted it could never settle."""
     if not target:
         return False
     with store.open_store(root, write=False) as txn:
-        members = _cascade_members(txn, target)
-        if next(_cascade_runs(txn, target, members), None) is not None:
-            return True
-        for facts in _cascade_requests(txn, target, members):
-            decisions = facts.get("resume_decisions")
-            if isinstance(decisions, dict) and decisions:
-                request = facts.get("request")
-                if not isinstance(request, dict) or not (request.get("task_id") or request.get("root_task_id")):
-                    raise ValueError("accepted delegated start has no task or tree")
-                if request.get("task_id") in members or request.get("root_task_id") == target:
-                    return True
-        return False
+        return next(_cascade_runs(txn, target, _cascade_members(txn, target)), None) is not None
 
 
 def tree_unbound_starts(root, tree: str) -> list:
@@ -450,32 +488,40 @@ def tree_unbound_starts(root, tree: str) -> list:
                    and (row := facts["request"]).get("invocation_id") and not review_owned_source(row.get("source"))})
 
 
-def task_snapshot(root, task_id: str = "", *, root_task_id: str = "", wait_sec=store.STORE_WAIT_SEC):
-    """One transaction's task runs and pending invocations; STARTED crosses no read gap.
-
-    Runs use the task index. The request predicate scans only custody_open:
-    closed requests leave that set, so cost follows open requests, not history.
-    Only this task's typed pending facts are decoded; no request source is opened.
-    """
+def task_snapshot(root, task_id: str = "", *, root_task_id: str = "", wait_sec=store.STORE_WAIT_SEC,
+                  review_wave_id="", include_closed_cost=False):
+    """Runs and pending starts share one read. Only cost callers select indexed closed diagnostics as well."""
     from ouroboros.delegate_pending import current_rows
-    from ouroboros.store_hot_facts import tree_requests
+    from ouroboros.execution_domain import PEER_ENGINE
+    from ouroboros.store_hot_facts import closed_claim_cost_rows, tree_requests
 
     mine = str(task_id or "")
     with store.open_store(root, write=False, wait_sec=wait_sec) as txn:
+        closed = closed_claim_cost_rows(txn, mine, root_task_id, review_wave_id) if include_closed_cost else ()
         if root_task_id:
             where, params = _selected(txn, _TREE, _LEGACY_TREE, (root_task_id, root_task_id))
+            if review_wave_id:
+                where, params = f"({where}) AND json_extract(facts, '$.review_wave_id')=?", (*params, review_wave_id)
             raw = txn.custody_raw_rows(where, params)
-            requests = [facts for _, _, facts in tree_requests(txn, root_task_id)]
+            requests = [facts for _, _, facts in tree_requests(txn, root_task_id)
+                        if not review_wave_id or facts["request"].get("review_wave_id") == review_wave_id]
         else:
-            raw = txn.custody_raw_rows("task_id=?", (mine,))
+            # A skill's billing key addresses one purchase within the task (including the shared Skills page).
+            args = (mine, review_wave_id) if review_wave_id else (mine,)
+            wave = " AND json_extract(facts, '$.review_wave_id')=?" if review_wave_id else ""
+            raw = txn.custody_raw_rows("task_id=?" + wave, args)
+            wave = " AND json_extract(facts, '$.request.review_wave_id')=?" if review_wave_id else ""
             requests = [json_loads(row["facts"]) for row in txn.conn.execute(
                 "SELECT facts FROM obligations WHERE set_name='custody_open' "
-                "AND CAST(json_extract(facts, '$.request.task_id') AS TEXT)=? ORDER BY rowid", (mine,))]
+                "AND CAST(json_extract(facts, '$.request.task_id') AS TEXT)=?" + wave + " ORDER BY rowid", args)]
     runs_by_id = {rid: json_loads(text) for rid, text in raw.items()}
     if root_task_id and mine:
         runs_by_id = {rid: facts for rid, facts in runs_by_id.items() if facts.get("task_id") == mine}
         requests = [facts for facts in requests if facts["request"].get("task_id") == mine]
-    return {"runs": _decode_all(runs_by_id), "pending": current_rows(root, requests)}
+    result = {"runs": _decode_all(runs_by_id), "pending": current_rows(root, requests)}
+    if closed:
+        result["closed_unpriced"] = [(iid, owner, tree) for iid, owner, tree, kind in closed if kind != PEER_ENGINE]
+    return result
 
 
 # A whole-tree closure question drops only the runs whose facts definitely say settled (true or numeric one) with a
@@ -491,7 +537,8 @@ def tree_closure(root, root_task_id: str, task_id: str = "", *, wait_sec=store.S
     """ONE transaction's answer to "is this tree's delegated work over?": ``runs``, TASK_ID's own runs in the tree;
     ``unfinished``, the tree's runs that may not be settled with a terminal state (``_MAYBE_UNFINISHED``: the settled
     majority is neither fetched nor decoded); ``pending``, every pending invocation of the tree, as
-    ``task_snapshot(root_task_id=...)`` reads them. SQL still visits every run of the tree once."""
+    ``task_snapshot(root_task_id=...)`` reads them.
+    SQL visits the runs of this tree once."""
     from ouroboros.delegate_custody import TERMINAL_STATES
     from ouroboros.delegate_pending import current_rows
     from ouroboros.store_hot_facts import tree_requests
@@ -501,7 +548,7 @@ def tree_closure(root, root_task_id: str, task_id: str = "", *, wait_sec=store.S
           else store.open_store(root, write=False, wait_sec=wait_sec)) as txn:
         where, params = _selected(txn, _TREE, _LEGACY_TREE, (root_task_id, root_task_id))
         own = txn.custody_raw_rows(f"({where}) AND task_id=?", (*params, mine)) if mine else {}
-        maybe = txn.custody_raw_rows(f"({where}) AND {_MAYBE_UNFINISHED}",
+        maybe = txn.custody_raw_rows(f"({where}) AND ({_MAYBE_UNFINISHED})",
                                      (*params, json_dumps(sorted(TERMINAL_STATES))))
         requests = [facts for _, _, facts in tree_requests(txn, root_task_id)]
     runs = _decode_all({rid: json_loads(text) for rid, text in own.items()})
@@ -510,41 +557,137 @@ def tree_closure(root, root_task_id: str, task_id: str = "", *, wait_sec=store.S
             "pending": current_rows(root, requests)}
 
 
+def drive_work_open(root, trees, members, *, transaction=None):
+    """An addressed family's open run, start or still-owed capture; never read request sources."""
+    from ouroboros.delegate_capture_attempt import capture_required
+    from ouroboros.store_hot_facts import tree_has_pending_request
+
+    addresses = sorted(set(trees) | set(members))
+    if not addresses:
+        return False
+    selected = " IN (SELECT value FROM json_each(?))"
+    with (nullcontext(transaction) if transaction is not None else store.open_store(root, write=False)) as txn:
+        where, params = _selected(txn, "root_task_id" + selected + " OR task_id" + selected,
+                                  "json_extract(facts, '$.root_task_id')" + selected + " OR task_id" + selected,
+                                  (json_dumps(sorted(trees)), json_dumps(sorted(members))))
+        for (raw,) in txn.conn.execute(f"SELECT facts FROM custody_runs WHERE ({where}) AND CASE "
+                                       "WHEN NOT json_valid(facts) THEN 1 WHEN json_type(facts)<>'object' THEN 1 "
+                                       "ELSE COALESCE(json_extract(facts, '$.settled'), 0)<>1 "
+                                       "OR json_extract(facts, '$.capture_job.state') IN ('pending','ready') END", params):
+            # Ready is a receipt, not a duty. A successor takes over the snapshot;
+            # the predecessor's ready receipt remains, and the successor is checked independently.
+            try:
+                facts = json_loads(raw)
+                if facts.get("settled") != 1 or capture_required(_decode(facts)):
+                    return True
+            except (ValueError, TypeError, AttributeError, KeyError):
+                return True
+        # The root index falls back to the exact task id for older requests.
+        return tree_has_pending_request(txn, addresses)
+
+
 def registration_snapshot(root, project_id, engine, *, include_runs=True):
     """The run, pending request and exact retirement duty cannot cross a read gap at STARTED."""
     with store.open_store(root, write=False) as txn:
         named = runs(root, "project_id=?", (project_id,), transaction=txn) if include_runs else {}
-        candidates = txn.conn.execute(
-            "SELECT facts FROM obligations WHERE set_name='custody_open' AND CASE WHEN json_valid(facts) "
-            "THEN json_extract(facts, '$.request.project_id')=? ELSE 1 END", (project_id,))
-        requests = [row for candidate in candidates if (row := json_loads(candidate["facts"])["request"])
-                    and row.get("project_id") == project_id]
-        owed = txn.get_row(OWED, owed_key(project_id, engine))
-    return named, requests, owed
+        pending, owed = _registration_duties(txn, project_id, engine)
+    return named, _registration_requests(pending, project_id), json_loads(owed) if owed is not None else None
+
+
+def _registration_duties(txn, project_id, engine):
+    from ouroboros.store_capture import capture
+
+    pending = capture(txn.conn, "SELECT facts FROM obligations WHERE set_name='custody_open' AND "
+                      "CASE WHEN json_valid(facts) THEN json_extract(facts, '$.request.project_id')=? ELSE 1 END "
+                      "ORDER BY id", (project_id,), ("facts",)).text
+    row = txn.conn.execute("SELECT facts FROM obligations WHERE set_name=? AND id=?",
+                           (OWED, owed_key(project_id, engine))).fetchone()
+    return pending, row[0] if row else None
+
+
+def _registration_requests(raw, project_id):
+    return [row for (facts,) in json_loads(raw) if (row := json_loads(facts)["request"])
+            and row.get("project_id") == project_id]
+
+
+def _registration_stamps(txn, project_id):
+    from ouroboros.store_capture import capture
+    from ouroboros.store_hot_facts import VERSION
+
+    seq = "write_seq" if int(txn.meta("schema_version") or VERSION) >= VERSION else "NULL AS write_seq"
+    where = PROJECT_WHERE if project_id else "project_id=?"
+    return capture(txn.conn, f"SELECT run_id,{seq},updated_at FROM custody_runs WHERE {where} ORDER BY rowid",
+                   (project_id,), ("run_id", "write_seq", "updated_at")).text
+
+
+def registration_project_ids(root) -> set:
+    """Historical discovery: one indexed column, not every registered run's body."""
+    with store.open_store(root, write=False) as txn:
+        raw = txn.conn.execute("SELECT json_group_array(project_id) FROM ("
+                               "SELECT DISTINCT project_id FROM custody_runs WHERE project_id<>'')").fetchone()[0]
+    return set(json_loads(raw))
+
+
+def registration_run_stamps(root, project_id):
+    """The historical walk's narrow observation before acquiring the candidate's lock."""
+    with store.open_store(root, write=False) as txn:
+        return _registration_stamps(txn, project_id)
+
+
+def registration_membership_changed(before, observed, relevant):
+    """Preserve the pre-lock membership fence. Existing rows use their fresh, post-lock bodies, not old revisions."""
+    if before == observed[0]:
+        return False
+    before, after = ({rid for rid, _, _ in json_loads(raw)} for raw in (before, observed[0]))
+    return bool(before - after) or any(rid not in before for rid in relevant)
+
+
+def registration_observation(root, project_id, engine):
+    """Outside the route lock: capture exact ids/revisions, pending starts and OWED together, then take bounded
+    body reads. The stamp check after the last page closes STARTED's pending-to-run race and a moving body read."""
+    from ouroboros.store_capture import capture
+
+    with store.open_store(root, write=False) as txn:
+        stamps = _registration_stamps(txn, project_id)
+        pending, owed = _registration_duties(txn, project_id, engine)
+    ids = [row[0] for row in json_loads(stamps)]
+    named = {}
+    for offset in range(0, len(ids), 64):  # PERSIST: no SHARED read blocks COMMIT for an entire project's bodies
+        with store.open_store(root, write=False) as txn:
+            bodies = capture(txn.conn, "SELECT run_id,facts FROM custody_runs WHERE run_id IN "
+                             "(SELECT value FROM json_each(?))", (json_dumps(ids[offset:offset + 64]),),
+                             ("run_id", "facts"))
+        named.update((rid, _decode(json_loads(facts))) for rid, facts in bodies.tuples())
+    stamp = stamps, pending, owed
+    if not registration_unchanged(root, project_id, engine, stamp):
+        raise store.StoreError("the registration's custody changed during observation")
+    return named, _registration_requests(pending, project_id), json_loads(owed) if owed is not None else None, stamp
+
+
+def registration_unchanged(root, project_id, engine, stamp):
+    """A cheap final recheck, even after an unrelated write: indexed run stamps and addressed duties, no run bodies."""
+    stamps, pending, owed = stamp
+    with store.open_store(root, write=False) as txn:
+        return (_registration_stamps(txn, project_id) == stamps
+                and _registration_duties(txn, project_id, engine) == (pending, owed))
 
 
 _REMOVALS = "custody_registration_removals"
-# One row per START a claim linked to an owed duty (``<duty key>\n<invocation>``) and per matched run (``USE_MATCHED``),
-# so a new use adds a row and never rewrites a duty's growing list; read and closed by the duty's key range, with it.
+# One row per START a claim linked to an owed duty (``<duty key>\n<invocation>``) and per match (``USE_MATCHED``), so a
+# new use never rewrites the list. The empty suffix holds a legacy creator's local page cursor, not a match.
+# Retirement closes the entire key range. A fold rebuilds the links and matches, not the cursor.
 _USES = "custody_registration_uses"
 REGISTRATION_SETS = (OWED, _REMOVALS, _USES)
 _REMOVAL_STAMP = "registration_removal_stamp"
 REMOVAL_EVENT = "delegate_run_registration_removal"
-# A release's question matched a run's folder to an owed duty's registration (``delegate_workspace_hold.matched``): one
-# uses row per run (``<duty key>\nrun:<run id>``, never an invocation's id), kept and closed with that duty.
+# A release's question matched a run's or a pending START's folder to a registration custody still owns
+# (``delegate_workspace_hold.matched``): one uses row per match (``<duty key>\nrun:<run id>``, or
+# ``<duty key>\ninvocation:<id>`` standing for its run once bound), kept and closed with that duty.
 USE_MATCHED = "delegate_run_registration_use_matched"
 
 
 def _use_range(key):
     return key + "\n", key + "\x0b"  # every ``<key>\n…`` id: a JSON key never holds a raw newline
-
-
-def linked_uses(txn, key) -> List[Dict[str, Any]]:
-    """The uses an owed duty keeps: those its creation met, then each START linked to it, by its key's range."""
-    duty = txn.get_row(OWED, key) or {}
-    rows = txn.conn.execute("SELECT facts FROM obligations WHERE set_name=? AND id>=? AND id<? ORDER BY rowid",
-                            (_USES, *_use_range(key)))
-    return [*(duty.get("workspace_uses") or ()), *(json_loads(row["facts"]) for row in rows)]
 
 
 def _removal_group(project_id, engine):
@@ -588,6 +731,26 @@ def mark_removal(root, project_id, engine, lane, *, creator=None):
     kind = custody.REGISTRATION_OWED if creator is not None else REMOVAL_EVENT
     if not custody.emit(root, kind, {"project_id": project_id, **engine, **(creator or {}), "removal_lane": lane}):
         raise OSError("registration removal could not be recorded")
+
+
+def commit_removal_marks(root, engine, marks, *, checkpoint=None):
+    """Apply the ordered removal events and an optional job checkpoint in one store transaction. The outbox is
+    committed with them; its archive is serviced outside the route lock. No creating duty or START uses this door."""
+    from ouroboros.delegate_custody import _event_row
+    from ouroboros.delegate_invocation import ORDINAL
+
+    if not marks and checkpoint is None:
+        return
+    with store.open_store(root, write=True) as txn:
+        if int(txn.meta("schema_version") or 1) < store.SCHEMA_VERSION:
+            raise store.StoreMigrating("registration release waits for the current custody schema")
+        if checkpoint is not None:
+            checkpoint(txn)
+        for project_id, lane in marks:
+            event = _event_row(REMOVAL_EVENT, {**engine, "project_id": project_id, "removal_lane": lane,
+                                             "custody_ordinal": int(txn.meta(ORDINAL) or 0) + 1})
+            _reduce(txn, event, {}, {})
+            txn.outbox_put(event)
 
 
 def _removal_change(marks, store_id, event):
@@ -689,11 +852,12 @@ def _reduce(txn, event: Dict[str, Any], state: Dict[str, Any], marks_by_task: Di
         key = f"invocation:{iid}"
         if (txn.get_row("custody_open", key) is None and txn.get_row("custody_refused", iid) is None
                 and not inv.bound_runs(txn, iid)):  # a replayed request of an answered invocation re-opens nothing
-            txn.put_row("custody_open", key, {"request": event, **({"pending": pending} if pending is not None else {})})
-    elif kind == c.START_RISK_ACCEPTED:
+            txn.put_row("custody_open", key, {"request": event, **inv.claim_facts(invocation_row or {}),
+                                             **({"pending": pending} if pending is not None else {})})
+    elif kind in (c.START_RISK_ACCEPTED, c.ENGINE_CLAIM, c.ENGINE_CLAIM_OBSERVED, c.ENGINE_CLAIM_RETURNED):
         key = f"invocation:{iid}"
         if (opened := txn.get_row("custody_open", key)) is not None:
-            txn.put_row("custody_open", key, {**opened, **inv.decision_facts(invocation_row)})
+            txn.put_row("custody_open", key, {**opened, **inv.decision_facts(invocation_row), **inv.claim_facts(invocation_row)})
     before = {run_id: deepcopy(vars(entry)) for run_id, entry in state.items()}
     c._apply(state, event)
     if kind == c.STARTED and rid in state:
@@ -747,6 +911,22 @@ def _reduce(txn, event: Dict[str, Any], state: Dict[str, Any], marks_by_task: Di
                 request = previous  # cleanup now has a result; keep the original requested envelope
         if kind != c.STARTED and request is not None:
             txn.put_row("custody_refused", iid, {"request": request["request"], "failure": event})
+            from ouroboros.remote_retirement import RUNLESS_DUTIES, runless_duty
+
+            if duty := runless_duty(request["request"], event, request.get("remote_start_phase")):
+                txn.put_row(RUNLESS_DUTIES, iid, duty)
+    if iid and kind == c.RECONCILED:
+        from ouroboros.remote_retirement import RUNLESS_DUTIES, RUNLESS_RETIRED, RUNLESS_SENDER_RETURNED, returned_staging
+
+        action = event.get("action")
+        if action in (RUNLESS_RETIRED, RUNLESS_SENDER_RETURNED) and (duty := txn.get_row(RUNLESS_DUTIES, iid)):
+            if action == RUNLESS_RETIRED and duty["closure_event_id"] == event.get("closure_event_id"):
+                txn.delete_row(RUNLESS_DUTIES, iid)
+            elif action == RUNLESS_SENDER_RETURNED and not inv.bound_runs(txn, iid):
+                closed = txn.get_row("custody_refused", iid) or {}
+                if returned_staging(iid, event, duty, closed.get("request") or {}, closed.get("failure") or {},
+                                    txn.get_row(inv.INVOCATIONS, iid) or {}):
+                    txn.put_row(RUNLESS_DUTIES, iid, {**duty, "sender_returned": True})
     if tid and (kind in MARK_TYPES or (not rid and kind in (_NUDGE, *_ATTEMPTS))):
         mark = marks_by_task.setdefault(tid, txn.get_row("custody_marks", tid) or {"task_id": tid})
         _mark(mark, event)
@@ -788,11 +968,33 @@ def owed_key(project_id, engine) -> str:
     return json_dumps([project_id] if descriptor is None and not store_id else [project_id, descriptor, store_id])
 
 
+def registration_owner_matches(row, project_id, engine, folder) -> bool:
+    """An older creator's run can own a bound registration without an OWED row, never by a match alone."""
+    from ouroboros.execution_domain import registration_engine
+
+    if not row or not row.project_owned or row.project_id != project_id or not folder:
+        return False
+    route = registration_engine(engine)
+    origin = row.project_resolution
+    return (bool(route[1]) and registration_engine(row) == route and isinstance(origin, dict)
+            and registration_engine(origin) == route
+            and origin.get("registration_store_id") == route[1] and origin.get("registration_root") == folder)
+
+
+def _matched_registration(event, state, duty) -> bool:
+    folder = event.get("registration_root")
+    if not folder:  # old events carried the duty key only
+        return bool(duty)
+    return ((duty or {}).get("registration_root") == folder
+            or registration_owner_matches(state.get(str(event.get("run_id") or "")), event["project_id"],
+                                          event, folder))
+
+
 def _owed_updates(event, state, read):
     """``(set, key, value or None)`` per owed duty an event opens (the first wins) or closes, and per use it links: a
     START adds its invocation, as its own row (``_USES``), to each duty its claim found alive (``registration_links``,
-    ``delegate_workspace_hold``), and a release's match adds each run it matched to its live duty (``USE_MATCHED``);
-    no duty's row is rewritten for either."""
+    ``delegate_workspace_hold``), and a release's match adds each run and pending START it matched to its live duty
+    (``USE_MATCHED``), including an older bound creator that still owns it; neither rewrites a duty."""
     from ouroboros import delegate_custody as c
 
     kind, use = event.get("type"), {"invocation_id": str(event.get("invocation_id") or "")}
@@ -801,9 +1003,17 @@ def _owed_updates(event, state, read):
                 for key in map(str, event.get("registration_links") or ()) if use["invocation_id"] and read(key)]
     if kind == USE_MATCHED:
         key = owed_key(str(event.get("project_id") or ""), event)
-        return [(_USES, f"{key}\nrun:{run_id}", {"run_id": run_id, "same": True})
-                for run_id in map(str, event.get("matched_runs") or ()) if run_id and read(key)]
-    if kind == c.START_FAILED:
+        duty = read(key)
+        if not _matched_registration(event, state, duty):
+            return []
+        # A legacy creator's match is bound to its root even if the duty row was missing (or had another address).
+        folder = event.get("registration_root")
+        binding = {"registration_root": folder} if folder and (duty or {}).get("registration_root") != folder else {}
+        return [(_USES, f"{key}\n{prefix}:{name}", {field: name, "same": True, **binding})
+                for prefix, field, names in (("run", "run_id", "matched_runs"),
+                                             ("invocation", "invocation_id", "matched_invocations"))
+                for name in map(str, event.get(names) or ()) if name]
+    if kind in (c.START_FAILED, c.START_UNSENT):
         if event.get("definite") is not True or not isinstance(event.get("registration_owed"), dict):
             return []
         event = {**{k: event[k] for k in ("project_id", "task_id", "invocation_id", "ts") if k in event},
@@ -861,23 +1071,49 @@ def _loaded(txn, event: Dict[str, Any]) -> Dict[str, Any]:
     return state
 
 
-def publish(root, event: Dict[str, Any], *, propagate_contention: bool = False) -> bool:
+_DEFERRED_OUTBOX = threading.local()
+
+
+@contextmanager
+def defer_outbox():
+    """In this synchronous thread, flush committed publications at the exit of the outermost deferral."""
+    if getattr(_DEFERRED_OUTBOX, "roots", None) is not None:
+        yield
+        return
+    roots = _DEFERRED_OUTBOX.roots = set()
+    try:
+        yield
+    finally:
+        del _DEFERRED_OUTBOX.roots
+        for root in roots:
+            try:
+                flush_outbox(root)
+            except Exception:
+                # The new rows already committed. A fault in this forensic copy cannot undo them or retry admission.
+                log.warning("Custody archive drain failed under %s; its outbox stays owed", root, exc_info=True)
+
+
+def publish(root, event: Dict[str, Any], *, propagate_contention: bool = False,
+            on_unwritten: Callable[[], None] | None = None) -> bool:
     """Returns whether custody + outbox COMMITTED; append failure does not undo custody.
     A failed append keeps the outbox for the next flush, so the chain never leads the store.
     Transaction/append ordering: module docstring."""
-    from ouroboros import delegate_invocation as inv
-    from ouroboros.delegate_resume import (ACTIVE, can_reserve_cancel, hold_active_start, owe_risk_notice, publication_lock,
-                                           settled_holders, still_pending)
-
-    owed, changed = "", []
-    from ouroboros.delegate_custody import (CANCEL_HANDOFF, CLOSED_ABSENT, OUTPUT_SPILLED, PROJECT_RETIRED, SETTLED,
-                                            START_FAILED, START_REQUESTED, START_RISK_ACCEPTED, START_STATE_OBSERVED,
-                                            TERMINAL_STATES)
-    from ouroboros.delegate_pending import pending_invocations, remote_phase_admits
-    from ouroboros.execution_domain import registration_engine
-    # Keep the canonical reference, never a replay-authorizing copy of its body.
-    pending = pending_invocations(root, [event], materialize=False) if event.get("type") == START_REQUESTED else None
+    phase = "preparing"
     try:
+        from ouroboros import delegate_invocation as inv
+        from ouroboros.delegate_resume import (ACTIVE, can_reserve_cancel, hold_active_start, owe_risk_notice, publication_lock,
+                                               settled_holders, still_pending)
+        from ouroboros.delegate_custody import (CANCEL_HANDOFF, CLOSED_ABSENT, OUTPUT_SPILLED, PROJECT_RETIRED, SETTLED, STARTED,
+                                                START_FAILED, START_REQUESTED, START_RISK_ACCEPTED, START_STATE_OBSERVED,
+                                                TERMINAL_STATES)
+        from ouroboros.delegate_engine_claims import admits as claim_admits
+        from ouroboros.delegate_pending import pending_invocations, remote_phase_admits
+        from ouroboros.execution_domain import registration_engine
+
+        owed, changed = "", []
+        # Keep the canonical reference, never a replay-authorizing copy of its body.
+        pending = pending_invocations(root, [event], materialize=False) if event.get("type") == START_REQUESTED else None
+        phase = "opening"  # Only store errors from here on have the existing refusal/retry treatment.
         while True:
             pre_admission_binding = None
             if event.get("type") == START_FAILED and event.get("pre_admission_rejected") is True:
@@ -886,10 +1122,12 @@ def publish(root, event: Dict[str, Any], *, propagate_contention: bool = False) 
                 pre_admission_binding = prepare_pre_admission_rejection_binding(root, event)
             with publication_lock(root, event) as holders, store.open_store(root, write=True) as txn:
                 if int(txn.meta("schema_version") or 1) >= store.SCHEMA_VERSION:
+                    phase = "publishing"  # Opening an older schema does not publish this event.
                     if not event.get("event_id") or txn.get_row(inv.EVENTS, str(event["event_id"])) is None:
                         if event["type"] == START_RISK_ACCEPTED and not still_pending(txn, event):
                             return False
-                        if not remote_phase_admits(txn, event):  # one end of a remote staging: the first commit wins
+                        if not (remote_phase_admits(txn, event)  # one end of a remote staging: the first commit wins
+                                and claim_admits(txn, event)):  # a start claim's save, its receipt's close (#5147)
                             return False
                         if event["type"] == START_FAILED and event.get("pre_admission_rejected") is True:
                             from ouroboros.delegate_continuation import can_settle_pre_admission_rejection
@@ -899,6 +1137,13 @@ def publish(root, event: Dict[str, Any], *, propagate_contention: bool = False) 
                         event = {**event, "custody_ordinal": int(txn.meta(inv.ORDINAL) or 0) + 1}
                         loaded = _loaded(txn, event)
                         entry = loaded.get(event.get("run_id"))
+                        if (event["type"] == STARTED and event.get("window_started_at") is not None and entry
+                                and (admitting_store := event.get("daemon_store_id"))
+                                and entry.daemon_store_id not in ("", admitting_store)):
+                            return False  # another store owns this run id; keep the recovered invocation pending
+                        if event["type"] == USE_MATCHED and not _matched_registration(
+                                event, loaded, txn.get_row(OWED, owed_key(event["project_id"], event))):
+                            return False  # a lost binding did not keep a match
                         if (event["type"] == PROJECT_RETIRED and event.get("project_id") and event.get("run_id")
                                 and (entry is None or entry.project_id != event["project_id"]
                                      or registration_engine(entry) != registration_engine(event))):
@@ -929,10 +1174,18 @@ def publish(root, event: Dict[str, Any], *, propagate_contention: bool = False) 
             # Prepare an old child before reducing anything, like store.update_task.
             from ouroboros.store_import import upgrade_current_schema
             upgrade_current_schema(root)
-    except store.StoreError as exc:
-        if (propagate_contention and isinstance(exc, store.StoreBusy) and exc.reason == "contention"
-                and getattr(exc, "rollback_confirmed", None) is not False):
-            exc.custody_not_committed = True  # Only this pre-COMMIT boundary grants retry.
+    except BaseException as exc:
+        busy = isinstance(exc, store.StoreBusy)
+        rollback = getattr(exc, "rollback_confirmed", None) if busy else None
+        # Only a rollback of the publication transaction itself counts after entry;
+        # a different lock can refuse even after this event was committed.
+        if on_unwritten is not None and (phase != "publishing" or (
+                busy and rollback is True and exc.reason == "contention" and exc.lock_name is None)):
+            on_unwritten()
+        if phase == "preparing" or not isinstance(exc, store.StoreError):
+            raise  # Observation must not convert a preparation or untyped failure into a store refusal.
+        if busy and propagate_contention and exc.reason == "contention" and rollback is not False:
+            exc.custody_not_committed = True
             raise
         log.warning("Custody %s not recorded under %s (%s)", event.get("type"), root, type(exc).__name__)
         return False
@@ -942,7 +1195,11 @@ def publish(root, event: Dict[str, Any], *, propagate_contention: bool = False) 
         from ouroboros.delegate_resume import recovered_writer_changed
         for tree in changed:
             recovered_writer_changed(root, tree)
-    flush_outbox(root)
+    deferred = getattr(_DEFERRED_OUTBOX, "roots", None)
+    if deferred is None:
+        flush_outbox(root)
+    else:
+        deferred.add(root)
     if owed:  # the refreshed receipt names its cause: the spill, or the attempt that recorded the facts' folder
         _refresh_owed_receipt(root, owed, "output_spilled" if event.get("type") == OUTPUT_SPILLED
                               else "fact_snapshot_recorded")
@@ -1077,12 +1334,14 @@ def fold(rows) -> Dict[str, Any]:
     id, with the hold state), ``open``, ``refused``, ``marks`` and invocation/order facts."""
     from ouroboros import delegate_custody as c
     from ouroboros import delegate_invocation as inv
+    from ouroboros.remote_retirement import RUNLESS_RETIRED, RUNLESS_SENDER_RETURNED, returned_staging, runless_duty
 
     state: Dict[str, Any] = {}
     requests: Dict[str, Dict[str, Any]] = {}
     pending_ids: List[str] = []
     opened: Dict[str, Dict[str, Any]] = {}  # each open invocation's own incident and remote phase (``open_facts``)
     refused: Dict[str, Dict[str, Any]] = {}
+    runless, runless_closed = {}, {}
     marks_by_task: Dict[str, Dict[str, Any]] = {}
     owed: Dict[str, Dict[str, Any]] = {}
     linked: Dict[str, Dict[str, Dict[str, Any]]] = {}  # duty key -> its linked use rows (``_USES``)
@@ -1106,7 +1365,8 @@ def fold(rows) -> Dict[str, Any]:
         if kind == c.START_REQUESTED:
             key = inv.operation_key(str(row.get("operation_id") or ""), str(row.get("slot_id") or ""))
             operations.setdefault(key, {"invocation_id": iid, "request_ordinal": ordinal})
-        if iid and kind in (c.START_REQUESTED, c.STARTED, c.START_UNSENT, c.START_FAILED, c.START_RISK_ACCEPTED, c.START_HANDOFF):
+        if iid and kind in (c.START_REQUESTED, c.STARTED, c.START_UNSENT, c.START_FAILED, c.START_RISK_ACCEPTED, c.START_HANDOFF,
+                            c.ENGINE_CLAIM, c.ENGINE_CLAIM_OBSERVED, c.ENGINE_CLAIM_RETURNED):
             invocations[iid] = inv.advance(invocations.get(iid), row, ordinal)
         if kind == c.START_REQUESTED and iid and iid not in requests:
             requests[iid] = row
@@ -1137,8 +1397,17 @@ def fold(rows) -> Dict[str, Any]:
                 pending_ids.remove(iid)
                 if kind != c.STARTED:
                     refused[iid] = {"request": requests[iid], "failure": row}
+                    if duty := runless_duty(requests[iid], row, opened.get(iid, {}).get("remote_start_phase")):
+                        runless[iid] = duty
             elif kind == c.START_FAILED and ((refused.get(iid) or {}).get("failure") or {}).get("type") == c.START_UNSENT:
                 refused[iid]["failure"] = row
+        if iid and kind == c.RECONCILED and row.get("action") == RUNLESS_RETIRED:
+            runless_closed[iid] = row.get("closure_event_id")
+            if (runless.get(iid) or {}).get("closure_event_id") == runless_closed[iid]:
+                runless.pop(iid, None)
+        if (iid in runless and kind == c.RECONCILED and row.get("action") == RUNLESS_SENDER_RETURNED
+                and returned_staging(iid, row, runless[iid], requests[iid], refused[iid]["failure"], invocations[iid])):
+            runless[iid]["sender_returned"] = True
         if tid and (kind in MARK_TYPES or (not rid and kind in (_NUDGE, *_ATTEMPTS))):
             _mark(marks_by_task.setdefault(tid, {"task_id": tid}), row)
         for target in _cost_targets(row, state, invocations.get(iid)):
@@ -1152,9 +1421,11 @@ def fold(rows) -> Dict[str, Any]:
                        (requests[iid].get("task_id"), requests[iid].get("root_task_id")))
     return {
         "runs": {rid: (vars(entry), HELD if _held(entry) else CLOSED) for rid, entry in state.items()},
-        "open": {f"invocation:{iid}": {"request": requests[iid], **inv.decision_facts(invocations[iid]), **opened.get(iid, {})}
+        "open": {f"invocation:{iid}": {"request": requests[iid], **inv.decision_facts(invocations[iid]),
+                                       **inv.claim_facts(invocations[iid]), **opened.get(iid, {})}
                  for iid in pending_ids},
         "refused": refused, "registrations": owed, "removals": removals, "removal_stamp": removal_stamp,
+        **({"runless": runless, "runless_closed": runless_closed} if runless or runless_closed else {}),
         "registration_uses": {key: use for uses in linked.values() for key, use in uses.items()},
         # Apply these before the surviving opens. Only addresses the history closed may retire imported rows.
         "registration_closures": sorted(closed_registrations),
@@ -1165,9 +1436,35 @@ def fold(rows) -> Dict[str, Any]:
     }
 
 
+def _merge_claim_import(txn, inv, identity, row, held, incoming):
+    """Join exact pending claims without replacing a fresher slot, receipt or unrelated open row."""
+    prior = txn.get_row(inv.INVOCATIONS, identity)
+    if not (row.get("request") or {}).get(inv.MODE) or not incoming or not prior:
+        return row, {}
+    if prior.get("state") != "pending":
+        return prior, {}  # no open projection in a non-replacing import can undo a recorded terminal
+    if not held:
+        return row, {}
+    if not (row["request"] == prior.get("request") == held.get("request") == incoming.get("request")):
+        return prior, {}
+    stored = [source[inv.CLAIM] for source in (row, prior, held) if source.get(inv.CLAIM) is not None]
+    receipts = [source[inv.RECEIPT] for source in (row, prior, held) if source.get(inv.RECEIPT) is not None]
+    if any(claim != stored[0] for claim in stored) or any(receipt != receipts[0] for receipt in receipts):
+        return prior, {}
+    claim = stored[0] if stored else None
+    returned = next((source for source in (prior, held, row) if source.get(inv.CLAIM, ...) == claim
+                     and source.get(inv.CLAIM_RETURNED) is True), {})
+    facts = {inv.CLAIM: claim, **inv.claim_facts(returned), **({inv.RECEIPT: receipts[0]} if receipts else {})}
+    selected = next((source for source in (prior, row) if source.get(inv.CLAIM, ...) == claim), {})
+    if inv.CLAIM_SENDER in selected:
+        row = {**row, inv.CLAIM_SENDER: selected[inv.CLAIM_SENDER]}
+    return {**row, **facts}, facts
+
+
 def write_fold(txn, folded: Dict[str, Any], *, replace: bool) -> None:
     """Replace from a complete history, or merge its addressed changes over previously held rows."""
     from ouroboros import delegate_invocation as inv
+    from ouroboros.remote_retirement import RUNLESS_DUTIES
 
     if replace:
         txn.conn.execute("DELETE FROM custody_runs")
@@ -1176,6 +1473,17 @@ def write_fold(txn, folded: Dict[str, Any], *, replace: bool) -> None:
     for name in ("refused", "marks"):
         for identity, facts in folded[name].items():
             txn.put_row(f"custody_{name}", identity, facts)
+    if replace:
+        txn.replace_set(RUNLESS_DUTIES, folded.get("runless", {}))
+    else:
+        for identity, proof in folded.get("runless_closed", {}).items():
+            if (txn.get_row(RUNLESS_DUTIES, identity) or {}).get("closure_event_id") == proof:
+                txn.delete_row(RUNLESS_DUTIES, identity)
+        for identity, facts in folded.get("runless", {}).items():
+            prior = txn.get_row(RUNLESS_DUTIES, identity)
+            if (prior is None and txn.get_row(inv.EVENTS, facts["closure_event_id"]) is None
+                    or prior and prior.get("closure_event_id") == facts["closure_event_id"] and facts.get("sender_returned")):
+                txn.put_row(RUNLESS_DUTIES, identity, facts)
     if replace:
         txn.replace_set(_REMOVALS, folded["removals"])
         txn.replace_set(OWED, folded["registrations"])
@@ -1198,26 +1506,30 @@ def write_fold(txn, folded: Dict[str, Any], *, replace: bool) -> None:
                 txn.delete_row(_REMOVALS, group)
     if replace or folded["removal_stamp"]:
         txn.set_meta(_REMOVAL_STAMP, folded["removal_stamp"])
+    held = txn.set_rows("custody_open")
+    claims = {}
     for name, rows in ((inv.INVOCATIONS, folded["invocations"]), (inv.OPERATIONS, folded["operations"]),
                        (inv.EVENTS, folded["event_ordinals"])):
         if replace:
             txn.replace_set(name, rows)
         else:
             for identity, facts in rows.items():
+                if name == inv.INVOCATIONS:
+                    key = f"invocation:{identity}"
+                    facts, claims[key] = _merge_claim_import(txn, inv, identity, facts, held.get(key), folded["open"].get(key))
                 txn.put_row(name, identity, facts)
     txn.set_meta(inv.ORDINAL, max(int(txn.meta(inv.ORDINAL) or 0), folded["ordinal"]))
     txn.set_meta(inv.COMPLETE, True)
     for tid, revision in folded.get("cost_revisions", {}).items():
         debt = txn.get_row("delegated_runs", tid) or {"task_id": tid}
         txn.put_row("delegated_runs", tid, {**debt, "cost_revision": max(revision, debt.get("cost_revision", 0))})
-    held = txn.set_rows("custody_open")
     merged = dict(folded["open"]) if replace else {**folded["open"], **held}
     for key in set(held) - set(merged):
         txn.delete_row("custody_open", key)
     for key, facts in merged.items():
         if key.startswith("invocation:") and key in folded["open"]:
             # A cached request body survives a non-replacing import alongside its replayed decisions.
-            facts = {**facts, **inv.decision_facts(folded["open"][key])}
+            facts = {**facts, **inv.decision_facts(folded["open"][key]), **claims.get(key, {})}
         if held.get(key) != facts:
             txn.put_row("custody_open", key, facts)
     if any(key.startswith("invocation:") and "pending" not in facts for key, facts in merged.items()):

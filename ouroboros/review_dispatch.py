@@ -24,16 +24,19 @@ two-phase admission.
 
 from __future__ import annotations
 
-import contextlib
-import contextvars
 import logging
 import threading
-from typing import Any, Callable, Iterator
+from typing import Any, Callable
+
+from ouroboros.physical_attempt_context import (
+    ReviewStampControlRefused,
+    bind_api_review_paid_stamp as bind_api_review_paid_stamp,
+    bound_api_review_paid_stamp,
+    check_review_stamp_control,
+    invoke_review_paid_stamp as invoke_review_paid_stamp,
+)
 
 log = logging.getLogger(__name__)
-_BOUND_API_PAID_STAMP: contextvars.ContextVar[Any] = contextvars.ContextVar(
-    "ouroboros_review_api_paid_stamp", default=None,
-)
 
 # Identity prefixes for the configured reviewer surfaces. A surface that fans
 # rows out registers its prefix here rather than spelling one inline, so
@@ -84,42 +87,37 @@ class ReviewPaidStamp:
 
     def __call__(self) -> None:
         with self._lock:
+            check_review_stamp_control()
             if self.fired:
                 if self.fail_closed and self._failure is not None:
                     raise RuntimeError(str(self._failure)) from self._failure
                 return
             try:
                 self._write()
-            except Exception as exc:
-                self._failure = exc
-                raise
-            finally:
+            except ReviewStampControlRefused:
+                raise  # No paid write; this seat's expired authority does not govern the others.
+            except BaseException as exc:
                 self.fired = True
+                if isinstance(exc, Exception):
+                    self._failure = exc
+                raise
+            self.fired = True
 
 
-def invoke_review_paid_stamp(stamp: Any) -> None:
-    """Invoke one captured write-ahead stamp; a strict (fail-closed) stamp propagates."""
-    if not callable(stamp):
-        return
-    try:
-        stamp()
-    except Exception:
-        if bool(getattr(stamp, "fail_closed", False)):
-            raise
-        log.debug("review paid dispatch stamp failed (fail-open)", exc_info=True)
-
-
-def invoke_late_review_paid_stamp(stamp: Any) -> bool:
+def invoke_late_review_paid_stamp(stamp: Any, *, error: BaseException | None = None) -> bool:
     """Stamp a send that already failed after dispatch; True when a strict stamp failed.
 
     Only a transport that crossed the boundary without usage accounting's canonical
-    marker (a compatibility or test adapter) reaches this; the canonical lane stamps
-    before its claim. That send happened, so its own exception, with its capture and
+    marker (a compatibility or test adapter) reaches this. A transport that owns its
+    creating handoff stamps at that boundary, not on a ledger claim whose release
+    may have failed. For the fallback, the send's own exception, with its capture and
     attempt ids, stays the failure the caller raises for the retry rail, the native
     cache and the failed-send observer (#1652). A strict stamp's failure is logged
     here, never raised. The stamp keeps the failure for the canonical pre-send
     marker; this fallback neither grants dispatch nor changes the retry policy.
     """
+    if getattr(error, "review_stamp_at_handoff", False):
+        return False
     try:
         invoke_review_paid_stamp(stamp)
     except Exception:
@@ -127,16 +125,6 @@ def invoke_late_review_paid_stamp(stamp: Any) -> bool:
                     exc_info=True)
         return True
     return False
-
-
-@contextlib.contextmanager
-def bind_api_review_paid_stamp(stamp: Any) -> Iterator[None]:
-    """Bind one API review stamp until a canonical physical dispatch occurs."""
-    token = _BOUND_API_PAID_STAMP.set(stamp)
-    try:
-        yield
-    finally:
-        _BOUND_API_PAID_STAMP.reset(token)
 
 
 def invoke_bound_api_review_paid_stamp(
@@ -150,7 +138,7 @@ def invoke_bound_api_review_paid_stamp(
     ``None`` retains the historical unconditional helper behavior for direct
     callers.
     """
-    stamp = _BOUND_API_PAID_STAMP.get()
+    stamp = bound_api_review_paid_stamp()
     if fail_closed is not None and bool(getattr(stamp, "fail_closed", False)) != fail_closed:
         return
     invoke_review_paid_stamp(stamp)
@@ -193,6 +181,15 @@ def recorded_binding_conflicts(binding: Any, expected: dict) -> bool:
         {key: value for key, value in binding.items() if key != "pending_invocation_id"} != expected)
 
 
+def invocation_mismatch(record: dict, expected: dict, tokens: set) -> bool:
+    """Does a durable start record belong to another operation than ``expected`` (task, surface, seat, operation,
+    root) or to another token than its seat row recorded? The attach-only reading of a reviewer
+    (``review_operation._observe_delegated_review``) and an explicit continuation's reading of its stopped start
+    (``review_operation.stopped_review_start``) ask it alike (#4281)."""
+    return (any(str(record.get(key) or "") != str(value or "") for key, value in expected.items())
+            or bool(tokens) and tokens != {str(record.get("invocation_id") or "")})
+
+
 def recorded_review_slot(request: Any, slot: Any, operation_id: str, binding: Any) -> Any:
     """Interpret a historical blank only when its full saved binding proves it.
 
@@ -212,11 +209,106 @@ def recorded_review_slot(request: Any, slot: Any, operation_id: str, binding: An
     return slot
 
 
+def keep_append_facts(actor: Any, *holders: Any) -> Any:
+    """``actor`` keeps what its own operation's saved rows or actors recorded of that operation's
+    ``review_model_error`` append (#1578, #5691), and nothing of another operation. What was recorded
+    while the outcome was still open does not cover a terminal outcome read later: that one is written."""
+    unsettled = ("in_flight", "pending_dispatch", "custody_lost")
+    for held in holders:
+        facts = held if isinstance(held, dict) else vars(held) if held is not None else {}
+        if not actor.operation_id or str(facts.get("operation_id") or "") != actor.operation_id or (
+                facts.get("operation_state") in unsettled and actor.operation_state not in unsettled):
+            continue
+        for key in ("error_event_logged", "error_event_unconfirmed"):
+            if facts.get(key) is True:
+                setattr(actor, key, True)
+    return actor
+
+
 def recorded_invocation_tokens(row: dict) -> set:
     """Every pending invocation token a frozen seat row recorded (row, usage, binding)."""
     return {str(value) for value in (
         row.get("pending_invocation_id"), (row.get("usage") or {}).get("pending_invocation_id"),
         (row.get("recovery_binding") or {}).get("pending_invocation_id")) if value}
+
+
+def non_send_operations(rows, *, reserved=None):
+    """Named terminal non-sends only. ``None`` is a gap, not an empty roster.
+
+    A reserved seat has an operation even when unsent. A fit-withheld seat never
+    had one; callers must also prove it was withheld, not merely operation-less.
+    """
+    from ouroboros.review_ledger import ANSWERED_STATUSES
+
+    named = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            return None
+        seat = row.get("seat_id") or row.get("slot_id")
+        op, status, usage = str(row.get("operation_id") or ""), row.get("status"), row.get("usage") or {}
+        if (not seat or seat in named or (reserved is not None and bool(op) != reserved)
+                or row.get("operation_state") != "not_dispatched" or status in ANSWERED_STATUSES
+                or status == "pending" or (not op and status != "not_dispatched")
+                or row.get("late_result_pending") or row.get("continuations") or row.get("physical_dispatch_observed")
+                or recorded_invocation_tokens(row) or row.get("delegated_run_id") or usage.get("delegated_run_id")
+                or (row.get("usage_ref") or {}).get("delegated_run_id") or usage.get("stream_incomplete")
+                or usage.get("physical_attempt_state") not in (None, "", "reserved", "released")):
+            return None
+        named[seat] = op
+    return named
+
+
+def compacted_non_send_digest(attempt, operations):
+    """Bind the whole checked roster to this stamped commit attempt, not to its verdict."""
+    import json
+
+    from ouroboros.utils import sha256_text
+
+    if (not operations or not any(operations.values()) or not attempt.paid
+            or attempt.tool_name != "commit_reviewed" or not attempt.review_record_id
+            or not attempt.review_retry_key or not attempt.pre_review_fingerprint):
+        return ""
+    return sha256_text(json.dumps(
+        [attempt.repo_key, attempt.task_id, attempt.attempt, attempt.review_retry_key,
+         attempt.review_record_id, attempt.pre_review_fingerprint, operations],
+        sort_keys=True, separators=(",", ":")))
+
+
+def attempt_non_send_digest(attempt):
+    """Compaction must not filter damaged roster entries into a smaller proof."""
+    triad, scope = attempt.triad_raw_results, attempt.scope_raw_result
+    if not isinstance(triad, list) or not isinstance(scope, dict):
+        return ""
+    extra = scope.get("raw_results", [scope] if scope else [])
+    if not isinstance(extra, list):
+        return ""
+    try:
+        return compacted_non_send_digest(attempt, non_send_operations((*triad, *extra)))
+    except (AttributeError, TypeError, ValueError):
+        return ""  # unreadable proof is absent, not a failure to save unrelated attempts
+
+
+def fit_withheld(row):
+    """A positive decision at packet fit, before the admitted roster is reserved."""
+    return row.get("withheld_before_dispatch") is True and bool(non_send_operations([row], reserved=False))
+
+
+def recorded_withheld_operations(record):
+    """A ledger's withheld proof is separate from, and disjoint with, its admitted seats."""
+    withheld = (record.get("panel") or {}).get("withheld_before_dispatch", [])
+    named = non_send_operations(withheld, reserved=False) if isinstance(withheld, list) else None
+    return named if named is not None and not any(row.get("seat_id") in named for row in record.get("rows") or []) else None
+
+
+def panel_submission_facts(facts):
+    """Keep the request metadata; for a fit drop the admitted rows own the tallies."""
+    panel = dict(facts.get("panel") or {})
+    withheld = [row for row in facts.get("triad_raw") or [] if isinstance(row, dict) and fit_withheld(row)]
+    if withheld:
+        for key in ("seats", "additional_seats", "assigned", "additional"):
+            panel.pop(key, None)
+        panel["withheld_before_dispatch"] = withheld
+    return panel
 
 
 def review_reconciliation_identity(request: Any, slots: list, *, root_task_id: str, contract: Any = "") -> dict:

@@ -48,9 +48,11 @@ def test_root_focus_persists_and_terminal_race_refuses(tmp_path, monkeypatch):
     assert events[0]["type"] == "task_focus_updated"
     # The reader's exact answer is RETAINED beside the focus: the pointer keeps
     # identifying its evidence after the author is dormant and the journal grows.
+    from tests._source_store_helpers import corrupt_retained_source, read_retained_source_bytes
+
     handle = stored["focus"]["source_handle"]
     assert set(handle) == {"kind", "root", "path", "size", "sha256"} and handle["root"] == "artifact_store"
-    retained = (tmp_path / "task_results" / "artifacts" / "root" / handle["path"]).read_bytes()
+    retained = read_retained_source_bytes(tmp_path, "root", handle)
     assert hashlib.sha256(retained).hexdigest() == handle["sha256"] and len(retained) == handle["size"]
     assert b"seam exact evidence" in retained
     from ouroboros.focus import compact_focus, focus_fingerprint
@@ -89,7 +91,8 @@ def test_root_focus_persists_and_terminal_race_refuses(tmp_path, monkeypatch):
     later = _update_focus(ctx, "Second focus, new page", {"reader": "journal_read", "project_id": "alpha"})
     assert later.startswith("OK: focus[root]")
     current = json.loads(_get_task_result(peer, "root", include_focus_source=True, source_start_char=0, source_end_char=20))["focus_source"]
-    assert current["complete_sha256"] != handle["sha256"] and "later evidence" in (tmp_path / "task_results" / "artifacts" / "root" / read_result(tmp_path, "root")["focus"]["source_handle"]["path"]).read_text()
+    assert current["complete_sha256"] != handle["sha256"] and "later evidence" in read_retained_source_bytes(
+        tmp_path, "root", read_result(tmp_path, "root")["focus"]["source_handle"]).decode("utf-8")
     historical = json.loads(_get_task_result(peer, "root", include_focus_source=True, focus_source_sha256=handle["sha256"], source_start_char=0, source_end_char=20))["focus_source"]
     assert historical["complete_sha256"] == handle["sha256"] and historical["historical"] is True and historical["text"] == retained.decode("utf-8")[:20]
     assert json.loads(_get_task_result(peer, "root", include_focus_source=True, focus_source_sha256="0" * 64))["focus_source"]["reason"] == "source_unavailable"
@@ -99,7 +102,7 @@ def test_root_focus_persists_and_terminal_race_refuses(tmp_path, monkeypatch):
     write_task_result(tmp_path, "root-retry", STATUS_RUNNING, result="Task is running.")
     via_retry = json.loads(_get_task_result(peer, "root", include_focus_source=True, focus_source_sha256=handle["sha256"]))["focus_source"]
     assert via_retry["complete_sha256"] == handle["sha256"]
-    (tmp_path / "task_results" / "artifacts" / "root" / handle["path"]).write_bytes(b"tampered")
+    corrupt_retained_source(tmp_path, "root", handle, b"tampered")
     tampered = _get_task_result(peer, "root", include_focus_source=True, focus_source_sha256=handle["sha256"])
     assert json.loads(tampered)["focus_source"]["reason"] == "source_identity_mismatch"
 
@@ -326,6 +329,40 @@ def test_focus_source_refuses_unsettled_task_results_and_oversized_answers(tmp_p
     append_jsonl(tmp_path / "projects" / "alpha" / "journal.jsonl", {"kind": "note", "text": "x" * (pj._FOCUS_SOURCE_MAX_BYTES + 10)})
     too_big = pj._update_focus(ctx, "Whole journal", {"reader": "journal_read", "project_id": "alpha"})
     assert "FOCUS_SOURCE_UNRESOLVED" in too_big and "narrower page" in too_big
+
+
+def test_focus_pinned_to_a_journal_page_retains_that_page_after_the_journal_grew(tmp_path, monkeypatch):
+    """The snapshot in a source_ref names the page its author read, whatever was appended since. A journal that
+    cannot be read is no source, and the focus already published stays."""
+    from ouroboros.tools.project_journal import _journal_read, _update_focus
+    from ouroboros.utils import append_jsonl
+    from tests._source_store_helpers import read_retained_source_bytes
+
+    monkeypatch.setattr("ouroboros.config.DATA_DIR", tmp_path)
+    journal = tmp_path / "projects" / "alpha" / "journal.jsonl"
+    for number in range(32):  # two rows more than the page a focus reads
+        append_jsonl(journal, {"kind": "note", "text": f"milestone {number}"})
+    write_task_result(tmp_path, "root", STATUS_RUNNING, project_id="alpha")
+    ctx = types.SimpleNamespace(
+        task_id="root", drive_root=tmp_path, project_id="alpha", is_direct_chat=False, event_queue=None,
+        task_metadata={"root_task_id": "root", "budget_drive_root": str(tmp_path)},
+    )
+    snapshot = _journal_read(ctx).split("snapshot=", 1)[1].split()[0]
+    oldest = _journal_read(ctx, offset=30, snapshot=snapshot).splitlines()
+    assert [line.split()[-1] for line in oldest if "milestone" in line] == ["0", "1"]
+    append_jsonl(journal, {"kind": "note", "text": "a newer milestone"})
+    source_ref = {"reader": "journal_read", "project_id": "alpha", "offset": 30, "snapshot": snapshot}
+    assert _update_focus(ctx, "Back at the first decision", source_ref).startswith("OK: focus[root]")
+    focus = read_result(tmp_path, "root")["focus"]
+    retained = read_retained_source_bytes(tmp_path, "root", focus["source_handle"]).decode("utf-8").splitlines()
+    assert focus["source_ref"] == source_ref and retained[3].startswith("JOURNAL_APPENDED: ")
+    assert retained[:3] + retained[4:] == oldest
+
+    journal.unlink()
+    journal.mkdir()
+    refused = _update_focus(ctx, "Reading a broken journal", {"reader": "journal_read", "project_id": "alpha"})
+    assert "FOCUS_SOURCE_UNRESOLVED" in refused and "TOOL_ERROR (journal_read)" in refused
+    assert read_result(tmp_path, "root")["focus"] == focus
 
 
 def test_focus_source_honours_the_task_contract_disabled_tools(tmp_path, monkeypatch):

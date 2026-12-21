@@ -4,7 +4,7 @@
 // clears them (docs/DESIGN.md "Quiz card").
 import { MAX_DECISION_COMMENT } from './api_types.js';
 import { ANSWERABLE_QUIZ_STATES, hasAnswerFiles } from './question_presentation.js';
-import { tr } from './i18n.js';
+import { fmt, tx, withPassiveLookups } from './i18n.js';
 import { openConfirmDialog } from './confirm_dialog.js';
 import { attachChatInputSizing } from './chat_input_sizing.js';
 
@@ -43,7 +43,7 @@ function validRecord(value, quiz) {
 }
 
 export function createQuizSubmission({ apiFetch, readQuestion, accept, canUse, onDomWrite, showToast = () => {},
-    paintHead = () => false, storage = () => globalThis.localStorage, waitMs = WAIT_MS }) {
+    paintHead = () => false, storage = () => globalThis.localStorage, waitMs = WAIT_MS, confirm: confirmLook = () => null }) {
     const views = new Map();
     let disposed = false;
     const alive = view => !disposed && views.get(view.card) === view;
@@ -97,6 +97,26 @@ export function createQuizSubmission({ apiFetch, readQuestion, accept, canUse, o
         if (changed && typeof CustomEvent !== 'undefined') globalThis.window?.dispatchEvent?.(new CustomEvent('ouro:quiz-reply',
             { detail: { key: keyOf(view.quiz), record: view.record, sender: view, phase: view.phase } }));
     }
+    // Retain the stable codes so existing quiz translations and pins still apply.
+    const recoveryLabels = { check: ['Check status', 'quiz.check_status'], retry: ['Retry same answer', 'quiz.retry_same'],
+        forget: ['Forget unconfirmed local answer', 'quiz.forget_unconfirmed'] };
+    const sayLabel = (name) => { const [english, code] = recoveryLabels[name]; return tx(english, code); };
+    function paintWords(view, held, sending) {
+        let changed = false;
+        const say = (node, text) => {
+            if (!node || node.textContent === text) return;
+            node.textContent = text;
+            changed = true;
+        };
+        if (held) say(view.card.querySelector('.chat-quiz-status-text'), tx(sending ? 'Sending…' : 'Not confirmed', sending ? 'quiz.sending' : 'quiz.unconfirmed'));
+        say(view.announcement, sending ? tx('Your choice is being sent. Waiting for confirmation.', 'quiz.sending_note') : '');
+        say(view.line, held ? (sending ? '' : view.phase === 'checking' ? tx('Checking the recorded question…', 'quiz.checking_note')
+            : view.note ? tx(view.note, view.noteCode)
+                : tx('Confirmation unavailable. Your original answer is kept; nothing is resent automatically.', 'quiz.unconfirmed_note')) : tx(view.note, view.noteCode));
+        say(view.warning, view.storageFailed && !terminal(view.card.dataset.state)
+            ? tx('Local saving is unavailable. Keep this window open or copy your words before closing.', 'quiz.local_unavailable') : '');
+        return changed;
+    }
     function paint(view) {
         if (!alive(view)) return;
         onDomWrite(() => {
@@ -127,16 +147,7 @@ export function createQuizSubmission({ apiFetch, readQuestion, accept, canUse, o
             card.querySelectorAll('.chat-quiz-option').forEach((button, index) =>
                 { const chosen = held && attempt.option_index === index;
                     if (button.classList.contains('pending-choice') !== chosen) button.classList.toggle('pending-choice', chosen); });
-            const status = card.querySelector('.chat-quiz-status-text');
-            if (held && status) status.textContent = sending
-                ? tr('quiz.sending', 'Sending…') : tr('quiz.unconfirmed', 'Not confirmed');
-            const announcement = sending ? tr('quiz.sending_note', 'Your choice is being sent. Waiting for confirmation.') : '';
-            if (view.announcement.textContent !== announcement) view.announcement.textContent = announcement;
-            view.line.textContent = held ? (sending ? ''
-                : view.phase === 'checking' ? tr('quiz.checking_note', 'Checking the recorded question…')
-                    : view.note || tr('quiz.unconfirmed_note', 'Confirmation unavailable. Your original answer is kept; nothing is resent automatically.')) : view.note || '';
-            view.warning.textContent = view.storageFailed && !terminal(card.dataset.state)
-                ? tr('quiz.local_unavailable', 'Local saving is unavailable. Keep this window open or copy your words before closing.') : '';
+            paintWords(view, held, sending);
             view.check.hidden = view.retry.hidden = view.forget.hidden = !held || view.phase !== 'unknown';
             view.check.disabled = view.retry.disabled = !canUse(card) || ['sending', 'checking'].includes(view.phase);
             view.feedback.hidden = !view.line.textContent && !view.warning.textContent && view.check.hidden;
@@ -164,9 +175,9 @@ export function createQuizSubmission({ apiFetch, readQuestion, accept, canUse, o
         if (!alive(view) || !view.record.attempt || JSON.stringify(view.record.attempt) !== attempt
             || view.observation !== observation) return frame;
         view.phase = 'unknown';
-        view.note = frame && ANSWERABLE_QUIZ_STATES.includes(frame.state)
-            ? tr('quiz.still_open', 'The question is still unanswered. You can explicitly retry the same answer.')
-            : tr('quiz.read_unavailable', 'Question status could not be confirmed. Your original answer is kept.');
+        [view.note, view.noteCode] = frame && ANSWERABLE_QUIZ_STATES.includes(frame.state)
+            ? ['The question is still unanswered. You can explicitly retry the same answer.', 'quiz.still_open']
+            : ['Question status could not be confirmed. Your original answer is kept.', 'quiz.read_unavailable'];
         paint(view);
         return frame;
     }
@@ -190,7 +201,24 @@ export function createQuizSubmission({ apiFetch, readQuestion, accept, canUse, o
                 : 'Answer recorded. The task had finished; nothing is waiting on it.', 'info');
         return settled;
     }
-    async function dispatch(view) {
+    // A new press its look has not confirmed (`confirm`, chat_decision `confirmLook`) shows as sending while its question
+    // is read: answered or closed elsewhere, the card settles so and nothing is sent. A read that failed, stalled or
+    // outlived its room or socket sends nothing; the words return to the editable draft. A late result can confirm a new press.
+    async function checkFirst(view, check) {
+        const attempt = JSON.stringify(view.record.attempt);
+        view.phase = 'sending'; view.note = ''; paint(view);
+        const frame = await check;
+        if (!alive(view)) return false;
+        const state = terminal(view.card.dataset.state) ? view.card.dataset.state : settle(view, frame) && frame.state;
+        if (state) showToast(state === 'answered' ? 'Already answered.' : 'This question is no longer open.', 'error');
+        if (state || JSON.stringify(view.record.attempt) !== attempt) return false;
+        if (ANSWERABLE_QUIZ_STATES.includes(frame?.state) && canUse(view.card)) return true;
+        view.record = { ...view.record, attempt: null }; view.phase = '';
+        [view.note, view.noteCode] = ['Not sent: the question could not be checked. Your words are kept; try again.', 'quiz.unchecked'];
+        save(view, 'refused', attempt); accept(view.card, null); paint(view);
+        return false;
+    }
+    async function dispatch(view, check = null) {
         if (!alive(view) || !canUse(view.card) || !view.record.attempt) return;
         const stored = load(view.quiz);
         // An empty read after our failed write is not proof the press vanished.
@@ -198,6 +226,7 @@ export function createQuizSubmission({ apiFetch, readQuestion, accept, canUse, o
         if (!stored.storageFailed && (!view.storageFailed || stored.record.attempt)) {
             if (adopt(view, stored)) { paint(view); return; }
         }
+        if (check && !await checkFirst(view, check)) return;
         // Persist before I/O: a refusal proves only this physical send. Once a
         // retry exists (or an older record has no dispatch facts), no negative
         // reply can discharge the earlier uncertainty, even after reload.
@@ -227,9 +256,9 @@ export function createQuizSubmission({ apiFetch, readQuestion, accept, canUse, o
                 if (!ownsAttempt() || view.record.dispatch?.id !== dispatch.id
                     || view.record.dispatch?.sole !== true) { paint(view); return false; }
                 view.record = { ...view.record, attempt: null }; view.phase = '';
-                view.note = tr('quiz.refused', 'Answer not accepted. Your draft is kept; check the question before trying again.');
+                [view.note, view.noteCode] = ['Answer not accepted. Your draft is kept; check the question before trying again.', 'quiz.refused'];
                 save(view, 'refused', body); accept(view.card, null); paint(view);
-                showToast(`Could not record the answer (${response.status}).`, 'error'); return true;
+                showToast(fmt('Could not record the answer ({status}).', { status: response.status }), 'error', { translate: false }); return true;
             }
             return false;
         })().catch(() => false).finally(() => view.controllers.delete(controller));
@@ -251,13 +280,11 @@ export function createQuizSubmission({ apiFetch, readQuestion, accept, canUse, o
         const line = document.createElement('div'); line.className = 'chat-quiz-submission-note'; line.setAttribute('role', 'status');
         const warning = document.createElement('div'); warning.className = 'chat-quiz-storage-note';
         const check = document.createElement('button'); check.type = 'button'; check.className = 'chat-quiz-check btn btn-sm btn-default';
-        check.textContent = tr('quiz.check_status', 'Check status');
         const retry = document.createElement('button'); retry.type = 'button'; retry.className = 'chat-quiz-retry btn btn-sm btn-default';
-        retry.textContent = tr('quiz.retry_same', 'Retry same answer');
         // Forget deletes only the local copy: a quiet control at the row's start, the two server actions at its end.
         const forget = document.createElement('button'); forget.type = 'button'; forget.className = 'chat-quiz-forget btn btn-sm btn-ghost';
-        forget.textContent = tr('quiz.forget_unconfirmed', 'Forget unconfirmed local answer');
         Object.assign(view, { announcement, feedback, line, warning, check, retry, forget });
+        for (const name of Object.keys(recoveryLabels)) view[name].textContent = sayLabel(name);
         views.set(card, view); feedback.append(line, warning, forget, check, retry);
         (card.querySelector('.chat-quiz-head') || card).append(announcement);
         // The notes and recovery speak of the answer, so they follow it rather than the card's foot.
@@ -294,9 +321,9 @@ export function createQuizSubmission({ apiFetch, readQuestion, accept, canUse, o
         forget.addEventListener('click', async () => {
             if (forget.hidden || !view.record.attempt) return;
             const attempt = JSON.stringify(view.record.attempt);
-            const confirmed = await openConfirmDialog({ title: tr('quiz.forget_title', 'Forget this local answer?'),
-                body: tr('quiz.forget_warning', 'This deletes only the local unconfirmed copy. It does not cancel or retract an answer the server may already have saved. A later confirmation can still show that answer.'),
-                confirmLabel: tr('quiz.forget_confirm', 'Forget local copy') });
+            const confirmed = await openConfirmDialog({ title: tx('Forget this local answer?', 'quiz.forget_title'),
+                body: tx('This deletes only the local unconfirmed copy. It does not cancel or retract an answer the server may already have saved. A later confirmation can still show that answer.', 'quiz.forget_warning'),
+                confirmLabel: tx('Forget local copy', 'quiz.forget_confirm') });
             if (confirmed !== true || !alive(view) || JSON.stringify(view.record.attempt) !== attempt) return;
             // Storage events are queued: another window may already have replaced
             // the selected answer while this dialog was open. Never delete it.
@@ -347,7 +374,7 @@ export function createQuizSubmission({ apiFetch, readQuestion, accept, canUse, o
                 ...(Number.isInteger(index) ? { option_index: index } : {}),
                 ...(text ? { comment: text } : {}) } };
         save(view, 'attempt');
-        void dispatch(view); // synchronous pending paint precedes the first await/network call
+        void dispatch(view, confirmLook(card)); // synchronous pending paint precedes the first await/network call
     }
     function localChange(event) {
         for (const view of views.values()) {
@@ -380,11 +407,28 @@ export function createQuizSubmission({ apiFetch, readQuestion, accept, canUse, o
     }
     globalThis.window?.addEventListener?.(LOCAL_EVENT, localChange);
     globalThis.window?.addEventListener?.('storage', localChange);
+    // Another interface language: each mounted form says its host words again; a field's words, focus and
+    // the recorded attempt stay as they are, and a resay reports no missing entry.
+    const resay = () => onDomWrite(() => withPassiveLookups(() => {
+        let changed = false;
+        for (const view of views.values()) {
+            if (!alive(view)) continue;
+            const held = Boolean(view.record.attempt) && !terminal(view.card.dataset.state);
+            changed = paintWords(view, held, held && view.phase === 'sending') || changed;
+            for (const name of Object.keys(recoveryLabels)) {
+                const text = sayLabel(name);
+                if (view[name].textContent !== text) { view[name].textContent = text; changed = true; }
+            }
+        }
+        return changed;
+    }));
+    globalThis.window?.addEventListener?.('ouro:language-changed', resay);
     return { attach, submit, settled, paint: card => { const view = views.get(card); if (view) paint(view); },
         release,
         destroy() {
             disposed = true; [...views.keys()].forEach(release);
             globalThis.window?.removeEventListener?.(LOCAL_EVENT, localChange);
             globalThis.window?.removeEventListener?.('storage', localChange);
+            globalThis.window?.removeEventListener?.('ouro:language-changed', resay);
         } };
 }

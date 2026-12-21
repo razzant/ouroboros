@@ -576,12 +576,15 @@ const DIALOG_HTML = `
  * A document `file` carries its message's copy as `reader`; an `image` one, the
  * `src` its tile shows (and `title` when its header names more than the file).
  * `release(root)` closes it when the message that opened it leaves; `destroy()`
- * with the chat. Closing aborts the read, disposes Markdown enhancements and
+ * with the chat. `holds(root)` checks ownership, including a nested opener, while the
+ * reader is portalled; `onRelease` is called after teardown and focus return.
+ * Closing aborts the read, disposes Markdown enhancements and
  * returns focus to the card when it is still there, without scrolling, so the
  * conversation keeps its place. `actions.open/download` are the card's existing
  * file actions, and `actions.copy` the photo menu's, offered for an image.
  */
-export function createDocumentReader({ actions = {}, formatSize = (bytes) => `${bytes} B`, doc = globalThis.document } = {}) {
+export function createDocumentReader({ actions = {}, formatSize = (bytes) => `${bytes} B`, doc = globalThis.document,
+    onRelease = () => {} } = {}) {
     let session = null;
     let destroyed = false;
 
@@ -755,6 +758,7 @@ export function createDocumentReader({ actions = {}, formatSize = (bytes) => `${
         else current.dialog.removeAttribute('open');
         current.disposeFocus?.({ restoreFocus });
         current.dialog.remove();
+        if (current.owner) onRelease();
     }
 
     function open(file, { owner = null, returnFocus = doc.activeElement, pointer = false } = {}) {
@@ -831,7 +835,10 @@ export function createDocumentReader({ actions = {}, formatSize = (bytes) => `${
         listen(dialog, 'keydown', (event) => {
             current.body.classList.remove('is-quiet-focus');
             if (current.kind === 'image' && !current.sceneChromeVisible && event.key !== 'Escape') setSceneChrome(current, true);
-            if (current.kind === 'image' && current.loaded && current.viewport && event.key !== 'Escape') {
+            // The plain keys move the picture; with ⌘, Ctrl or Alt they are the window's (its size, a browser's zoom), and
+            // one the app has already answered (interface_size.js) is not the picture's too.
+            if (current.kind === 'image' && current.loaded && current.viewport && event.key !== 'Escape'
+                && !event.defaultPrevented && !event.metaKey && !event.ctrlKey && !event.altKey) {
                 if (current.viewport.handleKey(event.key)) event.preventDefault();
             }
         });
@@ -850,9 +857,13 @@ export function createDocumentReader({ actions = {}, formatSize = (bytes) => `${
         return true;
     }
 
-    function release(root) {
+    function holds(root) {
         const owner = session?.owner;
-        if (owner && (owner === root || root?.contains?.(owner))) close({ restoreFocus: false });
+        return Boolean(owner && (owner === root || root?.contains?.(owner)));
+    }
+
+    function release(root) {
+        if (holds(root)) close({ restoreFocus: false });
     }
 
     function destroy() {
@@ -860,5 +871,5 @@ export function createDocumentReader({ actions = {}, formatSize = (bytes) => `${
         destroyed = true;
     }
 
-    return { open, close, release, destroy, isOpen: () => session !== null };
+    return { open, close, release, destroy, holds, isOpen: () => session !== null };
 }

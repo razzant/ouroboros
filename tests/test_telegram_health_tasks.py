@@ -271,7 +271,7 @@ def _presser(plugin, monkeypatch, api, state):
         update = {"callback_query": {"id": "cb", "data": data, "from": {"id": 4242},
                                      "message": {"message_id": 7, "chat": {"id": 4242}}}}
         assert asyncio.run(plugin._handle_poll_callback(api, Telegram(), update, "4242", plugin._COMMAND_MODE_FULL,
-                                                        "ru", lambda: None)) == "ru"
+                                                        "ru", lambda: None, panels=plugin.telegram_mind.PanelSession())) == "ru"
         return sent
     return press
 
@@ -295,7 +295,8 @@ def _reasons():
             {"_project_admission_restore_hold": {"reason": reason}, **task}))
 
     return [
-        ws.sleep_reason({"tasks": ["t1"], "any_mail": True}, names), ws.sleep_reason({"tasks": ["t2"], "any_mail": True}, names),
+        # A task wait on one named child (its terminal, or any message): a sleep's own named task would also write.
+        *(ws.sleep_reason({"tasks": [tid], "any_mail": True, "task_wait": {"mode": "any_terminal"}}, names) for tid in ("t1", "t2")),
         ws.sleep_reason({"wake_at": _AT}, {}), ws.queued_reason({"task_id": "t1", "lane": "project"}, names),
         ws.queued_reason({"task_id": "t2", "lane": "project"}, names), ws.reason("helpers_running", count=21),
         {**ws.reason("paused_by_owner"), "by": {"actor": "owner", "text": _PRIVATE[0]}},
@@ -482,8 +483,8 @@ def test_a_persons_or_an_imports_wording_of_the_exact_sentence_holds_before_and_
 
 
 def test_status_and_its_refresh_keep_every_line_under_a_title_whose_slot_is_escaped(tmp_path, monkeypatch):
-    """An import's ``{{info_text}}`` passes the memory's placeholder rule, yet ``str.format`` reads no field there:
-    Status and its Refresh say the English title with the budget, the works and the queue; a fitting title keeps them."""
+    """An older dictionary may contain an escaped slot that a new import would reject.
+    Status and Refresh must still show the budget, works and queue under the English title."""
     from ouroboros import i18n_memory as memory
 
     plugin = _load_plugin()
@@ -498,8 +499,11 @@ def test_status_and_its_refresh_keep_every_line_under_a_title_whose_slot_is_esca
     for entry, title in (({"text": escaped}, "📊 **Ouroboros live metrics**\n\n"),
                          ({"forms": {"other": escaped}}, "📊 **Ouroboros live metrics**\n\n"),
                          ({"text": "📊 Метрики\n\n{info_text}\n---"}, "📊 Метрики\n\n")):
-        memory.update_memory(data, "ru", lambda doc: (memory.apply_import(doc, {"entries": {
-            "code:tg.menu.metrics_title": {**entry, "source": english}}}), doc)[1])
+        key = "code:tg.menu.metrics_title"
+        recorded = {**entry, "source": english, "provenance": "imported"}
+        memory.update_memory(data, "ru", lambda doc: {**doc, "entries": {key: recorded}})
+        assert plugin._LOCALIZED_TEXTS["ru"]["metrics_title"] == (
+            entry["text"] if "text" in entry else entry["forms"]["other"])
         for sent in (press("nav:status"), press("cmd_act:update_status")):
             assert sent.panel.startswith(title) and sent.panel.endswith("\n---") and "{info_text}" not in sent.panel
             assert "Spent: `$1.5000`" in sent.panel and "Remaining: `$8.5000`" in sent.panel

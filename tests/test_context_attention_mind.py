@@ -242,12 +242,12 @@ def test_facts_line_names_room_money_and_tariff_as_known_or_unknown(tmp_path, mo
     assert line.startswith(f"{CONTEXT_FACTS_HEADER} round 1 ")
     assert "model same-model" in line and "mode low" in line
     usage = context.accumulated_usage
-    # Free room is the window's (#1727); the target is its own fact, measured with the reply floor.
+    # Free room is the window's (#1727); Low's 250K target is input-only (2A), never charging the reply floor.
     free = 500_000 - usage["_context_prompt_estimate"] - usage["_context_response_reserve_tokens"]
-    room = 250_000 - usage["_context_prompt_estimate"] - 65_536
+    room = 250_000 - usage["_context_prompt_estimate"]
     for part in ("window 500,000", "target 250,000",
                  "input ~120,000 before this line (round 3 accepted 110,000, +10,000 since)",
-                 f"predicted free ~{free:,}", f"target room {room:,} (reply floor 65,536)",
+                 f"predicted free ~{free:,}", f"target room {room:,}",
                  "largest by kind tool calls and results ×2 (unit:2:3:", "own cost unknown",
                  "shared wallet $12.50 known headroom (unreserved; shared with other tasks)",
                  "quota 3 of 10 this hour", "elapsed unknown (no recorded start)",
@@ -363,7 +363,7 @@ def test_facts_largest_components_include_core_and_schemas(tmp_path, monkeypatch
     monkeypatch.setattr(loop, "_measure_round_main_fit", _measure_cycle([_fit()]))
     assert append_context_facts(context, money={})
     line = context.messages[-1]["content"]
-    assert "core and body map" in line and "tool schemas" in line and "tool calls and results" in line
+    assert "system block (origin unrecorded)" in line and "tool schemas" in line and "tool calls and results" in line
     assert "core and books" not in line
 
 
@@ -417,8 +417,8 @@ def test_size_facts_count_each_producer_kind_as_one_part_from_typed_metadata_onl
     view, yet its largest single row was shown as "user ~36,406"). Kinds come from typed metadata only: a plain row
     that merely starts with the review heading is an ordinary delivered row. The largest single part stays named. The
     review rows are the review producer's own (``_index_message``), so the count follows whatever shape it writes."""
-    from ouroboros.context_view_facts import largest_parts, largest_parts_text
-    from ouroboros.review_history_view import _index_message
+    from ouroboros.context_view_facts import largest_parts, largest_parts_text, producer_parts
+    from ouroboros.review_history_view import REVIEW_CONTEXT_INDEX_KEY, _index_message
 
     messages = [{"role": "system", "content": "Core."}, {"role": "user", "content": "The assignment."},
                 *(_index_message({"open": "d" * 4000}, "commit", f"/copy-{n}") for n in range(19)),
@@ -430,7 +430,19 @@ def test_size_facts_count_each_producer_kind_as_one_part_from_typed_metadata_onl
     kinds = largest_parts(ctx, measured=False)
     assert kinds[0][0] == "review decisions ×19" and kinds[0][1] > kinds[1][1]
     unit = next(unit for unit in cc.context_units(messages, scope="dialogue") if messages[unit.start].get("tool_calls"))
-    assert kinds[1] == [f"tool calls and results ×2 ({unit.unit_id})", unit.context_size_tokens]  # named once
+    rows = messages[unit.start:unit.end + 1]
+
+    def json_chars(value):
+        return len(json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
+
+    # The first dialogue unit contributes only its row bodies; the standalone price pays an envelope too.
+    part_tokens = (sum(map(json_chars, rows)) + 3) // 4
+    label = f"tool calls and results ×2 ({unit.unit_id})"
+    assert kinds[1] == [label, part_tokens] and sum(unit.unit_id in name for name, _ in kinds) == 1
+    assert unit.context_size_tokens == (json_chars({"messages": rows, "tools": []}) + 3) // 4 > part_tokens
+    visible = [{key: value for key, value in row.items() if key != REVIEW_CONTEXT_INDEX_KEY} for row in messages]
+    whole_tokens = (json_chars({"messages": visible, "tools": []}) + 3) // 4
+    assert sum(tokens for _kind, _name, _rows, tokens in producer_parts(messages, [])) == whole_tokens
     spoofed = largest_parts_text(largest_parts(SimpleNamespace(**{**vars(ctx), "messages": messages[:2] + messages[-1:]}),
                                                measured=False))
     assert "review decisions" not in spoofed and "other delivered rows" in spoofed
@@ -493,6 +505,27 @@ def test_size_facts_name_the_change_disputes_parts_and_split_its_decisions_from_
             "records 3; current 3, earlier 9; 1 earlier whole-checkout row uncounted")
 
 
+def test_size_facts_count_a_cuts_decision_list_as_review_decisions_and_say_how_many_records_it_lists():
+    """#4410's facts after owner 1A: a concluded record's decision list (``display: 2``) is the producer kind review
+    decisions, never another delivered row, and the split, from typed meta alone, keeps its decisions' standing and
+    says how many records show as their decision list."""
+    from unittest.mock import patch
+
+    from ouroboros import review_history_view as view
+    from ouroboros import review_resident_rows as resident
+    from ouroboros.context_view_facts import _producer_kind
+    from tests.test_review_index_row import concluded_history, ref
+
+    _history, mandatory = concluded_history()
+    parts = view._change_rows(mandatory, "facts-task")
+    listed = resident.decision_list_row(parts[0], source=ref("cut", {"rows": 3}), position=2)
+    messages = [{"role": "system", "content": "Core."}, {"role": "user", "content": "The assignment."}, listed, *parts[1:]]
+    assert [_producer_kind(messages, i, 1) for i in range(2, len(messages))] == ["review decisions"] * 3
+    with patch.object(resident, "_resident_view", side_effect=AssertionError("decoded")):
+        assert resident.decisions_split(messages) == "records 2 (1 as their decision list); current 5, earlier 0, open 1"
+        assert resident.decisions_split([*messages[:2], *parts]) == "records 2; current 5, earlier 0, open 1"
+
+
 def test_facts_line_counts_each_kind_in_rows_and_names_the_largest_part_once(tmp_path):
     """×N counts what it says, transcript rows: two batches of one call and two results are six rows of tool calls
     and results (Astra rev1 C3, 27.11: the line said ×2). The largest single part is named once: after the kinds
@@ -508,8 +541,11 @@ def test_facts_line_counts_each_kind_in_rows_and_names_the_largest_part_once(tmp
     big = next(unit for unit in cc.context_units(context.messages, scope="dialogue") if unit.start == 2)
     line = context_facts_line(context, measured=False)
     assert "largest by kind tool calls and results ×6 ~" in line
-    assert f"; largest single {big.unit_id} ~{big.context_size_tokens:,}" in line
+    import re
+
+    single = re.search(rf"; largest single {re.escape(big.unit_id)} ~([\d,]+)", line)
+    assert single is not None and 0 < int(single[1].replace(",", "")) < big.context_size_tokens
     del context.messages[5:]  # one batch left: its unit is its kind's only part
     line = context_facts_line(context, measured=False)
-    assert f"largest by kind tool calls and results ×3 ({big.unit_id}) ~{big.context_size_tokens:,}" in line
+    assert f"largest by kind tool calls and results ×3 ({big.unit_id}) ~{single[1]}" in line
     assert "largest single" not in line and line.count(big.unit_id) == 1

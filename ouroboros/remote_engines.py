@@ -1,33 +1,20 @@
-"""Named remote Claudexor engines over the owner's SSH: the ``OUROBOROS_ENGINE_CONNECTIONS`` rows, the attach-only
-session that reaches each engine, and the authenticated gateway bound to it.
+"""Attach-only Claudexor connections over the owner's OpenSSH configuration.
 
-A row is ``{"name", "label"?, "ssh_host", "engine_home"?, "remote_root"?, "enabled"?}`` and holds no secret.
-``ssh_host`` is a destination the owner's OpenSSH already reaches (a ``~/.ssh/config`` alias or ``user@host``: keys,
-agent, ``known_hosts`` and ProxyJump stay OpenSSH's). ``engine_home`` is the engine's configuration root on that host,
-whose ``daemon/control-api.json`` names ``{host, port, tokenPath}``: ``~/.claudexor/v3`` (the default) for a user's
-own engine, ``<data>/claudexor`` for an Ouroboros installation's owned engine. ``remote_root`` is the folder under
-which each staged run copy lives (``remote_workspace``); a connection without it serves model operations only. The
-binding is the engine's home, its store and the SSH principal its session proved (``remote_ssh``).
+``OUROBOROS_ENGINE_CONNECTIONS`` rows hold no secrets. ``normalize_engine_connections`` requires ``name`` and
+``ssh_host``; optional fields are ``label``, ``engine_home``, ``remote_root``, ``workspaces``, ``enabled``, ``trusted``.
+``ssh_host`` is an OpenSSH destination (an alias, ``user@host``, ``host:port`` or ``user@[v6]``; ``_DESTINATION``).
+Keys, agent, known_hosts and ProxyJump stay OpenSSH's. The engine's configuration root is ``~/.claudexor/v3`` by
+default or ``<data>/claudexor`` for an owned installation. ``default_remote_root`` and ``remote_workspace`` own staging.
 
-Attach-only. The installation holds one tunnel per connection: one supervised OpenSSH session (``remote_ssh``;
-process custody, daemon scope: it outlives the process that opened it, never the owner's Disconnect or Panic)
-carries the reads of the running engine's descriptor and token, the API forward and every later SSH step, and a
-private loopback descriptor of the ordinary ``{host, port, tokenPath}`` shape is published under
-``<data>/state/remote_engines/<name>/`` (the token file ``0600``, the custody the owned daemon's token has), so every
-process reaches the engine through the existing descriptor reader, its loopback rule and its generations. Nothing
-here starts, installs, updates, restarts or stops a remote engine or any of its processes: an engine that does not
-answer is ``remote_engine_not_running`` and starting one stays the host owner's act. ``BatchMode`` and
-``StrictHostKeyChecking=yes`` make every prompt (password, passphrase, MFA, an unknown or changed host key) a typed
-refusal, never answered here; the session is this process's own master (a user's ``ControlMaster`` is overridden and
-``LocalCommand`` stays off), and the steps riding it (descriptor, token, a staged copy) are tracked children too.
+One supervised daemon-scope SSH master per connection survives its caller, but not Disconnect or Panic. Tracked
+riders read the descriptor and token and stage work. ``_open_tunnel`` reuses the owned engine's loopback descriptor
+shape under ``<data>/state/remote_engines/<name>/``. The ``0600`` token never reaches logs, status, UI or models.
+``_SSH_OPTIONS`` and ``remote_ssh.master_options`` own strict host keys, batch mode and master isolation. Attach and
+Disconnect leave engine and runs alone; ``remote_engine_not_running`` leaves starting it to the host owner.
 
-The bearer token never reaches a log, a status read, a UI or a model. Disconnecting stops the session only. No stop request goes to the engine or its runs.
-Stopping a run requires a separate request to its engine.
-
-A new native run or model operation on a remote engine records ``engine_ref`` ``{"kind": "remote", "connection",
-"ssh_host", "engine_home", "store", "principal", "remote_root"}`` before its POST (``execution_domain``); every later
-operation requires the same address, home, store and principal, so a re-pointed row or another computer refuses
-(``remote_engine_changed``), another connection proving the same store is no substitute, and nothing migrates.
+``execution_domain`` records the ``engine_ref`` built by ``remote_ref`` before POST. ``bound_gateway`` re-proves that
+recipient for later operations, including Stop. A re-pointed row refuses (``remote_engine_changed``); another
+connection proving the same store cannot move the work there.
 """
 
 from __future__ import annotations
@@ -47,15 +34,15 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 from ouroboros.gateways.claudexor import ClaudexorGateway, ClaudexorUnavailable, _is_loopback
-from ouroboros.execution_domain import REMOTE_ENGINE
+from ouroboros.execution_domain import REMOTE_ENGINE, bound_store_refusal
 from ouroboros.remote_fact_mirror import FactMirror, fact_mirror_root, time_left
-from ouroboros.remote_ssh import (bound_endpoint, control_argv, control_path, handshaken, logged, master_options,
-                                  master_pid, observed_host_key, owned_files, principal, principal_refusal,
+from ouroboros.remote_ssh import (attachment_allowed, bound_endpoint, control_argv, control_path, handshaken,
+                                  logged, master_options, master_pid, observed_host_key, owned_files, principal, principal_refusal,
                                   rider_options, session_target, with_target)
+from ouroboros.settings_launch_inputs import ENGINE_CONNECTIONS_KEY
 
 log = logging.getLogger(__name__)
 
-ENGINE_CONNECTIONS_KEY = "OUROBOROS_ENGINE_CONNECTIONS"
 DEFAULT_ENGINE_HOME = "~/.claudexor/v3"
 DEFAULT_REMOTE_FOLDER = "ouroboros-runs"  # session copies in the SSH user's home when a row names no remote_root
 DESCRIPTOR_REL = "daemon/control-api.json"
@@ -85,7 +72,6 @@ def _unavailable(code: str, message: str) -> ClaudexorUnavailable:
 
 
 # --- the rows ----------------------------------------------------------------------------------------------
-
 def remote_path_error(value: Any, *, home_ok: bool = True) -> str:
     """Why ``value`` is not a usable folder on a remote host ("" when it is): absolute (or ``~/``-relative to the
     SSH user's home), without control characters, empty, ``.`` or ``..`` parts, and never the root itself."""
@@ -176,31 +162,21 @@ def normalize_engine_trust(raw: Any) -> Tuple[Dict[str, Dict[str, str]], str]:
     return out, ""
 
 
-def _setting(settings: Optional[Mapping[str, Any]], key: str) -> Any:
-    if settings is None:
-        from ouroboros.settings_integrity import runtime_setting
-
-        return runtime_setting(key, None)
-    return settings.get(key)
-
-
 def engine_connection_rows(settings: Optional[Mapping[str, Any]] = None) -> List[dict]:
     """The saved rows of ``settings`` (else this process's runtime view); an unusable saved value names none. Each
-    trusted row carries, in memory only, what its trust is bound to (``trusted_store``, ``trusted_principal``), and
-    each row carries its saved startup session policy (``session_policy``)."""
-    from ouroboros.remote_session_policy import engine_session_policies, policy_for_row
+    trusted row carries, in memory only, what its trust is bound to (``trusted_store``, ``trusted_principal``)."""
+    from ouroboros.settings_integrity import runtime_setting
 
-    rows, error = normalize_engine_connections(_setting(settings, ENGINE_CONNECTIONS_KEY))
+    value = runtime_setting if settings is None else settings.get
+    rows, error = normalize_engine_connections(value(ENGINE_CONNECTIONS_KEY))
     if error:
         log.warning("Engine connections unreadable: %s", error)
         return []
-    trust, trust_error = normalize_engine_trust(_setting(settings, TRUST_KEY))
+    trust, trust_error = normalize_engine_trust(value(TRUST_KEY))
     if trust_error:
         log.warning("Engine trust unreadable, every engine reads as untrusted: %s", trust_error)
-    policies = engine_session_policies(settings)
-    return [{**row, "session_policy": policy_for_row(row, trust, policies),
-             **({f"trusted_{key}": part for key, part in trust[row["name"]].items()}
-                if row.get("trusted") is True and row["name"] in trust else {})} for row in rows]
+    return [{**row, **({f"trusted_{key}": part for key, part in trust[row["name"]].items()}
+                       if row.get("trusted") is True and row["name"] in trust else {})} for row in rows]
 
 
 def trust_store(row: Mapping[str, Any]) -> str:
@@ -210,17 +186,28 @@ def trust_store(row: Mapping[str, Any]) -> str:
 
 
 def _resolved(row: Mapping[str, Any]) -> dict:
-    from ouroboros.remote_session_policy import DEFAULT_STARTUP_POLICY
-
-    policy = dict(row.get("session_policy") or DEFAULT_STARTUP_POLICY)
-    if isinstance(policy.get("subject"), Mapping):
-        policy["subject"] = dict(policy["subject"])
     return {"name": str(row["name"]), "label": str(row.get("label") or "").strip(), "ssh_host": str(row["ssh_host"]),
             "engine_home": str(row.get("engine_home") or DEFAULT_ENGINE_HOME),
             "remote_root": str(row.get("remote_root") or ""), "workspaces": list(row.get("workspaces") or []),
             "enabled": row.get("enabled", True) is not False, "trusted": bool(trust_store(row)),
-            "trusted_store": trust_store(row), "trusted_principal": str(row.get("trusted_principal") or ""),
-            "session_policy": policy}
+            "trusted_store": trust_store(row), "trusted_principal": str(row.get("trusted_principal") or "")}
+
+
+class _AdmissionRefusal(ClaudexorUnavailable):
+    """A local settings/trust refusal whose cause is independent of start and staging fate."""
+
+    def __init__(self, code: str, reason: str):
+        self.admission_reason = reason
+        super().__init__(code, f"{reason} Nothing was sent.")
+
+
+def _require_new_work(name: str, *, enabled: bool, trusted: bool) -> None:
+    if not enabled:
+        raise _AdmissionRefusal("remote_engine_disabled", f"The engine {name!r} does not accept new sessions. "
+                                "Nothing moved to another engine.")
+    if not trusted:  # a session's context (instructions, memory, files) goes there
+        raise _AdmissionRefusal("remote_engine_untrusted", f"The engine {name!r} is not trusted with this installation's "
+                                "context yet: check it and confirm \"I trust it with this\" on its page in Settings › Claudexor engines.")
 
 
 def admit_new_work(name: str, proven_store: str, proven_principal: str, *, consent: Tuple[str, str] = ("", ""),
@@ -231,18 +218,12 @@ def admit_new_work(name: str, proven_store: str, proven_principal: str, *, conse
     nothing new until the owner confirms again; recorded work keeps its own binding (``bound_gateway``) and is still
     collected and stopped. ``consent``: the ``(store, principal)`` of Add engine's test session, bound the same way."""
     row = engine_connection(name, settings, new_work=False)
-    if not row["enabled"]:
-        raise _unavailable("remote_engine_disabled", f"The engine {name!r} does not accept new sessions, so it takes "
-                           "no new work; nothing was sent, and nothing moved to another engine.")
     bound = tuple(consent) if consent[0] else (row["trusted_store"], row["trusted_principal"])
-    if not all(bound):
-        raise _unavailable("remote_engine_untrusted", f"The engine {name!r} is not trusted with this installation's "
-                           "context yet: check it and confirm \"I trust it with this\" on its page in Settings › "
-                           "Claudexor engines. Nothing was sent.")
+    _require_new_work(name, enabled=row["enabled"], trusted=all(bound))
     if (proven_store, proven_principal) != bound:
-        raise _unavailable("remote_engine_identity_changed", f"The engine behind {name!r} is not the one you trusted "
-                           "(another store, computer or login answers now), so it takes no new work until you check "
-                           "it and confirm your trust again. Work already there is still collected; nothing was sent.")
+        raise _AdmissionRefusal("remote_engine_identity_changed", f"The engine behind {name!r} is not the one you trusted "
+                                "(another store, computer or login answers now), so it takes no new work until you check "
+                                "it and confirm your trust again. Work already there is still collected.")
     return row
 
 
@@ -252,22 +233,15 @@ def engine_connection(name: str, settings: Optional[Mapping[str, Any]] = None, *
     Recorded work keeps reaching a disabled connection (collection, Stop): switching it off takes no new work."""
     row = next((item for item in engine_connection_rows(settings) if item.get("name") == name), None)
     if row is None:
-        raise _unavailable("remote_engine_unconfigured", f"No engine connection named {name!r} is configured in "
-                           "Settings › Claudexor engines; nothing was sent, and nothing moved to "
-                           "another engine.")
+        raise _AdmissionRefusal("remote_engine_unconfigured", f"No engine connection named {name!r} is configured in "
+                                "Settings › Claudexor engines. Nothing moved to another engine.")
     resolved = _resolved(row)
-    if new_work and not resolved["enabled"]:
-        raise _unavailable("remote_engine_disabled", f"The engine {name!r} does not accept new sessions, so it takes "
-                           "no new work; nothing was sent, and nothing moved to another engine.")
-    if new_work and not resolved["trusted"]:  # a session's context (instructions, memory, files) goes there
-        raise _unavailable("remote_engine_untrusted", f"The engine {name!r} is not trusted with this installation's "
-                           "context yet: check it and confirm \"I trust it with this\" on its page in Settings › "
-                           "Claudexor engines. Nothing was sent.")
+    if new_work:
+        _require_new_work(name, enabled=resolved["enabled"], trusted=resolved["trusted"])
     return resolved
 
 
 # --- SSH ---------------------------------------------------------------------------------------------------
-
 def _ssh_executable() -> str:
     from ouroboros.platform_layer import bootstrap_process_path
 
@@ -330,6 +304,7 @@ def run_tracked(argv: List[str], *, timeout_sec: float, what: str, feed: Optiona
     (otherwise at most ``_OUTPUT_CAP`` bytes are kept, more is a typed overflow). A non-zero exit raises unless
     ``check`` is False."""
     from ouroboros.platform_layer import merge_hidden_kwargs, subprocess_new_group_kwargs
+    from ouroboros.process_containment import seconds_left
     from ouroboros.tools.shell_process import (CommandAdmissionClosed, _kill_process_group, contained_popen,
                                                retire_tracked, tracked_start)
 
@@ -377,20 +352,22 @@ def run_tracked(argv: List[str], *, timeout_sec: float, what: str, feed: Optiona
                for index, target in enumerate((drain_out, drain_err, *((write_in,) if feed else ())))]
     for thread in threads:
         thread.start()
+    stop_by = None
     try:
         code = proc.wait(timeout=timeout_sec)
     except subprocess.TimeoutExpired as exc:
-        _kill_process_group(proc)
+        stop_by = time.monotonic() + 5
+        _kill_process_group(proc, deadline=stop_by)
         try:
-            proc.wait(timeout=5)
+            proc.wait(timeout=seconds_left(stop_by))
         except Exception:
             pass
-        raise _unavailable("remote_ssh_timeout", f"{what}: no answer within {timeout_sec:.0f}s; the command was "
-                           "stopped on this computer, and its effect on the host is unknown.") from exc
+        raise _unavailable("remote_ssh_timeout", f"{what}: no answer within {timeout_sec:.0f}s; "
+                           "its effect on the host is unknown.") from exc
     finally:
-        retire_tracked(proc)
+        retire_tracked(proc, deadline=stop_by)
         for thread in threads:
-            thread.join(timeout=10)
+            thread.join(timeout=10 if stop_by is None else seconds_left(stop_by))
     result = SshResult(code, bytes(out), bytes(err))
     if check and code != 0:  # the host's own words first: a refused stream also breaks its pipe
         raise ssh_failure(code, result.stderr, what)
@@ -564,7 +541,7 @@ def _stop_refusal(name: str, outcome: Dict[str, List[Any]], *, reason: str) -> O
                         "it stays in custody with its descriptor and no second one was opened; Disconnect it again.")
 
 
-def _open_tunnel(row: dict) -> dict:
+def _open_tunnel(row: dict, require_attach: Callable[[], None]) -> dict:
     """Attach: hold one supervised OpenSSH session (``remote_ssh``; daemon scope: it survives this process, not the
     owner's Disconnect or Panic), read through it whom it reached and the running engine's descriptor and token, ask it
     for the API's forward, publish the private loopback descriptor and prove the engine's store through it."""
@@ -575,6 +552,7 @@ def _open_tunnel(row: dict) -> dict:
 
     name, folder = row["name"], _tunnel_dir(row["name"])
     host, session_log = {**row, "control_path": control_path(folder.parent)}, folder / "session.log"
+    require_attach()
     folder.mkdir(parents=True, exist_ok=True, mode=0o700)
     session_log.unlink(missing_ok=True)  # ``-E`` appends: what is read below is this session's own log
     argv = [_ssh_executable(), *_SSH_OPTIONS, *master_options(host["control_path"], str(session_log)), row["ssh_host"]]
@@ -583,6 +561,7 @@ def _open_tunnel(row: dict) -> dict:
     # delivered at the next start (``remote_stops``).
     with open(folder / "ssh.log", "ab") as diagnostics:
         start = diagnostics.tell()
+        require_attach()
         proc = spawn_supervised(argv, drive_root=pathlib.Path(config.DATA_DIR), purpose=tunnel_purpose(name),
                                 scope="daemon", stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=diagnostics)
     with _LOCK:
@@ -609,8 +588,10 @@ def _open_tunnel(row: dict) -> dict:
         token = _token(host, facts["remote_token_path"])
         local, address = _free_port(), facts["remote_host"]
         target = f"[{address}]" if ":" in address else address
+        require_attach()
         run_tracked(control_argv(host, "forward", "-L", f"127.0.0.1:{local}:{target}:{facts['remote_port']}"),
                     timeout_sec=REMOTE_ENGINE_SSH_COMMAND_SEC, what=f"Opening the forward to {name}")
+        require_attach()
     except ClaudexorUnavailable as exc:  # a session that never served may still run: say so, never "failed and gone"
         if refusal := _stop_refusal(name, _stop_tunnel(name), reason="forward_not_ready"):
             raise refusal from exc
@@ -629,8 +610,9 @@ def _open_tunnel(row: dict) -> dict:
         finally:
             client.close()
         if not client._store_identity:
-            raise _unavailable("remote_engine_identity_unproven", f"The engine on {name} did not prove its store "
-                               "identity, so its answers could not be told apart from another engine's.")
+            raise bound_store_refusal("remote_engine_identity_unproven", f"The engine on {name} did not prove its "
+                                      "store identity, so its answers could not be told apart from another engine's.",
+                                      remote_ref(published))
     except ClaudexorUnavailable as exc:  # unconfirmed: its descriptor stays as the evidence of what may still run
         if refusal := _stop_refusal(name, _stop_tunnel(name), reason="handshake_failed"):
             raise refusal from exc
@@ -668,7 +650,7 @@ def _alive(published: dict) -> bool:
 
 
 def tunnel(name: str, *, new_work: bool = True, settings: Optional[Mapping[str, Any]] = None,
-           attach: bool = True) -> dict:
+           attach: bool | Callable[[], bool] = True) -> dict:
     """The installation's live tunnel facts for ``name`` (no token), attaching once under the connection's lock
     when none answers (never with ``attach=False``: a terminal path spawns nothing); a re-pointed row (another
     destination or engine home) replaces the old tunnel."""
@@ -679,8 +661,12 @@ def tunnel(name: str, *, new_work: bool = True, settings: Optional[Mapping[str, 
     current = published(name)
     if _matches(current, row) and _alive(current) and current.get("principal"):  # older tunnels are replaced
         return current
-    if not attach:
-        raise _unavailable("remote_engine_offline", f"No tunnel to {name} is open, and this path opens none.")
+
+    def require_attach() -> None:
+        if not attachment_allowed(attach):
+            raise _unavailable("remote_engine_offline", f"No tunnel to {name} is open, and this path opens none.")
+
+    require_attach()
     folder = _tunnel_dir(name)
     folder.mkdir(parents=True, exist_ok=True, mode=0o700)
     held = acquire_exclusive_file_lock(folder / "attach.lock", timeout_sec=REMOTE_ENGINE_SSH_COMMAND_SEC * 4,
@@ -691,12 +677,14 @@ def tunnel(name: str, *, new_work: bool = True, settings: Optional[Mapping[str, 
         current = published(name)
         if _matches(current, row) and _alive(current) and current.get("principal"):
             return current
+        require_attach()  # the wait and the publication/custody reads may have outlived the sweep
         if refusal := _stop_refusal(name, _stop_tunnel(name), reason="reattach"):  # the earlier forward goes first
             raise refusal
         _unpublish(name)
+        require_attach()  # a confirmed stop is retired; starting the replacement is a new effect
         _note(name, "connecting")
         try:
-            current = _open_tunnel(row)
+            current = _open_tunnel(row, require_attach)
         except ClaudexorUnavailable as exc:
             if exc.code != "remote_engine_stop_unconfirmed":  # that one was noted as what it is
                 _note(name, "needs_interaction" if exc.code in {"remote_ssh_needs_interaction",
@@ -857,13 +845,11 @@ class RemoteEngineGateway(FactMirror, ClaudexorGateway):
             lambda response: setattr(self, "last_date", response.headers.get("date", "")))
 
     def handshake(self, *, timeout_sec: Optional[float] = None) -> Dict[str, Any]:
-        from ouroboros.remote_deadline import declares, measure
+        # Whether this engine keeps a remote session's deadline, and its clock (``remote_deadline``).
+        from ouroboros.remote_deadline import boundary, declares, measure, stop_grace
 
         sent = time.time()
         body = super().handshake(timeout_sec=timeout_sec)
-        # Whether this engine keeps a remote session's deadline, and its clock (``remote_deadline``).
-        from ouroboros.remote_deadline import boundary, stop_grace
-
         answer = body if isinstance(body, dict) else {}
         self.deadline_capable = declares(answer)
         self.deadline_boundary = boundary(answer) if self.deadline_capable else ""
@@ -872,8 +858,8 @@ class RemoteEngineGateway(FactMirror, ClaudexorGateway):
                                       date_header=getattr(self, "last_date", ""))
         recorded = str(self.tunnel.get("store") or "")
         if recorded and self._store_identity != recorded:
-            raise _unavailable("remote_engine_changed", f"The engine behind {self.tunnel['connection']} now serves "
-                               "another store than its tunnel proved; nothing was done.")
+            raise bound_store_refusal("remote_engine_changed", f"The engine behind {self.tunnel['connection']} now "
+                                      "serves another store than its tunnel proved; nothing was done.", remote_ref(self.tunnel))
         self.engine_ref = remote_ref(self.tunnel) if recorded else None
         return body
 
@@ -961,60 +947,92 @@ class RemoteEngineGateway(FactMirror, ClaudexorGateway):
                 break
         return found
 
-    def admit_new(self) -> dict:
-        """Check this gateway’s recipient before sending new work or its selected documents."""
-        return admit_new_work(str(self.tunnel.get("connection") or ""), str(self._store_identity or ""),
-                              str(self.tunnel.get("principal") or ""), consent=getattr(self, "consent", ("", "")))
+    def admit_new(self, *, fresh: bool = False, settings: Optional[Mapping[str, Any]] = None) -> dict:
+        """Check the recipient; at egress read Settings outside any pinned route view."""
+        from ouroboros.remote_session_policy import live_session_settings
 
-    def start_run(self, request: Dict[str, Any], *, idempotency_key: str = "",
-                  recovering: bool = False, allow_silent_finish: bool = False,
-                  bound_at: Optional[float] = None) -> Dict[str, Any]:
-        """Stage, then POST once. Retire this call's copy only on the same no-start proof callers consume."""
+        return admit_new_work(str(self.tunnel.get("connection") or ""), str(self._store_identity or ""),
+                              str(self.tunnel.get("principal") or ""), consent=getattr(self, "consent", ("", "")),
+                              settings=live_session_settings()[0] if fresh else settings)
+
+    def start_run(self, request: Dict[str, Any], *, idempotency_key: str = "", recovering: bool = False,
+                  before_post=None, posting=None, prepared_transfer=None, bound_at=None) -> Dict[str, Any]:
+        """Stage once, measure the outgoing body, then hand off; retire a new copy only on proven non-start.
+        ``bound_at`` (epoch seconds): an absolute end the caller measured before admission, never part of the body."""
         from ouroboros import remote_deadline
+        from ouroboros.delegate_engine_claims import before_create
+        from ouroboros.delegate_registration_policy import prepare_remote_scope_trust
+        from ouroboros.gateways.claudexor_start_claims import routed
+        from ouroboros.owner_pause import OwnerPauseRefused
         from ouroboros.remote_workspace import remove_unstarted_folder
 
-        indexed = remote_deadline.check_start(self, idempotency_key, recovering=recovering)
+        claimed = routed(idempotency_key) is not None
         staged: Dict[str, Any] = {}
-        entering_post = False
+        phase = ""
         try:
-            # A continuation and a reviewer seat also need fresh authority for their first send.
-            admitted = self.admit_new()
-            ordinary = bool(
-                allow_silent_finish and not recovering and not getattr(self, "consent", ("", ""))[0]
-                and request.get("mode") != "plan"
-                and not any(k in request for k in (
-                    "continueFrom", "continueCarrier", "threadId", "delegatedFromRunId", "kind", "_thread_id"))
-            )
-            remote_deadline.start_deadline(self, request, idempotency_key,
-                                           startup_policy=admitted.get("session_policy") if ordinary else None,
-                                           bound_at=bound_at)
+            indexed = remote_deadline.check_start(self, idempotency_key, recovering=recovering)
+            self.admit_new(fresh=True)  # Before staging, even for continuations and reviewers.
+            remote_deadline.start_deadline(self, request, idempotency_key, bound_at=bound_at)
             self._record_phase(idempotency_key, "staging")
-            staged = self._prepare_start(request, idempotency_key)
+            phase = "staging"
+            staged = self._prepare_start(request, idempotency_key, prepared_transfer=prepared_transfer)
             if staged.get("access") == "full":
-                super().ensure_full_access(str((staged.get("scope") or {}).get("root") or ""))
+                self.admit_new(fresh=True)  # Preparing the mapped scope may itself write trust there.
+                prepare_remote_scope_trust(self, super().ensure_full_access, staged, idempotency_key)
+            if before_post is not None:
+                before_post()  # staging can outlive the replay's first authority check
+            if claimed:
+                self.admit_new(fresh=True)  # while custody can still close an unissued claim
             self._record_phase(idempotency_key, "posting", **({"expected_phase": "staging"} if indexed else {}))
-            staged["deadline"] = remote_deadline.note_posting(self, idempotency_key)
-            entering_post = True  # ``_``-prefixed facts belong to the host, never the engine
-            handle = super().start_run({key: value for key, value in staged.items() if not str(key).startswith("_")},
-                                       idempotency_key=idempotency_key)
-        except ClaudexorUnavailable as exc:
-            if entering_post:
-                remote_deadline.start_refusal(idempotency_key, exc, store=str(self._store_identity or ""),
-                                              engine_ref=self.engine_ref, at=staged["deadline"].get("at"))
-            elif exc.code != "remote_start_not_replayed" and not remote_deadline.accepted_job(exc)[0]:
-                exc.unsent = remote_deadline.note_unsent(self, idempotency_key, exc)
-                if not exc.unsent:
-                    exc.args = (f"{exc} This call did not POST; the invocation's permission could not be closed.",)
+            phase = "posting"
+            staged["deadline"] = remote_deadline.note_posting(self, idempotency_key, admit=None if claimed else self.admit_new)
+            before_create(idempotency_key, lambda: self._claim_create_admitted(
+                idempotency_key, staged["deadline"]["at"], before_post))
+            body = {key: value for key, value in staged.items() if not str(key).startswith("_")}
+            if posting is not None:
+                try:
+                    posting(body)
+                except (TypeError, ValueError):
+                    log.warning("Remote start %s: its JSON body size was not measured", idempotency_key)
+            phase = "send"
+            handle = super().start_run(body, idempotency_key=idempotency_key)
+        except Exception as exc:
+            staged_note = (" A workspace copy or selected inputs had already been staged on the remote computer."
+                           if staged.get("_staged_folder") else "")
+            if create_error := getattr(exc, "claim_create_error", None):
+                unknown = ClaudexorUnavailable(create_error.code, "A run-creation request was attempted; "
+                                               f"its outcome is unconfirmed.{staged_note}", status_code=create_error.status_code)
+                unknown.engine_claim, unknown.claim_create_error = "unknown", create_error
+                raise unknown from exc  # a refused recheck (Pause included) cannot decide the earlier create
+            if not isinstance(exc, (ClaudexorUnavailable, OwnerPauseRefused)):
+                raise
+            if phase and isinstance(exc, ClaudexorUnavailable) and (phase != "send" or isinstance(exc, _AdmissionRefusal)):
+                exc.args = (f"{getattr(exc, 'admission_reason', exc)} This call did not send a run-creation request.",)
+            if claimed and not getattr(exc, "engine_claim", ""):
+                closed = (phase == "staging" and not recovering and self._close_claimed_staging(
+                    idempotency_key, exc if isinstance(exc, ClaudexorUnavailable)
+                    and not remote_deadline.accepted_job(exc)[0] else None))
+                exc.engine_claim = "unsent" if closed else "unknown"
+            if not claimed and isinstance(exc, ClaudexorUnavailable):
+                if phase == "send":
+                    remote_deadline.start_refusal(idempotency_key, exc, store=str(self._store_identity or ""),
+                                                  engine_ref=self.engine_ref, at=staged["deadline"].get("at"))
+                elif exc.code != "remote_start_not_replayed" and not remote_deadline.accepted_job(exc)[0]:
+                    exc.unsent = remote_deadline.note_unsent(self, idempotency_key, exc)
+                    if not exc.unsent:
+                        exc.args = (f"{exc} The invocation's permission could not be closed.",)
+            if staged_note:
+                exc.args = (f"{exc}{staged_note}",)
+            if claimed or not isinstance(exc, ClaudexorUnavailable):
+                raise
             if staged and remote_deadline.start_proven_unrun(exc) and (removed := remove_unstarted_folder(self.tunnel, staged)):
                 exc.args = (f"{exc}{removed}",)
             raise
-        if isinstance(handle, dict) and "runDir" in handle:
-            handle = {**{k: v for k, v in handle.items() if k != "runDir"}, "remoteRunDir": handle["runDir"]}
         if isinstance(handle, dict):
+            if "runDir" in handle:
+                handle = {**{k: v for k, v in handle.items() if k != "runDir"}, "remoteRunDir": handle["runDir"]}
             run_id = str(handle.get("runId") or handle.get("jobId") or "")
-            snapshot = None if isinstance(handle.get("deadline"), dict) or not run_id else \
-                remote_deadline.read_after_start(self, run_id)  # a receipt without it: read it once
-            if snapshot:
+            if run_id and not isinstance(handle.get("deadline"), dict) and (snapshot := remote_deadline.read_after_start(self, run_id)):
                 handle = {**handle, "deadline": snapshot}
             try:
                 remote_deadline.note_started(idempotency_key, handle, clock=self.deadline_clock,
@@ -1023,11 +1041,55 @@ class RemoteEngineGateway(FactMirror, ClaudexorGateway):
                 log.warning("Remote start %s: its permission could not record its run", idempotency_key, exc_info=True)
         return handle
 
+    def _close_claimed_staging(self, key: str, error: Optional[ClaudexorUnavailable]) -> bool:
+        """The staged source can withdraw before issue. Close only the still-open staging and empty claim together."""
+        from ouroboros import config, delegate_custody, store
+        from ouroboros.delegate_invocation import CLAIM_SENDER
+        from ouroboros.remote_retirement import RUNLESS_DUTIES, RUNLESS_SENDER_RETURNED
+        from ouroboros.remote_stops import resolve_unsent_start
+        from ouroboros.review_operation import controller_identity
+
+        root = getattr(self, "custody_root", None) or config.DATA_DIR
+        try:
+            if ((record := delegate_custody.invocation_record(root, key)) and error is not None
+                    and error.code != "remote_start_not_replayed" and resolve_unsent_start(
+                    root, {**record, "invocation_id": key}, basis="this sender returned before posting the claimed start",
+                    error=error)["action"] == "invocation_closed_unsent"):
+                return True
+            # An offline Stop may have won while the upload was inside this call. The duty can now retain our return
+            # under that exact closure; the reducer checks its slot, source and sender without reopening the start.
+            with store.open_store(root, write=False) as txn:
+                duty = txn.get_row(RUNLESS_DUTIES, key)
+            if duty and record:
+                delegate_custody.emit(root, delegate_custody.RECONCILED, {"invocation_id": key,
+                    "task_id": record["task_id"], "action": RUNLESS_SENDER_RETURNED,
+                    "closure_event_id": duty["closure_event_id"], CLAIM_SENDER: controller_identity()})
+        except (OSError, TypeError, ValueError, KeyError, RuntimeError):
+            log.warning("Remote staging refusal %s could not close custody", key, exc_info=True)
+        return False
+
+    def _claim_create_admitted(self, key: str, at: str, before_post=None) -> None:
+        """Recheck recipient, replay authority, owner controls and the remote permit before claim egress."""
+        from ouroboros import remote_deadline
+        from ouroboros.model_wait import current_model_wait
+
+        self.admit_new(fresh=True)
+        if before_post is not None:
+            before_post()
+        owner = current_model_wait()
+        permit = remote_deadline.read(key)
+        if (not permit or not remote_deadline.bound_to(permit, self.engine_ref)
+                or permit.get("state") != "unconfirmed" or permit.get("requested_at") != at
+                or self.deadline_clock is None or (remote_deadline._epoch(at) or 0) <= time.time() + self.deadline_clock.offset
+                or (owner and (owner.control_reason(strict_current=True) or owner.pre_dispatch_pause()))
+                or remote_deadline.stop_wanted(permit)):
+            raise _AdmissionRefusal("remote_start_stopped", "Its permit or local controls blocked claimed submission.")
+
     def cancel_run(self, run_id: str, *, reason: str = "", wait: bool = True) -> Dict[str, Any]:
-        """A Stop of a remote run: its permission on this engine and store stops growing first (local writes only,
-        ``note_stop_requested``; ``wait=False``, Panic's, waits for no writer), then the cancel goes there whatever
+        """A Stop of a remote run records local intent on this engine and store first (``note_stop_requested``;
+        ``wait=False``, Panic's, waits for no writer), then the cancel goes there whatever
         those writes said. What they said rides the answer (``stopIntent``) and a refused or lost cancel alike
-        (``stop_intent``): only ``recorded`` and ``marked`` mean no renewal lengthens the run any more;
+        (``stop_intent``): ``recorded`` and ``marked`` bar new renewals; an extension already sent may still land.
         ``no_permission`` and ``unrecorded[:why]`` claim nothing was kept."""
         from ouroboros import config, remote_deadline
 
@@ -1060,8 +1122,8 @@ class RemoteEngineGateway(FactMirror, ClaudexorGateway):
                 "run_id": "", "invocation_id": str(invocation_id), "phase": phase, **expected,
                 "connection": str(self.tunnel.get("connection") or "")}):
             if phase == "posting":  # never unsent: its staging may have ended another way (``remote_phase_admits``)
-                raise _unavailable("remote_start_not_replayed", "This start's POST could not be recorded first, so this "
-                                   "call sent nothing; read its outcome on its engine.")
+                raise _unavailable("remote_start_not_replayed", "The record required to send this start could not be "
+                                   "saved. Read the start's outcome on its engine.")
             raise _unavailable("remote_start_phase_unwritten", f"This remote start's {phase} fact could not be saved "
                                "here, so nothing more was sent.")
 
@@ -1093,25 +1155,30 @@ class RemoteEngineGateway(FactMirror, ClaudexorGateway):
                                "the work anew; a new start gets a new deadline. Nothing was sent.")
         return super().decide_run(run_id, request, idempotency_key=idempotency_key)
 
-    def _prepare_start(self, request: Dict[str, Any], idempotency_key: str) -> Dict[str, Any]:
-        """The request this engine can run (``remote_workspace.staged_request``), with ``taskGroupId`` when the
-        start is one-shot: the engine's task-group launch metadata refuses a thread turn, a delegated run and a
-        ``kind``ed start, so those never carry one."""
+    def check_start_workspace(self, request: Dict[str, Any]) -> Tuple[str, bool]:
+        """Validate start geometry without I/O; return (declared workspace, evidence-only folder copy)."""
+        execution = request.get("execution") if isinstance(request.get("execution"), dict) else {}
+        workspace = str((self.engine_ref or {}).get("workspace") or "")
+        folder = execution.get("workspaceKind") == "directory"
+        isolation = execution.get("isolation")
+        evidence = folder and not workspace and request.get("_evidence_copy") is True and isolation == "envelope"
+        if folder and not (evidence or workspace and isolation == "live"):
+            raise _unavailable("remote_directory_unsupported", "Only a No-folder room's investigation runs on a remote "
+                               "engine from a copy. This folder run (not a Git project) would leave its work, "
+                               "a writer's Apply included, in the copy on that host. Choose a Git project or, for a "
+                               "writer, one of the engine's declared remote workspaces; nothing was sent.")
+        return workspace, evidence
+
+    def _prepare_start(self, request: Dict[str, Any], idempotency_key: str, *, prepared_transfer=None) -> Dict[str, Any]:
+        """Stage the request, adding task-group recovery only for one-shots: threads, delegated runs and ``kind`` cannot carry it."""
         from ouroboros.delegate_continuation import unreturned_predecessor
+        from ouroboros.remote_directory import directory_request
         from ouroboros.remote_stops import TASK_GROUPS_ROUTE, task_group_id
         from ouroboros.remote_workspace import staged_request
 
         if request.get("_thread_id") or request.get("threadId"):
             self.create_thread()  # refuses by name
-        execution = request.get("execution") if isinstance(request.get("execution"), dict) else {}
-        workspace = str((self.engine_ref or {}).get("workspace") or "")
-        if execution.get("workspaceKind") == "directory" and (not workspace or execution.get("isolation") != "live"):
-            # The engine's own folder workspace applies, discards or edits directly on ITS host: a staged copy's
-            # result would never come back here, and in a declared workspace only direct work is what was chosen.
-            raise _unavailable("remote_directory_unsupported", "A folder run (not a Git project) cannot run on a "
-                               "remote engine from a copy: its edits and its Apply would stay in the copy on that "
-                               "host and never reach this computer. Choose a Git project, or one of the engine's "
-                               "declared remote workspaces to work there directly; nothing was sent.")
+        workspace, evidence = self.check_start_workspace(request)
         if unreturned := unreturned_predecessor(getattr(self, "custody_root", None), request):
             raise _unavailable("continuation_remote_result_unread", unreturned)
         one_shot = not any(key in request for key in ("threadId", "delegatedFromRunId", "kind", "_thread_id"))
@@ -1122,13 +1189,15 @@ class RemoteEngineGateway(FactMirror, ClaudexorGateway):
                                 "A thread turn or delegated start cannot carry the task group a lost answer is "
                                 "looked for by") + ", so a run in a remote workspace could not be stopped by "
                                "Emergency Stop if its answer were lost; nothing was started.")
-        staged = staged_request(self, request, idempotency_key=str(idempotency_key or ""))
+        stage = directory_request if evidence else staged_request  # a folder copy is staged as plain files
+        staged = (prepared_transfer() if prepared_transfer is not None else
+                  stage(self, request, idempotency_key=str(idempotency_key or "")))
         if grouped:  # saved before the POST: an answer lost to Emergency Stop is looked for on this store, never re-sent
             staged["taskGroupId"] = task_group_id(str(idempotency_key))
         return staged
 
-    def ensure_full_access(self, root: str) -> Dict[str, Any]:
-        """Deferred: the grant is made for the run's staged copy when the run starts (``start_run``)."""
+    def ensure_full_access(self, root: str, *, temporary: bool = False) -> Dict[str, Any]:
+        """Deferred: ``start_run`` settles the trust of the run's own staged copy once it is prepared."""
         return {"repoRoot": str(root), "allowFullAccess": True, "deferred": "remote_staged_copy"}
 
     def register_project(self, root: str) -> str:
@@ -1143,7 +1212,7 @@ class RemoteEngineGateway(FactMirror, ClaudexorGateway):
 
 
 def gateway(name: str, *, new_work: bool = True, timeout_sec: Optional[float] = None,
-            settings: Optional[Mapping[str, Any]] = None, attach: bool = True) -> RemoteEngineGateway:
+            settings: Optional[Mapping[str, Any]] = None, attach: bool | Callable[[], bool] = True) -> RemoteEngineGateway:
     """An authenticated gateway to the remote engine ``name`` (attaching when needed), its handshake done; an
     attaching caller first renews a forward its engine's restart rotated, within its time (``remote_ssh.handshaken``)."""
     row = engine_connection(name, settings, new_work=new_work)
@@ -1160,7 +1229,7 @@ def gateway(name: str, *, new_work: bool = True, timeout_sec: Optional[float] = 
 
 
 def bound_gateway(ref: Mapping[str, Any], *, timeout_sec: Optional[float] = None,
-                  attach: bool = True) -> RemoteEngineGateway:
+                  attach: bool | Callable[[], bool] = True) -> RemoteEngineGateway:
     """The gateway of the remote engine a record is bound to: the same connection AND its recorded SSH address,
     engine home, store and SSH principal (``remote_ssh``), each named by the record (``remote_deadline.proven_ref``)
     and compared whole (``execution_domain.engine_key``): nothing of today's row or trust stands in for what it lacks,
@@ -1184,16 +1253,15 @@ def bound_gateway(ref: Mapping[str, Any], *, timeout_sec: Optional[float] = None
         raise refusal
     if client.store_identity != ref["store"] or engine_key(dict(client.engine_ref or {})) != engine_key(dict(ref)):
         client.close()
-        raise _unavailable("remote_engine_changed", f"The engine behind {name!r} serves another store than the one "
-                           "this work was recorded in; its answers speak only for that store, so nothing was done.")
-    kept = {key: str(ref[key]) for key in ("remote_root", "workspace") if ref.get(key)}
-    if kept:  # a recorded staging root or remote workspace stays the run's, whatever the row says now
+        raise bound_store_refusal("remote_engine_changed", f"The engine behind {name!r} serves another store than "
+                                  "the one this work was recorded in; its answers speak only for that store, so "
+                                  "nothing was done.", client.engine_ref or {})
+    # A recorded staging root or remote workspace stays the run's, whatever the row says now.
+    if kept := {key: str(ref[key]) for key in ("remote_root", "workspace") if ref.get(key)}:
         client.tunnel.update(kept)
         client.engine_ref = {**(client.engine_ref or {}), **kept}
     return client
 
-
-# --- the next generation and connected computers ----------------------------------------------------------------
 
 # The capability marker: which remote bindings a body reads. A tree without it reads none. Changing the file (its
 # kinds or their meaning) is a change of the contract between generations (docs/architecture §6).
@@ -1260,7 +1328,7 @@ def downgrade_report(next_reads: Optional[frozenset] = None, settings: Optional[
     ``None``: no guarantee, every binding in use is named), as ``{"lines": [...], "kinds": [...], ...facts}``, from
     settings and local records only: a remote Main (every possible outcome of its next turn is named only when the next
     body cannot be read), rooms with a model on another engine (they follow Main's model), placements (Settings and
-    agents: they start on this Mac) and the remote sessions still running (stopped first, those allowed to finish until a time named).
+    agents: they start on this Mac) and the remote sessions still running (stopped first, those allowed to finish counted).
     The dialogs before confirmation and the line in Main both come from here."""
     from ouroboros import config, remote_deadline, remote_placement
     from ouroboros.provider_models import claudexor_engine
@@ -1329,9 +1397,8 @@ def downgrade_report(next_reads: Optional[frozenset] = None, settings: Optional[
                         "permission that cannot be read: if it runs there its own deadline stops it)" if unconfirmed
                         else "")
                      + (f"; their engines stop them by {_clock(latest)} at the latest" if latest else
-                        "; when the last of them stops is not confirmed")
-                     + (f"; {len(finishing)} of them were allowed to finish on their own until "
-                        + ", ".join(_clock(view["finish_until"]) for view in finishing) if finishing else "") + ".")
+                        "; when the last of them stops is not confirmed")  # a finish time asked is no proven end
+                     + (f"; {len(finishing)} of them were allowed to finish on their own" if finishing else "") + ".")
     return {"lines": lines, "kinds": used, "guaranteed": guaranteed, "main_engine": main_engine, "fallbacks": fallbacks, "rooms": rooms,
             "agents": agents, "new_sessions": default,
             "sessions": sessions}

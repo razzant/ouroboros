@@ -141,6 +141,12 @@ def pending_files(document: Any) -> set[str]:
             for item in op.get("files") or () if isinstance(item, dict) and isinstance(item.get("path"), str)}
 
 
+def copyback_collision_path(source, destination):
+    """The immutable copy-back's alternate address for this producer's path."""
+    suffix = hashlib.sha256(str(source).encode("utf-8")).hexdigest()[:8]
+    return destination.with_name(f"{source.stem}_{suffix}{source.suffix}")
+
+
 class ReleaseUnavailable(OSError):
     def __init__(self, reason, receipt=None):
         super().__init__(reason)
@@ -253,15 +259,6 @@ class PublicationReleases:
         return rows
 
     @functools.cached_property
-    def copies_by_identity(self):
-        """Settlement needs another recorded copy only if its preferred path failed verification."""
-        paths = {}
-        for item in self.document.get("artifacts") or ():
-            if isinstance(item, dict) and isinstance(item.get("sha256"), str) and isinstance(item.get("size"), int):
-                paths.setdefault((item["sha256"], item["size"]), []).append(item.get("path"))
-        return paths
-
-    @functools.cached_property
     def _collision_digests(self):
         """An unmeasured child needs hashing only if its name could have published to a decided suffix."""
         by_name = {}
@@ -279,8 +276,7 @@ class PublicationReleases:
 
         if not self.positions or not row.get("immutable"):
             return {}
-        suffix = hashlib.sha256(str(source).encode("utf-8")).hexdigest()[:8]
-        aliases = [dest.with_name(f"{source.stem}_{suffix}{source.suffix}")]
+        aliases = [copyback_collision_path(source, dest)]
         if row.get("sha256"):
             aliases.append(_collision(dest, row["sha256"]))
         elif handle is not None:
@@ -322,16 +318,33 @@ class PublicationReleases:
         match = self.collision(store / rel, self.store / rel, {**claimed, "immutable": True}, measured=measured, handle=handle)
         return pathlib.Path(match["path"]).relative_to(self.store).as_posix() if match else address
 
-    def held_copy(self, row, preferred):
-        """Verified canonical bytes, at the preferred name first. A released or pending replica never counts."""
-        from ouroboros.task_custody import _verified, store_relpath
+    def held_copy(self, row, destination, prior):
+        """Check the addressed file or its collision beside a reservation, never search by hash."""
+        from ouroboros.task_custody import _collision, _verified, store_relpath
+        from ouroboros.workspace_capture_result import current_capture_matches, history_matches_bytes
 
-        if _verified(preferred, row):
-            return store_relpath(self.store, preferred)
-        paths = self.copies_by_identity.get((row["sha256"], row["size"]), ())
-        return next((rel for path in paths if (rel := store_relpath(self.store, path))
-                     and (address := self.address(rel)) not in self.released and address not in self.pending
-                     and _verified(self.store / rel, row)), "")
+        historical = (prior or {}).get("kind") == "workspace_capture_history"
+        if historical and prior.get("capture_kind") == row.get("kind") and history_matches_bytes(prior, row):
+            rel = store_relpath(self.store, destination)
+            if self.address(rel) not in self.positions and _verified(destination, row):
+                return rel
+        preferred = _collision(destination, row["sha256"]) if prior and not current_capture_matches(prior, row) else destination
+        rel = store_relpath(self.store, preferred)
+        return rel if _verified(preferred, row) and self.address(rel) not in self.positions else ""
+
+    def copied_collision(self, source, destination, row):
+        """Reuse an already published alias of this source, without publishing its metadata again."""
+        from ouroboros.task_custody import _collision, _verified, store_relpath
+        from ouroboros.workspace_capture_result import history_matches_bytes
+
+        for alias in (copyback_collision_path(source, destination), _collision(destination, row["sha256"])):
+            rel = store_relpath(self.store, alias)
+            saved = self.canonical_rows.get(rel) or {}
+            if (history_matches_bytes(saved, row) and all(saved.get(key) == row.get(key) for key in ("kind", "source_path"))
+                    and self.address(rel) not in self.positions
+                    and _verified(alias, row)):
+                return rel
+        return ""
 
     def released_source(self, listed, rel, address, row, dest, plan):
         """A rel whose address was deliberately released: receipt-matching bytes keep the row and
@@ -514,10 +527,10 @@ def read_release_state(root, task_id):
 
 
 def released_publication_row(releases: PublicationReleases, source: pathlib.Path,
-                              dest: pathlib.Path, row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+                              dest: pathlib.Path, row: Dict[str, Any], *, exact: bool = False) -> Optional[Dict[str, Any]]:
     """One shared per-file release decision for a publication into a store the owner may release
     files from: ``None`` when the caller's own copy may proceed under dest, otherwise the released
-    file's settled row — an alias the would-be name collides with (keeping the canonical name and
+    file's settled row — unless exact, an alias the would-be name collides with (keeping the canonical name and
     identity its accepted result already carries) or the released path itself once the source
     verifies against its receipt, never republished. A decided move still awaiting custody
     accounting raises OSError("payload_release_pending"); released bytes that differ raise
@@ -527,7 +540,7 @@ def released_publication_row(releases: PublicationReleases, source: pathlib.Path
     address = releases.address(dest.resolve(strict=False).relative_to(releases.store).as_posix())
     if address in releases.pending:
         raise OSError("payload_release_pending")
-    if alias := releases.collision(source, releases.store / address, row):
+    if not exact and (alias := releases.collision(source, releases.store / address, row)):
         alias.pop("copy_status", None)
         alias.pop("copy_error", None)
         return alias
@@ -621,15 +634,17 @@ def check_source_release(placement, task_id, parts, *, anchor=None):
         raise ReleaseUnavailable("artifact_unavailable") from exc
 
 
-def require_file_available(path, *, anchor=None, identity=None):
+def require_file_available(path, *, anchor=None, identity=None, state=None):
     """Authorize an artifact's physical placement. Child replicas of a suffixed immutable publication
-    also need its content identity. A position outside a result store has no addressed release."""
+    also need its content identity. A position outside a result store has no addressed release.
+    ``state``: one pass's own read of that store's releases (``read_release_state``), asked instead of a new read."""
     position = _store_position(path, anchor=anchor)
     if position is None:
         return
     root, task_id, rel = position
     try:
-        state = read_release_state(root, task_id)
+        if state is None or state.store != store_of(root, task_id):
+            state = read_release_state(root, task_id)
         if not state.positions or not rel:
             return
         state.require_available(state.address(rel))

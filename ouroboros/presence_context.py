@@ -155,11 +155,11 @@ def _own_promises_section(drive_root: Path, value: Mapping[str, Any], binding: s
     from supervisor.queue_schedules import load_schedule_store, presence_promise_store, schedule_tool_projection
     from supervisor.schedule_view import schedule_lifecycle_status
 
-    focused = isinstance(value.get("place"), Mapping)
-    hint = ("" if focused else "Where your tools include it, ") + (
+    hint = ("" if isinstance(value.get("place"), Mapping) else "Where your tools include it, ") + (
         "manage_schedules(action=\"get\", schedule_id=…) reads one in full and action=\"delete\" withdraws its "
-        "future runs. To change one from here, withdraw it and schedule it anew: action=\"update\" is refused in a "
-        "Presence conversation. Work a promise already started keeps running until cancel_task stops it.")
+        "future runs. Work a promise already started keeps running until cancel_task stops it. "
+        "In a Presence conversation action=\"update\" is refused. To change a timed follow-up from here, withdraw it "
+        "and schedule it anew. To edit a watch, ask the owner to make the change in their private root work.")
     title = "## Follow-ups related to this place (host-authored facts)\n\n"
     try:  # building a turn must not fail on its listing: unknown is said, never shown as empty
         own = observed_store(drive_root, presence_promise_store(load_schedule_store(drive_root), binding))
@@ -176,8 +176,14 @@ def _own_promises_section(drive_root: Path, value: Mapping[str, Any], binding: s
         carrier = metadata.get("presence") or {}
         key = str((carrier.get("event") or {}).get("conversation_key") or "") if isinstance(carrier, Mapping) else ""
         trigger = row.get("trigger") or {}
-        when = (f"once at {trigger.get('run_at')}" if trigger.get("type") == "once"
-                else f"cron {trigger.get('expr')} ({row.get('timezone') or 'local time'})")
+        if trigger.get("type") == "watch":
+            watch = row.get("watch_status") or {}
+            facts = {key: trigger[key] for key in ("label", "tool", "mode", "interval_minutes") if key in trigger}
+            facts.update({key: watch[key] for key in ("state", "runs", "reason") if key in watch})
+            when = f"watch {json.dumps(facts, ensure_ascii=False)}"
+        else:
+            when = (f"once at {trigger.get('run_at')}" if trigger.get("type") == "once"
+                    else f"cron {trigger.get('expr')} ({row.get('timezone') or 'local time'})")
         waiting = row.get("waiting") or {}
         state = f"waiting: {waiting.get('reason')} since {waiting.get('since')}" if waiting.get("reason") else row["status"]
         lines.append(f"- {row['id']} [{state}; {when}" + (f"; next {row['next_run_at']}" if row.get("next_run_at") else "")
@@ -814,15 +820,29 @@ def focus_metadata(admission: Any, event: Any, task_id: str, chat_id: int, drive
     return metadata
 
 
+def focus_occasion(ctx: Any, sender: str) -> str:
+    """A promoted task inherits focus facts, not another current message from the recorded sender."""
+    from ouroboros.schedule_contract import carried_live_capture
+
+    if carried_live_capture(getattr(ctx, "task_metadata", None) or {}):
+        return "work started from a place"
+    return "confirmed owner account" if focus_owner_now(ctx) else (sender or "person in a place")
+
+
 def focus_owner_now(ctx: Any) -> bool:
     """Whether a place focus's own waking message is my human's words now: its recorded event read against the places
     as they stand (``places.owner_event_now``, canonical data root), so a confirmation made after the admission counts
     for the turn's later reads (its opening row, a Safety check). A record without its event's author, or a context
-    naming no data root, keeps the admission's snapshot (``focus.actor.owner_confirmed``): it cannot be read again."""
+    naming no data root, keeps the admission's snapshot (``focus.actor.owner_confirmed``): it cannot be read again.
+    Scheduled and promoted events are history even with proof. Only the admitted corpus carries their orders."""
     from ouroboros.places import owner_event_now
+    from ouroboros.presence_message_facts import unverified_place_capture
+    from ouroboros.schedule_contract import retained_place_capture_source
     from ouroboros.tool_access import canonical_data_root
 
     metadata = getattr(ctx, "task_metadata", None) or {}
+    if retained_place_capture_source(metadata) or unverified_place_capture(metadata):
+        return False
     focus = metadata.get("focus") if isinstance(metadata.get("focus"), Mapping) else {}
     presence = metadata.get("presence") if isinstance(metadata.get("presence"), Mapping) else {}
     event = presence.get("event") if isinstance(presence.get("event"), Mapping) else {}
@@ -857,9 +877,14 @@ def _when(message: Mapping[str, Any]) -> str:
 
 def _allowance_line(allowance: Mapping[str, Any], task_id: str) -> str:
     """The consciousness allowance as counts (money, window, how many roots it counts); the root ids stay behind an
-    exact reader of this task's own record, never a dump in the frame (BIBLE P1: a raw payload behind an exact reader)."""
-    roots = allowance.get("roots")
+    exact reader of this task's own record, never a dump in the frame (BIBLE P1: a raw payload behind an exact reader).
+    Calls recorded without a price make the known spend a floor, said in the own wake's words
+    (``consciousness_view.known_spend_text``); the allowance still decides on the known dollars alone."""
+    from ouroboros.consciousness_view import known_spend_text
+    roots, unmetered = allowance.get("roots"), int(allowance.get("unknown_unmetered") or 0)
     folded = {key: allowance[key] for key in ("status", "limit_usd", "settled_usd", "remaining_usd", "resets_at") if key in allowance}
+    if unmetered and isinstance(folded.get("settled_usd"), (int, float)):
+        folded["settled_usd"] = known_spend_text(folded["settled_usd"], unmetered)
     if isinstance(roots, list):
         folded["counted_roots"] = len(roots)
         folded["root_ids"] = (f'query_data(op="json", kind="task_result", ids=["{task_id}"], '

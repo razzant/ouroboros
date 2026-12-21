@@ -4,6 +4,8 @@
 // seconds and removes only the Main copy; an answered question never enters Main again.
 import assert from 'node:assert/strict';
 import test, { mock } from 'node:test';
+import { nextRevisionOrder } from '../modules/chat_timeline_order.js';
+import { vouchedBy } from '../modules/question_presentation.js';
 import { NodeStub, fixture, frameBubble, layOut, laidOutFeed, turn } from './chat_decision_fixture.js';
 
 // The rows the producer emits (ouroboros/project_dialogue.py::project_question_pointer): complete
@@ -349,17 +351,22 @@ test('a removed copy stays removed after the bounded memory forgets it: the cano
         // snapshot into an answerable card. Its chip remains a recovery path.
         forget();
         unavailable = true;
-        fx.add({ ...WAITING, quiz_id: 'unreadable' });
+        fx.decision.look();
+        const replay = () => fx.decision.appendQuestionPointer({ ...WAITING, quiz_id: 'unreadable' },
+            { requestedAt: Date.now(), dispatchOrder: nextRevisionOrder() });
+        replay();
         await turn();
         const unknown = fx.cards()[2];
         assert.equal(unknown.dataset.state, 'unknown');
         assert.ok(options(unknown).every(button => button.disabled));
+        options(unknown)[0].click();
+        assert.equal(fx.calls.length, 0, 'a fresh history response cannot authorize a forgotten form');
         chipOf(unknown).click();
         assert.equal(fx.opened.at(-1).quiz_id, 'unreadable');
         unavailable = false;
         canonical['t-1'].unreadable = 'open';
-        fx.add({ ...WAITING, quiz_id: 'unreadable' });
-        assert.equal(unknown.dataset.state, 'unknown', 'a stale re-delivery cannot unlock the form');
+        replay();
+        assert.equal(unknown.dataset.state, 'unknown', 'a second history read still cannot unlock it itself');
         const bubble = fx.column.children[2];
         fx.decision.releaseViews(bubble); bubble.remove();
         fx.add({ ...WAITING, quiz_id: 'unreadable' });
@@ -508,6 +515,185 @@ test('a pointer from an older read mounts withheld until its canonical read; a c
     } finally { fx.decision.destroy(); fx.restore(); }
 });
 
+// Main's copies after the owner looked away (chat.js -> `look`: the window hidden or blurred, a socket break): nothing is
+// read before a press, and the forms keep their words and focus. A press reads its own question first: one answered
+// elsewhere (a phone) with no frame here shows that answer and sends nothing; one still open sends the press once. The
+// chat instance's own wiring is covered in chat_reconnect_history.
+const QUESTION = (quizId, state) => ({ quiz_id: quizId, state, ...(state === 'answered' ? { answered_index: 1 } : {}),
+    question: 'Merge now?', options: ['Yes', 'No'] });
+const DETAIL = (...blocks) => ({ task_id: 't-1', project_id: 'p1', owner_quiz: Object.fromEntries(blocks.map(block => [block.quiz_id, block])) });
+
+test('after a look, a Main copy\'s press reads its question first: answered elsewhere sends nothing, open sends once', () => withTimers(async () => {
+    const reads = [];
+    const fx = mainFixture({ fetchDetail: () => new Promise(resolve => reads.push(resolve)) });
+    const detail = DETAIL(QUESTION('qz-1', 'answered'), QUESTION('qz-2', 'open'));
+    try {
+        fx.decision.appendQuestionPointer({ ...WAITING }, { canonical: true });
+        fx.decision.appendQuestionPointer({ ...WAITING, quiz_id: 'qz-2', ts: ASKED[1] }, { canonical: true });
+        const [first, second] = fx.cards();
+        const field = second.querySelector('.chat-quiz-comment');
+        field.focus();
+        field.value = 'Ship it';
+        fx.decision.look();
+        await turn();
+        assert.deepEqual([reads.length, field.disabled, field.readOnly === true, field.value, document.activeElement === field],
+            [0, false, false, 'Ship it', true], 'nothing is read before a press; the words and their focus stay');
+        options(first)[0].click();
+        await turn();
+        assert.deepEqual([reads.length, fx.calls.length, first.dataset.submission], [1, 0, 'sending'], 'the press waits for its read');
+        reads[0](detail);
+        await turn();
+        assert.deepEqual([first.dataset.state, fx.calls.length, fx.toasts.map(toast => toast.text)], ['answered', 0, ['Already answered.']]);
+        options(second)[0].click();
+        await turn();
+        assert.deepEqual([reads.length, fx.calls.length], [2, 0]);
+        reads[1](detail);
+        await turn();
+        assert.equal(fx.calls.length, 1, 'the open question takes the press once');
+        const sent = JSON.parse(fx.calls[0].init.body);
+        assert.deepEqual([sent.decision_id, sent.option_index, sent.comment], ['quiz:t-1:qz-2', 0, 'Ship it']);
+        assert.equal(second.dataset.state, 'answered');
+    } finally { fx.decision.destroy(); fx.restore(); }
+}));
+
+// A card built or read open in the current look is trusted as it shows: no read before its press.
+test('a copy the current look built or read open takes its press with no read', () => withTimers(async () => {
+    const reads = [];
+    const fx = mainFixture({ fetchDetail: () => new Promise(resolve => reads.push(resolve)) });
+    try {
+        const observed = { canonical: true, requestedAt: Date.now() };
+        fx.decision.appendQuestionPointer({ ...WAITING }, observed);
+        fx.decision.appendQuestionPointer({ ...WAITING, quiz_id: 'qz-2', ts: ASKED[1] }, observed);
+        const [first, second] = fx.cards();
+        options(first)[0].click();
+        await turn();
+        assert.deepEqual([reads.length, fx.calls.length], [0, 1], 'built in this look: sent at once');
+        fx.decision.look();
+        second.querySelector('.chat-quiz-comment').value = 'Later';
+        options(second)[1].click();
+        await turn();
+        reads[0](DETAIL(QUESTION('qz-2', 'open')));
+        await turn();
+        assert.deepEqual([reads.length, fx.calls.length], [1, 2]);
+    } finally { fx.decision.destroy(); fx.restore(); }
+}));
+
+// A timed-out press does not send, even if its check later finds the question open. The late open can confirm a new press.
+test('a stalled question read sends nothing; a late open only confirms the next explicit press', () => withTimers(async () => {
+    const reads = [];
+    const fx = mainFixture({ fetchDetail: () => new Promise(resolve => reads.push(resolve)) });
+    const open = DETAIL(QUESTION('qz-1', 'open'));
+    try {
+        fx.decision.appendQuestionPointer({ ...WAITING }, { canonical: true });
+        const [card] = fx.cards();
+        const field = card.querySelector('.chat-quiz-comment');
+        field.value = 'Ship it';
+        fx.decision.look();
+        options(card)[1].click();
+        await turn();
+        assert.deepEqual([reads.length, fx.calls.length, card.dataset.submission, field.readOnly], [1, 0, 'sending', true]);
+        mock.timers.tick(15000);
+        await turn();
+        assert.deepEqual([fx.calls.length, card.dataset.state, card.dataset.submission, field.readOnly, field.value],
+            [0, 'open', '', false, 'Ship it'], 'past its bound nothing is sent; the words stay editable');
+        assert.match(text(card, 'chat-quiz-submission-note'), /^Not sent: the question could not be checked/);
+        reads[0](open);
+        await turn();
+        assert.deepEqual([reads.length, fx.calls.length, field.readOnly, field.value], [1, 0, false, 'Ship it'],
+            'its late open record sends nothing and the draft is still editable');
+        options(card)[1].click();
+        await turn();
+        assert.deepEqual([reads.length, fx.calls.length], [1, 1], 'a new explicit press sends once without another GET');
+        const sent = JSON.parse(fx.calls[0].init.body);
+        assert.deepEqual([sent.decision_id, sent.option_index, sent.comment], ['quiz:t-1:qz-1', 1, 'Ship it']);
+        assert.equal(text(card, 'chat-quiz-submission-note'), '', 'its note goes with the send');
+    } finally { fx.decision.destroy(); fx.restore(); }
+}));
+
+test('a failed fresh question read sends nothing; its words stay and the next press reads again', () => withTimers(async () => {
+    const reads = [];
+    const fx = mainFixture({ fetchDetail: () => new Promise((resolve, reject) => reads.push({ resolve, reject })) });
+    try {
+        fx.decision.appendQuestionPointer({ ...WAITING }, { canonical: true });
+        const [card] = fx.cards();
+        const field = card.querySelector('.chat-quiz-comment');
+        field.value = 'Ship it';
+        fx.decision.look();
+        options(card)[1].click();
+        await turn();
+        assert.deepEqual([reads.length, fx.calls.length, field.readOnly], [1, 0, true]);
+        reads[0].reject(new Error('offline'));
+        await turn();
+        assert.deepEqual([reads.length, fx.calls.length, card.dataset.state, card.dataset.submission, field.readOnly, field.value],
+            [1, 0, 'open', '', false, 'Ship it'], 'a failed read sends nothing and the words stay editable');
+        assert.match(text(card, 'chat-quiz-submission-note'), /^Not sent: the question could not be checked/);
+        options(card)[1].click();
+        await turn();
+        assert.deepEqual([reads.length, fx.calls.length], [2, 0], 'without confirmation the new press must read first');
+        reads[1].resolve(DETAIL(QUESTION('qz-1', 'open')));
+        await turn();
+        assert.equal(fx.calls.length, 1, 'a read that finds it open sends the press once');
+        assert.deepEqual(JSON.parse(fx.calls[0].init.body).comment, 'Ship it');
+        assert.equal(text(card, 'chat-quiz-submission-note'), '', 'its note goes with the send');
+    } finally { fx.decision.destroy(); fx.restore(); }
+}));
+
+// A socket break or a leave while its press's read waits (`look(true)`) confirms nothing: nothing is sent, whatever the
+// read then finds, and the next press reads again. A mere glance away meanwhile (a hide or blur: `look()`) cancels nothing:
+// the read began after the press, the host keeps the first answer, so an open question is sent once.
+test('a press whose read outlives its socket sends nothing, the next press reads again; a glance away keeps it', () => withTimers(async () => {
+    const reads = [];
+    const fx = mainFixture({ fetchDetail: () => new Promise(resolve => reads.push(resolve)) });
+    const open = DETAIL(QUESTION('qz-1', 'open'));
+    try {
+        fx.decision.appendQuestionPointer({ ...WAITING }, { canonical: true });
+        const [card] = fx.cards();
+        fx.decision.look();
+        options(card)[0].click();
+        await turn();
+        fx.decision.look(true);
+        reads[0](open);
+        await turn();
+        assert.deepEqual([fx.calls.length, card.dataset.state, card.dataset.submission], [0, 'open', '']);
+        options(card)[0].click();
+        await turn();
+        assert.equal(reads.length, 2, 'a lost check is not kept');
+        fx.decision.look();
+        reads[1](open);
+        await turn();
+        assert.equal(fx.calls.length, 1, 'a glance away during the check sends the press once');
+    } finally { fx.decision.destroy(); fx.restore(); }
+}));
+
+// Closing commits too: after a look it reads its question first. Unread or answered elsewhere, it closes nothing and says
+// so; still open, the close is sent once.
+test('a close after a look reads its question first: unread or answered elsewhere, nothing is sent', () => withTimers(async () => {
+    const reads = [];
+    const fx = mainFixture({ fetchDetail: () => new Promise((resolve, reject) => reads.push({ resolve, reject })) });
+    try {
+        fx.decision.appendQuestionPointer({ ...WAITING }, { canonical: true });
+        fx.decision.appendQuestionPointer({ ...WAITING, quiz_id: 'qz-2', ts: ASKED[1] }, { canonical: true });
+        const [first, second] = fx.cards();
+        fx.decision.look();
+        first.querySelector('.chat-quiz-close').click();
+        await turn();
+        reads[0].reject(new Error('offline'));
+        await turn();
+        assert.deepEqual([fx.calls.length, first.dataset.state, fx.toasts.at(-1)?.text],
+            [0, 'open', 'Not closed: the question could not be checked. Try again.']);
+        first.querySelector('.chat-quiz-close').click();
+        await turn();
+        reads[1].resolve(DETAIL(QUESTION('qz-1', 'answered')));
+        await turn();
+        assert.deepEqual([fx.calls.length, first.dataset.state, fx.toasts.at(-1)?.text], [0, 'answered', 'Already answered.']);
+        second.querySelector('.chat-quiz-close').click();
+        await turn();
+        reads[2].resolve(DETAIL(QUESTION('qz-2', 'open')));
+        await turn();
+        assert.deepEqual([fx.calls.length, JSON.parse(fx.calls[0].init.body).action], [1, 'close']);
+    } finally { fx.decision.destroy(); fx.restore(); }
+}));
+
 test('an answered pointer settles a pending safe copy for five seconds', () => withTimers(async () => {
     const pending = [];
     const fx = mainFixture({ fetchDetail: () => new Promise(resolve => pending.push(resolve)) });
@@ -536,7 +722,7 @@ test('an answered pointer settles a pending safe copy for five seconds', () => w
     } finally { fx.decision.destroy(); fx.restore(); }
 }));
 
-test('a retained answer cannot be retried from a complete withheld form before its own read', async () => {
+for (const newer of ['none', 'open census', 'census gap', 'closure', 'new socket']) test(`retry of a retained Main answer: ${newer}`, async () => {
     const key = 'ouro_quiz_reply_v1:["t-1","kept"]:attempt';
     const frozen = { request_id: 'original', decision_id: 'quiz:t-1:kept', option_index: 1, comment: 'Keep these words.' };
     const saved = new Map([[key, JSON.stringify({ v: 1, draft: frozen.comment, reason: '', attempt: frozen })]]);
@@ -566,9 +752,129 @@ test('a retained answer cannot be retried from a complete withheld form before i
         fx.cards()[0].querySelector('.chat-quiz-retry').click();
         await turn();
         assert.equal(pending.length, 2, 'explicit retry reads the same question first');
+        const sync = (rows, complete) => fx.decision.syncCurrentQuestions(rows, complete, Date.now(), nextRevisionOrder());
+        if (newer === 'new socket') {
+            fx.decision.setConnected(false);
+            fx.decision.look(true);
+            fx.decision.setConnected(true);
+        }
+        if (['open census', 'new socket'].includes(newer)) sync([{ ...WAITING, quiz_id: 'kept' }], true);
+        if (newer === 'census gap') sync([], false);
+        if (newer === 'closure') fx.decision.applyQuizStateFrame({}, { task_id: 't-1', quiz_id: 'kept', state: 'closed' });
+        assert.deepEqual(fx.calls, [], 'new evidence alone never sends the saved answer');
         pending[1](detail);
         await turn();
-        assert.deepEqual(fx.calls.map(({ init }) => JSON.parse(init.body)), [frozen]);
+        assert.deepEqual(fx.calls.map(({ url, init }) => [url, init.method, init.body]),
+            ['none', 'open census'].includes(newer) ? [['/api/decisions', 'POST', JSON.stringify(frozen)]] : []);
+    } finally { fx.restore(); }
+});
+
+for (const state of ['open', 'expired_terminal', 'superseded']) test(`an exact press check outlives a live ${state} update`, async () => {
+    const reads = [];
+    const fx = mainFixture({ fetchDetail: () => new Promise(resolve => reads.push(resolve)) });
+    try {
+        fx.add(WAITING);
+        const [card] = fx.cards();
+        fx.decision.look();
+        options(card)[0].click();
+        await turn();
+        assert.deepEqual([reads.length, fx.calls.length], [1, 0]);
+        fx.decision.applyQuizStateFrame({}, { task_id: ROW.task_id, quiz_id: ROW.quiz_id, state, wait_for_answer: false });
+        if (state === 'open') assert.match(text(card, 'chat-quiz-assumption'), /^The wait ended/);
+        else assert.equal(card.dataset.state, state);
+        reads[0](DETAIL({ ...QUESTION(ROW.quiz_id, 'open'), wait_for_answer: true }));
+        await turn();
+        assert.deepEqual(fx.calls.map(({ url, init }) => [url, init.method, JSON.parse(init.body).decision_id]),
+            state === 'superseded' ? [] : [['/api/decisions', 'POST', 'quiz:t-1:qz-1']]);
+        assert.equal(card.dataset.state, state === 'superseded' ? 'superseded' : 'answered');
+    } finally { fx.restore(); }
+});
+
+test('an earlier exact press check keeps the newer census proof and lifecycle', async () => {
+    const reads = [];
+    let posts = 0;
+    const fx = mainFixture({ fetchDetail: () => new Promise(resolve => reads.push(resolve)),
+        fetchImpl: async () => ++posts === 1 ? { ok: false, status: 422 }
+            : { ok: true, status: 200, json: async () => ({ ok: true, state: 'answered', answered_index: 1 }) } });
+    try {
+        fx.add(WAITING);
+        const [card] = fx.cards();
+        fx.decision.look();
+        options(card)[0].click();
+        await turn();
+        assert.deepEqual([reads.length, posts], [1, 0]);
+        fx.decision.look();  // The press may finish; only the new census can prove the new look.
+        fx.decision.syncCurrentQuestions([{ ...WAITING, owner_wait_state: 'resumed' }], true, Date.now(), nextRevisionOrder());
+        reads[0](DETAIL({ ...QUESTION(ROW.quiz_id, 'open'), wait_for_answer: true }));
+        await turn();
+        assert.deepEqual([reads.length, posts], [1, 1]);
+        assert.equal(text(card, 'chat-quiz-status-text'), 'Unanswered · task continued');
+        options(card)[1].click();
+        await turn();
+        assert.deepEqual([reads.length, posts, card.dataset.state], [1, 2, 'answered'],
+            'a new press after a definite refusal can still use the newer proof');
+    } finally { fx.restore(); }
+});
+
+for (const intervening of ['named census', 'census gap', 'gap after omission', 'omission between gaps',
+    'full coverage returns', 'partial coverage returns', 'ordinary first omission']) test(`omission while an obsolete detail is pending: ${intervening}`, async () => {
+    const reads = [];
+    const fx = mainFixture({ fetchDetail: () => new Promise(resolve => reads.push(resolve)) });
+    const sync = (rows, complete = true) => fx.decision.syncCurrentQuestions(rows, complete, Date.now(), nextRevisionOrder());
+    const open = DETAIL(QUESTION(ROW.quiz_id, 'open'));
+    try {
+        const coverageReturns = intervening.endsWith('coverage returns');
+        const gapFirst = coverageReturns || intervening === 'omission between gaps';
+        const firstOmission = intervening === 'ordinary first omission';
+        const coverage = intervening === 'partial coverage returns'
+            ? vouchedBy({ current_questions_complete: false, current_questions_gaps: [{ task_id: ROW.task_id, quiz_id: 'another' }] })
+            : true;
+        if (firstOmission) fx.decision.appendQuestionPointer(WAITING, { stale: true });
+        else {
+            fx.add(WAITING);
+            sync([], !gapFirst);
+            if (gapFirst) fx.decision.appendActivityQuestion(WAITING, Date.now(), nextRevisionOrder());
+        }
+        await turn();
+        assert.equal(reads.length, 1, 'one exact detail is in flight');
+        if (gapFirst || firstOmission) assert.ok(options(fx.cards()[0]).every(button => button.disabled));
+        if (intervening === 'named census') sync([WAITING]);
+        else if (coverageReturns || (!gapFirst && !firstOmission)) sync([], false);
+        sync([], coverage);
+        sync([], coverage);
+        const lastIsGap = ['gap after omission', 'omission between gaps'].includes(intervening);
+        const followUp = !lastIsGap && !firstOmission;
+        if (lastIsGap) sync([], false);
+        await turn();
+        assert.equal(reads.length, 1, 'repeated omissions share the in-flight read');
+        reads[0](open);
+        await turn();
+        const [card] = fx.cards();
+        if (firstOmission) {
+            // Known limitation without a prior gap: the initial detail can still re-enable a stale copy.
+            assert.equal(card.dataset.state, 'open', 'characterize the separate first-omission case');
+            assert.ok(!options(card)[0].disabled);
+        } else if (intervening !== 'named census') {
+            assert.equal(card.dataset.state, 'unknown');
+            assert.ok(card.querySelector('.chat-quiz-comment').disabled && options(card).every(button => button.disabled),
+                'the stale detail did not restore controls');
+            options(card)[0].click();
+        }
+        assert.equal(fx.calls.length, 0);
+        assert.equal(reads.length, followUp ? 2 : 1, 'only an omission still vouched for gets a fresh detail at settlement');
+        if (!followUp) return;
+        sync([], coverage);
+        await turn();
+        assert.equal(reads.length, 2, 'the fresh read serves subsequent omissions too');
+        reads[1](open);
+        await turn();
+        assert.equal(fx.calls.length, 0, 'revalidation alone sends nothing');
+        assert.equal(fx.cards()[0].dataset.state, 'open');
+        assert.equal(reads.length, 2);
+        options(fx.cards()[0])[0].click();
+        await turn();
+        assert.deepEqual(fx.calls.map(({ url, init }) => [url, init.method, JSON.parse(init.body).decision_id]),
+            [['/api/decisions', 'POST', 'quiz:t-1:qz-1']]);
     } finally { fx.restore(); }
 });
 
@@ -656,6 +962,43 @@ test('a canonical answer removes the copy in its own viewport transaction, never
         assert.deepEqual(anchors, [below], 'the reader stays on the node below, not on the one that left');
     } finally { fx.decision.destroy(); fx.restore(); }
 }));
+
+for (const [projection, state, expected] of [
+    ['unknown', 'closed', [1, 0, 'closed']],
+    ['unknown', 'open', [1, 1, 'answered']],
+    ['open', 'open', [0, 1, 'answered']],
+]) test(`remounted Project question trusts only a verified open (${projection}/${state})`, async (t) => {
+    let now = Date.now();
+    t.mock.method(Date, 'now', () => now);
+    const reads = [];
+    const fx = mainFixture({ fetchDetail: (taskId) => {
+        reads.push(taskId);
+        return { task_id: taskId, project_id: 'p1', owner_quiz: {
+            'qz-1': { quiz_id: 'qz-1', state, ...(state === 'closed' ? { closed_reason: 'Closed on the phone.' } : {}) },
+        } };
+    }, fetchImpl: async () => ({ ok: state === 'open', status: state === 'open' ? 200 : 409,
+        json: async () => state === 'open' ? { ok: true, state: 'answered', answered_index: 0 } : { state: 'closed' } }) });
+    try {
+        fx.decision.appendQuestionPointer(ROW, { requestedAt: now });
+        const [old] = fx.column.children;
+        // The same release hook chat.js calls for a pointer evicted with its history page.
+        fx.decision.releaseViews(old); old.remove();
+        fx.decision.look();  // hide / blur
+        now += 1;
+        fx.decision.look();  // show / focus
+        fx.decision.appendQuestionPointer({ ...ROW, quiz_state: projection,
+            ...(projection === 'unknown' ? { source_status: 'unavailable' } : {}) }, { requestedAt: ++now });
+        const [card] = fx.cards();
+        assert.notEqual(card.parentNode, old);
+        assert.equal(card.dataset.state, 'open', 'the saved question stays readable on return');
+        assert.deepEqual([reads.length, fx.calls.length], [0, 0], 'nothing is read or sent before the press');
+        options(card)[0].click();
+        await turn();
+        assert.deepEqual([reads.length, fx.calls.length, card.dataset.state], expected);
+        assert.ok(reads.every(taskId => taskId === ROW.task_id));
+        assert.ok(fx.calls.every(({ url, init }) => url === '/api/decisions' && init.method === 'POST'));
+    } finally { fx.restore(); }
+});
 
 test('history retirement cancels pending revalidation and an old response cannot change a replacement copy', () => withTimers(async () => {
     const pending = [], queued = [];
@@ -1111,3 +1454,137 @@ test('a copy mounted during a socket break was never offered: its answered read 
         assert.equal(fx.removed.length, 3, 'an offered copy keeps its interval');
     } finally { fx.decision.destroy(); fx.restore(); }
 }));
+
+test('a census copy offers its Project row\'s Reply from the first show without a read; a copy without it waits for its row', () => {
+    const stamped = [];
+    const stampReply = (bubble, row) => {
+        stamped.push(row.row_address); bubble.dataset.rowAddress = row.row_address; bubble.classList.add('has-reply');
+    };
+    const fx = mainFixture({ stampReply });
+    const own = 'row:23@2026-09-18T22:00:00+00:00#aaaaaaaaaaaa';
+    try {
+        // A waiting work's `required_question` names the card's row in its Project: Reply is there on first show.
+        fx.decision.appendActivityQuestion({ ...WAITING, row_address: own });
+        const [card] = fx.cards();
+        assert.deepEqual([stamped, card.parentNode.dataset.rowAddress, fx.calls.length], [[own], own, 0]);
+        // The next census and the history row name the same row; another row never replaces it.
+        fx.decision.syncCurrentQuestions([{ ...WAITING, row_address: own }], true);
+        fx.add({ ...WAITING, row_address: 'row:23@2026-09-18T22:00:00+00:00#bbbbbbbbbbbb' });
+        assert.deepEqual([stamped, card.parentNode.dataset.rowAddress], [[own], own]);
+        // A copy whose census found no publication stays without Reply until a source names its row; its draft stays.
+        fx.decision.appendActivityQuestion({ ...WAITING, quiz_id: 'qz-legacy', ts: ASKED[1] });
+        const legacy = fx.cards()[1];
+        const field = legacy.querySelector('.chat-quiz-comment');
+        field.value = 'half-typed';
+        assert.deepEqual([stamped.length, legacy.parentNode.classList.contains('has-reply')], [1, false]);
+        fx.add({ ...WAITING, quiz_id: 'qz-legacy', ts: ASKED[1], row_address: 'row:23@2026-09-18T22:00:07+00:00#cccccccccccc' });
+        assert.deepEqual([stamped.length, legacy.parentNode.dataset.rowAddress, legacy.querySelector('.chat-quiz-comment') === field,
+            field.value, fx.calls.length], [2, 'row:23@2026-09-18T22:00:07+00:00#cccccccccccc', true, 'half-typed', 0]);
+    } finally { fx.restore(); }
+});
+
+test('a census copy that names no row takes its card\'s row from one detail read on opening; the copy stays as it is', async () => {
+    const stamped = [];
+    const stampReply = (bubble, row) => {
+        stamped.push(row.row_address); bubble.dataset.rowAddress = row.row_address; bubble.classList.add('has-reply');
+    };
+    const own = 'row:23@2026-09-18T22:00:00+00:00#aaaaaaaaaaaa';  // a card published before cards were named
+    let reads = 0;
+    const fx = mainFixture({ stampReply, fetchDetail: async () => {
+        reads += 1;
+        return { task_id: 't-1', owner_quiz: { 'qz-1': { quiz_id: 'qz-1', state: 'open', question: 'Merge **now**?',
+            options: ['Yes', 'No'], wait_for_answer: true, asked_at: ASKED[0] } },
+        owner_wait: { quiz_id: 'qz-1', state: 'waiting' },
+        question_rooms: { 'qz-1': { state: 'known', project_id: 'p1', chat_id: 23, row_address: own } } };
+    } });
+    try {
+        fx.decision.appendActivityQuestion({ ...WAITING });
+        const [card] = fx.cards();
+        const field = card.querySelector('.chat-quiz-comment');
+        field.value = 'half-typed';
+        assert.deepEqual([reads, stamped], [0, []], 'mounting reads nothing');
+        await fx.decision.addressQuestion('t-1', 'qz-1');
+        assert.deepEqual([reads, stamped, card.parentNode.dataset.rowAddress], [1, [own], own]);
+        assert.deepEqual([fx.cards()[0] === card, card.querySelector('.chat-quiz-comment') === field, field.value],
+            [true, true, 'half-typed']);
+        assert.equal(fx.decision.addressQuestion('t-1', 'qz-1'), null);
+        assert.equal(reads, 1, 'a copy with its row is not read again');
+    } finally { fx.restore(); }
+});
+
+test('the row menu\'s first gesture on a census copy that names no row takes the one detail read; Reply only for a row it names', async () => {
+    const stamped = [];
+    const stampReply = (bubble, row) => {
+        stamped.push(row.row_address); bubble.dataset.rowAddress = row.row_address; bubble.classList.add('has-reply');
+    };
+    const own = 'row:1@2026-09-18T22:00:00+00:00#aaaaaaaaaaaa';  // published in Main before cards were named
+    let reads = 0;
+    let named = '';
+    const fx = mainFixture({ stampReply, fetchDetail: async () => {
+        reads += 1;
+        return { task_id: 't-1', owner_quiz: { 'qz-1': { quiz_id: 'qz-1', state: 'open', question: 'Merge **now**?',
+            options: ['Yes', 'No'], wait_for_answer: true, asked_at: ASKED[0] } },
+        owner_wait: { quiz_id: 'qz-1', state: 'waiting' },
+        question_rooms: { 'qz-1': { state: 'known', project_id: 'p1', chat_id: 23, ...(named ? { row_address: named } : {}) } } };
+    } });
+    try {
+        fx.decision.appendActivityQuestion({ ...WAITING });
+        const [card] = fx.cards();
+        const bubble = card.parentNode;
+        const field = card.querySelector('.chat-quiz-comment');
+        field.value = 'half-typed';
+        assert.equal(reads, 0, 'mounting reads nothing');
+        assert.equal(await fx.decision.addressRow(bubble), true, 'the bubble still holds this question');
+        assert.deepEqual([reads, stamped, bubble.dataset.rowAddress], [1, [], undefined],
+            'a detail that cannot place the card names none: no guessed row');
+        named = own;
+        assert.equal(await fx.decision.addressRow(bubble), true);
+        assert.deepEqual([reads, stamped, bubble.dataset.rowAddress], [2, [own], own]);
+        assert.deepEqual([fx.cards()[0] === card, card.querySelector('.chat-quiz-comment') === field, field.value,
+            card.dataset.state], [true, true, 'half-typed', 'open'], 'the read is a read: the form and its draft stay');
+        assert.equal(fx.decision.addressRow(bubble), null, 'a row that names itself: nothing to read, the menu opens at once');
+        assert.equal(fx.decision.addressRow(new NodeStub()), null, 'any other row reads nothing');
+        assert.equal(reads, 2);
+    } finally { fx.restore(); }
+});
+
+test('a copy without its question\'s text offers no Reply until one detail read draws the question in it', async () => {
+    const own = 'row:23@2026-09-18T22:00:00+00:00#aaaaaaaaaaaa';
+    const stampReply = (bubble, row) => { bubble.dataset.rowAddress = row.row_address; bubble.classList.add('has-reply'); };
+    const detail = (quizId, row_address) => ({ task_id: 't-1', owner_quiz: { [quizId]: { quiz_id: quizId, state: 'open',
+        question: 'Tea or coffee?', options: ['Tea', 'Coffee'], wait_for_answer: true, asked_at: ASKED[0] } },
+    owner_wait: { quiz_id: quizId, state: 'waiting' },
+    question_rooms: { [quizId]: { state: 'known', project_id: 'p1', chat_id: 23, ...(row_address ? { row_address } : {}) } } });
+    const { owner } = readingOwner();
+    let answer = null, reads = 0;
+    const fx = mainFixture({ stampReply, reading: () => owner, fetchDetail: async () => { reads += 1; return answer; } });
+    const bare = (quizId, extra = {}) => ({ ...WAITING, quiz_id: quizId, question: undefined, options: undefined,
+        option_details: undefined, ...extra });
+    try {
+        // An older copy: neither text nor row. A modern partial one names its row (the real frame stamps it at once,
+        // chat_media.bubbleFrame) and still has nothing to quote: no Reply, whichever way the bubble was named.
+        fx.add(bare('legacy'));
+        fx.add(bare('partial', { row_address: own }));
+        const [legacy, partial] = fx.cards().map((card) => card.parentNode);
+        assert.deepEqual([legacy.dataset.rowAddress, partial.dataset.rowAddress, reads], [undefined, own, 0]);
+        assert.deepEqual([legacy, partial].map((bubble) => bubble.classList.contains('has-reply')), [false, false]);
+        const shows = (bubble) => [text(bubble, 'chat-quiz-question'), bubble.dataset.rowAddress];
+
+        answer = detail('legacy', own);
+        assert.equal(await fx.decision.addressRow(legacy), true, 'the same bubble holds the question');
+        assert.deepEqual(shows(legacy), ['Tea or coffee?', own], 'the first read draws the question and names its row');
+        assert.equal(fx.decision.addressRow(legacy), null);
+
+        // Under a finger the form is not replaced: the read answers only once the question stands.
+        answer = detail('partial');  // the row the copy already knows
+        owner.resting = false;
+        let held = null;
+        const reading = fx.decision.addressRow(partial).then((same) => { held = same; });
+        await turn();
+        assert.deepEqual([held, shows(partial)], [null, ['Open the original question for its text.', own]]);
+        owner.rest();
+        await reading;
+        assert.deepEqual([held, shows(partial), reads], [true, ['Tea or coffee?', own], 2]);
+        assert.equal(partial.classList.contains('has-reply'), true, 'Reply arrives with the text, on the row the copy already named');
+    } finally { fx.restore(); }
+});

@@ -804,14 +804,16 @@ def test_triad_pack_exclusions_reach_the_pack_and_the_prompt(review_ctx, monkeyp
     captured = _mock_triad_gates(review, monkeypatch)
     seen = {}
 
-    def _exclusions(repo_dir, paths, *, prefix_texts):
+    def _exclusions(repo_dir, paths, *, prefix_texts, files):
         seen["paths"] = list(paths)
         seen["prefix_texts"] = dict(prefix_texts)
         return {"uv.lock"}, "PACK-EXCLUSION-NOTE-SENTINEL"
 
-    def _pack(repo_dir, paths, **kw):
+    def _pack(repo_dir, paths, **kw):  # one entry per path: the call site joins them in order
         seen["exclude_paths"] = kw.get("exclude_paths")
-        return "### uv.lock\n\n*(omitted — withheld)*\n\n### VERSION\n```\n1.0.1\n```\n", ["uv.lock"]
+        [path] = paths
+        return {"uv.lock": ("### uv.lock\n\n*(omitted — withheld)*\n", ["uv.lock"]),
+                "VERSION": ("### VERSION\n```\n1.0.1\n```\n", [])}[path]
 
     monkeypatch.setattr(review, "triad_pack_exclusions", _exclusions)
     monkeypatch.setattr(review, "build_touched_file_pack", _pack)
@@ -858,7 +860,7 @@ def test_a_document_the_packet_inlines_is_the_duplicate_the_pack_withholds(revie
     (ctx.repo_dir / "docs" / "DESIGN.md").write_text(design, encoding="utf-8")
     seen = {}
 
-    def _exclusions(repo_dir, paths, *, prefix_texts):
+    def _exclusions(repo_dir, paths, *, prefix_texts, files):
         seen["prefix_texts"] = dict(prefix_texts)
         return set(), ""
 

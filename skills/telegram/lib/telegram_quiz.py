@@ -45,7 +45,7 @@ import json
 import weakref
 from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Tuple
 
-from .telegram_api import _LOCALIZED_TEXTS, _TELEGRAM_TEXT_LIMIT, TelegramBindingChanged, _u16len
+from .telegram_api import _LOCALIZED_TEXTS, _TELEGRAM_TEXT_LIMIT, TelegramBindingChanged, _u16len, row_link_words
 from .telegram_i18n import Index
 from .telegram_state import _data_dir, _message_ref, _read_json_file, _state_file
 
@@ -191,15 +191,16 @@ def render_quiz_text(question: str, labels: List[str], stake: str, assumption: s
                      option_details: Optional[List[str]] = None,
                      recommended_index: Optional[int] = None,
                      host_facts: str = "", lang: str = "en") -> str:
-    """The whole card body, never shortened: every authored field is kept."""
+    """The whole card body, never shortened: every authored field is kept. The card is plain text: its Markdown fields
+    (the question and its stake, as the app draws them) show a link to a saved row as its words."""
     texts = _texts(lang)
     details = list(option_details or [])
     lines = _project_line(project_name, lang)
     if host_facts:
         lines.append(host_facts)  # ids, times and counts of one question: a sentence, not a translation key
-    lines.append(f"{texts['question']}: {question}")
+    lines.append(f"{texts['question']}: {row_link_words(question)}")
     if stake:
-        lines.append(f"{texts['stake']}: {stake}")
+        lines.append(f"{texts['stake']}: {row_link_words(stake)}")
     lines.extend(
         _option_line(index, label,
                      detail=str(details[index - 1] or "") if index - 1 < len(details) else "",

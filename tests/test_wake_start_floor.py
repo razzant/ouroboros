@@ -68,14 +68,14 @@ def test_a_large_owner_window_still_starts_on_the_bare_pointer(tmp_path, monkeyp
 
 @pytest.mark.parametrize("mode", ["max", "nano"])
 def test_an_unreadable_source_rescues_neither_form(tmp_path, monkeypatch, mode):
-    from ouroboros.artifacts import task_artifact_dir_path
     from ouroboros.context_fit import MinimumViewUnfit
+    from tests._source_store_helpers import corrupt_retained_source, read_retained_source_bytes
 
     env, memory, task, registry = _large_owner_wake(tmp_path, monkeypatch)
     wake = task["metadata"]["wake_observation"]
     assert len(wake_projection_inputs(task)) == 2
-    stored = task_artifact_dir_path(env.drive_root, task["id"], create=False) / wake["source"]["path"]
-    stored.write_bytes(b"{}\n" + stored.read_bytes()[3:])  # the same size, other bytes
+    raw = read_retained_source_bytes(env.drive_root, task["id"], wake["source"])
+    corrupt_retained_source(env.drive_root, task["id"], wake["source"], b"{}\n" + raw[3:])  # same size, other bytes
     assert wake_projection_inputs(task) == []
     if mode == "nano":
         messages, _capture = _first_build(env, memory, task, registry, monkeypatch, mode)

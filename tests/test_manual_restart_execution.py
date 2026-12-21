@@ -65,7 +65,7 @@ def owners(restart_root, monkeypatch):
     monkeypatch.setattr(owned, "ensure_owned_gateway",
                         lambda **kw: pytest.fail("manual Restart must never ensure (start) the daemon"))
     monkeypatch.setattr(active_activity, "get_direct_activity_registry",
-                        lambda: SimpleNamespace(snapshot=lambda: [{"activity_id": "direct-1"}]))
+                        lambda: SimpleNamespace(snapshot=lambda: [{"activity_id": "direct-1"}], actors=lambda: []))
     monkeypatch.setattr(cancel_intents, "request_cancel",
                         lambda root, task_id, **kw: calls.append(("cancel", task_id, kw)) or {})
     monkeypatch.setattr(custody, "reconcile_orphaned_runs",
@@ -148,8 +148,8 @@ def test_restart_pauses_admission_before_it_names_returns(owners, restart_root, 
     pool (``pause_admission``) before the returns are named, the cancels recorded and the pool retired."""
     from supervisor import workspace_preparation
 
-    from ouroboros.delegate_recovery import _active_restart_transaction_path
-    flag = _active_restart_transaction_path(restart_root)
+    from ouroboros.delegate_restart_records import active_path
+    flag = active_path(restart_root)
     monkeypatch.setattr(workspace_preparation, "pause_admission",
                         lambda timeout=None: owners.calls.append(("pause", flag.exists())) or True)
     real_returns = server_restart._prepare_owner_restart_returns
@@ -160,6 +160,39 @@ def test_restart_pauses_admission_before_it_names_returns(owners, restart_root, 
     assert order.index("checkout") < order.index("pause") < order.index("returns") < order.index("kill")
     # Before the Restart's own follow-up restriction exists, which would refuse a committed launch's put.
     assert ("pause", False) in owners.calls and order.count("pause") == 1
+
+
+def test_startup_owner_restart_preserves_original_authority_before_worker_init(restart_root, monkeypatch):
+    from contextlib import nullcontext
+
+    from ouroboros import delegate_recovery as dr
+    from supervisor import followup_policy, queue_snapshot, restart_retention, workspace_preparation
+
+    monkeypatch.setattr(server_restart, "capture_history_handoff", nullcontext)
+    monkeypatch.setattr(server_restart, "_safe_restart_serialized", _gate)
+    monkeypatch.setattr(server_restart, "_OWNER_STOP_BEGAN", threading.Event())
+    monkeypatch.setattr(server_restart, "_LAST_RETURN_TX", {})
+    monkeypatch.setattr(server_restart, "_stop_owned_work", lambda ctx: [])
+    exits = []
+    monkeypatch.setattr(server_restart, "_request_restart_exit", lambda **kw: exits.append(kw))
+    monkeypatch.setattr(workspace_preparation, "pause_admission", lambda: None)
+    monkeypatch.setattr(followup_policy, "restart_schedule_transaction", lambda root: nullcontext())
+    monkeypatch.setattr(followup_policy, "record_restart", lambda *a, **kw: None)
+    monkeypatch.setattr(queue_snapshot, "saved_queue_decision", lambda: None)
+    monkeypatch.setattr(queue_snapshot, "saved_queue_undecided", lambda: False)
+    monkeypatch.setattr(dr, "_PROCESS_GENERATION", "stopping")
+    restart_retention.prepare_restart_returns(restart_root, {}, [], transaction_id="original")
+    original = dr.active_restart_transaction(restart_root)
+    dr._write_restart_transaction(restart_root, {**original, "return_ids": ["accepted"]})
+    assert dr.acknowledge_observed_restart_exit(restart_root, supervisor_pid=original["supervisor_pid"], exit_code=42)
+    monkeypatch.setattr(dr, "_PROCESS_GENERATION", "waiting")
+    assert server_restart._perform_owner_restart(_ctx([])) == (True, "")
+    assert exits == [{"owner": True}]
+    new = dr.active_restart_transaction(restart_root)
+    assert new["carried_from"]["transaction_id"] == "original" and not new.get("return_ids")
+    assert dr.acknowledge_observed_restart_exit(restart_root, supervisor_pid=new["supervisor_pid"], exit_code=42)
+    monkeypatch.setattr(dr, "_PROCESS_GENERATION", "successor")
+    assert dr.restart_queue_source(restart_root)["return_ids"] == ["accepted"]
 
 
 def test_a_restart_whose_flag_cannot_be_written_reopens_admission(owners, restart_root, monkeypatch):
@@ -181,8 +214,10 @@ def test_a_restart_whose_flag_cannot_be_written_reopens_admission(owners, restar
 
 
 def test_assisted_update_refusal_still_refuses_before_any_stop(owners, restart_root, monkeypatch):
-    from supervisor import update_merge
+    from supervisor import git_ops, update_merge
+    from tests._workspace_git import git_repository
 
+    monkeypatch.setattr(git_ops, "REPO_DIR", git_repository(restart_root / "repo"))
     monkeypatch.setattr(update_merge, "acquire_update_lock", lambda **_kw: object())
     monkeypatch.setattr(update_merge, "release_update_lock", lambda _lock: None)
     monkeypatch.setattr(update_merge, "read_update_tx_strict",
@@ -341,7 +376,7 @@ def test_the_restart_notice_claims_a_stopped_task_only_when_one_was_owned(
     sends the settings sentence alone; the stop sentence above is what an owned
     live task earns. The stop sequence itself is unchanged in both branches."""
     monkeypatch.setattr(active_activity, "get_direct_activity_registry",
-                        lambda: SimpleNamespace(snapshot=lambda: []))
+                        lambda: SimpleNamespace(snapshot=lambda: [], actors=lambda: []))
     messages = []
     ctx = _ctx(owners.calls, messages=messages)
 

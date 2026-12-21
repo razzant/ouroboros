@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { historyRetentionView, syncHistoryRetentionItem } from '../modules/history_retention.js';
 import { renderLiveCardMeta } from '../modules/chat_activity.js';
+import { resayLiveCard } from '../modules/chat_render_batch.js';
+import { applyPayload, currentPayload, withPassiveLookups } from '../modules/i18n.js';
 import { categorizeLogEvent, summarizeChatLiveEvent, summarizeLogEvent, taskTerminalPhase } from '../modules/log_events.js';
 import { createChatInstance } from '../modules/chat.js';
 import { installDom, PREVIEW_SCOPE, restoreDom, walkCard } from './chat_dom_fixture.js';
@@ -46,6 +48,32 @@ test('details and Logs show every grouped failure reason instead of a circular p
     assert.match(log.body, /2 × source_missing\nOSError: disk full/);
     assert.doesNotMatch(log.body, /See Logs/);
     assert.match(historyRetentionView({ history_retention: { status: 'problem' } }).body, /No failure reason was recorded/);
+});
+
+test('repaint keeps a stored history problem and its literal reasons', (t) => {
+    const previous = currentPayload(), { prior } = installDom();
+    t.after(() => { applyPayload(previous); restoreDom(prior); });
+    applyPayload({ language: 'en' });
+    const record = { groupId: 'done', finished: true, items: [], metaEl: { isConnected: true, innerHTML: '' } };
+    const reason = 'No failure reason was recorded.';
+    syncHistoryRetentionItem(record, { history_retention: { status: 'problem', problem_reasons: [{ reason, count: 2 }] } });
+    const [item] = record.items;
+    applyPayload({ language: 'ru', entries: {
+        'Task history needs attention': { text: 'Ошибка истории' }, 'History storage problem': { text: 'Проблема сохранения' },
+        'Some task history could not be saved.': { text: 'Часть истории не сохранилась.' }, [reason]: { text: 'Причина не записана.' },
+    } });
+    withPassiveLookups(() => resayLiveCard(record, renderLiveCardMeta));
+    assert.equal(record.items[0], item);
+    assert.equal(record.finished, true);
+    assert.equal(item.headline, 'Ошибка истории');
+    assert.equal(item.body, `Часть истории не сохранилась.\n2 × ${reason}`);
+    assert.match(record.metaEl.innerHTML, /Проблема сохранения/);
+    syncHistoryRetentionItem(record, { history_retention: { status: 'problem' } });
+    assert.match(item.body, /Причина не записана\./);
+    applyPayload({ language: 'en' });
+    withPassiveLookups(() => resayLiveCard(record, renderLiveCardMeta));
+    assert.equal(item.headline, 'Task history needs attention');
+    assert.match(record.metaEl.innerHTML, /History storage problem/);
 });
 
 test('Details hydrates retention on the real finished card and live retry clears its problem', async () => {

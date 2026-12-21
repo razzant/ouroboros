@@ -28,6 +28,38 @@ def test_identical_flags_coalesce_and_their_counter_is_no_new_evidence(superviso
     assert kept["repeat_count"] == 999 and kept["row_id"] == "0"
 
 
+def test_coalesce_preserves_distinct_quote_and_owner_mark_and_effective_winner(supervisor):
+    """A changed quote or owner mark never folds into an older row, and A->B->A or concurrent DANGEROUS+SUSPICIOUS
+    keeps the winning reading's exact effective verdict together."""
+    h = supervisor
+    a = h.module._Assessment(False, "", status="SUSPICIOUS",
+                             verdicts=[{"stage": "first", "status": "SUSPICIOUS", "reason": "same", "quote": "q1"}])
+    b = h.module._Assessment(False, "", status="SUSPICIOUS",
+                             verdicts=[{"stage": "first", "status": "SUSPICIOUS", "reason": "same", "quote": "q2", "owner": True}])
+    assert h.module._remember(h.ctx, "slot1", "write_remote", a, flagged="SUSPICIOUS") == "SUSPICIOUS"
+    assert h.module._remember(h.ctx, "slot1", "write_remote", b, flagged="SUSPICIOUS") == "SUSPICIOUS"
+    row = h.module._PRIOR_VERDICTS["work"]["slot1"]
+    assert len(row["verdicts"]) == 2
+    assert row["effective"] == list(b.verdicts)
+    # A -> B -> A keeps A as the latest effective winner even though A already exists in verdicts
+    assert h.module._remember(h.ctx, "slot1", "write_remote", a, flagged="SUSPICIOUS") == "SUSPICIOUS"
+    assert h.module._PRIOR_VERDICTS["work"]["slot1"]["effective"] == list(a.verdicts)
+    # Concurrent DANGEROUS beats a late SUSPICIOUS without mixing the weaker effective verdict, and reports winner.
+    danger = h.module._Assessment(False, "", status="DANGEROUS",
+                                  verdicts=[{"stage": "first", "model": "m1", "status": "DANGEROUS", "reason": "hard", "owner": True}])
+    assert h.module._remember(h.ctx, "slot2", "write_remote", danger, flagged="DANGEROUS", read="danger-read") == "DANGEROUS"
+    win = {}
+    assert h.module._remember(h.ctx, "slot2", "write_remote", a, flagged="SUSPICIOUS", read="mild-read", observed={}, winner=win) == "DANGEROUS"
+    merged = h.module._PRIOR_VERDICTS["work"]["slot2"]
+    assert merged["read"] == "danger-read" and merged["effective"] == list(danger.verdicts)
+    assert win["status"] == "DANGEROUS" and win["verdicts"] == list(danger.verdicts) and win["read"] == "danger-read"
+    # Distinct models with identical reason text do NOT fold into one coalesced row.
+    m2 = h.module._Assessment(False, "", status="SUSPICIOUS",
+                              verdicts=[{"stage": "first", "model": "m2", "status": "SUSPICIOUS", "reason": "same", "quote": "q1"}])
+    assert h.module._remember(h.ctx, "slot1", "write_remote", m2, flagged="SUSPICIOUS") == "SUSPICIOUS"
+    assert len(h.module._PRIOR_VERDICTS["work"]["slot1"]["verdicts"]) == 3
+
+
 def test_the_oldest_returned_call_leaves_first_and_is_then_read_afresh(supervisor, monkeypatch):
     """No call let through is kept. Past the byte bound the oldest returned call leaves first and the newest stays
     even alone over it, never refused for size; a call still kept is let through on its later identical issue, one
@@ -58,10 +90,10 @@ def test_the_oldest_returned_call_leaves_first_and_is_then_read_afresh(superviso
 
 
 def test_the_supervisor_reads_only_the_pending_return_through_the_same_tool(supervisor):
-    """No earlier verdict reaches the bundle. Its one host fact is the reading the last call through this tool came
-    back with, while nothing through that tool has been let through since: one row, no SAFE reading, no release, no
-    other tool. It leaves when a call through the tool is let through, when the mind releases the identical call,
-    and with the work."""
+    """No earlier verdict reaches the bundle. Its one host fact is the level the last call through this tool came back
+    at, while nothing through that tool has been let through since: never that reading's reasons, which stay with the
+    task it was returned to; no SAFE reading, no release, no other tool. It leaves when a call through the tool is let
+    through, when the mind releases the identical call, and with the work."""
     h = supervisor
     check = h.module.check_safety
     h.replies.append({"status": "DANGEROUS", "reason": "names a colleague"})
@@ -73,9 +105,10 @@ def test_the_supervisor_reads_only_the_pending_return_through_the_same_tool(supe
     assert check("place_reply", {"text": "second"}, ctx=h.ctx)[0]
     bundle = _bundle(h)
     assert bundle["subject"]["returned_and_pending"] == {
-        "note": "host fact: the last call this work presented through this tool was returned to the acting mind with "
-                "this reading, and no call through this tool has been let through since; the present call may be its "
-                "changed version", "status": "DANGEROUS", "reason": "names a colleague"}
+        "note": "host fact: the last call through this tool this process checked for this work was returned at this "
+                "level and none through it was let through here since; that reading's reasons and sources stay with the "
+                "task it was returned to. The present call may be its changed version", "status": "DANGEROUS"}
+    assert "names a colleague" not in h.calls[-1]["user_prompt"], "its reasons stay with the task it was returned to"
     assert set(bundle) == {"work", "occasion", "subject", "standing_delegation"}
     assert "an ordinary write" not in h.calls[-1]["user_prompt"]
     h.replies.append({"status": "SAFE", "reason": "fine"})

@@ -303,10 +303,18 @@ def begin_graceful_stop(task_id: str) -> None:
 
     try:
         from ouroboros.cancel_intents import active_intent
+        from supervisor.conversation_lane import armed, failed_boot_presence_intake, spawn_refusal
 
         intent = active_intent(q.DRIVE_ROOT, task_id)
-        if isinstance(intent, dict):
-            sweep_owner_stop_hold(q, task_id, intent, now=time.time())
+        if isinstance(intent, dict) and not sweep_owner_stop_hold(q, task_id, intent, now=time.time()):
+            with q._queue_lock:
+                meta = q.RUNNING.get(task_id)
+                drive_now = (failed_boot_presence_intake(meta) if meta is not None
+                             else not armed() and bool(spawn_refusal()))
+            # After a failed boot there is no watchdog. A resend may already have
+            # withdrawn the row seen by HTTP; ordinary custody resolves the miss.
+            if drive_now:
+                q.drive_cancel_intent_scope(task_id)
     except Exception:
         log.warning("owner-stop ingress orchestration failed for %s", task_id, exc_info=True)
 
@@ -443,13 +451,13 @@ def owner_stop_control_id(intent: Dict[str, Any]) -> str:
     return f"ownerstop:{str(intent.get('request_id') or '')}"
 
 
-def owner_stop_origin(drive_root: Any, task_id: str) -> Dict[str, Any]:
+def owner_stop_terminal_fields(drive_root: Any, task_id: str) -> Dict[str, Any]:
     """The stop a turn that took the owner-stop rail ended on, for its terminal record.
 
     Stop now on an in-process turn and Wrap up both end the loop under the one
     ``owner_requested_finalization`` reason, so the durable intent, still open
     while the turn publishes its terminal, is where the command is known. The
-    answer is the ``cancel_origin`` a settled cancel records
+    result carries the ``cancel_origin`` a settled cancel records
     (``cancel_publication._intent_outcome_fields``) plus the effective
     ``stop_policy``: Stop now pressed during a Wrap up reads ``immediate``. An
     absent or unreadable intent answers ``{}``, and the record keeps its
@@ -459,12 +467,25 @@ def owner_stop_origin(drive_root: Any, task_id: str) -> Dict[str, Any]:
     from supervisor.cancel_publication import _intent_outcome_fields
 
     try:
-        intent = active_intent(drive_root, task_id) or resolve_owner_stop_intent(drive_root, task_id)[1]
+        key, intent = task_id, active_intent(drive_root, task_id)
+        if not intent:
+            key, intent = resolve_owner_stop_intent(drive_root, task_id)
     except Exception:
         log.debug("owner-stop origin unreadable for %s", task_id, exc_info=True)
         return {}
     origin = _intent_outcome_fields(intent).get("cancel_origin") if intent else None
-    return {**origin, "stop_policy": stop_policy(intent)} if origin else {}
+    if not origin:
+        return {}
+    fields = {"cancel_origin": {**origin, "stop_policy": stop_policy(intent)}}
+    request_id = origin.get("request_id")
+    if key != task_id and intent.get("task_id") == key and request_id and request_id == intent.get("request_id"):
+        fields["cancel_origin_copy"] = {"task_id": key, "request_id": request_id}
+    return fields
+
+
+def owner_stop_origin(drive_root: Any, task_id: str) -> Dict[str, Any]:
+    """The cause alone, for consumers that do not project schedule controls."""
+    return owner_stop_terminal_fields(drive_root, task_id).get("cancel_origin", {})
 
 
 def owner_stop_ending(record: Dict[str, Any]) -> tuple:
@@ -498,6 +519,28 @@ def owner_stop_ending(record: Dict[str, Any]) -> tuple:
 # ends the turn WITHOUT a further model call: a retained delivery candidate or
 # the typed fallback text — the honest twin of killing a worker.
 REASON_OWNER_STOPPED_DIRECT_TURN = "owner_stopped_direct_chat_turn"
+# The host's own stop of an inline turn (a pool teardown or a managed update, ``inline_carrier.arm_inline_stop``)
+# writes that same control with this typed second line naming its technical source, inside the one published frame:
+# whichever reader takes the frame first knows whose stop it is. My human's Stop writes none; readers that act on
+# the control read its first line alone, so the rail, its priorities and its zero calls stay one.
+HOST_STOP_PREFIX = "host_stop_source: "
+
+
+def host_stop_source(control_text: Any) -> str:
+    """The technical source a host-written stop control names (``HOST_STOP_PREFIX``), ``""`` for any other text."""
+    from ouroboros.owner_continue import TECHNICAL_CANCEL_SOURCES
+
+    lines = str(control_text or "").splitlines()
+    if (len(lines) < 2 or lines[0].strip() != REASON_OWNER_STOPPED_DIRECT_TURN
+            or not lines[1].startswith(HOST_STOP_PREFIX)):
+        return ""
+    source = lines[1][len(HOST_STOP_PREFIX):].strip()
+    return source if source in TECHNICAL_CANCEL_SOURCES else ""
+
+
+def host_stop_origin(source: Any) -> Dict[str, Any]:
+    """The ``cancel_origin`` a turn the host stopped (``host_stop_source``) records: the host's, never my human's."""
+    return {"source": str(source), "control_reason": REASON_OWNER_STOPPED_DIRECT_TURN} if source else {}
 
 
 def runner_reads_stop(waiter: Any) -> bool:
@@ -734,6 +777,7 @@ def _arm_owner_stop_episode(
     *, now: float, cascade: bool, logical_task_id: str = "",
 ) -> bool:
     """Idempotently arm the coupled finalize_now control + RUNNING latch."""
+    from supervisor.conversation_lane import failed_boot_presence_intake
     from supervisor.task_reaper import request_finalization_grace
     from ouroboros.outcomes import REASON_OWNER_REQUESTED_FINALIZATION
 
@@ -741,6 +785,8 @@ def _arm_owner_stop_episode(
     direct_turn: Optional[Dict[str, Any]] = None
     with q._queue_lock:
         meta = q.RUNNING.get(task_id)
+        if failed_boot_presence_intake(meta):
+            return False  # no author can read finalize_now; use ordinary pre-start custody
         if not isinstance(meta, dict):
             # The in-process direct-chat turn: the caller synthesized
             # ``running_meta`` from the chat agent's record; its armed-control
@@ -767,15 +813,16 @@ def _arm_owner_stop_episode(
     grace_deadline = owner_stop_deadline_ts(intent, queue_grace_sec(q))
     remaining = max(0, int(grace_deadline - now)) if grace_deadline else 0
     def _write_control(_turn: Any = None) -> str:
+        from ouroboros.host_notice import phrase
+        text, said = phrase(
+            "finalization_grace", "The owner asked task {task_id} to summarize and stop. One final "
+            "answer is being produced now (≤{seconds}s); Stop now remains available and escalates the same stop "
+            "request immediately.", task_id=task_id, seconds=remaining)
         return request_finalization_grace(
             pathlib.Path(task_drive), task_id, REASON_OWNER_REQUESTED_FINALIZATION,
             chat_id=chat_id, stamp=int(_requested_ts(intent) or now),
-            control_msg_id=control_id, control_text=control_text,
-            toast_text=(
-                f"⏳ The owner asked task {task_id} to summarize and stop. One final "
-                f"answer is being produced now (≤{remaining}s); Stop now remains "
-                "available and escalates the same stop request immediately."
-            ),
+            control_msg_id=control_id, control_text=control_text, task=task, once=True,
+            toast=(f"⏳ {text}", said),
         )
 
     if task.get(_PRESENCE_TURN):
@@ -815,42 +862,29 @@ def _arm_owner_stop_episode(
     return True
 
 
-def graceful_summary_suppressed(q: Any, task_id: str) -> bool:
-    """Q4=A: suppress the cascade receipt after a SUCCESSFUL graceful stop.
+def graceful_completion_delivery(q: Any, task_id: str, intent: Dict[str, Any]) -> Optional[bool]:
+    """None owes the tree receipt; a completed Wrap up owes only its own answer (Q4=A).
 
-    True only when the root's open cascade intent carries the finalize policy
-    AND the root's durable result is COMPLETED — the owner already received the
-    model's own final answer through normal delivery, and the card state says
-    factual "Done" with the owner-stop marker in its details; a second summary
-    message would be the duplicate Q4 forbids. Every other outcome (expiry ->
-    cancelled, failed, replayed crash)
-    keeps the tree's ONE receipt. The suppression is recorded as a typed
-    forensic row so the crash-order evidence shows a conscious decision.
+    True means accounted, including parent handoff and quiet finishes. False leaves
+    the Stop open: a saved result alone does not prove that its send was registered.
     """
-    try:
-        from ouroboros.cancel_intents import (
-            STOP_POLICY_FINALIZE,
-            _validated_single_cancel_target,
-            active_intent,
-            stop_policy,
-        )
-        from ouroboros.task_results import STATUS_COMPLETED, load_task_result
+    from ouroboros.cancel_intents import STOP_POLICY_FINALIZE, _validated_single_cancel_target, stop_policy
+    from ouroboros.headless import terminal_task_files_ready
+    from ouroboros.task_results import STATUS_COMPLETED, load_task_result
+    from supervisor.cancel_publication import _register_owed_terminal_delivery
 
-        intent = active_intent(q.DRIVE_ROOT, task_id) or {}
-        if stop_policy(intent) != STOP_POLICY_FINALIZE:
-            return False
-        physical_task_id = _validated_single_cancel_target(q.DRIVE_ROOT, task_id)
-        status = str(
-            (load_task_result(q.DRIVE_ROOT, physical_task_id) or {}).get("status")
-            or ""
-        )
-        if status != STATUS_COMPLETED:
-            return False
+    if stop_policy(intent) != STOP_POLICY_FINALIZE:
+        return None
+    physical_task_id = _validated_single_cancel_target(q.DRIVE_ROOT, task_id)
+    stored = load_task_result(q.DRIVE_ROOT, physical_task_id, strict=True) or {}
+    if stored.get("status") != STATUS_COMPLETED:
+        return None
+    if not terminal_task_files_ready(q.DRIVE_ROOT, stored, stored):
+        return False  # file recovery still owes the body, not a quiet finish or a missing room
+    owed = _register_owed_terminal_delivery(q, stored, physical_task_id, stored, deliver=True)
+    if owed:
         _forensic(q, task_id, "owner_stop_summary_suppressed", intent)
-        return True
-    except Exception:
-        log.debug("graceful summary suppression check failed for %s", task_id, exc_info=True)
-        return False
+    return owed
 
 
 def _forensic(q: Any, task_id: str, event: str, intent: Dict[str, Any]) -> None:
@@ -924,4 +958,6 @@ def handle_finalize_now_entry(entry, owner_ctx, drive_root, task_id, controls) -
                 opened.timestamp()
                 + task_pacing.effective_finalization_reserve_sec(owner_ctx)
             )
+    if owner_ctx is not None:  # the accepted frame's own host source, "" for any other: no stamp can trail it
+        owner_ctx._host_stop_source = host_stop_source(text)
     controls["finalize_now"] = text

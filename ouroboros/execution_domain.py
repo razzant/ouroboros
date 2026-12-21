@@ -62,10 +62,13 @@ import tempfile
 import threading
 import uuid
 from dataclasses import dataclass, replace
-from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, Iterator, List, Optional, Tuple
 
 from ouroboros.platform_layer import IS_WINDOWS
 from ouroboros.workspace_executor_paths import ExecutorRef, map_host_path, normalize_executor_ref
+
+if TYPE_CHECKING:
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
 
 log = logging.getLogger(__name__)
 
@@ -184,9 +187,11 @@ def parse_execution(value: Any) -> ExecutionDomain:
                          "native sessions only through it")
     from ouroboros.workspace_executor_paths import _normalize_backend_path
 
-    work_roots = tuple(sorted({(posixpath.normpath(str(item["host_path"])), _normalize_backend_path(str(item["backend_path"])))
-                               for item in mappings}
-                              | {(str(mapping.host_path), mapping.backend_path) for mapping in executor.mappings}))
+    # Prefer the executor's stable order for equal canonical roots; keep the configured spellings too.
+    work_roots = tuple(dict.fromkeys(
+        [(str(mapping.host_path), mapping.backend_path) for mapping in executor.mappings]
+        + [(posixpath.normpath(item["host_path"]), _normalize_backend_path(item["backend_path"])) for item in mappings]
+    ))
     return ExecutionDomain(executor, descriptor, tuple(containers), state_root, staging_root, work_roots)
 
 
@@ -261,6 +266,22 @@ def same_engine(gateway: Any, record: Any) -> bool:
             and (not ref.get("store") or held.get("store") == ref.get("store")))
 
 
+def run_store_matches(gateway: Any, run: Any) -> bool:
+    """Check a bound run's admitting store against this gateway's existing handshake; no read or fallback."""
+    store = getattr(run, "daemon_store_id", "")
+    return bool(store and store == getattr(gateway, "store_identity", "") and same_engine(gateway, run))
+
+
+def run_store_refusal(gateway: Any, run: Any) -> Optional[ClaudexorUnavailable]:
+    """A recovered start's named store (and a review panel's) governs reads, even without Resume state."""
+    review = getattr(run, "review_owned", False)
+    if (getattr(run, "daemon_store_id", "") and (review or getattr(run, "window_started_at", None) is not None)
+            and not run_store_matches(gateway, run)):
+        return _unavailable("review_run_store_mismatch" if review else "run_store_mismatch",
+                            "This engine does not prove it serves the run's recorded store.")
+    return None
+
+
 def engine_key(record: Any) -> Optional[Tuple[str, str]]:
     """A bound engine's identity as ``record`` names it (a work engine's descriptor, or a remote engine's connection
     WITH its recorded SSH address, engine home and SSH principal (``remote_ssh``), and its store; a peer's place and
@@ -315,10 +336,23 @@ def engine_groups(*collections: Iterable[Any]) -> List[Tuple[dict, List[List[Any
 
 # --- gateways ------------------------------------------------------------------------------------------
 
-def _unavailable(code: str, message: str) -> Exception:
+def _unavailable(code: str, message: str) -> ClaudexorUnavailable:
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
 
     return ClaudexorUnavailable(code, message)
+
+
+def bound_store_refusal(code: str, message: str, observed_ref: dict) -> ClaudexorUnavailable:
+    """Store-only refusal at the observed route, not a failed SSH principal or a changed policy."""
+    exc = _unavailable(code, message)
+    key = engine_key(observed_ref)
+    exc.store_refusal_route = key[0] if key else None
+    return exc
+
+
+def _paths_admitted(request: Dict[str, Any]) -> None:
+    if refusal := request_paths_refusal(request):
+        raise _unavailable("work_path_unmapped", refusal)
 
 
 @functools.lru_cache(maxsize=1)
@@ -341,9 +375,10 @@ def _work_gateway_class():
             return detail
 
         def start_run(self, request: Dict[str, Any], *, idempotency_key: str = "") -> Dict[str, Any]:
-            refusal = request_paths_refusal(request)
-            if refusal:
-                raise _unavailable("work_path_unmapped", refusal)
+            from ouroboros.delegate_engine_claims import before_create
+
+            _paths_admitted(request)
+            before_create(idempotency_key, functools.partial(_paths_admitted, request))  # again at a claimed create
             return super().start_run(request, idempotency_key=idempotency_key)
 
     return WorkEngineGateway
@@ -366,22 +401,26 @@ def work_gateway(ref: dict, *, timeout_sec: Optional[float] = None) -> Any:
     try:
         gateway.handshake(**({"timeout_sec": timeout_sec} if timeout_sec is not None else {}))
         store = str(gateway.store_identity or "")
+        observed = {"kind": WORK_ENGINE, "descriptor": domain.engine_descriptor, "store": store}
         if not store:
-            raise _unavailable("work_engine_identity_unproven", "The work engine did not prove its store identity, so "
-                               "its answers could not be told apart from another engine's; nothing was done.")
+            raise bound_store_refusal("work_engine_identity_unproven", "The work engine did not prove its store "
+                                      "identity, so its answers could not be told apart from another engine's; "
+                                      "nothing was done.", observed)
         if ref.get("store") and ref["store"] != store:
-            raise _unavailable("work_engine_store_changed", "The work engine now serves another store than the one "
-                               "this work was recorded in; its answers speak only for that store, so nothing was done.")
-        gateway.engine_ref = {"kind": WORK_ENGINE, "descriptor": domain.engine_descriptor, "store": store}
+            raise bound_store_refusal("work_engine_store_changed", "The work engine now serves another store than "
+                                      "the one this work was recorded in; its answers speak only for that store, "
+                                      "so nothing was done.", observed)
+        gateway.engine_ref = observed
     except BaseException:
         gateway.close()
         raise
     return gateway
 
 
-def native_gateway(engine: str = "", **owned_kwargs: Any) -> Any:
+def native_gateway(engine: str = "", *, start_owned: bool = True, **owned_kwargs: Any) -> Any:
     """The engine a NEW native run and its route checks use: a route's named remote engine, else the domain's work
-    engine, else the owned engine."""
+    engine, else the owned engine. A local inventory read can set ``start_owned=False`` to attach without starting
+    the owned engine. A configured work engine is always attach-only and never falls back to the owned one."""
     domain = current()
     if engine:
         if domain is not None:
@@ -393,14 +432,15 @@ def native_gateway(engine: str = "", **owned_kwargs: Any) -> Any:
     if domain is None:
         from ouroboros import claudexor_daemon
 
-        return claudexor_daemon.ensure_owned_gateway(**owned_kwargs)
+        open_owned = claudexor_daemon.ensure_owned_gateway if start_owned else claudexor_daemon.read_owned_gateway
+        return open_owned(**owned_kwargs)
     if not domain.engine_descriptor:
         raise _unavailable("work_engine_unconfigured", "This deployment's execution domain names no work engine, "
                            "and native sessions never run on the service; nothing was started.")
     return work_gateway({"kind": WORK_ENGINE, "descriptor": domain.engine_descriptor})
 
 
-def bound_gateway(ref: Any, *, timeout_sec: Optional[float] = None, attach: bool = True) -> Any:
+def bound_gateway(ref: Any, *, timeout_sec: Optional[float] = None, attach: bool | Callable[[], bool] = True) -> Any:
     """The one resolver of a recorded engine kind: ``work`` -> its work engine (``work_gateway``), ``remote`` -> the
     named computer's engine over SSH (``remote_engines.bound_gateway``), ``peer`` -> the linked Ouroboros's server
     (``gateways.peer.peer_gateway``), ``None`` for the owned engine, which each caller's own ``default()`` answers.
@@ -439,6 +479,8 @@ def run_gateway(record: Any, default: Callable[[], Any], *, timeout_sec: Optiona
 def engine_factory(ref: dict, default: Callable[[], Any], *, attach: bool | Callable[[], bool] = True) -> Callable[[], Any]:
     if not is_bound_ref(ref):
         return default
+    if is_remote_ref(ref) and callable(attach):
+        return lambda: bound_gateway(ref, attach=attach)  # do not freeze admission before the SSH attach lock
     return lambda: (bound_gateway(ref) if (attach() if callable(attach) else attach)
                     else bound_gateway(ref, attach=False))
 
@@ -550,6 +592,10 @@ def start_engine(drive: Any, retry_token: str = "", continuation_token: str = ""
         from ouroboros import claudexor_daemon
 
         gateway = run_gateway(record, claudexor_daemon.ensure_owned_gateway)  # a continued run's owed stop first
+        # An addressed answer can use retained questions. Its thread still belongs to the recovered plan's store.
+        if not retry_token and getattr(record, "mode", None) == "plan" and (refusal := run_store_refusal(gateway, record)):
+            gateway.close()
+            raise refusal
     else:
         engine = str(getattr(route, "engine", "") or "")
         gateway = native_gateway(engine=engine) if engine else native_gateway()

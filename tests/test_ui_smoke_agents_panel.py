@@ -371,8 +371,39 @@ def test_ui_smoke_agents_remove_asks_first_and_hands_the_caret_on(direct_server_
             level = _open_agents(page, direct_server_with_data["url"])
 
             def remove(agent_id, name):
+                # The cached roster is editable while the page's own read is in flight.
+                # Let that answer land between focus and Enter on the second agent.
+                if agent_id == "api_scout":
+                    waiting = []
+
+                    def hold_read(route):
+                        waiting.append(route)
+                        page.evaluate("window.agentReadHeld = true")
+
+                    page.route("**/api/settings", hold_read, times=1)
                 editor = open_entry(page, agent_id)
-                editor.locator("[data-editor-remove]").focus()
+                if agent_id == "claude_builder":
+                    # Discard vanishes after the read. The adjacent Save takes its place in the tab order.
+                    description = editor.locator('[data-subagent-field="recommended_use"]')
+                    original = description.input_value()
+                    description.fill("Unsaved change")
+                    discard = editor.locator("[data-editor-discard]")
+                    discard.focus()
+                    page.keyboard.press("Enter")
+                    expect(description).to_have_value(original)
+                    expect(discard).to_be_hidden()
+                    expect(editor.locator("[data-editor-save]")).to_be_focused()
+                button = editor.locator("[data-editor-remove]")
+                button.focus()
+                if agent_id == "api_scout":
+                    page.wait_for_function("() => window.agentReadHeld === true")
+                    expect(button).to_be_focused()
+                    page.evaluate("""() => document.addEventListener("settings-document:applied", () => {
+                        requestAnimationFrame(() => { window.agentReadApplied = true; });
+                    }, { once: true })""")
+                    waiting.pop().continue_()
+                    page.wait_for_function("() => window.agentReadApplied === true")
+                    expect(button).to_be_focused()
                 page.keyboard.press("Enter")
                 dialog = page.locator(".confirm-dialog")
                 dialog.wait_for(state="visible", timeout=10_000)
@@ -393,6 +424,124 @@ def test_ui_smoke_agents_remove_asks_first_and_hands_the_caret_on(direct_server_
             expect(level.locator("[data-subagent-add]:focus")).to_have_count(1, timeout=15_000)
             assert json.loads(json.loads(settings_path.read_text(encoding="utf-8"))["OUROBOROS_SUBAGENTS"])["items"] == []
             capture(page, f"agents-remove-focus-{engine}")
+        finally:
+            browser.close()
+
+
+@pytest.mark.ui_browser
+@pytest.mark.parametrize("engine", ["chromium", "webkit"])
+def test_ui_smoke_agents_page_drawn_anew_keeps_the_caret_on_the_action_it_held(direct_server_with_data, engine):
+    """#4998: each entry opens from the cached roster and rereads it. A change from another client lands while the
+    caret is on Remove (then on Duplicate). After the redraw, Enter without refocusing presses that same action:
+    Remove asks first, Cancel returns to Remove, and only confirming writes and hands the caret to the remaining
+    agent. Duplicate opens an unsaved copy of the updated entry."""
+    pytest.importorskip("playwright.sync_api", reason="Playwright is not installed")
+    from playwright.sync_api import expect, sync_playwright
+
+    key = "OUROBOROS_SUBAGENTS"
+    url = direct_server_with_data["url"]
+    settings_url, write_url = f"{url}/api/settings", f"{url}/api/owner/safety-model"
+    settings_path = direct_server_with_data["data_dir"] / "settings.json"
+    saved = json.loads(settings_path.read_text(encoding="utf-8"))
+    roster = json.loads(json.dumps(_AGENTS_PANEL_ROSTER))
+    roster["items"][0]["review_eligible"] = True  # a reviewer stays: the pool is not the subject
+    saved[key] = json.dumps(roster)
+    settings_path.write_text(json.dumps(saved), encoding="utf-8")
+    direct_server_with_data["restart_server"]()
+
+    with sync_playwright() as pw:
+        browser = getattr(pw, engine).launch()
+        try:
+            page = browser.new_page(viewport={"width": 1280, "height": 900})
+            posts = []
+            writes = (settings_url, write_url)
+            page.on("request", lambda request: posts.append(request.url)
+                    if request.method == "POST" and request.url in writes else None)
+
+            held = None
+
+            def hold_read(route):
+                if held is None or route.request.method != "GET":
+                    route.fallback()
+                    return
+                held.append(route)
+                page.evaluate("window.agentReadHeld = true")
+
+            def read_roster(document):
+                stored = document[key]
+                return json.loads(stored) if isinstance(stored, str) else stored
+
+            def drawn_anew(agent_id, action, edited_use):
+                nonlocal held
+                # Arm before opening: the editor's mount and the shell's shown share one in-flight read.
+                page.evaluate("window.agentReadHeld = false")
+                held = []
+                editor = open_entry(page, agent_id)
+                page.wait_for_function("window.agentReadHeld === true", timeout=15_000)
+                description = editor.locator('[data-subagent-field="recommended_use"]')
+                control = editor.locator(action)
+                control.focus()
+                expect(control).to_be_focused()
+                control.evaluate("button => { window.agentControl = button; }")
+
+                # The independent HTTP client changes the synthetic server's actual roster. The held browser
+                # read gets the new value and its matching revision; only page writes count below.
+                before = page.request.get(settings_url, timeout=15_000)
+                assert before.ok, before.status
+                document = before.json()
+                items = read_roster(document)
+                entry = next(item for item in items["items"] if item["subagent_id"] == agent_id)
+                expect(description).to_have_value(entry["recommended_use"])
+                entry["recommended_use"] = edited_use
+                updated = page.request.post(write_url, data={
+                    "settings": {key: items}, "if_unchanged": {key: document["_meta"]["tokens"][key]},
+                }, timeout=15_000)
+                assert updated.ok and updated.json().get("ok") is True, updated.text()
+
+                # Removing the last interceptor already releases its in-flight routes. Keep it
+                # installed and let new requests pass while continuing the ones this test held.
+                pending, held = held, None
+                with page.expect_response(lambda response: any(response.request is route.request for route in pending),
+                                          timeout=15_000) as read:
+                    for route in pending:
+                        route.continue_()
+                assert read.value.ok, read.value.status
+                fresh = read.value.json()
+                assert fresh["_meta"]["tokens"][key] != document["_meta"]["tokens"][key]
+                entry = next(item for item in read_roster(fresh)["items"] if item["subagent_id"] == agent_id)
+                assert entry["recommended_use"] == edited_use
+                expect(description).to_have_value(edited_use, timeout=15_000)
+                assert page.evaluate("!window.agentControl.isConnected"), "The edited roster must redraw the control"
+                expect(control).to_be_focused()
+                return control
+
+            level = _open_agents(page, url)
+            page.route(settings_url, hold_read)
+            remove = drawn_anew("api_scout", "[data-editor-remove]", "Scouting notes edited elsewhere.")
+            page.keyboard.press("Enter")
+            dialog = page.locator(".confirm-dialog")
+            dialog.wait_for(state="visible", timeout=10_000)
+            assert "Remove gpt-5.6-luna/high?" in dialog.inner_text() and not posts, "Enter pressed Remove, never Save"
+            page.keyboard.press("Escape")
+            expect(dialog).to_have_count(0)
+            expect(remove).to_be_focused()
+            assert not posts, "Cancel must leave the same editor with no settings write"
+            page.keyboard.press("Enter")
+            expect(dialog).to_contain_text("Remove gpt-5.6-luna/high?")
+            with page.expect_response(lambda response: response.url == write_url and response.request.method == "POST",
+                                      timeout=15_000) as removed:
+                dialog.locator("[data-confirm-ok]").click()
+            assert removed.value.ok and removed.value.json().get("ok") is True, removed.value.text()
+            level.wait_for(state="visible", timeout=15_000)
+            expect(level.locator('[data-entry-id="api_scout"]')).to_have_count(0, timeout=15_000)
+            page.wait_for_function("() => document.activeElement?.closest('[data-entry-id]')?.dataset.entryId === 'codex_reviewer'")
+
+            edited_use = "Review notes edited elsewhere."
+            drawn_anew("codex_reviewer", ".settings-foot [data-subagent-duplicate]", edited_use)
+            page.keyboard.press("Enter")
+            copy = settings_page(page, "agents/new").locator('[data-subagent-field="recommended_use"]')
+            expect(copy).to_have_value(edited_use, timeout=10_000)
+            assert posts == [write_url], "Only confirming Remove may write; Duplicate must not Save"
         finally:
             browser.close()
 

@@ -1,14 +1,23 @@
 // Chat timeline ordering, keyed item reconciliation and reading anchors.
 // These helpers own no history source, navigation or task authority.
-import { adoptsCardRowAddress, timelineReadFields } from './chat_history_replay.js';
-import { foldWaitRow } from './task_checkpoints.js';
-import { measure } from './layout_batch.js';
-import { appendDelegatedItem, reconcileDelegatedItems } from './delegated_activity.js';
+import { adoptsCardRowAddress, blocksLiveCardRowReplacement, findTimelineSource, matchesTimelineStoredRow, rememberPendingCardEdit, rowAddressStem,
+    timelineReadFields } from './chat_history_replay.js';
+import { foldWaitRow, syncWaitFace, waitFoldLine } from './task_checkpoints.js';
+import { noticeCardWords, taskPresentation } from './log_events.js';
+import { noticeWords } from './host_notice_text.js';
+import { syncHistoryRetentionItem } from './history_retention.js';
+import { keepPlace, measure, scrollPlace, timelineContentPoint } from './layout_batch.js';
+import { appendDelegatedItem, heldDelegatedRuns, reconcileDelegatedItems } from './delegated_activity.js';
 import { isStoreMigrating } from './api_client.js';
 import { tr, tx } from './i18n.js';
-import { replaceScrollFade, restoreFocusWithoutReveal } from './scroll_fade.js';
-import { compareTimelineOrder } from './chat_timeline_order.js';
+import { replaceScrollFade } from './scroll_fade.js';
+import { noticesBelow } from './toast.js';
+import { bindInteractionRelease, heldWithin, keepSelection, rebaseSelectionText, restoreSelection } from './selection_lifecycle.js';
+import { timelineSlot } from './chat_timeline_order.js';
+import { escapeHtmlAttr, escapeHtmlText } from './utils.js';
 import { insertWithReviewReadingPlace } from './review_dom_patch.js';
+import { anchorTaskId, contentTaskOf, historyNodeInRoom, timelineItemForAnchor } from './chat_history_reveal.js';
+export { keepSelection, restoreSelection };
 
 // A feed holding only chrome has no conversation: the history control, the typing
 // indicator, Main's empty-state greeting and an ephemeral notice (Restart
@@ -58,6 +67,18 @@ export function createHistoryControls(messagesDiv, {
     // The room's other notices (the archive's restore, Main's Panic list) keep the same rules: `owed`, `announce`, `hide`.
     const extra = [archive, ...others].filter(Boolean);
     const hideNotice = () => { for (const ep of Object.values(episodes)) { ep.notice?.dispose?.(); ep.notice = null; } extra.forEach(x => x.hide?.()); };
+    // Protect the action and warnings, not the row's empty space or the passive Beginning marker.
+    const guards = new Map();
+    function guardEdge(explanation, gap) {
+        // The archive can add its own button beside Retry.
+        const parts = [...root.children].filter(part => part.localName === 'button'
+            || (part === note && explanation) || (part === gapNote && gap));
+        for (const part of parts) if (!guards.has(part)) guards.set(part, noticesBelow(part, { flow: true }));
+        for (const [part, release] of guards) if (!parts.includes(part)) {
+            guards.delete(part);
+            release();
+        }
+    }
     const settle = (ep, open) => { if (!open) { ep.notice?.dispose?.(); ep.told = false; ep.notice = null; } ep.open = open; };
     function showNotice() {
         const owed = Object.entries(episodes).filter(([, ep]) => ep.open && !ep.told);
@@ -69,7 +90,7 @@ export function createHistoryControls(messagesDiv, {
         olderButton: button,
         showNotice,
         hideNotice,
-        destroy() { hideNotice(); archive?.dispose(); },
+        destroy() { hideNotice(); guards.forEach(release => release()); guards.clear(); archive?.dispose(); },
         // Only an EMPTY feed (or a failure already on screen) gets the loading state: an ordinary refresh never puts
         // chrome over a painted transcript; a migrating store read again is still `waiting` for its publication.
         beginRecent() {
@@ -86,31 +107,31 @@ export function createHistoryControls(messagesDiv, {
             const archiveNote = archive?.refusalNote(retry);
             const error = archiveNote ? retry : recent?.error || snapshot.error;
             const migrating = isStoreMigrating(error);
-            const hydrating = Boolean(recent?.loading);
-            const loading = hydrating || Boolean(snapshot.loading);
-            const changedView = error?.body?.reason_code === 'history_view_changed';
+            const hydrating = Boolean(recent?.loading), loading = hydrating || Boolean(snapshot.loading);
+            const reanchors = Boolean(error) && error === snapshot.error && snapshot.reanchors;  // a re-anchoring read's own failure too
+            const changedView = reanchors || error?.body?.reason_code === 'history_view_changed';  // told at its edge alone, beside its Retry
             const incomplete = coverage.gaps === true;
             const emptyLoading = hydrating && feedIsEmpty(messagesDiv);
             const gapText = incomplete ? tr('history.gap', GAP_NOTE) : '';
             // The state at the edge: an upgrading store or the archive's refusal (the gap beside them), else the gap or
             // the beginning; an empty feed still loading says only its loading state.
-            const edgeState = emptyLoading ? '' : gapText || (!error && !hydrating && coverage.complete ? 'Beginning of saved history' : '');
-            const stateText = migrating ? 'Saved history is being upgraded…' : archiveNote || edgeState;
+            const edgeState = emptyLoading ? '' : gapText || (!error && !hydrating && !snapshot.canOlder && coverage.complete ? tx('Beginning of saved history') : '');
+            const stateText = migrating ? tx('Saved history is being upgraded…') : archiveNote || edgeState;
             const failed = Boolean(error) && !migrating && !archiveNote;
-            if (failed || !loading) settle(episodes.failed, failed);  // an upgrade or the archive's refusal ends it too
+            if (failed || !loading) settle(episodes.failed, failed && !changedView);  // an upgrade or the archive's refusal ends it too
             settle(episodes.approximate, Boolean(approximate));
             showNotice();
             // The edge keeps the event's explanation while it is true, beside its Retry.
             const edgeText = (failed ? [tx(FAILED_NOTICE), approximate && tx(APPROXIMATE_NOTICE)]  // translated where made,
                 : [approximate && tx(APPROXIMATE_NOTICE), stateText]).filter(Boolean).join(' ');  // as the notice's words are
-            const separateGap = Boolean(gapText) && !emptyLoading && !edgeText.includes(gapText);
+            const separateGap = Boolean(gapText) && !emptyLoading && !edgeText.includes(gapText) && !(failed && changedView);
             // A grown room's exhausted chain offers the way on (it rebases to the present); a chain a navigation
             // began ends at its older end: ↓ is the way to the present.
             const buttonHidden = migrating || (!retry && !snapshot.canOlder
                 && !(coverage.horizonGap && !snapshot.away) && !hydrating);
             const fields = [
-                [button, { textContent: hydrating ? 'Loading saved history…' : loading ? 'Loading…'
-                    : changedView ? 'Refresh history' : retry ? 'Retry loading messages' : 'Load more history',
+                [button, { textContent: tx(hydrating ? 'Loading saved history…' : loading ? 'Loading…'
+                    : changedView && !reanchors ? 'Refresh history' : retry ? 'Retry loading messages' : 'Load more history'),
                     disabled: loading, hidden: buttonHidden }],
                 [note, { textContent: edgeText, hidden: !edgeText }],
                 [gapNote, { textContent: separateGap ? gapText : '', hidden: !separateGap }],
@@ -122,6 +143,7 @@ export function createHistoryControls(messagesDiv, {
             }
             if (hydrating) root.setAttribute('aria-busy', 'true'); else root.removeAttribute('aria-busy');
             if ((snapshot.initialized || error || hydrating) && !root.isConnected) messagesDiv.prepend(root);
+            if (root.isConnected) guardEdge(edgeText && (failed || approximate || migrating || archiveNote || incomplete), separateGap);
             root.classList.toggle('has-gaps', !migrating && (incomplete || Boolean(error)));
             // For ↓, each read of the present by its own error, whichever note heads the edge: `failed`, one it retries where
             // the reader is (the room's newest, or the pager's `latest`); else `waiting`, one the migrating store refused.
@@ -221,74 +243,9 @@ export function createHistoryResyncScheduler({
  * Equal timestamps use saved position, then arrival order; timestamp-free nodes append.
  * (Moved from chat.js — that module sits at its byte ceiling.)
  */
-// A focused text control keeps its own caret; Chromium mirrors it into the
-// document Selection, so clearing and rebuilding document ranges around a
-// timeline move collapses that caret (a typed wait-picker draft lost its
-// selection on every reconnect). While such a control is focused, the document
-// ranges are that mirror: leave them alone and restore the control's caret.
-function textControlCaret(active) {
-    const tag = String(active?.tagName || active?.nodeName || '').toUpperCase();
-    if (tag !== 'INPUT' && tag !== 'TEXTAREA') return null;
-    try {
-        const { selectionStart, selectionEnd, selectionDirection } = active;
-        if (selectionStart == null || selectionEnd == null) return null;
-        return { selectionStart, selectionEnd, selectionDirection: selectionDirection || 'none' };
-    } catch {
-        return null; // input types without a caret (number, email, ...) throw on read
-    }
-}
-
-function restoreTextControlCaret(active, caret) {
-    if (!caret || typeof active?.setSelectionRange !== 'function') return;
-    try {
-        active.setSelectionRange(caret.selectionStart, caret.selectionEnd, caret.selectionDirection);
-    } catch {
-        // The control changed type or lost its value between capture and restore.
-    }
-}
-
-/** The focus, caret and selection a move of mounted nodes would lose, kept to give back after it. Reading the
- * selection lays the page out in Chromium: a write that moves nothing keeps nothing. */
-export function keepSelection(doc) {
-    const active = doc?.activeElement;
-    const caret = textControlCaret(active);
-    const selection = caret ? null : doc?.getSelection?.();
-    const ranges = Array.from({ length: selection?.rangeCount || 0 }, (_, index) => {
-        const range = selection.getRangeAt(index);
-        return [range.startContainer, range.startOffset, range.endContainer, range.endOffset];
-    });
-    const endpoints = ranges.length === 1 && selection.anchorNode && selection.focusNode
-        ? [selection.anchorNode, selection.anchorOffset, selection.focusNode, selection.focusOffset] : null;
-    return { active, caret, selection, ranges, endpoints };
-}
-
-const intactRange = ([start, , end]) => start.isConnected && end.isConnected;
-function restoreSelection(doc, scope, { active, caret, selection, ranges, endpoints }, partial = false) {
-    if (active && scope.contains?.(active) && doc.activeElement !== active) restoreFocusWithoutReveal(active);
-    if (caret) restoreTextControlCaret(active, caret);
-    const connected = partial ? ranges.filter(intactRange) : ranges.every(intactRange) ? ranges : [];
-    if (!connected.length) return;
-    if (endpoints && typeof selection.setBaseAndExtent === 'function') return selection.setBaseAndExtent(...endpoints);
-    selection.removeAllRanges();
-    for (const [start, from, end, to] of connected) {
-        const range = doc.createRange();
-        range.setStart(start, from); range.setEnd(end, to); selection.addRange(range);
-    }
-}
-
-export function insertTimelineNode(messages, node, typing = null, kept = null) {
-    let before = null;
-    if (node?.dataset?.ts) {
-        const children = messages?.children || [];
-        for (let index = 0; index < children.length; index += 1) {
-            const child = children[index];
-            if (child === node || child === typing) continue;
-            if (compareTimelineOrder(child.dataset, node.dataset) > 0) {
-                before = child;
-                break;
-            }
-        }
-    }
+export function insertTimelineNode(messages, node, typing = null, kept = null, predecessor = null) {
+    const before = timelineSlot(messages, node, typing, predecessor);
+    if (before === undefined) return { before: node.nextElementSibling };
     const target = before || (typing?.parentNode === messages ? typing : null);
     if (node.parentNode === messages && node.nextElementSibling === target) return { before };
     const doc = messages.ownerDocument;
@@ -298,6 +255,16 @@ export function insertTimelineNode(messages, node, typing = null, kept = null) {
     insertWithReviewReadingPlace(messages, node, target);
     if (saved) restoreSelection(doc, node, saved);
     return { before };
+}
+
+// The actions of this card live in its own foot, or directly by its timeline on a shell without a foot.
+export function ownFootEnd(record) {
+    const { footEl: foot, footEndEl: end, root } = record || {};
+    return foot && end && foot.parentElement === root && end.parentElement === foot ? end : null;
+}
+export function ownLiveActionsEl(record) {
+    const holder = ownFootEnd(record) || record?.root;
+    return [...(holder?.children || [])].find(node => node.classList?.contains('chat-live-actions')) || null;
 }
 
 // Small, bounded projection used to decide whether an existing live-card
@@ -310,12 +277,12 @@ export function captureLiveCardProjection(record) {
         root.parentNode, root.previousElementSibling, root.className,
         root.dataset?.finished, root.dataset?.expanded, root.dataset?.subagentRole,
         record.phaseEl?.hidden, record.phaseEl?.className, record.phaseEl?.textContent,
-        record.titleEl?.textContent, record.activityEl?.textContent,
+        record.titleEl?.textContent, record.activityEl?.textContent, record.modelEl?.hidden, record.modelEl?.innerHTML,
         record.metaEl?.innerHTML, record.countEl?.hidden, record.countEl?.textContent,
         record.summaryButtonEl?.querySelector?.('[data-live-when]')?.textContent,
         record.phaseEl?.dataset?.chipTone, record.toggleEl?.textContent,
         record.disclosureEl?.getAttribute?.('aria-expanded'),
-        root.querySelector?.('.chat-live-actions')?.innerHTML || '',
+        ownLiveActionsEl(record)?.innerHTML || '',
     ];
 }
 
@@ -339,41 +306,75 @@ export function syncLiveCardToggle(record) {
     }
 }
 
-// Incremental timeline DOM writes share the Chat viewport boundary but own no
-// scroll state. Keeping them here also keeps the byte-capped instance factory
-// focused on event projection rather than HTML replacement mechanics.
-function timelineItemForAnchor(record, anchor) {
-    if (!anchor?.lineKey) return null;
-    const owner = anchor.cardChain?.[0]?.taskId;
-    if (owner && record.groupId && owner !== record.groupId) return null;
-    // Mounted keys preserve focus/selection in one session; the row or evolving
-    // lifecycle identity survives a fresh card built from saved history.
-    if (anchor.lineHistoryId) return record.items.find(item => item.historyId === anchor.lineHistoryId) || null;
-    if (anchor.lineLifecycleKey) return record.items.find(item => item.dedupeKey === anchor.lineLifecycleKey) || null;
-    return record.items.find(item => item.lineKey === anchor.lineKey) || null;
+/** The collapsed outcome line has its own current authority; a timeline row may be older or not mounted. */
+export function syncOutcomeActivity(record, summary, preview, showUntitledCause) {
+    if (preview) {
+        record.collapsedActivity = preview;
+        record.collapsedActivityLead = summary.activityLead || '';  // a child's "Report to parent"
+        record.causeHeld = !record.isSubagent;
+        record.showUntitledCause = showUntitledCause;
+        const projection = summary.hostProjection;
+        record.terminalActivity = record.causeHeld && projection?.terminalReason ? { projection, preview } : null;
+    } else if (summary.currentOutcome && record.causeHeld) {
+        record.collapsedActivity = record.lastHumanHeadlineSource?.preview || '';
+        record.causeHeld = false;
+        record.terminalActivity = null;
+    }
 }
 
-/** A card timeline's scroll before a write: whether it rests at its end, where it is, its newest line. A timeline shows
- * only while its card is expanded or its episode open (style.css `.chat-live-timeline`); hidden, it shows no scroll, focus
- * or selection to keep (null: a selection left inside it is not restored), and reading its box would lay out a row
- * that sleeps (chat_row_sleep.js) on its own. */
+export function resayTerminalActivity(record, bound) {
+    const cause = record.terminalActivity;
+    if (!cause || !record.causeHeld || record.collapsedActivity !== cause.preview) return false;
+    const preview = bound(noticeCardWords(cause.projection).activityPreview);
+    if (preview === cause.preview) return false;
+    record.collapsedActivity = cause.preview = preview;
+    return true;
+}
+
+// Reproject source facts, then paint one keyed pass (including Files and evidence rendered from their source on demand).
+export function resayLiveCard(record, repaint, toolEvidenceView) {
+    syncLiveCardToggle(record);
+    syncWaitFace(record);
+    for (const item of record.items) {
+        if (item.hostProjection) {
+            Object.assign(item, noticeCardWords(item.hostProjection));
+            // Repaint this row's accepted outcome, which can differ from the card's current phase.
+            const { terminalQuiet } = item.hostProjection;
+            if (typeof terminalQuiet === 'boolean') item.headline = item.fullHeadline = taskPresentation(item.phase, terminalQuiet).headline;
+        } else if (toolEvidenceView && record.toolFold && item.dedupeKey === toolFoldKey(record)) {
+            const { headline, fullBody } = toolEvidenceView(record.toolFold);
+            Object.assign(item, { headline, fullHeadline: headline, fullBody });
+        } else if (item.waitKind) item.headline = item.fullHeadline = waitFoldLine(item.waitKind, record.waitFolds[item.waitKind]);
+        else if (item.retentionFact) syncHistoryRetentionItem(record, { history_retention: item.retentionFact, ts: item.sourceTs });
+    }
+    return repaint(record);
+}
+
+/** A card timeline's scroll before a write (layout_batch.js `scrollPlace`): whether it rests at its end, where it is, its
+ * newest line and the line it shows. A timeline shows only while its card is expanded or its episode open (style.css
+ * `.chat-live-timeline`); hidden, it shows no scroll, focus or selection to keep (null: a selection left inside it is not
+ * restored), and reading its box would lay out a row that sleeps (chat_row_sleep.js) on its own. */
 export function timelineScroll(record) {
     const el = record.timelineEl;
     if (record.root?.dataset?.expanded !== '1' && !el.parentElement?.open) return null;
-    return { pinned: el.scrollHeight - el.scrollTop - el.clientHeight <= 24, top: el.scrollTop, newest: el.lastElementChild };
+    return scrollPlace(el);
 }
 
-export function createLiveCardTimelineRenderer({ withStableViewport, buildTimelineItemHtml, isReplayActive = () => false }) {
-    // Remember generated markup, not the enhanced DOM: a timestamp update must
-    // not undo markdown controls or replace a body the reader has selected.
-    const rendered = new WeakMap();
+// Remember generated markup, not the enhanced DOM: a timestamp or label update must not disturb the reader's nodes.
+function createCardNodePatcher() {
+    const rendered = new WeakMap(), defaultOpen = new WeakSet();
     const markup = (node) => node.outerHTML ?? node.nodeValue;
+    const rememberOpen = (node, source) => {
+        if (source.hasAttribute('open')) defaultOpen.add(node);
+        else defaultOpen.delete(node);
+    };
     const remember = (node) => {
         rendered.set(node, markup(node));
+        if (node.nodeName === 'DETAILS') rememberOpen(node, node);
         for (const child of Array.from(node.childNodes || [])) remember(child);
         return node;
     };
-    const patchNode = (current, next) => {
+    const patchNode = (current, next, selection) => {
         const source = markup(next);
         if (rendered.get(current) === source) return false;
         if (markup(current) === source) {
@@ -385,83 +386,189 @@ export function createLiveCardTimelineRenderer({ withStableViewport, buildTimeli
             return true;
         }
         if (current.nodeType !== 1) {
+            if (selection && current.nodeType === 3) rebaseSelectionText(current, next.nodeValue, ...selection);
             current.nodeValue = next.nodeValue;
         } else {
             const keptOutput = current.matches?.('.chat-live-line-body-full') && next.matches?.('.chat-live-line-body-full');
+            const disclosure = current.nodeName === 'DETAILS';
+            // Preserve the reader's open state until the generated default changes (e.g. an older page adds speech).
+            if (disclosure && defaultOpen.has(current) !== next.hasAttribute('open')) {
+                current.toggleAttribute('open', next.hasAttribute('open'));
+                rememberOpen(current, next);
+            }
             for (const attr of Array.from(current.attributes)) {
                 if (!next.hasAttribute(attr.name) && !attr.name.startsWith('data-scroll-')
+                    && !['data-row-menu-open', 'data-row-held', 'data-row-press', 'data-row-swipe'].includes(attr.name)
+                    && !(attr.name === 'tabindex' && attr.value === '-1' && current.hasAttribute('data-row-menu-open'))
+                    && !(attr.name === 'open' && disclosure)
                     && !(keptOutput && ['tabindex', 'role', 'aria-label'].includes(attr.name))) current.removeAttribute(attr.name);
             }
             for (const attr of Array.from(next.attributes)) {
+                if (attr.name === 'open' && disclosure) continue;
                 if (current.getAttribute(attr.name) !== attr.value) current.setAttribute(attr.name, attr.value);
             }
-            const children = Array.from(next.childNodes);
-            children.forEach((child, index) => {
-                const own = current.childNodes[index];
-                if (own) patchNode(own, child);
-                else current.appendChild(remember(child));
-            });
-            while (current.childNodes.length > children.length) current.lastChild.remove();
+            patchChildren(current, next, selection);
         }
         rendered.set(current, source);
         return true;
     };
+    const patchChildren = (current, next, selection) => {
+        const children = Array.from(next.childNodes);
+        children.forEach((child, index) => {
+            const own = current.childNodes[index];
+            if (own) patchNode(own, child, selection);
+            else current.appendChild(remember(child));
+        });
+        while (current.childNodes.length > children.length) current.lastChild.remove();
+    };
+    return { remember, patchNode, patchChildren };
+}
+
+const cardFacts = createCardNodePatcher(), factMarkup = new WeakMap();
+
+/** Before save the line is its own menu target but has no row address. Confirmation changes only its source facts. */
+export function timelineReplyAttrs(item, expandable, words) {
+    if (!item.replyAddress && !item.pendingRow) return '';
+    // A child line's title can be its role, and its body can include diagnostic details. Quote the source's phrase.
+    const preview = (item.replyRole === 'system' && noticeWords(item.hostProjection?.row)?.phrase || item.replyWords || words);
+    return [
+        `data-work-reply-row="${escapeHtmlAttr(item.replyRole || 'system')}"`,
+        expandable ? '' : 'tabindex="0"',
+        item.replyAddress ? `data-row-address="${escapeHtmlAttr(item.replyAddress)}"`
+            : `data-pending-row="${escapeHtmlAttr(item.pendingRow)}"`,
+        item.replyAuthorLabel ? `data-reply-author="${escapeHtmlAttr(item.replyAuthorLabel)}"` : '',
+        item.replyAuthorDefault ? 'data-reply-author-default="1"' : '',
+        preview ? `data-row-words="${escapeHtmlAttr(preview.slice(0, 200))}"` : '',
+    ].filter(Boolean).join(' ');
+}
+
+export function paintCardFactRows(el, rows, kept, retained) {
+    const html = rows.filter(([, , value]) => value).map(([key, label, value, translated]) =>
+        `<div class="chat-live-fact" data-live-fact-key="${escapeHtmlAttr(key)}"${translated ? ' data-i18n-fmt=""' : ''}><dt>${escapeHtmlText(label)}</dt><dd>${value}</dd></div>`).join('');
+    const changed = paintCardFactMarkup(el, html, { kept, retained, keyed: true }), hidden = !html;
+    if (el.hidden === hidden) return changed;
+    el.hidden = hidden;
+    return true;
+}
+
+/** Facts keep their own semantic rows when an adjacent fact appears or a label changes. */
+export function paintCardFactMarkup(el, html, { kept, retained, keyed = false } = {}) {
+    if (!el || factMarkup.get(el) === html) return false;
+    factMarkup.set(el, html);
+    if (el.innerHTML === html) return false;
+    // A locale batch has already sampled the native range. Routine telemetry draws need no extra layout read.
+    const restore = kept && (kept.ranges.some(([a, , b]) => el.contains(a) || el.contains(b)) || (kept.active && el.contains(kept.active)));
+    if (!el.firstElementChild || (!restore && !retained?.length)) { el.innerHTML = html; return true; }
+    const doc = el.ownerDocument, next = doc.createElement(el.tagName);
+    next.innerHTML = html;
+    const selection = restore || retained?.length ? [kept, retained] : null;
+    if (keyed) {
+        const key = (row) => row.dataset.liveFactKey;
+        const planned = Array.from(next.children), keys = new Set(planned.map(key));
+        const old = new Map();
+        for (const row of Array.from(el.children)) {
+            if (keys.has(key(row))) old.set(key(row), row);
+            else row.remove();
+        }
+        planned.forEach((desired, index) => {
+            const current = old.get(key(desired));
+            if (current) cardFacts.patchNode(current, desired, selection);
+            const row = current || cardFacts.remember(desired);
+            if (el.children[index] !== row) el.insertBefore(row, el.children[index] || null);
+        });
+    } else cardFacts.patchChildren(el, next, selection);
+    if (restore) restoreSelection(doc, el, kept, true);
+    return true;
+}
+
+export function createLiveCardTimelineRenderer({ withStableViewport, buildTimelineItemHtml, isReplayActive = () => false,
+    measureTimelinePin = measure, retainedRanges = () => null, addressed = () => {} }) {
+    const { remember, patchNode } = createCardNodePatcher(), generated = new WeakMap();
+    let replayed = null;
     const defer = (record) => {
-        if (!isReplayActive() && (!record?.isSubagent || record.root?.dataset?.expanded === '1')) return false;
+        if (!isReplayActive() && (!record?.isSubagent || record.root?.dataset?.expanded === '1')) {
+            if (!replayed) return false;
+            replayed.add(record);
+        }
         record._timelineDirty = true;
         return true;
     };
-    const nodeFor = (item, record) => {
-        const doc = record.timelineEl?.ownerDocument || globalThis.document;
-        const wrapper = doc.createElement('div');
-        wrapper.innerHTML = buildTimelineItemHtml(item, record).trim();
-        return wrapper.firstElementChild;
+    const nodeFor = (item, record, current) => {
+        const source = buildTimelineItemHtml(item, record).trim();
+        if (current && generated.get(current) === source) return current;
+        const wrapper = (record.timelineEl?.ownerDocument || globalThis.document).createElement('div');
+        wrapper.innerHTML = source;
+        const next = wrapper.firstElementChild;
+        if (next) generated.set(next, source);
+        return next;
+    };
+    const patchLine = (current, next, selection) => {
+        const target = current.dataset.rowAddress || current.dataset.pendingRow;
+        const changed = patchNode(current, next, selection);
+        generated.set(current, generated.get(next));
+        if (target !== (current.dataset.rowAddress || current.dataset.pendingRow)) measure(() => current, addressed);
+        return changed;
     };
     // Where a timeline is scrolled before a write changes it, and the selection it keeps. A caller that changes many
     // cards measures theirs at once (`render(record, { scroll, kept })`: a page and its release); a timeline whose
     // scroll an earlier write of this batch still owes keeps the state that write read.
-    const owed = new WeakMap();
+    const owed = new WeakMap(), heldLines = new Map();
     const render = (record, before = null) => {
         if (defer(record)) return false;
         record._timelineDirty = false;
-        reconcileDelegatedItems(record); // replay, page release and reorders re-project per seq
         return withStableViewport(() => {
             const el = record.timelineEl;
             const at = owed.get(el) || before || { scroll: timelineScroll(record) };
             const { scroll } = at;
             const byKey = new Map(Array.from(el.children).map((node) => [node.dataset.liveLineKey, node]));
-            const saved = scroll ? at.kept || keepSelection(el.ownerDocument) : null;
-            let changed = false;
-            let moved = false;
-            record.items.forEach((item, index) => {
-                const next = nodeFor(item, record);
-                if (!next) return;
-                const current = byKey.get(String(item.lineKey || ''));
+            const saved = scroll ? (before?.language ? before.kept : at.kept) || keepSelection(el.ownerDocument) : null;
+            const retained = retainedRanges(), holds = saved && heldWithin(el, saved, retained);
+            const selection = saved && (holds || before?.language && retained?.length) ? [saved, retained] : null;
+            heldLines.delete(record);
+            reconcileDelegatedItems(record, holds ? {
+                holds: (item) => holds(byKey.get(item.lineKey)),
+                defer: (item) => {
+                    if (!heldLines.has(record)) heldLines.set(record, new Set());
+                    heldLines.get(record).add(byKey.get(item.lineKey));
+                },
+            } : null);
+            const held = heldDelegatedRuns(record);
+            let changed = false, moved = false, index = 0;
+            for (const item of record.items) {
+                const key = String(item.lineKey || ''), current = byKey.get(key);
+                if (!current && held?.has(item.activity?.run_id)) continue;
+                const next = nodeFor(item, record, current);
+                if (!next) continue;
                 const node = current || remember(next);
-                const before = innerBox(current);
-                if (current) byKey.delete(String(item.lineKey || ''));
-                if (!current || patchNode(current, next)) { updateInnerFade(before, node); changed = true; }
+                if (current) byKey.delete(key);
+                const before = current === next ? null : innerBox(current);
+                if (!current || (current !== next && patchLine(current, next, selection))) { updateInnerFade(before, node); changed = true; }
                 if (el.children[index] !== node) {
                     moved = moved || node.parentNode === el;
-                    el.insertBefore(node, el.children[index] || null);
+                    const at = el.children[index] || null;
+                    if (node.parentNode === el && el.moveBefore) el.moveBefore(node, at);
+                    else el.insertBefore(node, at);
                     changed = true;
                 }
-            });
+                index += 1;
+            }
             for (const node of byKey.values()) {
-                replaceScrollFade(innerBox(node));
+                releaseTimelineLine(node);
                 node.remove();
                 changed = true;
             }
-            if (moved && saved) restoreSelection(el.ownerDocument, el, saved, true);
-            // Only a new newest line keeps a pinned timeline at its end; a disclosure
-            // or late full output keeps the line being read where it is. The scroll is
-            // written once the batch's writes are done, with every other card's (layout_batch.js).
-            if (changed && scroll) {
+            if ((moved || before?.language && changed && holds) && saved) restoreSelection(el.ownerDocument, el, saved, true);
+            // Only a new newest line keeps a pinned timeline at its end; a disclosure or late full output keeps the line
+            // being read where it is, as do older lines arriving or others released before it. The scroll is written once
+            // the batch's writes are done, with every other card's (layout_batch.js).
+            // Retirement can have removed stamped nodes before this reconciliation.
+            if (scroll && (changed || before?.retiring)) {
                 owed.set(el, at);
-                measure(() => {
+                measureTimelinePin(() => {
+                    if (owed.get(el) !== at) return null; // another draw in this batch paid the same scroll once
                     owed.delete(el);
-                    return scroll.pinned && el.lastElementChild !== scroll.newest ? el.scrollHeight : scroll.top;
-                }, (top) => { el.scrollTop = top; });
+                    return keepPlace(el, scroll);
+                }, apply => apply?.());
             }
             return changed && Boolean(el.isConnected);
         });
@@ -469,42 +576,73 @@ export function createLiveCardTimelineRenderer({ withStableViewport, buildTimeli
     const append = (item, record) => {
         if (defer(record)) return false;
         if (record._timelineDirty) return render(record);
-        const pinned = record.timelineEl.scrollHeight
-            - record.timelineEl.scrollTop - record.timelineEl.clientHeight <= 24;
+        const { timelineEl, root } = record;
+        const pinned = root.dataset.expanded === '1' && timelineEl.scrollHeight - timelineEl.scrollTop - timelineEl.clientHeight <= 24;
         const node = nodeFor(item, record);
         if (!node) return false;
-        record.timelineEl.appendChild(remember(node));
+        timelineEl.appendChild(remember(node));
         updateInnerFade(null, node);
-        if (record.root.dataset.expanded === '1' && pinned) {
-            record.timelineEl.scrollTop = record.timelineEl.scrollHeight;
-        }
-        return Boolean(record.timelineEl.isConnected);
+        if (pinned) timelineEl.scrollTop = timelineEl.scrollHeight;
+        return Boolean(timelineEl.isConnected);
     };
     const replace = (item, record, current) => {
         if (defer(record)) return false;
         if (record._timelineDirty || !current) return render(record);
-        const node = nodeFor(item, record);
+        const node = nodeFor(item, record, current);
+        if (!node || node === current) return false;
         const before = innerBox(current);
-        if (!node || !patchNode(current, node)) return false;
+        if (!patchLine(current, node)) return false;
         updateInnerFade(before, current);
         return Boolean(record.timelineEl.isConnected);
     };
     // A room away draws nothing (room_retire.js): a timeline that a late read changed meanwhile is owed, and drawn once
     // on the room's return from what that read kept.
     const owedAway = new Set();
+    const retryHeldTimelines = () => {
+        for (const [record, lines] of [...heldLines]) {
+            const { timelineEl: el } = record;
+            if (!el.isConnected) continue;
+            const holds = heldWithin(el, keepSelection(el.ownerDocument), retainedRanges());
+            if (!holds || [...lines].some(node => !holds(node))) render(record);
+        }
+    };
     return {
         renderLiveCardTimeline: render,
+        // Held frames still update their facts in order. Draw each affected timeline once in the same viewport write.
+        replayTimelines(draw, changed) {
+            if (replayed) return draw();
+            const dirty = replayed = new Set();
+            try { return draw(); }
+            finally {
+                replayed = null;
+                const cards = [...dirty];
+                if (cards.length) {
+                    const kept = keepSelection(cards[0].timelineEl.ownerDocument);
+                    const places = cards.map(timelineScroll);
+                    let failure;
+                    cards.forEach((record, index) => {
+                        try { if (render(record, { scroll: places[index], kept })) changed(); }
+                        catch (error) { record._timelineDirty = true; failure ||= { error }; }
+                    });
+                    if (failure) throw failure.error;  // the release owner's gap recovery still applies
+                }
+            }
+        },
         oweTimeline: (record) => { owedAway.add(record); },
         releaseTimeline(record) {
             owedAway.delete(record);
-            for (const line of record.timelineEl.children) replaceScrollFade(innerBox(line));
+            replayed?.delete(record);
+            heldLines.delete(record);
+            for (const line of record.timelineEl.children) releaseTimelineLine(line);
         },
-        drawOwedTimelines: () => { const owed = [...owedAway]; owedAway.clear(); owed.forEach((record) => render(record)); },
+        drawOwedTimelines: () => { const owed = [...owedAway]; owedAway.clear(); owed.forEach((record) => render(record)); retryHeldTimelines(); },
+        bindHeldTimelines: (feed, visible) => bindInteractionRelease(feed, () => { if (heldLines.size && visible()) retryHeldTimelines(); }),
         appendTimelineItem: append,
         patchLastTimelineItem: (item, record) => replace(
             item, record, record.timelineEl.lastElementChild,
         ),
         patchTimelineItemAt: (item, record) => {
+            if (defer(record)) return false;
             const current = Array.from(record.timelineEl.children)
                 .find((node) => node.dataset.liveLineKey === String(item.lineKey || ''));
             return replace(item, record, current);
@@ -536,6 +674,8 @@ function innerBox(node) {
     return node?.matches?.('.chat-live-line') ? node.querySelector?.(':scope > .chat-live-line-body-full') || null : null;
 }
 
+export const releaseTimelineLine = line => replaceScrollFade(innerBox(line));
+
 function updateInnerFade(previous, line) {
     const next = innerBox(line);
     replaceScrollFade(previous, next, next?.matches?.('.chat-live-line-body-full')
@@ -545,16 +685,21 @@ function updateInnerFade(previous, line) {
 /**
  * Capture the first timestamped node in the read band and restore its exact offset after a mutation.
  */
-export function createTimelineAnchors({ messagesDiv, liveCardRecords, band = () => null }) {
-    function captureVisibleTimelineAnchor(excludeNode = null, { inPlace = true } = {}) {
+export function createTimelineAnchors({ messagesDiv, liveCardRecords, band = () => null, flowTop = null }) {
+    // Every offset of the bookmark, a line's inside its timeline too, is where rows lie (`flowTop`), not as drawn: the phone
+    // drawer scales the room card, a press a row, and a place saved under one scale comes back under another.
+    const flowAt = (node, noteContent = false) => {
+        const point = noteContent ? timelineContentPoint(node) : node;
+        return flowTop?.(point) ?? (point.getBoundingClientRect().top - messagesDiv.getBoundingClientRect().top)
+            / (messagesDiv.getBoundingClientRect().height / messagesDiv.offsetHeight || 1);
+    };
+    function captureVisibleTimelineAnchor(excludeNode = null, { inPlace = true, duringWrite = false } = {}) {
         // Anchor a timestamped message, not Load older or a typing bubble.
         const nodes = Array.from(messagesDiv.children).filter(
             (node) => node !== excludeNode && !excludeNode?.contains?.(node)
                 && !node.classList.contains('typing-bubble') && !node.classList.contains('chat-load-older'),
         );
         const messagesRect = messagesDiv.getBoundingClientRect();
-        // The phone drawer scales the room card. Anchors are in scroll pixels, not transformed screen pixels.
-        const scale = messagesRect.height / messagesDiv.offsetHeight || 1;
         // The row read is the first in the read band (the feed runs on under the bar); one whose picture still loads above
         // the band's top is passed over, as that picture grows up out of it (one in the band grows down). Feed-relative.
         const bandTop = Math.max(messagesRect.top, band()?.top ?? messagesRect.top);
@@ -675,7 +820,7 @@ export function createTimelineAnchors({ messagesDiv, liveCardRecords, band = () 
                 fallbacks.push({
                     node: item, historyId: item.dataset?.historyId || '',
                     clientMessageId: item.dataset?.clientMessageId || '',
-                    offset: (rect.top - messagesRect.top) / scale,
+                    offset: flowAt(item),
                 });
             }
         }
@@ -685,7 +830,7 @@ export function createTimelineAnchors({ messagesDiv, liveCardRecords, band = () 
         while (card && messagesDiv.contains(card)) {
             cardChain.push({
                 node: card, taskId: card.dataset?.taskId || '',
-                offset: (card.getBoundingClientRect().top - messagesRect.top) / scale,
+                offset: flowAt(card),
             });
             card = card.parentElement?.closest?.('.chat-live-card') || null;
         }
@@ -693,9 +838,13 @@ export function createTimelineAnchors({ messagesDiv, liveCardRecords, band = () 
         const ts = topNode.dataset?.ts || '';
         const anchorRole = CARD_HEADER.find((candidate) => node.matches?.(candidate)) || '';
         const lineKey = node.matches?.('.chat-live-line') ? (node.dataset?.liveLineKey || '') : '';
-        const lineItem = lineKey ? (liveCardRecords.get(cardChain[0]?.taskId)?.items || [])
+        const contentTaskId = contentTaskOf(node) || cardChain[0]?.taskId;
+        const lineItem = lineKey ? liveCardRecords.get(contentTaskId)?.items
             .find(item => item.lineKey === lineKey) : null;
         const lifecycleKey = String(lineItem?.dedupeKey || '');
+        const timeline = !inPlace && node.closest?.('[data-live-timeline]'), inner = !inPlace && innerBox(node);
+        // A fresh layout write may scroll Notes to keep its words, not its border. A saved bookmark still measures the row.
+        const noteContent = duringWrite && inPlace && lineKey && scrollBox?.matches?.('[data-live-timeline]');
         return {
             node,
             // The line's physical source selects its page; its immutable row or
@@ -708,6 +857,7 @@ export function createTimelineAnchors({ messagesDiv, liveCardRecords, band = () 
             reviewValue: node.dataset?.reviewAttemptDetail || node.dataset?.reviewAttempt
                 || node.dataset?.reviewGroup || node.dataset?.reviewSection || '',
             cardChain,
+            ...(contentTaskId && contentTaskId !== cardChain[0]?.taskId ? { contentTaskId } : {}),
             lineKey,
             lineHistoryId: lineItem?.historyId || '',
             lineLifecycleKey: (lineItem?.sourceHistoryId
@@ -720,16 +870,19 @@ export function createTimelineAnchors({ messagesDiv, liveCardRecords, band = () 
             fallbacks,
             scrollBox,
             boxScrollTop: scrollBox ? scrollBox.scrollTop : 0,
+            ...(noteContent ? { noteContent: true } : {}),
+            ...(timeline && messagesDiv.contains(timeline) ? { timelineOffset: flowAt(node) - flowAt(timeline) } : {}),
+            ...(inner ? { innerTop: inner.scrollTop } : {}),
             shift() { const out = { delta: 0 }; restoreVisibleTimelineAnchor(this, { out }); return out.delta; },
             clientMessageId: topNode.dataset?.clientMessageId || '',
             ts,
             ordinal: ts ? nodes.filter((item) => item.dataset?.ts === ts).indexOf(topNode) : -1,
-            offset: (node.getBoundingClientRect().top - messagesRect.top) / scale,
-            topOffset: (topNode.getBoundingClientRect().top - messagesRect.top) / scale,
+            offset: flowAt(node, noteContent),
+            topOffset: flowAt(topNode),
         };
     }
 
-    function restoreVisibleTimelineAnchor(anchor, { exact = false, cardOnly = false, out = null } = {}) {
+    function restoreVisibleTimelineAnchor(anchor, { exact = false, cardOnly = false, work = null, neighbours = true, out = null } = {}) {
         if (!anchor) return false;
         const inPlace = !exact && !cardOnly;
         const rect = messagesDiv.getBoundingClientRect(), scale = rect.height / messagesDiv.offsetHeight || 1;
@@ -739,16 +892,18 @@ export function createTimelineAnchors({ messagesDiv, liveCardRecords, band = () 
             const rect = node.getBoundingClientRect();
             return node.getClientRects().length > 0 && rect.width > 0 && rect.height > 0;
         };
-        const restoreNode = (node, offset) => {
+        const restoreNode = (node, offset, noteContent = false) => {
             if (!isRendered(node)) return false;
             const nodeRect = node.getBoundingClientRect();
-            let targetOffset = inPlace && offset < bandOffset && (node.classList?.contains?.('chat-card-bubble')
+            // A card or bubble its offset would put wholly above the band stands at the band, also when it is only the
+            // nearest place (cardOnly): a card that shrank since (a portal now) is seen, not landed out of sight.
+            let targetOffset = (inPlace || cardOnly) && offset < bandOffset && (node.classList?.contains?.('chat-card-bubble')
                 || node.classList?.contains?.('chat-live-card')) && nodeRect.height / scale + offset <= bandOffset ? bandOffset : offset;
             if (inPlace && node === anchor.node && anchor.scrollBox && anchor.scrollBox !== node
                 && anchor.scrollBox.contains?.(node)) {
                 targetOffset -= anchor.scrollBox.scrollTop - (anchor.boxScrollTop || 0);
             }
-            const delta = (nodeRect.top - rect.top) / scale - targetOffset;
+            const delta = flowAt(node, noteContent) - targetOffset;
             // A node still in place leaves the feed alone: even a write of the
             // same scrollTop stops a scroll the engine animates (WebKit's End).
             // Subpixel transform noise rounds down in WebKit's scrollTop setter; writing it every frame drifts.
@@ -775,21 +930,19 @@ export function createTimelineAnchors({ messagesDiv, liveCardRecords, band = () 
             return false;
         };
 
-        if (restoreNode(anchor.node, anchor.offset)) return true;
-        // The saved node found: its owner timeline puts it back at its offset
-        // there (that scroll moves the node), then its own box scrolls. A box
-        // that is missing, or an own box that cannot reach its scroll, is not
-        // exact. A timeline at its scroll limit has done what it can: its node
-        // still takes the exact feed offset, and a reflowed earlier row only
-        // moves the box around it.
-        const restoreSaved = (node) => {
+        // The saved node found: its owner timeline puts it back at its offset there (that scroll moves the node, by
+        // whole pixels as an engine keeps a scroll: WebKit floors a part, and a measure a hair short would move the
+        // line a pixel), then its own box scrolls. A box that is missing, or an own box that cannot reach its scroll,
+        // is not exact. A timeline at its scroll limit has done what it can: its node still takes the exact feed
+        // offset, and a reflowed earlier row only moves the box around it.
+        const restoreSaved = (node, noteContent = false) => {
+            if (exact && (anchor.lineKey || anchor.reviewKey) && !historyNodeInRoom(node)) return false;
             const timeline = node.closest?.('[data-live-timeline]'), inner = innerBox(node);
             let settled = true;
             if (Number.isFinite(anchor.timelineOffset)) {
-                const offset = () => node.getBoundingClientRect().top - timeline.getBoundingClientRect().top;
-                if (timeline) timeline.scrollTop += offset() - anchor.timelineOffset;
-                const miss = timeline ? offset() - anchor.timelineOffset : NaN;
-                settled = Boolean(timeline) && (Math.abs(miss) <= 1 || (miss > 0
+                const miss = () => flowAt(node) - flowAt(timeline) - anchor.timelineOffset;
+                if (timeline) timeline.scrollTop += Math.round(miss());
+                settled = Boolean(timeline) && (Math.abs(miss()) <= 1 || (miss() > 0
                     ? timeline.scrollTop >= timeline.scrollHeight - timeline.clientHeight - 1
                     : timeline.scrollTop <= 0));
             }
@@ -797,8 +950,10 @@ export function createTimelineAnchors({ messagesDiv, liveCardRecords, band = () 
                 if (inner) inner.scrollTop = anchor.innerTop;
                 settled = settled && Boolean(inner) && Math.abs(inner.scrollTop - anchor.innerTop) <= 1;
             }
-            return restoreNode(node, anchor.offset) && (settled || !exact);
+            return restoreNode(node, anchor.offset, noteContent) && (settled || !exact);
         };
+        if (exact ? isRendered(anchor.node) && restoreSaved(anchor.node)
+            : restoreNode(anchor.node, anchor.offset, anchor.noteContent)) return true;
 
         const historyId = anchor.historyId || anchor.id;
         if (historyId && !anchor.lineKey && !anchor.reviewKey && !anchor.anchorRole) {
@@ -808,25 +963,28 @@ export function createTimelineAnchors({ messagesDiv, liveCardRecords, band = () 
         }
 
         const cardChain = Array.isArray(anchor.cardChain) && anchor.cardChain.length ? anchor.cardChain : [];
+        // The nearest place of a card folded into its next attempt (its hidden shell, task_episodes.js) is the card shown
+        // in its place, a Main portal once the work moved to a Project.
         const resolveCard = (entry) => {
             if (isRendered(entry?.node)) return entry.node;
             if (!entry?.taskId) return null;
-            const record = liveCardRecords.get(entry.taskId);
-            return isRendered(record?.root) ? record.root : null;
+            const root = liveCardRecords.get(entry.taskId)?.root;
+            const shown = cardOnly && root?.hidden && root.dataset?.episodeOf ? liveCardRecords.get(root.dataset.episodeOf)?.root : root;
+            return isRendered(shown) ? shown : null;
         };
-        const ownerCard = resolveCard(cardChain[0]);
-        if (ownerCard && anchor.reviewKey) {
-            const node = Array.from(ownerCard.querySelectorAll('[data-review-section], [data-review-group], [data-review-attempt], [data-review-attempt-detail]'))
+        const ownerCard = resolveCard(cardChain[0]), owner = liveCardRecords.get(anchorTaskId(anchor));
+        const reviews = owner?.reviewsHostEl || ownerCard, timeline = owner?.timelineEl || ownerCard;
+        if (reviews && anchor.reviewKey && !cardOnly) {
+            const node = Array.from(reviews.querySelectorAll('[data-review-section], [data-review-group], [data-review-attempt], [data-review-attempt-detail]'))
                 .find(item => item.dataset?.[anchor.reviewKey] === anchor.reviewValue);
             if (isRendered(node)) return restoreSaved(node);
         }
-        if (ownerCard && anchor.lineKey) {
-            const item = timelineItemForAnchor(liveCardRecords.get(cardChain[0]?.taskId) || { items: [] }, anchor);
+        if (timeline && anchor.lineKey && !cardOnly) {
+            const item = timelineItemForAnchor(owner, anchor);
             const lineKey = item?.lineKey || (anchor.lineHistoryId || anchor.lineLifecycleKey ? '' : anchor.lineKey);
-            const line = Array.from(ownerCard.querySelectorAll('.chat-live-line'))
-                .find((candidate) => candidate.dataset?.liveLineKey === lineKey
-                    && candidate.closest('.chat-live-card') === ownerCard);
-            if (isRendered(line)) return restoreSaved(line);
+            const line = Array.from(timeline.querySelectorAll('.chat-live-line')).find(candidate => candidate.dataset?.liveLineKey === lineKey
+                && (owner?.timelineEl || candidate.closest('.chat-live-card') === ownerCard));
+            if (isRendered(line)) return restoreSaved(line, anchor.noteContent);
         }
         if (ownerCard && anchor.anchorRole) {
             const roleNode = Array.from(ownerCard.querySelectorAll(anchor.anchorRole))
@@ -834,13 +992,15 @@ export function createTimelineAnchors({ messagesDiv, liveCardRecords, band = () 
             if (isRendered(roleNode)) return restoreSaved(roleNode);
         }
         if (exact && (anchor.lineKey || anchor.reviewKey || anchor.anchorRole)) return false;
-        if (exact && cardChain.length && restoreNode(ownerCard, anchor.offset)) return true;
+        if (exact && cardChain.length && ownerCard && restoreSaved(ownerCard)) return true;
         if (exact && !anchor.clientMessageId) return false;
         for (const entry of cardChain) {
             if (inPlace && entry.offset < bandOffset && restoreFallback()) return true;
             if (restoreNode(resolveCard(entry), entry.offset)) return true;
         }
-        if (cardOnly) return restoreFallback();
+        // Before mere neighbours (`neighbours: false` leaves them to its caller: Back reads a let-go page first), the card
+        // its caller ties to the saved cards' work (room_work.js Back: its portal).
+        if (cardOnly) return restoreNode(work?.(), cardChain.at(-1)?.offset ?? anchor.offset) || (neighbours && restoreFallback());
 
         let node = isRendered(anchor.topNode) ? anchor.topNode : null;
         if (!node && anchor.clientMessageId) {
@@ -862,25 +1022,19 @@ export function createTimelineAnchors({ messagesDiv, liveCardRecords, band = () 
     function serializeTimelineAnchor(anchor = captureVisibleTimelineAnchor(null, { inPlace: false })) {
         if (!anchor) return null;
         const {
-            node, topNode: _topNode, cardChain, fallbacks,
-            scrollBox: _scrollBox, boxScrollTop: _boxScrollTop, shift: _shift, ...fields
+            node: _node, topNode: _topNode, cardChain, fallbacks,
+            scrollBox: _scrollBox, boxScrollTop: _boxScrollTop, noteContent: _noteContent, shift: _shift, ...fields
         } = anchor;
         const savedFallbacks = (fallbacks || []).filter((f) => f.historyId || f.clientMessageId)
             .map(({ historyId, clientMessageId, offset }) => ({ historyId, clientMessageId, offset }));
-        // A bounded box scrolls on its own: the node keeps its offset inside its
-        // owner timeline, and its own full output or Review detail its scroll.
-        const timeline = node?.closest?.('[data-live-timeline]'), inner = node && innerBox(node);
         return { ...fields, cardChain: (cardChain || []).map(({ taskId, offset }) => ({ taskId, offset })),
-            ...(savedFallbacks.length ? { fallbacks: savedFallbacks } : {}),
-            ...(timeline && messagesDiv.contains(timeline) ? { timelineOffset:
-                node.getBoundingClientRect().top - timeline.getBoundingClientRect().top } : {}),
-            ...(inner ? { innerTop: inner.scrollTop } : {}) };
+            ...(savedFallbacks.length ? { fallbacks: savedFallbacks } : {}) };
     }
 
     /** Positioning waits for the data owners of the saved place: the Review
      * detail it names and the full output an expanded line is still fetching. */
     function anchorOwnersReady(anchor, reviewReady) {
-        const taskId = anchor?.cardChain?.[0]?.taskId;
+        const taskId = anchorTaskId(anchor);
         if (anchor?.reviewKey && !reviewReady(taskId)) return false;
         const record = anchor?.lineExpanded && liveCardRecords.get(taskId);
         return !(record && timelineItemForAnchor(record, anchor)?._fetchingFull);
@@ -895,7 +1049,8 @@ export function createTimelineAnchors({ messagesDiv, liveCardRecords, band = () 
 export function childProgressKey(record, occurrence) {
     if (record.items.some((item) => item.occurrenceKey === occurrence)) return occurrence;
     for (let index = record.items.length - 1; index >= 0; index -= 1) {
-        const { dedupeKey, occurrenceKey } = record.items[index];
+        const { dedupeKey, occurrenceKey, pendingRow, replyAddress } = record.items[index];
+        if (pendingRow || replyAddress) break;
         if (dedupeKey?.startsWith('subagent-progress:')) return dedupeKey;
         if ([dedupeKey, occurrenceKey].some((key) => key?.startsWith('reasoning:'))) break;
     }
@@ -915,19 +1070,40 @@ export function updateLiveTimelineItem(record, summary, { ts, rawTs, syntheticKe
     }
     let timelineUpdate = 'none', patchIndex = -1;
     const lastIdx = record.items.length - 1;
-    // Full-array dedup keeps routine history syncs from growing Notes.
-    const existingIdx = record.items.findIndex((it) => it.dedupeKey === syntheticKey || it.occurrenceKey === syntheticKey);
-    if (existingIdx !== -1 && (inPlaceByKey || summary.serviceStop)) {
+    const named = Boolean(summary.pendingRow || summary.replyAddress);
+    const cardRow = syntheticKey.startsWith('cardrow|');
+    const inPlace = cardRow || inPlaceByKey && !(named && syntheticKey.startsWith('subagent-progress:'));
+    if (named && !inPlace) {
+        const prior = findTimelineSource(record.items, summary);
+        if (prior) {
+            // History may precede both the receipt and the early CHAT frame it names. Keep its revised words and position.
+            if (summary.pendingRow) prior.pendingRow ||= summary.pendingRow;
+            return { timelineUpdate: 'duplicate-skip', patchIndex };
+        }
+    }
+    const existingIdx = named && !inPlace ? -1 : record.items.findIndex((it) =>
+        (it.dedupeKey === syntheticKey || it.occurrenceKey === syntheticKey) && (inPlace || !it.pendingRow && !it.replyAddress));
+    if (existingIdx !== -1 && inPlace) {
         const it = record.items[existingIdx];
-        if (Number.isSafeInteger(it.cardRowRevision)
-            && (!Number.isSafeInteger(summary.cardRowRevision) || summary.cardRowRevision <= it.cardRowRevision)) {
-            if (!adoptsCardRowAddress(it, summary)) return { timelineUpdate: 'duplicate-skip', patchIndex };
-            Object.assign(it, { replyAddress: summary.replyAddress, replyRole: summary.replyRole });
+        const stored = summary.storedHistoryId, stem = rowAddressStem(summary.replyAddress);
+        if (cardRow && blocksLiveCardRowReplacement(it, summary, rawTs)) {
+            if (!adoptsCardRowAddress(it, summary)) {
+                rememberPendingCardEdit(record, it, summary, rawTs);
+                return { timelineUpdate: 'duplicate-skip', patchIndex };
+            }
+            Object.assign(it, { replyAddress: summary.replyAddress, replyRole: summary.replyRole,
+                replyAuthorLabel: summary.replyAuthorLabel, replyAuthorDefault: summary.replyAuthorDefault,
+                replyWords: summary.replyWords,
+                // Live adoption adds the address, but the previously unaddressed carrier still only locates a page.
+                sourceHistoryRevision: undefined,
+                ...(stored && { storedHistoryId: stored }) });
             return { timelineUpdate: 'patch-at', patchIndex: existingIdx };
         }
+        const sameSource = matchesTimelineStoredRow(it, stored, stem);
         const patch = {
-            replyAddress: summary.replyAddress,
-            replyRole: summary.replyRole,
+            replyAddress: summary.replyAddress, replyRole: summary.replyRole,
+            replyAuthorLabel: summary.replyAuthorLabel, replyAuthorDefault: summary.replyAuthorDefault,
+            pendingRow: summary.pendingRow || undefined, storedHistoryId: summary.storedHistoryId || undefined,
             cardRowRevision: summary.cardRowRevision, phase: summary.phase || it.phase,
             headline: headline || it.headline, fullHeadline: summary.fullHeadline || headline || it.fullHeadline,
             body: summary.body || '', fullBody: summary.fullBody || summary.body || it.fullBody || '',
@@ -935,6 +1111,9 @@ export function updateLiveTimelineItem(record, summary, { ts, rawTs, syntheticKe
             evidenceRef: summary.evidenceRef || it.evidenceRef || null,
             // A call's failure frame replaces its receipt start: the row is content again once it reports an error.
             receipt: Boolean(summary.receipt), ts: ts || it.ts,
+            // An unaddressed revision keeps its earlier page locator until history brings its own.
+            ...(cardRow && !sameSource ? { historyId: undefined, sourceTs: rawTs,
+                ...(summary.replyAddress && { sourceHistoryId: undefined, sourceHistoryRevision: undefined, historyPosition: undefined }) } : {}),
             // Replay compares the child's current status with older pages: source time advances with live status, not narration.
             ...(syntheticKey.startsWith('subagent-lifecycle:') && rawTs ? { sourceTs: rawTs } : {}),
             // A replaced note's row now holds this frame; the saved copy of the one it replaced stands as its own row.
@@ -951,7 +1130,12 @@ export function updateLiveTimelineItem(record, summary, { ts, rawTs, syntheticKe
             ...timelineReadFields(summary, it),
         };
         if (Object.entries(patch).every(([key, value]) => it[key] === value)) timelineUpdate = 'duplicate-skip';
-        else { Object.assign(it, patch); it.count += 1; timelineUpdate = 'patch-last'; }
+        else {
+            Object.assign(it, patch);
+            // A stored row's live echo is that one occurrence: it rewords its line, never a second count.
+            if (!syntheticKey.startsWith('history:')) it.count += 1;
+            timelineUpdate = 'patch-last';
+        }
     } else if (existingIdx !== -1) {
         // An older duplicate only refreshes its timestamp.
         record.items[existingIdx].ts = ts || record.items[existingIdx].ts;
@@ -959,10 +1143,11 @@ export function updateLiveTimelineItem(record, summary, { ts, rawTs, syntheticKe
     } else {
         const lineKey = `line-${Date.now()}-${Math.random().toString(16).slice(2)}`;
         record.items.push({
-            replyAddress: summary.replyAddress,
-            replyRole: summary.replyRole,
+            replyAddress: summary.replyAddress, replyRole: summary.replyRole,
+            replyAuthorLabel: summary.replyAuthorLabel, replyAuthorDefault: summary.replyAuthorDefault,
+            pendingRow: summary.pendingRow || undefined, storedHistoryId: summary.storedHistoryId || undefined,
             cardRowRevision: summary.cardRowRevision, phase: summary.phase || 'working',
-            headline: headline || 'Update', fullHeadline: summary.fullHeadline || headline || 'Update',
+            headline: headline || tx('Update'), fullHeadline: summary.fullHeadline || headline || tx('Update'),
             body: summary.body || '', fullBody: summary.fullBody || summary.body || '',
             ...timelineReadFields(summary),
             // A late-review row's exact record link (#1369); null on every other row.
@@ -975,9 +1160,11 @@ export function updateLiveTimelineItem(record, summary, { ts, rawTs, syntheticKe
     return { timelineUpdate, patchIndex };
 }
 
+const toolFoldKey = record => `tools|${record.groupId}`;
+
 /** Live frames and host metrics upsert one folded tool row, keeping its first position and time through a burst. */
 export function upsertToolFoldRow(record, view, ts, rawTs) {
-    const syntheticKey = `tools|${record.groupId}`;
+    const syntheticKey = toolFoldKey(record);
     const first = !record.items.some((item) => item.dedupeKey === syntheticKey);
     return updateLiveTimelineItem(record, view, {
         ts: first ? ts : '', rawTs, syntheticKey, headline: view.headline, inPlaceByKey: true,

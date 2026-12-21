@@ -232,6 +232,65 @@ def test_a_seat_that_settles_after_the_barrier_gets_its_runs_as_row(harness):
     assert expected + " answered:" in str(sub.calls[-1]["request"].slot_messages["peer"])
 
 
+def test_plan_live_and_late_raw_bills_share_the_same_cost_projection(harness):
+    from ouroboros import capability_evidence as ce
+    from ouroboros.plan_intention_ledger import settle_ledger_seat
+    from ouroboros.review_ledger import load_record
+    from ouroboros.review_projection import ledger_record_panel
+    from ouroboros.tools import plan_review_runtime
+
+    raw = "claudexor::codex=raw-council"
+    harness.monkeypatch.setattr(ce, "probe", lambda _root, **route: ce.CapabilityEvidence(
+        872_000, ce.STATUS_CONFIRMED, ce.SOURCE_PROVIDER_METADATA, ce.route_fingerprint(**{
+            key: route[key] for key in ("provider", "base_url", "model", "options")}),
+        model=route["model"], provider=route["provider"], ts=ce.utc_now_iso()))
+    harness.monkeypatch.setattr(plan_review_runtime, "plan_panel_health_snapshot", lambda *_: {})
+    hull = {"provider": "claudexor", "physical_dispatch_observed": True, "reported_model": "raw-council"}
+    credit = {"credit_operation_id": "physical-1", "credit_admissions": [
+        {"client": "ouroboros", "harnessId": "codex", "profileId": "account", "payerId": "wallet"}]}
+    harness.state["slots"] = _slots(("live", raw), ("late", raw), ("included", raw), ("paid-api", "m/a"))
+    sub = harness.install({
+        "live": {"raw_text": CLEAN, "usage": {**hull, **credit, "cost": 0.37, "cost_final": True}},
+        "late": {"status": "pending", "operation_state": "pending_dispatch", "late_result_pending": True, "usage": {}},
+        "included": {"raw_text": CLEAN, "usage": {**hull, "cost": None, "cost_final": False}},
+        "paid-api": {"raw_text": CLEAN, "usage": {"provider": "example", "cost": 0.42, "cost_final": True}},
+    })
+    ctx = harness.make_ctx()
+    _write(ctx, ask="council")
+    ask = _record(harness)["asks"][0]
+    pending = next(seat for seat in ask["participants"] if seat["seat_id"] == "late")
+
+    def verify(*, after):
+        seats = {seat["seat_id"]: seat for seat in _record(harness)["asks"][0]["participants"]}
+        panel = ledger_record_panel(load_record(harness.drive, ask["record_id"]))
+        costs = {actor["slot_id"]: actor["cost"] for actor in panel["actors"]}
+        assert panel["cost"]["usd"] == 0.79
+        assert costs["live"] == {"kind": "usd", "usd": 0.37}
+        assert costs["included"] == {"kind": "subscription", "usd": None}
+        assert seats["live"]["cost_kind"] == "measured"
+        assert costs["late"] == ({"kind": "usd", "usd": 0.0} if after else {"kind": "subscription", "usd": None})
+        assert seats["late"]["cost_kind"] == ("measured" if after else "subscription")
+
+    verify(after=False)
+    request = sub.calls[0]["request"]
+    slot = next(slot for slot in sub.calls[0]["slots"] if slot.slot_id == "late")
+    actor = ReviewActorRecord("late", raw, "ok", raw_text=CLEAN, operation_id=pending["operation_id"],
+                              operation_state="late_settled", usage={**hull, **credit, "credit_operation_id": "physical-2",
+                                                                       "cost": 0.0, "cost_final": True})
+    plan_ask.settle_released_reply(ctx, request=request, task_id="task-1", actor=actor, slot=slot,
+                                   settled_wave={"late": "ok"}, roster_size=4)
+    verify(after=True)
+
+    # The same known zero must survive a later same-operation projection with only a subtotal.
+    settle_ledger_seat(harness.drive, "task-1", ask["record_id"], "late", {
+        "status": "answered", "operation_id": actor.operation_id, "operation_state": "late_settled",
+        "cost": None, "cost_kind": "unknown", "cost_incomplete": True, "reply": json.loads(CLEAN),
+    })
+    _call(ctx)
+    verify(after=True)
+    assert len(sub.calls) == 1, "collection is read/settlement only, never a second Plan dispatch"
+
+
 def test_unparseable_plan_reply_reached_the_host_without_casting_a_vote(harness):
     from ouroboros.review_ledger import load_record, read_source
     from ouroboros.review_projection import ledger_record_panel

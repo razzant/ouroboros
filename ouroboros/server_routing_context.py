@@ -24,10 +24,12 @@ could not be read; only an install with none of them, such as a new one, gets no
 from __future__ import annotations
 
 import pathlib
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any, Dict, Optional
 
 from ouroboros.server_process import log
+from ouroboros.store import acquisition_budget
 
 
 @dataclass(frozen=True)
@@ -107,6 +109,30 @@ def _active_direct_roots(ctx: Any) -> list:
                     **_late_input_author(turn), **lead_fields(entry.lead, turn),
                 })
     return roots
+
+
+def admitted_project_roots(ctx: Any, project_ids: set[str]) -> list:
+    """Candidates with an admitted Project when the common root snapshot is unreadable.
+
+    Neither a room number nor an unavailable binding admits a work. The door still decides
+    which candidates read and rechecks the facts it needs before delivery.
+    """
+    from supervisor.active_activity import get_direct_activity_registry
+    from supervisor.workers import direct_chat_turn
+
+    rows = [{**task, "task_id": tid, "status": status} for tid, task, status in [
+        *((str(tid), entry.get("task") if isinstance(entry.get("task"), dict) else entry, "running")
+          for tid, entry in list((getattr(ctx, "RUNNING", None) or {}).items()) if isinstance(entry, dict)),
+        *((str(task.get("id") or ""), task, "pending")
+          for task in list(getattr(ctx, "PENDING", None) or ()) if isinstance(task, dict))]
+        if tid and task.get("delegation_role") != "subagent" and str(task.get("project_id") or "") in project_ids]
+    for entry in get_direct_activity_registry().actors():
+        if (lock := getattr(entry.actor, "_owner_message_admission_lock", None)) is not None:
+            with lock:
+                turn = direct_chat_turn(entry.activity_id)
+            if turn and str(turn.get("project_id") or "") in project_ids:
+                rows.append({**turn, "task_id": turn["id"], "status": "running", "direct_chat": True})
+    return rows
 
 
 def _moved_presence_readers(ctx: Any) -> list:
@@ -508,7 +534,7 @@ def _latest_project_task_result(ctx: Any, project_id: str) -> Optional[Dict[str,
     from ouroboros.task_store import newest_root_ids
 
     try:
-        pointer = str((get_project(ctx.DRIVE_ROOT, project_id) or {}).get(
+        pointer = str((get_project(ctx.DRIVE_ROOT, project_id, dialogue_facts=False) or {}).get(
             "last_task_result_id") or "").strip()
     except Exception:
         pointer = ""
@@ -539,37 +565,22 @@ def _latest_project_task_result(ctx: Any, project_id: str) -> Optional[Dict[str,
     return row
 
 
-def _main_routing_manifest(ctx: Any, roots: Optional[RootSnapshot] = None) -> Dict[str, Any]:
-    """Routing identities and exact readers; the memory view owns spoken rows.
+def _recent_routing_dialogue(root: pathlib.Path, dialogue_rows: list, gaps: set) -> None:
+    """Project the history part independently of Main's routing facts.
 
-    A row's reader names a room that shows it by the rule memory_read reads by (``chat_chain.room_keys``): a work
-    moved from Main keeps its ``row:1@…`` address while its Project shows it. ``chat_id`` stays the chat it was
-    written in; a row no room shows (A2A) is read there, and that reading says it did not return the row. While a
-    segment imports or failed, the rule cannot read a Reply's saved target there (``room_membership.reply_target``):
-    that row keeps its written chat, the reader before the rule and no proven projection, and the gap says why; the
-    rest of the manifest stands."""
+    A reader names a room that shows the row by the rule memory_read uses (``chat_chain.room_keys``): a work
+    moved from Main keeps its ``row:1@…`` address while its Project shows it. ``chat_id`` stays the written chat.
+    A row no room shows (A2A) is read there, and that reader says it did not return the row. While a segment
+    imports or failed, the room rule may be unable to read a Reply's saved target (``room_membership.reply_target``):
+    keep that row's written chat and the reader before the rule, and name the gap rather than assuming a projection.
+    """
     from ouroboros import dialogue_store as ds
     from ouroboros.chat_chain import _row_chat_id, row_address, format_address
-    from ouroboros.projects_registry import RoomResolver, list_projects, list_reserved_projects
+    from ouroboros.projects_registry import RoomResolver, list_reserved_projects
     from ouroboros.room_membership import row_rooms
 
-    projects = [{
-        "project_id": str(row.get("id") or ""),
-        "name": _clip_marked(row.get("name"), 120),
-        "chat_id": int(row.get("chat_id") or 0),
-        "lifecycle": str(row.get("lifecycle") or "active"),
-        # Registry-canonical working folder: the router turn's ground truth for
-        # where a project's work lives (Q8-A).
-        "working_dir": str(row.get("working_dir") or ""),
-    } for row in list_projects(ctx.DRIVE_ROOT)]
-    snapshot = roots if roots is not None else addressable_roots(ctx)
-    roots = snapshot.rows()
-    finals, result_omissions = _recent_root_results(ctx)
-
-    dialogue_rows: list = []
-    root = pathlib.Path(ctx.DRIVE_ROOT)
     upper = before = ds.stream_end(root, "chat")
-    rows, gaps = [], set()
+    rows = []
     while before and len(rows) < 20:
         page = ds.newest(root, "chat", before=before, limit=20)
         if not page:
@@ -610,12 +621,49 @@ def _main_routing_manifest(ctx: Any, roots: Optional[RootSnapshot] = None) -> Di
                 "task_id": str(row.get("task_id") or ""),
                 "client_message_id": str(row.get("client_message_id") or ""),
             })
-    dialogue = dialogue_rows[-20:]
+
+
+def _main_routing_manifest(ctx: Any, roots: Optional[RootSnapshot] = None, *, foreground: bool = False) -> Dict[str, Any]:
+    """Routing identities and exact readers; the memory view owns spoken rows."""
+    from ouroboros.projects_registry import list_projects
+    from ouroboros.store import StoreBusy, StoreMigrating
+
+    root = pathlib.Path(ctx.DRIVE_ROOT)
+    dialogue_rows, gaps = [], set()
+    try:
+        with acquisition_budget(0) if foreground else nullcontext():
+            active_projects = list_projects(root)
+    except (StoreBusy, StoreMigrating):
+        if not foreground:
+            raise
+        active_projects = list_projects(root, dialogue_facts=False)
+        gaps.add("Project dialogue activity unavailable at foreground intake; using registry order")
+    projects = [{
+        "project_id": str(row.get("id") or ""),
+        "name": _clip_marked(row.get("name"), 120),
+        "chat_id": int(row.get("chat_id") or 0),
+        "lifecycle": str(row.get("lifecycle") or "active"),
+        # Registry-canonical working folder: the router turn's ground truth for
+        # where a project's work lives (Q8-A).
+        "working_dir": str(row.get("working_dir") or ""),
+    } for row in active_projects]
+    snapshot = roots if roots is not None else addressable_roots(ctx)
+    roots = snapshot.rows()
+    finals, result_omissions = _recent_root_results(ctx)
+
+    try:
+        # Either the writer's slot or a retained retry can be committing; even an empty slot cannot make this wait safe.
+        with acquisition_budget(0) if foreground else nullcontext():
+            _recent_routing_dialogue(root, dialogue_rows, gaps)
+    except (StoreBusy, StoreMigrating):
+        if not foreground:
+            raise
+        gaps.add("recent dialogue unavailable at foreground intake")
     return {
         "projects": projects[:40],
         "root_tasks": roots[:40],
         "final_results": [_result_reference(row) for row in finals],
-        "recent_canonical_dialogue": dialogue,
+        "recent_canonical_dialogue": dialogue_rows,
         "omissions": {
             "projects": max(0, len(projects) - 40),
             "root_tasks": None if snapshot.gap else max(0, len(roots) - 40),
@@ -636,7 +684,8 @@ NEW_WORK_RULE = ("My human chose this room's model and sent these words as new w
 
 
 def _decision_turn_metadata(ctx: Any, chat_id: int, client_message_id: str, task_metadata: Any,
-                            roots: Optional[RootSnapshot] = None, *, decided_project_id: Optional[str] = None) -> Any:
+                            roots: Optional[RootSnapshot] = None, *, decided_project_id: Optional[str] = None,
+                            foreground: bool = False) -> Any:
     """Enrich a chat turn's metadata with the structural facts the decision turn
     needs: the RUNNING tasks in THIS chat (so it can tell_task the right one
     instead of spawning a duplicate) and the originating message id (for idempotent
@@ -660,7 +709,7 @@ def _decision_turn_metadata(ctx: Any, chat_id: int, client_message_id: str, task
         # commonly use a real provider chat id rather than Web's numeric ``1``;
         # keying this decision to ``chat_id == 1`` made their canonical router see
         # neither Projects nor globally addressable roots.
-        main_manifest = _main_routing_manifest(ctx, roots) if is_main_lane else {}
+        main_manifest = _main_routing_manifest(ctx, roots, foreground=foreground) if is_main_lane else {}
         if main_manifest and not (
             main_manifest.get("projects") or main_manifest.get("root_tasks")
             or main_manifest.get("final_results")
@@ -697,18 +746,13 @@ def _decision_turn_metadata(ctx: Any, chat_id: int, client_message_id: str, task
         md["client_message_id"] = client_message_id
     from ouroboros.chat_annotations import receipt_source_room, routing_source_address
     from ouroboros.chat_references import TURN_ADDRESS
+    from ouroboros.routing_wait import message_routing_acts, routing_contract_for_turn
+
     ref = md.get("origin_message_ref")
     source_room = receipt_source_room(ref, client_message_id, chat_id)
-    routing_contract = {
-        "llm_first": True,
-        "source_lane": "main" if is_main_lane else "project",
-        **({"source_chat_id": source_room} if client_message_id else {}),
-        "valid_actions": [
-            "answer_inline", "tell_task", "start_task", "move_to_project", "continue_task",
-        ],
-        # Unknown, never none: the roots of this chat and of Main could not be read now.
-        **({"live_roots_unavailable": roots.gap} if roots.gap else {}),
-    }
+    routing_contract = routing_contract_for_turn(
+        source_lane="main" if is_main_lane else "project",
+        source_chat_id=source_room if client_message_id else None, live_roots_gap=roots.gap)
     if fallback := md.pop("work_reply_fallback", None):
         from ouroboros.work_reply import FALLBACK_RULE
 
@@ -717,14 +761,20 @@ def _decision_turn_metadata(ctx: Any, chat_id: int, client_message_id: str, task
 
     if new_work_carriers(md.get("new_work")):  # its acceptance's answer; the seed turns it into the turn's carriers
         routing_contract["new_work"] = {"rule": NEW_WORK_RULE}
-    from ouroboros.routing_wait import message_routing_acts
+    gaps = []
     try:
         address = routing_source_address(ref, source_room, client_message_id)
-        acts = ([] if md.get("origin_suppressed") or (not address and md.get(TURN_ADDRESS)) else
-                message_routing_acts(pathlib.Path(ctx.DRIVE_ROOT), [(source_room, client_message_id, address)]))
+        with acquisition_budget(0) if foreground else nullcontext():
+            acts = ([] if md.get("origin_suppressed") or (not address and md.get(TURN_ADDRESS)) else
+                    message_routing_acts(pathlib.Path(ctx.DRIVE_ROOT), [(source_room, client_message_id, address)],
+                                         placement_gaps=gaps))
     except Exception:
         log.debug("message routing receipts unreadable at turn start", exc_info=True)
+        gaps.append({"kind": "routing_receipts_unavailable"})
         acts = []
+    if foreground and gaps:
+        # A legacy act may be unreadable even when an explicitly addressed act was found.
+        routing_contract["message_routing_acts_unavailable"] = "routing receipts unreadable at foreground intake"
     if acts:
         # DISCLOSURE, not a gate (owner decision B5=A): one owner message became a
         # task and was then steered into three more live roots, each paying its own
@@ -796,7 +846,7 @@ def _project_id_for_registered_chat(ctx: Any, chat_id: int) -> str:
         from ouroboros.projects_registry import list_projects
 
         cid = int(chat_id or 0)
-        for project in list_projects(ctx.DRIVE_ROOT):
+        for project in list_projects(ctx.DRIVE_ROOT, dialogue_facts=False):
             try:
                 if int(project.get("chat_id") or 0) == cid:
                     return str(project.get("id") or "").strip()

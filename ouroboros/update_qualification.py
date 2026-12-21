@@ -798,10 +798,11 @@ def preflight_description(plan: dict, *, drive_root=None) -> dict:
     base, target = str(plan.get("base_sha") or ""), str(plan.get("target_sha") or "")
     if not base or not target:
         return {"letter": None, "qualification": None}
-    record = letter.read_record(drive_root)
+    # A successful read of a missing file is not a failed read. The gateway keeps the latter null.
+    record = letter.read_record(drive_root, strict=True)
     view = letter.project_letter(record, head_sha=base, latest_sha=target)
-    if view and not view["description_current"]:
-        view = {**view, "text": ""}
+    if not view or not view["description_current"]:
+        view = {"state": "none", "text": "", "description_current": False}
     qualification = (record or {}).get("qualification")
     if qualification and (qualification.get("base_sha"), qualification.get("target_sha")) != (base, target):
         qualification = None

@@ -9,10 +9,10 @@
 // Opening the app, a reconnect or a repaint sends nothing. It owns no polling or store: main_waiting.js hands it each
 // `/api/state` body and the socket's state; the rooms' own Resume doors stay as they are.
 import { resumeTask, withinRequestLifetime } from './api_client.js';
-import { announceMembershipGap, closeExpiredOffer, createTaskCloseButton, deadlineExpiredWord, holdResumes, resumeAcceptedWords, resumePending, resumeRefusalWords, taskControlBusy }
+import { announceMembershipGap, closeExpiredOffer, createTaskCloseButton, deadlineExpiredWord, holdResumes, resumeAcceptedWords, resumePending, resumeRefusalWords, taskCloseLabel, taskControlBusy, TASK_CONTROL_TRIGGER_LABEL }
     from './task_control_menu.js';
 import { createSystemMessageActions } from './ui_helpers.js';
-import { fmt, tx } from './i18n.js';
+import { fmt, patchChromeAttribute, tx } from './i18n.js';
 import { showToast } from './toast.js';
 import { indexDeadlineExpired } from './work_status.js';
 
@@ -91,23 +91,26 @@ export function createPanicRecovery({ insertMessageNode, stampNodeTimestamp, mut
     // missing read keeps it: it withdraws every claim of a whole list, never the host's word that it is not whole.
     let census = 'unknown', censusAt = -Infinity, listSaid = '';
     let connected = true, sending = false, showAll = false, view = null, destroyed = false, serial = 0;
+    let displayed = null;
     let projects = new Map();   // project id and room chat id -> the Project's name, from the same body
     // A ready host's own word that its list is not whole, with no row read: Main's notice, one per episode. It stands
     // while Main is the room shown (`isVisible`; chat.js's room seam, room_notice.js), is withdrawn when Main is left or
     // covered and stands again on return while the list still is not whole, until the person closes it with its ×. Only
-    // that close is remembered, for the host run (`boot.since`, the lifespan's start), in this tab's storage: telling
-    // writes nothing, so a reload (the setup wizard's own included) is a return to Main. `unread`: the episode is open;
-    // `owed`: it waits to be told; `shut`: the person closed it; `notice`: its toast while it stands.
-    let unread = false, owed = false, stale = false, shut = false, run = '', notice = null;
+    // that close is remembered, for the host run (`boot.since`, the lifespan's start), in this tab's storage and in
+    // memory (a tab whose storage refuses writes keeps it until a reload): telling writes nothing, so a reload (the
+    // setup wizard's own included) is a return to Main. A host that names no run has none to remember a close for.
+    // `unread`: the episode is open; `owed`: it waits to be told; `shut`: the person closed it; `notice`: its toast.
+    let unread = false, owed = false, stale = false, shut = false, run = '', shutRun = null, notice = null;
     const withdraw = () => { notice?.dispose?.(); notice = null; };
-    const closed = { get: () => { try { return storage?.getItem(PANIC_CLOSED) || ''; } catch { return ''; } },
-        set: (run) => { try { if (run) storage?.setItem(PANIC_CLOSED, run); else storage?.removeItem(PANIC_CLOSED); } catch { /* no storage */ } } };
+    // Storage is read only until this page has set or cleared a close itself; from then on its memory is the authority.
+    const closed = { get: () => { if (shutRun !== null) return shutRun; try { return storage?.getItem(PANIC_CLOSED) || ''; } catch { return ''; } },
+        set: (run) => { shutRun = run; try { if (run) storage?.setItem(PANIC_CLOSED, run); else storage?.removeItem(PANIC_CLOSED); } catch { /* no storage */ } } };
     function tell() {
         withdraw();
         owed = false;
-        notice = notify(tx('Saved work could not be checked for anything waiting to resume.'), { ttl: 0, haptic: false,
+        notice = notify('Saved work could not be checked for anything waiting to resume.', { ttl: 0, haptic: false,
             // A person's Retry reads again; a read that still is not whole (or fails) says so again.
-            action: { label: tx('Retry'), run: async () => {
+            action: { label: 'Retry', run: async () => {
                 try { await refresh(); } catch { /* answered below */ }
                 if (!destroyed && unread && !records.size) { owed = true; if (isVisible()) tell(); }
             } } });
@@ -157,15 +160,12 @@ export function createPanicRecovery({ insertMessageNode, stampNodeTimestamp, mut
         bubble.tabIndex = -1;  // the pill and a press land focus here when no check box can take it
         const sender = document.createElement('div');
         sender.className = 'sender';
-        sender.textContent = 'System';
         const root = document.createElement('section');
         root.className = 'owner-action-body';
         root.setAttribute('role', 'group');
-        root.setAttribute('aria-label', tx('Stopped by Panic'));
         const heading = document.createElement('div');
         heading.className = 'model-wait-heading';
         const title = document.createElement('strong');
-        title.textContent = tx('Stopped by Panic');
         heading.append(title);
         const lead = document.createElement('div');
         lead.className = 'owner-action-reason';
@@ -184,7 +184,6 @@ export function createPanicRecovery({ insertMessageNode, stampNodeTimestamp, mut
         none.type = 'button';
         none.className = 'btn btn-ghost btn-sm';
         none.dataset.panicNone = '';
-        none.textContent = tx('Choose none');
         picks.append(count, all, none);
         const rows = document.createElement('ul');
         rows.className = 'panic-recovery-list';
@@ -209,7 +208,7 @@ export function createPanicRecovery({ insertMessageNode, stampNodeTimestamp, mut
         go.addEventListener('click', () => { void press(); });
         stampNodeTimestamp(bubble, new Date(now()).toISOString());
         insertMessageNode(bubble);
-        return { bubble, root, heading, lead, gap, picks, count, all, none, list: rows, more, summary, actions, go };
+        return { bubble, sender, root, title, lead, gap, picks, count, all, none, list: rows, more, summary, actions, go };
     }
 
     // The whole row is its box's label, so a finger reaches it anywhere; the box is named by the work's name and
@@ -293,7 +292,7 @@ export function createPanicRecovery({ insertMessageNode, stampNodeTimestamp, mut
         const answer = record.answer;
         const said = answer ? ANSWERS[answer.kind] : null;
         let words = !said ? '' : answer.kind === 'unknown' && record.gone
-            ? tx('No answer came back; the latest list no longer holds it.') : said.words ? said.words() : answer.words || '';
+            ? tx('No answer came back; the latest list no longer holds it.') : (said.words || answer.words)?.() || '';
         const earlier = Boolean(words) && answer.hold !== record.row.panic_hold_id && answer.kind !== 'changed';
         if (earlier) words = fmt('Earlier stop: {answer}', { answer: words });
         outcome.textContent = words;
@@ -320,22 +319,50 @@ export function createPanicRecovery({ insertMessageNode, stampNodeTimestamp, mut
             .filter(([n]) => n > 0).map(([n, key]) => fmt(key, { n })).join(' · ');
     }
 
+    function paintWords(all, open, offered, picked) {
+        view.sender.textContent = tx('System', 'chat.sender.system');
+        view.title.textContent = tx('Stopped by Panic');
+        patchChromeAttribute(view.root, 'aria-label', null, view.title.textContent);
+        view.none.textContent = tx('Choose none');
+        const names = new Map();
+        for (const record of all) names.set(label(record), (names.get(label(record)) || 0) + 1);
+        for (const record of all) {
+            const { name, meta, outcome, close, stop } = record.view;
+            name.textContent = label(record);
+            meta.textContent = metaWords(record, names.get(name.textContent) > 1);
+            outcomeView(record, outcome);
+            if (expired(record)) outcome.textContent = [deadlineExpiredWord(), outcome.textContent].filter(Boolean).join(' · ');
+            if (close) close.textContent = taskCloseLabel();
+            if (stop) stop.textContent = tx(TASK_CONTROL_TRIGGER_LABEL);
+        }
+        view.more.textContent = fmt('Show all ({n})', { n: all.length });
+        // Only a whole census after the last answer says nothing waits. A partial one stays visible.
+        const answered = Math.max(-Infinity, ...all.map(record => record.answer?.at ?? -Infinity));
+        view.lead.textContent = sending ? '' : open.length ? tx('Choose which to resume. The others stay stopped.')
+            : census === 'complete' && censusAt > answered ? tx('No saved work stopped by Panic waits for Resume now.') : '';
+        view.lead.hidden = !view.lead.textContent;
+        view.gap.textContent = listSaid === 'partial' ? tx('Some saved work could not be read, so this list may be incomplete.') : '';
+        view.count.textContent = offered.length ? fmt('{chosen} of {total} chosen', { chosen: picked.length, total: offered.length }) : '';
+        view.all.textContent = fmt('Choose all {total}', { total: offered.length });
+        view.summary.textContent = summaryWords(all);
+        view.summary.hidden = !view.summary.textContent;
+        view.go.textContent = sending ? tx('Sending…')
+            : picked.length ? fmt('Resume {n} selected', { n: picked.length }) : tx('Resume selected');
+    }
+
+    function viewFacts() {
+        const all = [...records.values()];
+        return [all, all.filter(record => waiting(record) && !expired(record)), all.filter(available), chosen()];
+    }
+
     function paint() {
         if (!view) return;
         mutate(() => {
-            const all = [...records.values()];
-            const open = all.filter(record => waiting(record) && !expired(record));
-            const offered = all.filter(available);
-            const picked = chosen();
-            const names = new Map();
-            for (const record of all) names.set(label(record), (names.get(label(record)) || 0) + 1);
+            const [all, open, offered, picked] = displayed = viewFacts();
             all.forEach((record, index) => {
                 record.view ||= rowView(record);
-                const { item, pick, input, name, meta, outcome } = record.view;
+                const { item, pick, input, name } = record.view;
                 if (item.parentNode !== view.list) view.list.append(item);
-                name.textContent = label(record);
-                meta.textContent = metaWords(record, names.get(label(record)) > 1);
-                outcomeView(record, outcome);
                 const can = choosable(record);
                 input.checked = record.checked && can;
                 input.disabled = !can;
@@ -345,8 +372,6 @@ export function createPanicRecovery({ insertMessageNode, stampNodeTimestamp, mut
                 if (late) record.checked = false;
                 input.hidden = !waiting(record) || late;
                 pick.classList.toggle('is-locked', !can);
-                // The deadline word leads; an answer already recorded for this row keeps its own words beside it.
-                if (late) outcome.textContent = [deadlineExpiredWord(), outcome.textContent].filter(Boolean).join(' · ');
                 if (record.view.close && record.view.close.offer !== token) {
                     record.view.close.remove(); record.view.close = null;
                 }
@@ -362,34 +387,20 @@ export function createPanicRecovery({ insertMessageNode, stampNodeTimestamp, mut
                 stopView(record);
                 item.hidden = !showAll && index >= SHOWN_ROWS && !record.checked;
             });
+            paintWords(all, open, offered, picked);
             view.more.hidden = !all.some((record) => record.view.item.hidden);
-            view.more.textContent = fmt('Show all ({n})', { n: all.length });
-            // While chosen Resumes are out nothing is claimed either way. Nothing waits only by a complete census read
-            // after the last answer: it lists saved work Panic holds, not every interrupted work.
-            const answered = Math.max(-Infinity, ...all.map((record) => record.answer?.at ?? -Infinity));
-            view.lead.textContent = sending ? '' : open.length ? tx('Choose which to resume. The others stay stopped.')
-                : census === 'complete' && censusAt > answered ? tx('No saved work stopped by Panic waits for Resume now.') : '';
-            view.lead.hidden = !view.lead.textContent;
             // The host's word that its list is not whole stands until a read says it is, whatever is left to choose (the
             // last one answered) and through a missing read, which adds nothing of its own here (the room says the
             // outage). The message exists only while it names a row (`snapshot`).
-            view.gap.textContent = listSaid === 'partial' ? tx('Some saved work could not be read, so this list may be incomplete.') : '';
             if (view.gap.textContent) view.gap.dataset.tone = 'warn'; else delete view.gap.dataset.tone;
             view.picks.hidden = open.length < 2;
-            view.count.textContent = offered.length
-                ? fmt('{chosen} of {total} chosen', { chosen: picked.length, total: offered.length }) : '';
             // `Choose all N` chooses exactly the N rows it names, never a row a read does not offer now.
-            view.all.textContent = fmt('Choose all {total}', { total: offered.length });
             view.all.hidden = census !== 'complete' || offered.length < 2;
             view.all.disabled = sending || !offered.some((record) => !record.checked);
             view.none.disabled = !picked.length;
-            view.summary.textContent = summaryWords(all);
-            view.summary.hidden = !view.summary.textContent;
             view.go.hidden = !open.length && !sending;
             // With nothing left to resume the row of actions holds nothing: it takes no room.
             view.actions.hidden = view.go.hidden;
-            view.go.textContent = sending ? tx('Sending…')
-                : picked.length ? fmt('Resume {n} selected', { n: picked.length }) : tx('Resume selected');
             view.go.disabled = sending || !picked.length;
             if (sending) view.go.setAttribute('aria-busy', 'true'); else view.go.removeAttribute('aria-busy');
             return true;
@@ -405,14 +416,17 @@ export function createPanicRecovery({ insertMessageNode, stampNodeTimestamp, mut
                 { lifetimeMs });
             if (ack?.ok !== true) return { kind: 'unknown' };
             announceMembershipGap(ack.membership_gaps, 'resume');
-            return { kind: 'accepted', words: tx(resumeAcceptedWords(ack)) };
+            return { kind: 'accepted', words: () => resumeAcceptedWords(ack) };
         } catch (error) {
             const status = Number(error?.status);
             // Only this code says the stop itself changed; every other refusal (the installation's own stop still in
             // force, a state that cannot be read, an independent pause...) is said in the host's words.
             if (status === 409 && errorCode(error) === 'panic_selection_changed') return { kind: 'changed' };
             if (status === 404) return { kind: 'gone' };
-            if (status >= 400 && status < 500) return { kind: 'refused', words: resumeRefusalWords(error) };
+            // A marked 503 is the supervisor's refusal of this attempt (#3891), said in its words as a 409;
+            // an unmarked 503 below stays no answer. The row's own Stop/choice availability is unchanged.
+            if ((status >= 400 && status < 500) || (status === 503 && error?.body?.resume_refused === true))
+                return { kind: 'refused', words: () => resumeRefusalWords(error) };
             // A server failure, a lost answer or the lifetime proves nothing: no answer, which is no refusal.
             return { kind: 'unknown' };
         }
@@ -450,6 +464,7 @@ export function createPanicRecovery({ insertMessageNode, stampNodeTimestamp, mut
     function remove() {
         view?.bubble.remove();
         view = null;
+        displayed = null;
         showAll = false;
         for (const record of records.values()) record.view = null;
     }
@@ -529,12 +544,19 @@ export function createPanicRecovery({ insertMessageNode, stampNodeTimestamp, mut
             const ready = data.supervisor_ready === true && data.boot?.tasks_ready !== false;
             if (ready && data.panic_recovery_complete === false) stale = false;  // only this word may tell an owed notice
             if (census === 'complete' || records.size) { withdraw(); owed = false; }
-            if (census === 'complete') { unread = false; closed.set(''); }
+            const seen = typeof data.boot?.since === 'string' ? data.boot.since : '';
+            // A whole read ends the episode; a close stays for its host run (only an older run's record is dropped).
+            if (census === 'complete') { unread = false; if (closed.get() !== seen) closed.set(''); }
             if (!records.size) {
-                const seen = typeof data.boot?.since === 'string' ? data.boot.since : '';
+                // The host's reason, where it gives one this page knows: startup and a saved queue not in its custody
+                // (of which nothing is known either way) are quiet, and withdraw a notice told or owed, so a return to
+                // Main cannot bring it back; only a failed read speaks. An older host's silence, or a reason this page
+                // does not know, leaves the flag alone to decide.
+                const quiet = ['not_ready', 'queue_unowned'].includes(data.panic_recovery_reason);
+                if (quiet) { unread = false; owed = false; withdraw(); }
                 // A host that restarted inside this tab is a new run: its own episode, told once.
                 if (unread && seen && run && seen !== run) { unread = false; owed = false; withdraw(); }
-                if (listSaid === 'partial' && ready && !unread) {
+                if (listSaid === 'partial' && ready && !unread && !quiet) {
                     unread = true;
                     run = seen;
                     shut = Boolean(run) && closed.get() === run;  // closed in this run before a reload: it stays closed
@@ -561,6 +583,8 @@ export function createPanicRecovery({ insertMessageNode, stampNodeTimestamp, mut
             return { at: Number(view.bubble.dataset.ts) || 0 };
         },
         node: () => view?.bubble || null,
+        // Main already owns the passive, stable-viewport write. Controls and choices are untouched here.
+        resayLabels() { if (view && displayed) paintWords(...displayed); },
         // Where the pill's landing puts focus: the first shown box that can be chosen (choosing sends nothing).
         door: () => [...records.values()].find((record) => choosable(record) && !record.view?.item.hidden)?.view?.input || null,
         destroy() { destroyed = true; withdraw(); remove(); records.clear(); },

@@ -21,8 +21,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from ouroboros import (artifacts, evidence_packer, headless, history_retention, maintenance, maintenance_jobs,
+from ouroboros import (artifacts, headless, history_retention, maintenance, maintenance_jobs,
                        observability, source_retention, store, subagent_worktrees, task_custody, test_evidence)
+from ouroboros import artifact_storage
 from ouroboros.artifacts import store_actor_source_bytes
 from ouroboros.history_retention import retention_summary
 from ouroboros.task_results import load_task_result, write_task_result
@@ -30,6 +31,7 @@ from ouroboros.task_status import load_effective_task_result
 from ouroboros.tools.control_task_results import _compact_child_projection
 from ouroboros.tools.join_ledger import _child_result_sha256
 from ouroboros.tools.registry import ToolContext, ToolRegistry
+from tests import _legacy_packs as legacy
 
 REPO = Path(__file__).resolve().parents[1]
 PARENT, CHILD = "parentroot1", "childqa1"
@@ -112,8 +114,10 @@ def _complete(world, **fields):
     return headless.copy_child_task_result(world.data, world.task)
 
 
-def _settle(world):
-    return task_custody.settle_child_drive(world.data, CHILD, world.drive, live=lambda _task: False)
+def _settle(world, *, parent_finished=True, **kwargs):
+    if parent_finished and load_task_result(world.data, PARENT)["status"] == "running":
+        write_task_result(world.data, PARENT, "completed")
+    return task_custody.settle_child_drive(world.data, CHILD, world.drive, live=lambda _task: False, **kwargs)
 
 
 def _retry_and_settle(world):
@@ -166,6 +170,7 @@ def test_a_child_local_run_reaches_the_parent_and_outlives_the_drive(world, plac
     assert _problem(world)["problem_count"] == 0
 
     shown = _child_result_sha256(load_effective_task_result(world.data, CHILD))
+    assert _settle(world, parent_finished=False)["reason"] == "related_work_active" and world.drive.is_dir()
     settled = _retry_and_settle(world)
     assert settled["status"] == "removed", settled
     assert not world.drive.exists()
@@ -376,7 +381,7 @@ def test_an_unreadable_file_is_a_reported_gap_the_rest_arrives_and_a_restore_con
             if denial == "mode":
                 denied.chmod(0)
             else:  # the path a filesystem without clones takes (a clone never opens the source by name)
-                held.setattr(artifacts, "clone_file", lambda *_args, **_kwargs: False)
+                held.setattr(artifact_storage, "clone_file", lambda *_args, **_kwargs: False)
                 held.setattr(store, "open_for_read", refuse)
             copied = _complete(world)
             assert copied["status"] == "completed" and copied["child_ref_promotion"]["status"] == "incomplete"
@@ -685,8 +690,7 @@ def test_a_generation_closed_in_the_settlement_arms_no_gap_and_keeps_the_drive(w
     write_task_result(world.data, CHILD, "cancelled", result="Cancelled.", child_drive_root=str(world.drive), **LINEAGE)
     with monkeypatch.context() as held:
         state = _copy_then_close(held)
-        settled = task_custody.settle_child_drive(world.data, CHILD, world.drive, live=lambda _task: False,
-                                                  stop=lambda: state["closed"])
+        settled = _settle(world, stop=lambda: state["closed"])
     assert (settled["status"], settled["reason"]) == ("retained", "generation_closed")
     assert "child_ref_promotion" not in load_task_result(world.data, CHILD)
     assert world.drive.is_dir() and not (world.canonical / ROOT_FAMILY).exists()
@@ -882,10 +886,13 @@ def test_other_reserved_families_keep_their_own_owners_and_a_typed_packed_source
         "surface": "task_acceptance", "task_id": CHILD, "subject": "exact original"}}).encode("utf-8")
     ref = store_actor_source_bytes(world.drive, CHILD, category="context_checkpoints", source_id="acceptance",
                                    data=raw, extension="json")
+    from ouroboros import evidence_packs
+    from tests._source_store_helpers import retained_source_exists
+
     _complete(world, review_projection={"panels": [{"surface": "task_acceptance", "authority": "host_root",
                                                     "applied_source_ref": ref}]})
     typed = world.canonical / ref["path"]
-    assert not typed.exists(), "completion leaves typed history to its deferred owner"
+    assert not typed.exists() and not retained_source_exists(world.data, CHILD, ref), "completion leaves typed history to its deferred owner"
     reader = _reader(world, forked=False)
     selector = {"task_id": CHILD, "review_source_sha256": ref["sha256"]}
     before = json.loads(_execute(reader, "get_task_result", **selector).text)["review_source"]
@@ -894,11 +901,12 @@ def test_other_reserved_families_keep_their_own_owners_and_a_typed_packed_source
     assert _retry_and_settle(world)["status"] == "removed"
     for rel in others:
         assert not (world.canonical / rel).exists(), f"{rel} keeps its own owner"
-    assert typed.is_file(), "the ordinary typed reference was carried by its walk"
+    assert not typed.exists() and retained_source_exists(world.data, CHILD, ref), "the ordinary typed reference was carried into canonical container custody"
     raw_evidence = world.canonical / run.relative_to(world.store) / "result.json"
     assert raw_evidence.is_file()
 
-    evidence_packer.run_pass(world.data)
-    assert not typed.exists(), "the typed source now lives in a pack"
+    assert legacy.pack_settled(world.data)["packed"] >= 1
+    assert not typed.exists() and not retained_source_exists(world.data, CHILD, ref), "the typed source now lives in a pack"
+    assert evidence_packs.has_packed_handle(world.data, CHILD, ref["path"])
     assert json.loads(_execute(reader, "get_task_result", **selector).text)["review_source"] == before
     assert raw_evidence.is_file(), "raw evidence stays a loose file at its address"

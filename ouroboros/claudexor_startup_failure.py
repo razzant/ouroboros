@@ -168,16 +168,19 @@ def read_startup_log_interval(
 
 
 def build_start_failure_record(
-    *, pin_version: str, pin_build: str, exit_status: ExitFact, log_path: str, at: str,
+    *, pin_version: str, pin_build: str, exit_status: ExitFact, log_path: str, at: str, source: str = "unknown",
 ) -> Dict[str, Any]:
     """The record taken at the first observation of the exit: typed, not yet read.
 
-    ``classification``/``log_interval`` stay PENDING (``unclassified``/``None``)
+    ``pin_version``/``pin_build`` name the build the attempt started and ``source`` where it came from
+    (``claudexor_served_runtime.SelectedRuntime``: ``managed``, ``preserved``, ``override`` or ``external``; rows
+    written before it carry none). ``classification``/``log_interval`` stay PENDING (``unclassified``/``None``)
     until ``classified_start_failure_record`` completes them; ``[]`` = read, unavailable.
     """
     return {
         "pin_version": pin_version,
         "pin_build": pin_build,
+        "source": source,
         "exit_code": exit_status.exit_code,
         "exit_signal": exit_status.signal,
         "descriptor_written": exit_status.descriptor_written,

@@ -207,6 +207,183 @@ def test_two_skills_on_one_client_and_account_hold_two_independent_grants(world)
         assert (row["key"], set(row["scope"]), row["siblings"]) == (key, expected, [{"skill": sibling, "service": "google"}])
 
 
+def _watch_authority():
+    from ouroboros.skill_loader import find_skill
+    from ouroboros.skill_token import WatchSignIn
+    from ouroboros.watch_reader import _sign_in_pins
+
+    root = config.DATA_DIR.resolve()
+    loaded = find_skill(root, CAL)
+    pins, implicit = _sign_in_pins(root, loaded)
+    return WatchSignIn(root, CAL, loaded.content_hash, pins, lambda: None, implicit_accounts=implicit)
+
+
+def test_watch_token_is_ephemeral_and_refreshes_only_the_named_pinned_connection(world):
+    from ouroboros.extension_plugin_api import mint_skill_token
+    from ouroboros.skill_loader import find_skill, skill_state_dir
+    from ouroboros.skill_token import watch_sign_in
+
+    provider, owner, host = world
+    _save_client(owner)
+    first = _sign_in(provider, owner, CAL)["account"]["key"]
+    provider.person = {"sub": "sub-2", "email": "other@example.test"}
+    second = _sign_in(provider, owner, CAL)["account"]["key"]
+    scope = _watch_authority()
+    directory = skill_state_dir(scope.root, CAL)
+    recorded = (directory / AUTH_TOKEN_FILENAME).read_bytes()
+    with watch_sign_in(scope):
+        token = mint_skill_token(directory, CAL, find_skill(scope.root, CAL).skill_dir)
+        assert token != "cal-token"
+        headers = {"x-skill-token": token}
+        assert host.get("/identity", headers=headers).status_code == 200
+        assert host.get("/tools/schemas", headers=headers).status_code == 403
+        assert host.post("/sign-in/handover", headers=headers, json={"service": "google"}).status_code == 403
+        listing = host.get("/sign-in/accounts", headers=headers).json()["services"]
+        assert {row["key"] for row in listing[0]["accounts"]} == {first, second}
+
+        def bearer(**fields):
+            return host.post("/sign-in/token", headers=headers, json={"service": "google", **fields})
+
+        selection = bearer().json()  # several accounts, none named: the next step is a new binding, not a Disconnect
+        assert selection["reason"] == "account_selection_required"
+        assert "bind it again" in selection["hint"] and "Disconnect" not in selection["hint"]
+        assert bearer(account=first, connection_id="unrelated-connection").json()["reason"] == "connection_changed"
+        answer = bearer(account=first).json()
+        assert answer["account"]["key"] == first and answer["consent"] == scope.accounts["google"][first][1]
+        renewed = bearer(account=first, rejected=answer["access_token"]).json()
+        assert renewed["account"]["key"] == first and renewed["access_token"] != answer["access_token"]
+        assert renewed["connection_id"] == answer["connection_id"] and renewed["consent"] == answer["consent"]
+        assert bearer(account=second).json()["account"]["key"] == second
+        _sign_in(provider, owner, CAL)  # another consent on the same account
+        before = provider.counts["token_calls"]
+        refused = bearer(account=second)
+        assert refused.status_code == 409 and refused.json()["reason"] == "consent_changed"
+        assert "access_token" not in refused.json() and provider.counts["token_calls"] == before
+        changed_listing = host.get("/sign-in/accounts", headers=headers)
+        assert changed_listing.status_code == 409 and changed_listing.json() == {
+            "ok": False, "code": "SIGN_IN_REQUIRED", "reason": "connection_changed",
+        }
+        assert _token(host, CAL, account=second).status_code == 200  # ordinary live skill remains usable
+    assert host.get("/identity", headers=headers).status_code == 403
+    assert (directory / AUTH_TOKEN_FILENAME).read_bytes() == recorded
+    from ouroboros.gateway.host_sign_in import _required_response
+
+    with service_sign_in.at_data_dir(scope.root):  # outside a watch the answer keeps its own next step
+        ordinary = _required_response(CAL, "google", first, oauth_engine.SignInRequired("account_selection_required"))
+    assert "Disconnect" in json.loads(ordinary.body)["hint"]
+
+
+def test_watch_does_not_deliver_a_bearer_when_consent_changes_after_refresh(world, monkeypatch):
+    from ouroboros.extension_plugin_api import mint_skill_token
+    from ouroboros.skill_loader import find_skill, skill_state_dir
+    from ouroboros.skill_token import watch_sign_in
+
+    provider, owner, host = world
+    _save_client(owner)
+    key = _sign_in(provider, owner, CAL)["account"]["key"]
+    scope = _watch_authority()
+    ordinary = service_sign_in.token
+
+    async def interrupted(*args, **kwargs):
+        answer = await ordinary(*args, **kwargs)
+        grant = service_sign_in._grant(CAL, "google", key)
+        doc = oauth_engine.load(grant)
+        doc["consent_nonce"] = "another-synthetic-consent"
+        oauth_engine._save_sign_in(grant, doc)
+        return answer
+
+    monkeypatch.setattr(service_sign_in, "token", interrupted)
+    with watch_sign_in(scope):
+        token = mint_skill_token(skill_state_dir(scope.root, CAL), CAL, find_skill(scope.root, CAL).skill_dir)
+        response = host.post("/sign-in/token", headers={"x-skill-token": token}, json={"service": "google"})
+    assert response.status_code == 409 and response.json()["reason"] == "consent_changed"
+    assert "access_token" not in response.json()
+
+
+def test_watch_implicit_account_uses_ordinary_eligibility_and_does_not_reselect(world):
+    from ouroboros.skill_token import SkillToken, watch_sign_in
+
+    provider, owner, host = world
+    _save_client(owner)
+    first = _sign_in(provider, owner, CAL)["account"]["key"]
+    provider.person = {"sub": "sub-2", "email": "other@example.test"}
+    second = _sign_in(provider, owner, CAL)["account"]["key"]
+
+    def expire(account):
+        grant = service_sign_in._grant(CAL, "google", account)
+        saved = oauth_engine.load(grant)
+        expired = {**saved["tokens"], "expires_at": 1}
+        expired.pop("refresh_token")
+        oauth_engine.save(grant, {**saved, "tokens": expired})
+        return grant, saved
+
+    other_grant, other_saved = expire(second)
+    scope = _watch_authority()
+    directory = scope.root / "state" / "skills" / CAL
+    wrapper = SkillToken("cal-token", skill=CAL, state_dir=directory)
+    counters = dict(provider.counts)
+
+    def scoped_read():
+        return host.post("/sign-in/token", headers={"x-skill-token": wrapper.use_in_request()}, json={"service": "google"})
+
+    assert set(scope.accounts["google"]) == {first, second}
+    assert _token(host, CAL).json()["account"]["key"] == first
+    with watch_sign_in(scope):
+        answer = scoped_read()
+        assert answer.status_code == 200 and answer.json()["account"]["key"] == first
+        oauth_engine.save(other_grant, other_saved)
+        ambiguous = scoped_read()
+        assert ambiguous.status_code == 409 and "access_token" not in ambiguous.json()
+        assert {k: ambiguous.json().get(k) for k in ("reason", "service", "account")} == {
+            "reason": "account_selection_required", "service": "google", "account": first}
+        assert scope.lost == ["binding_changed"]  # the owner binds again; a skill's failure cannot hide it
+        expire(first)
+        assert _token(host, CAL).json()["account"]["key"] == second
+        replaced = scoped_read()
+        assert replaced.status_code == 409 and "access_token" not in replaced.json()
+        assert replaced.json()["reason"] == "expired" and scope.lost == ["binding_changed", "access_lost"]
+    assert provider.counts == counters
+
+
+def test_watch_keeps_why_its_sole_implicit_account_stopped(world, monkeypatch):
+    from ouroboros.skill_token import SkillToken, watch_sign_in
+
+    provider, owner, host = world
+    _save_client(owner)
+    key = _sign_in(provider, owner, CAL)["account"]["key"]
+    wrapper = SkillToken("cal-token", skill=CAL, state_dir=config.DATA_DIR.resolve() / "state" / "skills" / CAL)
+
+    def read(scope):
+        with watch_sign_in(scope):
+            return host.post("/sign-in/token", headers={"x-skill-token": wrapper.use_in_request()},
+                             json={"service": "google"})
+
+    ordinary = service_sign_in.token
+
+    async def unavailable(*_a, **_kw):
+        raise oauth_engine.SignInRequired("sign_in_storage_unavailable")
+
+    monkeypatch.setattr(service_sign_in, "token", unavailable)
+    transient = _watch_authority()
+    assert read(transient).status_code == 503 and transient.lost == []  # temporary: no loss recorded
+    monkeypatch.setattr(service_sign_in, "token", ordinary)
+    bound = _watch_authority()  # chosen implicitly while the only account was signed in
+    grant = service_sign_in._grant(CAL, "google", key)
+    saved = oauth_engine.load(grant)
+    tokens = {**saved["tokens"], "expires_at": 1}
+    tokens.pop("refresh_token")
+    oauth_engine.save(grant, {**saved, "tokens": tokens})
+    later = _watch_authority()  # the expired account is no longer eligible: no implicit choice remains
+    assert later.implicit_accounts["google"] == ""
+    for scope in (later, bound):
+        answer = read(scope)
+        body = answer.json()
+        assert answer.status_code == 409 and (body["code"], body["reason"], body["service"], body["account"]) == (
+            "SIGN_IN_REQUIRED", "expired", "google", key)
+        assert "note" in body and body["hint"] and "error" not in body and "access_token" not in body
+        assert scope.lost == ["access_lost"]
+
+
 def test_bearer_scope_is_a_subset_of_literal_consent():
     ceiling = {"read", "comment"}
     oauth_engine.check_bearer({"token_type": "Bearer", "scope": "read"}, ceiling)

@@ -18,6 +18,7 @@ from tests._phone_room_shared import VIEWPORT, facts, history, shot, telegram_sd
 from tests.test_design_system_gate_browser import rest, seed_page, settle
 from tests.test_shell_interactions_browser import open_project, shell_ui
 from tests.test_subscription_setup_browser import subscription_ui
+from tests.ui_chat_viewport_smoke import _CAPTURE_TEST_SOCKET
 
 pytestmark = [pytest.mark.ui_browser]
 __all__ = ['shell_ui', 'subscription_ui']
@@ -138,6 +139,42 @@ ROOM_CONTRACT = """({id, rowIndex}) => {
     };
 }"""
 
+# The words read at the band's top (ARCHITECTURE 03 "Reading position"). With no word: the first word of the feed's text
+# whose line reaches below the bar and its edge, named by its row, text node and offset. With one: where that word is
+# drawn now (null once its row no longer says it there).
+READ_WORDS = """({id, word}) => {
+    const feed = document.getElementById(id.replace(/input$/, 'messages'));
+    const bar = (feed.closest('.project-panel') || document.getElementById('page-chat'))
+        .querySelector('.chat-page-header, .project-panel-bar');
+    const tint = bar.querySelector(':scope > .room-edge[data-edge="tint"]');
+    const barBox = bar.getBoundingClientRect();
+    const bandTop = Math.max(feed.getBoundingClientRect().top, barBox.bottom
+        + (tint ? Math.max(0, Math.round(parseFloat(getComputedStyle(tint).height) - barBox.height)) : 0));
+    const box = (node, at, length) => {
+        const range = document.createRange();
+        range.setStart(node, at); range.setEnd(node, at + length);
+        return [...range.getClientRects()].find((r) => r.width && r.height);
+    };
+    const rows = word ? [feed.querySelector(`[data-history-id="${word.row}"]`)] : feed.querySelectorAll('[data-history-id^="chat:"]');
+    for (const row of rows) {
+        const message = row?.querySelector('.message');
+        if (!message) continue;
+        const walk = document.createTreeWalker(message, NodeFilter.SHOW_TEXT);
+        for (let n = walk.nextNode(), i = 0; n; n = walk.nextNode(), i++) {
+            if (word) {
+                if (i !== word.node) continue;
+                const same = n.data.slice(word.offset, word.offset + word.text.length) === word.text;
+                return same ? box(n, word.offset, word.text.length).top : null;
+            }
+            for (const m of n.data.matchAll(/\\S+/g)) {
+                const r = box(n, m.index, m[0].length);
+                if (r && r.bottom > bandTop + 0.5) return {row: row.dataset.historyId, node: i, offset: m.index, text: m[0], top: r.top};
+            }
+        }
+    }
+    return null;
+}"""
+
 
 def assert_contract(state, *, vvh, reading_y=None, at_bottom=False, keyboard=None):
     assert state['room'] == vvh and state['vvh'] == vvh, state
@@ -176,8 +213,10 @@ def room_history(texts, url, addressed):
     return data
 
 
-def loaded_browser_room(ui, project_room, texts, *, width=390, height=844, addressed=False):
+def loaded_browser_room(ui, project_room, texts, *, width=390, height=844, addressed=False, scripts=()):
     page = phone(ui, telegram=False, width=width, height=height)
+    for script in scripts:  # a function's source, run before the page's own scripts
+        page.add_init_script(f'({script})()')
     page.route('**/api/chat/history**',
                lambda route: route.fulfill(json=room_history(texts, route.request.url, addressed)))
     page.goto(ui['url'])
@@ -419,8 +458,19 @@ def test_rotation_while_typing_and_bfcache_return_after_rotation(shell_ui, first
     texts = [f'Saved line {i}. ' + LONG_LINE for i in range(28)]
     page, field, field_id = loaded_telegram_room(shell_ui, False, True, texts, width=375, height=667)
     row_idx = 12
-    target_y = scroll_row_to(page, field_id, row_idx, 8, top_anchor=True)
-    read_state = lambda: page.evaluate(ROOM_CONTRACT, {'id': field_id, 'rowIndex': row_idx})  # noqa: E731
+    scroll_row_to(page, field_id, row_idx, 8, top_anchor=True)
+    # The place kept is the words read at the band's top: row 12's last line at 375 px, partly under the bar's edge. Each
+    # width wraps the row anew (three lines at 375 px, two at 667 px), so its text top moves while those words stay where
+    # they were seen; keeping the text top instead would put them under the bar.
+    word = page.evaluate(READ_WORDS, {'id': field_id, 'word': None})
+    assert word and word['row'] == f'chat:{row_idx}', word
+    target_y = word['top']
+
+    def read_state():
+        state = page.evaluate(ROOM_CONTRACT, {'id': field_id, 'rowIndex': row_idx})
+        state['lineTop'] = page.evaluate(READ_WORDS, {'id': field_id, 'word': word})
+        assert state['lineTop'] is not None, (state, word)
+        return state
 
     draft = 'This draft survives rotation and bfcache.'
     field.fill(draft)
@@ -967,21 +1017,30 @@ FLOATS = """({id, control}) => {
                 && Math.min(r.bottom, files.bottom) > Math.max(r.top, files.top) + 0.5,
             reached: Boolean(hit && el.contains(hit)), hitBy: hit ? (hit.getAttribute('aria-label') || hit.title || hit.className) : null};
     };
+    // ↓ at the end of its own fade (style.css), shown or put back: the room's own reads since the test showed it
+    // (a re-read of the composer's reserve once the keyboard goes down) hide it again at the feed's newest row, and a
+    // fade just begun reads as not drawn.
+    const showDown = on => {
+        down.classList.toggle('visible', on);
+        for (const a of down.getAnimations()) if (a.effect?.getComputedTiming?.().iterations !== Infinity) a.finish();
+    };
     const hidden = back.hidden, visible = down.classList.contains('visible');
     back.hidden = control !== 'back';
-    down.classList.toggle('visible', control === 'down');
-    // A dictation's offer as voice_controls.js shows it: a group in the wrap, its note, its words and Insert, Copy and ×.
+    showDown(control === 'down');
+    // A dictation's offer as voice_controls.js shows it: a group in the wrap, its note and words in one body, Insert, Copy and ×.
     let offer = wrap.querySelector(':scope > .voice-offer'), made = false;
     if (control === 'voice' && !offer) {
         made = true;
         offer = document.createElement('div');
         offer.className = 'voice-offer';
         offer.setAttribute('role', 'group');
-        offer.innerHTML = '<p class="voice-offer-note">The draft changed while this was transcribed.</p><div class="scroll-fade-focus-frame">'
-            + '<p class="voice-offer-text scroll-fade-y">Dictated words waiting for the owner.</p></div><div class="voice-offer-actions">'
+        offer.innerHTML = '<div class="scroll-fade-focus-frame"><div class="voice-offer-text scroll-fade-y"><p class="voice-offer-note">'
+            + 'The draft changed while this was transcribed.</p><p class="voice-offer-words">Dictated words waiting for the owner.</p></div>'
+            + '</div><div class="voice-offer-actions">'
             + '<button class="btn btn-sm btn-primary" type="button">Insert</button><button class="btn btn-sm btn-default" type="button">Copy</button>'
             + '<button class="voice-offer-close" type="button" aria-label="Discard dictated text">×</button></div>';
         wrap.append(offer);
+        area.dispatchEvent(new Event('ouro:composer-reserve'));  // as voice_controls.js has the room read it
     }
     const p = box(panic), atPanic = top((p.left + p.right) / 2, (p.top + p.bottom) / 2);
     const out = {kind: area.closest('[data-short-room]')?.getAttribute('data-short-room') ?? null,
@@ -992,28 +1051,35 @@ FLOATS = """({id, control}) => {
         panic: Boolean(atPanic && panic.contains(atPanic))};
     if (made) offer.remove();
     back.hidden = hidden;
-    down.classList.toggle('visible', visible);
+    showDown(visible);
     return out;
 }"""
 
 
-# (layout, width, height, visible px, a staged reply too, direction, whether ↓ and Back to reading have a clear band)
+# (layout, width, height, visible px, a staged reply too ('cancelled': staged, then cancelled with Esc while typing),
+# direction, whether ↓ and Back to reading have a clear band)
 FLOAT_CASES = [(layout, width, height, visible, reply, direction, band)
                for layout, width, height, visible, band, replies in [
                    ('docked', 874, 402, 150, False, (False, True)), ('stack', 667, 375, 180, False, (False, True)),
-                   ('docked', 1180, 820, 295, True, (True,)), ('stack', 390, 844, 508, True, (False, True))]
+                   ('docked', 1180, 820, 295, True, (True,)), ('docked', 1180, 820, 240, True, (False, 'cancelled')),
+                   ('stack', 390, 844, 508, True, (False, True))]
                for reply in replies for direction in ('ltr', 'rtl')]
+REPLY_IDS = {False: '', True: '-reply', 'cancelled': '-reply-cancelled'}
 
 
-@pytest.mark.parametrize('case', FLOAT_CASES, ids=[f'{c[0]}-{c[1]}x{c[3]}{"-reply" if c[4] else ""}-{c[5]}' for c in FLOAT_CASES])
+@pytest.mark.parametrize('case', FLOAT_CASES, ids=[f'{c[0]}-{c[1]}x{c[3]}{REPLY_IDS[c[4]]}-{c[5]}' for c in FLOAT_CASES])
 def test_what_floats_above_a_typing_composer_shows_only_where_the_band_under_the_bar_holds_it(shell_ui, case):
     """↓, Back to reading and a dictation's offer float above a typing composer that holds staged files (and a staged
     reply), in either layout (review D1; the offer, round 3). Where the band between the bar's bottom and the composer cannot
     hold ↓ (a sideways phone at 150 px, docked; a phone held sideways at 180 px, stacked: the composer reaches the bar)
     they would stand in the bar's band, where a press meets Panic: there none is drawn, and Panic is the top at its own
     centre. Where the room has the band (a tablet at 295 px, a phone at 508 px) ↓ and Back to reading stand above the
-    composer, whole, clear of the files and the bar, and take their press, and the offer, a taller sheet, is shown with
-    its Insert taking its press; once the keyboard goes down, they are shown again. Left to right and right to left."""
+    composer, whole, clear of the files and the bar, and take their press, and the offer is shown below the bar (kept to
+    the band where its sheet would reach under it, #4683) with its Insert taking its press; once the keyboard goes down,
+    they are shown again, whole below the bar and taking their press, and Panic its own (#4683: the resting composer
+    reached the bar). A tablet at 240 px whose composer cannot hold its four files with a line and the feed's 60 px
+    is short for them, a reply or not, also once a staged reply is cancelled with Esc while typing (#4683): the band
+    holds all three there too. Left to right and right to left."""
     layout, width, height, visible, reply, direction, band = case
     if layout == 'docked':
         page, field, field_id = docked_room(shell_ui, False, width=width, height=height, touch=True, texts=[LONG_LINE] * 12,
@@ -1032,32 +1098,44 @@ def test_what_floats_above_a_typing_composer_shows_only_where_the_band_under_the
     page.evaluate('h => window.__viewport(h)', visible)
     page.wait_for_function("document.body.classList.contains('keyboard-open')")
     still(page)
+    if reply == 'cancelled':  # Esc in the draft drops the reply; the files stay
+        page.keyboard.press('Escape')
+        still(page)
+        assert page.evaluate(STAGED, field_id)['cancel'] is None, 'the reply is gone'
     area.locator('.chat-scroll-bottom-btn').evaluate("b => b.classList.add('visible')")  # as reading back shows it
     still(page)  # ↓'s own fade in
-    name = f'floats-{layout}-{width}x{visible}{"-reply" if reply else ""}-{direction}-{shell_ui["engine"]}'
+    name = f'floats-{layout}-{width}x{visible}{REPLY_IDS[reply]}-{direction}-{shell_ui["engine"]}'
     floats = {control: page.evaluate(FLOATS, {'id': field_id, 'control': control}) for control in ('down', 'back', 'voice')}
     facts(name, floats)
     docked_frame(page, name)
+    if visible == 240:  # short for its files alone, the reply cancelled or never staged (#4683)
+        assert all(seen['kind'] == 'staged' for seen in floats.values()), floats
     for control, seen in floats.items():
         place = seen['place']
         assert seen['layout'] == layout and seen['keyboard'] and seen['panic'], (control, seen)
         if not band:
             assert not place['drawn'] and not place['reached'], (control, seen)
-        elif control == 'voice':  # a sheet taller than ↓: shown where ↓ is, its Insert taking its press
+        elif control == 'voice':  # shown where ↓ is, below the bar, its Insert taking its press
             assert place['drawn'] and seen['insert']['drawn'] and seen['insert']['reached'], (control, seen)
+            assert place['top'] >= seen['barBottom'] - 0.5, (control, seen)
         else:
             assert place['drawn'] and place['whole'] and not place['overFiles'], (control, seen)
             assert place['top'] >= seen['barBottom'] - 0.5 and place['reached'], (control, seen)
-    if not band:  # the keyboard down: no short room, and ↓ and the offer are drawn again
+    if not band:  # the keyboard down: no short room; the composer leaves ↓'s band under the bar, so all three are drawn
         field.blur()
         page.evaluate('h => window.__viewport(h)', height)
         still(page)
         area.locator('.chat-scroll-bottom-btn').evaluate("b => b.classList.add('visible')")  # as reading back shows it
         still(page)
-        rested = {control: page.evaluate(FLOATS, {'id': field_id, 'control': control}) for control in ('down', 'voice')}
+        rested = {control: page.evaluate(FLOATS, {'id': field_id, 'control': control})
+                  for control in ('down', 'back', 'voice')}
         facts(f'{name}-keyboard-down', rested)
         for control, seen in rested.items():
-            assert not seen['keyboard'] and seen['kind'] is None and seen['place']['drawn'], (control, seen)
+            place = seen['place']
+            assert not seen['keyboard'] and seen['kind'] is None and seen['panic'], (control, seen)
+            assert place['drawn'] and place['whole'] and place['reached'], (control, seen)
+            assert place['top'] >= seen['barBottom'] - 0.5, ('below the bar', control, seen)
+            assert control != 'voice' or (seen['insert']['drawn'] and seen['insert']['reached']), (control, seen)
 
 
 # ↓ and Back to reading shown together (a navigation left a passage and the feed is off its newest row): each one's box
@@ -1150,11 +1228,76 @@ OFFER_PRESS = """id => {
         actions: offer ? [...offer.querySelectorAll('.voice-offer-actions button')].map(at) : [],
         back: {...at(back), drawn: drawn(back)}, down: {...at(down), drawn: drawn(down)}};
 }"""
+# A dictation long enough to wrap and, in a short room's one-row offer, to scroll inside it.
+LONG_DICTATED = ' '.join(f'{DICTATED[:-1]}, part {n}.' for n in range(1, 5))
+# Group printed text fragments by visual line: a bidi line can have several rectangles, and wrapping spaces have no ink.
+# Check the entire line's geometry and press at 10 % and 50 % of every printed fragment.
+OFFER_LINES = r"""id => {
+    const area = document.getElementById(id.replace(/input$/, 'input-area')), offer = area.querySelector('.voice-offer');
+    const body = offer.querySelector('.voice-offer-text'), words = offer.querySelector('.voice-offer-words');
+    const room = area.closest('.project-panel') || document.getElementById('page-chat');
+    const range = document.createRange(), seen = body.getBoundingClientRect();
+    // WebKit may omit a left scrollbar from clientLeft. Measure the unpadded inline span independently of the words.
+    const ruler = document.createElement('div');
+    ruler.style.height = '0px';
+    body.append(ruler);
+    const {left, right} = ruler.getBoundingClientRect();
+    ruler.remove();
+    const text = words.firstChild;
+    const lines = new Map();
+    for (const token of text.data.matchAll(/\S+/gu)) {
+        range.setStart(text, token.index);
+        range.setEnd(text, token.index + token[0].length);
+        for (const r of range.getClientRects()) {
+            if (r.width <= 0 || r.height <= 0) continue;
+            let line = lines.get(r.top);
+            if (!line) {
+                line = {top: r.top, inBody: true, points: []};
+                lines.set(r.top, line);
+            }
+            line.inBody &&= r.top >= seen.top - 0.5 && r.bottom <= seen.bottom + 0.5
+                && r.left >= left - 0.5 && r.right <= right + 0.5;
+            line.points.push(...[0.1, 0.5].map(f => {
+                const hit = document.elementFromPoint(r.left + r.width * f, (r.top + r.bottom) / 2);
+                return hit && words.contains(hit) ? 'words' : hit ? (hit.closest('button')?.getAttribute('aria-label') || hit.className) : null;
+            }));
+        }
+    }
+    const periodOnRight = el => {
+        const node = el.firstChild, n = node.length;
+        range.setStart(node, n - 2); range.setEnd(node, n - 1);
+        const before = range.getBoundingClientRect().left;
+        range.setStart(node, n - 1); range.setEnd(node, n);
+        return node.data.endsWith('.') && range.getBoundingClientRect().left > before;
+    };
+    return {barBottom: room.querySelector('.chat-page-header, .project-panel-bar').getBoundingClientRect().bottom,
+        offerTop: offer.getBoundingClientRect().top, scrolls: body.scrollHeight > body.clientHeight + 1, top: body.scrollTop,
+        noteEndsLTR: periodOnRight(offer.querySelector('.voice-offer-note')),
+        wordsEndLTR: periodOnRight(words),
+        accessible: body.tabIndex === 0 && body.getAttribute('role') === 'region'
+            && Boolean(body.getAttribute('aria-label')) && words.getAttribute('aria-live') === 'polite',
+        lines: [...lines.values()].sort((a, b) => a.top - b.top)};
+}"""
+# The notice standing in the page (its words even while held), whether its stack holds it (toast.js `hold`: hidden, its
+# time stopped) and whether it is shown: its stack visible and a press at its middle meeting it.
+NOTICE = """() => {
+    const n = document.querySelector('.toast:not(.is-hiding)'), s = n?.closest('#toast-stack, .toast-stack');
+    const r = n?.getBoundingClientRect();
+    const hit = r && document.elementFromPoint((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+    return {text: n ? n.textContent.trim() : null, held: Boolean(s?.hasAttribute('data-held')),
+        height: visualViewport.height,
+        shown: Boolean(n && s && !s.hasAttribute('data-held') && getComputedStyle(s).visibility === 'visible'
+            && r.width > 0 && r.height > 0 && hit && n.contains(hit))};
+}"""
+# A visible height that leaves the docked tablet's typing room a place for a notice above its composer (toast.js
+# placeStack): the room no longer short (measured at 550 px of 820, right to left).
+ROOMY_VISIBLE = 550
 
 
 def work_row_room(ui, *, width, height, visible, staged, direction):
     """Main at a work's passage through a finger's press on its row in the work list (Back to reading shown), then a
-    draft typed with the keyboard up at ``visible`` px; ``staged``: a reply and four files as well (review Astra's flow)."""
+    draft typed with the keyboard up at ``visible`` px; ``staged``: a reply and four files as well (review Astra's flow),
+    or ``'reply'``: the reply alone."""
     from tests import test_room_work_browser as rw
     page = ui['new_page'](viewport={'width': width, 'height': height}, has_touch=True, is_mobile=True)
     page.add_init_script(VIEWPORT)
@@ -1175,6 +1318,7 @@ def work_row_room(ui, *, width, height, visible, staged, direction):
     field = page.locator('#chat-input')
     if staged:
         stage_reply(page, 'chat-input')
+    if staged is True:
         page.locator('#chat-input-area input[type=file]').set_input_files(
             [{'name': STAGED_NAME.format(n), 'mimeType': 'text/plain', 'buffer': b'text'} for n in range(1, 5)])
     field.fill('A draft\nwith a second line\nand a third')
@@ -1213,7 +1357,11 @@ def test_a_waiting_dictation_offer_takes_its_own_presses_beside_back_to_reading(
     ↓ where they meet: a finger's tap on Insert, Copy and Discard each reaches that action (Insert puts the words in the
     draft, Copy copies them, Discard leaves the draft), Back to reading and ↓ take their own press where the offer does
     not lie over them, and both take it again once the offer has closed. Before, Back to reading lay over Insert and Copy
-    right to left on the tablet and in either direction on the phone, and ↓ over Discard left to right on both."""
+    right to left on the tablet and in either direction on the phone, and ↓ over Discard left to right on both. The
+    tablet's short room keeps the offer to the band under the bar, one row whose note and words scroll beside its actions
+    (#4683: its words lay under the bar there, a press on them meeting the bar's controls), and typing on in the draft
+    leaves the words where their reader scrolled them (#4683: each typed letter laid the offer out again, back at its
+    first line)."""
     width, height, visible, staged = case
     page, field = work_row_room(shell_ui, width=width, height=height, visible=visible, staged=staged, direction=direction)
     page.evaluate(OFFER, {'id': 'chat-input', 'text': DICTATED})
@@ -1226,6 +1374,23 @@ def test_a_waiting_dictation_offer_takes_its_own_presses_beside_back_to_reading(
         offer, back = waiting['offer'], waiting['back']
         apart = offer['right'] <= back['left'] + 0.5 if direction == 'rtl' else back['right'] <= offer['left'] + 0.5
         assert apart, ('the offer stands at the composer end, clear of Back to reading', waiting)
+    # A longer dictation: the offer stays below the bar and its words with it, line by line, a press at 10 % and 50 % of
+    # a line's width meeting the words: its first line as it opens and its last with its body scrolled to the end.
+    page.evaluate(OFFER, {'id': 'chat-input', 'text': LONG_DICTATED})
+    still(page)
+    first = page.evaluate(OFFER_LINES, 'chat-input')
+    page.locator('#chat-input-area .voice-offer-text').evaluate('b => { b.scrollTop = b.scrollHeight; }')
+    still(page)
+    last = page.evaluate(OFFER_LINES, 'chat-input')
+    page.keyboard.type('X')  # the owner types on in the draft, which kept its focus, while the offer waits
+    still(page)
+    typed = page.evaluate(OFFER_LINES, 'chat-input')
+    facts(f'{name}-lines', {'first': first, 'last': last, 'typed': typed})
+    assert len(first['lines']) > 1 and (first['scrolls'] or not staged), ('the short room\'s offer scrolls its words', first)
+    for seen, line in ((first, first['lines'][0]), (last, last['lines'][-1]), (typed, typed['lines'][-1])):
+        assert seen['offerTop'] >= seen['barBottom'] - 0.5, ('the offer below the bar', seen)
+        assert line['inBody'] and line['top'] >= seen['barBottom'] - 0.5 and all(p == 'words' for p in line['points']), seen
+    assert 'X' in field.input_value() and abs(typed['top'] - last['top']) <= 1, ('typing keeps its place', last, typed)
     draft = field.input_value()
     for label in ('Insert', 'Discard dictated text', 'Copy'):  # Copy last: its "Copied." notice stands over the room
         press = offer_press(page, field, label)
@@ -1241,12 +1406,186 @@ def test_a_waiting_dictation_offer_takes_its_own_presses_beside_back_to_reading(
     for control in ('back', 'down'):  # while the offer waited
         seen = waiting[control]
         assert not seen['drawn'] or (seen['inOffer'] if seen['under'] else seen['own']), (control, waiting)
+
+    def closed(label):  # the offer gone, Back to reading and ↓ take their own press again at the room's own size
+        seen = page.evaluate(OFFER_PRESS, 'chat-input')
+        facts(f'{name}-{label}', seen)
+        assert seen['offer'] is None and seen['back']['drawn'] and seen['back']['own'], (label, seen)
+        assert not seen['down']['drawn'] or seen['down']['own'], (label, seen)
+
+    # Copy's notice is shown where the room leaves it a place, else held unseen with its time stopped (toast.js
+    # placeStack), as in the tablet's short room with its files: Back to reading and ↓ take their press beside it there,
+    # and once the room grows it is read and goes by its own time. Then, at this size again, the room as before.
+    notice = page.evaluate(NOTICE)
+    facts(f'{name}-notice', notice)
+    assert 'Copied' in (notice['text'] or '') and (notice['held'] or notice['shown']), ('the Copy notice', notice)
+    if notice['held']:
+        closed('closed-held')
+        page.evaluate('h => window.__viewport(h)', ROOMY_VISIBLE)
+        page.wait_for_function(f'() => ({NOTICE})().shown')  # read where there is room
+        facts(f'{name}-notice-shown', page.evaluate(NOTICE))
     page.wait_for_function("() => !document.querySelector('.toast')")  # the notice's own time (toast.js, 6 s)
+    if notice['held']:
+        page.evaluate('h => window.__viewport(h)', visible)
+        page.wait_for_function("document.body.classList.contains('keyboard-open')")
     still(page)
-    closed = page.evaluate(OFFER_PRESS, 'chat-input')
-    facts(f'{name}-closed', closed)
-    assert closed['offer'] is None and closed['back']['drawn'] and closed['back']['own'], closed
-    assert not closed['down']['drawn'] or closed['down']['own'], closed
+    closed('closed')
+
+
+# What floats above the composer as the room shows it, ↓, Back to reading and a waiting dictation's offer with its Insert:
+# each one's box, whether it is laid out and drawn, and whether a press at its centre meets it (or the offer, which
+# stands above ↓ and Back to reading where they meet); the bar's bottom, what the composer holds and whether a press at
+# the centre of the bar's Panic (measured only, never pressed) meets Panic.
+BAR_BAND = """id => {
+    const area = document.getElementById(id.replace(/input$/, 'input-area')), wrap = area.querySelector('.chat-input-wrap');
+    const room = area.closest('.project-panel') || document.getElementById('page-chat');
+    const bar = room.querySelector('.chat-page-header, .project-panel-bar'), offer = wrap.querySelector('.voice-offer');
+    const meets = el => { if (!el) return null; const r = el.getBoundingClientRect(), st = getComputedStyle(el);
+        const y = (r.top + r.bottom) / 2, hit = y >= 0 && y < visualViewport.height ? document.elementFromPoint((r.left + r.right) / 2, y) : null;
+        return {top: r.top, bottom: r.bottom, laid: el.getClientRects().length > 0,
+            drawn: r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && parseFloat(st.opacity) > 0,
+            own: Boolean(hit && el.contains(hit)), inOffer: Boolean(hit && offer?.contains(hit)),
+            hitBy: hit ? (hit.closest('button')?.getAttribute('aria-label') || hit.className) : null}; };
+    return {keyboard: document.body.classList.contains('keyboard-open'), layout: document.documentElement.dataset.layout,
+        kind: area.closest('[data-short-room]')?.getAttribute('data-short-room') ?? null,
+        reply: Boolean(area.querySelector('.chat-quote--composer')), files: area.querySelectorAll('.attach-badge').length,
+        barBottom: bar.getBoundingClientRect().bottom, areaTop: area.getBoundingClientRect().top,
+        floatsInBar: area.closest('[data-floats-in-bar]')?.getAttribute('data-floats-in-bar') ?? null,
+        downShown: area.querySelector('.chat-scroll-bottom-btn').classList.contains('visible'),
+        down: meets(area.querySelector('.chat-scroll-bottom-btn')), back: meets(wrap.querySelector('.rw-back')),
+        offer: meets(offer), insert: meets(offer?.querySelector('button[aria-label="Insert"]')),
+        panic: meets(bar.querySelector('[data-chat-command="panic"]')).own};
+}"""
+
+
+@pytest.mark.parametrize('case', [(390, 844, 230), (1180, 820, 236)], ids=['stack-390x230', 'docked-1180x236'])
+def test_a_staged_reply_alone_that_takes_the_band_under_the_bar_leaves_nothing_floating_in_it(shell_ui, case):
+    """A staged reply alone, no files, and a draft typed with the keyboard up (review H3): a phone at 230 px and a
+    docked tablet at 236 px, neither room short (each keeps 164 px under its bar), whose composer with the reply and a
+    draft leaves less than ↓'s height of band under the bar. Back to reading (a press on a work row left a passage), ↓
+    and a waiting dictation's offer would stand in the bar's band, where the bar takes their press: none is drawn there,
+    ↓ among the tablet's capsules stands below the bar, is drawn and takes its press, and a press at Panic's centre
+    meets Panic. Before, only a short room hid them: Back to reading and the offer were drawn under the bar, a press on
+    them meeting the bar. Once the keyboard goes down all three are drawn below the bar and take their press."""
+    width, height, visible = case
+    page, field = work_row_room(shell_ui, width=width, height=height, visible=visible, staged='reply', direction='ltr')
+    area = page.locator('#chat-input-area')
+    page.evaluate(OFFER, {'id': 'chat-input', 'text': DICTATED})
+    still(page)
+    area.locator('.chat-scroll-bottom-btn').evaluate("b => b.classList.add('visible')")  # as reading back shows it
+    still(page)  # ↓'s own fade in
+    name = f'reply-band-{width}x{visible}-{shell_ui["engine"]}'
+    typing = page.evaluate(BAR_BAND, 'chat-input')
+    facts(name, typing)
+    docked_frame(page, name)
+    assert typing['keyboard'] and typing['kind'] is None and typing['reply'] and typing['files'] == 0, typing
+    assert typing['downShown'] and typing['back']['laid'] and typing['offer']['laid'], ('all three are shown', typing)
+    assert typing['back']['top'] < typing['barBottom'] - 0.5, ('the case: no band under the bar for ↓\'s height', typing)
+    assert typing['panic'], ('a press at Panic\'s centre meets Panic', typing)
+    for control in ('down', 'back', 'offer'):  # drawn exactly where wholly below the bar, and then taking its press
+        seen = typing[control]
+        below = seen['top'] >= typing['barBottom'] - 0.5
+        assert seen['drawn'] == below and (not below or seen['own']), (control, typing)
+    assert not typing['insert']['drawn'] or typing['insert']['own'], typing
+    field.blur()  # the keyboard down: the composer leaves the band, all three drawn below the bar
+    page.evaluate('h => window.__viewport(h)', height)
+    still(page)
+    area.locator('.chat-scroll-bottom-btn').evaluate("b => b.classList.add('visible')")  # as reading back shows it
+    still(page)
+    rested = page.evaluate(BAR_BAND, 'chat-input')
+    facts(f'{name}-keyboard-down', rested)
+    assert not rested['keyboard'] and rested['kind'] is None and rested['panic'], rested
+    for control in ('down', 'back', 'offer', 'insert'):  # ↓ and Back to reading may lie under the waiting offer's sheet
+        seen = rested[control]
+        assert seen['drawn'] and seen['top'] >= rested['barBottom'] - 0.5, (control, rested)
+        assert seen['own'] or (control in ('down', 'back') and seen['inOffer']), (control, rested)
+
+
+# At rest: what a press at the centre of the room's Panic (measured only, never pressed) and of the field meets.
+RESTING = """id => {
+    const area = document.getElementById(id.replace(/input$/, 'input-area'));
+    const room = area.closest('.project-panel') || document.getElementById('page-chat');
+    const meets = el => { const r = el.getBoundingClientRect();
+        const hit = document.elementFromPoint((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+        return {top: r.top, bottom: r.bottom, own: Boolean(hit && el.contains(hit)),
+            hitBy: hit ? (hit.closest('button')?.getAttribute('aria-label') || hit.className) : null}; };
+    return {panic: meets(room.querySelector('[data-chat-command="panic"]')), field: meets(document.getElementById(id))};
+}"""
+
+
+@pytest.mark.parametrize('direction', ['ltr', 'rtl'])
+@pytest.mark.parametrize('size', [(874, 402, 150, 3, None), (667, 375, 180, 3, None), (568, 320, 150, 3, 'rest'),
+                                  (960, 420, 210, 21, None)],
+                         ids=['docked-874x402', 'stack-667x375', 'stack-568x320', 'docked-960x420-21-lines'])
+def test_once_the_keyboard_goes_down_a_full_composer_leaves_panic_and_its_floats_below_the_bar(shell_ui, size, direction):
+    """A phone held sideways (docked at 874 x 402 and 960 x 420, stacked at 667 x 375 and 568 x 320) typed a draft
+    (of 21 lines at 960) with a staged reply and four long files while Back to reading was shown, then put the keyboard
+    away (#4683). At rest the composer keeps ↓'s place under the bar: its field gives way, to one line, while the files
+    lack their strip's one row, and a room short for them even so (568) scrolls them in its short-room form. Idle, a
+    press at Panic's centre meets Panic (measured, never pressed); ↓ as reading back shows it and Back to reading stand
+    whole below the bar and take their press; every file's × (in its own scroll), the reply's cancel, the field and Send
+    stay in reach. A dictation that arrived while typing still waits: its sheet would reach under the bar, so it keeps
+    to that band in one row below the bar, its words read where a press meets them, its first line as it shows and its
+    last scrolled to, Insert, Copy and Discard each taking its press, Panic and the composer still in reach. Before, the
+    resting composer reached the bar: the offer's top stood 125 px above the window at 874, a press at Panic meeting the
+    offer there and ↓ at 667; capped under the bar, its strip then kept 6 px at 568 and 28.9 px at 960, every × clipped.
+    Left to right and right to left."""
+    width, height, visible, lines, kind = size
+    page, field = work_row_room(shell_ui, width=width, height=height, visible=visible, staged=True, direction=direction)
+    if lines > 3:  # a longer draft than the room's own three lines: the field at its cap
+        field.fill('\n'.join(f'Editing row {n}' for n in range(lines)))
+        still(page)
+    name = f'rest-{width}x{height}-{direction}-{shell_ui["engine"]}'
+
+    def keyboard_down(label):
+        field.blur()
+        page.evaluate('h => window.__viewport(h)', height)
+        page.wait_for_function("!document.body.classList.contains('keyboard-open')")
+        still(page)
+        shot(page, f'{name}-{label}')
+
+    def in_reach(label):  # the composer's own parts and Panic, at rest
+        staged, resting = page.evaluate(STAGED, 'chat-input'), page.evaluate(RESTING, 'chat-input')
+        facts(f'{name}-{label}', {'staged': staged, 'resting': resting})
+        assert not staged['keyboard'] and staged['kind'] == kind and len(staged['removes']) == 4, (label, staged)
+        assert all(remove['whole'] and remove['reached'] for remove in staged['removes']), (label, staged)
+        assert staged['cancel'] and staged['cancel']['whole'] and staged['cancel']['reached'], (label, staged)
+        assert staged['send'] and resting['field']['own'] and resting['panic']['own'], (label, staged, resting)
+
+    keyboard_down('idle')
+    in_reach('idle')
+    page.locator('#chat-input-area .chat-scroll-bottom-btn').evaluate("b => b.classList.add('visible')")  # reading back
+    still(page)
+    idle = {control: page.evaluate(FLOATS, {'id': 'chat-input', 'control': control}) for control in ('down', 'back')}
+    facts(f'{name}-idle-floats', idle)
+    for control, seen in idle.items():
+        place = seen['place']
+        assert seen['panic'] and place['drawn'] and place['whole'] and place['reached'], (control, seen)
+        assert place['top'] >= seen['barBottom'] - 0.5, ('below the bar', control, seen)
+    field.focus()  # the keyboard up again; a dictation lands after the draft changed
+    page.evaluate('h => window.__viewport(h)', visible)
+    page.wait_for_function("document.body.classList.contains('keyboard-open')")
+    still(page)
+    page.evaluate(OFFER, {'id': 'chat-input', 'text': LONG_DICTATED})
+    still(page)
+    keyboard_down('offer')
+    first = page.evaluate(OFFER_LINES, 'chat-input')
+    page.locator('#chat-input-area .voice-offer-text').evaluate('b => { b.scrollTop = b.scrollHeight; }')
+    still(page)
+    last = page.evaluate(OFFER_LINES, 'chat-input')
+    waiting = page.evaluate(OFFER_PRESS, 'chat-input')
+    facts(f'{name}-offer', {'first': first, 'last': last, 'waiting': waiting})
+    assert first['scrolls'] and waiting['offer'], ('the offer waits, its words scrolling in its row', first, waiting)
+    assert first['noteEndsLTR'] and last['wordsEndLTR'], ('English punctuation follows the words in either shell', first, last)
+    assert first['accessible'] and last['accessible'], ('the scrolling words remain a named keyboard stop', first, last)
+    for seen, line in ((first, first['lines'][0]), (last, last['lines'][-1])):
+        assert seen['offerTop'] >= seen['barBottom'] - 0.5, ('the offer below the bar', seen)
+        assert line['inBody'] and line['top'] >= seen['barBottom'] - 0.5 and all(p == 'words' for p in line['points']), seen
+    assert len(waiting['actions']) == 3 and all(action['own'] for action in waiting['actions']), waiting
+    for control in ('back', 'down'):  # under the offer they are its; elsewhere their own
+        seen = waiting[control]
+        assert not seen['drawn'] or (seen['inOffer'] if seen['under'] else seen['own']), (control, waiting)
+    in_reach('offer')
 
 
 # The sidebar scrolled to its end (the column, or its Projects list where that is the one scroller): its height, the
@@ -2207,15 +2546,27 @@ def test_a_staged_files_remove_stays_in_reach_while_typing_in_a_short_room(shell
     assert remaining == [STAGED_NAME.format(n) for n in (1, 3, 4)], ('the tap removed its own file', remaining)
 
 
+# Where the field's caret stands: collapsed at the draft's end and its line inside the field's visible part (the
+# bottom padding may lie below), the field's own scroll and the page's.
+CARET_AT_END = """id => {
+    const f = document.getElementById(id), pad = parseFloat(getComputedStyle(f).paddingBottom) || 0;
+    return {focused: document.activeElement === f, at: f.selectionStart, length: f.value.length, top: f.scrollTop,
+        shown: f.selectionStart === f.selectionEnd && f.scrollTop + f.clientHeight >= f.scrollHeight - pad - 1,
+        scrollY: window.scrollY}; }"""
+
+
 @pytest.mark.parametrize('reading', [False, True], ids=['following', 'reading-back'])
 @pytest.mark.parametrize('project_room', [False, True], ids=['main', 'project'])
 def test_a_reply_staged_while_typing_in_a_low_room_gives_it_the_short_form(shell_ui, project_room, reading):
-    """A reply staged while the owner types in a low room (375×667, 240 px visible) that holds four staged files makes
-    the room short for them (review R4) with nothing else moving: the room says so, and its composer takes the short
-    room's form at once (the capsule row folded, ☰ beside "+"), keeping the feed's 60px, every control in reach, every
-    × and the reply's cancel whole in reach. Read back first, which puts the keyboard away until the Reply's focus
-    brings it back (the visible height held at 240 px here), the feed holds its place as the composer grows, so no
-    scroll of the feed brings the fold: the room's word does."""
+    """A low room (375×667, 240 px visible) whose typing composer cannot hold its four staged files with a line and the
+    feed's 60px is short for them (#4683; review R4), and a reply staged while the owner types keeps it so with nothing
+    else moving: its composer has the short room's form (the capsule row folded, ☰ beside "+"), keeping the feed's 60px,
+    every control in reach, every × and the reply's cancel whole in reach. Read back first, which puts the keyboard away
+    until the Reply's focus brings it back (the visible height held at 240 px here, the room as short for the files at
+    rest), the feed holds its place as the composer grows, so no scroll of the feed brings the fold: the room's word
+    does. The focus Reply gives back shows the draft's caret line in the field, the page unmoved (#4636: WebKit reads no
+    caret at that focus), and a read up the draft afterwards stays where the reader put it, also through Esc, which
+    cancels the reply in the field that kept its focus (#4636) while the files keep the room short (#4683)."""
     page, field, field_id = loaded_browser_room(shell_ui, project_room, [LONG_LINE] * 24, width=375, height=667,
                                                 addressed=True)
     area = page.locator('#' + field_id.replace('input', 'input-area'))
@@ -2231,20 +2582,33 @@ def test_a_reply_staged_while_typing_in_a_low_room_gives_it_the_short_form(shell
             "f => { f.dispatchEvent(new WheelEvent('wheel', {deltaY: -600})); f.scrollTop -= 600; }")
         still(page)
     before = page.evaluate(STAGED, field_id)
-    assert before['kind'] is None, ('the files alone fit this room', before)
-    stage_reply(page, field_id)  # the reply's Reply (its press), the keyboard and the room as they were
-    field.focus()
+    assert before['keyboard'] is not reading, ('reading back put the keyboard away', before)
+    assert before['kind'] == ('rest' if reading else 'staged'), ('the files alone make it short', before)
+    stage_reply(page, field_id)  # the reply's Reply (its press) gives the field its focus back, as nothing else does
     still(page)
     staged, fit = page.evaluate(STAGED, field_id), page.evaluate(FIT, field_id)
+    caret = page.evaluate(CARET_AT_END, field_id)
+    page.evaluate("id => { const f = document.getElementById(id); f.scrollTop = 0; f.dispatchEvent(new Event('scroll')); }",
+                  field_id)  # the reader reads the draft's first line
+    still(page)
+    read = page.evaluate(CARET_AT_END, field_id)
+    page.keyboard.press('Escape')  # in the draft, which kept its focus: the reply goes, the files stay
+    still(page)
+    cancelled, kept = page.evaluate(STAGED, field_id), page.evaluate(CARET_AT_END, field_id)
     name = (f'staged-reply-while-typing-240{"-reading" if reading else ""}-{"project" if project_room else "main"}'
             f'-{shell_ui["engine"]}')
-    facts(name, {'before': before, 'staged': staged, 'fit': fit})
+    facts(name, {'before': before, 'staged': staged, 'fit': fit, 'caret': caret, 'read': read, 'cancelled': cancelled,
+                 'kept': kept})
     shot(page, name, {'x': 0, 'y': 0, 'width': 375, 'height': 240})
     assert staged['kind'] == 'staged' and fit['folded'], ('short for the reply and files, the row folded', staged, fit)
     assert staged['areaTop'] >= staged['barBottom'] + 59.5, ("the composer keeps the feed's 60px", staged)
     assert all(r['whole'] and r['reached'] for r in staged['removes']), ('every × whole and in reach', staged)
     assert staged['cancel'] and staged['cancel']['whole'] and staged['cancel']['reached'], ('the cancel whole', staged)
     assert not fit['unreached'], ('every control in reach', fit)
+    assert caret['focused'] and caret['at'] == caret['length'] and caret['shown'], ("the caret's line in sight", caret)
+    assert caret['scrollY'] == 0 and read['top'] == 0, ('the page still, the read kept', caret, read)
+    assert cancelled['cancel'] is None and cancelled['kind'] == 'staged', ('the reply gone, the room short', cancelled)
+    assert kept['focused'] and kept['top'] == 0 and kept['scrollY'] == 0, ('Esc keeps the read and the page', kept)
 
 
 # The composer a typing room gives its staged reply and files, as a finger meets it: whether the room is short for them,
@@ -2310,14 +2674,17 @@ def test_staged_files_removed_with_the_field_focused_let_the_rest_take_the_ordin
     """A typing room short for a staged reply and files (review R4) asks again when files are removed while the field
     keeps its focus (review R6): at 390×844 with 385 px visible, a reply, four long file names and a three-line draft,
     the room stays compact while what is left still cannot lie in the ordinary composer, and once one file is left it
-    takes the ordinary composer, the same one the room shows when it reaches that size afresh."""
+    takes the ordinary composer, the same one the room shows when it reaches that size afresh. Each × takes a finger's
+    tap, and the field keeps its focus through it, so a phone keeps its keyboard (#4650)."""
     names = [STAGED_NAME.format(n) for n in range(1, 5)]
     page, area, field_id = typing_with_reply_and_files(shell_ui, project_room, names, width=390, visible=385)
     steps = [staged_composer(page, field_id)]
-    for _ in range(3):  # each × activated without taking the focus from the field
+    for _ in range(3):  # each × tapped at its centre once a finger scrolls it into sight
         remove = area.locator('.attach-remove').last
         remove.evaluate(REVEAL)
-        remove.evaluate('b => b.click()')
+        settle(page)
+        box = remove.bounding_box()
+        page.touchscreen.tap(box['x'] + box['width'] / 2, box['y'] + box['height'] / 2)
         still(page)
         steps.append(staged_composer(page, field_id))
     for visible in (420, 385):  # the same room and content reached afresh
@@ -2330,6 +2697,301 @@ def test_staged_files_removed_with_the_field_focused_let_the_rest_take_the_ordin
     assert all(s['kind'] == 'staged' and s['capsules'] == 0 for s in steps[:3]), ('compact while they overfill', steps)
     assert steps[3]['kind'] is None and steps[3]['capsules'] > 0, ('one file left: the ordinary composer', steps)
     assert same_composer(steps[3], fresh), ('the composer a fresh room of that size shows', steps[3], fresh)
+
+
+# The field's failed-Send line as the room shows it: its words, tone and role, whether it is on the screen the room reads
+# and takes a press at its middle, whether the field names it as its description, the notices the page shows, and the
+# field's focus, draft and staged files.
+SEND_FAILURE = """id => {
+    const area = document.getElementById(id.replace(/input$/, 'input-area')), field = document.getElementById(id);
+    const line = area.querySelector('.chat-send-failure'), r = line.getBoundingClientRect();
+    const hit = r.height > 0 ? document.elementFromPoint((r.left + r.right) / 2, (r.top + r.bottom) / 2) : null;
+    return {said: line.textContent, tone: line.dataset.tone || null, role: line.getAttribute('role'),
+        shown: r.height > 0 && r.top >= 0 && r.bottom <= visualViewport.height + 0.5 && Boolean(hit && line.contains(hit)),
+        described: (field.getAttribute('aria-describedby') || '').split(/\\s+/).includes(line.id),
+        notices: [...document.querySelectorAll('.toast:not(.is-hiding)')].map(n => n.textContent.trim()),
+        focused: document.activeElement === field, draft: field.value, files: area.querySelectorAll('.attach-badge').length,
+        keyboard: document.body.classList.contains('keyboard-open')};
+}"""
+
+
+@pytest.mark.parametrize('project_room', [False, True], ids=['main', 'project'])
+def test_a_send_that_fails_with_the_keyboard_up_says_why_on_the_fields_line(shell_ui, project_room):
+    """A phone typing in a low room (375×667, 240 px visible) with a staged file presses Send (its keyboard's Enter)
+    and the upload fails: the server answers 500, disk full (#4796: a notice could find no room above the typing
+    composer). The field says why on its own line above its text row, as its state and its description, in the
+    error's tone; the words and the file stay for Send to try again, the field keeps its focus and the keyboard stays
+    up, and no notice says it a second time (DESIGN "Status and chips": an action failed and can be tried again). An
+    edit clears the line; Send failing again says it again."""
+    page, field, field_id = loaded_browser_room(shell_ui, project_room, [LONG_LINE] * 12, width=375, height=667,
+                                                scripts=(_CAPTURE_TEST_SOCKET,))
+    page.wait_for_function("() => window.__testSockets?.some(s => s.readyState === 1)")
+    area = page.locator('#' + field_id.replace('input', 'input-area'))
+    area.locator('input[type=file]').set_input_files([{'name': 'notes.txt', 'mimeType': 'text/plain', 'buffer': b'text'}])
+    draft = 'A draft that goes with its file'
+    field.fill(draft)
+    field.focus()
+    page.evaluate('window.__viewport(240)')
+    page.wait_for_function("document.body.classList.contains('keyboard-open')")
+    still(page)
+    page.route('**/api/chat/upload', lambda route: route.fulfill(
+        status=500, content_type='application/json', body=json.dumps({'ok': False, 'error': 'disk full'}))
+        if route.request.method == 'POST' else route.continue_())
+    said = "id => document.getElementById(id.replace(/input$/, 'input-area')).querySelector('.chat-send-failure').textContent"
+    page.keyboard.press('Enter')
+    page.wait_for_function(f"id => ({said})(id) === 'Upload error: disk full'", arg=field_id, timeout=15_000)
+    still(page)
+    failed = page.evaluate(SEND_FAILURE, field_id)
+    page.keyboard.type('!')
+    edited = page.evaluate(SEND_FAILURE, field_id)
+    page.keyboard.press('Enter')
+    page.wait_for_function(f"id => ({said})(id) === 'Upload error: disk full'", arg=field_id, timeout=15_000)
+    again = page.evaluate(SEND_FAILURE, field_id)
+    name = f'send-failure-240-{"project" if project_room else "main"}-{shell_ui["engine"]}'
+    facts(name, {'failed': failed, 'edited': edited, 'again': again})
+    shot(page, name, {'x': 0, 'y': 0, 'width': 375, 'height': 240})
+    assert failed['tone'] == 'danger' and failed['role'] == 'alert', ("the line in the error's tone, said aloud", failed)
+    assert failed['shown'] and failed['described'], ('on the screen the room reads, the field described by it', failed)
+    assert not any('Upload error' in notice for notice in failed['notices']), ('no notice says it again', failed)
+    assert failed['focused'] and failed['keyboard'], ('the field keeps its focus, the keyboard stays up', failed)
+    assert failed['draft'] == draft and failed['files'] == 1, ('the words and the file stay for Send', failed)
+    assert edited['said'] == '' and not edited['described'] and edited['draft'] == draft + '!', ('an edit clears it', edited)
+    assert again['described'] and again['files'] == 1 and again['draft'] == draft + '!', ('Send tried again: said again', again)
+
+
+# A failed Send's words that no short room shows at once (#4796): a saved file's name of 184 letters without a space in
+# the sentence the composer gives it, and a further sentence.
+LONG_FAILURE = ('Saved attachment “' + 'W' * 184 + '.txt” is unavailable: the copy kept with this draft could not be '
+                'read. Remove it or attach it again, then press Send.')
+# The failed-Send line as a finger scrolls it from its start, half its height at a time: how many of its letters never
+# came into its sight (a letter's middle answering a press as the line, above the keyboard), its offset as found and
+# its height in lines, and whether the field takes a press at its middle.
+READ_FAILURE = """id => {
+    const area = document.getElementById(id.replace(/input$/, 'input-area')), field = document.getElementById(id);
+    const line = area.querySelector('.chat-send-failure'), words = line.firstChild, range = document.createRange();
+    const answers = (el, r) => r.width > 0 && (r.top + r.bottom) / 2 < visualViewport.height
+        && el.contains(document.elementFromPoint((r.left + r.right) / 2, (r.top + r.bottom) / 2));
+    const at = line.scrollTop, seen = new Set();
+    for (let top = 0; top <= line.scrollHeight; top += Math.max(1, line.clientHeight / 2)) {
+        line.scrollTop = top;
+        for (let i = 0; i < words.length; i++) {
+            if (seen.has(i) || /\\s/.test(words.data[i])) continue;
+            range.setStart(words, i);
+            range.setEnd(words, i + 1);
+            if (answers(line, range.getBoundingClientRect())) seen.add(i);
+        }
+    }
+    line.scrollTop = at;
+    return {at, unread: words.data.replace(/\\s/g, '').length - seen.size,
+        lines: Math.round(line.clientHeight / parseFloat(getComputedStyle(line).lineHeight)),
+        field: answers(field, field.getBoundingClientRect())};
+}"""
+# A finger moving up over that line as the page's own handlers meet it: whether the keyboard's boundary lock cancels the
+# move (a cancelable synthetic touch, which no browser scrolls for).
+LINE_MOVE = """line => {
+    const r = line.getBoundingClientRect(), x = (r.left + r.right) / 2, y = (r.top + r.bottom) / 2;
+    let cancelled = null;
+    for (const [type, dy] of [['touchstart', 0], ['touchmove', -40]]) {
+        const event = new Event(type, {bubbles: true, cancelable: true});
+        const touch = {identifier: 1, clientX: x, clientY: y + dy, target: line};
+        Object.defineProperty(event, 'touches', {value: [touch]});
+        Object.defineProperty(event, 'changedTouches', {value: [touch]});
+        line.dispatchEvent(event);
+        cancelled = event.defaultPrevented;
+    }
+    return cancelled;
+}"""
+
+
+@pytest.mark.parametrize('room', [(240, False, False, 'staged'), (180, True, True, '')],
+                         ids=['main-files-240', 'project-reply-180'])
+def test_a_long_failed_send_reads_whole_in_its_line_and_keeps_the_field_and_files_in_reach(shell_ui, room):
+    """A phone typing in a low room (375×667: 240 px visible with two staged files in Main, 180 px with a reply too in
+    a Project) presses Send, and the upload fails with words no such room shows at once (#4796): a file's name without
+    a space inside a sentence. The field's line wraps every word, the name too, and keeps to one line there, scrolling
+    the rest inside it: every letter comes into its sight as it scrolls, a finger's move over it is its own scroll (the
+    keyboard's boundary lock lets it through; Chromium drives a trusted drag), and Send failing again shows the words
+    from their start. The field's line and Send stay above the keyboard, the room as short as before with every staged
+    × whole and in reach, and a tap on one removes its file and clears the line, the field keeping its focus."""
+    visible, project_room, reply, kind = room
+    page, field, field_id = loaded_browser_room(shell_ui, project_room, [LONG_LINE] * 12, width=375, height=667,
+                                                addressed=reply, scripts=(_CAPTURE_TEST_SOCKET,))
+    page.wait_for_function("() => window.__testSockets?.some(s => s.readyState === 1)")
+    area = page.locator('#' + field_id.replace('input', 'input-area'))
+    line = area.locator('.chat-send-failure')
+    if reply:
+        stage_reply(page, field_id)
+    area.locator('input[type=file]').set_input_files(
+        [{'name': STAGED_NAME.format(n), 'mimeType': 'text/plain', 'buffer': b'text'} for n in (1, 2)])
+    draft = 'A draft that goes with its files'
+    field.fill(draft)
+    field.focus()
+    page.evaluate('h => window.__viewport(h)', visible)
+    page.wait_for_function("document.body.classList.contains('keyboard-open')")
+    still(page)
+    page.route('**/api/chat/upload', lambda route: route.fulfill(
+        status=500, content_type='application/json', body=json.dumps({'ok': False, 'error': LONG_FAILURE}))
+        if route.request.method == 'POST' else route.continue_())
+    said = 'Upload error: ' + LONG_FAILURE
+    says = ("([id, said]) => document.getElementById(id.replace(/input$/, 'input-area'))"
+            ".querySelector('.chat-send-failure').textContent === said")
+    page.keyboard.press('Enter')
+    page.wait_for_function(says, arg=[field_id, said], timeout=15_000)
+    still(page)
+    name = f'send-failure-long-{"project" if project_room else "main"}-{visible}-{shell_ui["engine"]}'
+    shot(page, name, {'x': 0, 'y': 0, 'width': 375, 'height': visible})
+    failed, read, staged = (page.evaluate(script, field_id) for script in (SEND_FAILURE, READ_FAILURE, STAGED))
+    locked, moved = line.evaluate(LINE_MOVE), None
+    if shell_ui['engine'] == 'chromium':  # a finger's drag up over the line (WebKit drives no trusted drag here)
+        box = line.bounding_box()
+        x, y = box['x'] + box['width'] / 2, box['y'] + box['height'] / 2
+        touch_drag(page, (x, y), (x, y - 60))
+        still(page)
+        moved = line.evaluate('(el, id) => ({top: el.scrollTop, focused: document.activeElement?.id === id})', field_id)
+    end = line.evaluate('el => { el.scrollTop = el.scrollHeight; return el.scrollTop; }')
+    with page.expect_request(lambda request: request.method == 'POST' and '/api/chat/upload' in request.url):
+        page.keyboard.press('Enter')  # Send fails again while the line rests at its end
+    page.wait_for_function(says, arg=[field_id, said], timeout=15_000)
+    still(page)
+    again = page.evaluate(READ_FAILURE, field_id)
+    remove = area.locator('.attach-remove').first
+    remove.evaluate(REVEAL)
+    settle(page)
+    box = remove.bounding_box()
+    page.touchscreen.tap(box['x'] + box['width'] / 2, box['y'] + box['height'] / 2)
+    still(page)
+    left, remaining = page.evaluate(SEND_FAILURE, field_id), area.locator('.attach-name').all_text_contents()
+    facts(name, {'failed': failed, 'read': read, 'staged': staged, 'locked': locked, 'moved': moved, 'end': end,
+                 'again': again, 'left': left, 'remaining': remaining})
+    assert failed['said'] == said and failed['tone'] == 'danger' and failed['role'] == 'alert', ('said whole', failed)
+    assert failed['shown'] and failed['described'], ('on the screen the room reads, the field described by it', failed)
+    assert not any('Upload error' in notice for notice in failed['notices']), ('no notice says it again', failed)
+    assert failed['focused'] and failed['keyboard'] and failed['draft'] == draft and failed['files'] == 2, (
+        'the focus, the keyboard, the words and the files stay for Send', failed)
+    assert read['at'] == 0 and read['lines'] == 1 and read['unread'] == 0, ('every letter read in its one line', read)
+    assert read['field'] and staged['send'] and staged['sendBottom'] <= staged['viewport'] + 0.5, (
+        "the field's line and Send above the keyboard", read, staged)
+    assert staged['kind'] == kind and staged['areaTop'] >= staged['barBottom'] + (59.5 if kind else -0.5), (
+        'the room as short as before, with the feed it keeps', staged)
+    assert all(r['whole'] and r['reached'] for r in staged['removes']), ('every × whole and in reach', staged)
+    assert locked is False and (moved is None or (moved['top'] > 0 and moved['focused'])), (
+        "a finger's move over the line scrolls it, the field keeping its focus", locked, moved)
+    assert end > 0 and again['at'] == 0 and again['unread'] == 0, (
+        'Send failing again reads from its start', end, again)
+    assert remaining == [STAGED_NAME.format(2)] and left['said'] == '' and left['focused'] and left['keyboard'], (
+        'a tap on its × removes the file and clears the line, the keyboard up', remaining, left)
+
+
+# The failed-Send line as a keyboard meets it: the words it says, whether it is a stop of its own, its role and any
+# label over its words, whether they overflow it and how far is left to scroll, its focus ring, whether the field
+# names it, where the focus is, and whether the keyboard is up.
+LINE_KEYS = """id => {
+    const area = document.getElementById(id.replace(/input$/, 'input-area')), field = document.getElementById(id);
+    const line = area.querySelector('.chat-send-failure'), focused = document.activeElement;
+    const travel = line.scrollHeight - line.clientHeight;
+    return {said: line.textContent, stop: line.getAttribute('tabindex'), role: line.getAttribute('role'),
+        name: line.getAttribute('aria-label'), overflows: line.clientHeight > 0 && travel > 1,
+        left: travel - line.scrollTop, ring: line.matches(':focus-visible'),
+        described: (field.getAttribute('aria-describedby') || '').split(/\\s+/).includes(line.id),
+        focus: focused === field ? 'field' : focused === line ? 'line' : focused?.id || null,
+        keyboard: document.body.classList.contains('keyboard-open')};
+}"""
+
+
+def test_a_failed_sends_line_is_a_keyboard_stop_exactly_while_it_overflows(shell_ui):
+    """A 375×667 room typed in from a hardware keyboard, no on-screen one up, presses Send with two staged files and
+    the upload fails with words past the field's three lines (#4796). WebKit gives a scrolling box no keyboard entry,
+    so the line is a stop exactly while its words overflow it (scroll_fade.js `stop`), still the field's alert and
+    description with no label over its words: Shift+Tab from the field reaches it with its ring and its keys scroll it
+    to its last word, while nothing moves the focus by itself. A desk's width that shows the words whole and words that
+    fit leave it no stop; a phone's keyboard rising over a short room, whose one line the same words overflow, makes it
+    one until the keyboard goes down, and a tap on it there leaves the field its focus and the keyboard up. An edit
+    clears it, its stop with it."""
+    page, field, field_id = loaded_browser_room(shell_ui, False, [LONG_LINE] * 12, width=375, height=667,
+                                                scripts=(_CAPTURE_TEST_SOCKET,))
+    page.wait_for_function("() => window.__testSockets?.some(s => s.readyState === 1)")
+    area = page.locator('#' + field_id.replace('input', 'input-area'))
+    line = area.locator('.chat-send-failure')
+    area.locator('input[type=file]').set_input_files(
+        [{'name': STAGED_NAME.format(n), 'mimeType': 'text/plain', 'buffer': b'text'} for n in (1, 2)])
+    field.fill('A draft that goes with its files')
+    field.focus()
+    still(page)
+    error = {}
+    page.route('**/api/chat/upload', lambda route: route.fulfill(
+        status=500, content_type='application/json', body=json.dumps({'ok': False, 'error': error['words']}))
+        if route.request.method == 'POST' else route.continue_())
+
+    def settled():
+        """The line once the room rests and its stop agrees with its overflow (scroll_fade.js answers in a frame)."""
+        still(page)
+        page.wait_for_function(f"id => {{ const s = ({LINE_KEYS})(id); return (s.stop === '0') === s.overflows; }}",
+                               arg=field_id)
+        return page.evaluate(LINE_KEYS, field_id)
+
+    def fails(words):
+        """Send from the field, failing with ``words``."""
+        error['words'] = words
+        field.focus()
+        page.keyboard.press('Enter')
+        page.wait_for_function(f"([id, said]) => ({LINE_KEYS})(id).said === said",
+                               arg=[field_id, 'Upload error: ' + words], timeout=15_000)
+        return settled()
+
+    # Five lines or so on the phone, two at a desk's reading width.
+    stale = fails('Saved attachment “quarterly-report-final.pdf” is unavailable: the copy kept with this draft could '
+                  'not be read on this device. Remove it or attach it again from its folder, then press Send to try '
+                  'again with the words you wrote.')
+    page.set_viewport_size({'width': 1440, 'height': 667})
+    desk = settled()
+    page.set_viewport_size({'width': 375, 'height': 667})
+    narrow = settled()
+    field.focus()
+    passed = []
+    while len(passed) < 3 and passed[-1:] != ['line']:
+        page.keyboard.press('Shift+Tab')
+        passed.append(page.evaluate(LINE_KEYS, field_id)['focus'])
+    reached = page.evaluate(LINE_KEYS, field_id)
+    for _ in range(2):
+        page.keyboard.press('PageDown')
+    page.wait_for_function(f"id => ({LINE_KEYS})(id).left < 1", arg=field_id)
+    read = page.evaluate(LINE_KEYS, field_id)
+    name = f'send-failure-keys-{shell_ui["engine"]}'
+    shot(page, name)
+    fit = fails('disk full')
+    middle = fails('The copy kept with this draft could not be read; attach the file again, then press Send.')
+    page.evaluate('window.__viewport(240)')
+    page.wait_for_function("document.body.classList.contains('keyboard-open')")
+    typing = settled()
+    box = line.bounding_box()
+    page.touchscreen.tap(box['x'] + box['width'] / 2, box['y'] + box['height'] / 2)
+    tapped = settled()
+    field.blur()
+    page.evaluate('window.__viewport(667)')
+    page.wait_for_function("!document.body.classList.contains('keyboard-open')")
+    down = settled()
+    field.focus()
+    page.keyboard.type('!')
+    cleared = settled()
+    shown = {'stale': stale, 'desk': desk, 'narrow': narrow, 'reached': reached, 'read': read, 'fit': fit,
+             'middle': middle, 'typing': typing, 'tapped': tapped, 'down': down}
+    facts(name, {**shown, 'passed': passed, 'cleared': cleared})
+    assert all(s['role'] == 'alert' and s['name'] is None and s['described'] for s in shown.values()), (
+        "the field's alert and description throughout, no label over its words", shown)
+    assert stale['overflows'] and stale['stop'] == '0' and stale['focus'] == 'field', (
+        'words past its lines: a stop, the focus left in the field', stale)
+    assert desk['stop'] is None and narrow['stop'] == '0', (
+        "a desk's reading width shows them whole, the phone's again does not", desk, narrow)
+    assert passed in (['line'], ['chat-plus', 'line']) and reached['ring'], (
+        'Shift+Tab from the field reaches it, past "+" where Tab stops at buttons, with its ring', passed, reached)
+    assert read['focus'] == 'line' and read['left'] < 1, ('its keys scroll it to its last word', read)
+    assert fit['stop'] is None and fit['focus'] == 'field', ('words that fit: no stop', fit)
+    assert middle['stop'] is None and typing['stop'] == '0' and down['stop'] is None, (
+        "a short room's one line makes the same words a stop while the keyboard is up", middle, typing, down)
+    assert typing['focus'] == tapped['focus'] == 'field' and tapped['keyboard'], (
+        'a tap on it over the keyboard leaves the field its focus and the keyboard up', typing, tapped)
+    assert cleared['said'] == '' and cleared['stop'] is None and not cleared['described'], (
+        'an edit clears it, its stop and the description with it', cleared)
 
 
 # A one-finger move over the staged row as the page's own handlers meet it: whether the keyboard's boundary lock
@@ -2699,3 +3361,72 @@ def test_a_shrinking_telegram_composer_keeps_its_visible_caret(shell_ui, project
         else:
             assert visible(after), (scenario, before, capped, after)
     facts(f'composer-caret-{"project" if project_room else "main"}-{shell_ui["engine"]}', samples)
+
+
+# The feed's end reserve for focus against what floats over its end, with the keyboard up and a draft in the field.
+END_RESERVE = """() => { const feed = document.querySelector('#chat-messages'), button = document.querySelector('#page-chat .chat-scroll-bottom-btn');
+    const area = document.querySelector('#chat-input-area');
+    return { open: document.body.classList.contains('keyboard-open'), shown: getComputedStyle(button).visibility === 'visible',
+        reserve: feed.getBoundingClientRect().bottom - parseFloat(getComputedStyle(feed).scrollPaddingBottom),
+        button: button.getBoundingClientRect().top, composer: area.getBoundingClientRect().top,
+        air: [getComputedStyle(feed).getPropertyValue('--composer-air').trim(), getComputedStyle(area).getPropertyValue('--composer-air').trim()] }; }"""
+
+
+@pytest.mark.parametrize('height,draft', [(508, 'short'), (380, 'long'), (238, 'short')])
+def test_the_feeds_end_reserve_clears_a_floating_scroll_to_latest_while_typing(shell_ui, height, draft):
+    """While the keyboard is up the composer keeps only its typing air, and ↓ floats above its capsule row: the feed reads
+    the same air as the composer (the room's), so its end reserve for keyboard focus begins at or above both, at every
+    visual viewport and draft length (DESIGN "A room's edges")."""
+    texts = ['Review note ' + str(i) + '. ' + 'words ' * (i % 14 + 1) for i in range(56)]
+    page, field, _ = loaded_browser_room(shell_ui, False, texts, addressed=True)
+    field.fill('notes' if draft == 'short' else '\n'.join(['unfinished draft'] * 12))
+    field.focus()
+    page.evaluate('h => window.__viewport(h)', height)
+    page.wait_for_function("document.body.classList.contains('keyboard-open')")
+    still(page)
+    page.locator('#chat-messages').evaluate("f => { f.scrollTop = f.scrollHeight - 1450; f.dispatchEvent(new Event('scroll')); }")
+    page.wait_for_selector('#page-chat .chat-scroll-bottom-btn.visible', timeout=3000)
+    still(page)
+    state = page.evaluate(END_RESERVE)
+    assert state['open'] and state['shown'], ('the case: typing with ↓ shown', state)
+    assert state['air'][0] == state['air'][1], ('the feed reads the composer\'s air', state)
+    assert state['reserve'] <= min(state['button'], state['composer']) + 0.5, ('the end reserve clears ↓ and the composer', state)
+
+
+# Where the feed and the composer stand: the visible history rows, the feed's scroll, the composer's box, the field's top.
+FEED_PLACE = """() => { const feed = document.querySelector('#chat-messages'), area = document.querySelector('#chat-input-area');
+    const rows = [...feed.querySelectorAll('[data-history-id]')].filter((row) => { const box = row.getBoundingClientRect();
+        return box.height > 1 && box.top < 150 && box.bottom > 50; }).slice(-3).map((row) => [row.dataset.historyId, row.getBoundingClientRect().top]);
+    return { rows, scroll: feed.scrollTop, area: area.offsetHeight, field: area.querySelector('.chat-field').getBoundingClientRect().top,
+        lit: area.classList.contains('drag-active') }; }"""
+FILE_DRAG = """type => { const data = new DataTransfer(); data.items.add(new File(['x'], 'drag.txt'));
+    document.querySelector('#chat-messages').dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: data })); }"""
+
+
+def test_a_file_drag_over_a_typed_draft_keeps_the_feed_still_in_a_short_room_with_a_reply_and_files(shell_ui):
+    """The words of a file drag take a line of their own above a typed draft and the composer rises into the air above
+    it, so the feed keeps its place: also in a short tablet room whose composer holds a staged reply and files, where
+    the wrap sets its own margins (DESIGN "Composer owner controls")."""
+    page, field, _ = docked_room(shell_ui, False, width=1180, height=820, touch=True, addressed=True)
+    stage_reply(page, 'chat-input')
+    page.locator('#chat-input-area input[type=file]').set_input_files(
+        [{'name': f'file-{i}.txt', 'mimeType': 'text/plain', 'buffer': b'x'} for i in range(4)])
+    field.fill('Typed draft')
+    field.focus()
+    page.evaluate('window.__viewport(295)')
+    still(page)
+    page.locator('#chat-messages').evaluate('feed => { feed.scrollTop = feed.scrollHeight; }')
+    still(page)
+    rest = page.evaluate(FEED_PLACE)
+    assert rest['rows'] and not rest['lit'], ('the case: a row of the feed on screen, no drag', rest)
+    page.evaluate(FILE_DRAG, 'dragover')
+    page.wait_for_function("document.querySelector('#chat-input-area').classList.contains('drag-active')")
+    still(page)
+    held = page.evaluate(FEED_PLACE)
+    assert held['field'] < rest['field'] - 1, ("the field rose for the words' line", rest, held)
+    assert (held['rows'], held['scroll'], held['area']) == (rest['rows'], rest['scroll'], rest['area']), ('the feed kept its place', rest, held)
+    page.evaluate(FILE_DRAG, 'dragleave')
+    page.wait_for_function("!document.querySelector('#chat-input-area').classList.contains('drag-active')")
+    still(page)
+    after = page.evaluate(FEED_PLACE)
+    assert (after['rows'], after['scroll'], after['area'], after['field']) == (rest['rows'], rest['scroll'], rest['area'], rest['field']), (rest, after)

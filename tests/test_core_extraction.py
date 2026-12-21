@@ -13,7 +13,7 @@ import hashlib
 import json
 import pathlib
 
-from ouroboros.tools import core, core_artifacts, core_file_tools
+from ouroboros.tools import core, core_artifacts, core_file_tools, core_task_mail
 from ouroboros.tools.registry import ToolContext
 
 
@@ -55,7 +55,7 @@ _MOVED_NAMES = frozenset({
 
 
 def test_core_leaves_are_non_catalog_owners_without_core_backedges():
-    for module in (core_file_tools, core_artifacts):
+    for module in (core_file_tools, core_artifacts, core_task_mail):
         source_path = pathlib.Path(module.__file__)
         tree = ast.parse(source_path.read_text(encoding="utf-8"))
         assert not any(
@@ -190,8 +190,21 @@ def test_core_catalog_schema_bytes_and_handler_owners_are_stable():
     # `place` (skill-sign-in/<skill>/<service>) instead of `url`, so `url` leaves the item's required keys and the
     # description says so; every other entry is byte-identical (d2e98c6b... before).
     # Rolled for #3769: show_card's description distinguishes submitted values from independently entered text.
+    # Rolled for #4538 (lanes are shared folders only): escalate's wait_for_answer description says a waiting work
+    # keeps its folder's lane, no longer its project's; nothing else changed (bc2d3c0e... before).
+    # Rolled for #5201 (static-prefix prose trim across built-in core schemas; d5662d98... before).
+    # Rolled for repeat-only deduplication in core file tools (read_file.root stays SSOT for sibling root descriptions;
+    # top-level repeats of root/max_lines/start_line/skill_payload removed; 0 structure drift; 6193b54b... before).
+    # Rolled for the escalate lead (2,472 -> 1,661 chars, first person): it opens with what the tool is for, then
+    # whose fork it is (what whoever set the work asked, what is mine), and keeps each rule only this text carries:
+    # the card for a reader who sees only it and who raised the fork (owner 1D/2A), options with my proposal and a
+    # set-aside position at its strongest, when to wait, V13, one card for a shared cause and an applicable answer
+    # already in view (owner 15.11), the closing duty and the Presence line (#2811); action gains what ask and close
+    # do, wait_for_answer the wait mechanics and late answers; 0 structure drift (22e79504... before).
+    # Rolled for #5761: only the escalate.request_id description changed (aa39f275... before).
+    # The key deduplicates root cards. Check delivery before resending mail to a parent.
     assert hashlib.sha256(schema_bytes).hexdigest() == (
-        "bc2d3c0e56e9693ce0c8fbdcb7557f830db8865de0ca4ba61fa4b79139df9a93"
+        "bf875031961eace537161b3f3620b24d90268defd94658c04db4936ac5284c69"
     )
     assert {
         entry.name: (entry.handler.__module__, entry.handler.__name__)
@@ -208,7 +221,7 @@ def test_core_catalog_schema_bytes_and_handler_owners_are_stable():
         "show_card": ("ouroboros.tools.cards", "_show_card"),
         "search_code": ("ouroboros.tools.core", "_code_search"),
         "escalate": ("ouroboros.tools.core_artifacts", "_escalate"),
-        "forward_to_worker": ("ouroboros.tools.core", "_forward_to_worker"),
+        "forward_to_worker": ("ouroboros.tools.core_task_mail", "_forward_to_worker"),
     }
     artifact_names = {
         name for name in _MOVED_NAMES

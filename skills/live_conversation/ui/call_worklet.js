@@ -166,9 +166,9 @@ export class PlaybackBuffer {
         return true;
     }
 
-    acknowledge() {
+    acknowledge() {  // played_samples: the exact count, as floored ms cannot show an item's last sample
         for (const id of this.dirty) this.report({ type: 'played', item_id: id,
-            played_ms: playedMilliseconds(this.played.get(id), this.rate) });
+            played_ms: playedMilliseconds(this.played.get(id), this.rate), played_samples: this.played.get(id) });
         this.dirty.clear();
         this.sinceReport = 0;
     }

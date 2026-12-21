@@ -390,12 +390,13 @@ def test_only_a_closed_tool_or_review_lease_is_fresh_progress(kind, phase, stamp
 
     def emit(step):
         events_mod._handle_cognitive_operation({"type": "cognitive_operation", "task_id": "t9", "operation_id": "op-1",
-                                                "phase": step, "kind": kind, "task_attempt": 1}, ctx)
+                                                "phase": step, "kind": kind, "task_attempt": 1,
+                                                "ts": 4500.0}, ctx)
 
     emit("started")
     emit(phase)
     assert "active_operation_leases" not in meta
-    closed_at = 5000.0 if stamped else 1000.0
+    closed_at = 4500.0 if stamped else 1000.0
     assert meta["last_progress_at"] == closed_at
     monkeypatch.setattr(events_mod.time, "time", lambda: 6000.0)
     emit(phase)  # replayed: the lease it would close is gone

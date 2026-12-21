@@ -17,7 +17,7 @@ import pathlib
 import uuid
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple  # noqa: F401
+from typing import Any, Callable, ContextManager, Dict, Iterator, List, Optional, Tuple  # noqa: F401
 
 from ouroboros._usage_rows import REVIEW_ATTRIBUTION_KEYS  # noqa: F401 -- delegate_pending uses the facade
 from ouroboros.delegate_custody_usage import (
@@ -46,6 +46,9 @@ START_UNSENT = "delegate_run_start_handoff_refused"
 STARTED = "delegate_run_started"
 START_FAILED = "delegate_run_start_failed"
 START_HANDOFF = "delegate_run_start_handoff_entered"  # a selected review Continue's START may have left (one way)
+ENGINE_CLAIM = "delegate_run_engine_claim"  # the start claim a START saved before its create (delegate_engine_claims)
+ENGINE_CLAIM_OBSERVED = "delegate_run_engine_claim_observed"  # accepted, without a readable original command
+ENGINE_CLAIM_RETURNED = "delegate_run_engine_claim_returned"  # the exact claim writer left its send
 TERMINAL_OBSERVED = "delegate_run_terminal_observed"
 INTERACTIONS_OBSERVED = "delegate_run_interactions_observed"
 LEDGER_RECORDED = "delegate_run_ledger_recorded"
@@ -124,6 +127,7 @@ CANCEL_REQUESTED = "requested"
 CANCEL_CONFIRMED = "confirmed"
 CANCEL_FAILED = "failed"
 CANCEL_CONTAINMENT_FAULT = "containment_fault_run_may_still_be_live"
+CANCEL_REJECTED_RUN_STILL_LIVE = "cancel_rejected_run_still_live"
 
 @dataclass
 class RunCustody:
@@ -314,35 +318,36 @@ def event_log_path(drive_root: Any) -> pathlib.Path:
     return pathlib.Path(drive_root) / "logs" / "events.jsonl"
 
 def custody_root(ctx: Any) -> pathlib.Path:
-    """The drive whose event log is the custody authority for this context.
-
-    A live subagent's isolated child drive is pruned, so a custody row written
-    there cannot outlive the run; the canonical (budget) root is the durable SSOT.
-    """
+    """Custody belongs to the canonical budget drive: the child's isolated drive can be pruned."""
     from ouroboros.tool_access import canonical_data_root
 
     return canonical_data_root(ctx)
 
-def emit(drive_root: Any, kind: str, payload: Dict[str, Any], *, propagate_contention: bool = False) -> bool:
-    """Record one custody event and REPORT whether it landed; normally never raises.
+def _event_row(kind: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+    return {"ts": utc_now_iso(), "type": kind, "event_id": uuid.uuid4().hex, **payload}
 
-    The store is the authority: the event is reduced onto the run's row and parked in
-    the custody outbox in ONE transaction (``delegate_custody_current.publish``), then
-    appended to the event chain — the forensic record — and the outbox row is deleted
-    only after that append confirmed. A death between the COMMIT and the append leaves
-    the outbox row, which the next publication (or the boot door) appends; the chain
-    fold dedups by ``event_id``. Discarding the fate is how a run could be reported as
-    started, waited on and settled while the rows that ARE its custody never landed.
-    An unsent start owner may opt into proven pre-COMMIT contention, never flush replay.
+def emit(drive_root: Any, kind: str, payload: Dict[str, Any], *, propagate_contention: bool = False,
+         on_unwritten: Callable[[], None] | None = None) -> bool:
+    """Report whether custody and its outbox entry committed together. A run needs durable custody.
+
+    The outbox survives until append is confirmed. Boot or the next write can flush it after a crash;
+    the chain deduplicates by ``event_id``. ``on_unwritten`` reports proven nonpublication only.
+    Propagating pre-COMMIT contention for retry is a separate opt-in.
     """
+    entered_publish = False
     try:
         from ouroboros.delegate_custody_current import publish
 
-        event = {"ts": utc_now_iso(), "type": kind, "event_id": uuid.uuid4().hex, **payload}
-        written = (publish(drive_root, event, propagate_contention=True) if propagate_contention
-                   else publish(drive_root, event))
-    except Exception as exc:
-        if propagate_contention and getattr(exc, "custody_not_committed", False):
+        event = _event_row(kind, payload)
+        options: dict[str, Any] = {"propagate_contention": True} if propagate_contention else {}
+        if on_unwritten is not None:
+            options["on_unwritten"] = on_unwritten
+        entered_publish = True
+        written = publish(drive_root, event, **options)
+    except BaseException as exc:
+        if not entered_publish and on_unwritten is not None:
+            on_unwritten()  # The event producer failed before handing anything to the writer.
+        if not isinstance(exc, Exception) or (propagate_contention and getattr(exc, "custody_not_committed", False)):
             raise
         log.warning("delegate custody row could not be written (%s)", kind, exc_info=True)
         return False
@@ -594,7 +599,8 @@ def _merge_started_into(entry: RunCustody, previous: RunCustody) -> None:
     entry.project_persistent = previous.project_persistent or entry.project_persistent
     for attr in _STARTED_FIRST_WINS_FACTS:
         prior = getattr(previous, attr)
-        if prior:
+        if prior and (attr != "category" or not getattr(previous, "_pending_stop_binding", False)):
+            # Older provisional Stop rows carried the default category without a STARTED fact.
             setattr(entry, attr, prior)
     for attr in _STARTED_OPTION_FIELDS:  # first non-None wins; only a recovered start's "unknown" yields to a later state
         prior = getattr(previous, attr)
@@ -688,6 +694,7 @@ def _apply(state: Dict[str, RunCustody], row: Dict[str, Any]) -> None:
             root_task_id=str(row.get("root_task_id") or ""), parent_task_id=str(row.get("parent_task_id") or ""),
             invocation_id=str(row.get("invocation_id") or ""),
             project_id=str(row.get("project_id") or ""), source=str(row.get("source") or ""),
+            category="" if row.get("_pending_stop_binding") is True else "subagent",
             engine_ref=copy.deepcopy(row["engine_ref"]) if isinstance(row.get("engine_ref"), dict) else {})
     if custody is None:
         return
@@ -800,6 +807,9 @@ def _apply(state: Dict[str, RunCustody], row: Dict[str, Any]) -> None:
     elif kind == CONTAINMENT_FAULT and not (row.get("yields") is True and custody.containment_fault):
         # a yielding row never replaces a standing incident; an owed remote stop outlasts other incidents
         custody.containment_fault = incident_after(custody.containment_fault, row)
+        if row.get("_pending_stop_binding") is True and not custody.started_ts:
+            custody._pending_stop_binding = True  # survives cancellation, never merges into a STARTED row
+            custody.daemon_store_id = str(row.get("daemon_store_id") or "")
     elif kind == CONTAINMENT_RESOLVED:
         if not row.get("expected_reason") or row["expected_reason"] == custody.containment_fault.get("reason"):
             custody.containment_fault = {}
@@ -1011,7 +1021,9 @@ from ouroboros.delegate_pending import replay_store_unproven  # noqa: E402, F401
 from ouroboros.delegate_accepted import bind_started  # noqa: E402, F401 -- every STARTED writer of an invocation
 
 
-def record_start_requested(drive_root: Any, *, gateway: Any = None, registration_resolution=None, **payload: Any) -> bool:
+def record_start_requested(drive_root: Any, *, gateway: Any = None, registration_resolution=None,
+                           request_write_scope: Callable[[], ContextManager[Callable[[], None]]] | None = None,
+                           **payload: Any) -> bool:
     """Durably name the resources a start is about to bind, BEFORE the POST.
 
     Returns whether the row LANDED; without it the caller must not POST:
@@ -1044,23 +1056,22 @@ def record_start_requested(drive_root: Any, *, gateway: Any = None, registration
             payload.update(request_ref=ref, request_shape=request_shape(body), prompt_chars=len(str(body.get("prompt") or "")),
                            registration_workspace=payload.get("registration_workspace") or start_workspace(
                                body, payload.get("execution_root")), **held)  # a thread's folder rides as given
-        return admit_delegated_start(drive_root, payload)
+        return admit_delegated_start(drive_root, payload, request_write_scope=request_write_scope)
 
 
 def record_started(drive_root: Any, custody: RunCustody,
-                   shape: Optional[Dict[str, Any]] = None, *, publish: bool = True) -> bool:
+                   shape: Optional[Dict[str, Any]] = None, *, publish: bool = True, propagate_contention: bool = False) -> bool:
     """Memoize the run and write its authoritative row. Returns whether the row LANDED.
 
     A start whose row did not land is custodied by this process only: after this
     worker dies nothing can name, wait on, cancel or settle the live run. ``publish=False``
     keeps it so on purpose (``delegate_accepted.bind_started`` without its decision lock).
     ``shape`` (access/mode/isolation/delegated/root) rides the SAME row — a shape
-    recorded separately can lose one half of itself to a crash between writes.
-    The memo update goes through the SAME first-wins merge the replay uses (gate
-    fix 8): a duplicate start must not diverge the in-process view from replay.
+    recorded separately can lose one half of itself to a crash between writes. Recovery with an admitting store or
+    retriable contention memoizes only after commit, so a rejected observation cannot displace another handle.
+    Duplicate starts use replay's first-wins merge so the memo cannot diverge from the durable facts.
     """
-    # Fold the row-only shape onto the object first (the row spreads it last),
-    # so the memo and a replay of this same row start from identical facts.
+    # Mirror the STARTED shape in memory; persist it with the snapshot and resource bindings in one row.
     for attr in ("access", "mode", "isolation"):
         if shape and attr in shape:
             setattr(custody, attr, str(shape.get(attr) or ""))
@@ -1075,11 +1086,11 @@ def record_started(drive_root: Any, custody: RunCustody,
                                                          or previous.daemon_store_id == custody.daemon_store_id)):
         _merge_started_into(custody, previous)
     custody.restrict_registration_owner()
-    _CUSTODY[custody.run_id] = custody
+    memo_on_commit = propagate_contention or (custody.window_started_at is not None and bool(custody.daemon_store_id))
+    if not memo_on_commit:
+        _CUSTODY[custody.run_id] = custody
     if not publish:
         return False
-    # The C1 binding and the resource reference ride the SAME row (a binding
-    # recorded separately can lose half of itself to a crash); shape spreads LAST.
     landed = emit(drive_root, STARTED, {
         "run_id": custody.run_id,
         "daemon_store_id": custody.daemon_store_id,
@@ -1093,10 +1104,10 @@ def record_started(drive_root: Any, custody: RunCustody,
         **{key: getattr(custody, attr) for attr, key in _STARTED_STR_FIELDS},
         **(shape or {}),
         **{key: getattr(custody, key) for key in _STARTED_OPTION_FIELDS if getattr(custody, key) is not None},
-    })
+    }, **({"propagate_contention": True} if propagate_contention else {}))
+    if landed and memo_on_commit:
+        _CUSTODY[custody.run_id] = custody
     if landed and custody.capture_id and custody.continuation_of:
-        # The same hand-over the replay derives, and the disposition writer's
-        # follow-up: the predecessor's owner stops disclosing its patch as debt.
         _supersede(_CUSTODY, custody)
         try:
             from ouroboros.delegate_terminal import refresh_disposed_reconciliation
@@ -1450,8 +1461,11 @@ def cancel_and_verify(drive_root: Any, gateway: Any, custody: RunCustody, reason
                        detail=control_error, control_owed=unsent)
     if accepted:
         return outcome(CANCEL_REQUESTED, state)
-    return outcome(CANCEL_FAILED, state, fault_reason="cancel_rejected_run_still_live",
-                   detail=f"daemon refused the cancel; run state is {state or 'unknown'}")
+    if row.get("accepted") is False:
+        return outcome(CANCEL_FAILED, state, fault_reason=CANCEL_REJECTED_RUN_STILL_LIVE,
+                       detail=f"daemon refused the cancel; run state is {state or 'unknown'}")
+    return outcome(CANCEL_FAILED, state, fault_reason="cancel_unverified",
+                   detail=f"cancel was not confirmed; run state is {state or 'unknown'}")
 
 
 def _cancel_result(drive_root: Any, custody: RunCustody, outcome: str, *, accepted: bool, control_status: str,

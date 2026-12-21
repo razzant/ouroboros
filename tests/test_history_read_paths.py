@@ -289,13 +289,13 @@ def test_dated_pages_are_the_read_of_every_rows_pages(tmp_path, monkeypatch):
     assert dated["recipe wide"].startswith("Showing 3 of 3 messages"), dated["recipe wide"]
     assert "zone ahead" in dated["both ends"] and "zone behind" in dated["both ends"], "each at its time, not its text"
     assert "Привет" in dated["UTF-8 substring"], dated["UTF-8 substring"]
-    assert dated["bad bound"] == "(error reading history: date_from must be an ISO-8601 timestamp)"
-    assert dated["bound past year 1"].startswith("(error reading history: "), dated["bound past year 1"]
+    assert dated["bad bound"] == "⚠️ TOOL_ERROR (chat_history): date_from must be an ISO-8601 timestamp"
+    assert dated["bound past year 1"].startswith("⚠️ TOOL_ERROR (chat_history): "), dated["bound past year 1"]
     assert dated_past["refused by provider first"].startswith("Showing 1 of 1 messages")
     assert dated_past["refused by actor first"].startswith("(no messages matching query).")
     skipped = dated_past["substring skips overflow"]
     assert skipped.startswith("Showing 1 of 1 messages") and "in range" in skipped
-    error = "(error reading history: date value out of range)"
+    error = "⚠️ TOOL_ERROR (chat_history): date value out of range"
     assert dated_past["substring reaches overflow"] == dated_past["reached by the date check"] == error
 
 
@@ -310,7 +310,7 @@ def test_a_dated_read_decodes_only_the_rows_its_stamps_can_keep(tmp_path, monkey
     upper, stored, memory, tally = ds.stream_end(tmp_path, "chat"), ds.counts(tmp_path)["chat"], Memory(tmp_path), {}
     monkeypatch.setattr(cc, "_PROBES", 13)
     with ds.transaction(tmp_path, write=False) as conn:
-        for query, cursor in cc._STAMP_SCANS:
+        for query, cursor in cc._STAMP_SCANS:  # chat-less rows, then every non-A2A chat
             plan = " | ".join(str(r[-1]) for r in conn.execute("EXPLAIN QUERY PLAN " + query, (*cursor, upper, 13)))
             assert "SEARCH" in plan and "COVERING INDEX dialogue_room_ts" in plan and "TEMP B-TREE" not in plan, plan
     rows = [entry.row for entry in ds.iter_rows(tmp_path, "chat") if not is_a2a_chat_id(entry.row.get("chat_id"))]
@@ -484,8 +484,10 @@ def test_update_focus_retains_the_direct_page_and_refuses_one_past_its_bound(tmp
     direct = _chat_history(ctx)
     assert type(direct) is str and direct.startswith("Showing 100 of ")
     assert pj._update_focus(ctx, "Reading the newest conversation", {"reader": "chat_history"}).startswith("OK: focus[root]")
+    from tests._source_store_helpers import read_retained_source_bytes
+
     handle = read_result(normal, "root")["focus"]["source_handle"]
-    assert (normal / "task_results" / "artifacts" / "root" / handle["path"]).read_bytes() == direct.encode("utf-8")
+    assert read_retained_source_bytes(normal, "root", handle) == direct.encode("utf-8")
 
     large, ctx = running_root("large")
     _dialogue.seed(large, live={"chat": [{"ts": _stamp(index), "chat_id": 1, "direction": "out",
@@ -497,3 +499,88 @@ def test_update_focus_retains_the_direct_page_and_refuses_one_past_its_bound(tmp
     refused = pj._update_focus(ctx, "Reading a page too large to retain", {"reader": "chat_history"})
     assert "FOCUS_SOURCE_UNRESOLVED" in refused and f"answered {size} bytes" in refused
     assert "focus" not in read_result(large, "root") and len(served) == 4
+
+
+def test_project_source_checksum_keeps_legacy_utf8_and_distinguishes_posix_name_bytes():
+    import hashlib
+
+    from ouroboros.owner_relay import owner_row_source
+    from ouroboros.project_dialogue import entry_matches_source_ref, owner_message_ref_is_valid
+
+    row = {"ts": _stamp(1), "chat_id": 1, "direction": "in", "client_message_id": "opener"}
+    literal = {**row, "text": r"café  C:\notes\name_\udcff.txt"}
+    byte = {**row, "text": "café  C:\\notes\\name_\udcff.txt"}
+    literal_ref, _ = owner_row_source(literal)
+    byte_ref, _ = owner_row_source(byte)
+    legacy_digest = hashlib.sha256(r"café C:\notes\name_\udcff.txt".encode("utf-8")).hexdigest()
+    assert literal_ref["text_sha256"] == legacy_digest
+    assert byte_ref["text_sha256"] != legacy_digest
+    assert owner_message_ref_is_valid(byte_ref)
+    assert entry_matches_source_ref(byte, [byte_ref])
+    literal_ref.pop("row_sha256")  # Older refs can distinguish these rows only by the text checksum.
+    assert entry_matches_source_ref(literal, [literal_ref])
+    assert not entry_matches_source_ref(byte, [literal_ref])
+
+
+def test_update_focus_refuses_a_failed_history_read_and_keeps_the_pages_quoting_it(tmp_path, monkeypatch):
+    """The same failure is an error at dispatch and no evidence for focus. A page quoting an error marker is a page;
+    a workpad starting with the old diagnostic prose is its own bytes."""
+    import sqlite3
+
+    from ouroboros.project_facts import project_workpad_path
+    from ouroboros.task_results import STATUS_RUNNING, write_task_result
+    from ouroboros.tools import project_journal as pj
+    from ouroboros.tools.registry import ToolContext, ToolRegistry
+    from tests._store_shared import read_result
+
+    monkeypatch.setattr("ouroboros.config.DATA_DIR", tmp_path)
+    write_task_result(tmp_path, "root", STATUS_RUNNING, project_id="alpha")
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="root", project_id="alpha",
+                      task_metadata={"root_task_id": "root", "budget_drive_root": str(tmp_path)})
+    registry = ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path)
+    registry.set_context(ctx)
+    quoted = "⚠️ TOOL_ERROR (chat_history): quoted by my human"
+    byte_text = "Report: name_\udcff.txt"
+    _dialogue.seed(tmp_path, live={"chat": [
+        json.dumps({"ts": _stamp(index), "chat_id": 1, "direction": "in", "text": text}, ensure_ascii=True) + "\n"
+        for index, text in enumerate((quoted, byte_text), 1)
+    ]})
+    _dialogue.import_all(tmp_path)
+    retained, retain = [], pj._retain_focus_source
+    monkeypatch.setattr(pj, "_retain_focus_source", lambda *args: retained.append(args[3]) or retain(*args))
+    good = registry.execute_result("chat_history", {})
+    assert good.status == "ok" and quoted in good.text
+    label = "[JSON literal] "
+    [encoded] = [line[len(label):] for line in good.text.split("\n") if line.startswith(label)]
+    assert json.loads(encoded).endswith(byte_text)
+    assert pj._update_focus(ctx, "Reading a page that quotes the words",
+                            {"reader": "chat_history"}).startswith("OK: focus[")
+    kept = read_result(tmp_path, "root")["focus"]
+    assert retained == [good.text] and good.text.startswith("Showing 2 of 2 messages")
+    reads = []
+
+    def broken(*_args, **_kwargs):
+        reads.append(1)
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(Memory, "read_chat_generations", broken)
+    failed = registry.execute_result("chat_history", {})
+    assert (failed.status, failed.code) == ("error", "TOOL_ERROR")
+    assert failed.meta["operation_outcome"] == "completed_no_effect"
+    assert "disk I/O error" in failed.text
+    refused = pj._update_focus(ctx, "Reading what failed", {"reader": "chat_history"})
+    assert refused == "⚠️ FOCUS_SOURCE_UNRESOLVED (update_focus): chat_history refused: " + failed.text.splitlines()[0]
+    assert read_result(tmp_path, "root")["focus"] == kept and len(retained) == 1 and len(reads) == 2
+    page = project_workpad_path("alpha")
+    page.parent.mkdir(parents=True, exist_ok=True)
+    # Workpad focus keeps the page's own line endings, independent of the host writing the fixture.
+    previous = kept["source_handle"]
+    pages = ["(error reading history: quoted by my human)" + ending for ending in ("\n", "\r\n")]
+    for prose in pages:
+        page.write_bytes(prose.encode("utf-8"))
+        assert pj._update_focus(ctx, "A page that starts with the words",
+                                {"reader": "workpad_read"}).startswith("OK: focus[")
+        current = read_result(tmp_path, "root")["focus"]["source_handle"]
+        assert current != previous
+        previous = current
+    assert retained[1:] == pages

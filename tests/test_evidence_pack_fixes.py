@@ -2,36 +2,32 @@
 from __future__ import annotations
 
 import gzip
+import hashlib
 import json
-import os
 import pathlib
 
 import pytest
 
-from ouroboros import evidence_packer as packer
 from ouroboros import evidence_packs as packs
 from ouroboros import observability as obs
 from ouroboros.artifacts import store_actor_source_bytes
+from tests import _legacy_packs as legacy
 from tests.test_evidence_packs import _handle_path, _task
 from tests.test_evidence_packs import root as root
 
 
 @pytest.mark.parametrize("damage", ["{", '{"format_version": 1}', "[]"])
-def test_bad_sidecar_refuses_restore_and_packing_without_hiding_neighbour(root, damage):
+def test_bad_sidecar_refuses_restore_without_hiding_neighbour(root, damage):
     refs, handle = _task(root, "broken", blobs=1)
     other, _ = _task(root, "healthy", blobs=1)
-    packer.run_pass(root)
+    assert legacy.pack_settled(root)["packed"] == 2
     directory = packs.packs_dir(root)
     original = (directory / "broken.xz").read_bytes()
     sidecar = directory / "broken.members.json"
     intact = sidecar.read_bytes()
     sidecar.write_text(damage, encoding="utf-8")
-    for operation in (packs.pending_restore_bytes, packs.restore_checkpoint_handles):
-        with pytest.raises(OSError, match="evidence_corrupt"):
-            operation(root)
-    _task(root, "broken", blobs=1, payloads=[b"new evidence"])
     with pytest.raises(OSError, match="evidence_corrupt"):
-        packs.pack_task(root, "broken")
+        packs.restore_checkpoint_handles(root)
     assert (directory / "broken.xz").read_bytes() == original
     (directory / packs.INDEX_NAME).unlink()  # no cache could vouch for either task's members
     assert packs.blob_bytes(root, other[0], task_id="healthy").startswith(b'{"message"')
@@ -45,29 +41,8 @@ def test_bad_sidecar_refuses_restore_and_packing_without_hiding_neighbour(root, 
             packs.blob_bytes(root, refs[0], **task)
 
     sidecar.write_bytes(intact)
-    assert packs.pending_restore_bytes(root) > 0
     assert packs.restore_checkpoint_handles(root)["handles"] >= 1
     assert _handle_path(root, "broken", handle).exists()
-
-
-@pytest.mark.parametrize("occupied", ["pack", "sidecar"])
-def test_generation_is_never_reused_while_either_publication_file_exists(root, occupied):
-    _task(root, "orphan", blobs=1)
-    directory = packs.packs_dir(root)
-    directory.mkdir(parents=True)
-    path = directory / ("orphan.xz" if occupied == "pack" else "orphan.members.json")
-    path.write_bytes(b"occupied generation")
-    before = path.read_bytes()
-    if occupied == "pack":
-        report = packs.pack_task(root, "orphan")
-        assert report["generation"] == 2
-    else:
-        with pytest.raises(OSError, match="evidence_corrupt"):
-            packs.pack_task(root, "orphan")
-    assert path.read_bytes() == before
-    with pytest.raises(FileExistsError):
-        packs.write_pack(root, "orphan", 1, packs.loose_members(root, "orphan"))
-    assert path.read_bytes() == before
 
 
 @pytest.mark.parametrize("placement", ["missing", "valid", "corrupt_short", "corrupt_same_size"])
@@ -82,11 +57,12 @@ def test_presence_reentry_projection_reads_loose_and_packed_source(root, monkeyp
                                   source_id="presence-reentry", data=raw, extension="json")
     before = reentry_source_projection(root, "presence", ref["sha256"])
     assert before["complete_sha256"] == ref["sha256"]
-    assert packer.run_pass(root)["faults"] == 0
+    assert legacy.pack_settled(root)["packed"] == 1
 
     loose = _handle_path(root, "presence", ref)
     assert not loose.exists()
     if placement != "missing":
+        loose.parent.mkdir(parents=True, exist_ok=True)
         loose.write_bytes(raw if placement == "valid" else b"bad" if placement == "corrupt_short" else b"x" * len(raw))
     assert reentry_source_projection(root, "presence", ref["sha256"]) == before
     assert packs.handle_info(root, "presence", ref["path"]) == {
@@ -115,7 +91,7 @@ def test_blob_byte_cap_bounds_loose_reads_and_refuses_oversize_pack_before_decod
     assert obs.read_blob_ref(root, no_size, max_bytes=len(raw), raw_bytes=True) == raw
     with pytest.raises(ValueError, match="size"):
         obs.read_blob_ref(root, no_size)
-    packer.run_pass(root)
+    assert legacy.pack_settled(root)["packed"] == 1
     with monkeypatch.context() as patch:
         patch.setattr(packs, "member_bytes", lambda *a: pytest.fail("oversize member decoded"))
         with pytest.raises(ValueError, match="byte limit"):
@@ -140,80 +116,90 @@ def test_unpacker_readme_is_in_wheel_package_data():
     )
 
 
-@pytest.mark.parametrize("kind", ["task", "archive"])
-@pytest.mark.parametrize("blocked_name", ["unpack_evidence.py", "README.md"])
-def test_unpacker_is_published_before_unlink_and_write_failure_keeps_loose(root, monkeypatch, kind, blocked_name):
-    if kind == "task":
-        refs, handle = _task(root, "manual", blobs=1)
-        loose = {pathlib.Path(refs[0]["path"]), _handle_path(root, "manual", handle)}
-    else:
-        source = root / "archive/usage_ledger/segment_ep1.jsonl"
-        source.parent.mkdir(parents=True)
-        source.write_text('{"attempt_id":"example"}\n', encoding="utf-8")
-        loose = {source}
-    loose_bytes = {path: path.read_bytes() for path in loose}
-    directory = packs.packs_dir(root)
-    package = pathlib.Path(packs.__file__).parent
-    published_bytes = {
-        directory / "unpack_evidence.py": (package / "unpack_evidence.py").read_bytes(),
-        directory / "README.md": (package / "unpack_evidence.README.md").read_bytes(),
-    }
-    original_write, original_unlink, original_path_unlink = packs.write_bytes_atomic, os.unlink, pathlib.Path.unlink
-    failure_injected = False
-
-    def fail_publication(path, *args, **kwargs):
-        nonlocal failure_injected
-        if pathlib.Path(path) == directory / blocked_name:
-            failure_injected = True
-            raise PermissionError("read-only unpacker destination")
-        return original_write(path, *args, **kwargs)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(packs, "write_bytes_atomic", fail_publication)
-        report = packer.run_pass(root)
-    assert failure_injected and report["faults"] >= 1
-    assert {path: path.read_bytes() for path in loose} == loose_bytes
-
-    checked = set()
-
-    def check_publication(path):
-        path = pathlib.Path(os.fsdecode(path))
-        if path in loose:
-            for published_path, expected in published_bytes.items():
-                assert published_path.read_bytes() == expected, f"wrong bytes published to {published_path.name}"
-            checked.add(path)
-
-    def unlink(path, *args, **kwargs):
-        check_publication(path)
-        return original_unlink(path, *args, **kwargs)
-
-    def path_unlink(path, *args, **kwargs):
-        check_publication(path)
-        return original_path_unlink(path, *args, **kwargs)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(os, "unlink", unlink)
-        patch.setattr(pathlib.Path, "unlink", path_unlink)
-        assert packer.run_pass(root)["faults"] == 0
-    assert checked == loose
-    assert not any(path.exists() for path in loose)
-
-
-def test_switch_preflight_refuses_corrupt_sidecar_before_export_or_owner(root, monkeypatch):
-    from ouroboros import store, store_import, store_switch
+def test_a_corrupt_sidecar_fails_the_switch_at_its_handle_restore_before_the_owner(root, monkeypatch):
+    """The preflight sums no handles any more: the restore of packed handles meets the corrupt sidecar, the export
+    fails with it and the switching owner is never called."""
+    from ouroboros import store_import, store_switch
 
     _task(root, "switch", blobs=1)
-    packer.run_pass(root)
+    assert legacy.pack_settled(root)["packed"] == 1
     sidecar = packs.packs_dir(root) / "switch.members.json"
     original = sidecar.read_bytes()
     sidecar.write_text("{", encoding="utf-8")
     store_import.ensure_current_store(root)
     monkeypatch.setattr(store_switch, "switch_needs", lambda *a: {"handles": True, "money": False, "facts": True})
-    monkeypatch.setattr(store_import, "export_facts", lambda *a: pytest.fail("export before corrupt-sidecar refusal"))
     store_switch.record_switch_intent(root, target_sha="example-target", target_ref="example", reason="test", door="ui_rollback")
     report = store_switch.run_switch_seam(root, repo_dir=root, owner=lambda *a: pytest.fail("owner called"))
-    assert report["status"] == "refused" and "SidecarCorrupt" in report["reason"]
-    with store.open_store(root, write=False) as txn:
-        assert txn.phase() == store.PUBLISHED
+    assert report["status"] == "failed" and "SidecarCorrupt" in report["error"], report
     sidecar.write_bytes(original)
-    assert packs.pending_restore_bytes(root) > 0
+    assert packs.restore_checkpoint_handles(root)["handles"] == 1
+
+
+@pytest.mark.parametrize("kind", ["txt", "json"])
+def test_blob_temporary_copy_failure_outweighs_corruption_until_a_copy_verifies(tmp_path, monkeypatch, kind):
+    raw = b'{"fixture":"ordinary synthetic bytes"}' if kind == "json" else b"ordinary synthetic bytes"
+    sha = hashlib.sha256(raw).hexdigest()
+    loose = tmp_path / "observability" / "blobs" / f"{sha}.{kind}.gz"
+    placement = packs.shared_placement_path(tmp_path, sha)
+    loose.parent.mkdir(parents=True)
+    if kind == "json":
+        placement.write_bytes(gzip.compress(raw))
+    else:
+        loose.write_bytes(gzip.compress(raw))
+    expected = PermissionError("temporary local read fault")
+    pack = tmp_path / "synthetic.xz"
+    member = {"task_id": "a", "generation": 1, "size": len(raw)}
+    monkeypatch.setattr(packs, "_placements", lambda *a, after, **kw: [(pack, member)] if after == ("", 0) else [])
+
+    def bad_pack(*args):
+        raise packs.EvidenceCorrupt("bad pack")
+
+    monkeypatch.setattr(packs, "member_bytes", bad_pack)
+    opened = gzip.open
+
+    def fail_one(path, *args, **kwargs):
+        if path in (loose, placement):
+            raise expected
+        return opened(path, *args, **kwargs)
+
+    ref = {"sha256": sha, "kind": kind, "encoding": "gzip", "size": len(raw)}
+    with monkeypatch.context() as patch:
+        patch.setattr(gzip, "open", fail_one)
+        with pytest.raises(PermissionError) as error:
+            packs.blob_bytes(tmp_path, ref)
+        assert error.value is expected
+        # A successful indexed copy outranks the same temporary loose error.
+        patch.setattr(packs, "member_bytes", lambda *a: raw)
+        assert packs.blob_bytes(tmp_path, ref) == raw
+    # The original copy is readable on retry; genuinely invalid gzip is not a transient filesystem fault.
+    assert packs.blob_bytes(tmp_path, ref) == raw
+    (placement if kind == "json" else loose).write_bytes(b"bad gzip")
+    with pytest.raises(packs.EvidenceCorrupt):
+        packs.blob_bytes(tmp_path, ref)
+
+
+def test_a_verified_packed_size_mismatch_outlasts_an_earlier_uncertain_copy(tmp_path, monkeypatch):
+    raw = b"synthetic pack member"
+    ref = {"sha256": hashlib.sha256(raw).hexdigest(), "kind": "txt", "encoding": "gzip", "size": len(raw) + 1}
+    first, second = tmp_path / "first.xz", tmp_path / "second.xz"
+    tried = []
+
+    def locations(*args, after, **kwargs):
+        if after == ("", 0):
+            return [(first, {"task_id": "a", "generation": 1, "size": len(raw)})]
+        if after == ("a", 1):
+            return [(second, {"task_id": "b", "generation": 1, "size": len(raw)})]
+        pytest.fail("a digest verified against the requested SHA already answered")
+
+    def read(path, member):
+        tried.append(path)
+        if path == first:
+            raise packs.EvidenceUnavailable("one copy cannot be read", reason="damaged")
+        assert hashlib.sha256(raw).hexdigest() == ref["sha256"]
+        return raw
+
+    monkeypatch.setattr(packs, "_placements", locations)
+    monkeypatch.setattr(packs, "member_bytes", read)
+    with pytest.raises(packs.EvidenceCorrupt, match="size differs from its ref"):
+        packs.blob_bytes(tmp_path, ref)
+    assert tried == [first, second]

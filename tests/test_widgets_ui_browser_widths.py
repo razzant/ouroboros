@@ -222,10 +222,58 @@ def test_ui_smoke_widget_board_masonry_and_owner_widths(direct_server_with_data,
     def same(a: float, b: float) -> bool:
         return abs(a - b) <= 1.5
 
+    def watch_frames(page, target: str) -> None:
+        # What each rendering step leaves to be painted: a task queued from an animation frame runs once that frame's
+        # layout, ResizeObserver reports and paint are done. A window resized or zoomed after that frame and before the
+        # task would have the task lay out a size no frame has painted yet: that task is skipped, the next frame paints
+        # the new size and its task looks. It looks until three frames after the board says `target`.
+        page.evaluate(
+            """(target) => {
+                const scroller = document.querySelector('#page-widgets .widgets-scroll');
+                const list = document.getElementById('widgets-list');
+                const seen = window.__boardFrames = [];
+                let after = 0;
+                const look = () => {
+                    const l = list.getBoundingClientRect(), s = scroller.getBoundingClientRect();
+                    const cards = [...list.querySelectorAll('.widgets-card')].map((node) => node.getBoundingClientRect());
+                    seen.push({
+                        layout: list.dataset.widgetLayout || '',
+                        overflow: scroller.scrollWidth - scroller.clientWidth,
+                        scrolled: scroller.scrollLeft,
+                        // How far a card leaves the board, or the board the scroller's view.
+                        outside: Math.max(0, ...cards.map((box) => Math.max(l.left - box.left, box.right - l.right)),
+                            l.right - (s.left + scroller.clientLeft + scroller.clientWidth)),
+                        apart: Math.max(0, ...cards.map((box) => Math.abs(box.width - l.width))),
+                    });
+                    if (seen.at(-1).layout === target && ++after >= 3) seen.done = true;
+                };
+                const view = () => `${innerWidth}x${innerHeight}@${devicePixelRatio}`;
+                const frame = () => {
+                    const painting = view();
+                    setTimeout(() => { if (view() === painting) look(); }, 0);
+                    if (!seen.done && seen.length < 120) requestAnimationFrame(frame);
+                };
+                requestAnimationFrame(frame);
+            }""",
+            target,
+        )
+
+    def painted(page) -> list:
+        page.wait_for_function("window.__boardFrames.done === true", timeout=5_000)
+        return page.evaluate("window.__boardFrames")
+
+    def scroller(page) -> dict:
+        # The room the board's scroller keeps for its vertical scroll bar, whether it scrolls, and the list's width.
+        return page.evaluate(
+            """() => {
+                const s = document.querySelector('#page-widgets .widgets-scroll');
+                return {room: s.offsetWidth - s.clientWidth - 2 * s.clientLeft, scrolls: s.scrollHeight > s.clientHeight,
+                        list: document.getElementById('widgets-list').getBoundingClientRect().width};
+            }"""
+        )
+
     def settled(page) -> None:
-        # The masonry's first layout (the one that says `columns`) runs at the list's width before the board's own
-        # height gives its scroller the 6 px WebKit scroll bar (style.css `::-webkit-scrollbar`); the list narrows and
-        # the masonry lays out again a frame later. Read the board once three frames pass with nothing moved.
+        # Read the board once three frames pass with no card moving sideways.
         page.evaluate(
             """() => new Promise((resolve, reject) => {
                 const shape = () => {
@@ -301,8 +349,8 @@ def test_ui_smoke_widget_board_masonry_and_owner_widths(direct_server_with_data,
                 page.screenshot(path=str(evidence_dir / f"widget-board-menu-{browser_name}.png"))
                 menu.locator('[data-widget-size="12"]').click()
                 wait_saved(page, "gauge", {"w": 12})
-                # Full width is every track of the plan, in whole pixels per track: the list's width less the few
-                # pixels the integer track width drops (912 px wide beside the rail: 3 x 294 + 2 x 14 = 910).
+                # Full width is every track of the plan, in whole pixels per track: the list's width less the few pixels
+                # the integer track width drops (906 px beside the rail and the scroll bar: 3 x 292 + 2 x 14 = 904).
                 wait_width(page, "gauge", 3 * column + 2 * GAP_PX)
                 assert status(page) == "Width: full width", "a menu choice is named like a key or a drag"
 
@@ -351,12 +399,18 @@ def test_ui_smoke_widget_board_masonry_and_owner_widths(direct_server_with_data,
                 # Narrow: a stack in the same order, no edge handle, the menu says widths
                 # apply when the list is wide; a width chosen there is stored, not shown.
                 mark_frames(page)
+                watch_frames(page, "stack")
                 page.set_viewport_size({"width": 600, "height": 900})
                 page.wait_for_function("document.getElementById('widgets-list').dataset.widgetLayout === 'stack'", timeout=5_000)
                 stacked = rects(page)
                 tops = [stacked[tab]["y"] for tab in ("game", "gauge", "grow", "issues", "notes")]
                 assert tops == sorted(tops), tops
                 assert all(same(item["width"], list_width(page)) for item in stacked.values())
+                # No frame of the switch paints a card at the old widths: none leaves the board or scrolls it sideways,
+                # and the first one that says `stack` has every card at the list's width.
+                frames = painted(page)
+                assert all(item["overflow"] <= 1 and item["scrolled"] == 0 and item["outside"] <= 1.5 for item in frames), frames
+                assert all(item["apart"] <= 1.5 for item in frames if item["layout"] == "stack"), frames
                 assert page.locator(f"{card('notes')} [data-widget-resize-handle]").is_hidden()
                 assert sorted(width_fixed(page)) == sorted(key.values()), "in a stack no step changes a card"
                 page.locator(f"{card('gauge')} [data-widget-menu-trigger]").click()
@@ -368,11 +422,23 @@ def test_ui_smoke_widget_board_masonry_and_owner_widths(direct_server_with_data,
                 assert same(rects(page)["gauge"]["width"], list_width(page))
                 assert frames_kept(page)
 
+                watch_frames(page, "columns")
                 page.set_viewport_size({"width": 1280, "height": 800})
                 page.wait_for_function("document.getElementById('widgets-list').dataset.widgetLayout === 'columns'", timeout=5_000)
                 wide = rects(page)
                 assert same(wide["gauge"]["width"], 2 * wide["notes"]["width"] + GAP_PX)
+                frames = painted(page)
+                assert all(item["overflow"] <= 1 and item["scrolled"] == 0 and item["outside"] <= 1.5 for item in frames), frames
                 assert frames_kept(page)
+
+                # The board keeps its scroll bar's room where nothing scrolls, so its width never follows its height.
+                settled(page)
+                scrolling = scroller(page)
+                page.set_viewport_size({"width": 1280, "height": 2600})
+                settled(page)
+                fitting = scroller(page)
+                assert scrolling["scrolls"] and not fitting["scrolls"], (scrolling, fitting)
+                assert fitting["room"] == scrolling["room"] > 0 and same(fitting["list"], scrolling["list"]), (scrolling, fitting)
             finally:
                 browser.close()
     except PlaywrightError as exc:

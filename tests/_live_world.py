@@ -115,7 +115,7 @@ def host_world(tmp_path, monkeypatch, provider_catalog_offline, request):
         catalog=catalog, route=RealtimeRoute('fixture_live', 'wss://example.invalid/live', 'fixture::'), session=factory)
     bundle = registry._ExtensionRegistrations(generation_digest='generation',
         realtime_providers=['fixture:voice'], conversation_features=['fixture:call'],
-        api_instances=[SimpleNamespace(get_settings=lambda keys: dict(settings))])
+        api_instances=[SimpleNamespace(_drive_root=env.drive_root, get_settings=lambda keys: dict(settings))])
     monkeypatch.setitem(registry._extensions, 'fixture', bundle)
     monkeypatch.setitem(registry._realtime_providers, 'fixture:voice', provider)
     monkeypatch.setitem(registry._conversation_features, 'fixture:call', feature)

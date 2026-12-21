@@ -25,6 +25,7 @@ def settings_client(install, monkeypatch):
     monkeypatch.setattr(settings, "_start_supervisor_if_needed_for_request", lambda *a, **kw: False)
     install.write_text(json.dumps({"OPENROUTER_API_KEY": "fixture-router", "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE": "full"}))
     app = Starlette(routes=[
+        Route("/api/settings", settings.api_settings_get, methods=["GET"]),
         Route("/api/settings", settings.api_settings_post, methods=["POST"]),
         Route("/api/owner/safety-model", safety_settings.api_owner_safety_model, methods=["POST"]),
     ])
@@ -68,6 +69,83 @@ def test_provider_switch_reproposes_checker_but_explicit_edit_is_refused(setting
     assert config.safety_configuration(json.loads(path.read_text()))[0] == config.safety_configuration(json.loads(before))[0]
 
 
+def test_dedicated_safety_recheck_is_owner_guarded_refuses_remote_and_retires_legacy_mark(settings_client):
+    """OUROBOROS_MODEL_SAFETY_RECHECK is owner-only outside Cyber Pro, refuses remote engines, and atomically clears
+    any legacy Agents rechecks_flags mark when saved (including explicit Off)."""
+    client, path = settings_client
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    saved["OUROBOROS_SUBAGENTS"] = json.dumps(catalog())
+    path.write_text(json.dumps(saved), encoding="utf-8")
+
+    # Generic /api/settings outside Cyber Pro ignores OUROBOROS_MODEL_SAFETY_RECHECK and leaves disk unchanged;
+    # direct non-owner save guard also refuses it.
+    from ouroboros.safety_config import SupervisorOwnerRefusal, _guard_safety_configuration
+    denied = client.post("/api/settings", json={"OUROBOROS_MODEL_SAFETY_RECHECK": "anthropic/claude-opus-5.5"})
+    assert denied.status_code == 200 and denied.json().get("ignored_keys", {}).get("OUROBOROS_MODEL_SAFETY_RECHECK") == "POST /api/owner/safety-model"
+    assert "OUROBOROS_MODEL_SAFETY_RECHECK" not in json.loads(path.read_text(encoding="utf-8"))
+    with pytest.raises(SupervisorOwnerRefusal):
+        _guard_safety_configuration({**saved, "OUROBOROS_MODEL_SAFETY_RECHECK": "anthropic/claude-opus-5.5"}, stored=saved)
+
+    # Remote engine is refused on /api/owner/safety-model.
+    remote = client.post("/api/owner/safety-model", json={"settings": {
+        "OUROBOROS_MODEL_SAFETY_RECHECK": "claudexor@studio::codex=gpt-6.2-sol",
+    }})
+    assert remote.status_code == 400 and remote.json().get("code") == "remote_route_role_invalid"
+
+    # Owner write saves dedicated top-level keys and retires legacy rechecks_flags atomically.
+    ok = client.post("/api/owner/safety-model", json={"settings": {
+        "OUROBOROS_MODEL_SAFETY_RECHECK": "anthropic/claude-opus-5.5",
+        "OUROBOROS_MODEL_SAFETY_RECHECK_ACCOUNT": "",
+        "OUROBOROS_MODEL_SAFETY_RECHECK_PROCESSING": "standard",
+    }})
+    assert ok.status_code == 200, ok.json()
+    stored = json.loads(path.read_text(encoding="utf-8"))
+    assert stored["OUROBOROS_MODEL_SAFETY_RECHECK"] == "anthropic/claude-opus-5.5"
+    assert stored["OUROBOROS_MODEL_SAFETY_RECHECK_PROCESSING"] == "standard"
+    sub = json.loads(stored["OUROBOROS_SUBAGENTS"])
+    assert not any(item.get("rechecks_flags") for item in sub["items"])
+
+    # Explicit Off clears dedicated key cleanly, even when combined with a legacy marked roster in the same save.
+    combined_off = client.post("/api/owner/safety-model", json={"settings": {
+        "OUROBOROS_MODEL_SAFETY_RECHECK": "",
+        "OUROBOROS_SUBAGENTS": catalog(review_eligible=True),
+    }})
+    assert combined_off.status_code == 200, combined_off.json()
+    stored_after = json.loads(path.read_text(encoding="utf-8"))
+    assert stored_after["OUROBOROS_MODEL_SAFETY_RECHECK"] == ""
+    assert not any(item.get("rechecks_flags") for item in json.loads(stored_after["OUROBOROS_SUBAGENTS"])["items"])
+
+    # Whole-document save omitting dedicated Second check preserves stored value (does not drop it silently).
+    ok2 = client.post("/api/owner/safety-model", json={"settings": {
+        "OUROBOROS_MODEL_SAFETY_RECHECK": "anthropic/claude-opus-5.5",
+    }})
+    assert ok2.status_code == 200
+    from ouroboros import config as _cfg
+    current_doc = json.loads(path.read_text(encoding="utf-8"))
+    omitted = {k: v for k, v in current_doc.items() if k != "OUROBOROS_MODEL_SAFETY_RECHECK"}
+    prepared = _cfg.prepare_settings_for_persist(omitted)
+    assert prepared["OUROBOROS_MODEL_SAFETY_RECHECK"] == "anthropic/claude-opus-5.5"
+
+    # Under a managed deployment fixed checker, all three dedicated Second check keys (including Off) are refused,
+    # while unrelated writes preserve dormant stored choices across policy removal.
+    from ouroboros import deployment_policy as _dp
+    pol_path = path.parent.parent / "managed_policy.json"
+    pol_path.write_text(json.dumps({"version": 1, "safety": {"checker": {"model": "openai/org-checker"}}}), encoding="utf-8")
+    orig_state = _dp._STATE
+    try:
+        _dp._STATE = ("ok", _dp.parse_policy(pol_path.read_bytes(), path=str(pol_path)))
+        for bad_payload in (
+            {"OUROBOROS_MODEL_SAFETY_RECHECK": ""},
+            {"OUROBOROS_MODEL_SAFETY_RECHECK_ACCOUNT": "pin-a"},
+            {"OUROBOROS_MODEL_SAFETY_RECHECK_PROCESSING": "fast"},
+        ):
+            refused = client.post("/api/owner/safety-model", json={"settings": bad_payload})
+            assert refused.status_code == 403, (bad_payload, refused.json())
+        assert json.loads(path.read_text(encoding="utf-8"))["OUROBOROS_MODEL_SAFETY_RECHECK"] == "anthropic/claude-opus-5.5"
+    finally:
+        _dp._STATE = orig_state
+
+
 def test_catalog_owner_endpoint_uses_same_roster_judgement(settings_client):
     client, path = settings_client
     valid = catalog(review_eligible=True)
@@ -84,6 +162,62 @@ def test_catalog_owner_endpoint_uses_same_roster_judgement(settings_client):
     assert accepted.status_code == 200 and accepted.json() == {"ok": True, "changes": ROSTER_CHANGED}
     stored = json.loads(json.loads(path.read_text())["OUROBOROS_SUBAGENTS"])
     assert stored["items"][0]["rechecks_flags"] is True
+
+
+@pytest.mark.parametrize(("slot", "lane"), [("vision", {}), ("consciousness", {"USE_LOCAL_CONSCIOUSNESS": False})])
+def test_role_route_and_options_are_one_guarded_owner_write(settings_client, slot, lane):
+    from ouroboros.config import load_settings
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, MODEL_PROCESSING_PREFERENCES_KEY, model_role_option
+    from ouroboros.route_choice import following_route
+
+    client, path = settings_client
+    key = f"OUROBOROS_MODEL_{slot.upper()}"
+    model, windows = "anthropic::claude-new", MODEL_CONTEXT_WINDOWS_KEY
+    url = "/api/owner/safety-model"
+    saved = {**json.loads(path.read_text()), key: "openai::gpt-old", **dict.fromkeys(lane, True),
+             MODEL_ACCOUNTS_KEY: {"light": "studio-01"}, MODEL_PROCESSING_PREFERENCES_KEY: {"light": "standard"},
+             windows: {"light": 64000}, "OPENAI_COMPATIBLE_OLLAMA_KEEP_ALIVE": "10m"}
+    path.write_text(json.dumps(saved))
+    patch = {key: model, **lane, windows: {"light": 64000, slot: 32000}}
+
+    def read_tokens():
+        response = client.get("/api/settings")
+        assert response.status_code == 200, response.json()
+        tokens = response.json()["_meta"]["tokens"]
+        return {name: tokens[name] for name in (*patch, MODEL_ACCOUNTS_KEY, MODEL_PROCESSING_PREFERENCES_KEY)}
+
+    old = read_tokens()
+    assert client.post(url, json={"settings": patch}).status_code == 409
+    # An independent write between the browser's read and combined Save changes the same map.
+    raced = {"light": 48000, slot: 40000}
+    conditions = {windows: old[windows]}
+    before = path.read_bytes()
+    generic = client.post("/api/settings", json={windows: raced, "if_unchanged": conditions})
+    assert generic.status_code == 400 and "owner-controlled" in generic.json()["error"]
+    assert path.read_bytes() == before
+    rival = client.post(url, json={"settings": {windows: raced}, "if_unchanged": conditions})
+    assert rival.status_code == 200, rival.json()
+    before = path.read_bytes()
+    refused = client.post(url, json={"settings": patch, "if_unchanged": old})
+    assert refused.status_code == 409 and refused.json()["code"] == "settings_changed_elsewhere"
+    assert refused.json()["saved"] is False and path.read_bytes() == before
+    assert following_route(slot, read=load_settings().get) == (saved[key], bool(lane))
+    # The existing placement check still applies when a new route is a companion to the option map.
+    tokens = read_tokens()
+    remote = client.post(url, json={"settings": {**patch, key: "claudexor@lab::codex=gpt-test"}, "if_unchanged": tokens})
+    assert remote.status_code == 400 and remote.json()["code"] == "remote_route_role_invalid"
+    assert path.read_bytes() == before
+    assert client.post(url, json={"settings": {**patch, "TOTAL_BUDGET": 55}, "if_unchanged": tokens}).status_code == 400
+
+    accepted = client.post(url, json={"settings": {**patch, windows: {**raced, slot: 32000}}, "if_unchanged": tokens})
+    assert accepted.status_code == 200, accepted.json()
+    assert {key, windows} <= accepted.json()["changes"].keys()
+    actual = load_settings()
+    assert following_route(slot, read=actual.get) == (model, False)
+    assert [model_role_option(windows, role, settings=actual) for role in ("light", slot)] == [48000, 32000]
+    assert model_role_option(MODEL_ACCOUNTS_KEY, "light", settings=actual) == "studio-01"
+    assert model_role_option(MODEL_PROCESSING_PREFERENCES_KEY, "light", settings=actual) == "standard"
+    assert json.loads(path.read_text())["OPENAI_COMPATIBLE_OLLAMA_KEEP_ALIVE"] == "10m"
 
 
 @pytest.mark.parametrize("unconfirmed", [None, False, "true"])

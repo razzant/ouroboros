@@ -67,6 +67,36 @@ def kernel_birth(pid: int) -> tuple[int, int, bool] | None:
     return sec, usec, raw[36] == _SZOMB
 
 
+def local_boot_witness(nonce: str, *paths) -> tuple[str, str] | None:
+    """Per-intent host and boot proofs for native paths on the startup Data volume, never an ID.
+
+    On macOS launchd is PID 1 for a whole boot, and its kernel birth survives exec and clock changes.
+    The machine UUID stays in this call; domain paths and other volumes cannot use this witness.
+    """
+    if not IS_DARWIN or len(nonce) != 32 or not paths:
+        return None
+    import ctypes
+    import hmac
+    import os
+
+    try:
+        volume = os.stat("/System/Volumes/Data").st_dev
+        if any(os.stat(path).st_dev != volume for path in paths) or not (birth := kernel_birth(1)) or birth[2]:
+            return None
+        machine = ctypes.create_string_buffer(16)  # uuid_t
+        no_wait = (ctypes.c_long * 2)(0, 0)  # const struct timespec, LP64
+        gethostuuid = ctypes.CDLL(None).gethostuuid
+        gethostuuid.argtypes = (ctypes.c_void_p, ctypes.c_void_p)
+        gethostuuid.restype = ctypes.c_int
+        if gethostuuid(machine, no_wait) != 0 or not any(machine.raw):
+            return None
+        scope = b"ouroboros-review-writer\0" + bytes.fromhex(nonce)
+        return (hmac.digest(machine.raw, scope, "sha256").hex(),
+                hmac.digest(machine.raw, scope + struct.pack(">qI", *birth[:2]), "sha256").hex())
+    except (AttributeError, OSError, ValueError):
+        return None
+
+
 def kept_spelling(path: str, *, directory_fd: int | None = None) -> str | None:
     """The spelling macOS keeps for the existing folder ``path``, or None.
 
@@ -101,6 +131,8 @@ def wait_child_status(pid: int, *, nohang: bool) -> tuple[int, int]:
     LP64 siginfo_t is 104 bytes: six int32s, three pointer/long words,
     seven reserved words (SDK sys/signal.h). Return waitpid-shaped status
     without consuming the child. Errors, including ECHILD, stay errors.
+    An exited child's ``si_status`` keeps 24 bits of its exit value (``exit(-22)``
+    reads 0xFFFFEA): only the exit byte goes into the status, as waitpid reports it.
     """
     import ctypes
     import os
@@ -121,4 +153,4 @@ def wait_child_status(pid: int, *, nohang: bool) -> tuple[int, int]:
         if code == 4:  # EINTR: match os.waitpid's interrupted-wait retry
             continue
         raise OSError(code, os.strerror(code))
-    return info.pid, (info.status << 8 if info.code == 1 else info.status)
+    return info.pid, ((info.status & 0xFF) << 8 if info.code == 1 else info.status)

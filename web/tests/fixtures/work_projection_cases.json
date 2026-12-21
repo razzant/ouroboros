@@ -116,7 +116,8 @@
        "target": "p",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": false
     }
    ],
    "rooms": {
@@ -209,7 +210,8 @@
        "target": "w",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": false
     }
    ],
    "rooms": {
@@ -317,6 +319,7 @@
        "scope": "cascade"
       }
      ],
+     "convertible_to_project": true,
      "client_message_id": "cm-ask"
     }
    ],
@@ -428,6 +431,7 @@
        "scope": "cascade"
       }
      ],
+     "convertible_to_project": true,
      "client_message_id": "cm-prep"
     }
    ],
@@ -532,6 +536,7 @@
        "scope": "cascade"
       }
      ],
+     "convertible_to_project": true,
      "client_message_id": "cm-carried"
     }
    ],
@@ -626,6 +631,7 @@
        "scope": "cascade"
       }
      ],
+     "convertible_to_project": true,
      "client_message_id": "cm-call"
     }
    ],
@@ -745,7 +751,8 @@
        "target": "o",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": false
     }
    ],
    "rooms": {
@@ -865,7 +872,8 @@
        "target": "m",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": false
     }
    ],
    "rooms": {
@@ -978,7 +986,8 @@
        "target": "s",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": false
     }
    ],
    "rooms": {
@@ -1100,7 +1109,8 @@
        "target": "a",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": false
     }
    ],
    "rooms": {
@@ -1227,7 +1237,8 @@
        "target": "z",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": false
     },
     {
      "work_id": "q",
@@ -1291,7 +1302,8 @@
        "target": "q",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": false
     }
    ],
    "rooms": {
@@ -1470,7 +1482,8 @@
        "target": "pr",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": false
     }
    ],
    "rooms": {
@@ -1589,7 +1602,8 @@
        "target": "wa",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": false
     },
     {
      "work_id": "wb",
@@ -1651,7 +1665,8 @@
        "target": "wb",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": false
     }
    ],
    "rooms": {
@@ -1745,7 +1760,8 @@
        "target": "wr",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": false
     }
    ],
    "rooms": {
@@ -1906,7 +1922,8 @@
        "target": "so",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": false
     }
    ],
    "rooms": {
@@ -2000,7 +2017,8 @@
        "target": "f",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": false
     }
    ],
    "rooms": {
@@ -2091,7 +2109,8 @@
        "target": "sl",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": false
     }
    ],
    "rooms": {
@@ -2138,14 +2157,11 @@
      "because": [
       {
        "code": "sleeping",
-       "text": "Sleeping until the task it chose finishes or a message arrives",
+       "text": "Sleeping until the task it chose writes or finishes",
        "wake": [
         {
-         "kind": "tasks",
+         "kind": "tasks_or_writes",
          "count": 1
-        },
-        {
-         "kind": "mail"
         }
        ]
       }
@@ -2184,14 +2200,11 @@
         "because": [
          {
           "code": "sleeping",
-          "text": "Sleeping until the task it chose finishes or a message arrives",
+          "text": "Sleeping until the task it chose writes or finishes",
           "wake": [
            {
-            "kind": "tasks",
+            "kind": "tasks_or_writes",
             "count": 1
-           },
-           {
-            "kind": "mail"
            }
           ]
          }
@@ -2252,7 +2265,8 @@
        "target": "sw",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": false
     }
    ],
    "rooms": {
@@ -2299,7 +2313,7 @@
      "because": [
       {
        "code": "sleeping",
-       "text": "Sleeping until “⁨Draft the release notes⁩” finishes or writes",
+       "text": "Sleeping until “⁨Draft the release notes⁩” writes or finishes",
        "wake": [
         {
          "kind": "task_or_writes",
@@ -2342,7 +2356,7 @@
         "because": [
          {
           "code": "sleeping",
-          "text": "Sleeping until “⁨Draft the release notes⁩” finishes or writes",
+          "text": "Sleeping until “⁨Draft the release notes⁩” writes or finishes",
           "wake": [
            {
             "kind": "task_or_writes",
@@ -2391,7 +2405,8 @@
        "target": "sn",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": false
     }
    ],
    "rooms": {
@@ -2500,7 +2515,8 @@
        "target": "st",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": false
     }
    ],
    "rooms": {
@@ -2522,174 +2538,6 @@
      "working": 0,
      "queued": 0,
      "waiting": 1,
-     "paused": 0,
-     "unknown": 0
-    },
-    "turn": 0,
-    "confirmed": true
-   },
-   "works_complete": true,
-   "works_gaps": []
-  },
-  "queued_behind_project": {
-   "works": [
-    {
-     "work_id": "qh",
-     "room": 42,
-     "name": "Add Ollama support",
-     "episode": {
-      "task_id": "qh",
-      "live": true
-     },
-     "activity": "working",
-     "transition": "none",
-     "call": "working",
-     "because": [],
-     "tails": [],
-     "live": true,
-     "turn": [],
-     "release": "self",
-     "stop": {},
-     "refusal": {},
-     "members": {
-      "ids": [
-       "qh"
-      ],
-      "states": {
-       "qh": {
-        "activity": "working",
-        "transition": "none",
-        "call": "working",
-        "live": true,
-        "release": "self",
-        "confirmed": true,
-        "turn": [],
-        "because": [],
-        "tails": [],
-        "mark": "moving"
-       }
-      }
-     },
-     "confirmed": true,
-     "mark": "moving",
-     "kind": "task",
-     "project_id": "",
-     "since": 100.0,
-     "controls": [
-      {
-       "action": "wrap_up",
-       "target": "qh"
-      },
-      {
-       "action": "hurry",
-       "target": "qh"
-      },
-      {
-       "action": "pause",
-       "target": "qh"
-      },
-      {
-       "action": "stop",
-       "target": "qh",
-       "scope": "cascade"
-      }
-     ]
-    },
-    {
-     "work_id": "qp",
-     "room": 42,
-     "name": "Check CI after the merge",
-     "episode": {
-      "task_id": "qp",
-      "live": true
-     },
-     "activity": "queued",
-     "transition": "none",
-     "call": "",
-     "because": [
-      {
-       "code": "queued",
-       "text": "behind “⁨Add Ollama support⁩”",
-       "behind": {
-        "task_id": "qh",
-        "lane": "project",
-        "name": "Add Ollama support"
-       }
-      }
-     ],
-     "tails": [],
-     "live": false,
-     "turn": [],
-     "release": "self",
-     "stop": {},
-     "refusal": {},
-     "members": {
-      "ids": [
-       "qp"
-      ],
-      "states": {
-       "qp": {
-        "activity": "queued",
-        "transition": "none",
-        "call": "",
-        "live": false,
-        "release": "self",
-        "confirmed": true,
-        "turn": [],
-        "because": [
-         {
-          "code": "queued",
-          "text": "behind “⁨Add Ollama support⁩”",
-          "behind": {
-           "task_id": "qh",
-           "lane": "project",
-           "name": "Add Ollama support"
-          }
-         }
-        ],
-        "tails": [],
-        "mark": "still"
-       }
-      }
-     },
-     "confirmed": true,
-     "mark": "still",
-     "kind": "task",
-     "project_id": "",
-     "since": 90.0,
-     "controls": [
-      {
-       "action": "pause",
-       "target": "qp"
-      },
-      {
-       "action": "stop",
-       "target": "qp",
-       "scope": "cascade"
-      }
-     ]
-    }
-   ],
-   "rooms": {
-    "42": {
-     "activity": "working",
-     "transition": "none",
-     "call": "working",
-     "turn": [],
-     "amber": false,
-     "mark": "moving",
-     "confirmed": true,
-     "works": [
-      "qh",
-      "qp"
-     ]
-    }
-   },
-   "work_summary": {
-    "counts": {
-     "working": 1,
-     "queued": 1,
-     "waiting": 0,
      "paused": 0,
      "unknown": 0
     },
@@ -2761,7 +2609,8 @@
        "target": "qh",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": false
     },
     {
      "work_id": "qf",
@@ -2837,7 +2686,8 @@
        "target": "qf",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": false
     }
    ],
    "rooms": {
@@ -2936,7 +2786,8 @@
        "target": "qh",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": false
     },
     {
      "work_id": "qr",
@@ -2955,8 +2806,9 @@
        "text": "behind “⁨Add Ollama support⁩”",
        "behind": {
         "task_id": "qh",
-        "lane": "project",
-        "name": "Add Ollama support"
+        "lane": "folder",
+        "name": "Add Ollama support",
+        "folder": "/work/shared"
        }
       }
      ],
@@ -2985,8 +2837,9 @@
           "text": "behind “⁨Add Ollama support⁩”",
           "behind": {
            "task_id": "qh",
-           "lane": "project",
-           "name": "Add Ollama support"
+           "lane": "folder",
+           "name": "Add Ollama support",
+           "folder": "/work/shared"
           }
          }
         ],
@@ -3010,7 +2863,8 @@
        "target": "qr",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": false
     }
    ],
    "rooms": {
@@ -3104,7 +2958,8 @@
        "target": "qh",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": false
     },
     {
      "work_id": "qd",
@@ -3123,8 +2978,9 @@
        "text": "behind “⁨Add Ollama support⁩”",
        "behind": {
         "task_id": "qh",
-        "lane": "project",
-        "name": "Add Ollama support"
+        "lane": "folder",
+        "name": "Add Ollama support",
+        "folder": "/work/shared"
        }
       }
      ],
@@ -3153,8 +3009,9 @@
           "text": "behind “⁨Add Ollama support⁩”",
           "behind": {
            "task_id": "qh",
-           "lane": "project",
-           "name": "Add Ollama support"
+           "lane": "folder",
+           "name": "Add Ollama support",
+           "folder": "/work/shared"
           }
          }
         ],
@@ -3178,7 +3035,8 @@
        "target": "qd",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": false
     }
    ],
    "rooms": {
@@ -3295,7 +3153,8 @@
        "target": "qh",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": true
     },
     {
      "work_id": "qs",
@@ -3314,8 +3173,9 @@
        "text": "behind “⁨Build index⁩”",
        "behind": {
         "task_id": "qh",
-        "lane": "project",
-        "name": "Build index"
+        "lane": "folder",
+        "name": "Build index",
+        "folder": "/work/shared"
        }
       }
      ],
@@ -3344,8 +3204,9 @@
           "text": "behind “⁨Build index⁩”",
           "behind": {
            "task_id": "qh",
-           "lane": "project",
-           "name": "Build index"
+           "lane": "folder",
+           "name": "Build index",
+           "folder": "/work/shared"
           }
          }
         ],
@@ -3369,7 +3230,8 @@
        "target": "qs",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": false
     }
    ],
    "rooms": {
@@ -3468,7 +3330,8 @@
        "target": "qh",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": false
     },
     {
      "work_id": "qt",
@@ -3487,8 +3350,9 @@
        "text": "behind “⁨Build index from source⁩”",
        "behind": {
         "task_id": "qh",
-        "lane": "project",
-        "name": "Build index from source"
+        "lane": "folder",
+        "name": "Build index from source",
+        "folder": "/work/shared"
        }
       }
      ],
@@ -3517,8 +3381,9 @@
           "text": "behind “⁨Build index from source⁩”",
           "behind": {
            "task_id": "qh",
-           "lane": "project",
-           "name": "Build index from source"
+           "lane": "folder",
+           "name": "Build index from source",
+           "folder": "/work/shared"
           }
          }
         ],
@@ -3542,7 +3407,8 @@
        "target": "qt",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": false
     }
    ],
    "rooms": {
@@ -3638,7 +3504,8 @@
        "target": "qu",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": false
     }
    ],
    "rooms": {
@@ -3719,7 +3586,8 @@
        "target": "u",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": false
     }
    ],
    "rooms": {
@@ -3796,7 +3664,8 @@
        "target": "r",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": false
     }
    ],
    "rooms": {
@@ -3891,7 +3760,8 @@
        "target": "p",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": false
     }
    ],
    "rooms": {
@@ -4030,7 +3900,8 @@
        "target": "rv",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": false
     }
    ],
    "rooms": {
@@ -4110,7 +3981,8 @@
        "target": "x",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": false
     }
    ],
    "rooms": {
@@ -4214,7 +4086,8 @@
        "target": "n",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": false
     }
    ],
    "rooms": {
@@ -4355,7 +4228,8 @@
        "target": "mh",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": false
     }
    ],
    "rooms": {
@@ -4491,7 +4365,8 @@
        "target": "rr",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": false
     }
    ],
    "rooms": {
@@ -4629,7 +4504,8 @@
        "target": "sr",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": false
     }
    ],
    "rooms": {
@@ -4756,7 +4632,8 @@
        "target": "re",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": false
     }
    ],
    "rooms": {
@@ -4865,7 +4742,8 @@
        "target": "cs",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": false
     }
    ],
    "rooms": {
@@ -4891,6 +4769,365 @@
      "unknown": 0
     },
     "turn": 0,
+    "confirmed": true
+   },
+   "works_complete": true,
+   "works_gaps": []
+  },
+  "pause_source_settling": {
+   "works": [
+    {
+     "work_id": "archive-pause",
+     "room": 42,
+     "name": "",
+     "episode": {
+      "task_id": "archive-pause",
+      "live": true
+     },
+     "activity": "waiting",
+     "transition": "none",
+     "call": "",
+     "because": [
+      {
+       "code": "pause_source_settling",
+       "text": "The pause is still being saved; Ouroboros finishes it by itself"
+      }
+     ],
+     "tails": [],
+     "live": false,
+     "turn": [],
+     "release": "self",
+     "stop": {},
+     "refusal": {
+      "reason": "pause_source_settling"
+     },
+     "members": {
+      "ids": [
+       "archive-pause"
+      ],
+      "states": {
+       "archive-pause": {
+        "activity": "waiting",
+        "transition": "none",
+        "call": "",
+        "live": false,
+        "release": "self",
+        "confirmed": true,
+        "turn": [],
+        "because": [
+         {
+          "code": "pause_source_settling",
+          "text": "The pause is still being saved; Ouroboros finishes it by itself"
+         }
+        ],
+        "tails": [],
+        "mark": "still"
+       }
+      }
+     },
+     "confirmed": true,
+     "mark": "still",
+     "kind": "task",
+     "project_id": "",
+     "since": 100.0,
+     "controls": [
+      {
+       "action": "stop",
+       "target": "archive-pause",
+       "scope": "cascade"
+      }
+     ],
+     "convertible_to_project": false
+    }
+   ],
+   "rooms": {
+    "42": {
+     "activity": "waiting",
+     "transition": "none",
+     "call": "",
+     "turn": [],
+     "amber": false,
+     "mark": "still",
+     "confirmed": true,
+     "works": [
+      "archive-pause"
+     ]
+    }
+   },
+   "work_summary": {
+    "counts": {
+     "working": 0,
+     "queued": 0,
+     "waiting": 1,
+     "paused": 0,
+     "unknown": 0
+    },
+    "turn": 0,
+    "confirmed": true
+   },
+   "works_complete": true,
+   "works_gaps": []
+  },
+  "pause_source_settling_tree": {
+   "works": [
+    {
+     "work_id": "tree-pause",
+     "room": 42,
+     "name": "",
+     "episode": {
+      "task_id": "tree-pause",
+      "live": true
+     },
+     "activity": "waiting",
+     "transition": "none",
+     "call": "",
+     "because": [
+      {
+       "code": "pause_source_settling",
+       "text": "The pause is still being saved; Ouroboros finishes it by itself",
+       "since": "2026-10-17T15:00:00Z",
+       "by": {
+        "actor": "owner",
+        "text": "",
+        "at": "2026-10-17T15:00:00Z"
+       }
+      }
+     ],
+     "tails": [],
+     "live": false,
+     "turn": [],
+     "release": "self",
+     "stop": {
+      "state": "paused",
+      "by": {
+       "actor": "owner",
+       "text": "",
+       "at": "2026-10-17T15:00:00Z"
+      },
+      "requested_at": "2026-10-17T15:00:00Z",
+      "fence_id": "fence-tree-pause",
+      "cause": "pause",
+      "release": "resume",
+      "ui_code": "owner_paused",
+      "scope": "tree"
+     },
+     "refusal": {
+      "reason": "pause_source_settling"
+     },
+     "members": {
+      "ids": [
+       "tree-pause"
+      ],
+      "states": {
+       "tree-pause": {
+        "activity": "waiting",
+        "transition": "none",
+        "call": "",
+        "live": false,
+        "release": "self",
+        "confirmed": true,
+        "turn": [],
+        "because": [
+         {
+          "code": "pause_source_settling",
+          "text": "The pause is still being saved; Ouroboros finishes it by itself",
+          "since": "2026-10-17T15:00:00Z",
+          "by": {
+           "actor": "owner",
+           "text": "",
+           "at": "2026-10-17T15:00:00Z"
+          }
+         }
+        ],
+        "tails": [],
+        "mark": "still"
+       }
+      }
+     },
+     "confirmed": true,
+     "mark": "still",
+     "kind": "task",
+     "project_id": "",
+     "since": 100.0,
+     "controls": [
+      {
+       "action": "stop",
+       "target": "tree-pause",
+       "scope": "cascade"
+      }
+     ],
+     "convertible_to_project": false
+    }
+   ],
+   "rooms": {
+    "42": {
+     "activity": "waiting",
+     "transition": "none",
+     "call": "",
+     "turn": [],
+     "amber": false,
+     "mark": "still",
+     "confirmed": true,
+     "works": [
+      "tree-pause"
+     ]
+    }
+   },
+   "work_summary": {
+    "counts": {
+     "working": 0,
+     "queued": 0,
+     "waiting": 1,
+     "paused": 0,
+     "unknown": 0
+    },
+    "turn": 0,
+    "confirmed": true
+   },
+   "works_complete": true,
+   "works_gaps": []
+  },
+  "pause_source_lost_tree": {
+   "works": [
+    {
+     "work_id": "tree-lost",
+     "room": 42,
+     "name": "",
+     "episode": {
+      "task_id": "tree-lost",
+      "live": true
+     },
+     "activity": "paused",
+     "transition": "none",
+     "call": "",
+     "because": [
+      {
+       "code": "pause_source_unreadable",
+       "text": "The work saved at the pause could not be read",
+       "since": "2026-10-17T15:00:00Z",
+       "by": {
+        "actor": "owner",
+        "text": "",
+        "at": "2026-10-17T15:00:00Z"
+       }
+      }
+     ],
+     "tails": [],
+     "live": false,
+     "turn": [
+      {
+       "kind": "action",
+       "task_id": "tree-lost",
+       "code": "pause_source_unreadable"
+      }
+     ],
+     "release": "owner",
+     "stop": {
+      "state": "paused",
+      "by": {
+       "actor": "owner",
+       "text": "",
+       "at": "2026-10-17T15:00:00Z"
+      },
+      "requested_at": "2026-10-17T15:00:00Z",
+      "fence_id": "fence-tree-lost",
+      "cause": "pause",
+      "release": "resume",
+      "ui_code": "owner_paused",
+      "scope": "tree"
+     },
+     "refusal": {
+      "reason": "restore_refused:pause_source_unreadable",
+      "pause_id": "p1",
+      "detail": "the pause could not be completed from the work saved before it",
+      "cause": "refusal",
+      "ui_code": "restore_refused"
+     },
+     "members": {
+      "ids": [
+       "tree-lost"
+      ],
+      "states": {
+       "tree-lost": {
+        "activity": "paused",
+        "transition": "none",
+        "call": "",
+        "live": false,
+        "release": "mind",
+        "confirmed": true,
+        "turn": [
+         {
+          "kind": "action",
+          "task_id": "tree-lost",
+          "code": "pause_source_unreadable"
+         }
+        ],
+        "because": [
+         {
+          "code": "pause_source_unreadable",
+          "text": "The work saved at the pause could not be read",
+          "since": "2026-10-17T15:00:00Z",
+          "by": {
+           "actor": "owner",
+           "text": "",
+           "at": "2026-10-17T15:00:00Z"
+          }
+         }
+        ],
+        "tails": [],
+        "mark": "pause"
+       }
+      }
+     },
+     "confirmed": true,
+     "mark": "pause",
+     "kind": "task",
+     "project_id": "",
+     "since": 100.0,
+     "controls": [
+      {
+       "action": "resume",
+       "target": "tree-lost"
+      },
+      {
+       "action": "stop",
+       "target": "tree-lost",
+       "scope": "cascade"
+      }
+     ],
+     "convertible_to_project": false
+    }
+   ],
+   "rooms": {
+    "42": {
+     "activity": "paused",
+     "transition": "none",
+     "call": "",
+     "turn": [
+      {
+       "work_id": "tree-lost",
+       "kind": "action",
+       "task_id": "tree-lost",
+       "code": "pause_source_unreadable"
+      }
+     ],
+     "amber": true,
+     "mark": "pause",
+     "confirmed": true,
+     "works": [
+      "tree-lost"
+     ]
+    }
+   },
+   "work_summary": {
+    "counts": {
+     "working": 0,
+     "queued": 0,
+     "waiting": 0,
+     "paused": 1,
+     "unknown": 0
+    },
+    "turn": 1,
     "confirmed": true
    },
    "works_complete": true,
@@ -4967,6 +5204,9 @@
   "pause_source_unreadable": {
    "": "The work saved at the pause could not be read"
   },
+  "pause_source_settling": {
+   "": "The pause is still being saved; Ouroboros finishes it by itself"
+  },
   "pause_identity_mismatch": {
    "": "The saved pause belongs to a different pause request"
   },
@@ -4984,6 +5224,9 @@
   },
   "restore_failed": {
    "": "Its saved state could not be restored"
+  },
+  "archive_recovery": {
+   "": "Waiting for the saved work to be read from its archive"
   },
   "paused_by_owner": {
    "": "You paused it"
@@ -5114,31 +5357,57 @@
  "sleeps": {
   "task": {
    "code": "sleeping",
-   "text": "Sleeping until “⁨Draft the release notes⁩” finishes",
+   "text": "Sleeping until “⁨Draft the release notes⁩” writes or finishes",
    "wake": [
     {
-     "kind": "task",
+     "kind": "task_or_writes",
      "name": "Draft the release notes"
     }
    ]
   },
   "task_unnamed": {
    "code": "sleeping",
-   "text": "Sleeping until the task it chose finishes",
+   "text": "Sleeping until the task it chose writes or finishes",
    "wake": [
     {
-     "kind": "tasks",
+     "kind": "tasks_or_writes",
      "count": 1
     }
    ]
   },
   "tasks": {
    "code": "sleeping",
-   "text": "Sleeping until one of 3 tasks finishes",
+   "text": "Sleeping until one of 3 tasks writes or finishes",
+   "wake": [
+    {
+     "kind": "tasks_or_writes",
+     "count": 3
+    }
+   ]
+  },
+  "waited_task": {
+   "code": "sleeping",
+   "text": "Sleeping until “⁨Draft the release notes⁩” finishes or a message arrives",
+   "wake": [
+    {
+     "kind": "task",
+     "name": "Draft the release notes"
+    },
+    {
+     "kind": "mail"
+    }
+   ]
+  },
+  "waited_tasks": {
+   "code": "sleeping",
+   "text": "Sleeping until one of 3 tasks finishes or a message arrives",
    "wake": [
     {
      "kind": "tasks",
      "count": 3
+    },
+    {
+     "kind": "mail"
     }
    ]
   },
@@ -5192,20 +5461,21 @@
   },
   "sender": {
    "code": "sleeping",
-   "text": "Sleeping until “⁨Draft the release notes⁩” writes",
+   "text": "Sleeping until “⁨Draft the release notes⁩” writes or finishes",
    "wake": [
     {
-     "kind": "sender",
+     "kind": "task_or_writes",
      "name": "Draft the release notes"
     }
    ]
   },
   "sender_unnamed": {
    "code": "sleeping",
-   "text": "Sleeping until a message arrives",
+   "text": "Sleeping until the task it chose writes or finishes",
    "wake": [
     {
-     "kind": "mail"
+     "kind": "tasks_or_writes",
+     "count": 1
     }
    ]
   },
@@ -5243,10 +5513,10 @@
   },
   "task_and_time": {
    "code": "sleeping",
-   "text": "Sleeping until “⁨Draft the release notes⁩” finishes or 2026-10-17T18:05:00+00:00",
+   "text": "Sleeping until “⁨Draft the release notes⁩” writes or finishes or 2026-10-17T18:05:00+00:00",
    "wake": [
     {
-     "kind": "task",
+     "kind": "task_or_writes",
      "name": "Draft the release notes"
     },
     {
@@ -5257,7 +5527,7 @@
   },
   "task_and_sender": {
    "code": "sleeping",
-   "text": "Sleeping until “⁨Draft the release notes⁩” finishes or writes",
+   "text": "Sleeping until “⁨Draft the release notes⁩” writes or finishes",
    "wake": [
     {
      "kind": "task_or_writes",
@@ -5265,9 +5535,19 @@
     }
    ]
   },
+  "task_and_other_sender": {
+   "code": "sleeping",
+   "text": "Sleeping until one of 2 tasks writes or finishes",
+   "wake": [
+    {
+     "kind": "tasks_or_writes",
+     "count": 2
+    }
+   ]
+  },
   "task_and_sender_and_time": {
    "code": "sleeping",
-   "text": "Sleeping until “⁨Draft the release notes⁩” finishes or writes or 2026-10-17T18:05:00+00:00",
+   "text": "Sleeping until “⁨Draft the release notes⁩” writes or finishes or 2026-10-17T18:05:00+00:00",
    "wake": [
     {
      "kind": "task_or_writes",
@@ -5281,7 +5561,7 @@
   },
   "every_kind": {
    "code": "sleeping",
-   "text": "Sleeping until all 2 tasks it chose finish or its external run finishes or a service it started stops or a reviewer answers or “⁨Draft the release notes⁩” writes or 2026-10-17T18:05:00+00:00",
+   "text": "Sleeping until all 2 tasks it chose finish or its external run finishes or a service it started stops or a reviewer answers or a message arrives or 2026-10-17T18:05:00+00:00",
    "wake": [
     {
      "kind": "all_tasks",
@@ -5298,8 +5578,7 @@
      "kind": "reviewer"
     },
     {
-     "kind": "sender",
-     "name": "Draft the release notes"
+     "kind": "mail"
     },
     {
      "kind": "time",

@@ -1,6 +1,5 @@
 """Post-task live custody without rerunning answered work or completed stages."""
 
-from copy import deepcopy
 import queue
 import threading
 import time
@@ -142,9 +141,21 @@ def test_detached_decision_mailbox_and_activity_remain_live_after_task_done(phas
 
     f = phase
     launch(f)
-    until(lambda: active(f))
-    owner = active(f)
-    row = deepcopy(next(row for row in owner.waits.values() if row["state"] == "waiting"))
+    # The worker fills in the harness before publishing its new revision. Consume the same
+    # events as the supervisor, including the earlier revision it must now ignore.
+    first = None
+    deadline = time.monotonic() + 5
+    while (remaining := deadline - time.monotonic()) > 0:
+        row = f.events.get(timeout=remaining)
+        if row.get("type") != "task_model_wait" or row.get("task_id") != f.task["id"]:
+            continue
+        if row.get("credential_harness"):
+            break
+        first = row
+    else:
+        pytest.fail("the post-task wait did not publish its source")
+    assert row["credential_harness"] == "fixture" and row["role"] == "light" and row["state"] == "waiting"
+    assert first is not None and first["wait_id"] == row["wait_id"] and first["revision"] < row["revision"]
     action = {"request_id": "post-switch", "decision_id": f"model_wait:{f.task['id']}:{row['wait_id']}",
               "revision": row["revision"], "action": "switch", "model": MODEL,
               "credential_profile_id": "replacement", "use_local": False, "persist_role": False}
@@ -152,19 +163,23 @@ def test_detached_decision_mailbox_and_activity_remain_live_after_task_done(phas
     cleanup_settled_owner_mailbox(f.root, f.task["id"], f.task)
     assert _mailbox_path(f.root, f.task["id"]).exists()
     activities = [row for row in _chat_activities_snapshot_safe(f.root) if row["activity_id"] == f.task["id"]]
-    assert len(activities) == 1 and activities[0]["phase"] == "finalizing" and activities[0]["model_waits"]
+    assert len(activities) == 1 and activities[0]["phase"] == "finalizing"
+    assert activities[0]["model_waits"][row["wait_id"]]["revision"] == row["revision"]
     forwarded = []
     ctx = SimpleNamespace(RUNNING={}, DRIVE_ROOT=f.root, append_jsonl=append_jsonl,
                           bridge=SimpleNamespace(push_log=forwarded.append))
-    handle_task_model_wait({"type": "task_model_wait", "task_id": f.task["id"], **row}, ctx)
+    handle_task_model_wait(first, ctx)
+    assert not forwarded
+    handle_task_model_wait(row, ctx)
     assert len(forwarded) == 1 and forwarded[0]["chat_id"] == 1
+    assert (forwarded[0]["wait_id"], forwarded[0]["revision"]) == (row["wait_id"], row["revision"])
     response = gateway._decide(f.root, action)
     assert response.status_code == 202
     assert f.done.wait(5)
     until(lambda: not _mailbox_path(f.root, f.task["id"]).exists())
     assert f.engine.uploads[-1][0]["account"] == {"mode": "pin", "profileId": "replacement"}
     assert gateway._decide(f.root, action).status_code == 409
-    handle_task_model_wait({"type": "task_model_wait", "task_id": f.task["id"], **row}, ctx)
+    handle_task_model_wait(row, ctx)
     assert len(forwarded) == 1  # An ended post owner cannot be resurrected.
 
 

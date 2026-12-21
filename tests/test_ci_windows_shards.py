@@ -14,6 +14,7 @@ import pytest
 import yaml
 
 from ouroboros.preflight_runner import LANE_EXCLUSION_EXPR, PARALLEL_PASS_FLAGS, SERIAL_PASS_FLAGS
+from tests._shared import suite_python
 from tests.ci_evidence import file_shards, reconcile_shards
 from ouroboros.test_parallelism import NESTED_WORKERS_ENV
 
@@ -74,7 +75,7 @@ def test_real_pytest_manifests_and_xdist_prove_both_passes_by_whole_file(tmp_pat
                 args += ["-n", "2", "--dist", "loadgroup", "--max-worker-restart=0"]
             result = subprocess.run(
                 [sys.executable, "-I", "-S", str(ROOT / "scripts/safe_test.py"),
-                 "--temp-parent", str(tmp_path), "--", sys.executable, str(entry), *args],
+                 "--temp-parent", str(tmp_path), "--", suite_python(), str(entry), *args],
                 env={**os.environ, NESTED_WORKERS_ENV: "2"},
                 capture_output=True, text=True, encoding="utf-8", timeout=90)
             assert result.returncode == 0, result.stdout + result.stderr
@@ -103,7 +104,7 @@ def test_real_pytest_manifests_and_xdist_prove_both_passes_by_whole_file(tmp_pat
     # The full-selection guard also refuses an explicit narrowing control.
     narrowed = subprocess.run(
         [sys.executable, "-I", "-S", str(ROOT / "scripts/safe_test.py"),
-         "--temp-parent", str(tmp_path), "--", sys.executable, str(entry),
+         "--temp-parent", str(tmp_path), "--", suite_python(), str(entry),
          *args, "-k", "test_parallel"], capture_output=True, text=True, encoding="utf-8", timeout=30)
     assert narrowed.returncode != 0 and "DEFAULT_SUITE_INCOMPLETE" in narrowed.stderr
 
@@ -227,10 +228,10 @@ def test_ci_lane_and_legacy_flags_execute_the_same_retry_targets(tmp_path, label
     round_dir.mkdir()
     argsfile = round_dir / "args file.txt"
     direct = ci_retry.write_argsfile(argsfile, [whole, node])
-    command = [sys.executable, str(entry), "--lane-pass", LANES[label], whole, "tests/test_param.py",
+    command = [suite_python(), str(entry), "--lane-pass", LANES[label], whole, "tests/test_param.py",
                "-q", "--tb=short", f"--ci-evidence-dir={tmp_path / 'original'}", "--default-suite-shard=1/2"]
     retried = ci_retry.retry_command(command, argsfile=argsfile, direct=direct, round_dir=round_dir)
-    control = [sys.executable, str(entry), whole, node, "-m", EXPRESSIONS[label], *PASS_FLAGS[label],
+    control = [suite_python(), str(entry), whole, node, "-m", EXPRESSIONS[label], *PASS_FLAGS[label],
                "-q", "--tb=short", f"--ci-evidence-dir={tmp_path / 'legacy'}"]
     for argv, proof in ((control, tmp_path / "legacy"), (retried, round_dir)):
         result = subprocess.run(
@@ -310,7 +311,7 @@ def test_every_os_runs_whole_file_shards_of_both_passes_and_its_checks_once(tmp_
         assert "--default-suite-shard" not in collect["run"] and "ci_retry" not in collect["run"]
         assert "--collect-only -q --default-suite-manifest" in collect["run"]
         assert "continue-on-error" not in run and "continue-on-error" not in collect
-        assert run["timeout-minutes"] == 90
+        assert run["timeout-minutes"] == (120 if label == "parallel" else 90)
     # What each pass and its retry round hand pytest: the expression and flags the step spelled before
     # `--lane-pass` (tests/test_preflight_runner.py compares them with the gate's own passes).
     _assert_the_runner_expands_each_pass(monkeypatch, tmp_path, steps)
@@ -439,6 +440,8 @@ def test_each_journal_mode_is_proven_by_its_own_lane():
     names: all three on a release, Ubuntu under `scope=tests`) probe PERSIST."""
     jobs = _jobs()
     persist = jobs["journal-persist"]
+    limits = {step.get("id"): step.get("timeout-minutes") for step in persist["steps"]}
+    assert (limits["tests_parallel"], limits["tests_serial"], persist["timeout-minutes"]) == (90, 30, 135)
     assert persist["needs"] == "shard-plan"
     assert persist["strategy"]["matrix"]["os"] == "${{ fromJSON(needs.shard-plan.outputs.persist) }}"
     for name in ("journal-persist", "quick-test"):

@@ -113,14 +113,24 @@ def test_a2_the_no_intent_boolean_facade_is_gone(qenv, monkeypatch):
     any intent. A cascade over a tree nobody asked to cancel tears nothing down."""
     import inspect
 
-    assert list(inspect.signature(qenv.tl.cancel_task_by_id).parameters) == ["task_id"]
+    params = inspect.signature(qenv.tl.cancel_task_by_id).parameters
+    assert list(params) == ["task_id", "observation"]
+    assert params["observation"].kind is inspect.Parameter.KEYWORD_ONLY
+    assert params["observation"].default is None
     assert not hasattr(qenv.q, "_cancel_task_by_id_single")
     monkeypatch.setattr(qenv.q, "_emit_cancel_task_done", lambda *_a, **_k: None)
-    qenv.q.PENDING[:] = [{"id": "facade", "chat_id": 1}]
+    qenv.q.PENDING[:] = [
+        {"id": "facade", "chat_id": 1},
+        {"id": "helper", "chat_id": 1, "parent_task_id": "facade", "root_task_id": "facade"},
+    ]
     write_task_result(qenv.drive, "facade", "scheduled")
+    write_task_result(qenv.drive, "helper", "scheduled", parent_task_id="facade", root_task_id="facade")
     assert qenv.tl.cancel_task_by_id("facade") is False
-    assert [t["id"] for t in qenv.q.PENDING] == ["facade"]
+    assert qenv.tl.cancel_task_by_id("facade", observation=qenv.tl.CascadeObservation()) is False
+    assert [t["id"] for t in qenv.q.PENDING] == ["facade", "helper"]
     assert load_task_result(qenv.drive, "facade")["status"] == "scheduled"
+    assert load_task_result(qenv.drive, "helper")["status"] == "scheduled"
+    assert ci.active_intents(qenv.drive, strict=True) == {} and not qenv.tl.CANCELLED_ROOT_FENCES
 
 
 def test_a2_cascade_stops_a_child_whose_own_mint_failed_only_under_the_root_claim(qenv, monkeypatch):

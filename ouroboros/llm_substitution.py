@@ -58,12 +58,13 @@ facts say no account can serve the model, the owner gets one notice per episode.
 
 from __future__ import annotations
 
+import contextlib
 import contextvars
 import copy
 import datetime
 import hashlib
 import json
-from typing import Any
+from typing import TYPE_CHECKING, Any, Callable, Iterator, Optional
 
 from ouroboros.usage_accounting import PhysicalAttemptPreparationFailed
 # The typed field-refusal reader lives with the other provider-answer readers, outside the llm_* leaf graph.
@@ -74,7 +75,15 @@ from ouroboros.size_refusal import (  # noqa: F401 -- re-exported for the loop a
 from ouroboros import config
 from ouroboros.utils import append_jsonl, utc_now_iso
 
+if TYPE_CHECKING:
+    from ouroboros.context_window import WindowRecord
+
+from ouroboros.failure_classification import (  # noqa: E402, F401
+    _AVOID_PROFILES, avoid_profiles_scope, sync_round_avoid_profiles,
+)
 _FAILED_PROFILE = contextvars.ContextVar("claudexor_failed_profile", default=())
+_PROCESSING_REPLACEMENT: contextvars.ContextVar[tuple | None] = contextvars.ContextVar(
+    "claudexor_processing_replacement", default=None)
 _PER_SUBJECT_REFUSALS = frozenset({
     "auth_required", "auth_refresh_failed", "credential_unusable", "provider_refused",
     "rate_limited", "subscription_window_exhausted",
@@ -84,19 +93,47 @@ _NON_PROVIDER_FAILURES = frozenset({
 })
 
 
-def failed_account_preference(target: dict, parameters: dict) -> str:
-    """The account this route must not prefer right now, if one is remembered."""
-    failed = _FAILED_PROFILE.get()
-    key = (parameters.get("cache_affinity"), target["source"], target["resolved_model"])
-    return failed[3] if len(failed) == 4 and failed[:3] == key else ""
+def _processing_replacement_key(target: dict, payload: dict, role: str) -> tuple:
+    account = payload["account"]
+    return (target.get("connection") or "", payload["source"], payload["model"], role,
+            account["mode"], account.get("profileId"), target.get("processing_preference"))
 
+
+@contextlib.contextmanager
+def replacing_processing_repair(key: tuple | None) -> Iterator[None]:
+    """An unsent Max's authorized tier repair may go in its own Low replacement, not a later retry or role."""
+    token = _PROCESSING_REPLACEMENT.set(key)
+    try:
+        yield
+    finally:
+        _PROCESSING_REPLACEMENT.reset(token)
+
+
+def _profile_key(target: dict, parameters: dict) -> tuple:
+    return (parameters.get("cache_affinity"), target["source"], target["resolved_model"])
+
+def failed_account_preference(target: dict, parameters: dict) -> str:
+    failed = _FAILED_PROFILE.get()
+    return failed[3] if len(failed) == 4 and failed[:3] == _profile_key(target, parameters) else ""
 
 def take_failed_account_preference(target: dict, parameters: dict) -> str:
-    """Read that account and spend the fact: it names ONE next dispatch."""
     profile = failed_account_preference(target, parameters)
     if profile:
         _FAILED_PROFILE.set(())
     return profile
+
+def avoided_account_profiles(target: dict, parameters: dict, *, consume: bool = False) -> frozenset[str]:
+    key, scope = _profile_key(target, parameters), _AVOID_PROFILES.get()
+    profiles = scope.get(key, frozenset()) if isinstance(scope, dict) else frozenset()
+    legacy = (take_failed_account_preference if consume else failed_account_preference)(target, parameters)
+    return profiles | ({legacy} if legacy else frozenset())
+
+def clear_avoided_profiles(target: dict, parameters: dict) -> None:
+    key, scope = _profile_key(target, parameters), _AVOID_PROFILES.get()
+    if isinstance(scope, dict) and key in scope:
+        _AVOID_PROFILES.set({k: v for k, v in scope.items() if k != key})
+    if failed_account_preference(target, parameters):
+        _FAILED_PROFILE.set(())
 
 
 _IDENTITY = ("source", "model", "credentialProfileId", "accountFingerprint")
@@ -108,22 +145,146 @@ def _identity(route: Any) -> dict:
     return {key: str(route[key]) for key in _IDENTITY} if all(route.get(key) for key in _IDENTITY) else {}
 
 
-def plan_account(plan: Any, target: dict, role: str) -> dict:
-    """The account an Auto plan of this route and role rests on: its exact account-bound record of the same source
-    and model with a known, fresh window, on the same engine (a plan built for another engine's route, the owned one
-    or a named remote one, names none of this engine's accounts). A pool bound, an unknown window and a profile
-    without its fingerprint qualify nothing (``{}``)."""
+def account_bounded_window(record, scope: str) -> Optional[WindowRecord]:
+    """Trial-only window for a voluntary Max: both the configured frame and this account's fresh catalog limit."""
+    from dataclasses import replace
+    from ouroboros.capability_evidence import SOURCE_OWNER_ACK, SOURCE_PROVIDER_METADATA, SOURCE_USER_SETTING, _CONFIRMED_TTL_SEC
+    from ouroboros.context_window import WindowLimit, _window_age
+
+    proof = getattr(record, "account_window", None)
+    if not proof or not scope or scope != record.route_fp:
+        return None
+    witnessed_scope, tokens, kind, stamp = proof
+    if witnessed_scope != scope or tokens <= 0 or kind not in {"input", "total"} or _window_age(stamp) > _CONFIRMED_TTL_SEC:
+        return None
+    # Ordinary admission may have raised a declared limit after an acceptance. Max still honours the declaration.
+    caps = [cap for cap in record.declared if cap.source in {SOURCE_OWNER_ACK, SOURCE_USER_SETTING}]
+    narrower = {}
+    for cap in (*caps, WindowLimit(tokens, kind, SOURCE_PROVIDER_METADATA, stamp)):
+        current = narrower.get(cap.kind) or getattr(record, cap.kind)
+        if current is None or cap.tokens < current.tokens:
+            narrower[cap.kind] = cap
+    return replace(record, **narrower) if narrower else record
+
+
+def plan_account(plan: Any, target: dict, role: str, *, require_window_proof: bool = True) -> dict:
+    """The account a plan of this route and role rests on, pinned or Auto: its exact account-bound record of the same
+    source and model with a known, fresh window, on the same engine (a plan built for another engine's route, the owned
+    one or a named remote one, names none of this engine's accounts). A pool bound, an unknown window, a claim without
+    its account's own fresh record and a profile without its fingerprint qualify nothing (``{}``). Ordinary Auto's
+    soft preference keeps its earlier confirmed-plan rule; it is not a recipient proof."""
     from ouroboros.provider_models import claudexor_engine
 
     route = _identity(getattr(plan, "model_route", None))
-    if (not route or getattr(plan, "provider", "") != "claudexor" or getattr(plan, "account_pin", "")
+    if (not route or getattr(plan, "provider", "") != "claudexor"
             or claudexor_engine(str(getattr(plan, "model", "") or ""), use_local=False) != str(target.get("connection") or "")
             or str(getattr(plan, "model_role", "") or "") != str(role or "")
             or not getattr(plan, "window_witness_bound", False) or getattr(plan, "stale", True)
-            or getattr(plan, "status", "") != "confirmed"
             or (route["source"], route["model"]) != (target["source"], target["resolved_model"])):
         return {}
-    return route
+    if not require_window_proof:
+        return route if getattr(plan, "status", "") == "confirmed" else {}
+    from ouroboros.capability_evidence import is_known, route_fingerprint
+
+    scope = route_fingerprint(provider="claudexor", model=plan.model, base_url=getattr(plan, "route_base_url", ""),
+                              options=dict(zip(("source_id", "credential_profile_id", "account_fingerprint"),
+                                               (route[key] for key in _ACCOUNT))))
+    return route if is_known(plan, require_fresh=True) and account_bounded_window(
+        getattr(plan, "window_record", None), scope) is not None else {}
+
+
+# The issuer stays in saved history. Neither the send copy nor its witness includes this host-only field.
+CONTINUATION_ENGINE_KEY = "_host_engine"
+_ACCOUNT = ("source", "credentialProfileId", "accountFingerprint")  # what the engine compares before a dispatch
+# By source, the message continuation whose account the engine compares before any dispatch, refusing another
+# (``invalid_continuation``): its contract at the build this host ships pinned (its docs/MODEL_CAPABILITY_ROUTING.md,
+# ``codex.responses.v1``; ``harness-codex`` ``responses.ts`` ``replay``), known of that build alone
+# (``binds_continuations``). A source without a form here, and a row of another form or of none, name no recipient.
+# Maintenance: advancing ``claudexor_runtime_pin.json`` reads that contract again at the new build
+# (``tests/test_max_return.py`` holds the build it was read at).
+_BOUND_FORMS = {"codex": "codex.responses.v1"}
+_SOUGHT = contextvars.ContextVar("claudexor_sought_continuation", default=None)
+
+
+def _digest(value: Any) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")).hexdigest()[:24]
+
+
+def route_account(route: Any) -> str:
+    """A digest of the account ``route`` names as the engine compares it (source, profile and fingerprint, each
+    present), else ""."""
+    named = [str((route if isinstance(route, dict) else {}).get(key) or "") for key in _ACCOUNT]
+    return _digest(named) if all(named) else ""
+
+
+def continuation_witness(message: Any, *, sought: str = "") -> str:
+    """The opaque witness of one assistant row's native continuation as a send copy carries it (``llm_claudexor.
+    _request`` drops only the host's own engine record from its route): ``"<account>:<row>"``, the account its route
+    names (``route_account``) and a digest of the whole continuation, its form, model and payload too. "" where the row
+    carries no continuation (the engine reads a null one as none) or names its account incompletely. Only this module
+    reads its parts: given the witness ``sought``, the row of another account is not read whole ("")."""
+    native = message.get("nativeContinuation") if isinstance(message, dict) and message.get("role") == "assistant" else None
+    if not isinstance(native, dict):
+        return ""
+    route = native.get("route") if isinstance(native.get("route"), dict) else {}
+    account = route_account(route)
+    if not account or (sought and not sought.startswith(f"{account}:")):
+        return ""
+    row = _digest({**native, "route": {key: value for key, value in route.items() if key != CONTINUATION_ENGINE_KEY}})
+    return f"{account}:{row}"
+
+
+def answered_continuation(message: Any, route: Any) -> str:
+    """``continuation_witness`` of an answer whose own continuation binds the next request to the operation that
+    produced it (``route``): the form known bound for its source (``_BOUND_FORMS``: a source without one binds none,
+    whatever form its row names or lacks), its route naming exactly that operation's account and model (all of
+    ``_identity``). "" otherwise: a row of another model or account in my history is never the answering one."""
+    identity = _identity(route)
+    form = _BOUND_FORMS.get(identity.get("source", ""))
+    native = message.get("nativeContinuation") if isinstance(message, dict) else None
+    if (not form or not isinstance(native, dict) or _identity(native.get("route")) != identity
+            or native.get("format") != form):
+        return ""
+    return continuation_witness(message)
+
+
+def binds_continuations(engine: Any) -> bool:
+    """Whether ``engine`` is the one whose contract ``_BOUND_FORMS`` states: the version and build proven now for the
+    gateway a send opened (``claudexor_metadata.remembered_engine``: a normal handshake of its current descriptor
+    generation, never a route's label, a remote's name or the properties a client kept) is the very build this host
+    ships pinned (``claudexor_runtime_pin.json``). No engine declares since or until which version that contract holds,
+    so another build, one unproven, and a pin not published or not readable prove nothing. No request is made."""
+    from ouroboros.claudexor_runtime import ClaudexorRuntimeError, load_runtime_pin
+
+    try:
+        pin = load_runtime_pin()
+    except ClaudexorRuntimeError:
+        return False
+    return pin is not None and engine == (pin.version, pin.build_sha)
+
+
+@contextlib.contextmanager
+def seeking_continuation(sought: Callable[[], str]) -> Iterator[None]:
+    """Around one call that may carry a Max asked on an engine's answer (``loop_routes.first_contact_guard``):
+    ``sought()`` names the row that answer left (``continuation_witness``), else "", as each send is prepared."""
+    token = _SOUGHT.set(sought)
+    try:
+        yield
+    finally:
+        _SOUGHT.reset(token)
+
+
+def sought_continuation(messages: Any) -> str:
+    """The row that binds a send copy to the account of an answer (``llm_claudexor._accounted_request``), on Auto and for
+    a pinned profile alike: the one its call seeks (``seeking_continuation``) where its final ``messages`` carry it, else
+    "". The engine of the pinned build (``binds_continuations``, asked of the gateway that send opens) dispatches a
+    request carrying that row only to its account; on another, the one Auto chose or the one a pinned profile is signed
+    in to now, it refuses the request before any dispatch (``invalid_continuation``), as for any other row bound
+    elsewhere. Only that account's rows are read whole, newest first; a send that seeks none reads nothing."""
+    lookup = _SOUGHT.get()
+    sought = lookup() if lookup is not None else ""
+    return sought if sought and any(continuation_witness(message, sought=sought) == sought
+                                    for message in reversed(messages or ())) else ""
 
 
 def send_account(target: dict, messages: list, parameters: dict, *, plan: Any = None,
@@ -132,7 +293,7 @@ def send_account(target: dict, messages: list, parameters: dict, *, plan: Any = 
     evidence binds (``{}``: none). The send and every rebind ask this one question.
 
     A pin stays a pin. On Auto the order is the last answer of this model in ``messages`` (the conversation's
-    account), else the account ``plan`` was built on (``plan_account``), else none; it is named as
+    account), else the account an Auto ``plan`` was built on (``plan_account``), else none; it is named as
     ``preferredProfileId``, a preference the engine may overrule, never a pin. The account that just failed is
     preferred by nothing (read here; ``consume`` spends it, which only a dispatch does), nor after a redo or re-ask
     (``_no_account_preference``); a correlated retry is built without this function and names no account.
@@ -147,7 +308,7 @@ def send_account(target: dict, messages: list, parameters: dict, *, plan: Any = 
     role = parameters.get("model_role", "")
     pin = override.strip() if override is not None else model_role_option(  # a network send: no label makes it local
         MODEL_ACCOUNTS_KEY, role, model=target.get("usage_model"), use_local=False)
-    failed = (take_failed_account_preference if consume else failed_account_preference)(target, parameters)
+    avoided = avoided_account_profiles(target, parameters, consume=consume)
     answered = next((route for route in (((message.get("nativeContinuation") or {}).get("route") or {})
                                          for message in reversed(messages) if isinstance(message, dict))
                      if route.get("source") == target["source"] and route.get("model") == target["resolved_model"]), None)
@@ -155,9 +316,10 @@ def send_account(target: dict, messages: list, parameters: dict, *, plan: Any = 
         held = answered if answered is not None else getattr(plan, "model_route", None)
         return {"mode": "pin", "profileId": pin}, (_identity(held) if (held or {}).get("credentialProfileId") == pin else {})
     route = {} if parameters.get("_no_account_preference") else (
-        answered if answered is not None else plan_account(plan, target, role))
+        answered if answered is not None else {} if getattr(plan, "account_pin", "")
+        else plan_account(plan, target, role, require_window_proof=False))
     profile = str(route.get("credentialProfileId") or "")
-    if not profile or profile == failed:
+    if not profile or profile in avoided:
         return {"mode": "auto"}, {}
     return {"mode": "auto", "preferredProfileId": profile}, _identity(route)
 
@@ -182,17 +344,20 @@ def says_nothing_about_the_account(error: Any) -> bool:
 
 
 def remember_failed_profile(target: dict, parameters: dict, error: Any) -> None:
-    if getattr(error, "stream_rejected", False):
-        return  # Local message normalization says nothing about account readiness.
-    if says_nothing_about_the_account(error):
+    if getattr(error, "stream_rejected", False) or says_nothing_about_the_account(error):
         return
-    route = error.route or {}
-    key = (parameters.get("cache_affinity"), route.get("source"), route.get("model"))
-    if (key == (parameters.get("cache_affinity"), target["source"], target["resolved_model"])
-            and key[0] and route.get("credentialProfileId")
-            and ((error.status_code == 0 and error.code not in _NON_PROVIDER_FAILURES)
-                 or error.code in _PER_SUBJECT_REFUSALS)):
-        _FAILED_PROFILE.set((*key, route["credentialProfileId"]))
+    from ouroboros.failure_classification import should_avoid_failed_profile
+    profile_id = should_avoid_failed_profile(
+        target, parameters, error,
+        non_provider_failures=_NON_PROVIDER_FAILURES, per_subject_refusals=_PER_SUBJECT_REFUSALS)
+    if not profile_id:
+        return
+    expected = _profile_key(target, parameters)
+    scope = _AVOID_PROFILES.get()
+    if isinstance(scope, dict):
+        _AVOID_PROFILES.set({**scope, expected: scope.get(expected, frozenset()) | {profile_id}})
+    else:
+        _FAILED_PROFILE.set((*expected, profile_id))
 
 
 def same_route_refusal(accumulated_usage: dict, *, compare_output_limit: bool = False) -> bool:
@@ -211,6 +376,7 @@ def same_route_refusal(accumulated_usage: dict, *, compare_output_limit: bool = 
                 and not (compare_output_limit and _comparable_output_limit(acting)))
             or (walk.get("trailing_skip") and reached.get("failure_code") == "content_filter"
                 and acting.get("llm_call_id") and reached.get("llm_call_id") == acting["llm_call_id"])
+            or bool(acting.get("resource_refusal"))  # a later trial's failure can speak without reopening this route
             or capability_refused(accumulated_usage) or unsent_policy_refusal(accumulated_usage)
             or unrepairable_field_refused(accumulated_usage, compare_output_limit=compare_output_limit))
 
@@ -659,8 +825,6 @@ class CapabilityRetry:
 
     @staticmethod
     def announce(invocation: Any, error: Any) -> None:
-        from ouroboros.model_wait import announce_capability_refusal
-
         announce_capability_refusal(error, drive_root=invocation.root)
 
     def disclose(self, answer: tuple[dict, dict]) -> tuple[dict, dict]:
@@ -669,3 +833,158 @@ class CapabilityRetry:
             usage["ledger_attempt_ids"] = list(dict.fromkeys(
                 [*self.attempts, *usage.get("ledger_attempt_ids", [])]))
         return message, usage
+
+
+def _enqueue_owner_route_notice(*, root: Any, delivery_id: str, text: str,
+                                event_queue: Any = None, notice_fields: dict | None = None,
+                                label: str = "") -> None:
+    """Single durable-outbox producer for ``model_capability_notice`` (engine and API connection episodes)."""
+    from supervisor.schedule_notes import owner_chat_id
+    from supervisor.terminal_delivery import enqueue_terminal_delivery_outcome
+
+    body = text + (f"\nFirst seen in {label}." if label else "")
+    payload = {
+        "type": "send_message", "chat_id": owner_chat_id(root), "task_id": "",
+        "text": body, "role": "system",
+        "system_type": "model_capability_notice", "delivery_id": delivery_id,
+    }
+    if notice_fields:
+        payload["progress_meta"] = dict(notice_fields)
+    enqueue_terminal_delivery_outcome(root, payload, event_queue=event_queue)
+
+
+def announce_capability_refusal(error: Exception, *, drive_root: Any) -> None:
+    """One owner notice per account/model episode when no account can serve a model.
+
+    An account-service fact, not a helper's answer and not a timer: the engine's
+    typed facts decide (``capability_notice``), its episode is the delivery id, and
+    the unchanged durable outbox sends one row however many helpers hit it; a
+    successful differential call never enters here. The task that first saw it is
+    named, not part of the id. A bare library caller gets the same diagnostics on
+    its error and no chat side effect.
+    """
+    from ouroboros.model_wait import current_model_wait
+
+    owner = current_model_wait()
+    if owner is None or owner.closed:
+        return
+    notice = capability_notice(getattr(error, "problem", None) or {})
+    if notice is None:
+        return
+    delivery_id, text = notice
+    root = owner.canonical_root or drive_root
+    try:
+        from ouroboros.projects_registry import task_presentation_snapshot
+
+        label = task_presentation_snapshot(root, owner.task_id, task=owner.task).get("target_label") or ""
+    except Exception:
+        label = ""  # the notice outranks its label
+    try:
+        _enqueue_owner_route_notice(root=root, delivery_id=delivery_id, text=text,
+                                    event_queue=owner.event_queue, label=label)
+    except Exception:
+        import logging
+        logging.getLogger(__name__).warning("Capability refusal notice could not be queued", exc_info=True)
+
+
+def announce_api_connection_refusal(
+    drive_root: Any,
+    *,
+    model: str,
+    failure: dict[str, Any] | None = None,
+    event_queue: Any = None,
+    task_id: str = "",
+    task: Any = None,
+) -> bool:
+    """Emit one episode-deduplicated Main System notice when an API connection refused and work could not continue.
+
+    Funnels through ``_enqueue_owner_route_notice`` (keeping ``model_capability_notice`` as the single producer)
+    and ``host_notice.phrase``, placing ``connection_display`` and a bounded 1-line provider reason in the
+    top-level phrase so Telegram Bot Chat and headless CLI show why the key failed, while raw details stay behind
+    ``details``. Returns True if queued.
+    """
+    import hashlib
+    import logging
+
+    from ouroboros import host_notice, route_health
+    from ouroboros.provider_connections import PROVIDER_KINDS, connection_id
+    from ouroboros.provider_models import parse_model_route
+
+    if not drive_root or not model:
+        return False
+    fail = dict(failure or {})
+    if fail.get("use_local") is True:
+        return False
+    parsed = parse_model_route(str(model or ""), use_local=False)
+    if not parsed.valid or parsed.kind not in PROVIDER_KINDS:
+        return False
+    cid = connection_id(parsed.kind, parsed.connection)
+    # Key waits supply their dispatch revision ('' when unknown); legacy callers still read current health.
+    bound = fail.get("connection_revision")
+    eligible, ep = route_health.failure_health(drive_root, parsed, fail)
+    if not eligible:
+        return False
+    status, code, words, upstream, from_episode = route_health.refusal_notice_facts(fail, ep)
+    err_kind = str(fail.get("failure_code") or "").strip()
+    if not from_episode and not route_health.is_connection_refusal_episode(
+        status_code=status if isinstance(status, int) else None,
+        error_kind=err_kind,
+        code=code,
+        provider_code=code,
+        words=words,
+        is_in_flight_budget=(code.lower() == "openrouter_in_flight_budget"),
+    ):
+        return False
+    conn_disp = route_health.connection_display_for_id(parsed.kind, parsed.connection) or cid
+    short_words = " ".join(words.split()).strip()
+    if len(short_words) > 140:
+        short_words = short_words[:139].rstrip() + "…"
+    status_tag = f"HTTP {status}" if isinstance(status, int) else (
+        {route_health.API_KEY_AUTH: "API key rejected", route_health.API_KEY_BILLING: "Provider declined billing"}.get(code)
+        or code or err_kind or "refusal")
+    reason = f"{status_tag}: {short_words}" if short_words else status_tag
+    step = "contact_org_admin_key" if route_health.is_org_fixed_connection(cid) else "check_api_connection"
+    observed_model = ep.get("model") if from_episode else model
+    detail_parts = [f"connection={cid}"] + ([f"model={observed_model}"] if observed_model else [])
+    if isinstance(status, int):
+        detail_parts.append(f"status={status}")
+    if code:
+        detail_parts.append(f"code={code}")
+    if ep and ep.get("failing_since"):
+        detail_parts.append(f"since={ep['failing_since']}")
+    if upstream:
+        detail_parts.append(f"upstream={upstream}")
+    if words:
+        detail_parts.append(f"provider={words}")
+    label = ""
+    if task_id:
+        try:
+            from ouroboros.projects_registry import task_presentation_snapshot
+
+            label = task_presentation_snapshot(drive_root, task_id, task=task).get("target_label") or ""
+        except Exception:
+            label = ""
+    template = "{connection} refused this request ({reason})." if bound == "" else "{connection} is refusing requests ({reason})."
+    if label:
+        template += " First seen in {label}."
+    phrase_vals = {"connection": conn_disp, "reason": reason, **({"label": label} if label else {})}
+    text, notice_fields = host_notice.phrase(
+        "api_connection_refusal",
+        template,
+        step=step,
+        details="; ".join(detail_parts),
+        **phrase_vals,
+    )
+    rev = (ep or {}).get("connection_revision") or (route_health.live_connection_revision_key(str(model)) if bound is None else bound) or "unknown"
+    since = str((ep or {}).get("failing_since") or (fail.get("ts") or "")[:10])
+    digest = hashlib.sha256(f"{cid}|{rev}|{since}".encode("utf-8")).hexdigest()[:20]
+    delivery_id = f"api-connection:{digest}"
+    try:
+        _enqueue_owner_route_notice(
+            root=drive_root, delivery_id=delivery_id, text=text,
+            event_queue=event_queue, notice_fields=notice_fields, label="",
+        )
+        return True
+    except Exception:
+        logging.getLogger(__name__).warning("API connection refusal notice could not be queued", exc_info=True)
+        return False

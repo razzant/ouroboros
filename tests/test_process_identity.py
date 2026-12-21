@@ -2,8 +2,8 @@
 
 Portable: the token grammar and the one comparison death proof may use, two
 validated tokens of one kind that differ. Native macOS (skipped elsewhere): the
-``sysctl`` ABI against real processes this module spawns and reaps itself, since
-no fixture can prove a struct layout.
+``sysctl`` ABI, and the ``waitid`` status beside it, against real processes this
+module spawns and reaps itself, since no fixture can prove a struct layout.
 """
 from __future__ import annotations
 
@@ -165,6 +165,39 @@ _SELF_TOKEN = ("import os, sys; from ouroboros.process_identity import process_k
                "print(process_kernel_birth(os.getpid()), flush=True); ")
 
 
+def test_darwin_local_writer_witness_is_scoped_to_the_intent_host_and_boot(monkeypatch):
+    import ctypes
+    import os
+    from types import SimpleNamespace
+
+    from ouroboros import platform_darwin_abi as abi
+
+    machine, birth, volume = bytes(range(1, 17)), (100, 10, False), 17
+
+    def host_uuid(out, wait):
+        assert tuple(wait) == (0, 0)
+        out.raw = machine
+        return 0
+
+    with monkeypatch.context() as patch:
+        patch.setattr(abi, "IS_DARWIN", True)
+        patch.setattr(abi, "kernel_birth", lambda pid: birth if pid == 1 else None)
+        patch.setattr(os, "stat", lambda path: SimpleNamespace(st_dev=volume if path == "copy" else 17))
+        patch.setattr(ctypes, "CDLL", lambda _name: SimpleNamespace(gethostuuid=host_uuid))
+        nonce = "0" * 32
+        first = abi.local_boot_witness(nonce, "copy", "common")
+        assert first == abi.local_boot_witness(nonce, "copy", "common")
+        assert all(len(part) == 64 and machine.hex() not in part for part in first)
+        assert first[0] != abi.local_boot_witness("1" * 32, "copy", "common")[0]
+        birth = (200, 20, False)
+        later = abi.local_boot_witness(nonce, "copy", "common")
+        assert later[0] == first[0] and later[1] != first[1]
+        machine = bytes(range(17, 33))
+        assert abi.local_boot_witness(nonce, "copy", "common")[0] != first[0]
+        volume = 18
+        assert abi.local_boot_witness(nonce, "copy", "common") is None
+
+
 @_native
 def test_a_spawned_child_carries_a_stable_kernel_birth_inside_its_spawn_window():
     own = process_kernel_birth(os.getpid())
@@ -253,3 +286,21 @@ def test_an_exited_unreaped_child_reads_as_a_zombie_with_its_birth():
     finally:
         _stop(child)
     assert child.returncode == 3
+
+
+@_native
+def test_the_wait_reader_gives_the_status_waitpid_reaps_for_a_negative_exit_a_normal_exit_and_a_signal():
+    """``wait_child_status`` (waitid WNOWAIT): Darwin keeps 24 bits of an exit value in ``si_status``, so a child's
+    ``exit(-22)``, ffmpeg's own error exit, read 0xFFFFEA and, shifted whole, overflowed CPython's status macros
+    ("Python int too large to convert to C int"). The reader gives the exit byte, as waitpid does, and leaves the
+    child to its owner's wait; a normal exit and a signal decode as before."""
+    for code, expected in (("os._exit(-22)", 234), ("os._exit(7)", 7), ("time.sleep(30)", -9)):
+        child = _spawn([sys.executable, "-c", f"import os, time; {code}"])
+        try:
+            if expected < 0:
+                child.kill()
+            pid, status = platform_darwin_abi.wait_child_status(child.pid, nohang=False)
+            assert pid == child.pid and os.waitstatus_to_exitcode(status) == expected, (code, status)
+        finally:
+            _stop(child)
+        assert child.returncode == expected, "the reader reaps nothing: its owner's wait still reads the exit"

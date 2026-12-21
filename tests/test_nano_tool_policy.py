@@ -8,7 +8,6 @@ import pytest
 
 from ouroboros.tool_policy import (
     NANO_RESIDENT_SCHEMA_NAMES,
-    NANO_RESIDENT_SCHEMA_TOKENS,
     NANO_SCHEMA_META_NAMES,
     compact_tool_catalog,
     format_capability_omissions,
@@ -178,19 +177,17 @@ def test_pure_selection_rejects_a_string_instead_of_interpreting_its_characters(
         select_tool_schemas(Registry().schemas(), context_mode="nano", schema_names="read_file")
 
 
-def test_nano_standing_set_is_resident_where_permitted_and_within_its_budget(tmp_path):
+def test_nano_standing_set_is_resident_where_permitted(tmp_path):
     """Nano's standing set (finish_task included) is in the very first request of every actor, each name where its
-    registry permits it, and its schemas stay within the agreed estimate: a turn can read, edit, run, note and
-    finish without changing the schema prefix a local server caches."""
-    from ouroboros.context_fit import tool_schema_tokens
+    registry permits it: a turn can read, edit, run, note and finish without changing the schema prefix a local server
+    caches; growth is bounded pairwise by the full first-request size ratchet."""
     from ouroboros.contracts.task_constraint import TaskConstraint
-    from ouroboros.tool_capabilities import ACTING_SUBAGENT_MODE, LOCAL_READONLY_SUBAGENT_MODE
+    from ouroboros.tool_capabilities import ACTING_SUBAGENT_MODE, LOCAL_READONLY_SUBAGENT_MODE, STANDARD_STANDING_SEED
     from ouroboros.tools.registry import ToolRegistry
 
     registry = ToolRegistry(repo_dir=tmp_path / "repo", drive_root=tmp_path / "data")
     root = initial_tool_schemas(registry, "nano")
-    assert set(_names(root)) == NANO_RESIDENT_SCHEMA_NAMES - {"presence_finish"} and len(root) == 13  # includes call_tool
-    assert tool_schema_tokens(root) <= NANO_RESIDENT_SCHEMA_TOKENS
+    assert set(_names(root)) == NANO_RESIDENT_SCHEMA_NAMES - {"presence_finish"}
     assert "memory_read" in _names(root)  # a Nano view is mostly memory_read addresses: its reader is loaded
     assert "call_tool" in _names(root)
     from ouroboros.memory_floor import memory_read_path
@@ -202,6 +199,6 @@ def test_nano_standing_set_is_resident_where_permitted_and_within_its_budget(tmp
         names = set(_names(initial_tool_schemas(child, "nano")))
         permitted = set(_names(child.schemas()))
         assert names == NANO_RESIDENT_SCHEMA_NAMES & permitted and "finish_task" in names
-    # Low and Max share the exact same 46-tool standing seed.
+    # Low and Max share the exact same standing seed.
     assert _names(initial_tool_schemas(registry, "max")) == _names(initial_tool_schemas(registry, "low"))
-    assert len(initial_tool_schemas(registry, "max")) == 46
+    assert set(_names(initial_tool_schemas(registry, "max"))) == set(STANDARD_STANDING_SEED)

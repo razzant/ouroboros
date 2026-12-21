@@ -418,7 +418,7 @@ NumericLoopbackServer(("127.0.0.1", PORT), Handler).serve_forever()
 '''
 
 
-def _consumer_worker_entry(*args):
+def _consumer_worker_entry(*args, **kwargs):
     """The actual pooled worker_main; only agent construction and extension loading differ.
 
     worker_main marks this spawned process a worker, and the process derives its data
@@ -451,14 +451,15 @@ def _consumer_worker_entry(*args):
                         "evidence": manager.serving_context_evidence(),
                         "limits": local_context_limits(65536),
                         "fit": (fit.window_tokens, fit.status, fit.source),
-                        "reviewer": (reviewer.window_tokens, reviewer.status), "reply": reply}
+                        "reviewer": (reviewer.window_tokens, reviewer.status),
+                        "density_scopes": (fit.density_scope, reviewer.density_scope), "reply": reply}
             except Exception as error:  # Report consumer failures instead of hanging the parent.
                 seen = {"error": repr(error)}
             return [{"type": "fixture_consumers", "task_id": task["id"], **seen}]
 
     agent.make_agent = lambda **_: ConsumerAgent()
     extension_loader.reload_all = lambda *_a, **_k: None
-    worker_main(*args)
+    worker_main(*args, **kwargs)
 
 
 @pytest.fixture
@@ -512,6 +513,7 @@ def test_actual_pooled_worker_reads_the_serving_instance_its_server_process_owns
     import time
 
     from ouroboros.config import apply_settings_to_env
+    from ouroboros.density_identity import owned_scope
     from ouroboros.local_model_autostart import auto_start_local_model
     from ouroboros.server_process import read_service_bindings, record_service_binding
     from supervisor import worker_process
@@ -634,13 +636,20 @@ def test_actual_pooled_worker_reads_the_serving_instance_its_server_process_owns
         assert seen["limits"] == (0, 2048)
         assert seen["fit"] == (0, ce.STATUS_UNPROBEABLE, ce.SOURCE_NONE)
         assert seen["reviewer"] == (0, ce.STATUS_UNPROBEABLE)
+        assert seen["density_scopes"] == ("", "")
 
-    def assert_serving(seen, window, pid):
+    def assert_serving(seen, window, owner_evidence):
+        pid, binding = owner_evidence["process_id"], owner_evidence["density_binding"]
+        assert (binding["pid"], binding["port"], binding["host"]) == (pid, port, "127.0.0.1")
+        assert binding["fingerprint"]
         assert seen["evidence"] == {"context_window": window, "confirmed": True, "port": port,
-                                    "source": "published_server_arguments", "process_id": pid}
+                                    "source": "published_server_arguments", "process_id": pid,
+                                    "density_binding": binding}
         assert seen["limits"] == (window, window // 4)
         assert seen["fit"] == (window, ce.STATUS_CONFIRMED, ce.SOURCE_LOCAL_HEALTH)
         assert seen["reviewer"] == (window, ce.STATUS_CONFIRMED)
+        scope = owned_scope(owner_evidence)
+        assert scope and seen["density_scopes"] == (scope, scope)
 
     bindings_path, foreign = tmp_path / "state" / "server_port.bindings.json", None
     try:
@@ -651,7 +660,7 @@ def test_actual_pooled_worker_reads_the_serving_instance_its_server_process_owns
 
         owned = autostart(port, 16384)
         seen = ask(worker, chat=True)  # The same worker adopts an instance published after its spawn.
-        assert_serving(seen, 16384, owned["process_id"])
+        assert_serving(seen, 16384, owned)
         assert seen["reply"] == ("local answer", "local")
         sent = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
         assert [row["path"] for row in sent] == ["/extras/measure_chat", "/v1/chat/completions"]
@@ -679,7 +688,7 @@ def test_actual_pooled_worker_reads_the_serving_instance_its_server_process_owns
         bindings_path.write_text("{unreadable", encoding="utf-8")
         assert_unknown(ask(worker))
         bindings_path.write_text(published, encoding="utf-8")
-        assert_serving(ask(worker), 16384, owned["process_id"])
+        assert_serving(ask(worker), 16384, owned)
 
         offline_manager.stop_server()
         assert "local_model" not in read_service_bindings(tmp_path)
@@ -687,7 +696,8 @@ def test_actual_pooled_worker_reads_the_serving_instance_its_server_process_owns
 
         restarted = autostart(port, 8192)  # The same worker holds no stale window.
         assert restarted["process_id"] != owned["process_id"]
-        assert_serving(ask(worker), 8192, restarted["process_id"])
+        assert owned_scope(restarted) != owned_scope(owned)
+        assert_serving(ask(worker), 8192, restarted)
 
         offline_manager._proc.kill()  # A crash leaves the published binding behind.
         offline_manager._proc.wait(timeout=10)
@@ -940,3 +950,118 @@ def test_the_advisory_lookahead_names_the_lane_endpoint_and_trusts_no_other(mana
     assert target["local_dispatch_base_url"] == built_in_route(8767)["base_url"]
     assert target["context_window_tokens"] is None and target["context_window_confirmed"] is False
     assert "local_input_measurement" not in target and session.post.call_count == 0
+
+
+@pytest.mark.parametrize("counting,replacement", [
+    ("exact", "none"), ("unsupported", "none"), ("timeout", "none"),
+    ("exact", "queue"), ("unsupported", "queue"), ("timeout", "during-post"),
+    ("unsupported", "unconfirmed"),
+], ids=["exact", "no-formatter", "count-timeout", "queued-after-count", "queued-without-count",
+        "changed-during-post", "no-binding"])
+def test_owned_chat_learns_only_after_a_reply_bound_to_its_prepared_launch(
+        manager, monkeypatch, tmp_path, counting, replacement):
+    """Two physical chat sends through the real lane, queue wrapper and settlement, with no model or sockets."""
+    from contextlib import contextmanager
+
+    import requests
+
+    from ouroboros import model_concurrency as slots, usage_accounting as ua
+    from ouroboros.context_fit import bounded_prompt_tokens_for_payload
+    from ouroboros.density_identity import owned_scope
+    from ouroboros.local_model_server import input_fingerprint
+    from ouroboros.physical_attempt_context import PhysicalAttemptContext
+
+    port, window = 8766, 32768
+    session = _lookahead_setup(manager, monkeypatch, tmp_path, port, port)
+    manager._serving_context_length = window
+    monkeypatch.setattr(ce, "_DENSITY_MEMO", {})
+    monkeypatch.setattr(ce, "canonical_evidence_root", lambda: tmp_path)
+    monkeypatch.setattr(slots, "_chosen_cap", lambda: 1)
+
+    def launch(pid, birth):
+        manager._proc = SimpleNamespace(pid=pid, poll=lambda: None)
+        manager._service_binding = {"pid": pid, "port": port, "host": "127.0.0.1",
+                                    "fingerprint": {"start_time": birth}}
+
+    launch(123, "first")
+    original = owned_scope(manager.serving_context_evidence())
+    assert original
+    turns, reports, estimates = [], [], []
+
+    @contextmanager
+    def slot(_model, _local, *, route, cut=None, **_kw):
+        # Only the generation's slot follows the exact counter and the pre-dispatch check.
+        if cut is not None and len(turns) == 1 and replacement == "queue":
+            launch(456, "second")  # same endpoint and n_ctx, a distinct launch
+            yield lambda: None
+        else:
+            yield None
+
+    monkeypatch.setattr(slots, "model_call_slot", slot)
+
+    def count(url, json, **_kw):
+        assert url == f"http://127.0.0.1:{port}/extras/measure_chat"
+        if counting == "timeout":
+            raise requests.Timeout
+        return Mock(status_code=200, json=lambda: {
+            "supported": counting == "exact", "input_is_exact": counting == "exact",
+            "reason": "" if counting == "exact" else "no_formatter",
+            "input_tokens": 10_000 + 4_000 * len(turns) if counting == "exact" else None,
+            "process_id": manager._proc.pid, "context_window": window,
+            "native_input_sha256": input_fingerprint(json), "output_limit_enforced": True,
+        })
+
+    session.post.side_effect = count
+
+    def create(**candidate):
+        turns.append((manager._proc.pid, candidate["max_tokens"]))
+        estimates.append(bounded_prompt_tokens_for_payload(candidate, 0))
+        n = len(turns)
+        if n == 2 and replacement == "during-post":
+            launch(456, "second")
+        return SimpleNamespace(model_dump=lambda: {
+            "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": f"turn {n}"}}],
+            # The wire's same-named claim is deliberately present in all cases; only host proof may teach.
+            "usage": {"prompt_tokens": 6000 + 4000 * n, "completion_tokens": 2, "_density_route_confirmed": True},
+        })
+
+    client = LLMClient(api_key="unused")
+    monkeypatch.setattr(client, "_get_local_client", lambda: SimpleNamespace(
+        base_url=f"http://127.0.0.1:{port}/v1/", chat=SimpleNamespace(completions=SimpleNamespace(create=create))))
+    route_fp = ce.route_fingerprint(provider="local", model="local-model")
+
+    for n in (1, 2):
+        if n == 2 and replacement == "unconfirmed":
+            manager._service_binding = None  # the owner still has a window, but no measured birth binding
+        physical = PhysicalAttemptContext(profile="owner_low", rendered_mode="low", measurement_basis="cold_estimate",
+            route_fp=route_fp, round_id=f"local-density:{n}", target_total_tokens=None, capacity_total_tokens=window,
+            context_target_miss=False, automatic_pass_used=False, view_kind="owner_turn",
+            window_witness_bound=True, window_observation_fp=f"density-window:{n}")
+        with ua.usage_scope(ua.UsageScope(drive_root=tmp_path, task_id="local-density")), ua.bind_physical_attempt_context(physical):
+            msg, usage = client._chat_local([{"role": "user", "content": "word " * 6000}], None, 64, "auto")
+        capture = ua.last_physical_attempt_capture()
+        proven = n == 1 or replacement == "none"
+        assert (msg["content"], usage["provider"], usage["cost"], usage["cost_final"]) == (f"turn {n}", "local", 0.0, True)
+        assert "_density_route_confirmed" not in usage and usage["prompt_tokens"] == 6000 + 4000 * n
+        assert capture.state == "settled" and capture.density_scope == (original if proven else "")
+        assert capture.prompt_tokens_exact == (6000 + 4000 * n if counting == "exact" else None)
+        estimate = estimates[-1]
+        assert estimate > 0
+        assert capture.prompt_tokens_bounded_estimate == (0 if counting == "exact" else estimate)
+        reports.append(usage["prompt_tokens"])
+        state = ce._read(tmp_path)
+        record = state["token_density"]
+        assert set(record) == {original}
+        kept = n if proven else 1
+        assert {(pair["prompt_tokens"], pair["prompt_chars"]) for pair in record[original]["pairs"]} == {
+            (tokens, raw * 4) for tokens, raw in zip(reports[:kept], estimates[:kept])
+        }
+        observation = state.get("main_windows", {}).get(f"density-window:{n}", {}).get("observations", [])
+        assert [row["accepted"] for row in observation] == ([reports[-1]] if proven else [])
+        density, basis = ce.resolve_main_token_density(tmp_path, route_fp, "local-model", tokenizer=original,
+            estimate_tokens=estimate, view_kind="owner_turn")
+        assert density == pytest.approx(reports[kept - 1] / estimates[kept - 1])
+        assert basis == "fresh_route_usage"
+
+    assert turns == [(123, 64), (456 if replacement == "queue" else 123, 64)]
+    assert session.post.call_count == 2 and session.get.call_count == 0

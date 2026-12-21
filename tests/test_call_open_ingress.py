@@ -133,7 +133,7 @@ def test_memory_capture_keeps_call_open_provenance_and_exact_address(tmp_path):
     assert legacy['owner_side'] and legacy['immune'], 'Unmarked text remains owner speech, even if its words match.'
     assert not any(row['ref'] == 'chat 1 / marked' for row in lane1), 'Host events are not immune owner words.'
     host = next(row for row in lane2 if text in row['line'])
-    assert '; host; row:' in host['line'] and host['first'] in host['line']
+    assert host['line'].startswith(f"[host; {host['first']}] ")
     address = next(address for address, meta, _ in memory_inventory.rows_after_frontier(tmp_path)
                    if meta.get('client_message_id') == 'marked')
     assert chat_chain.format_address(address) == host['first']

@@ -57,7 +57,7 @@ def _handle_cognitive_operation(evt: Dict[str, Any], ctx: Any) -> None:
     supplied_attempt = evt.get("task_attempt")
     if supplied_attempt not in (None, ""):
         try:
-            if int(supplied_attempt) != int(expected_attempt or 1):
+            if int(supplied_attempt) != int(1 if expected_attempt is None else expected_attempt):
                 return
         except (TypeError, ValueError):
             return
@@ -82,8 +82,9 @@ def _handle_cognitive_operation(evt: Dict[str, Any], ctx: Any) -> None:
                     return
                 if supplied and stored and supplied != stored:
                     return
-        if isinstance(row, dict) and (row.get("kind") == "review"
-                                      or (phase == "finished" and row.get("kind") == "tool")):
+        kind = row.get("kind") if isinstance(row, dict) else None
+        source_time = None
+        if kind == "review" or (phase == "finished" and kind == "tool"):
             # A tool call that physically completed is this task's own work, like a
             # completed model round (events_budget) or a narration line
             # (events_chat_delivery): the lease that spared the idle rail while the
@@ -93,8 +94,19 @@ def _handle_cognitive_operation(evt: Dict[str, Any], ctx: Any) -> None:
             # or an error, closes the same way: a deep self-review reports nothing
             # else before its end. Stamped before the pop so no tick reads the task as
             # both lease-less and stale. Deadline, absolute ceiling, budget and
-            # cancellation never consult this stamp.
-            meta["last_progress_at"] = time.time()
+            # cancellation never consult this stamp. The frame's own time dates it.
+            source_time = evt.get("ts")
+        elif (phase == "finished" and kind == evt.get("kind") == "vlm"
+              and supplied_attempt not in (None, "") and row.get("task_attempt") is not None):
+            # Caption preparation can precede the next Main call or its retry sleep.
+            # Use the answer's clock on the matched lease before removing it, even
+            # if usage waits in telemetry. A bare VLM close proves no receive time.
+            source_time = evt.get("response_received_at")
+        if source_time is not None:
+            from supervisor.events_worker_reports import note_progress
+
+            # The lease already matched its own attempt/operation identity above.
+            note_progress({"ts": source_time}, meta, clock=time.time)
         active.pop(operation_id, None)
         if not active:
             meta.pop("active_operation_leases", None)

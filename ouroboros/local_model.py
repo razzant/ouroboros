@@ -13,6 +13,7 @@ import time
 from contextvars import ContextVar
 from typing import Any, Callable, Dict, Optional
 
+from ouroboros import local_model_checkpoints
 from ouroboros import local_model_launch  # its runtime_install_offer is read when asked, as the status route reads it
 from ouroboros.local_model_launch import (
     GPU_PROBE, PROCESSOR_NOTE, SKIP_GPU_STEP, LaunchUnderway, _get_install_command, _get_install_env, _get_runtime_hint,
@@ -20,7 +21,7 @@ from ouroboros.local_model_launch import (
     names_a_local_file, on_processor, runtime_load_error, runtime_missing_words, served_gpu_layers, server_popen_kwargs,
 )
 from ouroboros.platform_layer import (
-    IS_WINDOWS, terminate_process_tree, kill_process_tree, job_has_running_member,
+    IS_WINDOWS, direct_python_command, terminate_process_tree, kill_process_tree, job_has_running_member,
     subprocess_new_group_kwargs, subprocess_hidden_kwargs,
 )
 
@@ -193,6 +194,7 @@ class LocalModelManager:
         self._runtime_install_log: str = ""
         self._pending_start: dict | None = None  # click-time settings, until spawn, cancellation or failure
         self._started_after_install = False
+        self._install_updated = False  # the last install's pip upgraded an installed runtime to the newest release
         self._install_generation: int = 0
         self._install_running = False  # an accepted install's worker holds the launch claim until it ends
         self._install_cancelled = threading.Event()
@@ -275,7 +277,10 @@ class LocalModelManager:
         status = self.get_status()
         runtime = self._runtime_status
         if status == "error" and self._model_refused and runtime == "ok":  # an install's own state outranks it
-            runtime = "model_refused_after_update" if self._started_after_install else "model_refused"
+            # Only the newest release refusing the file leaves no update to try: after a first install, of the verified
+            # version, the refusal is the plain one, and its update is offered.
+            updated = self._started_after_install and self._install_updated
+            runtime = "model_refused_after_update" if updated else "model_refused"
         return {
             "status": status,
             "error": self._error,
@@ -290,6 +295,10 @@ class LocalModelManager:
             "runtime_load_error": self._runtime_load_error if runtime == "missing" else "",
             "runtime_check_error": self._runtime_check_error if runtime == "missing" else "",
             "runtime_install_log": self._runtime_install_log[-500:] if self._runtime_install_log else "",
+            # The installed llama-cpp-python ("" when none is) and the one Ouroboros's checks run against.
+            "runtime_package_version": local_model_launch.installed_runtime_version(),
+            "runtime_verified_version": local_model_launch.VERIFIED_RUNTIME_VERSION,
+            "started_after_install": self._started_after_install,  # the last start was the one an install asked for
             "pending_start": None if self._install_cancelled.is_set() else self._pending_start,
             # A process this manager started is still its own, also one a Stop could not end: Stop can be pressed again.
             "stoppable": self._proc is not None or self._install_proc is not None or bool(self._kept_installers()),
@@ -432,6 +441,7 @@ class LocalModelManager:
 
         try:
             cmd, env = _get_install_command(), _get_install_env()
+            self._install_updated = "--upgrade" in cmd  # what this install asks pip for: the newest, or the verified one
             log.info("Installing llama-cpp-python: %s", " ".join(cmd))
             kwargs = _with_hidden_subprocess({
                 "stdout": subprocess.PIPE,
@@ -582,6 +592,8 @@ class LocalModelManager:
         is this launch's status and error (none of the last start's stays); one while a server runs is that server's."""
         if self._proc is not None and self._proc.poll() is None:  # the status stays that launch's own (Astra r6 A5)
             raise RuntimeError("The local model is already starting or running. Stop it first.")
+        with self._lock:
+            self._started_after_install = after_install  # also of a start that ends here, before the server starts
         try:
             return self._find_or_fetch(source, filename, progress_cb, after_install)
         except Exception as e:
@@ -760,7 +772,11 @@ class LocalModelManager:
         """Start the server ``cmd`` names and its stderr drain, published together; the caller holds the lock."""
         log.info("Starting local model server: %s", " ".join(cmd))
         try:
-            self._proc = proc = subprocess.Popen(cmd, **_with_hidden_subprocess(server_popen_kwargs(self._port)))
+            kwargs = server_popen_kwargs(self._port)
+            argv, launcher_env = direct_python_command(cmd)
+            # The memory the built-in model may keep for its saved states (``local_model_checkpoints``; 0 is off).
+            kwargs["env"] = local_model_checkpoints.with_cache_limit({**kwargs["env"], **launcher_env})
+            self._proc = proc = subprocess.Popen(argv, **_with_hidden_subprocess(kwargs))
         except OSError as error:  # no interpreter, or no memory or file handles for one more process
             self._proc, self._status = None, "error"
             self._error = ("Python executable not found. Cannot start local model server."
@@ -773,7 +789,7 @@ class LocalModelManager:
         try:  # the session's custody row; one that cannot be written never stops the start
             from ouroboros.config import DATA_DIR
             from ouroboros.process_custody import record_process
-            record_process(pathlib.Path(DATA_DIR), pid=proc.pid, cmd=cmd, purpose="local_model_server", scope="session")
+            record_process(pathlib.Path(DATA_DIR), pid=proc.pid, cmd=argv, purpose="local_model_server", scope="session")
         except Exception:
             log.debug("local model custody record failed", exc_info=True)
         self._launch_cmd, self._stderr_buf, self._loader_said = cmd, b"", b""
@@ -938,6 +954,7 @@ class LocalModelManager:
         """Forget the launch: no process, offline, nothing of it shown (the caller holds the lock)."""
         self._proc = None
         self._status = "offline"
+        self._started_after_install = False
         self._applied_settings = {}
         self._error = None
         self._context_length = 0
@@ -1042,8 +1059,12 @@ class LocalModelManager:
         evidence = {"context_window": capacity if known else None, "confirmed": known,
                     "source": "owned_server_arguments" if known else "serving_window_unobserved",
                     "process_id": process.pid if known else None}
-        if bind_endpoint and known:
-            evidence["port"] = int(self._port)  # ready health outlives a failed binding write (``_wait_for_healthy``)
+        if known:
+            binding = getattr(self, "_service_binding", None)
+            if binding and (binding.get("pid"), binding.get("port")) == (process.pid, int(self._port)):
+                evidence["density_binding"] = binding
+            if bind_endpoint:
+                evidence["port"] = int(self._port)  # ready health outlives a failed binding write (``_wait_for_healthy``)
         return evidence
 
     def serving_artifact(self) -> Dict[str, Any]:
@@ -1096,11 +1117,12 @@ class LocalModelManager:
         except Exception:
             return unknown
         return {"context_window": window, "confirmed": True, "source": "published_server_arguments",
-                "process_id": int(binding["pid"]), "port": port}
+                "process_id": int(binding["pid"]), "port": port, "density_binding": binding}
 
-    def measure_prepared_input(self, payload: Dict[str, Any], *, expected_port: Optional[int] = None) -> Dict[str, Any]:
+    def measure_prepared_input(self, payload: Dict[str, Any], *, expected_port: Optional[int] = None,
+                               loaded_only: bool = False) -> Dict[str, Any]:
         """Bounded read-only I/O to the same owned server; it never generates tokens."""
-        from ouroboros.local_model_server import input_fingerprint
+        from ouroboros.local_model_server import LOCAL_WIRE_API_KEY, MEASURE_CHAT_PATH, MEASURE_LOADED_CHAT_PATH, input_fingerprint
 
         evidence = self.serving_context_evidence(bind_endpoint=True)
         unknown = {"supported": False, "input_is_exact": False, "reason": "measurement_unavailable"}
@@ -1116,8 +1138,10 @@ class LocalModelManager:
 
             with requests.Session() as session:
                 session.trust_env = False  # Owned loopback must not use an external proxy.
-                response = session.post(f"http://127.0.0.1:{port}/extras/measure_chat",
-                                        json=payload, timeout=5.0, allow_redirects=False)
+                path = MEASURE_LOADED_CHAT_PATH if loaded_only else MEASURE_CHAT_PATH
+                response = session.post(f"http://127.0.0.1:{port}{path}", json=payload, timeout=5.0,
+                                        allow_redirects=False, **({"headers": {"Authorization": f"Bearer {LOCAL_WIRE_API_KEY}"}}
+                                                                  if loaded_only else {}))
                 if response.status_code != 200:
                     return unknown
                 measured = response.json()
@@ -1125,12 +1149,25 @@ class LocalModelManager:
             if (not isinstance(measured, dict) or measured.get("process_id") != expected_pid
                     or not current.get("confirmed")
                     or any(current.get(key) != evidence.get(key) for key in ("source", "process_id", "port", "context_window"))
-                    or measured.get("native_input_sha256") != input_fingerprint(payload)
+                    or loaded_only and measured.get("loaded_only") is not True):
+                return {**unknown, "reason": "measurement_route_changed"}
+            if loaded_only and measured.get("reason") in (
+                "count_busy", "selected_model_not_loaded", "no_weights", "no_decoder",
+                "embedding_or_pooling_mode", "selected_formatter_unverified",
+            ):
+                return {**unknown, "reason": measured["reason"]}
+            if (measured.get("native_input_sha256") != input_fingerprint(payload)
                     or measured.get("context_window") != current.get("context_window")):
                 return {**unknown, "reason": "measurement_route_changed"}
             return measured
         except Exception as error:
             return {**unknown, "reason": f"measurement_unavailable:{type(error).__name__}"}
+
+    def count_text_tokens(self, texts, *, expected_port: Optional[int] = None) -> Dict[str, Any]:
+        """One bounded call counting every text with the loaded model's own vocabulary (``local_model_server``)."""
+        from ouroboros.local_model_server import request_text_counts
+
+        return request_text_counts(self, texts, expected_port=expected_port)
 
     def get_context_length(self) -> int:
         """Metadata (launch value while loading), or 0; not serving capacity or health."""

@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import itertools
 import logging
 import pathlib
 import re
@@ -42,6 +43,10 @@ _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 # Per data root, the published generation THIS process already spent a reload on.
 # Worker-local; the server never fills it (it publishes instead of adopting).
 _adopted_generations: Dict[str, str] = {}
+# A worker may have skipped a name whose rollback publishes no new generation.
+_activation_deferred: dict[str, set[str]] = {}
+# The number of this process's next request (``_marker_order``).
+_request_numbers = itertools.count(1)
 
 
 def _queue_root(drive_root: pathlib.Path) -> pathlib.Path:
@@ -125,6 +130,48 @@ def announce_extension_state_change(
         return "request_failed"
 
 
+def remember_activation_deferral(drive_root: pathlib.Path, skill_name: str) -> None:
+    """Retry a name skipped or unloaded by this worker while its installation might be changing."""
+    from ouroboros.extension_companion import is_server_process
+    from ouroboros.extension_registry_state import _lock
+
+    if not is_server_process():
+        with _lock:
+            _activation_deferred.setdefault(str(drive_root), set()).add(skill_name)
+
+
+def _reconcile_settled_activations(root, settings_reader, repo_path):
+    key = str(root)
+    if key not in _activation_deferred:
+        return {}  # ordinary probes never inspect the activation journal directory
+    from ouroboros.deployment_extensions import discloses_failure, failure_words
+    from ouroboros.extension_loader import reconcile_extension
+    from ouroboros.extension_registry_state import _lock
+    from ouroboros.skill_install_record import activation_blocks_setup
+
+    with _lock:
+        names = sorted(_activation_deferred.get(key, ()))
+    results = {}
+    for name in names:
+        if activation_blocks_setup(root, name):
+            continue
+        with _lock:
+            pending = _activation_deferred.get(key, set())
+            if name not in pending:
+                continue
+            pending.remove(name)
+            if not pending:
+                _activation_deferred.pop(key)
+        try:
+            # Reselect the now-installed subject; a new landing can defer it again.
+            state = reconcile_extension(name, root, settings_reader, repo_path=repo_path, retry_load_error=True)
+            results[name] = state.get("load_error") or (None if state.get("desired_live") else state.get("reason"))
+        except Exception as exc:
+            log.warning("Deferred activation reconcile failed for %s", name, exc_info=discloses_failure(name))
+            results[name] = failure_words(name, exc)
+    return results
+
+
 def adopt_published_extension_generation(
     drive_root: pathlib.Path,
     settings_reader: Callable[[], Dict[str, Any]],
@@ -140,10 +187,12 @@ def adopt_published_extension_generation(
     divergence spends exactly ONE ``reload_all`` per DISTINCT
     published generation, so a worker that structurally cannot converge — a
     skill that loads in the server but not here — degrades to the previous
-    behaviour instead of reloading before every task.
+    behaviour instead of reloading before every task. An unstable observation
+    before reload leaves the next probe its attempt. Reconcile individually
+    deferred names even if rollback leaves the publication fingerprint unchanged.
     """
     from ouroboros.extension_companion import is_server_process
-    from ouroboros.extension_registry_state import live_extension_fingerprint
+    from ouroboros.extension_registry_state import _lock, live_extension_fingerprint
 
     if is_server_process():
         return {"action": "server_process"}
@@ -152,30 +201,41 @@ def adopt_published_extension_generation(
     if not published:
         return {"action": "no_published_generation"}
     local = live_extension_fingerprint()
-    if published == local:
-        _adopted_generations[str(root)] = published
-        return {"action": "in_sync", "generation": published}
-    if _adopted_generations.get(str(root)) == published:
-        return {"action": "already_adopted", "generation": published}
-    _adopted_generations[str(root)] = published
-    from ouroboros.extension_loader import reload_all
+    results = _reconcile_settled_activations(root, settings_reader, repo_path)
+    adopted = live_extension_fingerprint() if results else local
+    key = str(root)
+    with _lock:
+        already_adopted = published == adopted or _adopted_generations.get(key) == published
+        _adopted_generations[key] = published
+    if already_adopted:
+        if not results:
+            return {"action": "in_sync" if published == adopted else "already_adopted", "generation": published}
+        action = "reconciled_deferred"
+    else:
+        from ouroboros.extension_loader import reload_all
+        from ouroboros.skill_install_record import SkillActivationObservationError
 
-    try:
-        results = reload_all(root, settings_reader, repo_path=repo_path)
-    except Exception as exc:
-        # The generation stays marked (exactly ONE reload per distinct generation is
-        # the contract: a worker that cannot converge must not reload before every
-        # task), so a reload that RAISES must leave a durable fact instead of a
-        # silent «already_adopted» on every later call (daemon audit #17 f3).
-        append_jsonl(root / "logs" / "events.jsonl", {
-            "ts": utc_now_iso(),
-            "type": "extension_generation_adoption_failed",
-            "published_generation": published,
-            "previous_generation": local,
-            "error": f"{type(exc).__name__}: {exc}"[:500],
-        })
-        raise
-    adopted = live_extension_fingerprint()
+        try:
+            results.update(reload_all(root, settings_reader, repo_path=repo_path))
+        except SkillActivationObservationError:
+            # The coherent observation failed before reload could change the registry.
+            with _lock:
+                if _adopted_generations.get(key) == published:
+                    _adopted_generations.pop(key)
+            return {"action": "activation_observation_deferred", "generation": published,
+                    "adopted_generation": adopted, "converged": False, "results": results}
+        except Exception as exc:
+            # Keep the once-per-generation mark, but record why this reload did not happen (audit #17 f3).
+            append_jsonl(root / "logs" / "events.jsonl", {
+                "ts": utc_now_iso(),
+                "type": "extension_generation_adoption_failed",
+                "published_generation": published,
+                "previous_generation": local,
+                "error": f"{type(exc).__name__}: {exc}"[:500],
+            })
+            raise
+        adopted = live_extension_fingerprint()
+        action = "reloaded"
     append_jsonl(root / "logs" / "events.jsonl", {
         "ts": utc_now_iso(),
         "type": "extension_generation_adopted",
@@ -186,12 +246,22 @@ def adopt_published_extension_generation(
         "skills": sorted(str(name) for name in results),
     })
     return {
-        "action": "reloaded",
+        "action": action,
         "generation": published,
         "adopted_generation": adopted,
         "converged": adopted == published,
         "results": results,
     }
+
+
+def _marker_order(row: Dict[str, Any]) -> tuple:
+    """A skill's read markers sort by UTC ``requested_at``, then the number their process gave them (``seq``; none
+    first), then file name; the last keeps a deferred or failing skill's attempts and names its terminal failure.
+    ``seq`` keeps one process's requests of one clock tick in order; across processes, or after a clock stepped back,
+    the last is a fixed representative, not proof of which came last. A skill's requests are equivalent anyway: the
+    reconcile reads desired state when it runs."""
+    seq = row.get("seq")
+    return str(row.get("requested_at") or ""), seq if type(seq) is int else -1, str(row.get("_path") or "")
 
 
 def _marker_name(skill_name: str, request_id: str) -> str:
@@ -226,6 +296,7 @@ def request_extension_reconcile(
         "source": str(source or "worker"),
         "request_id": request_id,
         "requested_at": utc_now_iso(),
+        "seq": next(_request_numbers),
         "attempts": 0,
     }
     atomic_write_json(marker, payload)
@@ -342,6 +413,33 @@ def _remove_markers(items: List[Dict[str, Any]]) -> None:
         pathlib.Path(str(item.get("_path") or "")).unlink(missing_ok=True)
 
 
+# Reconcile exits that changed one skill's actual publication in THIS process: a load,
+# a real unload (something was live here), or a load error (the old publication was
+# disposed before the failed load published none). ``extension_already_live``,
+# ``extension_reload_pending`` and ``extension_inactive`` all keep the old publication.
+_PUBLICATION_ACTIONS = frozenset({"extension_loaded", "extension_unloaded", "extension_load_error"})
+
+
+def _refresh_clients(skill_name: str, action: Any, reason: Any) -> None:
+    """Server pickup changed a publication: tell connected clients to reread it (fail-soft).
+
+    The frame is the client's ``extension_lifecycle`` refresh (CLIENT_CONTRACT §11: load/unload
+    means read the named state again), never a reconcile marker for the server itself — the
+    pass that made the change is this one, so re-asking the queue would only duplicate its own
+    work. A process without clients (a pooled worker, no open socket) drops the frame unencoded;
+    a failed broadcast never fails the reconcile it reports.
+    """
+    if str(action or "") not in _PUBLICATION_ACTIONS:
+        return
+    try:
+        from ouroboros.gateway.ws import broadcast_ws_sync
+
+        broadcast_ws_sync({"type": "extension_lifecycle", "skill": str(skill_name or ""),
+                           "action": str(action or ""), "reason": str(reason or "")})
+    except Exception:
+        log.debug("extension lifecycle refresh after server pickup failed", exc_info=True)
+
+
 def process_extension_reconcile_requests(
     drive_root: pathlib.Path,
     settings_reader: Callable[[], Dict[str, Any]],
@@ -358,7 +456,7 @@ def process_extension_reconcile_requests(
     one reconcile per marker, so a backlog only grew (2,252 markers, +7/min on 01.11, every one
     re-read each pass); the same grouping drains such a legacy backlog in one pass. A deferred
     skill (``live_call_active``) and a failing one (a raise, or the load error a companion recovery
-    answers with after disposing the publication) keep only their newest marker, a failure
+    answers with after disposing the publication) keep only their last marker (``_marker_order``), a failure
     counted on it from the group's highest attempt toward ``MAX_ATTEMPTS`` (``_mark_failed``
     keeps the terminal fact durable), so neither multiplies markers while it waits.
     """
@@ -370,7 +468,7 @@ def process_extension_reconcile_requests(
             groups.setdefault(str(item.get("skill") or "").strip(), []).append(item)
     processed: List[Dict[str, Any]] = []
     for skill, items in groups.items():
-        items.sort(key=lambda row: (str(row.get("requested_at") or ""), str(row.get("_path") or "")))
+        items.sort(key=_marker_order)
         newest, older = items[-1], items[:-1]
         try:
             state = reconcile_extension(
@@ -380,7 +478,7 @@ def process_extension_reconcile_requests(
                 repo_path=repo_path,
                 retry_load_error=True,
             )
-            if state.get("reason") == "live_call_active":
+            if state.get("reason") in {"live_call_active", "activation_unsettled"}:
                 _remove_markers(older)
                 processed.append({"skill": skill, "action": state["action"], "reason": state["reason"],
                                   "marker_removed": False, "requests": len(items)})
@@ -393,6 +491,7 @@ def process_extension_reconcile_requests(
                     repo_path=repo_path,
                 )
                 _remove_markers(items)
+                _refresh_clients(skill, state.get("action"), state.get("reason"))
                 processed.append({
                     "skill": skill,
                     "action": state.get("action"),
@@ -405,9 +504,11 @@ def process_extension_reconcile_requests(
             # A companion recovery that disposed the publication answers with its load error: a failed attempt, as
             # when that error was raised here.
             error = str(state.get("load_error") or "companion recovery failed")
+            failed_action, failed_reason = state.get("action"), state.get("reason")
         except Exception as exc:
             log.warning("server extension reconcile request failed for %s", skill, exc_info=True)
             error = f"{type(exc).__name__}: {exc}"
+            failed_action = failed_reason = None
         _remove_markers(older)
         _mark_failed(
             pathlib.Path(str(newest.get("_path") or "")),
@@ -415,6 +516,7 @@ def process_extension_reconcile_requests(
             error,
             drive_root=pathlib.Path(drive_root),
         )
+        _refresh_clients(skill, failed_action, failed_reason)
     return processed
 
 

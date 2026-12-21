@@ -99,14 +99,18 @@ def _tell_task(ctx, task_id: str, note: str = "", quote: list | None = None, sum
         return result
     reason = receipt.get("reason") or ("target_not_steerable" if status in {"rejected", "needs_manual_target"}
                                       else "confirmation_timeout")
-    if status in {"rejected", "needs_manual_target"} and not handed:
-        return publish_no_effect(ctx, ToolResult(status="error", code="TOOL_REPORTED_FAILURE",
-            text=f"TELL_REJECTED: {target}: {reason}. Nothing was delivered.", meta={"reason_code": reason}))
-    if status in {"rejected", "needs_manual_target"}:  # two outcomes: the handover stands, only the note failed
-        return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_REPORTED_FAILURE",
-            text=f"{handed} Its separate note was not delivered: TELL_REJECTED: {target}: {reason}.",
+    if status in {"rejected", "needs_manual_target"}:
+        from ouroboros.tools.core_task_mail import ended_work_facts
+
+        facts = ended_work_facts(ctx, target)
+        if not handed:
+            return publish_no_effect(ctx, ToolResult(status="error", code="TOOL_REPORTED_FAILURE",
+                text=f"TELL_REJECTED: {target}: {reason}. Nothing was delivered.{facts}", meta={"reason_code": reason}))
+        return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_REPORTED_FAILURE",  # the handover stands
+            text=f"{handed} Its separate note was not delivered: TELL_REJECTED: {target}: {reason}.{facts}",
             meta={"reason_code": reason, "arrival_handed": True}))
     return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_REPORTED_FAILURE",
         text=((f"{handed} Its separate note: " if handed else "") + f"TELL_UNCONFIRMED: {target}: {reason} ({mode}); "
-              f"relay_id={relay_id}. The request may still land. Check its receipt before sending the words again."),
-        meta={"reason_code": reason, "relay_id": relay_id, **({"arrival_handed": True} if handed else {})}))
+              f"relay_id={relay_id}. The message may already be in the mailbox. Verify delivery before sending it again."),
+        meta={"reason_code": reason, "relay_id": relay_id, "routing_token": relay_id,
+              **({"arrival_handed": True} if handed else {})}))

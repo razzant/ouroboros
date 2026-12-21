@@ -6,8 +6,10 @@ import test from 'node:test';
 import { setup, NodeStub } from './dashboard_dom_fixture.js';
 import { RESTORE_ROWS, mountVersionList } from '../modules/update_versions.js';
 
+// A commit's date is a local wall clock (an ISO text without a zone is local time): its row says that day and clock in
+// every time zone.
 const commit = (n) => ({ sha: `${String(n).padStart(2, '0')}${'a'.repeat(38)}`, short_sha: `${String(n).padStart(2, '0')}aaaaaaaa`,
-    date: `2026-11-05T${String(10 + (n % 10)).padStart(2, '0')}:19:00Z`, message: `Change ${n}` });
+    date: new Date(`2026-11-05T${String(10 + (n % 10)).padStart(2, '0')}:19:00`).toISOString(), message: `Change ${n}` });
 const answer = (body, ok = true) => async () => ({ ok, status: ok ? 200 : 500, json: async () => body });
 
 function list(t, read, restored = []) {
@@ -44,8 +46,8 @@ test('each row has one quiet Restore, its date in the app\'s format, and hands i
     const [row] = view.commits.querySelectorAll('.updates-restore-row');
     const button = row.querySelector('button');
     assert.equal(button.className, 'btn btn-ghost btn-sm', 'a quiet small capsule, never the danger tone or btn-xs');
-    assert.doesNotMatch(row.textContent, /2026-11-05|T13:19/, 'no ISO stamp on the row');
-    assert.match(row.querySelector('.updates-restore-date').textContent, /^5 Nov, \d\d:19$/);
+    assert.doesNotMatch(row.textContent, /\d{4}-\d\d-\d\d|T\d\d:\d\d/, 'no ISO stamp on the row');
+    assert.match(row.querySelector('.updates-restore-date').textContent, /^5 Nov, 13:19$/);
     // Git's own commit date (a space and a bare offset) reads the same, in every engine.
     const git = list(t, answer({ commits: [{ ...commit(3), date: '2026-11-05 18:19:55 +0300' }], tags: [] }));
     await git.versions.load();
@@ -71,11 +73,13 @@ test('a failed read says so in owner words, the browser\'s transport text never 
     assert.match(refused.commits.textContent, /could not be read\. Git log API error 500/, 'a server answer keeps its own words');
 });
 
-test('official releases are rows without a Restore; none yet says how to load them', (t) => {
+test('official releases are rows without a Restore; an unread list offers a check, a read empty one says so', (t) => {
     const view = list(t, answer({}));
+    view.versions.renderReleases(undefined);  // no `official_tags` in the answer: nobody read the list
+    assert.equal(view.releases.textContent, 'Run a check to load official releases.');
     view.versions.renderReleases([{ tag: 'v7.9.0', sha: 'f'.repeat(40) }]);
     assert.equal(view.releases.querySelectorAll('.updates-restore-row').length, 1);
     assert.equal(view.releases.querySelector('button'), null);
-    view.versions.renderReleases([]);
-    assert.match(view.releases.textContent, /Run a check to load official releases\./);
+    view.versions.renderReleases([]);  // read, and it holds no release
+    assert.equal(view.releases.textContent, 'No official releases found.');
 });

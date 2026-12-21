@@ -19,51 +19,7 @@ from ouroboros.store import GENERATION, GENERATION_KEY, StoreLost
 from ouroboros.store_import import ensure_current_store, export_facts, set_file_path
 from ouroboros.task_results import task_result_path
 from ouroboros.utils import append_jsonl, atomic_write_json
-
-
-def result(task_id: str, status: str = "completed", **fields) -> dict:
-    return {"task_id": task_id, "status": status, "ts": "2026-10-10T00:00:00+00:00",
-            "updated_at": "2026-10-10T00:00:01+00:00", "_schema_version": 1, **fields}
-
-
-def write_result(root: pathlib.Path, row: dict) -> pathlib.Path:
-    path = task_result_path(root, row["task_id"])
-    atomic_write_json(path, row)
-    return path
-
-
-def add_set_member(root: pathlib.Path, name: str, identity: str, facts: dict) -> None:
-    """A pre-store root's set FILE (``state/obligations/<name>.json``): importer input only."""
-    path = set_file_path(root, name)
-    rows = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
-    rows[identity] = facts
-    atomic_write_json(path, rows)
-
-
-def fixture_root(tmp_path: pathlib.Path) -> pathlib.Path:
-    """Three results (one running with a child drive holding a retry row, whose own child
-    drive holds a grandchild row), two set files, one unstamped file (quarantined at
-    import) and one id-mismatched file (refused)."""
-    root = tmp_path / "data"
-    write_result(root, result("root1", "running", parent_task_id=None, root_task_id="root1"))
-    write_result(root, result("child1", parent_task_id="root1", root_task_id="root1", delegation_role="child",
-                              nested={"k": [1, 2.5, "ü"]}, pause_notices=[{"episode": 1}]))
-    write_result(root, result("done1", "failed", superseded_by="done1-retry"))
-    atomic_write_json(task_result_path(root, "legacy"), {"task_id": "legacy", "status": "completed"})  # unstamped
-    atomic_write_json(task_result_path(root, "mismatch"), result("other"))
-    add_set_member(root, "nonterminal", "root1", {"task_id": "root1"})
-    add_set_member(root, "pending_drives", "root1", {"task_id": "root1"})
-    add_set_member(root, "custody_open", "run:r1", {"task_id": "root1", "custody": "{}"})
-    add_set_member(root, "custody_open", "invocation:i1", {"task_id": "root1", "request": {"x": 1}})
-    add_set_member(root, "pause_notices", "child1", {"task_id": "child1"})
-    for name in o.BOOT_SETS:  # every file-era boot classification left every set file behind
-        if not set_file_path(root, name).exists():
-            atomic_write_json(set_file_path(root, name), {})
-    drive = root / "state" / "headless_tasks" / "root1" / "data"
-    write_result(drive, result("root1", "completed", retry_task_id="root1-r2"))
-    write_result(drive, result("root1-r2", "running"))
-    write_result(drive / "task_drives" / "root1-r2", result("root1-r2-sub", "running", parent_task_id="root1-r2"))
-    return root
+from tests._legacy_store_fixture import add_set_member, fixture_root, result, write_result
 
 
 def drives_of(root: pathlib.Path) -> list:
@@ -102,6 +58,25 @@ def rows(path: pathlib.Path, kind: str) -> list:
 
 
 # ---- publication ------------------------------------------------------------------
+
+def test_failed_initial_result_listing_cannot_publish_an_empty_current_store(tmp_path, monkeypatch):
+    root = fixture_root(tmp_path)
+    before = snapshot(root)
+    scan = os.scandir
+
+    def unreadable(directory):
+        if pathlib.Path(directory) == root / 'task_results':
+            raise PermissionError(errno.EACCES, 'synthetic task-results listing failure', directory)
+        return scan(directory)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(os, 'scandir', unreadable)
+        with pytest.raises(store.StoreError, match='task results not readable'):
+            ensure_current_store(root, with_children=False)
+    assert not store.store_path(root).exists() and snapshot(root) == before
+    assert ensure_current_store(root, with_children=False)['results'] == 3
+    assert load(root, 'root1')['status'] == 'running'
+
 
 def test_the_import_publishes_stamps_quarantines_and_covers_child_roots(tmp_path):
     root = fixture_root(tmp_path)
@@ -191,7 +166,11 @@ def test_a_missing_store_beside_its_stamp_is_lost_until_the_owner_clears_the_sta
 
     root = fixture_root(tmp_path)
     ensure_current_store(root, with_children=False)
-    store.store_path(root).unlink()
+    path = store.store_path(root)
+    # The first simulated boot has exited: release its cached SQLite handle before
+    # simulating loss of the file. Windows refuses to unlink an open database.
+    store.close_connections(path)
+    path.unlink()
     with pytest.raises(StoreLost):
         ensure_current_store(root, with_children=False)
     with pytest.raises(StoreLost):
@@ -427,6 +406,25 @@ def test_p6_keeps_the_store_only_set_rows_and_moves_only_what_the_old_body_chang
         assert set(txn.set_rows("custody_open")) == {"run:r1", "invocation:new", "invocation:old"}
 
 
+def test_cause_owned_unknowns_survive_export_and_legacy_set_edits(tmp_path):
+    root = fixture_root(tmp_path)
+    ensure_current_store(root, with_children=False)
+    o.record_gap(root, "result-read:root1", task_id="root1", reason="StoreBusy")
+    o.record_gap(root, "workspace-admission:root1", task_id="root1", reason="workspace_preparation_admission_uncertain",
+                 preparation_token="kept-token")
+    o.add(root, "unknowns", "task:root1", {"task_id": "root1", "reason": "JSONDecodeError"})
+    before = o.members(root, "unknowns")
+    export_facts(root)
+    path = set_file_path(root, "unknowns")
+    exported = json.loads(path.read_text(encoding="utf-8"))
+    assert exported == before
+    exported.pop("task:root1")  # the older body's one familiar key, not the new causes
+    atomic_write_json(path, exported)
+    write_result(root, result("fresh2"))
+    assert reconcile_legacy(root)["set_rows"] == 1
+    assert o.members(root, "unknowns") == exported
+
+
 def test_a_rebuild_does_not_readmit_a_pending_invocation_the_chain_has_since_bound_or_refused(tmp_path):
     """The exported ``custody_open`` set file is a snapshot; a request the retained chain bound to
     a run or definitely refused after the export (an old body's append) stays resolved at the
@@ -480,9 +478,7 @@ def test_closed_historical_window_cannot_reappear_from_its_export(tmp_path):
     from ouroboros.store_switch import _retire
 
     ensure_current_store(tmp_path, with_children=False)
-    window = hold.HistoricalWindow("p")
-    with store.open_store(tmp_path, write=True) as txn:
-        window.read(txn, "/fixture/project", {"daemon_store_id": "s"}, {})
+    hold.HistoricalWindow("p").open(tmp_path, "/fixture/project", {"daemon_store_id": "s"}, [])
     export_facts(tmp_path)
     path = set_file_path(tmp_path, hold.HISTORICAL_WINDOWS)
     assert set(json.loads(path.read_bytes())) == {"!p"}
@@ -573,6 +569,33 @@ def test_started_index_builds_once_and_indexes_old_writer_facts(tmp_path, monkey
         assert published == [store.SCHEMA_VERSION] and store.SCHEMA_VERSION >= store_hot_facts.CUSTODY_START_VERSION
 
 
+@pytest.mark.parametrize("entry", ["boot", "first_touch"])
+def test_producers_by_task_index_builds_with_its_version_and_indexes_any_writers_rows(tmp_path, entry):
+    """The index is an expression over the stored facts: built once with its version (no passive read builds it),
+    it indexes rows any body wrote, an older one's included, with no backfill."""
+    from ouroboros import store_hot_facts
+
+    ensure_current_store(tmp_path, with_children=False)
+    exists = "SELECT 1 FROM sqlite_master WHERE name='subagent_producers_by_task'"
+    with store.open_store(tmp_path, write=True) as txn:
+        assert txn.conn.execute(exists).fetchone(), "a fresh store has it"
+        txn.conn.execute("DROP INDEX subagent_producers_by_task")
+        txn.set_meta("schema_version", store_hot_facts.PRODUCER_TASK_VERSION - 1)
+        txn.conn.execute("INSERT INTO obligations (set_name, id, facts) VALUES "
+                         "('subagent_metric_producers', 'older', '{\"task_id\":\"t\"}')")
+    with store.open_store(tmp_path, write=False) as txn:
+        assert not txn.conn.execute(exists).fetchone()
+    if entry == "boot":
+        ensure_current_store(tmp_path, with_children=False)
+    else:
+        store_import.upgrade_current_schema(tmp_path)
+    with store.open_store(tmp_path, write=False) as txn:
+        assert txn.meta("schema_version") == store.SCHEMA_VERSION >= store_hot_facts.PRODUCER_TASK_VERSION
+        assert [row[0] for row in txn.conn.execute(
+            "SELECT id FROM obligations INDEXED BY subagent_producers_by_task WHERE set_name='subagent_metric_producers' "
+            f"AND {store_hot_facts.PRODUCER_TASK}='t'")] == ["older"]
+
+
 def test_fresh_import_applies_registration_closures_only_to_the_addressed_store(tmp_path):
     from ouroboros import delegate_custody as c, delegate_custody_current as current
 
@@ -654,7 +677,8 @@ def test_the_export_writes_the_whole_document_once_fields_live_in_rows(tmp_path)
         body = json.loads(txn.body_text("done1"))
         assert body["launch_handoffs"] == {} and body["model_waits"] == {}  # the keys keep their place, emptied
         assert txn.handoffs("done1") == {"launch_handoffs": {"op1": claim}, "model_waits": {},
-                                         "retired_model_consumers": {}, "swarm_fanouts": {}}
+                                         "retired_model_consumers": {}, "swarm_fanouts": {},
+                                         "mermaid_repairs": {}}
         assert txn.load("done1")["launch_handoffs"] == {"op1": claim}
         assert "retired_model_consumers" not in txn.load("done1")  # a key the file lacked stays absent
         assert "swarm_fanouts" not in txn.load("done1")

@@ -18,6 +18,7 @@ from tests.test_consciousness_schedule_controls import (
     _Queue, _bind, _events, _once_row, _ready, _rows, _skill, _skill_row, _write,
 )
 from tests._shared import write_queue_document
+from tests._schedule_inputs import _gateway
 
 
 # --- a lifecycle action governs dispatch, not a run already admitted ---------------
@@ -141,25 +142,6 @@ def test_a_malformed_or_impossible_action_is_typed_and_writes_nothing(
 # --- the owner's buttons and the agent's tool are the same seam --------------------
 
 
-def _gateway(tmp_path):
-    from starlette.applications import Starlette
-    from starlette.routing import Route
-    from starlette.testclient import TestClient
-
-    from ouroboros.gateway.schedules import (
-        api_schedules_action, api_schedules_delete, api_schedules_list, api_schedules_upsert,
-    )
-
-    app = Starlette(routes=[
-        Route("/api/schedules", endpoint=api_schedules_list, methods=["GET"]),
-        Route("/api/schedules", endpoint=api_schedules_upsert, methods=["POST"]),
-        Route("/api/schedules/{schedule_id}/action", endpoint=api_schedules_action, methods=["POST"]),
-        Route("/api/schedules/{schedule_id}", endpoint=api_schedules_delete, methods=["DELETE"]),
-    ])
-    app.state.drive_root = tmp_path
-    return TestClient(app)
-
-
 @pytest.mark.parametrize("line,notice,expected", [
     ("Проверка завершена.", False, "Проверка завершена."),
     ("Проверка завершена.\n42 строки в /tmp/result.csv. Следующий шаг за владельцем.", False, "Проверка завершена."),
@@ -197,15 +179,135 @@ def test_the_gateway_action_and_the_agent_tool_mean_the_same_thing(tmp_path, mon
 
     assert by_owner["status"] == by_agent["status"] == "updated"
     assert by_owner["ok"] is by_agent["ok"] is True
-    assert owner_row["writer_kind"] == owner_row["writer_origin"]["work_kind"] == "owner"
-    assert agent_row["writer_kind"] == agent_row["writer_origin"]["work_kind"] == "consciousness"
-    ignore = {"updated_at", "writer_kind", "writer_origin"}
+    assert "writer_kind" not in owner_row and "writer_origin" not in owner_row
+    ignore = {"updated_at"}
     assert {k: v for k, v in owner_row.items() if k not in ignore} == \
            {k: v for k, v in agent_row.items() if k not in ignore}
     # Both wrote the same audit shape; only the actor and the reason differ.
     owner_event, agent_event = _events(tmp_path)[1], _events(tmp_path)[3]
     assert owner_event["actor"] == "owner:gateway" and agent_event["actor"] == "agent"
     assert owner_event.keys() == agent_event.keys()
+
+
+@pytest.mark.parametrize("door", ["action", "upsert"])
+@pytest.mark.parametrize("torn", [False, True])
+def test_the_gateway_reports_unconfirmed_intent_without_saving_the_table(tmp_path, monkeypatch, door, torn):
+    import errno
+    from types import SimpleNamespace
+
+    _bind(monkeypatch, tmp_path)
+    _write(tmp_path, [_skill_row()])
+    client = _gateway(tmp_path)
+    path = tmp_path / "state/scheduled_tasks.json"
+    audit_path = tmp_path / "logs/events.jsonl"
+    before = path.read_bytes(), path.stat().st_mtime_ns
+    opener = ouro_utils._open_jsonl_append
+    attempted = []
+
+    def failing_handle(target):
+        if target != audit_path:
+            return opener(target)
+        handle = target.open("ab", buffering=0)
+
+        def write(data):
+            attempted.append(json.loads(bytes(data)))
+            if torn:
+                handle.write(data[:5])
+                raise OSError(errno.EIO, "journal write failed partway")
+            return handle.write(data)
+
+        def close():
+            handle.close()
+            if not torn:
+                raise OSError(errno.EIO, "journal close failed")
+
+        return SimpleNamespace(write=write, close=close)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ouro_utils, "_open_jsonl_append", failing_handle)
+        if door == "action":
+            response = client.post("/api/schedules/skill-demo-daily/action", json={"action": "disable", "reason": "pause"})
+            assert response.status_code == 200 and response.json()["changed"] is False
+            assert response.json()["ok"] is False and response.json()["status"] == "audit_unavailable"
+        else:
+            response = client.post("/api/schedules", json={"id": "another", "name": "Another",
+                                   "trigger": {"type": "cron", "expr": "0 * * * *"}, "enabled": True})
+            assert response.status_code == 409 and response.json()["error"]
+
+    [intent] = attempted
+    receipt = response.json()
+    assert receipt["audit"] == "unconfirmed"
+    assert receipt["operation_id"] == intent["operation_id"] and intent["phase"] == "intent"
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == before
+    if torn:
+        assert audit_path.read_bytes() == ouro_utils.machine_json(intent).encode("utf-8")[:5]
+    else:
+        assert _events(tmp_path) == [intent]
+
+    new = client.post("/api/schedules/skill-demo-daily/action", json={"action": "disable", "reason": "pause later"}).json()
+    assert new["ok"] and new["operation_id"] != receipt["operation_id"]
+    prefix, *rows = audit_path.read_bytes().splitlines()
+    if not torn:
+        assert json.loads(prefix) == intent
+    assert [(row["phase"], row["operation_id"]) for row in map(json.loads, rows)] == [
+        ("intent", new["operation_id"]), ("outcome", new["operation_id"])]
+
+
+def test_consumed_schedule_keeps_no_change_proof_when_its_audit_outcome_is_unconfirmed(tmp_path, monkeypatch):
+    _bind(monkeypatch, tmp_path)
+    _write(tmp_path, [_once_row()])
+    path = tmp_path / "state/scheduled_tasks.json"
+    before = path.read_bytes(), path.stat().st_mtime_ns
+    append = ouro_utils.append_jsonl
+
+    def lose_outcome_receipt(target, row, **kwargs):
+        written = append(target, row, **kwargs)
+        return written and row.get("phase") != "outcome"
+
+    monkeypatch.setattr(ouro_utils, "append_jsonl", lose_outcome_receipt)
+    response = _gateway(tmp_path).post("/api/schedules/once-1/action", json={"action": "restore", "reason": "try restore"})
+    receipt = response.json()
+    assert (receipt["ok"], receipt["changed"], receipt["status"], receipt["audit"]) == (
+        False, False, "consumed_not_rearmed", "incomplete")
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == before
+    assert [event["operation_id"] for event in _events(tmp_path)] == [receipt["operation_id"]] * 2
+
+
+@pytest.mark.parametrize('door', ['action', 'upsert'])
+def test_refused_schedule_change_keeps_separately_saved_skill_adoption(tmp_path, monkeypatch, door):
+    _bind(monkeypatch, tmp_path)
+    legacy = _skill_row(manual_override='disabled', skill_content_hash='old')
+    _write(tmp_path, [legacy])
+    append = ouro_utils.append_jsonl
+
+    def keep_intent_but_lose_its_receipt(path, event, **kwargs):
+        persisted = append(path, event, **kwargs)
+        return persisted and (event.get('phase'), event.get('action')) != (
+            'intent', 'restore' if door == 'action' else 'edit')
+
+    with _gateway(tmp_path) as client:
+        with monkeypatch.context() as patch:
+            patch.setattr(ouro_utils, 'append_jsonl', keep_intent_but_lose_its_receipt)
+            if door == 'action':
+                reply = client.post(f"/api/schedules/{legacy['id']}/action", json={'action': 'restore', 'reason': 'Return'})
+                assert reply.status_code == 200
+                assert reply.json()['changed'] is True and reply.json()['status'] == 'audit_unavailable'
+                assert 'conversion was saved' in reply.json()['detail']
+            else:
+                reply = client.post('/api/schedules', json={
+                    'id': legacy['id'], 'name': 'New name', 'trigger': legacy['trigger'], 'enabled': True,
+                })
+                assert reply.status_code == 409 and 'requested schedule change was not saved' in reply.json()['error']
+                assert 'conversion was saved' in reply.json()['error']
+        assert reply.json()['audit'] == 'unconfirmed'
+        [adopt_intent, adopt_outcome, refused_intent] = _events(tmp_path)
+        assert adopt_intent['operation_id'] == adopt_outcome['operation_id'] != refused_intent['operation_id']
+        assert adopt_outcome['result'] == 'adopted' and reply.json()['operation_id'] == refused_intent['operation_id']
+        assert reply.json()['adoption_operation_id'] == adopt_intent['operation_id']
+        assert reply.json()['adoption_audit'] == 'recorded' and reply.json()['adopted'] is True
+        [saved] = _rows(tmp_path)
+        assert saved['name'] == legacy['name'] and saved['enabled'] is False
+        assert 'manual_override' not in saved and 'skill_content_hash' not in saved
 
 
 def test_the_gateway_action_requires_a_named_action_and_a_reason(tmp_path, monkeypatch):
@@ -265,7 +367,7 @@ def test_the_legacy_delete_contract_name_survives_beside_the_action_one():
 
     assert contracts.ScheduleDeleteResponse is ScheduleDeleteResponse
     assert set(ScheduleDeleteResponse.__annotations__) == {"ok"}
-    for name in ("ScheduleDeleteResponse", "ScheduleActionResponse",
+    for name in ("ScheduleDeleteResponse", "ScheduleActionResponse", "ScheduleUpsertConflict",
                  "ScheduleUpsertResponse", "ScheduledTasksResponse"):
         assert name in contracts.__all__, name
 

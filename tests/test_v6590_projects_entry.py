@@ -3,14 +3,20 @@ delete/hide, and the directory-browser confinement.
 """
 from __future__ import annotations
 
+import errno
 import os
 import pathlib
+import stat
 import subprocess
+import sys
+import threading
+import types
 import unicodedata
 
 import pytest
 
-from tests._workspace_git import git_repository
+from tests._workspace_git import git_repository, seeded_repository
+from tests.test_project_admission_mapped import deploy as deploy
 
 
 def _init_git_repo(path: pathlib.Path) -> None:
@@ -447,21 +453,986 @@ def test_valid_git_url_forms():
     assert derive_repo_dir_name("git@github.com:user/tool.git") == "tool"
 
 
-def test_clone_project_repo_local_source_and_atomicity(tmp_path, monkeypatch):
+# --- concurrent clone preparations (#4926): own staging, exclusive publication ------
+
+_SEED_URL = "https://example.test/owner/seed.git"
+_ROWS = 5
+_DONE = subprocess.CompletedProcess([], 0, "", "")
+
+
+@pytest.fixture
+def projects(tmp_path, monkeypatch):
+    """The durable projects root of these clones; a published checkout keeps its read-only objects, so it goes here."""
+    from ouroboros.force_remove import force_rmtree
+
+    root = tmp_path / "projects"
+    root.mkdir()
+    monkeypatch.setenv("OUROBOROS_SUBAGENT_PROJECTS_ROOT", str(root))
+    yield root
+    force_rmtree(root)
+
+
+def _fake_git(monkeypatch, step) -> None:
+    """``project_sources``' own git, never the shared module: ``step(label, checkout)`` plays one ``git clone``
+    (label: the calling thread's name)."""
+    from ouroboros import project_sources
+
+    def run(argv, **_kwargs):
+        assert argv[:3] == ["git", "clone", "--"], argv
+        return step(threading.current_thread().name, pathlib.Path(argv[4]))
+
+    monkeypatch.setattr(project_sources, "subprocess",
+                        types.SimpleNamespace(run=run, TimeoutExpired=subprocess.TimeoutExpired))
+
+
+def _write_checkout(checkout: pathlib.Path, label: str) -> None:
+    """A checkout ``label`` alone wrote, its Git object read-only in a read-only folder like a real pack."""
+    pack = checkout / ".git" / "objects" / "pack"
+    pack.mkdir(parents=True, exist_ok=True)
+    (pack / "pack-1.pack").write_text(label, encoding="utf-8")
+    for index in range(_ROWS):
+        (checkout / f"row-{index}.txt").write_text(f"{label} {index}\n", encoding="utf-8")
+    os.chmod(pack / "pack-1.pack", stat.S_IRUSR | stat.S_IRGRP)
+    os.chmod(pack, stat.S_IRUSR | stat.S_IXUSR | stat.S_IRGRP | stat.S_IXGRP)
+
+
+def _whole(folder: pathlib.Path, label: str) -> bool:
+    """Exactly the checkout ``label`` wrote: every row its own, nothing else beside ``.git``."""
+    expected = {".git", *(f"row-{index}.txt" for index in range(_ROWS))}
+    try:
+        return ({path.name for path in folder.iterdir()} == expected
+                and all((folder / f"row-{index}.txt").read_text(encoding="utf-8") == f"{label} {index}\n"
+                        for index in range(_ROWS))
+                and (folder / ".git" / "objects" / "pack" / "pack-1.pack").read_text(encoding="utf-8") == label)
+    except OSError:
+        return False
+
+
+def _two_preparations(monkeypatch, call, *, release_first: str, outcome=None):
+    """Start ``a``, then ``b`` once ``a`` is inside its clone. Each writes its checkout and holds; then
+    ``release_first`` is released and its whole call awaited before the other is released. ``outcome(label)``
+    is what each clone then returns (default success). Returns (call results, whether each preparation's own
+    tree was still whole when released). Every started worker is released and joined before the test unwinds."""
+    entered = {label: threading.Event() for label in "ab"}
+    release = {label: threading.Event() for label in "ab"}
+    intact, results = {}, {}
+
+    def step(label, checkout):
+        try:
+            _write_checkout(checkout, label)
+        finally:
+            entered[label].set()
+        assert release[label].wait(timeout=10)
+        intact[label] = _whole(checkout, label)  # nobody removed or replaced this preparation's tree
+        return outcome(label) if outcome else _DONE
+
+    _fake_git(monkeypatch, step)
+    threads = {label: threading.Thread(target=lambda label=label: results.__setitem__(label, call(label)), name=label)
+               for label in "ab"}
+    try:
+        threads["a"].start()
+        assert entered["a"].wait(timeout=10)
+        threads["b"].start()
+        assert entered["b"].wait(timeout=10)
+        for label in (release_first, "b" if release_first == "a" else "a"):
+            release[label].set()
+            threads[label].join(timeout=10)
+            assert not threads[label].is_alive()
+    finally:
+        for event in release.values():
+            event.set()
+        for thread in threads.values():
+            if thread.ident is not None:
+                thread.join()
+    return results, intact
+
+
+@pytest.fixture(params=["native", "unavailable"])
+def publication(request, monkeypatch):
+    """The volume's publication: its native no-replace rename, or none (exFAT on macOS, NFS, some FUSE mounts),
+    where a clone claims the name by an exclusive mkdir and renames over its own empty claim."""
+    if request.param == "unavailable":
+        if os.name == "nt":
+            pytest.skip("Windows publishes through its own rename, which never replaces an entry")
+        from ouroboros import platform_file_rename
+
+        monkeypatch.setattr(platform_file_rename, "_native_rename", lambda: None)  # rename_exclusive: ENOTSUP
+    return request.param
+
+
+@pytest.mark.parametrize("release_first", ["a", "b"])  # completion in start order, then inverted
+def test_overlapping_clones_publish_one_whole_checkout_and_the_other_reads_exists(tmp_path, monkeypatch, release_first,
+                                                                                    projects, publication):
+    """Two successful preparations of one absent destination: exactly one whole checkout published and one
+    ``exists``; neither removes or publishes the other's tree, and no staging is left (#4926)."""
     from ouroboros.project_sources import clone_project_repo
 
-    projects_root = tmp_path / "projects"
-    monkeypatch.setenv("OUROBOROS_SUBAGENT_PROJECTS_ROOT", str(projects_root))
-    # invalid URL is typed
+    dest = projects / "seed"
+    results, intact = _two_preparations(monkeypatch, lambda _label: clone_project_repo(_SEED_URL, "seed"),
+                                        release_first=release_first)
+    winner, loser = release_first, "b" if release_first == "a" else "a"
+    assert results[winner] == (str(dest), "", "")
+    assert results[loser][:2] == ("", "exists") and str(dest) in results[loser][2]
+    assert intact == {"a": True, "b": True}
+    assert _whole(dest, winner)
+    assert os.listdir(projects) == ["seed"]  # the loser's staging went too, read-only objects included
+
+
+@pytest.mark.parametrize("failure", ["failed", "auth_required", "timed_out"])
+def test_a_failing_preparation_never_removes_its_live_sibling(tmp_path, monkeypatch, failure, projects):
+    """``b`` fails while ``a`` is still cloning: ``b`` is typed and cleans only its staging; ``a`` publishes whole."""
+    from ouroboros.project_sources import clone_project_repo
+
+    def outcome(label):
+        if label == "a":
+            return _DONE
+        if failure == "timed_out":
+            raise subprocess.TimeoutExpired(["git", "clone"], 900)
+        stderr = ("fatal: Authentication failed for 'https://example.test/owner/seed.git/'"
+                  if failure == "auth_required" else "fatal: early EOF")
+        return subprocess.CompletedProcess([], 128, "", stderr)
+
+    results, intact = _two_preparations(monkeypatch, lambda _label: clone_project_repo(_SEED_URL, "seed"),
+                                        release_first="b", outcome=outcome)
+    code = "clone_failed" if failure in ("failed", "timed_out") else "auth_required"
+    assert results["b"][:2] == ("", code)
+    assert ("timed out" in results["b"][2]) == (failure == "timed_out")
+    assert results["a"] == (str(projects / "seed"), "", "")
+    assert intact["a"] and _whole(projects / "seed", "a")
+    assert os.listdir(projects) == ["seed"]
+
+
+def _entry_fact(path: pathlib.Path):
+    info = os.lstat(path)
+    body = (sorted(os.listdir(path)) if stat.S_ISDIR(info.st_mode)
+            else os.readlink(path) if stat.S_ISLNK(info.st_mode) else path.read_bytes())
+    return info.st_dev, info.st_ino, stat.S_IFMT(info.st_mode), body
+
+
+def _occupy(dest: pathlib.Path, kind: str, tmp_path: pathlib.Path) -> None:
+    if kind == "dangling_link":
+        try:
+            os.symlink(tmp_path / "nowhere", dest)
+        except (OSError, NotImplementedError):
+            pytest.skip("symbolic links are unavailable here")
+    elif kind == "file":
+        dest.write_text("owner bytes\n", encoding="utf-8")
+    else:
+        dest.mkdir()  # Genesis's exclusive claim, made before its git init
+        if kind == "folder":
+            (dest / "notes.txt").write_text("keep\n", encoding="utf-8")
+
+
+_KINDS = ["empty_folder", "folder", "file", "dangling_link"]
+
+
+@pytest.mark.parametrize("kind", _KINDS)
+def test_an_occupied_destination_stays_as_it_was_and_reads_exists(tmp_path, monkeypatch, kind, projects):
+    from ouroboros.project_sources import clone_project_repo
+
+    dest = projects / "taken"
     _, code, _ = clone_project_repo("not-a-url")
     assert code == "invalid_url"
-    # A real clone from a local https-shaped URL isn't possible offline; validate the
-    # existing-destination refusal instead (atomic tmp never left behind).
-    (projects_root / "taken").mkdir(parents=True)
-    _, code2, detail2 = clone_project_repo("https://github.com/user/taken.git", "taken")
-    assert code2 == "exists" and "taken" in detail2
-    leftovers = [p.name for p in projects_root.iterdir() if ".tmp." in p.name]
-    assert leftovers == []
+    _occupy(dest, kind, tmp_path)
+    before = _entry_fact(dest)
+    _fake_git(monkeypatch, lambda *_args: pytest.fail("an occupied destination is never cloned"))
+    path, code, detail = clone_project_repo("https://github.com/user/taken.git", "taken")
+    assert (path, code) == ("", "exists") and "taken" in detail
+    assert _entry_fact(dest) == before
+    assert os.listdir(projects) == ["taken"]
+
+
+@pytest.mark.parametrize("kind", _KINDS)
+def test_an_entry_made_while_cloning_stays_its_makers_and_the_clone_reads_exists(tmp_path, monkeypatch, kind,
+                                                                                    projects, publication):
+    """An entry made at the destination during the clone, Genesis's empty folder above all, is never replaced:
+    the same entry (POSIX identity) with the same contents stays, and the clone reads ``exists``."""
+    from ouroboros.project_sources import clone_project_repo
+
+    dest = projects / "seed"
+    made = {}
+
+    def step(label, checkout):
+        _write_checkout(checkout, label)
+        _occupy(dest, kind, tmp_path)
+        made["fact"] = _entry_fact(dest)
+        return _DONE
+
+    _fake_git(monkeypatch, step)
+    path, code, _ = clone_project_repo(_SEED_URL, "seed")
+    assert (path, code) == ("", "exists")
+    assert _entry_fact(dest) == made["fact"]
+    assert os.listdir(projects) == ["seed"]
+
+
+def _wrap_at(monkeypatch, name: str, dest: pathlib.Path, effect, seen: list) -> list:
+    """Wrap ``os.<name>`` for calls whose target is ``dest``: ``effect(real, *args)`` replaces the call and its name
+    is recorded in ``seen``; every other call passes through."""
+    real = getattr(os, name)
+
+    def wrapper(*args, **kwargs):
+        target = args[1] if name == "rename" else args[0]
+        if pathlib.Path(target) != dest:
+            return real(*args, **kwargs)
+        seen.append(name)
+        return effect(real, *args, **kwargs)
+
+    monkeypatch.setattr(os, name, wrapper)
+    return seen
+
+
+def _refuse(*_args, **_kwargs):
+    raise PermissionError(errno.EACCES, "Permission denied")
+
+
+def test_without_native_no_replace_a_claim_that_gains_content_stays_and_reads_exists(tmp_path, monkeypatch, projects):
+    """The fallback renames only over this call's own still-empty claim: content written into it meanwhile makes
+    the rename refuse, the claim is not removed and its content survives."""
+    if os.name == "nt":
+        pytest.skip("Windows publishes through its own rename, which never replaces an entry")
+    from ouroboros import platform_file_rename
+    from ouroboros.project_sources import clone_project_repo
+
+    monkeypatch.setattr(platform_file_rename, "_native_rename", lambda: None)
+    dest = projects / "seed"
+    filled = {}
+
+    def fill_then_rename(real, src, dst, **kwargs):
+        (dest / "foreign.txt").write_text("someone wrote here\n", encoding="utf-8")
+        filled["fact"] = _entry_fact(dest)
+        return real(src, dst, **kwargs)
+
+    seen = _wrap_at(monkeypatch, "rename", dest, fill_then_rename, [])
+    _fake_git(monkeypatch, lambda label, checkout: (_write_checkout(checkout, label), _DONE)[1])
+    path, code, detail = clone_project_repo(_SEED_URL, "seed")
+    assert (path, code) == ("", "exists") and str(dest) in detail
+    assert seen == ["rename"] and _entry_fact(dest) == filled["fact"] and filled["fact"][3] == ["foreign.txt"]
+    assert os.listdir(projects) == ["seed"]
+
+
+@pytest.mark.parametrize("cause", ["native_refused", "claim_refused", "move_refused"])
+def test_a_failed_publication_is_typed_and_leaves_no_destination_or_staging(tmp_path, monkeypatch, cause, projects):
+    """A genuine refusal of the native rename never falls back to a claim or an ordinary rename; without the
+    native rename a refused claim or move is typed too, and only this call's own empty claim is removed."""
+    from ouroboros import platform_file_rename
+    from ouroboros.project_sources import clone_project_repo
+
+    dest, seen = projects / "seed", []
+    if cause == "native_refused":
+        monkeypatch.setattr(platform_file_rename, "rename_exclusive", lambda *_a, **_k: _refuse())
+        for name in ("mkdir", "rename", "replace"):
+            _wrap_at(monkeypatch, name, dest, _refuse, seen)
+    else:
+        if os.name == "nt":
+            pytest.skip("Windows publishes through its own rename, which never replaces an entry")
+        monkeypatch.setattr(platform_file_rename, "_native_rename", lambda: None)
+        _wrap_at(monkeypatch, "mkdir" if cause == "claim_refused" else "rename", dest, _refuse, seen)
+    _fake_git(monkeypatch, lambda label, checkout: (_write_checkout(checkout, label), _DONE)[1])
+    path, code, detail = clone_project_repo(_SEED_URL, "seed")
+    assert (path, code) == ("", "clone_failed") and "Permission denied" in detail
+    assert seen == ({"native_refused": [], "claim_refused": ["mkdir"], "move_refused": ["rename"]}[cause])
+    assert os.listdir(projects) == []
+
+
+class _OsNamed:
+    """``project_sources``' own ``os`` under another platform name; every other attribute is the real module's at
+    call time, so the global ``os.name``, ``pathlib`` and every other module keep this platform's view."""
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+    def __getattr__(self, attr):
+        return getattr(os, attr)
+
+
+@pytest.mark.parametrize("platform_name, error", [("nt", errno.EINVAL), ("nt", errno.EEXIST), ("posix", errno.EINVAL)])
+def test_only_posix_reads_an_unavailable_native_rename_as_a_reason_to_claim(tmp_path, monkeypatch, projects,
+                                                                            platform_name, error):
+    """Windows publishes through its own rename, which reads unlisted failures as EINVAL: that first error is the
+    typed failure, with no claim and no second rename. The same EINVAL on POSIX means the volume lacks the
+    no-replace rename, and the claim publishes; an occupied name reads ``exists`` (#4926)."""
+    if platform_name == "posix" and os.name == "nt":
+        pytest.skip("Windows publishes through its own rename, which never replaces an entry")
+    from ouroboros import platform_file_rename, project_sources
+
+    dest, seen, calls = projects / "seed", [], []
+    first = OSError(error, os.strerror(error), str(dest))
+
+    def native(_src, dst, **_kwargs):
+        calls.append(pathlib.Path(dst))
+        raise first
+
+    monkeypatch.setattr(platform_file_rename, "rename_exclusive", native)
+    monkeypatch.setattr(project_sources, "os", _OsNamed(platform_name))
+    for name in ("mkdir", "rename", "replace"):
+        _wrap_at(monkeypatch, name, dest, lambda real, *args, **kwargs: real(*args, **kwargs), seen)
+    _fake_git(monkeypatch, lambda label, checkout: (_write_checkout(checkout, label), _DONE)[1])
+    result = project_sources.clone_project_repo(_SEED_URL, "seed")
+    assert calls == [dest]
+    if error == errno.EEXIST:
+        assert result[:2] == ("", "exists") and seen == [] and os.listdir(projects) == []
+    elif platform_name == "nt":
+        assert result == ("", "clone_failed", f"could not move the clone into place: {first}")
+        assert seen == [] and os.listdir(projects) == []
+    else:
+        assert result == (str(dest), "", "") and seen == ["mkdir", "rename"]
+        assert _whole(dest, "MainThread") and os.listdir(projects) == ["seed"]
+
+
+def test_a_refused_move_whose_own_claim_cannot_be_removed_stays_a_typed_failure_and_is_logged(tmp_path, monkeypatch,
+                                                                                               caplog, projects):
+    """Without the native rename: a refused move over this call's own empty claim stays ``clone_failed`` with its
+    own error even when the claim cannot be removed either; the leftover claim is named in the log, never read as
+    another claimant's ``exists``, and nothing in it is deleted."""
+    if os.name == "nt":
+        pytest.skip("Windows publishes through its own rename, which never replaces an entry")
+    from ouroboros import platform_file_rename
+    from ouroboros.project_sources import clone_project_repo
+
+    monkeypatch.setattr(platform_file_rename, "_native_rename", lambda: None)
+    dest, seen = projects / "seed", []
+    def busy(*_args, **_kwargs):
+        raise OSError(errno.EBUSY, "Resource busy")
+
+    _wrap_at(monkeypatch, "rename", dest, _refuse, seen)
+    _wrap_at(monkeypatch, "rmdir", dest, busy, seen)
+    _fake_git(monkeypatch, lambda label, checkout: (_write_checkout(checkout, label), _DONE)[1])
+    with caplog.at_level("WARNING", logger="ouroboros.project_sources"):
+        path, code, detail = clone_project_repo(_SEED_URL, "seed")
+    assert (path, code) == ("", "clone_failed") and "Permission denied" in detail and "busy" not in detail
+    assert seen == ["rename", "rmdir"]
+    assert os.listdir(projects) == ["seed"] and os.listdir(dest) == []
+    assert [r.levelname for r in caplog.records if str(dest) in r.getMessage()] == ["WARNING"]
+
+
+@pytest.mark.parametrize("where", ["projects_root_is_a_file", "staging_refused"])
+def test_a_setup_failure_is_typed_and_never_clones(tmp_path, monkeypatch, where):
+    from ouroboros import project_sources
+
+    projects = tmp_path / "projects"
+    monkeypatch.setenv("OUROBOROS_SUBAGENT_PROJECTS_ROOT", str(projects))
+    if where == "projects_root_is_a_file":
+        projects.write_text("not a folder\n", encoding="utf-8")
+    else:
+        projects.mkdir()
+        mkdir = os.mkdir
+
+        def refuse_inside(path, *args, **kwargs):
+            if pathlib.Path(path).parent == projects:
+                _refuse()
+            return mkdir(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, "mkdir", refuse_inside)
+    _fake_git(monkeypatch, lambda *_args: pytest.fail("no clone without its staging"))
+    path, code, detail = project_sources.clone_project_repo(_SEED_URL, "seed")
+    assert (path, code) == ("", "clone_failed") and "staging folder" in detail
+    if where == "projects_root_is_a_file":
+        assert projects.read_text(encoding="utf-8") == "not a folder\n"
+    else:
+        assert os.listdir(projects) == []
+
+
+def test_a_staging_that_could_not_be_removed_is_logged(tmp_path, monkeypatch, caplog, projects):
+    """Removal is best effort: a staging still present after it is named in the log, and nothing else is touched."""
+    from ouroboros import force_remove
+    from ouroboros.project_sources import clone_project_repo
+
+    monkeypatch.setattr(force_remove, "force_rmtree", lambda _path: None)  # a removal the system refused
+    _fake_git(monkeypatch, lambda label, checkout: (_write_checkout(checkout, label),
+                                                    subprocess.CompletedProcess([], 128, "", "fatal: early EOF"))[1])
+    with caplog.at_level("WARNING", logger="ouroboros.project_sources"):
+        path, code, _ = clone_project_repo(_SEED_URL, "seed")
+    assert (path, code) == ("", "clone_failed")
+    [left] = os.listdir(projects)
+    assert left != "seed" and (projects / left).is_dir()
+    assert [record.levelname for record in caplog.records if str(projects / left) in record.getMessage()] == ["WARNING"]
+
+
+def test_concurrent_source_promotions_register_one_cloned_folder(tmp_path, monkeypatch, projects):
+    """Through the real resolver: the winner registers its folder; the loser reads ``exists`` and registers nothing."""
+    from types import SimpleNamespace
+
+    from ouroboros.projects_registry import get_project
+    from ouroboros.promotion_source import resolve_promote_source
+
+    data, repo = tmp_path / "data", tmp_path / "repo"
+    data.mkdir()
+    repo.mkdir()
+    dest = projects / "seed"
+    registry = data / "state" / "projects.json"
+    after_winner = {}
+
+    def outcome(label):
+        if label == "b":
+            after_winner["bytes"] = registry.read_bytes()  # the winner registered before the loser is released
+        return _DONE
+
+    ctx = SimpleNamespace(DRIVE_ROOT=data, REPO_DIR=repo)
+    results, intact = _two_preparations(monkeypatch, lambda _label: resolve_promote_source(ctx, _SEED_URL, "seed"),
+                                        release_first="a", outcome=outcome)
+    assert results["a"][0] == str(dest) and results["a"][2:] == ("", "seed", True)
+    folder, _, error, pid, created = results["b"]
+    assert (folder, pid, created) == ("", "seed", False) and error.startswith("exists: ")
+    assert registry.read_bytes() == after_winner["bytes"]
+    row = get_project(data, "seed")
+    assert (row["working_dir"], row["provenance"], row["clone_url"]) == (str(dest), "cloned", _SEED_URL)
+    assert intact == {"a": True, "b": True} and _whole(dest, "a") and os.listdir(projects) == ["seed"]
+
+
+_REAL_ROWS = {f"row-{index:02d}.txt": (f"row {index}\n" * 20).encode("utf-8") for index in range(30)}
+_REAL_ROWS.update({"package.json": b'{"scripts":{"build":"echo synthetic"}}', "Makefile": b"all:"})
+
+
+def _git(*args, cwd=None) -> str:
+    return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
+
+
+def _local_seed(tmp_path, monkeypatch) -> pathlib.Path:
+    """A real repository holding ``_REAL_ROWS`` that the https ``_SEED_URL`` reaches through ``insteadOf`` in an
+    isolated global configuration: real git, no network."""
+    work = seeded_repository(tmp_path / "work", _REAL_ROWS)
+    config_file = tmp_path / "gitconfig"
+    config_file.write_text("", encoding="utf-8")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config_file))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.delenv("GIT_CONFIG_COUNT", raising=False)
+    _git("config", "--file", str(config_file), f"url.{work.as_uri()}.insteadOf", _SEED_URL)
+    return work
+
+
+def _assert_whole_real_checkout(dest: pathlib.Path, work: pathlib.Path) -> None:
+    assert _git("rev-parse", "HEAD", cwd=dest) == _git("rev-parse", "HEAD", cwd=work)
+    assert _git("status", "--porcelain", cwd=dest) == ""
+    assert {path.name for path in dest.iterdir()} == {".git", *_REAL_ROWS}
+    assert all((dest / name).read_bytes() == data for name, data in _REAL_ROWS.items())
+
+
+def _post_project(drive, repo, body):
+    import asyncio
+    import json
+
+    from ouroboros.gateway.projects import api_projects_create
+
+    async def payload():
+        return body
+
+    request = types.SimpleNamespace(app=types.SimpleNamespace(state=types.SimpleNamespace(
+        drive_root=drive, repo_dir=repo)), json=payload)
+    response = asyncio.run(api_projects_create(request))
+    return response.status_code, json.loads(response.body)
+
+
+@pytest.mark.parametrize("door", ["http", "promotion"])
+@pytest.mark.parametrize(("conflict", "reason"), [
+    ("data_alias", "data drive"), ("destination", "data drive"), ("staging", "system repo"),
+    ("temporary", "working-copy"), ("unmapped", "execution domain"),
+])
+def test_clone_entries_refuse_before_writing_any_conflicting_allocation(tmp_path, monkeypatch, door, conflict, reason):
+    from ouroboros import project_sources, work_domain
+    from ouroboros.projects_registry import get_reserved_project
+    from ouroboros.promotion_source import resolve_promote_source
+
+    # The request's drive/repo are distinct from config.DATA_DIR and config.REPO_DIR. A clone
+    # checks both concrete addresses, including an occupied destination holding protected data.
+    data, repo, root = (tmp_path / leaf for leaf in ("profile-data", "system", "new-projects"))
+    if conflict == "data_alias":
+        root = tmp_path / "PROFILE-DATA" / "new-projects"
+    if conflict == "destination":
+        data = root / "seed" / "private-data"
+    if conflict == "staging":
+        monkeypatch.setattr(project_sources, "uuid", types.SimpleNamespace(
+            uuid4=lambda: types.SimpleNamespace(hex="fixed")))
+        repo = root / ".clone-fixed" / "system"
+    if conflict == "temporary":
+        monkeypatch.setenv("OUROBOROS_SUBAGENT_WORKTREE_ROOT", str(root / "seed"))
+    if conflict == "unmapped":
+        monkeypatch.setattr(work_domain, "managed", lambda: True)
+    data.mkdir(parents=True)
+    monkeypatch.setenv("OUROBOROS_SUBAGENT_PROJECTS_ROOT", str(root))
+    before = sorted(root.iterdir()) if root.exists() else None
+    _fake_git(monkeypatch, lambda *_args: pytest.fail("Git clone must not run for an unusable allocation"))
+    if door == "http":
+        status, body = _post_project(data, repo, {"id": "seed", "git_url": _SEED_URL})
+        assert status == 400 and body["error_code"] == "work_root_unavailable", (status, body)
+        detail = body["error"]
+    else:
+        ctx = types.SimpleNamespace(DRIVE_ROOT=data, REPO_DIR=repo)
+        folder, note, error, pid, created = resolve_promote_source(ctx, _SEED_URL, "seed")
+        assert (folder, note, pid, created) == ("", "", "seed", False)
+        code, _, detail = error.partition(": ")
+        assert code == "work_root_unavailable", error
+    assert reason in detail
+    assert "Settings → Agents → More: subagent limits and folders → Folder for new projects" in detail
+    assert "work_root_unavailable" not in detail and str(tmp_path) not in detail
+    assert get_reserved_project(data, "seed") is None and not (data / "state" / "projects.json").exists()
+    assert (sorted(root.iterdir()) if root.exists() else None) == before
+
+
+@pytest.mark.parametrize("door", ["http", "promotion"])
+def test_clone_entries_accept_a_separate_child_of_the_same_parent(tmp_path, monkeypatch, door):
+    from ouroboros.projects_registry import get_project
+    from ouroboros.promotion_source import resolve_promote_source
+
+    source = _local_seed(tmp_path, monkeypatch)
+    root = tmp_path / "volume"
+    data, repo = root / "data", root / "system"
+    for guard in (data, repo):
+        guard.mkdir(parents=True)
+    monkeypatch.setenv("OUROBOROS_SUBAGENT_PROJECTS_ROOT", str(root))
+    if door == "http":
+        status, body = _post_project(data, repo, {"id": "seed", "git_url": _SEED_URL})
+        assert status == 200 and body["project"]["created"], (status, body)
+    else:
+        ctx = types.SimpleNamespace(DRIVE_ROOT=data, REPO_DIR=repo)
+        folder, _, error, pid, created = resolve_promote_source(ctx, _SEED_URL, "seed")
+        assert (folder, error, pid, created) == (str(root / "seed"), "", "seed", True)
+    row = get_project(data, "seed")
+    assert (row["working_dir"], row["provenance"], row["clone_url"]) == (str(root / "seed"), "cloned", _SEED_URL)
+    _assert_whole_real_checkout(root / "seed", source)
+    assert {path.name for path in root.iterdir()} == {"data", "system", "seed"}
+
+
+def test_http_clone_persists_source_in_first_registration(tmp_path, monkeypatch, projects):
+    from ouroboros import projects_registry as registry
+
+    data, repo = tmp_path / "data", tmp_path / "system"
+    data.mkdir()
+    repo.mkdir()
+    dest = projects / "seed"
+
+    def clone(_label, checkout):
+        assert registry.get_reserved_project(data, "seed", strict=True) is None
+        _write_checkout(checkout, "seed")
+        return _DONE
+
+    def unavailable_update(*args, **kwargs):
+        raise OSError("synthetic interruption after project registration")
+
+    _fake_git(monkeypatch, clone)
+    monkeypatch.setattr(registry, "update_project", unavailable_update)
+    status, body = _post_project(data, repo, {"id": "seed", "git_url": _SEED_URL})
+    row = registry.get_reserved_project(data, "seed", strict=True)
+    assert row is not None
+    assert (row["working_dir"], row.get("provenance"), row.get("clone_url")) == (str(dest), "cloned", _SEED_URL)
+    assert row.get("trusted_at") and _whole(dest, "seed")
+    source = {key: row[key] for key in ("working_dir", "provenance", "clone_url", "trusted_at")}
+    assert status == 200 and body["project"]["created"] is True, (status, body)
+    assert {key: body["project"].get(key) for key in source} == source
+
+    registry_path = data / "state" / "projects.json"
+    before_replay = registry_path.read_bytes()
+    status, body = _post_project(data, repo, {"id": "seed"})
+    assert status == 200 and body["project"]["created"] is False, (status, body)
+    assert {key: body["project"].get(key) for key in source} == source
+    assert registry_path.read_bytes() == before_replay
+
+
+@pytest.mark.parametrize("failure", ["root", "root_around_data", "temporary_target", "git", "disk"])
+def test_explicit_new_folder_failure_never_registers_a_room(tmp_path, monkeypatch, failure):
+    from ouroboros import subagent_worktrees, work_domain
+    from ouroboros.projects_registry import get_reserved_project
+
+    data, repo = tmp_path / "data", tmp_path / "system"
+    data.mkdir()
+    repo.mkdir()
+    root = data / "projects" if failure == "root" else tmp_path / "projects"
+    if failure == "root_around_data":
+        root = tmp_path
+    if failure == "temporary_target":
+        monkeypatch.setenv("OUROBOROS_SUBAGENT_WORKTREE_ROOT", str(root / "seed"))
+    monkeypatch.setenv("OUROBOROS_SUBAGENT_PROJECTS_ROOT", str(root))
+    original_git, original_dirs = subagent_worktrees._git, work_domain.make_dirs
+
+    def git(folder, *argv):
+        assert get_reserved_project(data, "seed") is None, "initializing Git must not already have published the room"
+        if failure == "git" and argv[0] == "-c":
+            assert (folder / ".git").is_dir()
+            raise OSError("synthetic internal Git diagnostic")
+        if failure in ("root", "root_around_data", "temporary_target"):
+            pytest.fail("Git must not run for an unusable allocation")
+        return original_git(folder, *argv)
+
+    def make_dirs(folder, **kwargs):
+        assert folder == root
+        if failure == "disk":
+            raise PermissionError("synthetic internal disk diagnostic")
+        return original_dirs(folder, **kwargs)
+
+    monkeypatch.setattr(subagent_worktrees, "_git", git)
+    monkeypatch.setattr(work_domain, "make_dirs", make_dirs)
+    status, body = _post_project(data, repo, {"id": "seed", "with_workspace": True})
+    expected = ((500, "workspace_provisioning_failed") if failure in ("git", "disk") else (400, "work_root_unavailable"))
+    assert (status, body["error_code"]) == expected and "Folder for new projects" in body["error"]
+    if failure in ("root", "root_around_data"):
+        protected = "data drive" if failure == "root" else "system repo"
+        assert body["error"].startswith(f"The folder for new projects would overlap the Ouroboros {protected}")
+    assert "synthetic internal" not in body["error"] and "project" not in body
+    assert get_reserved_project(data, "seed") is None and not (data / "state" / "projects.json").exists()
+    assert not (root / "seed").exists()
+    if failure not in ("root_around_data", "git"):
+        assert not root.exists()
+    if failure == "git":
+        assert not list(root.iterdir())
+
+
+def test_explicit_new_folder_registers_a_ready_checkout_in_the_docker_image_layout(tmp_path, monkeypatch):
+    from ouroboros.projects_registry import get_project
+
+    repo, data, root = (tmp_path / leaf for leaf in ("body/repo", "data", "work/projects"))
+    monkeypatch.setenv("OUROBOROS_SUBAGENT_PROJECTS_ROOT", str(root))
+    status, body = _post_project(data, repo, {"id": "seed", "name": "New project", "with_workspace": True})
+    assert status == 200 and body["project"]["created"], (status, body)
+    project = get_project(data, "seed")
+    folder = root / "New-project"
+    assert (project["working_dir"], project["provenance"], project["clone_url"], project["trusted_at"]) == (
+        str(folder), "genesis", "", "")
+    assert _git("rev-parse", "--show-toplevel", cwd=folder) and _git("rev-parse", "HEAD", cwd=folder)
+    assert _git("status", "--porcelain", cwd=folder) == ""
+
+
+def _check_mapped_first_task(data, repo, dest, monkeypatch, calls, expected_manifests):
+    import asyncio
+    import json
+    import supervisor.workers as workers
+    from ouroboros.gateway.projects import api_project_folder
+    from ouroboros.workspace_admission import room_chat_lens_dir
+    from tests.test_project_admission_mapped import GIT_PROBE
+    from tests.test_work_domain import service_effects_on
+
+    request = types.SimpleNamespace(app=types.SimpleNamespace(state=types.SimpleNamespace(
+        drive_root=data, repo_dir=repo)), path_params={"project_id": "seed"}, method="GET")
+    queue = []
+    monkeypatch.setattr(workers, "DRIVE_ROOT", data)
+    ctx = types.SimpleNamespace(DRIVE_ROOT=data, REPO_DIR=repo, enqueue_task=queue.append,
+                                load_state=lambda: {"owner_chat_id": 1}, persist_queue_snapshot=lambda **kw: True,
+                                send_with_budget=lambda *_a, **_kw: None)
+    with service_effects_on(dest.parent.parent, allowed_opens=(str(dest.parent.parent),)) as seen:
+        assert room_chat_lens_dir(data, "seed", system_repo_dir=repo) == (str(dest), "")
+        view = asyncio.run(api_project_folder(request))
+        assert view.status_code == 200 and json.loads(view.body)["folder"]["state"] == "usable", view.body
+        assert (GIT_PROBE, str(dest)) in [(a, cwd) for a, cwd, _ in calls]
+        calls.clear()
+        result = workers.promote_chat_to_task({"task_id": "first", "objective": "Read the project",
+                                               "project_id": "seed", "chat_id": 1}, ctx)
+        assert result["status"] == "scheduled", result
+        [task] = queue
+        assert task["workspace_root"] == str(dest)
+        manifests = task["metadata"]["workspace_preflight"]["manifests"]
+        assert {entry["path"]: entry["scripts"] for entry in manifests} == expected_manifests
+        assert (GIT_PROBE, str(dest)) in [(a, cwd) for a, cwd, _ in calls]
+    assert not seen, seen
+
+
+@pytest.mark.parametrize("door", ["http_clone", "promotion", "http_genesis", "automatic_genesis"])
+@pytest.mark.parametrize("view", ["cannot_traverse", "different_volume"])
+def test_mapped_allocation_requires_service_visibility_before_git(tmp_path, monkeypatch, deploy, door, view):
+    from ouroboros import work_domain
+    from ouroboros.launch_roots import WorkRootUnavailable
+    from ouroboros.projects_registry import create_project, ensure_project_workspace, get_reserved_project
+    from ouroboros.promotion_source import resolve_promote_source
+
+    root, backend, data, repo = (tmp_path / name for name in ("projects", "executor", "data", "repo"))
+    for directory in (root, backend, data, repo):
+        directory.mkdir()
+    deploy((root, str(backend)))
+    monkeypatch.setenv("OUROBOROS_SUBAGENT_PROJECTS_ROOT", str(root))
+    assert work_domain.managed()
+    calls = []
+
+    def execute(argv, **_kwargs):
+        calls.append(list(argv))
+        if argv[:2] == ["test", "-e"]:
+            return subprocess.CompletedProcess(argv, 1)
+        assert view == "different_volume" and argv[0] == "mkdir", argv
+        path = pathlib.Path(argv[-1])
+        assert path.is_relative_to(backend)
+        path.mkdir(parents="-p" in argv, exist_ok="-p" in argv)
+        return subprocess.CompletedProcess(argv, 0)
+
+    monkeypatch.setattr(work_domain, "run_in_work", execute)
+    if view == "cannot_traverse":
+        def deny_child(_directory, name):
+            raise PermissionError(errno.EACCES, "synthetic service permissions", name)
+
+        monkeypatch.setattr(work_domain, "_final_lstat", deny_child)
+        # The mount metadata is visible but a child lookup is denied. Only the generic
+        # executor-backed reader can report that the name is free.
+        assert stat.S_ISDIR(work_domain.lstat(root, pinned=True).st_mode)
+        assert not work_domain.exists(root / "seed")
+        assert calls == [["test", "-e", str(backend / "seed")]]
+        calls.clear()
+
+    before = None
+    if door == "promotion":
+        ctx = types.SimpleNamespace(DRIVE_ROOT=data, REPO_DIR=repo)
+        folder, note, error, pid, created = resolve_promote_source(ctx, _SEED_URL, "seed")
+        assert (folder, note, pid, created) == ("", "", "seed", False)
+        assert error.startswith("work_root_unavailable: ") and "new project location" in error
+    elif door == "automatic_genesis":
+        create_project(data, "seed", name="seed")
+        before = get_reserved_project(data, "seed")
+        with pytest.raises(WorkRootUnavailable, match="new project location"):
+            ensure_project_workspace(data, "seed", repo)
+    else:
+        source = {"git_url": _SEED_URL} if door == "http_clone" else {"with_workspace": True}
+        status, answer = _post_project(data, repo, {"id": "seed", **source})
+        assert status == 400 and answer["error_code"] == "work_root_unavailable", answer
+        assert "new project location" in answer["error"]
+    assert get_reserved_project(data, "seed") == before
+    assert not list(root.iterdir())
+    if view == "cannot_traverse":
+        assert not calls and not list(backend.iterdir())
+    else:
+        assert [argv[0] for argv in calls] == ["mkdir", "mkdir"]
+        [claim] = backend.iterdir()
+        assert claim.is_dir() and not list(claim.iterdir())
+
+
+@pytest.mark.parametrize("entry", ["clone", "occupied_on_publish", "publish_unavailable", "unknown_exit",
+                                   "parent_refused", "staging_timeout", "git_timeout_cleanup_refused",
+                                   "publish_refused_cleanup_timeout", "publish_timeout_after_move",
+                                   "publish_unknown_exit_after_move", "publish_missing_receipt", "missing_python",
+                                   "explicit_genesis", "automatic_genesis", "genesis_timeout", "genesis_unconfirmed"])
+def test_mapped_allocations_only_use_the_work_executor(tmp_path, monkeypatch, entry, deploy):
+    from ouroboros import work_domain
+    from ouroboros.genesis_project import remove_genesis_project
+    from ouroboros.projects_registry import create_project, ensure_project_workspace, get_reserved_project
+
+    seed = _local_seed(tmp_path, monkeypatch)
+    data, repo, mapping = (tmp_path / leaf for leaf in ("private-data", "system", "mapped"))
+    data.mkdir()
+    mapping.mkdir()
+    backend = tmp_path / "executor-volume"
+    backend.symlink_to(mapping, target_is_directory=True)  # the same volume at a genuinely different address
+    root, calls = mapping / "projects", []
+    dest = root / "seed"
+    monkeypatch.setenv("OUROBOROS_SUBAGENT_PROJECTS_ROOT", str(root))
+    deploy((mapping, str(backend)))
+    assert work_domain.managed()
+
+    def refused():
+        exc = RuntimeError("synthetic executor policy refusal")
+        exc.process_not_started = True  # execution_domain._network_none
+        raise exc
+
+    def execute(argv, *, cwd=None, env=None, **kw):
+        args = list(argv)
+        calls.append((args.copy(), cwd, env))
+        if cwd is not None:
+            assert pathlib.Path(cwd).is_relative_to(mapping)
+            cwd = work_domain.container_path(cwd)
+            assert pathlib.Path(cwd).is_relative_to(backend)
+        if args[0] in ("mkdir", "rm", "python3"):
+            for path in args[-2:] if args[0] == "python3" else args[-1:]:
+                assert pathlib.Path(path).is_relative_to(backend), args
+        if args[0] == "mkdir" and entry == "parent_refused":
+            refused()
+        if args[0] == "git":
+            assert 0 < kw["timeout_sec"] <= 30
+            if entry == "genesis_unconfirmed":
+                return types.SimpleNamespace(returncode=0, stdout=b"", stderr=b"", backend_settled=False,
+                                             cli_settled=True)
+            if entry == "genesis_timeout":
+                raise subprocess.TimeoutExpired(args, kw["timeout_sec"])
+        if args[0] == "rm" and entry == "git_timeout_cleanup_refused":
+            refused()
+        if args[0] == "rm" and entry == "publish_refused_cleanup_timeout":
+            raise subprocess.TimeoutExpired(args, 120)
+        if args[:2] == ["env", "LC_ALL=C"]:
+            assert cwd == str(backend / "projects" / "seed")
+            result = subprocess.run(args, cwd=cwd, capture_output=True, check=True)
+            # In this test Git resolves the backend alias back to the host spelling.
+            # A real container prints the same directory in the container namespace.
+            assert result.stdout.splitlines() == [b"false", os.fsencode(dest)]
+            result.stdout = b"false\n" + os.fsencode(cwd) + b"\n"
+            return result
+        if args[0] == "env":
+            assert args[:3] == ["env", "GIT_TERMINAL_PROMPT=0", "GIT_ASKPASS="] and not env
+            assert args[-3:] == ["--", _SEED_URL, "."]
+            args[-2] = str(seed)  # no server contact, actual Git builds the staging repository
+            if entry == "unknown_exit":
+                return types.SimpleNamespace(returncode=0, stdout=b"", stderr=b"", backend_settled=False,
+                                             cli_settled=True)
+            if entry == "git_timeout_cleanup_refused":
+                raise subprocess.TimeoutExpired(args, 900)
+        if args[0] == "python3" and entry == "occupied_on_publish":
+            (backend / "projects" / "seed").mkdir()  # a different claimant; even an EMPTY directory counts
+            occupied.append(_entry_fact(dest))
+        if args[0] == "python3" and entry == "publish_unavailable":
+            return subprocess.CompletedProcess(args, 2, b"", b"")
+        if args[0] == "python3" and entry == "missing_python":
+            return subprocess.CompletedProcess(args, 127, b"", b"")
+        if args[0] == "python3" and entry == "publish_refused_cleanup_timeout":
+            refused()
+        if args[0] == "python3" and entry == "publish_missing_receipt":
+            return subprocess.CompletedProcess(args, 137, b"", b"")
+        if args[0] == "python3" and sys.platform != "linux":
+            # On Linux exercise the actual no-replace helper. Else simulate its receipt with native publication.
+            moved = sources._publish(*map(pathlib.Path, args[-2:]))
+            result = subprocess.CompletedProcess(args, 0 if moved else 17, b"", b"")
+        else:
+            result = subprocess.run(args, cwd=cwd, capture_output=True, timeout=60)
+        if args[0] == "mkdir" and pathlib.Path(args[-1]).name.startswith(".clone-") and entry == "staging_timeout":
+            assert result.returncode == 0
+            raise subprocess.TimeoutExpired(args, 120)
+        if args[0] == "python3" and entry in ("publish_timeout_after_move", "publish_unknown_exit_after_move"):
+            assert result.returncode == 0  # actual move succeeds, caller loses the receipt or exit confirmation
+            if entry == "publish_timeout_after_move":
+                raise subprocess.TimeoutExpired(args, 30)
+            result.backend_settled = False
+        return result
+
+    import ouroboros.project_sources as sources
+
+    occupied = []
+    monkeypatch.setattr(work_domain, "run_in_work", execute)
+    monkeypatch.setattr(work_domain, "local_runner", lambda *_: pytest.fail("host Git"))
+    monkeypatch.setattr(sources, "subprocess", types.SimpleNamespace(run=lambda *_a, **_k: pytest.fail("host Git"),
+                                                                    TimeoutExpired=subprocess.TimeoutExpired))
+    if entry in ("genesis_timeout", "genesis_unconfirmed"):
+        status, answer = _post_project(data, repo, {"id": "seed", "with_workspace": True})
+        assert status == 500 and answer["error_code"] == "workspace_provisioning_failed", answer
+        assert get_reserved_project(data, "seed") is None
+        settled = entry == "genesis_timeout"
+        assert [args[0] for args, _, _ in calls] == ["mkdir", "mkdir", "git", *(["rm"] if settled else [])]
+        assert list(root.iterdir()) == ([] if settled else [dest])
+        return
+    if entry == "explicit_genesis":
+        status, answer = _post_project(data, repo, {"id": "seed", "with_workspace": True})
+        assert status == 200, answer
+        assert get_reserved_project(data, "seed")["provenance"] == "genesis"
+    elif entry == "automatic_genesis":
+        create_project(data, "seed")
+        assert ensure_project_workspace(data, "seed", repo) == str(dest)
+    else:
+        status, answer = _post_project(data, repo, {"id": "seed", "git_url": _SEED_URL})
+        failures = {
+            "parent_refused": ("staging folder", ["mkdir"], "absent"),
+            "staging_timeout": ("staging folder may already exist", ["mkdir", "mkdir"], "staging"),
+            "git_timeout_cleanup_refused": ("clone timed out after 900s", ["mkdir", "mkdir", "env", "rm"], "staging"),
+            "publish_refused_cleanup_timeout": ("refused to publish", ["mkdir", "mkdir", "env", "python3", "rm"], "staging"),
+            "publish_timeout_after_move": ("checkout may already exist", ["mkdir", "mkdir", "env", "python3"], "checkout"),
+            "publish_unknown_exit_after_move": ("checkout may already exist", ["mkdir", "mkdir", "env", "python3"], "checkout"),
+            "publish_missing_receipt": ("checkout may already exist", ["mkdir", "mkdir", "env", "python3"], "staging"),
+        }
+        if entry in failures:
+            message, expected, leftovers = failures[entry]
+            assert status == 400 and answer["error_code"] == "clone_failed" and message in answer["error"], answer
+            assert [args[0] for args, _, _ in calls] == expected
+            assert get_reserved_project(data, "seed") is None
+            if leftovers == "checkout":
+                _assert_whole_real_checkout(dest, seed)
+                assert list(root.iterdir()) == [dest]
+            elif leftovers == "staging":
+                [remaining] = root.iterdir()
+                assert remaining.name.startswith(".clone-")
+            else:
+                assert not root.exists()
+            return
+        if entry == "occupied_on_publish":
+            assert status == 400 and answer["error_code"] == "exists" and _entry_fact(dest) == occupied[0]
+            assert [args[0] for args, _, _ in calls] == ["mkdir", "mkdir", "env", "python3", "rm"]
+            assert list(root.iterdir()) == [dest] and get_reserved_project(data, "seed") is None
+            return
+        if entry in ("publish_unavailable", "missing_python"):
+            hint = "no-replace rename" if entry == "publish_unavailable" else "Python 3"
+            assert status == 400 and answer["error_code"] == "clone_failed" and hint in answer["error"], answer
+            assert [args[0] for args, _, _ in calls] == ["mkdir", "mkdir", "env", "python3", "rm"]
+            assert not list(root.iterdir()) and get_reserved_project(data, "seed") is None
+            return
+        if entry == "unknown_exit":
+            assert status == 400 and answer["error_code"] == "clone_failed" and "did not confirm" in answer["error"]
+            assert [args[0] for args, _, _ in calls] == ["mkdir", "mkdir", "env"]
+            [remaining] = root.iterdir()
+            assert remaining.name.startswith(".clone-") and get_reserved_project(data, "seed") is None
+            return
+        assert status == 200, answer
+        _assert_whole_real_checkout(dest, seed)
+    row = get_reserved_project(data, "seed")
+    assert row["working_dir"] == str(dest) and (dest / ".git" / "HEAD").is_file()
+    assert [args[0] for args, _, _ in calls] == (
+        ["mkdir", "mkdir", "env", "python3"] if entry == "clone" else ["mkdir", "mkdir", "git", "git", "git"])
+    expected = {"package.json": ["build"], "Makefile": ["all"]} if entry == "clone" else {}
+    _check_mapped_first_task(data, repo, dest, monkeypatch, calls, expected)
+    if entry == "explicit_genesis":
+        assert not remove_genesis_project(str(root), projects_root=root)
+        assert remove_genesis_project(str(dest), projects_root=root) and not dest.exists()
+        assert calls[-1][0] == ["rm", "-rf", "--", str(backend / "projects" / "seed")]
+
+
+@pytest.mark.parametrize("status", [126, 127])
+def test_mapped_publish_reports_python_launch_failure(tmp_path, monkeypatch, status):
+    from ouroboros import project_sources, work_domain
+
+    monkeypatch.setattr(work_domain, "run", lambda argv, **_: subprocess.CompletedProcess(argv, status))
+    with pytest.raises(OSError, match="Python 3 .* work container"):
+        project_sources._publish_in_work(tmp_path / "staging", tmp_path / "project")
+
+
+def test_two_real_git_clones_of_one_repository_publish_one_whole_checkout(tmp_path, monkeypatch, projects):
+    """Real git: both clones finish before either publishes. One whole checkout of the source HEAD with an
+    ordinary clone's folder mode under the same umask; the other ``exists``."""
+    from ouroboros import project_sources
+
+    work = _local_seed(tmp_path, monkeypatch)
+    plain = tmp_path / "plain"
+    _git("clone", "-q", _SEED_URL, str(plain))
+    dest = projects / "seed"
+    both_cloned = threading.Barrier(2, timeout=60)
+
+    def run(argv, **kwargs):
+        proc = subprocess.run(argv, **kwargs)
+        both_cloned.wait()  # neither publishes before both checkouts are whole
+        return proc
+
+    monkeypatch.setattr(project_sources, "subprocess",
+                        types.SimpleNamespace(run=run, TimeoutExpired=subprocess.TimeoutExpired))
+    results = {}
+    threads = [threading.Thread(target=lambda label=label: results.__setitem__(
+        label, project_sources.clone_project_repo(_SEED_URL, "seed"))) for label in "ab"]
+    try:
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=120)
+            assert not thread.is_alive()
+    finally:
+        both_cloned.abort()
+        for thread in threads:
+            if thread.ident is not None:
+                thread.join()
+    assert sorted(code for _, code, _ in results.values()) == ["", "exists"], results
+    assert [path for path, code, _ in results.values() if not code] == [str(dest)]
+    _assert_whole_real_checkout(dest, work)
+    assert stat.S_IMODE(dest.stat().st_mode) == stat.S_IMODE(plain.stat().st_mode)
+    assert os.listdir(projects) == ["seed"]
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="a macOS access-control list")
+def test_a_published_clone_keeps_the_projects_roots_inherited_access_list_like_a_plain_clone(tmp_path, monkeypatch,
+                                                                                               projects):
+    """An access entry the projects root passes only to its direct children reaches a published clone exactly as
+    it reaches an ordinary ``git clone`` made there: the checkout is that direct child, never a nested folder."""
+    from ouroboros.project_sources import clone_project_repo
+
+    work = _local_seed(tmp_path, monkeypatch)
+    entry = "everyone deny writeextattr,directory_inherit,limit_inherit"
+    if subprocess.run(["/bin/chmod", "+a", entry, str(projects)], capture_output=True).returncode:
+        pytest.skip("this volume keeps no access-control list")
+
+    def access(path):
+        return subprocess.run(["/bin/ls", "-led", str(path)], check=True, capture_output=True,
+                              text=True).stdout.splitlines()[1:]
+
+    plain = projects / "plain"
+    _git("clone", "-q", _SEED_URL, str(plain))
+    assert access(plain) == [" 0: group:everyone inherited deny writeextattr"]
+    path, code, _ = clone_project_repo(_SEED_URL, "seed")
+    assert (path, code) == (str(projects / "seed"), "")
+    assert access(projects / "seed") == access(plain)
+    assert stat.S_IMODE((projects / "seed").stat().st_mode) == stat.S_IMODE(plain.stat().st_mode)
+    _assert_whole_real_checkout(projects / "seed", work)
+    assert sorted(os.listdir(projects)) == ["plain", "seed"]
 
 
 # --- registry: provenance + delete ------------------------------------------------
@@ -513,7 +1484,8 @@ def test_update_project_provenance_fields_and_tombstone(tmp_path):
 
 # --- fs/dirs confinement ------------------------------------------------------------
 
-def test_api_fs_dirs_confined_to_home(tmp_path):
+@pytest.mark.parametrize("jailed", [False, True])
+def test_api_fs_dirs_starts_at_home_or_jail_and_browses_above_home(tmp_path, monkeypatch, jailed):
     import asyncio
     import json
 
@@ -523,23 +1495,55 @@ def test_api_fs_dirs_confined_to_home(tmp_path):
         def __init__(self, path=""):
             self.query_params = {"path": path} if path else {}
 
-    # Home itself works, and the honesty marker is present (not silently truncated).
-    resp = asyncio.run(api_fs_dirs(_Req()))
-    payload = json.loads(resp.body)
-    assert payload["path"] == str(pathlib.Path.home().resolve())
-    assert payload["parent"] == ""
-    assert "truncated" in payload and isinstance(payload["truncated"], bool)
-    # Outside-home is refused — and NEVER leaks existence (triad r4: the same
-    # confined 400 for an existing and a nonexistent outside path, no 404 oracle).
-    resp2 = asyncio.run(api_fs_dirs(_Req("/etc")))
-    payload2 = json.loads(resp2.body)
-    assert resp2.status_code == 400 and "confined" in payload2["error"]
-    resp3 = asyncio.run(api_fs_dirs(_Req("/definitely-not-a-real-dir-xyz")))
-    payload3 = json.loads(resp3.body)
-    assert resp3.status_code == 400 and "confined" in payload3["error"]
-    # Inside-home nonexistent still gets an honest 404.
-    resp4 = asyncio.run(api_fs_dirs(_Req(str(pathlib.Path.home() / "no-such-dir-xyz-404"))))
-    assert resp4.status_code == 404
+    # Windows temp directories may themselves be under the user's home.
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(pathlib.Path, "home", classmethod(lambda cls: home))
+    jail = tmp_path / "jail"
+    jail.mkdir()
+    monkeypatch.delenv("OUROBOROS_USER_FILES_ROOT", raising=False)
+    if jailed:
+        monkeypatch.setenv("OUROBOROS_USER_FILES_ROOT", str(jail))
+    start = (jail if jailed else home).resolve()
+    target = start / "project"
+    target.mkdir()
+
+    def browse(path=""):
+        response = asyncio.run(api_fs_dirs(_Req(path)))
+        return response.status_code, json.loads(response.body)
+
+    status, payload = browse()
+    assert status == 200 and payload["path"] == str(start)
+    assert payload["selectable"] is jailed
+    assert payload["parent"] == ("" if jailed else str(tmp_path.resolve()))
+    assert payload["dirs"] == [{"name": "project", "path": str(target), "is_git": False}]
+    assert payload["truncated"] is False
+    assert browse(str(target))[1]["selectable"] is True
+    assert browse(str(start / "not-created"))[0] == 404
+    if jailed:
+        # Existing and missing paths outside the jail get the same answer.
+        outside = browse(str(tmp_path))
+        assert outside[0] == 400 and "confined" in outside[1]["error"]
+        assert browse(str(tmp_path / "not-created")) == outside
+        link = jail / "outside-link"
+        try:
+            link.symlink_to(home, target_is_directory=True)
+        except OSError:
+            return  # Windows may require Developer Mode or elevation.
+        assert browse(str(link)) == outside
+        assert browse()[1]["dirs"] == payload["dirs"]
+    else:
+        assert browse(payload["parent"])[1]["selectable"] is True
+        root = str(tmp_path.anchor)
+        status, at_root = browse(root)
+        assert status == 200 and at_root["selectable"] is False
+        if os.name == "nt":
+            assert at_root["parent"] == "/"
+            status, drives = browse(at_root["parent"])
+            assert status == 200 and drives["path"] == "" and drives["selectable"] is False
+            assert root.casefold() in {entry["path"].casefold() for entry in drives["dirs"]}
+        else:
+            assert at_root["parent"] == ""
 
 
 @pytest.mark.parametrize("init_git", [False, True])
@@ -580,6 +1584,244 @@ def test_api_projects_create_attach_git_is_optional(tmp_path, init_git):
     assert resolve_room_workspace(
         drive_root=data, system_repo_dir=tmp_path / "repo", project_id="plain",
     ) == (str(plain.resolve()), "")
+
+
+@pytest.fixture
+def project_picker_request(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    data, repo = tmp_path / "data", tmp_path / "system"
+    data.mkdir()
+    repo.mkdir()
+    monkeypatch.delenv("OUROBOROS_USER_FILES_ROOT", raising=False)
+
+    class Request:
+        app = SimpleNamespace(state=SimpleNamespace(drive_root=data, repo_dir=repo))
+        path_params = {"project_id": "picker"}
+
+        def __init__(self, method, body=None, path=""):
+            self.method = method
+            self.body = body
+            self.query_params = {"path": path}
+
+        async def json(self):
+            return self.body
+
+    return Request, data
+
+
+@pytest.mark.parametrize("surface", ["create", "choose"])
+@pytest.mark.parametrize("case", ["unchanged", "replaced", "api_alias", "changed_in_workspace_validation"])
+def test_project_save_keeps_the_picker_address(tmp_path, monkeypatch, project_picker_request, surface, case):
+    import asyncio
+    import json
+
+    from ouroboros import project_sources, workspace_admission
+    from ouroboros.gateway.projects import api_fs_dirs, api_project_folder, api_projects_create
+    from ouroboros.projects_registry import create_project, get_project
+
+    Request, data = project_picker_request
+    picked, other = tmp_path / "picked", tmp_path / "other"
+    picked.mkdir()
+    other.mkdir()
+    reply = asyncio.run(api_fs_dirs(Request("GET", path=str(picked))))
+    assert reply.status_code == 200
+    listing = json.loads(reply.body)
+    assert listing["selectable"] and listing["path"] == str(picked.resolve())
+    body = {"path": listing["path"]}
+    if case != "api_alias":
+        body["from_picker"] = True
+    if surface == "choose":
+        create_project(data, "picker")
+        before = get_project(data, "picker")
+        current = asyncio.run(api_project_folder(Request("GET")))
+        assert current.status_code == 200
+        body.update(action="choose", expected=json.loads(current.body)["folder"]["expected"])
+        endpoint = api_project_folder
+    else:
+        before = None
+        body["id"] = "picker"
+        endpoint = api_projects_create
+
+    if case in {"replaced", "api_alias"}:
+        picked.rmdir()
+        try:
+            picked.symlink_to(other, target_is_directory=True)
+        except OSError as exc:
+            pytest.skip(f"directory links unavailable: {exc}")
+    if case == "replaced":
+        if surface == "create":
+            body["init_git"] = True
+
+        def stopped_before_git(*args, **kwargs):
+            pytest.fail("stale picker path reached Git")
+
+        monkeypatch.setattr(project_sources, "attach_snapshot_init", stopped_before_git)
+        monkeypatch.setattr(workspace_admission, "validate_project_workspace", stopped_before_git)
+    elif case == "changed_in_workspace_validation":
+        monkeypatch.setattr(workspace_admission, "validate_project_workspace", lambda *a, **kw: other.resolve())
+
+    reply = asyncio.run(endpoint(Request("POST", body)))
+    payload = json.loads(reply.body)
+    saved = get_project(data, "picker")
+    if case in {"unchanged", "api_alias"}:
+        assert reply.status_code == 200 and saved["working_dir"] == str(picked.resolve())
+    else:
+        assert reply.status_code == 400 and "select it again" in payload["error"]
+        if surface == "choose":
+            assert payload["reason_code"] == "invalid_folder"
+        assert saved == before
+
+
+@pytest.mark.parametrize("init_git", [False, True])
+def test_project_create_reports_unsettled_workspace_before_registration(
+    tmp_path, monkeypatch, project_picker_request, init_git,
+):
+    import asyncio
+    import json
+
+    from ouroboros import project_sources, workspace_admission
+    from ouroboros.gateway.projects import api_projects_create
+    from ouroboros.projects_registry import get_project
+    from ouroboros.work_domain import WorkDomainUnsettled
+
+    Request, data = project_picker_request
+    picked = tmp_path / "picked"
+    picked.mkdir()
+
+    def unsettled(*args, **kwargs):
+        raise WorkDomainUnsettled("Git check has not confirmed exit")
+
+    snapshots = []
+
+    def take_snapshot(path, *, warnings):
+        snapshots.append(path)
+        return "", []
+
+    monkeypatch.setattr(project_sources, "attach_snapshot_init", take_snapshot)
+    monkeypatch.setattr(workspace_admission, "validate_project_workspace", unsettled)
+    reply = asyncio.run(api_projects_create(Request("POST", {
+        "id": "picker", "path": str(picked.resolve()), "init_git": init_git,
+    })))
+    payload = json.loads(reply.body)
+    error = payload["error"]
+    assert reply.status_code == 503 and "has not confirmed exit" in error
+    assert payload["error_code"] == "project_folder_unsettled"
+    lead = "A local Git snapshot may already exist. Check the folder before trying again. "
+    assert error == (lead if init_git else "") + "Project folder could not be checked: Git check has not confirmed exit"
+    assert snapshots == ([picked.resolve()] if init_git else [])
+    assert get_project(data, "picker") is None
+
+
+def test_project_create_reports_unsettled_git_snapshot_before_registration(tmp_path, monkeypatch, project_picker_request):
+    import asyncio
+    import json
+
+    from ouroboros import work_domain, workspace_admission
+    from ouroboros.gateway.projects import api_projects_create
+    from ouroboros.projects_registry import get_project
+
+    Request, data = project_picker_request
+    picked = tmp_path / "picked"
+    picked.mkdir()
+    commands = []
+
+    def run_git(argv, **kwargs):
+        commands.append(argv)
+        assert kwargs["cwd"] == str(picked.resolve())
+        if "commit" in argv:
+            raise work_domain.WorkDomainUnsettled("Git commit has not confirmed exit")
+        if "--git-dir=." in argv:
+            return subprocess.CompletedProcess(argv, 128, b"", b"fatal: not a git repository: '.'\n")
+        if "--show-toplevel" in argv:
+            return subprocess.CompletedProcess(argv, 128, b"", b"fatal: not a git repository (or any parent): .git\n")
+        return subprocess.CompletedProcess(argv, 0, b"", b"")
+
+    def unexpected_check(*args, **kwargs):
+        pytest.fail("unsettled snapshot reached final validation")
+
+    monkeypatch.setattr(work_domain, "run", run_git)
+    monkeypatch.setattr(workspace_admission, "validate_project_workspace", unexpected_check)
+    reply = asyncio.run(api_projects_create(Request("POST", {
+        "id": "picker", "path": str(picked.resolve()), "init_git": True,
+    })))
+    assert [i for i, command in enumerate(commands) if "commit" in command] == [len(commands) - 1]
+    payload = json.loads(reply.body)
+    error = payload["error"]
+    assert reply.status_code == 503 and "Git commit has not confirmed exit" in error
+    assert payload["error_code"] == "project_folder_unsettled"
+    assert error.startswith("A local Git snapshot may already exist. Check the folder before trying again. ")
+    assert get_project(data, "picker") is None
+
+
+@pytest.mark.parametrize("phase", ["read", "before_clear", "before_choose", "after_choose"])
+def test_project_folder_reports_unsettled_check_at_its_write_boundary(
+    tmp_path, monkeypatch, project_picker_request, phase,
+):
+    import asyncio
+    import json
+
+    from ouroboros import workspace_admission
+    from ouroboros.gateway.projects import api_project_folder
+    from ouroboros.projects_registry import create_project, get_project
+    from ouroboros.work_domain import WorkDomainUnsettled
+
+    Request, data = project_picker_request
+    picked = tmp_path / "picked"
+    picked.mkdir()
+    path = str(picked.resolve())
+    already_bound = phase in {"read", "before_clear"}
+    create_project(data, "picker", working_dir=path if already_bound else "")
+    current = asyncio.run(api_project_folder(Request("GET")))
+    assert current.status_code == 200
+    expected = json.loads(current.body)["folder"]["expected"]
+    before = get_project(data, "picker")
+    checks = 0
+
+    def check(folder, **kwargs):
+        nonlocal checks
+        assert pathlib.Path(folder) == picked.resolve()
+        checks += 1
+        if phase == "after_choose" and checks == 1:
+            return picked.resolve()
+        raise WorkDomainUnsettled("Git check has not confirmed exit")
+
+    monkeypatch.setattr(workspace_admission, "validate_project_workspace", check)
+    body = {"action": "clear" if phase == "before_clear" else "choose", "expected": expected, "path": path}
+    reply = asyncio.run(api_project_folder(Request("GET" if phase == "read" else "POST", body)))
+    payload = json.loads(reply.body)
+    if phase == "after_choose":
+        assert checks == 2
+        assert reply.status_code == 200 and payload["folder"] is None
+        assert "Git check has not confirmed exit" in payload["folder_error"]
+        assert payload["receipt"]["new"]["working_dir"] == get_project(data, "picker")["working_dir"] == path
+    else:
+        assert checks == 1
+        assert reply.status_code == 503
+        assert payload == {
+            "error": "Project folder could not be checked: Git check has not confirmed exit",
+            "error_code": "project_folder_unsettled",
+        }
+        assert get_project(data, "picker") == before
+
+
+def test_project_create_counts_exclusions_in_the_capped_snapshot_receipt(tmp_path, monkeypatch, project_picker_request):
+    import asyncio
+    import json
+
+    from ouroboros import project_sources
+    from ouroboros.gateway.projects import api_projects_create
+
+    Request, _ = project_picker_request
+    picked = tmp_path / "picked"
+    picked.mkdir()
+    skipped = [f"fixture-{i}" for i in range(51)]
+    monkeypatch.setattr(project_sources, "attach_snapshot_init", lambda *a, **kw: ("", skipped))
+    reply = asyncio.run(api_projects_create(Request("POST", {"id": "picker", "path": str(picked.resolve()), "init_git": True})))
+    payload = json.loads(reply.body)
+    assert reply.status_code == 200
+    assert payload["init_git_skipped"] == skipped[:50]
+    assert (payload["init_git_skipped_total"], payload["init_git_skipped_truncated"]) == (51, True)
 
 
 @pytest.mark.parametrize("init_git", [False, True])

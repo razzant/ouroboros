@@ -19,7 +19,7 @@ import os
 import re
 import subprocess
 from pathlib import Path
-from typing import List, NamedTuple, Optional, Tuple
+from typing import Dict, List, NamedTuple, Optional, Tuple
 
 _MAX_MAJOR = 2
 _MAX_MINOR = 5
@@ -88,8 +88,8 @@ _WEB_LOCK_VERSION_RE = re.compile(
     re.MULTILINE,
 )
 _UV_LOCK_ROOT_RE = re.compile(
-    r'^(\[\[package\]\]\nname = "ouroboros"\nversion = ")([^"]+)'
-    r'("\nsource = \{ editable = "\." \})',
+    r'^(\[\[package\]\]\r?\nname = "ouroboros"\r?\nversion = ")([^"]+)'
+    r'("\r?\nsource = \{ editable = "\." \})',
     re.MULTILINE,
 )
 
@@ -1084,10 +1084,12 @@ def _resolve_marker_windows_installer(root: Path, published_version: str) -> boo
 
 def sync_release_metadata(
     repo_dir: str, *, write: bool = True, published_version: str = "", windows_installer: Optional[bool] = None,
+    texts: Optional[Dict[str, str]] = None, version: str = "",
 ) -> List[str]:
     """Sync VERSION into generated and author-facing release carriers.
 
     ``write=False`` changes nothing and names the carriers this sync would rewrite now.
+    Disk rewrites keep the carrier's line endings, as does the in-memory projection.
     A development marker leaves the direct-download links alone unless the caller names
     the published release they must carry (``published_version``); a release derives them
     from VERSION and ignores it. When ``windows_installer`` is omitted, a marker resolves
@@ -1095,12 +1097,16 @@ def sync_release_metadata(
     (raising ``ValueError`` before writing if ambiguous), and a numbered release resolves
     it through ``resolve_release_windows_installer`` (local tag ``v{VERSION}``, else the
     tree's Windows build scripts, else ``True``).
+
+    ``texts`` (carrier path -> text) projects exactly those texts and no file: each is replaced in place by what this
+    sync would write for it, nothing is read or written on disk for any carrier, and the paths changed are returned.
+    ``version`` stands for VERSION's text (a staged VERSION, say), else the working file is read.
     """
     root = Path(repo_dir)
     version_file = root / "VERSION"
-    if not version_file.exists():
+    if not version and not version_file.exists():
         return []
-    version = version_file.read_text(encoding="utf-8").strip()
+    version = (version or version_file.read_text(encoding="utf-8")).strip()
     if not _VERSION_RE.match(version):
         return []
 
@@ -1120,14 +1126,19 @@ def sync_release_metadata(
     changed: List[str] = []
 
     def rewrite(rel: str, transform) -> None:
+        if texts is not None:
+            if rel in texts and (new_text := transform(texts[rel])) != texts[rel]:
+                texts[rel] = new_text
+                changed.append(rel)
+            return
         path = root / rel
         if not path.exists():
             return
-        text = path.read_text(encoding="utf-8")
+        text = path.read_bytes().decode("utf-8")
         new_text = transform(text)
         if new_text != text:
             if write:
-                path.write_text(new_text, encoding="utf-8")
+                path.write_bytes(new_text.encode("utf-8"))
             changed.append(rel)
 
     def sync_uv_lock(text: str) -> str:

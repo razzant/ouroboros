@@ -15,11 +15,17 @@ Grading:
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 import subprocess
 import sys
 
 HERE = pathlib.Path(__file__).resolve().parent
+if __package__ in {None, ""}:  # also invoked directly and imported by the fixture generator
+    sys.path.insert(0, str(HERE.parents[2]))
+
+from ouroboros.provider_models import ROUTE_CREDENTIAL_SETTING_KEYS  # noqa: E402
+
 EXPECTED_DIR = HERE / "fixtures" / "expected"
 FILES = [
     "core.py",
@@ -38,6 +44,13 @@ def _normalize(text: str) -> str:
     return "\n".join(lines).rstrip("\n") + "\n"
 
 
+def _check_environment() -> dict[str, str]:
+    """Candidate code does not need the launcher's flat or named provider credentials."""
+    # GigaChat also accepts an SDK-only credential (not a saved provider setting).
+    credentials = ROUTE_CREDENTIAL_SETTING_KEYS | {"GIGACHAT_ACCESS_TOKEN"}
+    return {key: value for key, value in os.environ.items() if key.upper() not in credentials}
+
+
 def grade_generic(
     candidate_dir: pathlib.Path,
     expected_dir: pathlib.Path,
@@ -52,8 +65,6 @@ def grade_generic(
     with ``check_pythonpath`` the candidate dir is prepended to PYTHONPATH,
     otherwise the check runs with cwd=candidate_dir.
     """
-    import os
-
     result: dict = {"candidate": str(candidate_dir), "files": {}, "extra_files": []}
     ok_files = 0
     for name in files:
@@ -84,7 +95,7 @@ def grade_generic(
 
     behavior: dict = {"ok": True}
     if check_argv:
-        env = dict(os.environ)
+        env = _check_environment()
         if check_pythonpath:
             env["PYTHONPATH"] = str(candidate_dir)
         try:
@@ -190,6 +201,7 @@ def grade(candidate_dir: pathlib.Path) -> dict:
         proc = subprocess.run(
             [sys.executable, "main.py"],
             cwd=candidate_dir,
+            env=_check_environment(),
             capture_output=True,
             text=True,
             timeout=30,

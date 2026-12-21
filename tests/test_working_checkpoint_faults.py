@@ -15,6 +15,46 @@ from tests.test_loop_transport_wait import _loop_kwargs
 from tests.test_working_checkpoint import _registry
 
 
+def test_sqlite_busy_for_the_only_copy_keeps_the_exact_rolling_source(tmp_path, monkeypatch):
+    import contextlib
+    import hashlib
+    import sqlite3
+
+    from ouroboros import evidence_packs, store, task_source_store
+    from ouroboros.artifacts import read_actor_source_bytes
+    from tests.test_working_checkpoint_shared import _state_fixture
+
+    task_id = "pause-task"
+    _ctx, limit = _state_fixture(tmp_path, rounds=1)
+    write_task_result(tmp_path, task_id, "running")
+    assert wc.save_round(limit, "post_batch")
+    rolling = wc.checkpoint_path(tmp_path, task_id, 1)
+    digest = hashlib.sha256(rolling.read_bytes()).hexdigest()
+    container = task_source_store.call_container_path(tmp_path, task_id)
+    original, _ = wc.read_working(tmp_path, task_id, 1)
+    with contextlib.closing(sqlite3.connect(container, timeout=0)) as blocker, store.acquisition_budget(0):
+        assert blocker.execute("PRAGMA journal_mode=DELETE").fetchone() == ("delete",)
+        blocker.execute("BEGIN EXCLUSIVE")
+        with pytest.raises(evidence_packs.EvidenceUnavailable) as raised:
+            wc.read_working(tmp_path, task_id, 1)
+        assert raised.value.reason == "busy" and store.busy(raised.value.__cause__, exact=True)
+        task = {"id": task_id}
+        assert wc.attach_recovery(tmp_path, task, source_task_id=task_id, from_attempt=1, cause="restart",
+                                  retain_unavailable=True)
+        pending = task["_working_recovery"]
+        assert pending["pending_rolling_sha256"] == digest and "source_ref" not in pending
+    frozen = wc.prepare_recovery(tmp_path, task_id, from_attempt=1, cause="restart", expected_sha256=digest)
+    assert read_actor_source_bytes(tmp_path, task_id, frozen["source_ref"]) == original
+
+    def unrelated_error(*_args, **_kwargs):
+        raise sqlite3.OperationalError("no such table: locked")
+
+    monkeypatch.setattr(evidence_packs, "blob_bytes", unrelated_error)
+    monkeypatch.setattr("ouroboros.observability.container_parts", lambda _r, _t, ds: ({}, len(ds)))
+    with pytest.raises(sqlite3.OperationalError, match="no such table"):
+        wc.read_working(tmp_path, task_id, 1, retain_unavailable=True)
+
+
 @pytest.mark.parametrize("fault", ["compaction", "checkpoint_write"])
 def test_loop_failure_never_acknowledges_mail_missing_from_saved_state(tmp_path, monkeypatch, fault):
     from ouroboros import loop, utils

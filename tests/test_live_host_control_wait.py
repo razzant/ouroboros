@@ -97,3 +97,83 @@ def test_cancelled_control_probe_joins_its_thread(host_world, monkeypatch):
                 await pending
         assert exited.is_set()
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("after", ["ready", "owner_stop", "budget_exhausted"])
+def test_usage_read_contention_rechecks_controls_and_money_before_an_effect(host_world, monkeypatch, after):
+    from ouroboros import live_usage, usage_accounting, usage_store
+    from tests._store_journal_shared import exclusive_hold
+
+    host, root = host_world.host, host_world.env.drive_root
+    owner = host.ctx.model_wait_context
+    control, read = owner.control_reason, live_usage.check_live_budget
+    probes, effects = [], []
+    with usage_store.read(root):  # materialize the ledger before holding it
+        pass
+
+    def check(*, strict_current):
+        if probes and after == "owner_stop":
+            return "owner_stop"
+        return control(strict_current=strict_current)
+
+    def budget(**kwargs):
+        probes.append(len(effects))
+        if len(probes) == 1:
+            writer = exclusive_hold(root / usage_store.STORE_REL)
+            try:
+                return read(**kwargs)
+            finally:
+                writer.rollback()
+                writer.close()
+        if after == "budget_exhausted":
+            raise usage_accounting.BudgetExceeded("fixture limit reached while waiting")
+        return read(**kwargs)
+
+    async def tool(port, arguments):
+        effects.append("ran")
+        return "Language changed."
+
+    monkeypatch.setattr(owner, "control_reason", check)
+    monkeypatch.setattr(live_usage, "check_live_budget", budget)
+    host.call_tools["set_test_language"] = replace(host.call_tools["set_test_language"], handler=tool)
+    batch = host.tool_batch([{"id": "after-writer", "type": "function",
+                              "function": {"name": "set_test_language", "arguments": "{}"}}])
+    if after == "ready":
+        asyncio.run(batch)
+        assert len(probes) >= 2 and effects == ["ran"]
+    else:
+        with pytest.raises(RealtimeSetupError, match=after):
+            asyncio.run(batch)
+        assert not effects
+    assert not any(probes)
+
+
+@pytest.mark.parametrize("reason,rollback,retry", [
+    ("contention", True, True), ("permission", True, False), ("kernel_refused", True, False),
+    ("unknown", True, False), ("contention", False, False), ("contention", None, False),
+])
+def test_usage_read_retries_only_classified_contention_with_proven_rollback(host_world, monkeypatch, reason, rollback, retry):
+    import errno
+
+    from ouroboros import live_usage, usage_accounting
+
+    # The Windows name tier can classify a probe during unlink as contention with EACCES. A denied
+    # directory or refused kernel lock can report the same errno without that classification.
+    error = usage_accounting.UsageLockUnavailable("unavailable ledger", reason=reason, error_number=errno.EACCES)
+    if rollback is not None:
+        error.rollback_confirmed = rollback
+    attempts = []
+
+    def unavailable(**kwargs):
+        attempts.append(True)
+        if len(attempts) == 1:
+            raise error
+
+    monkeypatch.setattr(live_usage, "check_live_budget", unavailable)
+    if retry:
+        asyncio.run(host_world.host.check())
+        assert len(attempts) == 2
+    else:
+        with pytest.raises(usage_accounting.UsageLockUnavailable) as seen:
+            asyncio.run(host_world.host.check())
+        assert seen.value is error and len(attempts) == 1

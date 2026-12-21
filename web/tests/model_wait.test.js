@@ -1,10 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { activeModelWaits, createModelWaitController, isModelWaitReference, MAIN_KEEPS_TIER, MODEL_WAIT_REASONS, mergeModelWaits, modelWaitAction, modelWaitReasonLabel, modelWaitRoleLabel, unsavedPersistenceNotice } from '../modules/model_wait.js';
+import { activeModelWaits, createModelWaitController, isModelWaitReference, MAIN_KEEPS_TIER, MODEL_WAIT_REASONS, mergeModelWaits, modelWaitAction, modelWaitReasonLabel, modelWaitRoleLabel, pendingRequest, unsavedPersistenceNotice } from '../modules/model_wait.js';
 import { desiredLiveCardPhase } from '../modules/task_phase_chip.js';
 import { emptyWorkState, roomStatusView } from '../modules/work_status.js';
 import { installDom, restoreDom } from './chat_dom_fixture.js';
+import { setup as setupSettingsDom } from './dashboard_dom_fixture.js';
 import { room } from './work_fixture.js';
+import { applyPayload, currentPayload, pendingMisses } from '../modules/i18n.js';
 
 const row = (patch = {}) => ({ wait_id: 'wait-light', revision: 1, task_attempt: 1,
     role: 'light', model: 'claudexor::source-a=same-model', source: 'source-a',
@@ -162,6 +164,7 @@ test('the controller tells its card whether an admitted wait needs the owner, fr
     const root = document.createElement('div');
     const timelineEl = document.createElement('div');
     root.append(timelineEl);
+    (document.getElementById('content') || document.body).appendChild(root);
     const record = { root, timelineEl, phaseEl: document.createElement('span'), finished: false };
     const controller = createModelWaitController({ getRecord: () => record });
     t.after(() => controller.destroy());
@@ -172,11 +175,116 @@ test('the controller tells its card whether an admitted wait needs the owner, fr
     controller.observe('task', { model_waits: { 'wait-light': row() } });
     assert.deepEqual(tone(), [true, false, 'neutral']);
     assert.deepEqual(frame(), ['0', 'neutral']);
+    // The exact row Main's pill lands on (main_waiting.js): this card's keyed view, focusable without a tab stop.
+    assert.equal(controller.shownAt('task', 'wait-light'), root.querySelector('.model-wait-row'));
+    assert.equal(controller.shownAt('task', 'wait-light').tabIndex, -1);
+    assert.equal(controller.shownAt('task', 'other-wait'), null);
     controller.observe('task', { model_waits: { 'wait-light': row({ revision: 2, auto_continue: false, requires_owner_action: true }) } });
     assert.deepEqual(tone(), [true, true, 'owner']);
     assert.deepEqual(frame(), ['1', 'warn']);
     controller.observe('task', { model_waits: { 'wait-light': row({ revision: 3, state: 'resolved' }) } });
     assert.deepEqual(tone(), [false, false, 'live']);
+    assert.equal(controller.shownAt('task', 'wait-light'), null, 'a resolved wait has no row left to host');
+});
+
+test('localized wait decision words repaint without touching the picker, focus, controls or I/O', async () => {
+    const env = installDom(undefined, { windowEvents: true }), prior = currentPayload();
+    const root = document.createElement('div'), timelineEl = document.createElement('div');
+    root.append(timelineEl); env.mount.append(root);
+    let reads = 0, sends = 0;
+    const controller = createModelWaitController({ getRecord: () => ({ root, timelineEl, finished: false }),
+        store: { snapshot: {}, accountsKnown: true, subscribe: () => () => {} },
+        read: async () => { reads++; return { _meta: { connections: [] }, items: [], model_sources: [] }; },
+        send: async () => { sends++; throw new Error('raw transport'); } });
+    const note = 'Request accepted; waiting for the task to apply it.';
+    try {
+        const ru = { language: 'ru', entries: { [note]: { text: 'Запрос принят.' },
+            '{model} · {access}': { text: '{access}: {model}' }, 'Account: {id}': { text: 'Профиль {id}' } } };
+        applyPayload(ru);
+        controller.observe('task', { model_waits: { 'wait-light': row() } });
+        const view = controller.shownAt('task', 'wait-light');
+        const get = (name) => view.querySelector(`[data-wait-${name}]`);
+        assert.equal(get('model').textContent, 'Профиль personal: same-model');
+        get('change').click(); await settlePost();
+        const editor = view.querySelector('[data-model-role-model]');
+        assert.ok(editor);
+        editor.value = 'MY literal draft'; editor.focus();
+        get('persist').checked = true;
+        let checkedWrites = 0;
+        let checked = get('auto').checked;
+        Object.defineProperty(get('auto'), 'checked', { get: () => checked, set: value => { checkedWrites++; checked = value; } });
+        const readsBefore = reads;
+        applyPayload({ language: 'en' });
+        assert.equal(get('model').textContent, 'same-model · Account: personal');
+        assert.equal(get('picker').hidden, false);
+        assert.equal(view.querySelector('[data-model-role-model]'), editor);
+        assert.equal(document.activeElement, editor);
+        assert.equal(editor.value, 'MY literal draft');
+        assert.equal(get('persist').checked, true);
+        assert.equal(checkedWrites, 0, 'the language paint never re-applies the checkbox state');
+        assert.deepEqual([reads, sends], [readsBefore, 0]);
+        controller.forget('task');
+        controller.observe('task', { model_waits: { 'wait-light': row({ pending_action: { request_id: 'accepted', revision: 1, action: 'retry' } }) } });
+        const accepted = root.querySelector('[data-wait-notice]');
+        assert.equal(accepted.textContent, note);
+        applyPayload(ru);
+        assert.equal(root.querySelector('[data-wait-notice]'), accepted);
+        assert.equal(accepted.textContent, 'Запрос принят.');
+        assert.ok(!pendingMisses().some(key => key.includes('model_wait.') || key === 'Retry request'));
+    } finally { controller.destroy(); restoreDom(env.prior); applyPayload(prior); }
+});
+
+test('a code-only memory still resolves the review-portal wait words d8347fa8 keyed', async () => {
+    const env = installDom(undefined, { windowEvents: true }), prior = currentPayload();
+    const root = document.createElement('div'), timelineEl = document.createElement('div');
+    root.dataset.portal = '1'; root.append(timelineEl); env.mount.append(root);
+    const controller = createModelWaitController({ chatId: 1, getRecord: () => ({ root, timelineEl, finished: false }),
+        store: { snapshot: {}, accountsKnown: true, subscribe: () => () => {} },
+        read: async () => ({ _meta: { connections: [] }, items: [], model_sources: [] }),
+        send: async () => { throw new Error('raw transport'); } });
+    const pending = 'Request accepted. Check its outcome in the project.';
+    try {
+        applyPayload({ language: 'ru', entries: { 'code:model_wait.review_pending_project':
+            { text: 'Запрос принят. Проверьте результат в проекте.', source: pending, provenance: 'generated' } } });
+        controller.observe('task', { model_waits: { 'wait-light': row({ model_wait_owner_id: 'rev-1',
+            review_operation: { owner_id: 'rev-1', retry_key: 'rk', slot_id: 's1' },
+            pending_action: { request_id: 'accepted', revision: 1, action: 'retry' } }) } });
+        const notice = controller.shownAt('task', 'wait-light')?.querySelector('[data-wait-notice]');
+        assert.ok(notice, 'the review-portal wait mounts its view');
+        assert.equal(notice.textContent, 'Запрос принят. Проверьте результат в проекте.');
+        assert.ok(!pendingMisses().includes(pending), 'a resolved code is not a miss');
+    } finally { controller.destroy(); restoreDom(env.prior); applyPayload(prior); }
+});
+
+test('a spent Kimi Code window reads as a membership limit with a manual retry; other refusals keep their words', (t) => {
+    const env = installDom();
+    t.after(() => restoreDom(env.prior));
+    const root = document.createElement('div');
+    const timelineEl = document.createElement('div');
+    root.append(timelineEl);
+    (document.getElementById('content') || document.body).appendChild(root);
+    const controller = createModelWaitController({ getRecord: () => ({ root, timelineEl, finished: false }) });
+    t.after(() => controller.destroy());
+    const said = (name) => root.querySelector(`[data-wait-${name}]`).textContent;
+    // The direct route's row as the host publishes it (ouroboros/model_wait.py `wait`).
+    const member = { model: 'openai-compatible@member::k3.1-pro', connection: 'openai-compatible@member', connection_profile: 'kimi-code',
+        source: '', reason: 'quota', reset_at: '', auto_continue: false, availability_observation: 'unavailable', requires_owner_action: true };
+    let revision = 0;
+    const show = (extra = {}) => controller.observe('task', { model_waits: { 'wait-light': row({ ...member, ...extra, revision: ++revision }) } });
+    show({ refusal_code: 'subscription_window_exhausted' });
+    assert.deepEqual([said('reason'), said('model'), said('reset')], ['Membership usage limit reached', 'k3.1-pro · Kimi Code membership key',
+        'Reset time not reported; check it in Kimi Code Console. Try again after the reset, choose another model, or stop.']);
+    assert.deepEqual([root.querySelector('[data-wait-reason]').dataset.tone, root.querySelector('[data-wait-auto]').parentElement.hidden,
+        root.querySelector('[data-wait-login]').hidden, root.querySelector('[data-wait-change]').hidden], ['warn', true, true, false]);
+    show({ refusal_code: 'subscription_window_exhausted', managed: true });
+    assert.equal(said('reset'), 'Reset time not reported; check it in Kimi Code Console. Try again after the reset, or stop. '
+        + 'Your organization sets this model; only its administrator changes it.');
+    // A 429 without the host's window fact (a credit limit) and another provider's row stay as they were.
+    for (const extra of [{}, { connection_profile: undefined, refusal_code: 'subscription_window_exhausted' }]) {
+        show(extra);
+        assert.deepEqual([said('reason'), said('model')], ['Waiting for provider access', 'k3.1-pro · Configured API access']);
+        assert.match(said('reset'), /^Automatic access checks are unavailable\./);
+    }
 });
 
 test('a requested Settings save that did not land is told only once its wait resolved', () => {
@@ -191,6 +299,18 @@ test('a requested Settings save that did not land is told only once its wait res
     assert.equal(unsavedPersistenceNotice(row(), { request_id: 'mine', saved: false }), '', 'a waiting row says it inline');
     assert.equal(unsavedPersistenceNotice({ ...resolved, applied_request_id: undefined }, { request_id: 'mine', saved: null }),
         'Reviewer · one: model wait ended; whether it was saved in Settings is unconfirmed.', 'missing receipt proves no application outcome');
+    assert.equal(unsavedPersistenceNotice(resolved, { request_id: 'mine' }),
+        'Reviewer · one: model change applied; no Settings save confirmation was received.');
+    for (const saved of [false, null, undefined]) {
+        const confirmed = { ...resolved, saved_request_id: 'mine' };
+        assert.equal(unsavedPersistenceNotice(confirmed, { request_id: 'mine', saved }), '', 'canonical receipt wins over the POST');
+        assert.notEqual(unsavedPersistenceNotice(confirmed, { request_id: 'another', saved }), '', 'a different request is not evidence');
+    }
+    const { wait_id: id } = resolved;
+    const laterSave = { ...resolved, saved_request_id: 'mine' };
+    const merged = mergeModelWaits({ [id]: resolved }, { [id]: laterSave });
+    assert.deepEqual(merged[id], laterSave);
+    assert.deepEqual(mergeModelWaits(merged, { [id]: resolved }), merged);
     assert.equal(unsavedPersistenceNotice(resolved, null), '', 'no Settings save was requested');
 });
 
@@ -200,6 +320,7 @@ test('a wait of a work on its own model says so and offers no save in Settings, 
     const root = document.createElement('div');
     const timelineEl = document.createElement('div');
     root.append(timelineEl);
+    (document.getElementById('content') || document.body).appendChild(root);
     const controller = createModelWaitController({ getRecord: () => ({ root, timelineEl, finished: false }) });
     t.after(() => controller.destroy());
     assert.equal(modelWaitRoleLabel('lead'), 'This work\'s model');
@@ -325,12 +446,12 @@ test('the card words a wait and offers sign-in from the access its refusal prove
 
 test('the picker tells its role editor the tier the waiting call pays, and no other setting', async () => {
     const { pickerDocument } = await import('../modules/model_wait.js');
-    const settings = { OPENROUTER_API_KEY: 'k', OUROBOROS_PROCESSING_PREFERENCE: 'fast', OUROBOROS_MODEL: 'anthropic/claude-opus-5.5' };
-    const tier = (patch) => pickerDocument(settings, row(patch)).OUROBOROS_PROCESSING_PREFERENCE;
+    const settings = { OPENROUTER_API_KEY: 'k', OUROBOROS_MODEL: 'anthropic/claude-opus-5.5' };
+    const tier = (patch) => pickerDocument(settings, row(patch)).OUROBOROS_MODEL_PROCESSING_PREFERENCES.main;
     assert.equal(tier({ processing_preference: 'economy' }), 'economy', 'a Fast or Economy call: the editor names no catalog price');
-    assert.equal(tier({ processing_preference: 'standard' }), 'standard', 'the call pays Standard although the default is Fast');
+    assert.equal(tier({ processing_preference: 'standard' }), 'standard', 'the call pays Standard');
     assert.equal(tier({ processing_preference: '' }), '', 'the route default, as captured');
-    assert.equal(tier({}), 'fast', 'a row from before the field takes the default tier');
+    assert.equal(tier({}), '', 'a row without a captured tier takes route default');
     const loaded = pickerDocument(settings, row({ processing_preference: 'standard' }));
     assert.equal(loaded.OPENROUTER_API_KEY, 'k');
     assert.equal(loaded.model, row().model);
@@ -344,6 +465,7 @@ test('Sign in again opens the provider page that holds the sign-in card; Setting
     const root = document.createElement('div');
     const timelineEl = document.createElement('div');
     root.append(timelineEl);
+    (document.getElementById('content') || document.body).appendChild(root);
     const opened = [];
     const logins = [];
     const controller = createModelWaitController({ getRecord: () => ({ root, timelineEl, finished: false }),
@@ -364,12 +486,96 @@ test('Sign in again opens the provider page that holds the sign-in card; Setting
     assert.equal(logins.length, 1);
 });
 
+test('Sign in on a named engine opens its Settings page without a local login; this computer keeps its sign-in card', async (t) => {
+    const env = installDom();
+    t.after(() => restoreDom(env.prior));
+    const root = document.createElement('div');
+    const timelineEl = document.createElement('div');
+    root.append(timelineEl);
+    (document.getElementById('content') || document.body).appendChild(root);
+    const opened = [];
+    const logins = [];
+    const controller = createModelWaitController({ getRecord: () => ({ root, timelineEl, finished: false }),
+        openSettings: async (path) => { opened.push(path); return true; },
+        login: async (harness, profile) => { logins.push([harness, profile]); } });
+    t.after(() => controller.destroy());
+    const show = (model, revision, extra = {}) => controller.observe('task', { model_waits: { 'wait-light':
+        row({ reason: 'auth', model, revision, worker_slot_held: false, ...extra }) } });
+    const signIn = () => root.querySelector('[data-wait-login]');
+    const settle = () => new Promise((done) => setTimeout(done, 0));
+    show('claudexor@build-box::codex=gpt-6', 1);
+    signIn().click();
+    await settle();
+    assert.deepEqual([opened, logins], [['engines/build-box'], []]);
+    assert.match(signIn().textContent, /Remote/);
+    assert.match(root.querySelector('[data-wait-reset]').textContent, /remote computer/);
+    // The separate Settings button keeps its own way to the accounts and keys.
+    root.querySelector('[data-wait-settings]').click();
+    assert.equal(opened.at(-1), 'accounts');
+    show('claudexor@second::codex=gpt-6', 2, { credential_harness: '', credential_profile_id: '' });
+    signIn().click();
+    await settle();
+    assert.deepEqual([opened.at(-1), logins], ['engines/second', []]);
+    const beforeAccounts = opened.length;
+    show('claudexor@second::codex=gpt-6', 3, { reason: 'auth_quota', access_reason: 'auth_quota',
+        credential_harness: '', credential_profile_id: '' });
+    assert.equal(signIn().hidden, true);
+    root.querySelector('[data-wait-settings]').click();
+    await settle();
+    assert.deepEqual([opened.slice(beforeAccounts), logins], [['engines/second'], []]);
+    show('claudexor@default::codex=gpt-6', 4);
+    assert.equal(signIn().textContent, 'Sign in again');
+    assert.doesNotMatch(root.querySelector('[data-wait-reset]').textContent, /remote computer/);
+    signIn().click();
+    await settle();
+    assert.deepEqual([opened.at(-1), logins], ['accounts/codex', [['codex', 'personal']]]);
+    show('claudexor@default::codex=gpt-6', 5, { reason: 'auth_quota', access_reason: 'auth_quota' });
+    root.querySelector('[data-wait-settings]').click();
+    assert.equal(opened.at(-1), 'accounts');
+});
+
+test('the sign-in card matches the page that opened, whatever the row became while it opened', async (t) => {
+    const env = installDom();
+    t.after(() => restoreDom(env.prior));
+    const root = document.createElement('div');
+    const timelineEl = document.createElement('div');
+    root.append(timelineEl);
+    (document.getElementById('content') || document.body).appendChild(root);
+    const opened = [];
+    const logins = [];
+    let release = null;
+    let answer = true;
+    const controller = createModelWaitController({ getRecord: () => ({ root, timelineEl, finished: false }),
+        openSettings: (path) => { opened.push(path); return new Promise((done) => { release = () => done(answer); }); },
+        login: async (harness, profile) => { logins.push([harness, profile]); } });
+    t.after(() => controller.destroy());
+    const show = (revision, harness, profile) => controller.observe('task', { model_waits: { 'wait-light':
+        row({ reason: 'auth', revision, credential_harness: harness, credential_profile_id: profile, worker_slot_held: false }) } });
+    const settle = () => new Promise((done) => setTimeout(done, 0));
+    show(1, 'codex', 'personal');
+    root.querySelector('[data-wait-login]').click();
+    // The worker names another harness for the same wait while the page opens.
+    show(2, 'claude', 'work');
+    release();
+    await settle();
+    assert.deepEqual([opened, logins], [['accounts/codex'], [['codex', 'personal']]],
+        'the card is the one the opened page holds, not an account on a page nobody opened');
+    // A page that did not open starts no sign-in.
+    show(3, 'claude', 'work');
+    answer = false;
+    root.querySelector('[data-wait-login]').click();
+    release();
+    await settle();
+    assert.deepEqual([opened, logins], [['accounts/codex', 'accounts/claude'], [['codex', 'personal']]]);
+});
+
 test('saving a new Main model from its wait card says once, before Apply, that Main\'s current tier stays on it, whatever another tab set', async (t) => {
     const env = installDom();
     t.after(() => restoreDom(env.prior));
     const root = document.createElement('div');
     const timelineEl = document.createElement('div');
     root.append(timelineEl);
+    (document.getElementById('content') || document.body).appendChild(root);
     // The card read Main at Standard; another tab may set Ultrafast before Apply: the sentence holds either way.
     const answers = { '/api/settings': { OUROBOROS_MODEL_PROCESSING_PREFERENCES: {}, _meta: { connections: [] } },
         '/api/model-catalog': { items: [], errors: [], model_sources: [] } };
@@ -390,4 +596,810 @@ test('saving a new Main model from its wait card says once, before Apply, that M
     // Another role saved in Settings takes nothing of Main's tier.
     main(3, 'light');
     assert.doesNotMatch(scope(), /tier/);
+});
+
+test('the wait picker retries a Settings document flagged unreadable rather than mounting from defaults', async (t) => {
+    // The model editor queries within its nested groups and rows; use the Settings DOM fixture that keeps that markup.
+    const { document } = setupSettingsDom(t);
+    const root = document.createElement('div'), timelineEl = document.createElement('div');
+    root.append(timelineEl);
+    document.body.append(root);
+    let reads = 0;
+    const store = { snapshot: {}, accountsKnown: true, subscribe: () => () => {} };
+    const controller = createModelWaitController({ getRecord: () => ({ root, timelineEl, finished: false }), store,
+        read: async (url, init, options) => {
+            if (url !== '/api/settings') return { items: [], errors: [], model_sources: [] };
+            assert.equal(init.cache, 'no-store');
+            assert.equal(init.signal.aborted, false);
+            assert.equal(options.requireBody, true);
+            if (++reads === 1) return { _meta: { unreadable: true } };
+            return { OPENAI_API_KEY: 'fixture', _meta: { connections: [] } };
+        } });
+    t.after(() => controller.destroy());
+    const waiting = row({ model: 'openai::wait-model', source: '', credential_harness: '', credential_profile_id: '' });
+    controller.observe('task', { model_waits: { [waiting.wait_id]: waiting } });
+    const notice = () => root.querySelector('[data-wait-notice]').textContent;
+    const model = () => root.querySelector('[data-wait-picker]').querySelector('[data-model-role-model]');
+    const apply = root.querySelector('[data-wait-apply]');
+    const open = async () => {
+        await root.querySelector('[data-wait-change]').fire('click');
+        await new Promise(setImmediate);
+    };
+    await open();
+    assert.deepEqual([reads, apply.disabled, notice()], [1, true, 'Settings could not be read.']);
+    assert.equal(model(), null);
+    await open();
+    assert.deepEqual([reads, apply.disabled, notice()], [2, false, '']);
+    assert.ok(model(), 'a fresh readable document mounts the model editor');
+    assert.equal(model().getAttribute('value'), 'wait-model');
+    assert.equal(document.activeElement, model(), 'the mounted editor takes focus');
+});
+
+test('live wait -> terminal refusal -> retry live wait transitions cleanly and deep-links key path', (t) => {
+    const env = installDom();
+    t.after(() => restoreDom(env.prior));
+    const root = document.createElement('div');
+    const timelineEl = document.createElement('div');
+    root.append(timelineEl);
+    (document.getElementById('content') || document.body).appendChild(root);
+    const opened = [];
+    const record = { root, timelineEl, finished: false };
+    const controller = createModelWaitController({
+        getRecord: () => record,
+        openSettings: (path) => { opened.push(path); },
+    });
+    t.after(() => controller.destroy());
+
+    // 1. Live wait on attempt 1 deep-links row.connection when Settings is clicked.
+    controller.observe('task', {
+        model_waits: { 'wait-1': row({ wait_id: 'wait-1', task_attempt: 1, connection: 'openrouter@or-anth' }) },
+    });
+    root.querySelector('[data-wait-settings]').click();
+    assert.equal(opened.at(-1), 'accounts/key/openrouter/or-anth');
+
+    // The row's own provider fact survives deletion from Settings.
+    controller.observe('task', {
+        model_waits: { 'wait-1': row({ wait_id: 'wait-1', task_attempt: 1, revision: 2,
+            model: 'openai-compatible@member::k3.1-pro', connection: 'openai-compatible@member',
+            connection_profile: 'kimi-code', reason: 'connection_unavailable', availability_observation: 'unavailable' }) },
+    });
+    assert.match(root.querySelector('[data-wait-reset]').textContent, /This membership key is turned off or removed/);
+
+    // 2. Task terminates on attempt 1 with connection_refusal -> mounts dedicated terminal host with Open Accounts and keys.
+    record.finished = true;
+    controller.observe('task', {
+        type: 'task_done',
+        task_attempt: 1,
+        status: 'failed',
+        reason_code: 'provider_unavailable',
+        completion_notice: {
+            connection_refusal: {
+                connection_id: 'openrouter@or-anth',
+                connection_display: 'OpenRouter · Claude credits',
+                status_code: 404,
+                words: 'No endpoints available',
+                org_fixed: false,
+            },
+        },
+    });
+    const refusalHost = root.querySelector('[data-terminal-connection-refusal="1"]');
+    assert.ok(refusalHost, 'terminal refusal host must replace live wait host');
+    refusalHost.querySelector('[data-terminal-refusal-settings]').click();
+    assert.equal(opened.at(-1), 'accounts/key/openrouter/or-anth');
+
+    // 3. Retry (attempt 2) enters a fresh live wait cleanly without throwing on missing [data-wait-rows].
+    record.finished = false;
+    controller.observe('task', {
+        model_waits: { 'wait-2': row({ wait_id: 'wait-2', task_attempt: 2, revision: 1 }) },
+    });
+    assert.equal(root.querySelector('[data-terminal-connection-refusal="1"]'), null);
+    assert.ok(root.querySelector('[data-wait-rows] [data-wait-id="wait-2"]'));
+});
+
+test('a card that did not send an accepted request repeats it exactly; one that saw it accepted waits for its task', async (t) => {
+    const env = installDom();
+    t.after(() => restoreDom(env.prior));
+    const root = document.createElement('div');
+    const timelineEl = document.createElement('div');
+    root.append(timelineEl);
+    (document.getElementById('content') || document.body).appendChild(root);
+    // The host keeps the claim and checks its own saved recipient; the card sends neither a recipient nor a new id.
+    const accepted = { request_id: 'accepted', revision: 1, action: 'switch', model: 'openai::owner-model',
+        credential_profile_id: '', use_local: false, persist_role: true, recipient: { engine: 'judged by the host' } };
+    const owed = row({ pending_action: accepted });
+    const sent = [];
+    const controller = createModelWaitController({ getRecord: () => ({ root, timelineEl, finished: false }),
+        send: async (body) => {
+            sent.push(body);
+            if (sent.length === 1) throw Object.assign(new Error('Reply unconfirmed'), { body: { wait: {} } });
+            return { ok: true, duplicate: true, saved: true, wait: owed };
+        } });
+    t.after(() => controller.destroy());
+    controller.observe('task', { model_waits: { [owed.wait_id]: owed } });  // a reload: this card sent nothing
+    const engaged = () => controller.engagedAt('task', owed.wait_id);
+    assert.equal(engaged(), false, 'a claim from elsewhere alone does not keep an editor on a portal');
+    const repeat = root.querySelector('[data-wait-repeat]');
+    assert.deepEqual([repeat.hidden, repeat.disabled, root.querySelector('[data-wait-retry]').disabled], [false, false, true]);
+    assert.equal(root.querySelector('[data-wait-auto]').disabled, true);
+    assert.equal(root.querySelector('[data-wait-change]').disabled, true);
+    assert.equal(root.querySelector('[data-wait-settings]').disabled, false);
+    root.querySelector('[data-wait-retry]').click();  // no second decision while one is owed
+    repeat.click();
+    assert.equal(engaged(), true, 'a replay in flight keeps the same editor even without a draft or focus');
+    for (let i = 0; i < 4; i += 1) await new Promise((done) => setTimeout(done, 0));
+    const exact = { ...accepted, decision_id: `model_wait:task:${owed.wait_id}` };
+    delete exact.recipient;
+    assert.deepEqual(sent, [exact]);
+    assert.deepEqual(pendingRequest('task', owed), exact);
+    assert.equal(repeat.hidden, false, 'an empty refusal row is not evidence that the request was withdrawn');
+    repeat.click();
+    for (let i = 0; i < 4; i += 1) await new Promise((done) => setTimeout(done, 0));
+    assert.deepEqual(sent, [exact, exact]);
+    assert.equal(repeat.hidden, true, 'this card has now seen the request accepted');
+    assert.equal(engaged(), true, 'the replay receipt keeps this editor until the accepted request is applied');
+    assert.match(root.querySelector('[data-wait-notice]').textContent, /^Settings saved\. Request accepted;/);
+});
+
+test('a failed auto-continue POST is retired by its canonical row in either HTTP and WS order', async (t) => {
+    const env = installDom();
+    t.after(() => restoreDom(env.prior));
+    for (const wsFirst of [false, true]) {
+        const root = document.createElement('div');
+        const timelineEl = document.createElement('div');
+        root.append(timelineEl);
+        env.mount.append(root);
+        let reject, body;
+        const controller = createModelWaitController({ getRecord: () => ({ root, timelineEl, finished: false }),
+            send: (sent) => { body = sent; return new Promise((_, refuse) => { reject = refuse; }); } });
+        t.after(() => controller.destroy());
+        const show = (patch) => controller.observe('task', { type: 'task_model_wait', ...row(patch) });
+        show();
+        const get = (part) => root.querySelector(`[data-wait-${part}]`);
+        get('auto').checked = false;
+        get('auto').listeners.get('change')[0]({ target: get('auto') });
+        assert.equal(body.action, 'auto_continue');
+        const failure = { revision: 1, pending_action: { request_id: body.request_id, revision: 1,
+            action: body.action, auto_continue: body.auto_continue } };
+        const applied = { revision: 2, applied_request_id: body.request_id, auto_continue: body.auto_continue };
+        if (wsFirst) {
+            show(applied);
+            assert.equal(get('notice').textContent, '', 'an application can settle the view before the POST replies');
+            assert.equal(get('retry').disabled, false);
+        }
+        reject(Object.assign(new Error('mailbox_write_failed'), { body: {
+            reason_code: 'mailbox_write_failed', saved: false, applied: false, wait: row(failure),
+        } }));
+        await new Promise((done) => setTimeout(done, 0));
+        if (!wsFirst) {
+            assert.equal(get('repeat').hidden, false);
+            assert.match(get('notice').textContent, /waiting for the task to apply it.*Delivery.*not be confirmed/);
+            assert.doesNotMatch(get('notice').textContent, /Settings/, 'auto-continue never asks for a Settings save');
+            show(applied);
+        }
+        show(failure); // a delayed same-request snapshot cannot bring the failure back
+        assert.equal(get('notice').textContent, '');
+        assert.equal(get('auto').checked, body.auto_continue);
+        assert.equal(get('retry').disabled, false);
+        assert.equal(get('repeat').hidden, true);
+        show({ ...applied, pending_action: { request_id: 'new-choice', revision: 2, action: 'retry' } });
+        assert.match(get('notice').textContent, /^Request accepted/);
+        assert.equal(get('repeat').hidden, false, 'only the genuinely current request can be repeated');
+        assert.equal(get('retry').disabled, true);
+    }
+});
+
+const settlePost = () => new Promise(setImmediate);
+
+function savingWait(t, patch = {}, confirm) {
+    const root = document.createElement('div');
+    const timelineEl = document.createElement('div');
+    root.append(timelineEl);
+    document.body.append(root);
+    const record = { root, timelineEl, finished: false };
+    const request = { request_id: 'this-save', revision: 1, action: 'switch', model: 'openai::replacement',
+        credential_profile_id: '', use_local: false, persist_role: true };
+    const waiting = row({ pending_action: request, ...patch });
+    const sent = [], notices = [];
+    let resolve, reject;
+    const controller = createModelWaitController({ getRecord: () => record,
+        send: (body) => { sent.push(body); return new Promise((yes, no) => { resolve = yes; reject = no; }); },
+        notify: (...args) => notices.push(args), ...(confirm ? { confirm } : {}),
+    });
+    t.after(() => controller.destroy());
+    const show = (next) => controller.observe('task', { type: 'task_model_wait', ...next });
+    show(waiting);
+    const get = (part) => root.querySelector(`[data-wait-${part}]`);
+    get('repeat').click();
+    assert.deepEqual(sent, [{ ...request, decision_id: 'model_wait:task:wait-light' }]);
+    return { controller, record, request, waiting, get, show, sent, notices,
+        resolve: (value) => resolve(value), reject: (error) => reject(error) };
+}
+
+function installWaitDom(t) {
+    const env = installDom();
+    t.after(() => restoreDom(env.prior));
+}
+
+async function losingPersistentSwitch(t, { role = 'light', persistWinner = true, winnerRevision = 1, confirm } = {}) {
+    const root = document.createElement('div');
+    const timelineEl = document.createElement('div');
+    root.append(timelineEl);
+    document.body.append(root);
+    const notices = [], sent = [], replies = [];
+    const controller = createModelWaitController({ getRecord: () => ({ root, timelineEl, finished: false }),
+        store: { snapshot: {}, accountsKnown: true, subscribe: () => () => {} },
+        read: async () => ({ OPENAI_API_KEY: 'fixture', _meta: { connections: [] }, items: [], model_sources: [] }),
+        send: (body) => { sent.push(body); return new Promise((resolve, reject) => replies.push({ resolve, reject })); },
+        notify: (...args) => notices.push(args), ...(confirm ? { confirm } : {}) });
+    t.after(() => controller.destroy());
+    const scope = role === 'reviewer:main' ? { model_wait_owner_id: 'review-owner',
+        review_operation: { owner_id: 'review-owner', retry_key: 'wave', slot_id: 'main' } } : {};
+    const show = (patch) => controller.observe('task', { type: 'task_model_wait', ...row({ role, ...scope, ...patch }) });
+    const get = (part) => root.querySelector(`[data-wait-${part}]`);
+    show({ model: 'openai::loser', source: '', credential_profile_id: '' });
+    get('change').click();
+    await settlePost();
+    get('persist').checked = true;
+    get('apply').click();
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].persist_role, true);
+    const winner = { request_id: 'winner', revision: winnerRevision, action: 'switch', model: 'openai::winner',
+        credential_profile_id: '', use_local: false, persist_role: persistWinner };
+    const acceptance = row({ role, ...scope, revision: winnerRevision, pending_action: winner,
+        ...(persistWinner ? { saved_request_id: winner.request_id } : {}) });
+    const conflict = (saved) => replies.at(-1).reject(Object.assign(new Error('model_wait_action_pending'), { status: 409, body: {
+        reason_code: 'model_wait_action_pending', saved, applied: false, wait: acceptance,
+    } }));
+    return { controller, notices, sent, get, show, winner, acceptance, conflict, replies,
+        resolve: (value) => replies.at(-1).resolve(value), reject: (error) => replies.at(-1).reject(error) };
+}
+
+function assertEarlierSave(notice) {
+    assert.match(notice, /your choice was not accepted/i);
+    assert.match(notice, /earlier accepted request: settings saved/i);
+    assert.match(notice, /waiting for the task to apply/i);
+}
+
+test('a losing persistent switch adopts the winning save without a false toast when it applies', async (t) => {
+    installWaitDom(t);
+    const { notices, sent, get, show, winner, conflict } = await losingPersistentSwitch(t);
+    show({ pending_action: winner, saved_request_id: winner.request_id });
+    assert.match(get('notice').textContent, /^Sending your choice… Earlier accepted request: Settings saved\./);
+    conflict(false);
+    await settlePost();
+    const notice = get('notice').textContent;
+    show({ revision: 2, state: 'resolved', applied_request_id: winner.request_id, saved_request_id: winner.request_id });
+    assert.deepEqual(notices, [], 'the winner applies on its own; the losing save is not a terminal Settings warning');
+    assertEarlierSave(notice);
+    assert.equal(sent.length, 1);
+});
+
+for (const stateFirst of [false, true]) {
+    test(`a cross-revision 409 separates the losing choice and retries only its winner (${stateFirst ? 'snapshot' : '409'} first)`, async (t) => {
+        installWaitDom(t);
+        const { notices, sent, get, show, winner, acceptance, conflict, resolve } =
+            await losingPersistentSwitch(t, { winnerRevision: 2 });
+        const note = () => get('notice').textContent;
+        const [own] = sent;
+        assert.equal(own.revision, 1);
+        if (stateFirst) {
+            show(acceptance);
+            assert.doesNotMatch(note(), /Your choice was not accepted/);
+        }
+        conflict(false);
+        await settlePost();
+        assert.match(note(), /^Your choice was not accepted\. Earlier accepted request: Settings saved\./);
+        if (!stateFirst) show(acceptance);
+        // A refresh can advance the row while retaining this exact pending command.
+        show({ ...acceptance, revision: 3 });
+        assertEarlierSave(note());
+        assert.match(note(), /Retry resends the earlier request/);
+        get('repeat').click();
+        assert.deepEqual(sent, [own, { ...winner, decision_id: 'model_wait:task:wait-light' }]);
+        assertEarlierSave(note());
+        assert.match(note(), /Retrying the earlier request/);
+
+        show({ revision: 4, state: 'resolved', applied_request_id: winner.request_id, saved_request_id: winner.request_id });
+        resolve({ ok: true, duplicate: true, saved: true, wait: acceptance });
+        await settlePost();
+        assert.equal(get('notice'), null, 'the late replay does not reopen the wait');
+        assert.deepEqual(notices, []);
+        assert.equal(sent.length, 2);
+    });
+}
+
+test('a late cross-revision 409 cannot attach the losing choice to a new claim after the winner retires', async (t) => {
+    installWaitDom(t);
+    const { sent, get, show, winner, conflict } = await losingPersistentSwitch(t, { winnerRevision: 2, persistWinner: false });
+    const fresh = row({ revision: 3, pending_action: { ...winner, request_id: 'fresh-choice', revision: 3 } });
+    // The new claim arrived after the winner was retired, before its old 409 reached this tab.
+    show(fresh);
+    conflict(false);
+    await settlePost();
+    assert.equal(get('notice').textContent, 'Request accepted; waiting for the task to apply it.');
+    assert.equal(sent.length, 1, 'a stale response never sends a retry');
+    const repeat = get('repeat');
+    assert.deepEqual([repeat.hidden, repeat.disabled], [false, false]);
+    repeat.click();
+    assert.deepEqual(sent, [sent[0], { ...fresh.pending_action, decision_id: 'model_wait:task:wait-light' }]);
+});
+
+test('Retry request in a losing switch resends the earlier accepted choice, not the rejected draft', async (t) => {
+    installWaitDom(t);
+    const { sent, get, show, winner, conflict, reject, resolve } = await losingPersistentSwitch(t);
+    conflict(false);
+    await settlePost();
+    const repeat = get('repeat');
+    const note = () => get('notice').textContent;
+    const exact = { ...winner, decision_id: 'model_wait:task:wait-light' };
+    const waiting = row({ pending_action: winner, saved_request_id: winner.request_id });
+    assert.deepEqual([repeat.hidden, repeat.disabled], [false, false]);
+    assertEarlierSave(note());
+    assert.match(note(), /retry resends the earlier request/i);
+    repeat.click();
+    assert.notEqual(sent[0].model, winner.model);
+    assert.notEqual(sent[0].request_id, winner.request_id);
+    assert.deepEqual(sent.slice(1), [exact]);
+    assertEarlierSave(note());
+    assert.match(note(), /retrying the earlier request/i);
+
+    reject(Object.assign(new Error('Mailbox write failed'), { status: 503, body: {
+        reason_code: 'mailbox_write_failed', saved: true, applied: false, wait: waiting,
+    } }));
+    await settlePost();
+    assertEarlierSave(note());
+    assert.match(note(), /delivery .* could not be confirmed/i);
+    assert.match(note(), /retry resends the earlier request/i);
+    assert.deepEqual([repeat.hidden, repeat.disabled], [false, false]);
+    repeat.click();
+    assert.deepEqual(sent.slice(1), [exact, exact]);
+    assertEarlierSave(note());
+    assert.doesNotMatch(note(), /delivery .* could not be confirmed/i);
+    resolve({ ok: true, duplicate: true, saved: true, wait: waiting });
+    await settlePost();
+    assertEarlierSave(note());
+    assert.doesNotMatch(note(), /retry|could not be confirmed/i);
+    assert.equal(repeat.hidden, true);
+
+    show({ revision: 2, applied_request_id: winner.request_id, saved_request_id: winner.request_id });
+    assert.equal(note(), '');
+    show({ revision: 2, pending_action: { request_id: 'next-choice', revision: 2, action: 'retry' } });
+    assert.match(note(), /^Request accepted/);
+    assert.equal(sent.length, 3, 'neither a pending duplicate nor an applied request sends again on its own');
+});
+
+for (const stateFirst of [true, false]) {
+    test(`a competing save identifies the exact retry without claiming a refusal (${stateFirst ? 'state' : 'lost reply'} first)`, async (t) => {
+        installWaitDom(t);
+        const { controller, notices, sent, get, winner, reject, resolve } = await losingPersistentSwitch(t);
+        const waiting = row({ pending_action: winner, saved_request_id: winner.request_id });
+        const state = () => controller.observe('task', { model_waits: { [waiting.wait_id]: waiting } });
+        const repeat = get('repeat');
+        const note = () => get('notice').textContent;
+        if (stateFirst) {
+            state();
+            assert.match(note(), /^Sending your choice… Earlier accepted request: Settings saved\./);
+            assert.match(note(), /Retry resends the earlier request\./);
+            assert.doesNotMatch(note(), /not accepted|were not saved/);
+            assert.deepEqual([repeat.hidden, repeat.disabled], [false, true]);
+        }
+        reject(new Error('HTTP reply lost'));
+        await settlePost();
+        if (!stateFirst) state();
+        assert.match(note(), /^Your choice is unconfirmed\. Earlier accepted request: Settings saved\./);
+        assert.match(note(), /Retry resends the earlier request\./);
+        assert.deepEqual([repeat.hidden, repeat.disabled], [false, false]);
+        assert.equal(sent.length, 1, 'learning the other claim never sends a request');
+        const [own] = sent;
+        assert.notEqual(own.request_id, winner.request_id);
+        repeat.click();
+        assert.deepEqual(sent, [own, { ...winner, decision_id: 'model_wait:task:wait-light' }]);
+        assert.match(note(), /^Your choice is unconfirmed\. Earlier accepted request: Settings saved\./);
+        assert.match(note(), /Retrying the earlier request…/);
+        resolve({ ok: true, duplicate: true, saved: true, wait: waiting });
+        await settlePost();
+        assert.match(note(), /^Your choice is unconfirmed\. Earlier accepted request: Settings saved\./);
+        assert.doesNotMatch(note(), /Retry|not accepted|were not saved/);
+        assert.equal(repeat.hidden, true);
+        assert.deepEqual(notices, []);
+    });
+}
+
+test('a later claim after retirement is independent of the old press, including after its lost reply', async (t) => {
+    installWaitDom(t);
+    const { sent, get, show, winner, reject } = await losingPersistentSwitch(t);
+    show({ pending_action: winner, saved_request_id: winner.request_id });
+    assert.match(get('notice').textContent, /Earlier accepted request/);
+    // The tab can next see the fresh claim without ever seeing a row with no pending action.
+    show({ revision: 2, pending_action: { request_id: 'fresh-choice', revision: 2, action: 'retry' } });
+    assert.equal(get('notice').textContent, 'Request accepted; waiting for the task to apply it.');
+    reject(new Error('HTTP reply lost'));
+    await settlePost();
+    assert.equal(get('notice').textContent, 'Request accepted; waiting for the task to apply it.');
+    assert.deepEqual([get('repeat').hidden, get('repeat').disabled], [false, false]);
+    assert.equal(sent.length, 1);
+});
+
+for (const [role, persistWinner, stateFirst] of [
+    ['main', false, true], ['main', true, false], ['reviewer:main', false, false], ['reviewer:main', true, true],
+]) {
+    test(`${role}: exact replay of a ${persistWinner ? 'saved' : 'temporary'} rival keeps the choice's ending (${stateFirst ? 'state' : 'reply'} first)`, async (t) => {
+        installWaitDom(t);
+        for (const [evidence, words] of [
+            ['lost reply', 'no Settings save confirmation was received.'],
+            ['unconfirmed', 'whether it was saved in Settings is unconfirmed.'], ['lost claim', null],
+        ]) {
+            for (const replay of [false, true]) {
+                const { controller, notices, sent, get, show, winner, acceptance, conflict, reject, resolve } =
+                    await losingPersistentSwitch(t, { role, persistWinner });
+                if (stateFirst) show(acceptance);
+                if (evidence === 'lost reply') reject(new Error('HTTP reply lost'));
+                else conflict(evidence === 'unconfirmed' ? null : false);
+                await settlePost();
+                if (!stateFirst) show(acceptance);
+                assert.match(get('notice').textContent, evidence === 'lost reply'
+                    ? /^Your choice is unconfirmed\./ : /^Your choice was not accepted\./);
+                assert.equal(get('notice').textContent.includes('Earlier accepted request: Settings saved.'), persistWinner);
+                assert.deepEqual(notices, []);
+
+                const own = sent[0];
+                if (replay) {
+                    assert.deepEqual([get('repeat').hidden, get('repeat').disabled], [false, false]);
+                    get('repeat').click();
+                    assert.deepEqual(sent, [own, pendingRequest('task', acceptance)]);
+                    assert.match(get('notice').textContent, /Retrying the earlier request/);
+                }
+                const settleReplay = () => resolve({ ok: true, duplicate: true, applied: false, saved: persistWinner, wait: acceptance });
+                if (replay && !stateFirst) {
+                    settleReplay();
+                    await settlePost();
+                    assert.equal(get('repeat').hidden, true);
+                }
+                if (role === 'reviewer:main') {
+                    controller.finish('task');
+                    assert.ok(get('repeat'), 'the exact review wait survives its author');
+                    assert.deepEqual(notices, []);
+                }
+                show({ revision: 2, state: 'resolved', applied_request_id: winner.request_id, saved_request_id: acceptance.saved_request_id });
+                const expected = words ? [[`${modelWaitRoleLabel(role)}: model wait ended; ${words}`, 'warn']] : [];
+                assert.deepEqual(notices, expected, `${evidence}; replay=${replay}, even while its POST is outstanding`);
+                if (replay && stateFirst) { settleReplay(); await settlePost(); }
+                show({ ...acceptance, revision: 3 });
+                assert.equal(get('repeat'), null, 'no late reply or snapshot reopens an ended wait');
+                assert.deepEqual(notices, expected, 'one notification for the choice');
+                assert.equal(sent.length, replay ? 2 : 1);
+            }
+        }
+    });
+}
+
+for (const stateFirst of [false, true]) {
+    test(`a rival's acceptance and replay keep the specific 400 or 403 refusal (${stateFirst ? 'state' : 'reply'} first)`, async (t) => {
+        installWaitDom(t);
+        for (const [status, reason, message, saved] of [
+            [400, 'main_binding_invalid', 'Main keeps its tier. Uncheck the option to switch only this task.', false],
+            [403, 'managed_by_deployment', 'Your organization sets this model.', null],
+        ]) {
+            const { notices, sent, get, show, winner, reject, resolve } =
+                await losingPersistentSwitch(t, { role: 'main', persistWinner: false });
+            // When Switch is locked by policy, another tab can still send Try again.
+            const action = status === 403 ? { request_id: winner.request_id, revision: 1, action: 'retry' } : winner;
+            const old = row({ role: 'main', managed: status === 403 });
+            const accepted = { ...old, pending_action: action };
+            if (stateFirst) show(accepted);
+            reject(Object.assign(new Error(message), { status, body: { reason_code: reason, saved, applied: false, wait: old } }));
+            await settlePost();
+            if (!stateFirst) show(accepted);
+            const check = () => {
+                const text = get('notice').textContent;
+                assert.ok(text.startsWith(`Your choice was not accepted. ${saved === null ? 'Its Settings save is unconfirmed. ' : ''}${message} Earlier accepted request:`), text);
+                assert.doesNotMatch(text, /Your choice is unconfirmed|Settings saved\./);
+            };
+            check();
+            get('repeat').click();
+            assert.deepEqual(sent, [sent[0], pendingRequest('task', accepted)]);
+            check();
+            resolve({ ok: true, duplicate: true, saved: false, wait: accepted });
+            await settlePost();
+            check();
+            show({ ...old, revision: 2, state: 'resolved', applied_request_id: action.request_id });
+            assert.deepEqual(notices, [[saved === false ? 'Main: model wait ended; it was not saved in Settings.'
+                : 'Main: model wait ended; whether it was saved in Settings is unconfirmed.', 'warn']]);
+        }
+    });
+}
+
+test('declining a fresh confirmation is not a competing choice and cannot warn at the end', async (t) => {
+    installWaitDom(t);
+    let decline;
+    const { get, notices, sent, show, winner, acceptance, reject, resolve } = await losingPersistentSwitch(t, {
+        role: 'main', persistWinner: false, confirm: () => new Promise((done) => { decline = () => done(false); }),
+    });
+    reject(Object.assign(new Error('Confirm the recipient.'), { status: 409, body: {
+        reason_code: 'remote_recipient_unconfirmed', recipients: { fingerprint: 'fixture' },
+    } }));
+    await settlePost();
+    show(acceptance);
+    decline();
+    await settlePost();
+    assert.equal(get('notice').textContent, 'Request accepted; waiting for the task to apply it.');
+    assert.equal(sent.length, 1, 'the cancelled preview makes no confirmed POST');
+    get('repeat').click();
+    assert.deepEqual(sent, [sent[0], pendingRequest('task', acceptance)]);
+    resolve({ ok: true, duplicate: true, saved: false, wait: acceptance });
+    await settlePost();
+    show({ revision: 2, state: 'resolved', applied_request_id: winner.request_id });
+    assert.deepEqual(notices, []);
+});
+
+test('an independent replay error cannot replace a late proof that the original choice was saved', async (t) => {
+    installWaitDom(t);
+    for (const choiceFirst of [true, false]) {
+        const { get, notices, sent, show, winner, acceptance, replies } =
+            await losingPersistentSwitch(t, { role: 'main', persistWinner: false });
+        // The worker can publish a higher revision while keeping the claim, e.g. after discovering the harness.
+        const published = { ...acceptance, revision: 2, credential_harness: 'fixture' };
+        show(published);
+        get('repeat').click();
+        assert.deepEqual(sent, [sent[0], pendingRequest('task', published)]);
+        const choice = () => replies[0].reject(Object.assign(new Error('Receipt write failed'), { status: 503, body: {
+            reason_code: 'model_wait_decision_failed', saved: true, applied: false, wait: row({ role: 'main' }),
+        } }));
+        const replay = () => replies[1].reject(Object.assign(new Error('Mailbox write failed'), { status: 503, body: {
+            reason_code: 'mailbox_write_failed', saved: false, applied: false, wait: published,
+        } }));
+        (choiceFirst ? choice : replay)();
+        await settlePost();
+        (choiceFirst ? replay : choice)();
+        await settlePost();
+        assert.match(get('notice').textContent, /^Your choice was saved in Settings\. Earlier accepted request: Waiting for the task/);
+        assert.match(get('notice').textContent, /Delivery to the task could not be confirmed/);
+        assert.doesNotMatch(get('notice').textContent, /Earlier accepted request: Settings saved/);
+        assert.deepEqual([get('repeat').hidden, get('repeat').disabled], [false, false]);
+        show({ revision: 3, state: 'resolved', applied_request_id: winner.request_id });
+        assert.deepEqual(notices, [], 'the reply confirms the choice was saved, not that it was applied');
+    }
+});
+
+for (const [first, saved] of [['conflict reply', false], ['task_done', false], ['task_done', null]]) {
+    test(`a lost reply stays distinct from a winning save (${first} first, loser saved=${saved})`, async (t) => {
+        installWaitDom(t);
+        const { controller, notices, sent, get, winner, conflict, reject } = await losingPersistentSwitch(t);
+        reject(new Error('HTTP reply lost'));
+        await settlePost();
+        assert.match(get('notice').textContent, /^No Settings save confirmation/);
+        assert.equal(get('repeat').hidden, false);
+        get('repeat').click();
+        assert.deepEqual(sent, [sent[0], sent[0]]);
+
+        const last = row({ revision: 2, state: 'resolved', applied_request_id: winner.request_id,
+            saved_request_id: winner.request_id });
+        const end = () => controller.observe('task', { type: 'task_done', status: 'completed', task_attempt: 1,
+            model_waits: { [last.wait_id]: last } });
+        if (first === 'task_done') {
+            end();
+            assert.equal(get('repeat'), null);
+            assert.deepEqual(notices, [], 'the exact retry is still returning its own evidence');
+        }
+        conflict(saved);
+        await settlePost();
+        if (first === 'conflict reply') {
+            assertEarlierSave(get('notice').textContent);
+            end();
+        }
+        assert.equal(get('repeat'), null, 'the late conflict cannot bring the wait back');
+        assert.deepEqual(notices, saved === false ? [] : [
+            ['Light: model wait ended; whether it was saved in Settings is unconfirmed.', 'warn'],
+        ]);
+        assert.equal(sent.length, 2);
+    });
+}
+
+test('an unconfirmed save offers no exact repeat unless a matching save receipt makes delivery recoverable', async (t) => {
+    const env = installDom();
+    t.after(() => restoreDom(env.prior));
+    const { waiting, request, get, show, sent, reject, resolve } = savingWait(t);
+    reject(Object.assign(new Error('Check Models in Settings, or stop the task.'), { body: {
+        reason_code: 'model_wait_settings_unconfirmed', saved: null, wait: waiting,
+    } }));
+    await settlePost();
+    assert.match(get('notice').textContent, /Settings save is unconfirmed.*Check Models in Settings/);
+    assert.equal(get('repeat').hidden, true);
+    get('repeat').click();
+    assert.equal(sent.length, 1);
+    show({ ...waiting, saved_request_id: request.request_id });
+    assert.match(get('notice').textContent, /^Settings saved\. Request accepted;/);
+    assert.doesNotMatch(get('notice').textContent, /unconfirmed|stop the task/);
+    assert.equal(get('repeat').hidden, false);
+    get('repeat').click();
+    assert.deepEqual(sent, [sent[0], sent[0]]);
+    resolve({ ok: true, duplicate: true, saved: true, wait: { ...waiting, saved_request_id: request.request_id } });
+    await settlePost();
+});
+
+for (const first of ['POST loss', 'task finish']) {
+    test(`a waiting row reports a lost Settings receipt once when ${first} arrives first`, async (t) => {
+        const env = installDom();
+        t.after(() => restoreDom(env.prior));
+        const finishFirst = first === 'task finish';
+        const { controller, waiting, get, show, sent, notices, reject } = savingWait(t, {
+            saved_request_id: 'someone-else', applied_request_id: 'someone-else',
+        });
+        if (finishFirst) {
+            controller.finish('task'); // the portal/card finish has no resolved wait snapshot
+            assert.equal(get('repeat'), null);
+            assert.deepEqual(notices, [], 'a live POST can still confirm the save');
+        }
+        reject(new Error('HTTP reply lost'));
+        await settlePost();
+        if (!finishFirst) {
+            assert.deepEqual(notices, [], 'the live card discloses the gap inline');
+            assert.match(get('notice').textContent, /No Settings save confirmation/);
+            controller.finish('task');
+        }
+        controller.finish('task');
+        show({ ...waiting, revision: 2, state: 'resolved' });
+        assert.equal(get('repeat'), null);
+        assert.deepEqual(notices, [['Light: model wait ended; no Settings save confirmation was received.', 'warn']]);
+        assert.equal(sent.length, 1, 'neither retirement nor its late receipt replays the command');
+    });
+
+    test(`a lost retry keeps accurate Settings evidence when ${first} arrives first`, async (t) => {
+        const env = installDom();
+        t.after(() => restoreDom(env.prior));
+        for (const saved of [false, true]) {
+            const { controller, waiting, get, show, sent, notices, reject } = savingWait(t);
+            reject(Object.assign(new Error('The first attempt failed.'), { body: {
+                reason_code: saved ? 'mailbox_write_failed' : 'model_wait_decision_failed', saved, wait: waiting,
+            } }));
+            await settlePost();
+            assert.match(get('notice').textContent, saved ? /^Settings saved\./ : /^Settings were not saved\./);
+            get('repeat').click();
+            const retryNotice = get('notice').textContent;
+            assert.deepEqual(sent, [sent[0], sent[0]]);
+
+            if (first === 'task finish') {
+                controller.finish('task'); // no final wait snapshot came with task_done
+                assert.deepEqual(notices, [], 'wait for the new POST to settle');
+            }
+            reject(new Error('The retry reply was lost.'));
+            await settlePost();
+            const liveNotice = get('notice')?.textContent;
+            if (first === 'POST loss') {
+                assert.deepEqual(notices, []);
+                controller.finish('task');
+            }
+            show({ ...waiting, revision: 2, state: 'resolved' });
+            show({ ...waiting, revision: 3 });
+            assert.equal(get('repeat'), null, 'late snapshots reopen no recovery control');
+            assert.deepEqual(notices, saved ? [] : [
+                ['Light: model wait ended; no Settings save confirmation was received.', 'warn'],
+            ]);
+            assert.doesNotMatch(retryNotice, /Settings were not saved/);
+            if (first === 'POST loss') assert.match(liveNotice, saved ? /^Settings saved\./ : /^No Settings save confirmation/);
+            assert.equal(sent.length, 2);
+        }
+    });
+}
+
+test('declining a retry preview keeps the previous Settings non-save proof', async (t) => {
+    const env = installDom();
+    t.after(() => restoreDom(env.prior));
+    const { controller, waiting, get, sent, notices, reject } = savingWait(t, {}, async () => false);
+    reject(Object.assign(new Error('The first save was refused.'), { body: { saved: false, wait: waiting } }));
+    await settlePost();
+    get('repeat').click();
+    reject(Object.assign(new Error('Confirm the recipient.'), { body: {
+        reason_code: 'remote_recipient_unconfirmed', recipients: { fingerprint: 'fixture' },
+    } }));
+    await settlePost();
+    assert.equal(sent.length, 2, 'the preview does not send a confirmed switch');
+    assert.match(get('notice').textContent, /^Settings were not saved\./);
+    controller.finish('task');
+    assert.deepEqual(notices, [['Light: model wait ended; it was not saved in Settings.', 'warn']]);
+});
+
+test('a terminal wait reports its own Settings and application receipts independently', async (t) => {
+    const env = installDom();
+    t.after(() => restoreDom(env.prior));
+    for (const evidence of ['canonical save', 'late save', 'applied only']) {
+        const { controller, record, request, waiting, notices, reject, resolve } = savingWait(t);
+        const receipt = evidence === 'canonical save' ? { saved_request_id: request.request_id }
+            : evidence === 'applied only' ? { applied_request_id: request.request_id } : {};
+        const lastWait = { ...waiting, revision: 2, ...receipt };
+        record.finished = true;
+        controller.observe('task', { type: 'task_done', status: 'completed', task_attempt: 1,
+            model_waits: { [waiting.wait_id]: lastWait } });
+        assert.deepEqual(notices, []);
+        if (evidence === 'late save') resolve({ ok: true, saved: true, wait: lastWait });
+        else reject(new Error('HTTP reply lost'));
+        await settlePost();
+        assert.deepEqual(notices, evidence === 'applied only'
+            ? [['Light: model change applied; no Settings save confirmation was received.', 'warn']] : []);
+    }
+});
+
+test('rehoming or disposing a waiting card never announces an ending and a discarded POST cannot revive it', async (t) => {
+    const env = installDom();
+    t.after(() => restoreDom(env.prior));
+    const { controller, record, waiting, get, show, notices, sent, reject } = savingWait(t, { task_attempt: 2 });
+    controller.observe('task', { type: 'task_done', status: 'completed', task_attempt: 1 });
+    controller.observe('task', { type: 'task_done', status: 'completed', task_attempt: 2, outcome_final: false });
+    assert.equal(controller.waiting('task'), true, 'neither an older ending nor an early result ends the current wait');
+    controller.resetViews();
+    record.root.dataset.portal = '1';
+    controller.refresh('task');
+    assert.ok(get('repeat'), 'the same card reattaches its wait on the new surface');
+    controller.forget('task'); // leaving/dropping the card, not finishing the task
+    show(row({ wait_id: 'replacement-wait', task_attempt: 3 }));
+    reject(Object.assign(new Error('Late failure'), { body: {
+        saved: false, wait: { ...waiting, revision: 2, state: 'resolved' },
+    } }));
+    await settlePost();
+    assert.deepEqual(notices, []);
+    assert.equal(sent.length, 1);
+    assert.equal(controller.waiting('task'), true);
+    assert.equal(record.root.querySelector('.model-wait-row').dataset.waitId, 'replacement-wait');
+});
+
+test('an exact live review keeps its wait after the author ends and warns only at its own resolution', async (t) => {
+    const env = installDom();
+    t.after(() => restoreDom(env.prior));
+    const { controller, waiting, show, get, sent, notices, reject } = savingWait(t, {
+        role: 'reviewer:proof', model_wait_owner_id: 'review-owner',
+        review_operation: { owner_id: 'review-owner', retry_key: 'wave', slot_id: 'proof' },
+    });
+    controller.finish('task');
+    reject(Object.assign(new Error('Unconfirmed save'), { body: { saved: null } }));
+    await settlePost();
+    assert.equal(controller.waiting('task'), true);
+    assert.equal(get('repeat').hidden, false);
+    assert.deepEqual(notices, []);
+    show({ ...waiting, revision: 2, state: 'resolved' });
+    assert.equal(get('repeat'), null);
+    assert.deepEqual(notices, [['Reviewer · proof: model wait ended; whether it was saved in Settings is unconfirmed.', 'warn']]);
+    assert.equal(sent.length, 1);
+});
+
+test('the existing Settings door deep-links only a proven local subscription pin', (t) => {
+    const env = installDom(undefined, { windowEvents: true }), prior = currentPayload();
+    t.after(() => { restoreDom(env.prior); applyPayload(prior); });
+    const root = document.createElement('div');
+    const timelineEl = document.createElement('div');
+    root.append(timelineEl);
+    (document.getElementById('content') || document.body).appendChild(root);
+    const opened = [];
+    const controller = createModelWaitController({ getRecord: () => ({ root, timelineEl, finished: false }),
+        openSettings: (path, options) => opened.push({ path, ...options }) });
+    t.after(() => controller.destroy());
+    const button = () => root.querySelector('[data-wait-settings]');
+    let revision = 0;
+    const show = (extra = {}) => controller.observe('task', { model_waits: { 'wait-light': row({ ...extra, revision: ++revision }) } });
+    show({ pinned_credential_profile_id: 'hard/pin' });
+    assert.equal(root.querySelector('[data-wait-credits]'), null);
+    const settings = button();
+    applyPayload({ language: 'ru', entries: { Settings: { text: 'Настройки' } } });
+    assert.equal(button(), settings);
+    assert.equal(settings.textContent, 'Настройки');
+    settings.click();
+    assert.equal(opened[0].path, 'accounts/codex');
+    assert.equal(opened[0].row, 'account-resources:hard%2Fpin');
+    assert.equal(opened[0].current(), true);
+    // An Auto refusal can still say which account was tried; that display name is not a pin.
+    show({ credential_profile_id: 'soft-selection' });
+    assert.equal(opened[0].current(), false);
+    button().click();
+    assert.equal(opened.at(-1).path, 'accounts/codex');
+    assert.equal(opened.at(-1).row, '');
+    for (const extra of [{ reason: 'auth', access_reason: 'auth' }, { reason: 'unavailable', access_reason: 'unavailable' },
+        { reason: 'auth_quota', access_reason: 'auth_quota' }, { credential_harness: '' }, { managed: true },
+        { availability_observation: 'unavailable' }, { model: 'claudexor@server::codex=gpt-test' }]) {
+        show({ pinned_credential_profile_id: 'hard/pin', ...extra });
+        button().click();
+        assert.equal(opened.at(-1).path, 'accounts', JSON.stringify(extra));
+        assert.equal(opened.at(-1).row, '');
+    }
+    const last = opened.at(-1);
+    controller.destroy();
+    assert.equal(last.current(), false);
 });

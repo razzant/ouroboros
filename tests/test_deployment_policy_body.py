@@ -210,14 +210,16 @@ def test_a_handoff_authorized_before_management_is_never_armed(policy, monkeypat
 @pytest.mark.parametrize("managed", [True, False])
 def test_a_pending_authority_switch_waits_untouched(policy, monkeypatch, tmp_path, managed):
     from ouroboros import store_switch
+    from tests._workspace_git import git_repository
 
     policy(managed)
+    repo = git_repository(tmp_path / "repo")
     intent = tmp_path / store_switch.INTENT_REL
     intent.parent.mkdir(parents=True, exist_ok=True)
     intent.write_text(json.dumps({"door": "update_replace", "target_sha": "f" * 40}), encoding="utf-8")
     before = intent.read_bytes()
     seam = _calls(monkeypatch, "ouroboros.store_switch.run_switch_seam", {"status": "switched"})
-    outcome = store_switch.resume_pending_switch(tmp_path, repo_dir=tmp_path)
+    outcome = store_switch.resume_pending_switch(tmp_path, repo_dir=repo)
     if managed:
         assert outcome["status"] == MANAGED and seam == [] and intent.read_bytes() == before
     else:
@@ -225,11 +227,13 @@ def test_a_pending_authority_switch_waits_untouched(policy, monkeypatch, tmp_pat
 
 
 @pytest.mark.parametrize("managed", [True, False])
-def test_a_recorded_update_is_neither_finalized_nor_rolled_back_at_boot(policy, monkeypatch, managed):
-    from supervisor import update_merge
+def test_a_recorded_update_is_neither_finalized_nor_rolled_back_at_boot(policy, monkeypatch, tmp_path, managed):
+    from supervisor import git_ops, update_merge
+    from tests._workspace_git import git_repository
 
     policy(managed)
-    monkeypatch.setattr(update_merge, "read_update_tx_strict", lambda: ("corrupt", {}))
+    monkeypatch.setattr(git_ops, "REPO_DIR", git_repository(tmp_path / "repo"))
+    monkeypatch.setattr(update_merge, "read_update_tx_strict", lambda **_: ("corrupt", {}))
     quarantined = _calls(monkeypatch, "supervisor.update_merge.quarantine_corrupt_update_tx_marker", {"quarantined": True})
     outcome = update_merge._finalize_managed_update_locked(True)
     if managed:
@@ -367,11 +371,13 @@ def test_the_launcher_restarts_the_same_program_without_syncing_its_packages(lau
 
 
 @pytest.mark.parametrize("managed", [True, False])
-def test_an_update_left_mid_merge_defers_a_restart_and_says_who_resolves_it(policy, monkeypatch, managed):
+def test_an_update_left_mid_merge_defers_a_restart_and_says_who_resolves_it(policy, monkeypatch, managed, tmp_path):
     from ouroboros import server_restart
-    from supervisor import update_merge
+    from supervisor import git_ops, update_merge
+    from tests._workspace_git import git_repository
 
     policy(managed)
+    monkeypatch.setattr(git_ops, "REPO_DIR", git_repository(tmp_path / "repo"))
     monkeypatch.setattr(update_merge, "acquire_update_lock", lambda **_kw: object())
     monkeypatch.setattr(update_merge, "release_update_lock", lambda _fh: None)
     monkeypatch.setattr(update_merge, "read_update_tx_strict", lambda: ("valid", {"phase": "assisted_resolution"}))
@@ -673,7 +679,7 @@ def test_settings_and_the_wizard_offer_only_what_the_policy_allows(tmp_path, mon
     else:
         monkeypatch.delenv(deployment_policy.POLICY_ENV, raising=False)
     deployment_policy.reset_for_tests()
-    monkeypatch.setattr("supervisor.git_ops.compute_managed_update_status", lambda fetch: {"managed": False})
+    monkeypatch.setattr("supervisor.git_ops.compute_managed_update_status", lambda fetch, **_: {"managed": False})
     monkeypatch.setattr("supervisor.update_merge.active_update_tx", lambda: None)
     try:
         bootstrap = build_setup_bootstrap({}, "web")

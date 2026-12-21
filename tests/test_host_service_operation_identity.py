@@ -24,18 +24,24 @@ def direct_budget_refusal(tmp_path, monkeypatch):
 
     agent = task_entry_agent(tmp_path, lambda _task: pytest.fail("exhausted budget entered the task body"))
     agent.env.drive_path = lambda name: tmp_path / name
-    [spare] = isolate_lane_pool(monkeypatch, tmp_path, event_q=SimpleQueue())
+    bus = SimpleQueue()
+    [spare] = isolate_lane_pool(monkeypatch, tmp_path, event_q=bus)
     monkeypatch.setattr(state, "load_state", lambda: {})
-    monkeypatch.setattr(state, "budget_remaining", lambda _state, *, strict: 0)
-    return SimpleNamespace(agent=agent, spare=spare)
+    monkeypatch.setattr("ouroboros.usage_admission.needs_paid_admission", lambda *_a, **_k: True)  # the gate's answer
+    return SimpleNamespace(agent=agent, spare=spare, bus=bus)
 
 
 def _carried_refusal(workers, world):
-    """Run the admitted turn's body in its carrier: the pre-start refusal unwinds it before any model work."""
+    """Run the admitted turn's body in its carrier: the pre-start refusal ends it before any model work, and the
+    carrier returns that end (its ``task_done``) instead of raising, so it stays alive."""
     from tests.conversation_carrier_support import carry
 
-    with pytest.raises(Exception, match="budget_exhausted"):
-        carry(workers, world.spare, world.agent)
+    carry(workers, world.spare, world.agent)
+    frames = []
+    while not world.bus.empty():
+        frames.append(world.bus.get())
+    assert [frame["reason_code"] for frame in frames
+            if isinstance(frame, dict) and frame.get("type") == "task_done"] == ["budget_exhausted"]
 
 
 def test_atomic_acceptance_before_dequeue_and_exact_source_consumption(tmp_path, monkeypatch):
@@ -691,13 +697,14 @@ def test_skill_injection_routes_the_accepted_reply_after_dequeue(tmp_path, monke
     server._process_bridge_updates(bridge, 0, ctx)
     assert len(routed) == 1
     reply = routed[0]["task_metadata"]["reply_reference"]
-    # The dispatch carrier may add a verified full source; the durable row keeps
-    # the compact canonical reference used for routing and history.
-    assert {key: value for key, value in reply.items() if key != "text"} == chat_rows(tmp_path)[-1]["reply_to"]
+    # The dispatch carrier may add a verified full source and its canonical author;
+    # the durable row keeps the compact canonical reference used for routing and history.
+    carried = ("text", "source_author")
+    assert {key: value for key, value in reply.items() if key not in carried} == chat_rows(tmp_path)[-1]["reply_to"]
     if mode in {"named", "unnamed"}:
-        assert reply["text"] == original["text"]
+        assert (reply["text"], reply["source_author"]) == (original["text"], "Ouroboros")
     else:
-        assert "text" not in reply
+        assert not any(key in reply for key in carried)
     assert reply["address"] == body["reply_to"] and reply["excerpt"] == excerpt
 
 

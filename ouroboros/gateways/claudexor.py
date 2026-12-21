@@ -36,11 +36,16 @@ import httpx
 from ouroboros.config import (
     CLAUDEXOR_MIN_VERSION,
     CLAUDEXOR_PROTOCOL_MAJOR,
+    CLAUDEXOR_TRUST_SOURCE_MIN_VERSION,
     get_claudexor_quota_refresh_timeout_sec,
 )
-from ouroboros.effort_evidence import validated_effort_resolution, validated_prompt_cache_ttl
 from ouroboros.gateways import claudexor_metadata as metadata
-from ouroboros.gateways.claudexor_identity import validated_catalog_match
+from ouroboros.gateways.claudexor_metadata import (  # noqa: F401 -- operation-catalog predicates, re-exported
+    account_catalog_supported, account_resource_capabilities, model_failure_evidence_supported,
+    operation_query_supported,
+    RUN_MESSAGE_OPERATION, run_message_supported,
+)
+from ouroboros.gateways.claudexor_identity import final_attempt_facts
 from ouroboros.gateways.claudexor_maintenance import ClaudexorMaintenanceGateway
 from ouroboros.gateways.claudexor_observation import (
     ClaudexorObservationGateway,
@@ -57,6 +62,8 @@ log = logging.getLogger(__name__)
 
 CONTROL_API_REL = ".claudexor/v3/daemon/control-api.json"
 PROTOCOL_HEADER = "X-Claudexor-Protocol-Major"
+PROFILE_REASONS_HEADER = "X-Claudexor-Profile-Reasons"  # opt-in to credential-profile verification reasons
+MODEL_OPERATION_LOOKUP_PATH = "/v2/model-operations/lookup"
 _CONNECT_TIMEOUT_SEC = 5.0
 # The client-wide read default, and the CEILING on any polling/self-bounding caller's ask
 # (`delegate_progress.poll_bound` reads it): a per-request value above it is not a bound
@@ -127,6 +134,7 @@ class ClaudexorUnavailable(RuntimeError):
     reported_cause = ""
     retry_after = ""  # The received HTTP Retry-After header, never a local backoff.
     observation_answered = False  # The engine itself answered the read (a typed 503): the transport is intact.
+    store_refusal_route: Optional[str] = None  # Host-proved route where only the store failed to match.
 
     def __init__(self, code: str, message: str, *, status_code: int = 0,
                  required_actions: tuple[str, ...] = (), observation_timeout: bool = False,
@@ -234,13 +242,16 @@ class DaemonEndpoint:
     descriptor_identity: tuple = ()
 
 
-def engine_at_least(version: str, minimum: str) -> bool:
+def engine_at_least(version: str, minimum: str, *, release: bool = False) -> bool:
     """Is the reported engine at or past ``minimum``? THE version-floor predicate.
 
     One reader, so the handshake's transport floor and a lane's own feature floor
     cannot disagree about what "old enough to refuse" means. An unparsable or absent
-    version compares as ``(0,)`` — below every floor, so it fails CLOSED.
+    version compares as ``(0,)`` — below every floor, so it fails CLOSED. ``release``:
+    only a validated ``X.Y.Z`` release passes, for a floor that changes what an answer means.
     """
+    if release and not re.fullmatch(r"\d+\.\d+\.\d+", str(version or "")):
+        return False
     pair: List[tuple] = []
     for value in (version, minimum):
         parts: List[int] = []
@@ -378,63 +389,12 @@ def _is_loopback(host: str) -> bool:
         return False
 
 
-def operation_query_supported(operations: list[dict], *, method: str, path: str,
-                              name: str, value: str) -> bool:
-    """Negotiate an exact query value from the serving operation's descriptor."""
-    return any(
-        operation.get("method") == method and operation.get("path") == path
-        and any(parameter.get("name") == name and parameter.get("location") == "query"
-                and isinstance(parameter.get("enum"), list) and value in parameter["enum"]
-                for parameter in (operation.get("parameters") or []) if isinstance(parameter, dict))
-        for operation in operations if isinstance(operation, dict)
-    )
-
-
-def account_catalog_supported(operations: list[dict], path: str) -> bool:
-    """Opt in only when this exact operation declares the accounts query view."""
-    return operation_query_supported(operations, method="GET", path=path, name="view", value="accounts")
-
-
-def account_resource_capabilities(operations: list[dict]) -> dict[str, bool]:
-    """Negotiate resource presentation and direct controls from the serving catalog."""
-    def resource_view(method):
-        return operation_query_supported(operations, method=method, path="/v2/quota",
-                                         name="view", value="resources")
-
-    ids = {row.get("id") for row in operations if isinstance(row, dict)}
-    return {"read": resource_view("GET"), "refresh": resource_view("POST"),
-            "reset": "post:account-resets" in ids,
-            "inspect_reset": "get:account-resets.id" in ids}
-
-
-def model_failure_evidence_supported(operations: list[dict]) -> bool:
-    return operation_query_supported(operations, method="POST", path="/v2/model-operations",
-                                     name="captureFailureEvidence", value="true")
-
-
 # The engine's typed live-message outcomes (``LiveMessageOutcome``): the two
 # positive boundaries plus the four typed non-deliveries. Mirrored 1:1 by
 # ``delegate_message``; the host adds only its own ``not_found`` vocabulary.
 LIVE_MESSAGE_OUTCOMES = frozenset({
     "delivered", "accepted", "rejected", "not_active", "unsupported", "delivery_unknown",
 })
-# The catalog spelling of the live-message route (Express-style template, the
-# same shape as ``/v2/runs/:id/control`` and the interaction-answer row).
-RUN_MESSAGE_OPERATION = ("POST", "/v2/runs/:id/messages")
-
-
-def run_message_supported(operations: list[dict]) -> bool:
-    """Does this engine's own route catalog list ``POST /v2/runs/:id/messages``?
-
-    Presence is negotiated structurally, like every other route here: an engine
-    older than the live-message release answers a route 404, which the verb must
-    never reach (a 404 is otherwise the daemon's "no such run").
-    """
-    method, path = RUN_MESSAGE_OPERATION
-    return any(
-        operation.get("method") == method and operation.get("path") == path
-        for operation in operations if isinstance(operation, dict)
-    )
 
 
 class ClaudexorGateway(ClaudexorUploadGateway, ClaudexorMaintenanceGateway, ClaudexorObservationGateway,
@@ -491,7 +451,8 @@ class ClaudexorGateway(ClaudexorUploadGateway, ClaudexorMaintenanceGateway, Clau
     def _request(self, method: str, path: str, *, json_body: Any = None,
                  headers: Optional[Dict[str, str]] = None,
                  timeout_sec: Optional[float] = None,
-                 content_body: Optional[bytes] = None, raw_bytes: bool = False) -> Any:
+                 content_body: Optional[bytes] = None, raw_bytes: bool = False,
+                 expect_status: Any = None) -> Any:
         # ``timeout_sec`` replaces the client's read default for THIS call only, for a
         # caller that is bounding ITSELF — today every `delegate_wait` poll, each asking
         # for what its window has left, floored at ``SHORT_POLL_TIMEOUT_SEC`` and never
@@ -526,6 +487,10 @@ class ClaudexorGateway(ClaudexorUploadGateway, ClaudexorMaintenanceGateway, Clau
             ) from exc
         if response.status_code >= 400:
             raise self._problem(response, method)
+        if expect_status is not None and response.status_code not in (  # a contract naming its statuses (#5147)
+                expect_status if isinstance(expect_status, tuple) else (expect_status,)):
+            raise ClaudexorUnavailable("unexpected_status", f"Claudexor answered {method} with HTTP "
+                                       f"{response.status_code}, not {expect_status}", status_code=response.status_code)
         if raw_bytes:
             return response.content
         if not response.content:
@@ -580,6 +545,7 @@ class ClaudexorGateway(ClaudexorUploadGateway, ClaudexorMaintenanceGateway, Clau
                 or ClaudexorUnavailable(code, message, status_code=response.status_code,
                                         required_actions=required_actions))
         error.problem = body if isinstance(body, dict) else {"code": code, "message": message}
+        error.required_actions = required_actions  # a dated quota refusal carries the same ControlProblem actions
         note_problem_provenance(response, body, error)
         error.retry_after = response.headers.get("Retry-After", "")
         if method == "GET" and response.status_code == 503 and code in DAEMON_BUSY_CODES:
@@ -680,7 +646,8 @@ class ClaudexorGateway(ClaudexorUploadGateway, ClaudexorMaintenanceGateway, Clau
                            credential_profile_id: Optional[str] = None, *,
                            requested_model: Optional[str] = None,
                            timeout_sec: Optional[float] = None,
-                           view: Optional[str] = None, include_admission: bool = False) -> Dict[str, Any]:
+                           view: Optional[str] = None, include_admission: bool = False,
+                           credit_client: str = "") -> Dict[str, Any]:
         """Preserve the exact-profile catalog envelope; an omitted pin means engine Auto."""
         path = f"/v2/model-sources/{quote(str(source), safe='')}/models"
         query = {}
@@ -692,6 +659,8 @@ class ClaudexorGateway(ClaudexorUploadGateway, ClaudexorMaintenanceGateway, Clau
             query["requestedModel"] = requested_model
         if include_admission:
             query["includeAdmission"] = "true"
+        if credit_client:
+            query["creditClient"] = credit_client
         if query:
             path += "?" + urlencode(query)
         return _model_object(self._request("GET", path, **({"timeout_sec": timeout_sec} if timeout_sec is not None else {})))
@@ -762,23 +731,37 @@ class ClaudexorGateway(ClaudexorUploadGateway, ClaudexorMaintenanceGateway, Clau
 
     def create_model_operation(self, request_ref: Dict[str, Any], *,
                                idempotency_key: str, capture_failure_evidence: bool = False,
-                               capture_effort_evidence: bool = False) -> Dict[str, Any]:
+                               capture_effort_evidence: bool = False, credit_approval: Optional[dict] = None) -> Dict[str, Any]:
         """Create or rejoin exactly one caller-identified generation; never mint a retry key."""
+        return self._post_model_operation("/v2/model-operations", request_ref, idempotency_key,
+                                          capture_failure_evidence, capture_effort_evidence, credit_approval)
+
+    def lookup_model_operation(self, request_ref: Dict[str, Any], *, idempotency_key: str,
+                               credit_approval: dict, capture_failure_evidence: bool = False,
+                               capture_effort_evidence: bool = False, timeout_sec: Optional[float] = None) -> Dict[str, Any]:
+        """Read an exact previously accepted create on an engine declaring this noncreating POST."""
+        return self._post_model_operation(MODEL_OPERATION_LOOKUP_PATH, request_ref, idempotency_key,
+                                          capture_failure_evidence, capture_effort_evidence, credit_approval, timeout_sec)
+
+    def _post_model_operation(self, path, request_ref, idempotency_key, capture_failure_evidence,
+                              capture_effort_evidence, credit_approval, timeout_sec=None):
         key = _model_idempotency_key(idempotency_key)
         query = "&".join(f"{name}=true" for name, enabled in (
             ("captureFailureEvidence", capture_failure_evidence),
             ("captureEffortEvidence", capture_effort_evidence)) if enabled)
-        path = "/v2/model-operations" + (f"?{query}" if query else "")
         return _model_operation(self._request(
-            "POST", path, json_body={"request": _model_payload_ref(request_ref)},
-            headers={"Idempotency-Key": key},
+            "POST", path + (f"?{query}" if query else ""),
+            json_body={"request": _model_payload_ref(request_ref),
+                       **({"creditApproval": credit_approval} if credit_approval is not None else {})},
+            headers={"Idempotency-Key": key, **metadata.ACCOUNT_CREDITS_DETAIL},
+            **({} if timeout_sec is None else {"timeout_sec": timeout_sec}),
         ))
 
     def get_model_operation(self, operation_id: str, *,
                             timeout_sec: Optional[float] = None) -> Dict[str, Any]:
         return _model_operation(self._request(
             "GET", f"/v2/model-operations/{quote(str(operation_id), safe='')}",
-            timeout_sec=timeout_sec,
+            timeout_sec=timeout_sec, headers=metadata.ACCOUNT_CREDITS_DETAIL,
         ), operation_id)
 
     def get_model_result(self, operation_id: str, *, expected_ref: Dict[str, Any],
@@ -894,13 +877,20 @@ class ClaudexorGateway(ClaudexorUploadGateway, ClaudexorMaintenanceGateway, Clau
                 return str(row.get("id") or "")
         return ""
 
-    def ensure_full_access(self, root: str) -> Dict[str, Any]:
+    @property
+    def trust_source_named(self) -> bool:
+        """Does a scoped trust answer here name its ``source`` (``CLAUDEXOR_TRUST_SOURCE_MIN_VERSION``, a validated release)?"""
+        return engine_at_least(self.engine_version, CLAUDEXOR_TRUST_SOURCE_MIN_VERSION, release=True)
+
+    def ensure_full_access(self, root: str, *, temporary: bool = False) -> Dict[str, Any]:
         """Create a missing scoped full grant; the caller owns when to request it.
 
         A daemon that names ``source`` distinguishes absence (``default``, grant)
         from an explicit refusal (``file``). An older daemon omits ``source``;
         the file list still distinguishes them, and its path stays authoritative
-        when a legacy record has no repoRoot.
+        when a legacy record has no repoRoot. ``temporary`` (razzant/claudexor#772) selects the read-only check on a
+        source-naming engine: delegated requests may run without a record, but a written choice decides. The caller
+        selects this check for its own temporary scope or a later send whose preparation already ran.
         """
         target = str(root)
         body = self._request("GET", f"/v2/trust?repoRoot={quote(target, safe='')}")
@@ -910,15 +900,22 @@ class ClaudexorGateway(ClaudexorUploadGateway, ClaudexorMaintenanceGateway, Clau
         state = _trust_state(entries[0])
         if state["repoRoot"] != target:
             raise ClaudexorUnavailable("malformed_response", "Scoped trust lookup returned a different root")
-        if state["allowFullAccess"]:
-            return state
         refusal = ClaudexorUnavailable(
             "trust_full_access_required", "Full access is disabled for this scope; its existing choice was preserved. "
             "Lower this call with access=workspace_write or select Workspace write on the actor row.",
             status_code=403,
         )
-        # An unrecognized source keeps the list: only the two named values skip it.
         source = state.get("source")
+        if temporary and self.trust_source_named:
+            if source not in ("file", "default") or (source == "default" and state["allowFullAccess"]):
+                raise ClaudexorUnavailable("malformed_response", "Scoped trust lookup named no consistent source; "
+                                           "nothing was granted")
+            if source == "file" and not state["allowFullAccess"]:
+                raise refusal
+            return state
+        if state["allowFullAccess"]:
+            return state
+        # An unrecognized source keeps the list: only the two named values skip it.
         if source == "file":
             raise refusal
         if source != "default":
@@ -953,6 +950,10 @@ class ClaudexorGateway(ClaudexorUploadGateway, ClaudexorMaintenanceGateway, Clau
             return start_review_thread_turn(self, request["_thread_id"], request,
                                             idempotency_key=str(idempotency_key))
         wire_key, sent_body = str(idempotency_key or "") or uuid.uuid4().hex, dict(request)
+        from ouroboros.gateways.claudexor_start_claims import RUN, routed
+
+        if (claimed := routed(wire_key)) is not None:  # this start creates only through its saved claim (#5147)
+            return claimed(self, RUN, None, sent_body)
         before_gen, before_store = pre_admission_continuation_snapshot(self, sent_body)
         try:
             body = self._request(
@@ -972,7 +973,8 @@ class ClaudexorGateway(ClaudexorUploadGateway, ClaudexorMaintenanceGateway, Clau
         return body
 
     def get_run(self, run_id: str, *, timeout_sec: Optional[float] = None, timeline_facts: bool = False) -> Dict[str, Any]:
-        body = self._request("GET", f"/v2/runs/{run_id}{self.TIMELINE_FACTS_QUERY if timeline_facts else ''}", timeout_sec=timeout_sec)
+        body = self._request("GET", f"/v2/runs/{run_id}{self.TIMELINE_FACTS_QUERY if timeline_facts else ''}",
+                             timeout_sec=timeout_sec, headers=metadata.ACCOUNT_CREDITS_DETAIL)
         return body if isinstance(body, dict) else {}
 
     def open_run_events(self, run_id: str, after_seq: int, timeout_sec: float) -> Any:
@@ -1178,13 +1180,15 @@ class ClaudexorGateway(ClaudexorUploadGateway, ClaudexorMaintenanceGateway, Clau
     # logic — profiles, login jobs, device-code custody, verification) ---------
 
     def credential_profiles(self, *, timeout_sec: Optional[float] = None) -> Dict[str, Any]:
-        """GET /v2/credential-profiles — profiles + per-harness native rows.
+        """GET /v2/credential-profiles — profiles and per-harness native rows.
 
-        The daemon's payload already distinguishes the two verification
-        truths the UI must show honestly (Q2-а): ``verification_source``
-        ``local_store`` (material present, liveness UNPROVEN) vs ``vendor``
-        (the vendor answered a request with this credential)."""
-        body = self._request("GET", "/v2/credential-profiles", timeout_sec=timeout_sec)
+        ``verification_source`` distinguishes ``local_store`` (material present,
+        liveness unproven) from ``vendor`` (the vendor answered with this credential).
+        All readers request typed ``verification_reason`` (e.g. Google's refusal
+        of the Antigravity account where it runs, Claudexor #793). Older engines
+        ignore this header and return their earlier shape unchanged."""
+        body = self._request("GET", "/v2/credential-profiles", headers={PROFILE_REASONS_HEADER: "1"},
+                             timeout_sec=timeout_sec)
         return body if isinstance(body, dict) else {}
 
     def create_credential_profile(self, harness_id: str, profile_id: str,
@@ -1241,16 +1245,24 @@ class ClaudexorGateway(ClaudexorUploadGateway, ClaudexorMaintenanceGateway, Clau
         models = body.get("models") if isinstance(body, dict) else None
         return [row for row in (models or []) if isinstance(row, dict)]
 
-    def harness_model_catalog(self, harness_id: str, *,
-                              credential_profile_id: Optional[str] = None,
-                              view: Optional[str] = None) -> Dict[str, Any]:
-        """Retain the catalog envelope for an explicitly negotiated view."""
+    def harness_model_catalog(self, harness_id: str, *, credential_profile_id: Optional[str] = None,
+                              view: Optional[str] = None, route: Optional[str] = None,
+                              include_model_families: bool = False,
+                              include_model_contexts: bool = False) -> Dict[str, Any]:
+        """Keep the catalog envelope; request families and windows and name a credential ``route`` (local_session or
+        api_key, models foreign to it hidden) only where the operation declares each of them."""
         path = f"/v2/harnesses/{quote(str(harness_id), safe='')}/models"
         query = {}
         if view is not None:
             query["view"] = view
         if credential_profile_id is not None:
             query["credentialProfileId"] = credential_profile_id
+        if route is not None:
+            query["route"] = route
+        for name, asked in (("includeModelFamilies", include_model_families),
+                            ("includeModelContexts", include_model_contexts)):
+            if asked:
+                query[name] = "true"
         if query:
             path += "?" + urlencode(query)
         return _model_object(self._request("GET", path))
@@ -1262,14 +1274,19 @@ class ClaudexorGateway(ClaudexorUploadGateway, ClaudexorMaintenanceGateway, Clau
         )
         return body if isinstance(body, dict) else {}
 
+    def active_login_jobs(self, harness: str, *, limit: int = 2) -> Dict[str, Any]:
+        """GET /v2/setup/jobs — at most ``limit`` of the harness's active login jobs, as ``{"jobs": [...]}``."""
+        query = urlencode({"harness": harness, "action": "login", "active": "true", "limit": limit})
+        body = self._request("GET", f"/v2/setup/jobs?{query}")
+        return body if isinstance(body, dict) else {}
+
     def setup_job_call(self, job_id: str, op: str, *, value: str = "") -> Dict[str, Any]:
-        """One job-scoped setup call: ``snapshot`` (GET; the transient
-        device-code/oauth_url disclosure rides it and is never journaled),
-        ``cancel`` (POST), ``input`` (POST /v2/setup/jobs/{id}/input —
-        deliver ONE line of user input, the claude OAuth paste-code, to a
-        login job that awaits it; engine 3.3.7+), or ``reconcile``
-        (POST /v2/setup/jobs/{id}/reconcile — ask the daemon to prove an
-        unconfirmed termination's process group empty; supported floor 3.2.0).
+        """One job-scoped call, ``/v2/setup/jobs/{id}/{op}``: ``snapshot`` (GET;
+        the transient device-code/oauth_url disclosure rides it and is never
+        journaled), ``cancel`` (POST), ``input`` (POST — deliver ONE line of
+        user input, the claude OAuth paste-code, to a login job that awaits
+        it; engine 3.3.7+), or ``reconcile`` (POST — ask the daemon to prove
+        an unconfirmed termination's process group empty; supported floor 3.2.0).
 
         The input value is live login material, the same custody rule as the
         device code: it rides this loopback request once and is never logged,
@@ -1277,24 +1294,18 @@ class ClaudexorGateway(ClaudexorUploadGateway, ClaudexorMaintenanceGateway, Clau
         route answers 404, which the caller must treat as a typed capability
         gap, not a bug.
         """
-        base = f"/v2/setup/jobs/{quote(str(job_id), safe='')}"
-        if op == "snapshot":
-            body = self._request("GET", f"{base}/snapshot")
-        elif op == "cancel":
-            body = self._request("POST", f"{base}/cancel")
-        elif op == "input":
-            body = self._request("POST", f"{base}/input", json_body={"value": str(value)})
-        elif op == "reconcile":
-            body = self._request("POST", f"{base}/reconcile")
-        else:
+        calls = {"snapshot": ("GET", None), "cancel": ("POST", None),
+                 "input": ("POST", {"value": str(value)}), "reconcile": ("POST", None)}
+        if op not in calls:
             raise ValueError(f"unknown setup job op: {op!r}")
+        method, payload = calls[op]
+        body = self._request(method, f"/v2/setup/jobs/{quote(str(job_id), safe='')}/{op}", json_body=payload)
         return body if isinstance(body, dict) else {}
 
     def operations(self, *, timeout_sec: Optional[float] = None) -> List[Dict[str, Any]]:
         """The engine's implemented-route catalog, immutable per descriptor generation."""
         body = metadata.operations(self, lambda: self._request("GET", "/v2/operations", timeout_sec=timeout_sec), timeout_sec=timeout_sec)
-        ops = body.get("operations") if isinstance(body, dict) else None
-        return [row for row in (ops or []) if isinstance(row, dict)]
+        return metadata.listed_operations(body)
 
     def get_settings(self) -> Dict[str, Any]:
         """GET /v2/settings — the daemon's effective settings snapshot.
@@ -1534,51 +1545,6 @@ def attempt_containment(run_dir: str) -> List[AttemptContainment]:
             ).strip(),
         ))
     return applied
-
-
-def final_attempt_facts(detail: Dict[str, Any], run_id: str) -> Dict[str, Any]:
-    """Read one final attempt's raw model/harness/profile and effort/cache facts.
-    Summary/authRoute may borrow earlier attempts; request echoes never fill gaps.
-    Catalog proof only supplements this run-bound row's observed identity.
-    """
-    summary = detail.get("summary") if isinstance(detail, dict) else None
-    if not isinstance(summary, dict) or not isinstance(run_id, str) or not run_id.strip():
-        return {}
-    run_dir = summary.get("runDir")
-    if not isinstance(run_dir, str) or not run_dir.strip():
-        return {}
-    import yaml  # type: ignore
-
-    from ouroboros.delegate_custody_usage import held_run_names
-
-    try:
-        record = yaml.safe_load(
-            (pathlib.Path(run_dir) / "final" / "telemetry.yaml").read_text(encoding="utf-8"))
-    except (OSError, ValueError, RuntimeError, yaml.YAMLError):
-        return {}
-    if not isinstance(record, dict) or str(record.get("run_id") or "") not in held_run_names(detail, run_id):
-        return {}
-    final_id, attempts = record.get("final_attempt_id"), record.get("attempts")
-    if not isinstance(final_id, str) or not final_id.strip() or not isinstance(attempts, list):
-        return {}
-    matching = [row for row in attempts if isinstance(row, dict) and row.get("attempt_id") == final_id]
-    if len(matching) != 1:
-        return {}
-    row = matching[0]
-    facts = {
-        target: row.get(source) if isinstance(row.get(source), str) else ""
-        for target, source in (
-            ("attempt_id", "attempt_id"), ("harness_id", "harness_id"),
-            ("model", "observed_model"), ("profile_id", "profile_id"),
-        )
-    }
-    if "effort_resolution" in row:
-        facts["effort_resolution"] = validated_effort_resolution(row["effort_resolution"])
-    if "prompt_cache_ttl" in row:
-        facts["prompt_cache_ttl"] = validated_prompt_cache_ttl(row["prompt_cache_ttl"])
-    if "observed_model_catalog_match" in row:
-        facts["observed_model_catalog_match"] = validated_catalog_match(row["observed_model_catalog_match"], facts)
-    return facts
 
 
 __all__ = [

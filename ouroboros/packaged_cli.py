@@ -7,9 +7,11 @@ then delegates to the normal gateway-backed ``ouroboros.cli`` entrypoint.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import pathlib
+import signal
 import subprocess
 import sys
 import tempfile
@@ -18,6 +20,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
+from functools import partial
 from typing import Iterable, Sequence
 
 # WA6: stop the current process from writing __pycache__/*.pyc into a signed macOS
@@ -25,8 +28,11 @@ from typing import Iterable, Sequence
 # this process (PYTHONDONTWRITEBYTECODE is read only at interpreter startup); only
 # sys.dont_write_bytecode stops the current process's own imports. _set_global_
 # bytecode_suppression() below additionally sets the env vars for child spawns.
-sys.dont_write_bytecode = True
-os.environ.setdefault("PYTHONDONTWRITEBYTECODE", "1")
+# Only this entry's own process: an import (the installer's, which sets its own, or
+# a first-party import walk) leaves the importer's policy and its children's env.
+if __name__ == "__main__":
+    sys.dont_write_bytecode = True
+    os.environ.setdefault("PYTHONDONTWRITEBYTECODE", "1")
 
 from ouroboros.launcher_windows_runtime import refuse_while_setup_changes
 
@@ -34,7 +40,7 @@ if __name__ == "__main__":  # the shipped CLI decides in its own process, before
     refuse_while_setup_changes(sys.executable, console=True)
 
 from ouroboros.git_selection import GitUnverified, select_git
-from ouroboros.launch_roots import TUPLE_KEYS, WORK_ROOT_KEYS, configured_roots
+from ouroboros.launch_roots import TUPLE_KEYS, WORK_ROOT_KEYS, LaunchRoots, bind_caller_path, configured_roots
 from ouroboros.launcher_bootstrap import (
     BootstrapContext, appimage_extracts_and_runs, bootstrap_repo, embedded_python_env,
 )
@@ -42,9 +48,11 @@ from ouroboros.platform_layer import (
     BUNDLE_DIR_ENV,
     IS_MACOS,
     IS_WINDOWS,
+    bundled_resource_bases,
     common_tool_directories,
     embedded_python_candidates,
     git_install_hint,
+    subprocess_new_group_kwargs,
 )
 from ouroboros.unindexed import bytecode_prefix
 
@@ -52,6 +60,7 @@ from ouroboros.unindexed import bytecode_prefix
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
 START_TIMEOUT_SEC = 90.0
+CALLER_DIR_ENV = "OUROBOROS_CLI_CALLER_DIR"  # the folder this command was called from, for the inner CLI's note paths
 
 
 class PackagedCLIError(RuntimeError):
@@ -71,6 +80,7 @@ class PackagedRuntime:
     settings_path: pathlib.Path | None = None  # absent: derived from the roots as config derives it
     pid_file: pathlib.Path | None = None
     port_file: pathlib.Path | None = None
+    work_roots: tuple[tuple[str, str], ...] = ()
 
     def __post_init__(self) -> None:
         for name, derived in (("settings_path", self.data_dir / "settings.json"),
@@ -131,7 +141,10 @@ def resolve_packaged_runtime() -> PackagedRuntime:
     bundle_root = _find_bundle_root(_candidate_start_paths())
     embedded_python = _find_embedded_python(bundle_root)
     app_version = _read_version(bundle_root)
-    roots = configured_roots()  # the desktop launcher's own tuple: explicit values, else APP_ROOT's
+    # Bootstrap, the managed CLI and the app can all use a different cwd. Bind paths before any handoff.
+    roots = LaunchRoots(*(bind_caller_path(path) for path in configured_roots()))
+    work_roots = tuple((key, os.path.expanduser(value) if value.startswith("~") else str(bind_caller_path(pathlib.Path(value))))
+                       for key in WORK_ROOT_KEYS if (value := os.environ.get(key, "").strip()))
     return PackagedRuntime(
         bundle_root=bundle_root,
         embedded_python=embedded_python,
@@ -142,6 +155,7 @@ def resolve_packaged_runtime() -> PackagedRuntime:
         settings_path=roots.settings_path,
         pid_file=roots.pid_file,
         port_file=roots.port_file,
+        work_roots=work_roots,
     )
 
 
@@ -150,6 +164,8 @@ def _candidate_start_paths() -> list[pathlib.Path]:
     env_root = os.environ.get("OUROBOROS_PACKAGED_BUNDLE_ROOT", "").strip()
     if env_root:
         paths.append(pathlib.Path(env_root))
+    if os.environ.get("OUROBOROS_PACKAGED_CLI") == "1" and (bundle := os.environ.get(BUNDLE_DIR_ENV)):
+        paths.append(pathlib.Path(bundle))
     try:
         paths.append(pathlib.Path(__file__).resolve())
     except OSError:
@@ -226,15 +242,16 @@ def _bootstrap_runtime(runtime: PackagedRuntime) -> None:
         settings_path=runtime.settings_path,
         embedded_python=str(runtime.embedded_python),
         app_version=runtime.app_version,
-        hidden_run=_hidden_run,
+        hidden_run=partial(_hidden_run, runtime),
         save_settings=lambda settings: _save_settings(runtime.settings_path, settings, drive_root=runtime.data_dir),
         log=_StdLogger(),
     )
     bootstrap_repo(context)
 
 
-def _hidden_run(command: Sequence[str], **kwargs: object) -> subprocess.CompletedProcess:
-    return subprocess.run(list(command), **kwargs)  # type: ignore[arg-type]
+def _hidden_run(runtime: PackagedRuntime, command: Sequence[str], *, env=None, **kwargs: object) -> subprocess.CompletedProcess:
+    return subprocess.run(list(command), env={**(os.environ if env is None else env), **_roots_env(runtime)},
+                          **kwargs)  # type: ignore[arg-type]
 
 
 def _save_settings(path: pathlib.Path, settings: dict, drive_root: pathlib.Path | None = None) -> None:
@@ -269,16 +286,30 @@ def _save_settings(path: pathlib.Path, settings: dict, drive_root: pathlib.Path 
 
 def _run_inner_cli(runtime: PackagedRuntime, args: Sequence[str]) -> int:
     env = _inner_cli_env(runtime)
-    proc = subprocess.run(
-        [str(runtime.embedded_python), "-m", "ouroboros.cli", *args],
-        cwd=str(runtime.repo_dir),
-        env=env,
-    )
+    # A terminal session (``ouroboros interactive``, or bare on a terminal) reads Ctrl+C as its own key: the wait for
+    # it must not end the session on a Ctrl+C between two prompts. A caught signal (unlike SIG_IGN) is reset on exec,
+    # so the inner client can still receive SIGINT while opening or waiting for the server.
+    session = (not args or _find_command(args)[1] == "interactive") and sys.stdin.isatty() and sys.stdout.isatty()
+    previous = signal.signal(signal.SIGINT, lambda *_: None) if session else None
+    try:
+        proc = subprocess.run(
+            [str(runtime.embedded_python), "-m", "ouroboros.cli", *args],
+            cwd=str(runtime.repo_dir),
+            env=env,
+        )
+    finally:
+        if previous is not None:
+            signal.signal(signal.SIGINT, previous)
     return int(proc.returncode)
 
 
 def _inner_cli_env(runtime: PackagedRuntime) -> dict[str, str]:
-    keep = {key: value for key, value in os.environ.items() if key not in {"PYTHONPATH", *TUPLE_KEYS, BUNDLE_DIR_ENV}}
+    dropped = {"PYTHONPATH", *TUPLE_KEYS, *WORK_ROOT_KEYS, BUNDLE_DIR_ENV, CALLER_DIR_ENV}
+    keep = {key: value for key, value in os.environ.items() if key not in dropped}
+    # The inner CLI runs inside the managed repository (a package in the caller's folder must never be the code that
+    # runs), so it is told the caller's folder; one that cannot be read is left out, never an inherited value.
+    with contextlib.suppress(OSError):
+        keep[CALLER_DIR_ENV] = os.getcwd()
     keep.update(_roots_env(runtime))
     keep.update(
         {
@@ -294,25 +325,19 @@ def _inner_cli_env(runtime: PackagedRuntime) -> dict[str, str]:
 
 
 def _roots_env(runtime: PackagedRuntime) -> dict[str, str]:
-    """The launch tuple the inner CLI and an app opened for this CLI receive: every resolved path,
-    the port file only when one was given (otherwise it follows the data root)."""
+    """The resolved launch tuple and explicit work roots, usable after a change of cwd."""
     env = {"OUROBOROS_APP_ROOT": str(runtime.app_root), "OUROBOROS_REPO_DIR": str(runtime.repo_dir),
            "OUROBOROS_DATA_DIR": str(runtime.data_dir), "OUROBOROS_SETTINGS_PATH": str(runtime.settings_path),
            "OUROBOROS_PID_FILE": str(runtime.pid_file)}
     if "OUROBOROS_PORT_FILE" in os.environ:  # a relocated endpoint stays this deployment's
         env["OUROBOROS_PORT_FILE"] = str(runtime.port_file)
-    return env
-
-
-def _app_env(runtime: PackagedRuntime) -> dict[str, str]:
-    """What an app opened through macOS must be handed, since LaunchServices starts it with its own
-    environment: this CLI's resolved tuple, including defaults, and each explicit work root."""
-    work_roots = {key: os.environ[key] for key in WORK_ROOT_KEYS if os.environ.get(key)}
-    return {**_roots_env(runtime), **work_roots}
+    return {**env, **dict(runtime.work_roots)}
 
 
 def _prepare_start_if_requested(args: list[str], runtime: PackagedRuntime) -> list[str]:
     command_idx, command = _find_command(args)
+    # Interactive starts in the inner CLI, after its real parser and TTY checks. In particular there is no guessing
+    # whether `interactive --start --help` or an invalid option would have reached the handler.
     start_idx = _run_start_index(args, command_idx) if command == "run" else None
     if start_idx is None:
         return args
@@ -326,6 +351,13 @@ def _prepare_start_if_requested(args: list[str], runtime: PackagedRuntime) -> li
     ready_url = _wait_for_ready(base_url, runtime, explicit_url=explicit)
     os.environ["OUROBOROS_URL"] = ready_url
     return stripped
+
+
+def start_for_interactive() -> float:
+    """Open the app once. The terminal observes its binding; the desktop launcher owns the app's lifetime."""
+    deadline = time.monotonic() + float(os.environ.get("OUROBOROS_CLI_START_TIMEOUT", START_TIMEOUT_SEC))
+    _launch_desktop_app(resolve_packaged_runtime())
+    return deadline
 
 
 def _find_command(args: Sequence[str]) -> tuple[int, str]:
@@ -459,16 +491,21 @@ def _launch_desktop_app(runtime: PackagedRuntime) -> None:
     app = _desktop_app_path(runtime.bundle_root)
     if not app:
         raise PackagedCLIError("could not locate packaged desktop launcher for --start")
+    roots = _roots_env(runtime)
     if IS_MACOS:
         # LaunchServices keeps the app's identity and lifetime and starts it with its own environment:
         # the resolved roots ride `open --env` into a new instance (`-n`), even for defaults: one
         # running with other roots must not be activated instead. No global launchd variable is set.
-        carried = [arg for key, value in _app_env(runtime).items() for arg in ("--env", f"{key}={value}")]
+        carried = [arg for key, value in roots.items() for arg in ("--env", f"{key}={value}")]
         subprocess.Popen(["open", "-n", *carried, str(app)])
     else:  # never with the CLI shim's bytecode prefix: outside the data dir it leaves every worker boot recompiling
         launch_env = (None if IS_WINDOWS else _linux_appimage_relaunch_env(app)) or os.environ
+        # The Linux app, including the outer AppImage runtime, must outlive the terminal that opened it.
+        group = {} if IS_WINDOWS else subprocess_new_group_kwargs()
         subprocess.Popen([str(app)], cwd=str(app.parent),
-                         env={key: value for key, value in launch_env.items() if key.upper() != "PYTHONPYCACHEPREFIX"})
+                         env={key: roots.get(key, value)
+                              for key, value in launch_env.items() if key.upper() != "PYTHONPYCACHEPREFIX"},
+                         **group)
 
 
 def _linux_appimage_relaunch_env(app: pathlib.Path) -> dict[str, str] | None:
@@ -517,6 +554,27 @@ def _desktop_app_path(bundle_root: pathlib.Path) -> pathlib.Path | None:
             if candidate.is_file():
                 return candidate
     return None
+
+
+def installed_command() -> list[str]:
+    """The argv that starts this installation's own CLI from any folder, for words another program's shell will run:
+    a mounted AppImage's file with ``--cli``, else the app's wrapper, else the ``ouroboros`` script beside this Python
+    (a source install). ``[]`` when none is there: an ``ouroboros`` on PATH is optional, and that shell's PATH is not
+    this process's."""
+    from ouroboros.desktop_autostart import own_appimage
+
+    for root in filter(_looks_like_bundle_root, bundled_resource_bases()):
+        appimage = own_appimage(root)
+        if appimage and not appimage_extracts_and_runs():  # its wrapper is in a mount that ends with the app
+            return [appimage, "--cli"]
+        # An extracted AppImage's wrapper is an ordinary file while the app runs; running the AppImage once more would
+        # share that extraction and remove it on exit (``_linux_appimage_relaunch_env``).
+        for home in (root, root.parent, root.parent / "Resources"):  # the places Install CLI links to
+            wrapper = home / "bin" / ("ouroboros.cmd" if IS_WINDOWS else "ouroboros")
+            if wrapper.is_file():
+                return [str(wrapper)]
+    script = pathlib.Path(sys.executable).with_name("ouroboros.exe" if IS_WINDOWS else "ouroboros")
+    return [str(script)] if script.is_file() else []
 
 
 if __name__ == "__main__":

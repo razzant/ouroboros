@@ -8,6 +8,7 @@ earlier steps left of that target: the gradual order the owner asked for, never 
 
 from __future__ import annotations
 
+from ouroboros.memory_view_job import canonical_view
 import json
 from dataclasses import replace
 from types import SimpleNamespace
@@ -238,6 +239,11 @@ def test_first_contact_preference_reaches_the_next_real_chat_request(tmp_path, m
     from tests._first_contact import ANSWER, _episode, _run
     from tests._stand import lay_rooms, room_needle, FIRST_ROOM
     from tests.system_e2e.harness import ScriptedStubModel, StubHttpError
+    from ouroboros import local_request_pages
+
+    # The stub listens on loopback, the person's own server: its copy is the one notice here (a refused paged copy's
+    # first retry is ``test_context_retry_facts.test_a_refused_paged_copy_is_retried_as_its_one_notice_before_memory_folds``).
+    monkeypatch.setattr(local_request_pages, "pages_allowed", lambda _strict: False)
 
     class Numberless(ScriptedStubModel):
         def __init__(self):
@@ -684,12 +690,12 @@ def test_a_numberless_first_refusal_drops_the_slack_and_a_further_one_the_rest(t
     return-after-fold slack, ceil(W/8): a strictly smaller retry that keeps most of memory's detail, never the
     shortest view at once; after a further refusal memory's rest takes everything it can give."""
     import ouroboros.loop as loop
-    from ouroboros import context_fit as cf, loop_messages, memory_view as mv
+    from ouroboros import context_fit as cf, loop_messages
     from tests import _memory_view_synthetic as syn
 
     words = [syn.conversation(i, words=40, word_chars=2_000) for i in range(30)]
     core = cf.ContextCore("Core", "", "", "", "", "", '"Continue."',
-                          memory_view_json=mv.snapshot_json(syn.snapshot(room_facts=syn.room("1"), conversations=words)))
+                          memory_view=canonical_view(syn.snapshot(room_facts=syn.room("1"), conversations=words)))
     monkeypatch.setattr(cf, "_route_calibration_ratio", lambda *_a, **_kw: 1.0)
     evidence = SimpleNamespace(route_fp="probe", status="confirmed", stale=False, window_tokens=1_000_000, source="fixture")
     plan = cf.build_context_fit_plan(SimpleNamespace(drive_root=tmp_path), core, {"id": "a2", "_is_direct_chat": True},
@@ -951,12 +957,12 @@ def test_a_measured_second_pass_cannot_hide_an_unhelpful_book_switch(tmp_path, m
     Map at its parts at the same memory level, and nothing else is spent."""
     import json
 
-    from ouroboros import context_fit as cf, loop, memory_view as mv
+    from ouroboros import context_fit as cf, loop
     from tests import _memory_view_synthetic as syn
     from tests._context_fit_fixtures import _refusal_ctx
 
     body_map = "## Body map\n\n" + "Whole map material. " * (4_000 if useful else 1)
-    core = cf.ContextCore("Core", "", body_map, "", "", "", '"Assignment"', memory_view_json=mv.snapshot_json(syn.snapshot()),
+    core = cf.ContextCore("Core", "", body_map, "", "", "", '"Assignment"', memory_view=canonical_view(syn.snapshot()),
                           **({"body_map_parts": "## Body map (parts and addresses)\n\n- Core: `docs/core.md`",
                               "section_root": str(tmp_path / "sections"), "section_task_id": "books"} if useful else {}))
     evidence = SimpleNamespace(route_fp="books", status="confirmed", stale=False, window_tokens=200_000)
@@ -1019,12 +1025,12 @@ def _books_core(tmp_path, form="parts"):
     """A Max core whose Body Map Max holds whole (``_reference_book_fixtures.booked``: the real renderer's Map and its
     parts form) beside a reader for its full text; ``form`` takes the step away: no parts form, or an actor with no
     reader at all (no store to retain the full text in, and no ``read_file`` for the Map's own source)."""
-    from ouroboros import context_fit as cf, memory_view as mv
+    from ouroboros import context_fit as cf
     from tests import _memory_view_synthetic as syn
     from tests._reference_book_fixtures import booked
 
     snapshot = syn.snapshot(story=syn.pages(2, 200), room_facts=syn.room())
-    core = booked(cf.ContextCore("Core", "", "", "", "", "", '"Assignment"', memory_view_json=mv.snapshot_json(snapshot),
+    core = booked(cf.ContextCore("Core", "", "", "", "", "", '"Assignment"', memory_view=canonical_view(snapshot),
                                  section_root=str(tmp_path / "sections"), section_task_id="books01"),
                   tmp_path, body="Whole map material. " * 40, readable=form != "no-reader")
     return replace(core, **{"parts": {}, "no-parts": {"body_map_parts": ""}, "no-reader": {"section_root": ""}}[form])

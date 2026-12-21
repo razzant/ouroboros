@@ -8,131 +8,16 @@ from __future__ import annotations
 
 import json
 import pathlib
-import queue
 from types import SimpleNamespace
 
 import pytest
 
 from ouroboros import plan_record
 from ouroboros.tools import plan_ask, plan_review as pr
-from ouroboros.tools.registry import ToolContext
-from ouroboros.tools.tool_result import _install_tool_result_sidecar, _published_tool_result, _restore_tool_result_sidecar
-
-CLEAN = json.dumps({"prose": "Looks sound to me.", "objections": [], "withdrawn": []})
-
-
-def _reply(prose="", objections=(), withdrawn=()):
-    return json.dumps({"prose": prose, "objections": [{"id": i, "text": t} for i, t in objections],
-                       "withdrawn": [{"id": i, "why": w} for i, w in withdrawn]})
-
-
-def _slots(*specs):
-    from ouroboros.review_execution import ReviewRouteKind
-    from ouroboros.review_substrate import ReviewSlot
-    from ouroboros.tools.plan_review_runtime import PLAN_REVIEW_MAX_TOKENS
-
-    out = []
-    for spec in specs:
-        sid, model = spec[0], spec[1]
-        session = len(spec) > 2 and spec[2] == "session"
-        out.append(ReviewSlot(
-            slot_id=sid, model=model, effort="high", role_hint="plan reviewer", subagent_id=sid,
-            route=ReviewRouteKind.AGENT_SESSION if session else ReviewRouteKind.API_CHAT,
-            session_target="cursor=grok" if session else "", max_tokens=PLAN_REVIEW_MAX_TOKENS, default_temperature=0.2,
-            native_retrieval_override=None if session else False))
-    return out
-
-
-class _Substrate:
-    """Fake ``run_review_request``: per-slot answers (text, dict row overrides, or callable(request))."""
-
-    def __init__(self, answers):
-        self.answers = answers
-        self.calls: list = []
-
-    def __call__(self, request, *, slots, drive_root, llm, usage_ctx=None):
-        self.calls.append({"request": request, "slots": list(slots)})
-        actors = []
-        for slot in slots:
-            answer = self.answers.get(slot.slot_id, CLEAN)
-            answer = answer(request) if callable(answer) else answer
-            row = {"slot_id": slot.slot_id, "model": slot.model, "status": "ok", "raw_text": "", "error": "",
-                   "usage": {"prompt_tokens": 10, "completion_tokens": 5, "resolved_model": slot.model,
-                             "physical_attempt_state": "settled", "cost": 0.01},
-                   "prompt_ref": {}, "response_ref": {}, "operation_id": f"op-{slot.slot_id}-{len(self.calls)}",
-                   "operation_state": "settled"}
-            if isinstance(answer, dict):
-                row.update(answer)
-            else:
-                row["raw_text"] = answer or ""
-                if not answer:
-                    row.update(status="error", error="transport died")
-            actors.append(row)
-        return SimpleNamespace(actors=actors)
-
-
-@pytest.fixture
-def harness(tmp_path, monkeypatch):
-    # LF on every host, as a checkout keeps them (.gitattributes): attachments carry a file's own bytes, and a Windows
-    # text-mode write would make them CRLF.
-    system = tmp_path / "repo"
-    (system / "docs").mkdir(parents=True)
-    (system / "BIBLE.md").write_text("# BIBLE.md\n\n## Principle 0: Agency\n\nbe.\n", encoding="utf-8", newline="\n")
-    (system / "docs" / "ARCHITECTURE.md").write_text("# Ouroboros vX — Architecture\n\n## 1. Runtime\n\nthe loop.\n",
-                                                     encoding="utf-8", newline="\n")
-    (system / "docs" / "CHECKLISTS.md").write_text(
-        "## Plan Review Checklist\n\nFIXTURE CHECKLIST ROW: the bar.\n\n## Coupling questions\n\nx\n", encoding="utf-8",
-        newline="\n")
-    (system / "ouroboros").mkdir()
-    (system / "ouroboros" / "loop.py").write_text("x = 1\n", encoding="utf-8", newline="\n")
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
-    (workspace / "notes.md").write_text("deck notes\n", encoding="utf-8", newline="\n")
-    drive = tmp_path / "data"
-    (drive / "logs").mkdir(parents=True)
-    events: queue.Queue = queue.Queue()
-    progress: list = []
-
-    def make_ctx(*, active_workspace=True, task_id="task-1", force_plan=False):
-        ctx = ToolContext(
-            repo_dir=system, system_repo_dir=system, drive_root=drive, task_id=task_id,
-            workspace_root=workspace if active_workspace else None, workspace_mode="external" if active_workspace else "",
-            task_metadata={"root_task_id": task_id, **({"force_plan": True} if force_plan else {})},
-            task_contract={"objective": "Deliver the thing"}, event_queue=events)
-        ctx.emit_progress_fn = lambda text, **_kw: progress.append(text)
-        return ctx
-
-    state = {"slots": _slots(("s1", "m/a"), ("s2", "m/b"), ("s3", "m/c"))}
-    monkeypatch.setattr(plan_ask, "plan_review_slots", lambda default_effort="": list(state["slots"]))
-    monkeypatch.setattr("ouroboros.tools.plan_dialogue.session_input_limits", lambda _slots: {})
-    monkeypatch.setattr("ouroboros.tools.review_checklist.REPO_ROOT", system)
-
-    def install(answers):
-        import ouroboros.review_substrate as rs
-
-        sub = _Substrate(answers)
-        monkeypatch.setattr(rs, "run_review_request", sub)
-        return sub
-
-    return SimpleNamespace(system=system, workspace=workspace, drive=drive, events=events, progress=progress,
-                           make_ctx=make_ctx, state=state, install=install, monkeypatch=monkeypatch)
-
-
-def _call(ctx, **kw):
-    """The handler under the registry's result sidecar: ``(text, typed ToolResult)``."""
-    sentinel = object()
-    token = _install_tool_result_sidecar(ctx, sentinel)
-    try:
-        text = pr._handle_plan_task(ctx, **kw)
-        result = _published_tool_result(ctx, sentinel)
-    finally:
-        _restore_tool_result_sidecar(token)
-    assert result is not sentinel, "the handler must publish a typed result"
-    return text, result
-
-
-def _record(h, task_id="task-1"):
-    return plan_record.load_plan_record(h.drive, task_id)
+from tests._plan_harness import CLEAN, _record, _slots
+from tests._plan_harness import _Substrate as _Substrate
+from tests._plan_harness import harness as harness
+from tests._plan_tool_calls import _call, _reply, _write
 
 
 def _user_text(content):
@@ -141,11 +26,90 @@ def _user_text(content):
     return str(content or "")
 
 
-def _write(ctx, **over):
-    fields = {"goal": "Ship the deck", "plan": "Outline first, then draft each slide.",
-              "done_when": [{"id": "c1", "claim": "exactly 5 slides", "support": "count them"}], "affected_paths": []}
-    fields.update(over)
-    return _call(ctx, **fields)
+def test_quota_continue_reads_the_current_asks_dispatch_receipt(harness):
+    """Unknown → the reply reaches custody after all → no new paid call and no continue_seats → the last request provably
+    refused for quota: Continue is proven by that ask's own record, read at the finish under its ledger record id."""
+    from ouroboros.agent_task_pipeline import _store_task_result
+    from ouroboros.loop_tool_execution import _typed_result_metadata
+    from ouroboros.review_records import ReviewActorRecord
+    from ouroboros.task_finalization import _prior_tool_allows_quota_continue, model_execution_projection
+    from ouroboros.task_results import load_task_result
+
+    def lost_ack(_request):
+        raise OSError("synthetic lost hand-off acknowledgment")
+
+    ctx = harness.make_ctx()
+    _, written = _write(ctx)
+    substrate = harness.install({"s1": lost_ack})
+    _, unknown = _call(ctx, ask=["s1"])
+    _, read = _call(ctx)  # reading a different ask's uncertainty is not another dispatch
+    _, settled = _call(ctx, ask=["s2"])
+
+    def row(result, stamped=True):
+        trace = _typed_result_metadata("plan_task", result.text, False, result)
+        if not stamped:  # the same call as a task started before the update saved it: no outcome stamp yet
+            trace["tool_result_meta"] = {key: value for key, value in trace["tool_result_meta"].items()
+                                         if key not in {"operation_outcome", "plan_ask_id", "plan_ask_record"}}
+        return {"tool": "plan_task", **trace}
+
+    def allows(result, stamped=True):
+        return _prior_tool_allows_quota_continue(row(result, stamped))
+
+    assert len(substrate.calls) == 2
+    assert unknown.status == "ok" and unknown.meta["operation_outcome"] == "unknown" and not allows(unknown)
+    assert "operation_outcome" not in read.meta and allows(read)
+    assert settled.meta["operation_outcome"] == "completed" and allows(settled)
+    # Without the stamp an ok ask (or its plan_effect) proves no dispatch; only a read or a revision sent nothing.
+    assert not allows(unknown, stamped=False) and not allows(settled, stamped=False)
+    assert allows(read, stamped=False) and allows(written, stamped=False)
+    asks = _record(harness)["asks"]  # a call names its ask by number and ledger record id, never a list of operations
+    assert (unknown.meta["plan_ask_id"], unknown.meta["plan_ask_record"]) == (asks[0]["ask_id"], asks[0]["record_id"])
+    lost = asks[0]["participants"][0]  # only the address its ask named before the send: no start, no receipt
+    assert (lost["status"], lost["unresolved"], lost["operation_state"]) == ("pending", True, "pending_dispatch")
+    assert lost["operation_id"].startswith("review_plan_review_s1_") and not lost.get("recovery_binding")
+    assert "plan_ask_id" not in read.meta
+
+    usage = {"reason_code": "resource_refusal_no_resend", "execution_status": "infra_failed", "terminal_origin": "host_notice",
+             "_quota_round": {"attempt": 1, "round": 2, "attempt_ids": ["send-2"]},
+             "resource_refusal": {"reason": "subscription_window_exhausted", "transport_reason": "quota", "temporary": True,
+                                  "physical_attempt_id": "send-2", "round": 2}}
+    rows = [row(r) for r in (written, unknown, read, settled)]
+
+    def offered(trace=rows, at=(harness.drive, "task-1")):
+        view = model_execution_projection(usage, reason_code="resource_refusal_no_resend", trace={"tool_calls": trace},
+                                          attempt=1, plan_record_at=at)
+        return "unstarted_request" in view["resource_refusal"]
+
+    assert offered([row(r) for r in (written, read, settled)])  # every other Continue condition holds
+    assert not offered()  # the record still holds s1 pending and unresolved
+    request, (slot,) = substrate.calls[0]["request"], substrate.calls[0]["slots"]
+    late = ReviewActorRecord(slot_id="s1", model="m/a", status="ok", raw_text=CLEAN, operation_id="op-s1-late",
+                             operation_state="late_settled", usage={"cost": 0.01, "resolved_model": "m/a"})
+    plan_ask.settle_released_reply(ctx, request=request, task_id="task-1", actor=late, slot=slot, settled_wave={}, roster_size=1)
+    assert _record(harness)["asks"][0]["participants"][0]["status"] == "answered" and len(substrate.calls) == 2
+    assert offered() and not offered(at=None)  # the reply alone, nothing sent again
+    # Another ask's number, the same number from another record (after a lost one), or a call without the stamp: nothing.
+    for meta in ({"plan_ask_id": asks[1]["ask_id"]}, {"plan_ask_record": "rl-reused-number"}):
+        assert not offered([{**r, "tool_result_meta": {**r["tool_result_meta"], **meta}} if r is rows[1] else r for r in rows])
+    assert not offered([row(r, stamped=r is not unknown) for r in (written, unknown, read, settled)])
+    # The pipeline's own finish reads the same record, where the task's tool context keeps it.
+    env = SimpleNamespace(drive_root=harness.drive, repo_dir=harness.system)
+    _store_task_result(env, {"id": "task-1", "root_task_id": "task-1", "type": "task", "_attempt": 1}, "Quota notice.",
+                       usage, {"tool_calls": rows})
+    stored = load_task_result(harness.drive, "task-1")["model_execution"]["resource_refusal"]
+    assert stored["unstarted_request"] == {"attempt": 1, "round": 2}
+
+    def unreadable(*_args):
+        raise plan_record.PlanRecordInvalid("PLAN_RECORD_INVALID: synthetic")
+
+    harness.monkeypatch.setattr(plan_record, "load_plan_record", unreadable)
+    assert not offered()
+    # A status the record does not hold is never "not pending": not on the seat, not on an operation it superseded.
+    for seat, proven in (({"slot_id": "s1", "status": "answered"}, True), ({"slot_id": "s1"}, False),
+                         ({"slot_id": "s1", "status": "answered", "prior_operations": [{"operation_id": "op-0"}]}, False)):
+        harness.monkeypatch.setattr(plan_record, "load_plan_record",
+                                    lambda *_args, seat=seat: {"asks": [{**asks[0], "participants": [seat]}]})
+        assert offered() is proven, seat
 
 
 @pytest.mark.parametrize("delivery", ["live", "late", "unavailable", "valid_final", "legacy", "long_utf8"])
@@ -266,6 +230,93 @@ def test_budget_refusal_writes_nothing(harness):
     assert sub.calls == [] and _record(harness) == plan_record.empty_record()
 
 
+@pytest.mark.parametrize("route,writes,door", [
+    ("api", 1, "barrier"), ("api", 2, "read"), ("session", 2, "read"), ("session", 2, "after-end"),
+], ids=["api-one-busy", "api-two-busy", "session-two-busy", "session-after-end"])
+def test_plan_recovers_the_same_window_refusal_without_holding_its_answered_peer(harness, monkeypatch, route, writes, door):
+    """S1 never enters a worker; S2 really answers. Busy Plan writes can drop S1's link, not its ledger outcome."""
+    import sqlite3
+    from threading import current_thread
+
+    from ouroboros import late_review_marks, review_custody, review_ledger, review_substrate, review_wave, store
+    from ouroboros.task_results import write_task_result
+
+    root, task = harness.drive, "task-1"
+    s1 = ("s1", "cursor=grok", "session") if route == "session" else ("s1", "m/a")
+    harness.state["slots"] = _slots(s1, ("s2", "m/b"))
+    calls, workers, faults = [], [], []
+    release, store_task = review_wave.ReviewWave.release_roster, store.Txn.store_task
+
+    class Transport:
+        def chat(self, *, model, **kwargs):
+            calls.append(model)
+            workers.append(current_thread())
+            return {"content": _reply("A real answer.")}, {"cost": 0.02, "prompt_tokens": 10, "completion_tokens": 3}
+
+    def answered_before_barrier(request, slots, entries, returned, deadlines, clock):
+        assert set(entries) == {"s2"} and entries["s2"].event.wait(20)
+        return release(request, slots, entries, returned, deadlines, clock)
+
+    def busy_refusal(txn, document, **kwargs):
+        asks = (document.get(plan_record.PLAN_RECORD_KEY) or {}).get("asks", [])
+        if asks and document.get("task_id") == task:
+            seat = asks[0]["participants"][0]
+            if seat.get("operation_state") == "not_dispatched" and len(faults) < writes:
+                faults.append(seat["status"])  # include a retry that echoes the refusal as pending
+                error = sqlite3.OperationalError("database is locked")
+                error.sqlite_errorcode = 5  # Python 3.10 on both Mac and Windows
+                raise error
+        return store_task(txn, document, **kwargs)
+
+    monkeypatch.setattr("ouroboros.tools.plan_review_runtime.LLMClient", Transport)
+    monkeypatch.setattr("ouroboros.tools.plan_review_runtime.plan_panel_health_snapshot", lambda *_: {})
+    monkeypatch.setattr(review_custody, "_logical_timeout", lambda slot, *_: 0.0 if slot.slot_id == "s1" else None)
+    monkeypatch.setattr(review_wave.ReviewWave, "release_roster", staticmethod(answered_before_barrier))
+    with monkeypatch.context() as contended:
+        contended.setattr(store.Txn, "store_task", busy_refusal)
+        text, result = _write(harness.make_ctx(), ask="council")
+    for worker in workers:
+        worker.join(20)
+        assert not worker.is_alive()
+    assert result.status == "ok", text
+    [ask] = _record(harness)["asks"]
+    [refused, answered] = ask["participants"]
+    intention = review_ledger.load_record(root, ask["record_id"])
+    [saved, peer] = intention["rows"]
+    assert (answered["status"], answered["reply"]["prose"], answered["cost"], peer["usd"]) == (
+        "answered", "A real answer.", 0.02, 0.02)
+    assert len(faults) == writes and saved["status"] == saved["operation_state"] == "not_dispatched"
+    error = saved["intention"]["error"]
+    assert "before physical review dispatch" in error
+    if door != "barrier":
+        assert refused["status"] == "pending" and not refused.get("response_ref")
+
+        def unexpected_dispatch(*args, **kwargs):
+            pytest.fail("a free read must never buy another ask")
+
+        monkeypatch.setattr(review_substrate, "run_review_request", unexpected_dispatch)
+        if door == "after-end":
+            write_task_result(root, task, "completed", chat_id=1, result="The author ended.")
+            assert late_review_marks._collect_ended_plan_asks(root, None, candidates=[task]) == 1
+            assert late_review_marks._collect_ended_plan_asks(root, None, candidates=[task]) == 0
+        else:
+            if route == "api":  # a reused ask number, even with the same seat and reserved address, is not proof
+                with monkeypatch.context() as stale:
+                    stale.setattr(review_ledger, "load_record", lambda *_: {**intention, "review_wave_id": "other-dispatch"})
+                    _call(harness.make_ctx())
+                    still = _record(harness)["asks"][0]["participants"][0]
+                    assert still["status"] == "pending" and not still.get("not_dispatched_reason")
+            text, result = _call(harness.make_ctx())
+            assert result.status == "ok" and error in text
+        refused = _record(harness)["asks"][0]["participants"][0]
+    assert refused["status"] == refused["operation_state"] == "not_dispatched"
+    assert refused["not_dispatched_reason"] == error and refused["dispatched"] is False
+    assert refused["response_ref"] == next(r["ref"] for r in saved["source_refs"] if r["role"] == "observability_response")
+    assert refused["cost"] == saved["usd"] and calls == ["m/b"]
+    assert (refused.get("operation_id") or "") == (saved.get("operation_id") or "")
+    assert review_ledger.load_record(root, ask["record_id"])["revision"] == intention["revision"]
+
+
 def test_budget_gate_admits_each_api_seat_with_the_envelope_its_executor_sends(harness):
     """The ask is admitted as its API seats will send: each seat's tier (an explicit empty kept, an unbound one resolved
     through its ``reviewer:<slot>`` role as every send is), its locality and its send's usage scope, read back off the
@@ -304,6 +355,8 @@ def test_budget_gate_admits_each_api_seat_with_the_envelope_its_executor_sends(h
     assert gate["processing_preferences"] == ["economy", "", "fast", "standard"]
     assert gate["use_local"] == [False, False, False, True] and gate["categories"] == "plan_review_review"
     assert gate["session_slots"] == 1
+    # The ask's admission binds (a refused ask writes nothing): at a reached limit it reads a seat's tariff (#5202).
+    assert gate["fetch_tariffs"] is True
 
 
 @pytest.mark.parametrize("root_limit,group_limit,refusal", [
@@ -537,15 +590,31 @@ def test_unreadable_reply_and_a_failed_seat_change_nothing_and_never_hold(harnes
     assert len(sub.calls) == 1
 
 
+def test_plan_ask_distinguishes_a_confirmed_live_session_from_a_dispatch_wait(harness):
+    from ouroboros.loop_tool_execution import _typed_result_metadata
+    from ouroboros.task_finalization import _prior_tool_allows_quota_continue
+
+    harness.state["slots"] = _slots(("s2", "cursor=grok", "session"))
+    sub = harness.install({"s2": {"status": "pending", "operation_state": "pending_dispatch", "late_result_pending": True,
+                                  "usage": {"delegated_run_id": "run-s2"}}})
+    text, result = _write(harness.make_ctx(), ask=["s2"])
+    assert result.meta["operation_outcome"] == "completed" and "Still working: s2" in text, text
+    assert "Awaiting dispatch confirmation" not in text and len(sub.calls) == 1
+    assert _prior_tool_allows_quota_continue({"tool": "plan_task", **_typed_result_metadata("plan_task", text, False, result)})
+
+
 def test_pending_seats_settle_from_the_custody_hook_and_wake_the_mailbox(harness):
+    # The fake substrate normally supplies a settled bill. These dispatches have no bill yet.
     pending = {"status": "pending", "raw_text": "", "operation_state": "pending_dispatch", "late_result_pending": True,
-               "awaiting_since": "2026-10-15T00:00:00+00:00"}
+               "awaiting_since": "2026-10-15T00:00:00+00:00", "usage": {}}
     sub = harness.install({"s1": pending, "s2": pending, "s3": CLEAN})
     ctx = harness.make_ctx()
     text, result = _write(ctx, ask="council")
     record = _record(harness)
     assert [p["status"] for p in record["asks"][0]["participants"]] == ["pending", "pending", "answered"]
-    assert result.meta["plan_pending_asks"] == 1 and "Still working: s1, s2" in text
+    assert all(p["cost"] is None for p in record["asks"][0]["participants"][:2])
+    assert result.meta["plan_pending_asks"] == 1 and "Awaiting dispatch confirmation: s1, s2" in text
+    assert result.meta["operation_outcome"] == "unknown" and "sent to s3" in text
     # A pending ask holds no ending; a reply after the task ends stays in its plan record and shows as late feedback
     # only where the room is known (``late_review_marks``): neither text promises an answer "before your final".
     for words in (text, pr._SCHEMA["description"]):
@@ -584,6 +653,7 @@ def test_pending_seats_settle_from_the_custody_hook_and_wake_the_mailbox(harness
 
     ledger = load_record(harness.drive, record["asks"][0]["record_id"])
     assert ledger["state"] == "settled" and {r["seat_id"]: r["status"] for r in ledger["rows"]} == {"s1": "responded", "s2": "error", "s3": "responded"}
+    assert next(r["usd"] for r in ledger["rows"] if r["seat_id"] == "s1") == s1["cost"]
     # A late pending echo never re-opens a settled seat.
     echo = ReviewActorRecord(slot_id="s1", model="m/a", status="error", operation_id="op-s1-1", operation_state="in_flight", late_result_pending=True)
     plan_ask.settle_released_reply(ctx, request=request, task_id="task-1", actor=echo, slot=slots["s1"], settled_wave={}, roster_size=3)

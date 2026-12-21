@@ -158,13 +158,33 @@ def test_a_malformed_tier_act_writes_nothing(host, mail, body):
 
 @pytest.mark.parametrize("fields,code", [
     ({"parent_task_id": "parent", "root_task_id": "parent", "delegation_role": "subagent"}, "not_a_root_task"),
-    ({"_presence_turn": True}, "presence_model_unsupported"),
+    ({"metadata": {"execution_transport": "live_call"}}, "live_call_model_unsupported"),
+    ({"_presence_turn": True, "execution_owner": {"kind": "presence", "executor": "inline_call"}}, "live_call_model_unsupported"),
 ])
 def test_a_tier_act_is_refused_where_a_model_act_is(host, fields, code):
     queued(host, **fields)
     response = tier(host, "fast")
     assert response.status_code == 409 and response.json()["reason_code"] == code
     assert "processing" not in load_task_result(host[0], "work")["metadata"]
+
+
+def test_presence_text_turn_accepts_processing_tier_without_bloat(host):
+    seed = {"id": "place-tier", "root_task_id": "place-tier", "_presence_turn": True, "drive_root": str(host[0]),
+            "metadata": {"source": "presence", "presence_request_waits": True}}
+    host[2].RUNNING["place-tier"] = {
+        "task": seed, "attempt": 1,
+        "lead": {"model": A, "use_local": False, "basis": "place"},
+    }
+    write_task_result(host[0], "place-tier", "running", source="presence",
+                      execution_owner={"kind": "presence", "lane": "conversation", "executor": "worker"},
+                      metadata={"source": "presence", "model_role": "consciousness",
+                                "lead": {"source": "place", "model": A, "use_local": False},
+                                "focus_work_here": "DO_NOT_MIRROR"})
+    resp = host[3].post("/api/tasks/place-tier/model",
+                        json={"request_id": "pt-1", "action": "processing", "processing": "fast"})
+    assert resp.status_code == 200 and resp.json()["processing"]["resolved"] == "fast"
+    assert "focus_work_here" not in seed["metadata"]
+    assert seed["metadata"]["processing"] == {"source": "owner", "tier": "fast"}
 
 
 def test_unknown_and_finished_work_take_no_tier(host):
@@ -539,38 +559,54 @@ RECEIPT = {"requested": "fast", "submitted": "fast", "submittedNative": "priorit
            "observedNative": ["ultrafast"], "reason": None}
 
 
-def _usage(ctx, source=None, receipt=None, task_id="work"):
-    """One llm_usage event through the supervisor's handler; returns the receipt object the event carried."""
-    from supervisor.events_budget import _handle_llm_usage
+CALL = {"task_attempt": 1, "llm_call_id": "call", "execution_id": "execution", "round_id": "round", "call_attempt": 1}
+UNANSWERED = object()  # a terminal frame nothing proves answered: it carries no ``processing_last``
 
-    sent = copy.deepcopy(receipt or RECEIPT)
-    event = {"type": "llm_usage", "task_id": task_id, "model": A,
-             "usage": {"prompt_tokens": 3, "completion_tokens": 1, "processing": sent}}
-    if source is not None:
-        event["source"] = source
-    _handle_llm_usage(event, ctx)
+
+def _answered(ctx, receipt=RECEIPT, task_id="work", *, phase="finished", start=True, **call):
+    """One call of the work through the supervisor's handler (``main_llm_call_state``): its start, then its terminal
+    frame with the Last call its provider answered (``None``: answered without a receipt); returns what it carried."""
+    from supervisor.events import _handle_main_llm_call_state
+
+    identity = {**CALL, **call}
+    if start:
+        _handle_main_llm_call_state({"type": "main_llm_call_state", "task_id": task_id, **identity, "phase": "started"}, ctx)
+    sent = copy.deepcopy(receipt)
+    event = {"type": "main_llm_call_state", "task_id": task_id, **identity, "phase": phase}
+    _handle_main_llm_call_state(event if receipt is UNANSWERED else {**event, "processing_last": sent}, ctx)
     return sent
 
 
-def test_the_works_own_loop_receipt_reaches_its_card_and_a_helpers_never_does(host):
+def _usage(ctx, source=None, receipt=None, task_id="work"):
+    """One llm_usage telemetry row through the supervisor's handler: it never moves the card's Last call."""
+    from supervisor.events_budget import _handle_llm_usage
+
+    event = {"type": "llm_usage", "task_id": task_id, "model": A,
+             "usage": {"prompt_tokens": 3, "completion_tokens": 1, "processing": copy.deepcopy(receipt or RECEIPT)}}
+    _handle_llm_usage(event if source is None else {**event, "source": source}, ctx)
+
+
+def test_the_works_own_answered_call_reaches_its_card_and_nothing_else_does(host):
     running(host)
     (host[0] / "logs").mkdir(exist_ok=True)
     meta = host[2].RUNNING["work"]
     ctx = SimpleNamespace(DRIVE_ROOT=host[0], RUNNING=host[2].RUNNING)
-    _usage(ctx, "loop", {**RECEIPT, "source": "native_session", "extra": "dropped"})
-    assert meta["processing_last"] == RECEIPT
-    for source in ("review", "web_search", "safety_check", "vision_caption"):
+    _answered(ctx, {**RECEIPT, "source": "native_session", "extra": "dropped"})
+    assert meta["processing_last"] == RECEIPT and "active_llm_call" not in meta
+    for source in ("loop", "review", "web_search", "safety_check", "vision_caption", None):
         _usage(ctx, source, {"requested": "economy", "submitted": "economy", "observed": "economy", "reason": None})
-    assert meta["processing_last"] == RECEIPT, "another source's call never lands on the work's card"
-    # Only the loop's own events (``pricing.emit_llm_usage_event`` stamps ``source: "loop"``) land; one without a
-    # source (a tool's own emitter, e.g. vision) is not the work's call.
-    _usage(ctx, None, {**RECEIPT, "observed": "standard", "observedNative": ["default"]})
-    assert meta["processing_last"] == RECEIPT
-    sent = _usage(ctx, "loop")
+    assert meta["processing_last"] == RECEIPT, "a telemetry row, the loop's own too, never moves the Last call"
+    sent = _answered(ctx)
     sent["observedNative"].append("mutated")  # the card keeps its own copy of what the call reported
     assert meta["processing_last"] == RECEIPT
-    _usage(ctx, "loop", {**RECEIPT, "observed": "economy"}, task_id="another-task")  # another id: no row of this one
+    newer = {**RECEIPT, "observed": "economy"}
+    _answered(ctx, newer, task_id="another-task")  # another id: no row of this one
+    _answered(ctx, newer, start=False, llm_call_id="closed")  # not the attempt's active call
+    _answered(ctx, newer, task_attempt=2)  # another attempt's frame
+    _answered(ctx, UNANSWERED, phase="failed")  # nothing proves its provider answered: the older stays
     assert meta["processing_last"] == RECEIPT
+    _answered(ctx, newer, phase="failed")  # a failed call its provider answered says what ran
+    assert meta["processing_last"] == newer
 
 
 def test_a_newer_call_without_a_receipt_clears_the_older_one_from_the_card(host):
@@ -582,13 +618,13 @@ def test_a_newer_call_without_a_receipt_clears_the_older_one_from_the_card(host)
     (host[0] / "logs").mkdir(exist_ok=True)
     meta = host[2].RUNNING["work"]
     ctx = SimpleNamespace(DRIVE_ROOT=host[0], RUNNING=host[2].RUNNING)
-    _usage(ctx, "loop")
+    _answered(ctx)
     assert meta["processing_last"] == RECEIPT
-    _handle_llm_usage({"type": "llm_usage", "task_id": "work", "model": A, "source": "review",
-                       "usage": {"prompt_tokens": 3, "completion_tokens": 1}}, ctx)
-    assert meta["processing_last"] == RECEIPT, "another source's call without a receipt changes nothing either"
-    _handle_llm_usage({"type": "llm_usage", "task_id": "work", "model": A, "source": "loop",
-                       "usage": {"prompt_tokens": 3, "completion_tokens": 1}}, ctx)
+    for source in ("review", "loop"):
+        _handle_llm_usage({"type": "llm_usage", "task_id": "work", "model": A, "source": source,
+                           "usage": {"prompt_tokens": 3, "completion_tokens": 1}}, ctx)
+    assert meta["processing_last"] == RECEIPT, "a telemetry row without a receipt changes nothing either"
+    _answered(ctx, None)
     assert "processing_last" not in meta
     assert "last" not in processing_fields({**task, "processing_last": meta.get("processing_last")})["processing"]
 
@@ -603,7 +639,7 @@ def test_a_vision_helpers_receipt_never_lands_on_the_works_card(host):
     (host[0] / "logs").mkdir(exist_ok=True)
     meta = host[2].RUNNING["work"]
     ctx = SimpleNamespace(DRIVE_ROOT=host[0], RUNNING=host[2].RUNNING)
-    _usage(ctx, "loop")
+    _answered(ctx)
     # The vision tool reports its own helper call under the work's id, as the tool emits it.
     tool = SimpleNamespace(event_queue=queue.Queue(), task_id="work", current_task_type="task")
     _emit_usage(tool, {"prompt_tokens": 3, "completion_tokens": 1, "processing": {
@@ -626,11 +662,12 @@ def test_the_works_card_shows_its_tier_and_what_ran(host, monkeypatch):
         [activity] = _chat_activities_snapshot_safe(host[0], work_facts=raw, decision_owners=owners)
         [work] = works_snapshot(host[0], owners, raw)["works"]
         assert activity["processing"] == work["processing"]
+        assert work["processing"].pop("task_attempt") == 1, "every snapshot names the attempt its facts are of"
         return work["processing"]
     assert card() == {"choice": "", "resolved": ""}, "admitted before tiers: the default resolution"
     assert tier(host, "fast", request_id="tier").status_code == 200
     assert card() == {"choice": "fast", "resolved": "fast", "source": "owner"}
-    _usage(SimpleNamespace(DRIVE_ROOT=host[0], RUNNING=host[2].RUNNING), "loop")
+    _answered(SimpleNamespace(DRIVE_ROOT=host[0], RUNNING=host[2].RUNNING))
     assert card() == {"choice": "fast", "resolved": "fast", "source": "owner", "last": RECEIPT}
     assert tier(host, "", request_id="reset").status_code == 200
     assert card() == {"choice": "", "resolved": "", "last": RECEIPT}
@@ -657,13 +694,14 @@ def test_api_state_publishes_the_running_works_tier(host):
     running(host)
     (host[0] / "logs").mkdir(exist_ok=True)
     assert tier(host, "economy", request_id="tier").status_code == 200
-    _usage(SimpleNamespace(DRIVE_ROOT=host[0], RUNNING=host[2].RUNNING), "loop")
+    _answered(SimpleNamespace(DRIVE_ROOT=host[0], RUNNING=host[2].RUNNING))
     app = Starlette(routes=[Route("/api/state", api_state)])
     app.state.drive_root, app.state.app_start = host[0], 0.0
     response = TestClient(app).get("/api/state")
     assert response.status_code == 200, response.text
     [work] = response.json()["works"]  # the one live root
-    assert work["processing"] == {"choice": "economy", "resolved": "economy", "source": "owner", "last": RECEIPT}
+    assert work["processing"] == {"choice": "economy", "resolved": "economy", "source": "owner", "last": RECEIPT,
+                                  "task_attempt": 1}
     assert response.json()["processing_tiers"] == {"main": "", "default": ""}
 
 
@@ -732,3 +770,23 @@ def test_card_resolves_the_acting_fallback_and_pending_return_through_server(hos
         task['owner_model'] = {'request_id': 'return-to-main'}
         pending = lead_processing_fields(lead, task)['processing']
         assert pending['resolved'] == 'fast'
+
+
+def test_default_tier_receipt_during_pending_model_switch_and_wait_card_same_route(host):
+    from ouroboros.lead_fact import processing_fields
+    from tests._task_settings_helpers import save_owner
+
+    save_owner({'OUROBOROS_MODEL_PROCESSING_PREFERENCES': {'main': 'fast', 'consciousness': 'economy'}})
+    live(host, {'lead': {'source': 'main'}})
+    host[2].RUNNING['work']['lead'] = {'model': A, 'use_local': False, 'basis': 'main'}
+    assert act(host, 'set', request_id='pend-set', model=B).status_code == 200
+    # Default tier pressed before the worker acknowledges the model switch must resolve to the new owner lead's default
+    # (''), not the old acting Main route's tier ('fast').
+    resp = tier(host, '', request_id='def-during-switch')
+    assert resp.status_code == 200
+    assert resp.json()['processing'] == {'choice': '', 'resolved': ''}
+    # Wait-card Switch to the same route publishes basis='owner' without explicit work-owned lead (including
+    # explicit Main reference {'source': 'main'}): keep Main's tier ('fast').
+    wait_lead = {'model': A, 'use_local': False, 'basis': 'owner'}
+    assert processing_fields({'metadata': {}, 'owner_model': {}}, wait_lead)['processing']['resolved'] == 'fast'
+    assert processing_fields({'metadata': {'lead': {'source': 'main'}}, 'owner_model': {}}, wait_lead)['processing']['resolved'] == 'fast'

@@ -39,8 +39,8 @@ def capacity(tmp_path, monkeypatch):
     monkeypatch.setattr(ce, "canonical_evidence_root", lambda: tmp_path)
     monkeypatch.setattr(ce, "_DENSITY_MEMO", {})
 
-    def catalog(source, credential_profile_id=None, *, requested_model=None):
-        state.catalog_calls.append((source, credential_profile_id, requested_model))
+    def catalog(source, credential_profile_id=None, *, requested_model=None, for_dispatch=False):
+        state.catalog_calls.append((source, credential_profile_id, requested_model, for_dispatch))
         return {**state.route, "observedAt": state.timestamp, "provenance": "fixture metadata transport",
                 "models": [{"id": "exact-model", "contextWindow": state.window,
                             "maxContextWindow": state.window, "effectiveContextWindow": 1}]}
@@ -113,6 +113,7 @@ def test_auto_and_pin_recover_fresh_exact_account_capacity(capacity, monkeypatch
     monkeypatch.setenv("OUROBOROS_MODEL_ACCOUNTS", json.dumps(capacity.settings["OUROBOROS_MODEL_ACCOUNTS"]))
     expected = _prime(capacity)
     assert expected.credential_profile_id == "account-a" and ce.is_known(expected, require_fresh=True)
+    assert capacity.catalog_calls == [("test-source", pin or None, "exact-model", True)]
     capacity.resolutions.clear()
     llm = _LLM()
     source = "whole source Ж🙂 " * 30
@@ -170,11 +171,15 @@ def test_refusal_rebinds_its_facts_to_the_account_that_refused(capacity, profile
 
 
 def test_exact_account_density_is_read_from_the_existing_evidence_store(tmp_path, capacity):
+    from ouroboros.density_identity import target_scope
+    from ouroboros.llm_routing import resolve_target
+
     capacity.window = 18000
     evidence = _prime(capacity)
+    tokenizer = target_scope(resolve_target(MODEL))
     ce.record_token_density(tmp_path, MODEL, route_fp=evidence.route_fp,
-                            prompt_chars=400000, prompt_tokens=200000, basis=ce.MAIN_DENSITY_BASIS)
-    density = context_fit._route_calibration_ratio(None, evidence.route_fp, MODEL)
+                            prompt_chars=400000, prompt_tokens=200000, basis=ce.MAIN_DENSITY_BASIS, tokenizer=tokenizer)
+    density = context_fit._route_calibration_ratio(None, evidence.route_fp, MODEL, tokenizer=tokenizer)
     assert density == 2.0
     llm = _LLM()
     content, usage = _call(llm, "full dense source Ж🙂 " * 30)
@@ -219,6 +224,7 @@ def test_quota_wait_reprepares_auto_with_the_new_accounts_capacity(tmp_path, cap
     assert content == "summary" and len(calls) == 2 and usage["cost"] is None
     assert accepted == [source]
     assert all(row["resolution"] == "resource_available" for row in waiter.waits.values())
+    assert ("test-source", None, "exact-model", False) in capacity.catalog_calls  # passive wait stays uncredited
     assert any(ev.credential_profile_id == "account-b" and ev.window_tokens == 17000
                for _, ev in capacity.resolutions)
 

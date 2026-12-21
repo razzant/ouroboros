@@ -45,9 +45,10 @@ def pool(tmp_path, monkeypatch):
     for name, value in {
         "DRIVE_ROOT": tmp_path, "STATE_PATH": tmp_path / "state/state.json",
         "STATE_LAST_GOOD_PATH": tmp_path / "state/state.last_good.json",
-        "STATE_LOCK_PATH": tmp_path / "locks/state.lock", "TOTAL_BUDGET_LIMIT": 0,
+        "STATE_LOCK_PATH": tmp_path / "locks/state.lock",
     }.items():
         monkeypatch.setattr(state, name, value)
+    monkeypatch.setenv("TOTAL_BUDGET", "0")  # no global limit
     for module in (workers, git_ops):
         monkeypatch.setattr(module, "REPO_DIR", tmp_path / "repo")
     monkeypatch.setattr(git_ops, "DRIVE_ROOT", tmp_path)

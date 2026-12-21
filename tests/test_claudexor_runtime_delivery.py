@@ -155,8 +155,8 @@ def test_tracked_pin_names_a_cli_capable_release():
     of this proposal converged on while the pin was still pre-CLI 3.6.0)."""
     pin = runtime.load_runtime_pin()
     assert pin is not None
-    assert pin.version == "6.6.3"
-    assert pin.build_sha == "61f319c73431224c210a4472251395159d9e1e69"
+    assert pin.version == "6.7.0"
+    assert pin.build_sha == "2d782c92c866ea97c81f02e1620c2c214a7a689b"
     assert pin.cli_entrypoint == "claudexor.bundle.cjs"
     # The pinned engine must also be a proven pre-admission continuation producer:
     # advancing the pin without re-verifying that property would silently drop the
@@ -219,6 +219,23 @@ def test_fetch_existing_valid_archive_wins_without_network(tmp_path, monkeypatch
 
     monkeypatch.setattr(httpx, "Client", NoNetwork)
     assert runtime.fetch_runtime_archive(pin, archive) == archive
+
+
+def test_only_the_apps_own_misses_add_the_owners_extra_certificates(tmp_path, monkeypatch):
+    """The app's Claudexor and Node downloads take the owner's file on a miss; a build's fetch keeps httpx's own trust."""
+    import ouroboros.platform_layer as platform
+
+    archive = _archive(tmp_path / "runtime.tar.gz")
+    pin, trusts, misses = _pin(archive), [], []
+    monkeypatch.setattr(runtime, "_fetch_exact_file", lambda **kw: trusts.append(kw["trust"]) or kw["destination"])
+    runtime.fetch_runtime_archive(pin, tmp_path / "build.tar.gz")  # scripts/fetch_claudexor_runtime.py
+    runtime.fetch_node_archive(next(iter(pin.node_artifacts.values())), tmp_path / "node.tar.gz")
+    assert trusts == [None, runtime.downloads_trust]
+    monkeypatch.setattr(platform, "bundled_resource_bases", lambda: [])
+    monkeypatch.setattr(runtime, "fetch_runtime_archive", lambda _pin, cache, **kw: misses.append(kw) or cache)
+    manager = runtime.ClaudexorRuntimeManager(pin)
+    assert manager._obtain_archive(pin, archive) == (archive, "cache") and misses == []  # a cached archive: no fetch
+    assert manager._obtain_archive(pin, tmp_path / "missing.tar.gz")[1] == "download" and misses == [{"extra_ca": True}]
 
 
 @pytest.mark.parametrize("kind", ["traversal", "symlink", "device"])
@@ -916,7 +933,10 @@ def test_status_names_a_newer_engine_before_the_lower_pin_is_installed(tmp_path,
     monkeypatch.setattr(manager, "_install", offline)
     with pytest.raises(runtime.ClaudexorRuntimeError):
         manager.ensure()
-    assert serving("3.5.0")["state"] == "error"  # a failed install still asks for repair
+    # The live newer engine outranks a failed install of the lower pin (no attach retries that install); once it is not
+    # serving, the failed install asks for repair.
+    assert serving("3.5.0")["state"] == "newer_serving"
+    assert serving("3.5.0", running=False)["state"] == "error"
     override = tmp_path / "claudexord-override"
     override.write_text("fixture\n", encoding="utf-8")
     monkeypatch.setenv("OUROBOROS_CLAUDEXOR_BIN", str(override))

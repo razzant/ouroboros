@@ -25,7 +25,7 @@ def test_bridge_acceptance_keeps_transport_evidence_and_never_uses_startup(emerg
     evidence = {"ingress": "telegram", "owner_surface": "unknown", "skill_name": "telegram"}
     assert server_control.request_panic(bridge, "/panic now", source="skill:telegram", user_id=17, chat_id=23,
                                        evidence=evidence, startup_owner_command=lambda *a, **kw: pytest.fail("fallback"))
-    assert calls == [("source", evidence), "bridge stop"]
+    assert calls == ["bridge stop", ("source", evidence)]  # the stop starts before its evidence (#5015)
 
 
 @pytest.mark.parametrize("pair", [(0, 0), (99, 23), (17, 99)])
@@ -42,9 +42,9 @@ def test_web_startup_uses_existing_callback_compatibility(emergency, text, accep
     evidence = {"ingress": "web_ui_ws", "owner_surface": "unknown"}
 
     def startup(command, **kwargs):
-        assert kwargs == {"send_kwargs": {"broadcast": False}}
+        assert kwargs == {"send_kwargs": {"broadcast": False}, "data_dir": None}  # the door's folder (#5015)
         return (lambda: calls.append("startup stop")) if command == "/panic" else None
 
     assert server_control.request_panic(None, text, startup_owner_command=startup, evidence=evidence) is accepted
-    assert calls == ([("source", evidence), "startup stop"] if accepted else [])
+    assert calls == (["startup stop", ("source", evidence)] if accepted else [])
     assert server_control._restart_stop_requested is accepted

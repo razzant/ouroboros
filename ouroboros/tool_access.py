@@ -58,7 +58,7 @@ from ouroboros.tool_access_roots import (  # noqa: F401 — re-exported moved su
     is_external_workspace,
     load_bound_skill,
     predicted_subagent_profile,
-    project_room_lens_dir,
+    project_room_lens_dir, refuse_unusable_work_root,
     resource_root_path,
 )
 from ouroboros.tool_access_user_files import (  # noqa: F401 — re-exported moved surface
@@ -178,7 +178,8 @@ def placed_source_handle_digest(ctx: Any, binding: ResolvedResourceBinding) -> s
     return handle[2] if handle else ""
 
 
-def _lineage_source_target(ctx: Any, root: ResourceRoot, target: pathlib.Path, defer_reads=None) -> pathlib.Path:
+def _lineage_source_target(ctx: Any, root: ResourceRoot, target: pathlib.Path, defer_reads=None, *,
+                           materialize: bool = True) -> pathlib.Path:
     """A READ, through artifact_store or runtime_data, of a lineage task's SHA-named source handle with no
     entry at the asked placement opens that task's own verified source (#2645: the writer kept it in the
     canonical store while an execution-drive artifact_store was advertised). An existing entry, a denied
@@ -191,17 +192,18 @@ def _lineage_source_target(ctx: Any, root: ResourceRoot, target: pathlib.Path, d
         os.lstat(target)
         return target
     except FileNotFoundError:
-        return _admitted_retained_target(ctx, task_id, relative, defer_reads) or target
+        return _admitted_retained_target(ctx, task_id, relative, defer_reads, materialize=materialize) or target
 
 
-def _admitted_retained_target(ctx: Any, task_id: str, relative: str, defer_reads=None) -> pathlib.Path | None:
+def _admitted_retained_target(ctx: Any, task_id: str, relative: str, defer_reads=None, *,
+                              materialize: bool = True) -> pathlib.Path | None:
     """Apply original-source admission; a multi-party read defers the byte check."""
     from ouroboros.source_retention import retained_actor_source_read_target
     from ouroboros.tools.recent_tasks import retained_focus_path_refusal
 
     return retained_actor_source_read_target(canonical_data_root(ctx), task_id, relative,
                                              target_refused=lambda target: retained_focus_path_refusal(ctx, target),
-                                             defer_reads=defer_reads)
+                                             defer_reads=defer_reads, materialize=materialize)
 
 
 def _effective_policy_profile(profile: ToolProfile) -> ToolProfile:
@@ -288,9 +290,9 @@ def _process_root_candidates(
     bucket: str = "",
     skill_name: str = "",
     include_skill: bool = False,
-    require_active: bool = True,
+    require_active: bool = False,
 ) -> list[tuple[ResourceRoot, pathlib.Path, str, str]]:
-    """Return side-effect-free ``(root, base, source, skill)`` candidates."""
+    """Return side-effect-free ``(root, base, source, skill)`` candidates, each base as a binding keeps it."""
 
     profile = active_tool_profile(ctx)
     candidates: list[tuple[ResourceRoot, pathlib.Path, str, str]] = []
@@ -329,28 +331,18 @@ def _process_root_candidates(
         )
         candidates.append(("skill_payload", base, source, selected_name))
     return [
-        (label, pathlib.Path(root).resolve(strict=False), source, selected_name)
+        (label, _settle(root), source, selected_name)
         for label, root, source, selected_name in candidates
         if decide_tool_access(profile=profile, root=label, operation=operation).allow
     ]
 
 
 def _side_effect_free_process_roots(
-    ctx: Any,
-    operation: Operation,
-    *,
-    bucket: str = "",
-    skill_name: str = "",
-    include_skill: bool = False,
+    ctx: Any, operation: Operation, *, bucket: str = "", skill_name: str = "", include_skill: bool = False,
 ) -> list[tuple[str, pathlib.Path]]:
     """Project the shared process inventory without materializing any root."""
-    return [
-        (label, root)
-        for label, root, _source, _name in _process_root_candidates(
-            ctx, operation, bucket=bucket, skill_name=skill_name,
-            include_skill=include_skill,
-        )
-    ]
+    roots = _process_root_candidates(ctx, operation, bucket=bucket, skill_name=skill_name, include_skill=include_skill)
+    return [(label, root) for label, root, _source, _name in roots]
 
 
 def filesystem_affordance_map(ctx: Any, *, runtime_mode: str = "") -> dict[str, Any]:
@@ -364,6 +356,12 @@ def filesystem_affordance_map(ctx: Any, *, runtime_mode: str = "") -> dict[str, 
     from ouroboros.tool_access_reads import inherited_read_roots
     profile = active_tool_profile(ctx)
     policy = _POLICY.get(_effective_policy_profile(profile), {})
+    room_warning = ""
+    try:
+        room = project_room_lens_dir(ctx)
+    except ValueError as exc:
+        room, room_warning = None, str(exc)
+        policy = {root: ops for root, ops in policy.items() if root != "active_workspace"}
     # Read-only VCS does not make a root writable.
     writable_roots = sorted(root for root, ops in policy.items() if ops & _WRITE_LIKE_OPS)
     readonly_roots = sorted(
@@ -401,9 +399,9 @@ def filesystem_affordance_map(ctx: Any, *, runtime_mode: str = "") -> dict[str, 
         # Environment fact, not another policy gate.
         "invisible_roots": sorted(_ALL_ROOTS - set(policy)),
         "root_paths": root_paths,
-        "default_shell_cwd": shell_roots[0][0] if shell_roots else "",
+        "default_shell_cwd": shell_roots[0][0] if shell_roots and not room_warning else "",
         "allowed_shell_cwd_roots": list(dict.fromkeys(label for label, _root in shell_roots)),
-        "default_service_cwd": service_roots[0][0] if service_roots else "",
+        "default_service_cwd": service_roots[0][0] if service_roots and not room_warning else "",
         "allowed_service_cwd_roots": list(dict.fromkeys(label for label, _root in service_roots)),
         "git_readonly_subcommands": git_readonly_subcommands,
         "light_gated_roots": sorted(light_gated_roots),
@@ -424,11 +422,12 @@ def filesystem_affordance_map(ctx: Any, *, runtime_mode: str = "") -> dict[str, 
                 "; omit bucket only for the exact selected manifestless "
                 f"user_repo target {selected}"
             )
-    _room = project_room_lens_dir(ctx)
-    if _room is not None:
+    if room_warning:
+        result["project_room_warning"] = room_warning
+    if room is not None:
         # In this chat the project room is the active/default filesystem focus.
-        result["project_room_dir"] = str(_room)
-        result["default_shell_cwd"] = f"project room ({_room})"
+        result["project_room_dir"] = str(room)
+        result["default_shell_cwd"] = f"project room ({room})"
     return result
 
 
@@ -594,7 +593,9 @@ def _select_process_target(
         *, scoped_allowed: list[tuple[str, pathlib.Path]] | None = None,
     ) -> tuple[ResourceRoot, pathlib.Path, pathlib.Path, str, str, list[tuple[str, pathlib.Path]]]:
         label, base, source, selected_name = record
-        selected = pathlib.Path(target).resolve(strict=False)
+        if label == "active_workspace":
+            refuse_unusable_work_root(base)  # the container would resolve a replaced folder into another one
+        selected = _settle(target)  # a work path keeps its admitted spelling; any other path resolves as before
         if label == "user_files":
             reason = user_files_path_block_reason(ctx, selected)
             if reason:
@@ -639,9 +640,12 @@ def _select_process_target(
                 try:
                     return _finish(record, target)
                 except ValueError:
+                    if label == "active_workspace":
+                        raise  # the task's own folder refused: no other root takes a target inside it
                     continue
-    # External-workspace host scratch remains an exact user-files path, not `/`.
-    if is_external_workspace(ctx) and decide_tool_access(
+    # Host paths outside named roots remain an exact user-files cwd, not `/`.
+    from ouroboros.tool_access_reads import outside_home_allowed
+    if outside_home_allowed(ctx) and decide_tool_access(
         profile=profile, root="user_files", operation=operation,
     ).allow:
         for target in physical_candidates:
@@ -691,6 +695,7 @@ def _resolve_target_in_selected_base(
     alias: bool = True,
     literal: bool = False,
     defer_reads=None,
+    allow_virtual: bool = False,
 ) -> pathlib.Path:
     """Resolve one target inside an already-selected physical base; ``alias=False`` returns the address a READ
     asked for, without the re-anchors that open a capture or source where its writer kept it."""
@@ -742,7 +747,8 @@ def _resolve_target_in_selected_base(
                     from ouroboros.tool_access_reads import inherited_read_base
                     if (lineage_read_base(ctx, root, candidate) is not None
                             or inherited_read_base(ctx, root, candidate) is not None):
-                        return _lineage_source_target(ctx, root, candidate, defer_reads) if alias else candidate
+                        return (_lineage_source_target(ctx, root, candidate, defer_reads, materialize=not allow_virtual)
+                                if alias else candidate)
                     if root == "artifact_store":
                         from ouroboros.delegate_shared import orphan_capture_read_target
 
@@ -750,10 +756,11 @@ def _resolve_target_in_selected_base(
                         if anchored is not None:
                             return anchored if alias else candidate
         if is_absolute_path_text(path_text):
+            from ouroboros.tool_access_reads import host_reach_hint
             raise ValueError(
                 f"absolute path {path!r} is outside selected root={root} ({resolved_base}). "
                 f"Roots your profile can {operation}: "
-                f"{operation_roots(active_tool_profile(ctx), operation)}."
+                f"{operation_roots(active_tool_profile(ctx), operation)}.{host_reach_hint(ctx, root, operation, target=candidate)}"
             )
     if root == "artifact_store" and operation in _READ_OPS and alias:
         # Delegated captures and activity: written on the CANONICAL drive, read from
@@ -764,7 +771,8 @@ def _resolve_target_in_selected_base(
         if anchored is not None and anchored.exists():
             return anchored
         if anchored is not None or not (resolved_base / safe_relpath(path_text)).exists():
-            retained = _admitted_retained_target(ctx, task_id_for_artifacts(ctx), safe_relpath(path_text), defer_reads)
+            retained = _admitted_retained_target(ctx, task_id_for_artifacts(ctx), safe_relpath(path_text),
+                                                 defer_reads, materialize=not allow_virtual)
             if retained is not None:
                 return retained
         if anchored is not None:
@@ -774,7 +782,7 @@ def _resolve_target_in_selected_base(
         resolved.relative_to(resolved_base)
     except ValueError as exc:
         raise ValueError(f"path escapes {resolved_base}") from exc
-    return (_lineage_source_target(ctx, root, resolved, defer_reads)
+    return (_lineage_source_target(ctx, root, resolved, defer_reads, materialize=not allow_virtual)
             if alias and root == "runtime_data" and operation in _READ_OPS else resolved)
 
 
@@ -795,7 +803,9 @@ def build_resolved_resource_binding(
     skill_name: str = "",
     process_cwd: str | None = None,
     literal: bool = False,
+    review_reference_only: bool = False,
     defer_reads=None,
+    allow_virtual: bool | None = None,
 ) -> ResolvedResourceBinding:
     """Resolve policy, base and target. ``literal`` names a host-bound Git operand. ``defer_reads`` collects
     retained alias verification by target for a caller that still owes other admission decisions."""
@@ -915,6 +925,7 @@ def build_resolved_resource_binding(
             profile=profile,
             operation=operation,
             location=selected_bucket,
+            review_reference_only=review_reference_only and path == ".",
             skill_name=selected_skill,
             allow_missing=(
                 operation == "write"
@@ -927,6 +938,7 @@ def build_resolved_resource_binding(
         source = "project_room"
     else:
         base = resource_root_path(ctx, normalized)
+    effective_virtual = (operation in {"read", "list", "search"}) if allow_virtual is None else bool(allow_virtual)
     target = _resolve_target_in_selected_base(
         ctx,
         root=normalized,
@@ -935,6 +947,7 @@ def build_resolved_resource_binding(
         operation=operation,
         literal=literal,
         defer_reads=defer_reads,
+        allow_virtual=effective_virtual,
     )
     asked = (_resolve_target_in_selected_base(ctx, root=normalized, base_path=base, path=path, operation=operation,
                                               alias=False)
@@ -944,12 +957,8 @@ def build_resolved_resource_binding(
     logical_base_path = None
     container = None
     if normalized == "user_files":
-        try:
-            deliverables = _deliverables_root()
-            if path_is_relative_to(target, deliverables) or _path_is_relative_to_casefold(target, deliverables):
-                container = deliverables
-        except (OSError, TypeError, ValueError, RuntimeError):
-            pass
+        from ouroboros.tool_access_user_files import user_files_container_base
+        container = user_files_container_base(target, base)
     elif operation in _READ_OPS and not path_is_relative_to(target, base):
         from ouroboros.tool_access_reads import inherited_read_base
         container = (lineage_read_base(ctx, normalized, target)

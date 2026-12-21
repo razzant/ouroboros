@@ -109,6 +109,30 @@ def test_filelock_fixes_reach_python_311_and_310_keeps_its_line(python):
         assert Version(pin.version) in floor
 
 
+@pytest.mark.parametrize("python", ["3.10.0", "3.10.22", "3.11.0", "3.12.15"])
+def test_starlette_and_python_multipart_fixes_reach_python_311_and_310_keeps_the_backported_lines(python):
+    from ouroboros.starlette_backport import _MULTIPART_VERSION, _PATCHED_VERSION
+
+    env = _environment(python)
+
+    def specs(name, lines):
+        reqs = (Requirement(line) for line in lines if line.strip() and not line.lstrip().startswith("#"))
+        return [r.specifier for r in reqs if r.name.lower() == name and (not r.marker or r.marker.evaluate(env))]
+
+    dependencies = tomllib.loads(_read("pyproject.toml"))["project"]["dependencies"]
+    locked = _read("requirements-runtime.lock").splitlines()
+    for name, kept, fixed in (("starlette", _PATCHED_VERSION, "1.11.2"), ("python-multipart", _MULTIPART_VERSION,
+                                                                         "0.0.37")):
+        declared, = specs(name, dependencies)
+        (pin,), = specs(name, locked)
+        assert pin.operator == "==", name
+        if env["python_version"] == "3.10":  # the fixed releases need 3.11; each backport patches exactly its version
+            assert str(declared) == f"=={kept}" and pin.version == kept, name
+        else:
+            assert any(s.operator == ">=" and Version(s.version) >= Version(fixed) for s in declared), name
+            assert Version(pin.version) in declared, name
+
+
 def _check(*args: str) -> subprocess.CompletedProcess:
     return subprocess.run([sys.executable, str(CHECKER), *args], capture_output=True, text=True, timeout=120)
 

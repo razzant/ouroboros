@@ -6,13 +6,14 @@ the pool-never-started case supplies the actual empty census shape produced by `
 
 from __future__ import annotations
 
-import asyncio
 import json
 from types import SimpleNamespace
 
 import pytest
 
 from supervisor import queue, state, state_initialization
+from tests._shared import call_reset as _call
+from tests._shared import reset_request as _request
 
 
 @pytest.fixture
@@ -24,27 +25,6 @@ def root(tmp_path, monkeypatch):
     yield tmp_path
     state.init(prior_state)
     queue.init(prior_queue)
-
-
-def _request(root, body, *, path="/api/reset/v1", alive=True, restarts=None, with_callback=True):
-    async def payload():
-        return body
-
-    app_state = {
-        "drive_root": root,
-        "restart_consumer": SimpleNamespace(is_alive=lambda: alive),
-        "reset_launch_protection": lambda _root: "local",
-    }
-    if with_callback:
-        app_state["request_restart"] = lambda *, owner: restarts.append(owner) if restarts is not None else None
-    return SimpleNamespace(method="POST", json=payload, url=SimpleNamespace(path=path),
-                           app=SimpleNamespace(state=SimpleNamespace(**app_state)))
-
-
-def _call(request):
-    from ouroboros.gateway import control
-
-    return asyncio.run(control.api_reset(request))
 
 
 @pytest.mark.parametrize("body", [{}, {"confirm": "reset_all_data"}, None, "reset_all_data"])
@@ -178,14 +158,17 @@ def test_the_real_cleanup_publishes_the_empty_pool_census_the_reset_handoff_need
     assert store_switch.switch_at_restart(root, None, cleanup, restart_drained=True) == {"status": "reset_requested"}
 
 
-def test_a_missing_worker_census_stays_unknown_on_retry(root):
+@pytest.mark.parametrize("blocker", ["worker_exits_unconfirmed", "telemetry_pass_alive", "consciousness_pass_alive"])
+def test_reset_waits_for_proof_of_a_quiet_store(root, blocker):
     from ouroboros import store_switch
 
     state_initialization.request_runtime_reset(root, launch_protection=lambda: "local")
     cleanup = {"worker_exits": None, "live_children": [], "owned_stop": {"state": "completed", "unconfirmed": []}}
+    if blocker != "worker_exits_unconfirmed":
+        cleanup.update(worker_exits={"unconfirmed": []}, **{blocker: True})
     assert store_switch.switch_at_restart(root, None, cleanup, restart_drained=True) == {"status": "reset_interrupted"}
     assert state_initialization.reset_status(root)["status"] == "interrupted"
-    assert "worker_exits_unconfirmed" in state_initialization.reset_status(root)["error"]
+    assert blocker in state_initialization.reset_status(root)["error"]
 
 
 @pytest.mark.parametrize("status,expected", [("interrupted", False), ("none", True)])

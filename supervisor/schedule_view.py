@@ -6,8 +6,12 @@ import datetime
 import re
 from typing import Any
 
+from ouroboros.schedule_contract import (CORPUS_TEXT, SHARED_SOURCE, SOURCE_RECIPIENT, assignment_destination,
+                                         assignment_history_addresses, assignment_source_in_scope,
+                                         without_schedule_facts, words_came_with_text)
 from ouroboros.utils import strip_markdown
 from supervisor.schedule_time import parse_schedule_time, timezone_for_schedule
+from supervisor.schedule_watch import public as without_watch_read, status as watch_status
 
 _LEGACY_NAME = re.compile(r"^(Follow-up|Reminder) of task \S+$")
 
@@ -20,9 +24,20 @@ def authored_name(record: dict[str, Any]) -> str:
 
 
 def _is_consumed_once(record: dict[str, Any]) -> bool:
-    """A one-shot that already fired: a durable receipt, not a standing schedule."""
+    """A one-shot that already fired, or a watch its last run or its source ended: a durable receipt, not a
+    standing schedule."""
     trigger = record.get("trigger") if isinstance(record.get("trigger"), dict) else {}
-    return str(trigger.get("type") or "") == "once" and bool(record.get("completed_at"))
+    return str(trigger.get("type") or "") in ("once", "watch") and bool(record.get("completed_at"))
+
+
+def apply_own_time_observation(row: dict[str, Any], observation: str | None) -> None:
+    """Project a wait separately from a worker's partial observation of the saved switch."""
+    row.pop("own_time_wait", None)
+    row.pop("own_time_observation", None)
+    if observation == "saved_on":
+        row["own_time_observation"] = observation
+    elif observation in {"off", "panic", "unknown"}:
+        row["own_time_wait"] = observation
 
 
 def schedule_lifecycle_status(record: dict[str, Any]) -> str:
@@ -30,7 +45,8 @@ def schedule_lifecycle_status(record: dict[str, Any]) -> str:
 
     ``consumed`` is retained history, never an active schedule.
     ``delete_pending`` outranks them: a withdrawal stays visible through retention
-    and until any work that needs its row has settled.
+    and until any work that needs its row has settled. A held or unreadable gate can be a wait;
+    a worker's ``saved_on`` explains a read limit, not a hold or a dispatch guarantee.
     """
     if record.get("delete_requested_at"):
         return "delete_pending"
@@ -40,7 +56,10 @@ def schedule_lifecycle_status(record: dict[str, Any]) -> str:
         return "held"
     if record.get("followup_wait"):
         return "waiting"
-    return "active" if record.get("enabled", True) else "disabled"
+    if not record.get("enabled", True):
+        return "disabled"
+    earlier = (record.get("occurrence") or {}).get("task_id") and (record.get("hold") or {}).get("reason") == "own_time_off"
+    return "waiting" if record.get("own_time_wait") or earlier else "active"
 
 
 _WEEKDAYS = ("Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday")
@@ -87,8 +106,8 @@ def cadence_words(expr: str) -> str:
 
 
 def decorate(row: dict[str, Any], now: datetime.datetime) -> dict[str, Any]:
-    """Add display facts without changing the definition or reading task stores."""
-    out = dict(row)
+    """Add display facts without changing the definition or reading task stores; a watch's private read stays out."""
+    out = without_watch_read(row, now)
     note = row.get("kind") in {"notify", "note"}
     template = row.get("notification" if note else "task")
     template = template if isinstance(template, dict) else {}
@@ -97,8 +116,11 @@ def decorate(row: dict[str, Any], now: datetime.datetime) -> dict[str, Any]:
     # The first line that says something, in plain words (a name shows no markdown), and the whole of it: a surface
     # clamps it, and a slice would cut a word and repeat itself under the title.
     first_line = next((line.strip() for line in strip_markdown(objective).splitlines() if line.strip()), "")
+    from ouroboros.consciousness_authority import schedule_author
+
     out.update(display_name=name if authored_name(row) else first_line or name,
                kind="note" if note else "task", timezone=str(row.get("timezone") or ""),
+               author=schedule_author(row),
                destination={"chat_id": template.get("chat_id"), "project_id": template.get("project_id")})
     trigger = row.get("trigger") if isinstance(row.get("trigger"), dict) else {}
     out.pop("cadence", None)
@@ -133,6 +155,38 @@ def decorate(row: dict[str, Any], now: datetime.datetime) -> dict[str, Any]:
     return out
 
 
+def schedule_display_definition(record, *, agent_audience=None):
+    """The owner's global view, or an agent's definition for its (recipient, installation) only; a watch without
+    its private read, with ``watch_status``."""
+    out = without_watch_read(record)
+    out.pop("prior_owner_corpus", None)
+    out.pop(CORPUS_TEXT, None)
+    task = out.get("task")
+    metadata = task.get("metadata") if isinstance(task, dict) else None
+    corpus = metadata.get("owner_corpus") if isinstance(metadata, dict) else None
+    if isinstance(corpus, list):
+        if not words_came_with_text(record):  # the next occurrence reads this legacy corpus as history
+            out["task"] = {**task, "metadata": {key: value for key, value in metadata.items() if key != "owner_corpus"}}
+            return out
+        note = record.get("kind") in {"note", "notify"}
+        if agent_audience is not None and (note or any(
+                isinstance(row, dict) and row.keys() & {SHARED_SOURCE, SOURCE_RECIPIENT} for row in corpus)):
+            recipient, install = agent_audience
+            destination = recipient if recipient == assignment_destination(record) else None
+            addresses = assignment_history_addresses(record, corpus, destination, install)
+            if note:
+                from ouroboros.schedule_contract import assignment_history_refs
+
+                corpus = [row for row in corpus if isinstance(row, dict)
+                          and assignment_history_refs(row, {"destination": destination}, destination, install)]
+            corpus = [row for row in corpus if not isinstance(row, dict)
+                      or assignment_source_in_scope(row, addresses, destination, install)]
+        out["task"] = {**task, "metadata": {**metadata, "owner_corpus": [
+            {key: value for key, value in without_schedule_facts(row).items() if key != "relay_source_root"}
+            if isinstance(row, dict) else row for row in corpus]}}
+    return out
+
+
 def visible_last_outcome(row):
     """An unclassified historical preview waits for its source read; state is still observed."""
     cached = dict(row.get("last_outcome") or {})
@@ -141,6 +195,74 @@ def visible_last_outcome(row):
         if "line" in cached:
             cached["line"] = ""
     return cached
+
+
+def needs_outcome_scan(row: dict[str, Any]) -> bool:
+    task_id = str(row.get("last_task_id") or "")
+    if not task_id:
+        return False
+    previous = row.get("last_outcome")
+    if not isinstance(previous, dict) or previous.get("task_id") != task_id:
+        return True
+    if isinstance(previous.get("report_only"), bool):
+        return False
+    return (bool(str(previous.get("line") or "").strip()) or previous.get("chat_id") is not None
+            or (bool(row.get("enabled", True)) and not row.get("delete_requested_at"))
+            or isinstance(row.get("occurrence"), dict))
+
+
+def project_last_outcome(row, result):
+    """Project a settled run's readable outcome, preserving already recorded words."""
+    from ouroboros.task_finalization import quiet_finish, schedule_report_run, terminal_host_notice_text
+    from ouroboros.terminal_time import terminal_time_fact
+
+    task_id = str(row["last_task_id"])
+    previous = row.get("last_outcome") if isinstance(row.get("last_outcome"), dict) else {}
+    report_only, notice = schedule_report_run(result), terminal_host_notice_text(result)
+    words = "" if report_only else str(result.get("wake_summary") or "").strip()
+    # The host cause comes first, then the whole gist or last answer line. No quiet internal note.
+    text = str(notice or ("" if words or result.get("wake_silent") is True
+                          or report_only else result.get("result")) or "").strip()
+    outcome = previous if previous.get("task_id") == task_id and not report_only else {
+        "task_id": task_id, "state": result["status"],
+        "quiet": not (result.get("owner_message_sent") or notice) if report_only else quiet_finish(result),
+        "notice": bool(notice), "ended_at": terminal_time_fact(result)["occurred_at"],
+        "line": text.splitlines()[0 if notice else -1][:160] if text else words,
+    }
+    return {**outcome, "report_only": report_only, "chat_id": result.get("chat_id")}
+
+
+def lifecycle_receipt_row(record: dict, *, agent: bool) -> dict:
+    """Capture bounded model receipt facts under the write lock, apart from the audit projection."""
+    from supervisor.queue_schedules import _audit_row
+
+    row = _audit_row(record)
+    if (watched := watch_status(record)) is not None:
+        row["watch_status"] = watched  # as it stood under this write; the read itself stays private
+    if not agent:
+        return row
+    note = record.get("kind") in ("note", "notify")
+    row["kind"] = "note" if note else "task"
+    raw = record.get("notification" if note else "task")
+    template = raw if isinstance(raw, dict) else {}
+    chat, project = template.get("chat_id"), template.get("project_id")
+    chat_ok = (chat is None or type(chat) is int and -(2**63) <= chat < 2**63
+               or isinstance(chat, str) and len(chat) <= 24 and re.fullmatch(r"-?[0-9]+", chat))
+    if chat_ok and (project is None or isinstance(project, str) and len(project) <= 160):
+        row["destination"] = {"chat_id": chat, "project_id": project}
+    cached = record.get("last_outcome")
+    cached = cached if isinstance(cached, dict) else {}
+    last_id, state = str(record.get("last_task_id") or ""), cached.get("state")
+    if last_id and cached.get("task_id") == last_id and isinstance(state, str) and 0 < len(state) <= 64:
+        row["last_outcome"] = {"task_id": last_id, "state": state,
+                               **{key: cached[key] for key in ("quiet", "notice") if type(cached.get(key)) is bool}}
+        if (ended := cached.get("ended_at")) is None or isinstance(ended, str) and len(ended) <= 64:
+            row["last_outcome"]["ended_at"] = ended
+    if record.get("previous_run_open") is True:
+        row["previous_run_open"] = True
+    if isinstance(record.get("occurrence"), dict):
+        row["occurrence"] = {}  # prove withdrawal still has work; do not carry the claim body
+    return row
 
 
 def _moment(value: Any, row: dict[str, Any]) -> str:
@@ -155,7 +277,12 @@ def _entry(row: dict[str, Any], now: datetime.datetime) -> dict[str, Any]:
     entry = {"id": row.get("id"), "name": view["display_name"][:96], "status": schedule_lifecycle_status(row),
              "timezone": view["timezone"] or "local", "next_run_at": row.get("next_run_at") or ""}
     once = trigger.get("type") == "once"
-    entry["run_at" if once else "cron"] = trigger.get("run_at" if once else "expr", "")
+    if trigger.get("type") == "watch":  # what is read and how it stands; the read's arguments stay private
+        facts = {**trigger, **view["watch_status"]}
+        entry["watch"] = {key: facts[key] for key in ("tool", "mode", "label", "interval_minutes", "max_runs", "state",
+                                                      "due_at", "runs", "reason") if key in facts}
+    else:
+        entry["run_at" if once else "cron"] = trigger.get("run_at" if once else "expr", "")
     if row.get("last_run_at"):
         entry["last_run_at"] = _moment(row["last_run_at"], row)
     if view.get("outcome"):  # the last run's own outcome only: another run's cached one reads as pending observation
@@ -164,10 +291,21 @@ def _entry(row: dict[str, Any], now: datetime.datetime) -> dict[str, Any]:
         entry["outcome"] = {"state": "never_ran"}
     if isinstance(row.get("occurrence"), dict):  # admitted or claimed, not yet settled: the tool view's three facts
         entry["occurrence"] = {key: str(row["occurrence"].get(key) or "") for key in ("phase", "task_id", "due_at")}
+    entry["author"] = view["author"]
+    if row.get("requires_consciousness") is True:
+        entry["requires_consciousness"] = True
+    if row.get("own_time_observation") == "saved_on":
+        entry["own_time_observation"] = "saved_on"
     waiting = view["waiting_detail"]
-    reason = waiting["reason"] or waiting["followup_wait"] or (row.get("followup_hold") or {}).get("reason")
+    reason = (waiting["reason"] or waiting["followup_wait"] or (row.get("followup_hold") or {}).get("reason")
+              or (f"own_time_{row['own_time_wait']}" if row.get("own_time_wait") else ""))
     if reason:
         entry["waiting_reason"] = str(reason)[:160]
+    hold = _held(row)  # since when and why its owed occurrence waits, whole (its writer bounds the detail); never its
+    if hold.get("since"):  # retry time, which moves every pass
+        entry["held_since"] = str(hold["since"])
+    if hold.get("detail"):
+        entry["held_detail"] = str(hold["detail"])
     if row.get("followup_hold"):
         entry["hold_persisted"] = row.get("hold_persisted", True)
     if row.get("previous_run_open"):
@@ -182,6 +320,11 @@ def _entry(row: dict[str, Any], now: datetime.datetime) -> dict[str, Any]:
 _OUTSTANDING = ("hold", "followup_hold", "followup_wait", "last_error", "previous_run_open")
 
 
+def _held(row: dict[str, Any]) -> dict[str, Any]:
+    """The row's occurrence ``hold`` (``schedule_occurrence.set_hold``): an owed occurrence that cannot start yet."""
+    return row["hold"] if isinstance(row.get("hold"), dict) else {}
+
+
 def _run_in_flight(row: dict[str, Any]) -> bool:
     """An occurrence not yet settled, or a last run whose outcome is not yet observed: the scheduler's settlement drops
     ``occurrence`` while that run may still go, and observes every row's last run, switched off or not."""
@@ -191,21 +334,24 @@ def _run_in_flight(row: dict[str, Any]) -> bool:
 
 
 def digest(rows: list[dict[str, Any]], now: datetime.datetime, limit: int = 8) -> dict[str, Any]:
-    """Every enabled standing (cron) row, each with its last run; then, within one bound, rows with an outstanding
-    effect (a switched-off standing row also while a run of it is in flight, ``_run_in_flight``) and one-shots. A
-    switched-off standing row with nothing outstanding is counted beside the reader; nothing to show is no digest."""
+    """Every enabled standing (cron or watch) row, each with its last run; every other row whose occurrence is held, under
+    attention (``_held``: owed work that cannot start is never reduced to a count); and, within one bound shared with
+    the one-shots, the other rows with an outstanding effect (a switched-off standing row also while a run of it is in
+    flight, ``_run_in_flight``). A switched-off standing row with nothing outstanding is counted beside the reader;
+    nothing to show is no digest."""
     groups: dict[str, list[dict[str, Any]]] = {"standing": [], "attention": [], "one_shots": []}
     inactive = 0
     for row in rows:
         if not isinstance(row, dict):
             continue
         trigger = row.get("trigger") or {}
-        cron = trigger.get("type", "cron") == "cron"
-        if cron and row.get("enabled", True) and not row.get("delete_requested_at"):
+        kind = trigger.get("type", "cron")
+        standing = kind == "cron" or (kind == "watch" and not row.get("completed_at"))
+        if standing and row.get("enabled", True) and not row.get("delete_requested_at"):
             group = "standing"
-        elif any(row.get(key) for key in _OUTSTANDING) or (cron and _run_in_flight(row)):
+        elif any(row.get(key) for key in _OUTSTANDING) or (standing and _run_in_flight(row)):
             group = "attention"
-        elif cron:
+        elif standing:
             inactive += 1
             continue
         elif trigger.get("type") == "once" and (not row.get("completed_at") or row.get("delete_requested_at")):
@@ -216,9 +362,14 @@ def digest(rows: list[dict[str, Any]], now: datetime.datetime, limit: int = 8) -
     out: dict[str, Any] = {"standing": [_entry(row, now) for row in groups["standing"]]}
     remaining = max(0, int(limit))
     for group in ("attention", "one_shots"):
-        selected = groups[group][:remaining]
+        selected = []
+        for row in groups[group]:
+            if _held(row):  # outside the bound
+                selected.append(row)
+            elif remaining > 0:
+                selected.append(row)
+                remaining -= 1
         out[group] = [_entry(row, now) for row in selected]
-        remaining -= len(selected)
     out["omitted_count"] = sum(map(len, groups.values())) - sum(len(out[key]) for key in groups)
     if not any(out[key] for key in groups) and not out["omitted_count"] and not inactive:
         return {}

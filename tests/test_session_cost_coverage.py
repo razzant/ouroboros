@@ -284,25 +284,64 @@ def test_exact_zero_and_unknown_terminal_receipts(tmp_path, spend, final, tracke
     assert fields["cost_presentation"]["has_rows"] is True
 
 
-def test_continued_review_retains_exact_cash_and_unknown_total(tmp_path):
-    from ouroboros.delegate_custody_usage import observe_session_usage
-    from ouroboros.review_execution import _combined_session_usage
-    from ouroboros.review_session_usage import session_usage_facts
+def test_continued_review_retains_exact_cash_and_unknown_total(monkeypatch):
+    from ouroboros import delegate_custody_usage as dcu
+    from ouroboros.review_records import reported_review_cost
+    from ouroboros.review_session_usage import session_usage_chain
 
-    stopped = {"summary": {"state": "failed"}, "attemptExecution": attempts()}
-    final = {"summary": {"state": "succeeded", "spendUsd": 0}}
-    spend, estimated, combined = _combined_session_usage(custody, [stopped], final)
-    assert spend == 2 and estimated is False
-    assert combined["_cost_facts"]["cost_partial"] is True
-    assert combined["_cost_facts"]["cost_final"] is False
-    rows = [session_usage_facts("continued-1", summary=stopped["summary"], attempt_execution=attempts()),
-            session_usage_facts("continued-2", summary=final["summary"])]
+    monkeypatch.setattr(dcu, "_EMITTED_SESSION_USAGE", {})
+    route = {"requested_route": "codex", "observed_attempt": None}
+    stopped = session_usage_chain("continued-1", **route, summary={"state": "failed"},
+                                  attempt_execution=attempts(), previous=[])
+    chain = session_usage_chain("continued-2", **route, summary={"state": "succeeded", "spendUsd": 0},
+                                attempt_execution=None, previous=[stopped])
+    assert chain["cost_disclosed_usd"] == 2 and chain["cost_estimated"] is False
+    assert chain["cost_partial"] is True and chain["cost_final"] is False
+    assert reported_review_cost(chain) is None
     seen = []
-    observe_session_usage(seen.append, {"session_usage_events": rows})
-    assert len(seen) == 2
+    dcu.observe_session_usage(seen.append, chain)
+    assert [row["delegated_run_id"] for row in seen] == ["continued-1", "continued-2"]
     assert seen[0]["cost_disclosed_usd"] == 2 and seen[0]["cost_partial"] is True
     assert seen[0]["cost_estimated"] is False and seen[0]["cost"] is None
     assert seen[1]["cost"] == 0 and seen[1]["cost_final"] is True
+
+
+@pytest.mark.parametrize("prior", ["included", "legacy-included", "unbooked", "unbooked-cash", "unpriced-credit",
+                                   "unobserved", "cash", "paid_credits"])
+def test_continued_review_counts_booked_included_runs_without_hiding_paid_successor(prior):
+    from ouroboros.review_records import reported_review_cost
+    from ouroboros.review_session_usage import incomplete_review_cash, session_usage_chain
+
+    route = {"requested_route": "codex", "observed_attempt": {"harness_id": "codex", "model": "observed"}}
+    selection = {"client": "review", "harnessId": "codex", "profileId": "profile", "payerId": "payer"}
+    attempt = {"attemptId": "a01", "usageCost": {"cashKnowledge": "unknown", "cashUsd": 0}}
+    if prior in {"included", "cash", "paid_credits"}:
+        attempt["processingCostBasis"] = {"kind": prior}
+        attempt["usageCost"]["unknownUsd"] = 0 if prior == "paid_credits" else 0.89
+    if prior == "unpriced-credit":
+        attempt["creditAdmissions"] = [selection]
+    if prior == "unbooked-cash":
+        attempt["usageCost"] = {"cashUsd": 0.25, "cashKnowledge": "exact"}
+    first = session_usage_chain("run-first", **route,
+        summary={} if prior == "unobserved" else {"state": "failed", "spendUsd": None, "spendEstimated": True}, previous=[],
+        attempt_execution=None if prior in {"legacy-included", "unobserved"} else [attempt],
+        ledger_recorded=prior not in {"unbooked", "unbooked-cash", "unobserved"})
+    paid = {"attemptId": "a02", "creditAdmissions": [selection], "usageCost": {"cashUsd": 0.37, "cashKnowledge": "exact"}}
+    chain = session_usage_chain("run-successor", **route, summary={"state": "succeeded"},
+                                attempt_execution=[paid], previous=[first])
+    covered = prior in {"included", "legacy-included"}
+    assert first["cost"] is None and first["cost_final"] is False
+    assert first["cost_partial"] is not covered
+    assert incomplete_review_cash(first) is not covered
+    assert chain["cost_disclosed_usd"] == pytest.approx(0.62 if prior == "unbooked-cash" else 0.37)
+    assert chain["cost_partial"] is not covered and chain["cost_final"] is covered
+    assert reported_review_cost(chain) == (0.37 if covered else None)
+    assert incomplete_review_cash(chain) is not covered
+    assert chain["credit_selection_observed"] is True
+    before, after = chain["session_usage_events"]
+    assert before == first and after["delegated_run_id"] == "run-successor"
+    assert after["attempt_execution"] == [paid] and after["cost"] == 0.37
+    assert "attempt_execution" not in chain
 
 
 def test_cost_refresh_after_author_final_needs_no_new_money(tmp_path, monkeypatch):
@@ -348,6 +387,7 @@ def test_cli_partial_grace_returns_unsettled_result(tmp_path, monkeypatch):
 def test_actual_continued_review_collects_partial_cost_once(tmp_path, monkeypatch, fake_route, cost_recorded):  # noqa: F811
     """Joining a legacy successor records the stopped run's partial cost once, whether an older host left it
     unrecorded or already collected it. The current host creates no new continuation."""
+    from ouroboros.review_session_custody import read_session_answer_checkpoint
     from tests._review_session_route_shared import FakeGateway
     from tests.test_review_session_continuation import _engine, _run, accept_legacy_successor, legacy_successor
 
@@ -355,6 +395,7 @@ def test_actual_continued_review_collects_partial_cost_once(tmp_path, monkeypatc
     get = FakeGateway.get_run
     def detail(self, rid, **kw):
         result = get(self, rid, **kw)
+        result["summary"]["runId"] = rid
         result["summary"]["spendUsd"] = 2 if rid == "run-1" else 0
         result["summary"]["spendEstimated"] = rid == "run-1"
         if rid == "run-1":
@@ -371,14 +412,19 @@ def test_actual_continued_review_collects_partial_cost_once(tmp_path, monkeypatc
     assert stopped.settled is cost_recorded
     assert len(usage.read_usage_records(tmp_path)) == int(cost_recorded)
     accept_legacy_successor(monkeypatch, tmp_path, token)
-    facts = _run(tmp_path, {"pending_invocation_id": checkpoints[0]}, checkpoints, [], reconcile=True)
+    binding = {"task_id": "t-review", "operation_id": "op-review"}
+    facts = _run(tmp_path, {"pending_invocation_id": checkpoints[0]}, checkpoints, [], reconcile=True,
+                 answer_binding=binding)
     assert [(request, key) for request, key in posts if "continueFrom" in request] == [({"continueFrom": "run-1"}, token)]
     assert FakeGateway.lookup_requests == [({"continueFrom": "run-1"}, token)]
-    assert facts["run_id"] == "run-2"
+    assert facts["run_id"] == "run-2" and facts["answer_read_invocation_id"] == token
+    answer = read_session_answer_checkpoint(tmp_path, binding)
+    assert (answer["run_id"], answer["invocation_id"], answer["text"]) == ("run-2", token, facts["text"])
+    assert answer["text"] == "[]"
     assert facts["spend"] == 2 and facts["spend_estimated"] is False
     assert facts["usage"]["cost_partial"] is True and facts["usage"]["cost_final"] is False
     rows = usage.read_usage_records(tmp_path)
-    assert len(rows) == 2 and sum(row["cost_usd"] for row in rows) == 2
+    assert len(rows) == 2 and {row["run_id"]: row["cost_usd"] for row in rows} == {"run-1": 2, "run-2": 0}
     fields = reconstruct_task_cost("t-review", fields=True, drive_root=tmp_path)
     assert fields["cost_presentation"] == {"scope": "own", "tracked_amount": 2, "has_unpriced": True,
                                            "tracked_final": True, "accounting_open": True, "has_rows": True}

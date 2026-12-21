@@ -42,7 +42,7 @@ _ACTING_BUILTIN_TEXT = (
     "write inside its assigned write root and run shell/services "
     "there, but may not call first-party tool 'commit_reviewed'. It cannot "
     "commit the live body, run review gates/runtime/skills lifecycle, grant "
-    "itself tools, or write identity or scratchpad (chronicle pages and parts only "
+    "itself tools, or write identity or scratchpad (chronicle tellings, pages and parts only "
     "as its own drafts); the parent applies isolated patches or verifies "
     "shared external files and is the sole live-body committer."
 )
@@ -710,6 +710,9 @@ def test_loop_dispatches_typed_result_once_and_reads_the_published_code(
         def execute_result(self, name: str, args: dict[str, object]) -> ToolResult:
             calls.append((name, args))
             return typed
+
+        def get_schema_by_name(self, _name: str) -> None:
+            return None
 
         def execute(self, _name: str, _args: dict[str, object]) -> str:
             raise AssertionError("the typed consumer must not dispatch twice")

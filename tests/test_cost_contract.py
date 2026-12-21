@@ -821,11 +821,14 @@ COMPANION_COUNTERS = {
     "cold-custody": ("writes",),
     "schedule-admission": ("writes",),
     "held_continuation_recheck": ("writes",),
+    # the expanded shared checkpoint's whole state, frozen once into the task's source container (store_actor_source_bytes)
+    "archive_recovery": ("writes",),
     "pause_notice_replay": ("writes",),
     "post_task_synthesis_recovery": ("writes",),
     "subscription-census": ("open",),  # the engine's descriptor, read once a census file exists
     "wal_checkpoint_look": ("child_spawn",),  # the checkpoint lane's child, once a log holds SQLite's own threshold
     "display-projections": ("replace",),  # state.json and its last-good copy, written for the marked budget
+    "schedule-watch": ("replace",),  # the schedule table, written once with what one read observed
 }
 
 

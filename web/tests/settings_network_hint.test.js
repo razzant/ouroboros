@@ -65,6 +65,32 @@ test('the address row draws one Copy link button per read and copies the address
     assert.equal(hint.listeners.size, 0);
 });
 
+test('the address row is rewritten only when what it shows changes, so a reread that changes nothing keeps its focus', () => {
+    // A host double that counts its rewrites: a rewrite replaces the link and the button, and a focused one with them.
+    const double = () => {
+        const host = { html: '', writes: 0 };
+        Object.defineProperty(host, 'innerHTML', { get() { return this.html; }, set(value) { this.html = value; this.writes += 1; } });
+        return host;
+    };
+    const reachable = (url) => ({ reachability: 'lan_reachable', recommended_url: url, warning: '' });
+    const host = double();
+    paintNetworkHint(host, reachable('http://192.0.2.44:8765'));
+    assert.equal(host.writes, 1, 'the first paint draws it');
+    paintNetworkHint(host, reachable('http://192.0.2.44:8765'));
+    assert.equal(host.writes, 1, 'the same address that can be copied, painted again, is not rewritten');
+    paintNetworkHint(host, reachable('http://192.0.2.45:8765'));
+    assert.deepEqual([host.writes, /192\.0\.2\.45/.test(host.innerHTML)], [2, true], 'another address is drawn');
+    paintNetworkHint(host, { reachability: 'host_ip_unknown', recommended_url: 'http://192.0.2.45:8765' });
+    assert.deepEqual([host.writes, /data-copy-lan-url/.test(host.innerHTML)], [3, false], 'the same address that can no longer be copied is drawn without Copy link');
+    paintNetworkHint(host, { reachability: 'loopback_only' });
+    assert.deepEqual([host.writes, host.innerHTML], [4, ''], 'no address empties the host');
+    paintNetworkHint(host, reachable('http://192.0.2.44:8765'));
+    assert.equal(host.writes, 5, 'an address after none is drawn again');
+    const fresh = double();  // a page drawn again has a new host
+    paintNetworkHint(fresh, reachable('http://192.0.2.44:8765'));
+    assert.deepEqual([fresh.writes, /data-copy-lan-url/.test(fresh.innerHTML)], [1, true], 'a new host is painted');
+});
+
 const COMPUTER = ['OUROBOROS_SERVER_HOST', 'OUROBOROS_NETWORK_PASSWORD', 'computer:address', 'computer:about'];
 const tuned = (settings) => Object.fromEntries(tuneComputerRows(COMPUTER.map((id) => structuredClone(rowById(id))), settings).map((row) => [row.id, row]));
 

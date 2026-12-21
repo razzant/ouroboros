@@ -84,8 +84,8 @@ test('an unreadable OK body keeps its placeholder for ordinary callers and is an
         });
         // All nine Storage methods opt in; a method added later without it stays the placeholder reader.
         const storageCalls = [() => apiClient.storage(), () => apiClient.measureStorage(),
-            () => apiClient.cancelStorageMeasure(), () => apiClient.previewStorageFree(),
-            () => apiClient.freeStorage('p', ['g']), () => apiClient.freeStorageItems('p', ['a']),
+            () => apiClient.cancelStorageMeasure(), () => apiClient.previewStorageFree(), () => apiClient.measureStorageFree('p'),
+            () => apiClient.freeStorage('p', { groups: ['g'] }),
             () => apiClient.freeStorageManual('p', ['a'], true),
             () => apiClient.storageFreeItems({ plan: 'p', view: 'pool' }), () => apiClient.cancelStorageFree()];
         assert.equal(storageCalls.length, Object.keys(apiClient).filter((name) => /^storage|Storage/.test(name)).length);
@@ -140,6 +140,34 @@ test('status and description doors reject JSON without an update status or a usa
     try {
         assert.deepEqual(await apiClient.updateDescribeLatest(), { status: 'queued', task_id: 'writer', update: null });
     } finally { restore(); }
+});
+
+// Describe this update names the offer shown by its four fields and reads the answer as Check and describe does:
+// current, writing (another window's writer) or queued, each for its key; a stale offer is the server's 409.
+test('the offer door sends the shown key and keeps current, writing and queued answers for their own range', async () => {
+    const prior = globalThis.fetch, sent = [];
+    const key = { base_sha: 'a'.repeat(40), target_sha: 'b'.repeat(40), update_channel: 'development', target_ref: 'managed/ouroboros' };
+    const update = { managed: true, available: true, check_ok: true, running_sha: key.base_sha };
+    let reply = { status: 200, body: {} };
+    globalThis.fetch = async (url, init) => {
+        sent.push([url, JSON.parse(init.body)]);
+        return { ok: reply.status === 200, status: reply.status, json: async () => reply.body };
+    };
+    try {
+        for (const body of [{ status: 'current', key, checked_key: key, update },
+            { status: 'writing', task_id: 'other-window', key, checked_key: key, update },
+            { status: 'queued', task_id: 'writer', key, replaces_revision: 2, checked_key: key, update }]) {
+            reply = { status: 200, body };
+            assert.deepEqual(await apiClient.updateDescribeOffer({ ...key, extra: 'never sent' }), body);
+        }
+        assert.ok(sent.every(([url, body]) => url.endsWith('/api/update/description')
+            && JSON.stringify(body) === JSON.stringify({ mode: 'offer', ...key })), JSON.stringify(sent));
+        reply = { status: 409, body: { error: 'The update shown is no longer the one last checked.', reason: 'offer_changed' } };
+        await assert.rejects(() => apiClient.updateDescribeOffer(key),
+            error => error.status === 409 && error.body.reason === 'offer_changed');
+        reply = { status: 200, body: { status: 'queued' } };
+        await assert.rejects(() => apiClient.updateDescribeOffer(key), error => error.unreadable);
+    } finally { globalThis.fetch = prior; }
 });
 
 // The named Write/Rewrite door may already have admitted its writer when the answer arrives unreadable.

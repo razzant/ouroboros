@@ -1,0 +1,277 @@
+"""Read one accepted Claudexor model operation, including from its original credit-enabled create identity.
+
+Use retained receipts and proven local refusal before reading the recorded engine. Never creates, cancels or resends.
+``llm_claudexor`` owns the send and its live custody."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import time
+
+from ouroboros._usage_response import model_operation_usage
+from ouroboros.credit_admission_evidence import (
+    FIELD as CREDIT_ADMISSIONS, OPERATION as CREDIT_OPERATION, from_dispatch, host_refused_create, raw_fields,
+)
+from ouroboros.gateways.claudexor import (
+    _READ_TIMEOUT_SEC, MODEL_OPERATION_LOOKUP_PATH, ClaudexorUnavailable,
+    model_failure_evidence_supported, operation_query_supported,
+)
+from ouroboros.observability import persist_call
+from ouroboros.utils import read_json_dict
+
+log = logging.getLogger(__name__)
+_CAPTURE_FLAGS = ("capture_failure_evidence", "capture_effort_evidence")
+REVIEW_RECOVERY_SET = "raw_credit_review_recovery"
+
+
+class ModelLookupMissing(ClaudexorUnavailable):
+    """A miss from the exact noncreating endpoint, never from discovery or catalog."""
+
+
+class ModelLookupUnsupported(ClaudexorUnavailable):
+    """A readable nonempty catalog may establish absence for this descriptor generation."""
+
+    def __init__(self, generation):
+        super().__init__("model_lookup_unsupported", "The engine does not declare model-operation lookup")
+        self.generation = generation
+
+
+class ModelOperationGone(ClaudexorUnavailable):
+    """An exact operation GET ended the search; its retained selection still stands."""
+
+    def __init__(self, error, evidence):
+        super().__init__(error.code, str(error), status_code=error.status_code)
+        self.credit_evidence = evidence
+
+
+def owe_review_model_recovery(root, attempt_id: str) -> None:
+    """Publish the exact raw review money row before freezing credit approval.
+
+    Old review rows do not owe this read. A matching durable request, not this
+    address, carries the original identity; neither one proves any dispatch.
+    """
+    from ouroboros.usage_accounting import current_usage_scope
+
+    scope = current_usage_scope()
+    if scope and scope.review_slot_id and scope.task_id and not scope.non_task_operation:
+        from ouroboros import obligations
+
+        obligations.add(root, REVIEW_RECOVERY_SET, attempt_id, {"task_id": scope.task_id})
+
+
+def _lookup_generation(endpoint):
+    from ouroboros.gateways.claudexor_metadata import endpoint_generation
+
+    key = endpoint_generation(endpoint)
+    return hashlib.sha256(repr(key).encode()).hexdigest() if key is not None else None
+
+
+def owned_lookup_generation():
+    """Read only the descriptor, without a handshake or operation catalog call."""
+    from ouroboros.claudexor_daemon import attach_home, attached_endpoint, owned_config_dir
+    from ouroboros.gateways.claudexor import discover_daemon_at
+
+    try:
+        home = attach_home()
+        return _lookup_generation(attached_endpoint(home) if home is not None
+                                  else discover_daemon_at(owned_config_dir()))
+    except (OSError, ClaudexorUnavailable):
+        return None
+
+
+def operation_dispatch_facts(payload: dict, detail: dict, result: dict) -> dict:
+    """What the engine's own operation record says of this send's account and start, beside the round's receipt: the
+    profile the send preferred, the engine's ``routing.selectionReason``, and ``engine_until_dispatch_ms``, the time
+    until dispatch started by the engine's record (``startedAt`` to ``dispatch.startedAt``; the dispatch mark precedes
+    the vendor request's bytes, so it is no wire time). An absent field adds nothing."""
+    from ouroboros.deadline_utils import parse_deadline_ts
+
+    preferred = (payload.get("account") or {}).get("preferredProfileId")
+    reason = (result.get("routing") or detail.get("routing") or {}).get("selectionReason")
+    started, dispatched = (parse_deadline_ts(value) for value in (detail.get("startedAt"),
+                                                                    (detail.get("dispatch") or {}).get("startedAt")))
+    return {**({"preferred_profile": str(preferred)} if preferred else {}),
+            **({"selection_reason": reason} if isinstance(reason, str) and reason else {}),
+            **({"engine_until_dispatch_ms": round((dispatched - started).total_seconds() * 1000)}
+               if started and dispatched and dispatched >= started else {})}
+
+
+def capture_flags(operations: list) -> dict[str, bool]:
+    """Freeze the create's optional query identity before either create or lookup."""
+    return dict(zip(_CAPTURE_FLAGS, (
+        model_failure_evidence_supported(operations),
+        operation_query_supported(operations, method="POST", path="/v2/model-operations",
+                                  name="captureEffortEvidence", value="true"),
+    )))
+
+
+def lookup_credit_operation(gateway, request_ref, *, timeout_sec, **create_identity):
+    """Negotiate the read-only POST on the gateway serving this read, never on the creating path."""
+    deadline = time.monotonic() + timeout_sec
+    operations = gateway.operations(timeout_sec=timeout_sec)
+    if not any(row.get("method") == "POST" and row.get("path") == MODEL_OPERATION_LOOKUP_PATH
+               for row in operations):
+        raise ModelLookupUnsupported(_lookup_generation(getattr(gateway, "_endpoint", None)) if operations else None)
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise ClaudexorUnavailable("daemon_unreachable", "The model lookup read window elapsed", observation_timeout=True)
+    try:
+        return gateway.lookup_model_operation(request_ref, timeout_sec=remaining, **create_identity)
+    except ClaudexorUnavailable as exc:
+        if exc.status_code != 404:
+            raise
+        missing = ModelLookupMissing(exc.code, str(exc), status_code=404)
+        missing.retry_after = exc.retry_after
+        raise missing from exc
+
+
+def _retained_lookup_identity(request: dict) -> dict:
+    if (request.get("call_type") != "llm_claudexor_request" or not isinstance(request.get("request_ref"), dict)
+            or not isinstance(request.get("creditApproval"), dict) or not request["creditApproval"]
+            or any(type(request.get(flag)) is not bool for flag in _CAPTURE_FLAGS)):
+        return {}
+    return {"idempotency_key": request["invocation_id"], "credit_approval": request["creditApproval"],
+            **{flag: request[flag] for flag in _CAPTURE_FLAGS}}
+
+
+def recover_model_attempt(drive_root, row: dict, *, gateway_factory=None, owned=None, credit_only=False):
+    """Read retained receipts offline; without terminal facts (custody's ``TERMINAL_STATES``, ``interrupted`` too),
+    read the exact operation. Missing/live/unknown custody defers, unknown dispatch abandons at unknown price; never
+    create or cancel. An operation created on a remote engine is read only there: ``gateway_factory(request)`` opens
+    its recorded engine (the caller's own probe policy, Retry-After included), else ``run_gateway`` does; ``owned``
+    opens the local one. Its engine's typed answer to a work attempt's Standard retry marks that attempt once
+    (``terminal_projection.mark_standard_retry``), whatever its body, price or a failed read."""
+    from ouroboros.delegate_custody import TERMINAL_STATES
+    from ouroboros.execution_domain import is_remote_ref, run_gateway
+    from ouroboros.observability import call_manifest_path, read_call_payload, update_call_manifest_metadata
+    from ouroboros.task_custody import canonical_owner_root
+    from ouroboros.terminal_projection import mark_standard_retry
+
+    task_id, attempt_id = str(row.get("task_id") or ""), str(row.get("attempt_id") or "")
+    call_id = f"{attempt_id}_model_response"
+    manifest, payload = {}, {}
+    refused = host_refused_create(row, attempt_id)
+    response_absent = False
+    try:
+        manifest, payload, _ = read_call_payload(drive_root, task_id=task_id, call_id=call_id)
+    except FileNotFoundError as exc:
+        # Missing payload bytes are not a missing response manifest.
+        if refused:
+            response_absent = not getattr(exc, "call_manifest_present", False) and exc.filename == str(
+                call_manifest_path(drive_root, task_id, call_id).resolve())
+    if manifest and manifest.get("invocation_id") != attempt_id:
+        return None
+    request = read_json_dict(call_manifest_path(drive_root, task_id, f"{attempt_id}_model_request")) or {}
+    if request and (request.get("invocation_id") != attempt_id or request.get("task_id") != task_id):
+        return None
+    operation_id = manifest.get("operation_id") or request.get("operation_id")
+    frozen = _retained_lookup_identity(request)
+    raw_request = request.get("call_type") == "llm_claudexor_request"
+    # An approval write may fail on either side of replace. Only the host's
+    # exact non-handoff evidence, not either version of those bytes, proves no create.
+    if (refused and response_absent and raw_request and (frozen or "creditApproval" not in request)
+            and not request.get("engine_ref")
+            and not any(key in request for key in ("operation_id", CREDIT_OPERATION, CREDIT_ADMISSIONS))):
+        return "released", {}, None, False  # the ordinary terminal duty retries only the local ledger CAS
+    if credit_only and not frozen:
+        # The addressed debt was published before writing approval. A readable
+        # original without approval cannot have handed off a credit request.
+        return ("not_applicable", {}, None, False) if not refused and request and "creditApproval" not in request else None
+    lookup = frozen if not operation_id else {}
+    if (not operation_id and not lookup) or (request.get("operation_id") and request["operation_id"] != operation_id):
+        return None
+    if operation_id and (not isinstance(operation_id, str) or row.get(CREDIT_OPERATION) not in (None, operation_id)):
+        return None  # contradictory persisted admission cannot be displaced by this read
+    operation_state = manifest.get("operation_state")
+    dispatch_state = kept = manifest.get("dispatch_state")  # a kept answer stays one, whatever a later read says
+    request_evidence = raw_fields(request, operation_id) if raw_request and request.get("operation_id") == operation_id else {}
+    evidence = raw_fields(row, operation_id) or request_evidence or raw_fields(manifest, operation_id)
+    image = request.get("request_kind") == "image"
+    raw = payload.get("result_json_utf8") if isinstance(payload, dict) else None
+    gateway, remote = None, is_remote_ref(request.get("engine_ref"))
+    try:
+        try:
+            if (lookup or operation_state not in TERMINAL_STATES or not dispatch_state
+                    or (raw is None and (image or dispatch_state == "response_received"))):
+                # The engine this operation was created on, never another (``remote_engines``).
+                if remote:
+                    gateway = (gateway_factory or (lambda bound: run_gateway(bound, owned)))(request)
+                else:
+                    gateway = (gateway_factory or owned)()
+                if lookup:
+                    try:
+                        detail = lookup_credit_operation(gateway, request["request_ref"], timeout_sec=_READ_TIMEOUT_SEC, **lookup)
+                    except (ModelLookupMissing, ModelLookupUnsupported) as exc:
+                        unsupported = isinstance(exc, ModelLookupUnsupported)
+                        basis = {"code": "model_lookup_unsupported" if unsupported else "model_lookup_missing"}
+                        if exc.retry_after:
+                            basis["retry_after"] = exc.retry_after
+                        if unsupported and not remote and exc.generation:
+                            basis["engine_generation"] = exc.generation
+                        return "lookup_deferred", basis, None, False
+                    operation_id = detail.get("id")
+                    if not isinstance(operation_id, str) or not operation_id or row.get(CREDIT_OPERATION) not in (None, operation_id):
+                        return None
+                    evidence = raw_fields(row, operation_id)
+                else:
+                    try:
+                        detail = gateway.get_model_operation(operation_id, timeout_sec=_READ_TIMEOUT_SEC)
+                    except ClaudexorUnavailable as exc:
+                        if exc.status_code in {404, 410}:
+                            raise ModelOperationGone(exc, evidence) from exc
+                        raise
+                if detail.get("id") != operation_id:
+                    return None
+                operation_state = detail.get("state")
+                dispatch = detail.get("dispatch")
+                dispatch_state = dispatch.get("state") if isinstance(dispatch, dict) else None
+                observed = {} if evidence else from_dispatch(detail, operation_id)
+                evidence = evidence or observed
+                # Keep the selection with its exact operation before downloading
+                # the result or attempting ledger CAS. Neither proves a bill.
+                if lookup or (observed and raw_request):
+                    update_call_manifest_metadata(drive_root, task_id=task_id, call_id=f"{attempt_id}_model_request",
+                                                  metadata={"operation_id": operation_id, **evidence})
+        finally:
+            retried = request.get("standard_retry")
+            if not credit_only and not image and type(retried) is int and "response_received" in (kept, dispatch_state):
+                mark_standard_retry(canonical_owner_root(drive_root), task_id, retried)
+        if gateway is not None:  # this operation was read now
+            if operation_state not in TERMINAL_STATES:
+                return ("pending", evidence, None, False) if evidence else None
+            response = detail.get("response") or {}
+            response_ref = response.get("ref") or manifest.get("response_ref") or {}
+            if raw is None and response.get("state") == "ready":
+                raw = gateway.get_model_result(operation_id, expected_ref=response_ref,
+                                               timeout_sec=_READ_TIMEOUT_SEC, raw_bytes=True).decode("utf-8")
+            payload = {"result_json_utf8": raw} if raw is not None else {"operation": detail}
+            persist_call(drive_root, task_id=task_id, call_id=call_id,
+                         call_type="llm_claudexor_response", payload=payload, keep_raw=True,
+                         manifest={"operation_id": operation_id, "invocation_id": attempt_id,
+                                   "response_ref": response_ref, "operation_state": operation_state,
+                                   "dispatch_state": dispatch_state,
+                                   "request_kind": request.get("request_kind", "chat"), **evidence})
+            # Money-only review recovery and image artifacts leave ACK to their
+            # own consumers. Neither mere monetary collection nor persistence
+            # under this address grants authority over a review answer.
+            if not credit_only and not image and raw is not None and response.get("state") == "ready":
+                try:
+                    gateway.acknowledge_model_result(operation_id, response_ref["sha256"])
+                except Exception:
+                    log.debug("Recovered model response retained without ACK", exc_info=True)
+        if dispatch_state == "not_started":
+            return "released", evidence, None, False
+        if raw is None or (not image and dispatch_state != "response_received"):
+            return "abandoned", evidence, None, False
+        result = json.loads(raw)
+        outcomes = {"completed", "failed", "unknown"} if image else {"completed", "incomplete", "failed"}
+        if not isinstance(result, dict) or result.get("outcome") not in outcomes:
+            return "abandoned", evidence, None, False
+        kind = request.get("request_kind", "chat")
+        usage, cost, final = model_operation_usage(result, row.get("effort"), request_kind=kind)
+        return "settled", {**usage, **evidence}, cost, final
+    finally:
+        if gateway is not None and (gateway_factory is None or remote):
+            gateway.close()

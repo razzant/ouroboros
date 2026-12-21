@@ -477,3 +477,108 @@ def test_the_root_note_does_not_choose_between_two_sources_for_the_directory(tmp
         assert "system_repo" not in text and "Did you mean" not in text
     lone = _catalog_refusal(registry, tool, {**call, "cwwd": "sub"})
     assert "Did you mean 'cwd' for 'cwwd'? " in lone
+
+
+# --- #4830: a failed call that left out a required key carries the tool's schema --------------------------
+
+def _reported_failure(ctx, path="", count=None):
+    """Python defaults on keys its schema requires, and its own typed failure (as ``set_task_cost_cap``'s binding)."""
+    from ouroboros.tools.tool_result import ToolResult
+
+    if count in (None, "bad"):
+        return ToolResult(status="error", code="TOOL_REPORTED_FAILURE", meta={"reason_code": "invalid_count"},
+                          text=json.dumps({"ok": False, "error": "invalid_count"}))
+    return "CALLED"
+
+
+@pytest.fixture
+def reported(tmp_path, monkeypatch):
+    """A cold reporting tool and a cold defaulted one beside the loop's own text-loop binding (``call_tool``)."""
+    from ouroboros.tool_policy import initial_tool_schemas
+    from ouroboros.tools.tool_discovery import bind_resident_schemas
+
+    registry = _inert_registry(
+        tmp_path, monkeypatch,
+        _inert_entry("probe_report", _reported_failure, ("path", "count"), ("path", "count")),
+        _inert_entry("probe_default", lambda ctx, path="", count=0: "CALLED", ("path", "count"), ("path", "count")))
+    resident = initial_tool_schemas(registry, context_mode="low")
+    assert "call_tool" in {schema["function"]["name"] for schema in resident}
+    assert not {"probe_report", "probe_default"} & {schema["function"]["name"] for schema in resident}
+    bind_resident_schemas(registry, resident, gateway=True)
+    (tmp_path / "logs").mkdir(exist_ok=True)
+    return registry, resident
+
+
+def _loop_row(registry, tmp_path, name, args, **kwargs):
+    from ouroboros.loop_tool_execution import _execute_single_tool
+    from ouroboros.tools.tool_discovery import resolve_gateway_call
+
+    call = {"id": f"c-{name}", "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}
+    return _execute_single_tool(registry, resolve_gateway_call(call, tools=registry), tmp_path / "logs",
+                                "root-task", **kwargs)["tool_result"]
+
+
+def _with_schema(result, raw):
+    """The tool's own result and typed facts unchanged, its text kept whole as ``producer_text``, and exactly one
+    schema block after it, as a host note."""
+    assert (result.status, result.code, result.meta) == (raw.status, raw.code, raw.meta)
+    assert result.producer_text == raw.text and result.host_annotations == (result.text[len(raw.text) + 2:],)
+    assert result.text.startswith(raw.text + "\n\n✅ Call schemas for call_tool(name, arguments): probe_report.")
+    assert result.text.count("\n## probe_report\n") == 1 and '"required": ["path", "count"]' in result.text, result.text
+    return result
+
+
+@pytest.mark.parametrize("args", [{}, {"path": "x"}, {"count": None}])
+def test_a_failure_after_a_call_that_left_out_a_required_key_carries_the_schema(reported, tmp_path, args):
+    from ouroboros.tools.tool_discovery import with_gateway_schema
+
+    registry, _resident = reported
+    raw = registry.execute_result("probe_report", args)
+    assert (raw.status, raw.code) == ("error", "TOOL_REPORTED_FAILURE")
+    assert raw.text == json.dumps({"ok": False, "error": "invalid_count"}), "the tool's own call stays its own JSON"
+    door = registry.execute_result("call_tool", {"name": "probe_report", "arguments": args})
+    _with_schema(door, raw)
+    assert with_gateway_schema(registry, "probe_report", door, via="call_tool", args=args) is door, "added once"
+    unwrapped = _loop_row(registry, tmp_path, "call_tool", {"name": "probe_report", "arguments": args})
+    _with_schema(unwrapped, raw)
+    _with_schema(_loop_row(registry, tmp_path, "probe_report", args), raw)  # a direct call of a cold tool
+
+
+@pytest.mark.parametrize("args", [{"path": "x", "count": None}, {"path": "x", "count": "bad"}])
+def test_a_failure_of_a_call_that_gave_every_required_key_stays_as_it_is(reported, tmp_path, args):
+    """An explicit null is a key given; a business failure of a complete call is no argument fault."""
+    registry, _resident = reported
+    raw = registry.execute_result("probe_report", args)
+    assert raw.code == "TOOL_REPORTED_FAILURE"
+    for result in (registry.execute_result("call_tool", {"name": "probe_report", "arguments": args}),
+                   _loop_row(registry, tmp_path, "call_tool", {"name": "probe_report", "arguments": args}),
+                   _loop_row(registry, tmp_path, "probe_report", args)):
+        assert (result.status, result.code, result.text) == (raw.status, raw.code, raw.text)
+
+
+def test_a_defaulted_call_still_runs_and_no_schema_follows(reported, tmp_path):
+    registry, _resident = reported
+    for result in (registry.execute_result("probe_default", {"path": "x"}),
+                   registry.execute_result("call_tool", {"name": "probe_default", "arguments": {}}),
+                   _loop_row(registry, tmp_path, "call_tool", {"name": "probe_default", "arguments": {}}),
+                   _loop_row(registry, tmp_path, "probe_default", {})):
+        assert (result.status, result.text) == ("ok", "CALLED")
+
+
+def test_no_schema_beside_a_resident_a_hidden_a_blocked_or_a_host_refused_call(reported, tmp_path):
+    from ouroboros.tools.tool_discovery import bind_resident_schemas, with_gateway_schema
+    from ouroboros.tools.tool_result import ToolResult, launch_refusal_result
+
+    registry, resident = reported
+    failure = registry.execute_result("probe_report", {})
+    for refusal in (launch_refusal_result("owner_operation_refused", not_started=True),
+                    ToolResult(status="error", code="TOOL_REPORTED_FAILURE", text="host refused")):
+        assert _loop_row(registry, tmp_path, "probe_report", {}, host_refusal=refusal).text == refusal.text
+    blocked = ToolResult(status="blocked", code="ACCESS_BLOCKED", text="⚠️ TOOL_ACCESS_BLOCKED: no.")
+    assert with_gateway_schema(registry, "probe_report", blocked, via="call_tool", args={}) is blocked
+    bind_resident_schemas(registry, [*resident, registry.get_schema_by_name("probe_report")], gateway=True)
+    assert _loop_row(registry, tmp_path, "probe_report", {}).text == failure.text  # its schema is in the request
+    registry._ctx.task_contract = {"disabled_tools": ["probe_report"]}
+    assert with_gateway_schema(registry, "probe_report", failure, via="call_tool", args={}) is failure
+    hidden = registry.execute_result("call_tool", {"name": "probe_report", "arguments": {}})
+    assert "## probe_report" not in hidden.text and "invalid_count" not in hidden.text

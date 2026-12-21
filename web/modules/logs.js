@@ -1,4 +1,4 @@
-import { escapeHtml, escapeHtmlAttr, formatMsgTime, machineWords, plainActivityText } from './utils.js';
+import { escapeHtml, escapeHtmlAttr, formatMsgTime, isoMicros, machineWords, plainActivityText } from './utils.js';
 import { apiFetch } from './api_client.js';
 import { setInlineStatus } from './ui_helpers.js';
 import { coordinatorLine, harnessIdentityMarkup } from './harness_presentation.js';
@@ -19,9 +19,10 @@ import {
 import { markView, statusMarkHtml } from './status_mark.js';
 import { bindScrollFade } from './scroll_fade.js';
 import { revealStripChoice } from './page_header.js';
-import { createLogRaw, LOG_RAW_HTML } from './logs_raw.js';
+import { createLogRaw, logRawHtml } from './logs_raw.js';
+import { stopEpisode } from './cancel_presentation.js';
 import { bindLocalContextReport } from './context_report_host.js';
-import { fmt } from './i18n.js';
+import { fmt, tr, tx, withPassiveLookups } from './i18n.js';
 
 /** Dashboard › Logs (docs/ARCHITECTURE.md §3 "Dashboard"). The panel's entries are data first: every live frame and
  * backfilled row updates its entry (task grouping, ×N collapse, the sticky Errors filter, the settled headline) whether
@@ -47,7 +48,12 @@ const taskFact = (id) => (id ? fmt('task {id}', { id: String(id) }) : '');
 const wordsOf = (view, text) => (view.markdown && text ? plainActivityText(text) : text);
 // A task card's words: its latest event's name, else its words; a failure's: its own words, else its name (a failed
 // ending's name is its chip). Each card keeps the event that said them, so a language change says them again.
-const cardWords = (view) => wordsOf(view, view.headline || view.body) || 'Task activity';
+const cardWords = (view) => wordsOf(view, view.headline || view.body) || tx('Task activity');
+// A stop names the reason it last learned, not a watchdog pass's bookkeeping; a settled one says its outcome.
+function sayCard(record, view) {
+    if (record.stop) Object.assign(record, { name: view.pending || view.headline, words: wordsOf(view, view.body) });
+    else record.words = cardWords(view);
+}
 const failureWords = (view, settles) => wordsOf(view, view.body) || (settles ? '' : view.headline);
 
 // What a compact row's view leaves out (`_raw.omitted_fields`, at most 64 names of `omitted_field_count`); its record has it.
@@ -80,9 +86,10 @@ export function initLogs({ ws, state, mount, setControls, setBeforePageLeave, st
     const renderedLogKeys = new Set();
     let backfillRevision = 0, order = 0, nextId = 0, painting = false, batching = false;
     // Recent history is owed to the panel: read when it is shown, again after every reconnect.
-    let backfillOwed = true, backfillAbort = null;
+    let backfillOwed = true, backfillAbort = null, socketDown = false, disconnects = 0;
     // A history read in progress keeps the empty line quiet; Clear's time is said until an event comes.
     let historyLoading = false, clearedAt = '';
+    let languageOwed = false;
     // The reader follows the newest entry (`pinned`) or reads an entry (`anchor`); `ownTop` is this module's own scroll.
     let pinned = true, anchor = null, ownTop = null, selectionInside = false, settleQueued = false;
 
@@ -108,7 +115,7 @@ export function initLogs({ ws, state, mount, setControls, setBeforePageLeave, st
         }</div><div class="logs-local-report" data-local-context-report hidden></div><button type="button" class="btn btn-default logs-clear-list" id="btn-clear-logs">Clear</button></div>
         <section class="ui-card logs-card">
             <div class="ui-status logs-history-status" role="status"></div>
-            <p class="logs-empty" data-log-empty hidden></p>
+            <p class="logs-empty" data-log-empty data-i18n-skip hidden><span data-log-empty-words></span><button type="button" class="btn btn-ghost btn-sm" data-log-show-all hidden></button></p>
             <div id="log-entries"></div>
         </section>
     `;
@@ -121,6 +128,8 @@ export function initLogs({ ws, state, mount, setControls, setBeforePageLeave, st
     const logEntries = page.querySelector('#log-entries');
     const historyStatus = page.querySelector('.logs-history-status');
     const emptyLine = page.querySelector('[data-log-empty]');
+    const emptyWords = emptyLine.querySelector('[data-log-empty-words]');
+    const showAll = emptyLine.querySelector('[data-log-show-all]');
     // The section's sheets decide whether its page column is drawn (a one-column list hides it): a panel with no box
     // is not shown, whatever its tab.
     function isLogsVisible() {
@@ -192,7 +201,6 @@ export function initLogs({ ws, state, mount, setControls, setBeforePageLeave, st
     // One line says why the list shows nothing (U033): every event filtered out (with Show all), the owner's
     // Clear, or no event yet; nothing while the history is still loading (its own line says so). It reads the
     // entries, not the nodes a shown panel may still be placing, and is written only while the panel shows.
-    let emptyWords = null;
     function updateEmptyState() {
         if (!isLogsVisible()) return;
         syncFilterChips();
@@ -200,11 +208,15 @@ export function initLogs({ ws, state, mount, setControls, setBeforePageLeave, st
             || (historyLoading && !entries.size);
         if (emptyLine.hidden !== quiet) emptyLine.hidden = quiet;
         if (quiet) return;
-        const words = entries.size ? '' : `${clearedAt ? `Cleared at ${clearedAt}.` : 'No events yet.'} New events appear here.`;
-        if (words === emptyWords) return;
-        emptyWords = words;
-        if (words) emptyLine.textContent = words;
-        else emptyLine.innerHTML = 'The filters hide every event. <button type="button" class="btn btn-ghost btn-sm" data-log-show-all>Show all</button>';
+        // These words are already rendered (including the time); the overlay never uses them as source keys.
+        const filtered = entries.size > 0;
+        const words = filtered ? `${tx('The filters hide every event.')} ` : clearedAt
+            ? fmt('Cleared at {time}. New events appear here.', { time: timeOf(clearedAt).short })
+            : tx('No events yet. New events appear here.');
+        setText(emptyWords, words);
+        const hideAction = !filtered;
+        if (showAll.hidden !== hideAction) showAll.hidden = hideAction;
+        setText(showAll, filtered ? tx('Show all') : '');
     }
 
     // Skills' chips: All leads, lit while no kind is chosen; a kind pressed is lit beside the others chosen, All pressed
@@ -325,8 +337,9 @@ export function initLogs({ ws, state, mount, setControls, setBeforePageLeave, st
         if (dedupeKey) duplicateState.set(dedupeKey, { entry, ts: now, count: 1 });
     }
 
-    function updateTaskGroupCard(evt) {
-        const groupId = getLogTaskGroupId(evt);
+    // One Stop request is one card; its actual records, including each distinct press, are its timeline.
+    function updateTaskGroupCard(evt, stop = null, freshStopEvidence = false) {
+        const groupId = stop ? stop.key : getLogTaskGroupId(evt);
         if (!groupId) {
             createStandaloneEntry(evt);
             return;
@@ -341,61 +354,83 @@ export function initLogs({ ws, state, mount, setControls, setBeforePageLeave, st
         const earlier = taskGroups.get(groupId);
         // A wake-up's group is labelled by the origin fact its frames carry
         // (sticky once seen).
-        const wake = evt.initiator === 'consciousness' || Boolean(earlier?.wake);
+        const wake = !stop && (evt.initiator === 'consciousness' || Boolean(earlier?.wake));
         const category = eventCategory === 'errors' || earlier?.category === 'errors' ? 'errors'
-            : (wake ? 'consciousness' : 'tasks');
+            : stop ? eventCategory : (wake ? 'consciousness' : 'tasks');
         // A task is named by its type in words and its short id, as every other row of the log names one (U030); the
         // type, once seen, stays the card's.
         const taskType = String(earlier?.taskType || evt.task_type || '').trim();
-        const record = earlier || createTaskGroupCard(groupId);
+        const record = earlier || createTaskGroupCard(groupId, stop);
         const ts = evt.ts || evt.timestamp || '';
         const at = Date.parse(ts) || Date.now();
         // A backfilled row older than what this card already shows joins its timeline in place and leaves the rest.
-        const behind = batching && earlier && at < record.at;
+        const position = stop ? isoMicros(ts) || at * 1000 : at;
+        const behind = earlier && (stop ? position < record.position : batching && at < record.at);
 
         record.events += 1;
         record.category = category;
         record.wake = wake;
         record.taskType = taskType;
-        record.name = wake ? 'Consciousness' : machineWords(taskType || 'task');
+        if (!stop) record.name = wake ? 'Consciousness' : machineWords(taskType || 'task');
         // The card's time is its newest event's: an older frame, live or from history, never dates it back.
-        if (at >= record.at) { record.ts = ts; record.at = at; }
-        // The card's headline settles only on the typed task_done frame. The bus
-        // serves control before telemetry, so a task's late tool or round frame
+        if (stop ? !behind : at >= record.at) { record.ts = ts; record.at = at; }
+        if (stop && !behind) record.position = position;
+        // Control and telemetry run independently. A late tool or round frame
         // (its own `done`/`error` phase included) can arrive after its task_done:
         // it stays a timeline row and never reopens or rewrites the settled
         // headline. Until then the headline follows the latest frame.
-        const settles = evt.type === 'task_done';
+        const settles = stop ? stop.ends : evt.type === 'task_done';
         // A task's words are its latest event's (a settled task's are its outcome). While it holds a failure they are its
         // newest failure's own words under every filter (its error, or its name where it has none; a failed ending's
         // name is its chip), kept even after the failure's row leaves the timeline.
-        if (settles || (!record.terminal && !behind)) { record.said = evt; record.words = cardWords(view); }
-        if (settles) { record.terminal = true; record.failed = view.phase === 'error'; }
+        const newerWords = record.saidPosition === undefined || position >= record.saidPosition;
+        const priority = record.saidPriority ?? -Infinity;
+        const ownsStopWords = stop && (settles ? !record.terminal || newerWords : !record.terminal
+            && (stop.priority > priority || (stop.priority === priority && newerWords)));
+        if (stop ? ownsStopWords : settles || (!record.terminal && !behind)) {
+            record.said = evt;
+            sayCard(record, view);
+            if (stop) Object.assign(record, { saidPosition: position, saidPriority: stop.priority, failed: settles && view.phase === 'error' });
+        }
+        // A new reason can update our knowledge; claim bookkeeping cannot. A witnessed end wins regardless of coverage.
+        if (stop && (settles || (record.stopObservation && freshStopEvidence && ownsStopWords && stop.priority > 0
+            && isoMicros(ts) > record.stopObservation.position))) record.stopObservation = null;
+        if (settles) {
+            record.terminal = true;
+            if (!stop) record.failed = view.phase === 'error';
+        }
         const failed = FAILED_PHASES.has(view.phase);
         if (failed && !settles) record.failures = (record.failures || 0) + 1;
-        if (failed && at >= (record.failure?.at || 0)) record.failure = { at, evt, words: failureWords(view, settles) };
+        if (!stop && failed && at >= (record.failure?.at || 0)) record.failure = { at, evt, words: failureWords(view, settles) };
         const execution = executorChip(evt), review = formatReviewProjection(evt.review_projection);
         record.execution = (behind ? record.execution || execution : execution || record.execution);
         record.review = (behind ? record.review || review : review || record.review);
 
         const last = record.recent[record.recent.length - 1];
         const dedupeKey = duplicateLogEventKey(evt);
-        // A row's view and what its view left out come from the same event (an adopted file source changes neither).
-        if (!behind && last && last.dupKey && last.dupKey === dedupeKey) {
+        if (!stop && !behind && last && last.dupKey && last.dupKey === dedupeKey) {
             Object.assign(last, { count: last.count + 1, ts, view, omitted: omittedNote(evt), evt, at, rev: last.rev + 1 });
         } else {
-            const row = { ts, view, omitted: omittedNote(evt), evt, at, count: 1, dupKey: dedupeKey, rev: 0 };
-            const later = behind ? record.recent.findIndex((item) => item.at > at) : -1;
+            const row = { ts, view, omitted: omittedNote(evt), evt, at, position, count: 1, dupKey: dedupeKey, rev: 0 };
+            if (stop && failed && (!record.stopFailure || position >= record.stopFailure.position)) record.stopFailure = row;
+            const later = behind ? record.recent.findIndex((item) => (stop ? item.position : item.at) > position) : -1;
             if (later >= 0) record.recent.splice(later, 0, row);
             else record.recent.push(row);
-            if (record.recent.length > MAX_TASK_EVENTS) record.recent.shift();
+            if (record.recent.length > MAX_TASK_EVENTS) {
+                record.recent.shift();
+                if (stop) record.clipped = true;
+            }
         }
-        if (behind) stale.add(record);
-        else touch(record);
+        if (!behind) touch(record);
+        else {
+            stale.add(record);
+            if (!batching) paint();  // a late live frame paints without reordering the card
+        }
     }
 
-    function createTaskGroupCard(groupId) {
-        const record = { kind: 'group', groupId, events: 0, recent: [], terminal: false, at: 0, title: taskNames.get(groupId) || '' };
+    function createTaskGroupCard(groupId, stop = null) {
+        const record = { kind: 'group', groupId, events: 0, recent: [], terminal: false, at: 0,
+            ...(stop && { stop: true, subject: stop.subject, request: stop.request }), title: taskNames.get(stop?.subject || groupId) || '' };
         taskGroups.set(groupId, record);
         return addEntry(record);
     }
@@ -414,8 +449,9 @@ export function initLogs({ ws, state, mount, setControls, setBeforePageLeave, st
         + `${statusMarkHtml('', markView({ outcome: 'error' }))}<span class="log-failure-word"></span></span>`
         + '<span class="log-words"></span></span></summary>'
         + '<div class="log-facts" hidden></div><div class="log-note log-executor-detail" hidden></div>';
-    const RECORD_HTML = `<div class="log-note" data-log-omitted hidden></div>${LOG_RAW_HTML}`;
-    const TIMELINE_HTML = '<div class="log-note log-task-review" hidden></div><div class="log-task-timeline"></div>';
+    const recordHtml = () => `<div class="log-note" data-log-omitted hidden></div>${logRawHtml()}`;
+    const TIMELINE_HTML = '<div class="log-note log-task-review" hidden></div>'
+        + '<div class="log-note" data-log-timeline-note hidden></div><div class="log-task-timeline"></div>';
     const partsOf = new WeakMap();  // an event's node → its parts, found once when it is made
     const wordsOfNode = new WeakMap();  // an event's node → its words and their whole text, where its view cut them
 
@@ -462,7 +498,7 @@ export function initLogs({ ws, state, mount, setControls, setBeforePageLeave, st
     const unwatchTaskNames = stateSnapshots?.watch?.(() => {
         if (!readTaskNames()) return;
         for (const entry of entries.values()) {
-            const id = entry.kind === 'group' ? entry.groupId : entry.subject;
+            const id = entry.subject || entry.groupId;
             if (!taskNames.has(id) || taskNames.get(id) === entry.title) continue;
             entry.title = taskNames.get(id);
             stale.add(entry);
@@ -514,7 +550,7 @@ export function initLogs({ ws, state, mount, setControls, setBeforePageLeave, st
 
     function renderStandalone(entry) {
         if (!entry.node) {
-            entry.node = createEvent('log-entry', RECORD_HTML);
+            entry.node = createEvent('log-entry', recordHtml());
             raw.bind(entry.node, () => entry.evt);
             entryOf.set(entry.node, entry);
         }
@@ -530,7 +566,8 @@ export function initLogs({ ws, state, mount, setControls, setBeforePageLeave, st
         if (!entry.node) {
             const node = entry.node = createEvent('log-entry log-task-card', TIMELINE_HTML);
             node.dataset.taskGroup = entry.groupId;
-            entry.dom = { review: node.querySelector('.log-task-review'), timeline: node.querySelector('.log-task-timeline') };
+            entry.dom = { review: node.querySelector('.log-task-review'), timeline: node.querySelector('.log-task-timeline'),
+                note: node.querySelector('[data-log-timeline-note]') };
             entry.rows = new Map();
             entryOf.set(node, entry);
         }
@@ -540,13 +577,16 @@ export function initLogs({ ws, state, mount, setControls, setBeforePageLeave, st
         setAttr(node, 'data-log-time', String(entry.at));
         // A task that failed says the outcome's word; one that holds failed steps while it works says how many, never
         // Failed (DESIGN §4: a local failure does not relabel a working task). Its count is its events, not repeats.
-        const failed = entry.failed ? taskPresentation('error').headline : entry.failures ? `${plural(entry.failures, 'step')} failed` : '';
+        const failed = entry.failed ? taskPresentation('error').headline
+            : !entry.stop && entry.failures ? `${plural(entry.failures, 'step')} failed` : '';
         // Its work's name takes the generic Task's place; a wake or a typed run keeps its origin (Consciousness, Review)
         // and says the name beside it.
-        const typed = entry.wake || (Boolean(entry.taskType) && entry.taskType !== 'task');
-        paintEvent(node, { ts: entry.ts, name: (!typed && entry.title) || entry.name, task: typed ? entry.title : '', failure: failed,
-            facts: [taskFact(entry.groupId)], count: plural(entry.events, 'event'), words: failed ? entry.failure.words : entry.words,
-            execution: entry.execution });
+        const typed = entry.stop || entry.wake || (Boolean(entry.taskType) && entry.taskType !== 'task');
+        const name = entry.stopObservation ? fmt('Last observed: {state}', { state: entry.name }) : (!typed && entry.title) || entry.name;
+        const ts = entry.stopObservation ? entry.said?.ts || entry.said?.timestamp || entry.ts : entry.ts;
+        paintEvent(node, { ts, name, task: typed ? entry.title : '', failure: failed,
+            facts: [taskFact(entry.subject || entry.groupId)], count: plural(entry.events, 'event'),
+            words: failed && !entry.stop ? entry.failure.words : entry.words, execution: entry.execution });
         // The task's review sentence opens with its timeline.
         setText(dom.review, entry.review || '');
         dom.review.hidden = !entry.review;
@@ -554,27 +594,42 @@ export function initLogs({ ws, state, mount, setControls, setBeforePageLeave, st
     }
 
     // An open Timeline's rows follow the task's recent events in place: a new event appends its row, the oldest
-    // past MAX_TASK_EVENTS leaves, a collapsed repeat redraws only its own row.
+    // past MAX_TASK_EVENTS leaves, a collapsed repeat redraws only its own row. A Stop keeps its latest failure
+    // (the actual row, including its Raw source) in chronological position if it has aged out of the tail.
     function renderTaskTimeline(entry) {
         const { rows } = entry;
+        const retained = entry.stopFailure && !entry.recent.includes(entry.stopFailure);
+        const items = retained ? [entry.stopFailure, ...entry.recent] : entry.recent;
+        const note = [
+            entry.stopGap && tr('logs.stop.observation_gap', 'Some Stop records may be missing after a connection gap.'),
+            entry.clipped && (retained ? tr('logs.stop.timeline_failure_retained', 'Earlier records are omitted. The most recent failure is kept.')
+                : tr('logs.stop.timeline_clipped', 'Earlier records are omitted.')),
+            (entry.stopGap || entry.clipped) &&
+            fmt('Records: {log} · task {task} · request {request}',
+                { log: 'logs/supervisor.jsonl', task: entry.subject, request: entry.request }),
+        ].filter(Boolean).join(' ');
+        setText(entry.dom.note, note);
+        entry.dom.note.hidden = !note;
         for (const [item, row] of rows) {
-            if (!entry.recent.includes(item)) { raw.remove(row); row.remove(); rows.delete(item); }
+            if (!items.includes(item)) { raw.remove(row); row.remove(); rows.delete(item); }
         }
         // Newest last, placed newest first: a row new here (backfilled ones older than those on screen too) goes right
         // before the row that follows it, already placed; a row on screen never moves.
         let next = null;
-        for (let index = entry.recent.length - 1; index >= 0; index -= 1) {
-            const item = entry.recent[index];
+        for (let index = items.length - 1; index >= 0; index -= 1) {
+            const item = items[index];
             let row = rows.get(item);
             if (!row) {
-                row = createEvent('log-task-event', RECORD_HTML);
+                row = createEvent('log-task-event', recordHtml());
                 raw.bind(row, () => item.evt);
                 rows.set(item, row);
                 entry.dom.timeline.insertBefore(row, next);
             }
             next = row;
             if (row.dataset.rev === String(item.rev)) continue;
-            paintEvent(row, { ...eventParts(item.view, item.ts), count: item.count > 1 ? `×${item.count}` : '', omitted: item.omitted });
+            const parts = eventParts(item.view, item.ts);
+            if (entry.stop && item.evt.control_id) parts.facts.push(fmt('Stop press {id}', { id: item.evt.control_id }));
+            paintEvent(row, { ...parts, count: item.count > 1 ? `×${item.count}` : '', omitted: item.omitted });
             row.dataset.rev = String(item.rev);
             raw.changed(row);
         }
@@ -622,16 +677,20 @@ export function initLogs({ ws, state, mount, setControls, setBeforePageLeave, st
     // entry: it is drawn at once.
     function paint() {
         if (painting || !isLogsVisible()) return;
+        if (languageOwed) resayLogs();
+        else updateEmptyState();
         for (const node of removedNodes) node.remove();
         removedNodes.clear();
-        updateEmptyState();
         if (!stale.size) return;
         const list = [...entries.values()];
         let budget = RENDER_CHUNK, next = null;
         for (let index = list.length - 1; index >= 0 && stale.size && budget > 0; index -= 1) {
             const entry = list[index];
             if (stale.has(entry)) {
-                render(entry);
+                if (entry.languagePaint) {
+                    entry.languagePaint = false;
+                    withPassiveLookups(() => render(entry));
+                } else render(entry);
                 place(entry.node, next);
                 stale.delete(entry);
                 budget -= 1;
@@ -665,6 +724,15 @@ export function initLogs({ ws, state, mount, setControls, setBeforePageLeave, st
             return `service-stop|${evt.task_id}|${evt.service_stop.launch_id}|${evt.card_row_revision}`;
         const ts = evt?.ts || evt?.timestamp || '';
         const type = evt?.type || '';
+        if (evt.cancel_record_id && (type === 'cancel_intent' || type === 'task_cancel_subtree_snapshot'))
+            return `cancel-record|${evt.cancel_record_id}`;
+        if (type === 'cancel_intent') {
+            // Legacy rows lack a physical identity; use only their carried fields, never invent a press or transition.
+            return ts ? JSON.stringify([type, ts, evt.task_id, evt.request_id, evt.control_id, evt.event, evt.generation,
+                evt.expected_generation, evt.waiting_for, evt.outcome, evt.op, evt.scope, evt.reason, evt.error, evt.detail]) : '';
+        }
+        if (type === 'task_cancel_subtree_snapshot') return ts ? JSON.stringify([type, ts, evt.root_task_id,
+            evt.request_id, evt.control_id, evt.descendant_task_ids, evt.descendant_count, evt.resweep]) : '';
         // Dedupe on the natural identity (timestamp has microseconds, so distinct
         // events never collide; rapid same-type repeats differ by ts and still
         // reach the x-N collapse below). Only guard when both ts and type exist.
@@ -683,20 +751,26 @@ export function initLogs({ ws, state, mount, setControls, setBeforePageLeave, st
                 if (at) holders.set(at, [...holders.get(at) || [], holder]);
             };
             for (const entry of entries.values()) {
-                if (entry.kind === 'group') for (const item of entry.recent) hold(item.evt, { entry, item });
-                else hold(entry.evt, { entry, item: null });
+                if (entry.kind === 'group') {
+                    for (const item of entry.recent) hold(item.evt, { entry, item });
+                    if (entry.stopFailure && !entry.recent.includes(entry.stopFailure)) {
+                        const item = entry.stopFailure;
+                        hold(item.evt, { entry, item });
+                    }
+                } else hold(entry.evt, { entry, item: null });
             }
         }
         return holders.get(key) || [];
     }
 
-    function addLogEntry(evt) {
+    function addLogEntry(evt, freshStopEvidence = false) {
         const exactKey = eventKey(evt);
         if (exactKey && renderedLogKeys.has(exactKey)) {
             // Compact backfill can give a live twin its exact file source without counting the event twice.
             if (evt._raw) for (const { entry, item } of holdersOf(exactKey)) {
                 const holder = item || entry;
-                if (entry.removed || (item && !entry.recent.includes(item)) || eventKey(holder.evt) !== exactKey) continue;
+                if (entry.removed || (item && item !== entry.stopFailure && !entry.recent.includes(item))
+                    || eventKey(holder.evt) !== exactKey) continue;
                 holder.evt = evt;
                 if (item) item.rev += 1;
                 stale.add(entry);
@@ -714,20 +788,28 @@ export function initLogs({ ws, state, mount, setControls, setBeforePageLeave, st
                 for (let i = 0; i < 1000; i += 1) renderedLogKeys.delete(it.next().value);
             }
         }
-        if (isGroupedTaskEvent(evt)) {
-            updateTaskGroupCard(evt);
+        const stop = stopEpisode(evt);
+        if (stop || isGroupedTaskEvent(evt)) {
+            updateTaskGroupCard(evt, stop, freshStopEvidence);
             return;
         }
         createStandaloneEntry(evt);
     }
 
-    // Backfill recent history so the panel is not empty when it is shown after a
-    // page load or reconnect (the live WS stream only carries events from the
-    // current connection). All dashboard-relevant streams are merged and
-    // replayed oldest-first; addLogEntry's exact-duplicate guard collapses any
-    // overlap with the live stream, so this neither drops the pre-connect window
-    // nor double-renders the post-connect overlap. A hidden panel reads nothing:
-    // the read is owed until it is shown.
+    // A clean supervisor tail bridges a Stop observation only if it reaches the exact prior row. Another stream,
+    // an unrelated newer row, or the presence of a damaged row proves no continuity. Keep the earlier gap in the
+    // timeline even when a fresh reason or ending makes the headline current again.
+    function markStopObservationGap() {
+        for (const entry of taskGroups.values()) {
+            if (!entry.stop || entry.terminal || entry.stopObservation) continue;
+            const last = entry.recent.at(-1);
+            entry.stopObservation = { key: eventKey(last.evt), position: last.position };
+            entry.stopGap ??= entry.stopObservation;
+            stale.add(entry);
+        }
+    }
+
+    // Backfill only when shown; replay the bounded tails oldest first, deduping exact overlap with the live stream.
     async function backfillRecentLogs() {
         backfillOwed = false;
         backfillAbort?.abort();
@@ -740,6 +822,8 @@ export function initLogs({ ws, state, mount, setControls, setBeforePageLeave, st
         const merged = [];
         const failed = [];
         const damaged = [];  // the records a read skipped as damaged, in the part of each log it read (not all history)
+        const observed = disconnects;
+        let supervisorRows = [];
         for (const name of ['events', 'tools', 'progress', 'supervisor']) {
             try {
                 const resp = await apiFetch(`/api/logs/${name}?view=compact&limit=150`, { cache: 'no-store', signal: abort.signal });
@@ -751,6 +835,7 @@ export function initLogs({ ws, state, mount, setControls, setBeforePageLeave, st
                 const gaps = Array.isArray(data.gaps) ? data.gaps.map((gap) => GAP_WORDS[gap] || String(gap)) : [];
                 const skipped = Number.isSafeInteger(data.skipped_rows) ? data.skipped_rows : 0;
                 if (skipped > 0 || gaps.length) damaged.push(`${name} ${skipped}${gaps.length ? ` (${gaps.join(', ')})` : ''}`);
+                else if (name === 'supervisor') supervisorRows = data.entries;
             } catch {
                 if (revision !== backfillRevision || abort.signal.aborted) return;
                 failed.push(name);
@@ -758,10 +843,16 @@ export function initLogs({ ws, state, mount, setControls, setBeforePageLeave, st
         }
         if (revision !== backfillRevision || abort.signal.aborted) return;
         backfillAbort = null;
-        const tsOf = (evt) => Date.parse(evt?.ts || evt?.timestamp || '') || 0;
+        const tsOf = (evt) => isoMicros(evt?.ts || evt?.timestamp || '') || 0;
         merged.sort((a, b) => tsOf(a) - tsOf(b));
+        const cleanSupervisor = new Set(!socketDown && observed === disconnects ? supervisorRows : []);
+        const supervisorKeys = new Set([...cleanSupervisor].map(eventKey).filter(Boolean));
+        for (const entry of taskGroups.values()) {
+            if (supervisorKeys.has(entry.stopGap?.key)) entry.stopGap = null;
+            if (supervisorKeys.has(entry.stopObservation?.key)) entry.stopObservation = null;
+        }
         batching = true;
-        try { for (const evt of merged) addLogEntry(evt); } finally { batching = false; holders = null; }
+        try { for (const evt of merged) addLogEntry(evt, cleanSupervisor.has(evt)); } finally { batching = false; holders = null; }
         sortByTime();
         historyLoading = false;
         paint();
@@ -775,14 +866,22 @@ export function initLogs({ ws, state, mount, setControls, setBeforePageLeave, st
         }
     }
 
-    ws.on('log', (msg) => {
-        if (msg.data) addLogEntry(msg.data);
+    const offLog = ws.on('log', (msg) => {
+        if (msg.data) addLogEntry(msg.data, !socketDown);
+    });
+    const offClose = ws.on('close', () => {
+        socketDown = true;
+        disconnects += 1;
+        markStopObservationGap();
+        paint();
     });
 
     // Backfill on every (re)connect so history missed while disconnected is
     // recovered (now if the panel is shown, else when it is); the dedupe guard
     // keeps the overlap single.
-    ws.on('open', () => {
+    const offOpen = ws.on('open', ({ previouslyConnected } = {}) => {
+        if (socketDown || previouslyConnected) markStopObservationGap();
+        socketDown = false;
         backfillOwed = true;
         if (isLogsVisible()) void backfillRecentLogs();
     });
@@ -804,7 +903,7 @@ export function initLogs({ ws, state, mount, setControls, setBeforePageLeave, st
         duplicateState.clear();
         taskGroups.clear();
         logEntries.innerHTML = '';
-        clearedAt = timeOf(new Date().toISOString()).short;
+        clearedAt = new Date().toISOString();
         updateEmptyState();
         follow();
     });
@@ -845,23 +944,33 @@ export function initLogs({ ws, state, mount, setControls, setBeforePageLeave, st
     // listens to both events the same way): the panel catches up and the reader's
     // place is set again, the newest entry or the one being read.
     window.addEventListener('ouro:page-shown', show);
-    // Logs is outside the page's translation (i18n.js SKIP_ROOTS): its words are chosen as an event is summarized. A
-    // language chosen, or a translation that arrives, after rows were drawn has every row say its event again, in place.
-    window.addEventListener('ouro:language-changed', () => {
+    // Logs has its own words inside SKIP_ROOTS. Several updates while hidden cost one pass on showing the page.
+    const resayLogs = () => withPassiveLookups(() => {
+        languageOwed = false;
         for (const entry of entries.values()) {
             if (entry.kind !== 'group') entry.view = summarizeLogEvent(entry.evt);
             else {
                 for (const item of entry.recent) { item.view = summarizeLogEvent(item.evt); item.rev += 1; }
-                if (entry.said) entry.words = cardWords(summarizeLogEvent(entry.said));
+                const retained = entry.stopFailure;
+                if (retained && !entry.recent.includes(retained)) { retained.view = summarizeLogEvent(retained.evt); retained.rev += 1; }
+                if (entry.said) sayCard(entry, summarizeLogEvent(entry.said));
                 const { failure } = entry;
                 if (failure?.evt) failure.words = failureWords(summarizeLogEvent(failure.evt), failure.evt.type === 'task_done');
             }
+            entry.languagePaint = Boolean(entry.node);
             stale.add(entry);
         }
-        paint();
+        raw.resayLabels();
+        updateEmptyState();
     });
+    const languageChanged = () => { languageOwed = true; paint(); };
+    window.addEventListener('ouro:language-changed', languageChanged);
     window.addEventListener('pagehide', (event) => {
-        if (!event?.persisted) { disposeLocalReport(); unwatchTaskNames?.(); }
+        if (!event?.persisted) {
+            offLog?.(); offClose?.(); offOpen?.();
+            window.removeEventListener('ouro:language-changed', languageChanged);
+            disposeLocalReport(); unwatchTaskNames?.();
+        }
     });
     document.addEventListener('visibilitychange', show);
     setControls?.('logs', page.querySelector('.logs-filters'));

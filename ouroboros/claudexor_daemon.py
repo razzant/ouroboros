@@ -35,7 +35,8 @@ Lifecycle belongs to the installation, not the process that first needed it:
   killed). A runtime pin is never hot-swapped: the live engine keeps serving
   until a restart onto another pin, not a lower release, ends it
   (``server_restart._stop_owned_daemon_for_new_pin``), Quit, Panic or the owner's
-  Restart Claudexor stops it, or it exits; the next start selects the pin (PERSISTENCE.md).
+  Restart Claudexor stops it, or it exits; the next start selects the pin, or the kept
+  build of a newer release that served this data (``claudexor_served_runtime``, PERSISTENCE.md).
 
 Zero auth logic lives here or anywhere in Ouroboros: login jobs, device-code
 custody, verification and rotation are the daemon's own product surface,
@@ -52,6 +53,7 @@ import shlex
 import subprocess
 import threading
 import time
+from stat import S_ISREG
 from typing import Any, Dict, Literal, Optional
 
 from ouroboros.claudexor_startup_failure import (
@@ -66,12 +68,16 @@ from ouroboros.claudexor_startup_failure import (
     start_failure_label,
     start_failure_row,
 )
+from ouroboros import claudexor_served_runtime as served_runtime
+from ouroboros.engine_pin_policy import engine_floor_notice
 from ouroboros.review_run_isolation import attach_home, run_cap_from_env
 from ouroboros.config import (
     CLAUDEXOR_STARTUP_WAIT_SEC as _SPAWN_WAIT_SEC,
     CLAUDEXOR_STARTUP_POLL_SEC as _SPAWN_POLL_SEC,
     CLAUDEXOR_ADMISSION_WAIT_SEC as _ADMISSION_WAIT_SEC,
     CLAUDEXOR_ADMISSION_POLL_SEC as _ADMISSION_POLL_SEC,
+    CLAUDEXOR_OPERATOR_STOP_TIMEOUT_SEC as _OPERATOR_STOP_TIMEOUT_SEC,
+    CLAUDEXOR_STOP_EXIT_WAIT_SEC as _STOP_EXIT_WAIT_SEC,
 )
 
 log = logging.getLogger(__name__)
@@ -97,10 +103,6 @@ _TRANSPORT_UNREACHABLE = "transport_unreachable"
 # The typed answer of ``OwnedClaudexorDaemon.stop_outcome``: an unconfirmed stop
 # is already disclosed (critical log + supervisor row) with custody retained.
 DaemonStopOutcome = Literal["stopped", "nothing_to_stop", "unconfirmed"]
-from ouroboros.config import (
-    CLAUDEXOR_OPERATOR_STOP_TIMEOUT_SEC as _OPERATOR_STOP_TIMEOUT_SEC,
-    CLAUDEXOR_STOP_EXIT_WAIT_SEC as _STOP_EXIT_WAIT_SEC,
-)
 
 
 def _release(gateway: Any) -> None:
@@ -168,16 +170,21 @@ def _descriptor_identity() -> Optional[tuple]:
     return (stat.st_ino, stat.st_mtime_ns, stat.st_size)
 
 
-def owned_daemon_provisioned() -> bool:
+def owned_daemon_provisioned(*, strict: bool = False) -> bool:
     """Has the owner ever provisioned the owned daemon? (descriptor exists)
 
     This is the D30 cutover predicate: default daemon discovery prefers the
     owned home exactly from the moment this is True, and the moment is an
     owner action (first login/connect), never a silent boot-time switch.
+    ``strict``: a descriptor that cannot be examined (not merely absent; a
+    file standing where its directory belongs is damage) raises its
+    ``OSError``, unknown rather than unprovisioned.
     """
     try:
-        return owned_descriptor_path().is_file()
-    except OSError:
+        return S_ISREG(owned_descriptor_path().stat().st_mode)
+    except OSError as exc:
+        if strict and not isinstance(exc, FileNotFoundError):
+            raise
         return False
 
 
@@ -190,8 +197,6 @@ def ownership_marker_path() -> pathlib.Path:
 
 def read_ownership_marker(*, strict: bool = False) -> Dict[str, Any]:
     """The durable claim that THIS data plane provisioned the home ({} = none)."""
-    import json
-
     path = ownership_marker_path()
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
@@ -494,6 +499,7 @@ class OwnedClaudexorDaemon:
             self._proven_engine_version = str(gateway.engine_version or "")
             engine = handshake.get("engine") if isinstance(handshake.get("engine"), dict) else {}
             self._engine_build_sha = str(engine.get("sha") or "")
+            served_runtime.record_served(handshake)  # what served this data, for every process (normal mode only)
             # Reachable-recovering is still "running" (the handshake proves identity and
             # liveness); admission is the attaching caller's later question on this same gateway.
             if sink is not None:
@@ -560,7 +566,7 @@ class OwnedClaudexorDaemon:
         return endpoint
 
     def status_dict(self) -> Dict[str, Any]:
-        """UI status projection; observes capacity without starting the daemon."""
+        """UI status; observe capacity passively and poll this manager's child once without the start lock."""
         from ouroboros.claudexor_exit_facts import engine_status_facts
         endpoint, state, detail = self._classify_liveness()
         if detail:
@@ -569,22 +575,25 @@ class OwnedClaudexorDaemon:
         from ouroboros.claudexor_runtime import get_runtime_manager
 
         runtime_manager = get_runtime_manager()
-        runtime = runtime_manager.status(
+        runtime, standing = served_runtime.accounts_view(runtime_manager.status(  # read through the standing
             running=state == "running",
             engine_version=self._engine_version,
             engine_build_sha=self._engine_build_sha,
-        )
+        ), running=state == "running")
+        self_started = (proc := self._proc) is not None and proc.poll() is None
         return {
             "state": "stale" if state == _TRANSPORT_UNREACHABLE else state,
             "config_dir": str(owned_config_dir()),
             "engine_version": self._engine_version,
             "engine_build_sha": self._engine_build_sha,
-            "self_started": bool(self._proc is not None and self._proc.poll() is None),
+            "self_started": self_started,
+            "extra_ca": getattr(proc, "_ouroboros_extra_ca", None) if self_started else None,
             "runtime": runtime,
             "last_error": self._last_error or None,
             # Typed foreign-home disclosure ('' = ours): a marker naming another
             # data plane means we display, and manage, NOTHING here.
             "ownership_problem": ownership_problem or None,
+            **standing,  # ``engine_standing``: one server sentence, absent when there is none
             **engine_status_facts(endpoint if state == "running" and not ownership_problem else None, self._engine_version, self._engine_build_sha),
         }
 
@@ -627,18 +636,18 @@ class OwnedClaudexorDaemon:
         self._remember_stop_targets(endpoint)
         with self._lock:
             self._check_start_generation(generation)
-        # An own child that exited while a live daemon answers — an election
-        # loser, or a crash after publishing control — is reaped and ROWED
-        # here (Popen.poll reaps it); it never latches against this attach,
-        # because a live authenticated daemon (started by anyone) is exactly
-        # the fact the latch waited for, so the attach clears it right after.
-        self._settle_exited_child()
+        # An own child that exited while a live daemon answers — an election loser, a crash after
+        # publishing control, or one the floor refused — is reaped and ROWED here (Popen.poll reaps it);
+        # it never latches against this attach, because a live authenticated daemon (started by anyone)
+        # is exactly the fact the latch waited for, so the attach clears it right after, and Main, which
+        # has an engine, is never told it cannot answer.
+        self._settle_exited_child(attaching=True)
         with self._lock:
             self._last_error = ""
         self.clear_start_failure_latch(cleared_by="live_daemon_attached")
         return endpoint
 
-    def _settle_exited_child(self) -> Optional[Dict[str, Any]]:
+    def _settle_exited_child(self, *, attaching: bool = False) -> Optional[Dict[str, Any]]:
         """Reap this manager's own EXITED child once and harvest its exit fact (#844).
 
         Called at every spawn decision and at attach, not only when a caller's
@@ -666,10 +675,11 @@ class OwnedClaudexorDaemon:
                 pin_version=str(attempt.get("version") or "unknown"),
                 pin_build=str(attempt.get("build_sha") or "unknown"), exit_status=exit_status,
                 log_path=str(owned_config_dir() / "daemon.log"), at=utc_now_iso(),
+                source=str(attempt.get("source") or "unknown"),
             )
             if exit_status.failed_without_control:
                 self._last_start_failure = pending
-        return self._record_start_failure(attempt, exit_status, pending)
+        return self._record_start_failure(attempt, exit_status, pending, attaching=attaching)
 
     def clear_start_failure_latch(self, *, cleared_by: str) -> bool:
         """Release the spawn latch; True when one was set (a durable row names who released it).
@@ -721,7 +731,7 @@ class OwnedClaudexorDaemon:
         snapshot; a later explicit ensure may start again after Stop completes.
         A live authenticated old engine stays serving while a new pin is staged.
         """
-        from ouroboros.claudexor_runtime import ClaudexorRuntimeError, get_runtime_manager
+        from ouroboros.claudexor_runtime import ClaudexorRuntimeError, get_runtime_manager, release_below
         from ouroboros.gateways.claudexor import SHORT_POLL_TIMEOUT_SEC, ClaudexorUnavailable
 
         if attach_home() is not None or run_cap_from_env() is not None:  # attached, or an isolated review
@@ -737,9 +747,9 @@ class OwnedClaudexorDaemon:
         runtime_manager = get_runtime_manager()
         if endpoint is not None:
             pin = getattr(runtime_manager, "pin", None)
-            if (pin is not None and self._engine_version == getattr(pin, "version", None)
-                    and self._engine_build_sha == getattr(pin, "build_sha", None)):
-                return self._accept_endpoint(endpoint, generation)
+            serving = (self._engine_version, self._engine_build_sha)
+            if pin is not None and (serving == (pin.version, pin.build_sha) or release_below(pin.version, serving[0])):
+                return self._accept_endpoint(endpoint, generation)  # the pin's build, or a newer one: no lower pin
         elif self._startup_pids():
             return self._wait_for_start(generation, startup_wait_sec)
         else:
@@ -747,7 +757,7 @@ class OwnedClaudexorDaemon:
         if state == "foreign_daemon" and detail:
             log.warning("owned-daemon startup leaves the foreign responder untouched: %s", detail)
         try:
-            command = runtime_manager.ensure()
+            selected = served_runtime.select_daemon_runtime(runtime_manager, cold_start=endpoint is None)
         except ClaudexorRuntimeError as exc:
             self._check_start_generation(generation)
             if endpoint is not None:
@@ -769,23 +779,24 @@ class OwnedClaudexorDaemon:
             return self._accept_endpoint(endpoint, generation)
         if not self._startup_pids():
             self._refuse_latched_spawn()  # a peer's failure may have latched during preparation
-            self._spawn(command, runtime_manager, generation)
+            self._spawn(selected, generation)
         return self._wait_for_start(generation, startup_wait_sec)
 
-    def _spawn(self, command: list[str], runtime_manager: Any, generation: int) -> None:
-        """Publish our own startup through the existing marker and process custody."""
+    def _spawn(self, selected: Any, generation: int) -> None:
+        """Publish our own startup of the selected runtime through the existing marker and process custody."""
         config_dir = owned_config_dir()
         config_dir.mkdir(parents=True, exist_ok=True)
         # Inheritance is not a lifetime transfer: keep the installation marker, shed the spawning
         # worker's task/run markers, and strip serving OUROBOROS_* roots/authority from the engine.
-        env = _daemon_env(config_dir, command=command, shed_run_scopes=True)
-        runtime = runtime_manager.status()
+        env = _daemon_env(config_dir, command=selected.command, shed_run_scopes=True)
         log_path = config_dir / "daemon.log"
+        from ouroboros.claudexor_ca import engine_trust
         from ouroboros.config import DATA_DIR
         from ouroboros.process_custody import spawn_supervised
         from ouroboros.platform_layer import subprocess_new_group_kwargs
 
-        log.info("Spawning owned claudexord under %s from %s on %s", config_dir, runtime.get("source") or "external", command[0])
+        log.info("Spawning owned claudexord under %s from %s on %s", config_dir, selected.source, selected.command[0])
+        extra_ca = engine_trust(env)  # the owner's certificates as Settings reads now, for this start only
         _write_ownership_marker()
         with self._lock:
             self._check_start_generation(generation)
@@ -796,16 +807,17 @@ class OwnedClaudexorDaemon:
                 attempt = {
                     "log_start": sink.tell(), "log_identity": (os.fstat(sink.fileno()).st_dev,
                                                               os.fstat(sink.fileno()).st_ino),
-                    "version": runtime.get("version") or "unknown",
-                    "build_sha": runtime.get("build_sha") or "unknown",
+                    "version": selected.version or "unknown",
+                    "build_sha": selected.build_sha or "unknown",
+                    "source": selected.source,
                     "descriptor": _descriptor_identity(),
                 }
                 self._proc = spawn_supervised(
-                    command,
+                    selected.command,
                     drive_root=pathlib.Path(DATA_DIR),
                     purpose=CUSTODY_PURPOSE,
                     scope="daemon",
-                    on_spawn=self._publish_child,
+                    on_spawn=lambda child: self._publish_child(child, extra_ca),
                     env=env,
                     stdin=subprocess.DEVNULL,
                     stdout=sink,
@@ -813,9 +825,12 @@ class OwnedClaudexorDaemon:
                     **subprocess_new_group_kwargs(breakaway_from_job=True),
                 )
                 self._startup_attempt = {**attempt, "pid": self._proc.pid}
+        if selected.source == "preserved":  # a child was spawned (a join returned above): said once, rowed once
+            self._supervisor_row(served_runtime.fallback_start_row(selected))
 
-    def _publish_child(self, proc) -> None:
-        """Expose the owned handle before custody I/O; retire a raced Panic spawn."""
+    def _publish_child(self, proc, extra_ca: Optional[Dict[str, Any]]) -> None:
+        """Expose the owned handle and its CA facts before custody I/O; retire a raced Panic spawn."""
+        proc._ouroboros_extra_ca = extra_ca
         self._proc = proc
         if self._panic_requested:
             self.panic_stop(request_only=True)
@@ -864,15 +879,16 @@ class OwnedClaudexorDaemon:
             status_code=503,
         )
 
-    def _record_start_failure(self, attempt: Dict[str, Any], exit_status: ExitFact,
-                              pending: Dict[str, Any]) -> Dict[str, Any]:
+    def _record_start_failure(self, attempt: Dict[str, Any], exit_status: ExitFact, pending: Dict[str, Any], *,
+                              attaching: bool = False) -> Dict[str, Any]:
         """Complete the harvested record: classify (diagnostic), row it, finalize the latch (#844).
 
         Only this manager's own exited child carries an exit fact; a joined
         peer startup that vanished leaves nothing to classify and never latches.
-        The latch, if any, was taken with ``pending`` under the lock; it is
-        replaced by the classified record only while it is still that object —
-        a sweep that released it meanwhile is never re-latched.
+        The latch, if any, was taken with ``pending`` under the lock; it is replaced by the classified record
+        only while it is still that object, a sweep that released it meanwhile is never re-latched, and Main's
+        notice (``engine_floor_notice``, prepared before) is registered under that lock then: an attach in
+        between, or the attach's own settle (``attaching``), always wins.
         """
         interval, written = read_startup_log_interval(
             pathlib.Path(pending["log_path"]), start=int(attempt["log_start"]),
@@ -880,9 +896,11 @@ class OwnedClaudexorDaemon:
         record = classified_start_failure_record(
             pending, classification=classify_startup_failure(written, exit_status), log_interval=interval)
         latched = exit_status.failed_without_control
+        say = engine_floor_notice(record, wanted=latched and not attaching)  # Main's route read: outside the lock
         with self._lock:
-            if latched and self._last_start_failure is pending:
+            if latched and self._last_start_failure is pending:  # no attach released it before this settle
                 self._last_start_failure = record
+                say()  # Main's one row when no mind can speak (said, never selected), while the latch is this one
         log.warning("Owned Claudexor start failed (latched=%s): %s", latched, start_failure_detail(record))
         self._supervisor_row(start_failure_row(record, latched=latched))
         return record
@@ -1021,8 +1039,6 @@ class OwnedClaudexorDaemon:
         patched harnesses and the moment — not just a log line: a typed JSON
         receipt written atomically under ``state/`` beside the policy it
         describes, so an audit reads the fact instead of grepping logs."""
-        import json
-
         from ouroboros.config import DATA_DIR
         from ouroboros.utils import utc_now_iso, write_text_atomic
 
@@ -1048,12 +1064,14 @@ class OwnedClaudexorDaemon:
         return self.stop_outcome() == "stopped"
 
     def _request_operator_stop(self) -> bool:
-        """Use the installed same-home CLI, never provisioning or waking a daemon."""
+        """Use the installed same-home CLI, never provisioning or waking a daemon: the serving build's own kept CLI
+        when it is not the pin's (``kept_cli_command``, from files alone), else the pin's."""
         from ouroboros.claudexor_runtime import get_runtime_manager
         from ouroboros.platform_layer import subprocess_hidden_kwargs
 
         try:
-            command = get_runtime_manager().resolve_cli_command(require_npm=False)
+            command = (served_runtime.kept_cli_command(self._engine_version, self._engine_build_sha)
+                       or get_runtime_manager().resolve_cli_command(require_npm=False))
             if not command:
                 return False
             env = _daemon_env(owned_config_dir(), shed_run_scopes=False)
@@ -1301,7 +1319,8 @@ def owned_engine_version() -> str:
 
 def read_owned_gateway(*, timeout_sec: Optional[float] = None) -> Any:
     """Connect to the owned engine for metadata, without starting or repairing it (owned-only
-    discovery; callers own close(); an attach-only selection records no stop target)."""
+    discovery; callers own close(); an attach-only selection records no stop target). The
+    gateway's ``serving_mode`` is the handshake's: ``recovery_only`` answers, admitting no work yet."""
     from ouroboros.gateways.claudexor import ClaudexorGateway, discover_daemon_at
 
     home = attach_home()
@@ -1309,11 +1328,13 @@ def read_owned_gateway(*, timeout_sec: Optional[float] = None) -> Any:
     gateway = ClaudexorGateway(endpoint)
     try:
         body = gateway.handshake(**({"timeout_sec": timeout_sec} if timeout_sec is not None else {}))
-        if _handshake_serving_mode(body) != "recovery_only":
+        gateway.serving_mode = _handshake_serving_mode(body)
+        if gateway.serving_mode != "recovery_only":
             from ouroboros.harness_program_facts import engine_ready
             engine_ready(gateway)
         if home is None:
             get_owned_daemon()._remember_stop_targets(endpoint)
+            served_runtime.record_served(body)
     except Exception:
         gateway.close()
         raise
@@ -1450,6 +1471,7 @@ def ensure_owned_gateway(*, admission_wait_sec: Optional[float] = None,
     if home is not None:  # the proven version feeds request-shape floors; host engine settings stay untouched
         daemon._proven_engine_version = str(gateway.engine_version or "")
         return gateway
+    served_runtime.record_served(body)  # admitted: the build that served this data, past any recovery-only wait
     daemon.reconcile_rotation(gateway)
     return gateway
 

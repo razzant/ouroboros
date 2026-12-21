@@ -19,6 +19,8 @@ from __future__ import annotations
 
 import collections
 import contextlib
+import dataclasses
+import functools
 import json
 import errno
 from pathlib import Path
@@ -79,9 +81,9 @@ def counting(counts):
 @contextlib.contextmanager
 def whole(calls=None):
     """The fit without step two's incremental path: a level's room is drawn whole to price it, its form counts and
-    holding prices count and price every source from its text, and the owner probe's level is ``level_with``'s. Its
-    snapshot is parsed anew (the parse cache is cleared on entry and on exit), so no number an earlier fit stored on
-    the shared parsed snapshot answers it, and none it stores reaches a later one. ``calls[name]`` counts how often each
+    holding prices count and price every source from its text, and the owner probe's level is ``level_with``'s. Run it
+    on a view of its own (``fit(fresh=True)``: a copy with none of the prices an earlier fit stored on the core's one
+    instance), so no stored number answers it and none it stores reaches a later one. ``calls[name]`` counts how often each
     from-scratch maker ran: ``room`` (whole room draws), ``kept`` (per-source numbers made), ``owners``."""
     calls = calls if calls is not None else collections.Counter()
 
@@ -96,15 +98,11 @@ def whole(calls=None):
     def scratch(_incremental, level_with):
         calls["owners"] += 1
         return level_with()
-    mv._parsed_view.cache_clear()
-    try:
-        with pytest.MonkeyPatch.context() as patch:
-            patch.setattr(mv, "room_block_chars", drawn)
-            patch.setattr(ff, "_kept", made)
-            _owner_levels(patch, scratch)
-            yield calls
-    finally:
-        mv._parsed_view.cache_clear()
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(mv, "room_block_chars", drawn)
+        patch.setattr(ff, "_kept", made)
+        _owner_levels(patch, scratch)
+        yield calls
 
 
 @contextlib.contextmanager
@@ -220,8 +218,12 @@ def resolver(window, basis="provider", working=10_000):
 
 def fit_on(env, core, *, window, mode, basis="provider", working=10_000, base=CALL_BASE):
     task = {"id": "walk-equality", "type": "task", "chat_id": 1, "text": "hi", "_is_direct_chat": True}
-    return lambda: cf.build_context_fit_plan(env, core, task, preferred_mode=mode, tool_schemas=scale.tools(),
-                                             nano_base=base, route_resolver=resolver(window, basis, working))
+    def fit(fresh=False):
+        """The plan; ``fresh``: on a copy of the core's view that holds none of its stored prices."""
+        own = dataclasses.replace(core, memory_view=dataclasses.replace(core.memory_view)) if fresh else core
+        return cf.build_context_fit_plan(env, own, task, preferred_mode=mode, tool_schemas=scale.tools(),
+                                         nano_base=base, route_resolver=resolver(window, basis, working))
+    return fit
 
 
 def both(fit):
@@ -294,8 +296,8 @@ def test_the_fit_reads_alike_with_and_without_the_memo(installs, shape, route, m
     checked = collections.Counter()
     with oracle(checked):  # every number the walk prices equals its from-scratch value
         assert outcome(fit) == now
-    with whole() as calls:  # the same fit without step two's incremental path, on its own parse
-        assert outcome(fit) == now
+    with whole() as calls:  # the same fit without step two's incremental path, on a view of its own
+        assert outcome(functools.partial(fit, fresh=True)) == now
     assert checked["room"] > 0 and checked["counts"] > 0 and checked["holding"] > 0
     assert calls["room"] > 0 and calls["kept"] > 0, calls  # the from-scratch makers really ran
 
@@ -331,7 +333,7 @@ def test_the_heavy_install_reads_alike_priced_from_scratch(tmp_path, window, con
     with oracle(checked):
         assert outcome(fit) == now
     with whole() as calls:
-        assert outcome(fit) == now
+        assert outcome(functools.partial(fit, fresh=True)) == now
     assert min(checked["room"], checked["counts"], checked["holding"], checked["owners"]) > 0, checked
     assert min(calls["room"], calls["kept"], calls["owners"]) > 0, calls
 
@@ -420,13 +422,15 @@ def test_one_shot_tool_names_are_read_where_each_note_read_them():
 
 
 def test_a_transient_publication_failure_reads_alike_with_and_without_the_memo(tmp_path):
-    """The Low walk meets a transient write failure before leaving for Nano. With UTC minutes marked Z (#4036),
-    both paths refuse at 82,757 by one token and fit with a runtime source at 82,758 and 120,000. Skipping the Low walk
-    would meet the failure in Nano and refuse the fitted start (review K14REV1, Astra 1)."""
-    from ouroboros import artifacts
+    """The Low walk meets a transient write failure before leaving for Nano. With UTC minutes marked Z (#4036) and the
+    story list naming every current id (#5102), both paths refuse at 82,759 by one token and fit with a runtime source
+    at 82,760 and 120,000. Skipping the Low walk would meet it in Nano and refuse the fitted start (K14REV1 Astra 1)."""
+    from ouroboros import artifacts, task_source_store as tss
 
     core = _core(tmp_path / "input", connections=240_000)
-    retain, write = mf.retain_section, artifacts.write_bytes_atomic
+    from ouroboros import section_floor
+
+    retain, write, put_src = section_floor.retain_section, artifacts.write_bytes_atomic, tss.put_source
     stores = iter(range(100))
 
     def faulted(fit):
@@ -439,6 +443,12 @@ def test_a_transient_publication_failure_reads_alike_with_and_without_the_memo(t
                 raise OSError(errno.EAGAIN, "synthetic transient publication failure")
             return write(target, data, **kw)
 
+        def failing_put(root, task_id, rel_path, data, **kw):
+            if not failed and "host-runtime-" in str(rel_path):
+                failed.append(rel_path)
+                raise OSError(errno.EAGAIN, "synthetic transient publication failure")
+            return put_src(root, task_id, rel_path, data, **kw)
+
         def publish(part, **kw):
             receipt = retain(part, root=str(store), task_id=kw['task_id'])
             if part.section_id == 'runtime':
@@ -447,19 +457,20 @@ def test_a_transient_publication_failure_reads_alike_with_and_without_the_memo(t
             return receipt
 
         with pytest.MonkeyPatch.context() as patch:
-            patch.setattr(mf, "retain_section", publish)
+            patch.setattr(section_floor, "retain_section", publish)
             patch.setattr(artifacts, "write_bytes_atomic", failing)
+            patch.setattr(tss, "put_source", failing_put)
             result = fit()
         assert len(failed) == 1
         return result
 
-    for window in (82_757, 82_758, 120_000):
+    for window in (82_759, 82_760, 120_000):
         fit = fit_on(_env(core), core, window=window, mode="low")
         now = faulted(lambda: outcome(fit))
         with cold():
             then = faulted(lambda: outcome(fit))
         assert now == then, window
-        if window == 82_757:
+        if window == 82_759:
             assert now[0] == 'refused' and now[4] == 1, window
             continue
         assert now[0] == "plan" and now[1].initial_mode == "nano", window
@@ -480,7 +491,7 @@ def test_a_repeated_section_id_reads_alike_with_and_without_the_memo(tmp_path):
     core = cf.ContextCore(base_prompt="Identity", bible_md="Principles", body_map="", development_md="",
                           semi_stable_text="", dynamic_text="\n\n".join(parts),
                           dynamic_sections=tuple(parts), section_root="", section_task_id="k14-review",
-                          memory_view_json="", user_content_json=json.dumps("hi"),
+                          memory_view=None, user_content_json=json.dumps("hi"),
                           connections=("C" * 8_000, "C" * 40))
     for window, mode in ((26_473, "nano"), (26_474, "low")):
         now, then, _shipped, _before = both(fit_on(SimpleNamespace(drive_root=tmp_path), core, window=window, mode="low"))
@@ -758,28 +769,30 @@ def _room_digests(snap, level):
 # K14 step-two report, FIX 1). An intentional change of the room's format re-derives them the same way, from the tree
 # before the change, and says so in its commit.
 # UTC minutes carry Z (#4036); the facts use the upstream forms version. Re-derived together.
+# The story list line names every current id (#5102): two tokens more in the holding room of the eight levels that list
+# story pages, so their fourth digests are re-derived on that change; room bytes, send form and form counts stand.
 PINNED_ROOMS = {
     'room-0': [
         ["b2f24b9cb8ecd1b4", "3563b592737111f2", "a8962d74f576d549", "11b53028cbe0f00b"],
         ["cef0318b8e434835", "aafb84621a1bba7d", "4d476a7cfdd8f3d9", "3c0473f905665724"],
-        ["bd05a5f4a994ab8e", "9e76667fcb28a46b", "0951b0c98756b99f", "373aa52986a0ba18"],
-        ["1332901b921b4986", "a3c0efa4bb60d5e1", "41c99f5d1c67b856", "b78cad1bc18ea5a9"],
-        ["98223a1145cc7b4e", "727c64b09e2b63e1", "cd13c1a1b0ef0141", "638b6063b14a136c"],
+        ["bd05a5f4a994ab8e", "9e76667fcb28a46b", "0951b0c98756b99f", "47e5a193facbe137"],
+        ["1332901b921b4986", "a3c0efa4bb60d5e1", "41c99f5d1c67b856", "df208918de0d7f90"],
+        ["98223a1145cc7b4e", "727c64b09e2b63e1", "cd13c1a1b0ef0141", "12d72bc29e2d3e57"],
         ["4a16ce66711381af", "cbefd7340ae47213", "ee10ec2e50bd31f8", "0d554c0685866fc4"],
     ],
     'room-1': [
         ["192d9db288a776bc", "c83da0b878bebc35", "a8962d74f576d549", "c8a12b3cb1605a92"],
         ["136fa1b3821d84e3", "44d32badc71aa4bc", "1188db0b0bf900c6", "383b14fe13654987"],
-        ["0e79c456768966f4", "028b1afbce10f75e", "d2e973ea64b7010d", "c83b0e719db0b87f"],
+        ["0e79c456768966f4", "028b1afbce10f75e", "d2e973ea64b7010d", "156fbdbd3e6f0f1a"],
         ["3cdbbc753ac377fb", "4ac17c0eb7d68de7", "1c18ed9329800745", "d04dc74469b5db33"],
-        ["e673adac4acce4bd", "808b068b399295ff", "498d7d94589f6d0c", "3c2026e28edf766b"],
-        ["233e45d54b95490e", "d4e129892264d4b9", "ca5ca8509152151c", "fb6adf1a91dea916"],
+        ["e673adac4acce4bd", "808b068b399295ff", "498d7d94589f6d0c", "87333274cef5427b"],
+        ["233e45d54b95490e", "d4e129892264d4b9", "ca5ca8509152151c", "694ad492baffe3b6"],
     ],
     'room-3': [
         ["248fee2d45f8d67e", "81a8290b6b7c868a", "a8962d74f576d549", "0e2d025081bd4491"],
         ["48bd48c6796cb04e", "05876397991d2200", "eee0b93057125ed4", "87af7a8288f6e4a1"],
-        ["759277c97af099a4", "b94c99f0e8d5c7a0", "e1eb16c37a20e79b", "3eff529e30db4b56"],
-        ["c18433f123a8f737", "7ed91bcc1cdf5076", "1b93c06f619f1bc3", "46b4abe7a12a5d78"],
+        ["759277c97af099a4", "b94c99f0e8d5c7a0", "e1eb16c37a20e79b", "ea531aa35aad2217"],
+        ["c18433f123a8f737", "7ed91bcc1cdf5076", "1b93c06f619f1bc3", "9a2553d466176e71"],
         ["8496eb84c3eff749", "dff290115684fbc0", "111b11ffe9611d64", "557bd9dbe9edfc1f"],
         ["908e2eef24e05587", "d931cf34490f8d71", "f595be5017e5f83c", "4b9ab10636052f70"],
     ],
@@ -855,7 +868,7 @@ def test_the_resident_facts_row_reads_the_room_price_the_fit_kept(tmp_path, monk
 
     core = _core(tmp_path, connections=2_000, snap=_snapshot(marks=12))
     plan = fit_on(_env(core), core, window=150_000, mode="max")()
-    snapshot = mv.snapshot_from_json(core.memory_view_json)
+    snapshot = core.memory_view
     level = mf.kept_level(snapshot, plan.projection(plan.initial_mode).memory_facts)
     draws, real = [], mv._room_text
     monkeypatch.setattr(mv, "_room_text", lambda *a, **kw: draws.append(1) or real(*a, **kw))

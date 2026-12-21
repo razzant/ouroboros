@@ -1,4 +1,4 @@
-"""One observer's unbounded chronological oracle and a faultable production store.
+"""Stored window evidence and one observer's chronological oracle with a faultable store.
 
 The oracle knows when a serving *claim* changed, including while publication was
 unavailable. Receipts and time do not change that identity. Its history is never
@@ -12,6 +12,15 @@ from datetime import datetime, timedelta, timezone
 
 from ouroboros import capability_evidence as ce
 from ouroboros.context_window import WindowLimit, record_observation, resolve_window, statement_key, window_authority
+
+
+def store_server_window(root, route):
+    """Record a server's stated window, without supplying any evidence of where the model runs."""
+    identity = route["capability_route"]
+    fp = ce.route_fingerprint(provider=identity["provider"], model=identity["model"], base_url=identity["base_url"])
+    ce._store_evidence(root, "probes", fp, ce.CapabilityEvidence(
+        80000, ce.STATUS_CONFIRMED, ce.SOURCE_SERVER_METADATA, fp, identity["model"], identity["provider"],
+        ts=ce.utc_now_iso()).to_json())
 
 
 ALPHABET = ('read80', 'read120', 'fail80', 'fail120', 'save80', 'accept100', 'accept200',

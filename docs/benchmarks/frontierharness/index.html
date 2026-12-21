@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ouroboros is #1 of 23 harnesses on FrontierHarness Eval v1.1</title>
+<meta name="description" content="FrontierHarness Eval v1.1: Ouroboros ranks first of 23 coding harnesses on the same five open models, at a lower cost per task than Claude Code. Every trace is public.">
+<meta name="robots" content="index, follow, max-image-preview:large">
+<link rel="canonical" href="https://ouroboros-agent.ai/benchmarks/frontierharness/">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Ouroboros">
+<meta property="og:title" content="Ouroboros is #1 of 23 harnesses on FrontierHarness Eval v1.1">
+<meta property="og:description" content="63.79% of tasks passed on the same five open models, at $0.77 per task: 15% less than Claude Code. Every trace is public.">
+<meta property="og:url" content="https://ouroboros-agent.ai/benchmarks/frontierharness/">
+<meta property="og:image" content="https://ouroboros-agent.ai/benchmarks/frontierharness/og.png">
+<meta property="og:image:type" content="image/png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Ouroboros is #1 of 23 harnesses on FrontierHarness Eval v1.1 and cheaper than Claude Code: 63.79% of tasks passed, $0.77 per task, 97.2% prompt cache hits">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:image" content="https://ouroboros-agent.ai/benchmarks/frontierharness/og.png">
+<meta name="twitter:image:alt" content="Ouroboros is #1 of 23 harnesses on FrontierHarness Eval v1.1 and cheaper than Claude Code: 63.79% of tasks passed, $0.77 per task, 97.2% prompt cache hits">
+<link rel="icon" href="/assets/icon_1024.png" type="image/png">
+<link rel="stylesheet" href="/benchmarks/frontierharness/fh.css?v=2">
+<noscript><style>.late { visibility: visible; animation: none; }</style></noscript>
+</head>
+<body>
+<header class="bar-nav">
+  <a class="brand" href="/" aria-label="Ouroboros home"><img src="/assets/icon_1024.png" alt="" width="28" height="28"><span>Ouroboros</span></a>
+  <nav class="bar-links" aria-label="Site"><a href="/install/">Install</a><a href="/benchmarks/" aria-current="true">Benchmarks</a><a href="/paper/">Paper</a><a href="/llm-rating/">LLM rating</a><a href="/about/">About</a></nav>
+  <div class="bar-actions"><a class="pill ghost gh" href="https://github.com/razzant/ouroboros">GitHub</a><a class="pill white" href="/install/">Download</a></div>
+</header>
+
+<main>
+  <section class="frame black hero" aria-labelledby="t">
+    <p class="eyebrow">FrontierHarness Eval v1.1</p>
+    <h1 id="t" class="display"><span>Ouroboros is #1</span><span>of 23 harnesses.</span><span class="red">Cheaper than Claude Code.</span></h1>
+    <ul class="numbers">
+      <li><b>63.79%</b><span>tasks passed, <em>#1 of 23 (+1.85 pp)</em></span></li>
+      <li><b>$0.77</b><span>per task, <em>15% less than Claude Code</em></span></li>
+      <li><b>97.2%</b><span>prompt cache hits, <em>#1 of 23</em></span></li>
+    </ul>
+    <div class="hero-actions"><a class="pill white big" href="#board">See every harness ↓</a><a class="pill ghost big" href="https://huggingface.co/datasets/razzant/ouroboros-frontierharness-v1.1">Every trace on Hugging Face ↗</a></div>
+    <p class="hero-note">Same five open models for every harness · 62 terminal tasks · 4 attempts each · the same list prices · Ouroboros on default settings</p>
+  </section>
+
+  <section class="frame white" id="board" aria-labelledby="t2">
+    <div class="head2"><h2 id="t2" class="display">Same models.<br><span class="red">Every harness.</span></h2></div>
+    <p class="lede">Every harness ran the same 62 tasks on the same five open models. Pick a model to see the race on it alone.</p>
+    <div class="controls light"><ul class="caps" id="caps1"></ul><p class="verdict" id="verdict1"></p></div>
+    <div class="board-wrap light"><ul class="board" id="board1"><li class="lede late">This part is drawn by a script in your browser. If it stays empty, <a href="/benchmarks/frontierharness/">load the page again</a>; the same numbers are in the <a href="https://huggingface.co/datasets/razzant/ouroboros-frontierharness-v1.1">public dataset</a>.</li></ul></div>
+    <button type="button" class="pill ghost more" id="more1" hidden>Show all 23</button>
+  </section>
+
+  <section class="frame black" id="cost" aria-labelledby="t3">
+    <h2 id="t3" class="display second">Highest pass rate.<br><span class="red">On the cost frontier.</span></h2>
+    <p class="lede">Up and to the left is better. The red step line marks the harnesses no other harness beats on both pass rate and cost per task.</p>
+    <div class="controls dark"><ul class="caps" id="caps2"></ul><p class="verdict" id="verdict2"></p></div>
+    <div class="plot dark" id="plot2"><p class="lede late">This part is drawn by a script in your browser. If it stays empty, <a href="/benchmarks/frontierharness/">load the page again</a>; the same numbers are in the <a href="https://huggingface.co/datasets/razzant/ouroboros-frontierharness-v1.1">public dataset</a>.</p></div>
+    <ul class="legend" id="legend2" hidden><li><i></i>Cost frontier</li><li>Hover or tap a point for its numbers</li></ul>
+  </section>
+
+  <section class="frame red" aria-labelledby="t4">
+    <h2 id="t4" class="display second">Why it wins.</h2>
+    <ul class="kinds">
+      <li><b>Memory without a horizon.</b><span>Its memory format keeps an unbounded history inside a fixed context window. Ouroboros decides what to compress, how far, and how tool output enters context.</span></li>
+      <li><b>Context built for the cache.</b><span>The prompt is assembled so its prefix stays stable and nothing repeats: 2.0× fewer cache misses than Claude Code.</span></li>
+      <li><b>A swarm with no org chart.</b><span>No hardcoded team. Simple, general tools for subagents to talk let it build the team each task needs.</span></li>
+      <li><b>It knows what it can do.</b><span>It understands its own tools, limits and environment, so it takes the direct path instead of retrying blind.</span></li>
+    </ul>
+  </section>
+
+  <section class="frame white" aria-labelledby="t5">
+    <h2 id="t5" class="display second">Check every trial.</h2>
+    <p class="lede">All 1,240 Ouroboros attempts are public with their scrubbed traces, together with the script that recomputes Ouroboros' numbers on this page. The other harnesses' numbers are computed from the official public feed.</p>
+    <div class="links"><a class="pill ink big" href="https://huggingface.co/datasets/razzant/ouroboros-frontierharness-v1.1">Traces on Hugging Face ↗</a><a class="pill ghost big" href="https://huggingface.co/datasets/razzant/ouroboros-frontierharness-v1.1/blob/0f00949618259a64d7be6526095f0e322d30c1d9/scripts/reproduce_scores.py">Reproduction script ↗</a><a class="pill ghost big" href="https://github.com/razzant/ouroboros">Code on GitHub ↗</a></div>
+    <details class="method"><summary>How it was measured</summary><ul>
+      <li>FrontierHarness Eval v1.1: 62 terminal tasks, 4 attempts each, on five open models (GLM-5.3, GLM-5.3-Flash, Kimi-K3, Muse Spark Open, DeepSeek-V4.1-Flash): 1,240 attempts per harness.</li>
+      <li>Ouroboros ran at commit a89967f1 on default settings, with no per-task tuning. Its results are self-reported on the same suite, verifier and price list. The other 22 harnesses are the official v1.1 results from the public feed at frontierharness.org.</li>
+      <li>A pass counts when the verifier passes and the attempt carries no online-lookup flag: 788 of Ouroboros' 1,240 attempts. Three more passes count because their flag matched only text already on the task's disk and no web tool was called, which gives 791 (63.79%). Before the lookup screen 802 passed (64.68%). After every flagged trace was read, 801 stand (64.60%): one attempt that opened a task's published solution counts as a fail.</li>
+      <li>Cost is the mean over the 62 tasks of each task's mean attempt cost at Baseten list prices, the same formula for every harness: $0.77 for Ouroboros and $0.92 for Claude Code. What Ouroboros' providers billed was $0.62 per attempt.</li>
+      <li>1,238 of the 1,240 attempts reached a verdict. The two that did not, both on Muse Spark Open, count as fails. On one task the evaluation runner's own spend cap stopped 15 attempts, which were retried; the dataset card names them.</li>
+    </ul></details>
+  </section>
+</main>
+<footer class="site-footer"><span>Ouroboros · open source, MIT</span><nav><a href="/">Home</a><a href="/benchmarks/">All benchmarks</a><a href="/install/">Install</a><a href="https://github.com/razzant/ouroboros">GitHub</a></nav></footer>
+
+<script src="/benchmarks/frontierharness/data.js"></script>
+<script async id="marks" src="/benchmarks/frontierharness/marks.js"></script>
+<script src="/benchmarks/frontierharness/fh.js?v=2"></script>
+</body>
+</html>

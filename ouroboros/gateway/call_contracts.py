@@ -82,6 +82,7 @@ class CallPlayed(TypedDict):
     type: Literal["played"]
     item_id: str
     played_ms: int
+    played_samples: NotRequired[int]  # the item's samples rendered at the peer's rate; whole ms cannot show the last
 
 
 class ConversationFinishedOutbound(TypedDict):

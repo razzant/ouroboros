@@ -436,6 +436,15 @@ def list_elements(snapshot):
                 covered |= {r["address"] for r in taken} if len(short) < len(whole) else set()
     mine = sorted((r for r in lane1 if r["kind"] == "ouroboros" and r["address"] not in covered), key=lambda r: r["pos"])
     story = sorted(snapshot.story, key=lambda r: tuple(r.get("floor_order", (0, 0))))
+    whole_records = {}
+
+    def whole_record(entry):
+        # Share the full rendering within this listing, without changing either rung's traversal.
+        key = id(entry)
+        if key not in whole_records:
+            whole_records[key] = "\n".join(mv._page_lines(entry))
+        return whole_records[key]
+
     work_keys = {key for key, _rows in works(room)}
     steps = {
         "F1": [(r["first"], r["line"], ("" if n else mv._facts_line(room, [r]))
@@ -446,7 +455,7 @@ def list_elements(snapshot):
         "F3": [(rid, "\n".join(map(legacy.retold_record, group)), legacy.room_pointer(group))
                for rid, group in legacy.pointer_rooms(snapshot.story).items()],
         "F4": [(r["id"], mv._retold(r, r.get("standing", False)), mv._retold(r, True))
-               for r in [*room.get("legacy", ()), *room.get("under_parts", ())]],
+               for r in [*room.get("legacy", ()), *room.get("under_parts", ())] if not mv.tellings.kept_whole(r)],
         "F7p": [(prefix + r["address"], mv._row_opening(r, "words") if prefix else r["line"], render(r, "words"))
                  for prefix, render in (("", mv._row_opening), ("bare:", mv._row_pointer)) for r in lane1
                  if r["kind"] != "ouroboros" and not r.get("owner_side", r["kind"] == "human")],
@@ -454,10 +463,11 @@ def list_elements(snapshot):
               + block["F7"] + [(r["address"], r["line"], mv._row_pointer(r, "words")) for r in lane1
                               if r.get("owner_side", r["kind"] == "human") and not r.get("immune")]
               + [(ident, row["line"], "") for ident, row in mv.story_quote_rows(snapshot).items()],
-        "F5l": [(r["id"], "\n".join(mv._page_lines(r)), mv._page_short(r, lead=True)) for r in story
-                 if r.get("kind") in ("page", "part") and r.get("text", "").strip() and not r.get("told_by")],
-        "F5": [(r["id"], "\n".join(mv._page_lines(r)), mv._page_short(r)) for r in story
-                if r.get("kind") not in ("legacy", "account") and not r.get("told_by")],
+        "F5l": [(r["id"], whole_record(r), mv._page_short(r, lead=True)) for r in story
+                 if r.get("kind") in ("page", "part", "telling") and not mv.tellings.kept_whole(r)
+                 and r.get("text", "").strip() and not r.get("told_by")],
+        "F5": [(r["id"], whole_record(r), mv._page_short(r)) for r in story
+                if r.get("kind") not in ("legacy", "account") and not mv.tellings.kept_whole(r) and not r.get("told_by")],
         "F7a": [(str(room['room_id']), '', '')] if lane1 else [],
         "F5a": [('story', '', '')] if snapshot.story else [],
         "F8": [(n['id'], '\n'.join(mv._note_lines([n])), mv._note_pointer(n)) for n in room.get('notes', ())],
@@ -469,3 +479,35 @@ def list_elements(snapshot):
     object.__setattr__(snapshot, "_form_stages", stages)
     order = {stage: n for n, stage in enumerate(STAGES)}
     return sorted(listed, key=lambda e: order[stages[e[0], e[1]]])
+
+
+def mark_reply_protection(lane1, task):
+    """Mark this room's rows a view keeps whole by identity, never by position alone: my human's words that govern this
+    work (their ref, or without one their exact text), the message that opened it, and their words after my last reply
+    are ``immune``; my last reply and every reply of mine those words answer is a ``protected_reply`` (its own stage),
+    so a later row of mine never takes that mark off a row of mine my human answered by a Reply."""
+    from ouroboros.chat_chain import format_address
+    from ouroboros.owner_words import REPLY_TARGET, task_governing_words
+    from ouroboros.task_carrier import ADMITTED_OPENING_REF
+    from ouroboros.utils import sha256_text
+
+    governing, _absence = task_governing_words(task)  # a Reply's target rides there by its address (``REPLY_TARGET``)
+    owner_ids = {g.get("ref") or sha256_text(g.get("text") or "") for g in governing
+                 if g.get("source") != REPLY_TARGET and (g.get("ref") or g.get("text"))}
+    targets = {g["ref"] for g in governing if g.get("source") == REPLY_TARGET and g.get("ref")}
+    meta = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
+    for ref in (task.get("origin_message_ref"), meta.get("origin_message_ref"),
+                task.get(ADMITTED_OPENING_REF), meta.get(ADMITTED_OPENING_REF)):
+        if isinstance(ref, dict):
+            if ref.get("client_message_id"):
+                owner_ids.add(f"chat {ref.get('chat_id')} / {ref.get('client_message_id')}")
+            if ref.get("row_sha256") and ref.get("ts") and ref.get("chat_id") is not None:
+                owner_ids.add(format_address(ref))
+    last = max((r["pos"] for r in lane1 if r["kind"] == "ouroboros" and r.get("via") != "own_account"), default=-1)
+    for r in lane1:
+        keys = {k for k in (r.get("ref"), r.get("address"), r.get("text_sha256")) if k}
+        r["immune"] = r.get("owner_side", False) and (r["pos"] > last or bool(keys & owner_ids))
+        r["carried"] = False  # open rows have no page coverage; a reply alone is not proof of carried commitments
+    targets |= {r["reply_to"] for r in lane1 if r["immune"] and r.get("reply_to")}
+    for r in lane1:
+        r["protected_reply"] = r["kind"] == "ouroboros" and (r["pos"] == last or r["address"] in targets)

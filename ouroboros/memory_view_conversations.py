@@ -36,14 +36,14 @@ sizes come from stored ``text_chars``.
 from __future__ import annotations
 
 import datetime
-from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Set, Tuple
+from typing import AbstractSet, Any, Callable, Dict, Iterable, List, Mapping, Optional, Set, Tuple
 
 from ouroboros import chat_chain, memory_inventory, memory_view_events as events
 from ouroboros.context_timing import timed, timed_section
-from ouroboros.memory_view_work import stored_bounds
+from ouroboros.memory_view_work import entry_reader_rank, stored_row_fields
 from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
-from ouroboros.dialogue_provenance import (owner_speech, place_row_facts, recorded_person, recorded_speaker, row_class,
-                                           warm_lineage)
+from ouroboros.dialogue_provenance import (AGENT_AUTHOR, _derives, label_under_route, owner_speech, place_row_facts,
+                                           recorded_person, recorded_speaker, row_class, transport_facts, warm_lineage)
 
 _RANKS = ("retold", "considered", "nobody considered")  # F6w folds the first first
 MAIN = str(WEB_UI_CHAT_ID)
@@ -78,14 +78,10 @@ def conversation_of(room: str, entries: List[Entry], notes: List[Dict[str, Any]]
 def _task_line(root_id: str, group: List[Tuple[Entry, Dict[str, Any]]], summaries: Mapping[str, Any]) -> Dict[str, Any]:
     """One line for a task's lane-2 rows in another conversation: the host's word for its ending from its stored
     facts, the root's closing sentence and its reader; children by count, never their words."""
-    from ouroboros.memory_view import _HOST_FACTS, _KINDLESS, _TERMINAL, _minute
+    from ouroboros.memory_view import _minute, _task_status_row
     from ouroboros.memory_view_work import first_sentence
 
-    def chosen(kinds: frozenset, kind: str = "task_summary") -> Optional[Entry]:  # ``memory_view._task_line``'s order
-        return next((entry for entry, _cls in reversed(group) if entry[1].get("type") == kind
-                     and entry[1].get("summary_kind") in kinds and str(entry[1].get("task_id") or "") == root_id), None)
-
-    terminal = chosen(_TERMINAL) or chosen(_KINDLESS, "project_completion_summary") or chosen(_HOST_FACTS)
+    terminal = _task_status_row(root_id, group)
     # The card's stored word ("Stopped", "Done"), as this task's own room reads it; a row without one keeps its status.
     status = (str(terminal[1].get("outcome") or terminal[1].get("status") or "status not recorded") if terminal is not None
               else "running or unreported")
@@ -98,7 +94,7 @@ def _task_line(root_id: str, group: List[Tuple[Entry, Dict[str, Any]]], summarie
     return {"task": root_id, "line": head + "; ".join([status, *([f"«{sentence}»"] if sentence else []), *parts]),
             "line_without_gist": head + "; ".join([status, *parts]),
             "first": chat_chain.format_address(first[0]), "last": chat_chain.format_address(last[0]),
-            "stored_bounds": stored_bounds([entry for entry, _ in group]),
+            **stored_row_fields([entry for entry, _ in group]),
             "pos": first[2], "last_pos": last[2], "chars": sum(int(e[1].get("text_chars") or 0) for e, _c in group)}
 
 
@@ -106,7 +102,8 @@ def _task_line(root_id: str, group: List[Tuple[Entry, Dict[str, Any]]], summarie
 def capture(store: Any, root: Any, spec: Any, label: Callable[..., str], by_room: Mapping[str, List[Entry]],
             notes: Mapping[str, List[Dict[str, Any]]], lineage: Mapping[str, Any], *, quiet: Mapping[str, List[Entry]],
             sealed: Mapping[str, List[Entry]], gaps: Mapping[str, set], projects: Any,
-            summaries: Optional[Mapping[str, Any]] = None) -> List[Dict[str, Any]]:
+            summaries: Optional[Mapping[str, Any]] = None,
+            ordered_seals: AbstractSet[str] = frozenset()) -> List[Dict[str, Any]]:
     """The other conversations, by key. The full catalogue includes the focus room when calculating event readers;
     the visible groups then exclude it (``spec.room_id``). From the rows ``memory_inventory.open_rows_by_room`` read for this capture."""
     from ouroboros import memory_view as mv
@@ -115,7 +112,7 @@ def capture(store: Any, root: Any, spec: Any, label: Callable[..., str], by_room
     from ouroboros.memory_sealing import linked_rows
     from ouroboros.memory_view_work import gists
 
-    summaries = gists(by_room, chat_chain.format_address, quiet, sealed) if summaries is None else summaries
+    summaries = gists(by_room, chat_chain.format_address, quiet, sealed)[0] if summaries is None else summaries
     membership = memory_inventory.membership_facts(root)
     running = running_by_room(root, by_room, notes, membership.bindings, projects or [])
     rooms = sorted(set(by_room) | set(notes) | {room for room, kinds in gaps.items() if kinds}
@@ -126,17 +123,20 @@ def capture(store: Any, root: Any, spec: Any, label: Callable[..., str], by_room
     # stamp and status of the works whose replies are in hand (open, or sealed after their room's first open row)
     # and whose finish is not (``reading.reply_marks``).
     later = {}
-    for room, rows in sealed.items():  # sealed rows are in append order; open ones in reading order: their lowest
-        first_open = min((entry[2] for entry in by_room.get(room, ())), default=None)  # a room with none adds nothing
+    for room, rows in sealed.items():
+        first_open = min((entry[2] for entry in by_room.get(room, ())), default=None)
         for entry in reversed(rows) if first_open is not None else ():
-            if entry[2] <= first_open:
-                break
-            later.setdefault(room, []).append(entry)
-        later.get(room, []).reverse()  # back to append order: a work's newest finish wins
-    finished, ended = {}, set()
+            if entry[2] > first_open:
+                later.setdefault(room, []).append(entry)
+            elif room in ordered_seals:
+                break  # otherwise a resumed import can put a greater ordinal at an earlier coordinate
+        if room in later:
+            later[room].reverse()  # preserve the reader's order across these stamps
+    finished: Dict[str, Tuple[int, Mapping[str, Any]]] = {}
+    ended = set()
     for rows in (*by_room.values(), *quiet.values(), *later.values()):
-        for _a, meta, _p in rows:
-            ended.add(_finished(meta, finished))
+        for _a, meta, pos in rows:
+            ended.add(_finished(meta, pos, finished))
     stored = reading.reply_marks(root, {reading.sender_of(meta) for rows in (*by_room.values(), *later.values())
                                         for _a, meta, _p in rows if meta.get("direction") == "out"} - ended)
     # Labels come from the rows in hand (open and sealed): a room's newest row that came over a transport, whose tail
@@ -149,7 +149,7 @@ def capture(store: Any, root: Any, spec: Any, label: Callable[..., str], by_room
     places = (conversation_of(room, in_hand[room], notes.get(room, []), membership.project_chat_ids)[1]
               for room in unnamed)
     getattr(label, "warm", lambda _rooms: None)([*unnamed, *(_conversation_chat(place) for place in places if place)])
-    warm_lineage(lineage, ((meta, pos) for entries in sealed.values() for _address, meta, pos in entries))
+    warm_lineage(lineage, ((meta, pos) for room in rooms for _address, meta, pos in sealed.get(room, ())))
     groups: Dict[str, Dict[str, Any]] = {}
     shown: List[Tuple[Dict[str, Any], Entry, Dict[str, Any], Any]] = []  # (room, row, author, earlier copy or None)
     for room in rooms:
@@ -166,11 +166,14 @@ def capture(store: Any, root: Any, spec: Any, label: Callable[..., str], by_room
         replies = [entry for entry, cls in spoken if _outward(cls["author"])]
         ours = any(_ours(entry[1], cls["author"]) for entry, cls in spoken)
         participated = not place or bool(replies) or any(cls["author"].get("owner_confirmed") is True for _entry, cls in spoken)
-        first = entries[0][2] if entries else -1
         lowest = min((entry[2] for entry in entries), default=-1)  # by stream position: display order may differ
         for address, meta, pos in reversed(sealed.get(room, ())):
-            if ours and participated and (pos < lowest or lowest < 0):  # older rows add neither fact nor consideration
+            if ours and participated and lowest < 0:
                 break
+            if ours and participated and pos < lowest:
+                if room in ordered_seals:
+                    break
+                continue  # this row adds nothing; a different coordinate can still carry a later act
             author = row_class(meta, pos=pos, **lineage)
             if author["lane"] == 1:
                 participated |= author["author"].get("owner_confirmed") is True
@@ -187,10 +190,10 @@ def capture(store: Any, root: Any, spec: Any, label: Callable[..., str], by_room
         # before but makes no room owe a page.
         # An act before the room's lowest open position names no open row: it stays out of every index.
         lowest = lowest if entries else None
-        acts, folding, telling, debt = (reading.Acts(room) for _ in range(4))
+        acts, folding, telling, debt = (reading.Acts(room, project_chat_ids=membership.project_chat_ids) for _ in range(4))
         for _address, meta, pos in replies:  # open, or sealed after the first open row
             task = reading.sender_of(meta)
-            mark = finished[task] if task in finished else stored.get(task) if task in stored else None
+            mark = finished[task][1] if task in finished else stored.get(task)
             acts.add(pos, mark)
             debt.add(pos, mark) if mark is not None else None
         stamped = {e[0]["row_sha256"]: e for e in [*quiet.get(room, ()), *held]
@@ -218,13 +221,17 @@ def capture(store: Any, root: Any, spec: Any, label: Callable[..., str], by_room
         latest = str(facts.get("latest") or "")
         group["latest"] = max(group["latest"], latest)
         group["running"] = sorted({*group["running"], *running.get(room, ())})
-        newest = max(entries, key=lambda entry: entry[2]) if entries else None
+        newest = max(entries, key=entry_reader_rank, default=None)
         item: Dict[str, Any] = {"room_id": room, "label": label(room, sample), "engaged": engaged, "facts": facts,
                                 "running_tasks": list(running.get(room, ())),
                                 "overheard": overheard,
-                                "first": first, "notes": [], "words": [], "tasks": [], "silent": "", "folds": [],
+                                "first": lowest if lowest is not None else -1,
+                                "notes": [], "words": [], "tasks": [], "silent": "", "folds": [],
                                 "newest": chat_chain.format_address(newest[0]) if newest else "",
-                                "last": newest[2] if newest else -1}
+                                "last": max((entry[2] for entry in entries), default=-1)}
+        stated = _room_route(room, in_hand[room]) if place and engaged else ""
+        if stated:
+            item["via"] = stated  # its room line states the route once (``render_group``)
         group.setdefault("label", item["label"])
         group["rooms"].append(item)
         if not engaged:
@@ -247,8 +254,17 @@ def capture(store: Any, root: Any, spec: Any, label: Callable[..., str], by_room
             if n in claimed:
                 folded_rows.setdefault(claimed[n], []).append(entry)
                 continue
-            if cls["author"]["kind"] == "host":
-                shown.append((item, entry, {**cls["author"], "rank": 1, "counted": False}, None))
+            author = cls["author"]
+            host = author["kind"] == "host"
+            owner = not host and owner_speech(entry[1], author)
+            # Under the room's route, an untransported row says so. Owner, program and standalone host rows
+            # also travel apart from that heading; a transport they actually record stays explicit in both views.
+            alone = owner or host or author["kind"] == AGENT_AUTHOR
+            recorded = isinstance(entry[1].get("transport"), dict) and transport_facts(entry[1]["transport"])
+            in_room = ({"in_room": label_under_route(entry[1], author, stated)}
+                       if stated and not (alone and recorded) else {})
+            if host:
+                shown.append((item, entry, {**author, "rank": 1, "counted": False, **in_room}, None))
                 continue
             told = telling.considers(entry)
             # The rank keeps every act, an act from before the rule too; ``counted`` (what awaits a page) takes in an
@@ -257,15 +273,15 @@ def capture(store: Any, root: Any, spec: Any, label: Callable[..., str], by_room
             counted = (debt if overheard else acts).considers(entry) or told and not overheard  # an act of mine named it
             rank = 0 if told else 1 if not _unconsidered(entry, cls["author"], considered) or (
                 noted is not None and (_instant(entry[1].get("ts")) or noted) <= noted) else 2
-            shown.append((item, entry, {**cls["author"], "rank": rank, "counted": counted},
-                          None if owner_speech(entry[1], cls["author"]) else again.get(entry[0]["row_sha256"])))
+            shown.append((item, entry, {**author, "rank": rank, "counted": counted, **in_room},
+                          None if owner else again.get(entry[0]["row_sha256"])))
         for k, rows in sorted(folded_rows.items()):
             fold = folds[k]
             item["folds"].append({"sentence": str(fold[1]["wake_summary"]), "ts": str(fold[1].get("ts") or ""),
                                   "task": str(fold[1].get("task_id") or ""), "finish_address": chat_chain.format_address(fold[0]),
                                   "count": len(rows), "owing": sum(1 for e in rows if not overheard or debt.considers(e)), "chars": sum(int(e[1].get("text_chars") or 0) for e in rows),
                                   "from": chat_chain.format_address(rows[0][0]), "to": chat_chain.format_address(rows[-1][0]),
-                                  "stored_bounds": stored_bounds(rows), "stream_span": [min(e[2] for e in rows), max(e[2] for e in rows)]})
+                                  **stored_row_fields(rows), "stream_span": [min(e[2] for e in rows), max(e[2] for e in rows)]})
         tasks: Dict[str, List[Tuple[Entry, Dict[str, Any]]]] = {}
         for entry, cls in classed:
             task = str(entry[1].get("root_task_id") or entry[1].get("task_id") or "")
@@ -305,7 +321,9 @@ def _write_lines(shown, event_rooms, texts, root):
         events.finish_capture(room["events"], texts)
     by_room: Dict[int, tuple[Dict[str, Any], List[Tuple[str, Dict[str, Any]]]]] = {}
     for item, entry, author, earlier in shown:
-        word = mv._spoken(entry, author, texts, root)
+        # A wordless reaction leaves its target's words to its own reader (``dialogue_provenance.reaction_note``).
+        heading = {**author, "label": author["in_room"]} if "in_room" in author else None
+        word = mv._spoken(entry, author, texts, root, heading=heading, reaction_excerpt=False)
         if earlier is not None:  # the earlier copy's words: one line naming it, this row's text never read
             first, where = chat_chain.format_address(earlier[0]), earlier[1] or item["room_id"]
             same = "the same words as" if earlier[1] is None else f"the same row as in room {where}:"
@@ -314,6 +332,10 @@ def _write_lines(shown, event_rooms, texts, root):
         built = {**word, "id": f"{item['room_id']}:{word['address']}", "rank": author["rank"],
                  "counted": author.get("counted", False)}
         by_room.setdefault(id(item), (item, []))[1].append((entry[0]["row_sha256"], built))
+    from ouroboros.unanswered_owner_mail import annotate_unanswered_words
+
+    # One batch over every room's whole owner rows (a copy naming another room's row carries no second fact).
+    annotate_unanswered_words(root, [word for _item, pairs in by_room.values() for _sha, word in pairs])
     for item, pairs in by_room.values():
         item["words"].extend(coalesce_room_host_items(pairs, texts))
 
@@ -368,6 +390,17 @@ def _conversation_chat(place: Mapping[str, Any]) -> int:
     return presence_chat_id(conversation_key(*keys, ""))
 
 
+def _room_route(room: str, rows: List[Entry]) -> str:
+    """The route a place room's line states (``transport_facts``): that of the newest of its ``rows`` whose transport
+    derives this room's chat id (``dialogue_provenance._derives``), else ``""``; heads under the line read relative to
+    it (``label_under_route``)."""
+    for _address, meta, _pos in reversed(rows) if room.lstrip("-").isdigit() else ():
+        transport = meta.get("transport")
+        if isinstance(transport, Mapping) and _derives(transport, int(room)):
+            return transport_facts(transport)
+    return ""
+
+
 def _repeats(rows: List[Entry]) -> Dict[str, Dict[str, Any]]:
     """``row_sha256 -> the earlier copy's address`` of a room's later deliveries of words it already holds, its rows
     (sealed and open) in position order, the same non-empty words (``text_sha256``, whitespace aside): a row with no
@@ -409,14 +442,15 @@ def _mark(meta: Mapping[str, Any]) -> Optional[Mapping[str, Any]]:
     return mark if isinstance(mark, Mapping) else None
 
 
-def _finished(meta: Mapping[str, Any], finishes: Dict[str, Any]) -> str:
-    """The work a finish row ends (its stamp into ``finishes``), or ``""`` for any other row."""
+def _finished(meta: Mapping[str, Any], pos: int, finishes: Dict[str, Tuple[int, Mapping[str, Any]]]) -> str:
+    """The work a finish row ends, keeping its latest stamped finish by stream pos across all row sets."""
     task = str(meta.get("task_id") or "")
     if not task or meta.get("summary_kind") not in ("terminal_root_projection", "terminal_result_projection") and (
             meta.get("quiet_finish") is not True):
         return ""
-    if _mark(meta) is not None:
-        finishes[task] = meta["read_spans"]
+    stamp = _mark(meta)
+    if stamp is not None and (task not in finishes or pos > finishes[task][0]):
+        finishes[task] = pos, stamp
     return task
 
 

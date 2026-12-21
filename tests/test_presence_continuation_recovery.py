@@ -45,7 +45,7 @@ def test_foreign_live_controller_without_birth_evidence_remains_unknown(monkeypa
     from ouroboros import platform_layer, process_containment, process_identity
 
     identity = {**controller_identity(), "pid": controller_identity()["pid"] + 1, "session": "foreign"}
-    monkeypatch.setattr(platform_layer, "pid_is_alive", lambda _pid: True)
+    monkeypatch.setattr(platform_layer, "pid_provably_gone", lambda _pid: False)
     monkeypatch.setattr(process_containment, "pid_is_zombie", lambda _pid: False)
     monkeypatch.setattr(platform_layer, "process_start_time", lambda _pid: "")
     monkeypatch.setattr(process_identity, "process_kernel_birth", lambda _pid: None)

@@ -1,7 +1,7 @@
 ---
 name: telegram
 description: Owner-only Telegram text bridge and Mini App gateway for the existing Ouroboros interface.
-version: 1.6.3
+version: 1.6.12
 type: extension
 entry: plugin.py
 plugin_api: "2.4"
@@ -48,7 +48,9 @@ companion_processes:
 One owner-only Telegram integration provides both the established bot bridge
 and the optional Mini App. Its card in the setup wizard shows a QR of a one-time link to the bot: while that link
 waits, only its own Start binds the owner chat and the bot answers Connected; where no link was shown, the first
-positive private Telegram chat binds as the sole owner. /panic from that chat stops Ouroboros in every command
+positive private Telegram chat binds as the sole owner. While the setup's record of that link exists but cannot be
+read, nobody binds, not even with a posted code: the bot answers that it waits, a chat already bound stays, and the
+owner chat can still be saved in the skill's settings. /panic from that chat stops Ouroboros in every command
 mode from its first message. Text, photos and files (documents, video, audio and voice notes) can be sent
 to Ouroboros, with or without a caption. The bridge checks the complete download against any size Telegram announced.
 A file over this integration's 10 MiB cap or one that failed to download still delivers its caption and why it is missing, as one
@@ -78,8 +80,22 @@ is available in every command mode, including strict: it sends once through the 
 never queues or replays. Telegram dates before the host's whole-second import time are refused;
 their previous outcome is unknown. This assumes aligned clocks: a host ahead rejects fresh Panic
 until Telegram reaches that second; a host behind can accept retained commands. Dates in the
-boundary second are accepted. Other slash commands keep their command-mode rules even in replies; quote a literal command
-as code or include it inside an explanation to send it as a quiz answer.
+boundary second are accepted. The owner's Panic cancels earlier commands and Mind presses in that
+batch that would start work. If the app exits before saving the poll position, that cancellation still
+holds when Telegram delivers the same unconfirmed batch after relaunch. Ordinary pending replies can
+still arrive. Other slash commands keep their command-mode rules even in replies. Allowed global commands such as
+`/status` still run without a quote if the Project target is unavailable. Quote a literal command as code or
+include it inside an explanation to send it as a quiz answer.
+
+The native Consciousness panel opens on published Dashboard status and reads the switch
+preview at the press. Its UI words, fixed state lines and ordinary preview sentences use the
+install language; older previews and composed state details relay as written. Long place names may
+show an ellipsis. The consequences and controls fit together in one text message; if the full
+consequences still do not fit, the bot points to Dashboard › Consciousness without offering confirmation.
+If you tap before Telegram confirms which message holds the buttons, the bot asks you to tap again;
+that early tap makes no change. Read a slow preview in Dashboard › Consciousness. A fresh state read
+confirms the position or leaves it unconfirmed.
+A plain Start from Telegram does not hand over Panic-stopped tasks.
 
 A Project's mirrored messages lead with its name in italics; named work of its own
 in Main leads with that work's name. Direct replies in Main, completion and refusal notices
@@ -92,8 +108,17 @@ Quizzes keep the label through answers and edits.
 The bridge remembers every mirrored part, including media, completion notices
 and helper cards (also after an edit), in a bounded durable message map. A Reply
 to any message of a Project opens its own turn in that Project; one whose Project
-is gone or retired is refused and never lands in Main. Every other Reply stays an
-ordinary turn here: to the owner's own words, Main or this conversation, a question's
+is gone or retired is refused and never lands in Main. If an ordinary copy arrived
+before its original was saved, a new Reply finds the original once saved without
+another copy. Until then a verified Project and its work can open a separate turn
+there with the work as a reference, including its messages mirrored from Main or
+Telegram and progress once the host proves the work's move from a hidden room. A busy store or
+an import defers an ordinary Reply that needs that source or route; a Project target that cannot
+be proved is refused. A non-Project copy, including one from another connector conversation,
+uses a verified work reference when available. Without one, the Reply opens an ordinary turn here unquoted.
+A repeated Reply to a pending or editable progress copy
+keeps its already accepted quote and card by bot, chat and owner message id, even after an edit.
+Every other Reply stays an ordinary turn here: to the owner's own words, Main or this conversation, a question's
 earlier parts, a row the store cannot read now, quoted as a reference Ouroboros
 interprets; to a bot message no map knows (evicted, older, /help), unquoted. Answers to
 an earlier owner message from this Telegram chat use a native reply; answers to its
@@ -105,7 +130,8 @@ do not reuse the anchor. The turn answers with a strict native reply on the card
 however old, else on the card of the helper the replied notice is about, else on his
 message; its parts keep that anchor, and only when Telegram definitely says the card
 is gone before any part arrived does the owner's own message take its place, once.
-A deferred update keeps its original quote and card for that bot, even if the server URL changes.
+A deferred update keeps the observed source and card if Silent mode edits the mirrored message,
+the server URL changes, or the same bot rotates its token before delivery. Another bot does not inherit it.
 Relay success stays silent; a host-reported failure arrives as one line. A relayed row quotes the owner's words verbatim as
 plain text, under where he wrote them and with the file names, above the note; a
 note between works that quotes none of his words stays in its room.
@@ -228,8 +254,9 @@ the Mini App's saved Light or Dark, else Telegram's own, as the page that follow
 Silent mode means no sound: replies, the final answer and progress,
 Ouroboros's own technical notes included, arrive without sound, every authored message
 stays its own message, and only a one-message progress note is replaced, by the next one
-of its task episode and reply origin (Continue episodes stay separate); questions, files
-and problems keep their sound. A question card is the
+of its task episode and reply origin (Continue episodes stay separate). If an older read of the
+same run arrives during that episode, it neither replaces the note nor creates a new one.
+Questions, files and problems keep their sound. A question card is the
 answer's receipt: it shows the answer Ouroboros recorded, never the words or option sent
 from here, and whether its delivery is saved for the task, pending or unknown; no line
 says the task read it. A tap also gets a toast. A tap or a reply gets one message
@@ -325,9 +352,12 @@ The Mini App exposes the Ouroboros SPA through the owner-authenticated sidecar
 and a pinned Cloudflare Quick Tunnel. The sidecar relays WebSocket failure codes
 without private exception text, within its 8 MiB message limit. Every answer is
 `no-store` except a builtin `/static` file fetched by GET in the owner's session, which
-keeps the core's `private, no-cache` revalidation (ETag, 304), so reopening the
-app downloads only what changed; bodies, gzip included, pass raw. Requests wait
-for an upstream socket with no pool timeout (32 connections, 8 kept alive). An
+keeps the core's own value exactly: `private, no-cache` revalidation (ETag, 304), or
+`private, max-age=31536000, immutable` at the address the index names by the file's
+content version, reused without asking. Every request says the sidecar keeps both
+(`X-Ouroboros-Telegram-Static-Versions`), and the core versions the Mini App's index
+only then, so reopening the app downloads only what changed; bodies, gzip included,
+pass raw. Requests wait for an upstream socket with no pool timeout (32 connections, 8 kept alive). An
 upstream response closes however delivery ends; a stream stops
 once its phone leaves, which uvicorn tells only `receive()`. A request whose phone
 left while waiting still reaches the core when a socket frees, and reading its body ends
@@ -348,9 +378,12 @@ not; the bot sends nothing itself and logs no words. A client without Mini App A
 and Copy stays.
 
 Delegated task cards lead with the executor's latest words (marked earlier
-when retained), followed by problems and compact activity counts. These are
-attributed observations, not the supervising task's narration or a completion
-receipt; journal gaps and preview omissions remain visible.
+when retained), followed by problems and compact activity counts. Older journal
+steps recovered by the app do not replace a newer read of the same run on that
+card while it remains in the editable-card index, even after another run or a
+helper note updates it or the separate Reply reference expires. These are attributed
+observations, not the supervising task's narration or a completion receipt;
+journal gaps and preview omissions remain visible.
 
 Set `TELEGRAM_BOT_TOKEN` in Settings → Accounts and keys (or enter it in the form setup asks with),
 grant it to this skill, enable the skill, and send the bot a private message to

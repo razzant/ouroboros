@@ -5,6 +5,7 @@ anything missing, unreadable or mismatched keeps the drive, and a restore conver
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import sqlite3
@@ -17,51 +18,296 @@ from types import SimpleNamespace
 
 import pytest
 
-from ouroboros import artifacts, headless, owner_mailbox, task_custody
+from ouroboros import artifacts, headless, observability, owner_mailbox, task_custody
 from ouroboros.outcome_receipt_store import read_verification_receipts, verification_receipts_path
 from ouroboros.outcomes import append_verification_receipt
 from ouroboros.task_results import load_task_result, write_task_result
+from tests._child_drive_fixtures import TASK, _cancelled_with_capture, _capture, _drive, _pending_foreground, _settle, not_live
 from tests._store_shared import unreadable_result
-
-TASK = "settle1"
-
-
-def not_live(_task: str) -> bool:
-    return False
-
-
-def _drive(data: Path, kind: str, task: str = TASK) -> Path:
-    if kind == "headless":
-        return headless.prepare_task_drive(data, task, "empty")
-    drive = data / "task_drives" / task
-    drive.mkdir(parents=True)
-    return drive
-
-
-def _capture(tmp_path: Path, drive: Path, text: str = "captured report", task: str = TASK) -> dict:
-    source = tmp_path / f"source-{len(list(tmp_path.iterdir()))}.txt"
-    source.write_text(text, encoding="utf-8")
-    return artifacts.copy_file_to_task_artifacts(SimpleNamespace(drive_root=drive, task_id=task), source,
-                                                 immutable=True)
-
-
-def _cancelled_with_capture(tmp_path: Path, kind: str = "headless"):
-    """A queued-then-cancelled split task: its child recorded an immutable capture that
-    copy-back never published (a settled cancellation blocks the child RESULT, never its files)."""
-    data = tmp_path / "data"
-    drive = _drive(data, kind)
-    record = _capture(tmp_path, drive)
-    write_task_result(drive, TASK, "running", artifacts=[record])
-    write_task_result(data, TASK, "cancelled", result="Cancelled.", child_drive_root=str(drive))
-    return data, drive, record
 
 
 def _canonical(data: Path, name: str, task: str = TASK) -> Path:
     return artifacts.task_artifact_dir_path(data, task) / name
 
 
-def _settle(data, drive, **kwargs):
-    return task_custody.settle_child_drive(data, TASK, drive, live=kwargs.pop("live", not_live), **kwargs)
+@pytest.mark.parametrize("kind", ["headless", "task_drives"])
+def test_a_finished_grandchild_waits_for_its_live_tree_and_then_settles(tmp_path, kind):
+    data = tmp_path / "data"
+    drive = _drive(data, kind)
+    (drive / "only-copy").write_bytes(b"still used by another branch")
+    write_task_result(data, "lead", "completed")
+    write_task_result(data, "middle", "completed", parent_task_id="lead", root_task_id="lead")
+    write_task_result(data, TASK, "cancelled", parent_task_id="middle", root_task_id="lead",
+                      delegation_role="subagent", child_drive_root=str(drive))
+    write_task_result(data, "sibling", "interrupted", parent_task_id="lead", root_task_id="lead")
+    other = _drive(data, kind, "unrelated")
+    write_task_result(data, "unrelated", "completed", child_drive_root=str(other))
+
+    assert _settle(data, drive)["reason"] == "related_work_active"
+    assert (drive / "only-copy").read_bytes() == b"still used by another branch"
+    assert task_custody.settle_child_drive(data, "unrelated", other, live=not_live)["status"] == "removed"
+    write_task_result(data, "sibling", "completed")
+    assert _settle(data, drive)["status"] == "removed"
+
+
+def _bound_continue(data):
+    from ouroboros.owner_continue import claim_on_predecessor
+
+    binding = {"predecessor_task_id": "lead", "successor_task_id": "next", "action_nonce": "press-retention"}
+    claim_on_predecessor(data, "lead", binding["action_nonce"], binding)
+    return binding
+
+
+def test_continue_bound_before_publication_wins_against_the_drive_move(tmp_path):
+    from ouroboros.owner_continue import binding_sha
+
+    data = tmp_path / "data"
+    drive = _drive(data, "headless")
+    write_task_result(data, "lead", "failed", reason_code="provider_failure")
+    write_task_result(data, TASK, "completed", parent_task_id="lead", root_task_id="lead",
+                      delegation_role="subagent", child_drive_root=str(drive))
+    claim = {}
+
+    @contextmanager
+    def guard():
+        claim.update(_bound_continue(data))  # actual claim between preparation and Phase B
+        yield True
+
+    assert _settle(data, drive, guard=guard)["reason"] == "canonical_changed" and drive.is_dir()
+    assert load_task_result(data, "lead")["continued_by"]["binding"] == claim
+    assert _settle(data, drive)["reason"] == "continuation_pending"
+    write_task_result(data, "next", "running", root_task_id="next",
+                      continuation_admission={"binding": claim, "binding_sha256": binding_sha(claim)})
+    assert load_task_result(data, "lead")["continued_by"]["state"] == "bound", "the later mark can lag the receipt"
+    assert _settle(data, drive)["reason"] == "related_work_active"
+    write_task_result(data, "next", "completed")
+    write_task_result(data, "different", "running", metadata={"continuation": {"predecessor_task_id": "lead"}})
+    assert _settle(data, drive)["status"] == "removed", "unauthenticated continuation metadata holds nothing"
+
+
+@pytest.mark.parametrize("legacy", ["receipt", "admitted_hint"])
+def test_continue_successor_drive_waits_for_predecessors_other_live_members(tmp_path, legacy):
+    from ouroboros.owner_continue import binding_sha, mark_claim_admitted
+
+    data = tmp_path / "data"
+    drive = _drive(data, "task_drives")
+    write_task_result(data, "lead", "failed", reason_code="provider_failure")
+    binding = _bound_continue(data)
+    hint = {"predecessor_task_id": "lead"}
+    if legacy == "receipt":
+        hint["admission"] = {"binding": binding, "binding_sha256": binding_sha(binding)}
+    else:
+        mark_claim_admitted(data, "lead", binding["action_nonce"])
+    write_task_result(data, "next", "completed", metadata={"continuation": hint})
+    write_task_result(data, TASK, "completed", parent_task_id="next", root_task_id="next")
+    write_task_result(data, "sibling", "running", parent_task_id="lead", root_task_id="lead")
+    assert _settle(data, drive)["reason"] == "related_work_active" and drive.is_dir()
+    write_task_result(data, "sibling", "completed")
+    assert _settle(data, drive)["status"] == "removed"
+
+
+@pytest.mark.parametrize("event", ["new_member", "scope_outcome", "launch_pending"])
+def test_late_family_evidence_keeps_the_published_drive_at_its_address(tmp_path, monkeypatch, event):
+    from ouroboros import platform_layer, process_census
+    from ouroboros.process_scope import UNVERIFIED_DENIED
+
+    data, drive, record = _cancelled_with_capture(tmp_path, "task_drives")
+    write_task_result(data, "lead", "completed")
+    write_task_result(data, TASK, "cancelled", parent_task_id="lead", root_task_id="lead")
+    write_task_result(data, "sibling", "completed", parent_task_id="lead", root_task_id="lead")
+    pid, birth = 4123, "Fri Nov 22 15:00:00 2019"
+    gone = False
+    monkeypatch.setattr(platform_layer, "pid_provably_gone", lambda read_pid: read_pid == pid and gone)
+
+    @contextmanager
+    def publish_before_lock():
+        if event == "new_member":
+            write_task_result(data, "late", "running", parent_task_id="sibling", root_task_id="lead")
+        elif event == "launch_pending":
+            assert _pending_foreground(data, monkeypatch, pid) is not None
+        else:
+            write_task_result(data, "sibling", "completed", process_scope={
+                "marker_role": "task", "settled": True,
+                "unverified": [{"pid": pid, "birth": birth, "reason": UNVERIFIED_DENIED}]})
+        yield True
+
+    assert _settle(data, drive, guard=publish_before_lock)["reason"] == (
+        "task_process_exit_unconfirmed" if event == "launch_pending" else "canonical_changed")
+    assert drive.is_dir() and _canonical(data, record["name"]).is_file()
+    if event == "new_member":
+        assert _settle(data, drive)["reason"] == "related_work_active"
+        write_task_result(data, "late", "completed")
+    elif event == "launch_pending":
+        assert _settle(data, drive)["reason"] == "task_process_exit_unconfirmed"
+        gone = True
+    else:
+        identity = process_census._Identity(process_census.IDENTITY_ALIVE, birth)
+        monkeypatch.setattr(process_census, "read_identities", lambda ids: {item: identity for item in ids})
+        assert _settle(data, drive)["reason"] == "owner_processes_live"
+        identity = process_census._Identity(process_census.IDENTITY_ABSENT)
+    assert _settle(data, drive)["status"] == "removed"
+
+
+def test_a_measured_launch_keeps_its_family_drive_until_its_record_and_tree_are_read(tmp_path, monkeypatch):
+    from ouroboros import owned_shutdown, platform_layer, process_census, process_custody, process_scope, workspace_executor
+
+    data, drive, artifact = _cancelled_with_capture(tmp_path, "task_drives")
+    write_task_result(data, "lead", "completed")
+    write_task_result(data, TASK, "cancelled", parent_task_id="lead", root_task_id="lead")
+    write_task_result(data, "sibling", "completed", parent_task_id="lead", root_task_id="lead")
+    pid, member = 7_004_123, 7_004_124
+    birth = "Fri Nov 22 15:00:00 2019"
+    marker = process_census.mint_marker(process_census.LAUNCH_SCOPE_PREFIX)
+    # Only the launch is POSIX. Keep the host's file locks native throughout settlement.
+    for module in (process_custody, workspace_executor):
+        monkeypatch.setattr(module, "IS_WINDOWS", False)
+    monkeypatch.setattr(process_scope, "_pl", SimpleNamespace(IS_WINDOWS=False, current_process_group_id=lambda: 7_000_000))
+    monkeypatch.setattr(platform_layer, "pid_provably_gone", lambda candidate: candidate == pid)
+    monkeypatch.setattr(process_custody, "spared_daemon_roots", lambda _root: set())
+    monkeypatch.setattr(process_scope, "read_identities", lambda pids, **_kw: {
+        item: process_census._Identity(process_census.IDENTITY_ABSENT) for item in pids})
+    rows = {member: process_census._Row(member, 1, member, birth, process_census.birth_epoch(birth), markers={marker})}
+    monkeypatch.setattr(process_scope, "census", lambda *_a, **_kw: rows)
+    path = _pending_foreground(data, monkeypatch, pid, scope_marker=marker, host_birth=birth)
+    assert path is not None
+
+    assert _settle(data, drive)["reason"] == "owner_processes_live", "the leader exited, its marked descendant did not"
+    with monkeypatch.context() as unreadable:
+        unreadable.setattr(workspace_executor, "_load_process_record", lambda _path: None)
+        assert _settle(data, drive)["reason"] == "task_process_custody_unreadable" and drive.is_dir()
+
+    rows.clear()  # a later synthetic census proves the member gone
+    @contextmanager
+    def unlink_after_proof():
+        path.unlink()  # the real executor retires its file before removing the ownership-index row
+        yield True
+
+    assert _settle(data, drive, guard=unlink_after_proof)["reason"] == "task_process_exit_unconfirmed"
+    assert drive.is_dir() and _canonical(data, artifact["name"]).is_file()
+    assert owned_shutdown.forget_executor_process(path)
+    assert _settle(data, drive)["status"] == "removed"
+
+
+def test_a_verified_timeout_retry_holds_a_child_until_the_new_attempt_is_over(tmp_path):
+    from tests._cancel_intents_shared import _write_root_retry_pair
+
+    data = tmp_path / "data"
+    drive = _drive(data, "task_drives")
+    _write_root_retry_pair(data, "lead", "retry")
+    write_task_result(data, TASK, "completed", parent_task_id="lead", root_task_id="lead",
+                      delegation_role="subagent", child_drive_root=str(drive))
+    assert _settle(data, drive)["reason"] == "related_work_active"
+    write_task_result(data, "retry", "completed")
+    assert _settle(data, drive)["status"] == "removed", "the earlier interrupted attempt is proven superseded"
+
+
+@pytest.mark.parametrize(("status", "reason"), [("running", "related_work_active"), ("completed", "canonical_changed")])
+def test_a_family_change_during_unanswered_mail_settlement_restarts_the_retention_proof(tmp_path, monkeypatch, status, reason):
+    from ouroboros import unanswered_owner_mail
+    from ouroboros.retention import task_result_timestamp
+
+    data, drive, record = _cancelled_with_capture(tmp_path, "task_drives")
+    old = "2026-12-01T00:00:00Z"
+    write_task_result(data, "lead", "completed", finished_at=old)
+    write_task_result(data, TASK, "cancelled", parent_task_id="lead", root_task_id="lead", finished_at=old)
+    cutoff = task_result_timestamp({"finished_at": old}) + 1
+    actual = unanswered_owner_mail.settle_unanswered_owner_words
+
+    def settle(root, task_id, **kwargs):
+        result = actual(root, task_id, **kwargs)
+        if task_id == TASK and "result" not in kwargs:
+            assert _canonical(data, record["name"]).is_file(), "Phase A's publication already happened"
+            write_task_result(data, "late", status, parent_task_id="lead", root_task_id="lead",
+                              finished_at="2026-12-02T00:00:00Z")
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(unanswered_owner_mail, "settle_unanswered_owner_words", settle)
+        assert _settle(data, drive, related_cutoff=cutoff)["reason"] == reason
+    assert drive.is_dir() and _canonical(data, record["name"]).is_file()
+    if status == "running":
+        write_task_result(data, "late", "completed")
+    assert _settle(data, drive, related_cutoff=cutoff + 86400)["status"] == "removed"
+
+
+@pytest.mark.parametrize("debt,boundary", [("start", "published"), ("capture", "published"),
+                                           ("start", "move"), ("capture", "move")])
+def test_late_delegated_debt_holds_until_its_publisher_clears_it(tmp_path, monkeypatch, debt, boundary):
+    from ouroboros import delegate_custody as custody, drive_use
+
+    data, drive, record = _cancelled_with_capture(tmp_path, "task_drives")
+    write_task_result(data, "lead", "completed")
+    write_task_result(data, TASK, "cancelled", parent_task_id="lead", root_task_id="lead")
+    member = {"task_id": "lead", "root_task_id": "lead"}
+    start = {**member, "invocation_id": "inv-late"}
+    run = {**member, "run_id": "run-late", "execution_root": str(tmp_path / "capture-workspace")}
+    job = {"id": "capture-late"}
+    if debt == "capture":
+        assert custody.emit(data, custody.STARTED, run)
+        assert custody.emit(data, custody.SETTLED, {**run, "state": "succeeded"})
+
+    def publish():
+        assert _canonical(data, record["name"]).is_file(), "Phase A has already published"
+        if debt == "start":
+            assert custody.emit(data, custody.START_REQUESTED, {**start, "request": {"prompt": "fixture"}})
+        else:
+            assert custody.emit(data, custody.CAPTURE_JOB_CHANGED, {
+                **run, "expected_id": "", "outcome": {**job, "state": "pending"}})
+
+    def after(function):
+        def crossed(*args, **kwargs):
+            result = function(*args, **kwargs)
+            publish()
+            return result
+        return crossed
+
+    @contextmanager
+    def publish_before_lock():
+        publish()
+        yield True
+
+    with monkeypatch.context() as patch:
+        if boundary == "published":
+            patch.setattr(drive_use.DriveUse, "for_move", after(drive_use.DriveUse.for_move))
+        assert _settle(data, drive, guard=publish_before_lock if boundary == "move" else None)[
+            "reason"] == "related_work_active"
+    assert drive.is_dir()
+    if debt == "start":
+        assert custody.emit(data, custody.START_FAILED, {**start, "definite": True, "error": "fixture refused"})
+    else:
+        for state in ("ready", "consumed"):
+            assert custody.emit(data, custody.CAPTURE_JOB_CHANGED, {
+                **run, "expected_id": job["id"], "outcome": {**job, "state": state}})
+            if state == "ready":
+                assert _settle(data, drive)["reason"] == "related_work_active"
+    assert _settle(data, drive)["status"] == "removed"
+
+
+@pytest.mark.parametrize("where", ["canonical", "execution"])
+def test_denied_scope_keeps_the_drive_until_its_saved_birth_exits(tmp_path, monkeypatch, where):
+    from ouroboros import process_census as pc
+    from ouroboros.process_scope import UNVERIFIED_DENIED
+
+    data = tmp_path / "data"
+    drive = _drive(data, "task_drives")
+    (drive / "unreleased").touch()
+    pid, birth = 4123, "Fri Nov 22 15:00:00 2019"
+    write_task_result(data, TASK, "cancelled", child_drive_root=str(drive))
+    write_task_result(data if where == "canonical" else drive, TASK, "cancelled", process_scope={
+        "marker_role": "task", "settled": True, "unverified": [{"pid": pid, "birth": birth, "reason": UNVERIFIED_DENIED}]})
+    evidence = pc._Identity(pc.IDENTITY_ALIVE, birth)
+
+    def read(requested):
+        assert set(requested) == {pid}, "query only the identity we hold, not the process table"
+        return {pid: evidence}
+
+    monkeypatch.setattr(pc, "read_identities", read)
+    assert _settle(data, drive)["reason"] == "owner_processes_live"
+    evidence = pc._Identity(pc.IDENTITY_UNREADABLE)
+    assert _settle(data, drive)["reason"] == "task_process_exit_unconfirmed"
+    assert (drive / "unreleased").is_file()
+    evidence = pc._Identity(pc.IDENTITY_ALIVE, "Fri Nov 22 15:01:00 2019")
+    assert _settle(data, drive)["status"] == "removed", "a reused PID is no longer the recorded owner"
 
 
 @pytest.mark.parametrize("kind", ["headless", "task_drives"])
@@ -401,10 +647,12 @@ def test_a_steps_seconds_under_the_interlock_end_where_the_interlock_ends(tmp_pa
     the time it took inside the guard, never the warning logged after the guard released the queue lock."""
     import contextlib
 
-    clock, active, busy, real_replace = [0.0], [], [], os.replace
+    clock, active, busy = [0.0], [], []
+    real_replace, real_mkdir = os.replace, Path.mkdir
 
     @contextlib.contextmanager
     def guard():
+        clock[0] += 7  # the wait for the guard must not enter under_q_sec
         active.append(True)
         try:
             yield True
@@ -418,12 +666,19 @@ def test_a_steps_seconds_under_the_interlock_end_where_the_interlock_ends(tmp_pa
             raise OSError("drive in use")
         return real_replace(old, new)
 
+    def mkdir(path, *args, **kwargs):
+        if path.name == "custody_trash":
+            assert not active, "preparing trash must not hold Q"
+            clock[0] += 5
+        return real_mkdir(path, *args, **kwargs)
+
     def warning(*_args, **_kwargs):
         assert not active, "the warning comes after the guard released Q"
         clock[0] += 12
 
     monkeypatch.setattr(task_custody, "time", SimpleNamespace(monotonic=lambda: clock[0]))
     monkeypatch.setattr(task_custody.os, "replace", replace)
+    monkeypatch.setattr(Path, "mkdir", mkdir)
     monkeypatch.setattr(task_custody.log, "warning", warning)
     for name, fails in (("moved", False), ("in_use", True)):
         (tmp_path / name).mkdir()
@@ -433,6 +688,8 @@ def test_a_steps_seconds_under_the_interlock_end_where_the_interlock_ends(tmp_pa
         outcome = _settle(data, drive, report=report, guard=guard)
         assert outcome["status"] == ("retained" if fails else "removed"), outcome
         assert report["under_q_sec"][0]["move"] == 3, report["under_q_sec"]
+        [phases] = report["move_phases_sec"]
+        assert (phases["trash_mkdir"], phases["interlock_wait"], phases["rename"]) == (5, 7, 3)
 
 
 def test_read_only_folders_in_custody_leftovers_never_strand_them(tmp_path):
@@ -479,18 +736,21 @@ def test_unknown_or_live_ownership_deletes_nothing(tmp_path, probe):
 
 def test_reassignment_after_preparation_serves_no_prepared_bytes_or_rows(tmp_path, monkeypatch):
     data, drive, record = _cancelled_with_capture(tmp_path)
-    looks = []
+    staged = []
+    real_plan = task_custody._child_store_plan
 
-    def becomes_live(_task):
-        looks.append(1)
-        return len(looks) > 1  # absent while staging, owned again before the locked phase
+    def stage_then_reassign(*args, **kwargs):
+        plan = real_plan(*args, **kwargs)
+        staged.extend(item["staged"] for item in plan if item.get("staged") is not None)
+        assert staged and all(path.is_file() for path in staged), "the old attempt prepared real bytes"
+        return plan
 
-    assert _settle(data, drive, live=becomes_live)["reason"] == "task_live"
+    with monkeypatch.context() as patch:
+        patch.setattr(task_custody, "_child_store_plan", stage_then_reassign)
+        assert _settle(data, drive, live=lambda _tid: bool(staged))["reason"] == "task_live"
     assert not artifacts.task_artifact_dir_path(data, TASK).exists()
     assert list((data / "state" / "custody_staging").iterdir()) == []
     assert "artifacts" not in load_task_result(data, TASK)
-
-    real_plan = task_custody._child_store_plan
 
     def plan_then_new_attempt(*args, **kwargs):
         plan = real_plan(*args, **kwargs)
@@ -504,38 +764,57 @@ def test_reassignment_after_preparation_serves_no_prepared_bytes_or_rows(tmp_pat
     assert not artifacts.task_artifact_dir_path(data, TASK).exists() and drive.is_dir()
 
 
-def test_an_unadopted_terminal_child_result_waits_for_copy_back(tmp_path):
+def test_an_unadopted_terminal_child_result_waits_for_copy_back(tmp_path, monkeypatch):
+    from ouroboros import workspace_residual
+
     data = tmp_path / "data"
     drive = _drive(data, "headless")
     record = _capture(tmp_path, drive)
     write_task_result(drive, TASK, "completed", result="child answer", artifacts=[record], artifact_status="ready")
     write_task_result(data, TASK, "failed", result="orphan reconciled", child_drive_root=str(drive))
 
-    assert _settle(data, drive)["reason"] == "child_result_unadopted"
-    report = headless.prepare_terminal_task_files(data, {"id": TASK, "drive_root": str(drive)})
-    assert not report["error"]
+    with monkeypatch.context() as patch:
+        patch.setattr(workspace_residual, "try_adopt_unadopted_drive", lambda *_a, **_k: False)
+        assert _settle(data, drive)["reason"] == "child_result_unadopted"
+        assert drive.is_dir()
+
+    # 2A adopt-first: bounded adoption merges the unadopted child result (preserving canonical failure + child_status)
+    # and removes the healthy child drive once refs are safely in canonical custody.
+    report = _settle(data, drive)
+    assert report["status"] == "removed", report
     settled = load_task_result(data, TASK)
-    # A settled canonical row keeps its own outcome; the child's is recorded beside it.
     assert (settled["status"], settled["result"], settled["child_status"]) == ("failed", "orphan reconciled", "completed")
-    assert _settle(data, drive)["reason"] == "child_refs_pending"
-    headless.retry_child_task_refs(data, drive, TASK)
-    assert _settle(data, drive)["status"] == "removed"
 
 
-def test_a_timeout_retry_occupying_the_original_drive_keeps_it_until_its_own_custody(tmp_path):
+def test_a_pending_artifact_may_be_adopted_before_the_move_gate(tmp_path):
+    data = tmp_path / "data"
+    drive = _drive(data, "headless")
+    record = _capture(tmp_path, drive)
+    write_task_result(drive, TASK, "completed", result="answer", artifacts=[record], artifact_status="ready")
+    write_task_result(data, TASK, "completed", result="", child_drive_root=str(drive), artifact_status="pending")
+
+    outcome = _settle(data, drive)
+    assert outcome["status"] == "removed", outcome
+    assert load_task_result(data, TASK)["artifact_status"] == "ready"
+    assert _canonical(data, record["name"]).is_file()
+
+
+def test_a_timeout_retry_occupying_the_original_drive_keeps_it_until_its_own_custody(tmp_path, monkeypatch):
+    from ouroboros import workspace_residual
+
     data, drive, _record = _cancelled_with_capture(tmp_path)
     retry = "settle1r"
     write_task_result(drive, retry, "completed", result="retry answer")
     write_task_result(data, retry, "running", child_drive_root=str(drive))
 
-    # The retry's canonical row is still running: only its DURABLE settlement counts, and then
-    # its finished child result, never copied back, owes custody first.
+    # The retry's canonical row is still running: only its DURABLE settlement counts, and when bounded
+    # adoption fails its finished child result still waits for copy-back.
     assert _settle(data, drive)["reason"] == "canonical_not_settled"
     write_task_result(data, retry, "completed", result="retry answer")
-    assert _settle(data, drive)["reason"] == "child_result_unadopted"
-    headless.copy_child_task_result(data, {"id": retry, "drive_root": str(drive)})
-    assert _settle(data, drive)["reason"] == "child_refs_pending"
-    headless.retry_child_task_refs(data, drive, retry)
+    with monkeypatch.context() as patch:
+        patch.setattr(workspace_residual, "try_adopt_unadopted_drive", lambda *_a, **_k: False)
+        assert _settle(data, drive)["reason"] == "child_result_unadopted"
+        assert drive.is_dir()
     assert _settle(data, drive)["status"] == "removed"
 
 
@@ -616,6 +895,13 @@ def test_admission_rollback_removes_only_a_never_started_drive(tmp_path):
     assert not headless.remove_subagent_task_drive(data, TASK, live=not_live)  # no settled row: custody owed
     assert headless.remove_subagent_task_drive(data, TASK, live=not_live, admission_rollback=True)
     assert not drive.exists()
+
+    shared = tmp_path / "shared"
+    shared_drive = _drive(shared, "headless")
+    write_task_result(shared_drive, "retry", "running")
+    write_task_result(shared, "retry", "cancelled")
+    assert not headless.remove_subagent_task_drive(shared, TASK, live=not_live, admission_rollback=True)
+    assert shared_drive.is_dir()  # another occupant rules out the admission exception
 
     drive = _drive(data, "headless")
     owner_mailbox.write_task_message(drive, "early words", TASK, source_task_id="parent1")
@@ -830,17 +1116,21 @@ def test_the_move_happens_only_under_the_interlock_with_a_fresh_census_and_probe
     import contextlib
 
     data, drive, record = _cancelled_with_capture(tmp_path)
-    looks = []
+    interlocked = False
 
     @contextlib.contextmanager
     def guard():
+        nonlocal interlocked
         if event == "new_occupant":  # what a timeout retry's mailbox copy does under the queue lock
             owner_mailbox.write_task_message(drive, "retry words", "settle1r", source_task_id="parent1")
-        yield event != "interlock_closed"
+        interlocked = True
+        try:
+            yield event != "interlock_closed"
+        finally:
+            interlocked = False
 
     def probe(_task):
-        looks.append(1)
-        return event == "live_again" and len(looks) > 2  # absent while preparing and publishing, owned at the move
+        return event == "live_again" and interlocked  # ownership returns at the move, not staging or publication
 
     outcome = _settle(data, drive, live=probe, guard=guard,
                       stop=(lambda: True) if event == "generation_closed" else None)
@@ -1132,6 +1422,127 @@ def test_the_view_ranks_identity_apart_from_location_and_refuses_a_conflict(tmp_
     row = next(item for item in load_effective_task_result(data, TASK)["artifacts"] if item["name"] == capture["name"])
     assert row["status"] == "failed" and "conflict" in row["errors"][-1]
     assert (row["sha256"], row["immutable"], row["path"]) == (capture["sha256"], True, str(canonical_copy))
+
+
+def test_a_file_its_copy_back_holds_pending_shows_the_failure_its_canonical_row_notes(tmp_path):
+    """The canonical row of a file its copy-back holds pending in the child's store is the row shown, its failure
+    noted, before the child's own row of the same bytes: Files (``web/modules/result_files.js``) links no copy that
+    has not come home."""
+    from ouroboros.history_retention import DEFERRED_KIND
+    from ouroboros.task_status import load_effective_task_result
+
+    data = tmp_path / "data"
+    artifacts.task_artifact_dir_path(data, TASK, create=True)
+    drive = _drive(data, "headless")
+    notes = artifacts.task_artifact_dir_path(drive, TASK, create=True) / "notes.md"
+    notes.write_bytes(b"# Notes\n\nthe child's own\n")
+    own = artifacts.artifact_record(notes)
+    failed = {**own, "copy_status": "failed", "copy_error": "OSError: kept"}  # the copy-back's row of it
+    write_task_result(drive, TASK, "running", artifacts=[own])
+    write_task_result(data, TASK, "running", artifacts=[failed], child_drive_root=str(drive), child_ref_promotion={
+        "schema_version": 1, "status": "incomplete", "pending_refs": [
+            {"kind": DEFERRED_KIND, "path": str(drive), "reason": "background_history_retention"},
+            {"kind": "task_artifact", "path": own["path"], "reason": "OSError: kept"}]})
+    [shown] = [item for item in load_effective_task_result(data, TASK)["artifacts"] if item.get("name") == "notes.md"]
+    assert (shown["sha256"], shown.get("copy_status"), shown.get("copy_error")) == (
+        own["sha256"], "failed", "OSError: kept") and not shown.get("errors"), shown
+
+
+@pytest.mark.parametrize("spelling", ["resolved", "linked"])
+@pytest.mark.parametrize("held", ["release_pending", "canonical_unreadable"])
+def test_a_copy_back_held_short_names_the_childs_own_file_and_its_retry_settles_that_row(
+        tmp_path, monkeypatch, held, spelling):
+    """A copy-back that cannot finish keeps the child's row, its failure noted, with a pending reference to the
+    child's own file as the copy-back read it, never to a canonical copy found holding the same bytes; the retry
+    selects that row also where the configured data root reaches the resolved one through a link, and settles it:
+    once the owner's decided move of its address is accounted, as the released file (never copied back over the
+    release); once the canonical copy reads again, as that copy."""
+    from ouroboros import payload_release_state as release_state
+    from ouroboros.task_store import patch_document
+
+    real = tmp_path / "real"
+    real.mkdir()
+    if spelling == "linked":
+        (tmp_path / "link").symlink_to(real, target_is_directory=True)
+    data = (tmp_path / "link" if spelling == "linked" else real) / "data"
+    drive = _drive(data, "headless")
+    record = _capture(tmp_path, drive)
+    child_file, canonical = Path(record["path"]), _canonical(data, record["name"])
+    assert (str(child_file) != str(child_file.resolve())) == (spelling == "linked")  # the row keeps its spelling
+    canonical.parent.mkdir(parents=True, exist_ok=True)
+    canonical.write_bytes(child_file.read_bytes())  # the canonical store already holds these very bytes
+    write_task_result(drive, TASK, "running", artifacts=[record])
+    write_task_result(data, TASK, "running", child_drive_root=str(drive))
+
+    def releases(operations, released):
+        patch_document(data, TASK, lambda doc: {**(doc or {}), release_state.KEY: {
+            "offers": {}, "operations": operations, "released": released}})
+
+    copy = artifacts.copy_artifact_file
+    if held == "release_pending":  # the owner's decided move of this address is not accounted yet
+        releases({"op-1": {"state": "moving", "staging": "st-1", "files": [{"path": canonical.name, "slot": "0"}]}},
+                 {})
+    else:  # the canonical copy holding these bytes cannot be read back this time
+        def unreadable(source, destination, **kwargs):
+            if Path(destination).resolve() == canonical.resolve():
+                raise OSError(errno.EIO, "Input/output error", str(destination))
+            return copy(source, destination, **kwargs)
+
+        monkeypatch.setattr(artifacts, "copy_artifact_file", unreadable)
+    copied, state = observability.promote_child_task_refs(data, drive, TASK, {"artifacts": [record]})
+    [row] = copied["artifacts"]
+    refs = [ref for ref in state["pending_refs"] if ref.get("kind") == "task_artifact"]
+    assert row.get("copy_status") == "failed" and row["path"] == record["path"], row
+    assert [ref["path"] for ref in refs] == [str(child_file.resolve())], refs  # never the canonical copy
+    write_task_result(data, TASK, "running", artifacts=copied["artifacts"], child_ref_promotion=state)
+    if held == "release_pending":  # the move is accounted: the canonical copy left with it
+        canonical.unlink()
+        releases({"op-1": {"state": "accounted", "staging": "st-1", "files": [{"path": canonical.name, "slot": "0"}],
+                           "not_moved": [], "staging_held": []}},
+                 {canonical.name: {"at": "2026-12-08T00:00:00Z", "operation": "op-1", "bytes": record["size"],
+                                   "sha256": record["sha256"]}})
+    else:
+        monkeypatch.setattr(artifacts, "copy_artifact_file", copy)
+    headless.retry_child_task_refs(data, drive, TASK)
+    result = load_task_result(data, TASK)
+    [settled] = result["artifacts"]
+    assert not {"copy_status", "copy_error"} & set(settled), settled
+    assert Path(settled["path"]).resolve() == canonical.resolve() and settled["sha256"] == record["sha256"], settled
+    assert canonical.exists() == (held == "canonical_unreadable")  # a released file is never copied back
+    assert not [ref for ref in (result.get("child_ref_promotion") or {}).get("pending_refs", [])
+                if ref.get("kind") == "task_artifact"], result.get("child_ref_promotion")
+
+
+def test_a_prunes_own_adoption_brings_a_childs_file_home_beside_a_returned_file_of_its_name(tmp_path):
+    """A settlement that adopts a finished result nobody copied back (``try_adopt_unadopted_drive``) publishes through
+    the same copy-back: a helper's returned file keeps its bytes and registration, the child's own file of that name
+    comes home once, beside it, and the child's source container is merged before its drive goes."""
+    from ouroboros.delegate_folder_results import RESULT_KIND
+
+    data = tmp_path / "data"
+    drive = _drive(data, "headless")
+    returned = artifacts.task_artifact_dir_path(data, TASK, create=True) / "report.md"
+    returned.write_bytes(b"the helper's report\n")
+    artifacts._register_task_artifact_records(returned.parent, [{
+        **artifacts.artifact_record(returned, kind=RESULT_KIND), "immutable": True}])
+    registered = artifacts.registered_task_artifact(data, TASK, "report.md")
+    own = artifacts.task_artifact_dir_path(drive, TASK, create=True) / "report.md"
+    own.write_bytes(b"the child's own draft\n")
+    row = artifacts.artifact_record(own)
+    saved = artifacts.store_actor_source_bytes(drive, TASK, category="context_checkpoints", source_id="state",
+                                               data=b"a saved state", extension="txt")
+    write_task_result(drive, TASK, "completed", result="The child's answer.", artifacts=[row], artifact_status="ready")
+    write_task_result(data, TASK, "completed", result="", child_drive_root=str(drive))
+
+    assert _settle(data, drive)["status"] == "removed" and not drive.exists()
+    result, beside = load_task_result(data, TASK), task_custody._collision(returned, row["sha256"])
+    assert result["result"] == "The child's answer." and returned.read_bytes() == b"the helper's report\n"
+    assert artifacts.registered_task_artifact(data, TASK, "report.md") == registered
+    [home] = [item for item in result["artifacts"] if item.get("sha256") == row["sha256"]]
+    assert (home["name"], Path(home["path"]).resolve(), beside.read_bytes()) == (
+        beside.name, beside.resolve(), b"the child's own draft\n") and "copy_status" not in home, home
+    assert sorted(path.name for path in returned.parent.glob("report*")) == sorted((returned.name, beside.name))
+    assert artifacts.read_actor_source_bytes(data, TASK, saved) == b"a saved state"
 
 
 def test_exact_rows_never_collapse_on_a_shared_msg_id(tmp_path):

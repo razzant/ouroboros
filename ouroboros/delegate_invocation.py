@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import copy
 import json
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Mapping, Optional
 
 from ouroboros._usage_rows import REVIEW_ATTRIBUTION_KEYS
 
@@ -25,9 +25,26 @@ EVENTS = "custody_event_ordinals"
 ORDINAL = "custody_append_ordinal"
 COMPLETE = "custody_invocations_complete"
 LEGACY_GAP = "legacy_gap"
+QUEUED_WITHOUT_RUN_ID = "queued_without_run_id"  # an entered start returned before giving the host a run address
 # A newly selected review Continue's START is recorded ``unsent``; START_HANDOFF, written right before its first
 # transport call, moves it to ``entered`` and never back. No ``handoff`` (any other start, an older row) is unknown.
 HANDOFF_UNSENT, HANDOFF_ENTERED = "unsent", "entered"
+# A START that creates only through its engine's start claim records ``MODE``; the claim it saved before that create
+# (ENGINE_CLAIM, first one only, while pending) is ``CLAIM`` (``delegate_engine_claims``).
+MODE, CLAIM = "settles_by_claim", "engine_claim"
+CLAIM_SENDER = "engine_claim_sender"
+CLAIM_RETURNED = "engine_claim_send_returned"
+RECEIPT = "engine_claim_receipt"
+CLAIM_FAILURE = "engine_claim_failure"  # preceding admission or transport failure, not the engine's settlement
+# An after-end answer whose ``request`` is only the credit gate, or its verified absence, of an unbound start
+# (``_pending_review_wire``).
+PENDING_PROJECTION = "pending_request_projection"
+
+
+def start_is_unsent(record: Mapping[str, Any]) -> bool:
+    """Handoff proof on an already-read START; callers establish its identity."""
+    return ((record.get("state"), record.get("handoff")) == ("pending", HANDOFF_UNSENT)
+            and record.get(CLAIM) is None and not record.get("run_id"))
 
 
 def operation_key(operation_id: str, slot_id: str) -> str:
@@ -51,17 +68,26 @@ def bound_runs(txn, invocation_id: str) -> dict:
 
 def advance(record: dict, event: dict, ordinal: int) -> dict:
     """Invocation transition; the independent ``rows=`` oracle below defines its meaning."""
-    from ouroboros.delegate_custody import START_REQUESTED, STARTED, START_FAILED, START_UNSENT, START_RISK_ACCEPTED
+    from ouroboros.delegate_custody import (ENGINE_CLAIM, ENGINE_CLAIM_OBSERVED, ENGINE_CLAIM_RETURNED, START_REQUESTED, STARTED,
+                                            START_FAILED, START_UNSENT, START_RISK_ACCEPTED)
 
     record = dict(record or {"state": "pending", "run_id": ""})
     kind = event.get("type")
     record = _handoff(record, event)
     if kind == START_REQUESTED and not record.get("request"):
         record.update(request=dict(event), request_ordinal=ordinal)
+        if event.get(MODE) is True:
+            record[CLAIM] = None  # explicit: a newly admitted claim-mode request has not saved a claim
     elif kind == START_RISK_ACCEPTED and record.get("request") and record["state"] == "pending":
         decisions = dict(record.get("resume_decisions") or {})
         decisions[event["resuming_task_id"]] = event["decision"]
         record["resume_decisions"] = decisions
+    elif kind == ENGINE_CLAIM and record["state"] == "pending" and CLAIM in record and record[CLAIM] is None:
+        record.update(claim_facts(event))
+        if CLAIM_SENDER in event:
+            record[CLAIM_SENDER] = copy.deepcopy(event[CLAIM_SENDER])
+    elif kind in (ENGINE_CLAIM_OBSERVED, ENGINE_CLAIM_RETURNED) and record["state"] == "pending" and CLAIM in record:
+        record.update(claim_facts(event))
     elif kind == STARTED:
         record.update(state="started", run_id=str(event.get("run_id") or ""), started_ordinal=ordinal)
         if event.get("accepted_start_state") and not record.get("accepted_start_state"):  # the first binding read's
@@ -70,6 +96,8 @@ def advance(record: dict, event: dict, ordinal: int) -> dict:
         if not (kind == START_FAILED and event.get("pre_admission_rejected") is True
                 and (record["state"] != "pending" or not record.get("request") or record.get("resume_decisions"))):
             record["state"] = "failed_definite"
+            if RECEIPT in event:
+                record.update(claim_facts(event))
     return record
 
 
@@ -78,7 +106,8 @@ def _handoff(record: dict, event: dict) -> dict:
     from ouroboros.delegate_custody import START_HANDOFF, START_REQUESTED
 
     if event.get("type") == START_HANDOFF:
-        return {**record, "handoff": HANDOFF_ENTERED}
+        return {**record, "handoff": HANDOFF_ENTERED,
+                **({CLAIM_SENDER: event[CLAIM_SENDER]} if CLAIM_SENDER in event and not record.get(CLAIM_SENDER) else {})}
     if (event.get("type") == START_REQUESTED and not record.get("request") and "handoff" not in record
             and event.get("handoff") == HANDOFF_UNSENT):
         return {**record, "handoff": HANDOFF_UNSENT}
@@ -121,6 +150,10 @@ def decision_facts(record):
     return {"resume_decisions": copy.deepcopy(record["resume_decisions"])} if record.get("resume_decisions") else {}
 
 
+def claim_facts(record):
+    return {key: copy.deepcopy(record[key]) for key in (CLAIM, CLAIM_RETURNED, RECEIPT, CLAIM_FAILURE) if key in record}
+
+
 def handoff_facts(record):
     return {"handoff": record["handoff"]} if record.get("handoff") in (HANDOFF_UNSENT, HANDOFF_ENTERED) else {}
 
@@ -132,14 +165,16 @@ def bound_facts(record):
 
 
 def reduce_event(txn, event: dict, ordinal: int) -> Optional[dict]:
-    from ouroboros.delegate_custody import START_REQUESTED, STARTED, START_FAILED, START_UNSENT, START_RISK_ACCEPTED, START_HANDOFF
+    from ouroboros.delegate_custody import (ENGINE_CLAIM, ENGINE_CLAIM_OBSERVED, ENGINE_CLAIM_RETURNED, START_REQUESTED, STARTED,
+                                            START_FAILED, START_UNSENT, START_RISK_ACCEPTED, START_HANDOFF)
 
     iid, kind = str(event.get("invocation_id") or ""), event.get("type")
     if kind == START_REQUESTED:
         key = operation_key(str(event.get("operation_id") or ""), str(event.get("slot_id") or ""))
         if txn.get_row(OPERATIONS, key) is None:
             txn.put_row(OPERATIONS, key, {"invocation_id": iid, "request_ordinal": ordinal})
-    if not iid or kind not in (START_REQUESTED, STARTED, START_FAILED, START_UNSENT, START_RISK_ACCEPTED, START_HANDOFF):
+    if not iid or kind not in (START_REQUESTED, STARTED, START_FAILED, START_UNSENT, START_RISK_ACCEPTED, START_HANDOFF,
+                               ENGINE_CLAIM, ENGINE_CLAIM_OBSERVED, ENGINE_CLAIM_RETURNED):
         return None
     record = txn.get_row(INVOCATIONS, iid)
     if record is None:
@@ -183,37 +218,160 @@ def snapshot(root, invocation_ids):
         return result
 
 
-def _answer(root, record: Optional[dict], request_facts) -> Optional[dict]:
+def _answer(root, record: Optional[dict], request_facts, *, wait=None, invocation_id="") -> Optional[dict]:
     if record is None:
         return None
     if record["state"] == LEGACY_GAP:
         return {"state": LEGACY_GAP, "run_id": "", "reason": record["reason"]}
     if not record.get("request"):
         return None  # A complete modern fold without REQUESTED has no invocation.
-    return {**request_facts(root, record["request"]), **decision_facts(record), **handoff_facts(record),
+    start = record["request"]
+    if wait is None:
+        facts = request_facts(root, start)
+    else:
+        from ouroboros.delegate_engine_claims import closed_result
+
+        # After the end a bound reviewer answers with its verified wire facts and an unbound start with its original
+        # envelope; a body that cannot be read now stays owed (``_owed_body``) unless a claim already closed.
+        wire, projected = ..., False
+        if (record["state"] == "started" and record["run_id"]
+                and invocation_id and start.get("invocation_id") == invocation_id):
+            wire = _bound_review_wire(root, start, record["run_id"], wait)
+        elif record["state"] == "pending" and not (start.get(MODE) is True and closed_result(record)):
+            wire, projected = _pending_review_wire(root, start, wait, unsent=start_is_unsent(record))
+        facts = {**_request_facts(root, start, wire=wire), **({PENDING_PROJECTION: True} if projected else {})}
+    return {**facts, **decision_facts(record), **claim_facts(record), **handoff_facts(record),
             "state": record["state"], "run_id": record["run_id"], **bound_facts(record)}
 
 
-def read(root, invocation_id: str, request_facts) -> Optional[dict]:
+def read(root, invocation_id: str, request_facts, *, wait=None, txn=None) -> Optional[dict]:
+    """Read one START, optionally in the caller's transaction on this same store."""
+    if txn is not None:
+        return _answer(root, _read(txn, invocation_id), request_facts, wait=wait, invocation_id=invocation_id)
     from ouroboros import store
 
     with store.open_store(root, write=False) as txn:
         record = _read(txn, invocation_id)
-    return _answer(root, record, request_facts)
+    return _answer(root, record, request_facts, wait=wait, invocation_id=invocation_id)
 
 
-def operation_record(root, operation_id: str, slot_id: str) -> Optional[dict]:
-    """The first matching REQUESTED in chain order, addressed by (operation, slot)."""
+def operation_record(root, operation_id: str, slot_id: str, *, run_id: str = "", wait=None) -> Optional[dict]:
+    """The first matching REQUESTED in chain order, addressed by (operation, slot). With ``run_id``, an index that
+    has no answer (absent row, or a store older than the index) yields the start that run was bound by instead;
+    whose start that is, the caller proves (``review_operation.stopped_review_start``)."""
     from ouroboros import store
 
     with store.open_store(root, write=False) as txn:
-        if not txn.meta(COMPLETE):
+        complete = txn.meta(COMPLETE)
+        first = txn.get_row(OPERATIONS, operation_key(str(operation_id), str(slot_id))) if complete else None
+        iid = str((first or {}).get("invocation_id") or "") or (
+            str((txn.custody_row(str(run_id)) or {}).get("invocation_id") or "") if run_id else "")
+        if not complete and not iid:
             return {"state": LEGACY_GAP, "run_id": "", "reason": "request_order_not_backfilled"}
-        first = txn.get_row(OPERATIONS, operation_key(str(operation_id), str(slot_id)))
-        iid = str((first or {}).get("invocation_id") or "")
         record = _read(txn, iid) if iid else None
-    answer = _answer(root, record, _request_facts)
+    answer = _answer(root, record, _request_facts, wait=wait, invocation_id=iid)
     return {**answer, "invocation_id": iid} if answer is not None else None
+
+
+def read_review_invocation(root, operation_id, slot_id, token, wait, *, strict=False):
+    """An after-end wait permits a verified bound-run projection, and keeps an unreadable START owed; ``strict`` keeps
+    it owed without a wait too (its whole envelope), never ``request: None`` for a source that is busy now."""
+    if not token:
+        return operation_record(root, operation_id, slot_id, wait=wait)
+    if wait is not None:
+        record = read(root, token, _request_facts, wait=wait)
+    else:
+        record = read(root, token, _owed_facts) if strict else invocation_record(root, token)
+    return {**record, "invocation_id": token} if record is not None else None
+
+
+def invocation_state(drive_root, invocation_id):
+    """``invocation_record``'s answer without the START body: identity, state, run, handoff, decisions and claim facts.
+    A plan reads this; whoever then acts on a start reads its whole record (``invocation_record``) under its own lock."""
+    return read(drive_root, invocation_id, _start_identity) if invocation_id else None
+
+
+def _start_identity(_root, start):
+    return {key: str(start.get(key) or "") for key in ("task_id", "root_task_id", "surface", "slot_id", "operation_id")}
+
+
+def _owed_facts(root, start):
+    return _request_facts(root, start, wire=_owed_body(root, start))
+
+
+def _owed_body(root, start):
+    """After the end a START body that cannot be read now stays owed: typed unavailability, an ordinary I/O failure,
+    or typed contention as a busy ``EvidenceUnavailable`` (each an ``OSError``, which every collector defers), never
+    an unrecorded request. Only an absent or corrupt body answers None."""
+    from ouroboros.delegate_pending import request_body
+    from ouroboros.evidence_packs import EvidenceUnavailable
+
+    try:
+        return request_body(root, start, raise_unavailable=True, raise_retryable=True)
+    except OSError:
+        raise
+    except Exception as exc:  # only typed contention leaves ``request_body`` here
+        raise EvidenceUnavailable("evidence_unavailable: the start body's source is busy", reason="busy") from exc
+
+
+def _source(start):
+    """The exact referenced START source a wait may bind a verified fact to; None for an inline or undigested body."""
+    ref, inline = start.get("request_ref"), start.get("request")
+    if (isinstance(inline, dict) and inline or not isinstance(ref, dict)
+            or not isinstance(ref.get("sha256"), str) or len(ref["sha256"]) != 64):
+        return None
+    identity = {key: start.get(key) for key in ("invocation_id", "task_id", "root_task_id", "surface", "slot_id", "operation_id")}
+    identity.update(source_sha256=ref["sha256"], source_kind=ref.get("kind"), source_size=ref.get("size"),
+                    source_encoding=ref.get("encoding"))
+    return identity
+
+
+def _pending_review_wire(root, start, wait, *, unsent):
+    """An unbound start's whole envelope, ``(body, False)``. Of a referenced credit start a pass read whole, the wait
+    keeps only that this exact source asked for credit (``wait["credit_start"]``, no body): a later pass of the same
+    wait answers the credit gate alone, ``({"creditApproval": None}, True)``. Of a claim-mode start without credit
+    (a subscription reviewer) it keeps that verified absence (``"credit": False``), answered as ``({}, True)``: its
+    claim observation needs no other field. A START still ``unsent`` now (``start_is_unsent``, the current record,
+    never its frozen request row) keeps its whole body for its own reader. Its claim and receipt are read fresh beside
+    it. A legacy lookup reads the envelope only once its engine answers
+    (``review_state_custody.lookup_recorded_continuation_start``); a claim binds only from the store's own START
+    (``delegate_engine_claims.settle_saved``)."""
+    source = _source(start)
+    kept = wait.get("credit_start") or {}
+    if source is not None and kept.get("source") == source:
+        return ({"creditApproval": None} if kept.get("credit", True) else {}), True
+    body = _owed_body(root, start)
+    if source is not None and isinstance(body, dict) and "creditApproval" in body:
+        wait["credit_start"] = {"source": source}
+    elif source is not None and isinstance(body, dict) and body and start.get(MODE) is True and not unsent:
+        wait["credit_start"] = {"source": source, "credit": False}
+    return body, False
+
+
+def _bound_review_wire(root, start, run_id, wait):
+    """Keep the verified schema, route and credit fields of a started reviewer, never its submission body. A body that
+    cannot be read now stays owed (``_owed_body``): an answer is never read without the schema it was asked for."""
+    from ouroboros.delegate_custody_current import run
+    from ouroboros.delegate_engine_claims import opted_in
+
+    identity = _source(start)
+    if identity is None:
+        return _owed_body(root, start)
+    entry = run(root, run_id)
+    if (entry is None or (entry.run_id, entry.task_id, entry.invocation_id) != (run_id, start["task_id"], start["invocation_id"])
+            or (opted_in(start) and not entry.daemon_store_id)):
+        return _owed_body(root, start)  # insufficient local binding: the whole body
+    identity.update(run_id=run_id, daemon_store_id=entry.daemon_store_id)
+    saved = wait.get("wire") or {}
+    if saved.get("source") == identity:
+        return saved["body"]
+    body = _owed_body(root, start)
+    if body:
+        wire = {"outputSchema": body.get("outputSchema", {}), **{key: body[key] for key in
+                ("harnesses", "creditApproval") if key in body}}
+        wait["wire"] = {"source": identity, "body": wire}
+        return wire
+    return body  # unverified input is not cached as a known omission
 
 
 def invocation_record(drive_root: Any, invocation_id: str, *,
@@ -240,7 +398,7 @@ def invocation_record(drive_root: Any, invocation_id: str, *,
     insufficient stored evidence returns ``legacy_gap``, never an absent run.
     """
     from ouroboros.delegate_custody import START_REQUESTED, STARTED, START_FAILED, START_UNSENT, START_RISK_ACCEPTED, _unique_rows
-    from ouroboros.delegate_custody import START_HANDOFF
+    from ouroboros.delegate_custody import ENGINE_CLAIM, ENGINE_CLAIM_OBSERVED, ENGINE_CLAIM_RETURNED, START_HANDOFF
 
     target = str(invocation_id or "").strip()
     if not target:
@@ -259,30 +417,41 @@ def invocation_record(drive_root: Any, invocation_id: str, *,
             handoff = HANDOFF_ENTERED
         elif kind == START_REQUESTED and found is None:
             found = _request_facts(drive_root, row)
+            if row.get(MODE) is True:
+                found[CLAIM] = None
             handoff = handoff or (HANDOFF_UNSENT if row.get("handoff") == HANDOFF_UNSENT else "")
         elif kind == START_RISK_ACCEPTED and found is not None and state == "pending":
             found.setdefault("resume_decisions", {})[row["resuming_task_id"]] = row["decision"]
+        elif kind == ENGINE_CLAIM and found is not None and state == "pending" and found.get(CLAIM, ...) is None:
+            found.update(claim_facts(row))
+        elif kind in (ENGINE_CLAIM_OBSERVED, ENGINE_CLAIM_RETURNED) and found is not None and state == "pending":
+            found.update(claim_facts(row))
         elif kind == STARTED:
             state, run_id, bound = "started", str(row.get("run_id") or ""), bound or bound_facts(row)
         elif kind in (START_UNSENT, START_FAILED) and row.get("definite") is True and state != "started":
             if not (kind == START_FAILED and row.get("pre_admission_rejected") is True
                     and (state != "pending" or found is None or found.get("resume_decisions"))):
                 state = "failed_definite"
+                if found is not None and RECEIPT in row:
+                    found.update(claim_facts(row))
     if found is None:
         return None
     return {**found, **({"handoff": handoff} if handoff else {}), "state": state, "run_id": run_id, **bound}
 
 
-def _request_facts(drive_root: Any, row: Dict[str, Any]) -> Dict[str, Any]:
+def _request_facts(drive_root: Any, row: Dict[str, Any], *, wire=...) -> Dict[str, Any]:
     """The attempt facts of ONE START_REQUESTED row, the shape ``invocation_record`` returns."""
-    from ouroboros.delegate_pending import request_body, store_facts
+    from ouroboros.delegate_pending import replay_input_evidence, request_body, store_facts
 
+    if wire is ...:
+        wire = request_body(drive_root, row)
     return {
         "task_id": str(row.get("task_id") or ""),
         "surface": str(row.get("surface") or ""),
         "slot_id": str(row.get("slot_id") or ""),
         "operation_id": str(row.get("operation_id") or ""),
-        "request": request_body(drive_root, row),
+        "request": wire,
+        **replay_input_evidence(row),
         "route": str(row.get("route") or ""),
         "project_id": str(row.get("project_id") or ""),
         **({"project_resolution": row["project_resolution"]} if "project_resolution" in row else {}),
@@ -313,8 +482,12 @@ def _request_facts(drive_root: Any, row: Dict[str, Any]) -> Dict[str, Any]:
         **{key: str(row.get(key) or "") for key in ("continuation_of", "capture_id", "snapshot_task_id")},
         **{key: copy.deepcopy(row[key]) for key in ("execution_mode", "effective_access", "thread_id", "authority_ceiling", "promotion",
                                                   "input_files", "named_notes",  # the selected inputs' source map, notes sent
+                                                  "service_gap",  # the code of its failed preparation
+                                                  "persistent", "persistent_replacement",  # the original reasoning choice
+                                                  "review_prepaid_owner",  # first review START before its paid stamp
                                                   "start_owner_evidence",  # my human's rows its host blocks printed
-                                                  "review_subject_restore") if key in row},  # a released review checkout
+                                                  "review_subject_restore",  # a released review checkout
+                                                  MODE) if key in row},  # it creates only through a start claim
         # A copy: the source rows may be the shared, read-only custody memo.
         "resource_ref": copy.deepcopy(row.get("resource_ref")) if isinstance(row.get("resource_ref"), dict) else {},
         # The engine the attempt was bound to before its POST: a retry re-posts there, never elsewhere.
@@ -332,7 +505,7 @@ def _request_facts(drive_root: Any, row: Dict[str, Any]) -> Dict[str, Any]:
         # retry re-POSTs, so the replayed STARTED row keeps the same basis.
         "max_seconds": int(row.get("max_seconds") or 0) if str(row.get("max_seconds") or "").lstrip("-").isdigit() else 0,
         "requested_at": str(row.get("ts") or ""),  # preserve an unbound start's original window
-        # An explicit review continuation's start records the instant its window closes (``review_continuation``).
+        # The instant a review START's window closes: an explicit continuation's, or a remote first start's slot end.
         **({"generation_end_at": str(row["generation_end_at"])} if row.get("generation_end_at") else {}),
         "max_seconds_basis": str(row.get("max_seconds_basis") or ""),
         "work_order_source_request": (

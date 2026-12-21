@@ -1,4 +1,4 @@
-"""Static eligibility rules for workspace patches (SSOT).
+"""Eligibility rules for workspace patches (SSOT).
 
 These are the static rules for workspace patches: env/cache directories, junk
 artifacts, incidental lockfiles and credential-shaped names. The capture supplies
@@ -11,8 +11,11 @@ comparison that lets a saved 7.11 manifest match a fresh capture of the same cop
 
 from __future__ import annotations
 
+import os
 import pathlib
 import re
+import stat
+from contextlib import ExitStack
 from typing import Any, Callable, Iterable, List
 
 # Version 3: generated output directories are no longer excluded by NAME. The
@@ -263,6 +266,7 @@ __all__ = [
     "_incidental_lockfile_excludes",
     "_lockfile_manifest_for",
     "legacy_manifest_mismatch",
+    "recovery_overlaps",
     "_patch_exclude_reason",
     "_sensitive_untracked_reason",
 ]
@@ -277,8 +281,140 @@ def declared_capture_paths(manifest: dict) -> list[str]:
     text_paths = set(manifest.get("tracked_changed") or ()) | set(manifest.get("untracked_included") or ())
     text_paths.difference_update(row["path"] for row in manifest.get("tracked_excluded") or ()
                                  if isinstance(row, dict) and row.get("path"))
+    text_paths.difference_update(row["path"] for row in unapplied_file_rows(manifest))
     return sorted(text_paths | {row["path"] for row in manifest.get("file_output_changes") or ()
                                 if isinstance(row, dict) and row.get("path")})
+
+
+def unapplied_file_rows(manifest):
+    """Capture exclusions with an independent recovery record (including a deleted postimage)."""
+    return (row for key in ("untracked_excluded", "tracked_excluded") for row in manifest.get(key) or ()
+            if isinstance(row, dict) and "unapplied_postimage" in row)
+
+
+def _recovery_slot(top, path, listings):
+    """Return the held parent identity and the possible entry names for this spelling."""
+    from ouroboros.confined_files import IS_WINDOWS, native_name
+
+    parts = path.split("/")
+    if not all(map(native_name, parts)):
+        raise ValueError(f"invalid target path: {path!r}")
+    with ExitStack() as held:
+        parent = top
+        for part in parts[:-1]:
+            try:
+                parent = held.enter_context(parent.child(part))
+            except FileNotFoundError:
+                return None
+            except NotADirectoryError:
+                # A no-follow directory open can return ENOTDIR for a link too.
+                if not IS_WINDOWS and stat.S_ISREG(
+                    os.stat(part, dir_fd=parent.handle, follow_symlinks=False).st_mode
+                ):
+                    return None
+                raise
+
+        revision = parent.revision()
+        parent_id = revision[:2]
+        if not parent_id[1]:
+            raise OSError("target directory has no observable identity")
+        if parent_id not in listings:
+            listings[parent_id] = revision, {name for name, _ in parent.entries(include_links=True)}, {}
+        previous, names, by_identity = listings[parent_id]
+        if revision != previous:
+            raise OSError("target directory changed during the recovery-path check")
+        name = parts[-1]
+        slots = {name}
+        if name not in names:
+            try:
+                found = parent.identity(name)
+            except FileNotFoundError:
+                pass  # Keep the literal slot under the actual parent, even if absent.
+            else:
+                if not any(found[1:]):
+                    raise OSError(f"target entry has no observable identity: {name!r}")
+                if not by_identity:
+                    for entry in names:
+                        by_identity.setdefault(parent.identity(entry), set()).add(entry)
+                slots = by_identity.get(found)
+                if not slots:
+                    raise ValueError(f"cannot identify a target directory entry for {name!r}")
+        if parent.revision() != revision:
+            raise OSError("target directory changed during the recovery-path check")
+        return parent_id, slots
+
+
+def recovery_overlaps(
+    root: pathlib.Path, recovery_paths: Iterable[str], candidate_paths: Iterable[str],
+) -> set[str]:
+    """Return candidate spellings of recovery paths or their current target aliases.
+
+    Compare literal POSIX names first. Alternate spellings require evidence from
+    the target filesystem. Refuse an ambiguous match only when it can overlap.
+    Never descend through a link or guess on I/O failure.
+    """
+    recovery = set(recovery_paths)
+    if not recovery:
+        return set()
+    candidates = set(candidate_paths)
+    overlaps = recovery & candidates
+    remaining = candidates - overlaps
+    if not remaining:
+        return overlaps
+
+    from ouroboros import work_domain
+    from ouroboros.confined_files import IS_WINDOWS, confined_directory
+
+    if IS_WINDOWS:
+        # Literal backslashes have no native Windows entry. Never reinterpret them as separators.
+        recovery = {path for path in recovery if "\\" not in path}
+        if not recovery:
+            return overlaps
+    spelling = work_domain.work_spelling(root)
+    anchor, prefix = work_domain._anchor(spelling) if spelling else (root, ())
+    listings = {}
+    reserved: dict[tuple, tuple[set[str], set[str]]] = {}
+    with confined_directory(anchor, prefix) as top:
+        for path in recovery:
+            if slot := _recovery_slot(top, path, listings):
+                parent_id, names = slot
+                definite, ambiguous = reserved.setdefault(parent_id, (set(), set()))
+                (definite if len(names) == 1 else ambiguous).update(names)
+        for path in remaining if reserved else ():
+            if (slot := _recovery_slot(top, path, listings)) is None:
+                continue
+            parent_id, names = slot
+            if parent_id not in reserved:
+                continue
+            definite, ambiguous = reserved[parent_id]
+            if len(names) == 1 and not names.isdisjoint(definite):
+                overlaps.add(path)
+            elif not names.isdisjoint(definite) or not names.isdisjoint(ambiguous):
+                raise ValueError(f"cannot identify one target directory entry for {path!r}")
+    return overlaps
+
+
+def recovery_path_apply_refusal(root: pathlib.Path, manifest: dict, apply_paths: set[str]) -> str:
+    """A saved capture can name one target in both the patch and recovery rows."""
+    try:
+        paths = (row["path"] for row in unapplied_file_rows(manifest))
+        overlap = min(recovery_overlaps(root, paths, apply_paths), default=None)
+    except (OSError, ValueError) as exc:
+        refusal = f"INTEGRATE_RECOVERY_PATH_UNVERIFIABLE: cannot check recovery-only targets ({str(exc)[:300]})."
+    else:
+        if overlap is None:
+            return ""
+        refusal = f"INTEGRATE_RECOVERY_PATH_OVERLAP: {overlap!r} names a recovery-only entry in the target."
+    return (
+        f"⚠️ {refusal} This call changed no target files and recorded no disposition. "
+        "Inspect workspace.patch and workspace_patch.json to carry over independent changes, "
+        "or explicitly reject this capture."
+    )
+
+
+def saved_file_paths(manifest):
+    """Both file routes can hold recovery records even when the Git diff failed."""
+    return [row["path"] for row in [*(manifest.get("file_output_changes") or ()), *unapplied_file_rows(manifest)]]
 
 
 def format_patch_exclusions(manifest: Any, carried=None, outcome: str = "retained", unstaged=()) -> str:
@@ -290,11 +426,17 @@ def format_patch_exclusions(manifest: Any, carried=None, outcome: str = "retaine
     manifest = manifest or {}
     verified = manifest.get("file_results_carried", ()) if carried is None else carried
     held = {str(row["path"] if isinstance(row, dict) else row) for row in verified}
-    reasons, excluded, evidence = {}, [], 0
+    reasons, excluded, unapplied, evidence = {}, [], [], 0
     for key in ("sensitive_blocked", "untracked_excluded", "tracked_excluded"):
         for item in manifest.get(key) or ():
             path, reason = (item.get("path"), item.get("reason")) if isinstance(item, dict) else (item, "")
-            if path and reason == NAMED_EVIDENCE_EXCLUSION:
+            if isinstance(item, dict) and "unapplied_postimage" in item:
+                side = item["unapplied_postimage"]
+                where = ("deleted in the copy" if side is None else "see its record in workspace_patch.json")
+                if isinstance(side, dict) and side.get("name"):
+                    where = f"recovery artifact {side['name']} beside workspace_patch.json"
+                unapplied.append(f"{path!r} ({reason}; {where})")
+            elif path and reason == NAMED_EVIDENCE_EXCLUSION:
                 evidence += 1
             elif path:
                 name = f"{path} ({reason})" if reason else path
@@ -311,6 +453,8 @@ def format_patch_exclusions(manifest: Any, carried=None, outcome: str = "retaine
     if excluded:
         lines.append(f"⚠️ {len(excluded)} file(s) EXCLUDED from this patch by capture policy: {listed(excluded)}. "
                      "If one is a deliverable, recover it from the child workspace or reproduce it.")
+    if unapplied:
+        lines.append(f"{len(unapplied)} path(s) left out of apply: {listed(unapplied)}.")
     if held:
         action = {"retained": "retained; this call applied and staged none",
                   "applied": "delivered and staged except where marked",

@@ -368,11 +368,17 @@ def test_route_owner_message_stamps_channel_for_non_web_ingress(monkeypatch):
         def start(self):
             self.target(*self.args, **self.kwargs)
 
+    from ouroboros import server_owner_routing as routing
+
+    def unexpected_decision(*_args, **_kwargs):
+        raise AssertionError("An empty project and root census must keep this an ordinary turn")
+
     monkeypatch.setattr(server.threading, "Thread", ImmediateThread)
-    monkeypatch.setattr(server, "_reserved_project_for_chat", lambda ctx, chat_id: {})
-    monkeypatch.setattr(server, "_addressable_root_tasks", lambda ctx, _pid: [])
-    monkeypatch.setattr("ouroboros.projects_registry.list_projects", lambda _root: [])
-    monkeypatch.setattr(server, "_decision_turn_metadata", lambda ctx, chat_id, cmid, md: md)
+    monkeypatch.setattr(routing, "_reserved_project_for_chat", lambda _ctx, _chat: {})
+    monkeypatch.setattr(routing, "addressable_roots", lambda _ctx: routing.RootSnapshot())
+    monkeypatch.setattr(routing, "_root_results_exist", lambda _ctx: False)
+    monkeypatch.setattr("ouroboros.projects_registry.list_projects", lambda _root, *, dialogue_facts=True: [])
+    monkeypatch.setattr(routing, "_decision_turn_metadata", unexpected_decision)
 
     def make_ctx():
         return SimpleNamespace(

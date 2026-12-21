@@ -116,7 +116,8 @@ def test_tool_argument_log_redacts_nested_keys_before_projection(tmp_path):
     sanitized = sanitize_tool_args_for_log('start_service', args)
     assert secret not in json.dumps(sanitized)
     assert sanitized['env']['PORT'] == '8080' and sanitized['env']['DEBUG'] == '1'
-    assert sanitized['env_from_settings'] == {'SESSION': 'CUSTOM_KEY'}
+    from ouroboros.redaction import UNVERIFIED_SETTING_REFERENCE  # the preview reads no Settings names
+    assert sanitized['env_from_settings'] == {'SESSION': UNVERIFIED_SETTING_REFERENCE}
     assert args['env']['DB_PASSWORD'] == secret
     received = []
 

@@ -180,10 +180,13 @@ def test_owner_settings_post_blocked_in_browser():
         req("POST", "http://127.0.0.1:8765/api/tasks", '{"OUROBOROS_POST_TASK_EVOLUTION":"true"}')) is False
 
 
-def test_remote_owner_actions_use_the_existing_browser_control_boundary(monkeypatch):
+def test_remote_owner_actions_use_the_existing_browser_control_boundary(monkeypatch, tmp_path):
     import json
 
     from ouroboros import browser_policy as policy
+    from ouroboros import config
+
+    monkeypatch.setattr(config, "SETTINGS_PATH", tmp_path / "settings.json")  # an allowed save reads no real file
 
     monkeypatch.setattr(policy, "browser_url_block_reason", lambda *args, **kwargs: "")
     monkeypatch.setattr(policy, "runtime_service_kind", lambda url, _ctx: "main" if ":9100" in url else "")
@@ -194,8 +197,8 @@ def test_remote_owner_actions_use_the_existing_browser_control_boundary(monkeypa
         return policy.browser_request_block_reason(request, _ctx(), restricted=False, runtime_mode=mode)
 
     for path in ("/api/engine-connections/orchard/install", "/api/engine-connections/orchard/test-session",
-                 "/api/engine-connections/orchard/disconnect", "/api/remote-sessions/run-fixture/permission",
-                 "/api/remote-sessions/run-fixture/release-copy"):
+                 "/api/engine-connections/orchard/disconnect", "/api/engine-connections/orchard/silent-period",
+                 "/api/remote-sessions/run-fixture/permission", "/api/remote-sessions/run-fixture/release-copy"):
         assert "BROWSER_OWNER_CONTROL_BLOCKED" in reason(path)
         assert not reason(path, method="GET")
         assert not reason(path, port=9101)
@@ -203,12 +206,16 @@ def test_remote_owner_actions_use_the_existing_browser_control_boundary(monkeypa
     assert not reason("/api/engine-connections/orchard/preflight")
     assert not reason("/api/engine-connections/orchard/check")
     assert not reason("/api/engine-connections/orchard/catalog", method="GET")
-    for key in ("OUROBOROS_ENGINE_CONNECTIONS", "OUROBOROS_ENGINE_TRUST", "OUROBOROS_ENGINE_SESSION_POLICIES",
+    for key in ("OUROBOROS_ENGINE_CONNECTIONS", "OUROBOROS_ENGINE_TRUST", "OUROBOROS_ENGINE_SILENT_PERIODS",
                 "OUROBOROS_SUBAGENT_COMPUTERS", "OUROBOROS_NEW_SESSIONS_COMPUTER"):
         assert "BROWSER_OWNER_CONTROL_BLOCKED" in reason("/api/settings", {key: ""})
-        assert "BROWSER_OWNER_CONTROL_BLOCKED" in reason("/api/settings", {"unset": [key]})
-    assert not reason("/api/settings", {"if_unchanged": {"OUROBOROS_ENGINE_SESSION_POLICIES": "test-token"}})
-    assert not reason("/api/settings", {"unset": ["TOTAL_BUDGET"]})
+        assert "BROWSER_OWNER_CONTROL_BLOCKED" in reason("/api/settings", {"unset": [key]})  # a Reset is a change
+    for unset in ("OUROBOROS_ENGINE_TRUST", ["OUROBOROS_ENGINE_TRUST", 1], {"OUROBOROS_ENGINE_TRUST": True}):
+        assert "BROWSER_OWNER_CONTROL_BLOCKED" in reason("/api/settings", {"unset": unset})  # unreadable: refused
+    for body in ({"TOTAL_BUDGET": 25}, {"unset": ["TOTAL_BUDGET"]},
+                 {"if_unchanged": {"OUROBOROS_ENGINE_SILENT_PERIODS": "test-token"}}):
+        assert policy._is_owner_settings_self_elevation_post(SimpleNamespace(
+            method="POST", url="http://127.0.0.1:9100/api/settings", post_data=json.dumps(body))) is False, body
     paths = (("/api/settings", {}), ("/api/decisions", {"decision_id": "model_wait:fixture"}))
     for path, data in paths:
         assert "BROWSER_OWNER_CONTROL_BLOCKED" in reason(path, {**data, "recipient_confirmation": {"fingerprint": "a" * 32}})

@@ -1,12 +1,14 @@
 // Task-authored messages are visible where they land and where they were sent
 // (owner 5=A / 7A): the receiving task's timeline names the sender by value,
-// the sender's timeline shows the written/refused outcome with the host's
+// the sender's timeline shows the written/refused/unconfirmed outcome with the host's
 // reason, and both file under the task family so the Logs task card groups them.
 // In Logs the other task's id is a fact of the opened row, never the line (owner
 // 27.11.2026: ids leave the collapsed line); the chat's live block keeps naming it.
+// A place's event says the place on both surfaces (#4601).
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
+import { applyPayload, flushMisses, setMissTransport, CODE_PREFIX } from '../modules/i18n.js';
 import { categorizeLogEvent, getLogTaskGroupId, isGroupedTaskEvent, summarizeChatLiveEvent, summarizeLogEvent } from '../modules/log_events.js';
 
 test('a task message landing in a task names its sender in that task timeline', () => {
@@ -40,6 +42,28 @@ test('a refused task-authored message carries the host reason and warns', () => 
     assert.equal(categorizeLogEvent(evt, view), 'tasks');
 });
 
+test('an unconfirmed task-authored message warns without claiming refusal', () => {
+    const evt = { type: 'task_message_routed', task_id: 'sender-9', target_task_id: 'receiver-1',
+        status: 'unconfirmed', reason: 'mailbox_write_unconfirmed' };
+    const view = summarizeLogEvent(evt);
+    assert.equal(view.headline, 'Delivery to another task not confirmed');
+    assert.equal(view.phase, 'warn');
+    assert.equal(view.body, '');
+    assert.deepEqual(view.meta, ['to task receiver-1', 'unconfirmed', 'mailbox_write_unconfirmed']);
+    assert.equal(getLogTaskGroupId(evt), 'sender-9');
+    assert.equal(categorizeLogEvent(evt, view), 'tasks');
+});
+
+test('a recipient read wins in Logs while the uncertain write remains in details', () => {
+    const event = { type: 'task_message_routed', task_id: 'sender-9', target_task_id: 'receiver-1',
+        status: 'read', mailbox_write_status: 'unconfirmed' };
+    const view = summarizeLogEvent(event);
+    assert.equal(view.phase, 'info');
+    assert.equal(view.headline, 'Message read by another task');
+    assert.equal(view.body, '');
+    assert.deepEqual(view.meta, ['to task receiver-1', 'read', 'mailbox_write_unconfirmed']);
+});
+
 
 test('a place\'s event in Logs names the task that sent it, never the unknown sentinel: a real sender is kept', () => {
     // A peer's answer to a letter as the supervisor logs it (gateway/peer_letters_api.py: place_event provenance, no
@@ -60,6 +84,34 @@ test('a place\'s event in Logs names the task that sent it, never the unknown se
     assert.deepEqual([summarizeLogEvent(peer).headline, summarizeLogEvent(peer).meta],
         ['Message from another task', ['from task sender-9', 'provenance peer_task']]);
     assert.equal(summarizeChatLiveEvent(peer).headline, 'Message from task sender-9');
+});
+
+test('the live block says a place\'s event came from a place and never reads the sentinel as a task', () => {
+    const reply = { type: 'task_message_injected', task_id: 'asking-task', source_task_id: 'unknown', provenance: 'place_event',
+        text_preview: 'A peer reply', ts: '2026-11-30T12:00:00Z' };
+    const arrival = { ...reply, source_task_id: 'arrival-task-17', text_preview: 'A place arrival' };
+    const unnamed = { ...reply, provenance: 'ancestor_task' };
+    const [peer, handed, other] = [reply, arrival, unnamed].map(summarizeChatLiveEvent);
+    assert.deepEqual([peer.headline, peer.visible, peer.body], ['Message received from a place', true, 'A peer reply']);
+    assert.equal(handed.headline, 'Message received from a place', 'the task that handed the arrival on is not its sender');
+    assert.equal(other.headline, 'Message from another task', 'one whole sentence, never «task unknown» or «task another task»');
+    assert.equal(summarizeChatLiveEvent({ ...unnamed, source_task_id: '' }).headline, 'Message from another task');
+    // Two deliveries at one instant stay two rows: the key is the raw sender, never the shared words.
+    assert.notEqual(peer.dedupeKey, handed.dedupeKey);
+    // A translated install shows the same sentences in its language, through the codes Logs reads.
+    setMissTransport(() => Promise.resolve(null));
+    applyPayload({ language: 'ru', english: false, revision: 1, entries: {
+        [CODE_PREFIX + 'logs.message.from_place']: { text: 'Сообщение из места' },
+        [CODE_PREFIX + 'logs.message.from_another_task']: { text: 'Сообщение от другой задачи' },
+        'Message from task {source}': { text: 'Сообщение от задачи {source}' } } });
+    try {
+        assert.deepEqual([reply, arrival, unnamed, { ...reply, source_task_id: 'sender-9', provenance: 'peer_task' }]
+            .map((evt) => summarizeChatLiveEvent(evt).headline),
+        ['Сообщение из места', 'Сообщение из места', 'Сообщение от другой задачи', 'Сообщение от задачи sender-9']);
+    } finally {
+        applyPayload({ language: '', english: true, revision: 0, entries: {} });
+        flushMisses();
+    }
 });
 
 test('a task message landing in a task is a visible row in the receiver\'s chat block, with its preview', () => {

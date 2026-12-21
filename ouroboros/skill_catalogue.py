@@ -32,33 +32,63 @@ class SkillDiscoveryFailure(list):
         self.error = error
 
 
+class _ContextSkillInventory(list):
+    """Installed metadata and the separately admitted instructions from the same observation."""
+
+    def __init__(self, skills: Any, instructions: List[Any], gaps: tuple[str, ...]) -> None:
+        super().__init__(skills)
+        self.gaps = gaps
+        self.instructions = instructions
+
+
+def select_context_skills(skills: Any, names: Any) -> List[Any]:
+    subset = [skill for skill in skills if skill.name in names]
+    if isinstance(skills, _ContextSkillInventory):
+        return _ContextSkillInventory(subset, [skill for skill in skills.instructions if skill.name in names], skills.gaps)
+    return subset
+
+
 def discover_context_skills(drive_root: Any) -> List[Any]:
     """One fail-soft discovery shared by a context build's always-in-context block and its catalog: the skills, or a
     ``SkillDiscoveryFailure`` (empty) carrying why discovery failed."""
+    from ouroboros.skill_install_record import read_skill_activation_projection
     from ouroboros.skill_loader import discover_skills
 
+    drive = pathlib.Path(drive_root)
+
+    def capture(_revision: tuple[int, ...]) -> _ContextSkillInventory:
+        skills = discover_skills(drive)
+        return _ContextSkillInventory(skills, _reviewed_instructions(skills, drive), getattr(skills, "gaps", ()))
+
     try:
-        return discover_skills(pathlib.Path(drive_root))
+        return read_skill_activation_projection(drive, capture)
     except Exception as exc:
         logging.getLogger(__name__).debug("Skill discovery for context failed", exc_info=True)
         return SkillDiscoveryFailure(exc)
 
 
-def _reviewed_instructions(skills: Any) -> List[Any]:
-    """Enabled instruction skills whose current bytes carry an executable review."""
+def _reviewed_instructions(skills: Any, drive_root: pathlib.Path | None = None) -> List[Any]:
+    """Enabled instructions with an executable review and a settled activation."""
+    from ouroboros.skill_install_record import activation_blocks_setup
+
+    if isinstance(skills, _ContextSkillInventory):
+        return skills.instructions
+    if drive_root is None:  # a bare list does not identify its installation
+        return []
     return [skill for skill in skills
             if skill.manifest.is_instruction() and skill.enabled and skill.manifest_file
-            and skill.review.gate_for(skill.content_hash)["executable_review"]]
+            and skill.review.gate_for(skill.content_hash)["executable_review"]
+            and not activation_blocks_setup(drive_root, skill.name)]
 
 
-def always_in_context_skills(skills: Any) -> List[Any]:
+def always_in_context_skills(skills: Any, drive_root: pathlib.Path | None = None) -> List[Any]:
     """Reviewed, enabled instruction skills whose manifests place their body in every context."""
-    return [skill for skill in _reviewed_instructions(skills) if skill.manifest.always_in_context]
+    return [skill for skill in _reviewed_instructions(skills, drive_root) if skill.manifest.always_in_context]
 
 
-def always_in_context_section(skills: Any) -> str:
+def always_in_context_section(skills: Any, drive_root: pathlib.Path | None = None) -> str:
     """The semi-stable context block: each opted-in skill's reviewed body, whole."""
-    chosen = always_in_context_skills(skills)
+    chosen = always_in_context_skills(skills, drive_root)
     if not chosen:
         return ""
     parts = ["## Always-in-context skills\n\n"
@@ -82,7 +112,6 @@ def session_skill_index(ctx: Any) -> str:
     and each row's path reads the whole manifest. An always-in-context skill's reviewed body follows whole.
     """
     from ouroboros.contracts.task_contract import task_input_sources
-    from ouroboros.skill_loader import discover_skills
     from ouroboros.tool_access_paths import canonical_data_root
 
     task = {"task_contract": getattr(ctx, "task_contract", {}),
@@ -96,8 +125,11 @@ def session_skill_index(ctx: Any) -> str:
 
     try:
         rows, always = [], []
-        found = discover_skills(canonical_data_root(ctx))  # a forked drive has none
-        for skill in _reviewed_instructions(found):
+        drive = canonical_data_root(ctx)  # a forked drive has none
+        found = discover_context_skills(drive)
+        if isinstance(found, SkillDiscoveryFailure):
+            raise found.error
+        for skill in _reviewed_instructions(found, drive):
             path = (skill.skill_dir / skill.manifest_file).resolve()
             rows.append(f"- {field(skill.name, 80)} — {field(skill.manifest.description, 260)}"
                         f" — Trigger: {field(skill.manifest.when_to_use, 260)} — read: {path}")
@@ -161,14 +193,17 @@ def session_skill_reference_dirs(ctx: Any) -> List[str]:
     """The folders ``session_skill_index`` names for ``ctx`` (each listed skill's directory, whose files a
     session may read), the same selection and order; [] where that index names none."""
     from ouroboros.contracts.task_contract import task_input_sources
-    from ouroboros.skill_loader import discover_skills
     from ouroboros.tool_access_paths import canonical_data_root
 
     task = {"task_contract": getattr(ctx, "task_contract", {}), "metadata": getattr(ctx, "task_metadata", {})}
     if task_input_sources(task) == "declared":
         return []
     try:
-        return [str(skill.skill_dir.resolve()) for skill in _reviewed_instructions(discover_skills(canonical_data_root(ctx)))]
+        drive = canonical_data_root(ctx)
+        found = discover_context_skills(drive)
+        if isinstance(found, SkillDiscoveryFailure):
+            raise found.error
+        return [str(skill.skill_dir.resolve()) for skill in _reviewed_instructions(found, drive)]
     except Exception:
         logging.getLogger(__name__).warning("Session skill reference folders unavailable", exc_info=True)
         return []
@@ -381,7 +416,8 @@ def _named(rows: list, name: str, drive_root: Any = None, unread: Any = ()) -> d
             "No readable skill folder holds this name; the folders in unreadable_sources could not be read.")}
     if not matches:
         return {"found": False, "name": name,
-                "message": "No installed skill has this exact name; list_skills() pages every name."}
+                "message": "No installed skill has this exact name; list_skills() pages installed skills "
+                           "and skill_search() searches connected sources."}
     out = {"found": True, "name": name, "skills": matches,
            **({"unreadable_sources": list(unread)} if unread else {})}  # the match is of the folders that were read
     if len(matches) > 1:

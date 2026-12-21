@@ -3,11 +3,13 @@
 ``session_prompt_cache_ttl_request`` is the one native TTL negotiation: it reads the
 task's captured setting and the engine catalog for the already chosen route, and adds
 ``promptCacheTtl`` to a fresh session request only where that route advertises the tier.
+``asked_and_sent_effort`` and ``asked_and_sent_effort_words`` carry an answered call's own
+``request_wire`` efforts to the next round's previous-call fact.
 """
 from __future__ import annotations
 
 import copy
-from typing import Any
+from typing import Any, Mapping
 
 
 def model_effort_usage(result: dict, request_facts: Any) -> dict:
@@ -219,3 +221,27 @@ def terminal_prompt_cache_ttl(observed_attempt: Any, start_facts: Any = None) ->
             "write_5m_tokens": None,
         }
     return None
+
+
+def asked_and_sent_effort(usage: Any) -> dict:
+    """The effort one answered call was asked at and sent at, read from that call's own ``request_wire``
+    (never an aggregate's, which may still hold an earlier call's), kept only when the two differ.
+
+    Asked is the attempt's first request (``original_requested_effort``), else ``requested_effort``;
+    sent is ``applied_effort``, which is ``provider_default`` when the field was not sent."""
+    wire = usage.get("request_wire") if isinstance(usage, Mapping) else None
+    if not isinstance(wire, Mapping):
+        return {}
+    asked, sent = wire.get("original_requested_effort") or wire.get("requested_effort"), wire.get("applied_effort")
+    if not (isinstance(asked, str) and isinstance(sent, str) and asked and sent) or asked == sent:
+        return {}
+    return {"asked_effort": asked, "sent_effort": sent}
+
+
+def asked_and_sent_effort_words(record: Mapping[str, Any]) -> str:
+    """The previous-call clause for a recorded pair (``asked_and_sent_effort``): the two values only, never
+    a cause, since a learned rule, a raised floor and a dialect repair all reach here; '' without a pair."""
+    asked, sent = record.get("asked_effort"), record.get("sent_effort")
+    if not asked or not sent:
+        return ""
+    return f"; effort asked {asked}, sent {'without the field' if sent == 'provider_default' else sent}"

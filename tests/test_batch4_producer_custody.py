@@ -54,7 +54,7 @@ def _docker(monkeypatch, *, code=0, backend="completed", no_start=False, timeout
     real_popen, real_run = subprocess.Popen, subprocess.run
     calls = []
     class Client:
-        pid = 987654321
+        args, pid = "docker exec", 987654321
         returncode = code
         killed = False
         def communicate(self, **_kwargs):
@@ -63,6 +63,8 @@ def _docker(monkeypatch, *, code=0, backend="completed", no_start=False, timeout
             return "command output", ""
         def kill(self):
             self.killed = True
+        def poll(self):
+            return None if timeout and not self.killed else self.returncode
         def wait(self, **_kwargs):
             return self.returncode
     def popen(argv, **kwargs):
@@ -116,18 +118,24 @@ def _fake_vcs_git(monkeypatch, run):
 
 @pytest.mark.parametrize("name,args", [
     ("vcs_restore", {"paths": [":(glob)*"]}),
+    ("vcs_restore", {"paths": ["dir/../:!ordinary.txt"]}),
     ("vcs_restore", {"paths": ["../outside"]}),
     ("vcs_restore", {"paths": [" "]}),
+    ("vcs_restore", {"paths": ["ordinary.txt", None]}),
+    ("vcs_restore", {"paths": "ordinary.txt"}),
+    ("vcs_restore", {"paths": None}),
+    ("vcs_restore", {"confirm": "false"}),
+    ("vcs_restore", {"confirm": 1}),
     ("vcs_revert", {"sha": " "}),
 ])
 def test_vcs_validation_family_never_dispatches_git(tmp_path, monkeypatch, name, args):
-    from ouroboros.tools import review_helpers
+    from ouroboros.tools import git_vcs_ops
     from ouroboros.task_results import load_task_result
 
     registry, queue, workers = _registry(tmp_path, monkeypatch)
     dispatched = []
-    monkeypatch.setattr(review_helpers, "list_changed_paths_from_git_status",
-                        lambda *_a, **_kw: dispatched.append("status") or ["ordinary.txt"])
+    monkeypatch.setattr(git_vcs_ops, "_restore_git",
+                        lambda *a, **_kw: dispatched.append(a) or b"")
     _fake_vcs_git(monkeypatch, lambda cmd: dispatched.append(cmd) or "")
     refused = registry.execute_result(name, {"root": "active_workspace", **args})
     assert refused.meta.get("operation_outcome") == "completed_no_effect", refused
@@ -148,7 +156,7 @@ def test_docker_timeout_with_unreadable_backend_keeps_launch_custody(tmp_path, m
     if service:
         args["name"] = "writer"
     result = registry.execute_result("start_service" if service else "run_command", args)
-    assert result.status in {"error", "timeout"}
+    assert result.status in ({"error", "timeout"} if service else {"timeout"})  # a command's own deadline, never a fake's gap
     assert not result.meta.get("operation_outcome")
     if not service:
         assert len(_owned(tmp_path)) == 1

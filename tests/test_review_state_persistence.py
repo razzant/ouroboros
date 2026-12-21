@@ -43,6 +43,10 @@ def _legacy_payload(state):
         if not hasattr(attempt, "author_disposition"):
             attempt.author_disposition = {}
     data = asdict(state)
+    # An unstamped attempt has no digest key on disk, as on older bodies.
+    for row in data["attempts"]:
+        if row["compacted_non_send_sha256"] == "":
+            del row["compacted_non_send_sha256"]
     # What the retired obligation layer stored is saved under its own keys, as stored.
     data.update(data.pop("retired_review_rows"))
     # Displaced stale markers are stored only when present: one scope keeps the legacy shape.
@@ -244,13 +248,14 @@ def test_only_explicit_unchanged_results_skip_a_save_and_keep_return_contract(tm
     assert writes == [_path(tmp_path)]  # arbitrary false/None still keeps the old save behavior
 
 
-@pytest.mark.parametrize("legacy", ["missing_field"])
+@pytest.mark.parametrize("legacy", ["missing_field", "missing_field_with_digest"])
 def test_false_changed_fact_still_persists_load_and_preparation_changes(tmp_path, monkeypatch, legacy):
     state = store.AdvisoryReviewState(attempts=[_attempt()])
     store.save_state(tmp_path, state)
     raw = json.loads(_path(tmp_path).read_text(encoding="utf-8"))
-    if legacy == "missing_field":
-        del raw["attempts"][0]["author_disposition"]
+    del raw["attempts"][0]["author_disposition"]
+    if legacy == "missing_field_with_digest":
+        raw["attempts"][0].update(paid=True, raw_stripped=True, compacted_non_send_sha256="a" * 64)
     _path(tmp_path).write_text(json.dumps(raw), encoding="utf-8")
     monkeypatch.setattr(store, "_utc_now", lambda: "2026-10-09T09:00:00+00:00")
     expected = _legacy_payload(store._load_state_unlocked(tmp_path, strict_attempt_authority=True))
@@ -259,6 +264,8 @@ def test_false_changed_fact_still_persists_load_and_preparation_changes(tmp_path
     store.update_state(tmp_path, lambda _: store.ReviewStateMutation(False, changed=False))
 
     assert _payload(tmp_path) == expected and writes == [_path(tmp_path)]
+    if legacy == "missing_field_with_digest":
+        assert _payload(tmp_path)["attempts"][0]["compacted_non_send_sha256"] == "a" * 64
     store.update_state(tmp_path, lambda _: store.ReviewStateMutation(False, changed=False))
     assert writes == [_path(tmp_path)]  # once normalized, the identical transaction skips
 
@@ -334,6 +341,27 @@ def test_marker_noop_keeps_first_editor_but_other_checkout_and_new_look_still_wr
     assert len(writes) == 3 and store.load_state(drive).last_stale_task_id == "new-look-editor"
 
 
+def test_a_changed_byte_name_still_marks_the_look_stale_and_an_ordinary_name_keeps_its_spelling(tmp_path, monkeypatch):
+    """Git's NUL-delimited status gives a POSIX byte name as a surrogate-escaped str. Its reason prose names it by its
+    exact JSON literal (``utils.path_for_prose``), so the strict UTF-8 save keeps the stale marker; an ordinary name,
+    Cyrillic included, keeps its own spelling."""
+    from ouroboros import review_ledger
+
+    repo, drive = tmp_path / "repo", tmp_path / "drive"
+    repo.mkdir()
+    look = {"subject": {"capture_started_at": "2026-10-09T08:00:00+00:00"}, "state": "settled",
+            "verdict": {"aggregate": "PASS"}}
+    monkeypatch.setattr(review_ledger, "latest_preflight_record", lambda *_a, **_kw: look)
+    monkeypatch.setattr(store, "_utc_now", lambda: "2026-10-09T10:00:00+00:00")
+    byte_name = b"caf\xff.txt".decode("utf-8", errors="surrogateescape")
+
+    store.invalidate_advisory_after_mutation(drive, mutation_root=repo, changed_paths=[byte_name, "отчёт.txt"],
+                                             source_tool="run_command", mutating_task_id="byte-name-editor")
+    state = store.load_state(drive)
+    assert state.last_stale_task_id == "byte-name-editor"
+    assert state.last_stale_reason.endswith(' paths="caf\\udcff.txt", отчёт.txt')
+
+
 @pytest.mark.parametrize("tool", ["review_change", "commit_reviewed"])
 def test_expiration_callers_skip_reads_but_persist_real_expiration(tmp_path, monkeypatch, tool):
     from ouroboros.tools.commit_gate import _check_overlapping_review_attempt
@@ -353,9 +381,19 @@ def test_expiration_callers_skip_reads_but_persist_real_expiration(tmp_path, mon
         return (pending_round_attempt(ctx, root=repo, retry_key="round") if tool == "review_change"
                 else _check_overlapping_review_attempt(ctx))
 
-    assert read() is not None and writes == []
+    before = _path(ctx.drive_root).read_bytes()
+    pending = read()
+    if tool == "review_change":
+        assert pending is not None  # the change reader exposes the open row directly
+    else:
+        # An empty commit preparation is an exact-retry peer, not an index hold.
+        assert pending is None and not ctx._review_resume_pending
+        assert ctx._review_open_peers == store.load_state(ctx.drive_root).attempts
+    assert writes == [] and _path(ctx.drive_root).read_bytes() == before
     monkeypatch.setattr(store, "_utc_now", lambda: "2026-10-09T10:00:00+00:00")
     assert read() is None and writes == [_path(ctx.drive_root)]
     expired = store.load_state(ctx.drive_root).attempts[0]
     assert expired.status == "failed" and expired.phase == "expired"
     assert read() is None and writes == [_path(ctx.drive_root)]
+    if tool == "commit_reviewed":
+        assert ctx._review_open_peers == []

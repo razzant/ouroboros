@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { builtinTestRequest, providerTestResultIsCurrent, reachesAnotherPair } from '../modules/settings_connections.js';
-import { providerTestNetworkErrorStatus, providerTestStatusText, providerTestTone } from '../modules/connection_server_check.js';
+import { providerTestNetworkErrorStatus, providerTestStatusText, providerTestTone, testVerdict } from '../modules/connection_server_check.js';
 import { PROVIDER_CARDS, providerSettingsCard } from '../modules/settings_provider_cards.js';
 
 // Setup retains the shared provider cards, each with its keys and forms.
@@ -30,6 +30,10 @@ test('provider test status uses only the controlled compact vocabulary', () => {
     assert.equal(providerTestStatusText({ ok: true, caution }), `Works. ${caution}`);
     assert.equal(providerTestStatusText({ ok: false, error: 'Invalid key', caution }), `Not ready — Invalid key. ${caution}`);
     assert.deepEqual([{ ok: true }, { ok: true, caution }, { ok: false, caution }, { ok: false }].map(providerTestTone), ['ok', 'warn', 'danger', 'danger']);
+    // The line names the model when the server says which one it asked (Kimi Code); the short verdict a key's head keeps does not.
+    assert.equal(providerTestStatusText({ ok: true, model: 'k3.1-pro' }), 'Works · model tested: k3.1-pro');
+    assert.equal(providerTestStatusText({ ok: false, error: 'No credits', model: '  ' }), 'Not ready — No credits', 'a blank model is no model');
+    assert.equal(testVerdict({ ok: true, model: 'k3.1-pro' }).text, 'Works');
 });
 
 test('provider test responses apply only to the exact draft generation', () => {
@@ -89,7 +93,7 @@ test('the built-in compatible row keeps its facts only while its draft reaches t
 test('every provider test button warns that a short, bounded and charged test runs', () => {
     const html = renderSettingsPage();
     const buttons = [...html.matchAll(/data-provider-test="[^"]+"[^>]*>/g)];
-    assert.equal(buttons.length, 9);
+    assert.equal(buttons.length, 10);
     for (const [button] of buttons) {
         assert.match(
             button,
@@ -102,7 +106,7 @@ test('each key row docks Test beside its other actions and reports in its own li
     const html = renderSettingsPage();
     const rows = [...html.matchAll(/<div class="harness-account-row connection-row"[\s\S]*?data-connection-cache hidden><\/div>/g)]
         .map(([row]) => row);
-    assert.equal(rows.length, 9, 'one built-in key row per provider card');
+    assert.equal(rows.length, 10, 'one built-in key row per provider card');
     for (const row of rows) {
         const actions = row.slice(row.indexOf('harness-account-actions'), row.indexOf('connection-fields'));
         for (const action of ['data-connection-test', 'data-connection-toggle', 'data-connection-remove']) {

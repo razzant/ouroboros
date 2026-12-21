@@ -24,8 +24,8 @@ REPO_ROOT = pathlib.Path(__file__).parent.parent
 WEB_DIR = REPO_ROOT / "web"
 
 
-def _package_data_web_globs() -> list[str]:
-    """Extract the ``web = [...]`` glob list from [tool.setuptools.package-data].
+def _package_data_web_globs(package: str = "web") -> list[str]:
+    """Extract the ``web = [...]`` (or another package's) glob list from [tool.setuptools.package-data].
 
     Parsed with a targeted regex because ``tomllib`` is unavailable on the
     Python 3.10 CI floor and ``tomli`` is not a declared dependency.
@@ -37,10 +37,10 @@ def _package_data_web_globs() -> list[str]:
         flags=re.MULTILINE | re.DOTALL,
     )
     assert section is not None, "pyproject.toml lacks [tool.setuptools.package-data]"
-    web_list = re.search(r"^web\s*=\s*\[(.*?)\]", section.group(1), flags=re.MULTILINE | re.DOTALL)
-    assert web_list is not None, "[tool.setuptools.package-data] lacks a 'web' entry"
+    web_list = re.search(rf"^{package}\s*=\s*\[(.*?)\]", section.group(1), flags=re.MULTILINE | re.DOTALL)
+    assert web_list is not None, f"[tool.setuptools.package-data] lacks a '{package}' entry"
     globs = re.findall(r'"([^"]+)"', web_list.group(1))
-    assert globs, "[tool.setuptools.package-data] web entry is empty"
+    assert globs, f"[tool.setuptools.package-data] {package} entry is empty"
     return globs
 
 
@@ -88,3 +88,16 @@ def test_vendor_tree_fully_covered_by_package_data():
         "web/vendor files not covered by any [tool.setuptools.package-data] "
         f"glob (would be dropped from the wheel): {missing}"
     )
+
+
+def test_the_server_side_mermaid_check_and_node_pin_ship_in_the_wheel():
+    """The server's Mermaid check (#4927) runs ``ouroboros/mermaid_env/`` under the pin's Node, which
+    ``claudexor_runtime_pin.json`` names: a wheel without them leaves every diagram unchecked."""
+    globs = _package_data_web_globs("ouroboros")
+    package = REPO_ROOT / "ouroboros"
+    shipped = sorted(path.relative_to(package).as_posix() for path in (package / "mermaid_env").iterdir()
+                     if path.is_file() and not path.name.startswith("."))
+    assert {"check.mjs", "env.json", "jsdom-env.tar.gz", "package.json", "package-lock.json"} <= {
+        rel.rsplit("/", 1)[-1] for rel in shipped}
+    missing = [rel for rel in [*shipped, "claudexor_runtime_pin.json"] if not _covered(rel, globs)]
+    assert not missing, f"ouroboros files the wheel would drop: {missing}"

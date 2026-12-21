@@ -36,10 +36,10 @@ from typing import Iterable, Mapping, Optional, Sequence
 
 from ouroboros import platform_layer
 
-BETTERLEAKS_VERSION = "1.8.1"
-BETTERLEAKS_RELEASE_COMMIT = "5eab48332cc48565864514e3bc6de89df091a7c4"
+BETTERLEAKS_VERSION = "1.10.1"
+BETTERLEAKS_RELEASE_COMMIT = "39d5bdcf34db54e944facac5cf6e8b03db5e2b99"
 BETTERLEAKS_LICENSE_SHA256 = "caea114592a8f8e5e05a116d63a99e0ccd79a3ff74f4ddf270bcf4c929eb021e"
-BETTERLEAKS_RELEASE_BASE_URL = "https://github.com/betterleaks/betterleaks/releases/download/v1.8.1"
+BETTERLEAKS_RELEASE_BASE_URL = "https://github.com/betterleaks/betterleaks/releases/download/v1.10.1"
 BETTERLEAKS_INSTALL_COMMAND = "python -m ouroboros.betterleaks_runtime install"
 
 STANDALONE_DIRNAME = "betterleaks-standalone"
@@ -128,43 +128,43 @@ BETTERLEAKS_ARTIFACTS: Mapping[str, BetterleaksArtifact] = MappingProxyType(
     {
         "darwin-arm64": _artifact(
             "darwin-arm64",
-            "betterleaks_1.8.1_darwin_arm64.tar.gz",
-            "8e80f33b5f2a7426b390347b9fd466033723cb94b6bdffa7572632e2eaec964e",
+            "betterleaks_1.10.1_darwin_arm64.tar.gz",
+            "ca91eb3b006f15478411f235b5e2712fb15cea74f6701ebadc2364efe0af1403",
             "tar.gz",
             "betterleaks",
         ),
         "darwin-x64": _artifact(
             "darwin-x64",
-            "betterleaks_1.8.1_darwin_x64.tar.gz",
-            "6abc37df76f881cffae406aa2cec72bea6e6ae64b4e771b3ed21b4aac472ed10",
+            "betterleaks_1.10.1_darwin_x64.tar.gz",
+            "1ae2e3885d161918d8ad2e911e205e73f0d9ffba52c85b38126586c52d355ef4",
             "tar.gz",
             "betterleaks",
         ),
         "linux-arm64": _artifact(
             "linux-arm64",
-            "betterleaks_1.8.1_linux_arm64.tar.gz",
-            "bbb578b12a2f65d7082ab436abf37724232bc71d8a078e3c41336574420f1b48",
+            "betterleaks_1.10.1_linux_arm64.tar.gz",
+            "62a63199f9f61a6b5e5a6f58f048493db20fbc8c770014f4d903a4d97886e1bf",
             "tar.gz",
             "betterleaks",
         ),
         "linux-x64": _artifact(
             "linux-x64",
-            "betterleaks_1.8.1_linux_x64.tar.gz",
-            "efa407244e1ea8e35f582b8a42becdeac08bdead04f68eb752adda722d583c2a",
+            "betterleaks_1.10.1_linux_x64.tar.gz",
+            "c174b42d7aa60caf58c0c3e555c0e4bed01fe6b0d99a412bce777b5af4ce913e",
             "tar.gz",
             "betterleaks",
         ),
         "windows-arm64": _artifact(
             "windows-arm64",
-            "betterleaks_1.8.1_windows_arm64.zip",
-            "aa12beb9ce1f6a911da91e1d0d8a72d7e68daf56a52a53f930038fd81f10f0ba",
+            "betterleaks_1.10.1_windows_arm64.zip",
+            "f93d26dfc7b939f967c74e3f908b44faec1b1cb6ffb29c75c0a1d7e713ab8f70",
             "zip",
             "betterleaks.exe",
         ),
         "windows-x64": _artifact(
             "windows-x64",
-            "betterleaks_1.8.1_windows_x64.zip",
-            "94310d028285a1bcce7f160bc19eb62f87de6460c95bfd4319151ef5b501ed3f",
+            "betterleaks_1.10.1_windows_x64.zip",
+            "53d4b37635a999992fb8e1d79f8215279315cbb3b4139314289b69407e79143d",
             "zip",
             "betterleaks.exe",
         ),

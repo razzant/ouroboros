@@ -65,7 +65,7 @@ def supervisor_state(data_root, monkeypatch):
     monkeypatch.setattr(state, "STATE_PATH", data_root / "state" / "state.json")
     monkeypatch.setattr(state, "STATE_LAST_GOOD_PATH", data_root / "state" / "state.last_good.json")
     monkeypatch.setattr(state, "STATE_LOCK_PATH", data_root / "locks" / "state.lock")
-    monkeypatch.setattr(state, "TOTAL_BUDGET_LIMIT", 1_000_000.0)
+    monkeypatch.setenv("TOTAL_BUDGET", "1000000")
     monkeypatch.setattr(state, "check_openrouter_ground_truth", lambda: None)
     state.save_state({})  # an initialized install: only explicit init creates state (#1307)
     return state
@@ -278,7 +278,7 @@ def test_a_pre_check_under_a_held_writer_is_exact_both_ways(data_root, superviso
     """The loop's pre-check reads exactly under a held write lock: it never admits on
     stale money. An open hold is exposure, not spending (#1487), so the warmed snapshot
     reads the whole $1; the exact read after settlement reads the known $0.90."""
-    monkeypatch.setattr(supervisor_state, "TOTAL_BUDGET_LIMIT", 1.0)
+    monkeypatch.setenv("TOTAL_BUDGET", "1")
     reservation = ua.reserve_attempt(_request(data_root, reservation_usd=1.0, limit=1.0))
     ua.mark_dispatched(reservation)
     assert supervisor_state.budget_remaining({}, strict=True, allow_stale=True) == pytest.approx(1.0)
@@ -300,7 +300,8 @@ def _assignment_with_an_evolution_row(data_root, monkeypatch, *, settle_at):
 
     from supervisor import queue, state, workers
 
-    state.init(data_root, total_budget_limit=5.0)
+    state.init(data_root)
+    monkeypatch.setenv("TOTAL_BUDGET", "5")
     queue.init(data_root)
     for module in (workers, queue):
         monkeypatch.setattr(module, "DRIVE_ROOT", data_root)
@@ -352,6 +353,8 @@ def test_an_evolution_row_parked_at_exactly_zero_stays_parked(data_root, monkeyp
     from ouroboros.task_results import load_task_result
 
     workers, pending, reasons = _assignment_with_an_evolution_row(data_root, monkeypatch, settle_at=5.0)
+    monkeypatch.setattr("ouroboros.usage_admission.global_limit_refusals",  # the tick's answer at $0: Main pays
+                        lambda works, **_k: dict.fromkeys(works, True))
     pending[0]["admitted_dispatch"] = "none"  # never dispatched: the pause block parks it replay-safe
     if not free_worker:
         workers.WORKERS[0].busy_task_id = "other"
@@ -367,7 +370,7 @@ def test_a_pre_check_waits_through_a_commit_instead_of_refusing(data_root, super
     """A strict pre-check whose read lock is held off by a commit waits for the
     exact read; it never tells the owner accounting is unavailable after a
     quarter of a second (that is a display's answer)."""
-    monkeypatch.setattr(supervisor_state, "TOTAL_BUDGET_LIMIT", 5.0)
+    monkeypatch.setenv("TOTAL_BUDGET", "5")
     _spend(data_root, 0.40, limit=5.0)
     answer: list = []
     with _held_exclusive(data_root):
@@ -396,21 +399,40 @@ def test_assignment_answers_under_a_held_writer_when_money_is_there(data_root, m
 @pytest.mark.parametrize("reader", [
     "status_text",
     "consciousness_status",
+    "foreign_model_handoffs",
 ])
 def test_every_display_reader_answers_under_a_held_monetary_lock(data_root, supervisor_state, monkeypatch, reader):
     """The wiring, caller by caller: a silent return to the exact read would park the
     supervisor loop (or a gateway worker) for the 45-second monetary timeout again."""
     from ouroboros.consciousness_allowance import allowance_window
+    from ouroboros.gateway.work_projection import works_snapshot
+    from ouroboros.task_results import write_task_result
 
     _spend(data_root, 0.40)
+    local = data_root.parent / "display"
+    if reader == "foreign_model_handoffs":
+        write_task_result(local, "root", "running", chat_id=0)
     read = {
         "status_text": lambda: supervisor_state.status_text({}, [], {}),
         "consciousness_status": lambda: allowance_window(data_root, allow_stale=True),
+        "foreign_model_handoffs": lambda: works_snapshot(
+            local, [{"activity_id": "root", "phase": "budget_paused", "kind": "managed_task", "chat_id": 0}],
+            {"root": {"model_payer_root": str(data_root)}}),
     }[reader]
     read()
     with _held_ledger_lock(data_root):
-        _, elapsed = _timed(read)
+        available, elapsed = _timed(read)
     assert elapsed < _MAX_READ_SEC, f"{reader} waited {elapsed:.1f}s on the monetary lock"
+    if reader == "foreign_model_handoffs":
+        assert available["works_complete"] and available["works_gaps"] == []
+        assert available["works"][0]["tails"] == []  # only a settled send
+        with _held_exclusive(data_root):
+            unavailable, elapsed = _timed(read)
+        gap = {"reason": "attempt_custody_unreadable", "task_id": "root"}
+        assert elapsed < _MAX_READ_SEC and unavailable["works_complete"] is False
+        assert unavailable["works_gaps"] == [gap]
+        assert "gaps" not in unavailable["works"][0] and unavailable["works"][0]["confirmed"]
+        assert read() == available
 
 
 def test_a_wake_admission_reads_the_allowance_exactly(data_root):
@@ -438,11 +460,11 @@ def test_a_wake_admission_reads_the_allowance_exactly(data_root):
 def test_the_live_limit_is_applied_to_every_read_never_remembered(
     data_root, supervisor_state, monkeypatch,
 ):
-    monkeypatch.setattr(supervisor_state, "TOTAL_BUDGET_LIMIT", 1.0)
+    monkeypatch.setenv("TOTAL_BUDGET", "1")
     _spend(data_root, 1.0, limit=1.0)
     assert supervisor_state.budget_remaining({}, strict=True) == pytest.approx(0.0)
 
-    monkeypatch.setattr(supervisor_state, "TOTAL_BUDGET_LIMIT", 5.0)  # the owner raises the budget
+    monkeypatch.setenv("TOTAL_BUDGET", "5")  # the owner raises the budget
     with _held_ledger_lock(data_root):
         remaining, elapsed = _timed(
             lambda: supervisor_state.budget_remaining({}, strict=True, allow_stale=True))
@@ -540,3 +562,33 @@ def test_cost_breakdown_endpoint_reads_the_ledger_off_the_event_loop(data_root, 
     assert seen["kwargs"] == {"allow_stale": True}
     assert response.status_code == 200
     assert json.loads(response.body)["total_cost"] == pytest.approx(0.25)
+
+
+def test_a_shared_deadline_bounds_nested_display_waits_only(monkeypatch):
+    from types import SimpleNamespace
+
+    from ouroboros import store_access
+    from ouroboros.store_access import acquisition_budget, acquisition_until, admission_acquisition, bounded_wait
+
+    now = 100.0
+    monkeypatch.setattr(store_access, "time", SimpleNamespace(monotonic=lambda: now))
+    with acquisition_budget(0.25):
+        now += 0.125
+        assert bounded_wait(10) == 0.25, "ordinary durations do not elapse"
+    with acquisition_until(100.5):
+        assert bounded_wait(10) == 0.375
+        now += 0.125
+        with acquisition_until(101.0), acquisition_budget(5):
+            assert bounded_wait(10) == 0.25, "a later nested deadline cannot add time"
+            with acquisition_until(100.375):
+                assert bounded_wait(10) == 0.125
+        with acquisition_until(0):
+            assert bounded_wait(10) == 0
+            with acquisition_until(101.0):
+                assert bounded_wait(10) == 0
+        with admission_acquisition():
+            assert bounded_wait(10) == 0.0
+        assert bounded_wait(10) == 0.25
+        now = 100.5
+        assert bounded_wait(10) == 0
+    assert bounded_wait(10) == 10, "no display deadline outlives its read"

@@ -19,17 +19,19 @@ from collections import Counter, defaultdict
 from hashlib import sha256
 
 
-COPY_EVENT = "copied_owner_event_sha256"  # presentation only; not a corpus identity or a Safety source
+COPY_EVENT = "copied_owner_event_sha256"  # presentation only; not a corpus identity or a Safety source (it only withholds: unconfirmed_words)
 CONTINUE_SPANS = "continuation_objective_word_spans"
 WORK_ORDER_PROJECTION = "work_order_owner_body_projection"
 REPLY_ADDRESS = "reply_address"  # the message a whole-message Reply answers; presentation only, as COPY_EVENT is
+WORK_CARD_REPLY = "work_card_reply"  # accepted card context beside an inherited row, never part of its identity
 COPY_WORDS = "copied_owner_words_chars"  # how long the words are (all the text if no door's note follows); presentation only too
 CARD_FACTS = "answered_card_facts"  # what an answer's own snapshot gives beyond its card (``reply_context``); presentation only
 # A Reply target's producer's proof that its text opens with its message's authored words (``chat_references.
-# authored_source``): that row's full digest, how many characters they are and their digest. Presentation only too.
+# authored_source``): the row digest, word count in characters and word digest. A whole read also records its author.
 AUTHORED_SOURCE = "authored_source"
 REPLY_FACTS = (REPLY_ADDRESS, "reply_beside", CARD_FACTS, AUTHORED_SOURCE)  # what a row keeps beside a Reply; presentation only
 _CARD_TEXT = "answered_card_text"  # a card's text before its answer's facts (``with_card_facts``); presentation only
+_ATTACHMENTS = ("[ATTACHMENTS]\n", "\n[END_ATTACHMENTS]")  # candidate suffix of a door note, not attachment evidence
 _PLAIN = {"origin_message", "initial_user", "owner_mailbox", "direct_incoming", "room_message", "marked_message"}
 _SHAPED = ("answer_input", "card", "input_source", "quiz_id", "placeholder_text")  # bytes a pointer never stands for
 _SAME_WORDS = "(Host: this message's authored words, printed above under this same stamp in this input.)"
@@ -47,8 +49,6 @@ def _door_cuts(text):
     """``text`` whole, then each beginning of it that a door's note of staged files would follow
     (``server_owner_routing.mailbox_attachment_note``, a direct turn's own): candidates for a check against the hash its
     source recorded (``copy_fields``), never a cut by themselves, since my human may write the same marker."""
-    from ouroboros.safety_evidence import _ATTACHMENTS
-
     note, text = "\n\n" + _ATTACHMENTS[0], str(text or "")
     yield text
     while note in text:
@@ -67,8 +67,6 @@ def _heads(text, words=None):
 
 def _closes_with_note(text):
     """Whether ``text`` ends as a door's note does (its closing marker, then the host's image lines at most)."""
-    from ouroboros.safety_evidence import _ATTACHMENTS
-
     _before, note, after = str(text or "").rpartition(_ATTACHMENTS[1])
     return bool(note) and not any(line.strip() and not line.startswith("[") for line in after.split("\n"))
 
@@ -84,8 +82,6 @@ def _words(text, words=None, recorded=()):
 def _noted_after(text, head, recorded=()):
     """Whether ``text`` is ``head``, another printing's whole words, then a door's note closing it: the boundary is that
     printing's length, a fact of the same recorded event; the note's form only narrows what may share."""
-    from ouroboros.safety_evidence import _ATTACHMENTS
-
     text = str(text or "")
     return (bool(head.strip()) and text.startswith(head) and (head in recorded or not _closes_with_note(head))
             and text[len(head):].startswith("\n\n" + _ATTACHMENTS[0]) and _closes_with_note(text))
@@ -156,6 +152,13 @@ def copy_facts(row, *more, cited=False):
 def _event(row):
     physical, copy = _digest(row.get("row_sha256")), _digest(row.get(COPY_EVENT))
     return "" if physical and copy and physical != copy else physical or copy
+
+
+def unconfirmed_words(row, unconfirmed):
+    """Whether ``row``'s words are an event ``unconfirmed`` names (``owner_words.unconfirmed_place_rows``): its own
+    physical row, else the event a copy without one copies (``COPY_EVENT``). This only withholds authority; the copy
+    never takes that row's identity, quote handle or files from it."""
+    return (row.get("row_sha256") or row.get(COPY_EVENT)) in unconfirmed
 
 
 def _plain(row):
@@ -371,6 +374,12 @@ def _authored(row):
     return 0, ""
 
 
+def captured_reply_author(row):
+    """Author recorded by a whole-source reader, not the label beside an older word-only proof."""
+    author = row[AUTHORED_SOURCE].get("author") if _authored(row)[0] else None
+    return author if isinstance(author, str) else ""
+
+
 def _views(rows):
     """``{position: (its first view's position, how long the words they share are)}`` per Reply target viewing the same
     message as an earlier one of this input (whole and by a selected passage, ``owner_words._reply_body_key``): one host
@@ -409,7 +418,8 @@ def named_by_adjacency(rows):
         return ("row_sha256", digest) if digest else ("ref", row["ref"]) if row.get("ref") else ("row", id(row))
 
     def answers(row):  # a row with no record of what it answers, no selected passage and no card answer
-        return row.get("source") != REPLY_TARGET and not any(row.get(key) for key in ("reply_citation", "answer_input", REPLY_ADDRESS))
+        return row.get("source") != REPLY_TARGET and not any(row.get(key) for key in (
+            "reply_citation", "answer_input", REPLY_ADDRESS, WORK_CARD_REPLY, "reply_beside"))
     out, able, named = [], set(), set()
     for row in rows:
         if (out and row.get("source") == REPLY_TARGET and row.get("ref") and not row.get("reply_view") and row["ref"] not in named
@@ -449,8 +459,8 @@ def frame_version(row, target=None, identity=None):
     placement from the quote its frame is made of: equal only when the START gave it all."""
     from ouroboros.chat_uploads import attachment_identity
     from ouroboros.context_input_selection import owner_row_standing
-    from ouroboros.owner_relay import _member_identity
-    from ouroboros.owner_words import OWNER_CARD_INPUT, OWNER_PRESS
+    from ouroboros.owner_relay import SOURCE_AVAILABLE, _member_identity
+    from ouroboros.owner_words import OWNER_CARD_INPUT, OWNER_PRESS, unread_target
 
     def given(one):
         source, _stamp, body = _printed({**one, "attachments": None})
@@ -458,19 +468,30 @@ def frame_version(row, target=None, identity=None):
     carrier = str(row.get("carrier") or "")
     went = carrier.removeprefix("went to ") if carrier.startswith("went to ") else ""
     replied = [str(target.get(key) or "") for key in ("ref", "author", "reply_view")] + given(target) if target else []
+    if target and target.get(SOURCE_AVAILABLE) is True and target.get("text") == unread_target({**target, SOURCE_AVAILABLE: False}):
+        replied.append(True)  # only values whose printable body could be the unread marker need a distinct key
     return _sha(json.dumps([*(identity or _member_identity(row)), owner_row_standing(row), went, *given(row), replied],
                            ensure_ascii=False))[:32]
+
+
+def reply_coverage(row, target, identity):
+    """A START that gave the exact whole Reply source covers its locator even if a fresh read fails. A locator's
+    key is separate from the version of any full body, and never valid against a fresh successful read."""
+    return "reply:" + frame_version(row, {"ref": target["ref"]}, identity=identity)
 
 
 def reply_context(found, reference, block, asker):
     """``found``, one chat row's rows (``owner_words._chat_words``), with what that row's own record gives of the message
     it answers: beside the words, a work card as acceptance captured it (its address and preview: no task is read and
     nothing granted); on an answered card's row, what the answer's snapshot gives beyond it (``with_card_facts``)."""
+    from ouroboros.chat_references import accepted_work_card
     from ouroboros.dialogue_provenance import relation_text
     from ouroboros.owner_quiz import answer_card_facts
 
     if str(reference.get("address") or "").startswith("task:"):
         found[0]["reply_beside"] = relation_text({"reply_to": reference}, model=True).strip()
+        if len(found) == 1 and not block and "answer_input" not in found[0] and (card := accepted_work_card(reference)):
+            found[0][WORK_CARD_REPLY] = card
     if block and len(found) > 1 and found[1]["ref"].startswith("quiz ") and (facts := answer_card_facts(block, str(asker or ""))):
         found[1][CARD_FACTS] = facts
     return found
@@ -506,7 +527,7 @@ def capture_rows(rows, evidence, *, typed_stamps=True, shown=None):
     own proof names (``_view``), which another view of that message in a later block of this request may name
     (``views``; a START's recorded fact, ``start_owner_evidence``, keeps none of them). Nothing from the surrounding
     assignment text, and no store, is read."""
-    from ouroboros.owner_relay import _member_identity
+    from ouroboros.owner_relay import SOURCE_AVAILABLE, _member_identity
     from ouroboros.owner_words import REPLY_TARGET, _kept
 
     recorded = _recorded(rows)
@@ -530,9 +551,12 @@ def capture_rows(rows, evidence, *, typed_stamps=True, shown=None):
                 for words in _heads(row.get("text"), row.get(COPY_WORDS)) if words.strip()})
     for _i, row, target in _with_targets(rows):
         if _kept(row) and row.get("source") != REPLY_TARGET:  # a live frame gives its words and names its files beside them, without the note
-            evidence.setdefault("frames", set()).update(
-                frame_version({**row, "text": words}, replied, _member_identity(row))
-                for words in _heads(row.get("text"), row.get(COPY_WORDS)) for replied in (None, target))
+            frames, identity = evidence.setdefault("frames", set()), _member_identity(row)
+            for words in _heads(row.get("text"), row.get(COPY_WORDS)):
+                framed = {**row, "text": words}
+                frames.update(frame_version(framed, replied, identity) for replied in (None, target))
+                if target and target.get(SOURCE_AVAILABLE) is True:
+                    frames.add(reply_coverage(framed, target, identity))
 
 
 def start_anchors(evidence, rows):

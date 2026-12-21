@@ -66,15 +66,17 @@ def _get_ctx():
 
 
 def init(repo_dir: pathlib.Path, drive_root: pathlib.Path,
-         branch_dev: str = "ouroboros", branch_stable: str = "ouroboros-stable") -> None:
-    global REPO_DIR, DRIVE_ROOT, BRANCH_DEV, BRANCH_STABLE
-    REPO_DIR = repo_dir
+         branch_dev: str = "ouroboros", branch_stable: str = "ouroboros-stable", *, restore_owed: bool = False) -> None:
+    global REPO_DIR, DRIVE_ROOT, BRANCH_DEV, BRANCH_STABLE, BOOT_POOL_STARTED
+    REPO_DIR, BOOT_POOL_STARTED = repo_dir, False
     DRIVE_ROOT = drive_root
     BRANCH_DEV = branch_dev
     BRANCH_STABLE = branch_stable
 
+    from ouroboros.project_lease import note_serving_body
     from supervisor import queue
-    queue.init(drive_root)
+    note_serving_body(repo_dir)  # once, outside Q: whether body work edits this checkout in place (its folder lane)
+    queue.init(drive_root, restore_owed=restore_owed)
     queue.init_queue_refs(PENDING, RUNNING, QUEUE_SEQ_COUNTER_REF)
 
 @dataclass
@@ -105,6 +107,9 @@ class Worker:
     # ``inline_call``) register a thread-backed pseudo-slot so the worker protocol (owner waits,
     # task_done release) reaches them; such a slot has no pid, is never respawned or ledgered.
     executor: str = EXECUTOR_WORKER
+    # #2988: the clean base an assisted update's own start told this child (``spawn_workers``); a replacement
+    # inherits it only while no child of the slot has reported ready (``worker_pool_lifecycle._spawn_worker_slot``).
+    preload_base: str = ""
 
 
 _EVENT_Q = None
@@ -113,6 +118,9 @@ _EVENT_Q_GENERATION = ""
 _EVENT_Q_LOCK = threading.Lock()
 _EVENT_Q_SHUTDOWN = False
 _WORKER_POOL_DISABLED_REASON = ""
+# This generation's boot started its pool, after its saved queue's restore: an update aborted before then leaves the
+# start to that boot, one aborted after restarts the pool it stopped, first tick or not (#5136).
+BOOT_POOL_STARTED = False
 
 
 class EventBusLost(RuntimeError):
@@ -306,8 +314,9 @@ def worker_pool_admission_state(ctx: Any = None) -> Dict[str, Any]:
     }
 
 
-def ensure_worker_pool_started(n: int = 0, *, allow_disabled_restart: bool = False) -> bool:
-    """Start an absent pool; only explicit internal recovery may clear disablement."""
+def ensure_worker_pool_started(n: int = 0, *, allow_disabled_restart: bool = False, preload_base: str = "") -> bool:
+    """Start an absent pool; only explicit internal recovery may clear disablement.
+    ``preload_base``: the clean base an assisted update's own start expects (``spawn_workers``)."""
     with _queue_lock:
         # Update admission can be closed while the one authorized assisted
         # resolver is already running. That does not make an existing healthy
@@ -319,7 +328,10 @@ def ensure_worker_pool_started(n: int = 0, *, allow_disabled_restart: bool = Fal
         return True
     if state["disabled_reason"] not in {"", "no_workers"} and not allow_disabled_restart:
         return False
-    spawn_workers(n)
+    if preload_base:  # the apply flow's own start; every other caller keeps the plain call
+        spawn_workers(n, preload_base=preload_base)
+    else:
+        spawn_workers(n)
     return True
 
 
@@ -327,23 +339,43 @@ import threading as _threading
 # Admission and activity registration share this short lock; execution never holds it.
 _repo_writer_gate_lock = _threading.RLock()
 _repo_writer_gate_reason = ""
+_repo_writer_return_id = ""
+_repo_writer_boot_quiz_proof: tuple[object, tuple[str, str, str]] | None = None
 
 
-def close_repo_writer_admission(reason: str) -> None:
-    """Stop new in-process chat turns from entering the managed checkout."""
-    global _repo_writer_gate_reason
+def close_repo_writer_admission(reason: str, return_id: str = "", *,
+                               boot_quiz_proof: tuple[object, tuple[str, str, str]] | None = None) -> None:
+    """Close the gate with this Apply's return ID or boot's queue-only proof, if any."""
+    global _repo_writer_gate_reason, _repo_writer_return_id, _repo_writer_boot_quiz_proof
     with _repo_writer_gate_lock:
         _repo_writer_gate_reason = str(reason or "managed update")
+        _repo_writer_return_id, _repo_writer_boot_quiz_proof = return_id, boot_quiz_proof
+
+
+def handoff_repo_writer_admission(reason: str, *, replacing: str) -> None:
+    """Change this Apply's writer fence without losing its return identity or borrowing another door's."""
+    with _repo_writer_gate_lock:
+        if _repo_writer_gate_reason == replacing and _repo_writer_return_id:
+            close_repo_writer_admission(reason, _repo_writer_return_id)
+        else:
+            close_repo_writer_admission(reason)
 
 
 def open_repo_writer_admission(expected_reason: str = "") -> bool:
     """Open the process-local gate, optionally only for the exact current owner."""
-    global _repo_writer_gate_reason
+    global _repo_writer_gate_reason, _repo_writer_return_id, _repo_writer_boot_quiz_proof
     with _repo_writer_gate_lock:
         if expected_reason and _repo_writer_gate_reason != expected_reason:
             return False
-        _repo_writer_gate_reason = ""
+        _repo_writer_gate_reason, _repo_writer_return_id, _repo_writer_boot_quiz_proof = "", "", None
     return True
+
+
+def repo_writer_gate_held() -> bool:
+    """This server's own writer gate, the process-local latch alone: no durable read, so the maintenance
+    dispatcher may ask on every tick (``server_boot.maintenance_lanes``) and a fence refusal reads what it left."""
+    with _repo_writer_gate_lock:
+        return bool(_repo_writer_gate_reason)
 
 
 def open_repo_writer_admission_after_update_abort(expected_reason: str = "") -> bool:
@@ -364,57 +396,64 @@ def open_repo_writer_admission_after_update_abort(expected_reason: str = "") -> 
 
 
 def repo_writer_admission_closed() -> str:
+    return repo_writer_admission_fact()[0]
+
+
+def repo_writer_admission_fact(*, quiz: bool = False) -> tuple[str, str, dict]:
+    """Gate plus its single durable read, or the local latch. An assisted quiz needs both."""
     with _repo_writer_gate_lock:
         reason = _repo_writer_gate_reason
-    if reason:
-        return reason
-    # The in-memory latch disappears on restart; the transaction marker does
-    # not. Let that durable state close the same gate during boot recovery.
+    if reason and not (quiz and reason.startswith("managed_update:assisted:")):
+        return reason, "", {}
     try:
-        from supervisor.update_merge import active_update_tx
+        from supervisor.update_merge import active_update_tx, read_update_tx_strict
 
-        tx = active_update_tx()
-        if tx:
-            return f"managed_update_tx:{tx.get('phase') or 'unknown'}"
+        status, tx = read_update_tx_strict() if quiz else ("", active_update_tx())
+        if tx or status not in ("", "absent"):
+            phase = tx.get("phase") or ("corrupt" if quiz else "unknown")
+            return reason or f"managed_update_tx:{phase}", status, tx
     except Exception:
         log.warning("Could not read durable managed-update admission state", exc_info=True)
-        return "managed_update_tx:unreadable"
-    return ""
+        return "managed_update_tx:unreadable", "unreadable", {}
+    return reason, status, {}
 
 
 def repo_writer_task_allowed(task: Dict[str, Any]) -> bool:
     """Only the tx-authorized resolver may dispatch while the gate is closed."""
-    if not repo_writer_admission_closed():
-        return True
+    metadata = task.get("metadata")
+    if not isinstance(metadata, dict) or "managed_update" not in metadata:
+        return not repo_writer_admission_closed()
+    # A restored resolver needs its original transaction even if a foreign/missing checkout has no active marker.
     try:
         from supervisor.update_merge import authorized_assisted_task
 
-        return bool(authorized_assisted_task(
-            str(task.get("id") or ""),
-            task.get("metadata") if isinstance(task.get("metadata"), dict) else None,
-        ))
+        return bool(authorized_assisted_task(str(task.get("id") or ""), metadata))
     except Exception:
         return False
 
 
-def drain_repo_writers(timeout: float = 30.0) -> List[str]:
-    """Wait for every registered execution after closing writer admission."""
+def drain_repo_writers(timeout: Optional[float] = None) -> List[str]:
+    """Wait for every registered execution after closing writer admission (``REPO_WRITER_DRAIN_SEC``)."""
+    from ouroboros.config import REPO_WRITER_DRAIN_SEC
     from supervisor.active_activity import get_direct_activity_registry
 
-    return get_direct_activity_registry().wait_until_empty(float(timeout))
+    return get_direct_activity_registry().wait_until_empty(float(REPO_WRITER_DRAIN_SEC if timeout is None else timeout))
 
 
-def _repo_writer_turn_allowed(chat_id: int, client_message_id: str = "") -> bool:
-    reason = repo_writer_admission_closed()
-    if not reason:
+def _repo_writer_turn_allowed(chat_id: int, client_message_id: str = "", local_only: bool = False,
+                              *, closed_reason: str | None = None) -> bool:
+    if not (repo_writer_admission_closed() if closed_reason is None else closed_reason):
         return True
     try:
+        from ouroboros.host_notice import carried, phrase
         from ouroboros.task_finalization import host_operation_reply_kwargs
 
+        text, said = phrase("update_blocks_turn", "An update is using the repository. Try this message again when it finishes.")
         send_with_budget(
             chat_id,
-            "🔒 An update is using the repository. Try this message again when it finishes.",
-            **host_operation_reply_kwargs(None, "", client_message_id),
+            f"🔒 {text}",
+            **carried(host_operation_reply_kwargs(None, "", client_message_id), said),
+            **({"local_only": True} if local_only else {}),
             role="system", system_type="managed_update_notice")
     except Exception:
         log.debug("Could not report managed-update writer gate", exc_info=True)
@@ -1126,8 +1165,9 @@ def _settle_terminalization_task(
         _audit_delegate_terminal_custody(
             task_id, trigger, enabled=reconcile_delegate_custody,
         )
-        persisted = _write_failure_result(  # the call shape without a stop door is unchanged
+        persisted = _write_failure_result(  # the call shape without a stop door or a direct turn is unchanged
             task_id, reason=reason, status=requested_status, **({"stop_source": stop_source} if stop_source else {}),
+            **({"task": task} if task.get("_is_direct_chat") is True else {}),  # its opening ref, if never placed
         )
     except Exception:
         log.warning(
@@ -1147,13 +1187,12 @@ def _settle_terminalization_task(
     if event_already_published:
         return True
     try:
-        if not _emit_task_done_terminal(task, task_id, str(persisted).strip()):
-            log.warning("Failed to emit terminal task_done for %s", task_id)
-            return False
+        if _emit_task_done_terminal(task, task_id, str(persisted).strip()):
+            return True
+        log.warning("Failed to emit terminal task_done for %s", task_id)
     except Exception:
         log.warning("Failed to emit terminal task_done for %s", task_id, exc_info=True)
-        return False
-    return True
+    return False
 
 
 def _settle_terminalization_retry_task(
@@ -1194,11 +1233,10 @@ def _settle_terminalization_retry_task(
         from ouroboros.cancel_intents import active_intents, release_claim
 
         if release_claim(
-            DRIVE_ROOT,
-            str(task.get("id") or ""),
-            error="terminalization retry completed",
+            DRIVE_ROOT, str(task.get("id") or ""), error="terminalization retry completed",
             expected_generation=claim.get("generation"),
             request_id=str(claim.get("request_id") or ""),
+            observed_intent=claim,
         ):
             return True
         current = active_intents(DRIVE_ROOT, strict=True).get(str(task.get("id") or ""))
@@ -1273,8 +1311,8 @@ from supervisor.worker_pool_lifecycle import _serialized_worker_lifecycle, provi
 
 
 @_serialized_worker_lifecycle
-def spawn_workers(n: int = 0) -> None:
-    global _CTX, _WORKER_POOL_DISABLED_REASON
+def spawn_workers(n: int = 0, *, preload_base: str = "") -> None:
+    global _CTX, _WORKER_POOL_DISABLED_REASON, BOOT_POOL_STARTED
     global _LAST_SPAWN_TIME
     with _queue_lock:
         if any(map(provides_pool, WORKERS)):  # a Host thread's negative pseudo-slot is no pool (#3149)
@@ -1289,7 +1327,15 @@ def spawn_workers(n: int = 0) -> None:
     event_q = get_event_q()
     events_cursor, spawned_at = events_log_cursor(), time.time()
     from supervisor.update_merge import RESOLVER_POOL, resolver_slot_owed  # a boot's start owes a resolver its slot
-    count = n or (RESOLVER_POOL if resolver_slot_owed() else 1)
+    owed = not n and resolver_slot_owed()
+    count = n or (RESOLVER_POOL if owed else 1)
+    # #2988: the start an assisted update owns tells both children the clean base it expects (the apply flow's
+    # ``preload_base``; at a boot, its valid assisted transaction's): each checks it in Git, then warms its code.
+    if owed and not preload_base:
+        from supervisor.update_candidate import resolver_start_base
+
+        preload_base = resolver_start_base()
+    told = {"preload_base": preload_base} if preload_base else {}
     append_jsonl(
         DRIVE_ROOT / "logs" / "supervisor.jsonl",
         {
@@ -1299,6 +1345,7 @@ def spawn_workers(n: int = 0) -> None:
             "count": count,
             "event_queue_generation": event_queue_generation(),
             "event_queue_transport": "manager",
+            **told,  # the request; each child's worker_ready says whether it warmed (``preload``) or why not
         },
     )
     from supervisor.worker_process import close_worker_stop_channel, spawn_worker_process
@@ -1307,14 +1354,14 @@ def spawn_workers(n: int = 0) -> None:
     try:
         for i in range(count):
             in_q = _CTX.Queue()
-            proc = spawn_worker_process(_CTX, i, in_q, event_q, REPO_DIR, DRIVE_ROOT)
+            proc = spawn_worker_process(_CTX, i, in_q, event_q, REPO_DIR, DRIVE_ROOT, **told)
             # Slot 0 is the conversation lane's reserved spare (owner decision 4A), the one worker a boot starts
             # (beside an in-flight assisted update's resolver slot, ``update_merge.RESOLVER_POOL``); project
             # workers grow on demand (``reconcile_worker_capacity``), an explicit count starts the rest now.
             lane = LANE_CONVERSATION if i == 0 else LANE_PROJECT
             # Unassignable until the readiness seam observes this child's worker_ready row.
             new_workers[i] = Worker(wid=i, proc=proc, in_q=in_q, busy_task_id=None, reaping=True, booting=True,
-                                    lane=lane)
+                                    lane=lane, **told)
     except Exception as exc:
         for worker in new_workers.values():
             try:
@@ -1341,7 +1388,7 @@ def spawn_workers(n: int = 0) -> None:
                     close_worker_stop_channel(worker.proc)
             raise RuntimeError("worker pool appeared during serialized startup")
         WORKERS.update(new_workers)
-        _WORKER_POOL_DISABLED_REASON = ""
+        _WORKER_POOL_DISABLED_REASON, BOOT_POOL_STARTED = "", True
         _LAST_SPAWN_TIME = time.time()
     from supervisor import conversation_lane
 
@@ -1409,13 +1456,13 @@ def _tear_down_slots(doomed: List[Worker]) -> None:
 
 
 def _confirm_dead_slots(doomed: List[Worker]) -> tuple:
-    """Under Q: the pids confirmed dead (their consumers retired) and those whose death is unconfirmed."""
-    dead_pids: set[int] = set()
-    unconfirmed_pids: list[int] = []
+    """Under Q: confirmed dead pids and their exact task slots, plus unconfirmed pids."""
+    dead_pids, unconfirmed_pids, dead_workers = set(), [], set()
     for w in doomed:
         try:
             if w.proc.pid and not w.proc.is_alive():
                 dead_pids.add(int(w.proc.pid))
+                dead_workers.add((w.wid, w.busy_task_id))
                 from supervisor.worker_health import retire_confirmed_worker_consumers
                 retire_confirmed_worker_consumers(w, RUNNING.get(w.busy_task_id))
             else:
@@ -1423,7 +1470,7 @@ def _confirm_dead_slots(doomed: List[Worker]) -> tuple:
         except Exception:
             unconfirmed_pids.append(int(getattr(w.proc, "pid", 0) or 0))
             log.debug("Cannot confirm worker %s dead", w.wid, exc_info=True)
-    return dead_pids, unconfirmed_pids
+    return dead_pids, unconfirmed_pids, dead_workers
 
 
 @_serialized_worker_lifecycle  # one global order, lifecycle before Q: every spawn holds them the same way
@@ -1482,7 +1529,7 @@ def kill_workers(
         # a lane turn admitted during the teardown is spared with the rest.
         spared_rows = _spare_rows_for_stop(lanes, doomed, startup=startup)
         cleared_running = len(RUNNING)
-        dead_pids, unconfirmed_pids = _confirm_dead_slots(doomed)
+        dead_pids, unconfirmed_pids, dead_workers = _confirm_dead_slots(doomed)
         for w in doomed:
             if WORKERS.get(w.wid) is w:
                 WORKERS.pop(w.wid)
@@ -1498,8 +1545,8 @@ def kill_workers(
                 DRIVE_ROOT, owner_restart=hold_never_started or stop_source == "owner_restart")
             retention.park_saved_running_rows(RUNNING, PENDING, preserve_running, DRIVE_ROOT,
                                              sleep_hold_reason=sleep_hold_reason, revoked=revoked)
-            # An application stop keeps rows whose attempt saved work in RUNNING for the next boot.
-            retained_running_ids = retention.retain_saved_running(RUNNING, preserve_running, DRIVE_ROOT) \
+            retained_running_ids = retention.retain_saved_running(RUNNING, preserve_running, DRIVE_ROOT, pending=PENDING,
+                dead_workers=dead_workers) \
                 if retain_saved_work else []
             kept_running = preserve_running | set(retained_running_ids)  # neither is interrupted here
             running_task_ids = set(RUNNING) - kept_running
@@ -1829,7 +1876,7 @@ def _settle_cancelled_pending_row(
         try:
             if release_claim is not None and release_claim(
                 DRIVE_ROOT, task_id, error=error,
-                expected_generation=claim.get("generation"), request_id=request_id,
+                expected_generation=claim.get("generation"), request_id=request_id, observed_intent=claim,
             ):
                 return True
         except Exception:
@@ -2071,6 +2118,7 @@ def _drop_cancelled_pending() -> bool:
         )
         from supervisor.ended_work_helpers import closes_only_parked_row
         from supervisor.restart_retention import conserve_unreadable_pending
+        from supervisor.task_admission import ADMISSION_RECEIPT_HOLD
     except Exception:
         log.error(
             "Pending task-result authority imports are unavailable; assignment is blocked",
@@ -2145,9 +2193,10 @@ def _drop_cancelled_pending() -> bool:
                 )
                 survivors.extend(pending_rows[index:])
                 break
-            if marker is not None or not tid or conserve_unreadable_pending(t):
+            if marker is not None or not tid or t.get(ADMISSION_RECEIPT_HOLD) or conserve_unreadable_pending(t):
                 # Saved pauses and accepted Project work keep their same row;
-                # each continuation's existing hold remains its authority.
+                # each continuation's existing hold remains its authority. An
+                # admission held for its receipt stays unknown, never failed here.
                 survivors.append(t)
             else:
                 survivors.append(_make_terminalization_retry_task(

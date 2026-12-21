@@ -1,5 +1,6 @@
 """Completion capability and cold migration preserve host authority and exact bytes."""
 import copy
+import dataclasses
 import hashlib
 from types import SimpleNamespace
 
@@ -102,6 +103,34 @@ def test_cold_restore_discards_old_repair_budget_and_retains_exact_selected_sour
         [], restored._ctx._completion_held_sha256)[0] is None
 
 
+def test_an_answer_awaiting_its_diagram_repair_is_saved_as_an_earlier_build_reads_it(tmp_path):
+    """A build before the diagram repair reads a saved answer with its own fields (``repair_attempted`` dropped) and
+    sets every ``delivery`` key aside on its context: the pending repair's row rides only there, so a rollback while
+    it waits resumes the authored answer. A newer build keeps that locator only from the task that wrote it, for
+    those very bytes."""
+    earlier = dataclasses.make_dataclass('EarlierCandidate', [(field.name, field.type, field)
+                                                              for field in dataclasses.fields(DeliveryCandidate)])
+    registry = ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path)
+    ctx = registry._ctx
+    ctx.task_id, ctx.task_attempt = 'cold', 1
+    kept = hashlib.sha256(b'kept').hexdigest()
+    ctx._delivery_candidate = DeliveryCandidate('kept', kept, 1, 1, 'e', {})
+    ctx._delivery_repair = {'task_id': 'cold', 'step': 'answer-step', 'sha256': kept}
+    state = continuation_state(ctx, [], {'tool_calls': []}, {}, 2, [], set())
+    assert state['delivery']['_delivery_repair'] == ctx._delivery_repair
+    assert earlier(**{key: value for key, value in state['delivery_candidate'].items()
+                      if key != 'repair_attempted'}).full_text == 'kept'
+    restored = ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path)
+    restore_continuation_state(restored, state, [], {}, {}, set())
+    assert restored._ctx._delivery_repair == ctx._delivery_repair
+    for foreign in ({**state, 'task_id': 'other'},  # another task's checkpoint names no row of this one
+                    {**state, 'delivery': {**state['delivery'], '_delivery_repair': {
+                        **ctx._delivery_repair, 'sha256': hashlib.sha256(b'other').hexdigest()}}}):
+        restored = ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path)
+        restore_continuation_state(restored, foreign, [], {}, {}, set())
+        assert restored._ctx._delivery_repair is None and restored._ctx._delivery_candidate.full_text == 'kept'
+
+
 def test_authored_stop_money_check_uses_real_cap_not_planning_margin(monkeypatch):
     from ouroboros.loop_budget import authored_completion_budget_exhausted
     import ouroboros.loop as loop
@@ -115,7 +144,12 @@ def test_authored_stop_money_check_uses_real_cap_not_planning_margin(monkeypatch
     assert authored_completion_budget_exhausted(ctx, 10, cap) is False
     monkeypatch.setattr(loop, '_loop_tree_accounting', lambda **kw: {'settled_usd': 10.0, 'accounted_usd': 10.0})
     assert authored_completion_budget_exhausted(ctx, 10, cap) is True
-    # A route that needs paid admission: the fresh wallet at zero owns its stop.
+    # A route that needs paid admission: the fresh wallet at zero owns its stop (the live limit reached; no catalog
+    # lists the route, so its price is unknown and it pays).
+    from tests._usage_store_testing import fresh_tariff_reads
+
+    fresh_tariff_reads(monkeypatch)
+    monkeypatch.setattr('ouroboros.settings_setup_contract.resolve_total_budget_usd', lambda: 0.0)
     monkeypatch.setattr('ouroboros.loop_budget._wrapup_global_remaining', lambda: 0)
     assert authored_completion_budget_exhausted(ctx, 10, None) is True
 
@@ -154,11 +188,15 @@ ROUTES = [('local-model', True, False), (SUBSCRIPTION, False, False), (PAID, Fal
 def test_the_reached_global_limit_owns_an_authored_stop_only_on_a_paid_route(subtests, monkeypatch):
     """Owner 2A: the limit refuses paid admission only, so on a $0 route (local, an unbilled subscription) neither
     the task's wallet snapshot nor a fresh wallet at zero makes its own stop a budget failure; the root cap binds
-    every route."""
+    every route. The live limit is reached; no catalog lists the paid route, so its price is unknown."""
+    from tests._usage_store_testing import fresh_tariff_reads
+
     for model, local, pays in ROUTES:
         with subtests.test(model=model, local=local, pays=pays), monkeypatch.context() as monkeypatch:
             from ouroboros.loop_budget import authored_completion_budget_exhausted
             import ouroboros.loop as loop
+            fresh_tariff_reads(monkeypatch)
+            monkeypatch.setattr('ouroboros.settings_setup_contract.resolve_total_budget_usd', lambda: 0.0)
             ctx = SimpleNamespace(active_use_local=local, active_model=model, accumulated_usage={'cost': 0.0})
             monkeypatch.setattr('ouroboros.loop_budget._wrapup_global_remaining', lambda: 10)
             assert authored_completion_budget_exhausted(ctx, 0, None) is pays  # the snapshot the task started with
@@ -172,11 +210,15 @@ def test_the_reached_global_limit_owns_an_authored_stop_only_on_a_paid_route(sub
 def test_an_authored_stop_at_the_reached_global_limit_completes_unless_its_route_pays(
         tmp_path, monkeypatch, model, local, pays):
     """The real loop at remaining $0: the stop the model authored is published as itself on a $0 route; on a paid
-    route the money rail still owns it (``budget_exhausted``)."""
+    route the money rail still owns it (``budget_exhausted``): the live limit is reached, and no catalog lists the paid
+    route, so its price is unknown."""
     import json
     import queue
     import ouroboros.loop as loop
+    from tests._usage_store_testing import fresh_tariff_reads
 
+    fresh_tariff_reads(monkeypatch)
+    monkeypatch.setattr('ouroboros.settings_setup_contract.resolve_total_budget_usd', lambda: 0.0)
     monkeypatch.setenv('OUROBOROS_TASK_REVIEW_MODE', 'off')
     monkeypatch.setenv('USE_LOCAL_MAIN', 'true' if local else '')
     stop = {'role': 'assistant', 'content': None, 'tool_calls': [{'id': 'stop', 'type': 'function', 'function': {

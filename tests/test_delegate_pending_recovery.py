@@ -8,6 +8,8 @@ from types import SimpleNamespace
 import pytest
 
 from ouroboros.delegate_shared import _fail, delegate_result
+from ouroboros.workspace_preflight import SCRATCH_UNAVAILABLE, SERVICE_DIRECTORIES_UNAVAILABLE
+from tests import _legacy_packs as legacy
 
 
 def _session_snapshot() -> dict:
@@ -32,8 +34,9 @@ def _session_snapshot() -> dict:
     return select_subagent_snapshot(settings, subagent_id="session-builder")[0]
 
 
-def _pending_handoff(tmp_path, task_id: str, *, input_files=None, beside=()):
-    """A crash successor's handoff of one pending start, or of it and the starts ``beside`` it, each its own holder."""
+def _pending_handoff(tmp_path, task_id: str, *, input_files=None, beside=(), gap=""):
+    """A crash successor's handoff of one pending start, or of it and the starts ``beside`` it, each its own holder;
+    ``gap`` is the code of a preparation that failed for them, recorded beside each request as a start records it."""
     import ouroboros.delegate_recovery as recovery
     from ouroboros import delegate_custody as custody
     from ouroboros.subagent_work_order import work_order_fingerprint
@@ -69,6 +72,7 @@ def _pending_handoff(tmp_path, task_id: str, *, input_files=None, beside=()):
             config_fingerprint=snapshot["config_fingerprint"],
             work_order_fingerprint=fingerprint,
             authority_fingerprint=authority,
+            **({"service_gap": gap} if gap else {}),
         )
     handoff = recovery.prepare_handoff(
         tmp_path,
@@ -169,7 +173,7 @@ def test_retry_refusal_preserves_live_owner_handoff_and_pending_invocation(
     from ouroboros.tools.registry import ToolContext
 
     custody, recovery, task, _snapshot, invocation_id, _fingerprint, _authority = (
-        _pending_handoff(tmp_path, "recovery-deferred")
+        _pending_handoff(tmp_path, "recovery-deferred", gap=SCRATCH_UNAVAILABLE)
     )
     monkeypatch.setattr(
         delegate,
@@ -193,6 +197,7 @@ def test_retry_refusal_preserves_live_owner_handoff_and_pending_invocation(
 
     assert result["reason"] == "pending_recovery_deferred"
     assert result["pending_invocation_id"] == invocation_id
+    assert result["service_gap"] == SCRATCH_UNAVAILABLE
     assert recovery._read(tmp_path, task["id"])["holders"][0]["status"] == "deferred"
     assert task["id"] in recovery.recoverable_task_ids(tmp_path)
     assert [row["invocation_id"] for row in custody.pending_invocations(tmp_path)] == [
@@ -220,6 +225,51 @@ def test_retry_refusal_preserves_live_owner_handoff_and_pending_invocation(
         replay_pending=lambda: True,  # the admitted sweep is the one surface that replays
     )
     assert replayed == []  # the exact deferred handle remains reserved
+    task["_working_recovery"] = {}
+    saved = recovery.adopt_handoff(ctx, task)  # the saved path, its start still unbound
+    assert (saved["status"], saved["pending_invocation_id"], saved["service_gap"]) == (
+        "adopted", invocation_id, SCRATCH_UNAVAILABLE), saved
+    custody._CUSTODY.clear()
+
+
+@pytest.mark.parametrize("state", ["pending", "bound", "mismatched"])
+def test_unwritable_adoption_reports_the_matched_starts_service_gap(monkeypatch, tmp_path, state):
+    from ouroboros.tools import delegate
+    from ouroboros.tools.registry import ToolContext
+
+    custody, recovery, task, snapshot, invocation_id, fingerprint, authority = (
+        _pending_handoff(tmp_path, "recovery-unwritable", gap=SCRATCH_UNAVAILABLE)
+    )
+    if state != "pending":
+        assert custody.record_started(tmp_path, custody.RunCustody(
+            run_id="run-bound", task_id=task["id"], route_id="codex", invocation_id=invocation_id,
+            selected_subagent_id=snapshot["selected_subagent_id"], config_fingerprint=snapshot["config_fingerprint"],
+            work_order_fingerprint=fingerprint, authority_fingerprint=authority,
+            target_root=str(tmp_path) if state == "mismatched" else "",
+        ))
+        task["_working_recovery"] = {}  # collect a saved binding without asking the engine
+
+    def unwritable(*_args):
+        raise OSError("synthetic handoff write failure")
+
+    monkeypatch.setattr(recovery, "_write", unwritable)
+    monkeypatch.setattr(delegate, "exact_start", lambda *_a, **_kw: pytest.fail("unexpected physical retry"))
+    monkeypatch.setattr(custody, "reconcile_task_runs", lambda *_a, **_kw: None)
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id=task["id"])
+    ctx.budget_drive_root = str(tmp_path)
+
+    result = recovery.adopt_handoff(ctx, task)
+
+    assert (result["status"], result["reason"]) == ("recovery_required", "adoption_record_unwritable"), result
+    [receipt] = result["holders"]
+    assert receipt["pending_invocation_id"] == invocation_id
+    assert receipt["run_id"] == ("run-bound" if state == "bound" else "")
+    if state == "mismatched":
+        assert (receipt["status"], receipt["reason"]) == ("refused", "saved_holder_binding_mismatch")
+        assert "service_gap" not in receipt
+    else:
+        assert (receipt["status"], receipt["reason"], receipt["service_gap"]) == (
+            "deferred", "adoption_record_unwritable", SCRATCH_UNAVAILABLE)
     custody._CUSTODY.clear()
 
 
@@ -270,7 +320,11 @@ def test_a_pending_body_that_cannot_be_located_now_defers_the_holder(monkeypatch
     )
     [ref] = [row["request_ref"] for row in custody._iter_rows(custody.event_log_path(tmp_path))
              if row["type"] == custody.START_REQUESTED]
-    evidence_packs.write_pack(tmp_path, "other", 1, [ref])
+    from tests._legacy_packs import as_an_earlier_body_wrote_it
+
+    as_an_earlier_body_wrote_it(tmp_path)  # only a pack can then hold the body
+    raw = evidence_packs.blob_bytes(tmp_path, {**ref, "encoding": "gzip"})
+    legacy.write_pack(tmp_path, "other", 1, [{**{key: ref[key] for key in ("sha256", "kind", "size")}, "data": raw}])
     evidence_packs.ensure_index(tmp_path)
     (tmp_path / "observability" / "blobs" / f"{ref['sha256']}.{ref['kind']}.gz").unlink()
     starts = []
@@ -393,7 +447,7 @@ def test_a_crash_successor_adopting_a_found_failed_command_claims_no_run_it_did_
     import ouroboros.tools.delegate as delegate
 
     custody, recovery, task, snapshot, invocation_id, fingerprint, authority = (
-        _pending_handoff(tmp_path, "recovery-found-failed"))
+        _pending_handoff(tmp_path, "recovery-found-failed", gap=SCRATCH_UNAVAILABLE))
     state = "running" if found == "running" else "failed"
     problem = {"code": "subscription_window_exhausted", "status": 429}
 
@@ -415,6 +469,7 @@ def test_a_crash_successor_adopting_a_found_failed_command_claims_no_run_it_did_
     recovered = receipt["recovery"]
     assert (recovered["run_id"], recovered["settled"]) == ("job-failed", found == "failed-collected"), receipt
     assert recovered["lookup"]["state"] == state, "the replay's own read is kept for the first receipt"
+    assert recovered["service_gap"] == SCRATCH_UNAVAILABLE, "the first receipt repeats the code its start recorded"
     if found == "failed":
         assert (receipt["status"], recovered["lookup"]["problem"]) == ("configured_session_started", problem), receipt
         assert ("The engine had accepted this start. When the engine was read, the command it accepted had already "
@@ -447,7 +502,7 @@ def test_a_crash_successor_adopting_what_another_reader_bound_names_its_recorded
     import ouroboros.tools.delegate as delegate
 
     custody, recovery, task, snapshot, invocation_id, fingerprint, authority = (
-        _pending_handoff(tmp_path, "recovery-bound-elsewhere"))
+        _pending_handoff(tmp_path, "recovery-bound-elsewhere", gap=SERVICE_DIRECTORIES_UNAVAILABLE))
     successor_read = recorded == "bound_saw_running_successor_read_failed"
     assert custody.record_started(tmp_path, custody.RunCustody(
         run_id="job-bound", task_id=task["id"], route_id="codex", invocation_id=invocation_id,
@@ -481,6 +536,8 @@ def test_a_crash_successor_adopting_what_another_reader_bound_names_its_recorded
     recovered = receipt["recovery"]
     assert (receipt["status"], recovered["run_id"], recovered["settled"]) == (
         "configured_session_started", "job-bound", False), receipt
+    # What its start recorded rides along, from the record already read: nothing was replayed or read again for it.
+    assert recovered["service_gap"] == SERVICE_DIRECTORIES_UNAVAILABLE, recovered
     wait = ('Use delegate_wait(run_id="job-bound") to collect its outcome; if collection is still pending, the call '
             "may wait.")
     if successor_read:
@@ -504,6 +561,111 @@ def test_a_crash_successor_adopting_what_another_reader_bound_names_its_recorded
                 "it by, and delegate_wait reads its state.") in guidance, guidance
     assert not [row for row in custody.custody_rows(tmp_path) if row.get("type") == custody.SETTLED], "nothing settles"
     custody._CUSTODY.clear()
+
+
+@pytest.mark.parametrize("gap", [SCRATCH_UNAVAILABLE, ""])
+def test_a_bound_start_its_successor_cannot_read_still_repeats_the_gap_its_request_recorded(monkeypatch, tmp_path,
+                                                                                           gap):
+    """Another reader bound the pending start before the crash successor adopted it, and the successor's one exact read
+    of that job fails (the engine cannot be read, which is not a read that saw the job end), so the work stays
+    deferred as unobserved and nothing is replayed. That receipt still repeats the bare code of the preparation that
+    failed for the start, which only its request record kept (none when none failed), and states none of the end the
+    binding's own read recorded: an unread engine claims nothing about the run's state."""
+    import ouroboros.claudexor_daemon as daemon
+    import ouroboros.tools.delegate as delegate
+
+    custody, _recovery, task, snapshot, invocation_id, fingerprint, authority = (
+        _pending_handoff(tmp_path, "recovery-bound-unobserved", gap=gap))
+    assert custody.record_started(tmp_path, custody.RunCustody(
+        run_id="job-bound", task_id=task["id"], route_id="codex", invocation_id=invocation_id,
+        selected_subagent_id=snapshot["selected_subagent_id"], config_fingerprint=snapshot["config_fingerprint"],
+        work_order_fingerprint=fingerprint, authority_fingerprint=authority),
+        shape={"accepted_start_lookup": "found", "accepted_start_state": "failed"})
+    monkeypatch.setattr(delegate, "exact_start", lambda *_a, **_k: pytest.fail("bound work is never replayed"))
+    reads = []
+
+    class Gateway:  # an engine that cannot be reached: the one exact read raises, as no probe that saw the job would
+        def get_run(self, run_id):
+            reads.append(run_id)
+            raise OSError("engine unreachable")
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(daemon, "ensure_owned_gateway", lambda: Gateway())
+    receipt, _guidance = _first_receipt(tmp_path, task)
+    recovered = receipt["recovery"]
+    assert (receipt["status"], recovered["status"], recovered["reason"], recovered["run_id"]) == (
+        "configured_session_recovery_wake", "recovery_required", "run_unobserved", "job-bound"), receipt
+    assert reads == ["job-bound"], "one exact read, which failed"
+    assert recovered.get("service_gap", "") == gap, recovered
+    assert not {"accepted_start_state", "terminal_state", "settled", "observed_state"} & set(recovered), recovered
+    custody._CUSTODY.clear()
+
+
+@pytest.mark.parametrize("gap", [SCRATCH_UNAVAILABLE, ""])
+@pytest.mark.parametrize("held", ["busy", "inputs_unverified", "custody_changed"])
+def test_a_start_custody_holds_at_its_handoff_stays_pending_and_repeats_the_gap_it_recorded(held, gap):
+    """Custody holding the handoff sent nothing (or, for a changed record, is read and never replayed): each leaves
+    the start pending, so each repeats the bare code of the preparation that failed for it, none when none did."""
+    from ouroboros.delegate_pending import RETRY_INPUTS_UNVERIFIED
+    from ouroboros.delegate_resume import BUSY
+    from ouroboros.tools.delegate import _held_start
+
+    code = {"busy": BUSY, "inputs_unverified": RETRY_INPUTS_UNVERIFIED,
+            "custody_changed": "delegated_start_custody_changed"}[held]
+    refused = json.loads(_held_start(code, "inv-held", {"service_gap": gap} if gap else {}).text)
+    assert (refused["reason"], refused["pending_invocation_id"]) == (code, "inv-held"), refused
+    assert refused.get("service_gap", "") == gap and "definitely_unrun" not in refused, refused
+    assert ("retry_hint" in refused) == (held == "busy"), refused
+
+
+@pytest.mark.parametrize("gap", [SCRATCH_UNAVAILABLE, ""])
+def test_a_refused_claim_of_a_replay_repeats_the_gap_its_pending_start_recorded_a_fresh_one_none(gap):
+    """A start claim refused for the replay of a pending start leaves it pending, so it repeats the bare code of the
+    preparation that failed for it (none when none did); a fresh start's refusal records no start and carries none."""
+    from ouroboros.delegate_start_claims import PENDING_START_RETRY, claim_refusal_fields
+
+    stamped = {"reason": "registration_busy", "detail": "busy", "definitely_unrun": True, "workspace_unprepared": True}
+    recorded = {"service_gap": gap} if gap else {}
+    assert claim_refusal_fields(stamped, "inv-claim", recorded)[2] == {
+        "pending_invocation_id": "inv-claim", "retry_hint": PENDING_START_RETRY, **recorded}
+    assert claim_refusal_fields(stamped, "", recorded)[2] == {"definitely_unrun": True, "workspace_unprepared": True}
+
+
+_ACCEPTED_LEAF = (
+    "The engine accepted this start of the exact configured leaf; the receipt carries the id to supervise it by, and "
+    "delegate_wait reads its state. The leaf has its assignment and its workspace to read for itself. What it "
+    "reports is evidence to check. Waiting is your decision: call delegate_wait when you want its facts; a round you "
+    "take while it works re-reads your whole view, at the size your round facts state where measured, and auxiliary "
+    "children stay yours to schedule. Never rebuild its work. Replay an unresolved start with retry_of; an explicit "
+    "selector and new prompt create an independent run. Every captured result still needs your disposition.")
+_ACCEPTED_RECEIPTS = {  # the leaf the host started for a nanny, and a run a crash successor adopted with no end known
+    "fresh_start": {"status": "configured_session_started", "startup": {"status": "started", "run_id": "run-1"}},
+    "adopted_run": {"status": "configured_session_started", "run_id": "run-1",
+                    "recovery": {"status": "adopted", "run_id": "run-1", "liveness": "unobserved"}},
+}
+
+
+@pytest.mark.parametrize("shape", list(_ACCEPTED_RECEIPTS))
+def test_an_accepted_leafs_first_note_states_facts_and_leaves_the_wait_to_the_nanny(tmp_path, shape):
+    """The note a nanny's first round reads beside the receipt of the leaf the host started for it (or of a run a
+    crash successor adopted with no end known) states facts and leaves when to wait to the nanny: the leaf has its
+    assignment and its workspace to read for itself, its report is evidence to check, a round taken while it works
+    re-reads the whole view at the size the round facts record, and auxiliary children stay the nanny's to schedule.
+    It no longer asks the nanny to prepare its verification beside the running leaf (owner, 8 Dec 2026)."""
+    from ouroboros import subagent_bootstrap
+
+    raw = json.dumps(_ACCEPTED_RECEIPTS[shape], ensure_ascii=False, indent=2)
+    messages = []
+    subagent_bootstrap.append_startup_receipt(SimpleNamespace(drive_root=tmp_path, budget_drive_root=str(tmp_path)),
+                                              messages, raw)
+    [row] = messages
+    head = f"[CONFIGURED SESSION STARTUP / WAKE RECEIPT]\n{raw}\n"
+    assert row["content"].startswith(head), row
+    guidance = row["content"][len(head):]
+    assert guidance == _ACCEPTED_LEAF, guidance
+    assert "parallel judgment" not in guidance and "prepare how you will verify" not in guidance, guidance
 
 
 @pytest.mark.parametrize("shape, held", [

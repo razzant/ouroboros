@@ -11,7 +11,7 @@ shipped API default panel into catalog rows for the migration and the wizard.
 
 No settings or transport are read here. Exact discovery misses are typed
 refusals with no partial output; a policy's explicit ordered successor (Codex:
-Sol 6.2 → 6.1 → 5.6; Cursor: Grok 4.7 → 4.6; Agy: Hydrogen → Flash 3.8) answers only
+Sol 6.2 → 6.1 → 5.6; Cursor: Grok 4.7 → 4.6; Agy: Hydrogen → Flash 3.8 → Helium) answers only
 from discovery, said in the receipt and diagnostics. Rows are unpinned by default so Claudexor owns
 compatible account rotation; Cursor and Agy keep effort in both their compound
 model slug and the explicit row field.
@@ -92,10 +92,12 @@ _MODEL_ALIASES: Dict[str, Dict[str, Tuple[str, ...]]] = {
         "grok-4.6": ("cursor-grok-4.6-{effort}", "grok-4.6-{effort}"),
     },
     # agy (Antigravity) spells effort inside the id like cursor. Hydrogen High
-    # is preferred; Flash High remains its discovery-confirmed successor.
+    # is preferred, then Flash High, then Helium High (``gemini-helium-high``,
+    # listed by agy 1.6.1, 2026-12-20).
     HARNESS_AGY: {
         "gemini-4-hydrogen": ("gemini-4-hydrogen-{effort}",),
         "gemini-3.8-flash": ("gemini-3.8-flash-{effort}",),
+        "gemini-helium": ("gemini-helium-{effort}",),
         "gemini-3.1-pro": ("gemini-3.1-pro-{effort}",),
     },
 }
@@ -230,7 +232,7 @@ _TASK_POLICIES: Dict[str, SurfacePolicy] = {
     HARNESS_CLAUDE: _surface("opus-5.5", "medium"),
     HARNESS_CODEX: _CODEX_SOL,
     HARNESS_CURSOR: _surface("grok-4.7", "high", _GROK),
-    HARNESS_AGY: _surface("gemini-4-hydrogen", "high", ("gemini-3.8-flash",)),
+    HARNESS_AGY: _surface("gemini-4-hydrogen", "high", ("gemini-3.8-flash", "gemini-helium")),
 }
 
 _POLICY_HARNESSES = (HARNESS_CLAUDE, HARNESS_CODEX, HARNESS_CURSOR)
@@ -634,27 +636,20 @@ def _effective_api_models(settings: Mapping[str, Any]) -> Tuple[str, str]:
             light if light and model_has_credentials_in_settings(light, dict(settings)) else "")
 
 
-def _actor(
-    row_id: str, recommendation: str, route: RouteSpec, effort: str, processing: str = "",
-) -> ConfiguredSubagent:
-    # `name` is retired (owner decision 1=A): identity is the neutral id plus
-    # derived route facts; recommended_use is the one semantic field.
-    return ConfiguredSubagent(
-        subagent_id=row_id,
-        recommended_use=recommendation,
-        route=route,
-        effort=effort,
-        processing_preference=processing,
-    )
-
-
-def _row_identity(route: RouteSpec, processing: str = "") -> Tuple[Any, ...]:
+def _row_identity(route: RouteSpec, processing: str = "", *,
+                  settings: Optional[Mapping[str, Any]] = None) -> Tuple[Any, ...]:
     """A row's identity for de-duplication: kind, account pin, processing and an API target as the route grammar
     reads it (``m``, ``openrouter::m`` and ``openrouter@default::m`` are one route; a named connection, the local
-    lane or another model is another, ``parse_model_route``). The row keeps its target as written."""
+    lane or another model is another, ``parse_model_route``). The row keeps its target as written. Processing is
+    compared as the save compares engines (``configured_subagents.engine_identity``/``engine_handle``): resolved
+    under ``settings``, with Standard the baseline an unset tier is, so no shown pair is refused as twins."""
+    from ouroboros.model_slots import resolve_processing_preference
+
     parts = parse_model_route(route.target_id) if route.kind == ROUTE_KIND_API_MODEL else None
     target = (parts.kind, parts.connection, parts.model, parts.local) if parts and parts.valid else route.target_id
-    return (route.kind, target, route.credential_profile_id, processing)
+    tier = resolve_processing_preference(override=processing or None, settings=dict(settings or {}),
+                                        strict_retired=False)
+    return (route.kind, target, route.credential_profile_id, "" if tier == "standard" else tier)
 
 
 def _openrouter_helper_connection(settings: Mapping[str, Any]) -> Optional[str]:
@@ -702,6 +697,16 @@ def compile_available_subagents(
     diagnostics: list[Dict[str, Any]] = []
     seen: set[Tuple[Any, ...]] = set()  # ``_row_identity``: route kind, target, account pin, processing
 
+    def add_actor(row_id: str, recommendation: str, route: RouteSpec, *, effort: str = "", processing: str = "") -> bool:
+        identity = _row_identity(route, processing, settings=settings)
+        if identity in seen:
+            return False
+        # `name` is retired (owner decision 1=A): a neutral id, derived route facts and one semantic field.
+        actors.append(ConfiguredSubagent(subagent_id=row_id, recommended_use=recommendation, route=route,
+                                         effort=effort, processing_preference=processing))
+        seen.add(identity)
+        return True
+
     for index, row in enumerate(session_rows):
         harness = str(row["harness"])
         route = RouteSpec(
@@ -709,9 +714,6 @@ def compile_available_subagents(
             str(row["target_id"]),
             str(row.get("credential_profile_id") or "").strip(),
         )
-        identity = _row_identity(route)
-        if identity in seen:
-            continue
         if index == 0:
             row_id, recommendation = "primary-builder", PRIMARY_RECOMMENDATION
         elif index == 1:
@@ -720,9 +722,7 @@ def compile_available_subagents(
             row_id, recommendation = (
                 f"alternative-builder-{harness}", ALTERNATIVE_RECOMMENDATION,
             )
-        actors.append(_actor(row_id, recommendation, route,
-                             str(row["effort"]) if row.get("effort_in_model_id") else ""))
-        seen.add(identity)
+        add_actor(row_id, recommendation, route, effort=str(row["effort"]) if row.get("effort_in_model_id") else "")
 
     def api_actor(row_id: str, recommendation: str, role: str) -> bool:
         binding = _row_binding(settings, role)
@@ -730,13 +730,7 @@ def compile_available_subagents(
             return False
         route = RouteSpec(ROUTE_KIND_API_MODEL, binding["route"]["target_id"],
                           binding["route"].get("credential_profile_id", ""))
-        processing = binding.get("processing_preference", "")
-        identity = _row_identity(route, processing)
-        if identity in seen:
-            return False
-        actors.append(_actor(row_id, recommendation, route, "", processing))
-        seen.add(identity)
-        return True
+        return add_actor(row_id, recommendation, route, processing=binding.get("processing_preference", ""))
 
     main, light = _effective_api_models(settings)
     if not actors and main:
@@ -752,10 +746,7 @@ def compile_available_subagents(
 
         for row_id, model, recommendation in OPENROUTER_HELPER_DEFAULTS:
             route = RouteSpec(ROUTE_KIND_API_MODEL, route_on_connection(model, "openrouter", connection))
-            identity = _row_identity(route)
-            if identity not in seen:
-                actors.append(_actor(row_id, recommendation, route, ""))
-                seen.add(identity)
+            if add_actor(row_id, recommendation, route):
                 helpers += 1
 
     if len(session_rows) == 1 and not (main or light or helpers):
@@ -854,6 +845,8 @@ def compile_install_preset(
     capability: Optional[Mapping[str, Any]] = None,
     model_catalog: Sequence[Mapping[str, Any]] = (),
     select_model_settings: Optional[Callable[[Mapping[str, Any]], Dict[str, Any]]] = None,
+    project_actor_settings: Optional[Callable[[Dict[str, Any]], None]] = None,
+    add_reviewers: bool = True,
 ) -> SubscriptionInstallPreset:
     """Compile the install-time preset for the connected harnesses.
 
@@ -863,14 +856,18 @@ def compile_install_preset(
     notes); it is recorded in the receipt for disclosure and never gates a
     seat — an engine that answers a discovery list is the authority on what it
     can route.
-    ``select_model_settings`` limits the catalog's proposals before anything is
-    compiled with them; the preset's ``model_settings`` are the ones that remain.
+    ``select_model_settings`` limits the catalog's proposals; ``project_actor_settings``
+    resolves options on the resulting routes without adding any saved model proposals.
+    ``add_reviewers=False`` (an owner draft saved as posted, ``gateway.onboarding.keeps_posted``)
+    picks, marks and judges no reviewer seat; the discovery check still runs.
     """
     settings = settings or {}
     model_settings = compile_model_settings(model_catalog, settings)
     if select_model_settings is not None:
         model_settings = select_model_settings(model_settings)
     settings = {**settings, **model_settings}
+    if project_actor_settings is not None:
+        project_actor_settings(settings)
     connected = connected_preset_harnesses(discoveries)
     discovery = {str(d.harness_id): d for d in discoveries}
     required_models = (
@@ -909,7 +906,7 @@ def compile_install_preset(
                 ),
             )
 
-    reviewer_connected = tuple(h for h in _POLICY_HARNESSES if h in connected)
+    reviewer_connected = tuple(h for h in _POLICY_HARNESSES if h in connected) if add_reviewers else ()
     resolved: Dict[str, List[Dict[str, Any]]] = {}
     if reviewer_connected:
         seats = _compile_policy_seats(reviewer_connected)
@@ -918,10 +915,10 @@ def compile_install_preset(
             if refusal is not None:
                 return SubscriptionInstallPreset(connected=connected, refusal=refusal)
             resolved[surface] = rows
-        # The review pool IS catalog rows, so an owner draft is extended too
-        # (its marked rows are shown with it before the completion write); the
-        # former inline lane had no catalog to live in. No advisory seat exists:
-        # the preflight reviewer is a row the author names.
+        # The review pool IS catalog rows, so an unmarked owner draft is
+        # extended too (its marked rows are shown with it before the completion
+        # write). No advisory seat exists: the preflight reviewer is a row the
+        # author names.
         available, ref_diagnostics = _mark_review_rows(
             available, resolved[SURFACE_TRIAD], resolved[SURFACE_SCOPE])
         if ref_diagnostics:

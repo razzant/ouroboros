@@ -226,10 +226,9 @@ def _validate_concrete_session_target(route: RouteSpec, where: str) -> None:
 
 
 def _row_processing(document: Mapping[str, Any], raw: Any = None, *, role: str = "") -> str:
-    """Authored row / role / global precedence resolved on the DOCUMENT plane."""
+    """Authored row / role / retired-global precedence on the DOCUMENT plane."""
     return resolve_processing_preference(
-        role, override=normalize_processing_preference(raw) or None, settings=dict(document),
-    )
+        role, override=normalize_processing_preference(raw) or None, settings=dict(document), strict_retired=False)
 
 
 def _resolve_actor_slot(
@@ -736,8 +735,7 @@ def _row_engine(document: Mapping[str, Any], row: Mapping[str, Any]) -> tuple:
     """A catalog row's execution identity plus delivery, compared against ``Seat.engine()``."""
     route = _row_route(row)
     effort = str(row.get("effort") or "").strip().lower() or compound_session_effort(route)
-    processing = resolve_processing_preference(
-        override=normalize_processing_preference(row.get("processing_preference")) or None, settings=dict(document))
+    processing = _row_processing(document, row.get("processing_preference"))
     if route.is_session:
         delivery, access = DELIVERY_SESSION, str(row.get("access") or "full")
     else:
@@ -957,7 +955,7 @@ class _Pool:
         if source_row is not None:
             processing = str(source_row.get("processing_preference") or "")
         else:
-            inherited = resolve_processing_preference("", settings=dict(self.document))
+            inherited = _row_processing(self.document)
             processing = seat.processing_preference if seat.processing_preference != inherited else ""
         row_id = self.next_id()
         payload: Dict[str, Any] = {
@@ -1408,20 +1406,27 @@ ROLLBACK_SENTENCE = (
 
 
 def owner_message(outcome: MigrationOutcome, snapshot_path: str, *,
-                  environment_retired_keys: Sequence[str] = ()) -> str:
+                  environment_retired_keys: Sequence[str] = (), said: bool = False) -> str | tuple[str, dict]:
     """The ONE English owner-chat message for a migration (contract §1.5 template).
     ``environment_retired_keys``: the retired review keys the boot found set in the process
     environment (``server_maintenance.environment_retired_review_keys``) — a never-configured
-    document is then not told it had no review settings; those keys are named as not read."""
+    document is then not told it had no review settings; those keys are named as not read. With ``said``, return its
+    notice fields too. The detailed success report intentionally keeps its before/after evidence and rollback words."""
     if outcome.error:
-        return (
-            "⚙️ Review settings could not be migrated automatically: "
-            f"{outcome.error}. The review lanes setting stays in your document and the subagent "
+        from ouroboros.host_notice import phrase
+
+        template = (
+            "Review settings could not be migrated automatically: "
+            "{error}. The review lanes setting stays in your document and the subagent "
             "catalog is unchanged; mark reviewers in Settings → Agents to finish. "
-            + (f"Snapshot: {snapshot_path}." if snapshot_path else "No snapshot could be written.")
+            + ("Snapshot: {snapshot}." if snapshot_path else "No snapshot could be written.")
         )
+        body, meta = phrase("review_pool_migration_failed", template, error=outcome.error,
+                            **({"snapshot": snapshot_path} if snapshot_path else {}))
+        text = f"⚙️ {body}"
+        return (text, meta) if said else text
     if outcome.noop:
-        return ""
+        return ("", {}) if said else ""
     where = (f"Snapshot: {snapshot_path}. {ROLLBACK_SENTENCE}" if snapshot_path
              else "No snapshot could be written, so there is no rollback source.")
     snap = outcome.snapshot
@@ -1442,12 +1447,13 @@ def owner_message(outcome: MigrationOutcome, snapshot_path: str, *,
             head = ("⚙️ Review pool initialized. This install had no review settings (no review lanes, no subagent "
                     "catalog), so the factory reviewer rows run as its review pool: the rows of the subagent "
                     "catalog marked “Reviewer”.")
-        return "\n".join([
+        text = "\n".join([
             head,
             f"{summary.get('rows_marked_after', 0)} reviewer rows, {summary.get('distinct_models', 0)} distinct models: "
             + "; ".join(rows) + "." + ("" if rows else f" Nothing reviews yet: {NO_REACHABLE_MAIN}"),
             f"{where} Adjust in Settings → Agents.",
         ])
+        return (text, {}) if said else text
     if outcome.slots_state == "absent":
         head = ("⚙️ Review settings migrated. This install ran the shipped default review lanes (Triad / Scope / "
                 "Advisory / Deep review); they became one review pool: the rows of the subagent catalog marked "
@@ -1494,7 +1500,8 @@ def owner_message(outcome: MigrationOutcome, snapshot_path: str, *,
     if snap.get("not_in_effect"):
         lines.append("Not in effect before, retired: " + ", ".join(snap["not_in_effect"]) + ".")
     lines.append(f"{where} Adjust in Settings → Agents.")
-    return "\n".join(lines)
+    text = "\n".join(lines)
+    return (text, {}) if said else text
 
 
 __all__ = [

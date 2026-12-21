@@ -6,6 +6,7 @@ const { callMemberOf, callSpan, createCallCards } = await import('../../skills/l
 const { createCallLight } = await import('../../skills/live_conversation/ui/call_light.js');
 const { callClock, markedCall } = await import('../../skills/live_conversation/ui/call_mark.js');
 const { CALL_VISUAL, waveShape } = await import('../../skills/live_conversation/ui/call_aura.js');
+const { signalStandardRetry } = await import('../modules/standard_retry.js');
 
 const live = (extra = {}) => ({ state: 'live', code: '', detail: '', action: '', words: '', phase: '',
     muted: false, activity: { working: false, label: '' }, ...extra });
@@ -248,11 +249,18 @@ class FakeNode {
     }
     setAttribute(name, value) { this.attributes[name] = String(value); }
     addEventListener(type, fn) { this.listeners[type] = fn; }
+    removeEventListener(type, fn) { if (this.listeners[type] === fn) delete this.listeners[type]; }
+    dispatchEvent(event) {
+        for (let node = this; node; node = event.bubbles ? node.parentNode : null) {
+            node.listeners[event.type]?.({ type: event.type, target: this });
+        }
+    }
     click() { this.listeners.click?.(); }
 }
 
 function feedFixture({ live = () => 'c1' } = {}) {
-    const doc = { createElement: tag => new FakeNode(tag, doc) };
+    const Event = class { constructor(type, init) { Object.assign(this, { type, bubbles: Boolean(init?.bubbles) }); } };
+    const doc = { createElement: tag => new FakeNode(tag, doc), defaultView: { Event } };
     const feed = new FakeNode('div', doc);
     doc.feed = feed;
     Object.assign(feed, { scrollTop: 0, scrollHeight: 1000, clientHeight: 400 });
@@ -362,6 +370,38 @@ test('a call already in the room\'s history is one closed card, and an older pag
     cards.destroy();
 });
 
+test('a search retried on Standard reads on the call card while the call\'s own work card is folded', () => {
+    const { feed, cards, card, row } = feedFixture();
+    // The work card says it through its own room's seam (chat's standard_retry.js), as chat draws it.
+    const workCard = (taskId) => {
+        const node = new FakeNode('div', feed.ownerDocument);
+        node.className = 'chat-live-card';
+        node.dataset.taskId = taskId;
+        feed.append(node);
+        return node;
+    };
+    const says = () => !card().querySelector('.call-card-retry').hidden;
+    const work = workCard('call-task');
+    const other = workCard('other-task');
+    signalStandardRetry({ root: work }, true);  // a greeting's search, before the call's task is known
+    cards.update({ call_id: 'c1', speaker: 'owner', item_id: 'o1', text: 'Hi', final: false });
+    assert.ok(!work.classList.contains('call-folded'));  // until then the work card itself stays and says it
+    assert.equal(says(), false);
+    row('user', 'Hi', { clientMessageId: 'call:c1:o1', taskId: 'call-task' }, 1000);
+    cards.scan();
+    assert.ok(work.classList.contains('call-folded'));
+    assert.equal(says(), true);  // read from the card it folds
+    assert.equal(card().querySelector('.call-card-retry').textContent, 'Web search retried on Standard');
+    signalStandardRetry({ root: work }, false);  // a newer attempt of the call's work takes it back
+    assert.equal(says(), false);
+    signalStandardRetry({ root: other }, true);
+    assert.equal(says(), false);  // another work's mark is not the call's
+    signalStandardRetry({ root: work }, true);  // after folding: no rescan, the card follows the signal
+    assert.equal(says(), true);
+    cards.destroy();
+    assert.equal(feed.listeners['ouro:work-standard-retry'], undefined);
+});
+
 test('what a room row is to a call, and how a call\'s span reads', () => {
     const calls = new Map([['call-task', 'c1']]);
     const node = (className, data) => ({ classList: { contains: name => className.split(' ').includes(name) }, dataset: data });
@@ -386,6 +426,25 @@ test('a caption follows the newest message only for a reader who is there', () =
     feed.scrollHeight = 1200;
     cards.update({ call_id: 'c1', speaker: 'owner', item_id: '1', text: ' again', final: false });
     assert.equal(feed.scrollTop, 100);
+});
+
+test('an empty non-final bind to an earlier phrase neither revives it nor moves or doubles it', () => {
+    const { cards, lines, card } = feedFixture();
+    const say = (item, text, extra = {}) => cards.update({ call_id: 'c1', speaker: 'ouroboros', item_id: item, text, final: false, ...extra });
+    const states = () => card().querySelector('.call-card-lines').children.map(n => [n.dataset.callCaption, n.lastChild.textContent]);
+    say('a', 'Alpha');
+    say('b', 'Beta');  // a new utterance of the same speaker cuts Alpha short
+    assert.deepEqual(states(), [['final', 'Alpha'], ['streaming', 'Beta']]);
+    say('a', '', { replace: false });  // the audio's bind to Alpha
+    assert.deepEqual(states(), [['final', 'Alpha'], ['streaming', 'Beta']]);
+    say('c', '', { replace: false });  // a bind before any words shows nothing
+    say('c', '', { replace: true });
+    assert.equal(states().length, 2);
+    say('b', 'Beta fixed', { replace: true });  // a text correction stays
+    assert.deepEqual(states(), [['final', 'Alpha'], ['streaming', 'Beta fixed']]);
+    say('b', '', { final: true });  // an empty final keeps its old meaning: the line goes
+    assert.deepEqual(states(), [['final', 'Alpha']]);
+    assert.equal(lines().length, 1);
 });
 
 function lightFixture({ reduce = false, shown = true } = {}) {

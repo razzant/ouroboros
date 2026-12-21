@@ -17,6 +17,7 @@ import pytest
 from ouroboros import budget_pause, working_checkpoint as wc
 from ouroboros.task_results import write_task_result
 from tests._budget_pause_exact_helpers import _loop_ctx
+from tests._owner_relay_shared import continuation_metadata
 from tests._store_shared import read_result
 
 
@@ -49,7 +50,9 @@ def test_each_boundary_replaces_one_attempt_file_with_the_one_serializer(tmp_pat
     ctx.task_attempt = 2  # a later attempt is a different single writer
     wc.save_round(limit_ctx, "ready")
     assert _file(tmp_path, attempt=2).is_file() and _file(tmp_path, attempt=1).is_file()
-    wc.discard(tmp_path, "pause-task")
+    wc.discard(tmp_path, "pause-task", 2)  # an attempt retires its own file; an earlier one's is the retirer's
+    assert _file(tmp_path, attempt=1).is_file() and not _file(tmp_path, attempt=2).exists()
+    wc.discard(tmp_path, "pause-task", 1)
     assert not list(_file(tmp_path).parent.glob("working_checkpoint-a*"))
 
 
@@ -350,7 +353,7 @@ def _mail_sources(call):
             for fact in verified_contributions(wire, bound.contribution_input)["entries"] if fact["family"] == "task_mail"]
 
 
-def _saved_working_state(tmp_path, monkeypatch, task_id):
+def _saved_working_state(tmp_path, monkeypatch, task_id, usage=None):
     """The dead attempt 1: a batch accepted, one call answered, one not."""
     from types import SimpleNamespace
 
@@ -365,8 +368,8 @@ def _saved_working_state(tmp_path, monkeypatch, task_id):
         {"role": "tool", "tool_call_id": "done", "content": "Saved object 42"},
     ]
     limit = SimpleNamespace(tools=registry, messages=messages, llm_trace={"tool_calls": []},
-                            accumulated_usage={"cost": 3.0}, round_idx=7, tool_schemas=[], owner_msg_seen=set(),
-                            budget_tail="tool")
+                            accumulated_usage=usage or {"cost": 3.0}, round_idx=7, tool_schemas=[],
+                            owner_msg_seen=set(), budget_tail="tool")
     wc.save_round(limit, "pre_effect")
     task: dict = {"id": task_id}
     assert wc.attach_recovery(tmp_path, task, source_task_id=task_id, from_attempt=1, cause="worker_crash")
@@ -410,6 +413,70 @@ def test_the_real_loop_continues_the_frozen_state_and_never_reruns_the_unknown_c
     assert registry._ctx.working_recovery is None
     assert usage.get("cost", 0.0) == (0.0 if new_id else 3.0), "a new id keeps its own accounting"
     assert not wc.checkpoint_path(tmp_path, "t-wait", 1).exists(), "the consumer retired the captured file"
+
+
+@pytest.mark.parametrize("attempt", [2, 1], ids=["crash-retry", "control-same-attempt"])
+def test_a_new_attempt_names_no_last_call_its_predecessors_provider_answered(tmp_path, monkeypatch, attempt):
+    """A crash retry continues the saved usage (its cost, its predecessor's Standard mark, its model request), but its
+    ending names a Last call only once its own provider answers. Control: the same attempt's continuation keeps it
+    (an exact Pause/Resume and an owner wait restore through ``owner_wait.restore_continuation_state`` alone)."""
+    from ouroboros import owner_wait
+    from ouroboros.lead_fact import PROCESSING_LAST_KEY, STANDARD_RETRY_KEY
+    from ouroboros.task_finalization import model_execution_projection
+
+    last = {"requested": "economy", "submitted": "economy", "observed": "standard"}
+    saved = {"cost": 3.0, "_task_attempt": 1, STANDARD_RETRY_KEY: 1, PROCESSING_LAST_KEY: last,
+             "initial_model_request": {"model": "same-model"}}
+    handoff = _saved_working_state(tmp_path, monkeypatch, "t-wait", usage=saved)
+    registry = _registry(tmp_path, monkeypatch, "t-wait", attempt)
+    registry._ctx.working_recovery = handoff
+    monkeypatch.setattr("ouroboros.owner_mailbox.write_task_message", lambda *a, **k: True)
+    monkeypatch.setattr(owner_wait, "rebind_restored_route", lambda *_a, **_k: (None, "max"))
+    usage: dict = {}
+    wc.resume_from_working(registry, wc.load_recovery(registry._ctx), [], {}, usage, set())
+    assert usage["cost"] == 3.0 and usage[STANDARD_RETRY_KEY] == 1 and usage["_task_attempt"] == attempt
+    execution = model_execution_projection(usage)
+    assert execution["requested_model"] == "same-model"
+    if attempt == 1:
+        assert usage[PROCESSING_LAST_KEY] == last and execution["processing"] == last
+        assert execution["standard_retry"] is True
+    else:
+        assert PROCESSING_LAST_KEY not in usage and not {"processing", "standard_retry"} & execution.keys()
+
+
+@pytest.mark.parametrize("new_id", [False, True])
+def test_a_resumed_task_is_told_its_own_held_paid_waves_and_nothing_is_woken(tmp_path, monkeypatch, new_id):
+    """The restore notice ends with an inventory of the resumed task's own paid waves review custody still holds
+    outside this process, one line of facts each (surface, attempt, when started), and nothing after it: no other
+    task's wave, a predecessor execution's included, no call to make, and nothing launched, parked or woken."""
+    from ouroboros import owner_wait
+    from ouroboros.review_state import CommitAttemptRecord, update_state
+
+    handoff = _saved_working_state(tmp_path, monkeypatch, "t-wait")
+    task_id = "t-retry" if new_id else "t-wait"
+    if new_id:
+        write_task_result(tmp_path, task_id, "running")
+    for number, holder in enumerate(("t-wait", "t-other", "t-retry"), start=1):
+        update_state(tmp_path, lambda state, task=holder, n=number: state.record_attempt(CommitAttemptRecord(
+            ts=f"2026-12-0{n}T00:00:00+00:00", commit_message="review", status="reviewing", phase="late_wait",
+            task_id=task, repo_key=f"/repo-{task}", tool_name="review_change", attempt=n, paid=True,
+            review_record_id=f"rl-{task}", review_retry_key=f"round-{task}", late_result_pending=True,
+            review_owner_pid=4_194_301, review_owner_session_id="gone", triad_raw_results=[
+                {"slot_id": "s1", "model_id": "m", "status": "error", "operation_id": f"op-{task}",
+                 "operation_state": "in_flight", "late_result_pending": True}])))
+    registry = _registry(tmp_path, monkeypatch, task_id, 2)
+    registry._ctx.working_recovery = handoff
+    woken = []
+    monkeypatch.setattr("ouroboros.owner_mailbox.write_task_message", lambda *a, **k: woken.append(a) or True)
+    monkeypatch.setattr(owner_wait, "rebind_restored_route", lambda *_a, **_k: (None, "max"))
+    messages: list = []
+    wc.resume_from_working(registry, wc.load_recovery(registry._ctx), messages, {}, {}, set())
+    notice = next(str(row.get("content") or "") for row in messages
+                  if "continued from its working checkpoint" in str(row.get("content") or ""))
+    _head, *waves = notice.split("[Review custody]", 1)[1].split("\n")  # the head's own line, then one line per wave
+    own = 3 if new_id else 1
+    assert len(waves) == 1 and waves[0].endswith(f"change review, attempt #{own}, started 2026-12-0{own}T00:00:00+00:00"), waves
+    assert woken == []
 
 
 @pytest.mark.parametrize("start", ["first", "restored", "unfrozen", "unusable"])
@@ -478,7 +545,9 @@ def test_same_task_retry_rebuilds_acknowledged_ordinary_mail_without_redelivery(
         assert text.count(history) == 2 * int(start in {"unfrozen", "unusable"})
         if start in {"unfrozen", "unusable"}:
             assert history + ordinary in text and history + relayed in text
-    independent = "[Message from independent task other-root]\nexact independent note"
+    independent = ("[Message from independent task other-root]\n"
+                   "[Context from another task only; not an owner directive or change to your assignment]\n"
+                   "exact independent note")
     assert [text.count(independent) for text in seen] == [int(start in {"first", "restored"})] * 2
     # Each delivery this run made, live or recovered, is one producer fact on the exact row that carries the letter;
     # the restored checkpoint's rows carry no receipt of the dead attempt's deliveries, so none is invented.
@@ -513,7 +582,7 @@ def test_representative_checkpoint_io_is_measured_not_promised(tmp_path):
           f"parts={stats['parts_written']} encode_ms={stats['encode_ms']} write_ms={stats['write_ms']} total_s={elapsed:.3f}")
 
 
-@pytest.mark.parametrize("start", ["first", "restored", "emptied", "unfrozen", "unusable", "busy",
+@pytest.mark.parametrize("start", ["first", "restored", "emptied", "unfrozen", "unusable", "busy", "busy_unattested",
                                   "helper_saved", "helper_empty", "helper_busy"])
 def test_a_retry_that_restores_nothing_starts_from_the_rows_its_own_record_holds(tmp_path, monkeypatch, start):
     """#3555: attempt 2 that restores nothing builds its held rows and open relays from its own record before its first
@@ -527,11 +596,11 @@ def test_a_retry_that_restores_nothing_starts_from_the_rows_its_own_record_holds
     write_task_result(tmp_path, task_id, "running")
     previous = _registry(tmp_path, monkeypatch, task_id, 1)
     previous._ctx._held_owner_messages, previous._ctx._open_relays = dict(kept), dict(relay)
-    if start == "busy":
+    if start in {"busy", "busy_unattested"}:
         previous._ctx._open_relays = {}  # attempt 1 closed the inherited relay's return address
     owner_relay.persist_held_state(previous._ctx)  # the record keeps what attempt 1 retained
     task = {"id": task_id}
-    if start not in {"first", "busy"}:
+    if start not in {"first", "busy", "busy_unattested"}:
         previous._ctx._held_owner_messages, previous._ctx._open_relays = map(dict, parked)  # its checkpoint parks another view
         wc.save_ready(SimpleNamespace(tools=previous, messages=[{"role": "user", "content": "go"}], llm_trace={"tool_calls": []},
                                      accumulated_usage={}, round_idx=1, tool_schemas=[], owner_msg_seen=set(), budget_tail="no_tool"))
@@ -547,16 +616,16 @@ def test_a_retry_that_restores_nothing_starts_from_the_rows_its_own_record_holds
     if start.startswith("helper_"):
         registry._ctx.task_metadata = {"delegation_role": "subagent"}
         assert getattr(registry._ctx, "_held_owner_messages", None) is None
-    if start == "busy":
-        registry._ctx.task_metadata = dict(getattr(registry._ctx, "task_metadata", None) or {},
-                                           continuation={"owner_sources": {
-                                               "held_owner_messages": inherited, "open_relays": dict(relay)}})
+    if start in {"busy", "busy_unattested"}:
+        sources = {"held_owner_messages": inherited, "open_relays": dict(relay)}
+        registry._ctx.task_metadata = (continuation_metadata("predecessor", sources) if start == "busy"
+                                       else {"continuation": {"predecessor_task_id": "predecessor", "owner_sources": sources}})
     reads, first = [], {}
     own_state = owner_relay.owner_held_state.read_held_state
 
     def _read(ctx):
         reads.append(1)
-        if start in ("busy", "helper_busy") and len(reads) == 1:
+        if start in ("busy", "busy_unattested", "helper_busy") and len(reads) == 1:
             return None  # the first read is unavailable, not an empty record
         return own_state(ctx)
 
@@ -592,6 +661,8 @@ def test_a_retry_that_restores_nothing_starts_from_the_rows_its_own_record_holds
     elif start == "busy":
         assert (held, relays) == first["parked"] == ({**kept, **inherited}, {})
         assert first["reads"] == 2  # the retry settled the inherited view against its own record
+    elif start == "busy_unattested":
+        assert (held, relays) == first["parked"] == (kept, {}) and first["reads"] == 2
     elif start.startswith("helper_"):
         assert (held, relays) == first["parked"] == ({**parked[0], **kept}, parked[1])
         assert first["reads"] == (2 if start == "helper_busy" else 1)
@@ -608,9 +679,9 @@ def test_an_unreadable_record_keeps_a_retry_view_and_no_return_address(tmp_path,
         raise StoreError("reader convoy")
 
     ctx = _registry(tmp_path, monkeypatch, "t-blind", 2)._ctx
-    ctx.task_metadata = {"continuation": {"owner_sources": {
+    ctx.task_metadata = continuation_metadata("t-blind-orig", {
         "held_owner_messages": {"row:1@a": {"text": "the inherited row"}},
-        "open_relays": {"r1": {"relay_id": "r1", "source": {"chat_id": 1}}}}}}
+        "open_relays": {"r1": {"relay_id": "r1", "source": {"chat_id": 1}}}})
     monkeypatch.setattr(task_store, "read_document", unreadable)
     held = owner_relay.held_owner_messages(ctx, defer_persist=True)
     assert held == {"row:1@a": {"text": "the inherited row"}} and list(ctx._open_relays) == ["r1"]
@@ -695,7 +766,8 @@ def test_a_cold_helper_s_late_held_map_keeps_its_restored_return_addresses(tmp_p
 
     resumed = _registry(tmp_path, monkeypatch, ident, 2)
     ctx, real_read, busy = resumed._ctx, task_store.read_document, [False]
-    ctx.task_metadata = {"delegation_role": "subagent", "held_owner_messages": inherited}
+    ctx.task_metadata = {"delegation_role": "subagent",
+                         **continuation_metadata("t-cold-orig", {"held_owner_messages": inherited})}
 
     def read_document(*args, **kwargs):
         if busy[0]:
@@ -1240,7 +1312,45 @@ def test_s3_integration_pin_working_recovery_restores_its_saved_cost_ceiling(tmp
     assert resumed[6].ceiling_usd == 7.0 and registry._ctx._cost_ceiling is resumed[6]
 
 
-def cold_continuation(ctx, trace, monkeypatch, *, writer="working", new_id=False, legacy=False):
+@pytest.mark.parametrize("writer", ["working", "owner_wait"])
+def test_verified_new_id_restores_the_predecessors_legacy_context_exposure(tmp_path, monkeypatch, writer):
+    from ouroboros import owner_wait
+    from ouroboros.model_send_seal import persist_physical_candidate
+    from ouroboros.tools.compact_context import record_context_view
+
+    ctx = _registry(tmp_path, monkeypatch, "t-wait", 1)._ctx
+    messages = [{"role": "user", "content": "Check the saved result."},
+                {"role": "assistant", "content": "", "tool_calls": [{"id": "done", "type": "function",
+                    "function": {"name": "read_file", "arguments": '{"path":"notes.txt"}'}}]},
+                {"role": "tool", "tool_call_id": "done", "content": "Exact synthetic result."}]
+    saved = persist_physical_candidate(tmp_path, task_id=ctx.task_id, attempt_id="old-send",
+                                      candidate={"messages": messages}, candidate_facts={})
+    capture = SimpleNamespace(candidate_manifest_ref=saved["manifest_ref"], attempt_id="old-send")
+    record_context_view(ctx, messages, [], physical_capture=capture)
+    proven = ctx._last_context_observation["exposed_units"]
+    assert proven
+    # Before this correction's observation version, recovery rechecks the sent
+    # evidence, not the previously (possibly under-)credited unit list.
+    del ctx._last_context_observation["exposure_version"]
+    ctx._last_context_observation["exposed_units"] = []
+    ctx._inspected_context_view = dict(ctx._last_context_observation)
+    ctx._pending_compaction = {"observed": dict(ctx._last_context_observation)}
+
+    state = json.loads(json.dumps(owner_wait.continuation_state(ctx, messages, {}, {}, 3, [], set())))
+    write_task_result(tmp_path, "ordinary-restore", "running")
+    unrelated = _registry(tmp_path, monkeypatch, "ordinary-restore", 2)
+    owner_wait.restore_continuation_state(unrelated, state, [], {}, {}, set())
+    assert unrelated._ctx._last_context_observation["exposed_units"] == []
+    assert unrelated._ctx._last_context_observation["exposure_basis"] == "unavailable"
+
+    fresh, _ = cold_continuation(ctx, {}, monkeypatch, writer=writer, new_id=True, messages=messages)
+    assert fresh.task_id != ctx.task_id
+    assert fresh._last_context_observation["exposed_units"] == proven
+    assert fresh._inspected_context_view == fresh._pending_compaction["observed"] == fresh._last_context_observation
+    assert fresh._last_context_observation["physical_source_ref"] == saved["manifest_ref"]
+
+
+def cold_continuation(ctx, trace, monkeypatch, *, writer="working", new_id=False, legacy=False, messages=None):
     """``ctx`` saved through a real writer — the rolling working checkpoint (its encoder turns non-JSON values into
     opaque markers) or a parked owner wait (strict JSON) — attached to a retry by the supervisor's own carrier
     (``restart_retention._recovery_source``) and continued as a new worker process does: a fresh context, the
@@ -1251,7 +1361,9 @@ def cold_continuation(ctx, trace, monkeypatch, *, writer="working", new_id=False
     from ouroboros.tools.registry import ToolContext
     from supervisor.restart_retention import _recovery_source
 
-    root, messages = ctx.drive_root, [{"role": "user", "content": "task"}]
+    root = ctx.drive_root
+    if messages is None:
+        messages = [{"role": "user", "content": "task"}]
     ctx.task_attempt = 1  # a worker's context always names its attempt
     write_task_result(root, ctx.task_id, "running")
     if writer == "owner_wait":

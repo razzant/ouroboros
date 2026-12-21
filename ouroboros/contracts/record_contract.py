@@ -64,9 +64,10 @@ PLANES: Mapping[str, str] = {
     "drive_logs": (
         "The task's own log directory: the canonical file for Main turns and pooled roots; for every subagent "
         "and forked-memory task its child drive <data>/state/headless_tasks/<task_id>/data/logs/<log>.jsonl, "
-        "found through the task's store row (get_task_result / query_data) child_drive_root. A child drive is never rotated and is "
-        "deleted once its task is terminal and older than OUROBOROS_GC_RETENTION_DAYS, at once for a "
-        "cancelled subagent, or when the owner frees it from the storage page (the storage_free event names it)."
+        "found through the task's store row (get_task_result / query_data) child_drive_root. Child logs are not rotated. "
+        "A child drive stays until related work ends and custody clears. Automatic removal checks "
+        "OUROBOROS_GC_RETENTION_DAYS, except a cancelled subagent with no related work can be freed earlier. "
+        "An owner Free names the drive in the storage_free event."
     ),
     "both": "The task's log directory and the canonical file receive the same row (see REPLICA_RULE).",
 }
@@ -80,7 +81,7 @@ _TOOL_OPTIONAL = (
 _CONTEXT_FIT = (
     "context_route_fp estimated_prompt_tokens context_fit_mode context_profile context_measurement_basis "
     "context_measurement_density context_raw_input_tokens context_reply_allowance_tokens "
-    "context_target_total_tokens context_capacity_total_tokens context_target_deficit_tokens "
+    "context_target_total_tokens context_target_input_tokens context_capacity_total_tokens context_target_deficit_tokens "
     "context_capacity_deficit_tokens context_reclaim_goal_tokens context_target_miss "
     "context_automatic_pass_used context_predicted_capacity_miss"
 )
@@ -124,7 +125,7 @@ ANCHOR_ROWS: tuple[AnchorRow, ...] = (
         _fields("ts type task_id task_type duration_sec tool_calls tool_errors reason_code"),
         nullable=_fields("tool_calls tool_errors"),
         optional=_fields("task_attempt outcome_axes routing_tool_calls completion_tool_calls tool_call_counts chat_id "
-                         "parent_task_id root_task_id"),
+                         "parent_task_id root_task_id wait_ended_invocation_ids"),
         content=_fields("outcome_axes"), natural_key=("task_id", "type", "ts"),
     ),
     AnchorRow(

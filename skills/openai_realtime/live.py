@@ -92,9 +92,13 @@ def code_refused(error, event_id, config):
 
 class OpenAISession(JsonSession):
     silent_context_updates = True
+    # ``LiveSession``: every write that carries a host-marked row, or a part of one, goes through ``_write_opening`` or
+    # ``_write_rows``.
+    checks_rows_at_write = True
     def __init__(self, selected, options, *, connect, observe):
         super().__init__(selected, options, connect=connect, observe=observe)
         messages = json.loads(selected.messages_json)
+        places = [(place,) for place in range(len(messages))]  # the selected row each message is, for ``opening_rows``
         additions = [options.instructions] if options.instructions else []
         if len(options.languages) > 1:
             additions.append("Speech recognition here takes one language at a time, so with several recorded it "
@@ -104,16 +108,20 @@ class OpenAISession(JsonSession):
             while position < len(messages) and messages[position]["role"] == "system":
                 position += 1
             messages.insert(position, {"role": "system", "content": "\n\n".join(additions)})
+            places.insert(position, ())  # the call's own note is no selected row
         # The first system block remains the measured setup layout; all following
         # native items retain their order, tool ids and full text.
         first = replace(selected, messages_json=canonical_json(messages[:1]))
         events, _ = layout(first)
-        for message in messages[1:]:
+        # The selected rows each opening write carries, by its place in ``events`` (``_write_opening``).
+        self.opening_rows = [places[0]] * len(events)
+        for message, place in zip(messages[1:], places[1:]):
             for item in items(message):
                 index = len(events)
                 item = {**item, "id": f"setup_item_{index}"}
                 events.append({"type": "conversation.item.create", "event_id": f"setup_event_{index}",
                     "previous_item_id": events[-1].get("item", {}).get("id", "root"), "item": item})
+                self.opening_rows.append(place)
         session = events[0]["session"]
         session["output_modalities"] = ["audio"]
         allowance = selected.output_allowance_tokens
@@ -158,8 +166,13 @@ class OpenAISession(JsonSession):
         # error is never that refusal and never earns the one retry (#4446).
         self.setup_pending = False
         self.context_queue = []
+        # A queued row whose earlier items went and whose next one waits for an answer to end: the row itself and
+        # that item's place (``write_host_rows``).
+        self.row_from = None
         self.context_lock = asyncio.Lock()
         self.response_requested = self.want_response = self.speech_active = False
+        self.before_answer_context = None
+        self.ordinary_answer = False
         self.cancel_now = ""  # an answer the server opened while the owner was speaking
         self.answer_failed = False  # a failed answer ends this connection: nothing more is written on it
         self.waiting_tools = set()
@@ -190,9 +203,11 @@ class OpenAISession(JsonSession):
         await self.connect_wire()
         # The largest single message of the opening is the first thing this socket shows about its line.
         largest = max(self.events, key=lambda event: len(canonical_json(event)), default=None)
-        for outgoing in self.events:
+        for index, outgoing in enumerate(self.events):  # every event is written and its answer checked
             self.setup_pending = outgoing is self.events[0]
-            await (self.write_opening if outgoing is largest else self.write)(outgoing)
+            # An event nothing paired with its rows is written like any other; which rows it carries is not known.
+            carried = self.opening_rows[index] if index < len(self.opening_rows) else None
+            await self._write_opening(outgoing, carried, measured=outgoing is largest)
             while True:
                 event = await self.read()
                 kind = event.get("type")
@@ -201,7 +216,7 @@ class OpenAISession(JsonSession):
                         raise RealtimeSetupError("provider_error",
                                                  "provider refused a live event; see the task evidence")
                     outgoing = self.unpinned_setup
-                    await self.write(outgoing)
+                    await self._write_opening(outgoing, carried)  # the one retry is its own write of the same rows
                     continue
                 if kind == "session.updated" and outgoing["type"] == "session.update":
                     actual, expected = event.get("session", {}), outgoing["session"]
@@ -243,6 +258,29 @@ class OpenAISession(JsonSession):
         self.ready = True
         await self.advance_context()
         self.pending.append(LiveEvent("ready", {"input_rate": 24000, "output_rate": 24000, "vision": True}))
+
+    async def _write_opening(self, payload, positions, *, measured=False):
+        """One opening write of the selected rows at ``positions`` (None: not known). Where the host guards one of
+        them, its check runs inside that write, as the last await before it (``JsonSession.write_opening_rows``); a
+        host without that method checked the opening before this connection opened."""
+        checked = getattr(self, "write_opening_rows", None)
+        if checked is None:
+            return await (self.write_opening if measured else self.write)(payload)
+        return await checked(payload, positions, measured=measured)
+
+    async def _write_rows(self, rows, build, *, picture=False, still=None):
+        """One write of host ``rows`` from a queued update or an answer's context, built by ``build(kept)`` from the
+        rows that go (None: nothing is written); returns the rows written. The rows the host marked are read again
+        inside the write, as the last await before it, and ``still()`` after that read: None when it no longer holds
+        (``JsonSession.write_rows``). A host without that method marked none it had not read when it handed them over."""
+        checked = getattr(self, "write_rows", None)
+        if checked is not None:
+            return await checked(rows, build, picture=picture, still=still)
+        payload = build(rows)
+        if payload is None:
+            return ()
+        await (self.write_picture if picture else self.write)(payload)
+        return rows
 
     async def receive(self):
         if self.pending:
@@ -337,8 +375,7 @@ class OpenAISession(JsonSession):
     async def advance_context(self):
         """Only this provider owns the ordering of item ACKs and responses."""
         async with self.context_lock:
-            if (not self.ready or self.answer_failed or self.active_response or self.response_requested or self.outstanding
-                    or self.tool_update is not None or self.language_update is not None):
+            if not self.context_may_write():
                 return
             if self.language_request is not None:
                 # Its own session.update, alone on the wire until echoed (as a tool update): its echo is unambiguous.
@@ -352,27 +389,80 @@ class OpenAISession(JsonSession):
                     return
             while self.context_queue and not self.outstanding and self.tool_update is None:
                 command = self.context_queue.pop(0)
-                outgoing = [(item, message.get("_call_frame_source", ""))
-                            for message in command.messages for item in items(message)]
+                # Every row is mapped before the first write: one this adapter cannot carry writes nothing.
+                outgoing = [(message, items(message)) for message in command.messages]
                 if isinstance(command, ToolOutputs) and command.tools != self.tools:
                     self.tools = command.tools
                     self.tool_update = _tools(list(command.tools))
                     await self.write({"type": "session.update", "session": {"type": "realtime", "tools": self.tool_update}})
-                for item, source in outgoing:
-                    if item["type"] == "function_call_output":
-                        self.waiting_tools.discard(item["call_id"])
-                    await self.create_host_item(item, source=source)
-                self.hold_context(command.messages)
+                written, waiting = await self.write_host_rows(outgoing)
+                self.ordinary_answer |= isinstance(command, ToolOutputs) and any(
+                    item["type"] == "function_call_output" and item["call_id"] not in command.silent for item in written)
                 self.want_response |= (not isinstance(command, ContextUpdate) or command.respond) and any(item["type"] != "function_call_output" or
-                    not isinstance(command, ToolOutputs) or item["call_id"] not in command.silent for item, _ in outgoing)
-            if (self.want_response and not self.context_queue and not self.outstanding
-                    and self.tool_update is None and not self.speech_active and not self.waiting_tools):
+                    not isinstance(command, ToolOutputs) or item["call_id"] not in command.silent for item in written)
+                if waiting:  # an answer began during the host's read: they go first once it has ended
+                    self.context_queue.insert(0, replace(command, messages=waiting))
+                    return
+            if self.answer_may_start():
+                if self.ordinary_answer:
+                    self.ordinary_answer = False  # ACKs must not request another read for this same answer
+                    rows = await self.before_answer_context() if self.before_answer_context else ()
+                    _, waiting = await self.write_host_rows([(message, items(message)) for message in rows])
+                    if waiting:
+                        self.context_queue.insert(0, ContextUpdate(waiting, respond=False))
+                    # The read awaited: speech, a queued update or a server answer may have come meanwhile. The answer
+                    # stays owed (want_response) for the boundary that ends that, as before the read.
+                    if self.outstanding or not self.answer_may_start():
+                        return
                 self.want_response, self.response_requested = False, True
                 await self.write({"type": "response.create"})
 
-    async def create_host_item(self, item, *, source=""):
+    def context_may_write(self):
+        return (self.ready and not self.answer_failed and not self.active_response and not self.response_requested
+                and not self.outstanding and self.tool_update is None and self.language_update is None)
+
+    def answer_may_start(self):
+        """This adapter's own conditions for writing ``response.create`` now."""
+        return (self.want_response and self.ready and not self.answer_failed and not self.active_response
+                and not self.response_requested and not self.context_queue and not self.outstanding
+                and self.tool_update is None and self.language_update is None and not self.speech_active
+                and not self.waiting_tools)
+
+    async def write_host_rows(self, outgoing):
+        """Caller holds context_lock. Each host row's items in order, the row recorded (``hold_context``) right after
+        its own last write: a later write that fails keeps that receipt. A row the host marked is read again inside
+        the write of every item that carries it (``_write_rows``): text past 256,000 characters goes as several items,
+        each its own awaited write. An item the host withdrew there is not written, the row's later items are not
+        tried and the row is not recorded; an item of it that went before stays one written item, never a row. Returns
+        the items written and the rows that wait: a row the host still allows whose read met an answer begun
+        meanwhile, with every row after it. That row goes on from the item that waited (``row_from``), never from its
+        first again."""
+        written = []
+        for index, (message, mapped) in enumerate(outgoing):
+            start = 0
+            if self.row_from is not None and self.row_from[0] is message:
+                start, self.row_from = self.row_from[1], None
+            for place in range(start, len(mapped)):
+                item = mapped[place]
+                if item["type"] == "function_call_output":
+                    self.waiting_tools.discard(item["call_id"])
+                went = await self.create_host_item(item, source=message.get("_call_frame_source", ""), row=message)
+                if went is None:
+                    self.row_from = (message, place)
+                    return written, tuple(row for row, _ in outgoing[index:])
+                if not went:
+                    break
+                written.append(item)
+            else:
+                self.hold_context([message])
+        return written, ()
+
+    async def create_host_item(self, item, *, source="", row=None):
         # Caller holds context_lock. Only explicitly source-labelled host images
         # replace one another; ordinary history and legacy Video commands stay intact.
+        # ``row``: the host row this item carries, whole or in part (a camera frame has none). Nothing was written
+        # and no echo is awaited when the host withdrew that row at this write (False) or an answer began during its
+        # read (None).
         image = any(part.get("type") == "input_image" for part in item.get("content", []))
         previous = self.source_images.get(source) if source and image else None
         if previous:
@@ -383,7 +473,15 @@ class OpenAISession(JsonSession):
         self.outstanding[item["id"]] = item
         if source and image:
             self.source_images[source] = item["id"]
-        await (self.write_picture if image else self.write)({"type": "conversation.item.create", "item": item})
+        payload = {"type": "conversation.item.create", "item": item}
+        if row is None:
+            await (self.write_picture if image else self.write)(payload)
+            return True
+        kept = await self._write_rows((row,), lambda kept: payload if kept else None, picture=image,
+                                      still=lambda: not self.active_response and not self.answer_failed)
+        if not kept:
+            self.outstanding.pop(item["id"], None)
+        return None if kept is None else bool(kept)
 
     def convert(self, event):
         kind, item = event.get("type", ""), event.get("item_id", "")
@@ -441,7 +539,7 @@ class OpenAISession(JsonSession):
             return [LiveEvent("input_done", _at(event, "audio_end_ms"))]
         if kind == "input_audio_buffer.committed":
             self.input_transcripts.add(item)
-            self.want_response = True
+            self.want_response = self.ordinary_answer = True
         if kind == "response.output_audio.delta":
             self.output_transcripts.add(item)
             self.item_responses[item] = event.get("response_id") or self.active_response

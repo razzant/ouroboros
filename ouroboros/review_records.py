@@ -12,6 +12,8 @@ review_substrate.py re-exports every name.
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
+import hashlib
+import json
 import uuid
 from typing import Any, Dict, List, Mapping, Optional
 
@@ -28,6 +30,26 @@ AUTHOR_ACTION_VALUES = frozenset({"finish", "stop"})
 RECORDED_REVIEW_AUTHORITY = "advisory"
 
 
+_EVIDENCE_REF_KEYS = frozenset({"retained_in", "sha256", "bytes", "file_count"})
+
+
+def project_named_evidence(row: Any) -> Any:
+    """Copy a seat row with its inventory addressed by its exact producer payload, for storage or comparison."""
+    ref = row.get("response_ref") if isinstance(row, dict) else None
+    usage = row.get("usage") if ref and not (isinstance(ref, str) and not ref.strip()) else None
+    evidence = usage.get("checking_evidence") if isinstance(usage, dict) else None
+    named = evidence.get("named_evidence") if isinstance(evidence, dict) else None
+    already = (isinstance(named, dict) and set(named) == _EVIDENCE_REF_KEYS
+               and isinstance(named.get("sha256"), str) and len(named["sha256"]) == 64
+               and type(named.get("bytes")) is int and type(named.get("file_count")) is int)
+    if not named or already:
+        return row
+    canonical = json.dumps(named, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    projected = {"retained_in": ref, "sha256": hashlib.sha256(canonical).hexdigest(),
+                 "bytes": len(canonical), "file_count": len(named) if isinstance(named, list) else 0}
+    return {**row, "usage": {**usage, "checking_evidence": {**evidence, "named_evidence": projected}}}
+
+
 def reported_review_cost(usage: Mapping[str, Any], headers: Mapping[str, Any] | None = None) -> float | None:
     """Measured-only review receipts; raw usage keeps estimates and known subtotals."""
     from ouroboros._usage_response import provider_cost_value
@@ -41,6 +63,27 @@ def reported_review_cost(usage: Mapping[str, Any], headers: Mapping[str, Any] | 
             return provider_cost_value(usage[key])
     return next((provider_cost_value(value) for key, value in (headers or {}).items()
                  if key.lower() == "x-openrouter-cost"), None)
+
+
+def actor_held_before_send(actor: Any) -> bool:
+    """Producer proof of a released, unsent choice, not the general in-flight state."""
+    state, usage = ((actor.get("operation_state"), actor.get("usage")) if isinstance(actor, Mapping)
+                    else (getattr(actor, "operation_state", None), getattr(actor, "usage", None)))
+    return (state == "in_flight" and isinstance(usage, Mapping) and usage.get("held_before_send") is True
+            and not usage.get("delegated_run_id"))
+
+
+def review_lookup_only(actor: Any, *, queued_plan: bool = False) -> bool:
+    """An actor's returned handoff can be observed without admitting another send."""
+    from ouroboros.delegate_invocation import QUEUED_WITHOUT_RUN_ID
+    from ouroboros.review_session_custody import REVIEW_START_LOOKUP_ONLY
+    from ouroboros.review_session_usage import START_UNBOUND
+
+    code, usage = getattr(actor, "failure_code", ""), getattr(actor, "usage", None) or {}
+    return (code == REVIEW_START_LOOKUP_ONLY or (queued_plan and code == QUEUED_WITHOUT_RUN_ID)
+            or usage.get("engine_claim") in {"unknown", "accepted"}
+            or (usage.get("custody_state") == START_UNBOUND and usage.get("delegated_start_attempted") is True
+                and not usage.get("delegated_run_id")))
 
 
 def build_author_disposition(
@@ -373,6 +416,27 @@ class ReviewRequest:
     resolved_wave_id: str = ""
     # Frozen once before fanout for independent writable checking copies.
     checking_source: Dict[str, Any] = field(default_factory=dict)
+    # A seat's typed host files for an engine that stages its start (``remote_workspace``); others never send them.
+    session_host_sources: Dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def reporting_surface(self) -> str:
+        """The subject named in spending and progress. Physical custody keeps its original surface."""
+        if self.surface == "multi_model_review":
+            return panel_reporting_surface(self.policy.get("parts"))
+        return self.surface
+
+
+def panel_reporting_surface(parts: Any) -> str:
+    """Classify only a panel whose assigned questions identify the subject."""
+    parts = set(parts or ())
+    if parts == {"skill"}:
+        return "skill_review"
+    if parts == {"result"}:
+        return "result_review"
+    if parts and parts <= {"change", "coupling"}:
+        return "commit_review"
+    return "multi_model_review"
 
 
 def new_review_wave_id() -> str:
@@ -457,6 +521,9 @@ class ReviewActorRecord:
     # status. The wave it ran in, as the request resolved it.
     error_event_logged: bool = False
     review_wave_id: str = ""
+    # That append began writing but was not confirmed (#5691): the row is never
+    # written again. Last, and outside ``producer_outcome``'s keywords.
+    error_event_unconfirmed: bool = False
 
 
 

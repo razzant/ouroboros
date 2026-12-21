@@ -1,5 +1,5 @@
 import { asSent, causeOf } from './context_observation.js';
-import { fmt, tr } from './i18n.js';
+import { fmt, tr, tx } from './i18n.js';
 import { taskArtifactDownloadUrl } from './api_client.js';
 import { escapeHtml, escapeHtmlAttr } from './utils.js';
 import { statusMarkHtml } from './status_mark.js';
@@ -62,9 +62,9 @@ export function waitFoldLine(kind, episodes) {
     const [waiting, ended, plural] = WAIT_LABELS[kind];
     const known = closed.map((episode) => episode.elapsed).filter((elapsed) => elapsed !== null);
     const longest = known.length ? waitSeconds(Math.max(...known)) : '';
-    const done = closed.length === 1 ? [ended, longest].filter(Boolean).join(' · ')
-        : closed.length ? `${plural} ×${closed.length}${longest ? ` · longest ${longest}` : ''}` : '';
-    return [closed.length < episodes.size ? waiting : '', done].filter(Boolean).join(' · ');
+    const done = closed.length === 1 ? [tx(ended), longest].filter(Boolean).join(' · ')
+        : closed.length ? `${tx(plural)} ×${closed.length}${longest ? ` · ${fmt('longest {time}', { time: longest })}` : ''}` : '';
+    return [closed.length < episodes.size ? tx(waiting) : '', done].filter(Boolean).join(' · ');
 }
 
 /** All of a block's episodes of one kind are ONE receipt row (it never makes a block on its own):
@@ -89,7 +89,7 @@ export function foldWaitRow(record, summary, { ts = '', sourceTs = '', earliest 
         return { changed: true, index, moved };
     }
     record.items.push({ phase, headline, fullHeadline: headline, body: '', fullBody: '', fullRef: '', truncated: false,
-        evidenceRef: null, receipt: true, ts, sourceTs, count: 1, dedupeKey: summary.dedupeKey,
+        evidenceRef: null, receipt: true, ts, sourceTs, count: 1, dedupeKey: summary.dedupeKey, waitKind: kind,
         lineKey: `wait-${String(summary.dedupeKey).replace(/[^A-Za-z0-9_-]/g, '-')}` });
     return { changed: true, index: -1, moved: false };
 }
@@ -115,7 +115,7 @@ export function syncWaitFace(record) {
         el.setAttribute('role', 'status');
         anchor.after(el);
     }
-    const html = open ? `${statusMarkHtml('', { shape: 'still', hue: 'ink' })}<span>${WAIT_LABELS.safety_check_wait[0]}</span>` : '';
+    const html = open ? `${statusMarkHtml('', { shape: 'still', hue: 'ink' })}<span>${escapeHtml(tx(WAIT_LABELS.safety_check_wait[0]))}</span>` : '';
     if (el.innerHTML === html && el.hidden === !open) return false;
     el.innerHTML = html;
     el.hidden = !open;
@@ -145,38 +145,52 @@ function spentPercent(evt, wallet) {
  *  remained or was spent (`''` when the payload does not carry them). */
 function budgetCrossingLabel(kind, evt) {
     const milestone = String(evt.milestone || '');
-    if (kind === 'time_budget_milestone') return milestone ? `Time budget: ${milestone} remaining` : '';
-    const bound = BUDGET_BOUNDS[evt.budget_axis];
-    if (!bound) return '';
+    if (kind === 'time_budget_milestone') return milestone ? fmt('Time budget: {milestone} remaining', { milestone }) : '';
+    const label = BUDGET_BOUNDS[evt.budget_axis];
+    if (typeof label !== 'string') return '';
+    const bound = tx(label);
     const wallet = evt.budget_axis === 'shared_wallet';
-    const against = wallet ? ' of starting headroom' : '';
-    if (kind === 'cost_budget_milestone') return milestone ? `${bound}: ${milestone}${against} remaining` : '';
+    if (kind === 'cost_budget_milestone') return milestone ? fmt(wallet
+        ? '{bound}: {milestone} of starting headroom remaining' : '{bound}: {milestone} remaining', { bound, milestone }) : '';
     if (kind !== 'cost_budget_wrapup') return '';
     const spent = spentPercent(evt, wallet);
-    if (spent === null) return `${bound}: spend threshold crossed`;
+    if (spent === null) return fmt('{bound}: spend threshold crossed', { bound });
     // An own-calls-only reading is a lower bound against the tree, as the notice itself says.
-    const floor = evt.spend_basis === 'own_fallback_tree_unknown' ? 'at least ' : '';
-    return `${bound}: ${floor}${spent}%${against} spent`;
+    const share = evt.spend_basis === 'own_fallback_tree_unknown' ? fmt('at least {share}', { share: `${spent}%` }) : `${spent}%`;
+    return fmt(wallet ? '{bound}: {share} of starting headroom spent' : '{bound}: {share} spent', { bound, share });
+}
+
+// Retain only what the timeline's label reads, not the original event.
+export function checkpointLabelFacts(evt) {
+    return Object.fromEntries(Object.entries({
+        checkpoint_kind: evt.checkpoint_kind, checkpoint_number: evt.checkpoint_number, phase: evt.phase,
+        cause: evt.cause, book_map: evt.book_map, books: evt.books, effective_mode: evt.effective_mode,
+        preferred_mode: evt.preferred_mode, reclaimed_tokens: evt.reclaimed_tokens, status: evt.status,
+        reasoning_retired: evt.reasoning_retired && { turns: evt.reasoning_retired.turns },
+        milestone: evt.milestone, budget_axis: evt.budget_axis, base_usd: evt.base_usd,
+        wallet_baseline_usd: evt.wallet_baseline_usd, wallet_remaining_known_usd: evt.wallet_remaining_known_usd,
+        deciding_spend_usd: evt.deciding_spend_usd, spend_basis: evt.spend_basis,
+    }).filter(([, value]) => value !== undefined));
 }
 
 export function taskCheckpointLabel(evt = {}) {
     const kind = String(evt.checkpoint_kind || '');
-    if (Object.hasOwn(WAIT_LABELS, kind)) return WAIT_LABELS[kind][evt.phase === 'ended' ? 1 : 0];
+    if (Object.hasOwn(WAIT_LABELS, kind)) return tx(WAIT_LABELS[kind][evt.phase === 'ended' ? 1 : 0]);
     if (!kind && Number(evt.checkpoint_number) > 0) {
-        return `Checkpoint ${evt.checkpoint_number} — periodic self-check`;
+        return fmt('Checkpoint {number} — periodic self-check', { number: evt.checkpoint_number });
     }
     if (kind === 'context_reclaim_emergency' && evt.cause === 'output_exhaustion') {
-        return 'Source-address recovery after empty length-limited replies (no model)';
+        return tx('Source-address recovery after empty length-limited replies (no model)');
     }
     if (kind === 'context_fit_low_retry' && evt.book_map) {  // written while the retry is prepared, before any send
         const shortened = { body_map: 'Body map shortened to its parts and addresses',
             development_map: 'Development map shortened to its chapter list',  // a row from before the resident Body Map
             architecture_map: 'Architecture map shortened to its chapter list',
             design_bible: 'Design bible shortened to its map' }[evt.book_map] || 'A map shortened';
-        return `Preparing a smaller request: ${shortened}`;
+        return fmt('Preparing a smaller request: {shortened}', { shortened: tx(shortened) });
     }
     if (kind === 'context_fit_low_retry' && evt.books !== 'body_map') {  // a row from when whole books rode Max, or older
-        return 'Books shown as chapter navigation during context-size recovery';
+        return tx('Books shown as chapter navigation during context-size recovery');
     }
     if (kind === 'context_fit_physical_mode') {  // the start's recorded reason, in the Context capsule's words
         // A row of 17-22 Nov named Low under the owner's Max as Max with chapter maps: it reads as Low (`asSent`).
@@ -189,13 +203,13 @@ export function taskCheckpointLabel(evt = {}) {
     const folded = Number(evt.reclaimed_tokens);
     if (kind === 'prompt_prefix_break' && evt.reasoning_retired) {
         const turns = evt.reasoning_retired.turns;
-        return `Earlier reasoning not replayed (${turns} turn${turns === 1 ? '' : 's'})`;
+        return fmt(turns === 1 ? 'Earlier reasoning not replayed ({n} turn)' : 'Earlier reasoning not replayed ({n} turns)', { n: turns });
     }
     if (kind === 'context_view' && evt.status === 'applied' && folded > 0) {
-        return `Ouroboros folded its context (−${folded.toLocaleString('en-US')} tokens)`;
+        return fmt('Ouroboros folded its context (−{count} tokens)', { count: folded.toLocaleString('en-US') });
     }
-    return budgetCrossingLabel(kind, evt) || (Object.hasOwn(CHECKPOINT_LABELS, kind) ? CHECKPOINT_LABELS[kind]
-        : kind ? `Checkpoint · ${kind}` : 'Task checkpoint');
+    return budgetCrossingLabel(kind, evt) || (Object.hasOwn(CHECKPOINT_LABELS, kind) ? tx(CHECKPOINT_LABELS[kind])
+        : kind ? fmt('Checkpoint · {kind}', { kind }) : tx('Task checkpoint'));
 }
 
 /** Same typed receipt for Details (live and replay) and Logs. No process control or diagnostic text. */
@@ -234,6 +248,7 @@ export function serviceStopCardRow(evt = {}) {
         visible: true, promote: false, terminal: false, human: false, receipt: true,
         dedupeKey: `cardrow|service-stop:${stop.launchId}`,
         cardRowRevision: evt.card_row_revision, serviceStop: stop,
+        hostProjection: { checkpoint: { checkpoint_kind: 'service_stop', task_id: evt.task_id, service_stop: evt.service_stop } },
     };
 }
 

@@ -141,31 +141,50 @@ def test_own_panic_hold_lists_beneath_an_independent_pause_but_not_from_running(
         (row["id"], panic_hold_id(row))]
 
 
-@pytest.mark.parametrize("source", ["point", "parked-view"])
-def test_unreadable_pending_controls_keep_known_holds_without_certifying_all(recovered_gateway, monkeypatch, source):
+def _unreadable_controls(monkeypatch, source, unreadable):
+    """The ``unreadable`` rows' control facts cannot be read: their pause point (``queue_control`` answers unknown) or
+    their parked view (it raises)."""
     from ouroboros import budget_pause, work_stop
 
-    gateway = recovered_gateway
-    rows = [_held(gateway, task_id) for task_id in ("unreadable", "known")]
-    if source == "point":
-        module, reader = budget_pause, "budget_pause_row"
-        task_index = 1
-    else:
-        module, reader = work_stop, "parked_stop_view"
-        task_index = 2
+    module, reader, task_index = (budget_pause, "budget_pause_row", 1) if source == "point" else (
+        work_stop, "parked_stop_view", 2)
     real_reader = getattr(module, reader)
 
     def read(*args, **kwargs):
-        if args[task_index] == "unreadable":
+        if args[task_index] in unreadable:
             raise RuntimeError("fixture: control facts unreadable")
         return real_reader(*args, **kwargs)
 
     monkeypatch.setattr(module, reader, read)
+
+
+@pytest.mark.parametrize("source", ["point", "parked-view"])
+def test_unreadable_pending_controls_keep_known_holds_without_certifying_all(recovered_gateway, monkeypatch, source):
+    gateway = recovered_gateway
+    rows = [_held(gateway, task_id) for task_id in ("unreadable", "known")]
+    _unreadable_controls(monkeypatch, source, {"unreadable"})
     state = read_state(gateway)
 
     assert state["panic_recovery_complete"] is False
     assert [(r["task_id"], r["panic_hold_id"]) for r in state["panic_recovery"]] == [
         (row["id"], panic_hold_id(row)) for row in rows]
+
+
+@pytest.mark.parametrize("source", ["point", "parked-view"])
+def test_an_unreadable_control_keeps_its_holds_own_hard_deadline(recovered_gateway, monkeypatch, source):
+    """#4788: the copied row's own deadline needs no control read. Past it, a hold whose control cannot be read is no
+    Resume choice (Resume refuses ``deadline_passed``) and, its eligibility unread, gets no Close; one not yet due and
+    a readable neighbour stay listed, the list is not whole, and the due deadline bounds the publication's reuse."""
+    gateway = recovered_gateway
+    rows = {task_id: _held(gateway, task_id) for task_id in ("expired", "due", "neighbour")}
+    rows["expired"]["deadline_at"], rows["due"]["deadline_at"] = "2026-01-01T00:00:00Z", "2099-01-01T00:00:00Z"
+    _unreadable_controls(monkeypatch, source, {"expired", "due"})
+    state = read_state(gateway)
+
+    assert (state["panic_recovery_complete"], state["panic_recovery_reason"]) == (False, "read_failed")
+    assert [(r["task_id"], r["panic_hold_id"], "close_expired" in r) for r in state["panic_recovery"]] == [
+        (task_id, panic_hold_id(rows[task_id]), False) for task_id in ("due", "neighbour")]
+    assert gateway.client.app.state.state_publication.held.park_clock_range[1] == 4070908800.0  # 2099-01-01
 
 
 def test_panic_recovery_uses_verified_room_not_registered_workspace_scope(recovered_gateway, monkeypatch):
@@ -280,6 +299,7 @@ def test_group_press_keeps_independent_authority(gateway, monkeypatch, case, err
         row.update(execution_timeout_sec=5, _execution_handoff_sec=6)
     elif case == "money":
         monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_kw: 0.0)
+        monkeypatch.setattr("ouroboros.usage_admission.global_limit_refusals", lambda works, **_k: dict.fromkeys(works, True))  # its route pays
     else:
         request_cancel(gateway.root, row["id"], reason="fixture Stop", source="http", requested_by="owner")
     prior = copy.deepcopy(row)
@@ -353,8 +373,8 @@ def test_owner_panic_return_reads_current_money_outside_queue_and_launch_locks(g
         with launch_lock(gateway.root, row["id"], wait=False):
             reads.append(name)
 
-    def global_money(_state, *, strict, allow_stale):
-        assert strict and not allow_stale
+    def global_money(_state, *, strict, allow_stale, drive_root):
+        assert strict and not allow_stale and drive_root == gateway.root  # the payer's own ledger
         observe("global")
         return 1.0
 
@@ -371,10 +391,12 @@ def test_owner_panic_return_reads_current_money_outside_queue_and_launch_locks(g
     assert eb.BUDGET_HOLD_KEY not in row and sibling == saved_sibling and not gateway.running
 
 
-def test_owner_panic_return_completes_interrupted_member_choice_only(gateway, monkeypatch):
+@pytest.mark.parametrize("expired", [False, True], ids=["unexpired", "expired"])
+def test_owner_panic_return_completes_interrupted_member_choice_only(recovered_gateway, monkeypatch, expired):
     from ouroboros import budget_pause, owner_pause
     from supervisor import task_admission
 
+    gateway = recovered_gateway
     root, child_id = "completed-tree", "saved-member"
     write_task_result(gateway.root, root, "running", root_task_id=root, chat_id=91)
     fence, _ = owner_pause.install_fence(gateway.root, root, request_id="owner-pause", by={"actor": "owner"})
@@ -388,16 +410,127 @@ def test_owner_panic_return_completes_interrupted_member_choice_only(gateway, mo
              "consumed_at": "2026-11-23T00:00:00Z", "owner_pause_fence_id": fence["fence_id"]}
     record = {"state": budget_pause.STATE_RESUMED, "task_attempt": 1, "grant": grant}
     real_reader = budget_pause.budget_pause_row
-    monkeypatch.setattr(budget_pause, "budget_pause_row", lambda disk, tid:
-                        copy.deepcopy(record) if (disk, tid) == (gateway.root, child_id) else real_reader(disk, tid))
-    monkeypatch.setattr(task_admission, "working_resume_refusal", lambda task, disk:
+
+    def read_pause(disk, tid):
+        if (disk, tid) != (gateway.root, child_id):
+            return real_reader(disk, tid)
+        if unavailable:
+            raise OSError("temporary pause read failure")
+        return copy.deepcopy(record)
+
+    unavailable = expired
+    monkeypatch.setattr(budget_pause, "budget_pause_row", read_pause)
+    monkeypatch.setattr(task_admission, "working_resume_refusal", lambda task, disk, *, explain_handoff=False:
                         "" if task["id"] == child_id and disk == gateway.root else "saved_work_unverified")
+
+    if expired:
+        child["deadline_at"] = "2026-01-01T00:00:00Z"
+        before = owner_pause.read_fence(gateway.root, root)
+        first = read_state(gateway)
+        assert (first["panic_recovery_complete"], first["panic_recovery_reason"]) == (False, "read_failed")
+        assert [row["task_id"] for row in first["panic_recovery"]] == [sibling["id"]]
+        unavailable = False
+        retry = read_state(gateway)
+        assert retry["panic_recovery_complete"] is True
+        assert retry["panic_recovery"] == first["panic_recovery"]  # a consumed Resume did not buy another or a Close
+        response = _resume(gateway, child)
+        assert response.status_code == 409 and response.json()["error"] == "deadline_passed", response.text
+        assert owner_pause.read_fence(gateway.root, root) == before and sibling == saved_sibling and not gateway.running
+        return
 
     response = _resume(gateway, child)
     assert response.status_code == 200 and response.json()["ok"], response.text
     selected = owner_pause.read_fence(gateway.root, root)["selected_members"]
     assert set(selected) == {child_id} and selected[child_id]["grant_id"] == grant["grant_id"]
     assert eb.BUDGET_HOLD_KEY not in child and sibling == saved_sibling and not gateway.running
+
+
+def test_partial_answered_root_census_never_restores_an_expired_panic_resume(recovered_gateway, monkeypatch):
+    from ouroboros.gateway import work_projection
+    from ouroboros.owner_pause import install_fence
+    from supervisor import expired_park_close, queue
+
+    gateway = recovered_gateway
+    expired = _held(gateway, "expired-park")
+    expired["deadline_at"] = "2026-01-01T00:00:00Z"
+    healthy = _held(gateway, "healthy-park")
+    root = "answered-root"
+    write_task_result(gateway.root, root, "running", chat_id=1, root_task_id=root)
+    write_task_result(gateway.root, root, "completed", result="the answer")
+    fence, _ = install_fence(gateway.root, root, request_id="late-fixture", late_work=True)
+    with queue._queue_lock:
+        eb._set_root_budget_pause_locked(root, {"fence_id": fence["fence_id"], "cause": "owner_pause",
+                                               "paused_at": fence["requested_at"]})
+
+    real = work_projection.tree_review_operation
+
+    def late_read_fails(disk, tid, **kwargs):
+        if tid == root:
+            raise OSError("a later answered-root review read failed")
+        return real(disk, tid, **kwargs)
+
+    def no_close_read(*_a, **_k):
+        pytest.fail("a partial census can suppress Resume without reading Close")
+
+    with monkeypatch.context() as unavailable:
+        unavailable.setattr(work_projection, "tree_review_operation", late_read_fails)
+        unavailable.setattr(expired_park_close, "observe", no_close_read)
+        state = read_state(gateway)
+    assert (state["panic_recovery_complete"], state["panic_recovery_reason"]) == (False, "read_failed")
+    assert [row["task_id"] for row in state["panic_recovery"]] == [healthy["id"]]
+    [row] = [row for row in state["main_attention"] if row["task_id"] == expired["id"]]
+    assert (row["attention_reason"], row["can_resume"], row["cancelable"]) == ("deadline_expired", False, True)
+    assert "close_expired" not in row
+
+
+def test_retry_rechecks_an_unreadable_presence_witness_for_expired_panic_work(recovered_gateway, monkeypatch):
+    from ouroboros import conversation_lease, working_checkpoint
+    from ouroboros.task_results import load_task_result
+    from supervisor import queue, queue_transitions
+    from supervisor.cancel_publication import live_presence_row
+    from supervisor.restart_retention import recover_saved_running
+    from tests._budget_pause_exact_helpers import _loop_ctx
+    from tests.test_presence_moved_lifecycle import _boot_window_row, _seed_and_built
+
+    gateway = recovered_gateway
+    seed, built = _seed_and_built(gateway.root)
+    tid = seed["id"]
+    _boot_window_row(gateway.root, tid, built)
+    write_task_result(gateway.root, tid, "running", task_attempt=1)
+    _ctx, limit = _loop_ctx(gateway.root, tid, attempt=1)
+    working_checkpoint.save_round(limit, "pre_effect")
+    task = {**seed, "deadline_at": "2026-01-01T00:00:00Z", "_attempt": 1}
+
+    def hold_projection_fails(disk, task_id, status, **_fields):
+        assert (disk, task_id, status) == (gateway.root, tid, "scheduled")
+        raise OSError("the held row could not replace the old running card")
+
+    with monkeypatch.context() as unavailable:
+        unavailable.setattr(eb, "write_task_result", hold_projection_fails)
+        [held] = recover_saved_running([{"task": task, "attempt": 1}], gateway.root,
+                                       transaction={}, cause="panic", stop_door="panic")
+    assert held["_attempt"] == 2 and panic_hold_id(held)
+    assert live_presence_row(before := load_task_result(gateway.root, tid, strict=True))
+    gateway.pending.append(held)
+
+    def witness_unreadable(*, drive_root):
+        assert drive_root == gateway.root
+        raise OSError("temporary failure reading stack witnesses")
+
+    with monkeypatch.context() as unavailable:
+        unavailable.setattr(conversation_lease, "live_authors", witness_unreadable)
+        assert queue_transitions.task_has_live_ownership(tid) is True
+        assert queue_transitions.task_settlement_liveness(tid) is True
+        first = read_state(gateway)
+    assert (first["panic_recovery_complete"], first["panic_recovery_reason"]) == (False, "read_failed")
+    assert not first["panic_recovery"]
+    reads = gateway.client.app.state.state_publication.productions
+    retry = read_state(gateway)  # only the witness recovered; neither queue nor card was written
+    assert retry["panic_recovery_complete"] is True
+    [row] = retry["panic_recovery"]
+    assert row["close_expired"]["target"] == tid
+    assert gateway.client.app.state.state_publication.productions == reads + 1
+    assert load_task_result(gateway.root, tid, strict=True) == before and gateway.pending == [held] and not queue.RUNNING
 
 
 @pytest.mark.parametrize("shape", ["root-with-unbound-member", "helper-with-own-helper"])
@@ -568,3 +701,198 @@ def test_an_answered_root_under_owner_pause_closes_its_parked_helper_from_the_pu
     assert (after["status"], after["result"]) == ("completed", "the answer")
     assert read_fence(gateway.root, root)["state"] == "released"
     assert load_task_result(gateway.root, helper["id"])["status"] == "cancelled" and not gateway.pending
+
+
+def test_late_close_census_keeps_the_continued_work_and_both_stop_targets(recovered_gateway, monkeypatch):
+    """Close's unreadable deadline or confirmed blocker changes the offer, never the work's identity or Stop."""
+    import time
+    from datetime import datetime, timezone
+
+    from ouroboros import task_results
+    from ouroboros.delegate_custody import RunCustody, record_started
+    from ouroboros.gateway import work_projection
+    from ouroboros.owner_continue import binding_sha
+    from ouroboros.owner_pause import FENCE_PAUSED, FENCE_REQUESTED, install_fence, set_fence_state
+    from supervisor import expired_park_close, queue
+
+    gateway = recovered_gateway
+    original, answered = "original-work", "answered-continue"
+    edge = round(time.time()) + 60
+
+    def utc(ts):
+        return datetime.fromtimestamp(ts, timezone.utc).isoformat()
+
+    binding = {"verb": "continue", "predecessor_task_id": original, "successor_task_id": answered,
+               "action_nonce": "continue-fixture"}
+    admission = {"binding": binding, "binding_sha256": binding_sha(binding)}
+    write_task_result(gateway.root, original, "failed", chat_id=1, root_task_id=original, delegation_role="root",
+                      queued_at=utc(edge - 120), deadline_at=utc(edge + 60),
+                      continued_by={**admission, "successor_task_id": answered, "state": "admitted",
+                                    "action_nonce": binding["action_nonce"]})
+    write_task_result(gateway.root, answered, "completed", chat_id=1, root_task_id=answered, delegation_role="root",
+                      result="saved answer", queued_at=utc(edge - 90), deadline_at=utc(edge),
+                      continuation_admission=admission,
+                      metadata={"continuation": {"predecessor_task_id": original}})
+
+    def late_pause(task_id):
+        fence, _ = install_fence(gateway.root, task_id, request_id=f"late-pause-{task_id}", late_work=True)
+        set_fence_state(gateway.root, task_id, fence_id=fence["fence_id"], expected_state=FENCE_REQUESTED,
+                        state=FENCE_PAUSED)
+        with queue._queue_lock:
+            eb._set_root_budget_pause_locked(task_id, {"fence_id": fence["fence_id"], "cause": "owner_pause",
+                                                      "paused_at": fence["requested_at"]})
+
+    late_pause(answered)
+    run_ids = {f"run-{task_id}" for task_id in (original, answered)}
+    for task_id in (original, answered):
+        assert record_started(gateway.root, RunCustody(run_id=f"run-{task_id}", task_id=task_id, root_task_id=task_id,
+                                                      route_id="codex", ledger_root=str(gateway.root)))
+
+    clock = [edge - 1.0]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    real, reads, failing = expired_park_close.load_task_result, [], False
+
+    def read_close_record(root, task_id, **kwargs):
+        if task_id == answered and kwargs.get("strict"):
+            reads.append(failing)
+            if failing:
+                raise OSError("the Close door's strict task read failed")
+        return real(root, task_id, **kwargs)
+
+    monkeypatch.setattr(expired_park_close, "load_task_result", read_close_record)
+
+    def read_work(state):
+        assert [work["work_id"] for work in state["works"]] == [original], state["works"]
+        [work] = state["works"]
+        assert work["episode"]["task_id"] == answered
+        assert {control["target"] for control in work["controls"]
+                if control["action"] == "stop" and control["scope"] == "cascade"} == {original, answered}
+        assert {tail_id for tail in work["tails"] for tail_id in tail["ids"]} == run_ids
+        assert not any(control["action"] == "close" for control in work["controls"])
+        return work
+
+    assert read_work(read_state(gateway))["because"][0]["code"] != "deadline_expired"
+    assert reads == [False]
+    clock[0], failing = edge, True
+    assert read_work(read_state(gateway))["because"][0]["code"] != "deadline_expired"  # unread is not a known expiry
+    assert reads == [False, True]
+    failing = False  # no source changes: Retry must discard the unconfirmed display and read again
+    assert read_work(read_state(gateway))["because"][0]["code"] == "deadline_expired"  # open run withholds Close
+    assert reads == [False, True, False]
+
+    # This second late Pause vouches for the predecessor, but its deadline fact does not carry identity.
+    late_pause(original)
+    store_read, identity_reads = task_results.load_task_result, []
+
+    def read_record(root, task_id, **kwargs):
+        if task_id == original and not kwargs.get("strict"):
+            identity_reads.append(task_id)
+            raise OSError("the predecessor's stored identity could not be read")
+        return store_read(root, task_id, **kwargs)
+
+    monkeypatch.delitem(work_projection._RESULTS, str(gateway.root.resolve()), raising=False)
+    monkeypatch.setattr(task_results, "load_task_result", read_record)
+    # Only the reason changes at expiry. Let the second poll retry the failed read itself.
+    for offset, expired in ((59, False), (60, True)):
+        clock[0] = edge + offset
+        identity_reads.clear()
+        state = read_state(gateway)
+        assert identity_reads
+        assert {row["activity_id"] for row in state["active_chat_activities"]} == {original, answered}
+        work = read_work(state)
+        reason = work["members"]["states"][original]["because"][0]["code"]
+        assert (reason == "deadline_expired") is expired
+        assert not state["works_complete"] and not work["confirmed"]
+        assert work["gaps"] == [{"reason": "episode_record_unavailable", "task_id": original}]
+
+
+@pytest.mark.parametrize("middle_bound", [False, True], ids=["unbound", "middle-bound"])
+def test_late_close_read_gap_keeps_continue_family_convertibility(recovered_gateway, monkeypatch, middle_bound):
+    """A Close observation must not mask the recorded predecessor of the episode it describes."""
+    import time
+    from datetime import datetime, timezone
+
+    from ouroboros.delegate_custody import RunCustody, record_started
+    from ouroboros.owner_continue import binding_sha
+    from ouroboros.owner_pause import FENCE_PAUSED, FENCE_REQUESTED, install_fence, set_fence_state
+    from ouroboros.projects_registry import bind_task_to_project, create_project
+    from ouroboros.task_results import load_task_result
+    from supervisor import continuation_admission, expired_park_close, queue
+
+    gateway = recovered_gateway
+    original, middle, answered = "first-episode", "middle-episode", "answered-episode"
+    edge = round(time.time()) + 60
+
+    def admission(predecessor, successor):
+        binding = {"verb": "continue", "predecessor_task_id": predecessor, "successor_task_id": successor,
+                   "action_nonce": f"continue-to-{successor}"}
+        return {"binding": binding, "binding_sha256": binding_sha(binding)}
+
+    def claim(receipt):
+        return {**receipt, "state": "admitted",
+                **{key: receipt["binding"][key] for key in ("successor_task_id", "action_nonce")}}
+
+    second, third = admission(original, middle), admission(middle, answered)
+    write_task_result(gateway.root, original, "failed", chat_id=1, root_task_id=original, delegation_role="root",
+                      title="Check the three episodes", continued_by=claim(second))
+    write_task_result(gateway.root, middle, "failed", chat_id=1, root_task_id=middle, delegation_role="root",
+                      metadata={"continuation": {"work_id": original, "predecessor_task_id": original}},
+                      continuation_admission=second, continued_by=claim(third))
+    write_task_result(gateway.root, answered, "completed", chat_id=1, root_task_id=answered, delegation_role="root",
+                      metadata={"continuation": {"work_id": original, "predecessor_task_id": middle}},
+                      continuation_admission=third, result="saved answer",
+                      deadline_at=datetime.fromtimestamp(edge, timezone.utc).isoformat())
+    assert set(continuation_admission.verified_work_episodes(gateway.root, answered)) == {original, middle, answered}
+
+    fence, _ = install_fence(gateway.root, answered, request_id="late-convertibility", late_work=True)
+    set_fence_state(gateway.root, answered, fence_id=fence["fence_id"], expected_state=FENCE_REQUESTED, state=FENCE_PAUSED)
+    with queue._queue_lock:
+        eb._set_root_budget_pause_locked(answered, {"fence_id": fence["fence_id"], "cause": "owner_pause",
+                                                    "paused_at": fence["requested_at"]})
+    assert record_started(gateway.root, RunCustody(run_id="run-answered-episode", task_id=answered,
+                                                  root_task_id=answered, route_id="codex", ledger_root=str(gateway.root)))
+    # The last episode was already admitted in Main. Only the middle episode subsequently acquires a binding.
+    if middle_bound:
+        project = create_project(gateway.root, "middle-project", name="Middle episode only", origin="owner_ui")
+        bind_task_to_project(gateway.root, middle, project["id"], origin={"absent": "system"})
+
+    clock = [edge - 1.0]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+
+    def read_work(state):
+        [work] = state["works"]
+        assert (work["work_id"], work["episode"]["task_id"]) == (original, answered)
+        assert not any(control["action"] == "close" for control in work["controls"])
+        return work
+
+    # Warm the real projection's stored-result memo at the unchanged task-row signature.
+    warm = read_state(gateway)
+    assert set(warm["task_bindings"]) == ({middle} if middle_bound else set())
+    assert read_work(warm)["convertible_to_project"] is (not middle_bound)
+    saved = load_task_result(gateway.root, answered, strict=True)
+
+    hits = set()
+
+    def fault(reader, source):
+        def read(root, task_id, **kwargs):
+            if task_id == answered:
+                hits.add(source)
+                raise OSError(f"the {source} read of the last episode failed")
+            return reader(root, task_id, **kwargs)
+        return read
+
+    clock[0] = edge  # the publication is due, with no write to any record
+    with monkeypatch.context() as failing:
+        failing.setattr(expired_park_close, "load_task_result", fault(expired_park_close.load_task_result, "Close"))
+        failing.setattr(continuation_admission, "_stored_result", fault(continuation_admission._stored_result, "family"))
+        failed = read_state(gateway)
+    assert hits == {"Close", "family"}
+    work = read_work(failed)
+    assert work["members"]["states"][answered]["because"][0]["code"] != "deadline_expired"
+    assert work["convertible_to_project"] is (not middle_bound)
+
+    # Another GET at the same clock, with no healing write: the unread Close publication is not reusable.
+    recovered = read_work(read_state(gateway))
+    assert recovered["members"]["states"][answered]["because"][0]["code"] == "deadline_expired"
+    assert recovered["convertible_to_project"] is (not middle_bound)
+    assert load_task_result(gateway.root, answered, strict=True) == saved

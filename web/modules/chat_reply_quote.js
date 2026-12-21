@@ -16,11 +16,12 @@ import { AWAY_ICON, fluentIcon } from './page_icons.js';
 const ROLES = ['user', 'assistant', 'system'];
 // The referenced row's kind as the host names it (CONTRACTS K5); anything else reads as a message.
 const KINDS = ['message', 'work_card', 'question', 'completion', 'system'];
-const DEFAULT_AUTHOR = {
-    user: () => tr('chat.sender.you', 'You'),
-    assistant: () => tr('chat.sender.ouroboros', 'Ouroboros'),
-    system: () => tr('chat.sender.system', 'System'),
-};
+// A default author's word is chrome the whole chat shares: a bubble's sender line (chat_text_bubble.js), this quote, a
+// search result (chat_search.js) and a call's card (skills/live_conversation/ui/call_card.js) read one lookup: the
+// reader's stronger pin of this exact English, else the code shared with the other labels (`tx`). A name the host or
+// the owner supplied never comes here.
+export const DEFAULT_AUTHOR = { user: 'You', assistant: 'Ouroboros', system: 'System' };
+export const DEFAULT_AUTHOR_CODE = { user: 'chat.sender.you', assistant: 'chat.sender.ouroboros', system: 'chat.sender.system' };
 const ROOM_LABEL_KINDS = ['main', 'project'];
 const DEFAULT_ROOM_LABEL = {
     main: () => tx('Main'),
@@ -34,7 +35,11 @@ const QUOTE_SIGNATURES = new WeakMap();
 // (a dictionary change repaints only its tr/tx chrome) rebuilds this same quote: the author's label,
 // the room's own name and the snippet are the host's data and never re-translate.
 const QUOTE_REFS = new WeakMap();
-export const authorOf = (role) => DEFAULT_AUTHOR[role]?.() || '';
+const REPLY_LABELS = new WeakMap();
+export const resayReplyLabel = (node) => REPLY_LABELS.get(node)?.() || false;
+/** The default author word of `role` (user, assistant, system), or '' for any other role. `options` is `tx`'s. */
+export const authorOf = (role, options = {}) => Object.hasOwn(DEFAULT_AUTHOR, role)
+    ? tx(DEFAULT_AUTHOR[role], DEFAULT_AUTHOR_CODE[role], options) : '';
 /** The host ref a derived question quote was built from, or null for any other quote. */
 export const derivedQuoteRaw = (node) => QUOTE_REFS.get(node) || null;
 const roomLabelOf = (ref) => (ref?.room_label_kind ? DEFAULT_ROOM_LABEL[ref.room_label_kind]() : ref?.room || '');
@@ -46,13 +51,17 @@ function node(tag, className, content) {
     return el;
 }
 
-/** The first readable line of a message, markup marks dropped and cut at a word: what a reply quote shows. */
-export function replySnippet(text, limit = 160) {
-    const line = String(text ?? '').split('\n').map((part) => oneSpace(part.replace(/^[#>\s]+/, '').replace(/[*`]+/g, ''))).find(Boolean) || '';
+/** The first line of words as drawn (`askedWords`), cut at a word: what a reply quote shows. */
+export function replyLine(words, limit = 160) {
+    const line = String(words ?? '').split('\n').map(oneSpace).find(Boolean) || '';
     if (line.length <= limit) return line;
     const cut = line.slice(0, limit);
     return ellipsize(cut.slice(0, Math.max(cut.lastIndexOf(' '), limit >> 1)));
 }
+
+/** `replyLine` of a raw source (a work's stored name), its markup marks dropped. */
+export const replySnippet = (text, limit = 160) => replyLine(String(text ?? '').split('\n')
+    .map((part) => part.replace(/^[#>\s]+/, '').replace(/[*`]+/g, '')).join('\n'), limit);
 
 /** The host's typed `reply_to` as a safe reference, or null when it carries nothing to show. */
 export function normalizeReplyRef(raw) {
@@ -60,12 +69,18 @@ export function normalizeReplyRef(raw) {
     const role = ROLES.includes(raw.role) ? raw.role : '';
     const chatId = Number(raw.chat_id);
     const roomKind = ROOM_LABEL_KINDS.includes(raw.room_label_kind) ? raw.room_label_kind : '';
+    // A default author word is chrome the whole chat shares, never data: the host marks its own defaults, and a ref
+    // with no supplied name is one too. The word is re-said in the reader's language on acceptance and on every
+    // replay of the quote (createReplyQuote resolves it at paint), while a supplied name stays the host's data.
+    const author = String(raw.author_label ?? '');
+    const authorDefault = raw.author_default === true || !author.trim();
     const ref = {
         address: oneSpace(raw.address),
         chat_id: Number.isInteger(chatId) ? chatId : 1,
         role,
         ...(raw.quote_role === 'user' ? { quote_role: 'user' } : {}),
-        author_label: oneSpace(raw.author_label) || authorOf(role),
+        ...(authorDefault ? { author_default: true } : {}),
+        author_label: authorDefault ? '' : author,
         kind: KINDS.includes(raw.kind) ? raw.kind : 'message',
         snippet: oneSpace(raw.snippet),
         ...(validExcerpt(raw.excerpt) ? { excerpt: { text: raw.excerpt.text, start_utf16: raw.excerpt.start_utf16 } } : {}),
@@ -145,10 +160,11 @@ export function normalizeRelay(raw) {
 export function createReplyQuote(raw, { onJump = null, onCancel = null, composer = false, onDomWrite, formatTime = formatMsgTime } = {}) {
     const ref = normalizeReplyRef(raw);
     if (!ref) return null;
-    const author = ref.author_label || tr('chat.reply.unknown_author', 'Message');
-    const when = formatTime(ref.ts)?.short || '';
+    const firstWhen = formatTime(ref.ts)?.short || '';
     const roomLabel = roomLabelOf(ref);
     const root = node('div', composer ? 'chat-quote chat-quote--composer' : 'chat-quote');
+    // This panel owns its chrome alongside literal source words, including when staged outside the transcript.
+    root.dataset.i18nAuthored = '';
     if (composer) root.setAttribute('role', 'group');
     root.dataset.author = ref.quote_role || ref.role || 'neutral';
     root.dataset.kind = ref.kind;
@@ -156,7 +172,7 @@ export function createReplyQuote(raw, { onJump = null, onCancel = null, composer
     if (!composer && ref.derived_question) {
         root.dataset.derivedQuestion = '1';
         if (roomLabel) root.dataset.away = '1';
-        // Only this quote is reconciled in place (chat_reply.js syncDerivedQuestion); other quotes keep no signature.
+        // Only this quote is reconciled from an incoming row (chat_reply.js syncDerivedQuestion).
         QUOTE_SIGNATURES.set(root, replyQuoteSignature(ref));
         QUOTE_REFS.set(root, raw);
     }
@@ -167,9 +183,6 @@ export function createReplyQuote(raw, { onJump = null, onCancel = null, composer
     const excerptBody = ref.excerpt ? node('div', 'chat-quote-excerpt-body') : null;
     const body = excerptBody || main;
     const jump = () => onJump?.(ref);
-    // Mixed chrome and source words: the chrome below uses tr; the DOM overlay must not walk the text or aria-label.
-    main.dataset.i18nAuthored = '';
-    if (excerptBody) excerptBody.dataset.i18nAuthored = '';
     if (ref.media) {
         // A photo's thumbnail leads the panel (decorative: the panel's name already says what is quoted).
         const thumb = node('img', 'chat-quote-thumb');
@@ -182,13 +195,15 @@ export function createReplyQuote(raw, { onJump = null, onCancel = null, composer
         if (excerptBody) thumb.addEventListener('click', jump);
     }
     const head = node('span', 'chat-quote-head');
-    const selectionLead = ref.excerpt ? tr('chat.reply.sender_selection', 'Selected by sender · Source:') : '';
-    if (selectionLead) head.append(node('span', 'chat-quote-lead', selectionLead));
-    else if (composer) head.append(node('span', 'chat-quote-lead', tr('chat.reply.replying_to', 'Replying to')));
-    head.append(node('span', 'chat-quote-author', author));
+    const leadEl = ref.excerpt || composer ? node('span', 'chat-quote-lead') : null;
+    if (leadEl) head.append(leadEl);
+    const authorEl = node('span', 'chat-quote-author');
+    head.append(authorEl);
     // A row in another room names that room, and the arrow says a press goes there (DESIGN "References and actions").
-    if (roomLabel) head.append(node('span', 'chat-quote-room', `· ${roomLabel}`));
-    if (when) head.append(node('span', 'chat-quote-when', `· ${when}`));
+    const roomEl = roomLabel ? node('span', 'chat-quote-room') : null;
+    if (roomEl) head.append(roomEl);
+    const whenEl = firstWhen ? node('span', 'chat-quote-when') : null;
+    if (whenEl) head.append(whenEl);
     if (roomLabel) {
         const away = node('span', 'chat-quote-away');
         away.innerHTML = AWAY_ICON;
@@ -196,10 +211,10 @@ export function createReplyQuote(raw, { onJump = null, onCancel = null, composer
         head.append(away);
     }
     // A message with no words (a photo, a file) has no snippet: the panel names what it holds instead of staying empty.
-    const snippet = ref.excerpt?.text || ref.snippet || (ref.unresolved ? tr('chat.reply.unresolved_retry', 'Open quoted message')
-        : ref.media ? tr('chat.reply.photo', 'Photo') : tr('chat.reply.attachment', 'Attachment'));
+    const sourceSnippet = ref.excerpt?.text || ref.snippet;
+    let snippet;
     // One line, cut on a word with a clean ending (text_fit.js), never a CSS ellipsis after a full stop.
-    const words = node('span', 'chat-quote-text', snippet);
+    const words = node('span', 'chat-quote-text');
     main.append(head);
     if (excerptBody) {
         // The jump button and the potentially focusable scroller are siblings. A pointer can still press the words;
@@ -210,22 +225,56 @@ export function createReplyQuote(raw, { onJump = null, onCancel = null, composer
             jump();
         });
     } else main.append(words);
-    if (!ref.excerpt) fitText(words, snippet, 1);
-    const lead = selectionLead || (composer ? tr('chat.reply.replying_to', 'Replying to') : tr('chat.reply.reply_to', 'Reply to'));
-    // The name says in words what the room and the arrow say in pixels.
-    const away = roomLabel ? `, ${fmt('opens in {room}', { room: roomLabel })}` : '';
-    main.setAttribute('aria-label', `${lead} ${author}${away}${when ? `, ${when}` : ''}: ${snippet}`);
+    const cancel = composer ? node('button', 'chat-quote-cancel') : null;
+    function sayLabel(room, when) {
+        const lead = ref.excerpt ? tr('chat.reply.sender_selection', 'Selected by sender · Source:')
+            : composer ? tr('chat.reply.replying_to', 'Replying to') : tr('chat.reply.reply_to', 'Reply to');
+        const author = ref.author_label || authorOf(ref.quote_role || ref.role || '')
+            || tr('chat.reply.unknown_author', 'Message');
+        const nextSnippet = sourceSnippet || (ref.unresolved ? tr('chat.reply.unresolved_retry', 'Open quoted message')
+            : ref.media ? tr('chat.reply.photo', 'Photo') : tr('chat.reply.attachment', 'Attachment'));
+        let changed = nextSnippet !== snippet;
+        if (changed) {
+            snippet = nextSnippet;
+            if (ref.excerpt) words.textContent = snippet;
+            else fitText(words, snippet, 1);
+        }
+        // The name says in words what the room and the arrow say in pixels.
+        const away = room ? `, ${fmt('opens in {room}', { room })}` : '';
+        const label = `${lead} ${author}${away}${when ? `, ${when}` : ''}: ${snippet}`;
+        for (const [el, text] of [[leadEl, lead], [authorEl, author], [roomEl, `· ${room}`], [whenEl, `· ${when}`]]) {
+            if (!el || el.textContent === text) continue;
+            el.textContent = text;
+            changed = true;
+        }
+        if (cancel) {
+            const cancelLabel = tr('chat.reply.cancel', 'Cancel reply');
+            if (cancel.title !== cancelLabel || cancel.getAttribute('aria-label') !== cancelLabel) {
+                cancel.title = cancelLabel;
+                cancel.setAttribute('aria-label', cancelLabel);
+                changed = true;
+            }
+        }
+        if (main.getAttribute('aria-label') === label) return changed;
+        main.setAttribute('aria-label', label);
+        return true;
+    }
+    sayLabel(roomLabel, firstWhen);
     main.addEventListener('click', jump);
     root.append(body);
-    if (excerptBody) clampWithToggle(words, root, { onDomWrite, lines: 1,
+    const toggle = excerptBody && clampWithToggle(words, root, { onDomWrite, lines: 1,
         scrollRegion: tr('chat.reply.quotation_region', 'Selected quotation') });
+    if (composer || !ref.derived_question) {
+        // A supplied author is literal; the lead, accessible name and disclosure still belong to the interface.
+        REPLY_LABELS.set(root, () => {
+            const headChanged = sayLabel(roomLabelOf(ref), formatTime(ref.ts)?.short || '');
+            return sayClampToggle(words, toggle) || headChanged;
+        });
+    }
 
-    if (composer) {
-        const cancel = node('button', 'chat-quote-cancel');
+    if (cancel) {
         cancel.type = 'button';
         cancel.innerHTML = CANCEL_ICON;
-        cancel.title = tr('chat.reply.cancel', 'Cancel reply');
-        cancel.setAttribute('aria-label', tr('chat.reply.cancel', 'Cancel reply'));
         cancel.addEventListener('click', () => onCancel?.(ref));
         root.append(cancel);
     }
@@ -243,6 +292,14 @@ export function releaseClampFade(text) {
 export const releaseQuoteFades = root => root?.querySelectorAll?.('.chat-clamp.scroll-fade-y').forEach(releaseClampFade);
 /** His words on a note card (chat_relay_deck.js): two lines until the note is opened, which the deck fits them to. */
 export const RELAY_CARD_LINES = 2;
+
+function sayClampToggle(text, toggle) {
+    if (!toggle) return false;
+    const label = text.dataset.expanded === '1' ? tr('chat.clamp.show_less', 'Show less') : tr('chat.clamp.show_all', 'Show all');
+    if (toggle.textContent === label) return false;
+    toggle.textContent = label;
+    return true;
+}
 
 /**
  * Clamp `text` to six lines (cut on a word, never `.…`; text_fit.js) and add a `Show all` / `Show less` toggle
@@ -262,13 +319,13 @@ export function clampWithToggle(text, host, { onDomWrite = (write) => write(), f
     text.id ||= `chat-clamp-${++nextClampId}`;
     toggle.setAttribute('aria-controls', text.id);
     toggle.setAttribute('aria-expanded', 'false');
-    toggle.textContent = tr('chat.clamp.show_all', 'Show all');
+    sayClampToggle(text, toggle);
     const onFit = (cut) => { if (text.dataset.expanded !== '1') toggle.hidden = !cut; };
     toggle.addEventListener('click', () => onDomWrite(() => {
         const open = text.dataset.expanded !== '1';
         if (open) text.dataset.expanded = '1'; else delete text.dataset.expanded;
         toggle.setAttribute('aria-expanded', String(open));
-        toggle.textContent = open ? tr('chat.clamp.show_less', 'Show less') : tr('chat.clamp.show_all', 'Show all');
+        sayClampToggle(text, toggle);
         toggle.hidden = false;
         fit(text, words, open ? 0 : lines, onFit);
         if (open && scrollRegion) {

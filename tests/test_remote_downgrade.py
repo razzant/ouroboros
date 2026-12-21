@@ -114,7 +114,9 @@ def test_the_report_names_only_the_bindings_in_use_that_the_next_body_does_not_r
     assert "its next turn may be refused, or goes to its fallback models from Settings" in text  # every outcome
     assert f"follow Main's model ({REMOTE})" in text
     assert "Settings: vps" in text and "agents: builder" in text and "Main chat" not in text and "rooms:" not in text
-    assert re.search(r"1 of them were allowed to finish on their own until \d{2}:\d{2} \(UTC[+-]\d{2}:\d{2}\)", text)
+    # The finish time asked is the owner's choice, not an end: counted, and only the engines' promised end is a time.
+    assert re.search(r"stop them by \d{2}:\d{2} \(UTC[+-]\d{2}:\d{2}\) at the latest; 1 of them were allowed to finish "
+                     r"on their own\.", text) and remote_engines._clock(2_000_000_100.0) not in text
     assert report["guaranteed"] is False and "or still runs on vps if that version reads such a route" in text
     partial = remote_engines.downgrade_report(frozenset(remote_engines.BINDING_KINDS) - {"placement_agent"})
     assert partial["kinds"] == ["placement_agent"] and len(partial["lines"]) == 1
@@ -161,18 +163,22 @@ def test_the_next_body_is_resolved_like_the_engine_pin(world, monkeypatch):
 
 
 def test_an_adoption_candidate_is_told_apart_untouched_changed_or_unknown(tmp_path, monkeypatch):
-    from ouroboros import body_adoption
+    from ouroboros import body_adoption, body_switch
 
     handoff = {"phase": "authorized", "restart_bound": True, "cand": "c", "repo_dir": str(tmp_path),
                "switch": [{"path": remote_engines.CAPABILITY_MARKER}]}
-    monkeypatch.setattr(body_adoption, "read", lambda root: handoff)
-    monkeypatch.setattr(body_adoption, "bound_candidate_file", lambda root, rel: None)  # removed, or git timed out
+    directory = body_adoption.helper_dir(tmp_path)
+    directory.mkdir(parents=True)
+    body_switch.write_handoff(str(directory), handoff)
+    monkeypatch.setattr(body_adoption, "_candidate_bytes", lambda row, rel: None)  # removed, or git did not answer
     assert body_adoption.candidate_file_state(tmp_path, remote_engines.CAPABILITY_MARKER) == ("unknown", None)
-    monkeypatch.setattr(body_adoption, "bound_candidate_file", lambda root, rel: FULL)
+    monkeypatch.setattr(body_adoption, "_candidate_bytes", lambda row, rel: FULL)
     assert body_adoption.candidate_file_state(tmp_path, remote_engines.CAPABILITY_MARKER) == ("changed", FULL)
     handoff["switch"] = [{"path": "ouroboros/other.py"}]
+    body_switch.write_handoff(str(directory), handoff)
     assert body_adoption.candidate_file_state(tmp_path, remote_engines.CAPABILITY_MARKER) == ("untouched", None)
     handoff["phase"] = "switched"
+    body_switch.write_handoff(str(directory), handoff)
     assert body_adoption.candidate_file_state(tmp_path, remote_engines.CAPABILITY_MARKER) == ("none", None)
 
 
@@ -202,7 +208,7 @@ def test_a_mac_without_a_local_claudexor_still_runs_the_check(world, monkeypatch
     kinds = [event[0] for event in world["events"]]
     assert kinds[:2] == ["cancel", "cancel"] and "main" in kinds and calls == ["engine"]
     text = next(event[1] for event in world["events"] if event[0] == "main")
-    assert "vps: stop accepted" in text and "allowed to finish on their own until" in text
+    assert "vps: stop accepted" in text and "allowed to finish on their own." in text
     server_restart._stop_owned_daemon_for_new_pin()  # the same next body is said once
     assert [event[0] for event in world["events"]].count("main") == 1
 

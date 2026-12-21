@@ -14,8 +14,8 @@ from dataclasses import replace
 
 import pytest
 
-from tests.test_main_authored_context import call
-from tests.test_main_authored_context import main_loop as _main_loop
+from tests._main_loop import call
+from tests._main_loop import main_loop as _main_loop
 
 main_loop = _main_loop
 import pathlib
@@ -182,6 +182,69 @@ def test_the_coverage_ack_binds_to_what_delivery_actually_hands_the_model(main_l
                 if '"delegate_run_output_consumed"' in line]
     assert len(consumed) == 1 and consumed[0]["sha256"] == hashlib.sha256(raw).hexdigest()
     assert consumed[0]["bytes"] == len(raw) and consumed[0]["chars"] == len(content)
+
+
+@pytest.mark.parametrize("edge", ["large", "within-one-notice-of-share", "joint", "density", "bound-reader"])
+def test_a_plain_read_of_a_staged_answer_past_its_share_keeps_it_and_stays_unread(main_loop, monkeypatch, edge):
+    """The host credits a staged answer as obtained once a read of it is delivered, before any send, and a late
+    owner row may still make that send replace an unasked body. So a plain read of it past the unasked eighth keeps
+    that share though the window would hold it whole (``tool_result_delivery._may_grow``), and it stays unread."""
+    import math
+
+    from ouroboros import loop
+    from ouroboros.tools.core_file_tools import _render_line_slice, _root_display_path
+
+    def measure(plan, messages, schemas, mode, effort, round_id, usage=None):
+        chars = sum(len(str(row.get("content") or "")) for row in messages if row.get("role") == "tool")
+        raw = 45_500 + chars // 4 if edge == "density" else 1000 + chars
+        rate = (0.65 if raw <= 52_000 else 1.25) if edge == "density" else 1.0
+        measured = math.ceil(raw * rate)
+        return {"accepted": True, "strict_bound_proven": False, "estimated_input_tokens": measured,
+                "response_reserve_tokens": plan.output_reserve_tokens, "capacity_total_tokens": plan.window_tokens,
+                "target_total_tokens": None, "measurement_basis": "cold_estimate", "measurement_density": rate,
+                "raw_input_tokens": raw,
+                "predicted_capacity_miss": measured + plan.output_reserve_tokens > plan.window_tokens,
+                "route_fp": plan.route_fp, "round_id": round_id}
+
+    def over_share(root, path, extra, share=15_000):
+        # Just beyond a share (half of 30k in the joint case), above the old 1,383-char envelope.
+        header = len(_render_line_slice(_root_display_path(root, path), "a\n")) - 2
+        return b"a" * (share + 1_383 + extra - header - 1) + b"\n"
+
+    f = main_loop
+    # With the first-line notice in the minimum, this single line would fit the 30k share and be credited
+    # before the first send. It must still be partial, as before ordinary files gained that notice.
+    raw = {"large": ("Преамбула\n" + "Ж🙂Ω" * 55_000 + "\nЗавершение\n").encode("utf-8"),
+           "within-one-notice-of-share": b"a" * 31_410, "density": b"a" * 28_014,
+           "joint": over_share("task_drive", "delegated_runs/run-coverage.json", 46),
+           "bound-reader": over_share("task_drive", "delegated_runs/run-coverage.json", 30, 30_000)}[edge]
+    if edge == "bound-reader":
+        from tests._tool_result_delivery_shared import read_ceiling
+
+        # Repeating the dispatcher's max_chars in the locator would put this answer just inside its share.
+        f.ctx.task_contract = {**(f.ctx.task_contract or {}), "capability_ceiling": read_ceiling(
+            bindings=(("max_chars", 80_000),), roots=("task_drive", "artifact_store"))}
+    _target, entry = _staged_for_main(f, raw)
+    plan = f.ctx.context_fit_plan
+    f.ctx.context_fit_plan = (replace(plan, window_tokens=80_000, output_reserve_tokens=8_192) if edge == "density"
+                              else replace(plan, window_tokens=240_000))
+    monkeypatch.setattr(loop, "_measure_main_context_view", measure)
+    ask = call("read_file", {"root": "task_drive", "path": entry.output_artifact}, "read")
+    if edge == "joint":
+        args = {"root": "active_workspace", "path": "ordinary.txt"}
+        (f.ctx.repo_dir / args["path"]).write_bytes(over_share(**args, extra=100))
+        ask["tool_calls"] += call("read_file", args, "work")["tool_calls"]
+    answer, _, trace = f.run([ask, {"content": "done"}])
+    assert answer == "done"
+    row = next(row for row in trace["tool_calls"] if row["tool_call_id"] == "read")
+    receipt = trace["tool_result_delivery"][0]
+    if edge == "joint":
+        assert next(r for r in trace["tool_calls"] if r["tool_call_id"] == "work")["result_partial"]
+    if edge == "density":
+        assert receipt["whole_tokens"] - receipt["minimum_tokens"] > receipt["unsolicited_allowance_tokens"]
+    assert receipt["whole_tokens"] + receipt["reserve_tokens"] <= receipt["capacity_tokens"]  # the window holds it
+    assert row["result_partial"] is True and not entry.output_consumed
+    assert "unsolicited_share" in row["result_source_view"]["delivery"]["limiters"]
 
 
 @pytest.mark.parametrize("missing", ["read_view", "source_revision", "projection"])

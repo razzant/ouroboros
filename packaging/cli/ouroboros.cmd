@@ -18,6 +18,8 @@ if exist "%ROOT%\python-standalone\python.exe" (
 set "PYTHONPATH=%ROOT%"
 set "OUROBOROS_PACKAGED_BUNDLE_ROOT=%ROOT%"
 set "PYTHONDONTWRITEBYTECODE=1"
+set "PYTHONUTF8=1"
+set "PYTHONIOENCODING=utf-8"
 if defined LOCALAPPDATA (
     set "PYTHONPYCACHEPREFIX=%LOCALAPPDATA%\Ouroboros\pycache.noindex"
 ) else (

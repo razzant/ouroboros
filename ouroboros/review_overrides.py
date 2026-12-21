@@ -36,7 +36,9 @@ WORK_KEY = "review_overrides"  # on the root task's document; it lives and retir
 COUNTER_REL = pathlib.Path("state") / "advisory_overrides.json"
 LANDED_KEPT = 64
 QUOTED = 80  # the head of an author's reason a card line or a notice quotes (``QUOTED`` in review_gate_card.js)
-_FAIL_REASONS = frozenset({"critical_findings", "parse_failure"})  # the panel's critical answers, unparseable ones too
+# The panel's critical answers. ``parse_failure`` is read only on rows older bodies stored: they wrote it
+# for a wave whose critical findings all quoted "Could not parse", so it too named real critical answers.
+_FAIL_REASONS = frozenset({"critical_findings", "parse_failure"})
 _CHECK_REASONS = frozenset({"preflight", "tests_preflight_blocked"})  # the free checks ahead of the panel
 _OPEN = "review_late_result_pending"  # a wave still open: no outcome yet (``review_ledger.reduce_verdict``)
 _SPACE = " \t\n\r\f\v"  # the cut drops only these, as ``headOf`` does in the app
@@ -295,8 +297,9 @@ def note_override_landing(ctx: Any, commit_sha: str) -> None:
 
 def note_skill_over_review(ctx: Any, skill: str, gate: Any, door: str) -> None:
     """A skill that is on in this work although no review passed its current files (``skill_review_status.runs_over``):
-    the work's ``skills`` part, each skill once, the latest with what it was left on over and how (``door``: the mind
-    turned it on, it was on after its review, or its author accepted its files). Without a work nothing is written:
+    the work's ``skills`` part, each skill once (``again`` counts each later note of one already seen), the latest
+    with what it was left on over and how (``door``: turned on, left on after review, kept on by author acceptance,
+    or left on when a local replacement took its place). Without a work nothing is written:
     the owner's own switch and a review started from the Skills page leave the skill's card and the audit row. Best
     effort like every record here; it never changes the skill."""
     from ouroboros.skill_review_status import runs_over
@@ -308,10 +311,14 @@ def note_skill_over_review(ctx: Any, skill: str, gate: Any, door: str) -> None:
 
     def keep(fact: Dict[str, Any]) -> Dict[str, Any]:
         part = fact.get("skills") if isinstance(fact.get("skills"), dict) else {}
-        seen = [name for name in part.get("seen") or [] if name != noted["skill"]] + [noted["skill"]]
-        # Timed at the write: a skill left on again keeps its count, so its time is what tells the open card that
-        # the part changed, also after another task's outcome landed while this note waited for the store.
-        return {**fact, "skills": {"count": len(seen), "latest": {**noted, "at": utc_now_iso()}, "seen": seen}}
+        prior = list(part.get("seen") or [])
+        seen = [name for name in prior if name != noted["skill"]] + [noted["skill"]]
+        again = part.get("again") if type(part.get("again")) is int and part["again"] > 0 else 0
+        # A skill left on again keeps its count, so the same write counts the repeat in ``again``: the open card
+        # orders two reads by their counts (review_gate_card.js), never by this time, which two writes can share
+        # within one tick of a coarse clock and which a clock stepped back can lower.
+        return {**fact, "skills": {"count": len(seen), "again": again + (noted["skill"] in prior),
+                                   "latest": {**noted, "at": utc_now_iso()}, "seen": seen}}
 
     _keep_on_work(ctx, keep)
 
@@ -399,21 +406,29 @@ def landed_outcome(data_dir: Any, commit_sha: str) -> Optional[str]:
 
 
 def landed_line(repo_dir: Any, data_dir: Any, *, base: str, target: str, running: bool) -> str:
+    template, values = landed_line_words(repo_dir, data_dir, base=base, target=target, running=running)
+    return template.format(**values)
+
+
+def landed_line_words(repo_dir: Any, data_dir: Any, *, base: str, target: str, running: bool) -> tuple[str, dict]:
     """The commits of ``base..target`` Git recorded over a FAIL or no verdict, each with its outcome, as one line (""
     when none is known). Only an adoption record's word says running; anything else leaves deployment unconfirmed. A
-    notice never fails over it: an unreadable counter or Git names nothing."""
+    notice never fails over it: an unreadable counter or Git names nothing. Commit identities, recorded outcomes and
+    author dispositions stay literal in the values."""
     landed = _landed_rows(data_dir)
     if not (landed and base and target):
-        return ""
+        return "", {}
     try:
         listed = subprocess.run(["git", "rev-list", str(target), f"^{base}"], cwd=str(repo_dir),
                                 capture_output=True, text=True, check=False, timeout=30)
     except Exception:
         log.debug("Commits landed over a review outcome cannot be named", exc_info=True)
-        return ""
+        return "", {}
     named = [f"{sha[:12]} ({_outcome(landed[sha])})"
              for sha in (listed.stdout.split() if listed.returncode == 0 else []) if sha in landed]
     if not named:
-        return ""
-    return (f"{'Now running' if running else 'Committed'} over a FAIL or no verdict: {', '.join(named)}"
-            + ("." if running else "; deployment unconfirmed, as no record yet binds a running process to them."))
+        return "", {}
+    template = ("Now running over a FAIL or no verdict: {commits}." if running else
+                "Committed over a FAIL or no verdict: {commits}; deployment unconfirmed, as no record yet binds a "
+                "running process to them.")
+    return template, {"commits": ", ".join(named)}

@@ -79,6 +79,7 @@ def test_a_held_head_changes_c_before_the_assignment_and_keeps_a_prime_d_and_b(r
     from ouroboros.context_fit import seal_task_transcript
     from ouroboros.llm import LLMClient
     from ouroboros.llm_claudexor import _request
+    from ouroboros.llm_messages import SHARED_HEAD_KEY
 
     env, memory = _make_env_and_memory(tmp_path)
     monkeypatch.setattr(context, "utc_now_iso", lambda: "2026-11-18T20:00:00Z")
@@ -143,9 +144,12 @@ def test_a_held_head_changes_c_before_the_assignment_and_keeps_a_prime_d_and_b(r
 
     old_items, new_items = [_request({"source": "codex", "resolved_model": "gpt-6"}, rows, tools, {})["messages"]
                             for rows in (before, after)]
-    assert old_items[:stable] == new_items[:stable] and all(row["role"] == "system" for row in new_items[:stable])
-    assert heading not in str(old_items[stable]) and head in str(new_items[stable])
-    assert old_items[stable + 1:] == new_items[stable + 1:] and new_items[stable + 1]["content"] == task["text"]
+    # An item-end cache takes B as its declared shared head and my story, two items holding its bytes between them.
+    lead = stable + (SHARED_HEAD_KEY in new_blocks[stable - 1])
+    assert old_items[:lead] == new_items[:lead] and all(row["role"] == "system" for row in new_items[:lead])
+    assert "".join(row["content"][0]["text"] for row in new_items[stable - 1:lead]) == new_blocks[stable - 1]["text"]
+    assert heading not in str(old_items[lead]) and head in str(new_items[lead])
+    assert old_items[lead + 1:] == new_items[lead + 1:] and new_items[lead + 1]["content"] == task["text"]
 
 
 def test_build_llm_messages_repartitions_stable_vs_dynamic_sections():
@@ -645,7 +649,7 @@ WORK_LIVES = {
                  _ON_A + r" entered_model@opus( append@opus)+ returned_to_model@a( append@a)*",
                  {"entered_model": CX, "returned_to_model": OPUS}, 0),
     # The account that takes over admits less than the request holds: the view narrows, to the room line.
-    # Calibrated for the standing 46-tool schema envelope (~28.5k tokens lighter than full catalog).
+    # Calibrated for the standing 49-tool (52 with sessions) schema envelope.
     "a_real_outage": (Life(places=(_A, Place("b", CX, "account-b", window=165_000)), fallbacks=("b",),
                            reads=(8_000,) * 4, acts=((2, ("lost",)),)),
                       r"first_request@a system_changed@b( append@b)*", {}, 0),
@@ -865,7 +869,7 @@ def test_a_refused_retry_without_room_marks_nothing_of_its_own(change, main_call
     raised = []  # the reply a route whose maximum is proven may ask past the reserve (#4392)
     monkeypatch.setattr(context_measurement.MainFitMeasurement, "raised_reply_tokens",
                         property(lambda _fit: raised[-1] if raised else 0))
-    monkeypatch.setattr(llm_helper_window, "main_wire_ceiling", lambda asked, *_proof: asked)
+    monkeypatch.setattr(llm_helper_window, "main_wire_ceiling", lambda asked, *_proof, **_offer: asked)
     if change == "a_caption_at_last":
         monkeypatch.setenv("OUROBOROS_IMAGE_INPUT_MODE", "caption")
         monkeypatch.setenv("OUROBOROS_MODEL_VISION", "google/gemini-3.5-flash")

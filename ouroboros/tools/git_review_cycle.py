@@ -10,14 +10,14 @@ import contextlib
 import hashlib
 import json
 import logging
-import os
 import pathlib
 import subprocess
 import time
 from typing import Any, Dict, List, Optional
 
 from ouroboros.tools.registry import ToolContext
-from ouroboros.tools.git_plumbing import WHOLE_INDEX, _sanitize_git_error, _publish_git_error
+from ouroboros.tools.git_plumbing import (_publish_git_error, _sanitize_git_error, _settle_own_staging, _stage_own,
+                                          prepared_index_drift, unstaged_edits_refusal)
 from ouroboros.tools.review_helpers import cyber_review_authority
 
 # Keep the public facade's logger name in server/stdout records.
@@ -55,6 +55,9 @@ def _release_review_evidence_if_settled(ctx: ToolContext) -> None:
 
     if not _review_custody_pending(ctx):
         release_commit_review_session_view(getattr(ctx, "_commit_review_evidence", None) or {})
+        from ouroboros.review_frames import release_frames_session_view
+
+        release_frames_session_view(getattr(ctx, "_commit_review_frames", None))  # the author's frames' project copies
         from ouroboros.tools.review_brief_coupling import release_wave_copies
 
         release_wave_copies((getattr(ctx, "_last_review_structured", {}) or {}).get("retrieving_manifests"))  # seats' copies
@@ -139,18 +142,27 @@ def _fingerprint_staged_diff(repo_dir: pathlib.Path) -> Dict[str, Any]:
         "existing_tag_target": existing_tag_target,
         "diff_sha256": diff_sha256,
     }
-    encoded_binding = json.dumps(
-        binding, sort_keys=True, separators=(",", ":"), ensure_ascii=True
-    ).encode("utf-8")
-    digest = hashlib.sha256(encoded_binding).hexdigest()[:32]
     return {
         "ok": True,
-        "fingerprint": digest,
+        "fingerprint": commit_binding_digest(binding),
         "status": "ok",
         "reason": "",
         "chars": len(patch.decode("utf-8", "replace").strip()),
         "binding": binding,
     }
+
+
+def commit_binding_digest(binding: Dict[str, Any]) -> str:
+    """Keep the digest's wire shape for both current and addressed historical bindings."""
+    return hashlib.sha256(json.dumps(binding, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")).hexdigest()[:32]
+
+
+def project_review_binding(before, after):
+    """A matching observation keeps the collected wave's historical identity, without comparing unlike digests."""
+    fresh = before.get("canonical_fingerprint")
+    if fresh and after.get("ok") and after.get("fingerprint") == fresh:
+        return {**after, "fingerprint": before["fingerprint"]}
+    return after
 
 
 def _review_binding_precondition_error(
@@ -305,13 +317,12 @@ def _finalize_pending_review(
         degraded_reasons=list(getattr(ctx, "_review_degraded_reasons", []) or []),
         review_retry_key=str(getattr(ctx, "_current_review_retry_key", "") or ""),
     )
+    from ouroboros.review_waiting import left_wake_message
     from ouroboros.tools.commit_gate import watch_left_commit_review
     from ouroboros.tools.review_change import left_wave_terms
 
-    if watch_left_commit_review(ctx):
-        event = ("A selected outcome or wake time" if any(row.get("reason") in {"helper_result", "review_result", "wake_at"} for row in
-                 getattr(ctx, "_review_detached_operations", []) or []) else "An addressed message")
-        message += f" {event} ended your wait; {left_wave_terms(commit=True)}"
+    if watch_left_commit_review(ctx) and (event := left_wake_message(ctx, getattr(ctx, "_current_review_retry_key", ""))):
+        message += f" {event}; {left_wave_terms(commit=True)}"
     # The index is part of this live wave's identity. Retain it for exact
     # reconciliation; rebuilding it from the worktree could review new bytes.
     from ouroboros.tools.review_collection import reference_for
@@ -355,11 +366,8 @@ def _finalize_blocked_review(
         scope_raw_result=getattr(ctx, "_last_scope_raw_result", {}),
         degraded_reasons=list(getattr(ctx, "_review_degraded_reasons", []) or []),
     )
-    try:
-        _git()._unstage_candidate(ctx)
-    except Exception as e:
-        warning = f"⚠️ GIT_WARNING (reset): {_sanitize_git_error(str(e))}"
-        return f"{combined_msg}\n\n---\n{warning}"
+    if left := _settle_own_staging(ctx, retain=False):
+        return f"{combined_msg}\n\n---\n⚠️ GIT_WARNING (reset): {_sanitize_git_error(left)}"
     return combined_msg
 
 def _review_cycle_infra_failure(
@@ -369,7 +377,8 @@ def _review_cycle_infra_failure(
     message: str,
 ) -> Dict[str, Any]:
     """Record and return one fail-closed stage-cycle infrastructure result."""
-    if not bool(getattr(ctx, "_review_resume_pending", False)):
+    if not (getattr(ctx, "_review_resume_pending", False) or getattr(ctx, "_review_collected_peer", None)
+            or getattr(ctx, "_review_moved_peer", False)):
         _git()._record_commit_attempt(
             ctx,
             commit_message,
@@ -396,7 +405,7 @@ def _index_outside_selection(ctx: ToolContext, commit_message: str, commit_start
                + f": {facts}. The review and the commit take the whole index, so they would land with it. Nothing "
                "was synced, staged or reviewed; the index and files are unchanged. Add the ones that belong to this "
                "commit to paths, or retry once the others are no longer staged.")
-    if not getattr(ctx, "_review_resume_pending", False):
+    if not (rejoin or getattr(ctx, "_review_moved_peer", False)):
         _git()._record_commit_attempt(ctx, commit_message, "blocked", block_reason="index_outside_selection",
                                       block_details=message, duration_sec=time.time() - commit_start, phase="preflight")
     return {"status": "blocked", "message": message, "block_reason": "index_outside_selection"}
@@ -411,16 +420,10 @@ def _stage_candidate_for_review(
     came_from_detached_checkout: bool,
     attribution: Optional[Dict[str, Any]] = None,
 ) -> tuple[List[str], Optional[List[str]], Optional[Dict[str, Any]]]:
-    """Stage the candidate and return its paths without invoking any reviewer.
+    """Resolve literal selection and outside-index conflicts before sync or staging (DEVELOPMENT 08).
 
-    ``paths=None`` stages the whole tree. A list stages exactly its literal names, and an empty one
-    is refused; a name absent from disk that the index already deletes is not added again (Git
-    refuses it, #2417), a recreated one is. Before any metadata sync or staging, an index already
-    staging a path outside the list (plus VERSION's release carriers when VERSION is listed) is
-    refused; a call collecting this task's open review exactly (resumed, or ``collected_open_peer``) keeps its
-    attributed and uncertain ones. ``ctx._staged_selection`` records, after the sync and before the add, the paths
-    and the staged ones taken in; the exits undo that (``git_plumbing._unstage_candidate``), a refusal nothing.
-    """
+    An exact open-wave rejoin adds nothing and keeps its own composition under the lock. A moved peer lends no
+    unnamed uncertain paths. ``_stage_own`` records what this call changed for its exits to undo."""
     resume, repo = bool(getattr(ctx, "_review_resume_pending", False)), pathlib.Path(ctx.repo_dir)
     rejoin = resume or getattr(ctx, "_review_collected_peer", None) is not None  # never a merely possible peer
 
@@ -440,13 +443,15 @@ def _stage_candidate_for_review(
         if not paths:
             return fail("⚠️ PATH_ERROR: paths names no file, so nothing was staged; name the files, or omit paths.")
         from ouroboros.tools.release_sync import CARRIER_SPAN_PATHS
-        from ouroboros.tools.review_collection import replaced_by_directories
+        from ouroboros.tools.review_collection import moved_peer_refusal, replaced_by_directories
 
         try:
             staged, gone = _git()._staged_index(ctx.repo_dir), replaced_by_directories(ctx, paths)
         except Exception as exc:
             return git_failure("staged-status", exc)
 
+        if getattr(ctx, "_review_moved_peer", False) and (refusal := moved_peer_refusal(attribution, staged)):
+            return [], None, refusal
         allowed = set(paths) | (set(CARRIER_SPAN_PATHS) if "VERSION" in paths else set())
         if rejoin and attribution is not None:
             allowed |= set(attribution.get("candidates") or []) | set(attribution.get("uncertain") or [])
@@ -457,37 +462,21 @@ def _stage_candidate_for_review(
                 allowed -= set(attribution.get("uncertain") or []) - set(paths)
         if outside := sorted(set(staged) - allowed):
             return [], None, _index_outside_selection(ctx, commit_message, commit_start, outside, attribution, rejoin)
-    if resume:
-        ctx._staged_selection = WHOLE_INDEX if paths is None else sorted(staged)
-    else:
-        from ouroboros.commit_admission import auto_sync_release_metadata_if_needed
-
-        synced = auto_sync_release_metadata_if_needed(ctx, repo, pathlib.Path(ctx.drive_root), paths)
-        if paths is not None and synced:
-            paths = sorted(set(paths) | set(synced))
-        if paths is None:
-            _git()._ensure_gitignore(ctx.repo_dir)
-            add_cmd = ["git", "add", "-A"]
-        else:
-            names = [path for path in paths if path not in gone and (staged.get(path) != "D" or os.path.lexists(repo / path))]
-            add_cmd = ["git", "--literal-pathspecs", "add", "--", *names] if names else []
-        ctx._staged_selection = WHOLE_INDEX if paths is None else sorted(set(paths) | set(staged))
-        try:
-            if add_cmd:
-                _git().run_cmd(add_cmd, cwd=ctx.repo_dir)
-            if gone:  # exact entries, never pathspecs: nothing below them is added
-                _git().run_cmd(["git", "update-index", "--force-remove", "--", *gone], cwd=ctx.repo_dir)
-        except Exception as exc:
-            return git_failure("add", exc)
-        if paths is None and not _git()._authorized_managed_update_resolver(ctx):
-            removed = _git()._unstage_binaries(ctx.repo_dir)
-            if removed:
-                log.warning("Unstaged %d binary files: %s", len(removed), removed)
     try:
-        status = _git().run_cmd(["git", "status", "--porcelain"], cwd=ctx.repo_dir)
+        from ouroboros.tools.review_collection import moved_peer_refusal, subject_moves
+
+        staged = staged if paths is not None else _git()._staged_index(ctx.repo_dir)
+        moved = rejoin and not resume and subject_moves(repo, paths if paths is not None else sorted(staged))
+        if moved and (refusal := moved_peer_refusal(attribution, staged)):
+            return [], None, refusal
+        _stage_own(ctx, paths, staged, gone, exact=rejoin and not moved)
+    except Exception as exc:
+        return git_failure("add", exc)
+    try:
+        status = _git().run_cmd(["git", "status", "--porcelain", "--ignore-submodules=none"], cwd=ctx.repo_dir)
     except Exception as exc:
         return git_failure("status", exc)
-    if not status.strip():
+    if not status.strip() and not (paths is None and not came_from_detached_checkout and _clean_assisted_merge(ctx, repo)):
         return fail(
             "⚠️ GIT_LOST_WORKTREE_ON_DETACHED_CHECKOUT_FAILED: working tree is clean "
             "after detached HEAD reconciliation. The detached commits may have been "
@@ -509,31 +498,88 @@ def _stage_candidate_for_review(
     return classification_paths, snapshot_paths, None
 
 
-def _receptive_wave(ctx: ToolContext, wave: contextlib.ExitStack, *, review_only: bool) -> tuple:
-    """Bind receptive custody over frozen bytes; managed/read-only calls stay synchronous."""
+def _clean_assisted_merge(ctx: ToolContext, repo: pathlib.Path) -> bool:
+    """Keeping ours may change only the parent vector; ordinary empty staging still refuses."""
+    from supervisor.git_ops import current_repo_dir
+    from supervisor.update_merge import authorized_assisted_task, managed_assisted_precommit_verify
+
+    tx = authorized_assisted_task(getattr(ctx, "task_id", ""), getattr(ctx, "task_metadata", None))
+    return bool(tx and repo.resolve() == current_repo_dir().resolve() and managed_assisted_precommit_verify(tx)[0])
+
+
+def _receptive_wave(ctx: ToolContext, wave: contextlib.ExitStack, *, review_only: bool, staged_binding=None) -> tuple:
+    """Bind fresh waits to verified frozen bytes, and collecting waits to their original readers."""
     from ouroboros import review_pause
-    from ouroboros.tools.review_subject import gate_reading_checkout
+    from ouroboros.review_wave import producers_reading
+    from ouroboros.tools.review_change_custody import recorded_reading_checkout
+    from ouroboros.tools.review_subject import (
+        ReviewSubjectSpec, StagedDiffUnavailable, StagedReviewBindingMismatch, freeze_subject, gate_reading_checkout)
 
     binding = (None if review_only or _git()._authorized_managed_update_resolver(ctx)
                else review_pause.receptive_binding(ctx, state=getattr(ctx, "_review_wait_selection", None)))
-    if binding is not None and getattr(ctx, "_review_reconcile_only", False):
-        with review_pause.receptive_author(binding):
-            binding = review_pause.rejoin_binding(ctx, str(getattr(ctx, "_current_review_record_id", "") or
-                                                           getattr(ctx._pending_review_attempt, "review_record_id", "")))
+
+    def retain(checkout):
+        return (producers_reading(str(getattr(ctx, "task_id", "") or ""), str(checkout or ""))
+                or ({"review_custody_pending": True} if _git()._review_custody_pending(ctx) else {}))
+
+    if getattr(ctx, "_review_reconcile_only", False):
+        # Observe the original assignment. The optional exit cleanup neither prepares nor rebinds it.
+        attempt = getattr(ctx, "_pending_review_attempt", None)
+        if checkout := recorded_reading_checkout(ctx, attempt):
+            wave.enter_context(gate_reading_checkout(ctx, retry_key=attempt.review_retry_key, receptive=False,
+                staged_binding=staged_binding, retained_checkout=checkout, retain=lambda: retain(checkout)))
+        binding, unfrozen = review_pause.recorded_rejoin_binding(ctx, binding) if binding is not None else (None, "")
+        wave.enter_context(review_pause.receptive_author(binding))
+        return None, unfrozen
+
     subject, unfrozen = None, ""
     try:
         subject = wave.enter_context(gate_reading_checkout(
             ctx, retry_key=str(getattr(ctx, "_current_review_retry_key", "") or ""), receptive=binding is not None,
-            retain=lambda: {"review_custody_pending": True} if _git()._review_custody_pending(ctx) else {}))
+            staged_binding=staged_binding,
+            retain=lambda: retain(getattr(subject, "checkout", ""))))
+    except StagedReviewBindingMismatch:
+        raise
     except Exception as exc:
         unfrozen = (f"receptive_wait_unavailable: the reviewed subject could not be frozen ({type(exc).__name__}: "
                     f"{exc}); this wave kept the synchronous wait on the live index")
     wave.enter_context(review_pause.receptive_author(binding if subject is not None else None))
+    if subject is None and staged_binding is not None:
+        spec = ReviewSubjectSpec("system_repo", str(ctx.repo_dir), "index", surface="commit_gate", layer="body")
+        try:
+            subject = freeze_subject(ctx, spec, staged_binding=staged_binding)
+        except StagedReviewBindingMismatch:
+            raise
+        except (StagedDiffUnavailable, ValueError) as exc:  # the Git parent may be unreadable in this live fallback
+            raise StagedReviewBindingMismatch(f"cannot freeze the synchronous review source: {exc}") from exc
     return subject, unfrozen
 
 
-def _reset_commit_review_state(ctx):
-    """One per-call reset for committing and review-only entry points."""
+def _frozen_off_binding(ctx, commit_message, commit_start, detail, pre_fingerprint, *, goal, scope) -> Dict[str, Any]:
+    """Refuse a missing or mismatched frozen subject before any seat."""
+    b = pre_fingerprint["binding"]
+    words = (f"⚠️ REVIEW_BLOCKED: The frozen review subject could not be bound to the index (tree {b['tree_sha'][:12]} "
+             f"on {b['parents'][0][:12]}): {detail}. No panel request was sent and nothing was committed; "
+             "check the staged files and retry.")
+    return _record_binding_refusal(ctx, commit_message, commit_start, words, pre_fingerprint, goal=goal, scope=scope)
+
+
+def _record_binding_refusal(ctx, commit_message, commit_start, words, pre_fingerprint, *, goal, scope):
+    """Close only this unsent call; the historical attempt and its outcome keep their binding."""
+    reason = "review_subject_binding_mismatch"
+    record_id = settle_commit_review_ledger(ctx, commit_message, goal=goal, scope=scope, pre_fingerprint=pre_fingerprint,
+                                            blocked=True, block_reason=reason, dispatch_refusal={"kind": reason, "message": words})
+    _git()._record_commit_attempt(ctx, commit_message, "blocked", block_reason=reason, phase="preflight",
+                                 block_details=words, fingerprint_status="invalid", late_result_pending=False,
+                                 pre_review_fingerprint=pre_fingerprint.get("fingerprint", ""),
+                                 duration_sec=time.time() - commit_start)
+    return {"status": "blocked", "message": words, "block_reason": reason, "review_record_id": record_id,
+            "pre_fingerprint": pre_fingerprint, "post_fingerprint": {}}
+
+
+def _reset_commit_review_state(ctx, frames=None, stage_working_files=False):
+    """One per-call reset for committing and review-only entry points; ``frames`` is this call's author frames
+    exhibit, frozen at its intake (``review_frames.freeze_frames_manifest``); ``stage_working_files``: this call's choice."""
     ctx.last_push_succeeded = False
     ctx._review_advisory = []
     ctx._last_triad_models = []
@@ -546,12 +592,17 @@ def _reset_commit_review_state(ctx):
     ctx._review_degraded_reasons = []
     ctx._current_review_tool_name = "commit_reviewed"
     ctx._current_review_retry_key = ctx._current_review_record_id = ""
+    ctx._review_resume_pending, ctx._pending_review_attempt = False, None
+    ctx._review_open_peers, ctx._review_cyber_pending = [], ""
     ctx._review_reconcile_only = False
     ctx._review_frozen_rows = {}
     ctx._last_review_slot_executions = {}
     ctx._review_custody_lost = False
     ctx._current_review_attempt_number = None
+    ctx._review_continuation_seats = frozenset()  # only the successor operations explicitly chosen in this call
     ctx._collect_commit_source = ctx._review_collected_peer = None  # the reference or exact peer this call collects
+    ctx._collect_commit_observed_fingerprint = ""
+    ctx._review_moved_peer = False
     ctx._author_commit_source = ctx._author_commit_scope = None  # the reference's reviewed subject (``author_scope``)
     ctx._author_commit_source_root = None
     ctx._author_commit_decision = None
@@ -559,10 +610,14 @@ def _reset_commit_review_state(ctx):
     ctx._commit_review_status = "unknown"
     ctx._commit_preflight, ctx._commit_panel_buys_wave = None, False
     ctx._commit_review_panel = None
-    ctx._preflight_execution, ctx._review_since, ctx._commit_attribution = None, "", None
+    ctx._preflight_execution, ctx._review_since, ctx._commit_attribution, ctx._tests_gate_outcome = None, "", None, None  # #5180: no gate ran yet
+    ctx._commit_review_frames = dict(frames or {})  # THIS call's author frames, never a previous call's
     ctx._review_dispute_input = None  # this call's own prepared input (``review_history.prepare_history``)
     ctx._review_detached_operations = []  # what THIS call's author left (``review_pause.watch_left_review``)
     ctx._staged_selection = None  # what this call staged (``_stage_candidate_for_review``)
+    ctx._staging_left = ""  # what an exit did not undo of it (``_settle_own_staging``)
+    ctx._stage_working_files, ctx._index_drift = stage_working_files is True, []  # #5180, this call's
+    ctx._index_outside, ctx._index_forced, ctx._unstaged_edits_held = [], [], False
 
 
 from ouroboros.tools.commit_gate import _return_commit_feedback, settle_commit_review_ledger  # noqa: E402
@@ -626,6 +681,7 @@ def _reviewed_stage_cycle(
     # Subject evidence and memo are scoped to this exact attempt.
     ctx._last_review_subject_trees = set()
     ctx._managed_review_subject_memo = {}
+    ctx._commit_tests_this_call = "not run in this call"  # until this call's tests gate says otherwise
     classification_paths, snapshot_paths, stage_error = _git()._stage_candidate_for_review(
         ctx,
         commit_message,
@@ -649,10 +705,8 @@ def _reviewed_stage_cycle(
             action="commit",
         )
         if not bool(getattr(ctx, "_review_resume_pending", False)):
-            try:
-                _git()._unstage_candidate(ctx)
-            except Exception:
-                pass
+            if left := _settle_own_staging(ctx, retain=False):
+                msg += f"\n\n---\n⚠️ GIT_WARNING (reset): {_sanitize_git_error(left)}"
             _git()._record_commit_attempt(
                 ctx, commit_message, "blocked", block_reason="core_protection_blocked", block_details=msg,
                 duration_sec=time.time() - commit_start, critical_findings=[], phase="preflight")
@@ -682,7 +736,14 @@ def _reviewed_stage_cycle(
         ctx, commit_message, commit_start, pre_fingerprint=pre_fingerprint,
         review_rebuttal=review_rebuttal, goal=goal, scope=scope,
     )
-    advisory_replay: Optional[Dict[str, Any]] = None
+    if gate_outcome is not None and "advisory_replay" not in gate_outcome:
+        gate_outcome["message"] = _publish_tool_result(ctx, ToolResult(
+            status="blocked", code="LEGACY_BLOCKED", text=gate_outcome["message"]))
+        return gate_outcome
+    advisory_replay: Optional[Dict[str, Any]] = gate_outcome
+    held = getattr(ctx, "_unstaged_edits_held", False) and not getattr(ctx, "_review_reconcile_only", False)  # #5180
+    if held and (advisory_replay or {}).get("replay_reason") != "review_pending":  # #5180: a paid wave is collected, none bought
+        return unstaged_edits_refusal(ctx, commit_message, commit_start, review_only=review_only)
     if author_source is not None:
         from ouroboros.tools.commit_gate import bind_author_commit_candidate
         preflight = bind_author_commit_candidate(ctx, commit_message, pre_fingerprint)
@@ -695,13 +756,6 @@ def _reviewed_stage_cycle(
                 return {"status": "blocked", "message": preflight, "block_reason": ctx._last_review_block_reason}
             _handle_review_block_or_warning(ctx, preflight, "")
         advisory_replay = {"advisory_replay": "Explicit current-author continuation; original reviewer facts retained.", "replay_reason": "author_finish"}
-    if gate_outcome is not None:
-        if "advisory_replay" in gate_outcome:
-            advisory_replay = gate_outcome
-        else:
-            gate_outcome["message"] = _publish_tool_result(ctx, ToolResult(
-                status="blocked", code="LEGACY_BLOCKED", text=gate_outcome["message"]))
-            return gate_outcome
     # Only a call resuming its own open attempt continues that call, whose checks ran before its wave was sent;
     # a new call collecting the completed round's usable verdict at $0 (``_free_cycle_gate``) owes its own (#2410).
     resumes_open = bool(getattr(ctx, "_review_reconcile_only", False) and getattr(ctx, "_review_resume_pending", False))
@@ -732,42 +786,57 @@ def _reviewed_stage_cycle(
             "post_fingerprint": {},
         }
     from ouroboros.review_state import compute_snapshot_hash
+    from ouroboros.tools.review_subject import StagedReviewBindingMismatch
 
-    prepared_snapshot = compute_snapshot_hash(pathlib.Path(ctx.repo_dir), commit_message, paths=snapshot_paths)
+    repo = pathlib.Path(ctx.repo_dir)
+    selected = set(classification_paths) | set(getattr(getattr(ctx, "_staged_selection", None), "entries", ()))
+    snapshot_paths = sorted(selected) or snapshot_paths
+    collecting = bool(getattr(ctx, "_review_reconcile_only", False) or getattr(ctx, "_unstaged_edits_held", False))
+    compare_worktree = bool(selected and not _git()._authorized_managed_update_resolver(ctx))
+    check_worktree = compare_worktree and not collecting
+    prepared_snapshot = "" if collecting else compute_snapshot_hash(repo, commit_message, paths=snapshot_paths)
+
+    def revalidate(*, prepared=False):
+        after = pre_fingerprint if prepared else project_review_binding(pre_fingerprint, _git()._fingerprint_staged_diff(repo))
+        try:
+            changed = (not prepared and not collecting
+                       and compute_snapshot_hash(repo, commit_message, paths=snapshot_paths) != prepared_snapshot)
+            changed = changed or (check_worktree and bool(prepared_index_drift(ctx, selected)))
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            after, changed = {**after, "ok": False, "reason": f"cannot compare selected working files: {exc}"}, False
+        return _revalidation_outcome(ctx, commit_message, commit_start, pre_fingerprint, after, worktree_changed=changed)
+
+    if check_worktree and (moved := revalidate(prepared=True)):
+        return moved  # a save between staging and the initial snapshot is already too late for this candidate
     from ouroboros.review_evidence import capture_commit_review_evidence, pending_commit_review_evidence
 
     ctx._commit_review_evidence = (
         pending_commit_review_evidence(ctx) if getattr(ctx, "_review_reconcile_only", False)
         else capture_commit_review_evidence(ctx) if advisory_replay is None else {})
+    if getattr(ctx, "_review_reconcile_only", False):  # the seats' frozen frames, never this call's manifest
+        from ouroboros.review_frames import FRAMES_KEY
+        ctx._commit_review_frames = pending_commit_review_evidence(ctx, FRAMES_KEY)
     if resumes_open:  # the seats' frozen exhibit, never this call's tests
         ctx._preflight_execution = pending_commit_review_evidence(ctx, "preflight_execution") or {"status": "unobserved"}
     preflight_gate_outcome = None
-    if not resumes_open:
-        # A new panel wave is owed: the named look leaves it its wave of their one allowance (``run_commit_preflight``).
+    if not resumes_open and not getattr(ctx, "_unstaged_edits_held", False):  # a held collection tests no working file it did not review
         ctx._commit_panel_buys_wave = advisory_replay is None and not getattr(ctx, "_review_reconcile_only", False)
         preflight_gate_outcome = _git()._preflight_and_tests_gate(
             ctx, commit_message, commit_start,
             classification_paths=classification_paths,
-            preflight_reviewer=preflight_reviewer,
+            preflight_reviewer=preflight_reviewer,  # held collection and exact open rejoin already skip this gate
             skip_advisory_pre_review=skip_advisory_pre_review,
             skip_tests=skip_tests,
             review_rebuttal=review_rebuttal,
             goal=goal, scope=scope, review_only=review_only,
+            staged=pre_fingerprint,  # the exhibit relates recorded runs to its bound HEAD and tree
+            before_look=revalidate, collected_look_paths=selected if collecting and compare_worktree else (),
         )
+    preflight_gate_outcome = preflight_gate_outcome or (None if resumes_open else revalidate())
     if preflight_gate_outcome is not None:
         ctx._review_reconcile_only = False  # refused before collecting: leak no no-dispatch flag (as above)
         _release_review_evidence_if_settled(ctx)
         return preflight_gate_outcome
-    if not resumes_open:
-        after_preflight = _git()._fingerprint_staged_diff(pathlib.Path(ctx.repo_dir))
-        changed = compute_snapshot_hash(pathlib.Path(ctx.repo_dir), commit_message, paths=snapshot_paths) != prepared_snapshot
-        revalidation = _revalidation_outcome(
-            ctx, commit_message, commit_start, pre_fingerprint, after_preflight, worktree_changed=changed,
-        )
-        if revalidation is not None:
-            ctx._review_reconcile_only = False
-            _release_review_evidence_if_settled(ctx)
-            return revalidation
     _git()._record_commit_attempt(
         ctx, commit_message, "reviewing", duration_sec=time.time() - commit_start, phase="review",
         pre_review_fingerprint=pre_fingerprint.get("fingerprint", ""), fingerprint_status="pending",
@@ -788,13 +857,14 @@ def _reviewed_stage_cycle(
         _git()._install_paid_dispatch_stamp(ctx, commit_message, commit_start, pre_fingerprint)
         try:
             with contextlib.ExitStack() as wave:
-                subject, unfrozen = _receptive_wave(ctx, wave, review_only=review_only)
+                subject, unfrozen = _receptive_wave(ctx, wave, review_only=review_only, staged_binding=pre_fingerprint["binding"])
                 review_err, scope_result, triad_block_reason, triad_advisory = _git()._run_parallel_review(
-                    ctx, commit_message, goal=goal, scope=scope, review_rebuttal=review_rebuttal,
-                    review_binding_fingerprint=str(pre_fingerprint.get("fingerprint") or ""),
-                    **({"subject": subject} if subject is not None else {}))
+                    ctx, commit_message, goal=goal, scope=scope, review_rebuttal=review_rebuttal, subject=subject,
+                    review_binding_fingerprint=str(pre_fingerprint.get("fingerprint") or ""))
             if unfrozen:
                 ctx._review_degraded_reasons = [*(getattr(ctx, "_review_degraded_reasons", None) or []), unfrozen]
+        except StagedReviewBindingMismatch as exc:
+            return _frozen_off_binding(ctx, commit_message, commit_start, str(exc), pre_fingerprint, goal=goal, scope=scope)
         finally:
             _git()._reconcile_and_clear_review_roster(ctx)
             _release_review_evidence_if_settled(ctx)
@@ -807,16 +877,14 @@ def _reviewed_stage_cycle(
     settle_commit_review_ledger(ctx, commit_message, goal=goal, scope=scope, pre_fingerprint=pre_fingerprint,
                                 blocked=blocked, block_reason=block_reason,
                                 combined_findings=combined_findings, author_source=author_source, advisory_replay=advisory_replay)
-    post_fingerprint = _git()._fingerprint_staged_diff(pathlib.Path(ctx.repo_dir))
-    # Every committing outcome, PASS and pending too, returns before Git; a review-only cycle outside Cyber Pro
-    # returns its material outcome.
-    ordinary_advisory = not cyber_review_authority()
-    hand_back_all = not review_only
+    post_fingerprint = project_review_binding(pre_fingerprint, _git()._fingerprint_staged_diff(repo))
+    # Committing calls return before Git; only Cyber Pro's review-only cycle can keep its material outcome here.
+    hand_back_all = not review_only or not cyber_review_authority()
     if author_source is None and _git()._review_custody_pending(ctx, counted_only=True) and (pending_message := _git()._finalize_pending_review(
             ctx, commit_message, commit_start,
             pre_fingerprint=pre_fingerprint, post_fingerprint=post_fingerprint)):
         custody_lost = bool(getattr(ctx, "_review_custody_lost", False))
-        if ordinary_advisory or hand_back_all:
+        if hand_back_all:
             feedback = _return_commit_feedback(ctx, commit_message, commit_start, pre_fingerprint, post_fingerprint, pending=True)
             feedback["message"] = _publish_pending_review(ctx, feedback["message"], custody_lost)
             return feedback
@@ -851,7 +919,7 @@ def _reviewed_stage_cycle(
             f"⚠️ REVIEW_STOPPED: {REVIEW_STOP_WORDS[stop]}; this commit was not made."
             + (" The review's outcome is kept in its review record." if record else "")
             + (f"\n\nWhat the review returned:\n{combined_msg}" if combined_msg else ""))
-    if (author_source is None and (hand_back_all or (ordinary_advisory and material))
+    if (author_source is None and (not review_only or (hand_back_all and material))
             and block_reason != "owner_stopped"):
         return _return_commit_feedback(ctx, commit_message, commit_start, pre_fingerprint, post_fingerprint,
                                        reason=block_reason or triad_block_reason or getattr(ctx, "_last_review_block_reason", "") or "author_decision_required", findings=combined_findings or [
@@ -903,13 +971,15 @@ def _run_non_committing_review_cycle(
     preflight_reviewer: str = "",
     reviewers: Optional[List[str]] = None,
     reason: str = "",
+    frames: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
+    """The review-only cycle; ``frames``: the author's frames its caller froze at intake."""
     from ouroboros.tools.commit_gate import compose_commit_panel
     from ouroboros.tools.review_change import ReviewChangeArgumentError
 
     skip_advisory_pre_review = bool(skip_advisory_review or skip_advisory_pre_review)
     ctx.last_reviewed_commit_sha = ""
-    _git()._reset_commit_review_state(ctx)
+    _git()._reset_commit_review_state(ctx, frames)
     commit_start = time.time()
     if not commit_message.strip():
         return {"status": "failed", "message": _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text="⚠️ ERROR: commit_message must be non-empty."))}
@@ -919,39 +989,17 @@ def _run_non_committing_review_cycle(
         return {"status": "failed", "message": _publish_tool_result(ctx, ToolResult(
             status="error", code="TOOL_ARG_ERROR", text=f"⚠️ TOOL_ARG_ERROR: {exc} Nothing was staged, reviewed or recorded."))}
     ctx._current_review_commit_message = commit_message
-    overlap_err = _git()._check_overlapping_review_attempt(ctx)
-    if overlap_err:
-        _git()._record_commit_attempt(
-            ctx,
-            commit_message,
-            "blocked",
-            block_reason="overlap_guard",
-            block_details=overlap_err,
-            duration_sec=0.0,
-            phase="preflight",
-        )
-        return {
-            "status": "blocked",
-            "message": _publish_tool_result(ctx, ToolResult(
-                status="blocked", code="LEGACY_BLOCKED", text=overlap_err)),
-            "block_reason": "overlap_guard",
-        }
     try:
         lock = _git()._acquire_git_lock(ctx)
-    except (TimeoutError, Exception) as exc:
-        if not bool(getattr(ctx, "_review_resume_pending", False)):
-            _git()._record_commit_attempt(
-                ctx,
-                commit_message,
-                "failed",
-                block_reason="infra_failure",
-                block_details=f"Git lock: {exc}",
-                duration_sec=time.time() - commit_start,
-            )
+    except Exception as exc:
         return {"status": "failed", "message": _publish_git_error(ctx, f"⚠️ GIT_ERROR (lock): {exc}")}
 
-    unstage_warning = ""
     try:
+        if overlap_err := _git()._check_overlapping_review_attempt(ctx):
+            _git()._record_commit_attempt(ctx, commit_message, "blocked", block_reason="overlap_guard",
+                                          block_details=overlap_err, duration_sec=0.0, phase="preflight")
+            return {"status": "blocked", "block_reason": "overlap_guard", "message": _publish_tool_result(
+                ctx, ToolResult(status="blocked", code="LEGACY_BLOCKED", text=overlap_err))}
         outcome = _git()._run_reviewed_stage_cycle(
             ctx, commit_message, commit_start, paths=paths,
             skip_advisory_pre_review=skip_advisory_pre_review, goal=goal, scope=scope,
@@ -965,6 +1013,7 @@ def _run_non_committing_review_cycle(
                 "reviewed",
                 duration_sec=time.time() - commit_start,
                 phase="review_only",
+                late_result_pending=_git()._review_custody_pending(ctx),
                 pre_review_fingerprint=pre_fingerprint.get("fingerprint", ""),
                 post_review_fingerprint=post_fingerprint.get("fingerprint", ""),
                 fingerprint_status="matched",
@@ -981,18 +1030,20 @@ def _run_non_committing_review_cycle(
                 "Review-only cycle completed; failed or missing review remains recorded. "
                 if "review_technical_failure_advisory" in (getattr(ctx, "_review_degraded_reasons", []) or [])
                 else "Review-only cycle passed. "
-            ) + ("Commit was not created; the index is retained while review custody is pending."
-                 if _git()._review_custody_pending(ctx) else "Commit was not created and the index was unstaged.")
+            )  # its index sentence follows the cleanup below, as observed
         return outcome
     finally:
-        try:
-            if not (_git()._review_custody_pending(ctx)
-                    or (bool(getattr(ctx, "_review_resume_pending", False))
-                        and (locals().get("outcome") or {}).get("status") != "passed")):
-                _git()._unstage_candidate(ctx)  # nothing when the call staged nothing
-        except Exception as exc:
-            unstage_warning = f"⚠️ GIT_WARNING (reset): {_sanitize_git_error(str(exc))}"
+        custody = _git()._review_custody_pending(ctx)
+        failure = _settle_own_staging(ctx, retain=custody or (  # nothing when nothing staged
+            bool(getattr(ctx, "_review_resume_pending", False)) and (locals().get("outcome") or {}).get("status") != "passed"))
+        failure, ctx._staging_left = failure or getattr(ctx, "_staging_left", ""), ""  # or what the preflight left
+        unstage_warning = f"⚠️ GIT_WARNING (reset): {_sanitize_git_error(failure)}" if failure else ""
         _git()._release_git_lock(lock)
+        if (locals().get("outcome") or {}).get("status") == "passed":
+            outcome["message"] += ("Commit was not created; the index is retained while review custody is pending."
+                                   if custody else "Commit was not created, and this call's staging was not all undone "
+                                   "(see below)." if failure else "Commit was not created and this call's staging was "
+                                   "undone.")
         if unstage_warning and 'outcome' in locals():
-            message = str(outcome.get("message", "") or "")
-            outcome["message"] = append_published_text(ctx, message, f"\n\n---\n{unstage_warning}") if message else unstage_warning
+            outcome["message"] = (append_published_text(ctx, message, f"\n\n---\n{unstage_warning}")
+                                  if (message := str(outcome.get("message") or "")) else unstage_warning)

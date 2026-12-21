@@ -367,13 +367,19 @@ class HistoryReader:
         return self._server_read(root, self._read_inline, root, inline, reason)
 
     def _read_inline(self, root, inline, reason):
+        from ouroboros.gateway.history_attribution import count_read_path
+
         if self._root == root:
             with self._lock:
                 changed = self._reported_fallback != reason
                 self._reported_fallback = reason
             if changed:
                 log.warning("room_history_reader_fallback cause=%s", reason)
-        return inline()
+        started = time.perf_counter()
+        try:
+            return inline()
+        finally:
+            count_read_path("server", time.perf_counter() - started)
 
     async def _acquire(self, receive):
         if not self._slots.locked():
@@ -437,12 +443,17 @@ class HistoryReader:
             return switching_response(selectors["cursor"])
 
     async def _dispatch(self, root, selectors, capture):
+        from ouroboros.gateway.history_attribution import count_read_path
         from ouroboros.gateway.history_paging import DECODED_CURSOR
+        from supervisor.queue import QueueReadTimeout
 
+        started = time.perf_counter()
         try:
             live = await asyncio.to_thread(self._server_read, root, capture, root, selectors)
         except ReaderSwitching:
             raise
+        except QueueReadTimeout as exc:
+            raise ReaderUnavailable("live_queue_timeout") from exc
         except Exception as exc:
             raise ReaderUnavailable("live_inputs_unavailable") from exc
         request_id, future = next(self._next_id), Future()
@@ -451,10 +462,12 @@ class HistoryReader:
             self._requests[request_id] = (future, DECODED_CURSOR.get())
         try:
             await asyncio.to_thread(self._send, request_id, selectors, live)
-            return await asyncio.wrap_future(future)
+            result = await asyncio.wrap_future(future)
         finally:
             with self._lock:
                 self._requests.pop(request_id, None)
+        count_read_path("child", time.perf_counter() - started)
+        return result
 
     def _release_slot(self, task):
         self._slots.release()

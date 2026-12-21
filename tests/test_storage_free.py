@@ -20,6 +20,8 @@ from ouroboros import headless, storage, task_custody
 from ouroboros import store as task_store
 from ouroboros import subagent_worktrees as sw
 from ouroboros.storage_free import FreeSpace
+from ouroboros.storage_free_view import kept_view, request_sentence, run_view
+from tests._storage_free_shared import _join
 from tests._store_journal_shared import held_open, tree_state
 from tests._workspace_git import git_repository, world_git
 from tests._worlds import clone_repository, world
@@ -33,10 +35,31 @@ def test_exact_cause_breakdown_keeps_the_generic_remainder(generic_cause):
     run = {"items": [SimpleNamespace(key="a", cause="task_live"),
                      SimpleNamespace(key="b", cause=generic_cause)],
            "kept_items": {"a": "in_use", "b": "in_use"}, "kept": {"in_use": 2}}
-    assert FreeSpace._kept_view(run) == [{"reason": "in_use", "count": 2, "causes": [
+    assert kept_view(run) == [{"reason": "in_use", "count": 2, "causes": [
         {"cause": "in_use", "count": 1}, {"cause": "task_live", "count": 1}]}]
     run["items"][0].cause = "in_use"
-    assert FreeSpace._kept_view(run) == [{"reason": "in_use", "count": 2}]
+    assert kept_view(run) == [{"reason": "in_use", "count": 2}]
+
+
+@pytest.mark.parametrize("groups, layouts, left, expected", [
+    # A proposal's logical bytes may sit in the sums beside a copy's counted ones: the choice says so even when the
+    # proposal, chosen second, was not started (a Stop) or kept (withdrawn), and the removed sum is then the copy's alone.
+    # The saved storage_free event's own shape is held by the real runs (test_payload_release, test_storage_free_manual).
+    ([], ("delegated", "payload"), "not_started", True),
+    ([], ("delegated", "payload"), "kept", True),
+    ([], ("delegated", "producer_retained"), None, False),  # copies alone, whatever the plan offered beside them
+    (["work_folders"], ("headless",), None, "absent"),  # a group run holds no proposal and says nothing
+])
+def test_a_run_by_hand_says_whether_a_proposal_is_among_what_it_freed(groups, layouts, left, expected):
+    items = [SimpleNamespace(key=f"{layout}:{n}", layout=layout, unreadable=0, cause=None) for n, layout in enumerate(layouts)]
+    gone = [item.key for item in (items[:-1] if left else items)]
+    kept = {items[-1].key: "changed"} if left == "kept" else {}
+    run = {"groups": groups, "selected": len(items), "done": len(gone) + len(kept), "items": items,
+           "sizes": {item.key: 10 for item in items}, "kept": {"changed": 1} if kept else {}, "kept_items": kept,
+           "failed": [], "free_before": None, "stopped": left == "not_started", "error": None}
+    view = run_view(run, (gone, [], []), None, say_payloads=True)
+    assert view.get("includes_payloads", "absent") == expected
+    assert (view["removed"], view["removed_bytes"], view["not_started"]) == (len(gone), 10 * len(gone), int(left == "not_started"))
 
 
 def _recent() -> str:
@@ -88,7 +111,7 @@ def _fake_sizer(monkeypatch, *, hold: threading.Event = None):
 
     class Child:
         def __init__(self):
-            self.pid, self.killed, self._paths, self._lines = 4242, False, b"", None
+            self.pid, self.killed, self._paths, self._lines, self.returncode = 4242, False, b"", None, None
             self.stdin, self.stdout = self, self
 
         def write(self, raw):
@@ -110,18 +133,21 @@ def _fake_sizer(monkeypatch, *, hold: threading.Event = None):
             return self._lines.pop(0)
 
         def wait(self):
-            return -9 if self.killed else 0
+            self.returncode = -9 if self.killed else 0
+            return self.returncode
 
-        def poll(self):
-            return None if self._lines else 0
+        def poll(self):  # reaped once waited for; killed, it is gone; still talking, it runs
+            return self.returncode if self.returncode is not None else -9 if self.killed else None if self._lines else 0
 
         def kill(self):
             self.killed = True
 
     def spawn(data_root, repo_dir, purpose, *, args=(), **popen):
         assert purpose == "storage" and tuple(args) == ("--size-paths",) and popen.get("stdin") is subprocess.PIPE
+        assert callable(popen.get("on_spawn")), "published from the spawn (as ``spawn_supervised`` does), not after it returns"
         child = Child()
         spawned.append(child)
+        popen["on_spawn"](child)
         return child
 
     monkeypatch.setattr(audit, "spawn_maintenance_job", spawn)
@@ -132,17 +158,16 @@ def _owner(probes, **kwargs):
     return FreeSpace(live=lambda task_id: probes.get(task_id, False), guard=_guard, **kwargs)
 
 
-def _join(owner: FreeSpace):
-    thread = owner._thread
-    if thread is not None:
-        thread.join(timeout=60)
-        assert not thread.is_alive()
-
-
-def _preview(owner, root, tmp_path):
+def _preview(owner, root, tmp_path, *, measure=True):
+    """A preview, then (as the owner's Count sizes) its sizes; ``measure=False`` leaves the list as it is ready: uncounted."""
     assert owner.preview(root, tmp_path) is True
     _join(owner)
-    return owner.projection(root)
+    view = owner.projection(root)
+    if measure and view["state"] == "ready":
+        assert owner.measure(root, tmp_path, view["plan"]) == {"started": True, "reason": ""}
+        _join(owner)
+        view = owner.projection(root)
+    return view
 
 
 def _group(view, group_id):
@@ -324,11 +349,17 @@ def test_a_folder_the_sizing_cannot_list_keeps_an_unknown_size_never_zero(tmp_pa
     root = tmp_path / "data"
     probes = _drives(root, [("locked", "direct", "completed", OLD), ("open", "direct", "completed", OLD)])
     _fake_sizer(monkeypatch)
-    (root / "task_drives" / "locked").chmod(0)
+    owner = _owner(probes)
+    listing = _preview(owner, root, tmp_path, measure=False)
+    assert listing["state"] == "ready" and _group(listing, "work_folders")["count"] == 2
+    locked = root / "task_drives" / "locked"
+    locked.chmod(0)  # custody was readable in Preview; only the subsequent size is unknown
     try:
-        view = _preview(_owner(probes), root, tmp_path)
+        assert owner.measure(root, tmp_path, listing["plan"]) == {"started": True, "reason": ""}
+        _join(owner)
+        view = owner.projection(root)
     finally:
-        (root / "task_drives" / "locked").chmod(0o700)
+        locked.chmod(0o700)
     folders = _group(view, "work_folders")
     assert view["state"] == "ready" and folders["count"] == 2
     items = {item["id"]: item["bytes"] for item in folders["items"]}
@@ -367,6 +398,20 @@ def test_the_run_frees_a_folder_inside_the_wait_that_the_ordinary_pass_keeps(tmp
     assert [(row["type"], row["phase"], row["selected"]) for row in rows] == [("storage_free", "done", 1)]
 
 
+def test_cancelled_child_ending_the_work_shows_the_same_wait_as_maintenance(tmp_path, monkeypatch):
+    monkeypatch.setattr("ouroboros.retention.get_gc_retention_days", lambda: 7)
+    root = tmp_path / "data"
+    date = _recent()
+    probes = _drives(root, [("child", "direct", "", date)])
+    _add(root, [document("lead", "completed", ts=OLD, _terminal_observed_at=OLD),
+                document("child", "cancelled", ts=date, _terminal_observed_at=date, delegation_role="subagent",
+                         parent_task_id="lead", root_task_id="lead")])
+    ordinary = headless.prune_task_drives(root, retention_days=7, live=lambda _task: False, guard=_guard)
+    assert ordinary["skipped"] == [{"task_id": "child", "reason": "younger_than_retention"}]
+    group = _group(_preview(_owner(probes, offered=("work_folders",)), root, tmp_path, measure=False), "work_folders")
+    assert (group["count"], group["inside_wait"]) == (1, 1)
+
+
 def test_the_run_names_the_folders_it_freed_in_its_event(tmp_path, monkeypatch):
     """A drive freed by the owner's run left only counts, so a task's missing folder had no remover on record;
     the event names each folder by its preview id, and a kept folder is never named among them."""
@@ -403,15 +448,39 @@ def test_a_folder_not_previewed_is_untouched_and_a_task_live_again_is_kept(tmp_p
     assert run["removed"] + run["deleting"] == 1 and run["selected"] == 2
 
 
-def test_a_childs_work_folder_is_freed_while_the_trash_keeps_the_scratch_its_parent_waits_on(tmp_path, monkeypatch):
-    """The folder's own bytes are offered and freed; the session scratch its record names lies outside it and is
-    the trash pass's to keep, in an entry of its own, until the parent accepts the result
-    (``session_scratch.parent_hold``)."""
+def test_free_reads_each_related_result_once_across_work_folder_layouts(tmp_path, monkeypatch):
+    from collections import Counter
+
+    from ouroboros import drive_use
+
+    root = tmp_path / "data"
+    tasks = [("childa", "direct", "completed", OLD), ("childb", "headless", "completed", OLD)]
+    probes = _drives(root, tasks)
+    _add(root, [document(task, "completed", ts=OLD, parent_task_id="lead", root_task_id="lead")
+                for task, *_ in tasks] + [document("lead", "completed", ts=OLD), document("oldunrelated", "completed", ts=OLD)])
+    reads = Counter()
+    original = drive_use.load_task_result
+
+    def count(root, tid, **kwargs):
+        reads[tid] += 1
+        return original(root, tid, **kwargs)
+
+    monkeypatch.setattr(drive_use, "load_task_result", count)
+    _fake_sizer(monkeypatch)
+    view = _preview(_owner(probes), root, tmp_path)
+    assert {item["id"] for item in _group(view, "work_folders")["items"]} == {"direct:childa", "headless:childb"}
+    assert reads == {"lead": 1, "childa": 1, "childb": 1}
+
+
+def test_a_childs_work_folder_and_session_scratch_follow_their_own_holders(tmp_path, monkeypatch):
+    """The ordinary execution drive stays with the live work even when its
+    disposable session scratch becomes releasable after an exact disposition."""
     from ouroboros import session_scratch, test_environment
+    from ouroboros.task_results import write_task_result
     from ouroboros.task_status import load_effective_task_result
     from ouroboros.task_tree_ledger import CHILD_RESULT_DISPOSITION_TYPE, tree_ledger_append
     from ouroboros.tools.join_ledger import _child_result_sha256
-    from ouroboros.workspace_preflight import session_service_directories
+    from ouroboros.workspace_preflight import release_finished_scratch, session_service_directories
 
     temp = tmp_path / "temp"
     temp.mkdir()
@@ -430,18 +499,24 @@ def test_a_childs_work_folder_is_freed_while_the_trash_keeps_the_scratch_its_par
     owner = _owner(probes)
 
     view = _preview(owner, root, tmp_path)
-    assert [item["id"] for item in _group(view, "work_folders")["items"]] == ["direct:child"]
-    run = _run(owner, root, tmp_path)["run"]
-    assert run["removed"] + run["deleting"] == 1 and not (root / "task_drives" / "child").exists()
-    trash = task_custody.remove_custody_trash(root)
-    held = [hold["class"] for hold in trash["holds"]]
-    assert (trash["removed"], held) == (1, [session_scratch.PARENT_DECISION_PENDING])
-    assert (scratch / "snapshot.sqlite").is_file()
+    [held] = next(group for group in owner._plan["groups"] if group["id"] == "work_folders")["excluded"]
+    assert held.key == "direct:child" and held.cause == "related_work_active"
+    assert not [item for item in _group(view, "work_folders")["items"] if item["id"] == "direct:child"]
+    drive = root / "task_drives" / "child"
+    scratch_release = release_finished_scratch(root, lambda _task: False)
+    assert any(hold["class"] == session_scratch.PARENT_DECISION_PENDING for hold in scratch_release["holds"])
+    assert (drive / "scratch.bin").is_file() and (scratch / "snapshot.sqlite").is_file()
     digest = _child_result_sha256(load_effective_task_result(root, "child"))
     assert not tree_ledger_append("lead", "decision", "consumed", task_id="lead", payload={
         "type": CHILD_RESULT_DISPOSITION_TYPE, "child_task_id": "child", "disposition": "integrated",
         "child_result_sha256": digest}, allow_child_result_disposition=True, data_root=root).startswith("⚠️")
+    assert release_finished_scratch(root, lambda _task: False)["released"]
     assert task_custody.remove_custody_trash(root)["removed"] == 1 and not scratch.exists()
+    assert (drive / "scratch.bin").is_file()
+    write_task_result(root, "lead", "completed")
+    _preview(owner, root, tmp_path)
+    run = _run(owner, root, tmp_path)["run"]
+    assert run["removed"] + run["deleting"] == 1 and not drive.exists()
 
 
 @pytest.mark.parametrize("trash_deleted", [False, True])
@@ -565,14 +640,27 @@ def test_removed_bytes_follow_the_trash_and_the_row_carries_the_same_numbers(tmp
     owner = _owner(probes)
     view = _preview(owner, root, tmp_path)
     sizes = {item["id"]: item["bytes"] for item in _group(view, "work_folders")["items"]}
-    requested = []
+    requested, first = [], []
     from ouroboros import maintenance
 
-    monkeypatch.setattr(maintenance.child, "request", lambda: requested.append(True))
+    def request(**asked):
+        remaining = sum((root / "task_drives" / name).exists() for name in ("gone", "waiting"))
+        if not requested:  # the first wake: what the tray and its outcomes read while the run goes on
+            now = owner.projection(root)
+            rows = owner.items(root, now["plan"], "outcomes", 0, 500, None)["items"]
+            first.append((now["state"], now["done"], now["run"]["done"], now["run"]["deleting"], now["run"]["not_started"],
+                          {row["id"]: row["outcome"] for row in rows}))
+        requested.append((remaining, asked))
+
+    monkeypatch.setattr(maintenance.child, "request", request)
 
     view = _run(owner, root, tmp_path)
     run = view["run"]
-    assert requested == [True]
+    assert requested[0][0] == 1 and requested[-1][0] == 0, "wake on the first move, not just when both are gone"
+    assert first == [("running", 1, 1, 1, 1, {"direct:gone": "deleting", "direct:waiting": "not_started"})], \
+        "the move the lane is woken for is the run's already: the lane may delete it at once, never read as not started"
+    assert run["not_started"] == 0 and run["done"] == view["done"] == 2
+    assert all(asked == {"lane": "trash"} for _, asked in requested), requested
     assert (run["removed"], run["deleting"]) == (0, 2), "moved aside: the maintenance child has not deleted them yet"
     assert run["deleting_bytes"] == sizes["direct:gone"] + sizes["direct:waiting"] and run["removed_bytes"] == 0
     assert run["free_before"] == run["free_after"] == 100
@@ -589,7 +677,229 @@ def test_removed_bytes_follow_the_trash_and_the_row_carries_the_same_numbers(tmp
     assert view["run"]["free_before"] == 100 and view["run"]["free_after"] == 500
     row = json.loads((root / "logs" / "supervisor.jsonl").read_text().splitlines()[-1])
     assert (row["type"], row["selected"], row["deleting"], row["removed"]) == ("storage_free", 2, 2, 0)
+    assert (row["removed_bytes"], row["deleting_bytes"], row["bytes_complete"]) == (0, sizes["direct:gone"] + sizes["direct:waiting"], True)
     assert row["free_after"] == 100, "the event records completion; the UI reads current free space"
+
+
+def test_a_move_landing_while_the_trash_is_listed_reads_as_still_deleting(tmp_path, monkeypatch):
+    """A projection lists the custody trash while the run still moves folders into it. A folder the run moves after the
+    listing began was not in it, which proves nothing about its absence: it reads as still being deleted, never as
+    removed; a folder moved before the listing and gone from it is removed. Both progress counters are the ones read
+    with the moves so classified: the step that moved it is counted."""
+    root = tmp_path / "data"
+    probes = _drives(root, [("one", "direct", "completed", OLD), ("two", "direct", "completed", OLD)])
+    _fake_sizer(monkeypatch)
+    owner = _owner(probes)
+    _preview(owner, root, tmp_path)
+    view = _run(owner, root, tmp_path)
+    assert (view["run"]["removed"], view["run"]["deleting"]) == (0, 2)
+    run = owner._run
+    real_scan = task_custody.custody_trash_scan
+
+    def as_the_run_stood():  # when the listing began: one moved and counted, still running
+        run["moved"].remove("direct:two")
+        owner._state, owner._progress, run["done"] = "running", {"done": 1, "total": 2}, 1
+
+    def listed_then_moved(root):
+        entries, complete = real_scan(root)
+        owner._tick(run, 2, ("direct:two",))  # the run moves it, and counts its step, while the listing is read
+        return [(name, identity) for name, identity in entries if not name.startswith(("one-", "two-"))], complete
+
+    monkeypatch.setattr(task_custody, "custody_trash_scan", listed_then_moved)
+    as_the_run_stood()
+    _, (removed, deleting, stuck) = owner._settled(root, run)
+    assert (removed, deleting, stuck) == (["direct:one"], ["direct:two"], []), "only a move the listing could see is judged by it"
+    as_the_run_stood()
+    view = owner.projection(root)
+    assert (view["done"], view["run"]["done"], view["run"]["removed"], view["run"]["deleting"], view["run"]["not_started"]) \
+        == (2, 2, 1, 1, 0), "a move shown as deleting is never one its progress has not counted yet"
+
+
+def test_a_trash_lane_that_cannot_be_asked_never_changes_the_run_or_its_record(tmp_path, monkeypatch):
+    """Asking the trash lane to look is a nudge with its own cadence behind it: an ask that fails mid-run or at the end
+    leaves the run to settle, record and report exactly as it would."""
+    root = tmp_path / "data"
+    probes = _drives(root, [("one", "direct", "completed", OLD)])
+    owner = _owner(probes)
+    _preview(owner, root, tmp_path, measure=False)
+    from ouroboros import maintenance
+
+    def refused(**_asked):
+        raise RuntimeError("the lane cannot be asked")
+
+    monkeypatch.setattr(maintenance.child, "request", refused)
+    view = _run(owner, root, tmp_path)
+    assert view["state"] == "done" and (view["run"]["removed"], view["run"]["deleting"]) == (0, 1)
+    row = json.loads((root / "logs" / "supervisor.jsonl").read_text().splitlines()[-1])
+    assert (row["type"], row["phase"], row["deleting"]) == ("storage_free", "done", 1)
+
+
+def test_a_drive_pass_that_fails_keeps_every_move_it_made(tmp_path, monkeypatch):
+    """The drive pass raises after moving two drives, the second told by no progress call: each move is the run's once,
+    before the trash lane is asked, and the failed run says what went; nothing it moved reads as not started."""
+    from ouroboros import maintenance
+
+    root = tmp_path / "data"
+    probes = _drives(root, [("one", "direct", "completed", OLD), ("two", "direct", "completed", OLD)])
+    owner = _owner(probes)
+    _preview(owner, root, tmp_path, measure=False)
+    asked = []
+    monkeypatch.setattr(maintenance.child, "request", lambda **_kw: asked.append(list(owner._run["moved"])))
+
+    def failing(_root, *, only, progress, **_kw):
+        report = {"pruned": [{"task_id": "one"}], "skipped": [], "errors": [], "deferred": []}
+        progress(report)
+        report["pruned"].append({"task_id": "two"})
+        raise OSError("the drive listing failed")
+
+    monkeypatch.setattr(headless, "prune_task_drives", failing)
+    view = _run(owner, root, tmp_path)
+    assert (view["state"], view["run"]["error"], view["run"]["not_started"]) == ("failed", "OSError", 0)
+    assert owner._run["moved"] == ["direct:one", "direct:two"] and view["run"]["done"] == view["done"] == 2
+    assert asked[:2] == [["direct:one"], ["direct:one", "direct:two"]], "each move is the run's before the lane is asked"
+
+
+def test_a_drive_moved_whose_record_then_fails_is_one_move_and_one_step(tmp_path, monkeypatch):
+    """The pass moves a drive, then fails to write its record: that drive is in its moved rows and its error rows
+    alike (``_prune_drives``). It is one move and one step of the progress, never a second move nor more steps than
+    drives."""
+    from ouroboros import maintenance
+
+    root = tmp_path / "data"
+    probes = _drives(root, [("one", "direct", "completed", OLD), ("two", "direct", "completed", OLD)])
+    owner = _owner(probes)
+    _preview(owner, root, tmp_path, measure=False)
+    seen = []
+    monkeypatch.setattr(maintenance.child, "request",
+                        lambda **_kw: seen.append((owner._progress["done"], list(owner._run["moved"]))))
+
+    def its_record_fails(_root, *, only, progress, **_kw):  # one call tells both rows of "one"
+        report = {"pruned": [{"task_id": "one"}], "skipped": [], "deferred": [],
+                  "errors": [{"task_id": "one", "error": "OSError: the record was not written"}]}
+        report["pruned"].append({"task_id": "two"})
+        progress(report)
+        return report
+
+    monkeypatch.setattr(headless, "prune_task_drives", its_record_fails)
+    view = _run(owner, root, tmp_path)
+    assert seen[0] == (2, ["direct:one", "direct:two"]) and view["done"] == view["total"] == view["run"]["done"] == 2
+    assert owner._run["moved"] == ["direct:one", "direct:two"]
+    assert (view["run"]["failed"], view["run"]["not_started"], view["run"]["removed"] + view["run"]["deleting"]) == (0, 0, 2)
+
+
+def test_every_drive_the_pass_judged_is_the_runs_once_though_the_listing_then_fails(tmp_path, monkeypatch):
+    """The real pass tells each drive's row as it writes it, a kept or a failed one like a moved one: the run has it
+    before the next drive is looked at, and before the trash lane is asked. The candidate listing then fails: what was
+    judged stands, once, each with its reason, and only the drive never reached reads as not started."""
+    from ouroboros import drive_pruning, maintenance
+
+    root = tmp_path / "data"
+    probes = _drives(root, [(name, "direct", "completed", OLD) for name in ("again", "broken", "moved", "never")])
+    owner = _owner(probes)
+    _preview(owner, root, tmp_path, measure=False)
+    _add(root, [document("again", "running", ts=OLD)])  # at work again since the preview: kept before any settlement
+    asked, looked = [], []
+    monkeypatch.setattr(maintenance.child, "request", lambda **_kw: asked.append(
+        (owner._run["done"], dict(owner._run["kept_items"]), list(owner._run["failed"]), list(owner._run["moved"]))))
+    listed, settle = drive_pruning.drive_candidates, task_custody.settle_child_drive
+
+    def failing_listing(*args, **kwargs):
+        for candidate in listed(*args, **kwargs):
+            looked.append((candidate[0], owner._run["done"]))
+            if candidate[0] == "never":
+                raise OSError("the drive listing failed")
+            yield candidate
+
+    def settled(canonical_root, task_id, drive, **kwargs):
+        if task_id == "broken":
+            raise RuntimeError("its settlement broke")
+        return settle(canonical_root, task_id, drive, **kwargs)
+
+    monkeypatch.setattr(drive_pruning, "drive_candidates", failing_listing)
+    monkeypatch.setattr(task_custody, "settle_child_drive", settled)
+    view = _run(owner, root, tmp_path)
+    assert looked == [("again", 0), ("broken", 1), ("moved", 2), ("never", 3)], "each row is the run's before the next drive"
+    assert asked[0] == (3, {"direct:again": "in_use"}, ["direct:broken"], ["direct:moved"])
+    run = view["run"]
+    assert (view["state"], run["error"], run["done"], run["not_started"], run["failed"], run["deleting"]) == ("failed", "OSError", 3, 1, 1, 1)
+    assert run["kept"] == [{"reason": "in_use", "count": 1, "causes": [{"cause": "task_not_terminal", "count": 1}]}]
+
+
+@pytest.mark.parametrize("cadence_first", [False, True])
+@pytest.mark.parametrize("held", ["direct", "headless"])
+def test_two_drives_of_one_task_each_follow_their_own_trash_entry(tmp_path, monkeypatch, held, cadence_first):
+    """One task may own a helper and a direct drive. The trash lane deletes one entry and cannot delete the other: each
+    folder reads its own outcome, by the entry its move became. One the background moved before the run has no entry
+    the run was told of: it is the task's other one."""
+    from ouroboros import maintenance, maintenance_retirement
+
+    root, trash = tmp_path / "data", tmp_path / "data" / "state" / "custody_trash"
+    probes = _drives(root, [("both", "direct", "completed", OLD), ("both", "headless", "completed", OLD)])
+    monkeypatch.setattr(maintenance.child, "request", lambda **_asked: None)
+    owner = _owner(probes)
+    view = _preview(owner, root, tmp_path, measure=False)
+    assert {item["id"] for item in _group(view, "work_folders")["items"]} == {"direct:both", "headless:both"}
+    first = {}
+    if cadence_first:
+        assert headless.prune_task_drives(root, live=lambda _t: False, guard=_guard)["pruned"]
+        first = {"direct:both": next(trash.iterdir()).name}
+    view = _run(owner, root, tmp_path)
+    assert (view["run"]["deleting"], view["run"]["kept"], view["run"]["failed"]) == (2, [], 0)
+    told = owner._run["trash"]
+    assert set(told) == {"direct:both", "headless:both"} - set(first)
+    entries = {**told, **first}
+    assert sorted(entries.values()) == sorted(entry.name for entry in trash.iterdir()) and len(set(entries.values())) == 2
+    remove = maintenance_retirement._remove_entry
+
+    def one_is_held_open(entry):
+        if entry.name == entries[f"{held}:both"]:
+            raise PermissionError(13, "a file in it is held open", str(entry))
+        remove(entry)
+
+    monkeypatch.setattr(maintenance_retirement, "_remove_entry", one_is_held_open)
+    assert maintenance.run_job(root, "custody_trash")["state"] == "failed"
+    view = owner.projection(root)
+    rows = owner.items(root, view["plan"], "outcomes", 0, 500, None)["items"]
+    freed = {"direct": "headless", "headless": "direct"}[held]
+    assert {row["id"]: row["outcome"] for row in rows} == {f"{held}:both": "stuck", f"{freed}:both": "removed"}
+    assert (view["run"]["removed"], view["run"]["deleting"], view["run"]["stuck"]) == (1, 0, 1)
+
+
+def test_a_drive_in_the_trash_is_its_entry_whatever_the_pass_says_of_it_later(tmp_path, monkeypatch):
+    """The folder is moved, then the interlock fails to close and a late writer makes its old path again: the pass
+    writes it kept. Its entry was named at the move, so the run says deleting, then removed, never failed."""
+    from ouroboros import maintenance
+
+    root = tmp_path / "data"
+    probes = _drives(root, [("late", "direct", "completed", OLD)])
+    drive = root / "task_drives" / "late"
+
+    @contextlib.contextmanager
+    def fails_to_close(stop=None):
+        yield True
+        drive.mkdir()
+        raise OSError("the interlock did not close")
+
+    monkeypatch.setattr(maintenance.child, "request", lambda **_asked: None)
+    owner = FreeSpace(live=lambda task_id: probes.get(task_id, False), guard=fails_to_close)
+    _preview(owner, root, tmp_path, measure=False)
+    run = _run(owner, root, tmp_path)["run"]
+    [entry] = (root / "state" / "custody_trash").iterdir()
+    assert drive.is_dir() and owner._run["trash"] == {"direct:late": entry.name}
+    assert (run["deleting"], run["failed"], run["kept"]) == (1, 0, [])
+    assert task_custody.remove_custody_trash(root)["removed"] == 1
+    run = owner.projection(root)["run"]
+    assert (run["removed"], run["deleting"], run["failed"]) == (1, 0, 0)
+
+
+def test_only_the_free_run_is_told_the_entry_a_moved_drive_became(tmp_path):
+    """A settlement asked on its own and the background pass answer as they always did: no entry is named."""
+    root = tmp_path / "data"
+    _drives(root, [("alone", "direct", "completed", OLD), ("cadence", "direct", "completed", OLD)])
+    outcome = task_custody.settle_child_drive(root, "alone", root / "task_drives" / "alone", live=lambda _t: False, guard=_guard)
+    assert outcome["status"] == "removed" and set(outcome) == {"status", "reason", "published"}
+    report = headless.prune_task_drives(root, live=lambda _t: False, guard=_guard)
+    assert [row["task_id"] for row in report["pruned"]] == ["cadence"] and "trash" not in report
 
 
 _REAL_SCANDIR = os.scandir
@@ -668,12 +978,12 @@ def _stuck_trash_entry(tmp_path, monkeypatch):
     run view compare the entry against that very record. The trash folder is listed the way Windows
     lists it (no inode), so an identity read from the listing would never match. Returns the data
     root, the storage owner and the real removal (the hold released)."""
-    from ouroboros import maintenance
+    from ouroboros import maintenance, maintenance_retirement
 
     root = tmp_path / "data"
     probes = _drives(root, [("gone", "direct", "completed", OLD)])
     _fake_sizer(monkeypatch)
-    monkeypatch.setattr(maintenance.child, "request", lambda: None)
+    monkeypatch.setattr(maintenance.child, "request", lambda **_asked: None)
     owner = _owner(probes)
     _preview(owner, root, tmp_path)
     view = _run(owner, root, tmp_path)
@@ -682,9 +992,9 @@ def _stuck_trash_entry(tmp_path, monkeypatch):
     def held_open(entry):
         raise PermissionError(13, "a file in it is held open", str(entry))
 
-    released = task_custody._remove_entry
+    released = maintenance_retirement._remove_entry
     _windows_listing_of(monkeypatch, root / "state" / "custody_trash")
-    monkeypatch.setattr(task_custody, "_remove_entry", held_open)
+    monkeypatch.setattr(maintenance_retirement, "_remove_entry", held_open)
     assert maintenance.run_job(root, "custody_trash") == {"state": "failed", "items": 0}
     assert "custody_trash" not in maintenance.due(root), "a stuck entry is no reason to spawn the child"
     view = owner.projection(root)
@@ -696,7 +1006,7 @@ def test_a_stuck_trash_entry_is_retried_whenever_the_child_runs(tmp_path, monkey
     """A released handle changes neither the entry's inode nor its time (Windows, an antivirus
     scan), so the entry stays honestly stuck and is no reason to spawn the child; the child still
     retries it whenever it runs for another job, and then it is removed."""
-    from ouroboros import maintenance, maintenance_jobs
+    from ouroboros import maintenance, maintenance_jobs, maintenance_retirement
 
     root, owner, released = _stuck_trash_entry(tmp_path, monkeypatch)
     # Still held: the child's retry walks the entry again but commits nothing (the store does not move,
@@ -704,7 +1014,7 @@ def test_a_stuck_trash_entry_is_retried_whenever_the_child_runs(tmp_path, monkey
     revision, row = maintenance._store_facts(root)["revision"], maintenance_jobs.job(root, "custody_trash")
     assert maintenance.run_job(root, "custody_trash") == {"state": "failed", "items": 0}
     assert maintenance._store_facts(root)["revision"] == revision and maintenance_jobs.job(root, "custody_trash") == row
-    monkeypatch.setattr(task_custody, "_remove_entry", released)  # the hold is gone; nothing in the entry changed
+    monkeypatch.setattr(maintenance_retirement, "_remove_entry", released)  # the hold is gone; nothing in the entry changed
     assert "custody_trash" not in maintenance.due(root)
     assert owner.projection(root)["run"]["stuck"] == 1
     assert maintenance.run_job(root, "custody_trash") == {"state": "done", "items": 1}
@@ -724,7 +1034,7 @@ def test_a_stuck_entry_removed_just_before_storebusy_still_gets_its_retirement_s
     assert maintenance.run_job(root, "custody_trash") == {"state": "failed", "items": 0}  # recorded stuck
     row = maintenance_jobs.job(root, "custody_trash")
     assert row["stuck"]
-    monkeypatch.setattr(task_custody, "_remove_entry", released)  # this attempt removes the entry
+    monkeypatch.setattr(maintenance_retirement, "_remove_entry", released)  # this attempt removes the entry
     schedule = maintenance_retirement.schedule_in
 
     def refused(*_args, **_kwargs):
@@ -796,40 +1106,47 @@ def test_a_closed_generation_stops_the_run_between_settlements(tmp_path, monkeyp
         return outcome
 
     monkeypatch.setattr(task_custody, "settle_child_drive", settle_then_close)
+    from ouroboros import maintenance
+
+    requested = []
+    monkeypatch.setattr(maintenance.child, "request", lambda **asked: requested.append(asked))
     view = _run(owner, root, tmp_path)
     assert view["state"] == "stopped" and view["run"]["stopped"] is True
-    from ouroboros.storage_free import _request_sentence
-    assert "run stopped" in _request_sentence({"actor": "owner", "outcome": view["run"]})
+    assert requested and all(asked == {"lane": "trash"} for asked in requested), "what moved before the stop is the trash lane's"
+    assert "run stopped" in request_sentence({"actor": "owner", "outcome": view["run"]})
     assert view["run"]["removed"] + view["run"]["deleting"] == 1 and view["run"]["done"] == 1
     assert sum(1 for name in ("one", "two") if (root / "task_drives" / name).is_dir()) == 1, "nothing half-moved"
     row = json.loads((root / "logs" / "supervisor.jsonl").read_text().splitlines()[-1])
     assert row["type"] == "storage_free" and row["phase"] == "stopped"
 
 
-def test_cancel_during_listing_drops_the_plan_and_kills_the_sizing_child(tmp_path, monkeypatch):
+def test_cancel_during_the_count_keeps_the_list_as_it_was_and_kills_the_sizing_child(tmp_path, monkeypatch):
     root = tmp_path / "data"
     probes = _drives(root, [("done", "direct", "completed", OLD)])
     hold = threading.Event()
     spawned = _fake_sizer(monkeypatch, hold=hold)
     owner = _owner(probes)
-    assert owner.preview(root, tmp_path) is True
+    ready = _preview(owner, root, tmp_path, measure=False)
+    assert owner.measure(root, tmp_path, ready["plan"]) == {"started": True, "reason": ""}
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline and not spawned:
         time.sleep(0.01)
-    assert owner.projection(root)["state"] == "listing" and owner.live_children()
+    assert owner.projection(root)["state"] == "measuring" and owner.live_children()
     assert owner.cancel() is True
     hold.set()
     _join(owner)
     assert spawned[0].killed
-    view = owner.projection(root)
-    assert (view["state"], view["plan"], view["groups"]) == ("idle", None, [])
+    view = owner.projection(root)  # the Stop leaves the list as it was: the same plan, uncounted, every choice valid
+    assert (view["state"], view["plan"], view["revision"], view["error"]) == ("ready", ready["plan"], 0, None)
+    assert view["groups"] == ready["groups"] and view["pool"] == ready["pool"]
     assert owner.cancel() is False
+    assert _run(owner, root, tmp_path)["state"] == "done", "Remove goes on from the same list"
 
 
 def test_stop_never_waits_for_a_request_holding_the_lock(tmp_path, monkeypatch):
     """Panic calls Stop on its own thread before any worker or engine request (``execute_panic_stop``). A page
     request holding the lock (a preview or run being started over a large plan) from the moment the sizing spawn
-    returns delays neither the child's publication, nor Stop, nor the kill, and the listing settles as stopped."""
+    returns delays neither the child's publication, nor Stop, nor the kill, and the count settles as stopped."""
     import ouroboros.startup_historical_audit as audit
 
     root = tmp_path / "data"
@@ -848,17 +1165,22 @@ def test_stop_never_waits_for_a_request_holding_the_lock(tmp_path, monkeypatch):
             assert release.wait(30)
 
     def spawn_then_a_request_holds_the_lock(*args, **kwargs):
-        child = fake(*args, **kwargs)  # the child exists from here on
-        held.append(pool.submit(request))
-        assert holding.wait(10)
-        return child
+        publish = kwargs["on_spawn"]
+
+        def with_reader(child):
+            held.append(pool.submit(request))
+            assert holding.wait(10)
+            publish(child)
+
+        return fake(*args, **{**kwargs, "on_spawn": with_reader})
 
     monkeypatch.setattr(audit, "spawn_maintenance_job", spawn_then_a_request_holds_the_lock)
+    ready = _preview(owner, root, tmp_path, measure=False)  # the listing spawns nothing
     try:
-        assert owner.preview(root, tmp_path) is True
+        assert owner.measure(root, tmp_path, ready["plan"])["started"] is True
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline and not (spawned and owner._process is spawned[0]):
-            time.sleep(0.01)  # the sizing thread publishes the child right after the spawn returns, with no lock
+            time.sleep(0.01)  # the sizing thread publishes the child inside the spawn, with no lock
         assert spawned and owner._process is spawned[0] and owner._lock.locked(), "published while the request holds the lock"
         pool.submit(owner.stop).result(timeout=5)  # blocked direction: Stop returns while the request holds the lock
         assert spawned[0].killed and owner._lock.locked(), "the child is signalled before the request lets go"
@@ -869,15 +1191,16 @@ def test_stop_never_waits_for_a_request_holding_the_lock(tmp_path, monkeypatch):
     held[0].result()
     _join(owner)
     view = owner.projection(root)  # still-working direction: the stop settles exactly as the owner's Cancel does
-    assert (view["state"], view["plan"], view["groups"]) == ("idle", None, [])
+    assert (view["state"], view["plan"], view["revision"], view["groups"]) == ("ready", ready["plan"], 0, ready["groups"])
     assert owner.preview(root, tmp_path) is False and owner.cancel() is False, "after Stop nothing starts"
+    assert owner.measure(root, tmp_path, ready["plan"]) == {"started": False, "reason": "busy"}
 
 
 @pytest.mark.parametrize("press", ["stop", "cancel"])
 def test_a_stop_or_cancel_reaches_a_sizing_child_spawned_moments_before(tmp_path, monkeypatch, press):
-    """Stop or Cancel lands after the sizing child is spawned and before the sizing thread publishes it: only the
-    thread's check after publishing can signal that child (published with no lock, so a flag set before is seen
-    either way), and the listing settles idle."""
+    """Stop or Cancel lands after the sizing child is spawned and before the sizing thread publishes it: the
+    publication itself signals that child before the spawn's custody record (published with no lock, so a flag set
+    before is seen either way), and the count settles with the list as it was."""
     import ouroboros.startup_historical_audit as audit
 
     root = tmp_path / "data"
@@ -888,23 +1211,919 @@ def test_a_stop_or_cancel_reaches_a_sizing_child_spawned_moments_before(tmp_path
     fake = audit.spawn_maintenance_job
 
     def spawn_then_press(*args, **kwargs):
-        child = fake(*args, **kwargs)
-        getattr(owner, press)()  # nothing is published yet: this can only set the flag
-        return child
+        publish = kwargs["on_spawn"]
+
+        def after_stop(child):
+            getattr(owner, press)()  # nothing is published yet: this can only set the flag
+            assert not child.killed
+            publish(child)
+            assert child.killed, "signalled inside the publication, before any custody record"
+
+        return fake(*args, **{**kwargs, "on_spawn": after_stop})
 
     monkeypatch.setattr(audit, "spawn_maintenance_job", spawn_then_press)
+    ready = _preview(owner, root, tmp_path, measure=False)
     try:
-        assert owner.preview(root, tmp_path) is True
+        assert owner.measure(root, tmp_path, ready["plan"])["started"] is True
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline and not (spawned and spawned[0].killed):
             time.sleep(0.01)
-        # blocked direction: the sizing thread's check after publishing signals the child
-        assert spawned and spawned[0].killed, "the sizing thread rechecks after publishing its child"
+        # blocked direction: the publication signals the child
+        assert spawned and spawned[0].killed, "the sizing thread signals the child it publishes after a press"
     finally:
         hold.set()
     _join(owner)
-    view = owner.projection(root)  # still-working direction: the listing settles as a Cancel leaves it
-    assert (view["state"], view["plan"], view["groups"]) == ("idle", None, [])
+    view = owner.projection(root)  # still-working direction: the count settles as a Cancel leaves it
+    assert (view["state"], view["plan"], view["revision"]) == ("ready", ready["plan"], 0)
+
+
+def test_the_list_is_ready_with_every_name_and_no_size_and_removing_never_waits_for_one(tmp_path, monkeypatch):
+    """Ready is the whole list, names, ids and groups, and nothing is counted. No child
+    is spawned, every size and sum is unknown (never 0), each list's version is the plan's revision 0, and Remove
+    removes the chosen ids at once; what it moved has no counted size, said so on the wire and in the row."""
+    root = tmp_path / "data"
+    probes = _drives(root, [("one", "direct", "completed", OLD), ("two", "direct", "completed", OLD)])
+    spawned = _fake_sizer(monkeypatch)
+    owner = _owner(probes)
+    view = _preview(owner, root, tmp_path, measure=False)
+    assert (view["state"], view["revision"], view["error"]) == ("ready", 0, None) and not spawned
+    folders = _group(view, "work_folders")
+    assert (folders["count"], folders["bytes"], folders["bytes_complete"]) == (2, None, False)
+    assert [(item["id"], item["bytes"]) for item in folders["items"]] == [("direct:one", None), ("direct:two", None)], \
+        "a sample named by id, never ranked by a size"
+    assert (view["pool"]["count"], view["pool"]["bytes"], view["pool"]["bytes_complete"]) == (2, None, False)
+    page = owner.items(root, view["plan"], "pool", 0, 50, None)
+    assert page["version"] == f"{view['plan']}.0" and [row["id"] for row in page["items"]] == ["direct:one", "direct:two"]
+    assert all(row["bytes"] is None and row["bytes_complete"] is False for row in page["items"])
+    assert owner.start(root, tmp_path, view["plan"], None, items=["direct:one"]) == {"started": True, "reason": ""}
+    _join(owner)
+    run = owner.projection(root)["run"]
+    assert not spawned and (run["selected"], run["removed"] + run["deleting"]) == (1, 1)
+    assert (run["deleting_bytes"], run["bytes_complete"]) == (None, False), "moved, its size unknown, never zero"
+    assert not (root / "task_drives" / "one").exists() and (root / "task_drives" / "two").is_dir()
+    row = json.loads((root / "logs" / "supervisor.jsonl").read_text().splitlines()[-1])
+    assert (row["type"], row["deleting"], row["deleting_bytes"], row["bytes_complete"]) == ("storage_free", 1, None, False)
+
+
+def test_a_count_publishes_the_same_list_as_its_next_revision(tmp_path, monkeypatch):
+    """Count sizes keeps the plan and its ids; the sized list is published whole as its next revision, largest first,
+    so a page read at the old version answers ``view_changed`` and the reader reads it again from the start."""
+    root = tmp_path / "data"
+    probes = _drives(root, [("one", "direct", "completed", OLD), ("two", "direct", "completed", OLD)])
+    (root / "task_drives" / "two" / "more.bin").write_bytes(b"m" * 8192)
+    spawned = _fake_sizer(monkeypatch)
+    owner = _owner(probes)
+    ready = _preview(owner, root, tmp_path, measure=False)
+    before = owner.items(root, ready["plan"], "pool", 0, 50, None)
+    assert owner.measure(root, tmp_path, ready["plan"]) == {"started": True, "reason": ""}
+    _join(owner)
+    view = owner.projection(root)
+    assert (view["state"], view["plan"], view["revision"], view["error"]) == ("ready", ready["plan"], 1, None)
+    assert len(spawned) == 1 and (view["done"], view["total"]) == (2, 2)
+    from ouroboros import storage_free_view
+
+    def unexpected_sort(*_args, **_kwargs):
+        pytest.fail("pool page reads must not sort the revision again")
+
+    monkeypatch.setattr(storage_free_view, "sorted", unexpected_sort, raising=False)
+    assert owner.items(root, ready["plan"], "pool", 0, 50, before["version"]) == {"error": "view_changed"}
+    first = owner.items(root, ready["plan"], "pool", 0, 1, None)
+    second = owner.items(root, ready["plan"], "pool", first["next_cursor"], 1, first["version"])
+    after = owner.items(root, ready["plan"], "pool", 0, 50, second["version"])
+    assert second["next_cursor"] is None and first["items"] + second["items"] == after["items"]
+    assert after["version"] == f"{ready['plan']}.1" and [row["id"] for row in after["items"]] == ["direct:two", "direct:one"]
+    assert all(row["bytes"] >= 4096 and row["bytes_complete"] for row in after["items"])
+    assert (view["pool"]["bytes"], view["pool"]["bytes_complete"]) == (sum(row["bytes"] for row in after["items"]), True)
+
+
+def test_a_failed_count_keeps_the_list_and_says_why(tmp_path, monkeypatch):
+    """A count that fails publishes nothing: the plan and its revision stay, the failure is said, and Remove still
+    removes from the same list. Its child, still running when its read failed (no wait on that path), stays in the
+    exit census and under the server's Stop until it exits, never under a later Cancel."""
+    import ouroboros.startup_historical_audit as audit
+
+    root = tmp_path / "data"
+    probes = _drives(root, [("one", "direct", "completed", OLD)])
+    spawned = _fake_sizer(monkeypatch)
+    fake = audit.spawn_maintenance_job
+
+    def failing(*args, **kwargs):
+        child = fake(*args, **kwargs)
+        child._lines = [b'{"status":"failed","message":"The disk did not answer."}\n']
+        child.poll = lambda: -9 if child.killed else None  # it said it failed and has not exited yet
+        return child
+
+    monkeypatch.setattr(audit, "spawn_maintenance_job", failing)
+    owner = _owner(probes)
+    ready = _preview(owner, root, tmp_path, measure=False)
+    assert owner.measure(root, tmp_path, ready["plan"])["started"] is True
+    _join(owner)
+    view = owner.projection(root)
+    assert (view["state"], view["plan"], view["revision"]) == ("ready", ready["plan"], 0)
+    assert view["error"] == "The disk did not answer." and view["groups"] == ready["groups"]
+    assert owner._process is None and owner.live_children() == spawned and owner.cancel() is False
+    view = _run(owner, root, tmp_path)
+    assert view["state"] == "done" and view["error"] is None and view["run"]["removed"] + view["run"]["deleting"] == 1
+    assert not spawned[0].killed and owner.live_children() == spawned, "the run's own work never ends it"
+    owner.stop()
+    assert spawned[0].killed and owner.live_children() == []
+
+
+def test_a_count_child_whose_custody_record_failed_stays_under_stop_until_it_exits(tmp_path, monkeypatch):
+    """The spawn publishes the child, then its custody record is refused and the spawn raises with the child not seen to
+    exit (its kill unconfirmed): the count fails and keeps the list; the child stays in the exit census and under the
+    server's Stop, never under a later operation's Cancel."""
+    import ouroboros.startup_historical_audit as audit
+
+    root = tmp_path / "data"
+    probes = _drives(root, [("one", "direct", "completed", OLD)])
+    spawned = _fake_sizer(monkeypatch)
+    fake = audit.spawn_maintenance_job
+
+    def published_then_refused(*args, **kwargs):
+        child = fake(*args, **kwargs)
+        child.poll = lambda: -9 if child.killed else None
+        raise RuntimeError("The count could not be recorded.")
+
+    monkeypatch.setattr(audit, "spawn_maintenance_job", published_then_refused)
+    owner = _owner(probes)
+    ready = _preview(owner, root, tmp_path, measure=False)
+    assert owner.measure(root, tmp_path, ready["plan"])["started"] is True
+    _join(owner)
+    view = owner.projection(root)
+    assert (view["state"], view["revision"], view["error"]) == ("ready", 0, "The count could not be recorded.")
+    assert owner._process is None and owner.live_children() == spawned and owner.cancel() is False
+    owner.stop()
+    assert spawned[0].killed and owner.live_children() == []
+
+
+def test_a_stop_accepted_as_the_count_ends_keeps_the_list_as_it_was(tmp_path, monkeypatch):
+    """Stop takes the lock after the count returned its sizes and before they are published: the publication rechecks
+    Stop under the lock, so the accepted Stop wins and the list stays at its revision, uncounted."""
+    root = tmp_path / "data"
+    probes = _drives(root, [("one", "direct", "completed", OLD)])
+    _fake_sizer(monkeypatch)
+    owner = _owner(probes)
+    ready = _preview(owner, root, tmp_path, measure=False)
+    counted = owner._sizes
+
+    def count_then_stop(*args):
+        sizes = counted(*args)
+        assert sizes and owner.cancel() is True  # the sizes are in hand; nothing is published yet
+        return sizes
+
+    monkeypatch.setattr(owner, "_sizes", count_then_stop)
+    assert owner.measure(root, tmp_path, ready["plan"])["started"] is True
+    _join(owner)
+    view = owner.projection(root)
+    assert (view["state"], view["plan"], view["revision"], view["error"]) == ("ready", ready["plan"], 0, None)
+    assert view["pool"]["bytes"] is None and owner.cancel() is False
+
+
+def test_a_stopped_count_whose_child_is_not_seen_to_exit_says_so_even_when_the_count_failed(tmp_path, monkeypatch):
+    """Stop is accepted while the sizing child talks, the system refuses its kill, and the child then reports a
+    failure without exiting (no wait on that path). The count ends as the Stop it accepted, never as a failed count,
+    and says its child was not seen to exit: ``exit_unconfirmed``, the list as it was, no error. The child stays in the
+    exit census and under the server's Stop until it exits; the next operation's own Stop says ``stopped``."""
+    import ouroboros.startup_historical_audit as audit
+
+    root = tmp_path / "data"
+    probes = _drives(root, [("one", "direct", "completed", OLD)])
+    hold = threading.Event()
+    spawned = _fake_sizer(monkeypatch, hold=hold)
+    fake, kills, gone = audit.spawn_maintenance_job, [], threading.Event()
+
+    def refused_kill():
+        kills.append(1)
+        raise PermissionError(1, "Operation not permitted")
+
+    def stubborn(*args, on_spawn, **kwargs):
+        def published(child):  # as it is before anyone can press: its report, its refused kill, its exit unseen
+            child._lines = [b'{"status":"failed","message":"The disk did not answer."}\n']
+            child.kill, child.poll = refused_kill, lambda: 0 if gone.is_set() else None
+            on_spawn(child)
+
+        return fake(*args, on_spawn=published, **kwargs)
+
+    monkeypatch.setattr(audit, "spawn_maintenance_job", stubborn)
+    owner = _owner(probes)
+    ready = _preview(owner, root, tmp_path, measure=False)
+    try:
+        assert owner.measure(root, tmp_path, ready["plan"])["started"] is True
+        _published(owner, spawned)
+        operation = owner.projection(root)["operation"]
+        assert owner.cancel(operation) is True and kills == [1]
+    finally:
+        hold.set()
+    _join(owner)
+    view = owner.projection(root)
+    assert (view["state"], view["plan"], view["revision"], view["error"]) == ("ready", ready["plan"], 0, None)
+    assert view["stop"] == {"operation": operation, "phase": "measuring", "state": "exit_unconfirmed"}
+    assert owner._process is None and owner.live_children() == spawned and owner.cancel() is False
+    second_hold = threading.Event()
+    second = _fake_sizer(monkeypatch, hold=second_hold)
+    try:
+        assert owner.measure(root, tmp_path, ready["plan"])["started"] is True
+        _published(owner, second)
+        later = owner.projection(root)["operation"]
+        assert owner.cancel(later) is True and kills == [1], "a later Cancel ends only its own child"
+    finally:
+        second_hold.set()
+    _join(owner)
+    assert owner.projection(root)["stop"] == {"operation": later, "phase": "measuring", "state": "stopped"}
+    owner.stop()
+    assert kills == [1, 1], "the server's Stop still reaches it"
+    gone.set()  # it exits at last
+    assert owner.live_children() == []
+
+
+def test_a_count_is_refused_for_another_list_and_while_anything_else_works(tmp_path, monkeypatch):
+    root = tmp_path / "data"
+    probes = _drives(root, [("one", "direct", "completed", OLD)])
+    hold = threading.Event()
+    spawned = _fake_sizer(monkeypatch, hold=hold)
+    owner = _owner(probes)
+    assert owner.measure(root, tmp_path, "none") == {"started": False, "reason": "preview_outdated"}, "no list yet"
+    ready = _preview(owner, root, tmp_path, measure=False)
+    assert owner.measure(root, tmp_path, "another") == {"started": False, "reason": "preview_outdated"}
+    try:
+        assert owner.measure(root, tmp_path, ready["plan"])["started"] is True
+        assert owner.measure(root, tmp_path, ready["plan"]) == {"started": False, "reason": "busy"}
+        assert owner.preview(root, tmp_path) is False, "a preview joins the count"
+        assert owner.start(root, tmp_path, ready["plan"], None, items=["direct:one"]) == {"started": False, "reason": "busy"}
+    finally:
+        hold.set()
+    _join(owner)
+    assert owner.projection(root)["revision"] == 1 and len(spawned) == 1 and (root / "task_drives" / "one").is_dir()
+
+
+def test_saved_groups_alone_keep_their_count(tmp_path, monkeypatch):
+    """With nothing in the ordinary pool, the saved groups' objects are still counted on request."""
+    root, wtroot = tmp_path / "data", tmp_path / "wtroot"
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(root))
+    monkeypatch.setenv("OUROBOROS_SUBAGENT_WORKTREE_ROOT", str(wtroot))
+    root.mkdir()
+    _leftovers(root, wtroot)
+    spawned = _fake_sizer(monkeypatch)
+    owner = _owner({"seat-live": True, "checkout-live": True}, offered=LEFTOVER_GROUPS)
+    ready = _preview(owner, root, tmp_path, measure=False)
+    listed = [group for group in ready["groups"] if group["count"]]
+    assert ready["pool"]["count"] == 0 and listed and all(group["bytes"] is None for group in listed) and not spawned
+    assert owner.measure(root, tmp_path, ready["plan"]) == {"started": True, "reason": ""}
+    _join(owner)
+    view = owner.projection(root)
+    counted = [group for group in view["groups"] if group["count"]]
+    assert view["revision"] == 1 and len(spawned) == 1 and len(counted) == len(listed)
+    assert all(isinstance(group["bytes"], int) and group["bytes"] > 0 and group["bytes_complete"] for group in counted)
+
+
+class _GitRead:
+    """The pins' ``git rev-list --disk-usage`` read: answers at once, or waits until it is killed."""
+
+    git_double, pid, args = True, 7_000_001, ["git", "rev-list"]
+
+    def __init__(self, answer=None, reading=None):
+        self.answer, self.reading, self.killed, self.returncode = answer, reading, threading.Event(), None
+
+    def poll(self):
+        return -9 if self.killed.is_set() else self.returncode
+
+    def kill(self):
+        self.killed.set()
+
+    def communicate(self, timeout=None):
+        if self.answer is not None:
+            self.returncode = 0
+            return self.answer, None
+        if self.reading is not None:
+            self.reading.set()
+        if not self.killed.wait(30 if timeout is None else min(timeout, 30)):
+            raise subprocess.TimeoutExpired("git", timeout)
+        self.returncode = -9
+        return "", None
+
+
+@pytest.fixture
+def git_custody_double(monkeypatch):
+    """Containment of these Popen doubles is read explicitly; no simulated identity reaches a native signal."""
+    from ouroboros.tools import shell_process as shell
+
+    remains, kill = shell._tree_remains, shell._kill_process_group
+    monkeypatch.setattr(shell, "_active_subprocesses", set())
+    monkeypatch.setattr(shell, "_tree_remains", lambda child, **kw: getattr(child, "tree_live", child.poll() is None)
+                        if getattr(child, "git_double", False) else remains(child, **kw))
+
+    def request(child, **kw):
+        if not getattr(child, "git_double", False):
+            return kill(child, **kw)
+        try:
+            child.kill()
+        except OSError:
+            return False
+        return True
+
+    monkeypatch.setattr(shell, "_kill_process_group", request)
+
+
+def test_stop_ends_a_pins_read_at_once_and_nothing_stays_published(tmp_path, monkeypatch, git_custody_double):
+    """The pins' Git read (up to 120 s) is published like the count child: the census names it while it reads, Stop
+    kills it at once and the count stops; an answered read gives its size; a read whose custody record failed
+    gives no size and leaves nothing published after the tree retires."""
+    from ouroboros import process_custody, storage_free
+
+    row = {"snapshot_id": "s", "baseline_ref": "refs/a", "result_ref": "refs/b", "git_dir": str(tmp_path)}
+    reads = []
+
+    def record(drive_root, *, pid, cmd, purpose, scope):
+        assert purpose == "storage_free_pins" and cmd[:3] == ["git", "rev-list", "--disk-usage"]
+        if reads[0].answer == "refused":
+            raise RuntimeError("no custody record")
+
+    monkeypatch.setattr(subprocess, "Popen", lambda *_a, **_kw: reads[0])
+    monkeypatch.setattr(process_custody, "record_process", record)
+    reading = threading.Event()
+    reads[:] = [_GitRead(reading=reading)]
+    owner = _owner({})
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    try:
+        sizing = pool.submit(owner._pins_size, tmp_path, row)
+        assert reading.wait(10) and owner.live_children() == [reads[0]]
+        started = time.monotonic()
+        owner.stop()  # blocked direction: the read ends at once, not after its 120 s
+        with pytest.raises(storage_free._Stopped):
+            sizing.result(timeout=5)
+        assert time.monotonic() - started < 5 and reads[0].killed.is_set() and owner._process is None
+    finally:
+        reads[0].kill()
+        pool.shutdown(wait=True)
+    reads[:] = [_GitRead(answer="1234\n")]  # still-working direction
+    owner = _owner({})
+    assert owner._pins_size(tmp_path, row) == 1234 and owner._process is None
+    reads[:] = [_GitRead(answer="refused")]
+    assert owner._pins_size(tmp_path, row) is None and owner._process is None and owner.live_children() == []
+
+
+@pytest.mark.parametrize("press", ["stop", "cancel"])
+def test_a_press_reaches_a_pins_read_inside_its_publication_and_one_before_a_launch_starts_no_reader(
+        tmp_path, monkeypatch, press, git_custody_double):
+    """Panic or Cancel while a pins read's Popen returns: its publication (``on_spawn``, before the custody record)
+    signals the read before its record is written, and the count stops. A press before either reader would launch
+    starts neither the Git read nor the count child."""
+    import ouroboros.startup_historical_audit as audit
+    from ouroboros import process_custody, storage_free
+
+    row = {"snapshot_id": "s", "baseline_ref": "refs/a", "git_dir": str(tmp_path)}
+    owner, seen = _owner({}), []
+
+    read = _GitRead(answer="1\n")
+
+    def spawn(*_a, **_kw):
+        owner.stop() if press == "stop" else owner._cancel.set()  # the flag Cancel sets for the running count
+        return read
+
+    monkeypatch.setattr(subprocess, "Popen", spawn)
+    monkeypatch.setattr(process_custody, "record_process", lambda *_a, **_kw: seen.append(read.killed.is_set()))
+    with pytest.raises(storage_free._Stopped):
+        owner._pins_size(tmp_path, row)
+    assert seen == [True] and owner._process is None
+    launched = []
+    monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: launched.append(args))
+    monkeypatch.setattr(audit, "spawn_maintenance_job", lambda *args, **kwargs: launched.append(args))
+    with pytest.raises(storage_free._Stopped):
+        owner._pins_size(tmp_path, row)
+    with pytest.raises(storage_free._Stopped):
+        owner._sizes(tmp_path, tmp_path, [storage_free._Candidate("work_folders", "direct:x", tmp_path / "x", "direct")])
+    assert launched == []
+
+
+@pytest.mark.parametrize("returncode", [0, -9])
+def test_a_final_pins_read_observes_stop_even_if_git_returned_normally(tmp_path, monkeypatch, returncode):
+    from ouroboros.storage_free import _Stopped
+
+    owner = _owner({})
+
+    def read(_root, cmd, **_options):
+        owner._cancel.set()
+        return subprocess.CompletedProcess(cmd, returncode, "1200\n", "")
+
+    monkeypatch.setattr(owner, "_read_git", read)
+    with pytest.raises(_Stopped) as stopped:
+        owner._pins_size(tmp_path, {"git_dir": str(tmp_path), "baseline_ref": "refs/a"})
+    assert not stopped.value.unconfirmed
+
+
+@pytest.mark.parametrize("fails", [False, True], ids=["named", "then_failed"])
+def test_a_stop_while_the_requests_list_is_named_runs_nothing_and_says_so(tmp_path, monkeypatch, fails):
+    """#3991: the owner's Stop lands while the mind's request still reads the listed objects' names. Nothing is
+    published and nothing runs; the receipt and Main say the request stopped. #2648: a listing that fails after it
+    accepted the Stop ends as that Stop all the same, never as a failure the pressed Stop never hears the end of."""
+    from ouroboros import maintenance_jobs, storage_free
+
+    root = tmp_path / "data"
+    probes = _drives(root, [("one", "direct", "completed", OLD)])
+    spawned = _fake_sizer(monkeypatch)
+    naming, release = threading.Event(), threading.Event()
+    named = storage_free._name_items
+
+    def held(*args):
+        naming.set()
+        assert release.wait(30)
+        if fails:
+            raise RuntimeError("The disk did not answer.")
+        return named(*args)
+
+    monkeypatch.setattr(storage_free, "_name_items", held)
+    owner = _owner(probes)
+    said = []
+    try:
+        assert owner.request(root, tmp_path, actor="mind:task-1", request_id="r-1", notify=said.append)["started"]
+        assert naming.wait(10)
+        naming_view = owner.projection(root)
+        assert naming_view["stage"] == "names" and naming_view["plan"] is None
+        assert owner.cancel(naming_view["operation"]) is True
+        assert owner.projection(root)["stop"] == {"operation": naming_view["operation"], "phase": "listing", "state": "requested"}
+    finally:
+        release.set()
+    _join(owner)
+    view = owner.projection(root)
+    assert (view["state"], view["plan"], view["run"], view["error"]) == ("idle", None, None, None) and not spawned
+    assert view["stop"] == {"operation": naming_view["operation"], "phase": "listing", "state": "stopped"}
+    assert (root / "task_drives" / "one").is_dir()
+    receipt = maintenance_jobs.job(root, storage_free.REQUEST_JOB)
+    assert (receipt["request_id"], receipt["state"], receipt["refusal"]) == ("r-1", "failed", "stopped")
+    assert said == ["Free space (mind:task-1): not run, stopped."]
+
+
+def test_a_stop_between_the_requests_list_and_its_run_keeps_the_list_and_runs_nothing(tmp_path, monkeypatch):
+    """#3991: the owner's Stop lands after the request's list is ready and before its run starts: the request's own
+    start does not clear that Stop, so nothing runs, and the list stays for the owner to read."""
+    from ouroboros import maintenance_jobs, storage_free
+
+    root = tmp_path / "data"
+    probes = _drives(root, [("one", "direct", "completed", OLD)])
+    _fake_sizer(monkeypatch)
+    owner = _owner(probes)
+    real_start = owner.start
+
+    def stop_then_start(*args, **kwargs):
+        assert owner.cancel() is True  # the request's listing thread is still the one working
+        return real_start(*args, **kwargs)
+
+    monkeypatch.setattr(owner, "start", stop_then_start)
+    said = []
+    assert owner.request(root, tmp_path, actor="mind:task-1", request_id="r-2", notify=said.append)["started"]
+    _join(owner)
+    view = owner.projection(root)
+    assert (view["state"], view["run"]) == ("ready", None) and view["plan"] and (root / "task_drives" / "one").is_dir()
+    receipt = maintenance_jobs.job(root, storage_free.REQUEST_JOB)
+    assert (receipt["request_id"], receipt["state"], receipt["refusal"]) == ("r-2", "failed", "stopped")
+    assert said == ["Free space (mind:task-1): not run, stopped."]
+
+
+def test_the_listing_reports_examined_copies_and_stops_its_inflight_git_status(tmp_path, monkeypatch, git_custody_double):
+    """Use real candidate discovery and an exact Popen stand-in at the blocking read, not a fake whole listing."""
+    root, repo, copies = tmp_path / "data", tmp_path / "repo", tmp_path / "copies"
+    _init_repo(repo)
+    probes = _drives(root, [(name, "direct", "completed", OLD) for name in ("copy-a", "copy-b")])
+    monkeypatch.setenv("OUROBOROS_SUBAGENT_WORKTREE_ROOT", str(copies))
+    for task_id in probes:
+        sw.provision_worktree(repo_dir=repo, task_id=task_id, worktree_root=copies, data_dir=root)
+    owner = FreeSpace(live=lambda _task: False, guard=_guard, offered=("working_copies",))
+    entered, requested, release = threading.Event(), threading.Event(), threading.Event()
+    seen = []
+
+    class HeldRead:
+        git_double = True
+        args = ["git", "status"]
+        returncode = None
+
+        def kill(self):
+            requested.set()
+
+        def poll(self):
+            return self.returncode
+
+        def communicate(self, timeout):
+            entered.set()
+            if not release.wait(timeout):
+                raise subprocess.TimeoutExpired("git", timeout)
+            self.returncode = -9 if requested.is_set() else 0
+            return b"", b""
+
+    from ouroboros.tools import shell_process
+
+    read, popen = HeldRead(), shell_process.contained_popen
+
+    def one_slow_status(popen_cls, words, **kwargs):
+        if words[0] == "git" and "--untracked-files=all" in words:
+            seen.append(kwargs["cwd"])
+            if len(seen) == 2:
+                return read
+        return popen(popen_cls, words, **kwargs)
+
+    monkeypatch.setattr(shell_process, "contained_popen", one_slow_status)
+    try:
+        assert owner.preview(root, repo) and entered.wait(10)
+        before = owner.projection(root)
+        assert (before["state"], before["stage"], before["done"], before["total"]) == ("listing", "working_copies", 1, 2)
+        assert not before["plan"] and owner.live_children() == [read]
+        assert not owner.cancel("a-prior-operation") and not requested.is_set()
+        assert owner.cancel(before["operation"]) and requested.is_set()
+        stopping = owner.projection(root)
+        assert stopping["stop"] == {"operation": before["operation"], "phase": "listing", "state": "requested"}
+        assert owner.start(root, repo, "not-ready", ["working_copies"])["reason"] == "busy"
+    finally:
+        release.set()
+        _join(owner)
+    finished = owner.projection(root)
+    assert (finished["state"], finished["plan"], finished["stop"]["state"]) == ("idle", None, "stopped")
+    assert owner.live_children() == [] and all(Path(path).is_dir() for path in seen)
+
+
+def test_mapped_listing_git_stops_in_its_executor_and_discloses_unconfirmed_exit(tmp_path, monkeypatch):
+    from ouroboros import work_domain
+    from ouroboros.tools.shell_process import CommandStopped
+
+    owner = _owner({})
+    entered, settle = threading.Event(), threading.Event()
+
+    def mapped(argv, *, cwd, stop, **kwargs):
+        assert cwd == str(tmp_path) and argv[:2] == ["git", "rev-list"]
+        entered.set()
+        assert settle.wait(10) and stop()
+        raise CommandStopped(argv, "", "", exit_observed=False)
+
+    monkeypatch.setattr(work_domain, "_work_location", lambda *_: str(tmp_path))
+    monkeypatch.setattr(work_domain, "run_in_work", mapped)
+    monkeypatch.setattr(subprocess, "Popen", lambda *_a, **_k: pytest.fail("mapped Git fell back to the service"))
+    monkeypatch.setattr(owner, "_candidates", lambda root: owner._read_git(root, ["git", "rev-list", "HEAD"], cwd=str(tmp_path), timeout=300))
+    try:
+        assert owner.preview(tmp_path, tmp_path) and entered.wait(10)
+        operation = owner.projection(tmp_path)["operation"]
+        assert owner.cancel(operation)
+        assert owner.projection(tmp_path)["stop"]["state"] == "requested"
+    finally:
+        settle.set()
+        _join(owner)
+    view = owner.projection(tmp_path)
+    assert view["plan"] is None and view["state"] == "idle"
+    assert view["stop"] == {"operation": operation, "phase": "listing", "state": "exit_unconfirmed"}
+
+
+@pytest.mark.parametrize("trigger", ["timeout", "pipe_error"])
+@pytest.mark.parametrize(("backend_exited", "cli_exited"), [(True, True), (True, False), (False, True)])
+def test_storage_cancel_during_mapped_git_drain_requires_both_exit_proofs(
+        tmp_path, monkeypatch, git_custody_double, trigger, backend_exited, cli_exited):
+    """Keep the real Free, work_domain and command-wait transition; only the two physical owners are doubles."""
+    from starlette.applications import Starlette
+    from starlette.testclient import TestClient
+
+    from ouroboros import execution_domain, maintenance_jobs, process_containment, storage_free, work_domain
+    from ouroboros.gateway.storage import storage_routes
+    from ouroboros.tools import shell_process
+
+    entered, draining, release = [], threading.Event(), threading.Event()
+    clock = SimpleNamespace(now=0.0, monotonic=lambda: clock.now)
+    for module in (shell_process, process_containment):
+        monkeypatch.setattr(module, "time", clock)
+
+    class CLI(_GitRead):
+        def communicate(self, timeout=None):
+            if not entered:
+                entered.append("wait")
+                if trigger == "pipe_error":
+                    raise OSError("the CLI's pipe failed")
+                clock.now += timeout
+                raise subprocess.TimeoutExpired(self.args, timeout, output=b"prefix")
+            assert entered == ["wait", "backend"] and self.killed.is_set()
+            draining.set()
+            assert release.wait(10)
+            if cli_exited:
+                self.returncode = -9
+                return b"prefix", b""
+            clock.now += timeout
+            raise subprocess.TimeoutExpired(self.args, timeout)
+
+        def poll(self):
+            return self.returncode
+
+    cli, owner = CLI(), _owner({})
+    launch = SimpleNamespace(argv=["fixture-cli"], env={}, require_cli=lambda: None, adopt=lambda: None,
+                             settle=lambda: entered.append("backend") or backend_exited)
+    monkeypatch.setattr(execution_domain, "attached_launch", lambda *_a: launch)
+    monkeypatch.setattr(work_domain, "_work_location", lambda *_a: str(tmp_path))
+    monkeypatch.setattr(work_domain, "container_path", str)
+    monkeypatch.setattr(subprocess, "Popen", lambda *_a, **_kw: cli)
+    monkeypatch.setattr(owner, "_candidates", lambda root: owner._read_git(
+        root, ["git", "status"], cwd=str(tmp_path), timeout=0.01, capture_output=True))
+
+    said = []
+    with TestClient(Starlette(routes=storage_routes(tmp_path, repo_dir=tmp_path, free_owner=owner))) as client:
+        try:
+            assert owner.request(tmp_path, tmp_path, actor="mind:fixture", request_id="mapped", notify=said.append)["started"]
+            assert draining.wait(10)
+            operation = client.get("/api/storage").json()["free"]["operation"]
+            press = client.post("/api/storage/free/cancel", json={"operation": operation})
+            assert press.status_code == 202 and press.json()["free"]["stop"]["state"] == "requested"
+        finally:
+            release.set()
+            _join(owner)
+        view = client.get("/api/storage").json()["free"]
+    expected = "stopped" if backend_exited and cli_exited else "exit_unconfirmed"
+    assert view["state"] == "idle" and view["plan"] is None
+    assert view["stop"] == {"operation": operation, "phase": "listing", "state": expected}
+    assert maintenance_jobs.job(tmp_path, storage_free.REQUEST_JOB)["stop"] == view["stop"]
+    assert ("may still be running" in said[0]) is (expected == "exit_unconfirmed")
+    assert (cli in shell_process._active_subprocesses) is not cli_exited
+
+
+@pytest.mark.parametrize(("route", "ending", "unconfirmed"), [
+    ("local", "stop", None),
+    ("local", "timeout", "root"),
+    ("mapped", "timeout", None),
+    ("mapped", "timeout", "tree"),
+    ("mapped", "stop", "backend"),
+])
+def test_storage_git_drain_read_error_uses_the_remaining_root_wait(
+        tmp_path, monkeypatch, git_custody_double, route, ending, unconfirmed):
+    """A failed second read keeps the interruption and streams; root wait never stands for its tree or backend."""
+    from ouroboros import config, execution_domain, process_containment, storage_free, work_domain
+    from ouroboros.tools import shell_process
+
+    owner, calls, interruptions = _owner({}), [], []
+    cmd = ["git", "status"]
+    mapped = route == "mapped"
+    stopping = ending == "stop"
+    expired = subprocess.TimeoutExpired(cmd, 1, output=b"prefix", stderr=b"diagnostic")
+    clock = SimpleNamespace(now=0.0, monotonic=lambda: clock.now)
+    for module in (shell_process, process_containment):
+        monkeypatch.setattr(module, "time", clock)
+    monkeypatch.setattr(config, "CLAUDEXOR_MODEL_POLL_INTERVAL_SEC", 1)
+    monkeypatch.setattr(shell_process, "_panic_requested", False)
+
+    class CLI(_GitRead):
+        def communicate(self, *, timeout):
+            if not calls:
+                calls.append(("read", timeout))
+                if stopping:
+                    assert owner.cancel()
+                clock.now += timeout
+                raise expired
+            calls.append(("drain", timeout))
+            assert self.killed.is_set() and self.poll() is None
+            clock.now += 2
+            raise OSError("fixture drain failed")
+
+        def wait(self, *, timeout):
+            calls.append(("root", timeout))
+            if unconfirmed == "root":
+                clock.now += timeout
+                raise subprocess.TimeoutExpired(self.args, timeout)
+            clock.now += 1
+            self.returncode = -9
+            return self.returncode
+
+        def poll(self):
+            return self.returncode
+
+    cli = CLI()
+    cli.tree_live = None if unconfirmed == "tree" else False
+    launch = SimpleNamespace(argv=["fixture-cli"], env={}, require_cli=lambda: None, adopt=lambda: None,
+                             settle=lambda: calls.append(("backend", None)) or unconfirmed != "backend")
+
+    def popen(words, **_kwargs):
+        assert words == (launch.argv if mapped else cmd)
+        return cli
+
+    def candidates(root):
+        try:
+            owner._read_git(root, cmd, cwd=str(tmp_path), timeout=10 if stopping else 1, capture_output=True)
+        except (storage_free._Stopped, subprocess.TimeoutExpired, work_domain.WorkDomainUnsettled) as exc:
+            interruptions.append(exc)
+            raise
+        pytest.fail("interrupted Git returned a result")
+
+    monkeypatch.setattr(work_domain, "_work_location", lambda *_a: str(tmp_path) if mapped else "")
+    monkeypatch.setattr(work_domain, "container_path", lambda _path: "/work")
+    monkeypatch.setattr(execution_domain, "attached_launch", lambda *_a: launch)
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    monkeypatch.setattr(owner, "_candidates", candidates)
+
+    assert owner.preview(tmp_path, tmp_path)
+    _join(owner)
+    view = owner.projection(tmp_path)
+    assert view["plan"] is None and view["run"] is None
+    tree_ended = unconfirmed not in ("root", "tree")
+    complete = unconfirmed is None
+    ended, = interruptions
+    if stopping:
+        assert view["state"] == "idle" and view["stop"]["state"] == ("stopped" if complete else "exit_unconfirmed")
+        assert isinstance(ended, storage_free._Stopped) and ended.unconfirmed is not complete
+        cause = ended.__cause__
+        assert isinstance(cause, shell_process.CommandStopped)
+        assert (cause.output, cause.stderr) == ("prefix", "diagnostic")
+        assert cause.local_exit_observed is tree_ended and cause.exit_observed is complete
+    elif unconfirmed == "tree":
+        assert isinstance(ended, work_domain.WorkDomainUnsettled) and ended.__context__ is expired
+        assert ended.__cause__ is expired
+        assert ended.result.timed_out and ended.result.backend_settled and not ended.result.cli_settled
+        assert (ended.result.stdout, ended.result.stderr) == (b"prefix", b"diagnostic")
+    else:
+        assert ended is expired and expired.timeout == 1 and expired.exit_observed is complete
+        assert (expired.output, expired.stderr) == (b"prefix", b"diagnostic")
+    assert (cli not in shell_process._active_subprocesses) is tree_ended
+    assert calls == [("read", 1)] + ([("backend", None)] if mapped else []) + [("drain", 5), ("root", 3)]
+    assert clock.now == (6 if unconfirmed == "root" else 4)
+
+
+@pytest.mark.parametrize(("stopped_at", "unseen"), [
+    ("mkdir", "backend"), ("sh", "backend"), ("cp", "backend"), ("cp", "cli"), ("cp", ""),
+    ("test", "backend"), ("rm", "cli"), ("after-rm", "backend"), ("", ""),
+], ids=["create", "index-check", "copy-backend", "copy-cli", "copy-confirmed", "entry-check", "cleanup",
+        "cleanup-before-stop", "no-stop"])
+def test_private_index_listing_keeps_mapped_command_exit_truth(tmp_path, monkeypatch, stopped_at, unseen):
+    """All Git reads succeed. The mapped scratch commands still belong to this listing and its Stop receipt."""
+    import errno
+    from functools import partial
+
+    from ouroboros import maintenance_jobs, storage_free, work_domain, workspace_residual as residual
+
+    checkout, scratch = tmp_path / "copy", tmp_path / "scratch"
+    checkout.mkdir()
+    index, entry = checkout / ".git/index", checkout / "entry"
+    entered, release = threading.Event(), threading.Event()
+    seen, git_reads = [], []
+    owner = _owner({})
+
+    def git_ok(_area, *args, **_options):
+        git_reads.append(args[0])
+        answer = {("rev-parse", "--git-path", "index"): os.fsencode(index),
+                  ("rev-parse", "--verify", "-q", "HEAD^{commit}"): b"tip\n",
+                  ("ls-files", "-v", "-z"): b"S entry\0"}
+        return subprocess.CompletedProcess(args, 0, answer.get(args, b""), b"")
+
+    def confined_metadata(path):
+        assert Path(path) in (index, entry)
+        raise OSError(errno.EACCES, "this check belongs to the work domain")
+
+    def mapped(argv, *, stop=None, **_options):
+        verb = argv[0]
+        assert stop == owner._closed and not stop(), "no scratch command starts without a reader or after Stop"
+        seen.append(verb)
+        if verb == stopped_at:
+            entered.set()
+            assert release.wait(10) and stop()
+        lost = unseen if verb == stopped_at or (stopped_at, verb) == ("after-rm", "rm") else ""
+        outcome = subprocess.CompletedProcess(argv, 0, b"file\n" if verb == "sh" else b"", b"")
+        outcome.backend_settled, outcome.cli_settled = lost != "backend", lost != "cli"
+        return outcome
+
+    monkeypatch.setattr(residual, "_git", git_ok)
+    monkeypatch.setattr(work_domain, "work_spelling", lambda path: str(path) if path and (
+        Path(path).is_relative_to(checkout) or Path(path).is_relative_to(scratch)) else "")
+    monkeypatch.setattr(work_domain, "container_path", str)
+    monkeypatch.setattr(work_domain, "staging_path", lambda *parts: str(scratch.joinpath(*parts)))
+    monkeypatch.setattr(work_domain, "lstat", confined_metadata)
+    monkeypatch.setattr(work_domain, "run_in_work", mapped)
+
+    def candidates(root):
+        control = residual.IndexControl(owner._checkpoint, owner._read_work)
+        verdict = residual.plain_copy_verdict({"path": str(checkout), "base_sha": "tip"}, root,
+                                              run=partial(owner._read_git, root), index_control=control)
+        assert verdict == {"remove": True, "keep_branch": False, "reason": "no_unique_work"}
+        if stopped_at == "after-rm":  # the cleanup reported unknown exit before the operation received Stop
+            assert owner.cancel()
+        return []
+
+    monkeypatch.setattr(owner, "_candidates", candidates)
+    try:
+        assert owner.request(tmp_path, tmp_path, actor="mind:index", request_id="mapped-index", dry_run=True)["started"]
+        if stopped_at in ("mkdir", "sh", "cp", "test", "rm"):
+            assert entered.wait(10)
+            operation = owner.projection(tmp_path)["operation"]
+            assert owner.cancel(operation)
+            assert owner.projection(tmp_path)["stop"]["state"] == "requested"
+    finally:
+        release.set()
+        _join(owner)
+    view, receipt = owner.projection(tmp_path), maintenance_jobs.job(tmp_path, storage_free.REQUEST_JOB)
+    order = ["mkdir", "sh", "cp", "test", "rm"]
+    assert seen == (order[:order.index(stopped_at) + 1] if stopped_at in order else order)
+    assert "rev-parse" in git_reads
+    if stopped_at:
+        assert view["state"] == "idle" and view["plan"] is None
+        assert receipt["stop"] == view["stop"] and view["stop"]["state"] == ("exit_unconfirmed" if unseen else "stopped")
+    else:
+        assert view["state"] == "ready" and receipt["state"] == "done" and view.get("stop") is None
+
+
+@pytest.mark.parametrize("phase", ["listing", "running"])
+def test_a_mapped_read_unsettled_before_stop_keeps_the_requests_stop_unconfirmed(tmp_path, monkeypatch, phase):
+    """A mapped Git read of the mind's request ends before any Stop without its container confirming the group ended
+    (``WorkDomainUnsettled``), and a preview reader swallows it as ``_pins_size`` and the copy proofs do. Its executor
+    keeps the record for Panic and shutdown; this operation's later Stop, in the listing or in the run the request
+    starts from it, says ``exit_unconfirmed`` in the tray, the receipt and Main, with what the run removed. A later
+    operation whose own reads settled stops cleanly: the marker was that operation's."""
+    from ouroboros import maintenance_jobs, storage_free, work_domain
+
+    root = tmp_path / "data"
+    probes = _drives(root, [("one", "direct", "completed", OLD), ("two", "direct", "completed", OLD)])
+    monkeypatch.setattr("ouroboros.server_maintenance.DATA_DIR", root)
+    _fake_sizer(monkeypatch)
+
+    def unsettled(argv, *, cwd, stop, **kwargs):
+        done = subprocess.CompletedProcess(argv, 0, b"", b"")
+        done.backend_settled = False  # the container did not confirm: ``work_domain.run`` raises ``WorkDomainUnsettled``
+        return done
+
+    probe = ["git", "rev-list", "--count", "unsettled-probe"]
+    monkeypatch.setattr(work_domain, "_work_location", lambda cmd, *_: str(tmp_path) if list(cmd) == probe else None)
+    monkeypatch.setattr(work_domain, "run_in_work", unsettled)
+    owner, swallowed, operation, named = _owner(probes), [], [], storage_free._name_items
+    real_drives = owner._free_drives
+
+    def named_after_an_unsettled_read(*args):
+        try:
+            owner._read_git(root, probe, cwd=str(tmp_path), timeout=300)
+        except work_domain.WorkDomainUnsettled as exc:
+            swallowed.append(exc)
+        if phase == "listing":
+            operation.append(owner.projection(root)["operation"])
+            assert owner.cancel(operation[0]) is True
+        return named(*args)
+
+    def stopped_on_the_way(data_root, listed, run):
+        real_drives(data_root, listed[:1], run)  # the first folder goes
+        operation.append(owner.projection(root)["operation"])
+        assert owner.cancel(operation[0]) is True
+        raise storage_free._Stopped()
+
+    monkeypatch.setattr(storage_free, "_name_items", named_after_an_unsettled_read)
+    monkeypatch.setattr(owner, "_free_drives", stopped_on_the_way)
+    said = []
+    assert owner.request(root, tmp_path, actor="mind:task-1", request_id="r-u", notify=said.append)["started"]
+    for _ in range(2):  # the request's listing, then the run it starts from that listing
+        _join(owner)
+    view = owner.projection(root)
+    assert len(swallowed) == 1 and view["stop"] == {"operation": operation[0], "phase": phase, "state": "exit_unconfirmed"}
+    receipt = maintenance_jobs.job(root, storage_free.REQUEST_JOB)
+    assert (receipt["request_id"], receipt["stop"]) == ("r-u", view["stop"])
+    if phase == "listing":
+        assert (receipt["refusal"], view["run"]) == ("stopped", None)
+        assert all((root / "task_drives" / name).is_dir() for name in ("one", "two"))
+        assert said == ["Free space (mind:task-1): removal did not start; a cleanup command may still be running after Stop."]
+    else:
+        assert (receipt["outcome"]["stopped"], view["run"]["stopped"], view["run"]["not_started"]) == (True, True, 1)
+        assert view["run"]["removed"] + view["run"]["deleting"] == 1
+        sentence, = said
+        assert "Stop came before all selected items were processed; a cleanup command may still be running after Stop" in sentence
+        assert "run stopped" not in sentence and ("removed 1 (" in sentence or "moved 1 aside (" in sentence), sentence
+
+    def stop_at_names(*args):  # a later operation: no read of its own is unsettled
+        assert owner.cancel(owner.projection(root)["operation"]) is True
+        return named(*args)
+
+    monkeypatch.setattr(storage_free, "_name_items", stop_at_names)
+    assert owner.preview(root, tmp_path)
+    _join(owner)
+    later = owner.projection(root)["stop"]
+    assert later["operation"] != operation[0] and (later["phase"], later["state"]) == ("listing", "stopped")
+
+
+def test_a_local_listing_git_read_past_its_deadline_is_ended_once_and_read_once(tmp_path, monkeypatch, git_custody_double):
+    """The listing's local Git read reaches its deadline and the system refuses its kill: ``communicate_or_stop`` has
+    already ended it once and read it for 5 s, so the read neither kills it again nor waits another 5 s. Not seen to
+    exit, it stays in the exit census, and the timeout is the caller's to judge."""
+    from ouroboros import work_domain
+
+    class Stubborn:
+        git_double = True
+        args, returncode = ["git", "status"], None
+
+        def __init__(self):
+            self.kills, self.waits = 0, []
+
+        def poll(self):
+            return None
+
+        def kill(self):
+            self.kills += 1
+            raise PermissionError(1, "Operation not permitted")
+
+        def communicate(self, timeout=None):
+            self.waits.append(timeout)
+            if timeout is not None and timeout < 1:
+                time.sleep(timeout)  # one slice of the bounded wait; the 5 s read after the end answers at once here
+            raise subprocess.TimeoutExpired("git", timeout)
+
+    read = Stubborn()
+    monkeypatch.setattr(work_domain, "_work_location", lambda *_: None)
+    monkeypatch.setattr(subprocess, "Popen", lambda *_a, **_k: read)
+    owner = _owner({})
+    with pytest.raises(subprocess.TimeoutExpired):
+        owner._read_git(tmp_path, ["git", "status"], cwd=str(tmp_path), timeout=0.3, capture_output=True)
+    assert read.kills == 1 and 4 < read.waits[-1] <= 5 and all(wait < 1 for wait in read.waits[:-1]), read.waits
+    assert owner._process is None and owner.live_children() == [read]
 
 
 @pytest.mark.parametrize("closing", ["stop", "generation"])
@@ -912,21 +2131,21 @@ def test_a_run_still_being_admitted_is_in_the_census_and_never_starts_once_close
     """Restart reads ``live_children`` after Stop to decide whether the generation is quiet. A Free press still
     checking its selection under the lock (a large plan) is named there by its thread; Stop or a closed generation
     landing meanwhile leaves the run unstarted and the folder in place, while the same press otherwise frees it."""
-    from ouroboros import server_process, storage_free
+    from ouroboros import server_process
 
     root = tmp_path / "data"
     probes = _drives(root, [("done", "direct", "completed", OLD)])
     _fake_sizer(monkeypatch)
-    real_ids = storage_free.ordinary_ids
+    exact = FreeSpace._exact
     inside, release, admitting = threading.Event(), threading.Event(), []
 
-    def checking(plan):  # the selection check of a large plan, under the admission lock
+    def checking(plan, items):  # the real selection check under the admission lock
         admitting.append(threading.current_thread())
         inside.set()
         assert release.wait(30)
-        return real_ids(plan)
+        return exact(plan, items)
 
-    monkeypatch.setattr(storage_free, "ordinary_ids", checking)
+    monkeypatch.setattr(FreeSpace, "_exact", staticmethod(checking))
 
     def press(close: bool):
         owner = _owner(probes)
@@ -986,6 +2205,41 @@ def test_working_copies_of_finished_work_are_freed_and_a_running_ones_stays(tmp_
     assert not paths["finished"].exists() and paths["busy"].is_dir()
     assert view["run"]["removed"] == 1 and view["run"]["kept"] == []
     assert {row["task_id"] for row in sw.list_worktrees(data_dir=root)} == {"busy"}
+
+
+def test_a_helpers_copy_its_parent_decided_is_eligible_now_in_free_as_in_the_pass(tmp_path, monkeypatch):
+    """Free names when the background may take a copy by the pass's own term: now for a finished helper whose running
+    parent decided its exact result, the retention days for its undecided sibling. The pass then takes exactly the
+    first, and the owner's Free still takes a finished copy whatever its term."""
+    from tests._store_shared import seed_result
+    from tests.test_child_scratch_custody import LEAD, _decide
+
+    root = tmp_path / "data"
+    repo, wtroot = tmp_path / "repo", tmp_path / "wtroot"
+    _init_repo(repo)
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(root))
+    monkeypatch.setenv("OUROBOROS_SUBAGENT_WORKTREE_ROOT", str(wtroot))
+    root.mkdir()
+    seed_result(root, LEAD, document(LEAD, "running"))
+    paths, created = {}, {}
+    for task_id in ("decided", "undecided"):
+        handle = sw.provision_worktree(repo_dir=repo, task_id=task_id, worktree_root=wtroot, data_dir=root)
+        paths[task_id], created[task_id] = Path(handle.path), handle.created_at
+        seed_result(root, task_id, {**document(task_id, "completed"), "parent_task_id": LEAD, "root_task_id": LEAD,
+                                    "delegation_role": "subagent", "result": task_id})
+    _decide(root, "integrated", child="decided")
+    _fake_sizer(monkeypatch)
+    probes = {LEAD: True}
+    owner = _owner(probes)
+    pool = owner.items(root, _preview(owner, root, tmp_path)["plan"], "pool", 0, 100, None)["items"]
+    eligible = {item["id"].split(":", 1)[1].rsplit("-", 1)[0]: item["eligible_after"] for item in pool}
+    assert eligible == {name: datetime.fromtimestamp(created[name] + days * 86400, tz=timezone.utc).isoformat()
+                        for name, days in (("decided", 0), ("undecided", 7))}
+
+    assert sw.prune_orphans(data_dir=root, retention_days=7, live=lambda task_id: probes.get(task_id, False))["removed"] == 1
+    assert not paths["decided"].exists() and paths["undecided"].is_dir()
+    view = _run(owner, root, tmp_path, groups=("working_copies",))
+    assert view["state"] == "done" and not paths["undecided"].exists() and sw.list_worktrees(data_dir=root) == []
 
 
 def test_a_delegated_snapshot_is_offered_only_by_the_retirers_own_proof(tmp_path, monkeypatch):
@@ -1091,6 +2345,14 @@ def _seat(root: Path, task_id: str, operation: str, *, area: bool = False, marke
     return home
 
 
+def _legacy_review_checkouts(subject: Path, entries, *, leaf="repo"):
+    """Before checkout.json each review copy was still a registered, detached Git worktree."""
+    _init_repo(subject)
+    for entry in entries:
+        entry.mkdir(parents=True)
+        world_git(subject, "worktree", "add", "--detach", str(entry / leaf), "HEAD")
+
+
 def _leftovers(root: Path, wtroot: Path):
     """One of each leftover the new groups offer, beside the twin each must keep."""
     from tests._store_shared import seed_result
@@ -1101,9 +2363,7 @@ def _leftovers(root: Path, wtroot: Path):
              "live": _seat(root, "seat-live", "op-1"), "unreadable": _seat(root, "seat-done", "op-3", marker=False)}
     base = root / "state" / "review_checkouts"
     checkouts = {"orphan": base / "orphan", "owned": base / "owned"}
-    for entry in checkouts.values():
-        (entry / "repo").mkdir(parents=True)
-        (entry / "repo" / "f.txt").write_text("x", encoding="utf-8")
+    _legacy_review_checkouts(root.parent / "review-subject", checkouts.values())
     (checkouts["owned"] / "checkout.json").write_text(json.dumps({"schema_version": 1, "task_id": "checkout-live"}),
                                                       encoding="utf-8")
     folders = {"lost": wtroot / "dlg_lost-task_0123456789abcdef", "lost_live": wtroot / "dlg_seat-live_0123456789abcdef",
@@ -1146,10 +2406,23 @@ def test_leftover_groups_offer_only_proven_leftovers_and_the_run_frees_exactly_t
         "service_folders": ([f"env:{sw._record_name(folders['env'])}", f"test_run:{sw._record_name(folders['run_done'])}"], 1, 0),
     }
     requested = []
-    monkeypatch.setattr(maintenance.child, "request", lambda: requested.append(True))
+    monkeypatch.setattr(maintenance.child, "request", lambda **asked: requested.append(asked))
+
+    # A real Dashboard offer in an owner-only group still cannot enter the tool's exact pool.
+    refused = []
+    reply = owner.request(
+        root, repo, actor="mind:checkout-test", request_id="54300000000000000000000000000000",
+        exact={"action": "remove", "plan_id": view["plan"], "items": ["checkout:orphan"]},
+        notify=lambda _: pytest.fail("a refusal must not notify Main"),
+        refusal_writer=lambda _root, row: refused.append(row),
+    )
+    assert reply == {"started": False, "reason": "not_offered"}
+    assert [row["refusal"] for row in refused] == ["not_offered"]
+    assert checkouts["orphan"].is_dir() and not requested
 
     view = _run(owner, root, tmp_path, groups=LEFTOVER_GROUPS)
-    assert view["state"] == "done" and view["run"]["kept"] == [] and requested == [True]
+    assert view["state"] == "done" and view["run"]["kept"] == []
+    assert requested and all(asked == {"lane": "trash"} for asked in requested), "the seat home's move asks the trash lane"
     assert (view["run"]["removed"], view["run"]["deleting"]) == (4, 1), "the seat home waits in the custody trash"
     assert not seats["done"].exists() and all(seats[name].is_dir() for name in ("copy", "live", "unreadable"))
     [trashed] = list((root / "state" / "custody_trash").iterdir())
@@ -1268,9 +2541,8 @@ def test_the_checkout_run_reads_the_review_state_once_and_unknown_custody_keeps_
     root = tmp_path / "data"
     base = root / "state" / "review_checkouts"
     entries = [base / name for name in ("first", "second", "third")]
-    for entry in entries:
-        (entry / "repo").mkdir(parents=True)
-        (entry / "repo" / "f.txt").write_text("x", encoding="utf-8")
+    subject = tmp_path / "review-subject"
+    _legacy_review_checkouts(subject, entries)
     _fake_sizer(monkeypatch)
     owner = _owner({}, offered=("review_checkouts",))
     assert _group(_preview(owner, root, tmp_path), "review_checkouts")["count"] == 3
@@ -1291,14 +2563,205 @@ def test_the_checkout_run_reads_the_review_state_once_and_unknown_custody_keeps_
         assert view["run"]["kept"] == [{"reason": "unreadable_record", "count": 3,
                                        "causes": [{"cause": "review_state_unreadable", "count": 3}]}]
         assert all(entry.is_dir() for entry in entries) and view["run"]["failed"] == 0
+    listed = world_git(subject, "worktree", "list", "--porcelain").splitlines()
+    assert listed.count(b"detached") == (0 if state == "readable" else len(entries))
 
 
-def test_result_pins_of_a_finished_writer_without_a_disposition_are_offered_and_dropped(tmp_path, monkeypatch):
+@pytest.mark.parametrize("leaf, source_kind", [("repo", "workspace"), ("repo.noindex", "git_tree"),
+                                               ("repo.noindex", "directory")])
+def test_free_preview_requires_review_checkout_ownership(tmp_path, monkeypatch, leaf, source_kind):
+    from ouroboros import worktree_removal
+    from ouroboros.tools import review_checkout
+
+    root, subject = tmp_path / "data", tmp_path / "review-subject"
+    base = root / "state" / "review_checkouts"
+    ready, stale, broken, lent, locked = (base / name for name in ("ready", "stale", "broken", "lent", "locked"))
+    _legacy_review_checkouts(subject, (ready, stale, broken, lent, locked), leaf=leaf)
+    world_git(subject, "worktree", "lock", "--reason", "retained by Git", str(locked / leaf))
+    if leaf == "repo":  # the existing initializing exception for a finished markerless legacy copy
+        world_git(subject, "worktree", "lock", "--reason", "initializing", str(ready / leaf))
+    worktree_removal.worktree_admin_path(stale / leaf).rename(tmp_path / "detached-admin")
+    (worktree_removal.worktree_admin_path(broken / leaf) / "gitdir").unlink()
+
+    record = _seat(root, "seat-live", "op-live", area=True) / "checking.json"
+    marker = json.loads(record.read_text(encoding="utf-8"))
+    marker["source"] = {"kind": source_kind, "root": str(lent / leaf)}
+    record.write_text(json.dumps(marker), encoding="utf-8")
+
+    plain = base / "plain" / leaf / "private.txt"
+    plain.parent.mkdir(parents=True)
+    plain.write_bytes(b"ordinary file")
+    top = base / "ordinary-token" / "private.txt"
+    top.parent.mkdir()
+    top.write_bytes(b"ordinary token content")
+    empty = base / "empty"
+    empty.mkdir()
+    owner = _owner({"seat-live": True}, offered=("review_checkouts",))
+    spawned = _fake_sizer(monkeypatch)
+
+    def no_git_or_walk(*_args, **_kwargs):
+        pytest.fail("the preview reads only addressed review-checkout metadata")
+
+    with monkeypatch.context() as reads:
+        reads.setattr(worktree_removal, "_registry_entries", no_git_or_walk)
+        reads.setattr(review_checkout, "_git_run", no_git_or_walk)
+        reads.setattr(review_checkout, "_git_bytes", no_git_or_walk)
+        view = _preview(owner, root, tmp_path)
+
+    assert view["state"] == "ready"
+    group = _group(view, "review_checkouts")
+    assert group["count"] == 2
+    assert {item["id"] for item in group["items"]} == {"checkout:ready", "checkout:empty"}
+    [sizer] = spawned
+    measured = [Path(json.loads(line)).resolve() for line in sizer._paths.decode("ascii").splitlines()]
+    assert sorted(measured) == sorted([ready.resolve(), empty.resolve()])
+    sizes = {item["id"]: item["bytes"] for item in group["items"]}
+    assert sizes["checkout:ready"] > 0 and sizes["checkout:empty"] == 0
+    assert (group["bytes"], group["bytes_complete"]) == (sizes["checkout:ready"], True)
+    # Excluded from ordinary removal includes copies available through their saved group.
+    rows = owner.items(root, view["plan"], "excluded", 0, 20, None)["items"]
+    saved = ("saved_group", "advanced_group", None)
+    unproven = ("none", "checkout_ownership_unproven", "checkout_ownership_unproven")
+    assert len(rows) == 8
+    assert {item["id"]: (item["availability"], item["reason"], item.get("cause")) for item in rows} == {
+        "checkout:ready": saved, "checkout:empty": saved, "checkout:lent": ("none", "in_use", "seat_checking"),
+        "checkout:locked": ("none", "checkout_git_locked", "checkout_git_locked"),
+        "checkout:stale": unproven, "checkout:broken": unproven,
+        "checkout:plain": unproven, "checkout:ordinary-token": unproven,
+    }
+    run = _run(owner, root, tmp_path, groups=("review_checkouts",))["run"]
+    assert (run["removed"], run["failed"], run["kept"]) == (2, 0, [])
+    assert not ready.exists() and not empty.exists()
+    assert all((entry / leaf / ".git").is_file() for entry in (stale, broken, lent, locked))
+    assert plain.read_bytes() == b"ordinary file" and top.read_bytes() == b"ordinary token content"
+
+
+@pytest.mark.parametrize("fault", ["missing_root", "unreadable"])
+@pytest.mark.parametrize("when, area_leaf", [("preview", "area.noindex"), ("run", "area")])
+def test_free_holds_a_review_checkout_when_an_occupied_seat_loses_its_source(tmp_path, monkeypatch, fault, when, area_leaf):
+    root, subject = tmp_path / "data", tmp_path / "review-subject"
+    entry = root / "state" / "review_checkouts" / "orphan"
+    _legacy_review_checkouts(subject, [entry])
+    home = _seat(root, "seat-live", "op-live", marker=False)
+    record = home / "checking.json"
+    owner = _owner({"seat-live": True}, offered=("review_checkouts",))
+    # The same home is unreadable but has no checking area yet; it does not block a normal legacy offer.
+    first = _preview(owner, root, tmp_path, measure=False)
+    assert _group(first, "review_checkouts")["count"] == 1
+    (home / area_leaf).mkdir()
+    source = {"kind": "workspace", **({"root": str(entry / "repo")} if fault == "unreadable" else {})}
+    record.write_text(json.dumps({"schema": 1, "task_id": "seat-live", "source": source}), encoding="utf-8")
+    if fault == "unreadable":
+        read_text = Path.read_text
+
+        def fail_read(path, *args, **kwargs):
+            if path == record:
+                raise OSError("seat custody read failed")
+            return read_text(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", fail_read)
+    if when == "preview":
+        view = _preview(_owner({"seat-live": True}, offered=("review_checkouts",)), root, tmp_path, measure=False)
+        group = _group(view, "review_checkouts")
+        assert (group["count"], group["unreadable"], group["items"]) == (0, 1, [])
+    else:
+        run = _run(owner, root, tmp_path, groups=("review_checkouts",))["run"]
+        assert (run["removed"], run["failed"]) == (0, 0)
+        assert run["kept"] == [{"reason": "unreadable_record", "count": 1,
+                                "causes": [{"cause": "review_state_unreadable", "count": 1}]}]
+    assert (entry / "repo" / ".git").is_file() and (home / area_leaf).is_dir()
+    assert b"detached" in world_git(subject, "worktree", "list", "--porcelain").splitlines()
+
+
+@pytest.mark.parametrize("change", ["unlinked_files", "git_lock"])
+def test_free_rechecks_a_previewed_review_checkout(tmp_path, change):
+    root = tmp_path / "data"
+    subject = tmp_path / "review-subject"
+    entry = root / "state" / "review_checkouts" / "orphan"
+    _legacy_review_checkouts(subject, [entry])
+    owner = _owner({}, offered=("review_checkouts",))
+    assert _group(_preview(owner, root, tmp_path, measure=False), "review_checkouts")["count"] == 1
+    checkout = entry / "repo"
+    if change == "git_lock":
+        world_git(subject, "worktree", "lock", str(checkout))
+        reason, kept_file = "checkout_git_locked", checkout / ".git"
+    else:
+        checkout.rename(tmp_path / "displaced")
+        checkout.mkdir()
+        reason, kept_file = "checkout_ownership_unproven", checkout / "f.txt"
+        kept_file.write_bytes(b"unrelated")
+    before = kept_file.read_bytes()
+    run = _run(owner, root, tmp_path, groups=("review_checkouts",))["run"]
+    assert (run["removed"], run["failed"]) == (0, 0)
+    assert run["kept"] == [{"reason": reason, "count": 1}]
+    assert kept_file.read_bytes() == before
+
+
+def test_lost_checkout_unregister_uses_the_free_owner_after_files_are_gone(tmp_path, monkeypatch):
+    from ouroboros.tools.shell_process import CommandStopped
+
+    root, copies = tmp_path / "data", tmp_path / "copies"
+    area = copies / "dlg_lost_0123456789abcdef"
+    common = tmp_path / "fixture.git"
+    admin = common / "worktrees" / "lost"
+    admin.mkdir(parents=True)
+    area.mkdir(parents=True)
+    (area / ".git").write_text(f"gitdir: {admin}\n", encoding="utf-8")
+    (admin / "commondir").write_text("../..\n", encoding="utf-8")
+    monkeypatch.setenv("OUROBOROS_SUBAGENT_WORKTREE_ROOT", str(copies))
+    owner = _owner({}, offered=("lost_copies",))
+    view = _preview(owner, root, tmp_path, measure=False)
+    assert _group(view, "lost_copies")["count"] == 1
+
+    def read(data, cmd, **kwargs):
+        assert not area.exists() and data == root and Path(kwargs["cwd"]) == common
+        assert cmd[-5:] == ["worktree", "remove", "--force", "--force", str(area)]
+        assert "core.hooksPath=" in cmd and "GIT_DIR" not in kwargs["env"]
+        with owner._watch_command():
+            assert owner.cancel(owner.projection(root)["operation"])
+            raise CommandStopped(cmd, "", "", exit_observed=False)
+
+    monkeypatch.setattr(owner, "_read_git", read)
+    monkeypatch.setattr(subprocess, "Popen", lambda *_a, **_kw: pytest.fail("no real Git process in this test"))
+    view = _run(owner, root, tmp_path, groups=("lost_copies",))
+    assert view["stop"]["state"] == "exit_unconfirmed"
+    assert not area.exists() and view["run"]["removed"] == 1 and view["run"]["not_started"] == 0
+
+
+def test_review_checkout_batch_preserves_results_before_and_at_stop(tmp_path, monkeypatch):
+    from ouroboros.storage_free import _Stopped
+    from ouroboros.tools import review_checkout
+
+    root = tmp_path / "data"
+    base = root / "state" / "review_checkouts"
+    entries = [base / name for name in ("a", "b", "c")]
+    for entry in entries:
+        entry.mkdir(parents=True)
+    owner, calls = _owner({}, offered=("review_checkouts",)), []
+    _preview(owner, root, tmp_path, measure=False)
+    owner._plan["groups"][0]["candidates"].sort(key=lambda item: item.path)
+
+    def remove(entry):
+        calls.append(entry)
+        entry.rmdir()  # only the empty synthetic checkout
+        if entry == entries[1]:
+            assert owner.cancel(owner.projection(root)["operation"])
+            raise _Stopped()
+
+    monkeypatch.setattr(review_checkout, "_rmdir", remove)
+    result = _run(owner, root, tmp_path, groups=("review_checkouts",))
+    assert calls == entries[:2] and entries[2].is_dir()
+    assert result["state"] == "stopped" and result["run"]["removed"] == 2 and result["run"]["not_started"] == 1
+
+
+@pytest.mark.parametrize("fault", ["none", "refused", "interrupted", "settled_after_stop", "changed_at_commit"])
+def test_result_pins_of_a_finished_writer_without_a_disposition_are_offered_and_dropped(tmp_path, monkeypatch, fault):
     """A writer whose task is over keeps only its two pins once its checkout was released: they are
     offered with the size of what only they reach, and the run drops both while the record and the
     saved patch stay (a later apply is a plain apply, a continuation starts fresh)."""
-    from ouroboros import delegate_custody as custody
+    from ouroboros import delegate_custody as custody, work_domain
     from ouroboros.delegate_continuation import _adopted_snapshot
+    from ouroboros.tools.shell_process import CommandStopped
     from tests._store_shared import seed_result
 
     root = tmp_path / "data"
@@ -1324,7 +2787,43 @@ def test_result_pins_of_a_finished_writer_without_a_disposition_are_offered_and_
     assert [item["id"] for item in pins["items"]] == ["pins:snap-w"] and pins["items"][0]["bytes"] > 0
     assert _group(view, "working_copies")["count"] == 0, "a released checkout is no working copy"
 
-    view = _run(owner, root, tmp_path, groups=("result_pins",))
+    before = sw.find_execution_snapshot("snap-w", root)
+    real = work_domain.run
+
+    def run(cmd, **kwargs):
+        if "update-ref" not in cmd or "--stdin" not in cmd or kwargs.get("local_run") is not None:
+            return real(cmd, **kwargs)
+        if fault == "refused":
+            return subprocess.CompletedProcess(cmd, 1, b"", b"locked ref")
+        if fault == "interrupted":
+            # Model a process that may have completed some work but has no positive exit receipt.
+            real(["git", "update-ref", "-d", before["baseline_ref"], before["baseline_sha"]], cwd=str(repo), check=True)
+            with owner._watch_command():
+                assert owner.cancel(owner.projection(root)["operation"])
+                raise CommandStopped(cmd, "", "", exit_observed=False)
+        if fault == "changed_at_commit":
+            real(["git", "update-ref", before["result_ref"], before["baseline_sha"], before["result_sha"]], cwd=str(repo), check=True)
+        done = real(cmd, **kwargs)
+        if fault == "settled_after_stop":
+            assert owner.cancel(owner.projection(root)["operation"])
+        return done
+
+    with monkeypatch.context() as faults:
+        faults.setattr(work_domain, "run", run)
+        view = _run(owner, root, tmp_path, groups=("result_pins",))
+    if fault in ("refused", "interrupted", "changed_at_commit"):
+        assert view["run"]["removed"] == 0 and view["run"]["failed"] == 1 and view["run"]["not_started"] == 0
+        assert sw.find_execution_snapshot("snap-w", root) == before
+        assert subprocess.run(["git", "show-ref", "--verify", "--quiet", before["result_ref"]], cwd=repo).returncode == 0
+        if fault == "interrupted":
+            assert view["state"] == "stopped" and view["stop"]["state"] == "exit_unconfirmed"
+        if fault == "changed_at_commit":
+            retry = subprocess.run(["git", "update-ref", before["result_ref"], before["result_sha"], before["baseline_sha"]], cwd=repo)
+            assert retry.returncode == 0
+        assert _group(_preview(owner, root, tmp_path, measure=False), "result_pins")["count"] == 1
+        view = _run(owner, root, tmp_path, groups=("result_pins",))
+    if fault == "settled_after_stop":
+        assert view["stop"]["state"] == "stopped" and view["run"]["not_started"] == 0
     assert view["state"] == "done" and (view["run"]["removed"], view["run"]["kept"]) == (1, [])
     refs = subprocess.run(["git", "for-each-ref", "refs/ouroboros/"], cwd=str(repo), capture_output=True, text=True)
     assert refs.stdout == ""
@@ -1371,3 +2870,583 @@ def test_free_routes_preview_run_and_cancel(tmp_path, monkeypatch):
         assert done["state"] == "done" and done["run"]["selected"] == 1
         cancelled = client.post("/api/storage/free/cancel")
         assert cancelled.status_code == 202 and cancelled.json()["free"]["state"] == "done"
+        asked = []
+        monkeypatch.setattr(owner, "cancel", lambda operation=None: asked.append(operation) or False)
+        client.post("/api/storage/free/cancel", json={"operation": "op-1"})
+        client.post("/api/storage/free/cancel", json={"operation": None})
+        client.post("/api/storage/free/cancel", content=b'{"operation":')
+        client.post("/api/storage/free/cancel", json={})
+        client.post("/api/storage/free/cancel")
+        assert asked == ["op-1", None, None], "only legacy {} or an empty body stops whatever runs"
+
+
+# ------------------------------------------------------------- admission, Stop and the record (review of the deferred count)
+
+
+def _refuse_threads(monkeypatch, *states):
+    """The system refuses the worker thread of each STATE, as ``Thread.start`` does under resource pressure."""
+    start, names = threading.Thread.start, {f"storage-free-{state}" for state in states}
+
+    def refused(thread):
+        if thread.name in names:
+            raise RuntimeError("can't start new thread")
+        return start(thread)
+
+    monkeypatch.setattr(threading.Thread, "start", refused)
+    return start
+
+
+def _published(owner, spawned):
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline and not (spawned and owner._process is spawned[-1]):
+        time.sleep(0.01)
+    assert spawned and owner._process is spawned[-1]
+
+
+@pytest.mark.parametrize("state", ["listing", "measuring", "running"])
+def test_a_worker_the_system_refuses_claims_no_work_and_says_why(tmp_path, monkeypatch, state):
+    """No thread under resource pressure: nothing claims to list, count or run (no endless spinner, no Stop with
+    nothing behind it), the answer says ``start_failed``, nothing is touched, and the next press works."""
+    from ouroboros import storage_free
+
+    root = tmp_path / "data"
+    probes = _drives(root, [("gone", "direct", "completed", OLD)])
+    _fake_sizer(monkeypatch)
+    owner = _owner(probes)
+    before = None if state == "listing" else _preview(owner, root, tmp_path, measure=state == "running")
+    start = _refuse_threads(monkeypatch, state)
+    if state == "listing":
+        assert owner.preview(root, tmp_path) is False
+    elif state == "measuring":
+        assert owner.measure(root, tmp_path, before["plan"]) == {"started": False, "reason": "start_failed"}
+    else:
+        assert owner.start(root, tmp_path, before["plan"], ["work_folders"]) == {"started": False, "reason": "start_failed"}
+    view = owner.projection(root)
+    assert view["operation"] is None and owner.cancel() is False and owner.live_children() == []
+    if state == "listing":
+        assert (view["state"], view["plan"], view["error"]) == ("failed", None, storage_free.NOT_STARTED)
+    else:  # the list stands, every choice on it still valid
+        assert (view["state"], view["plan"], view["version"], view["run"]) == ("ready", before["plan"], before["version"], None)
+        assert view["error"] == (storage_free.NOT_STARTED if state == "measuring" else None)
+    assert (root / "task_drives" / "gone").is_dir()
+    monkeypatch.setattr(threading.Thread, "start", start)
+    _preview(owner, root, tmp_path)
+    assert _run(owner, root, tmp_path)["state"] == "done" and not (root / "task_drives" / "gone").exists()
+
+
+@pytest.mark.parametrize("state", ["listing", "running"])
+def test_a_requests_worker_the_system_refuses_fails_its_receipt(tmp_path, monkeypatch, state):
+    """The mind's request: a listing the system cannot start is refused at once (its receipt says ``start_failed``
+    and Main is not told, as for ``busy``); a run it cannot start after the request's own listing fails the receipt,
+    Main hears it, and the list stays for the owner. Nothing claims work either way."""
+    from ouroboros import maintenance_jobs, storage_free
+
+    root = tmp_path / "data"
+    probes = _drives(root, [("gone", "direct", "completed", OLD)])
+    _fake_sizer(monkeypatch)
+    owner = _owner(probes)
+    _refuse_threads(monkeypatch, state)
+    said = []
+    answer = owner.request(root, tmp_path, actor="mind:task-1", request_id="r-1", notify=said.append)
+    assert answer == ({"started": False, "reason": "start_failed"} if state == "listing" else {"started": True, "reason": ""})
+    _join(owner)
+    receipt = maintenance_jobs.job(root, storage_free.REQUEST_JOB)
+    assert (receipt["request_id"], receipt["state"], receipt["refusal"]) == ("r-1", "failed", "start_failed")
+    assert ("finished_at" in receipt) is (state == "running")
+    assert said == ([] if state == "listing" else ["Free space (mind:task-1): not run, start failed."])
+    view = owner.projection(root)
+    assert (view["state"], view["operation"]) == ("failed" if state == "listing" else "ready", None)
+    assert owner.cancel() is False and (root / "task_drives" / "gone").is_dir()
+
+
+def test_a_stop_names_its_operation_and_a_late_one_never_reaches_the_next(tmp_path, monkeypatch):
+    """``free.operation`` names what lists, counts or runs now, and a Stop that names it stops only that one: a Stop
+    sent for a count that has ended lands on the next count as nothing, which goes on and publishes."""
+    root = tmp_path / "data"
+    probes = _drives(root, [("one", "direct", "completed", OLD)])
+    owner = _owner(probes)
+    _fake_sizer(monkeypatch)
+    ready = _preview(owner, root, tmp_path, measure=False)
+    assert (ready["operation"], ready["version"]) == (None, f"{ready['plan']}.0")
+    first_hold = threading.Event()
+    first = _fake_sizer(monkeypatch, hold=first_hold)
+    try:
+        assert owner.measure(root, tmp_path, ready["plan"])["started"] is True
+        _published(owner, first)
+        counting = owner.projection(root)
+        operation = counting["operation"]
+        assert counting["state"] == "measuring" and isinstance(operation, str) and operation
+        assert owner.cancel(operation + "-other") is False and owner.cancel(7) is False and not first[0].killed
+        assert owner.cancel(operation) is True and first[0].killed
+    finally:
+        first_hold.set()
+    _join(owner)
+    assert owner.projection(root)["revision"] == 0
+    second_hold = threading.Event()
+    second = _fake_sizer(monkeypatch, hold=second_hold)
+    try:
+        assert owner.measure(root, tmp_path, ready["plan"])["started"] is True
+        _published(owner, second)
+        assert owner.projection(root)["operation"] not in (None, operation)
+        assert owner.cancel(operation) is False and not second[0].killed, "a late Stop for the count that ended"
+    finally:
+        second_hold.set()
+    _join(owner)
+    view = owner.projection(root)
+    assert (view["state"], view["revision"], view["operation"], view["version"]) == ("ready", 1, None, f"{ready['plan']}.1")
+    assert owner.cancel(operation) is False
+
+
+def test_a_stop_whose_kill_is_refused_still_settles_as_a_stop(tmp_path, monkeypatch):
+    """Stop lands as the sizing child starts and the system refuses to kill it (``PermissionError``): the count ends
+    as a Stop when the child does, never as a failed count, and the next Count on the same list runs."""
+    import ouroboros.startup_historical_audit as audit
+
+    root = tmp_path / "data"
+    probes = _drives(root, [("done", "direct", "completed", OLD)])
+    _fake_sizer(monkeypatch)
+    owner = _owner(probes)
+    fake = audit.spawn_maintenance_job
+
+    def spawn_then_stop(*args, **kwargs):
+        child = fake(*args, **kwargs)
+
+        def refused():
+            raise PermissionError(1, "Operation not permitted")
+
+        child.kill = refused
+        assert owner.cancel() is True  # already published: set the flag even when the kill is refused
+        return child
+
+    monkeypatch.setattr(audit, "spawn_maintenance_job", spawn_then_stop)
+    ready = _preview(owner, root, tmp_path, measure=False)
+    assert owner.measure(root, tmp_path, ready["plan"])["started"] is True
+    _join(owner)
+    view = owner.projection(root)
+    assert (view["state"], view["plan"], view["revision"], view["error"]) == ("ready", ready["plan"], 0, None)
+    monkeypatch.setattr(audit, "spawn_maintenance_job", fake)
+    assert owner.measure(root, tmp_path, ready["plan"])["started"] is True
+    _join(owner)
+    assert owner.projection(root)["revision"] == 1
+
+
+@pytest.mark.parametrize("first_failed", [False, True], ids=["clean", "earlier-failure"])
+def test_a_stop_accepted_after_the_runs_last_item_leaves_it_done_and_still_ends(tmp_path, monkeypatch, first_failed):
+    """Stop lands once every chosen folder is settled and before the run ends: what was freed stays freed and the run
+    is done, never stopped, yet the Stop it accepted ends too (``stopped``, phase ``running``): the page that pressed
+    it reads an end, never a Stop left requested."""
+    from ouroboros.storage_free_receipts import read_receipt
+
+    root = tmp_path / "data"
+    names = ["a-broken", "one"] if first_failed else ["one"]
+    probes = _drives(root, [(name, "direct", "completed", OLD) for name in names])
+    owner = _owner(probes)
+    real, seen, said = owner._free_manual, [], []
+    settle = task_custody.settle_child_drive
+
+    def fail_the_first(data, task_id, drive, **options):
+        if task_id == "a-broken":
+            raise OSError("synthetic folder in use during removal")
+        return settle(data, task_id, drive, **options)
+
+    def stop_after_the_last(*args):
+        seen.append(owner.projection(root)["operation"])
+        assert owner.cancel(seen[0]) is True  # the run is still the one working
+        return real(*args)
+
+    monkeypatch.setattr(owner, "_free_manual", stop_after_the_last)
+    monkeypatch.setattr(task_custody, "settle_child_drive", fail_the_first)
+    assert owner.request(root, tmp_path, actor="mind:test", request_id="late-stop", notify=said.append)["started"]
+    _join(owner)  # listing may hand off to a second thread
+    _join(owner)
+    view = owner.projection(root)
+    assert (view["state"], view["run"]["stopped"], view["run"]["not_started"], view["error"]) == ("done", False, 0, None)
+    assert view["stop"] == {"operation": seen[0], "phase": "running", "state": "stopped"}
+    receipt = read_receipt(root, "late-stop")
+    assert receipt["state"] == "done" and receipt["stop"] == view["stop"]
+    assert (receipt["outcome"]["failed"], receipt["outcome"]["not_started"], receipt["outcome"]["done"]) == (
+        int(first_failed), 0, len(names))
+    sentence, = said
+    assert "before all selected" not in sentence and ("1 failed" in sentence) is first_failed
+    assert not (root / "task_drives" / "one").exists() and owner.cancel(seen[0]) is False
+    assert (root / "task_drives" / "a-broken").is_dir() is first_failed
+
+
+@pytest.mark.parametrize("unseen", ["reported", "in_census"])
+def test_a_stopped_run_whose_own_child_was_not_seen_to_exit_never_says_stopped(tmp_path, monkeypatch, unseen):
+    """A run's Stop ends ``exit_unconfirmed`` when the retirer's read reports its child unseen, and also when only the
+    census still holds a child of this run that was not seen to exit; what was freed before the Stop stays freed."""
+    from ouroboros import storage_free
+
+    root = tmp_path / "data"
+    probes = _drives(root, [("one", "direct", "completed", OLD), ("two", "direct", "completed", OLD)])
+    _fake_sizer(monkeypatch)
+    owner = _owner(probes)
+    _preview(owner, root, tmp_path)
+    real, seen = owner._free_drives, []
+
+    class Unseen:  # a Git read of this run whose kill the system refused: its exit is never seen
+        def poll(self):
+            return None
+
+        def kill(self):
+            raise PermissionError(1, "Operation not permitted")
+
+    def stopped_on_the_way(data_root, listed, run):
+        real(data_root, listed[:1], run)  # the first folder goes
+        seen.append(owner.projection(root)["operation"])
+        assert owner.cancel(seen[0]) is True
+        if unseen == "reported":
+            raise storage_free._Stopped(unconfirmed=True)
+        owner._publish(Unseen())
+        owner._release()  # its read ended, its exit unseen: it stays this run's
+        raise storage_free._Stopped()
+
+    monkeypatch.setattr(owner, "_free_drives", stopped_on_the_way)
+    view = _run(owner, root, tmp_path)
+    assert (view["state"], view["run"]["stopped"], view["run"]["not_started"]) == ("stopped", True, 1)
+    assert view["run"]["removed"] + view["run"]["deleting"] == 1
+    assert len([path for path in (root / "task_drives").iterdir()]) == 1
+    assert view["stop"] == {"operation": seen[0], "phase": "running", "state": "exit_unconfirmed"}
+
+
+@pytest.mark.parametrize("stage,missing", [
+    pytest.param(stage, missing, id=f"{stage}-{missing}")
+    for stage in ("recheck", "remove", "after_remove", "previous", "last_partial")
+    for missing in ("cli", "backend")
+] + [pytest.param(stage, None, id=f"{stage}-confirmed") for stage in ("last_partial", "returned", "interrupted")])
+def test_stop_tracks_both_exits_through_the_real_copy_recheck_and_remover(tmp_path, monkeypatch, stage, missing):
+    """Run the real preview, copy proof and retirer; only filesystem commands and ownership observations are doubles."""
+    from ouroboros import body_candidate, work_domain, worktree_removal
+    from ouroboros.storage_free_receipts import read_receipt
+    from ouroboros.tools.shell_process import CommandStopped
+
+    root, copies, repo = (tmp_path / name for name in ("data", "copies", "repo"))
+    names = ("copy-a", "copy-b") if stage == "last_partial" else ("copy-a", "copy-b", "copy-c")
+    if missing is None:
+        names = ("copy-b",)
+    probes = _drives(root, [(name, "direct", "completed", OLD) for name in names])
+    repo.mkdir()
+    tip = "a" * 40
+    monkeypatch.setenv("OUROBOROS_SUBAGENT_WORKTREE_ROOT", str(copies))
+    monkeypatch.setattr(body_candidate, "live_lineage_processes", lambda *_: [])
+    monkeypatch.setattr(worktree_removal, "candidate_subject", lambda *_a, **_kw: {"checkout": "a double: these copies have no Git link"})
+    for name in names:
+        path = copies / name
+        path.mkdir(parents=True)
+        sw._put_record({"path": str(path), "repo_dir": str(repo), "task_id": name, "base_sha": tip,
+                        "branch": "", "created_at": 1}, root)
+    other, first_piece = (copies / "copy-b" / name for name in ("remaining", "deleted-at-stop"))
+    if stage in ("last_partial", "returned", "interrupted"):
+        for file in (other, first_piece):
+            file.write_bytes(b"synthetic directory contents")
+
+    def work_path(path):
+        return str(path) if path and any(Path(path).is_relative_to(base) for base in (copies, repo, tmp_path / "tmp")) else ""
+
+    monkeypatch.setattr(work_domain, "work_spelling", work_path)
+    monkeypatch.setattr(work_domain, "container_path", str)
+    monkeypatch.setattr(work_domain, "staging_path", lambda *parts: str(tmp_path.joinpath(*parts)))
+    monkeypatch.setattr(work_domain, "_work_location", lambda _cmd, cwd, _env: str(cwd) if cwd else "")
+    monkeypatch.setattr(work_domain, "lstat", os.lstat)
+    owner = _owner(probes, offered=("working_copies",))
+    active, operations = [], []
+
+    def mapped(argv, *, cwd=None, stop=None, **_options):
+        assert callable(stop) and not stop(), "no new mapped command may start after Stop"
+        verb, path, out = argv[0], Path(argv[-1]), b""
+        if active and stage == "previous" and "--untracked-files=all" in argv and cwd == str(copies / "copy-a"):
+            result = subprocess.CompletedProcess(argv, 0, b"", b"")
+            result.cli_settled, result.backend_settled = missing != "cli", missing != "backend"
+            return result  # failed proof for A, with no Stop yet
+        into = (stage in ("recheck", "previous") and "--untracked-files=all" in argv and cwd == str(copies / "copy-b")
+                or stage in ("remove", "last_partial", "returned", "interrupted") and verb == "rm" and path == copies / "copy-b"
+                or stage == "after_remove" and argv[:3] == ["git", "worktree", "remove"] and path == copies / "copy-b")
+        if active and into:
+            if stage in ("last_partial", "returned", "interrupted"):
+                first_piece.unlink()  # an effect really began, and the folder survived it
+            if stage == "returned":
+                return subprocess.CompletedProcess(argv, 0, b"", b"")
+            operation = owner.projection(root)["operation"]
+            assert owner.cancel(operation) and stop()
+            operations.append(operation)
+            if stage == "interrupted":
+                raise CommandStopped(argv, "", "", exit_observed=True)
+            result = subprocess.CompletedProcess(argv, 0, b"", b"")
+            result.cli_settled = stage == "previous" or missing != "cli"
+            result.backend_settled = stage == "previous" or missing != "backend"
+            return result
+        if verb == "mkdir":
+            path.mkdir(parents=True)
+        elif verb == "rm":
+            path.rmdir()
+        elif "--git-path" in argv:
+            out = b".git/index\n"
+        elif "HEAD^{commit}" in argv:
+            out = tip.encode() + b"\n"
+        return subprocess.CompletedProcess(argv, 0, out, b"")
+
+    monkeypatch.setattr(work_domain, "run_in_work", mapped)
+    # Preserve the class for a cold import of shell_process._RetainedPopen.
+    monkeypatch.setattr(subprocess.Popen, "__init__", lambda *_a, **_kw: pytest.fail("no real process in this test"))
+    view = _preview(owner, root, repo, measure=False)
+    assert view["state"] == "ready" and view["pool"]["count"] == len(names), view
+    # Match the acted-on order independent of the registry's enumeration order.
+    rows = owner._plan["groups"][0]["candidates"]
+    rows.sort(key=lambda item: item.task)
+    active.append(True)
+    if stage == "returned":
+        retire = sw.prune_orphans
+
+        def then_stop(**options):
+            result = retire(**options)
+            target = copies / "copy-b"
+            assert result["removed"] == 0 and options["reasons"][str(target)] == "other"
+            assert sw._record_at(target, root)["removal_failed"]
+            operation = owner.projection(root)["operation"]
+            assert owner.cancel(operation)
+            operations.append(operation)
+            return result
+
+        monkeypatch.setattr(sw, "prune_orphans", then_stop)
+    if missing is None:
+        said, inside = [], stage != "returned"
+        assert owner.request(root, repo, actor="mind:test", request_id="partial-stop", notify=said.append)["started"]
+        _join(owner)
+        _join(owner)  # the listing hands the run to a second thread
+        finished = owner.projection(root)
+        [operation] = operations
+        assert finished["stop"] == {"operation": operation, "phase": "running", "state": "stopped"}
+        run = finished["run"]
+        assert (finished["state"], run["stopped"], run["selected"], run["removed"],
+                run["failed"], run["not_started"]) == ("stopped" if inside else "done", inside, 1, 0, 1, 0)
+        receipt = read_receipt(root, "partial-stop")
+        assert (receipt["state"], receipt["stop"], receipt["outcome"]["stopped"],
+                receipt["outcome"]["failed"]) == ("done", finished["stop"], inside, 1)
+        assert not first_piece.exists() and other.read_bytes() == b"synthetic directory contents"
+        [sentence] = said
+        assert ("some files may have been deleted; Stop interrupted an item; 1 failed" if inside
+                else "some files may have been deleted; 1 failed") in sentence
+        assert ("Stop interrupted" in sentence) is inside and "before all selected" not in sentence
+        assert "nothing removed" not in sentence and "may still be running" not in sentence
+        return
+    finished = _run(owner, root, repo, groups=("working_copies",))
+    assert len(operations) == 1, finished
+    assert finished["stop"] == {"operation": operations[0], "phase": "running", "state": "exit_unconfirmed"}
+    removed, untouched, failed = {"previous": (0, 2, 0), "after_remove": (2, 1, 0), "last_partial": (1, 0, 1)}.get(stage, (1, 1, 1))
+    assert finished["state"] == "stopped" and finished["run"]["stopped"]
+    assert (finished["run"]["removed"], finished["run"]["not_started"], finished["run"]["failed"]) == (removed, untouched, failed)
+    assert (copies / "copy-b").is_dir() is (stage != "after_remove")
+    assert (copies / "copy-a").is_dir() is (stage == "previous") and (copies / "copy-c").is_dir() is (stage != "last_partial")
+    assert bool(list((tmp_path / "tmp").glob("obo-residual-index-*"))) is (stage in ("recheck", "previous"))
+    if stage == "last_partial":
+        assert not first_piece.exists() and other.read_bytes() == b"synthetic directory contents"
+        assert "Stop interrupted an item" in request_sentence({"outcome": finished["run"], "stop": finished["stop"]})
+    if stage == "after_remove":
+        assert "removed 2 (" in request_sentence({"outcome": finished["run"], "stop": finished["stop"]})
+    if stage == "previous":
+        by_path = {Path(row["path"]).name: row["outcome"] for row in owner.items(root, view["plan"], "outcomes", 0, 20, None)["items"]}
+        assert by_path == {"copy-a": "kept", "copy-b": "not_started", "copy-c": "not_started"}
+
+
+@pytest.mark.parametrize("exited", [True, False], ids=["confirmed", "still-owned"])
+def test_stop_cleans_a_local_private_index_only_after_its_reader_exits(tmp_path, monkeypatch, caplog, exited):
+    from ouroboros import work_domain, workspace_residual as residual
+    from ouroboros.tools.shell_process import CommandStopped
+
+    owner = _owner({})
+    private = tmp_path / "obo-residual-index-fixture"
+
+    def allocate(*_args, **_options):
+        private.mkdir()
+        return private
+
+    def git(_path, verb, *_args, **_options):
+        out = b".git/index\n" if verb == "rev-parse" else b""
+        return subprocess.CompletedProcess([verb], 0, out, b"")
+
+    monkeypatch.setattr(work_domain, "private_dir", allocate)
+    control = residual.IndexControl(owner._checkpoint, owner._read_work)
+    with pytest.raises(CommandStopped):
+        with residual._private_index(tmp_path, {}, read=git, control=control) as env:
+            assert Path(env["GIT_INDEX_FILE"]).parent == private
+            (private / "index").write_bytes(b"private index bytes")
+            owner._cancel.set()
+            raise CommandStopped(["git", "status"], "", "", exit_observed=exited)
+    assert private.exists() is not exited
+    assert (str(private) in caplog.text) is not exited
+
+
+@pytest.mark.parametrize("stage", ["blocked", "failed", "unconfirmed"])
+def test_private_bundle_cleanup_distinguishes_no_command_failure_and_unknown_exit(tmp_path, monkeypatch, caplog, stage):
+    from ouroboros import storage_free, work_domain, workspace_residual as residual
+
+    scratch, removed = tmp_path / "private-bundle", []
+    monkeypatch.setattr(work_domain, "private_dir", lambda *_a, **_kw: scratch)
+    monkeypatch.setattr(work_domain, "is_work", lambda path: path == scratch)
+
+    def checkpoint():
+        if stage == "blocked":
+            raise storage_free._Stopped()
+
+    def remove(path, **_options):
+        removed.append(path)
+        if stage == "unconfirmed":
+            raise work_domain.WorkDomainUnsettled("cleanup exit unknown")
+        raise OSError("permission refused while removing fixture")
+
+    monkeypatch.setattr(work_domain, "remove_tree", remove)
+    control = residual.IndexControl(checkpoint, lambda *_a, **_kw: pytest.fail("no real work command"))
+    if stage == "blocked":
+        with pytest.raises(storage_free._Stopped):
+            with residual._private_scratch(tmp_path, "obo-residual-bundle-", control=control):
+                pass
+    else:
+        with residual._private_scratch(tmp_path, "obo-residual-bundle-", control=control):
+            pass
+    assert removed == ([] if stage == "blocked" else [scratch])
+    assert f"Temporary workspace cleanup {'not attempted' if stage == 'blocked' else stage}: {scratch}" in caplog.text
+
+
+def test_a_pins_read_that_will_not_end_nor_die_never_holds_the_count(tmp_path, monkeypatch, git_custody_double):
+    """A Git read past its 120 s whose kill the system refuses: the count goes on without that size after a few
+    seconds more at most. The read is no longer the count's, yet not seen to exit: it stays in the exit census and
+    under the server's Stop until it exits, and a later count's Cancel ends only that count's own read."""
+    from ouroboros import config, process_containment, process_custody, storage_free
+    from ouroboros.tools import shell_process
+
+    class Stubborn:
+        git_double, pid, args = True, 7_000_001, ["git", "rev-list"]
+        returncode = None
+
+        def __init__(self):
+            self.waits, self.kills, self.alive = [], 0, True
+
+        def poll(self):
+            return None if self.alive else -9
+
+        def kill(self):
+            self.kills += 1
+            raise PermissionError(1, "Operation not permitted")
+
+        def communicate(self, timeout=None):
+            self.waits.append(timeout)
+            clock.now += timeout
+            raise subprocess.TimeoutExpired("git", timeout)
+
+    read = Stubborn()
+    reads = [read]
+
+    monkeypatch.setattr(subprocess, "Popen", lambda *_a, **_kw: reads[-1])
+    monkeypatch.setattr(process_custody, "record_process", lambda *_a, **_kw: None)
+    owner = _owner({})
+    row = {"snapshot_id": "s", "baseline_ref": "refs/a", "git_dir": str(tmp_path)}
+    clock = SimpleNamespace(now=0.0, monotonic=lambda: clock.now)
+    with monkeypatch.context() as timed:
+        timed.setattr(config, "CLAUDEXOR_MODEL_POLL_INTERVAL_SEC", 60)
+        for module in (shell_process, process_containment):
+            timed.setattr(module, "time", clock)
+        assert owner._pins_size(tmp_path, row) is None
+    assert read.waits == [60, 60, 5] and read.kills == 1 and owner._process is None and owner.live_children() == [read]
+    reading, outcome = threading.Event(), []
+    reads.append(_GitRead(reading=reading))  # a later count's own read
+
+    def later():
+        try:
+            outcome.append(owner._pins_size(tmp_path, row))
+        except storage_free._Stopped:
+            outcome.append("stopped")
+
+    owner._thread, owner._operation = threading.Thread(target=later), "later"
+    owner._state = "measuring"
+    owner._thread.start()
+    try:
+        assert reading.wait(10) and owner.live_children() == [reads[-1], read]
+        assert owner.cancel("later") is True
+    finally:
+        reads[-1].kill()
+        owner._thread.join(10)
+    assert outcome == ["stopped"] and read.kills == 1, "the later Cancel ended its own read only"
+    assert owner._process is None and owner.live_children() == [read]
+    owner.stop()
+    assert read.kills == 2, "the server's Stop still reaches it"
+    read.alive = False  # it exits at last
+    assert owner.live_children() == []
+
+
+@pytest.mark.parametrize("tree_live", [True, False])
+def test_pins_cancel_uses_the_drain_bound_even_after_the_git_leader_exits(tmp_path, monkeypatch, git_custody_double, tree_live):
+    from ouroboros import config, process_containment, process_custody, storage_free
+    from ouroboros.tools import shell_process
+
+    owner, waits = _owner({}), []
+    clock = SimpleNamespace(now=0.0, monotonic=lambda: clock.now)
+
+    def advance(amount):
+        clock.now += amount
+
+    clock.sleep = advance
+    for module in (shell_process, process_containment):
+        monkeypatch.setattr(module, "time", clock)
+    monkeypatch.setattr(config, "CLAUDEXOR_MODEL_POLL_INTERVAL_SEC", 1)
+    monkeypatch.setattr(process_custody, "record_process", lambda *_a, **_kw: None)
+
+    class Pins(_GitRead):
+        def communicate(self, timeout):
+            waits.append(timeout)
+            if len(waits) == 1:
+                assert shell_process._active_subprocesses == {self}
+                assert owner.cancel("pins")  # the root exits; the pipe may still belong to its tree
+                advance(timeout)
+            elif not tree_live:
+                return "", ""
+            else:
+                advance(timeout)
+            raise subprocess.TimeoutExpired(self.args, timeout)
+
+    child = Pins()
+    child.tree_live = tree_live
+    monkeypatch.setattr(subprocess, "Popen", lambda *_a, **_kw: child)
+    owner._state, owner._operation, owner._thread = "measuring", "pins", threading.current_thread()
+    with pytest.raises(storage_free._Stopped) as stopped:
+        owner._pins_size(tmp_path, {"snapshot_id": "s", "baseline_ref": "refs/a", "git_dir": str(tmp_path)})
+    assert stopped.value.unconfirmed is tree_live and child.poll() == -9
+    assert waits == [1, 5] and clock.now <= 6, "Stop must not wait for the 120 s indexing deadline"
+    assert (child in shell_process._active_subprocesses) is tree_live
+
+
+def test_a_run_whose_moves_are_all_stuck_is_recorded_and_told(tmp_path, monkeypatch):
+    """Every moved entry is already stuck when the run ends (the trash lane failed it at once): the run is still
+    evidence, its event names the stuck ids, and the sentence for Main says so, never "nothing removed"."""
+    from ouroboros.task_custody import custody_trash_scan
+
+    root = tmp_path / "data"
+    probes = _drives(root, [("gone", "direct", "completed", OLD)])
+    monkeypatch.setattr("ouroboros.server_maintenance.DATA_DIR", root)
+    monkeypatch.setattr(FreeSpace, "_survived_trash", staticmethod(lambda trash_root: dict(custody_trash_scan(trash_root)[0])))
+    _fake_sizer(monkeypatch)
+    owner = _owner(probes)
+    _preview(owner, root, tmp_path)
+    run = _run(owner, root, tmp_path)["run"]
+    assert (run["removed"], run["deleting"], run["stuck"]) == (0, 0, 1)
+    rows = [json.loads(line) for line in (root / "logs" / "events.jsonl").read_text().splitlines()]
+    report, = [row["report"] for row in rows if row["type"] == "storage_free"]
+    assert (report["stuck_ids"], report["removed_ids"], report["deleting_ids"]) == (["direct:gone"], [], [])
+    sentence = request_sentence({"actor": "mind:task-1", "outcome": report})
+    assert "moved 1 aside but deletion stalled" in sentence and "nothing removed" not in sentence
+
+
+def test_an_uncounted_run_that_removed_nothing_names_no_size_never_zero(tmp_path, monkeypatch):
+    """Remove never waits for Count: a run of an uncounted list that removed nothing leaves its sums unknown, never a
+    measured 0 GB; once the list is counted, the same empty sum is a real zero."""
+    root = tmp_path / "data"
+    probes = _drives(root, [("busy", "direct", "completed", OLD)])
+    _fake_sizer(monkeypatch)
+    owner = _owner(probes)
+    for measure, expected in ((False, (None, None, False)), (True, (0, 0, True))):
+        probes["busy"] = False
+        _preview(owner, root, tmp_path, measure=measure)
+        probes["busy"] = True  # in use again between the list and the run: kept, nothing removed
+        run = _run(owner, root, tmp_path)["run"]
+        assert (run["removed"], run["deleting"], run["kept"][0]["reason"]) == (0, 0, "in_use")
+        assert (run["removed_bytes"], run["deleting_bytes"], run["bytes_complete"]) == expected

@@ -70,17 +70,104 @@ def test_failed_canonical_read_does_not_consume_accepted_control(live_wait, monk
     assert owner.waits["wait-one"]["_action"]["request_id"] == "switch-one"
 
 
-def test_torn_mailbox_read_cannot_apply_or_consume_a_parsed_control(live_wait):
+def test_torn_mailbox_read_cannot_apply_or_consume_a_parsed_control(live_wait, monkeypatch):
     root, owner, _body, _decide = _accepted_switch(live_wait)
     path = owner_mailbox._mailbox_path(root, "task-one")
     complete = path.read_bytes()
     path.write_bytes(complete.rstrip(b"\r\n"))
-    owner._drain_controls()
+    with monkeypatch.context() as spy:
+        spy.setattr(owner_mailbox, "_mail_text", lambda _path: pytest.fail("open tail needs only a last-byte probe"))
+        for _ in range(3):
+            owner._drain_controls()
     assert not owner.seen_controls and owner.mailbox_stamp is None
     assert "_action" not in owner.waits["wait-one"]
     path.write_bytes(complete)
     owner._drain_controls()
     assert owner.waits["wait-one"]["_action"]["request_id"] == "switch-one"
+
+
+def test_a_parseable_torn_control_is_not_a_delivery_receipt_for_its_retry(live_wait):
+    root, owner, body, decide = _accepted_switch(live_wait)
+    path = owner_mailbox._mailbox_path(root, "task-one")
+    torn = path.read_bytes().rstrip(b"\r\n")
+    path.write_bytes(torn)
+    assert decide(body).status_code == 200
+    retry = path.read_bytes()
+    prefix = torn + b"\n"
+    assert retry.startswith(prefix) and retry.endswith(b"\n")
+    original, letter = owner_mailbox.iter_mail_records(path)
+    assert json.loads(retry[len(prefix):]) == letter  # the retry must write a new row, not just frame the old one
+    assert original["msg_id"] == letter["msg_id"] == "model_wait:wait-one:switch-one"
+    assert original["text"] == letter["text"]
+    owner._drain_controls()
+    assert owner.waits["wait-one"].pop("_action")["request_id"] == "switch-one"
+    owner._drain_controls()
+    assert "_action" not in owner.waits["wait-one"]
+
+
+def test_an_ack_is_not_absence_even_after_a_boundary_repairs_the_mailbox(tmp_path):
+    task, msg_id = "task-one", "model_wait:wait-one:switch-one"
+    path = owner_mailbox._mailbox_path(tmp_path, task)
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b'{"text":"torn ordinary letter"')
+    assert owner_mailbox.write_owner_message(tmp_path, "another ordinary letter", task, msg_id="ordinary")
+    assert owner_mailbox.with_model_wait_letter_absence(tmp_path, task, msg_id, bool)
+    assert owner_mailbox.acknowledge_task_messages(tmp_path, task, [msg_id], wake_id="received")
+    assert not owner_mailbox.with_model_wait_letter_absence(tmp_path, task, msg_id, bool)
+
+
+@pytest.mark.parametrize("revoked", [False, True], ids=["pending", "revoked"])
+def test_exact_wait_retry_recovers_past_a_torn_later_append(live_wait, monkeypatch, revoked):
+    root, owner, body, decide = _accepted_switch(live_wait)
+    path = owner_mailbox._mailbox_path(root, "task-one")
+    msg_id = "model_wait:wait-one:switch-one"
+    if revoked:
+        assert owner_mailbox.revoke_owner_control(root, "task-one", msg_id)
+    original = path.read_bytes()
+
+    def tear(mail, entry, **_options):
+        assert mail == path and entry["kind"] == owner_mailbox.KIND_OWNER_TEXT
+        with mail.open("ab") as handle:
+            handle.write(json.dumps(entry).encode("utf-8")[:-11])
+        return False
+
+    with monkeypatch.context() as fault:
+        fault.setattr(owner_mailbox, "append_jsonl", tear)
+        assert not owner_mailbox.write_owner_message(root, "unrelated later text", "task-one", msg_id="later-text")
+    torn = path.read_bytes()
+    assert torn != original and torn.startswith(original) and not torn.endswith(b"\n")
+    owner._drain_controls()
+    assert "_action" not in owner.waits["wait-one"] and not owner.seen_controls
+
+    response = decide(body)
+    receipt = json.loads(response.body)
+    assert response.status_code == 200 and receipt["duplicate"] and not receipt["applied"]
+    recovered = path.read_bytes()
+    assert recovered.startswith(torn + b"\n") and recovered.endswith(b"\n")
+    assert json.loads(recovered[len(torn) + 1:])["msg_id"] == msg_id
+    assert decide(body).status_code == 200 and path.read_bytes() == recovered  # normal replays remain write-free
+    owner._drain_controls()
+    if revoked:
+        assert "_action" not in owner.waits["wait-one"]
+    else:
+        assert owner.waits["wait-one"]["_action"] == {
+            **{key: value for key, value in body.items() if key != "decision_id"}, "persist_role": False,
+        }
+
+
+def test_a_torn_revocation_neither_releases_nor_acknowledges_its_control(live_wait):
+    root, owner, body, decide = _accepted_switch(live_wait)
+    path = owner_mailbox._mailbox_path(root, "task-one")
+    assert owner_mailbox.revoke_owner_control(root, "task-one", "model_wait:wait-one:switch-one")
+    complete = path.read_bytes()
+    path.write_bytes(complete.rstrip(b"\r\n"))
+    owner._drain_controls()
+    assert "_action" not in owner.waits["wait-one"] and not owner.seen_controls
+    assert all(row["kind"] != owner_mailbox.KIND_CONTROL_REVOKED for row in owner_mailbox.iter_mail_records(path))
+    assert decide(body).status_code == 200
+    assert path.read_bytes().startswith(complete)
+    owner._drain_controls()
+    assert "_action" not in owner.waits["wait-one"] and owner.mailbox_stamp is not None
 
 
 @pytest.mark.parametrize("attempt,state,expected", [(1, "waiting", False), (2, "waiting", True), (2, "resolved", False)])
@@ -400,8 +487,10 @@ def test_real_main_control_preserves_candidate_without_new_summary(main_call, mo
     gateway.dispatch = ["response_received", "not_started"]
     held = []
 
-    def hold(content, limit, trace, actual_tools, *_args, explicit_candidate=False, resume_candidate=False):
-        assert explicit_candidate is False and resume_candidate is False, "this fixture holds the first ordinary answer"
+    def hold(content, limit, trace, actual_tools, _incoming_messages, _owner_msg_seen, _emit_progress,
+             *, explicit_candidate, resume_candidate, kept_candidate):
+        assert explicit_candidate is resume_candidate is kept_candidate is False, \
+            "this fixture holds the first ordinary answer, without an already kept candidate"
         held.append(loop._replace_delivery_candidate(actual_tools, limit, trace, content, control="hold_for_verification"))
         if stop == "wrap_unknown":
             gateway.pending = True
@@ -577,7 +666,7 @@ def test_web_and_host_wait_decisions_share_saved_replay_and_attempt_fences(live_
             assert saved_bytes is None
 
 
-@pytest.mark.parametrize(("persist_role", "declared"), [(True, True), (False, False)])
+@pytest.mark.parametrize(("persist_role", "declared"), [(True, True), (True, False), (False, False)])
 def test_a_main_model_saved_on_a_wait_card_is_recorded_like_a_settings_save(live_wait, monkeypatch, declared,
                                                                              persist_role):
     """ORDER item 4: the card's saved choice records the writer's receipt as one ``settings_changed`` with the origin
@@ -621,12 +710,16 @@ def test_a_main_model_saved_on_a_wait_card_is_recorded_like_a_settings_save(live
     if declared:
         assert sent == []
     else:
-        from ouroboros.gateway.owner_settings import settings_change_text
-
         [((chat, text), kwargs)] = sent
+        notice = kwargs.pop("progress_meta")["notice"]
         assert chat == 77 and kwargs == {"role": "system", "system_type": "settings_changed"}
-        assert text == settings_change_text(record["changes"], record)  # Main's row says what the record holds
-        assert "openrouter/old-main" in text and MODEL in text and "declared" not in text, text
+        assert notice["code"] == "settings_changed"
+        parts = notice["parts"]
+        model, actor = parts[0], parts[-1]
+        assert (model["template"], model["values"]) == (
+            "Main model: {old} → {new}.", {"old": "openrouter/old-main", "new": MODEL})
+        assert actor["template"] == "Changed outside the app."
+        assert text == " ".join(part["template"].format(**part.get("values", {})) for part in parts)
 
 
 @pytest.mark.parametrize("surface", ["web", "host"])

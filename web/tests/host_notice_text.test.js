@@ -7,6 +7,7 @@ import { readdirSync, readFileSync, statSync } from 'node:fs';
 import test from 'node:test';
 
 import { createChatInstance } from '../modules/chat.js';
+import { applyPayload, currentPayload } from '../modules/i18n.js';
 import { HOST_NOTICE_PREFIXES, RETIRED_HOST_NOTICE_PREFIXES, hostNoticeDisplayText, hostRowDisplayText, noticeLine, toolErrorDisplayText } from '../modules/host_notice_text.js';
 import { summarizeChatLiveEvent } from '../modules/log_events.js';
 import { cardRowSummary } from '../modules/chat_row_placement.js';
@@ -53,8 +54,9 @@ test('a call typed as failed loses the host\'s warning mark before its error; an
     for (const evt of [{}, { is_error: false }, { is_error: 'true' }]) assert.equal(toolErrorDisplayText(evt, error), error);
     assert.equal(toolErrorDisplayText({ is_error: true }, 'exit 1 ⚠️ later'), 'exit 1 ⚠️ later', 'only a leading mark');
     assert.equal(toolErrorDisplayText({ is_error: true }, undefined), undefined);
-    const producer = readFileSync(new URL('../../ouroboros/loop_tool_execution.py', import.meta.url), 'utf8');
-    assert.ok(producer.includes('f"⚠️ TOOL_ERROR ({fn_name})') && producer.includes('f"⚠️ TOOL_TIMEOUT ({fn_name})'), 'the mark the host writes');
+    const producer = ['loop_tool_execution.py', 'tool_call_log.py']  // a batch member's text: ``batch_member_text``
+        .map((name) => readFileSync(new URL(`../../ouroboros/${name}`, import.meta.url), 'utf8')).join('\n');
+    assert.ok(producer.includes('f"⚠️ TOOL_ERROR ({label})') && producer.includes('f"⚠️ TOOL_TIMEOUT ({call_label(fn_name)})'), 'the mark the host writes');
 });
 
 test('every table entry names a mark and words a backend producer actually writes', () => {
@@ -193,16 +195,19 @@ const NOTICE = { code: 'task_exception', details: 'ValueError: boom', line: 'Thi
 test('a host notice says its one line wherever it is drawn; any other row keeps its own words', () => {
     const row = { role: 'system', system_type: 'task_error', text: 'This turn stopped on an unexpected error.', notice: NOTICE };
     assert.equal(noticeLine(row), NOTICE.line);
-    assert.equal(hostRowDisplayText({ ...row, notice: { ...NOTICE, line: 'Этот ход остановился на непредвиденной ошибке.' } }),
-        'Этот ход остановился на непредвиденной ошибке.', 'the line is the install-language words the server assembled');
     for (const other of [{ ...row, role: 'assistant' }, { ...row, narration: true }, { ...row, notice: { code: 'x' } }, { ...row, notice: null }]) {
         assert.equal(noticeLine(other), '', JSON.stringify(other));
     }
     assert.equal(hostRowDisplayText({ ...row, notice: undefined, text: '⚠️ Error: X: y' }), 'Error: X: y', 'an older row keeps the table');
-    const line = summarizeChatLiveEvent({ type: 'send_message', is_progress: true, task_id: 't1', role: 'system', narration: false,
-        system_type: 'worker_failure', text: 'No conversation carrier could start, so this turn continues inside the server process.',
-        notice: { code: 'conversation_degraded_executor', details: 'carrier_boot_failed', line: 'Нет носителя разговора.' } });
-    assert.equal(line.headline, 'Нет носителя разговора.', 'a card line says the notice line too');
+    const prior = currentPayload(), translated = 'Этот ход остановился на непредвиденной ошибке.';
+    try {
+        applyPayload({ language: 'ru', english: false, entries: {} });
+        assert.equal(hostRowDisplayText({ ...row, notice: { ...NOTICE, line: translated } }), translated, 'legacy server-line compatibility');
+        const line = summarizeChatLiveEvent({ type: 'send_message', is_progress: true, task_id: 't1', role: 'system', narration: false,
+            system_type: 'worker_failure', text: 'No conversation carrier could start, so this turn continues inside the server process.',
+            notice: { code: 'conversation_degraded_executor', details: 'carrier_boot_failed', line: 'Нет носителя разговора.' } });
+        assert.equal(line.headline, 'Нет носителя разговора.', 'a card line says the notice line too');
+    } finally { applyPayload(prior); }
 });
 
 test('a live notice row says its line, Copy keeps that line and its raw details open from Details', async () => {

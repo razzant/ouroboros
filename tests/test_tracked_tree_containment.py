@@ -1,7 +1,7 @@
 """A tracked child's whole tree, not its root alone: what Panic and Stop now end and what a stop may call settled.
 
-Every tracked child is contained by measured identity. POSIX records, at publication, the group its new session
-leads (``shell_process._record_group``). Windows bears it into its own Job (``shell_process.contained_popen``):
+Every tracked child is contained by measured identity. On POSIX the birth records a retained session leader
+before publication; on Windows ``shell_process.contained_popen`` starts it in its own Job:
 created suspended, assigned to a Job that refuses breakaway, then resumed. MSYS2 ``spawn.cc``
 (``child_info_spawn::worker``) adds CREATE_BREAKAWAY_FROM_JOB whenever the immediate Job permits breakaway, and
 its exec ends the Windows process that started the next program, so a parent-chain walk (``taskkill /T``) cannot
@@ -29,17 +29,12 @@ from ouroboros import platform_layer
 from ouroboros.platform_layer import subprocess_new_group_kwargs
 from ouroboros.tools import shell_process
 from tests._shared import wait_test_child_stop
+from tests._tracked_process_fixtures import fake_tree_read as fake_tree_read  # historical fixture importers
 
 POSIX_ONLY = pytest.mark.skipif(os.name == "nt", reason="a real sh tree and process groups; Windows has fakes below")
 # A retained POSIX leader handle (``_ouroboros_group_held``) exists only where contained_popen builds _RetainedPopen;
 # its group calls need os.killpg and os.WNOHANG, which Windows' os lacks. Windows children are Jobs: the cases below.
 POSIX_HANDLE = pytest.mark.skipif(os.name == "nt", reason="a retained POSIX leader handle; Windows tracked children are Jobs")
-
-
-def fake_tree_read(monkeypatch, proc, *, remains):
-    """A unit double's explicit containment measurement, independent of poll()."""
-    read = shell_process._tree_remains
-    monkeypatch.setattr(shell_process, "_tree_remains", lambda child, **kw: remains if child is proc else read(child, **kw))
 
 
 def _retire_stopped(proc):
@@ -650,6 +645,31 @@ def test_an_unmeasured_dead_root_stays_unconfirmed(registry, monkeypatch):
     assert shell_process.unsettled_tracked_children()["pids"] == [424242]
 
 
+def test_windows_browser_smoke_checks_escapes_but_cleans_only_job_members(monkeypatch):
+    from ouroboros import process_overload
+    from tests import test_tracked_chromium_smoke as smoke
+
+    # The old parent of 5 had the same PID as today's command. Its children are still running.
+    rows = {2: (1, "run-driver"), 3: (2, "our-profile"), 4: (3, "--type=renderer"),
+            5: (1, "old system process"), 6: (5, "unrelated child"), 7: (2, "unnamed helper")}
+    job, members, sent = object(), {2, 3, 4, 7}, []
+    monkeypatch.setattr(platform_layer, "IS_WINDOWS", True)
+    monkeypatch.setattr(smoke, "_process_rows", lambda: rows)
+    monkeypatch.setattr(process_overload, "_in_job", lambda pid, handle: handle is job and pid in members)
+    monkeypatch.setattr(platform_layer, "process_start_time", lambda pid: f"win-filetime:{pid}")
+    monkeypatch.setattr(smoke, "_gone", lambda *_: False)
+    monkeypatch.setattr(platform_layer, "force_kill_pid", sent.append)
+    tree = smoke._tree(1, "our-profile", job)
+    assert set(smoke._outliving(tree, 0)) == members
+    smoke._end_leftovers(tree)
+    assert set(sent) == members
+    for pid in (2, 3, 4):
+        members.remove(pid)
+        with pytest.raises(AssertionError, match="outside the command's Job"):
+            smoke._tree(1, "our-profile", job)
+        members.add(pid)
+
+
 @pytest.mark.parametrize(("birth", "current", "signals"), [
     ("born", "born", [424242]), ("born", "reused", []), ("", "born", []), ("born", "", []),
 ])
@@ -706,17 +726,16 @@ def windows(monkeypatch):
             calls.terminated.append(job)
         return ""
 
-    def request(proc, **_kw):
+    def request(proc, **kw):
         calls.requests.append(proc.pid)
         if calls.refused_request:
             return {"pid": proc.pid, "requested": False, "scope": "job", "error": calls.refused_request}
-        return {"pid": proc.pid, "requested": True, "scope": "job"}
+        return platform_layer.request_process_tree_kill(proc, **kw)
 
     monkeypatch.setattr(shell_process, "create_kill_on_close_job", create)
     monkeypatch.setattr(shell_process, "assign_pid_to_job", assign)
     monkeypatch.setattr(shell_process, "resume_process", resume)
     monkeypatch.setattr(shell_process, "close_job", lambda job: calls.closed.append(job) or "")
-    monkeypatch.setattr(shell_process, "terminate_job", terminate)
     monkeypatch.setattr(platform_layer, "terminate_job", terminate)
     monkeypatch.setattr(platform_layer, "kill_pid_tree", lambda pid, **kw: calls.walks.append((pid, kw)))
     monkeypatch.setattr(shell_process, "request_process_tree_kill", request)

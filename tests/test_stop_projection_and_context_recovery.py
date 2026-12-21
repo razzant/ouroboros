@@ -116,30 +116,42 @@ def test_task_list_and_queue_projection_drop_megabyte_carriers_while_keeping_ui_
 
     row = {
         "task_id": "t1", "status": "completed", "result": "Final answer kept for CLI",
+        "final_answer": "Final answer kept for CLI",
         "artifacts": [{"name": "out.txt", "bytes": 12}],
-        "swarm_receipt": {"kind": "summary", "members": 2},
+        "swarm_efficiency": {"observed_started": 0},
+        "swarm_receipt": {"schema_version": 1, "state": "closed", "revision": 2,
+                          "coverage": {"tree": "complete", "actors_observed": 1, "gaps": []},
+                          "actor_intervals": [{"id": "task:t1", "kind": "supervisor"}],
+                          "refused_starts": [], "cost": {"total_usd": None},
+                          "mind_comparison": {"value": "w" * 50000}},
+        "swarm_comparison": "w" * 50000,
         "artifact_bundle": {"status": "complete", "records": [{"path": "a.txt", "sha256": "x" * 50000}]},
         "promotion_intent": {"huge": "b" * 50000},
         "mutation_evidence": {"huge": "c" * 50000}, "plan_record": {"huge": "d" * 50000},
         "held_owner_messages": [{"text": "e" * 50000}], "work_order_room_words": "f" * 50000,
+        "_update_quiz_post_answer": {"rows": [{"text": "limit" * 10000}]},
         "park_task": {"text": "g" * 50000},
         "budget_pause": {"state": "paused", "reason": "budget", "park_task": {"text": "h" * 50000}},
         "metadata": {
-            "wake_cause": "own_clock", "wake_observation": {"projection_text": "i" * 50000},
+            "subagents_mode": "auto", "wake_cause": "own_clock", "wake_observation": {"projection_text": "i" * 50000},
             "task_contract": {"objective": "j" * 50000}, "input_manifest": {"files": ["z" * 50000]},
             "continuation": {"predecessor_task_id": "p0", "owner_sources": ["k" * 50000]},
         },
     }
     compact = compact_list_row(row)
-    assert compact["result"] == "Final answer kept for CLI"
+    assert compact["result"] == compact["final_answer"] == "Final answer kept for CLI"
     assert compact["artifacts"] == [{"name": "out.txt", "bytes": 12}]
-    assert compact["swarm_receipt"] == {"kind": "summary", "members": 2}
+    assert compact["swarm_receipt"] == {"summary_only": True, "detail_task_id": "t1", "state": "closed",
+                                        "revision": 2, "coverage": {"tree": "complete", "actors_observed": 1},
+                                        "refused_starts_count": 0}
+    assert compact["swarm_efficiency"] == {"observed_started": 0}
+    assert compact["swarm_comparison_omitted"] is True and "swarm_comparison" not in compact
     assert compact["artifact_bundle"] == {"status": "complete"}
     assert compact["metadata"]["wake_cause"] == "own_clock"
     assert compact["metadata"]["continuation"] == {"predecessor_task_id": "p0"}
     assert "park_task" not in compact["budget_pause"] and "input_manifest" not in compact["metadata"]
     for dropped in ("promotion_intent", "mutation_evidence", "plan_record",
-                    "held_owner_messages", "work_order_room_words", "park_task"):
+                    "held_owner_messages", "_update_quiz_post_answer", "work_order_room_words", "park_task"):
         assert dropped not in compact
     assert "wake_observation" not in compact["metadata"] and "task_contract" not in compact["metadata"]
 
@@ -165,6 +177,23 @@ def test_task_list_and_queue_projection_drop_megabyte_carriers_while_keeping_ui_
     assert t["metadata"] == {"delegation_role": "subagent", "timeout_retry_from": "t0",
                              "continuation": {"predecessor_task_id": "p0", "work_id": "w0", "work_name": "Ship release"}}
     assert "task_contract" not in t and "work_order_room_words" not in t
+
+
+def test_swarm_list_projection_distinguishes_unknown_and_omitted_evidence():
+    from ouroboros.gateway.task_list_projection import compact_list_row
+
+    task = {"task_id": "t1"}
+    huge = "x" * 50000
+    assert compact_list_row({**task, "swarm_comparison_omitted": {"forged": [huge]}}) == task
+    assert compact_list_row({**task, "swarm_receipt": [huge]}) == task
+    assert compact_list_row({**task, "swarm_receipt": None}) == {**task, "swarm_receipt": None}
+    assert compact_list_row({**task, "swarm_comparison": huge}) == {**task, "swarm_comparison_omitted": True}
+    for receipt in ({}, {"state": huge, "revision": True, "coverage": {"tree": huge, "actors_observed": []},
+                        "refused_starts": {}, "refused_starts_count": 0, "summary_only": [huge],
+                        "detail_task_id": "other"}):
+        assert compact_list_row({**task, "swarm_receipt": receipt}) == {**task, "swarm_receipt": {
+            "summary_only": True, "detail_task_id": "t1",
+        }}
 
 
 def test_estimate_delta_logging_and_dominant_host_section_disclosure():

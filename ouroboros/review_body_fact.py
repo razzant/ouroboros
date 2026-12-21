@@ -36,12 +36,15 @@ branch never takes part: it is a fact of the record, not of the body.
 
 from __future__ import annotations
 
+import posixpath
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, List, Optional, Tuple
 from urllib.parse import urlsplit
 
+from ouroboros import work_domain
+from ouroboros.git_observation import git_output_line, host_git_env
 from ouroboros.repo_remotes import follow_former_official_home, remote_fetch_urls
 from ouroboros.workspace_copies import admitted_copy_metadata, same_directory, source_is_system_repo
 
@@ -89,15 +92,20 @@ class _BodyIdentity:
     data_dir: Any
 
 
-def _git(root: Path, *args: str) -> Optional[str]:
-    """stdout of one read-only git call; ``None`` when git answered non-zero."""
+def _git(root: Path, *args: str, service_probe: bool = False) -> Optional[str]:
+    """Read Git in the repository's own domain; ``None`` on a non-zero reply."""
     try:
-        proc = subprocess.run(
-            ["git", *args], cwd=str(root), capture_output=True, text=True,
-            encoding="utf-8", errors="replace", timeout=GIT_TIMEOUT_SEC)
-    except (OSError, subprocess.SubprocessError) as exc:
+        run = subprocess.run if service_probe else work_domain.run
+        proc = run(["git", *args], cwd=str(root), capture_output=True, timeout=GIT_TIMEOUT_SEC, env=host_git_env())
+        if args[:2] == ("ls-remote", "--get-url") and not proc.returncode:
+            # The fetch-URL reader strips presentation line endings. An address that cannot
+            # round-trip that reader must stay unknown rather than name another repository.
+            url = git_output_line(proc.stdout)
+            if any(char in url for char in "\r\n\0") or any("\udc80" <= char <= "\udcff" for char in url):
+                raise _GitUnavailable(f"Git could not give an exact remote address in {root}")
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
         raise _GitUnavailable(f"git {args[0]} in {root}: {type(exc).__name__}: {exc}") from exc
-    return None if proc.returncode else proc.stdout
+    return None if proc.returncode else proc.stdout.decode("utf-8", "replace")
 
 
 def _is_local_path(url: str) -> bool:
@@ -115,11 +123,21 @@ def _is_local_path(url: str) -> bool:
 
 
 def _local_path(url: str, base: Path) -> Path:
-    text = str(url or "").strip()
+    text = url
     if text.startswith("file://"):
         text = text[len("file://"):]
+    if work_domain.is_work(base):
+        # Relative fetch paths start at the container's checkout. A link followed by
+        # '..' cannot be normalized safely without opening it in that domain.
+        parts = [part for part in text.split("/") if part not in ("", ".")]
+        first_name = 0 if text.startswith("/") else next(
+            (index for index, part in enumerate(parts) if part != ".."), len(parts))
+        if ".." in parts[first_name:]:
+            raise ValueError("remote address contains an ambiguous parent segment")
+        address = posixpath.normpath(posixpath.join(work_domain.container_path(base), text))
+        return work_domain.mapped_host_path(address)
     path = Path(text).expanduser()
-    return (path if path.is_absolute() else base / path).resolve()
+    return work_domain.settle(path if path.is_absolute() else base / path)
 
 
 def normalize_remote_url(url: str) -> str:
@@ -151,7 +169,7 @@ def normalize_remote_url(url: str) -> str:
 
 def _remotes(root: Path) -> List[Tuple[str, str]]:
     """``(name, fetch URL)`` for every remote of ``root``; a git failure raises :class:`_GitUnavailable`."""
-    return [(name, url.strip()) for name, url in remote_fetch_urls(lambda *args: _git(root, *args)) if url.strip()]
+    return remote_fetch_urls(lambda *args: _git(root, *args))
 
 
 def repository_root(path: Any, *, probe_cache: Optional[dict] = None) -> Optional[Path]:
@@ -171,7 +189,8 @@ def repository_root(path: Any, *, probe_cache: Optional[dict] = None) -> Optiona
     if probe_cache is not None and probe in probe_cache:
         return probe_cache[probe]
     try:
-        top = _git(probe, "rev-parse", "--show-toplevel")
+        # The plan locator names service files; do not interpret an executor address as a service path.
+        top = _git(probe, "rev-parse", "--show-toplevel", service_probe=True)
     except _GitUnavailable:
         top = None
     try:
@@ -188,7 +207,7 @@ def _inside(root: Path, system: Path) -> bool:
 
 
 def _copy_origin(root: Path, body: _BodyIdentity) -> Optional[BodyFact]:
-    for candidate in dict.fromkeys((str(root), str(root.resolve()))):
+    for candidate in dict.fromkeys((str(root), str(work_domain.settle(root)))):
         try:
             meta = admitted_copy_metadata(candidate, body.data_dir)
         except (ValueError, OSError, TypeError, KeyError):
@@ -204,9 +223,10 @@ def _copy_origin(root: Path, body: _BodyIdentity) -> Optional[BodyFact]:
 
 def _git_fact(root: Path, body: _BodyIdentity, depth: int, seen: set) -> BodyFact:
     """Steps 1-5: the fact git alone establishes for ``root``."""
-    if _inside(root, body.system):  # inside the body whether or not the path exists yet
+    mapped = work_domain.is_work(root)
+    if not mapped and _inside(root, body.system):  # inside the body whether or not the path exists yet
         return BodyFact(BODY_TRUE, "dir", f"{root} is the system repository {body.system} or lies inside it")
-    if not root.is_dir():
+    if not mapped and not root.is_dir():
         return BodyFact(BODY_UNKNOWN, "unknown", f"{root} is not a directory")
     try:
         if _git(root, "rev-parse", "--git-common-dir") is None:
@@ -215,14 +235,18 @@ def _git_fact(root: Path, body: _BodyIdentity, depth: int, seen: set) -> BodyFac
             return BodyFact(BODY_TRUE, "git_common_dir",
                             f"{root} shares the system repository's common git dir")
         remotes = _remotes(root)
-    except _GitUnavailable as exc:
+    except (_GitUnavailable, OSError, ValueError) as exc:
         return BodyFact(BODY_UNKNOWN, "unknown", str(exc))
 
     foreign: List[str] = []
     undecided: List[str] = []
     for name, url in remotes:
         if _is_local_path(url):
-            target = _local_path(url, root)
+            try:
+                target = _local_path(url, root)
+            except (OSError, RuntimeError, ValueError):
+                undecided.append(f"remote {name} could not be bound to a directory in its domain")
+                continue
             key = str(target)
             if depth + 1 > REMOTE_CHAIN_DEPTH:
                 undecided.append(f"remote {name} → {target}: chain depth {REMOTE_CHAIN_DEPTH} exhausted")
@@ -254,6 +278,11 @@ def _git_fact(root: Path, body: _BodyIdentity, depth: int, seen: set) -> BodyFac
 
 
 def _recognize(root: Path, body: _BodyIdentity, depth: int, seen: set) -> BodyFact:
+    if work_domain.is_work(root):
+        try:
+            work_domain.probe_directory(root, pinned=True)
+        except (OSError, ValueError) as exc:
+            return BodyFact(BODY_UNKNOWN, "unknown", f"could not bind {root} in the work domain: {exc}")
     fact = _git_fact(root, body, depth, seen)
     if fact.body != BODY_UNKNOWN:
         return fact
@@ -305,7 +334,7 @@ def body_fact(root: Any, *, system_repo: Any, manifest: Optional[dict] = None,
         origin_url=normalize_remote_url(origin.strip()),
         data_dir=data_dir,
     )
-    start = Path(root).expanduser().resolve()
+    start = work_domain.settle(Path(root).expanduser())
     fact = _recognize(start, identity, 0, {str(start)})
     if treat_as_body and fact.body == BODY_UNKNOWN:
         return BodyFact(BODY_TRUE, fact.how, f"{fact.detail}; raised to body by treat_as_body")

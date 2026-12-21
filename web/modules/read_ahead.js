@@ -7,8 +7,60 @@
 // hidden part is never shown. A part that clips what it holds (a code block or table wider or
 // taller than its box) shows only its viewport of it: all of its content must have been in view, by
 // parts while it scrolls too. Rows an overlay lies over are not in view (`visibleRows`).
+// Reported is the row history drew or adopted: a live frame's words earn no read (CLIENT_CONTRACT).
 
-import { fetchJson } from './api_client.js';
+import { apiFetch, fetchJson, withinRequestLifetime } from './api_client.js';
+
+const record = (value) => Boolean(value && typeof value === 'object' && !Array.isArray(value));
+const readablePreferences = (prefs) => record(prefs) && prefs.unreadable !== true;
+const completeSeenSnapshot = (prefs) => (prefs.main_seen_revision === null || Number.isSafeInteger(prefs.main_seen_revision))
+    && record(prefs.project_seen_revision) && record(prefs.read_ahead_revisions);
+
+function readPreferences(etag = '') {
+    return withinRequestLifetime(async (signal) => {
+        const response = await apiFetch('/api/ui/preferences', { cache: 'no-store', signal,
+            headers: etag ? { 'If-None-Match': etag } : undefined });
+        return { response, prefs: response.ok ? await response.json() : null };
+    });
+}
+
+/** Boot restores widths once; its older response can contribute cursor facts, but never the poll validator. */
+export function readInitialPreferences() {
+    return readPreferences().then(({ prefs }) => readablePreferences(prefs) ? prefs : null, () => null);
+}
+
+/** Shared cursor polling is independent of boot; only a complete, applied poll can supply its validator. */
+export function createSharedSeenReader(apply, canPoll) {
+    let etag = '', pending = null, dispatched = false, trailing = false;
+    function refresh() {
+        if (pending) {
+            trailing ||= dispatched && canPoll();
+            return pending;
+        }
+        // Main and Projects can ask in the same snapshot's application. Let both join before dispatch.
+        pending = Promise.resolve().then(async () => {
+            if (!canPoll()) return null;
+            dispatched = true;
+            const sentTag = etag;
+            const { response, prefs } = await readPreferences(sentTag);
+            dispatched = false;
+            const tag = response.headers.get('ETag');
+            if (response.status === 304 && sentTag && tag === sentTag) return null;
+            etag = '';
+            if (!readablePreferences(prefs)) return null;
+            apply(prefs);
+            if (response.status === 200 && completeSeenSnapshot(prefs) && /^(W\/)?"[!#-~\x80-\xff]*"$/.test(tag || '')) etag = tag;
+            return prefs;
+        }).catch(() => { etag = ''; return null; }).finally(() => {
+            const again = trailing;
+            pending = null;
+            dispatched = trailing = false;
+            if (again && canPoll()) void refresh();
+        });
+        return pending;
+    }
+    return refresh;
+}
 
 let spans = {};  // {chat_id: [[from, to], ...]}: the host's answers, joined (a later answer may arrive first)
 const listeners = new Set();
@@ -192,87 +244,147 @@ function coversArea(rects, width, height) {
  * A room instance's record of shared messages it showed whole. `feed` holds the bubbles (each
  * stamped `data-row-address` and, for work speech, `data-room-revisions`); `band()` is the visible
  * reading area (`project_read_state.readBand`); `shown()` says the room is the one on screen.
- * `sample()` runs at every reading moment the receipt notes (scroll edges, paints, arrivals), when a
- * part inside the feed scrolls, and when what concealed a message not read yet goes away (its own
- * listener and observer; `dispose` removes both).
+ * With `moment` (chat.js: the room's receipt, project_read_state.js), a moment is a paint: `probe()`, at the callback
+ * before it, takes what of the rows history drew is in view, and `sample(view, now)` reads that once the receipt's next
+ * callback follows the paint; the tracker's own moments go to `moment`. Without one, `sample()` reads what is in view at
+ * once, a live frame's rows too. Its own moments: a scroll in the feed (without `moment`, a part's alone) and what
+ * concealed a message not read yet going away (its own listener and observer; `dispose` removes both), and `flush()`,
+ * a part's scroll still waiting for its frame.
  */
-export function createSharedReadTracker({ chatId, feed, band, shown, post = postSharedRead }) {
+export function createSharedReadTracker({ chatId, feed, band, shown, moment = null, post = postSharedRead }) {
     const room = String(Number(chatId) || 0);
     const seen = new Map();  // address -> {size, spans, parts: [{rects}], node, overflow}
     const sent = new Set();
+    const offer = () => (moment || sample)();
     let watch = null;  // while something conceals a shared message not read yet: its end is a reading moment
     const unwatch = () => { watch?.disconnect(); watch = null; };
     function conceal(over) {
         if (watch || !over.length || typeof MutationObserver !== 'function') return;
         watch = new MutationObserver(() => {
             unwatch();
-            (globalThis.requestAnimationFrame || setTimeout)(sample);  // once painted without it; still concealed: again
+            // What it concealed is in no paint yet: the receipt follows the next one; without one, the next frame is the
+            // moment. Still concealed: watched again.
+            if (moment) moment(); else (globalThis.requestAnimationFrame || setTimeout)(() => sample());
         });
         for (const element of over) {
             watch.observe(element, { attributes: true, attributeFilter: ['inert', 'hidden', 'class', 'style'] });
             if (element.parentNode) watch.observe(element.parentNode, { childList: true });
         }
     }
-    function sample() {
-        if (!feed || !shown() || !ownerReads()) return;
-        const { rows, over } = visibleRows(feed, band());
+    function unsent() {
         const shared = [];
         for (const node of feed.querySelectorAll('[data-room-revisions][data-row-address]')) {
             let rooms;
             try { rooms = Object.keys(JSON.parse(node.dataset.roomRevisions)); } catch { continue; }
             if (!sent.has(node.dataset.rowAddress) && rooms.some((key) => key !== room)) shared.push(node);  // else the cursor reads it
         }
+        return shared;
+    }
+    const FOLDED = '.is-folded, [hidden], details:not([open])';  // a folded part is not shown
+    const within = (rows, box) => rows.map(([top, bottom]) => [Math.max(top, box.top), Math.min(bottom, box.bottom)])
+        .filter(([lo, hi]) => hi > lo);
+    // What of each shared message not read yet is in view now, by node (two may carry one address), as the page stands:
+    // its rows inside the band that nothing lies over, its top and, for each part that clips what it holds, where that
+    // part's content lies and the area it shows it in. Taken at the callback before a paint, it is what that paint
+    // shows. A row only a live frame drew is taken for `live` alone. Empty while the room is not the reader's.
+    function look(live) {
+        const view = new Map();
+        if (!feed || !shown() || !ownerReads()) return view;
+        const { rows, over } = visibleRows(feed, band());
+        const shared = unsent().filter((node) => live || node.dataset.historyId);
         if (shared.length && over.length) conceal(over);
-        if (!rows.length) return;
+        if (!rows.length) return view;
         const feedBox = feed.getBoundingClientRect();
         for (const node of shared) {
-            const address = node.dataset.rowAddress;
-            if (sent.has(address)) continue;
-            if (node.closest('.is-folded, [hidden], details:not([open])')) continue;  // a folded part is not shown
-            const box = node.getBoundingClientRect();
-            if (!(box.height > 0)) continue;
-            const inView = rows.map(([top, bottom]) => [Math.max(top, box.top), Math.min(bottom, box.bottom)])
-                .filter(([lo, hi]) => hi > lo);
+            if (node.closest(FOLDED)) continue;
+            const box = node.getBoundingClientRect(), inView = box.height > 0 ? within(rows, box) : [];
             if (!inView.length) continue;
-            const content = node.querySelector(':scope > .message');
-            let entry = seen.get(address);
+            const content = node.querySelector(':scope > .message'), entry = seen.get(node.dataset.rowAddress);
             const overflow = content ? (entry?.node === node && entry.width === box.width && Math.abs(entry.height - box.height) <= 1 ? entry.overflow
                 : overflowing(content)) : [];
             const clipping = overflow.filter(clips);
-            const size = JSON.stringify([box.width, Math.round(box.height), clipping.map((part) => [part.scrollWidth,
-                part.scrollHeight, part.clientWidth, part.clientHeight])]);
-            if (!entry || entry.size !== size || entry.node !== node) {  // a resize is a new reading
-                entry = { size, width: box.width, height: box.height, node, overflow, spans: [], parts: clipping.map(() => ({ rects: [] })) };
+            view.set(node, { rows: inView, top: box.top, width: box.width, height: box.height, overflow,
+                size: JSON.stringify([box.width, Math.round(box.height), clipping.map((part) => [part.scrollWidth,
+                    part.scrollHeight, part.clientWidth, part.clientHeight])]),
+                hides: Boolean(content?.querySelector('[hidden], details:not([open])')),
+                parts: clipping.map((part) => {
+                    const partBox = part.getBoundingClientRect();
+                    return { width: part.scrollWidth, height: part.scrollHeight,
+                        origin: [partBox.left + (part.clientLeft || 0) - part.scrollLeft, partBox.top + (part.clientTop || 0) - part.scrollTop],
+                        area: clientArea(part, clipping.filter((other) => other !== part && other.contains?.(part)), feedBox) };
+                }) });
+        }
+        return view;
+    }
+    // What `rows` of a node's view show, in its own coordinates: spans of its height and, for each part, rectangles of
+    // the content under its client area (scrolling sideways never shows rows out of view).
+    const inNode = (item, rows) => ({
+        spans: rows.map(([lo, hi]) => [lo - item.top, hi - item.top]),
+        parts: item.parts.map(({ origin: [x, y], area: [left, top, right, bottom] }) => rows.flatMap(([rowTop, rowBottom]) => {
+            const lo = Math.max(top, rowTop), hi = Math.min(bottom, rowBottom);
+            return hi > lo && right > left ? [[left - x, lo - y, right - x, hi - y]] : [];
+        })),
+    });
+    // Reads `view` (`look`), less what lies outside `open` (the band's rows nothing lies over now) when given. A message
+    // read in every part at one size is reported once history drew or adopted it; until history stamps a live frame's
+    // row, what was read of it stays recorded, and revised words of another size are read anew.
+    function credit(view, open = null) {
+        for (const [node, item] of view) {
+            const address = node.dataset.rowAddress;
+            const rows = open ? item.rows.flatMap(([top, bottom]) => within(open, { top, bottom })) : item.rows;
+            if (sent.has(address) || !rows.length) continue;
+            let entry = seen.get(address);
+            if (!entry || entry.size !== item.size || entry.node !== node) {  // a resize is a new reading
+                entry = { size: item.size, width: item.width, height: item.height, node, overflow: item.overflow, spans: [],
+                    parts: item.parts.map(() => ({ rects: [] })) };
             }
-            entry.spans = merge([...entry.spans, ...inView.map(([lo, hi]) => [lo - box.top, hi - box.top])]);
-            clipping.forEach((part, index) => {  // the content under its client area, in its own coordinates
-                const partBox = part.getBoundingClientRect();
-                const originX = partBox.left + (part.clientLeft || 0) - part.scrollLeft;
-                const originY = partBox.top + (part.clientTop || 0) - part.scrollTop;
-                const [left, top, right, bottom] = clientArea(part, clipping.filter((other) => other !== part
-                    && other.contains?.(part)), feedBox);
-                for (const [rowTop, rowBottom] of inView) {
-                    const lo = Math.max(top, rowTop), hi = Math.min(bottom, rowBottom);
-                    if (!(hi > lo && right > left)) continue;  // horizontal scrolling never shows rows out of view
-                    entry.parts[index].rects = addRect(entry.parts[index].rects,
-                        [left - originX, lo - originY, right - originX, hi - originY]);
-                }
-            });
+            const { spans, parts } = inNode(item, rows);
+            entry.spans = merge([...entry.spans, ...spans]);
+            parts.forEach((rects, index) => { for (const rect of rects) entry.parts[index].rects = addRect(entry.parts[index].rects, rect); });
             seen.set(address, entry);
-            const whole = covers(entry.spans, entry.height) && !content?.querySelector('[hidden], details:not([open])')
-                && clipping.every((part, index) => coversArea(entry.parts[index].rects, part.scrollWidth, part.scrollHeight));
-            if (whole) {
+            const whole = covers(entry.spans, entry.height) && !item.hides
+                && item.parts.every((part, index) => coversArea(entry.parts[index].rects, part.width, part.height));
+            if (whole && node.dataset.historyId) {
                 sent.add(address);
                 seen.delete(address);  // receipt identity is enough; retain no completed DOM subtree
                 void post(address).then((ok) => { if (!ok) { sent.delete(address); seen.delete(address); } });
             }
         }
     }
-    // A part inside the feed that scrolls (a wide table, a long code block) moves what it shows: a reading moment.
-    const inner = (event) => { if (event.target !== feed) sample(); };
+    // What a node's view shows, to compare two takes: its size and what its rows and parts show of it.
+    const shows = (item) => JSON.stringify([item.size, item.hides, inNode(item, item.rows)]);
+    // A reading moment. With `view`, what the callback before a paint took (`probe`), the receipt's callback after it
+    // has followed that paint: it is read less the rows something lies over now (an overlay another callback opened
+    // before that paint) and the rows history let go since (`release`); true when `now`, what this callback took,
+    // shows what `view` did not, so the paint after it is followed too: a view that holds still ends the following.
+    // Without, what is in view now is read at once.
+    function sample(view = null, now = null) {
+        if (!(view instanceof Map)) { credit(look(true)); return false; }
+        if (!feed || !shown() || !ownerReads()) return false;
+        const kept = unsent();
+        credit(new Map([...view].filter(([node]) => kept.includes(node))), visibleRows(feed, band()).rows);
+        return now instanceof Map && [...now].some(([node, item]) => !view.has(node) || shows(view.get(node)) !== shows(item));
+    }
+    // A scroll moves what the feed shows; its event comes before the callbacks of the frame that paints it. With `moment`,
+    // the feed's own scroll and a part's are a moment at once, so the receipt's first callback still comes before that
+    // paint (the room's own note comes from a callback of that frame, too late to take it); nothing is laid out in the
+    // event. Without one, the feed's own scroll is the receipt's moment, and a part inside the feed that scrolls (a wide
+    // table, a long code block) is one offered on its frame, once, still before paint (laid out inside a scroll event,
+    // WebKit can drop that part's own scroll anchoring). Only this standalone path has a pending frame to `flush`;
+    // `dispose` drops it unmeasured.
+    let frame = 0;
+    const take = () => { frame = 0; offer(); };
+    const drop = () => { if (frame && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(frame); frame = 0; };
+    const inner = (event) => {
+        if (moment) return void moment();
+        if (event.target === feed || frame) return;
+        if (typeof requestAnimationFrame === 'function') frame = requestAnimationFrame(take); else offer();
+    };
     feed?.addEventListener?.('scroll', inner, { capture: true, passive: true });
     return {
         sample,
+        probe: () => look(false),  // what of the rows history drew is in view, for the receipt to read once a paint followed
+        flush() { if (frame) { drop(); offer(); } },
         release(node) {
             const address = node?.dataset?.rowAddress;
             if (seen.get(address)?.node === node) seen.delete(address);
@@ -280,6 +392,7 @@ export function createSharedReadTracker({ chatId, feed, band, shown, post = post
         },
         dispose() {
             feed?.removeEventListener?.('scroll', inner, { capture: true });
+            drop();
             unwatch();
             seen.clear();
             sent.clear();

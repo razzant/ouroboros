@@ -838,6 +838,75 @@ def _supervisor_types(root):
     return [json.loads(line)["type"] for line in (root / "logs" / "supervisor.jsonl").read_text(encoding="utf-8").splitlines()]
 
 
+@pytest.mark.parametrize("paused", [False, True], ids=["dispatch", "resume"])
+def test_boot_fences_saved_assisted_resolver_until_current_proof(pool, tmp_path, monkeypatch, paused):  # noqa: F811
+    from ouroboros.owner_pause import install_fence
+    from supervisor import update_merge, worker_chat_lane
+    from supervisor.budget_resume import _restart_or_update_refusal
+
+    # Admit once in the old generation, and restore the actual queue row with matching old metadata.
+    repo = _boot_recovery(pool, tmp_path, monkeypatch)
+    tx = update_merge.read_update_tx()
+    monkeypatch.setattr(update_merge, "_unrecorded_assisted_hold", None)
+    monkeypatch.setattr(update_merge, "_server_assisted_authority", None, raising=False)
+    assert update_merge.enqueue_assisted_resolution_task(tx) == RESOLVER
+    assert queue.persist_queue_snapshot()
+    _acknowledged_resolver_restart(pool.root, queue.PENDING)
+    queue.PENDING.clear()
+    assert queue.restore_pending_from_snapshot() == 1
+    [row] = queue.PENDING
+    if paused:
+        install_fence(pool.root, RESOLVER, request_id="paused-before-boot")
+    # Fresh lifespan (the process-local latch starts without proof and is not a recorded recovery failure).
+    if begin_generation := getattr(update_merge, "set_assisted_admission_generation", None):
+        begin_generation(serving=True)  # pre-fix negative control reaches the same Resume/assignment assertions
+    marker = update_merge._update_tx_marker_path()
+    preserved = [marker, repo / ".git" / "index", repo / ".git" / "MERGE_HEAD", repo / "a.txt"]
+    before = [path.read_bytes() for path in preserved]
+    real_read = update_merge._observe_assisted_checkout
+    at_proof = []
+
+    def blocked():
+        allowed = workers.repo_writer_task_allowed(row)
+        refusal = _restart_or_update_refusal(queue, row, pool.root, RESOLVER)
+        workers.assign_tasks()
+        assert (allowed, (refusal or {}).get("error"), _drain(pool.slot), RESOLVER in queue.RUNNING) == (
+            False, "update_in_progress", [], False)
+
+    blocked()  # first supervisor turn before the finalizer enters
+
+    def slow_read(current):
+        assert not update_merge.assisted_recovery_held(current)  # still verifying, not a failure
+        assert worker_chat_lane.owner_conversation_gate_open()  # the existing independent dialogue path stays open
+        blocked()  # deterministic interleaving: admission while the checkout read is in flight
+        at_proof.append(current["task_id"])
+        raise OSError("synthetic verification interruption")
+
+    with monkeypatch.context() as attempt:
+        attempt.setattr(update_merge, "_observe_assisted_checkout", slow_read)
+        result = update_merge.finalize_managed_update_on_boot()
+    assert at_proof == [RESOLVER] and result["reason"] == "unknown_assisted_state"
+    blocked()
+    held = update_merge.read_update_tx()
+    assert held["assisted_recovery_hold"] == "git_unverified"
+    assert {k: v for k, v in held.items() if k != "assisted_recovery_hold"} == tx  # no new attempt or reset
+    assert [path.read_bytes() for path in preserved[1:]] == before[1:]
+
+    monkeypatch.setattr(update_merge, "_observe_assisted_checkout", real_read)
+    result = update_merge.finalize_managed_update_on_boot()
+    assert workers.repo_writer_task_allowed(row)
+    assert _restart_or_update_refusal(queue, row, pool.root, RESOLVER) is None
+    if paused:
+        assert result["reason"] == "assisted_precommit_paused"
+        workers.assign_tasks()
+        assert _drain(pool.slot) == []  # boot validated it without releasing the owner's Pause
+    else:
+        assert result["resumed"] is True
+        workers.assign_tasks()
+        assert _drain(pool.slot) == [RESOLVER]
+    assert (repo / "a.txt").read_bytes() == before[-1]
+
+
 @pytest.mark.parametrize("fault", ["bindings", "result"])
 def test_boot_recovery_claims_no_resume_until_its_resolver_is_admitted(pool, tmp_path, monkeypatch, fault):  # noqa: F811
     from supervisor import update_merge
@@ -849,12 +918,19 @@ def test_boot_recovery_claims_no_resume_until_its_resolver_is_admitted(pool, tmp
         write_task_result(pool.root, RESOLVER, "interrupted", admitted_dispatch="possible")
         original = result_signature(pool.root, RESOLVER)
         unreadable = unreadable_result(monkeypatch, RESOLVER)
-    assert update_merge.finalize_managed_update_on_boot(supervisor_ready=True) == {
-        "finalized": False, "resumed": False, "resolution_attempts": 1}
+    result = update_merge.finalize_managed_update_on_boot(supervisor_ready=True)
+    if fault == "bindings":
+        assert result == {"finalized": False, "resumed": False, "resolution_attempts": 1}
+    else:
+        assert result == {"finalized": False, "reason": "unknown_assisted_state",
+                          "msg": "Could not verify that update recovery can continue."}
     types = _supervisor_types(pool.root)
-    assert "managed_update_assisted_resume_unadmitted" in types and "managed_update_assisted_resumed" not in types
+    expected = "managed_update_assisted_resume_unadmitted" if fault == "bindings" else "managed_update_assisted_unknown_state"
+    assert expected in types and "managed_update_assisted_resumed" not in types
     stored = update_merge.read_update_tx()
-    assert stored["phase"] == "assisted_resolution" and stored["resolution_attempts"] == 1  # retried next boot
+    assert stored["phase"] == "assisted_resolution" and stored.get("resolution_attempts", 0) == (fault == "bindings")
+    if fault == "result":
+        assert stored["assisted_recovery_hold"] == "resolver_authority_unavailable"
     assert update_merge._merge_head_sha() == stored["target_sha"]  # never rolled back
     assert (repo / "a.txt").read_text(encoding="utf-8") == "the resolver's precious resolution\n"
     assert not queue.PENDING and not queue.RUNNING
@@ -864,7 +940,7 @@ def test_boot_recovery_claims_no_resume_until_its_resolver_is_admitted(pool, tmp
         unreadable["on"] = False
         assert result_signature(pool.root, RESOLVER) == original
     assert update_merge.finalize_managed_update_on_boot(supervisor_ready=True) == {
-        "finalized": False, "resumed": True, "resolution_attempts": 2}
+        "finalized": False, "resumed": True, "resolution_attempts": 2 if fault == "bindings" else 1}
     assert [row["id"] for row in queue.PENDING] == [RESOLVER]
     workers.assign_tasks()
     assert _drain(pool.slot) == [RESOLVER]
@@ -948,45 +1024,63 @@ def test_assisted_apply_reports_started_only_for_an_admitted_resolver(pool, monk
     import supervisor.worker_chat_lane as worker_chat_lane
     from ouroboros.gateway import control
     from supervisor import git_ops, state, update_merge
+    from tests import test_update_merge_assisted as tua
 
-    base = "a" * 40
-
-    def capture(cmd):
-        if "--abbrev-ref" in cmd:
-            return 0, "ouroboros", ""
-        if "MERGE_HEAD" in cmd:
-            return 1, "", ""
-        return (0, base, "") if cmd[:3] == ["git", "rev-parse", "--verify"] else (0, "", "")
+    repo, branch = tua._init_repo(pool.root)
+    assert git_ops.current_repo_dir() == repo  # the guard and durable marker use this checkout
+    head = tua._git(repo, "rev-parse", "--verify", "HEAD")
+    head.check_returncode()
+    base = head.stdout.strip()
 
     txs, rollbacks = [], []
     monkeypatch.setattr(reviewer_slot_config, "review_pool_slots", lambda **_kw: [])
-    monkeypatch.setattr(git_ops, "BRANCH_DEV", "ouroboros")
-    monkeypatch.setattr(git_ops, "git_capture", capture)
-    monkeypatch.setattr(git_ops, "_create_rescue_snapshot", lambda *_a, **_k: None)
-    monkeypatch.setattr(git_ops, "_collect_repo_sync_state", lambda: {})
+    monkeypatch.setattr(git_ops, "BRANCH_DEV", branch)
     monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_k: 10.0)
-    monkeypatch.setattr(update_merge, "write_update_tx", lambda tx: txs.append(dict(tx)))
+    write_update_tx = update_merge.write_update_tx
+
+    def record_update_tx(tx):
+        write_update_tx(tx)  # dispatch authorizes against the real, isolated marker
+        txs.append(update_merge.read_update_tx())
+
+    def record_rollback(reason, **_kwargs):
+        rollbacks.append((reason, update_merge.read_update_tx()))
+        return True, "rolled back"
+
+    monkeypatch.setattr(update_merge, "write_update_tx", record_update_tx)
     monkeypatch.setattr(update_merge, "ensure_assisted_resolver_ready", lambda _sha: True)
     monkeypatch.setattr(update_merge, "materialize_assisted_merge_live", lambda *_a: (True, "ok", "m0tree"))
-    monkeypatch.setattr(update_merge, "rollback_managed_update",
-                        lambda reason, **_k: rollbacks.append(reason) or (True, "rolled back"))
+    monkeypatch.setattr(update_merge, "rollback_managed_update", record_rollback)
     monkeypatch.setattr(worker_chat_lane, "preload_owner_control_path", lambda: [])
-    monkeypatch.setattr(workers, "close_repo_writer_admission", lambda _reason: None)
+    monkeypatch.setattr("supervisor.queue_snapshot.saved_queue_ready", lambda: True)  # isolate resolver admission
     monkeypatch.setattr(control, "_respawn_workers_after_failed_update", lambda: None)
+    # Mirror the serving lifespan: this process requires a fresh resolver proof.
+    monkeypatch.setattr(update_merge, "_unrecorded_assisted_hold", None)
+    monkeypatch.setattr(update_merge, "_server_assisted_authority", None)
+    update_merge.set_assisted_admission_generation(serving=True)
     if bindings == "torn":
         break_bindings(pool.root)
     plan = {"base_sha": base, "target_sha": "b" * 40, "local_snapshot": base, "kind": "conflicting",
-            "code_conflict_paths": ["ouroboros/config.py"], "doc_conflict_paths": []}
+            "code_conflict_paths": ["ouroboros/config.py"], "doc_conflict_paths": [],
+            # The prebuilt-tree precheck and rescue both use the real, isolated checkout.
+            "_ignored_merge_tree": base, "_ignored_conflict_trees": (), "_ignored_displaced_paths": ()}
     response = control._start_assisted_merge_fenced(
-        plan, {"phase": "stashing_local_work", "stash_sha": "", "local_work_carrier": "none"})
+        plan, {"phase": "stashing_local_work", "stash_sha": "", "local_work_carrier": "none",
+               "attempt_id": "1234567890ab",
+               "pre_update_sha": base, "pre_update_branch": branch, "target_sha": plan["target_sha"]})
     body = json.loads(response.body)
-    task_id = txs[-1]["task_id"]
+    task_id = txs[0]["task_id"]
     # The fresh transaction records its submission ahead of the one admission attempt;
-    # a proven refusal appended nothing, so it records the id unsubmitted again.
-    assert [tx.get("resolver_submitted_id") for tx in txs] == ["", "", task_id] + [""] * (bindings == "torn")
+    # a proven refusal records it unsubmitted again, then the gateway writes the cause before asking for rollback.
+    steps = [("materializing_assisted", "", None), ("assisted_resolution", "", None),
+             ("assisted_resolution", task_id, None)]
+    if bindings == "torn":
+        assert body["error"] == "the merge was staged but its resolver could not be started or admitted"
+        steps.extend([("assisted_resolution", "", None), ("assisted_resolution", "", body["error"])])
+    assert [(tx["phase"], tx["resolver_submitted_id"], tx.get("rollback_error")) for tx in txs] == steps
+    assert task_id and {tx["task_id"] for tx in txs} == {task_id}
     if bindings == "torn":
         assert response.status_code == 409 and body["rolled_back"] is True and "status" not in body
-        assert rollbacks == ["assisted_worker_start_failed"]
+        assert rollbacks == [("assisted_worker_start_failed", txs[-1])]
         assert not queue.PENDING and load_task_result(pool.root, task_id) is None
         assert _unadmitted(pool.root) == ["project_routing_fence_lookup_failed"]
     else:

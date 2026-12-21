@@ -162,6 +162,7 @@ class BriefInputs:
     # The subject's own checkout (``frozen.spec.root``): the prior-rounds section's "own checkout", never the
     # disposable checking directory ``repo_dir`` the frozen trees are read in (Astra RA2).
     history_root: Any = None
+    subagent_id: str = ""
 
 
 # ---------------------------------------------------------------------------
@@ -177,17 +178,19 @@ def first_send_bound(brief: BriefInputs) -> int:
     governance tiers take their inline share against the same hint.
     """
     from ouroboros.review_native_episode import review_native_transcript_bound
-    from ouroboros.reviewer_window import window_scaled_reserves
+    from ouroboros.reviewer_window import (
+        REVIEWER_FULL_WINDOW, resolve_reviewer_window, reviewer_window_binding, window_scaled_reserves,
+    )
     from ouroboros.tools.review_multi_model import _review_output_budget
-    from ouroboros.tools.scope_window import SCOPE_SIZING_FALLBACK_WINDOW, scope_window
+    from ouroboros.tools.scope_window import SCOPE_SIZING_FALLBACK_WINDOW, is_designated_default_reviewer
 
-    binding = {"model_role": f"reviewer:{brief.slot_id}" if brief.slot_id else "",
-               "credential_profile_id": brief.session_profile or None,
-               "use_local": brief.use_local}
-    window = scope_window(brief.model, **binding).sizing_window(SCOPE_SIZING_FALLBACK_WINDOW)
+    binding = {"session": brief.delegated, **reviewer_window_binding(brief, session=brief.delegated)}
+    resolved = resolve_reviewer_window(brief.model, **binding)
+    reserve_fallback = REVIEWER_FULL_WINDOW if is_designated_default_reviewer(brief.model) else SCOPE_SIZING_FALLBACK_WINDOW
     output_reserve, _margin = window_scaled_reserves(
-        window, output_reserve=_review_output_budget(), tokenizer_margin=50_000)
-    return review_native_transcript_bound(brief.model, output_reserve=output_reserve, **binding)
+        resolved.sizing_window(reserve_fallback), output_reserve=_review_output_budget(), tokenizer_margin=50_000)
+    return review_native_transcript_bound(brief.model, output_reserve=output_reserve,
+                                          sized=resolved.sizing_window(), **binding)
 
 
 def _history_reader(repo_dir: pathlib.Path, brief: BriefInputs) -> Any:
@@ -280,13 +283,12 @@ def _usable_input(brief: BriefInputs) -> Optional[int]:
     """This seat's usable input in estimated tokens, read through the canonical resolver the seat is sized with
     (``scope_window``, a delegated route's own acknowledgment included; ``reviewer_input_limit`` charges the reply
     reserve to a total window only); ``None`` only where no number exists (BIBLE P1: absent evidence is unknown)."""
-    from ouroboros.reviewer_window import reviewer_input_limit, window_scaled_reserves
+    from ouroboros.reviewer_window import reviewer_input_limit, reviewer_window_binding, window_scaled_reserves
     from ouroboros.tools.review_multi_model import _review_output_budget
     from ouroboros.tools.scope_window import scope_window
 
-    binding = {"model_role": f"reviewer:{brief.slot_id}" if brief.slot_id else "",
-               "credential_profile_id": brief.session_profile or None, "use_local": brief.use_local}
-    sized = scope_window(brief.model, session=brief.delegated, **binding).sizing_window(0)
+    binding = reviewer_window_binding(brief, session=brief.delegated)
+    sized = scope_window(brief.model, **binding).sizing_window(0)
     if not int(sized):
         return None
     # The typed window and the route binding keep a route-confirmed reply maximum in the reserve (Astra RA6D D12).
@@ -368,7 +370,7 @@ def _staged_diff(repo_dir: pathlib.Path, brief: BriefInputs) -> Tuple[str, str, 
 
 
 def _store_review_source(
-    repo_dir: pathlib.Path, brief: BriefInputs, raw: bytes, source_id: str,
+    repo_dir: pathlib.Path, brief: BriefInputs, raw: bytes, source_id: str, *, private: bool = False, loose: bool = False,
 ) -> Dict[str, Any]:
     """Store exact subject bytes at an address the seat's own reader reaches.
 
@@ -377,8 +379,9 @@ def _store_review_source(
     ``read_file(root="artifact_store", …)`` resolves under its data root. A
     delegated harness has no artifact store, only the project, so its brief
     additionally materializes the byte-exact copy inside the review's
-    ``.review-drive`` view, a tree that ignores itself whatever the project's own
-    rules (its own ``.gitignore``: the copies and their holder marks included).
+    ``.review-drive`` view. In a project, its own ``.gitignore`` ignores the
+    copies and holder marks. A seat's ``private`` copy writes no ignore rule:
+    its capture excludes the view.
     A store the host cannot write is not a
     refusal: the caller keeps the inline diff or the unavailable-preimage
     diagnostic, with the reason stated in either case.
@@ -393,30 +396,19 @@ def _store_review_source(
         identity = source_text_identity(raw)
         ref = store_actor_source_bytes(
             root, task_id, category="context_checkpoints", source_id=source_id,
-            data=raw, extension="txt")
+            data=raw, extension="txt", loose=loose)
     except (OSError, ValueError, TypeError) as exc:
         return {"error": f"{type(exc).__name__}: {exc}"}
     source: Dict[str, Any] = {**ref, "data_root": root}
     if brief.delegated:
         from ouroboros.review_evidence import materialize_commit_review_session_view
-        from ouroboros.utils import write_bytes_atomic
 
-        try:  # nothing of ours can enter a contributor's index, whatever the project ignores (Astra RA6D D5)
-            if not (ignore := repo_dir / ".review-drive" / ".gitignore").is_file():
-                write_bytes_atomic(ignore, b"# Ouroboros review copies: disposable, never part of the project\n*\n")
-        except OSError as exc:
-            return {"error": f"{type(exc).__name__}: {exc}"}
+        # A project gets the view's own ignore file first, and an ordinary non-Git workspace the copy directly
+        # (``review_evidence.place_view_copy``, the one writer the author's frames share), there from the bytes
+        # this caller holds when the source it has just stored cannot be read back (``held``).
         view = materialize_commit_review_session_view(
-            {"source_ref": ref, "task_id": task_id, "data_root": root}, repo_dir)
-        if view.get("session_source_status") != "ready" and not (repo_dir / ".git").exists():
-            # Project-scoped review also supports ordinary non-Git workspaces;
-            # no Git ignore check is meaningful there.
-            relative = pathlib.Path(".review-drive") / task_id / (ref["sha256"] + ".txt")
-            try:
-                write_bytes_atomic(repo_dir / relative, raw)
-                view.update(session_source_status="ready", session_relative_path=relative.as_posix())
-            except OSError as exc:
-                return {"error": f"{type(exc).__name__}: {exc}"}
+            {"source_ref": ref, "task_id": task_id, "data_root": root}, repo_dir, private=private, project=not private,
+            held=raw)
         if view.get("session_source_status") != "ready":
             return {"error": str(view.get("session_source_error") or "session_view_unavailable")}
         source["session_relative_path"] = view["session_relative_path"]
@@ -456,11 +448,16 @@ def _paged_diff_pointer(brief: BriefInputs, body: str, source: Dict[str, Any]) -
     )
 
 
-def paged_review_text(text: str, source: dict, *, label: str, delegated: bool) -> str:
-    """Disclose an exact, readable source in place of an oversized inline part."""
+def paged_review_text(text: str, source: dict, *, label: str, delegated: bool, mapped_path: str = "",
+                      file_path: str = "") -> str:
+    """Disclose an exact, readable source in place of an oversized inline part (``file_path``: its absolute path)."""
     path = source.get("session_relative_path") if delegated else source["path"]
     reader = (f"Read project-relative file `{path}` with your file tools" if delegated else
               f'Read with read_file(root="artifact_store", path="{path}")')
+    if mapped_path:
+        reader = f"Read the file mapped from `{mapped_path}` in HOST PATH MAP with your file tools"
+    elif file_path:
+        reader = f"Read the file `{file_path}` with your file tools"
     return (f"The complete {label} is not inlined because of the initial delivery size. "
             f"Nothing was truncated: {len(text)} characters, sha256 `{source['sha256']}`.\n"
             f"{reader}, in ranges (start_line/max_lines or start_char for long lines), "
@@ -754,8 +751,8 @@ def _retrieving_brief(
                      if brief.required_sources is not None else None)
     preimage_sources = []
     for row in required_rows or ():
-        if row.get("coverage_basis") != "preimage_unavailable":
-            continue
+        if row.get("coverage_basis") != "preimage_unavailable" or not row.get("preimage"):
+            continue  # a row with no preimage address already says why none is read (``scope_required_sources``)
         try:
             raw = subprocess.run(
                 ["git", "show", str(row["preimage"])], cwd=repo_dir, check=True,

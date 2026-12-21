@@ -122,10 +122,12 @@ def test_omitted_and_empty_selection_keep_the_canonical_body_and_touch_no_import
     omitted = _start(docs.ctx)
     empty = _start(docs.ctx, attachment_paths=[])
     assert omitted["status"] == empty["status"] == "started", (omitted, empty)
+    # Each fresh start checks the operations catalog for start claims, even without documents.
+    assert [call[0] for call in docs.engine.calls] == ["operations", "run"] * 2
     first, second = (call[2] for call in docs.engine.of("run"))
     assert "attachments" not in first and first == second
-    assert docs.engine.of("import") == docs.engine.of("operations") == []
-    assert "documents" not in omitted and not _chain(docs.root, DOCUMENT_IMPORT_REQUESTED)
+    assert "documents" not in omitted and "documents" not in empty
+    assert not _chain(docs.root, DOCUMENT_IMPORT_REQUESTED)
 
 
 def test_selected_document_is_imported_once_and_rides_the_recorded_run_body(docs):
@@ -640,8 +642,9 @@ def test_api_children_refuse_document_selection(docs, monkeypatch):
     assert not [row for row in ctx.pending_events if row["type"] == "schedule_subagent"]
 
 
-@pytest.mark.parametrize("sources", ["shared", "declared"])
-def test_scheduled_session_child_receives_selection_inputs_and_the_parents_receipt(docs, monkeypatch, sources):
+@pytest.mark.parametrize("sources, copies", [("shared", {}), ("declared", {}),
+                                            ("shared", {"inherited_attachment_paths": ["attachments/brief.md"]})])
+def test_scheduled_session_child_receives_selection_inputs_and_the_parents_receipt(docs, monkeypatch, sources, copies):
     from ouroboros.subagent_work_order import compile_external_work_order
     from ouroboros.tools import control
     from tests._shared import configure_test_subagent
@@ -653,14 +656,14 @@ def test_scheduled_session_child_receives_selection_inputs_and_the_parents_recei
     ctx = _scheduler_ctx(docs)
     result = control._schedule_task(ctx, subagent_id=selected, objective="Read the brief",
                                     expected_output="A summary", attachment_paths=["attachments/brief.md"],
-                                    attachment_import="new", input_sources=sources)
+                                    attachment_import="new", input_sources=sources, **copies)
     events = [row for row in ctx.pending_events if row["type"] == "schedule_subagent"]
     assert len(events) == 1, result
     saved = read_result(ctx.drive_root, events[0]["task_id"])
     assert saved["attachment_paths"] == ["attachments/brief.md"]
     assert saved["attachment_import"] == "new" and len(saved["document_import_intent"]) == 32
     rows = saved["task_contract"]["attachment_manifest"]
-    expected = {"attachments/brief.md"} if sources == "declared" else set(docs.rows)
+    expected = {"attachments/brief.md"} if sources == "declared" or copies else set(docs.rows)
     assert {row["relpath"] for row in rows} == expected
     brief = next(row for row in rows if row["relpath"] == "attachments/brief.md")
     receipt, = brief["engine_imports"]
@@ -682,6 +685,56 @@ def test_schedule_refuses_a_selection_the_parent_does_not_hold(docs, monkeypatch
     result = control._schedule_task(ctx, subagent_id=selected, objective="Read", expected_output="Summary",
                                     attachment_import="new")
     assert "attachment_import='new' needs a nonempty attachment_paths" in result
+
+
+@pytest.mark.parametrize("collision", [False, True], ids=["dotfile", "collision"])
+@pytest.mark.parametrize("select", [False, True], ids=["omitted", "selected-and-imported"])
+def test_shared_copies_keep_long_staged_names(docs, monkeypatch, collision, select):
+    from ouroboros import subagent_bootstrap
+    from ouroboros.artifacts import attachment_manifest_projection, resolve_attachment_manifest, stage_task_attachments
+    from ouroboros.tools import control
+    from supervisor.task_dispatch import build_scheduled_task_payload
+    from tests._shared import configure_test_subagent
+
+    parent = _scheduler_ctx(docs)
+    name = ("x" if collision else ".") + "x" * 195 + ".txt"
+    source = docs.sources / name
+    if collision:
+        source.write_bytes(b"Earlier same-name document.\n")
+        [earlier] = stage_task_attachments(docs.root, parent.task_id, [str(source)])
+    source.write_bytes(b"The selected long-name document.\n")
+    [row] = stage_task_attachments(docs.root, parent.task_id, [str(source)])
+    path = row["relpath"]
+    staged_name = pathlib.PurePosixPath(path).name
+    expected_name = f"{source.stem}.{row['sha256'][:12]}.txt" if collision else f"_{name}"
+    assert staged_name == expected_name and len(staged_name) > 200
+    parent_rows = [*docs.rows.values(), *([earlier] if collision else []), row]
+    parent.task_metadata["task_contract"].update(attachment_manifest_projection(
+        docs.root, parent.task_id, parent_rows))
+    selected = configure_test_subagent(monkeypatch, kind="agent_session", target="some-route=weak-model")
+    options = {"inherited_attachment_paths": [path], "attachment_paths": [path]} if select else {}
+    result = control._schedule_task(parent, subagent_id=selected, objective="Read the long-name document",
+                                    expected_output="A summary", input_sources="shared", **options)
+    [event] = [event for event in parent.pending_events if event["type"] == "schedule_subagent"]
+    task = build_scheduled_task_payload({**event, "tid": event["task_id"], "parent_id": parent.task_id,
+                                         "desc": event["objective"]})
+    child_drive = pathlib.Path(task["drive_root"])
+    copies = resolve_attachment_manifest(child_drive, task["id"], task["task_contract"])
+    assert [item["relpath"] for item in copies] == ([path] if select else [item["relpath"] for item in parent_rows]), result
+    assert pathlib.Path(copies[-1]["abs_path"]).read_bytes() == source.read_bytes()
+    if not select:
+        return
+    child = _delegating_ctx(child_drive, acting=False, task_id=task["id"])
+    child.budget_drive_root = docs.root
+    child.task_metadata = task["metadata"]
+    custody._CUSTODY.clear()
+    receipt = json.loads(subagent_bootstrap.bootstrap_before_context(
+        child, task, SimpleNamespace(executor="harness", blocked=False, availability={})))
+    assert receipt["status"] == "configured_session_started", receipt
+    (_, _, declared), (_, _, replay) = docs.engine.of("import")
+    assert declared["name"] == replay["name"] == staged_name
+    assert [call[2] for call in docs.engine.of("put")] == [source.read_bytes()]
+    assert docs.engine.of("run")[0][2]["attachments"] == [{"resourceId": "res_1"}]
 
 
 def test_bootstrap_carries_only_the_saved_first_start_selection(plan_setup, monkeypatch):
@@ -801,7 +854,7 @@ def test_an_unsettled_first_start_import_wakes_the_child_whose_next_start_keeps_
 def test_a_busy_first_start_import_wakes_the_child_with_guidance_and_its_retry_mints_the_saved_intent(
         docs, monkeypatch):
     """Busy refuses before any custody read: nothing is minted, the child is woken and told the run is
-    absent, and its retry mints exactly the intent saved at schedule time."""
+    absent. An intervening independent run does not consume the work order's saved import intent."""
     from ouroboros import delegate_documents, delegate_supervision, subagent_bootstrap, subagent_runtime
 
     real_lock = delegate_documents._import_lock
@@ -819,12 +872,30 @@ def test_a_busy_first_start_import_wakes_the_child_with_guidance_and_its_retry_m
     subagent_bootstrap.append_startup_receipt(SimpleNamespace(), messages, wake)
     assert "no run of this work order exists" in messages[0]["content"]
     assert "Physical custody is unresolved" not in messages[0]["content"]
+    independent = _entry(docs, monkeypatch)
+    assert independent["status"] == "started" and "attachments" not in docs.engine.of("run")[0][2], independent
+    assert not docs.engine.of("import") and docs.ctx._configured_actor_bootstrap["physical_started"]
+    _settle(docs, independent["run_id"])
     custody._CUSTODY.clear()
     started = json.loads(subagent_runtime.delegate_start_entry(docs.ctx, "").text)
     assert started["status"] == "started", started
-    assert docs.engine.of("run")[0][2].get("attachments") == [{"resourceId": "res_1"}]
+    assert len(docs.engine.of("run")) == 2
+    assert docs.engine.of("run")[1][2].get("attachments") == [{"resourceId": "res_1"}]
     (minted,) = _chain(docs.root, DOCUMENT_IMPORT_REQUESTED)
     assert minted["intent"] == "intent-saved-at-schedule" and _record(docs)["state"] == "ready"
+
+
+def test_unreadable_initial_identity_does_not_drop_saved_documents(docs):
+    from ouroboros import delegate_bootstrap_identity, subagent_bootstrap, subagent_runtime
+
+    task = _first_start_task(docs, "new")
+    subagent_bootstrap._prepare_actor_first_bootstrap(docs.ctx, task, _HARNESS)
+    path = delegate_bootstrap_identity._path(docs.root, docs.ctx.task_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("{damaged identity", encoding="utf-8")
+    receipt = json.loads(subagent_runtime.delegate_start_entry(docs.ctx, "Use the assignment").text)
+    assert receipt["reason"] == "initial_invocation_unknown" and not receipt.get("definitely_unrun"), receipt
+    assert not docs.engine.of("import") and not docs.engine.of("run")
 
 
 @pytest.mark.parametrize("own,attached", [(["attachments/brief.md"], True), ([], False)], ids=["reselected", "none"])
@@ -867,27 +938,202 @@ def test_a_woken_childs_import_choice_alone_still_attaches_the_saved_documents(d
     assert _record(docs)["import_key"] == minted[-1] and len(docs.engine.bindings) == len(minted)
 
 
-def test_a_restored_episode_that_started_nothing_still_carries_the_saved_documents(docs):
+@pytest.mark.parametrize("case", ["verified", "changed", "missing", "lost-start"])
+def test_a_restored_episode_that_started_nothing_still_carries_the_saved_documents(docs, monkeypatch, case):
     """A pause or restart between the wake and the child's own start restores its episode, and the
-    host starts nothing then; the child's next start is still the work order's first start."""
-    from ouroboros import subagent_bootstrap, subagent_runtime
+    host starts nothing then; the child's next start still gets the first work order's inputs."""
+    from ouroboros import dialogue_store, subagent_bootstrap, subagent_runtime
+    from ouroboros.artifacts import stage_task_attachments
+    from ouroboros.chat_uploads import store_upload, upload_specs
+    from ouroboros.held_note_sources import chat_upper
+    from ouroboros.owner_held_state import ATTACHMENT_SELECTION_UPPER
+    from ouroboros.owner_mailbox import write_owner_message
+    from ouroboros.owner_relay import owner_row_source
+    from ouroboros.tools import delegate
+    from ouroboros.utils import utc_now_iso
 
+    # Keep the actual configured order; the transport suite's default actor fixture replaces it.
+    monkeypatch.setattr(delegate, "prepare_delegate_start_actor", subagent_runtime.prepare_delegate_start_actor)
     task = _first_start_task(docs, "new")
+    opening = docs.sources / "opening.mp4"
+    opening.write_bytes(b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom")
+    [video] = stage_task_attachments(docs.root, "t-root", [str(opening)])
+    assert (video["status"], video["mime"]) == ("staged", "video/mp4"), video
+    task["task_contract"]["inherited_attachment_paths"] = ["attachments/brief.md"]
+    docs.ctx.task_metadata.update(task_contract=task["task_contract"], resource_intent={"kind": "explicit_none"})
+    docs.ctx.task_metadata[ATTACHMENT_SELECTION_UPPER] = chat_upper(docs.root)
     docs.engine.faults = [("import", "lose")]
     assert subagent_bootstrap.bootstrap_before_context(docs.ctx, task, _HARNESS)
     key = _record(docs)["import_key"]
     custody._CUSTODY.clear()
     restored = _delegating_ctx(docs.root, acting=False, task_id="t-docs")  # a fresh worker's context
-    restored.task_metadata = {**restored.task_metadata, "task_contract": task["task_contract"]}
+    restored.task_metadata = dict(docs.ctx.task_metadata)
     receipt = json.loads(subagent_bootstrap.bootstrap_before_context(
         restored, {**task, "_working_recovery": {}}, _HARNESS))
     assert receipt["status"] == "configured_session_continuation", receipt
     assert receipt["continuation"]["delegated_runs_started"] == 0 and docs.engine.of("run") == []
+    assert restored._configured_actor_bootstrap["exact_start_pending"] is False
+
+    # Two independent uploads with the same bytes and display name. The one already in the child's
+    # store must never stand in for the newly addressed one. No child drains the parent's new mail.
+    data = b"A late attachment.\n"
+    child_source, _ = store_upload(data, "note.txt", data_dir=docs.root)
+    [own] = stage_task_attachments(docs.root, restored.task_id, [str(child_source)])
+    _, upload = store_upload(data, "note.txt", data_dir=docs.root)
+    row = dialogue_store.append(docs.root, "chat", {
+        "chat_id": 1, "source": "web", "direction": "in",
+        "ts": utc_now_iso(), "client_message_id": "late-docs-file", "text": "Read the next note.",
+        "attachments": [upload],
+    }).row
+    source_ref, text = owner_row_source(row)
+    [late] = stage_task_attachments(docs.root, "t-root", upload_specs(row, docs.root))
+    assert own["sha256"] == late["sha256"] and own["relpath"] != late["relpath"]
+    assert write_owner_message(docs.root, text, "t-root", client_message_id=row["client_message_id"],
+                               origin_message_ref=source_ref, attachment_manifest=[late])
+    late_path = pathlib.Path(late["abs_path"])
+    if case == "changed":
+        late_path.write_bytes(b"X" + data[1:])  # same length, different SHA
+    elif case == "missing":
+        late_path.unlink()
+    elif case == "lost-start":
+        docs.engine.faults = [("run", "lose")]
     started = json.loads(subagent_runtime.delegate_start_entry(restored, "").text)
-    assert started["status"] == "started", started
-    assert docs.engine.of("run")[0][2].get("attachments") == [{"resourceId": "res_1"}]
+    if case in {"changed", "missing"}:
+        assert (started["status"], started["reason"], started["definitely_unrun"]) == (
+            "refused", "readonly_inputs_unavailable", True), started
+        assert docs.engine.of("run") == []
+        return
+    (_, _, body), = docs.engine.of("run")
+    assert body["attachments"] == [{"resourceId": "res_1"}]
+    scope = pathlib.Path(body["scope"]["root"])
+    scope_manifest = scope / "inputs.json"
+    manifest_bytes = scope_manifest.read_bytes()
+    copied = {pathlib.Path(item["source"]): scope / item["local"] for item in json.loads(manifest_bytes)}
+    assert copied[late_path].read_bytes() == copied[pathlib.Path(own["abs_path"])].read_bytes() == data
+    assert copied[late_path] != copied[pathlib.Path(own["abs_path"])]
+    assert not list(scope.rglob(opening.name)) and pathlib.Path(video["abs_path"]).read_bytes() == opening.read_bytes()
     assert {call[1] for call in docs.engine.of("import")} == {key}
     assert len(_chain(docs.root, DOCUMENT_IMPORT_REQUESTED)) == 1
+
+    if case == "lost-start":
+        pending = started["pending_invocation_id"]
+        scopes = set(scope.parent.iterdir())
+        # The pending invocation already owns a scope. Losing the original after
+        # staging cannot create a new preparation or replace the custody refusal.
+        late_path.unlink()
+        retried = json.loads(subagent_runtime.delegate_start_entry(restored, "", retry_of=pending).text)
+        assert (retried["status"], retried["reason"]) == ("refused", "invocation_store_unproven"), retried
+        assert len(docs.engine.of("run")) == 1 and set(scope.parent.iterdir()) == scopes
+        assert scope_manifest.read_bytes() == manifest_bytes and copied[late_path].read_bytes() == data
+        return
+
+    assert started["status"] == "started", started
+    _settle(docs, started["run_id"])
+    later = json.loads(subagent_runtime.delegate_start_entry(restored, "").text)
+    assert later["status"] == "started", later
+    (_, _, later_body) = docs.engine.of("run")[-1]
+    later_scope = pathlib.Path(later_body["scope"]["root"])
+    assert later_scope != scope and "attachments" not in later_body
+    assert not list(later_scope.rglob(late_path.name)) and not list(later_scope.rglob(opening.name))
+    [own_copy] = later_scope.rglob(child_source.name)
+    assert own_copy.read_bytes() == data
+
+
+@pytest.mark.parametrize("identity_unreadable", [False, True], ids=["readable-identity", "unreadable-identity"])
+def test_empty_inherited_attachment_selection_applies_to_first_assignment_not_first_run(docs, monkeypatch,
+                                                                                          identity_unreadable):
+    """An explicit empty opening selection alone still needs the assignment's first-start decision."""
+    from ouroboros import delegate_bootstrap_identity, dialogue_store, subagent_bootstrap, subagent_runtime
+    from ouroboros.artifacts import stage_task_attachments
+    from ouroboros.chat_uploads import store_upload, upload_specs
+    from ouroboros.owner_mailbox import write_owner_message
+    from ouroboros.owner_relay import owner_row_source
+    from ouroboros.tools import control, delegate
+    from ouroboros.utils import utc_now_iso
+    from supervisor.task_dispatch import build_scheduled_task_payload
+    from tests._shared import configure_test_subagent
+
+    monkeypatch.setattr(delegate, "prepare_delegate_start_actor", subagent_runtime.prepare_delegate_start_actor)
+    actor = configure_test_subagent(monkeypatch, kind="agent_session", target="some-route=weak-model")
+    parent = _scheduler_ctx(docs)
+    parent.current_chat_id = 1
+    parent.task_metadata["resource_intent"] = {"kind": "explicit_none"}
+    queued = control._schedule_task(parent, subagent_id=actor, objective="Summarize the work",
+                                    expected_output="A summary", access="readonly", inherited_attachment_paths=[])
+    events = [row for row in parent.pending_events if row["type"] == "schedule_subagent"]
+    assert len(events) == 1, queued
+    [event] = events
+    task = build_scheduled_task_payload({**event, "tid": event["task_id"], "parent_id": parent.task_id,
+                                         "desc": event["objective"]})
+    contract = task["task_contract"]
+    assert contract["inherited_attachment_paths"] == [] and not contract["attachment_manifest"]
+    assert all(key not in task and key not in task["metadata"] for key in (
+        "knowledge_notes", "attachment_paths", "attachment_import", "prepared_input_files", "persistent"))
+
+    def episode(**carrier):
+        custody._CUSTODY.clear()
+        ctx = _delegating_ctx(pathlib.Path(task["drive_root"]), acting=False, task_id=task["id"])
+        ctx.budget_drive_root = docs.root
+        ctx.task_metadata = dict(task["metadata"])
+        wake = subagent_bootstrap.bootstrap_before_context(ctx, {**task, **carrier}, _HARNESS)
+        return ctx, json.loads(wake)
+
+    def unreadable_identity(*_args):
+        raise OSError("Cannot read the initial invocation identity")
+
+    # A real read fault can wake the nanny before any POST; its saved episode resumes without auto-starting.
+    with monkeypatch.context() as fault:
+        fault.setattr(delegate_bootstrap_identity, "read_identity", unreadable_identity)
+        _, wake = episode()
+    assert wake["status"] == "configured_session_recovery_wake", wake
+    assert wake["recovery"]["reason"] == "initial_invocation_unknown"
+    child, wake = episode(_working_recovery={})
+    assert wake["status"] == "configured_session_continuation", wake
+    assert wake["continuation"]["delegated_runs_started"] == 0 and not docs.engine.of("run")
+
+    data = b"Late owner attachment.\n"
+    _, upload = store_upload(data, "late-note.txt", data_dir=docs.root)
+    row = dialogue_store.append(docs.root, "chat", {
+        "chat_id": 1, "source": "web", "direction": "in", "ts": utc_now_iso(),
+        "client_message_id": "late-assignment-file", "text": "Use the new note.", "attachments": [upload],
+    }).row
+    source, text = owner_row_source(row)
+    [late] = stage_task_attachments(docs.root, parent.task_id, upload_specs(row, docs.root))
+    assert late["status"] == "staged", late
+    assert write_owner_message(docs.root, text, parent.task_id, client_message_id=row["client_message_id"],
+                               origin_message_ref=source, attachment_manifest=[late])
+
+    def scope_attachments():
+        _, _, body = docs.engine.of("run")[-1]
+        assert body["access"] == "readonly" and "attachments" not in body
+        scope = pathlib.Path(body["scope"]["root"])
+        assert (scope / "inputs.json").is_file(), scope
+        return sorted((path.name, path.read_bytes()) for path in scope.rglob("attachments/*") if path.is_file())
+
+    # Even with the same actor and work-order text, the explicit selector makes this independent.
+    independent = json.loads(subagent_runtime.delegate_start_entry(
+        child, child._configured_actor_bootstrap["canonical_work_order"], subagent_id=actor, access="readonly").text)
+    assert independent["status"] == "started" and len(docs.engine.of("run")) == 1, independent
+    assert scope_attachments() == []
+
+    if identity_unreadable:
+        with monkeypatch.context() as fault:
+            fault.setattr(delegate_bootstrap_identity, "read_identity", unreadable_identity)
+            refused = json.loads(subagent_runtime.delegate_start_entry(child, "Start the assignment.").text)
+        assert (refused["status"], refused["reason"]) == ("refused", "initial_invocation_unknown"), refused
+        assert not refused.get("definitely_unrun") and len(docs.engine.of("run")) == 1
+        return
+
+    assigned = json.loads(subagent_runtime.delegate_start_entry(child, "Start the assignment.").text)
+    assert assigned["status"] == "started" and len(docs.engine.of("run")) == 2, assigned
+    assert scope_attachments() == [(pathlib.Path(late["abs_path"]).name, data)]
+    assert _retained(docs).read_bytes() == BRIEF  # the excluded opening file still exists
+
+    child, wake = episode(_working_recovery={})
+    assert wake["continuation"]["delegated_runs_started"] == 2 and len(docs.engine.of("run")) == 2
+    later = json.loads(subagent_runtime.delegate_start_entry(child, "Check a further detail.").text)
+    assert later["status"] == "started" and len(docs.engine.of("run")) == 3, later
+    assert scope_attachments() == [] and not docs.engine.of("import")
 
 
 def _own_new_publication_lost(docs, ctx, paths):

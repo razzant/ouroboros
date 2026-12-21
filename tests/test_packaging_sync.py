@@ -120,8 +120,8 @@ def test_architecture_docs_describe_bundle_bootstrap_not_per_launch_core_sync():
 def test_readme_version_history_stays_within_minor_row_limit():
     readme = (REPO / "README.md").read_text(encoding="utf-8")
 
-    warnings = check_history_limit(readme)
-    assert not [w for w in warnings if "minor rows" in w]
+    # Check all three P9 limits on the real table, independently of historical installer fixtures.
+    assert check_history_limit(readme) == []
 
 
 def test_readme_version_history_rows_render_as_three_cells():
@@ -164,8 +164,15 @@ def test_readme_documents_packaged_cli_installer_and_locked_source_env():
     assert "./Ouroboros/bin/install-ouroboros-cli" in readme
     assert r"Ouroboros\bin\install-ouroboros-cli.cmd" in readme
     assert "uv sync --locked --extra browser --group dev" in readme
-    assert "https://astral.sh/uv/0.12.1/install.sh" in readme
-    assert "https://astral.sh/uv/0.12.1/install.ps1" in readme
+    pyproject = (REPO / "pyproject.toml").read_text(encoding="utf-8")
+    uv_pin = re.search(r'^required-version = "==([^"]+)"$', pyproject, re.MULTILINE)
+    assert uv_pin is not None, "pyproject.toml must pin uv to an exact version"
+    installer_url = f"https://astral.sh/uv/{uv_pin.group(1)}"
+    for path in ("README.md", "docs/install/index.html", "site/install/index.html"):
+        guide = (REPO / path).read_text(encoding="utf-8")
+        assert "git clone --branch ouroboros https://github.com/razzant/ouroboros.git" in guide
+        assert f"{installer_url}/install.sh" in guide
+        assert f"{installer_url}/install.ps1" in guide
     assert "ouroboros run --start \"2+2?\"" in readme
 
 
@@ -302,21 +309,52 @@ def test_safety_prompt_protected_path_list_mirrors_runtime_policy():
     LLM supervisor is the only gate for MCP/extension tools, so it needs the
     exact names). It must equal ``PROTECTED_RUNTIME_PATHS`` plus the
     ``ouroboros/contracts/`` prefix — a drifted list silently stops protecting
-    whatever was added to the policy module."""
+    whatever was added to the policy module. The marker is the rule's scope:
+    the names are protected only under the folders the host states as
+    Ouroboros's own repository (``safety_evidence.OWN_REPOSITORY``). Without
+    that scope the Supervisor read a project's ``.github/workflows/ci.yml`` as
+    protected."""
     from ouroboros.runtime_mode_policy import (
         PROTECTED_RUNTIME_PATH_PREFIXES,
         PROTECTED_RUNTIME_PATHS,
     )
+    from ouroboros.safety_evidence import OWN_REPOSITORY
 
     safety_md = (REPO / "prompts" / "SAFETY.md").read_text(encoding="utf-8")
-    marker = ("(exact mirror of `PROTECTED_RUNTIME_PATHS` plus the protected prefix in "
-              "`ouroboros/runtime_mode_policy.py`):")
+    marker = f"modifying a protected path under `work.{OWN_REPOSITORY}`:"
     start = safety_md.find(marker)
     assert start != -1, "SAFETY.md lost its protected-path mirror sentence"
     sentence = safety_md[start + len(marker):].split("\n", 1)[0].split("`. ", 1)[0]  # the list ends its sentence
     listed = set(re.findall(r"`([^`]+)`", sentence + "`"))
     expected = set(PROTECTED_RUNTIME_PATHS) | set(PROTECTED_RUNTIME_PATH_PREFIXES)
     assert listed == expected, listed ^ expected
+
+
+# Siblings of a protected module family that stay editable in Advanced, each with its reason. Every other
+# sibling on disk must be protected: a split of a protected module then records whether its new leaf keeps
+# the label, instead of dropping it from the list unnoticed, as earlier gaps were (the label-parity blocks
+# of runtime_mode_policy.py). A leaf named outside these families is not seen here.
+EDITABLE_FAMILY_SIBLINGS = {
+    "ouroboros/safety_config.py": "never protected: born from the editable ouroboros/config.py, and the callers "
+                                  "of its owner-write check (config.py, gateway/settings.py) stay editable; "
+                                  "the owner kept it editable on 08.12.2026",
+}
+PROTECTED_FAMILY_GLOBS = ("ouroboros/safety*.py", "ouroboros/tools/registry*.py", "supervisor/update_*.py")
+
+
+def test_every_sibling_of_a_protected_family_is_protected_or_named_editable():
+    from ouroboros.runtime_mode_policy import is_protected_runtime_path
+
+    on_disk = {path.relative_to(REPO).as_posix() for pattern in PROTECTED_FAMILY_GLOBS for path in REPO.glob(pattern)}
+    unclassified = sorted(path for path in on_disk
+                          if not is_protected_runtime_path(path) and path not in EDITABLE_FAMILY_SIBLINGS)
+    assert not unclassified, (
+        f"new siblings of a protected family: {unclassified}. Protect each in ouroboros/runtime_mode_policy.py "
+        "(and the prompts that mirror it), or name it here with the reason it stays editable in Advanced")
+    stale = sorted(path for path in EDITABLE_FAMILY_SIBLINGS if path not in on_disk or is_protected_runtime_path(path))
+    assert not stale, f"editable siblings that are gone or now protected: {stale}"
+    unexplained = sorted(path for path, reason in EDITABLE_FAMILY_SIBLINGS.items() if not reason.strip())
+    assert not unexplained, f"editable siblings named without the reason they stay editable: {unexplained}"
 
 
 def test_architecture_doc_does_not_claim_ensure_managed_repo_fetches():

@@ -16,23 +16,28 @@ side lets the lock go: a preparation's hold (its folder and start written beside
 claim, the owed duty of a temporary registration being created, and a bound release with the folder mark it sets
 before it leaves and keeps until its answer (``FOLDER`` and X's exact recorded root). Its holds are short and local:
 the engine is asked only once the lock went, except by the request that may create a registration, and no holder waits
-for another lock (#4365). A release reads the holds, asks about each folder, then rereads under its last hold, asking
-again about any use read after its question, and marks. A preparation publishes its hold under the hold that read the
+for another lock (#4365). A release observes its folder's uses outside the lock in short reads and asks about each
+folder; under its last hold it reads by id only what may have moved since (``FolderView``) and marks once each use it
+read was asked about. A preparation publishes its hold under the hold that read the
 unanswered releases, only once none of them may concern its folder: it asks outside the lock, waits for the lock of a
 registration the engine does not rule out, and reads them again; a start's claim asks again. Whichever hold comes
 first, the later one sees it.
 
-A run that ended still holds through its task line's Continue and its task's Keep gate, found by addressed reads only:
+A run that ended still holds through its task line's Continue and its task's Keep gate. Discovery uses
 the custody set, the live census, the recoverable handles, the registration's exact recorded root, and the uses its
 owed duty keeps (``workspace_uses``, and one ``custody_registration_uses`` row per linked START), which last exactly as
 long as that duty. Both sides write them under the lock: a START's claim names the duties alive on its engine
 (``registration_links``) and its START_REQUESTED adds its invocation to each in the same commit; a duty's creation
 records the live uses it observed before its possibly-creating request, under the one hold that writes the duty
 (``creation_fence``); unable to observe, it sends nothing. Neither asks the engine; the release does, for each use it
-finds, and gates the Keep of every related ended user. Each run the engine matched to the folder becomes one more uses
-row (``matched``) unless a durable read finds it anyway, so that answer outlives the spelling it was asked about and the
-passing reads that found it. An unreadable preparation note is recorded as unknown and holds that one registration. A use that ended before a registration existed never met it: its next
-start prepares again.
+finds, and gates the Keep of every related ended user. Each run the engine matched to the folder, and each pending
+START (its run once bound), becomes one more uses row (``matched``) unless a durable read finds it anyway; one answer
+is kept in one transaction. A preparation's positive answer follows its exact invocation (that live
+preparation, then the START whose folder the claim records unchanged), not a later use of the spelling.
+A START that never started names no run and holds nothing by it. An unreadable preparation note is recorded as
+unknown and holds that one registration.
+A use that ended before creation prepares again on its next start. Without creation-time links, neither an old
+creator nor the historical walk can date the binding; both page the START index (``HistoricalWindow``).
 """
 from __future__ import annotations
 
@@ -40,6 +45,7 @@ import contextlib
 import hashlib
 import json
 import logging
+import os
 
 log = logging.getLogger(__name__)
 
@@ -64,14 +70,15 @@ def start_workspace(body, execution_root="", thread_folder="") -> str:
     return request_workspace(body) or str(execution_root or "") or str(thread_folder or "")
 
 
-def workspace_lock(drive, engine):
+def workspace_lock(drive, engine, *, timeout_sec=None):
     """The engine route's one lock over workspace holds, recorded starts' claims and registration releases. Every
     hold is short and local: nothing under it asks the engine or waits for another lock, except the request that may
     create a temporary registration and the duty it records (``creation_fence``). Its file names the function holding
     it."""
     from ouroboros.delegate_custody_usage import project_retirement_lock
 
-    return project_retirement_lock(drive, FOLDER, engine=engine)
+    options = {} if timeout_sec is None else {"timeout_sec": timeout_sec}
+    return project_retirement_lock(drive, FOLDER, engine=engine, **options)
 
 
 ARRIVALS_SEC = 20.0  # how long a start keeps asking about releases that keep arriving: the fence's own wait
@@ -100,13 +107,6 @@ def folder_release(drive, registration_root, engine) -> str:
     from ouroboros.delegate_custody_current import removal_status
 
     return removal_status(drive, FOLDER + registration_root, engine)[0] if registration_root else ""
-
-
-def mark_folder_release(drive, registration_root, engine, project_id) -> None:
-    """Set (``project_id``) or end ("") the folder mark of a bound release of this exact recorded root."""
-    from ouroboros.delegate_custody_current import mark_removal
-
-    mark_removal(drive, FOLDER + registration_root, engine, project_id)
 
 
 def candidate_answer(gateway, project_id, store_id, registration_root, folder) -> str:
@@ -245,13 +245,14 @@ def creation_fence(drive, engine, invocation_id):
     """Enter immediately before a possibly creating POST, after preparation and any legacy root lock and lookup.
     Yield the live uses on this engine route, across stores, omitting this preparation; hold the route lock through
     the POST and creation duty. Busy or unobservable is typed and sends no POST, without losing a known adoption."""
+    from ouroboros.delegate_custody_current import defer_outbox
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
 
-    with contextlib.ExitStack() as fence:
+    with defer_outbox(), contextlib.ExitStack() as fence:
         acquired(fence, workspace_lock(drive, engine), "Could not enter the workspace fence")
         try:
             route = {**engine, "store_identity_unproven": True}  # every store of the route: the new one is not known
-            uses = [use for use in _live_uses(drive, None, route) if use != {"invocation_id": invocation_id}]
+            uses = [use for use in _live_uses(drive, route) if use != {"invocation_id": invocation_id}]
         except Exception as exc:  # unknown is never none: the request that may create waits
             refusal = ClaudexorUnavailable("registration_unconfirmed", f"The live uses of this folder could not be "
                                            f"read: {type(exc).__name__}. Nothing was sent.")
@@ -338,18 +339,13 @@ def _reap(note) -> None:
                     note.name, exc.errno)
 
 
-def _live_rows(txn, project_id) -> tuple:
-    """Inside one read: the pending STARTs' request facts and the rows custody holds, of every other project
-    (``None``: of every project, before the registration has an id)."""
-    from ouroboros.delegate_custody_current import HELD, HELD_WHERE
-
-    if project_id is None:
-        pending = txn.conn.execute("SELECT facts FROM obligations WHERE set_name='custody_open' AND id LIKE 'invocation:%'")
-        return [json.loads(row["facts"])["request"] for row in pending], txn.custody_raw_rows(HELD_WHERE, (HELD,))
-    pending = [json.loads(row["facts"])["request"] for row in txn.conn.execute(
-        "SELECT facts FROM obligations WHERE set_name='custody_open' AND id LIKE 'invocation:%' AND CASE "
-        "WHEN json_valid(facts) THEN json_extract(facts, '$.request.project_id') IS NOT ? ELSE 1 END", (project_id,))]
-    return pending, txn.custody_raw_rows(f"{HELD_WHERE} AND project_id IS NOT ?", (HELD, project_id))
+def _pending_requests(txn, project_id) -> list:
+    """Inside a read: the pending STARTs' request facts, of every other project (``None``: of every project)."""
+    pending = "SELECT facts FROM obligations WHERE set_name='custody_open' AND id LIKE 'invocation:%'"
+    rows = txn.conn.execute(pending) if project_id is None else txn.conn.execute(
+        pending + " AND CASE WHEN json_valid(facts) THEN json_extract(facts, '$.request.project_id') IS NOT ? "
+        "ELSE 1 END", (project_id,))
+    return [json.loads(row["facts"])["request"] for row in rows]
 
 
 def _alive_duties(drive, engine) -> list:
@@ -378,14 +374,15 @@ def start_fence(drive, payload):
         yield
 
 
-def _live_uses(drive, project_id, engine) -> list:
+def _live_uses(drive, engine) -> list:
+    """Creation has no project id yet: read pending and live uses across the route."""
     from ouroboros import store
-    from ouroboros.delegate_custody_current import _decode
+    from ouroboros.delegate_custody_current import HELD, HELD_WHERE, _decode
     from ouroboros.execution_domain import may_share_registration
 
     uses = [start if folder is not None else {UNKNOWN: "preparation_unreadable"} for folder, start in _prepared(drive, engine)]
     with store.open_store(drive, write=False) as txn:
-        pending, rows = _live_rows(txn, project_id)
+        pending, rows = _pending_requests(txn, None), txn.custody_raw_rows(HELD_WHERE, (HELD,))
     # Only a START that recorded no folder of its own ("") names none; an older one may (``_recorded_folders``), and
     # its body is read by the release that asks about it, never here under the route lock.
     uses += [{"invocation_id": str(request.get("invocation_id") or "")} for request in pending
@@ -410,11 +407,12 @@ def _window_range(project_id):
 
 def _start_page(txn, after, limit):
     """Two index seeks so paging through equal ordinals needn't step over earlier run ids. No post-key filter
-    before LIMIT: even a burst on an unrelated route or on this very registration costs at most a page."""
+    before LIMIT: even a burst on an unrelated route or on this very registration costs at most a page. Each row is
+    ``(order, run id, project)``, its project read beside the index."""
     from ouroboros.store_hot_facts import CUSTODY_START_ORDER as order
 
-    select = (f"SELECT {order},run_id,facts FROM custody_runs INDEXED BY custody_started_order"
-              f" WHERE {order} IS NOT NULL AND ")
+    select = (f"SELECT {order},run_id,project_id FROM custody_runs"
+              f" INDEXED BY custody_started_order WHERE {order} IS NOT NULL AND ")
     rows = (txn.conn.execute(select + f"{order}=? AND run_id>? ORDER BY run_id LIMIT ?", (*after, limit)).fetchall()
             if after[0] else [])  # zero starts the ordered walk, not the separate unordered tranche
     if len(rows) < limit:
@@ -426,8 +424,9 @@ def _start_page(txn, after, limit):
 def _unordered(txn, engine, project_id, limit, *, after=(0, "")):
     """Starts with no comparable order that may share the registration of ``engine`` (``may_share_registration``):
     its route's in its store or an unknown one, and any whose facts settle no route (``store_hot_facts``'
-    ``CUSTODY_START_ROUTE`` and ``_STORE``). A cursor here orders the scan, never the runs' admission. Exact own
-    users in the first bucket are read by the registration snapshot, not by this page. Unknowns stay candidates."""
+    ``CUSTODY_START_ROUTE`` and ``_STORE``), each ``(bucket, key, run id)``. A cursor here orders the scan, never the
+    runs' admission. Exact own users in the first bucket are read by the registration snapshot, not by this page.
+    Unknowns stay candidates."""
     from ouroboros.execution_domain import registration_engine
     from ouroboros.store_hot_facts import CUSTODY_START_ORDER as order, CUSTODY_START_ROUTE as route
     from ouroboros.store_hot_facts import CUSTODY_UNORDERED_KEY as key, CUSTODY_UNORDERED_STORE as store
@@ -436,8 +435,8 @@ def _unordered(txn, engine, project_id, limit, *, after=(0, "")):
     if not store_id:
         raise ValueError("an unbound registration cannot tell another store's unordered starts from its own")
     own = "o" if name is None else "s:" + name
-    select = (f"SELECT ?,{key},run_id,facts FROM custody_runs INDEXED BY custody_started_unordered "
-              f"WHERE {order}=0 AND {route}=? AND {store}=? AND {key}>?")
+    select = (f"SELECT ?,{key},run_id FROM custody_runs INDEXED BY "
+              f"custody_started_unordered WHERE {order}=0 AND {route}=? AND {store}=? AND {key}>?")
     rows = []
     for bucket, (lane, identity) in enumerate(((own, store_id), (own, ""), ("", ""))):
         if bucket < after[0] or len(rows) == limit:
@@ -457,53 +456,94 @@ def _unordered(txn, engine, project_id, limit, *, after=(0, "")):
 
 
 class HistoricalWindow:
-    """One candidate's durable cursor and the addresses it keeps: every run its first observation saw, and each run
-    the engine has matched to the binding's folder (``remember``). Its unexamined page stays put on a hold."""
+    """START pages for a binding without creation coverage. The historical walk keeps its first observation and
+    matches here. Ordinary custody of a legacy creator keeps only its cursor at the empty suffix of that binding's
+    uses (every use has an address); ``matched`` owns its positive evidence. A cursor is never ownership."""
 
-    def __init__(self, project_id):
+    def __init__(self, project_id, *, legacy_creator=""):
         self.project_id = project_id
-        self.key = _BINDING + project_id
+        self.key, self.set_name = _BINDING + project_id, HISTORICAL_WINDOWS
+        self.legacy_creator = legacy_creator
+        self.record = None  # its durable row as this walk read or wrote it
         self.more = self.order_gap = self.unconfirmed = False
-        self.confirmed, self.examined, self.kept = set(), set(), set()
+        self.confirmed, self.examined, self.kept, self.remembered = set(), set(), set(), set()
 
-    def read(self, txn, registration_root, engine, seen):
-        """``seen``: every row of another project this hold already read (custody's held set, the live tasks' runs,
-        addressed uses)."""
-        from ouroboros.execution_domain import may_share_registration
+    def open(self, drive, registration_root, engine, seen):
+        """Outside the route lock, before the window's runs are read (``FolderView.observe``): its record, or its
+        first observation, keeping ``seen``: the runs of another project that observation read that may share this
+        registration. Settled or not, each can leave those reads (it settles, its patch is resolved, its task ends)
+        before the engine's answer or while its Keep or Continue still holds. Written in short writes of at most
+        ``_FACTS_PER_READ`` addresses under a record still ``opening``: a pass that ends midway keeps what it wrote and
+        the next one adds its own observation before the record stands."""
+        from ouroboros import store
 
         binding = {**engine, "root": registration_root}
-        self.record = txn.get_row(HISTORICAL_WINDOWS, self.key)
-        if self.record is not None and self.record["binding"] != binding:
-            raise ValueError("the historical observation names a different binding")
-        if self.record is None:
-            for run_id, raw in seen.items():
-                if may_share_registration(json.loads(raw), engine):
-                    # Settled or not, it can leave those reads (it settles, its patch is resolved, its task ends)
-                    # before the engine's answer or while its Keep or Continue still holds.
+        if self.legacy_creator:
+            from ouroboros.delegate_custody_current import _USES, _use_range, owed_key
+
+            self.key, self.set_name = _use_range(owed_key(self.project_id, engine))[0], _USES
+            with store.open_store(drive, write=False) as txn:
+                self._original = txn.get_row(self.set_name, self.key)
+                self._basis = {"binding": binding, "creator": self.legacy_creator, "generation": txn.meta("freeze_utc")}
+            saved = self._original or {}
+            self.record = (saved if all(saved.get(key) == value for key, value in self._basis.items())
+                           else {**self._basis, "after": [0, ""]})
+            return
+        # A resumed walk usually needs no writer. The first write rechecks any missing or partial window.
+        with store.open_store(drive, write=False) as txn:
+            saved = txn.get_row(HISTORICAL_WINDOWS, self.key)
+        if saved and saved["binding"] == binding and not saved.get("opening"):
+            self.record = saved
+            return
+        seen = list(seen)
+        for start in [*range(0, len(seen), _FACTS_PER_READ), None]:  # None: the last write, the whole record
+            with store.open_store(drive, write=True) as txn:
+                self.record = txn.get_row(HISTORICAL_WINDOWS, self.key)
+                if self.record is not None and self.record["binding"] != binding:
+                    raise ValueError("the historical observation names a different binding")
+                if self.record is not None and not self.record.get("opening"):
+                    return
+                for run_id in seen[start:start + _FACTS_PER_READ] if start is not None else ():
                     self._keep(txn, run_id)
-            # The legacy creation receipt proves the binding, not when it began. A creator's STARTED is after
-            # its registration and cannot exclude a user that settled before that event or the first walk.
-            self.record = {"binding": binding, "after": [0, ""]}
-            txn.put_row(HISTORICAL_WINDOWS, self.key, self.record)
-        lo, hi = _window_range(self.project_id)
-        facts = {key[len(lo):]: json.loads(raw) for key, raw in txn.conn.execute(
-            "SELECT id,facts FROM obligations WHERE set_name=? AND id>=? AND id<?", (HISTORICAL_WINDOWS, lo, hi))}
-        keys = facts.keys()
-        retained = _named_rows(txn, [(run_id, None) for run_id in keys], self.project_id)
-        if retained.keys() != keys:
-            raise ValueError("a run named by the historical observation could not be read")
+                # The legacy creation receipt proves the binding, not when it began. A creator's STARTED is after
+                # its registration and cannot exclude a user that settled before that event or the first walk.
+                self.record = {"binding": binding, "after": [0, ""], **({"opening": True} if start is not None else {})}
+                txn.put_row(HISTORICAL_WINDOWS, self.key, self.record)
+
+    def read(self, drive):
+        """Outside the route lock, before each observation's read of its sources: the addresses the window keeps, in
+        short reads (``_pages``), each a run of another project, or a matched START standing for its run once bound
+        (``_runs_named``; none while unbound or never started). A record changed since it was read is an error; an
+        address whose run no longer reads is found by the facts read that follows (``FolderView.observe``)."""
+        if self.legacy_creator:
+            return  # ordinary linked uses already carry the positive evidence
+        addresses = _pages(drive, HISTORICAL_WINDOWS, *_window_range(self.project_id), record=(self.key, self.record))
+        starts = {key for key in addresses if key.startswith("invocation:")}
+        bound = set(_runs_named(drive, [(None, key[len("invocation:"):]) for key in starts], self.project_id))
+        self.remembered = {key for key, facts in addresses.items() if facts.get("same") is True}
+        self.kept, self.confirmed = (addresses.keys() - starts) | bound, (self.remembered - starts) | bound
+
+    def unchanged(self, txn):
+        stored = txn.get_row(self.set_name, self.key)
+        if self.legacy_creator:
+            return stored == self._original and txn.meta("freeze_utc") == self._basis["generation"]
+        return stored == self.record
+
+    def members(self, txn, engine) -> list:
+        """Inside a read, by id alone: the runs the window names now (its addresses, ``read`` before it, the unordered
+        page after its cursor, then its unexamined page's runs of other projects), setting what ``confirm`` and
+        ``advance`` read. A record changed since it was read is an error."""
+        if not self.unchanged(txn):
+            raise ValueError("the historical observation moved")
         page = _start_page(txn, self.record["after"], _STARTS_PER_PAGE + 1)
         self.more = len(page) > _STARTS_PER_PAGE
         page = page[:_STARTS_PER_PAGE]
         self.next = list(page[-1][:2]) if page else self.record["after"]
         self.page = {run_id for _, run_id, _ in page}
-        legacy = self._legacy_page(txn, engine)
-        self.legacy = legacy.keys()
-        self.confirmed = {run_id for run_id, fact in facts.items() if fact.get("same") is True}
-        self.kept = set(keys)
-        self.examined = keys | self.page | self.legacy
-        return {**retained, **legacy, **{run_id: raw for _, run_id, raw in page
-                              if json.loads(raw).get("project_id") != self.project_id}}
+        self.legacy = self._legacy_page(txn, engine)
+        self.examined = self.kept | self.page | set(self.legacy)
+        return list(dict.fromkeys([*sorted(self.kept), *self.legacy,
+                                   *(run_id for _, run_id, project in page if project != self.project_id)]))
 
     def _legacy_page(self, txn, engine):
         from ouroboros.store_hot_facts import CUSTODY_UNORDERED_REVISION
@@ -515,28 +555,31 @@ class HistoricalWindow:
         legacy = legacy[:_STARTS_PER_PAGE]
         self.legacy_next = {"unordered_revision": revision,
                             "unordered_after": list(legacy[-1][:2]) if self.order_gap else [3, ""]}
-        return {run_id: raw for _, _, run_id, raw in legacy}
+        return [run_id for _, _, run_id in legacy]
 
-    def _keep(self, txn, run_id, *, same=False):
-        txn.put_row(HISTORICAL_WINDOWS, _window_range(self.project_id)[0] + run_id, {"same": True} if same else {})
+    def _keep(self, txn, address, *, same=False):
+        txn.put_row(HISTORICAL_WINDOWS, _window_range(self.project_id)[0] + address, {"same": True} if same else {})
 
     def remember(self, drive, verdicts, durable=frozenset()) -> None:
-        """Outside the route lock, right after the engine's word and before another round or a wait: keep each run
-        whose folder it matched to the binding's (``same``), so a later answer about that spelling, or a page that no
-        longer shows the run, never frees what was observed there. Only a run at the exact root that another durable
-        read finds anyway (``durable``: the exact-folder index or these addresses) needs no row."""
+        """Outside the route lock, right after the engine's word and before another round or a wait: keep each run,
+        and each pending START, whose folder it matched to the binding's (``same``, ``_same``), so a later answer about
+        that spelling, or a page that no longer shows the run, never frees what was observed there. Another
+        project's START at the exact root is kept too: closed unsent, it leaves no run, and only ``remembered`` says
+        that project used the folder. One answer can match every run that used a spelling: keep all its addresses in
+        one transaction."""
         from ouroboros import store
 
-        matched = {instance[4:] for (instance, folder), verdict in verdicts.items() if verdict == "same"
-                   and instance.startswith("run:")
-                   and not (folder == self.record["binding"]["root"] and instance[4:] in durable)} - self.confirmed
-        if matched:
-            with store.open_store(drive, write=True) as txn:
-                if txn.get_row(HISTORICAL_WINDOWS, self.key) != self.record:
-                    raise ValueError("the historical observation moved during comparison")
-                for run_id in matched:
-                    self._keep(txn, run_id, same=True)
-            self.confirmed |= matched
+        matched = sorted({instance[4:] if instance.startswith("run:") else instance for instance in
+                          _same(verdicts, self.record["binding"]["root"], durable, starts=True)} - self.remembered)
+        if not matched:
+            return
+        with store.open_store(drive, write=True) as txn:
+            if txn.get_row(HISTORICAL_WINDOWS, self.key) != self.record:
+                raise store.StoreError("the historical observation moved during comparison")
+            for address in matched:
+                self._keep(txn, address, same=True)
+        self.remembered.update(matched)
+        self.confirmed.update(address for address in matched if not address.startswith("invocation:"))
 
     def confirm(self, uses, classifications):
         """Under the last hold: whether an examined run's folder is still inconclusive, which never lets the cursor
@@ -550,18 +593,72 @@ class HistoricalWindow:
                 self.unconfirmed = True
 
     def advance(self, drive):
-        """Checkpoint only an answered page whose confirmed users already stand in the window."""
+        """Checkpoint only an answered page whose confirmed users already stand in the window or the ordinary uses."""
         from ouroboros import store
+        from ouroboros.delegate_custody_current import _decode, registration_owner_matches
 
+        next_page = {**self.record, "after": self.next, **self.legacy_next}
+        if self.legacy_creator and next_page == self._original:
+            return True  # an unchanged cursor has nothing to publish; final still checks its binding
         with store.open_store(drive, write=True, wait_sec=0.0) as txn:
-            if txn.get_row(HISTORICAL_WINDOWS, self.key) != self.record:
+            if not self.unchanged(txn):
                 return False
-            txn.put_row(HISTORICAL_WINDOWS, self.key, {**self.record, "after": self.next, **self.legacy_next})
+            if self.legacy_creator:
+                row, binding = txn.custody_row(self.legacy_creator), self.record["binding"]
+                if not row or not registration_owner_matches(_decode(row), self.project_id, binding, binding["root"]):
+                    return False
+            txn.put_row(self.set_name, self.key, next_page)
+        if self.legacy_creator:
+            self._original = self.record = next_page
         return True
+
+    def handoff(self, drive) -> bool:
+        """Off the route lock, before an ordinary release looks for uses and before the window ends: a walk with no
+        proven owner, and older writers, kept matched runs and STARTs only here. Each goes, as addressed, to the
+        ordinary owner of the window's OWN route, store and root (its owed duty or its older creator's bound run),
+        whatever engine is served now. Without that owner nothing ordinary can release the binding, and no other one
+        gains a match. False: one could not be kept now, and it stays here."""
+        from ouroboros import store
+        from ouroboros.delegate_custody_current import registration_observation, registration_owner_matches
+
+        try:
+            with store.open_store(drive, write=False) as txn:
+                record = txn.get_row(HISTORICAL_WINDOWS, self.key)
+            if record is None:
+                return True
+            # A window that ends between these reads was handed over first, and the walk opens no other for its
+            # project (``close_windows``): every address read here belongs to this record's binding.
+            same = {address if address.startswith("invocation:") else "run:" + address for address, row in
+                    _pages(drive, HISTORICAL_WINDOWS, *_window_range(self.project_id)).items()
+                    if row.get("same") is True}
+            if not same:
+                return True
+            engine = dict(record["binding"])
+            folder = engine.pop("root")
+            rows, _requests, owed, _stamp = registration_observation(drive, self.project_id, engine)
+            creator = next((row.run_id for row in rows.values()
+                            if registration_owner_matches(row, self.project_id, engine, folder)), "")
+            if not creator and (owed or {}).get("registration_root") != folder:
+                return True
+            return _record_matches(drive, self.project_id, folder, engine, same, creator)
+        except store.StoreError:
+            log.warning("Historical matches of project %s wait for a later pass", self.project_id, exc_info=True)
+            return False
+
+
+def open_windows(drive) -> set:
+    """The project ids with a window: a crashed pass can leave one on a candidate no longer listed."""
+    from ouroboros import store
+
+    with store.open_store(drive, write=False) as txn:
+        rows = txn.conn.execute("SELECT id FROM obligations WHERE set_name=? AND id>=? AND id<?",
+                                (HISTORICAL_WINDOWS, _BINDING, '"')).fetchall()
+    return {row[0][len(_BINDING):] for row in rows}
 
 
 def close_window_in(txn, project_id) -> bool:
-    """Close with the walk's terminal record and cursor, never while it still owes the candidate a decision."""
+    """Close with the walk's terminal record and cursor, never while it still owes the candidate a decision, and only
+    from ``close_windows``, which handed its matches over."""
     key = _BINDING + project_id
     if txn.get_row(HISTORICAL_WINDOWS, key) is None:
         return False
@@ -571,99 +668,411 @@ def close_window_in(txn, project_id) -> bool:
     return True
 
 
-def close_orphan_windows_in(txn, deferred) -> bool:
-    """A crashed pass can leave a window on a candidate no longer listed. A completed discovery owes only its
-    explicitly deferred candidates; abandon the rest without treating their absence as a release. Return whether
-    anything closed so the caller can checkpoint the decision in the same transaction."""
-    rows = txn.conn.execute("SELECT id FROM obligations WHERE set_name=? AND id>=? AND id<?",
-                            (HISTORICAL_WINDOWS, _BINDING, '"')).fetchall()
-    closed = False
-    for row in rows:
-        if (project_id := row[0][len(_BINDING):]) not in deferred and close_window_in(txn, project_id):
-            closed = True
-    return closed
-
-
-# A release's questions about its folder's uses: read under short holds of ``workspace_lock``, asked once it went.
-ROUNDS = 3  # rounds of questions a release spends on uses that keep arriving before it holds instead
-
-
-def folder_uses(drive, project_id, registration_root, engine, *, live_task_ids=None, recoverable_handles=(),
-                window=None, bodies=None, durable=None):
-    """Under ``workspace_lock``, local reads only: ``(instance, folder, ended)`` of every use of another project that
-    may run in this registration's folder (``ended``: its settled entry; ``None``: a live use), each instance named by
-    its own record (a preparation's note, a START's invocation, a run). ``None``: an unknown use in the owed duty,
-    which holds outright. A preparation, a pending or unknown START and a live run hold unless the engine rules their
-    folder out; a run that ended holds through its Continue (and its task's Keep gate) unless the engine rules its
-    folder out, once one of the addressed reads in the module's description finds it. A run the engine has matched to
-    the folder (kept by the owed duty, ``matched``, or by the historical ``window``) stands at the registration's root,
-    whatever its spelling names now. ``bodies``: an older request's body is named here and read once the lock went.
-    ``durable`` (a set) gains each run a durable read finds whatever its answer: the exact-folder index, the owed duty's
-    own uses or the window's addresses, never a passing one (custody's held set, the census, a handle, a page)."""
+def close_windows(drive, project_ids, checkpoint) -> bool:
+    """The one way the walk ends a window, whatever decided its candidate or left it unlisted: its matches are handed
+    over first, then the windows end in one write with ``checkpoint(txn)``, the walk's record of that decision (not
+    called when none was open). False: a match could not be kept; nothing ended, and the next pass decides again."""
     from ouroboros import store
-    from ouroboros.delegate_custody_current import linked_uses, owed_key
-    from ouroboros.execution_domain import may_share_registration
+
+    if not all(HistoricalWindow(project_id).handoff(drive) for project_id in project_ids):
+        return False
+    with store.open_store(drive, write=True) as txn:
+        closed = [close_window_in(txn, project_id) for project_id in project_ids]
+        if any(closed):
+            checkpoint(txn)
+    return True
+
+
+# A release's questions about its folder's uses: observed outside ``workspace_lock`` in short reads, asked once it
+# went, and under its last hold read again only where they may have moved (``FolderView``).
+ROUNDS = 3  # rounds of questions a release spends on uses that keep arriving before it holds instead
+_FACTS_PER_READ = 64  # custody rows one read of an observation fetches, and the most its last hold reads
+_IDS_PER_READ = 1024  # ids or addresses one read of an observation pages outside the lock
+MOVED = object()  # ``FolderView.final``: more moved than its hold reads; the release observes again outside the lock
+
+
+class FolderView:
+    """One release's read of its folder's uses: ``(instance, folder, ended)`` of every use of another project that may
+    run in the registration's folder (``ended``: its settled entry; ``None``: a live use), each instance named by its
+    own record (a preparation's note, a START's invocation, a run). A preparation, a pending or unknown START and a live
+    run hold unless the engine rules their folder out; a run that ended holds through its Continue (and its task's Keep
+    gate) unless the engine rules its folder out, once an addressed read in the module's description finds it. A run
+    or pending START the engine matched to the folder (kept by the owed duty, ``matched``, or by the historical
+    ``window``) stands at the registration's root, whatever its spelling names now, and so does the START's run, by
+    its invocation even before a read resolves it. ``durable`` (a set) gains each run a durable read finds whatever its
+    answer: the exact-folder index, the owed duty's own uses or the window's addresses, never a passing one (custody's
+    held set, the census, a handle, a page); and ``invocation:<id>`` of each START such a read will find by its run once
+    bound (one the duty links or matched, or one recording that exact folder). ``bodies``: an older request's body is
+    named and read once the reads closed.
+
+    Split at the route lock to page the duty's history and the window's addresses. Current sets still cost their ids.
+    ``observe``, outside the lock, reads the watermarks and the duty's row, then pages the duty's uses and the window's
+    addresses and resolves them to runs (``_pages``, ``_runs_named``), and the runs at the exact root that no projected
+    column names (``_legacy_at_root``; old creators page starts instead), then current sources by id in one read
+    (held set, census, handles, exact-folder index, window page) and new run facts in reads of
+    ``_FACTS_PER_READ`` rows: a rollback journal holds every COMMIT behind an open read, and a page is decoded once its
+    read closed. Every run of another project started since the first observation is a use too
+    (``CUSTODY_START_ORDER``), and so is every run an observation of this release found, whatever current read still
+    finds it, so the observations leave no gap a start could use and end in. ``final``, under the last hold, reads no
+    link, address or unprojected folder again: a link or an address gains a run only by a START (pending, or started
+    since) or by this release's own match, and an older writer's unordered row moves ``custody_unordered_revision``.
+    It reads the current sets by id (the held set, the census, the handles, the exact folder's projected index, the
+    pending STARTs, the duty's own row) and the facts of the runs new to them or started since the last observation
+    (only a STARTED writes a run's folders, store and route), at most ``_FACTS_PER_READ``: else ``MOVED``, what it
+    found kept for the next observation. A run already read keeps its facts: nothing else that changes in it frees it
+    (it settles, custody holds it again), and its Continue and Keep are read afresh where they decide. A moved
+    revision, a changed duty row, or custody appended to on a drive without the start order, also makes the hold read
+    nothing more (``MOVED``). An unknown use in the owed duty holds outright: ``None`` from either half."""
+
+    def __init__(self, drive, project_id, registration_root, engine, *, live_task_ids=None, recoverable_handles=(),
+                 window=None, bodies=None, durable=None):
+        self.drive, self.project_id, self.root, self.engine = drive, project_id, registration_root, engine
+        self.live_task_ids, self.handles = live_task_ids, tuple(recoverable_handles)
+        self.window, self.bodies, self.durable = window, bodies, durable
+        self.rows, self._uses = {}, {}  # run id -> its facts as last read; -> (how its uses were named, the uses)
+        self.members, self.pending, self.at_root = {}, [], []
+        self.matched_runs, self.matched_invocations = set(), set()  # what the engine matched: at the root
+        self._marks = self._duty = None  # ``_watermarks`` read before the last observation; the duty's row it read
+        self._since, self._started = None, set()  # the first observation's custody ordinal; the runs started after it
+        self._legacy = []  # the last observation's runs at the root that no projected column names
+        self.unknown = False  # the last observation met an unknown use in the owed duty: it holds outright
+
+    def observe(self):
+        """Outside ``workspace_lock``: catch up with the uses in short reads; the uses (None: an unknown use in the
+        owed duty). A cold body named on the way is read here too."""
+        from ouroboros import store
+        from ouroboros.delegate_custody_current import OWED, owed_key
+        from ouroboros.execution_domain import may_share_registration
+
+        if not self.root:
+            return []
+        with store.open_store(self.drive, write=False) as txn:
+            marks, self._duty = _watermarks(txn), txn.get_row(OWED, owed_key(self.project_id, self.engine))
+        found = self._linked()
+        self.unknown = found is None
+        if self.unknown:
+            return None
+        linked, self.matched_runs, self.matched_invocations = found
+        if self.window is None or not self.window.legacy_creator:
+            self._legacy = _legacy_at_root(self.drive, self.root, self.project_id)
+        while True:
+            if self.window is not None and self.window.record is not None:
+                self.window.read(self.drive)
+            with store.open_store(self.drive, write=False) as txn:
+                members, self.pending = self._found(txn, linked)
+                started = _started_since(txn, self._since, self.project_id) if self._since is not None else set()
+                restarted = _started_since(txn, self._marks[0], self.project_id) if self._marks else set()
+            self._started |= started or set()
+            members = dict.fromkeys([*self.members, *members, *sorted(self._started - members.keys())])
+            stale = members.keys() - self.rows.keys()
+            if self._marks:  # a drive without the start order, or an older writer's change: read every run again
+                stale |= (members.keys() & restarted if restarted is not None and marks[1] == self._marks[1]
+                          else members.keys())
+            stale = sorted(stale)
+            for start in range(0, len(stale), _FACTS_PER_READ):
+                self._take(_read_facts(self.drive, stale[start:start + _FACTS_PER_READ]))
+            self.members = members
+            if self.window is not None and self.window.kept - self.rows.keys():
+                raise ValueError("a run named by the historical observation could not be read")
+            if self.window is None or self.window.record is not None:
+                break
+            self.window.open(self.drive, self.root, self.engine, [  # its first observation keeps what this one read
+                run_id for run_id in self._addressed
+                if run_id in self.rows and may_share_registration(self.rows[run_id], self.engine)])
+        self._marks = marks
+        if self._since is None:
+            self._since = marks[0]
+        if self.window is not None:
+            self.window.examined |= self._started
+        uses = self._derive()
+        if self.bodies is not None and self.bodies.cold:
+            self.bodies.read(self.drive)
+            uses = self._derive()
+        return uses
+
+    def final(self):
+        """Under the last hold of ``workspace_lock``, after ``observe``: the uses as they stand now (None: an unknown
+        use in the owed duty), read again where they may have moved; ``MOVED``: observe again first."""
+        from ouroboros import store
+        from ouroboros.delegate_custody_current import OWED, owed_key
+
+        if not self.root:
+            return []
+        if self.unknown:
+            return None
+        if self._marks is None:
+            return MOVED
+        # A live preparation of a START the engine matched stands at the root, as that START and its run do
+        # (``_derive``); an unreadable note (``None``) and any other preparation keep their own question.
+        uses = [(f"preparation:{name}:{iid}", self.root if folder and iid and iid in self.matched_invocations
+                 else folder, None) for name, folder, start in _preparations(self.drive, self.engine)
+                for iid in [start.get("invocation_id", "")]]
+        # A historical snapshot must never wait for a writer while it owns the route lock.
+        with store.open_store(self.drive, write=False,
+                              wait_sec=0.0 if self.window is not None else store.STORE_WAIT_SEC) as txn:
+            marks, duty = _watermarks(txn), txn.get_row(OWED, owed_key(self.project_id, self.engine))
+            if any(not isinstance(use, dict) or UNKNOWN in use for use in (duty or {}).get("workspace_uses") or ()):
+                return None
+            if marks[1] != self._marks[1] or duty != self._duty:
+                return MOVED
+            if self.window is not None and not self.window.unchanged(txn):
+                return MOVED
+            started = _started_since(txn, self._marks[0], self.project_id, bounded=True)
+            if started is MOVED:
+                return MOVED
+            if started is None:  # no start order on this drive: only custody untouched since shows that none started
+                if marks[0] != self._marks[0]:
+                    return MOVED
+                started = set()
+            current = [*self._current(txn), *self.at_root]
+            moved = sorted((set(current) - self.members.keys()) | started)
+            self._started |= started  # kept for the next observation, whatever this hold reads
+            self.members = dict.fromkeys([*self.members, *current, *moved])
+            if self.window is not None:
+                self.window.examined |= started
+            if len(moved) > _FACTS_PER_READ:
+                return MOVED
+            self._take(_facts(txn, moved))
+            self.pending = _pending_requests(txn, self.project_id)
+        return uses + self._derive(final=True)
+
+    def _linked(self):
+        """Outside the lock, in short reads: ``(runs, matched runs, matched STARTs)``, the runs the owed duty's uses
+        address (those its creation met, then each START linked to it and each run or START the engine matched, its run
+        once bound), those of its matches and the invocations it matched; ``None``: an unknown use, which holds
+        outright."""
+        from ouroboros.delegate_custody_current import _USES, _use_range, owed_key
+
+        linked = _pages(self.drive, _USES, *_use_range(owed_key(self.project_id, self.engine)))
+        linked.pop("", None)  # an empty suffix is the legacy coverage cursor, not a use
+        uses = [*((self._duty or {}).get("workspace_uses") or ()), *linked.values()]
+        if any(not isinstance(use, dict) or UNKNOWN in use for use in uses):
+            return None
+        uses = [use for use in uses if use.get("registration_root", self.root) == self.root]
+        named = [(use.get("run_id"), use.get("invocation_id")) for use in uses]
+        if self.durable is not None:  # a linked or matched START's run is found by its invocation once bound
+            self.durable.update("invocation:" + iid for _run, iid in named if isinstance(iid, str) and iid)
+        same = [pair for pair, use in zip(named, uses) if use.get("same") is True]
+        matched_runs = set(_runs_named(self.drive, same, self.project_id))
+        if any(rid and rid not in matched_runs for rid, _iid in same):
+            return None  # a confirmed run without readable custody is not a proved non-use
+        return (_runs_named(self.drive, named, self.project_id), matched_runs,
+                {iid for _run, iid in same if isinstance(iid, str) and iid})
+
+    def _found(self, txn, linked):
+        """Inside one read, by id alone: ``(members, pending)``, every run of another project the addressed reads find
+        (in the order they read them) and the pending STARTs' request facts. ``durable`` gains each run a durable read
+        finds."""
+        self._addressed = self._current(txn, linked)  # what a first observation keeps
+        window = []
+        if self.window is not None and self.window.record is not None:
+            window = self.window.members(txn, self.engine)
+            self.matched_runs |= self.window.confirmed
+            self.matched_invocations |= {key[len("invocation:"):] for key in self.window.remembered
+                                         if key.startswith("invocation:")}
+            linked = [*linked, *sorted(self.window.kept)]
+        if self.durable is not None:
+            self.durable.update(linked)
+        return dict.fromkeys([*self._addressed, *window, *self.at_root]), _pending_requests(txn, self.project_id)
+
+    def _current(self, txn, linked=()):
+        """Inside a read, by id alone: the runs of other projects custody's held set, ``linked``, the handles and the
+        census find, in that order; ``at_root`` becomes those at the exact folder (a durable read): its projected
+        index, and the last observation's unprojected ones."""
+        from ouroboros.delegate_custody_current import HELD, HELD_WHERE
+
+        held = sorted(_ids(txn, f"SELECT run_id FROM custody_runs WHERE {HELD_WHERE} AND project_id IS NOT ?",
+                           (HELD, self.project_id)))
+        named = [*linked, *_named_ids(txn, [(run, iid) for _task, run, iid in self.handles], self.project_id)]
+        census = sorted(_ids(txn, "SELECT run_id FROM custody_runs WHERE task_id IN (SELECT value FROM json_each(?)) "
+                                  "AND project_id IS NOT ?", (json.dumps(sorted(self.live_task_ids)), self.project_id))
+                        ) if self.live_task_ids else []
+        self.at_root = list(dict.fromkeys([*_at_root(txn, self.root, self.project_id), *self._legacy]))
+        if self.durable is not None:
+            self.durable.update(self.at_root)
+        return list(dict.fromkeys([*held, *named, *census]))
+
+    def _take(self, raw):
+        for run_id, facts in raw.items():
+            self.rows[run_id] = json.loads(facts)
+            self._uses.pop(run_id, None)
+
+    def _derive(self, *, final=False):
+        """The uses of the pending STARTs and of the members read, each run's own named again only when read again, or
+        found otherwise; outside the lock also when a body it named may have been read since. A START or run the
+        engine matched stands at the registration's root, but a run this release matched by its own answer about the
+        run's recorded folder keeps that use: its answer stands, and a use at the root would be asked once more."""
+        from ouroboros.execution_domain import may_share_registration
+
+        uses = []
+        for request in self.pending:
+            if may_share_registration(request, self.engine):
+                invocation_id = str(request.get("invocation_id") or "")
+                if invocation_id and self.durable is not None and request.get("registration_workspace") == self.root:
+                    self.durable.add("invocation:" + invocation_id)  # its run is indexed at the exact folder
+                uses.extend(("invocation:" + invocation_id, folder, None) for folder in (
+                    [self.root] if invocation_id and invocation_id in self.matched_invocations
+                    else _recorded_folders(self.drive, request, request, self.bodies)))
+        at_root = set(self.at_root)
+        for run_id in self.members:
+            if run_id not in self.rows:
+                continue  # it left custody before this view read it
+            # A matched START's run, also one bound after the link was resolved (found by its start, not by the link).
+            how = (run_id in at_root or run_id in self.matched_runs
+                   or str(self.rows[run_id].get("invocation_id") or "") in self.matched_invocations,
+                   self.window is not None and run_id in self.window.examined)
+            known = self._uses.get(run_id)
+            if known is not None and how[0] and not known[0][0]:  # matched by this release's own answer: it stands
+                how = (False, how[1])
+            if known is None or known[0] != how or not final and any(folder is None for _, folder, _ in known[1]):
+                known = self._uses[run_id] = (how, run_uses(self.drive, run_id, self.rows[run_id], self.engine,
+                                                            self.root if how[0] else None, window=self.window,
+                                                            bodies=self.bodies))
+            uses.extend(known[1])
+        return uses
+
+
+def _watermarks(txn) -> tuple:
+    """Inside a read, what a later read compares to learn what moved since: the last custody ordinal (every custody
+    event raises it, and a STARTED after it orders its run above it) and the unordered revision (``store_hot_facts``)."""
+    from ouroboros.delegate_invocation import ORDINAL
+    from ouroboros.store_hot_facts import CUSTODY_UNORDERED_REVISION
+
+    return int(txn.meta(ORDINAL) or 0), txn.meta(CUSTODY_UNORDERED_REVISION)
+
+
+def _started_since(txn, mark, project_id, *, bounded=False):
+    """From the order index, other projects' runs started after ``mark``; ``None`` if the index does not exist.
+    Under the route lock bound the seek before filtering: a burst from any project moves the whole read off-lock."""
+    from ouroboros.store_hot_facts import CUSTODY_START_ORDER as order
+    from ouroboros.store_hot_facts import CUSTODY_START_VERSION
+
+    if int(txn.meta("schema_version") or 1) < CUSTODY_START_VERSION:
+        return None
+    select = f"FROM custody_runs INDEXED BY custody_started_order WHERE {order} IS NOT NULL AND {order}>?"
+    if bounded:
+        rows = txn.conn.execute(f"SELECT run_id,project_id {select} ORDER BY {order},run_id LIMIT ?",
+                                (mark, _FACTS_PER_READ + 1)).fetchall()
+        return MOVED if len(rows) > _FACTS_PER_READ else {run_id for run_id, project in rows if project != project_id}
+    return _ids(txn, f"SELECT run_id {select} AND project_id IS NOT ?", (mark, project_id))
+
+
+def _at_root(txn, registration_root, project_id) -> list:
+    """Inside a read, by its projected index alone: the runs of other projects whose recorded folder is the
+    registration's exact root (``_legacy_at_root`` finds those whose folder no projected column names)."""
+    from ouroboros.store_hot_facts import WORKSPACE_VERSION
+
+    if int(txn.meta("schema_version") or 1) < WORKSPACE_VERSION:  # no projected column yet
+        return []
+    return _id_list(txn, "SELECT run_id FROM custody_runs INDEXED BY custody_workspace WHERE registration_workspace<>'' "
+                         "AND registration_workspace=? AND project_id IS NOT ?", (registration_root, project_id))
+
+
+def _legacy_at_root(drive, registration_root, project_id) -> list:
+    """Outside the route lock: the runs of other projects at the registration's exact root whose folder no projected
+    column names (an older writer's row, one its backfill has not reached, every row of a drive this boot has not
+    migrated: a passive read runs no DDL), each one's folder evaluated from its facts in reads of
+    ``_FACTS_PER_READ`` rows, as many as a read of facts fetches. A row an older writer adds or changes after it is
+    unordered (``custody_unordered_revision``) or started since; a backfill only moves a row to the projected index
+    ``_at_root`` reads after this."""
+    from ouroboros import store
+    from ouroboros.store_capture import capture
     from ouroboros.store_hot_facts import CUSTODY_WORKSPACE, CUSTODY_WORKSPACE_UNDERIVED, WORKSPACE_VERSION
 
-    if not registration_root:
-        return []
-    uses = [("preparation:" + name, folder, None) for name, folder, _start in _preparations(drive, engine)]
-    # A historical snapshot must never wait for a writer while it owns the route lock.
-    with store.open_store(drive, write=window is not None, wait_sec=0.0 if window else store.STORE_WAIT_SEC) as txn:
-        pending, rows = _live_rows(txn, project_id)
-        met = linked_uses(txn, owed_key(project_id, engine))
-        if any(not isinstance(use, dict) or UNKNOWN in use for use in met):
-            return None
-        named = [(use.get("run_id"), use.get("invocation_id")) for use in met]
-        matched_runs = {use.get("run_id") for use in met if use.get("same") is True}
-        addressed, linked = {run for run, _ in named if run}, {iid for _, iid in named if iid}
-        rows.update(_named_rows(txn, named + [(run, iid) for _task, run, iid in recoverable_handles], project_id))
-        if live_task_ids:
-            rows.update(txn.custody_raw_rows("task_id IN (SELECT value FROM json_each(?)) AND project_id IS NOT ?",
-                                             (json.dumps(sorted(live_task_ids)), project_id)))
-        if window is not None:  # what this hold read so far is what a first observation keeps
-            rows.update(window.read(txn, registration_root, engine, rows))
-            matched_runs |= window.confirmed
-            addressed |= window.kept
-        if int(txn.meta("schema_version") or 1) >= WORKSPACE_VERSION:  # the projected column and its partial indexes
-            at_root = {row[0]: row[1] for row in txn.conn.execute(
-                "SELECT run_id, facts FROM custody_runs INDEXED BY custody_workspace "
-                "WHERE registration_workspace<>'' AND registration_workspace=? AND project_id IS NOT ? "
-                "UNION ALL SELECT run_id, facts FROM custody_runs INDEXED BY custody_workspace_underived "
-                f"WHERE {CUSTODY_WORKSPACE_UNDERIVED} AND ({CUSTODY_WORKSPACE})=? AND project_id IS NOT ?",
-                (registration_root, project_id) * 2)}
-        else:  # a drive this boot has not migrated yet: a passive read runs no DDL, so one raw scan of that drive
-            at_root = txn.custody_raw_rows(f"project_id IS NOT ? AND ({CUSTODY_WORKSPACE})=?",
-                                           (project_id, registration_root))
-    for request in pending:
-        if may_share_registration(request, engine):
-            instance = "invocation:" + str(request.get("invocation_id") or "")
-            uses.extend((instance, folder, None) for folder in _recorded_folders(drive, request, request, bodies))
-    for run_id, raw in {**rows, **at_root}.items():
-        row, exact = json.loads(raw), run_id in at_root or run_id in matched_runs
-        if durable is not None and (run_id in at_root or run_id in addressed or row.get("invocation_id") in linked):
-            durable.add(run_id)
-        uses.extend(run_uses(drive, run_id, row, engine, registration_root if exact else None,
-                             window=window, bodies=bodies))
-    return uses
+    found, bound, after = [], ">=", ""
+    while True:
+        with store.open_store(drive, write=False) as txn:
+            source = (f"custody_runs INDEXED BY custody_workspace_underived WHERE {CUSTODY_WORKSPACE_UNDERIVED} AND"
+                      if int(txn.meta("schema_version") or 1) >= WORKSPACE_VERSION else "custody_runs WHERE")
+            page = capture(txn.conn, f"SELECT run_id,({CUSTODY_WORKSPACE})=? AND project_id IS NOT ? AS hit FROM (SELECT "
+                                     f"run_id,project_id,facts FROM {source} run_id{bound}? ORDER BY run_id LIMIT ?)",
+                           (registration_root, project_id, after, _FACTS_PER_READ), ("run_id", "hit"))
+        rows = page.tuples()
+        found += [run_id for run_id, hit in rows if hit]
+        if len(rows) < _FACTS_PER_READ:
+            return found
+        bound, after = ">", max(run_id for run_id, _ in rows)
 
 
-def _named_rows(txn, named, project_id) -> dict:
-    """Inside one read: the custody rows of other projects that ``named`` ``(run id, invocation id)`` pairs address,
-    one indexed read per column whatever their number (a duty's linked uses, the recoverable handles); a partial index
-    serves only a query that spells its predicate, so ``invocation_id<>''`` is written out. Empty ids address none."""
-    rows = {}
+def _pages(drive, set_name, lo, hi, *, record=None) -> dict:
+    """Outside the route lock: the rows of ``set_name`` keyed from ``lo`` up to ``hi``, by the rest of their key, in
+    reads of ``_IDS_PER_READ`` rows, each decoded once its read closed. ``record`` ``(key, row)``: a row each read finds
+    unchanged, else the walk moved."""
+    from ouroboros import store
+    from ouroboros.store_capture import capture
+
+    found, bound, after = {}, ">=", lo
+    while True:
+        with store.open_store(drive, write=False) as txn:
+            if record is not None and txn.get_row(set_name, record[0]) != record[1]:
+                raise ValueError("the historical observation moved")
+            page = capture(txn.conn, f"SELECT id,facts FROM obligations WHERE set_name=? AND id{bound}? AND id<? "
+                                     "ORDER BY id LIMIT ?", (set_name, after, hi, _IDS_PER_READ), ("id", "facts"))
+        rows = page.tuples()
+        found.update((key[len(lo):], json.loads(facts)) for key, facts in rows)
+        if len(rows) < _IDS_PER_READ:
+            return found
+        bound, after = ">", max(key for key, _ in rows)
+
+
+def _runs_named(drive, named, project_id) -> list:
+    """Outside the route lock: ``_named_ids`` in reads of ``_IDS_PER_READ`` pairs."""
+    from ouroboros import store
+
+    named, runs = list(named), {}
+    for start in range(0, len(named), _IDS_PER_READ):
+        with store.open_store(drive, write=False) as txn:
+            runs.update(dict.fromkeys(_named_ids(txn, named[start:start + _IDS_PER_READ], project_id)))
+    return list(runs)
+
+
+def _id_list(txn, select, params=()) -> list:
+    """Inside a read: the run ids ``select`` names in its order, in one step whatever their number (no row stepped by
+    itself)."""
+    return json.loads(txn.conn.execute(f"SELECT json_group_array(run_id) FROM ({select})", params).fetchone()[0])
+
+
+def _ids(txn, select, params=()) -> set:
+    return set(_id_list(txn, select, params))
+
+
+def _named_ids(txn, named, project_id) -> list:
+    """Inside one read: the runs of other projects that ``named`` ``(run id, invocation id)`` pairs address, those a run
+    id names first, one indexed read per column whatever their number (a duty's links, the recoverable handles); a
+    partial index serves only a query that spells its predicate, so ``invocation_id<>''`` is written out. Empty ids
+    address none."""
+    ids = {}
     for where, values in (("run_id", {run for run, _ in named}),
                           ("invocation_id<>'' AND invocation_id", {iid for _, iid in named})):
         values = sorted(value for value in values if isinstance(value, str) and value)
         if values:
-            rows.update(txn.custody_raw_rows(f"{where} IN (SELECT value FROM json_each(?)) AND project_id IS NOT ?",
-                                             (json.dumps(values), project_id)))
-    return rows
+            ids.update(dict.fromkeys(sorted(_ids(
+                txn, f"SELECT run_id FROM custody_runs WHERE {where} IN (SELECT value FROM json_each(?)) "
+                     "AND project_id IS NOT ?", (json.dumps(values), project_id)))))
+    return list(ids)
+
+
+def _facts(txn, run_ids) -> dict:
+    """Inside a read: the custody facts of ``run_ids`` as stored, in their order, in one step."""
+    run_ids = list(run_ids)
+    if not run_ids:
+        return {}
+    found = dict(json.loads(txn.conn.execute(
+        "SELECT json_group_array(json_array(run_id,facts)) FROM custody_runs WHERE run_id IN "
+        "(SELECT value FROM json_each(?))", (json.dumps(run_ids),)).fetchone()[0]))
+    return {run_id: found[run_id] for run_id in run_ids if run_id in found}
+
+
+def _read_facts(drive, run_ids) -> dict:
+    """One short read of an observation (``FolderView.observe``): the facts of at most ``_FACTS_PER_READ`` runs."""
+    from ouroboros import store
+
+    with store.open_store(drive, write=False) as txn:
+        return _facts(txn, run_ids)
 
 
 def run_uses(drive, run_id, row, engine, at_root=None, *, window=None, bodies=None) -> list:
-    """A custody row's uses (``folder_uses``): its recorded folders, or ``at_root`` when found at the root itself. A
+    """A custody row's uses (``FolderView``): its recorded folders, or ``at_root`` when found at the root itself. A
     run the historical walk examines whose records name no request at all is an unknown use there."""
     from ouroboros.delegate_custody_current import _decode
     from ouroboros.execution_domain import may_share_registration
@@ -711,40 +1120,73 @@ def ask_folders(gateway, project_id, registration_root, engine, uses, answers, *
     return holds
 
 
-def matched(drive, project_id, registration_root, engine, verdicts, durable=frozenset()) -> bool:
-    """Outside ``workspace_lock``, right after the engine's word and before another round or a hold: keep in the owed
-    duty each run whose folder the engine matched to this registration (``same``), so that a later sweep holds the run
-    at the registration's root whatever its spelling names then, and after it left the reads that found it
-    (``folder_uses``). Only a run at the exact root that a durable read finds anyway (``durable``) needs no row. One
-    uses row per run, closed with the duty (``delegate_custody_current.USE_MATCHED``); a registration without an owed
-    row keeps none. Whether nothing is left unkept."""
-    from ouroboros import delegate_custody as custody
-    from ouroboros import store
-    from ouroboros.delegate_custody_current import OWED, USE_MATCHED, owed_key
+def _same(verdicts, registration_root, durable, *, starts=False) -> set:
+    """The runs (``run:<id>``) and pending STARTs (``invocation:<id>``) the engine matched to the registration's folder
+    (``same``), but those a durable read finds anyway at the exact root: a run ``durable`` names, or a START whose
+    ``invocation:<id>`` it names (linked, matched, or recording that folder for its run). An older START naming the
+    root only in a referenced body is kept: no index finds its run. A preparation keeps its own question by nonce;
+    on ``same`` only, retain its invocation (the claim records the same workspace, and a retry cannot retarget it).
+    ``starts`` (the walk's window): every matched pending START is kept, at the exact root too (``_pending_requests``
+    reads other projects' only); closed unsent it leaves no run an index finds, and the walk still knows another
+    project used the folder. A preparation note names no project, so one at the exact root is never kept here."""
+    same = set()
+    for (instance, folder), verdict in verdicts.items():
+        if verdict != "same":
+            continue
+        kind, _, key = instance.partition(":")
+        if kind == "preparation":
+            _, _, invocation = key.partition(":")
+            if invocation and folder != registration_root:  # a fresh claim at the exact root is already indexed
+                same.add("invocation:" + invocation)
+        elif key and kind == "invocation" and starts:
+            same.add(instance)
+        elif key and kind in ("run", "invocation") and not (
+                folder == registration_root and (key if kind == "run" else instance) in durable):
+            same.add(instance)
+    return same
 
-    runs = sorted({instance[4:] for (instance, folder), verdict in verdicts.items() if verdict == "same"
-                   and instance.startswith("run:") and not (folder == registration_root and instance[4:] in durable)})
-    if not runs:
-        return True
-    with store.open_store(drive, write=False) as txn:
-        if txn.get_row(OWED, owed_key(project_id, engine)) is None:
-            return True
-    return custody.emit(drive, USE_MATCHED, {"project_id": project_id, **engine, "matched_runs": runs})
+
+def matched(drive, project_id, registration_root, engine, verdicts, durable=frozenset(), *, creator_run_id="") -> bool:
+    """Outside the route lock, keep each confirmed use on the ordinary duty: its OWED row or its older
+    bound creator's run. The registration reducer revalidates that proof in the same write. A later sweep sees the
+    match at the registration's root (a pending START's run once bound), even after its spelling moves."""
+    return _record_matches(drive, project_id, registration_root, engine,
+                           _same(verdicts, registration_root, durable), creator_run_id)
 
 
-def judged(drive, uses, answers, *, live_task_ids=None, recoverable_handles=(), historical=False) -> tuple:
-    """Under ``workspace_lock``, every use asked: ``(True, set())`` when one may run in the registration's folder, else
-    ``(False, tasks)``: the ended users whose Keep gates the release also holds. The historical walk also names a
-    settled user whose Continue holds, so it can park its observation with the matching address retained."""
-    from ouroboros.delegate_continuation import still_continuable
+def _record_matches(drive, project_id, registration_root, engine, same, creator_run_id):
+    """Check for existing matches in short reads, then keep all new addresses in one custody event."""
+    from ouroboros import delegate_custody as custody, store
+    from ouroboros.delegate_custody_current import _USES, USE_MATCHED, owed_key
 
+    def kept(use):
+        return (use is not None and use.get("same") is True
+                and use.get("registration_root", registration_root) == registration_root)
+
+    prefix, same, new = owed_key(project_id, engine) + "\n", sorted(same), []
+    for start in range(0, len(same), _FACTS_PER_READ):
+        with store.open_store(drive, write=False) as txn:
+            new += [name for name in same[start:start + _FACTS_PER_READ] if not kept(txn.get_row(_USES, prefix + name))]
+    return not new or custody.emit(drive, USE_MATCHED, {
+        "project_id": project_id, "registration_root": registration_root, "run_id": creator_run_id, **engine,
+        **{field: [name.partition(":")[2] for name in new if name.startswith(kind + ":")]
+           for field, kind in (("matched_runs", "run"), ("matched_invocations", "invocation"))}})
+
+
+def judged(drive, uses, answers, *, live_task_ids=None, recoverable_handles=(), historical=False,
+           ownership=None) -> tuple:
+    """Every use asked: ``(True, set())`` when one may run here, else ``(False, tasks)`` names Keep gates. Release
+    prepares the related users' signed Continue observations before taking any task gate or the final route hold."""
+    from ouroboros.delegate_registration_policy import observe_continuable
+
+    ownership = {} if ownership is None else ownership
     tasks = set()
     for instance, folder, ended in _live_first(uses):
         if folder is not None and answers[(instance, folder)]:
             continue
         if ended is None:
             return True, set()
-        if still_continuable(drive, ended, live_task_ids, recoverable_handles=recoverable_handles):
+        if observe_continuable(drive, ended, live_task_ids, ownership, recoverable_handles=recoverable_handles):
             return True, {ended.task_id} if historical and ended.task_id else set()
         if ended.task_id:  # every related ended user: its gate decides Keep at the release, a late one included
             tasks.add(ended.task_id)
@@ -752,16 +1194,24 @@ def judged(drive, uses, answers, *, live_task_ids=None, recoverable_handles=(), 
 
 
 _COLD = object()  # ``Bodies.get``: a body named under the route lock and not read yet
+_BODY_FACTS: dict = {}  # ``Bodies``: (resolved drive, a body's source) -> what it says about its folders
 
 
 class Bodies:
     """What the bodies of older START requests say about their folders (``_body_facts``), needed by a hold of
     ``workspace_lock`` and never read under it: named under the hold by their source (the request's content address
     and held heads), read once the lock went (``read``), and reused on reentry while that source stays the same. No body
-    itself is kept; ``None``: a body that cannot be read."""
+    itself is kept; ``None``: a body that cannot be read.
 
-    def __init__(self):
-        self.cold, self._read = {}, {}
+    A body read once says the same for as long as its source names it, so what it said is kept for the process
+    (``_BODY_FACTS``, per drive) and every later decision's ``read`` opens no file for it. Growth: one pair of short
+    strings per older START body that a live folder decision met, never an unreadable one (it is read again at the
+    next decision); the population only shrinks (a new start records ``registration_workspace`` and names no body);
+    removed with the process. ``shared=False`` (the historical walk, which can name far more bodies than the live
+    held set) neither reads from that memory nor adds to it."""
+
+    def __init__(self, *, shared: bool = True):
+        self.cold, self._read, self._shared = {}, {}, shared
 
     def get(self, request):
         key = json.dumps([request.get(key) for key in ("task_id", "request_ref", "held_heads", "held_heads_inline")],
@@ -773,12 +1223,17 @@ class Bodies:
     def read(self, drive) -> None:
         from ouroboros.delegate_pending import request_body
 
+        root = os.path.realpath(drive)
         for key, request in self.cold.items():
-            try:
-                self._read[key] = _body_facts(request_body(drive, request))
-            except Exception:  # unreadable now: unknown for this release, never a non-use
-                log.debug("A start's request body could not be read", exc_info=True)
-                self._read[key] = None
+            facts = _BODY_FACTS.get((root, key)) if self._shared else None
+            if facts is None:
+                try:
+                    facts = _body_facts(request_body(drive, request))
+                except Exception:  # unreadable now: unknown for this release, never a non-use
+                    log.debug("A start's request body could not be read", exc_info=True)
+                if facts is not None and self._shared:
+                    _BODY_FACTS[(root, key)] = facts
+            self._read[key] = facts
         self.cold.clear()
 
 

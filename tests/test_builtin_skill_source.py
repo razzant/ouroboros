@@ -413,6 +413,10 @@ def test_bundled_telegram_reseed_delivers_the_current_version(env):
     ("telegram", "08ed0f824df498a1c43c8ff9e04dd42e5c64ee76", "1.3.3"),
     # Both sides of #3751 had a 1.4.18 manifest, but not the same payload.
     ("telegram", "25cb4131511df8eded3d9762e23173ce9dcb8853", "1.4.18"),
+    # The last seed before #5312 still needs the new routing notice code.
+    ("telegram", "b39cae7705f79305efc0ceb1419a8f7d61a8c21b", "1.6.7"),
+    # The last payload before ordering recovered progress in the existing helper card.
+    ("telegram", "abcb7e8f848d3de8a82d41058f7e3f37df827e22", "1.6.9"),
 ])
 def test_reseed_from_a_real_previous_seed(tmp_path, monkeypatch, name, source, old_version):
     """Full preceding payload from history: the re-seed delivers the bundled bytes,
@@ -459,6 +463,10 @@ def test_reseed_from_a_real_previous_seed(tmp_path, monkeypatch, name, source, o
     (name, 'd51b09bd61944f2e4d000f2fcce5e9a890f209fc', '0.1.0')
     for name in ('live_conversation', 'gemini_live', 'grok_realtime', 'openai_realtime')
 ] + [('live_conversation', '96816f122', '0.1.1'),
+     # Install the last adapters without the pre-response context hook, then update the real payloads.
+     ('grok_realtime', 'f49d797a175a7e7aae624ba30f5661f2e6ed66ce', '0.1.21'),
+     ('openai_realtime', 'f49d797a175a7e7aae624ba30f5661f2e6ed66ce', '0.1.17'),
+     ('gemini_live', '4d53261aca40e94355877471c9649dd6d8aa07b4', '0.1.27'),
      # The Calls UI changed after 0.1.33 shipped: an install that took that payload is reseeded too.
      ('live_conversation', 'cf6f95cf4', '0.1.33'),
      # Retained Extensions forms need the new per-root Calls UI bindings after an app update.
@@ -470,13 +478,19 @@ def test_reseed_from_a_real_previous_seed(tmp_path, monkeypatch, name, source, o
      # Docked call mark bounds and sidebar clearance ship in 0.1.38: a 0.1.37 install is reseeded too.
      ('live_conversation', '7c9cc17a497514f1180174461bab61519b05e884', '0.1.37'),
      ('live_conversation', 'dc9de859a7b72dad6c9ca720e11e9b62a50f12eb', '0.1.38'),
-     # 0.1.51 to 0.1.53 are not released yet: their payload reaches an install of the merged 0.1.50 itself, not a stand-in for it.
+     # Later payloads reseed an actual installation of the merged 0.1.50, not a version-edited stand-in for it.
      ('live_conversation', '0ac78bdd823e8fe0b8addf2aa136db259fe9a49b', '0.1.50'),
+     # The development payload preceding the responding-offer seam must reseed too.
+     ('live_conversation', '08c9f3877c0e0869fbd073a90a741d0ae91f9cc1', '0.1.53'),
+     ('live_conversation', '25c82581e1891e8c6c202094567d7d7a715eb301', '0.1.59'),  # installed before End withdrew in-flight replacements
+     ('live_conversation', 'dc1fc663feb1651e27c55f05bbab13a04e1e8694', '0.1.60'),  # before the Safety exchange changed
+     ('live_conversation', 'edd718852704f820f46f54b88b9432393a8c2c63', '0.1.61'),  # before translated call-card notices
      ('unix_computer_use', 'e471e380e6de1e7f728e0fffbb4457667422ebf4', '0.6.0'),
      # v7.13.1 shipped the exact 0.9.2 payload, including the named Command helper.
      ('unix_computer_use', 'fc53674d3ba5564afe5eb4effd308151bebe0b5c', '0.9.2'),
      # The complete 0.9.3 payload for the keyboard and capture fix (#4035).
-     ('unix_computer_use', 'f94115d0f240fcdca6f945b645dbcfc7a1ac4d38', '0.9.3')])
+     ('unix_computer_use', 'f94115d0f240fcdca6f945b645dbcfc7a1ac4d38', '0.9.3'),
+     ('unix_computer_use', 'c19bb2475d858ce1e279d5f785914d0ac9071f65', '0.9.4')])
 @pytest.mark.parametrize("edited", [False, True])
 def test_call_skill_release_reseeds_the_old_payload_but_preserves_owner_edits(env, monkeypatch, name, previous_release,
                                                                                previous_version, edited):
@@ -500,11 +514,11 @@ def test_call_skill_release_reseeds_the_old_payload_but_preserves_owner_edits(en
         retained['grants.json'] = b'{"granted_keys":["GEMINI_API_KEY"]}\n'
         (state / 'grants.json').write_bytes(retained['grants.json'])
     previous_record = read_install_record(drive, name)
-    # The files a release left different from today's: 0.1.50 differs in call.js, the older ones in the call's styles.
-    stale_ui = ("ui/call.js",) if previous_version == "0.1.50" else ("ui/call.css", "ui/call_mark.js")
-    previous_ui = {
+    stale = {"0.1.61": ("ui/call_card.js",), "0.1.60": ("driver.py",), "0.1.59": ("driver.py",), "0.1.53": ("driver.py",),
+             "0.1.50": ("ui/call.js",)}.get(previous_version, ("ui/call.css", "ui/call_mark.js"))
+    previous_files = {
         path: (installed / path).read_bytes() if (installed / path).exists() else None
-        for path in (stale_ui if name == "live_conversation" else ())
+        for path in (stale if name == "live_conversation" else ())
     }
     if edited:
         with (installed / "plugin.py").open("a", encoding="utf-8") as stream:
@@ -516,14 +530,14 @@ def test_call_skill_release_reseeds_the_old_payload_but_preserves_owner_edits(en
     if edited:
         assert compute_content_hash(installed) == previous_hash
         assert read_install_record(drive, name) == previous_record
-        for path, payload in previous_ui.items():
+        for path, payload in previous_files.items():
             target = installed / path
             assert (target.read_bytes() if target.exists() else None) == payload
             if previous_version != '0.1.38' or path == 'ui/call.css':
                 assert payload != (repo / "skills" / name / path).read_bytes()
     else:
-        version = {'live_conversation': '0.1.53', 'grok_realtime': '0.1.21', 'gemini_live': '0.1.27', 'openai_realtime': '0.1.17',
-                   'unix_computer_use': '0.9.4'}.get(name, '0.1.1')
+        version = _recorded_release_pairs()[name]["version"]
+        assert version != previous_version
         assert f"version: {version}\n" in (installed / "SKILL.md").read_text(encoding="utf-8")
         assert compute_content_hash(installed) == compute_content_hash(repo / "skills" / name)
         assert compute_content_hash(installed) != previous_hash
@@ -531,12 +545,12 @@ def test_call_skill_release_reseeds_the_old_payload_but_preserves_owner_edits(en
         paths = ["plugin.py"]
         if name == "live_conversation":
             paths += ["driver.py", "call_setup.py", "ui/call.css", "ui/call.js", "ui/call_mark.js", "ui/call_settings.js",
-                      "ui/index.js"]
+                      "ui/call_card.js", "ui/index.js"]
         elif name == "openai_realtime":
             paths += ["live.py"]
         elif name == "unix_computer_use":
             # The input program, capture mixin, and the native helpers loaded by path.
-            paths += ["input_events.js", "paste_chord.js", "remote.py", "capture.py", "macos_capture.py", "macos_native.py"]
+            paths += ["input_events.js", "mac_input.py", "paste_chord.js", "place.py", "remote.py", "capture.py", "macos_capture.py", "macos_native.py"]
         for path in paths:
             assert (installed / path).read_bytes() == (repo / "skills" / name / path).read_bytes()
     assert all((state / path).read_bytes() == value for path, value in retained.items())
@@ -644,6 +658,10 @@ def bundled_release_pairs(seed_root=None):
             for name in _bundled_names(root) or ()}
 
 
+def _recorded_release_pairs():
+    return json.loads((pathlib.Path(__file__).parent / "fixtures" / "builtin_skill_versions.json").read_text(encoding="utf-8"))
+
+
 def test_a_bundled_skill_payload_changes_only_with_its_version():
     """An install reseeds a bundled skill only when its manifest version moves, so changed files under the same
     version never reach installed copies. Every bundled skill is pinned to its recorded (version, digest) pair.
@@ -653,7 +671,7 @@ def test_a_bundled_skill_payload_changes_only_with_its_version():
     python -c "import json, pathlib; from tests.test_builtin_skill_source import bundled_release_pairs as p; pathlib.Path('tests/fixtures/builtin_skill_versions.json').write_text(json.dumps(p(pathlib.Path('skills')), indent=1, sort_keys=True) + '\\n', encoding='utf-8')"
     """
     repo = pathlib.Path(__file__).resolve().parents[1]
-    recorded = json.loads((repo / "tests" / "fixtures" / "builtin_skill_versions.json").read_text(encoding="utf-8"))
+    recorded = _recorded_release_pairs()
     current = bundled_release_pairs(repo / "skills")
     problems = []
     for name in sorted(current.keys() | recorded.keys()):

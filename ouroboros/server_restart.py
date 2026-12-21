@@ -14,11 +14,17 @@ import threading
 import time
 from typing import Any, Dict
 
+# The engine-pin teardown's modules, bound while this generation's checkout is on disk: a restore lands an older tree
+# before the restart, and a first import then would read it (``_stop_owned_daemon_for_new_pin``).
+from ouroboros import (body_adoption, claudexor_daemon, claudexor_runtime, config, engine_pin_policy, host_notice, remote_engines,
+                       store_switch)
+from ouroboros.git_observation import git_scan_env, git_scan_output, git_status_args
 from ouroboros.server_process import (
     DATA_DIR, _owner_restart_requested, _request_restart_exit, _restart_requested, end_task_runs, log,
-    restart_gate_line,
+    restart_notice,
 )
 from ouroboros.store_switch import capture_history_handoff, restart_preflight
+from ouroboros.utils import append_jsonl, utc_now_iso
 
 _RESTARTABLE_UPDATE_PHASES = frozenset({"pending_boot_smoke", "applying_replace"})
 _LAST_RETURNING: set = set()  # this process's Restart: the ids its transaction returns
@@ -215,23 +221,25 @@ def _started_restart_work() -> dict:
 
 def _perform_owner_restart(ctx: Any, reply=None) -> tuple[bool, str]:
     """Run the owner restart operation with an optional transport notice."""
+    from supervisor.update_quiz_turn import checkout_reads_quiz_interval
     with capture_history_handoff() as handoff:
         ok, restart_msg = _safe_restart_serialized(ctx.safe_restart, reason="owner_restart",
                                                    unsynced_policy="rescue_and_reset")
     if not ok:
         handoff.resume_inline()
         return False, restart_msg
+    quiz_reader = checkout_reads_quiz_interval(DATA_DIR, getattr(ctx, "REPO_DIR", None))
     from supervisor.workspace_preparation import pause_admission, resume_admission
 
     # Before this Restart's own restrictions exist: a launch or Resume already writing its marks hands over
     # to the still-running pool, which the follow-up restriction below would refuse at its put.
     try:
         pause_admission()
-        from ouroboros.delegate_recovery import prepare_owner_restart
         from supervisor.followup_policy import record_restart, restart_schedule_transaction
-        with restart_schedule_transaction(DATA_DIR):
-            transaction = prepare_owner_restart(DATA_DIR)
-            _LAST_RETURN_TX["id"] = transaction["transaction_id"]
+        from supervisor.restart_returns import prepare_forwarding_owner_restart
+        with restart_schedule_transaction(DATA_DIR):  # before this door displaces it: what an unread queue is owed
+            transaction = prepare_forwarding_owner_restart(DATA_DIR)
+            _LAST_RETURN_TX.update(id=transaction["transaction_id"], quiz_reader=quiz_reader)
             _OWNER_STOP_BEGAN.set()
             try:
                 record_restart(DATA_DIR, new=True)
@@ -270,14 +278,16 @@ def _perform_owner_restart(ctx: Any, reply=None) -> tuple[bool, str]:
             # named a task that was never running; saved work returns after it.
             held = _owner_restart_held_count(ctx)
             returning = len(_LAST_RETURNING)
-            notice = ("Stopping active task. New settings apply to the next message."
-                      if stopped_task_ids else "New settings apply to the next message.")
+            parts = [{"template": "Stopping active task. New settings apply to the next message."
+                      if stopped_task_ids else "New settings apply to the next message."}]
             if returning:
-                notice += f" {returning} task{'' if returning == 1 else 's'} will continue after the restart."
+                parts.append({"template": ("{n} task" if returning == 1 else "{n} tasks") + " will continue after the restart.",
+                              "values": {"n": returning}})
             if held:
-                notice += (f" {held} queued task{'' if held == 1 else 's'} held until you resume "
-                           f"{'it' if held == 1 else 'them'}.")
-            reply(notice, "")
+                parts.append({"template": "{n} queued task held until you resume it." if held == 1 else
+                              "{n} queued tasks held until you resume them.", "values": {"n": held}})
+            notice, said = host_notice.composed("restart_work", parts)
+            reply(notice, "", said)
     except Exception:
         log.warning("Failed to send owner restart stop notice; continuing restart", exc_info=True)
     _request_restart_exit(owner=True)
@@ -318,38 +328,19 @@ def _owned_live_task_ids(ctx: Any, *, saved_pauses: bool = False) -> list:
 
 
 def _stop_owned_work(ctx: Any) -> list:
-    """The owner's manual Restart: stop what this generation owns, then let it re-exec.
+    """Manual Restart after the checkout gate and durable door: stop once, never veto.
 
-    Runs AFTER the checkout gate and the durable restart door, so nothing
-    here can veto: an unconfirmed step is a critical diagnostic with custody
-    retained, and the next generation's startup custody sweep reconciles the
-    remainder. Its caller paused admission before that door
-    (``pause_admission``), so no launch is left between its marks and its worker.
-    First prepare the retained-return transaction: native saved work returns only
-    after its fresh acknowledgment, while prior holds stay. Record cancel intents for owned
-    live ids outside that return set and the saved pauses, then ``kill_workers`` with ``retain_saved_work``,
-    ``preserve_pending``, preserved owner waits and ``reconcile_delegate_custody=False``. Tasks actually
-    settled record the typed ``owner_restart`` cause (an earlier Stop keeps its own). External
-    runs gain no adoption authority from native continuation: every kept task's (returned, or a saved
-    pause such as a sleep) own delegated runs end with the abrupt-loss verdict (``end_task_runs``), the
-    stopped tasks' through the public owner-gone seam, both over the attach-only
-    gateway, and finally the generation's one bounded stop of its owned processes
-    (``stop_owned_work``), which the teardown and the restart watcher later join.
-    The shared Claudexor daemon is KEPT (owner 3A, 2026-11-06): Restart restarts
-    Ouroboros, other programs' runs on the engine are untouched, and the teardown's
-    one pin rule (``_stop_owned_daemon_for_new_pin``) replaces the engine only for
-    a forward pin; the engine's own restart is the Accounts action. Nothing here
-    calls ``ensure_owned_gateway``: a stop admits nothing and never starts or
-    repairs the engine; every transport only attaches.
-
-    Returns the owned live task ids it addressed — captured ONCE, before the stop makes them unreadable —
-    so the caller can tell the owner what was stopped instead of claiming a task was stopped when nothing was running.
-    """
+    Admission is paused. Return named saved work only with fresh exit acknowledgment; retain prior pauses and
+    withheld quiz openings without minting cancel intent. Cancel other owned live work with its typed reason.
+    Native handoff never lends a delegated run: both end-run paths attach only, and the shared engine is kept
+    except for the next pin's separate rule. Unconfirmed custody stays for boot. Return the one cancel census."""
     from ouroboros.cancel_intents import request_cancel
     from ouroboros.claudexor_daemon import read_owned_gateway
     from ouroboros.delegate_custody import reconcile_orphaned_runs
     from ouroboros.owned_shutdown import begin_owned_stop
     from supervisor.restart_retention import census_without_saved_pauses
+    from supervisor.update_quiz_turn import requires_quiz_reader
+    from supervisor.workers import direct_chat_turns
 
     _OWNER_STOP_BEGAN.set()  # owner Rollback/Apply Update also restart as the owner, but never get here
     begin_owned_stop(DATA_DIR, cause="owner_restart")  # the grace starts here; cause and every pending stop are recorded before its waits
@@ -358,7 +349,12 @@ def _stop_owned_work(ctx: Any) -> list:
     _LAST_RETURNING.update(returning)
     # owner 2026-10-08 (quiz d2f7532b): this Restart returns saved work instead of stopping it
     census = _owned_live_task_ids(ctx, saved_pauses=True)  # the kept saved pauses too: their runs end below
-    stopped = [task_id for task_id in census_without_saved_pauses(census, DATA_DIR) if task_id not in returning]
+    withheld = set()
+    if _LAST_RETURN_TX.get("quiz_reader") is False:
+        withheld = {tid for tid, meta in dict(ctx.RUNNING or {}).items()
+                    if isinstance(meta, dict) and requires_quiz_reader(meta.get("task"))}
+        withheld.update(task["id"] for task in direct_chat_turns() if requires_quiz_reader(task) and task.get("id"))
+    stopped = [tid for tid in census_without_saved_pauses(census, DATA_DIR) if tid not in returning | withheld]
     for task_id in stopped:
         try:
             request_cancel(DATA_DIR, task_id, reason="Owner restart", source="owner_restart",
@@ -383,9 +379,11 @@ def _stop_owned_work(ctx: Any) -> list:
                          "the next generation reconciles the remainder")
     end_task_runs(DATA_DIR, [*returning, *(task_id for task_id in census if task_id not in stopped)],
                   gateway_factory=read_owned_gateway)  # kept work continues; its runs end
-    try:  # attach only; no replay_pending: a Restart re-POSTs nothing, the next generation's sweep does
-        reconcile_orphaned_runs(DATA_DIR, running_task_ids=set(), gateway_factory=read_owned_gateway,
-                                attach_remote=False)
+    from supervisor.queue_snapshot import saved_queue_undecided
+    try:  # attach only; no replay_pending: a Restart re-POSTs nothing, the next generation's sweep does. An
+        # unread saved queue (#5136) names owners this census cannot: None (unknown) leaves their runs to that sweep
+        reconcile_orphaned_runs(DATA_DIR, running_task_ids=None if saved_queue_undecided() else set(),
+                                gateway_factory=read_owned_gateway, attach_remote=False)
     except Exception:
         log.warning("Owner restart: delegated-run cancellation did not complete; custody retained",
                     exc_info=True)
@@ -408,13 +406,19 @@ def _prepare_owner_restart_returns(ctx: Any) -> tuple:
         from ouroboros.owner_wait import prepare_owner_wait_handoffs
         from supervisor.queue import name_queue_returns
         from supervisor.restart_retention import prepare_restart_returns
+        from supervisor.update_quiz_turn import requires_quiz_reader
         from supervisor.workers import direct_chat_turns
 
-        transaction_id = _LAST_RETURN_TX["id"]
-        owner_waits = prepare_owner_wait_handoffs(DATA_DIR, ctx.RUNNING, transaction_id, include_sleep=False)
-        returning = prepare_restart_returns(DATA_DIR, dict(ctx.RUNNING or {}),
-                                            name_queue_returns(ctx.PENDING or [], "owner_restart"),
-                                            transaction_id=transaction_id, direct=direct_chat_turns(),
+        transaction_id, quiz_reader = _LAST_RETURN_TX["id"], _LAST_RETURN_TX.get("quiz_reader")
+        running, direct = dict(ctx.RUNNING or {}), direct_chat_turns()
+        owner_waits = prepare_owner_wait_handoffs(DATA_DIR, {
+            tid: meta for tid, meta in running.items() if quiz_reader is not False or not (
+                isinstance(meta, dict) and requires_quiz_reader(meta.get("task")))
+        }, transaction_id, include_sleep=False,
+            direct=[task for task in direct if quiz_reader is not False or not requires_quiz_reader(task)])
+        returning = prepare_restart_returns(DATA_DIR, running,
+                                            name_queue_returns(None, "owner_restart"),  # its own rows, under Q
+                                            transaction_id=transaction_id, direct=direct, quiz_reader=quiz_reader,
                                             owner_wait_ids=owner_waits)
         _LAST_RETURN_TX["id"] = transaction_id
         return returning | owner_waits, owner_waits
@@ -444,17 +448,14 @@ def _stop_owned_daemon(label: str) -> None:
     raising stop gets the same row here, as Panic records it. Either way the
     restart proceeds and the next generation attaches to a still-live daemon.
     """
-    from ouroboros.claudexor_daemon import CUSTODY_PURPOSE, get_owned_daemon
-    from ouroboros.utils import append_jsonl, utc_now_iso
-
     try:
-        outcome = get_owned_daemon().stop_outcome()
+        outcome = claudexor_daemon.get_owned_daemon().stop_outcome()
     except Exception as exc:
         log.critical("%s: owned Claudexor stop raised %s; custody is unconfirmed", label, type(exc).__name__)
         try:
             append_jsonl(pathlib.Path(DATA_DIR) / "logs" / "supervisor.jsonl", {
                 "ts": utc_now_iso(), "type": "process_stop_unconfirmed",
-                "purpose": CUSTODY_PURPOSE, "reason": f"stop raised {type(exc).__name__}",
+                "purpose": claudexor_daemon.CUSTODY_PURPOSE, "reason": f"stop raised {type(exc).__name__}",
             })
         except Exception:
             log.critical("%s: failed to record unconfirmed daemon stop", label)
@@ -474,33 +475,33 @@ def _stop_owned_daemon_for_new_pin() -> None:
     unprovisioned home, an unpublished or unreadable pin and an unreachable, foreign or stopped daemon leave the
     existing handoff untouched: the next generation attaches. A lower release pin keeps the authenticated newer
     daemon on every door: its data root may already require that engine's serving floor. This preserves live
-    availability, not cold-start compatibility after that daemon later exits. Other version or build changes make
-    the attested stop (``_stop_owned_daemon``), so the next generation spawns the pinned engine; the delegated runs
-    that daemon served end with it, and the next generation's startup sweep and resumed parents close them as absent
-    (no invented spend).
+    availability, not cold-start compatibility after that daemon later exits: the log says so in Restore's words
+    (``engine_pin_lines``; the pins alone, against this process's pin, when the engine cannot be asked), and no Main
+    message (Accounts carries it: 07-managed-update-rule). Other version or build changes
+    make the attested stop (``_stop_owned_daemon``), so the next generation spawns the pinned engine; the delegated runs
+    that daemon served end with it, and the next generation's first custody pass and resumed parents close them as absent
+    (no invented spend). Its modules are bound at this module's import, and its words never decide: a failure while
+    wording the log skips neither the connected-computer check nor a stop the transition owes.
     """
-    from ouroboros.claudexor_daemon import owned_daemon_provisioned, read_owned_gateway
-    from ouroboros.engine_pin_policy import engine_pin_transition
-
-    from ouroboros.remote_engines import check_next_generation
-    check_next_generation()  # connected computers first, before any engine or tunnel stops, even with no local engine
-    if not owned_daemon_provisioned():
+    remote_engines.check_next_generation()  # connected computers first, before any engine or tunnel stops
+    if not claudexor_daemon.owned_daemon_provisioned():
         return
+    pin = serving = None
     try:
         pin = _next_generation_pin()
-        if pin is None:
-            return
-        with read_owned_gateway() as gateway:
-            serving = (gateway.engine_version, gateway.engine_build_sha)
+        if pin is not None:
+            with claudexor_daemon.read_owned_gateway() as gateway:
+                serving = (gateway.engine_version, gateway.engine_build_sha)
     except Exception as exc:
         log.info("Planned restart keeps the owned Claudexor daemon: the engine pin comparison is "
                  "unavailable (%s)", exc)
-        return
-    transition = engine_pin_transition(pin, serving)
-    if transition["action"] == "keep" and transition["direction"] == "backward":
-        log.warning("Planned restart keeps newer owned Claudexor %s: checkout pin %s would downgrade "
-                    "its data root; cold start still requires a compatible pin", serving[0], pin.version)
-        return
+    transition = engine_pin_policy.engine_pin_transition(pin, serving)
+    try:
+        current = claudexor_runtime.get_runtime_manager().pin if pin and not serving else None
+        if said := engine_pin_policy.engine_pin_lines(transition, current_pin=current, subject="The next generation"):
+            log.warning("Planned restart: %s", " ".join(said))
+    except Exception:
+        log.warning("Planned restart could not word the engine pin; its decision stands", exc_info=True)
     if transition["action"] != "replace":
         return
     log.warning("Planned restart stops the owned Claudexor daemon: engine %s (%s) is serving while the "
@@ -520,48 +521,41 @@ def _next_generation_pin():
     generation boots the candidate commit: its pin is read from that commit
     (``body_adoption.bound_candidate_file``), through the same validating parser.
     """
-    from ouroboros import body_adoption, config, store_switch
-    from ouroboros.claudexor_runtime import _PIN_FILENAME, load_runtime_pin
-
     intent = store_switch.read_switch_intent(DATA_DIR)
     if intent is not None:
         return store_switch.next_engine_pin(config.REPO_DIR, intent["target_sha"])
-    raw = body_adoption.bound_candidate_file(DATA_DIR, "ouroboros/" + _PIN_FILENAME)
-    return load_runtime_pin() if raw is None else load_runtime_pin(data=raw)
+    raw = body_adoption.bound_candidate_file(DATA_DIR, "ouroboros/" + claudexor_runtime._PIN_FILENAME)
+    return claudexor_runtime.load_runtime_pin() if raw is None else claudexor_runtime.load_runtime_pin(data=raw)
 
 
 def _live_running_task_ids(ctx: Any) -> list:
-    """Pooled tasks with a fresh heartbeat and registered native executions.
-
-    Heartbeat staleness belongs to the generic supervisor queue, not to the
-    planning-scout wait policy.  The latter intentionally waits until terminal
-    state or its shared cutoff even when a scout heartbeat is stale. A correspondent's
-    Presence turn is not the owner's work to wait for (``restart_retention.presence_turn``).
-    """
-    from supervisor.queue import HEARTBEAT_STALE_SEC
+    """Fresh pooled work, pending physical launches, and native owners; scout waits have their own policy."""
+    from ouroboros.deadline_utils import activity_now
+    from supervisor import queue
+    from supervisor.active_activity import get_direct_activity_registry, is_parked_direct_entry
+    from supervisor.events_worker_reports import pending_fresh_heartbeats, pending_heartbeat_rows
     from supervisor.restart_retention import presence_turn
 
-    now = time.time()
+    beats = pending_heartbeat_rows(ctx)  # bus proxy: never under Q
+    with queue._queue_lock:  # admission moves PENDING to RUNNING under the same lock
+        snapshot = dict(ctx.RUNNING or {})
+        admitted = [str(task["id"]) for task in queue.PENDING
+                    if task.get("_launch_claim") and task.get("admitted_dispatch") == "possible"]
+    fresh = pending_fresh_heartbeats(beats, activity_now(time.time), queue.HEARTBEAT_STALE_SEC, snapshot)
     live = []
-    for tid, meta in dict(ctx.RUNNING or {}).items():
+    for tid, meta in snapshot.items():
         if not isinstance(meta, dict) or presence_turn(meta.get("task"), DATA_DIR):
             continue
         try:
             hb = float(meta.get("last_heartbeat_at") or 0.0)
         except (TypeError, ValueError):
             hb = 0.0
-        if hb and (now - hb) < HEARTBEAT_STALE_SEC:
+        if (hb and 0 <= activity_now(time.time) - hb < queue.HEARTBEAT_STALE_SEC) or str(tid) in fresh:
             live.append(str(tid))
-    from supervisor import queue
-    from supervisor.active_activity import get_direct_activity_registry, is_parked_direct_entry
-
-    with queue._queue_lock:
-        live.extend(str(task["id"]) for task in queue.PENDING
-                    if task.get("_launch_claim") and task.get("admitted_dispatch") == "possible")
 
     # A direct turn parked in a durable owner wait is carried by the restart's
     # owner-wait handoff, exactly as the update fence treats it (#2191).
-    return list(dict.fromkeys(live + [
+    return list(dict.fromkeys(live + admitted + [
         entry.activity_id for entry in get_direct_activity_registry().actors()
         if not is_parked_direct_entry(entry) and entry.kind != "presence"
     ]))
@@ -600,6 +594,8 @@ def _safe_restart_serialized(safe_restart_fn, *, reason: str, unsynced_policy: s
     from supervisor import git_ops
     from supervisor.update_merge import acquire_update_lock, read_update_tx_strict, release_update_lock
 
+    if not body_replacement_refusal() and (refusal := git_ops._update_checkout.boot_checkout_refusal(git_ops.current_repo_dir())):
+        return False, f"Restart was deferred; no work was stopped: {refusal}"
     try:
         lock_fh = acquire_update_lock(restart=True)
     except RuntimeError:
@@ -648,17 +644,14 @@ def _noticed_bootstrap(safe_restart_fn):
             headline = (str(msg).splitlines() or ["no detail"])[0]
             kept = headline.partition(": ")[2]  # after "Failed checkout <branch>"
             # One phrase; Git's headline (its commit, branch and blocked paths) is the notice's detail.
-            text = ("Startup fell back to the recovery point: the working branch did not pass its import test and "
-                    "keeps that code for repair." if fell_back
-                    else "Startup kept the current files to protect local changes." if kept.startswith("Reset blocked (")
-                    else "Startup could not prepare this code.")
             try:
-                from ouroboros.host_notice import fields
+                from ouroboros.host_notice import fields, fixed_source
                 from supervisor.message_bus import notification_chat_route, send_with_budget
                 from supervisor.state import load_state
 
                 owner_chat = notification_chat_route(load_state().get("owner_chat_id"))
                 if owner_chat is not None:
+                    text = fixed_source("startup_bootstrap", 2 if fell_back else int(kept.startswith("Reset blocked (")))
                     send_with_budget(owner_chat, text, role="system", system_type="startup_notice",
                                      progress_meta=fields("startup_bootstrap", details=headline))
             except Exception:
@@ -796,8 +789,10 @@ def _handle_restart_in_supervisor(server, evt: Dict[str, Any], ctx: Any) -> None
         return  # preparation/delivery stays executable until this host consumes the exact ready event
     st = ctx.load_state()
     if st.get("owner_chat_id"):
-        notice = f"♻️ Restart requested by agent: {evt.get('reason')}" + restart_gate_line(ctx.REPO_DIR, ctx.DRIVE_ROOT)
-        ctx.send_with_budget(int(st["owner_chat_id"]), notice, role="system", system_type="restart_notice")
+        notice, said = restart_notice(ctx.REPO_DIR, ctx.DRIVE_ROOT, "restart_requested", "Restart requested by agent: {reason}",
+                                     reason=evt.get("reason"))
+        ctx.send_with_budget(int(st["owner_chat_id"]), notice, role="system", system_type="restart_notice",
+                             progress_meta=said)
     from ouroboros.config import get_restart_drain_max_sec
 
     max_wait = get_restart_drain_max_sec()
@@ -815,11 +810,10 @@ def _handle_restart_in_supervisor(server, evt: Dict[str, Any], ctx: Any) -> None
         if st.get("owner_chat_id"):
             # The owner reads how many tasks it waits for; their ids belong to the log.
             log.info("Restart drain waits for %s", ", ".join(sorted(live)))
-            ctx.send_with_budget(
-                int(st["owner_chat_id"]),
-                f"⏳ Restart drain: waiting up to {max_wait}s for {len(live)} running "
-                f"task{'' if len(live) == 1 else 's'} to finish.",
-                role="system", system_type="restart_notice")
+            body, said = host_notice.phrase("restart_drain", f"Restart drain: waiting up to {{max_wait}}s for {{n}} running task{'' if len(live) == 1 else 's'} to finish.",
+                                           max_wait=max_wait, n=len(live))
+            ctx.send_with_budget(int(st["owner_chat_id"]), f"⏳ {body}", role="system", system_type="restart_notice",
+                                 progress_meta=said)
         return
     server._perform_supervisor_restart(
         ctx, restart_reason=str(evt.get("reason") or "agent_restart_request"),
@@ -857,9 +851,8 @@ def _check_pending_restart_drain(server, ctx: Any) -> bool:
         ctx, restart_reason=str(pending.get("reason") or "agent_restart_request"),
         evolution_restart=bool(pending.get("evolution_restart")),
     )
-    # Still "quiescing" this tick: _perform_supervisor_restart sets up the exit
-    # (or fail-closed pauses) and returns to the loop — the process exits on the
-    # next `while not _restart_requested` check. Returning True keeps the caller
+    # Still "quiescing" this tick: _perform_supervisor_restart sets up the exit (or fail-closed pauses) and returns to
+    # the loop — the process exits on the next `while not _restart_requested` check. Returning True keeps the caller
     # from starting new enqueue/assign work on this final pre-exit tick.
     return True
 
@@ -882,10 +875,9 @@ def _perform_supervisor_restart(server,
     if evolution_restart and not claim:
         release_agent_restart(str(_AGENT_RESTART.get("request_id") or ""), "evolution_receipt_missing")
         if st.get("owner_chat_id"):
-            ctx.send_with_budget(
-                int(st["owner_chat_id"]),
-                "🧬 Restart cancelled: the exact evolution restart receipt is missing.",
-                role="system", system_type="restart_notice")
+            body, said = host_notice.phrase("restart_receipt_missing", "Restart cancelled: the exact evolution restart receipt is missing.")
+            ctx.send_with_budget(int(st["owner_chat_id"]), f"🧬 {body}", role="system", system_type="restart_notice",
+                                 progress_meta=said)
         return
     if claim:
         from supervisor.evolution_lifecycle import check_evolution_authority
@@ -899,19 +891,22 @@ def _perform_supervisor_restart(server,
         if not authority.get("ok"):
             release_agent_restart(str(_AGENT_RESTART.get("request_id") or ""), "evolution_authority_changed")
             if st.get("owner_chat_id"):
-                ctx.send_with_budget(
-                    int(st["owner_chat_id"]),
-                    "🧬 Restart cancelled: evolution authority changed "
-                    f"({authority.get('reason') or 'unknown'}).",
-                    role="system", system_type="restart_notice")
+                body, said = host_notice.phrase("restart_authority_changed", "Restart cancelled: evolution authority changed ({reason}).",
+                                                reason=authority.get('reason') or 'unknown')
+                ctx.send_with_budget(int(st["owner_chat_id"]), f"🧬 {body}", role="system", system_type="restart_notice",
+                                     progress_meta=said)
             return
         expected_sha = str(claim.get("commit_sha") or "")
         try:
+            # An observation, not a lock; an incomplete scan cannot prove cleanliness.
+            env = git_scan_env()
             head_proc, status_proc = (server.subprocess.run(
-                ["git", *args], cwd=str(ctx.REPO_DIR), check=False, capture_output=True, text=True,
-            ) for args in (("rev-parse", "HEAD"), ("status", "--porcelain")))
-            head = head_proc.stdout.strip() if head_proc.returncode == 0 else ""
-            clean = status_proc.returncode == 0 and not status_proc.stdout.strip()
+                ["git", *args], cwd=str(ctx.REPO_DIR), check=False, capture_output=True, env=env,
+            ) for args in (("rev-parse", "HEAD"), git_status_args()))
+            head = (head_proc.stdout.decode("utf-8", "backslashreplace").strip()
+                    if head_proc.returncode == 0 else "")
+            out, _, warning = git_scan_output(status_proc.stdout, status_proc.stderr)
+            clean = status_proc.returncode == 0 and not (out.strip() or warning)
         except Exception:
             head = ""
             clean = False
@@ -920,11 +915,9 @@ def _perform_supervisor_restart(server,
         if not expected_sha or head != serving_sha or not clean:
             release_agent_restart(str(_AGENT_RESTART.get("request_id") or ""), "evolution_checkout_changed")
             if st.get("owner_chat_id"):
-                ctx.send_with_budget(
-                    int(st["owner_chat_id"]),
-                    "🧬 Restart cancelled: the live checkout no longer matches "
-                    "the exact reviewed evolution commit.",
-                    role="system", system_type="restart_notice")
+                body, said = host_notice.phrase("restart_checkout_changed", "Restart cancelled: the live checkout no longer matches the exact reviewed evolution commit.")
+                ctx.send_with_budget(int(st["owner_chat_id"]), f"🧬 {body}", role="system", system_type="restart_notice",
+                                     progress_meta=said)
             return
     restart = server.body_adoption.bind_restart(ctx.safe_restart, ctx.DRIVE_ROOT, restart_reason)
     with capture_history_handoff() as handoff:
@@ -941,7 +934,9 @@ def _perform_supervisor_restart(server,
         except Exception:
             server.log.debug("Failed to pause evolution after blocked agent restart", exc_info=True)
         if st.get("owner_chat_id"):
-            ctx.send_with_budget(int(st["owner_chat_id"]), f"⚠️ Restart skipped: {msg}", role="system", system_type="restart_notice")
+            body, said = host_notice.phrase("restart_skipped", "Restart skipped: {message}", message=msg)
+            ctx.send_with_budget(int(st["owner_chat_id"]), f"⚠️ {body}", role="system", system_type="restart_notice",
+                                 progress_meta=said)
         return
     try:
         _finish_supervisor_restart(server, ctx)
@@ -955,10 +950,12 @@ def _perform_supervisor_restart(server,
 
 
 def _finish_supervisor_restart(server, ctx):
+    from supervisor.update_quiz_turn import planned_update_quiz_return
+    apply_return, quiz_reader = planned_update_quiz_return()
     cleanup_status, cleanup_reason = server._begin_task_teardown(restart_requested=True)
     server._planned_delegate_restart_transaction_id = ""
     planned_handoffs: set[str] = set()
-    restart_transaction_id = server.uuid.uuid4().hex
+    restart_transaction_id = apply_return or server.uuid.uuid4().hex
     named = ""  # the transaction this door named its returns into; a failed naming adds no late names either
     try:
         from ouroboros.delegate_recovery import prepare_planned_restart_handoffs
@@ -969,19 +966,15 @@ def _finish_supervisor_restart(server, ctx):
 
         owner_waits = prepare_owner_wait_handoffs(ctx.DRIVE_ROOT, ctx.RUNNING, restart_transaction_id)
         planned_handoffs = prepare_planned_restart_handoffs(ctx.DRIVE_ROOT, ctx.RUNNING,
-            restart_transaction_id=restart_transaction_id, additional_task_ids=owner_waits)
-        # The planned restart also returns active work and the runnable queue (#1563);
-        # the off-loop schedule duty admits nothing after this copy.
-        prepare_restart_returns(ctx.DRIVE_ROOT, ctx.RUNNING, name_queue_returns(ctx.PENDING, "planned_restart"),
-                                transaction_id=restart_transaction_id,
-                                direct=direct_chat_turns(), owner_wait_ids=owner_waits)
+            restart_transaction_id=restart_transaction_id, additional_task_ids=owner_waits, reserve_only=True)
+        cut = name_queue_returns(ctx.PENDING, "planned_restart", update_return_id=apply_return)
+        prepare_restart_returns(ctx.DRIVE_ROOT, ctx.RUNNING, cut, transaction_id=restart_transaction_id, quiz_reader=quiz_reader,
+                                direct=direct_chat_turns(), owner_wait_ids=owner_waits, delegate_ids=planned_handoffs)
         server._planned_delegate_restart_transaction_id = named = restart_transaction_id
     except Exception:
+        planned_handoffs = set()  # a reservation does not stand without its published door
         server.log.debug("Planned self-restart delegate handoff preparation failed", exc_info=True)
     restart_kill_kwargs = {"preserve_pending": True, **server._managed_update_pending_kwargs()}
-    if planned_handoffs:
-        server._planned_delegate_restart_transaction_id = restart_transaction_id
-        restart_kill_kwargs["preserve_pending"] = True
     ctx.kill_workers(
         force=True, terminal_status=cleanup_status, result_reason=cleanup_reason, stop_source="server_shutdown",
         preserve_running_task_ids=planned_handoffs, retain_saved_work=True, **restart_kill_kwargs,

@@ -4,8 +4,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { bindSettingRows, commitSetting, forgetSettingRows, outcomeLine, readSettings, settingsRow, writeEntry } from '../modules/settings_controls.js';
+import { bindSettingRows, commitSetting, forgetSettingRows, outcomeLine, readSettings, settingsReadMessage, settingsRow, settingsSnapshot, writeEntry } from '../modules/settings_controls.js';
+import { STATE_READ_LIFETIME_MS } from '../modules/api_client.js';
 import { setRowMeta } from '../modules/ui_primitives.js';
+import { isLivePage } from '../modules/live_pages.js';
+import { isDoorId } from '../modules/settings_pages.js';
 import { HAND_WRITTEN, HOME_ROWS, ROWS, rowById, rowsOf } from '../modules/settings_rows.js';
 import { NodeStub, setup } from './dashboard_dom_fixture.js';
 
@@ -35,7 +38,8 @@ const [TOTAL, PER_TASK, ALLOWANCE, ROUNDS] = ['TOTAL_BUDGET', 'OUROBOROS_PER_TAS
 
 const EFFECTS = { TOTAL_BUDGET: 'now', OUROBOROS_PER_TASK_COST_USD: 'next_task', OUROBOROS_CONSCIOUSNESS_DAILY_USD: 'next_wake',
     OUROBOROS_MAX_ROUNDS: 'next_task', OUROBOROS_TASK_ABS_CEILING_SEC: 'next_task', T_SWITCH: 'now', T_REVIEW: 'next_task',
-    T_SECRET: 'next_task', T_ACCESS: 'restart', OUROBOROS_MODEL_SAFETY: 'next_call', [WAKE_MIN]: 'next_wake', [WAKE_MAX]: 'next_wake' };
+    T_SECRET: 'next_task', T_ACCESS: 'restart', OUROBOROS_MODEL_SAFETY: 'next_call', OUROBOROS_EXTRA_CA_BUNDLE: 'next_task_engine',
+    [WAKE_MIN]: 'next_wake', [WAKE_MAX]: 'next_wake' };
 
 function fakeServer(routes, values = {}) {
     const server = { log: [], posts: [], answers: [], version: 0, values: { TOTAL_BUDGET: 200, OUROBOROS_PER_TASK_COST_USD: 50,
@@ -51,7 +55,7 @@ function fakeServer(routes, values = {}) {
         if (stale.length) return response({ error: `${stale[0]} changed since it was read.`, saved: false, code: 'settings_changed_elsewhere' }, 409);
         const changes = {};
         for (const [key, value] of Object.entries(body)) {
-            if (['if_unchanged', 'allow_empty_review_pool', 'unset'].includes(key) || same(server.values[key], value)) continue;
+            if (['if_unchanged', 'allow_empty_review_pool', 'unset', 'undo'].includes(key) || same(server.values[key], value)) continue;
             server.version += 1;
             changes[key] = { old: server.values[key], new: value, token: `${key}@${server.version}` };
             server.values[key] = value;
@@ -119,6 +123,32 @@ test('a typed value commits on change, never on input, once; it says what it was
     assert.equal(view.line(TOTAL), 'Saved · was 250 · Undo');
 });
 
+test('Undo presents the proof its receipt returned for a stored value no new save may write, and only then', async (t) => {
+    const { server, view } = await start(t, [TOTAL, ALLOWANCE], { values: { TOTAL_BUDGET: 0, [ALLOWANCE.id]: 0 } });
+    assert.equal(view.meta(TOTAL), 'No limit set');
+    assert.equal(view.container.querySelector('[data-setting-no-limit]'), null);
+    server.answers.push(async (body) => {
+        const receipt = await server.save(body).json();
+        receipt.changes.TOTAL_BUDGET.undo = 'proof-1';  // the server's proof of this change's inverse (#5233)
+        return response(receipt);
+    });
+    await view.type(TOTAL, '250');
+    assert.deepEqual(server.posts[0], { TOTAL_BUDGET: 250 });
+    assert.equal(view.meta(TOTAL), TOTAL.meta);
+    assert.equal(view.line(TOTAL), 'Saved · was no limit · Undo');
+    await view.press(view.undo());
+    assert.deepEqual(server.posts[1], { TOTAL_BUDGET: 0, if_unchanged: { TOTAL_BUDGET: 'TOTAL_BUDGET@1' },
+        undo: { TOTAL_BUDGET: 'proof-1' } });
+    assert.equal(view.meta(TOTAL), 'No limit set');
+    assert.equal(view.line(TOTAL), 'Saved · was 250 · Undo');
+    await view.press(view.undo());
+    assert.deepEqual(server.posts[2], { TOTAL_BUDGET: 250, if_unchanged: { TOTAL_BUDGET: 'TOTAL_BUDGET@2' } });
+    assert.equal(view.line(TOTAL), 'Saved · was no limit · Undo');
+    assert.equal(view.meta(ALLOWANCE), ALLOWANCE.meta, 'a daily allowance of zero allows no spend');
+    await view.type(ALLOWANCE, '4');
+    assert.match(view.line(ALLOWANCE), /was 0/);
+});
+
 test('a row put away while a read repaints and shown again (a level kept for a return) still says its result', async (t) => {
     const { server, view } = await start(t, [TOTAL]);
     const [node] = view.container.querySelectorAll('[data-setting-row]');
@@ -140,7 +170,7 @@ test('Undo restores absence with unset, and restores a previously stored value w
             return response(receipt);
         });
         const outcome = await commitSetting(TOTAL, 250);
-        assert.equal(outcome.oldAbsent, oldAbsent);
+        assert.deepEqual(outcome.unset, oldAbsent ? ['TOTAL_BUDGET'] : []);
         assert.equal(view.line(TOTAL), 'Saved · was 200 · Undo');
         // The real server resolves the omitted key to its effective default in the receipt.
         if (oldAbsent) server.answers.push(() => server.save({ TOTAL_BUDGET: 200 }));
@@ -153,6 +183,36 @@ test('Undo restores absence with unset, and restores a previously stored value w
         assert.equal(view.field(TOTAL).value, '200');
         assert.equal(view.line(TOTAL), 'Saved · was 250 · Undo');
     });
+});
+
+test('Undo uses the effective inverse supplied by the fresh-limit receipt, not its stored absence', async (t) => {
+    const { server, view } = await start(t, [ROUNDS]);
+    server.answers.push(async (body) => {
+        const receipt = await server.save(body).json();
+        Object.assign(receipt.changes[ROUNDS.id], { old_absent: true, undo_unset: false });
+        return response(receipt);
+    });
+    await view.type(ROUNDS, '15');
+    await view.press(view.undo());
+    assert.deepEqual(server.posts[1], { [ROUNDS.id]: 'unlimited', if_unchanged: { [ROUNDS.id]: `${ROUNDS.id}@1` } });
+});
+
+test('A former no-limit budget whose Undo proof is gone reports the unavailable action, not a new edit', async (t) => {
+    const { server, view } = await start(t, [PER_TASK], { values: { [PER_TASK.id]: 0 } });
+    assert.equal(view.meta(PER_TASK), 'No limit set');
+    server.answers.push(async (body) => {
+        const receipt = await server.save(body).json();
+        receipt.changes[PER_TASK.id].undo = 'proof-1';
+        return response(receipt);
+    });
+    await view.type(PER_TASK, '13');
+    const text = 'This Undo is no longer available. Reload Settings to see the current value.';
+    server.answers.push(() => response({ error: text, saved: false, code: 'settings_changed_elsewhere',
+        reason_code: 'settings_undo_unavailable' }, 409));
+    await view.press(view.undo());
+    assert.equal(view.line(PER_TASK), text);
+    assert.equal(view.field(PER_TASK).value, '13');
+    assert.equal(server.log.at(-1), 'GET');
 });
 
 test('Undo of a value changed on another device says so, shows the current value and writes nothing more', async (t) => {
@@ -182,9 +242,9 @@ test('Undo of a pair writes only the bounds its receipt changed, each on its own
         await settle();
     };
     assert.deepEqual([shortest.value, longest.value], ['1800', '3600']);
-    // One bound changed: the write sends the pair as shown, and the receipt names that bound alone.
+    // One bound changed: the other may be supplied only at launch and must not be stored.
     await type(['2400', '3600']);
-    assert.deepEqual(server.posts[0], { [WAKE_MIN]: 2400, [WAKE_MAX]: 3600 });
+    assert.deepEqual(server.posts[0], { [WAKE_MIN]: 2400 });
     assert.equal(view.line(WAKE), 'Saved · applies from the next wake · was 1800 to 3600 · Undo');
     // Another device sets the longest wait before Undo is pressed.
     Object.assign(server.values, { [WAKE_MAX]: 7200 });
@@ -229,6 +289,45 @@ test('one row is one queue: a value given during a write waits, the newest repla
     assert.equal(view.line(PER_TASK), 'Saved · applies to new tasks · was 60 · Undo');
 });
 
+test('a shared Settings queue writes each job’s own keys after an unanswered write', async (t) => {
+    const { server } = await start(t, [], { values: { A: 1, B: 2 } });
+    const on = testRow('one-editor', { kind: 'custom' }, { keys: ['A', 'B'] });
+    const off = { ...on, keys: ['A'] };
+    const waiting = deferred();
+    server.answers.push(() => waiting.promise.then(() => response({ saved: null, error: 'The reply is missing.' }, 504)));
+    const first = commitSetting(on, [10, 20]);
+    await settle();
+    const second = commitSetting(off, 30);
+    waiting.resolve();
+    assert.deepEqual((await Promise.all([first, second])).map((result) => result.state), ['unknown', 'saved']);
+    assert.deepEqual(server.posts, [{ A: 10, B: 20 }, { A: 30 }]);
+    assert.deepEqual([settingsSnapshot().A, settingsSnapshot().B], [30, 2]);
+    assert.deepEqual(server.log, ['GET', 'POST', 'GET', 'GET', 'POST']);
+});
+
+test('a Settings write rereads only an unordered competing token, keeping any later document', async (t) => {
+    for (const later of [false, true]) await t.test(later ? 'GET observed later commit' : 'GET observed earlier commit', async (t) => {
+        const { server, view } = await start(t, [TOTAL]);
+        const gate = deferred();
+        server.answers.push(async (body) => {
+            const answer = later ? server.save(body) : null;
+            await gate.promise;
+            return answer || server.save(body);
+        });
+        const saving = view.type(TOTAL, '400');
+        await settle();
+        server.values.TOTAL_BUDGET = 300;
+        server.tokens.TOTAL_BUDGET = 'another-device';
+        await readSettings();
+        gate.resolve();
+        await saving;
+        await settle();
+        assert.deepEqual(server.log, ['GET', 'POST', 'GET', 'GET'], 'one post-acknowledgement GET, no second write');
+        assert.equal(view.field(TOTAL).value, later ? '300' : '400');
+        assert.match(view.line(TOTAL), /^Saved/);
+    });
+});
+
 test('a refusal keeps the typed text and says the server\'s sentence; a value refused here sends nothing', async (t) => {
     const { server, view } = await start(t, [TOTAL, ALLOWANCE, ROUNDS]);
     server.answers.push(() => response({ error: "OUROBOROS_MAX_ROUNDS must be a positive integer or 'unlimited'.", saved: false }, 400));
@@ -261,13 +360,15 @@ test('the model concurrency row refuses a fraction and accepts zero, negative an
         assert.deepEqual(server.posts.at(-1), { [row.id]: value });
         assert.match(view.line(row), /^Saved/);
     }
-    // Not set is a value of this row (no limit for API models, 1 for the built-in server): a blank is sent, never refused,
+    // Not set is a value of this row (1 for a local engine, no limit for API models): a blank is sent, never refused,
     // and the field says so where it is empty. Money beside it still refuses a blank.
     await view.type(row, '');
     assert.deepEqual(server.posts.at(-1), { [row.id]: '' });
     assert.match(view.line(row), /^Saved.*was 7/);
     assert.equal(view.field(row).getAttribute('placeholder'), 'Not set');
-    assert.match(view.meta(row), /Not set: no limit for API models, 1 for the built-in local model\. 0 or less: no limit for either\./);
+    assert.match(view.meta(row), /Not set: 1 for the built-in model and for your own server once it has said it is a local engine \(llama\.cpp, vLLM, LM Studio, Ollama\) and the app reaches it directly, no limit for API models\. 0 or less: no limit for any\./);
+    // A background request gives the model up only when every slot is taken (model_concurrency.must_yield).
+    assert.match(row.more, /On a local engine the app reaches directly, your own turn goes first: when every slot is taken \(always, with Not set\), a background request already running gives the model up and runs again after it\./);
     // Room for its own word goes to this row alone: a row with a "No limit" button keeps its fixed width.
     assert.match(settingsRow(row, {}), / size="8"/);
     assert.doesNotMatch(settingsRow(rowById('OUROBOROS_MAX_WORKERS'), {}), / size="/);
@@ -285,8 +386,22 @@ test('"No limit" is its own choice beside the number', async (t) => {
     await view.press(none);
     assert.deepEqual(server.posts, [{ OUROBOROS_MAX_ROUNDS: 'unlimited' }]);
     assert.equal(none.getAttribute('aria-pressed'), 'true');
-    assert.equal(view.field(ROUNDS).value, '', 'the field is empty under its "No limit" placeholder');
+    assert.equal(view.field(ROUNDS).value, '', 'the field clears when No limit is active');
+    assert.equal(view.field(ROUNDS).hasAttribute('placeholder'), false, 'noLimit input carries no duplicate placeholder beside the No limit button');
     assert.equal(view.line(ROUNDS), 'Saved · applies to new tasks · was 40 · Undo');
+    for (const [id, title] of [['OUROBOROS_MAX_WORKERS', 'Tasks at once'], ['OUROBOROS_MAX_ACTIVE_SUBAGENTS_PER_ROOT', 'At once, for one task']]) {
+        const setting = rowById(id);
+        const sub = await start(t, [setting], { values: { [id]: 4 } });
+        const field = sub.view.field(setting);
+        const btn = sub.view.container.querySelector('[data-setting-no-limit]');
+        assert.equal(sub.view.container.querySelector(`label[for="${field.id}"]`).textContent, title);
+        assert.equal(field.hasAttribute('placeholder'), false);
+        assert.equal(btn.getAttribute('aria-pressed'), 'false');
+        await sub.view.press(btn);
+        assert.deepEqual(sub.server.posts, [{ [id]: 'unlimited' }]);
+        assert.equal(btn.getAttribute('aria-pressed'), 'true');
+        assert.equal(field.value, '');
+    }
 });
 
 test('an unknown outcome says "Not confirmed yet", reads again before anything else is sent, then says what happened', async (t) => {
@@ -305,6 +420,58 @@ test('an unknown outcome says "Not confirmed yet", reads again before anything e
     server.values.OUROBOROS_CONSCIOUSNESS_DAILY_USD = 14;  // the timed-out save did land
     await readSettings();
     assert.equal(view.line(ALLOWANCE), 'Saved', 'a later read that shows the value says it saved, without a receipt');
+});
+
+test('Images for models settles once from the full reconnect read that overtakes its recovery GET', async (t) => {
+    const key = 'OUROBOROS_IMAGE_INPUT_MODE', row = rowById(key);
+    const { routes, server, view, window } = await start(t, [row], { values: { [key]: 'auto' } });
+    const saved = [];
+    window.addEventListener('ouro:settings-updated', ({ detail }) => saved.push(detail));
+    const route = routes.get('/api/settings'), recovery = deferred();
+    routes.set('/api/settings', (url, init = {}) => {
+        if (init.method) return route(url, init);
+        routes.set('/api/settings', route);
+        server.log.push('GET');
+        return recovery.promise;
+    });
+    server.answers.push(() => response({ error: 'reply lost' }, 502));
+    await view.type(row, 'caption');
+    const older = server.document();
+    assert.deepEqual(server.log, ['GET', 'POST', 'GET']);
+    server.save(server.posts[0]);  // the original request reaches disk while its readback waits
+    await readSettings();
+    assert.deepEqual(saved, [], 'the row is still busy while the older readback is out');
+    recovery.resolve(response(older));
+    await settle();
+    assert.deepEqual(server.log, ['GET', 'POST', 'GET', 'GET']);
+    assert.deepEqual([view.field(row).value, view.line(row), view.undo()], ['caption', 'Saved', null]);
+    assert.deepEqual(saved.map(({ row, keys }) => [row, keys]), [[key, [key]]]);
+});
+
+test('defaults from an unreadable document cannot confirm a lost Safety clear or replace the accepted read', async (t) => {
+    const { routes, server, view } = await start(t, [CHECKER]);
+    const key = CHECKER.id, accepted = settingsSnapshot(), posts = [];
+    const endpoint = routes.get('/api/settings');
+    const defaults = server.document();
+    defaults[key] = '';
+    defaults._meta.unreadable = true;
+    routes.set('/api/settings', () => response(defaults));
+    routes.set('/api/owner/safety-model', (_url, init) => {
+        posts.push(JSON.parse(init.body).settings);
+        return response({ saved: null, error: 'reply lost' }, 502);
+    });
+
+    await view.type(CHECKER, '');
+    assert.equal(view.line(CHECKER), 'Not confirmed yet');
+    assert.equal(view.field(CHECKER).value, '', 'the unsaved clear stays in the editor');
+    assert.equal(settingsSnapshot(), accepted, 'the defaults never become the accepted document');
+    await assert.rejects(readSettings(), { unreadable: true });
+
+    server.values[key] = '';  // The original request did land, as the now-readable file proves.
+    routes.set('/api/settings', endpoint);
+    await readSettings();
+    assert.equal(view.line(CHECKER), 'Saved');
+    assert.deepEqual(posts, [{ [key]: '' }], 'recovery only reads');
 });
 
 test('an unknown outcome of a list or a map is judged field by field: an entry that did not land is never called saved', async (t) => {
@@ -469,12 +636,40 @@ test('a checker key goes through the owner\'s checker transaction; a roster with
 test('the Extra CA receipt keeps a previous path in raw Details and Undo, not in its translatable words', () => {
     const row = rowById('OUROBOROS_EXTRA_CA_BUNDLE');
     const old = '/tmp/My Bundle.pem';
-    const line = outcomeLine(row, { state: 'saved', effect: 'next_task', old, token: 't' });
-    assert.equal(line.text, 'Saved · applies to new tasks');
+    const line = outcomeLine(row, { state: 'saved', effect: 'next_task_engine', old, token: 't' });
+    const taskOnly = outcomeLine(row, { state: 'saved', effect: 'next_task', old, token: 't' });
+    for (const result of [line, taskOnly]) assert.match(result.text, /new tasks/i);
+    assert.match(line.text, /Restart Claudexor/);
+    assert.doesNotMatch(taskOnly.text, /Claudexor/);
+    assert.doesNotMatch(line.text, /My Bundle|\/tmp\//, 'the previous path stays out of the translatable words');
     assert.equal(line.details, old);
     assert.equal(line.undo, true);
-    assert.equal(outcomeLine(row, { state: 'saved', effect: 'next_task', old: '', token: 't' }).text,
-        'Saved · applies to new tasks · was none');
+    const first = outcomeLine(row, { state: 'saved', effect: 'next_task_engine', old: '', token: 't' });
+    assert.equal(first.text, `${line.text} · was none`);
+    assert.deepEqual([first.details, first.undo], ['', true]);
+});
+
+test('Extra CA keeps the engine-start timing for a confirmed save with no receipt or a confirmed readback', async (t) => {
+    const key = 'OUROBOROS_EXTRA_CA_BUNDLE';
+    const row = rowById(key);
+    const { server } = await start(t, [], { values: { [key]: '' } });
+    for (const [observed, path] of [[false, '/tmp/first.pem'], [true, '/tmp/second.pem']]) {
+        server.answers.push((body) => {
+            server.save(body);
+            return observed ? response({ error: 'Save did not answer', saved: null }, 503)
+                : response({ status: 'saved', receipt: 'unavailable' });
+        });
+        const outcome = await commitSetting(row, path);
+        assert.equal(outcome.state, 'saved');
+        assert.equal(Boolean(outcome.observed), observed);
+        assert.equal(outcome.old, undefined);
+        const line = outcomeLine(row, outcome);
+        assert.match(line.text, /^Saved · applies to new tasks and .*Restart Claudexor/);
+        assert.equal(line.undo, false);
+        assert.equal(line.details, '');
+    }
+    assert.deepEqual(server.posts, [{ [key]: '/tmp/first.pem' }, { [key]: '/tmp/second.pem' }]);
+    assert.deepEqual(server.log, ['GET', 'POST', 'POST', 'GET']);
 });
 
 test('writeEntry changes one entry of a fresh read with its token, and a stale list is refused, never retried', async (t) => {
@@ -541,14 +736,18 @@ test('the rows are data: they survive JSON, ids are unique, and every key has ex
         assert.ok(row.name && row.page && row.control?.kind, row.id);
         assert.ok(Array.isArray(row.aliases), row.id);
     }
-    assert.deepEqual(rowsOf('dashboard:costs', { fold: false }).map((row) => row.id),
+    assert.deepEqual(rowsOf('costs', { fold: false }).map((row) => row.id),
         ['TOTAL_BUDGET', 'OUROBOROS_PER_TASK_COST_USD', 'OUROBOROS_CONSCIOUSNESS_DAILY_USD']);
-    assert.deepEqual(rowsOf('dashboard:costs', { fold: true }).map((row) => row.id), ['OUROBOROS_MAX_ROUNDS', 'OUROBOROS_TASK_ABS_CEILING_SEC']);
+    assert.deepEqual(rowsOf('costs', { fold: true }).map((row) => row.id), ['OUROBOROS_MAX_ROUNDS', 'OUROBOROS_TASK_ABS_CEILING_SEC']);
+    assert.deepEqual(ROWS.filter((row) => isDoorId(row.page)).map((row) => row.id), [], 'a row\'s home is a page Settings opens, never a door out of it');
     assert.equal(rowById('TOTAL_BUDGET').control.from, 'setup:totalBudget', 'the setup contract describes the budget fields');
     assert.equal(rowById('nope'), null);
-    assert.deepEqual(HOME_ROWS.filter((row) => ['dashboard:consciousness', 'dashboard:evolution', 'page:circles', 'dashboard:costs',
-        'page:skills', 'dashboard:updates', 'dashboard:storage'].includes(row.to)).map((row) => row.reads),
-    [undefined, undefined, undefined, undefined, undefined, undefined, undefined], 'doors leave Settings before their pages are shown');
+    assert.deepEqual(HOME_ROWS.filter((row) => isDoorId(row.to)).map((row) => [row.to, row.reads]), [['page:circles', undefined], ['page:skills', undefined]],
+        'doors leave Settings before their pages are shown');
+    // The pages both lists show open here: their answers are read again when their page is left or saved, as any row's.
+    // Updates reads none of its own: the home takes the status every reader shares (update_status.js shareStatusRead).
+    assert.deepEqual(HOME_ROWS.filter((row) => isLivePage(row.to)).map((row) => [row.to, row.reads]),
+        [['consciousness', ['state']], ['evolution', ['state']], ['costs', ['state']], ['updates', []], ['storage', ['storage']]]);
 });
 
 test('a choices row is a radio group of options with their lines; a restart that waits marks the one in force and the chosen one', async (t) => {
@@ -728,4 +927,31 @@ test('a first read that fails says so and keeps the rows inert until a read star
     gates[3].resolve(500);
     await later;
     assert.deepEqual([...said(), field.checked], ['T_SWITCH meta', false, true]);
+});
+
+test('a shared cold Settings read whose body stalls expires and permits one new read', async (t) => {
+    forgetSettingRows();
+    const env = setup(t);
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const server = fakeServer(env.routes, { T_SWITCH: true }), answer = env.routes.get('/api/settings');
+    const held = deferred();
+    let requests = 0, signal;
+    env.routes.set('/api/settings', (url, init) => {
+        if (++requests > 1) return answer(url, init);
+        signal = init.signal;
+        return { ok: true, status: 200, json: () => held.promise }; // headers arrived; body ignores abort
+    });
+    const failures = [];
+    const joined = Array.from({ length: 2 }, () => readSettings({ join: true }).catch(error => failures.push(error.reason)));
+    await settle();
+    assert.deepEqual([requests, settingsReadMessage()], [1, 'Reading…']);
+    t.mock.timers.tick(STATE_READ_LIFETIME_MS);
+    await settle();
+    assert.deepEqual([failures, signal.aborted, settingsReadMessage()], [['expired', 'expired'], true, 'Could not be read']);
+    await Promise.all(joined);
+    await readSettings({ join: true });
+    held.resolve({ T_SWITCH: false });
+    await settle();
+    assert.deepEqual([requests, settingsSnapshot().T_SWITCH, settingsReadMessage()], [2, true, '']);
+    assert.deepEqual(server.posts, []);
 });

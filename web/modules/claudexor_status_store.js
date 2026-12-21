@@ -115,19 +115,44 @@ const quotaTarget = (row) => ({ harness: row?.subject?.harness, profile_id: row?
 const observationTime = values => Math.max(-Infinity, ...values.map(value => Date.parse(value || '')).filter(Number.isFinite));
 const keepObservation = (held, incoming, onTie) => held > incoming || (onTie && held === incoming);
 
-function mergeResourceFacet(held, incoming, onTie) {
+function mergeResourceFacet(held, incoming, onTie, financial) {
     if (!held) return incoming;
     if (!incoming) return held;
-    const observed = facet => observationTime([facet.observed_at]);
     const attempted = facet => observationTime([facet.observed_at, facet.last_attempt_at]);
-    const keepValue = observed(held) > observed(incoming) || (observed(held) === observed(incoming)
-        && keepObservation(attempted(held), attempted(incoming), onTie));
-    const value = keepValue
-        ? held : incoming;
-    const attempt = keepObservation(attempted(held), attempted(incoming), onTie) ? held : incoming;
-    // A failed later check reports its error without redating an older value.
-    return value === attempt ? value : { ...value, freshness: attempt.freshness,
+    const cleared = facet => financial && facet.value === null && facet.freshness === 'unknown';
+    // Old engines didn't date successful clears. Only their explicit clear reasons identify the probe
+    // that saw the null; a later network error with no observed_at proves no new value.
+    const observedAt = facet => facet.observed_at ?? (cleared(facet)
+        && ['payer_unconfirmed', 'not_reported_for_confirmed_payer'].includes(facet.last_error) ? facet.last_attempt_at : null);
+    const left = observationTime([observedAt(held)]), right = observationTime([observedAt(incoming)]);
+    // Depletion can age a balance without a new provider observation or attempt. A cached
+    // status or receipt with those same facts cannot make the old measurement fresh again.
+    if (financial && left > -Infinity && left === right && held.source === incoming.source
+        && held.last_attempt_at === incoming.last_attempt_at && !held.last_error && !incoming.last_error) {
+        if (held.freshness === 'stale' && incoming.freshness === 'fresh') return held;
+        if (incoming.freshness === 'stale' && held.freshness === 'fresh') return incoming;
+    }
+    const takeHeldAttempt = keepObservation(attempted(held), attempted(incoming), onTie);
+    const takeHeldValue = left !== right ? left > right
+        : left > -Infinity && cleared(held) !== cleared(incoming) ? cleared(held) : takeHeldAttempt;
+    const value = takeHeldValue ? held : incoming;
+    const attempt = takeHeldAttempt ? held : incoming;
+    // Separate the date of the observation from the latest check, which might carry the
+    // freshness of an altogether different value.
+    return value === attempt ? value : { ...value, observed_at: observedAt(value),
+        freshness: cleared(value) ? 'unknown' : attempt.freshness,
         last_attempt_at: attempt.last_attempt_at, last_error: attempt.last_error };
+}
+
+function mergeResourceRow(held, incoming, onTie = false) {
+    if (!held || !incoming || held === incoming) return incoming;
+    const merged = { ...incoming };
+    for (const name of ['balances', 'spending', 'resets', 'diagnostics']) {
+        const facet = mergeResourceFacet(held[name], incoming[name], onTie, name !== 'diagnostics');
+        if (facet !== undefined) merged[name] = facet;
+    }
+    return Object.keys(merged).filter(name => name !== 'target')
+        .every(name => merged[name] === held[name]) ? held : merged;
 }
 
 // Defined with the merge that orders resources by it; the surfaces keep this one import path.
@@ -209,14 +234,8 @@ export function mergeAccountResources(snapshot, envelope, target = null, { prefe
     if (target && Array.isArray(resources)) {
         const held = addressed(snapshot.resources, row => row.target)[0];
         const incoming = addressed(resources, row => row.target)[0];
-        if (held && incoming) {
-            const merged = { ...incoming };
-            for (const name of ['balances', 'spending', 'resets', 'diagnostics']) {
-                merged[name] = mergeResourceFacet(held[name], incoming[name], preferPreviousOnTie);
-            }
-            resources = [Object.keys(merged).filter(name => name !== 'target')
-                .every(name => merged[name] === held[name]) ? held : merged];
-        } else if (!incoming && held && preferPreviousOnTie) resources = [held];
+        if (incoming) resources = [mergeResourceRow(held, incoming, preferPreviousOnTie)];
+        else if (held && preferPreviousOnTie) resources = [held];
     }
     const quota = merge(snapshot.quota, keepQuota ? snapshot.quota : envelope.snapshots, quotaTarget);
     const absences = merge(snapshot.quota_absences, keepQuota ? snapshot.quota_absences : envelope.absences, quotaTarget);
@@ -319,6 +338,71 @@ export function quotaConstraintFact(constraint, nowMs = Date.now()) {
         // A non-blocking incomplete reading never certifies available quota.
         unknown: full && !cooling && !exhausted,
     };
+}
+
+export const INCLUDED_USAGE_DENIED = 'Included text usage denied';
+
+// Same instant grammar as claudexor_observations._INSTANT. Date.parse alone rolls impossible dates forward.
+const INSTANT = /^(\d{4})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/;
+
+function liveInstantMs(value, nowMs) {
+    const parts = INSTANT.exec(typeof value === 'string' ? value : '');
+    if (!parts) return NaN;
+    const [year, month, day] = parts.slice(1, 4).map(Number);
+    const leap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+    if (!year || day > [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1]) return NaN;
+    const at = Date.parse(value);
+    return at > nowMs ? at : NaN;
+}
+
+/** Live dated availability beats an undated denial within one engine subject. */
+export function datedQuotaBlock(rows, nowMs) {
+    const blocks = rows.map(row => row.availability).filter(availability =>
+        ['exhausted', 'cooldown'].includes(availability?.state) && Number.isFinite(liveInstantMs(availability.resets_at, nowMs)));
+    if (!blocks.length) return null;
+    const earliest = blocks.reduce((first, block) => (Date.parse(block.resets_at) < Date.parse(first.resets_at) ? block : first));
+    return { state: blocks.some(block => block.state === 'exhausted') ? 'exhausted' : 'cooldown', resets_at: earliest.resets_at };
+}
+
+// A scoped counter is still a useful reading, but it cannot speak for every model.
+export function quotaWindowIsGeneral(window) {
+    const models = window?.applies_to_models;
+    const prefixes = window?.applies_to_model_prefixes;
+    return (models == null || Array.isArray(models) && !models.length)
+        && (prefixes === undefined || Array.isArray(prefixes) && !prefixes.length);
+}
+
+export function applicableQuotaMeasurement(window, requestKind) {
+    const ratio = window?.used_ratio;
+    const kinds = Object.hasOwn(window ?? {}, 'applies_to_request_kinds') ? window.applies_to_request_kinds : ['text', 'image'];
+    return typeof ratio === 'number' && ratio >= 0 && ratio <= 1 && quotaWindowIsGeneral(window)
+        && Array.isArray(kinds) && kinds.includes(requestKind);
+}
+
+/** Whether a window's counter speaks for text requests. A window that names its request kinds without text is
+ *  no text reading: it neither spends an account for text nor hides its own renewal date. */
+export function quotaWindowCoversText(window) {
+    return !(Array.isArray(window?.applies_to_request_kinds) && !window.applies_to_request_kinds.includes('text'));
+}
+
+export const undatedFullTextWindow = (window, nowMs) => applicableQuotaMeasurement(window, 'text')
+    && window.freshness === 'fresh' && window.used_ratio === 1
+    && !Number.isFinite(liveInstantMs(window.resets_at, nowMs)) && !Number.isFinite(liveInstantMs(window.cooldown_until, nowMs));
+
+/** Fresh Codex text block with no recovery date. The engine names either a denial or its full windows. */
+export function undatedTextQuotaBlock(row, scope, nowMs = Date.now()) {
+    const availability = row?.availability, blocks = availability?.blocking_constraints;
+    // Exact-account Refresh comes without a scope echo. Model decisions require an exact echo in the caller.
+    if (!((!scope || (scope.basis === 'quota_block' && scope.requestKind === 'text'))
+        && row?.subject?.harness === 'codex' && row.subject.credential_route === 'vendor_native'
+        && typeof row.subject.subject_id === 'string' && Boolean(row.subject.subject_id)
+        && row.freshness === 'fresh' && availability?.state === 'exhausted' && availability.resets_at === null
+        && Array.isArray(blocks) && blocks.length === 1)) return null;
+    const [id] = blocks;
+    if (id === 'codex:ordinary_usage_denied') return { denied: true };
+    const candidates = Array.isArray(row.constraints) ? row.constraints : [];
+    if (typeof id !== 'string' || !id || !candidates.some(window => window?.id === id && undatedFullTextWindow(window, nowMs))) return null;
+    return { windowId: id };
 }
 
 export function shouldPollStatus({
@@ -431,19 +515,10 @@ export function statusUnavailableNote(readState, {
         };
     }
     if (readState === READ_NOT_READ) {
-        // "NOT ASKED" is what this state actually establishes, and it is the
-        // only cause this sentence may name. Saying "the daemon is not running"
-        // asserted a diagnosis the read state does not carry: a runtime that
-        // needs repair, a foreign daemon on the stale port and an ownership
-        // problem all land here too, and once the backend stamps `reads`
-        // per facet a RUNNING daemon can leave one facet unasked. The banner
-        // above (and only it) explains WHY nobody asked.
+        // Neither an unasked nor a superseded read can vouch for the current value.
         return {
             tone: 'muted', action: null,
-            text: `Ouroboros’s agent daemon was not asked, so your ${subject} were never `
-                + 'checked. Nothing below is missing or wrong — your saved choices are '
-                + 'unchanged, and the daemon is asked again on the next login or '
-                + 'delegated run.',
+            text: `Your ${subject} were not read for this view. Your saved choices are unchanged.`,
         };
     }
     if (readState === READ_FAILED) {
@@ -557,15 +632,46 @@ export function accountRows(payload) {
             profile_id: String(profile.profile_id || ''),
             display_name: String(profile.display_name || ''),
             kind: 'profile',
+            // The engine's credential kind ('' where an older engine names none): what a failed check can ask for.
+            credential_kind: String(profile.credential_kind || ''),
             identity: wrapper?.identity || {},
             // The one user-settable routing control the registry row carries.
             // Absent reads as enabled (fail-open): an older payload without
             // the field must not paint every account excluded from rotation.
             enabled: profile.enabled !== false,
             status: wrapper?.status || {},
+            location_refusal: locationRefusal(profile, wrapper?.status),
         });
     }
     return rows.filter((row) => row.harness);
+}
+
+// Google's fixed answer when it refuses a signed-in Antigravity account where it runs (Claudexor #793). Surfaces say
+// these words, never the status detail, which grows the check time once the observation ages.
+export const LOCATION_REFUSAL_SENTENCE = 'Your current account is not eligible for Antigravity, because it is not currently available in your location.';
+
+// The row's `location_refusal`: that sentence, or ''. Only the engine's typed reason counts, which the gateway asks for
+// (`X-Claudexor-Profile-Reasons`): an Antigravity row whose own current status names it, available and failed by the
+// vendor with `unsupported_location`; an engine's `stale` status is no current answer. An older engine sends none, and
+// nothing else reads as it: failed verification alone, the detail text, a job message, a quota gap. Its
+// `last_verified_at` dates when Google was asked, never a sign-in it confirmed. A roster this host keeps after its own
+// read failed is not `stale` in this sense: its rows keep what they said, read as last known.
+function locationRefusal(profile, status) {
+    const own = profile?.harness_id === 'agy' && Boolean(profile.profile_id)
+        && status?.harness_id === profile.harness_id && status.profile_id === profile.profile_id;
+    return own && status.availability === 'available' && status.verification === 'failed'
+        && status.verification_source === 'vendor' && status.verification_reason === 'unsupported_location'
+        && status.stale !== true ? LOCATION_REFUSAL_SENTENCE : '';
+}
+
+/** Whether Google's refusal of this row answers a quota gap of it: the engine's own order (#793,
+ *  `refusalOutdatesRevocation`), where a sign-in rejection (`auth_revoked`) is dated by the usage check's question and
+ *  a refusal asked strictly after it is the newer answer about that sign-in. An equal, older or undated pair orders
+ *  nothing, and no other gap is dated so: it stands as the engine said it. */
+export function refusalOutdates(row, absence) {
+    return Boolean(row?.location_refusal) && absence?.reason === 'auth_revoked'
+        && absence.subject?.harness === row.harness && absence.subject?.subject_id === row.profile_id
+        && Date.parse(row.status?.last_verified_at || '') > Date.parse(absence.observed_at || '');
 }
 
 export function accountName(row) {
@@ -602,14 +708,17 @@ export function nextUpAccount(payload, harness) {
     return null;
 }
 
-export function accountLoginConfirmed(payload, harness, profileId = '') {
-    // The account-status truth the login verify-race re-check reads: the row
-    // for THIS harness+profile shows a login — vendor-verified or the daemon's
-    // local-store verdict, both 'passed'.
+export function accountLoginOutcome(payload, harness, profileId = '', { requireCurrent = false } = {}) {
+    // The account-status truth the login verify-race re-check reads, for the
+    // row of THIS harness+profile: 'passed' when it shows a login (vendor-
+    // verified or the daemon's local-store verdict), 'refused' when Google
+    // refuses the signed-in account where it runs (#793), else ''.
     const row = accountRows(payload).find((r) =>
         r.harness === String(harness || '')
         && String(r.profile_id || '') === String(profileId || ''));
-    return String(row?.status?.verification || '') === 'passed';
+    if (requireCurrent && row?.status?.stale === true) return '';
+    if (String(row?.status?.verification || '') === 'passed') return 'passed';
+    return row?.location_refusal ? 'refused' : '';
 }
 
 // ---------------------------------------------------------------------------
@@ -662,7 +771,7 @@ export function createClaudexorStatusStore({
     // lifecycle, the catalog and the login policy (see facet()). A passive answer that changes
     // whether the engine serves, against the held lifecycle, reads that lifecycle at once.
     const observations = createObservationReads({ fetchImpl, getSnapshot: () => inner.snapshot,
-        commit: payload => { inner.snapshot = payload; },
+        commit: commitSnapshot,
         lifetimeMs: readLifetimeMs,
         quotaObserved: retireResourceReads,
         changed: () => {
@@ -723,6 +832,18 @@ export function createClaudexorStatusStore({
         if (held && resourceCapabilitiesRead(payload) !== READ_OK) {
             payload = { ...payload, resource_capabilities_read: resourceCapabilitiesRead(payload),
                 resource_capabilities: held.resource_capabilities };
+        }
+        commitSnapshot(payload);
+    }
+
+    function commitSnapshot(payload) {
+        const previous = inner.snapshot?.resources;
+        // Tickets choose the list; provider observations date its values. A newly requested status
+        // may still carry cached resources older than the current profile's refresh.
+        if (previous?.length && payload.resources?.length && payload.resources !== previous) {
+            const byTarget = new Map(previous.map(row => [accountTargetKey(row.target), row]));
+            payload = { ...payload, resources: payload.resources.map(row =>
+                mergeResourceRow(byTarget.get(accountTargetKey(row.target)), row)) };
         }
         inner.snapshot = payload;
     }
@@ -942,7 +1063,8 @@ export function createClaudexorStatusStore({
 
     /** Explicit lifecycle act, never polling. Full reads and wake/restart serialize;
      *  passive observations remain independent and merge by facet ticket.
-     *  A refusal leaves the held snapshot and read error alone. The account panel
+     *  A refusal leaves the held snapshot and read error alone. A confirmed stop
+     *  with no usable status retires the old startup facts and reads again. The account panel
      *  keeps the act's error until the daemon really answers (`daemonAnswered`).
      *  @returns {Promise<{ok: boolean, error: string, httpStatus?: number, data?: Object}>}
      */
@@ -954,6 +1076,7 @@ export function createClaudexorStatusStore({
         const pendingRead = inner.inFlight;
         inner.wakeInFlight = (async () => {
             let outcome;
+            let readAfterRestart = false;
             try {
                 if (pendingRead) await pendingRead.then(() => {}, () => {});
                 const stamp = observations.ticket();
@@ -976,13 +1099,25 @@ export function createClaudexorStatusStore({
                 } else {
                     outcome = {
                         ok: false,
-                        error: String((body && body.error)
+                        error: String(body?.error || (restarting && data?.error)
                             || (resp && resp.ok
                                 ? 'the status answer could not be understood'
                                 : `HTTP ${resp ? resp.status : 'error'}`)),
                         httpStatus: resp ? resp.status : 0,
                         data: body,
                     };
+                    const stop = body?.restart?.stop;
+                    if (restarting && resp?.ok && (stop === 'stopped' || stop === 'nothing_to_stop')) {
+                        // The former child's startup facts cannot stand for this one, even if the new start failed.
+                        if (inner.snapshot?.daemon) inner.snapshot = { ...inner.snapshot,
+                            daemon: { ...inner.snapshot.daemon, extra_ca: null } };
+                        inner.everSettled = true;
+                        inner.snapshotHasModels = false;
+                        inner.error = outcome.error;
+                        inner.errorStamp = observations.ticket();
+                        inner.generation += 1;
+                        readAfterRestart = true;
+                    }
                 }
             } catch (err) {
                 outcome = { ok: false, error: String(err?.message || err || 'request failed') };
@@ -995,11 +1130,11 @@ export function createClaudexorStatusStore({
                 // wake; re-arming only on success left a visible panel with no
                 // timer after a refusal — it could never notice the daemon
                 // coming up on its own.
-                if (outcome.ok) notify();
+                if (outcome.ok || readAfterRestart) notify();
                 armPoll();
-                // A store already upgraded to model discovery must not keep
-                // serving the wake's model-less snapshot: follow up once.
-                if (outcome.ok && inner.includeModels) startRead(true);
+                // Recover the missing status, or restore model discovery after a model-less answer.
+                // Join any read a listener began; the lifecycle POST is never replayed here.
+                if (readAfterRestart || (outcome.ok && inner.includeModels)) void refresh();
             }
             return outcome;
         })();
@@ -1202,6 +1337,8 @@ export function createClaudexorStatusStore({
         get reads() { return reads(); },
         get catalogKnown() { return facetKnown(facet(FACET_CATALOG)); },
         get accountsKnown() { return facetKnown(facet(FACET_ACCOUNTS)); },
+        get hasAccountRoster() { return observations.hasAccountRoster(); },
+        accountRosterEdit: observations.accountRosterEdit,
         // The engine answered with the retired pre-unified account model (this
         // read, never a held snapshot behind a dead request).
         get accountsUnsupported() {
@@ -1247,6 +1384,11 @@ export function createClaudexorStatusStore({
         refresh,
         lazyRefresh,
         observe: observations.observe,
+        // This client's dispatch order. A ticket taken now dates an event; `newer('accounts', ticket)` says a roster
+        // read begun after it answered and was accepted, never a held, failed, discarded or still pending one (the
+        // sign-in re-check, harness_login_cards.js).
+        ticket: observations.ticket,
+        newer: observations.newer,
         async setEnabled(harness, profile, enabled) {
             const receipt = await observations.setEnabled(harness, profile, enabled);
             // Marks and pool routing are full-read facts the write may have changed (confirmed, or an
@@ -1357,20 +1499,21 @@ export function boundedStatusRefresh(store, { includeModels = true, beatMs = 200
  * sub-second probe. An absent or unread payload answers the honest generic:
  * this caller IS mid-check, it just has no phase evidence yet.
  */
-export function claudexorPreparationLine(payload, { installing = '' } = {}) {
+export function claudexorPreparationLine(payload, { installing = '' } = {}, format = preparationEnglish) {
     const daemon = payload?.daemon || {};
     const runtime = daemon.runtime || {};
     const state = String(runtime.state || '');
+    const checking = () => format('Checking Claudexor…');
     if (daemon.ownership_problem) {
         // Checked before EVERY positive phase claim: ensure_running refuses a
         // foreign daemon home, so neither an install nor a start proceeds on
         // this payload however the runtime projection reads — the accounts
         // panel carries the ownership sentence itself.
-        return 'Checking Claudexor…';
+        return checking();
     }
     if (state === 'installing') {
-        const version = runtime.target_version ? ` ${runtime.target_version}` : '';
-        return `Installing Claudexor${version}…`;
+        return runtime.target_version ? format('Installing Claudexor {version}…', { version: runtime.target_version })
+            : format('Installing Claudexor…');
     }
     if (state === 'ready' && String(daemon.state || '') === 'stale') {
         // POSITIVE knowledge only: 'stale' is the producer's own "installed,
@@ -1379,9 +1522,37 @@ export function claudexorPreparationLine(payload, { installing = '' } = {}) {
         // preserving the runtime projection, so anything but 'stale' falls to
         // the generic — never a "Starting…" claim about an engine that may
         // already be serving.
-        return 'Starting the Claudexor daemon…';
+        return format('Starting the Claudexor daemon…');
     }
     // A sign-in whose program was read absent may install it first, on the engine's own host (its control is
     // loopback-only); nothing says it is installing yet: the engine may first ask for an account's name.
-    return installing ? `Connecting ${installing}; if it is still missing where Claudexor runs, it is installed first…` : 'Checking Claudexor…';
+    return installing ? format('Connecting {program}; if it is still missing where Claudexor runs, it is installed first…', { program: installing })
+        : checking();
+}
+
+// Ordinary consumers supply English to the DOM overlay; the login card formats before writing its volatile slot.
+const preparationEnglish = (text, values = {}) => Object.entries(values)
+    .reduce((line, [key, value]) => line.replace(`{${key}}`, () => value), text);
+
+// Fixed startup reasons from claudexor_ca.py. Never echo an unrecognized refusal value.
+const EXTRA_CERTIFICATE_REFUSAL_WORDS = new Map([
+    ['not_a_full_path', 'This is a relative path. Enter the full path to the PEM file in Settings.'],
+    ['file_unreadable', 'Could not read the PEM file. Check that it exists and is readable.'],
+    ['not_a_certificate_file', 'Could not read the file as a PEM certificate bundle. Re-export the CA certificates as PEM.'],
+    ['unsupported_block', 'The file contains an unsupported block. Re-export it with only CERTIFICATE blocks.'],
+    ['byte_order_mark', 'The PEM file contains a UTF-8 marker (BOM). Save it as UTF-8 without a BOM.'],
+    ['not_plain_certificate', 'A CERTIFICATE block is missing or malformed. Re-export the CA certificates as standard PEM.'],
+    ['check_unavailable', 'Could not check the bundle at startup. Verify the bundle setting, then restart Claudexor to retry.'],
+]);
+
+const EXTRA_CERTIFICATE_VARIABLES = ['NODE_EXTRA_CA_CERTS', 'CODEX_CA_CERTIFICATE', 'SSL_CERT_FILE'];
+
+/** What our own start gave or kept; an attach, a stop or no setting claims nothing. */
+export function extraCertificateDiagnostic(ca) {
+    const names = (value) => Array.isArray(value) ? EXTRA_CERTIFICATE_VARIABLES.filter((name) => value.includes(name)) : [];
+    const kept = names(ca?.kept);
+    const detail = ca?.refused
+        ? EXTRA_CERTIFICATE_REFUSAL_WORDS.get(ca.refused) ?? 'The reason is unknown. Check the Extra certificate bundle in Settings.'
+        : names(ca?.given).filter((name) => name !== 'SSL_CERT_FILE').map((name) => `Given as ${name}.`).join(' ');
+    return [detail, kept.length ? `Kept from the environment: ${kept.join(', ')}.` : ''].filter(Boolean).join(' ');
 }

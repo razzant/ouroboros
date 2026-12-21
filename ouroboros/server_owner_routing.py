@@ -14,15 +14,18 @@ import os
 import pathlib
 import threading
 import uuid
-from typing import Any, Dict, Optional
+from functools import partial
+from typing import Any, Callable, Dict, Optional
 
 from ouroboros.owner_mailbox import MailboxWriteUnconfirmed
 from ouroboros.server_process import log
 from ouroboros.task_results import new_task_id
+from ouroboros.unanswered_owner_mail import settle_after_receipt
 from ouroboros.server_routing_context import (
     RootSnapshot,
     _decision_turn_metadata,
     addressable_roots,
+    admitted_project_roots,
     _project_id_for_registered_chat,
     _reserved_project_for_chat,
     _root_results_exist,
@@ -106,7 +109,8 @@ def _start_order(row: Dict[str, Any]) -> tuple:
     return started, str(row.get("task_id") or "")
 
 
-def _carry_project_room_context(ctx, chat_id, project_id, ingress_chat, client_message_id, roots, routed_to, *, reply=None, source_ref=None):
+def _carry_project_room_context(ctx, chat_id, project_id, ingress_chat, client_message_id, roots, routed_to, *,
+                                reply=None, source_ref=None, delivery_unconfirmed=False, accepted_row=None):
     """A numeric chat match is only a candidate; context belongs to the decided Project, by each root's binding read
     now. A binding that cannot be read now keeps the root's admitted Project; an unknown root set is the live roots
     this host holds admitted to that Project. Both are named in the log: owner words never silently narrow."""
@@ -117,20 +121,7 @@ def _carry_project_room_context(ctx, chat_id, project_id, ingress_chat, client_m
     drive_root, members, unread = ctx.DRIVE_ROOT, [], []
     rows = roots.rows(chat_id)
     if roots.gap:  # the root set is unknown: the live roots this host holds whose admitted Project is the decided one
-        rows = [{**task, "task_id": tid} for tid, task in [
-            *((str(tid), entry.get("task") if isinstance(entry.get("task"), dict) else entry)
-              for tid, entry in list((getattr(ctx, "RUNNING", None) or {}).items()) if isinstance(entry, dict)),
-            *((str(task.get("id") or ""), task) for task in list(getattr(ctx, "PENDING", None) or ()) if isinstance(task, dict))]
-            if tid and task.get("delegation_role") != "subagent" and str(task.get("project_id") or "") == project_id]
-        from supervisor.active_activity import get_direct_activity_registry
-        from supervisor.workers import direct_chat_turn
-
-        for entry in get_direct_activity_registry().actors():  # and the live direct turns admitted there
-            if (lock := getattr(entry.actor, "_owner_message_admission_lock", None)) is not None:
-                with lock:
-                    turn = direct_chat_turn(entry.activity_id)
-                if turn and str(turn.get("project_id") or "") == project_id:
-                    rows.append({**turn, "task_id": str(turn.get("id") or ""), "direct_chat": True})
+        rows = admitted_project_roots(ctx, {project_id})
         log.warning("Owner row %s of room %s: the room's live roots could not be read (%s); its words reach the %d live "
                     "root(s) admitted to Project %s", client_message_id, chat_id, roots.gap, len(rows), project_id)
     for root in rows:
@@ -146,18 +137,27 @@ def _carry_project_room_context(ctx, chat_id, project_id, ingress_chat, client_m
     if unread:
         log.warning("Owner row %s of room %s: the bindings of %s could not be read now; their admitted Project decided",
                     client_message_id, chat_id, unread)
-    carry_room_context(drive_root, ingress_chat, client_message_id, members, routed_to, reply=reply, source_ref=source_ref)
+    carry_room_context(drive_root, ingress_chat, client_message_id, members, routed_to, reply=reply,
+                       source_ref=source_ref, delivery_unconfirmed=delivery_unconfirmed, accepted_row=accepted_row)
 
 
 def _ordinary_room_reader(ctx: Any, row: dict) -> bool:
+    """A root that reads this room's words: no restricted return, no executor without a mail loop (``/review``)."""
     from ouroboros.extension_late_result import restricted_return
+    from ouroboros.room_reader import drains_mail
 
     tid = str(row["task_id"])
     running = getattr(ctx, "RUNNING", {}).get(tid) or {}
     if running:
-        return not restricted_return(running.get("task") or running)
+        task = running.get("task") or running
+        return drains_mail(task) and not restricted_return(task)
     return not any(
         restricted_return(task) for task in getattr(ctx, "PENDING", ()) if str(task.get("id") or "") == tid)
+
+
+def _opened_by_note(ctx: Any, row: dict) -> bool:
+    running = getattr(ctx, "RUNNING", {}).get(str(row["task_id"])) or {}
+    return bool((running.get("task") or {}).get("admission_author"))
 
 
 def _sent_as_new_work(task_metadata: Any) -> bool:
@@ -179,6 +179,9 @@ def _route_project_chat_to_running_task(
     image_data: Any = None,
     thread_of: str = "",
     roots: Optional[RootSnapshot] = None,
+    note: Optional[Dict[str, Any]] = None,
+    from_connector: bool = False,
+    accepted_row: Optional[dict] = None,
 ) -> str:
     """Deliver ordinary room input to its sole live reader, under admission locks.
 
@@ -189,7 +192,9 @@ def _route_project_chat_to_running_task(
     reads only a head that a late answer or press of the same author started,
     in a Project or Main, the earliest of several: one author's late input is
     one thread. No other reader receives it. Words sent as new work (``_sent_as_new_work``) reach no reader
-    either: they start their own turn. ``roots``: the message's one root snapshot.
+    either: they start their own turn. A connector's message (``from_connector``) passes by a turn an agent's note
+    opened, which answers in the app alone (``chat_references.program_turn``), where its sender would not see it.
+    ``roots``: the message's one root snapshot.
     """
     try:
         if not thread_of and (_sent_as_new_work(task_metadata) or not _project_id_for_registered_chat(ctx, chat_id)):
@@ -199,7 +204,7 @@ def _route_project_chat_to_running_task(
     try:
         steerable = [row for row in (roots if roots is not None else addressable_roots(ctx)).rows(chat_id)
                      if row.get("room_reader") and (not thread_of or row.get("late_input_of") == thread_of)
-                     and _ordinary_room_reader(ctx, row)]
+                     and _ordinary_room_reader(ctx, row) and not (from_connector and _opened_by_note(ctx, row))]
         if thread_of:
             steerable = sorted(steerable, key=_start_order)[:1]
         # Exactly one candidate => unambiguous transport. Zero or many => a routing
@@ -207,7 +212,10 @@ def _route_project_chat_to_running_task(
         if len(steerable) != 1:
             return ""
         return _deliver_to_reader(ctx, steerable[0], message, client_message_id,
-                                  task_metadata=task_metadata, image_data=image_data)
+                                  task_metadata=task_metadata, image_data=image_data, note=note,
+                                  accepted_row=accepted_row)
+    except MailboxWriteUnconfirmed:
+        raise  # an append began unconfirmed: its reader may hold the words, so no turn of their own starts
     except Exception:
         log.debug("Mailbox follow-up routing failed; falling back to direct lane", exc_info=True)
     return ""
@@ -261,6 +269,8 @@ def _route_main_followup(
     image_data: Any = None,
     roots: Optional[RootSnapshot] = None,
     note: Optional[Dict[str, Any]] = None,
+    from_connector: bool = False,
+    accepted_row: Optional[dict] = None,
 ) -> str:
     """Main's ordinary input reaches the one turn reading this conversation.
     An agent's note (``note``: its row's recorded author and address) reaches the same turn the same way, as an
@@ -275,8 +285,9 @@ def _route_main_followup(
     a choice among readers. From its confirmed admission the turn takes them only under its durable intake for the
     attempt judged (``conversation_lease.owner_conversation_key``), which its final drain closes under the same mail
     lock, and never once its result settled: no settled-result check alone orders words against a loop in another
-    process. A refusal at any step is the words' own new turn; the receipt says saved, never read. Words sent as new
-    work (``_sent_as_new_work``) are their own turn too. ``roots``: the message's one root snapshot."""
+    process. A definite refusal or undeliverable row gets its own turn; an unconfirmed possible delivery never does.
+    Words sent as new work (``_sent_as_new_work``) start their own turn too. Connectors pass by turns an agent's note
+    opened, as in a Project (``_route_project_chat_to_running_task``). ``roots``: the message's one root snapshot."""
     try:
         roots = roots if roots is not None else addressable_roots(ctx)
         if roots.gap or (not note and _sent_as_new_work(task_metadata)):
@@ -286,6 +297,7 @@ def _route_main_followup(
         running = getattr(ctx, "RUNNING", {})
         owner_turns = [(row, meta, key) for row in roots.rows(chat_id)
                        if row.get("room_reader") and str(row.get("task_id") or "") != excluded
+                       and not (from_connector and _opened_by_note(ctx, row))
                        for meta in (running.get(str(row["task_id"])),)
                        for key in (_owner_turn_key(ctx, row, meta, chat_id),)
                        if key and not _owner_turn_closed(row, meta, key)]
@@ -293,12 +305,23 @@ def _route_main_followup(
             return ""
         row, meta, key = owner_turns[0]
         return _deliver_to_reader(ctx, row, message, client_message_id, task_metadata=task_metadata,
-                                  image_data=image_data, owner=(key, meta), note=note)
+                                  image_data=image_data, owner=(key, meta), note=note,
+                                  accepted_row=accepted_row)
     except MailboxWriteUnconfirmed:
         raise
     except Exception:
         log.debug("Main follow-up routing failed; the message starts its own turn", exc_info=True)
     return ""
+
+
+def _mail_input(message: str, row: Any) -> tuple[str, Optional[dict]]:
+    """An accepted row lends its exact words and private witness; legacy mail retains its transport text."""
+    from ouroboros.owner_mailbox import accepted_mail_words
+    from supervisor.message_ingress import AcceptedIngressRow
+
+    if isinstance(row, AcceptedIngressRow):
+        return accepted_mail_words(row), {"root": str(row.root), "row": dict(row)}
+    return message, None
 
 
 def _deliver_to_reader(
@@ -311,8 +334,9 @@ def _deliver_to_reader(
     image_data: Any,
     owner: tuple = ("", None),
     note: Optional[Dict[str, Any]] = None,
+    accepted_row: Optional[dict] = None,
 ) -> str:
-    """One reader's delivery transaction: its id, or "" when any admission check refuses (nothing stays staged).
+    """Return the sole reader's id on confirmation, "" on no deliverable row, or raise on an unconfirmed possible delivery.
 
     ``owner``: Main's ``(intake key, RUNNING meta)`` of an owner turn, whose words its durable intake admits
     for that meta's attempt (``_route_main_followup``), Q held for memory only, never across a read or the mail
@@ -322,8 +346,21 @@ def _deliver_to_reader(
     owner_key, owner_meta = owner
     owner_attempt = int((owner_meta or {}).get("attempt") or 1)
     raise_on_unconfirmed = isinstance(task_metadata, dict) and bool(task_metadata.get("work_reply_fallback"))
-    message_written, unconfirmed_write = False, False
+    message_written, unconfirmed_write = False, None
     target_label, task_obj, staged_manifest, attachment_report = "", {}, [], ""
+
+    def _stamp_receipt() -> None:
+        # A landed delivery publishes no row: the receipt the caller records from
+        # this stash carries the manifest; the task's mailbox carries the block.
+        if isinstance(task_metadata, dict):
+            task_metadata["_routing_target_label"] = target_label
+            task_metadata["_routing_target"] = task_obj or candidate  # the receipt names this work and its room
+            if staged_manifest:
+                task_metadata["_attachment_manifest"] = [
+                    dict(item) for item in staged_manifest if isinstance(item, dict)
+                ]
+                task_metadata["_attachment_report"] = attachment_report
+
     try:
         tid = str(candidate["task_id"])
         direct_agent = None
@@ -393,13 +430,10 @@ def _deliver_to_reader(
         task_drive = (pathlib.Path(ctx.DRIVE_ROOT) if direct_lock_held or remote_author
                       else _task_drive_for_task(task_obj, tid, canonical=ctx.DRIVE_ROOT))
         msg_id = f"{client_message_id}:{tid}" if client_message_id else None
-        cancel_refused_in_txn = False
 
         def _drop_staged_inputs() -> None:
             # GR2-9: the admission was refused, so the files staged for this
             # message must not linger in the dying task's artifact store.
-            if not staged_manifest:
-                return
             try:
                 from ouroboros.artifacts import remove_staged_attachments
 
@@ -424,7 +458,6 @@ def _deliver_to_reader(
             if direct_lock_held or remote_author:  # an author's own checks; a carried one's intake admits below
                 from ouroboros.room_reader import is_reading
                 if not is_reading(task_drive, tid, task_obj or candidate, running=True):
-                    _drop_staged_inputs()
                     return ""
                 # AR2-6 (fable): the direct-agent lane used to skip the
                 # cancel-pending admission check the queue lane makes below — a
@@ -433,7 +466,6 @@ def _deliver_to_reader(
                 # fall-through to the direct chat lane.
                 if cancel_pending(ctx.DRIVE_ROOT, tid):
                     log.info("Mailbox follow-up refused for %s: cancel pending (direct lane)", tid)
-                    _drop_staged_inputs()
                     return ""
             if owner_key:
                 # Main's owner turn: Q spans only memory (the row judged, a snapshot of its fences); the file reads
@@ -471,9 +503,9 @@ def _deliver_to_reader(
                 # delivered, then terminal cleanup would erase it unread. One
                 # predicate with the quiz ingress (TZ-2 D15). A pooled root now writes a
                 # ``work:`` intake fact whose final close an addressed Reply reads
-                # (``work_reply._state``); this ordinary room door still keys on the settled
-                # result, so words after its final drain and before its stored result land
-                # here, kept unread on that result (PERSISTENCE).
+                # (``work_reply._state``), as an agent's note does below; my human's words in this
+                # ordinary room still key on the settled result, so those after its final drain and
+                # before its stored result land here, kept unread on that result (PERSISTENCE).
                 if mailbox_drain_ended(task_drive, tid):
                     return ""
                 # Phase A: a task whose cancellation is PENDING must not accept a
@@ -483,7 +515,6 @@ def _deliver_to_reader(
                 # answered in chat instead of handed to a dying task.
                 if cancel_pending(ctx.DRIVE_ROOT, tid):
                     log.info("Mailbox follow-up refused for %s: cancel pending", tid)
-                    cancel_refused_in_txn = True
                     return ""
                 fence_root = str(task_obj.get("root_task_id") or tid)
                 active_fence = ACCEPTANCE_FENCES.get(fence_root)
@@ -505,21 +536,36 @@ def _deliver_to_reader(
                         and not cancel_pending(ctx.DRIVE_ROOT, tid))
 
             if note:  # the same admission; a program's words never move an owner-message generation
+                from ouroboros.conversation_lease import author_intake_closed, author_intake_stale, task_attempt
                 from ouroboros.owner_mailbox import PROVENANCE_AGENT_NOTE, write_task_message
-                def note_is_current() -> bool:
-                    return (author_intake_accepting(task_drive, tid) if remote_author else
-                            owner_accepts_now() if owner_key else True)
 
-                wrote = write_task_message(task_drive, message, tid, source_task_id="", provenance=PROVENANCE_AGENT_NOTE,
-                                           msg_id=msg_id, agent_note=note, admit=note_is_current)
+                def note_is_current() -> bool:  # under the mail lock a reader's last drain closes its intake under
+                    if remote_author:
+                        return author_intake_accepting(task_drive, tid)
+                    if owner_key:
+                        return owner_accepts_now()
+                    if direct_lock_held:
+                        return True
+                    # This handoff's own close, or its dead writer's standing fact, reads no more; no fact is preparing.
+                    handed = {"attempt": live_meta.get("attempt") or task_attempt(task_obj),
+                              "handoff": str(live_meta.get("phase_generation") or "")}
+                    return not (author_intake_closed(task_drive, tid, "", **handed)
+                                or author_intake_stale(task_drive, tid, **handed))
+
+                message_written = write_task_message(
+                    task_drive, message, tid, source_task_id="", provenance=PROVENANCE_AGENT_NOTE,
+                    msg_id=msg_id, agent_note=note, admit=note_is_current,
+                    raise_on_unconfirmed=True)  # it may be read: no second reader starts
             else:
                 try:
-                    wrote = write_owner_message(
-                        task_drive, f"{message}{attachment_note}", tid, msg_id=msg_id,
+                    words, origin_row = _mail_input(message, accepted_row)
+                    message_written = write_owner_message(
+                        task_drive, words + attachment_note, tid, msg_id=msg_id,
                         # This delivery IS the owner's message; the id is the caller's
                         # parameter, never parsed back out of ``msg_id``.
                         client_message_id=client_message_id,
                         origin_message_ref=task_metadata.get("origin_message_ref") if isinstance(task_metadata, dict) else None,
+                        origin_message_row=origin_row,
                         origin_suppressed=isinstance(task_metadata, dict) and task_metadata.get("origin_suppressed") is True,
                         client_surface=(
                             dict(task_metadata["client_surface"])
@@ -527,6 +573,7 @@ def _deliver_to_reader(
                             else None
                         ),
                         attachment_manifest=staged_manifest if staged_manifest else None,
+                        attachment_route=(task_metadata or {}).get("_attachment_route"),
                         late_answer=(
                             task_metadata.get("late_answer") if isinstance(task_metadata, dict) else None
                         ),
@@ -534,6 +581,7 @@ def _deliver_to_reader(
                         reply_reference=task_metadata.get("reply_reference") if isinstance(task_metadata, dict) else None,
                         work_reply_fallback=task_metadata.get("work_reply_fallback") if isinstance(task_metadata, dict) else None,
                         raise_on_unconfirmed=raise_on_unconfirmed,
+                        require_absent_on_failure=not raise_on_unconfirmed,
                         # Only while that author's loop still reads mail, checked under the mail lock its final drain closes
                         # the intake under (``conversation_lease.accept_author_mail``): else the words start their own turn.
                         # An owner turn's row must still be the one judged, its fact name the attempt judged, its result not
@@ -541,17 +589,15 @@ def _deliver_to_reader(
                         admit=((lambda: author_intake_accepting(task_drive, tid)) if remote_author else
                                owner_accepts_now if owner_key else None),
                     )
-                except MailboxWriteUnconfirmed:
-                    unconfirmed_write = True
-                    raise
-            if not wrote:
+                except MailboxWriteUnconfirmed as exc:
+                    unconfirmed_write = exc
+            if not (message_written or unconfirmed_write):
                 return ""
-            message_written = True
-            if not note and direct_lock_held:
-                direct_agent._owner_message_generation = int(
-                    getattr(direct_agent, "_owner_message_generation", 0) or 0
-                ) + 1
-            elif not note:
+            # An inconclusive readback for ordinary owner words can hide input the seal needs to recheck.
+            owner_mail_may_land = not note and (message_written or unconfirmed_write.row_visible is not False)
+            if owner_mail_may_land and direct_lock_held:
+                direct_agent._owner_message_generation = int(getattr(direct_agent, "_owner_message_generation", 0) or 0) + 1
+            elif owner_mail_may_land:
                 if owner_key and isinstance(active_fence, dict):  # after the mail lock, never inside it (Q→mail)
                     _queue_lock.acquire()
                     queue_lock_held = True
@@ -562,44 +608,28 @@ def _deliver_to_reader(
                 _queue_lock.release()
             if direct_lock_held:
                 direct_lock.release()
-            if cancel_refused_in_txn:
-                # After the lock release: unlinking staged files is file I/O the
-                # global queue lock should not wait on.
-                _drop_staged_inputs()
-            elif staged_manifest and not (message_written or unconfirmed_write):
+            # Unlink staged files once, after releasing the locks: no file I/O on the queue lock's time.
+            if staged_manifest and not (message_written or unconfirmed_write):
                 _drop_staged_inputs()
         if fence_generation_changed:
             persist_queue_snapshot(reason="acceptance_fence_owner_message")
-        if isinstance(task_metadata, dict) and staged_manifest:
-            task_metadata["_attachment_manifest"] = [
-                dict(item) for item in staged_manifest if isinstance(item, dict)
-            ]
-            task_metadata["_attachment_report"] = attachment_report
-        if isinstance(task_metadata, dict):
-            task_metadata["_routing_target_label"] = target_label
-            task_metadata["_routing_target"] = task_obj or candidate  # the receipt names this work and its room
-        # A landed delivery publishes no row: the receipt the caller records
-        # from this stash carries the manifest; the task's mailbox carries the block.
-        return tid
-    except MailboxWriteUnconfirmed:
-        if isinstance(task_metadata, dict):
-            task_metadata["_routing_target_label"] = target_label
-            task_metadata["_routing_target"] = task_obj or candidate
-            if staged_manifest:
-                task_metadata["_attachment_manifest"] = [
-                    dict(item) for item in staged_manifest if isinstance(item, dict)
-                ]
-                task_metadata["_attachment_report"] = attachment_report
-        raise
+    except MailboxWriteUnconfirmed as exc:
+        unconfirmed_write = exc
     except Exception:
         log.debug("Mailbox follow-up routing raised", exc_info=True)
-        if message_written:
-            return tid  # bookkeeping cannot unsend a committed mailbox entry
-    return ""
+    # Bookkeeping cannot unsend a readable or possibly readable mailbox entry.
+    if message_written or unconfirmed_write:
+        _stamp_receipt()
+    if unconfirmed_write:
+        raise unconfirmed_write
+    return tid if message_written else ""
 
 
-def _owner_evolution_stop(ctx: Any, chat_id: int) -> str:
-    """The ``/evolve off`` stop transaction; returns the final status wording.
+def _owner_evolution_stop(ctx: Any, chat_id: int, *, said: bool = False) -> str | tuple[str, str, dict]:
+    """The ``/evolve off`` stop transaction; returns the final status wording, or with ``said`` the owner
+    command's reply: that wording under its mark, the terminal status the reply always carried (``completed``:
+    the stop's own report, complete or not, is a settled answer — an empty status would leave the owner's
+    submission and the operation views reading it as still open), and its notice.
 
     Cancels live evolution work BEFORE the terminal campaign close:
     ``complete_evolution_campaign`` runs the per-cycle worktree cleanup, which
@@ -609,14 +639,15 @@ def _owner_evolution_stop(ctx: Any, chat_id: int) -> str:
     intent, no terminal result and no ``task_done``, and a stop with still-live
     leftovers was declared clean.
     """
-    from supervisor.events_runtime_controls import owner_evolution_stop_controls
+    from supervisor.events_runtime_controls import _owner_evolution_stop_controls
 
     # The control half first (#1307): latch, durable campaign stop intent, state flags —
     # none of them waits for cancellation and none skips another's failure.
-    not_persisted = owner_evolution_stop_controls("disabled via owner chat")
+    persistence, values = _owner_evolution_stop_controls("disabled via owner chat")
     stop_incomplete = False
     try:
-        from supervisor.queue import evolution_stop_report, stop_evolution_tasks
+        from supervisor.evolution_lifecycle import evolution_stop_notices
+        from supervisor.queue import stop_evolution_tasks
         from ouroboros.post_task_evolution import drop_pending_request
 
         # Fast path: drop any queued post-task promotion so it cannot re-arm on
@@ -628,9 +659,9 @@ def _owner_evolution_stop(ctx: Any, chat_id: int) -> str:
         stopped = stop_evolution_tasks("disabled via owner chat")
         ctx.sort_pending()
         ctx.persist_queue_snapshot(reason="evolve_off")
-        stop_lines, stop_incomplete = evolution_stop_report(stopped)
-        for line in stop_lines:
-            ctx.send_with_budget(chat_id, line, role="system", system_type="evolution_notice")
+        stop_lines, stop_incomplete = evolution_stop_notices(stopped)
+        for line, meta in stop_lines:
+            ctx.send_with_budget(chat_id, line, role="system", system_type="evolution_notice", progress_meta=meta)
     except Exception:
         log.warning("Evolution stop transaction failed", exc_info=True)
         stop_incomplete = True
@@ -654,11 +685,14 @@ def _owner_evolution_stop(ctx: Any, chat_id: int) -> str:
             complete_evolution_campaign("disabled via owner chat", status="stopped")
     except Exception:
         log.warning("Failed to update evolution campaign state", exc_info=True)
-    if stop_incomplete:
-        return ("OFF (mode disabled) — but the stop is INCOMPLETE: see the "
-                "still-live task(s) above. The campaign stays open until they "
-                "settle. Post-task auto-evolution stays paused until /evolve start" + not_persisted)
-    return "OFF — post-task auto-evolution also paused until /evolve start" + not_persisted
+    template = ("OFF (mode disabled) — but the stop is INCOMPLETE: see the still-live task(s) above. The campaign "
+                "stays open until they settle. Post-task auto-evolution stays paused until /evolve start"
+                if stop_incomplete else "OFF — post-task auto-evolution also paused until /evolve start") + persistence
+    if said:
+        from ouroboros.server_control import command_line
+
+        return command_line("🧬 ", "completed", "evolution_campaign_off", "Evolution campaign: " + template, **values)
+    return template.format(**values)
 
 
 def _record_routing_receipt(
@@ -681,8 +715,10 @@ def _record_routing_receipt(
     notice_transport: Optional[Dict[str, Any]] = None,
     source_ref: Optional[Dict[str, Any]] = None,
     source_snapshot: Optional[Dict[str, Any]] = None,
+    accepted_row: Optional[Dict[str, Any]] = None,
     origin_suppressed: bool = False,
     ingress_unkept: bool = False,
+    from_note: bool = False,
 ) -> None:
     """Emit a typed bubble-free ack and optionally persist its presentation state.
 
@@ -690,13 +726,16 @@ def _record_routing_receipt(
     read once, written then sent; ``task`` is the live work the words reached, as a
     relay names it. The send does not wait on the row: a landed delivery's authority
     is the mailbox it already wrote, so a lost annotation still reaches the owner
-    live instead of leaving the message undelivered or Sending.
+    live instead of leaving the message undelivered or Sending. The ack of an agent's
+    note (``from_note``) reaches the app alone: no connector sent it.
     """
     from ouroboros.project_dialogue import ROUTING_RECEIPT_FIELDS
     from supervisor.events_project_routing import _routing_receipt_fields
 
     event = {"chat_id": chat_id, "client_message_id": client_message_id, "relay_target": task,
              "source_ref": source_ref, "origin_message_snapshot": source_snapshot, "origin_suppressed": origin_suppressed}
+    if accepted_row:
+        event["quotes"] = [{"owner_row": accepted_row, "source": {"client_message_id": client_message_id}}]
     fields = _routing_receipt_fields(
         ctx, event, action=action, target=target, target_label=target_label, status=status,
         reason=reason, options=options, attachment_manifest=attachment_manifest, unnamed_label=unnamed_label,
@@ -729,12 +768,19 @@ def _record_routing_receipt(
     live_id = client_message_id if fields.get("source_row_address") or (by_value and not paired_unplaced) else ""
     if persist and not origin_suppressed and not paired_unplaced and (source_ref is None or live_id):
         try:
+            from ouroboros.chat_annotations import addressed_chat_annotations
             from ouroboros.project_dialogue import append_chat_annotation
+            from ouroboros.unanswered_owner_mail import UNANSWERED
 
-            append_chat_annotation(
+            written = append_chat_annotation(
                 ctx.DRIVE_ROOT, client_message_id, source_chat_id=chat_id, reason=reason, detail=detail,
                 **{key: value for key, value in fields.items() if key in ROUTING_RECEIPT_FIELDS},
             )
+            if not written and action == "mailbox_delivery" and fields.get("source_row_address"):
+                settled = addressed_chat_annotations(ctx.DRIVE_ROOT, message_ids={client_message_id}).get(
+                    (chat_id, client_message_id, fields["source_row_address"])) or {}
+                if settled.get("action") == action and settled.get("status") == UNANSWERED and settled.get("target") == target:
+                    return  # keep its newer fact; a merely busy journal still gets the live acceptance ack
         except Exception:
             log.debug("Routing annotation append failed", exc_info=True)
     try:
@@ -745,7 +791,7 @@ def _record_routing_receipt(
             # The same carrier fact the supervisor's receipt writer states (#966).
             notice_event = event if notice_transport else {**event, "client_message_id": live_id}
             notice = _routing_notice_ack_fields(ctx, notice_event, fields, notice_transport=notice_transport)
-            ack(chat_id, client_message_id=live_id, **fields, **notice)
+            ack(chat_id, client_message_id=live_id, **fields, **notice, **({"local_only": True} if from_note else {}))
         else:
             broadcast = getattr(bridge, "broadcast", None)
             if callable(broadcast):
@@ -756,31 +802,65 @@ def _record_routing_receipt(
 
 
 def _settle_refused(ctx: Any, chat_id: int, client_message_id: str, reason: str) -> None:
-    """A refused owner message's named operation ends there, after any restart, as its notice said
-    (``dialogue_store.refuse_dispatch``); best effort: the notice already went."""
-    from ouroboros import dialogue_store
+    """Record the already-decided refusal; the delivery duty retries only its indexed write, never the notice."""
+    from ouroboros import custody_owed, dialogue_store
     from ouroboros.project_dialogue import routing_refusal_cause
+    from ouroboros.store import StoreBusy, StoreMigrating, acquisition_budget
 
+    root = pathlib.Path(ctx.DRIVE_ROOT)
+    cause = routing_refusal_cause("project_route", "project_unavailable", reason)
+    record = partial(dialogue_store.refuse_dispatch, root, chat_id, client_message_id, cause)
     try:
-        dialogue_store.refuse_dispatch(ctx.DRIVE_ROOT, chat_id, client_message_id,
-                                       routing_refusal_cause("project_route", "project_unavailable", reason))
+        with acquisition_budget(0):
+            record()  # a retained progress retry can hold the store without an active slot
+    except (StoreBusy, StoreMigrating):
+        # The one registry keeps it by its exact key and root: the delivery duty retries the write
+        # at its own cadence, and the supervisor's exit door (``drain_owed_refusals``) gives it
+        # one last zero-wait attempt after the writer closes (AC4).
+        custody_owed.owe(("owner_routing_refusal", root.resolve(), chat_id, client_message_id), record,
+                         label=f"owner_routing_refusal:{chat_id}:{client_message_id}")
     except Exception:
         log.warning("Refused owner message %s could not be recorded as ended", client_message_id, exc_info=True)
+
+
+def _is_decided_refusal(key: Any) -> bool:
+    """One of this process's decided owner-routing refusals, by its exact key (root, chat, message)."""
+    return isinstance(key, tuple) and key[:1] == ("owner_routing_refusal",)
+
+
+def drain_owed_refusals(*, may_start: Callable[[], bool] | None = None) -> int:
+    """The supervisor's exit door after the dialogue writer has closed: one zero-wait attempt per
+    still-owed decided refusal, the only owed custody facts that door owns. The owner-facing cause
+    lives only in this process, so a record left unwritten would make the next host report the
+    operation as lost instead of failed with the issued reason. ``may_start`` is the door's own
+    remaining-grace check, asked before each record's attempt: once it says no, that record's new
+    store operation never starts and it stays owed to its ordinary drivers (no timer, no second
+    registry). Other drivers' facts stay owed to the delivery duty's ordinary drain; the notice was
+    sent when the refusal was decided and never repeats. Returns how many custody facts remain owed."""
+    from ouroboros import custody_owed
+    from ouroboros.store import acquisition_budget
+
+    def own_and_allowed(key: Any) -> bool:
+        return _is_decided_refusal(key) and (may_start is None or may_start())
+
+    with acquisition_budget(0):
+        return custody_owed.drain(only=own_and_allowed)
 
 
 def _agent_note(incoming: Dict[str, Any], origin_ref: Any) -> Dict[str, Any]:
     """An agent's note (its accepted row's recorded author, ``server`` reads it before any command): ``{author,
     row_address}`` and any ``reply_reference`` named ingress already resolved (never supplied to the mailbox as
-    authority), else ``{}``. Such a message is routed as any Main message, but under an agent's name: it carries
+    authority), else ``{}``. Such a message is routed as any of its room's, but under an agent's name: it carries
     no owner-door stamp, invented or real (its own turn is an ordinary conversation turn whose host-only
     ``admission_author`` says what opened it), reaches a running reader as an agent's note, and is never carried down
     a tree as my human's words."""
     from ouroboros.chat_chain import format_address
 
-    author = incoming.get("declared_author") or {}
-    reply = (incoming.get("task_metadata") or {}).get("reply_reference")
+    author, meta = incoming.get("declared_author") or {}, incoming.get("task_metadata") or {}
+    reply, routing = meta.get("reply_reference"), meta.get("agent_note_routing") or {}  # routing: the host's own tie
+    origin = {**(meta.get("agent_note_origin") or {}), **({"_tied": routing["candidates"]} if routing.get("candidates") else {})}
     return {"author": author, "row_address": format_address(origin_ref) if (origin_ref or {}).get("row_sha256") else "",
-            **({"reply_reference": reply} if reply else {})} if author else {}
+            **({"reply_reference": reply} if reply else {}), **({"origin": origin} if origin else {})} if author else {}
 
 
 def _deliver_late_live(ctx: Any, root: pathlib.Path, binding: dict, tid: str, text: str, ref: str,
@@ -921,8 +1001,9 @@ def _route_owner_message(bridge: Any, ctx: Any, incoming: Dict[str, Any]) -> Non
     origin_ref = incoming.get("origin_message_ref") or None
     origin_suppressed = origin_ref is None
     task_metadata = dict(incoming.get("task_metadata") or {})
+    accepted_row = incoming.get("accepted_source_row") or None  # from record_inbound_message, never from task metadata
     note = _agent_note(incoming, origin_ref)
-    if note and (incoming.get("accepted_source_row") or {}).get("late_report_sha256"):
+    if note and (accepted_row or {}).get("late_report_sha256"):
         _route_late_result(ctx, chat_id, client_message_id, text, note,
                            claim=str(task_metadata.get("_late_dispatch_claim") or ""))
         return
@@ -944,6 +1025,11 @@ def _route_owner_message(bridge: Any, ctx: Any, incoming: Dict[str, Any]) -> Non
     telegram_room = (incoming.get("source") == "skill:telegram" and task_metadata.get("_host_operation") is True
                      and isinstance(reply_ref, dict) and reply_ref.get("telegram_room_chat_id", 0) != 0)
     ingress_chat = chat_id  # the owner's row, its receipts and refusals stay in the conversation he wrote in
+    receipt = partial(
+        _record_routing_receipt, bridge, ctx, chat_id=ingress_chat, client_message_id=client_message_id,
+        source_ref=origin_ref, source_snapshot=source_snapshot, origin_suppressed=origin_suppressed,
+        accepted_row=accepted_row, ingress_unkept=unkept, from_note=bool(note),
+    )
     from ouroboros.chat_references import TURN_ADDRESS, decided_reply_address, telegram_chat_row
 
     physical = not telegram_room and telegram_chat_row(incoming.get("source"), chat_id, client_message_id)
@@ -955,18 +1041,15 @@ def _route_owner_message(bridge: Any, ctx: Any, incoming: Dict[str, Any]) -> Non
         from ouroboros.project_admission import reserved_project_for_chat
 
         room = reply_ref["telegram_room_chat_id"]
-        confirmed_transport = decided_reply_address(incoming.get("accepted_source_row") or {})
+        confirmed_transport = decided_reply_address(accepted_row or {})
         try:
             if type(room) is int and room > 0:
                 decided_project = reserved_project_for_chat(ctx.DRIVE_ROOT, room)
         except (OSError, ValueError):
             pass
         if decided_project.get("lifecycle") != "active":
-            _record_routing_receipt(bridge, ctx, chat_id=ingress_chat, client_message_id=client_message_id,
-                                    action="project_route", status="project_unavailable",
-                                    reason="reply_target_unavailable",
-                                    notice_transport=confirmed_transport, source_ref=origin_ref,
-                                    source_snapshot=source_snapshot, origin_suppressed=origin_suppressed, ingress_unkept=unkept)
+            receipt(action="project_route", status="project_unavailable", reason="reply_target_unavailable",
+                    notice_transport=confirmed_transport)
             _settle_refused(ctx, ingress_chat, client_message_id, "reply_target_unavailable")
             return
         if confirmed_transport and not task_metadata.get(TURN_ADDRESS):
@@ -1043,12 +1126,8 @@ def _route_owner_message(bridge: Any, ctx: Any, incoming: Dict[str, Any]) -> Non
         reserved_project = decided_project if telegram_room else ({} if physical else _reserved_project_for_chat(ctx, chat_id))
     except (OSError, ValueError) as exc:
         if incoming.get("bound_external_owner") is not True:
-            _record_routing_receipt(
-                bridge, ctx, chat_id=ingress_chat, client_message_id=client_message_id,
-                action="project_route", status="project_unavailable",
-                source_ref=origin_ref, source_snapshot=source_snapshot,
-                origin_suppressed=origin_suppressed, ingress_unkept=unkept,
-                reason="project_routing_fence_lookup_failed", detail=str(exc))
+            receipt(action="project_route", status="project_unavailable",
+                    reason="project_routing_fence_lookup_failed", detail=str(exc))
             return
         # The bridge matched the stored owner pair at ingress; an unreadable room registry
         # cannot take away that Main conversation. A Project Reply was resolved separately above.
@@ -1058,20 +1137,16 @@ def _route_owner_message(bridge: Any, ctx: Any, incoming: Dict[str, Any]) -> Non
         if reserved_project.get("lifecycle") == "active"
         else ""
     )
-    if reserved_project and not project_id:
-        _record_routing_receipt(
-            bridge,
-            ctx,
-            chat_id=ingress_chat,
-            client_message_id=client_message_id,
-            action="project_route",
-            target=str(reserved_project.get("id") or ""),
-            status="project_unavailable",
-            reason="project_unavailable",
-            source_ref=origin_ref,
-            source_snapshot=source_snapshot,
-            origin_suppressed=origin_suppressed, ingress_unkept=unkept,
-        )
+    refused = "project_unavailable" if reserved_project and not project_id else ""
+    # A note outside Main was addressed to a Project. Deleted since then, it leaves the note no room, and Main is never
+    # its stand-in; closed since then, it stays closed: only my human's own words reopen it.
+    if note and chat_id != 1 and not project_id:
+        refused = "project_unavailable"
+    elif note and "closed" in reserved_project:
+        refused = "project_routing_fence"
+    if refused:  # the accepted row stays, its receipt says why nothing started
+        receipt(action="project_route", status="project_unavailable", reason=refused,
+                target=str(reserved_project.get("id") or ""))
         return
     # An owner message never wakes consciousness (owner decision В13): Main answers it itself.
     task_metadata = _scoped_task_metadata(project_id, task_metadata)
@@ -1116,19 +1191,18 @@ def _route_owner_message(bridge: Any, ctx: Any, incoming: Dict[str, Any]) -> Non
     roots = addressable_roots(ctx)
     delivery, work_fallback = None, False
     if addressed:
-        from ouroboros.work_reply import (
-            carry_reply_context,
-            carry_reply_to_members,
-            route_work_reply,
-            work_reply_fallback,
-        )
+        from ouroboros.work_reply import carry_reply_context, route_work_reply, work_reply_fallback
 
-        delivery = route_work_reply(ctx, reply, origin_ref, incoming.get("accepted_source_row"))
+        delivery = route_work_reply(ctx, reply, origin_ref, accepted_row)
         work_fallback = delivery.outcome == "fallback"
         if delivery.outcome == "delivered":
-            # The addressed work's own running helpers hear it now as passive context (its drain's catch-up writes
-            # the same bytes); a physical retry's helpers live under the logical root. No other work is woken.
-            carry_reply_to_members(ctx.DRIVE_ROOT, delivery)
+            # The addressed work answers; its tree hears the Reply now as any row that reached the work: each live
+            # member's mail (the work's drain catch-up writes the same bytes) and each open session of the tree, under
+            # the logical root a retry's helpers and their sessions record. No other work is woken.
+            from ouroboros.owner_relay import carry_held_at_receipt
+
+            carry_held_at_receipt(ctx.DRIVE_ROOT, delivery.target, lambda: delivery.quote["owner_row"], reply=reply,
+                                  tree=delivery.logical)
         if work_fallback:
             task_metadata["work_reply_fallback"] = work_reply_fallback(delivery)
         else:
@@ -1139,57 +1213,63 @@ def _route_owner_message(bridge: Any, ctx: Any, incoming: Dict[str, Any]) -> Non
     # other live roots hear it as context, as any word of that room, read from the chat he wrote it in; none of them
     # is chosen to answer it, and its delivery address stays its own turn's.
     if telegram_room:
-        if project_id and not press and not origin_suppressed:
+        if project_id and not press and not origin_suppressed and not note:  # an agent's note is no owner context
             _carry_project_room_context(ctx, chat_id, project_id, ingress_chat, client_message_id, roots, "",
-                                        reply=task_metadata.get("reply_reference"), source_ref=origin_ref)
+                                        reply=task_metadata.get("reply_reference"), source_ref=origin_ref,
+                                        accepted_row=accepted_row)
     elif not addressed and realtime_turn is None and ((project_id and not late) or thread_of):
-        routed_to_task = _route_project_chat_to_running_task(
-            ctx, chat_id, text or image_caption, client_message_id,
-            task_metadata=task_metadata, image_data=image_data, thread_of=thread_of, roots=roots)
+        try:
+            routed_to_task = _route_project_chat_to_running_task(
+                ctx, chat_id, text or image_caption, client_message_id,
+                task_metadata=task_metadata, image_data=image_data, thread_of=thread_of, roots=roots, note=note,
+                from_connector=_ingress_source != "web", accepted_row=accepted_row)
+        except MailboxWriteUnconfirmed as exc:  # as in Main below: saved, maybe read, never handed to a second turn
+            routed_to_task, delivery_status = exc.task_id, "unconfirmed"
         # The room's other live roots hear my human's words as context, whichever return routed them, a late answer
-        # included; a press is a typed act on a card, not words: it reaches its author's thread and no other reader.
-        if project_id and not press and not origin_suppressed:
+        # included; a card press (a typed act) or an agent's note (inv. 26) reaches only its own reader, never as words.
+        if project_id and not press and not origin_suppressed and not note:
             _carry_project_room_context(ctx, chat_id, project_id, chat_id, client_message_id, roots,
-                                        routed_to_task, reply=task_metadata.get("reply_reference"), source_ref=origin_ref)
+                                        routed_to_task, reply=task_metadata.get("reply_reference"), source_ref=origin_ref,
+                                        delivery_unconfirmed=delivery_status == "unconfirmed", accepted_row=accepted_row)
     elif (not addressed or work_fallback) and realtime_turn is None and not (project_id or late or press or task_constraint):
         # Main: my human's next words reach the one turn already answering them in this chat, else their own turn.
         try:
             routed_to_task = _route_main_followup(
                 ctx, chat_id, text or image_caption, client_message_id,
-                task_metadata=task_metadata, image_data=image_data, roots=roots, note=note)
+                task_metadata=task_metadata, image_data=image_data, roots=roots, note=note,
+                from_connector=_ingress_source != "web", accepted_row=accepted_row)
         except MailboxWriteUnconfirmed as exc:
             routed_to_task, delivery_status = exc.task_id, "unconfirmed"
         unnamed_label = ""  # its turn named nothing yet: the receipt says saved, never a placeholder name
     # An unconfirmed fallback write leaves it unproven that a turn took the Reply: nobody is told the room handles it.
     if delivery is not None and not (work_fallback and delivery_status == "unconfirmed"):
-        carry_reply_context(ctx, roots, ingress_chat, delivery,
+        carry_reply_context(ctx, roots, ingress_chat, delivery, source_project=project_id,
                             exclude=(routed_to_task,) if work_fallback and routed_to_task else ())
     if routed_to_task:
-        # A direct Reply has one recipient: the addressed work answers it. Its tree hears it as passive context carried
-        # at receipt (``work_reply.carry_reply_to_members``) and reconciled by its own drain
-        # (``owner_mailbox.member_carriage``), so no member is woken here; an ordinary room delivery still carries its
-        # accepted row at receipt below: my human's words alone, never an agent's note (inv. 26).
+        # A direct Reply has one recipient: the addressed work answers it. Its tree heard it at receipt above, as any
+        # row that reached the work, reconciled by the work's own drain (``owner_mailbox.member_carriage``); an
+        # ordinary room delivery carries its accepted row at receipt below: my human's words alone, never an agent's
+        # note (inv. 26).
         if (not origin_suppressed and not note and delivery_status == "delivered"
                 and (not addressed or work_fallback)):
             from ouroboros.owner_relay import carry_row_at_receipt
 
             carry_row_at_receipt(ctx.DRIVE_ROOT, routed_to_task, chat_id, client_message_id,
-                                 reply=task_metadata.get("reply_reference"), source_ref=origin_ref)
-        _record_routing_receipt(
-            bridge, ctx, chat_id=chat_id, client_message_id=client_message_id, action="mailbox_delivery",
+                                 reply=task_metadata.get("reply_reference"), source_ref=origin_ref, accepted_row=accepted_row)
+        receipt(
+            action="mailbox_delivery", chat_id=chat_id,
             target=routed_to_task, target_label=str(task_metadata.get("_routing_target_label") or ""),
             status=delivery_status, reason="mailbox_write_unconfirmed" if delivery_status == "unconfirmed" else "",
             detail=str(task_metadata.get("_attachment_report") or ""),
             attachment_manifest=list(task_metadata.get("_attachment_manifest") or []),
-            task=task_metadata.get("_routing_target"), unnamed_label=unnamed_label,
-            source_ref=origin_ref, source_snapshot=source_snapshot,
-            origin_suppressed=origin_suppressed, ingress_unkept=unkept)
+            task=task_metadata.get("_routing_target"), unnamed_label=unnamed_label)
+        settle_after_receipt(ctx, routed_to_task, client_message_id, delivery_status, origin_ref, bridge=bridge)  # #5099
         return
 
     try:
         from ouroboros.projects_registry import list_projects
 
-        has_projects = bool(list_projects(ctx.DRIVE_ROOT))
+        has_projects = bool(list_projects(ctx.DRIVE_ROOT, dialogue_facts=False))
     except Exception:
         log.warning("Unable to inspect Projects for owner routing", exc_info=True)
         has_projects = True
@@ -1199,7 +1279,7 @@ def _route_owner_message(bridge: Any, ctx: Any, incoming: Dict[str, Any]) -> Non
                            or _root_results_exist(ctx))
     if needs_decision_lane:
         task_metadata = _decision_turn_metadata(ctx, chat_id, client_message_id, task_metadata, roots,
-                                                decided_project_id=project_id)
+                                                decided_project_id=project_id, foreground=True)
 
     if realtime_turn is not None:
         # A live call keeps a thread of this process (``executor=inline_call``): its host port is process-local.

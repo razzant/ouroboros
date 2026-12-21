@@ -13,6 +13,7 @@ import tempfile
 import types
 from pathlib import Path
 
+import pytest
 
 
 # ── R2: PYTHONPATH repo-scrub env isolation ───────────────────────────────────
@@ -517,7 +518,7 @@ def test_verify_and_record_handler_fail_closed(tmp_path):
         assert f"check={blank!r} holds no command" in refused, refused
 
 
-def test_verify_and_record_handler_artifact_and_declared(tmp_path):
+def test_verify_and_record_handler_artifact_and_declared(tmp_path, monkeypatch):
     from ouroboros.outcomes import read_verification_receipts
     from ouroboros.tools.verify import _verify_and_record
 
@@ -529,7 +530,7 @@ def test_verify_and_record_handler_artifact_and_declared(tmp_path):
     gone = Path(ctx.repo_dir).resolve() / "missing.txt"
     failed = _verify_and_record(ctx, contract_kind="artifact_observation", artifact_paths=["missing.txt"])
     assert "FAIL" in failed and f"missing: missing.txt (resolved as {gone})" in failed
-    assert f"missing: {gone}." in _verify_and_record(ctx, contract_kind="artifact_observation", artifact_paths=[str(gone)])
+    assert f"missing: {gone};" in _verify_and_record(ctx, contract_kind="artifact_observation", artifact_paths=[str(gone)])
     # triad #A: a RELATIVE path that escapes the workspace cannot probe arbitrary host
     # files (no `../../../etc/passwd` existence oracle) — confined post-resolution. The
     # security invariant is that the traversal target is NEVER OBSERVED. v6.57.0: an
@@ -539,10 +540,12 @@ def test_verify_and_record_handler_artifact_and_declared(tmp_path):
     # nest tmp ~7 levels under the user home — six `..` landed INSIDE home there,
     # where the deliberate user_files read lane made the probe an honest miss
     # instead of a refusal).
-    escaped = _verify_and_record(
-        ctx, contract_kind="artifact_observation",
-        artifact_paths=["../" * 15 + "etc/passwd"],
-    )
+    # Owner 10.12 (4B/1B): an unjailed host-shell principal reaches the host itself, so the probe is no oracle
+    # there; under a user_files jail the traversal stays refused as REFUSED_OUT_OF_SCOPE.
+    probe = ["../" * 15 + "etc/passwd"]
+    assert "REFUSED_OUT_OF_SCOPE" not in _verify_and_record(ctx, contract_kind="artifact_observation", artifact_paths=probe)
+    monkeypatch.setenv("OUROBOROS_USER_FILES_ROOT", str(tmp_path / "jail"))
+    escaped = _verify_and_record(ctx, contract_kind="artifact_observation", artifact_paths=probe)
     assert "OBSERVED" not in escaped and "REFUSED_OUT_OF_SCOPE" in escaped
     # no_visible_machine_contract -> honest declared receipt (a declaration, not an examination)
     assert "DECLARED" in _verify_and_record(ctx, contract_kind="no_visible_machine_contract", check="manual UI review")
@@ -609,7 +612,11 @@ def test_configured_actor_can_record_typed_zero_run_only_before_leaf(tmp_path):
     assert "TOOL_ARG_ERROR" in duplicate
 
 
-def test_zero_run_receipt_write_failure_does_not_claim_terminal_truth(tmp_path, monkeypatch):
+@pytest.mark.parametrize("landing", ["absent", "exact", "unreadable", "different", "torn"])
+def test_zero_run_unconfirmed_append_projects_only_the_exact_readable_decision(tmp_path, monkeypatch, landing):
+    from ouroboros.outcome_receipt_store import read_verification_receipts, verification_receipts_path
+    from ouroboros.subagent_bootstrap import actor_first_terminal_projection
+    from ouroboros.tool_access import canonical_data_root
     from ouroboros.tools import verify as verify_module
     from ouroboros.tools.verify import _verify_and_record
 
@@ -618,16 +625,51 @@ def test_zero_run_receipt_write_failure_does_not_claim_terminal_truth(tmp_path, 
         "route_id": "session-a",
         "work_order_fingerprint": "a" * 64,
         "physical_started": False,
+        "exact_start_pending": True,
     }
-    monkeypatch.setattr(verify_module, "append_verification_receipt", lambda *_a, **_k: False)
-    result = _verify_and_record(
-        ctx,
-        contract_kind="delegation_zero_run",
-        zero_run_decision="unknown",
-        zero_run_basis="receipt sink unavailable",
-    )
-    assert "could not be durably written" in result
-    assert ctx._configured_actor_bootstrap.get("zero_run_receipt_recorded") is not True
+    drive = canonical_data_root(ctx)
+    path = verification_receipts_path(drive, ctx.task_id)
+    real_append = verify_module.append_verification_receipt
+    attempted = []
+
+    def append_without_confirmation(drive, task_id, receipt):
+        attempted.append(receipt)
+        if landing in {"exact", "unreadable", "different"}:
+            row = {**receipt, "zero_run_basis": "a different decision"} if landing == "different" else receipt
+            assert real_append(drive, task_id, row)
+        elif landing == "torn":
+            verification_receipts_path(drive, task_id, create=True).write_text(json.dumps(receipt)[:-7], encoding="utf-8")
+        return False
+
+    real_open = Path.open
+
+    def open_receipt(self, mode="r", *args, **kwargs):
+        if self == path and mode == "rb":
+            raise PermissionError("read-back unavailable")
+        return real_open(self, mode, *args, **kwargs)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(verify_module, "append_verification_receipt", append_without_confirmation)
+        if landing == "unreadable":
+            fault.setattr(Path, "open", open_receipt)
+        result = _verify_and_record(ctx, contract_kind="delegation_zero_run", zero_run_decision="unknown",
+                                    zero_run_basis="receipt sink unavailable")
+    assert result.startswith("⚠️ TOOL_ERROR (verify_and_record):")
+    assert "write was not confirmed" in result and "Check the receipt log before repeating" in result
+    [receipt] = attempted
+    rows = read_verification_receipts(drive, ctx.task_id)
+    if landing == "different":
+        assert rows == [{**receipt, "zero_run_basis": "a different decision"}]
+    else:
+        assert rows == ([receipt] if landing in {"exact", "unreadable"} else [])
+    bootstrap = ctx._configured_actor_bootstrap
+    assert bool(bootstrap.get("zero_run_receipt_recorded")) == (landing == "exact")
+    assert bootstrap["exact_start_pending"] is (landing != "exact")
+    fact, _, _ = actor_first_terminal_projection(ctx, {"id": ctx.task_id}, {}, {}, drive)
+    if landing == "exact":
+        assert fact["zero_run_decision"] == "unknown" and fact["zero_run_basis"] == receipt["zero_run_basis"]
+    else:
+        assert "zero_run_decision" not in (fact or {})
 
 
 def test_recorded_zero_run_incomplete_or_unknown_stays_degraded():

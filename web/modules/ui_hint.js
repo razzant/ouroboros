@@ -6,8 +6,9 @@
  *
  * `say({ word, text, fact, rule, action })` writes only the words that changed since it last said them (`fact`, an
  * optional `{ word, text }` line under the first, is what the control observed apart from its value), so a translation the
- * overlay put in their place stays; a row that watches its words for a refit leaves the hint's alone
- * (composer_owner_controls.js). `onAction()` runs the action. Its consumer shows and hides it; `dismissOutside` lets a
+ * overlay put in their place stays. `wordLocalized` exempts a title copied from already rendered chrome. A row that
+ * watches its words for a refit leaves the hint's alone (composer_owner_controls.js). `onAction()` runs the action.
+ * Its consumer shows and hides it; `dismissOutside` lets a
  * press outside its control hide it too (a capsule's floating list is outside its host and still its own, so a capsule
  * keeps its hint), and `boundary` is the clipping box it stays inside. A hide asked for while focus moves into the
  * hint (a consumer hiding on its host's focusout) is not done: the words or the action taking that focus stay.
@@ -161,7 +162,10 @@ export function createHint(host, { doc = host.ownerDocument, onAction = () => {}
 
     return {
         el,
-        say({ word = '', text = '', fact = null, rule = '', action = '' } = {}) {
+        say({ word = '', wordLocalized = false, text = '', fact = null, rule = '', action = '' } = {}) {
+            if (parts.word.hasAttribute('data-i18n-skip') !== wordLocalized) {
+                parts.word.toggleAttribute('data-i18n-skip', wordLocalized);
+            }
             write('word', word);
             write('text', text);
             write('factWord', fact?.word || '');

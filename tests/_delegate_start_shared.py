@@ -15,10 +15,14 @@ LIMIT = "subscription_window_exhausted"
 
 def _start(tmp_path, monkeypatch, *, acting, run_id, prompt="finish the remaining work", start_kwargs=None,
            capabilities=("continueFrom",), engine_version="3.22.0", start_error=None, task_id=None, access=None,
-           harness_row=None, prepare=None):
+           harness_row=None, prepare=None, lookup=None, staging=None):
     """Run _delegate_start against a stub engine; returns (last request, payload, ctx, calls).
     ``harness_row`` adds fields to the route's catalog row (a negotiated access-control grant);
-    ``prepare`` shapes the starter's context before the start (what it holds of my human's words)."""
+    ``prepare`` shapes the starter's context before the start (what it holds of my human's words).
+    ``staging``: a callable ``(recovering, before_post)`` makes the stub a stand-in for a staging remote engine: it runs
+    after the start is requested and before the POST, as ``RemoteEngineGateway.start_run`` does between staging and
+    its POST. A ``ClaudexorUnavailable`` it raises is marked ``unsent`` as that gateway's cleanup would
+    (``remote_engines.start_run``; its real cleanup is tested in ``test_remote_start_outcome``)."""
     import ouroboros.tools.delegate as delegate
     from ouroboros.gateways import claudexor as gw
 
@@ -34,7 +38,13 @@ def _start(tmp_path, monkeypatch, *, acting, run_id, prompt="finish the remainin
         def find_project_id(self, root): return "prj-existing"
         def register_project(self, root): return "prj-new"
         def remove_project(self, project_id): return {}
-        def start_run(self, request, *, idempotency_key=""):
+        def start_run(self, request, *, idempotency_key="", recovering=False, before_post=None):
+            if staging is not None:
+                try:
+                    staging(recovering, before_post)
+                except gw.ClaudexorUnavailable as exc:
+                    exc.unsent = True
+                    raise
             calls.append(request)
             if start_error is not None:
                 raise start_error
@@ -42,6 +52,10 @@ def _start(tmp_path, monkeypatch, *, acting, run_id, prompt="finish the remainin
         def close(self): pass
 
     _Stub.engine_version = engine_version
+    _Stub.stages_workspace = staging is not None
+    if lookup is not None:
+        _Stub.operations = lambda self: [{"method": "POST", "path": "/v2/runs/lookup"}]
+        _Stub.lookup_run = staticmethod(lookup)
     monkeypatch.setenv("OUROBOROS_SUBAGENT_HARNESS", "some-route=weak-model:low")
     monkeypatch.setenv("OUROBOROS_SUBAGENT_WORKTREE_ROOT", str(tmp_path / "snap_root"))
     monkeypatch.setattr(gw, "ClaudexorGateway", lambda *a, **k: _Stub())
@@ -152,3 +166,60 @@ def _open_run(tmp_path, run_id, *, task_id="t-nanny", root_task_id="t-root", rou
         "max_seconds": 90, "max_seconds_basis": "requested"})
     custody._CUSTODY.clear()
     return entry
+
+
+# --- a genuine top-level context whose configured session edits one exact skill payload, and its real registry ---
+
+
+def _payload_ctx(tmp_path, monkeypatch):
+    """A genuine TOP-LEVEL context (self_modification profile, no workspace)."""
+    from ouroboros.tools.registry import ToolContext
+
+    repo = tmp_path / "repo"
+    repo.mkdir(exist_ok=True)
+    data = tmp_path / "data"
+    data.mkdir(exist_ok=True)
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(data))
+    monkeypatch.setenv("OUROBOROS_SUBAGENT_WORKTREE_ROOT", str(tmp_path / "snaps"))
+    monkeypatch.setenv("OUROBOROS_SUBAGENT_HARNESS", "some-route=weak-model:low")
+    configured = {
+        "enabled": True,
+        "items": [{
+            "subagent_id": "payload-session",
+            "name": "Payload session",
+            "recommended_use": "Edit an exact delegated skill payload.",
+            "route": {
+                "kind": "agent_session",
+                "target_id": "some-route=weak-model",
+                "credential_profile_id": "",
+            },
+            "effort": "low",
+            "access": "workspace_write",
+        }],
+    }
+    monkeypatch.setenv("OUROBOROS_SUBAGENTS", json.dumps(configured))
+    ctx = ToolContext(repo_dir=repo, drive_root=data)
+    ctx.task_id = "t-payload"
+    ctx.task_metadata = {"root_task_id": "t-payload"}
+    from ouroboros.subagent_runtime import select_subagent_snapshot
+
+    ctx._payload_subagent_snapshot = select_subagent_snapshot(
+        {"OUROBOROS_SUBAGENTS": json.dumps(configured)},
+        subagent_id="payload-session",
+    )[0]
+    return ctx
+
+
+def _registry(tmp_path, monkeypatch, ctx):
+    import ouroboros.claudexor_daemon as daemon
+    import ouroboros.safety as safety
+    from ouroboros.tools.registry import ToolRegistry
+
+    def _no_gateway():
+        raise AssertionError("a refused or recorded start must not reach the daemon")
+
+    monkeypatch.setattr(safety, "check_safety", lambda *a, **k: (True, ""))
+    monkeypatch.setattr(daemon, "ensure_owned_gateway", _no_gateway)
+    registry = ToolRegistry(repo_dir=tmp_path / "repo", drive_root=tmp_path / "data")
+    registry.set_context(ctx)
+    return registry

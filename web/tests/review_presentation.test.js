@@ -16,11 +16,14 @@ import {
     reviewGroupFromLifecycle,
     reviewGroupsFromTaskDetail,
     reviewReferenceFromRow,
+    resayReviewAnchor,
+    setReviewAnchor,
     taskAcceptanceGroupFromTaskDetail,
 } from '../modules/review_presentation.js';
 import { reconcileReviewElementTree } from '../modules/review_dom_patch.js';
 import { getLogTaskGroupId, isGroupedTaskEvent } from '../modules/log_events.js';
-import { formatMsgTime } from '../modules/utils.js';
+import { escapeHtmlAttr, formatMsgTime } from '../modules/utils.js';
+import { applyPayload, currentPayload, pendingMisses, withPassiveLookups } from '../modules/i18n.js';
 
 // The Reviews door is an element: its words are its one text node, before the chevron its card draws.
 function doorStub() {
@@ -65,6 +68,22 @@ test('task-bound Skill projection uses only the explicit presentation owner', ()
         ...groupedSkillRow(),
         review_group: { ...groupedSkillRow().review_group, presentation_owner_task_id: undefined },
     }), null);
+});
+
+test('Back reopens a saved Skill review and its Record facts without hydrating or toggling it closed', () => {
+    const id = 'task:root:alpha', facts = { dataset: { reviewFacts: id }, open: false };
+    const door = doorStub(), host = { innerHTML: '', addEventListener() {}, querySelectorAll: () => [facts] };
+    const disclosure = {};
+    const controller = createReviewPresentationController({ host, summary: door, disclosure,
+        onHydrate: () => assert.fail('Back uses the review history sources already returned') });
+    const row = groupedSkillRow();
+    const attempts = row.review_group.attempts.map((attempt, i) => ({ ...attempt, history_id: `chat:${i + 100}` }));
+    for (const attempt of attempts) controller.update(reviewGroupFromHistoryRow(groupedSkillRow({ attempts: [attempt] })));
+    assert.deepEqual(controller.groups.get(id).attempts.map(attempt => attempt.historyId), ['chat:100', 'chat:101']);
+    for (let n = 0; n < 2; n++) controller.restoreReading({ group: id, expanded: true, facts: true });
+    assert.equal(disclosure.sectionExpanded, true);
+    assert.deepEqual([...disclosure.expandedGroups], [id]);
+    assert.equal(facts.open, true);
 });
 
 test('Skill subject stays absent unless the canonical source provides it', () => {
@@ -123,15 +142,147 @@ test('Plan review references normalize from both live and nested durable envelop
     });
 });
 
-test('an interrupted review says its notice line with the fresh-review step, never its raw reason (RVD4 11)', () => {
+test('an interrupted review says its notice line with the fresh-review step, without putting the raw reason in the opinion (RVD4 11)', () => {
     const lifecycle = { kind: 'review', status: 'interrupted', phase: 'interrupted', target: 'alpha', id: 'job-9',
         group_id: 'task:root:alpha', presentation_owner_task_id: 'root', error: 'owner_process_exited' };
     const line = 'Skill review: `alpha` — interrupted Start a fresh review of this skill before you enable it or grant it access.';
     const notice = { code: 'skill_review_interrupted', step: 'review_again', details: 'owner_process_exited', line };
-    const [said] = classifyReviewLifecycle({ role: 'system', lifecycle, notice }).group.attempts;
-    assert.equal(said.summary, line);
+    const group = reviewGroupFromLifecycle({ role: 'system', lifecycle, notice });
+    const html = renderReviewsSection([group], { sectionExpanded: true, expandedGroups: new Set([group.id]) });
+    assert.ok(html.includes(`<span class="review-line-text">${escapeHtmlAttr(line)}</span>`));
+    assert.doesNotMatch(html, /<span class="review-line-text">owner_process_exited</);
     const [older] = classifyReviewLifecycle({ role: 'system', lifecycle }).group.attempts;
     assert.equal(older.summary, 'owner_process_exited', 'a row written before notices keeps its words');
+});
+
+test('the mounted Skill review group repaints its notice and step from the current dictionary', () => {
+    const id = 'task:root:alpha';
+    const template = 'Skill review: `{skill}` — interrupted';
+    const english = 'Skill review: `alpha` — interrupted';
+    const stepText = 'Start a fresh review of this skill before you enable it or grant it access.';
+    const englishLine = escapeHtmlAttr(`${english} ${stepText}`);
+    const row = { role: 'system', system_type: 'skill_lifecycle', task_id: 'skill_lifecycle_review_alpha_job-9',
+        text: english, lifecycle: { kind: 'review', id: 'job-9', target: 'alpha', status: 'interrupted', group_id: id,
+            presentation_owner_task_id: 'root', review_round: 3, snapshot_attempt: 2, error: 'owner_process_exited' },
+        notice: { code: 'skill_review_interrupted', template, values: { skill: 'alpha' }, step: 'review_again', step_text: stepText,
+            details: 'private raw process reason' } };
+    const host = { innerHTML: '', addEventListener() {} }, summary = doorStub();
+    const disclosure = { sectionExpanded: true, expandedGroups: new Set([id]) };
+    const prior = currentPayload();
+    const controller = createReviewPresentationController({ host, summary, disclosure,
+        onHydrate: () => assert.fail('locale repaint must not hydrate') });
+    const render = () => withPassiveLookups(controller.render);
+    try {
+        controller.update(reviewGroupFromLifecycle(row));
+        const words = summary.firstChild;
+        assert.ok(host.innerHTML.includes(englishLine));
+        assert.equal(summary.textContent, 'Reviews 1');
+        assert.equal(controller.groups.get(id).attempts[0].summaryNotice.notice.details, undefined);
+        // Durable summary and the typed progress row are emitted separately for this same job.
+        controller.update(reviewGroupFromHistoryRow(groupedSkillRow({ status: 'interrupted', attempts: [
+            { job_id: 'job-9', status: 'interrupted', lifecycle_status: 'interrupted', review_round: 3, snapshot_attempt: 2,
+                terminal_reason: 'owner_process_exited' },
+        ] })));
+        const entries = { [template]: { text: 'Проверка навыка `{skill}` прервана' }, alpha: { text: 'не имя навыка' },
+            'Reviews {n}': { text: 'Проверки: {n}' }, 'round {n}': { text: 'раунд {n}' }, 'attempt {n}': { text: 'попытка {n}' },
+            'lifecycle {status}': { text: 'состояние: {status}' }, 'interrupted': { text: 'перевод статуса' } };
+        applyPayload({ language: 'ru', english: false, entries });
+        render();
+        assert.ok(host.innerHTML.includes(englishLine), 'with a missing step the line falls back as a whole');
+        applyPayload({ language: 'ru', english: false, entries: { ...entries,
+            'code:notice.step.review_again': { text: 'Запусти проверку ещё раз.', source: stepText } } });
+        const before = pendingMisses();
+        render();
+        assert.match(host.innerHTML, /Проверка навыка &#96;alpha&#96; прервана Запусти проверку ещё раз\.<\/span>/);
+        assert.match(host.innerHTML, /раунд 3 · попытка 2/);
+        assert.match(host.innerHTML, /состояние: interrupted/);
+        assert.doesNotMatch(host.innerHTML, /не имя навыка|private raw process reason/);
+        assert.equal(summary.textContent, 'Проверки: 1');
+        assert.equal(summary.firstChild, words);
+        assert.deepEqual([...disclosure.expandedGroups], [id]);
+        assert.deepEqual(pendingMisses(), before);
+        applyPayload(prior);
+        render();
+        assert.ok(host.innerHTML.includes(englishLine));
+        assert.equal(summary.textContent, 'Reviews 1');
+    } finally { applyPayload(prior); }
+});
+
+test('the zero-group Reviews error door and the owned anchor title passively repaint', () => {
+    const host = { innerHTML: '', addEventListener() {} }, summary = doorStub();
+    const controller = createReviewPresentationController({ host, summary, disclosure: {},
+        onHydrate: () => assert.fail('locale repaint must not hydrate') });
+    const record = { titleEl: { textContent: '' } };
+    const prior = currentPayload();
+    try {
+        setReviewAnchor(record, true);
+        controller.setHydrateStatus('error');
+        assert.equal(summary.textContent, 'Reviews');
+        assert.equal(record.titleEl.textContent, 'Reviews');
+        const words = summary.firstChild;
+        applyPayload({ language: 'ru', english: false, entries: { Reviews: { text: 'Проверки' },
+            'Retry read': { text: 'Повторить чтение' }, 'Loading review details…': { text: 'Загружаем отзывы…' } } });
+        withPassiveLookups(controller.render);
+        withPassiveLookups(() => resayReviewAnchor(record));
+        assert.match(host.innerHTML, /Повторить чтение/);
+        assert.equal(summary.textContent, 'Проверки');
+        assert.equal(record.titleEl.textContent, 'Проверки');
+        withPassiveLookups(() => controller.setHydrateStatus('loading'));
+        withPassiveLookups(controller.render);
+        assert.equal(summary.hidden, false);
+        assert.equal(summary.firstChild, words);
+        assert.match(host.innerHTML, /Загружаем отзывы…/);
+        record.titleEl.textContent = 'Independent headline';
+        applyPayload(prior);
+        resayReviewAnchor(record);
+        assert.equal(record.titleEl.textContent, 'Independent headline');
+    } finally { applyPayload(prior); }
+});
+
+test('mounted Reviews repaint closed verdicts and typed counts without touching saved words or fetching', () => {
+    const host = { innerHTML: '', addEventListener() {} }, summary = doorStub();
+    const disclosure = { sectionExpanded: true, expandedGroups: new Set(['review_record:r:record:held', 'review_record:r:record:closed']) };
+    const controller = createReviewPresentationController({ host, summary, disclosure,
+        onHydrate: () => assert.fail('repaint must not hydrate'), onRead: () => assert.fail('repaint must not open a source') });
+    const answered = { slot_id: 'a', model: 'passed it', parse_status: 'valid', semantic_verdict: 'PASS', findings_omitted: 1,
+        findings: [{ severity: 'note', item: 'passed it', reason: 'reviewed <literal>' }] };
+    const unavailable = { slot_id: 'c', transport_status: 'failed', reported_cause: 'unavailable' };
+    const records = {
+        task_id: 'r', status: 'running', review_projection: { panels: [
+            { record_id: 'held', record_state: 'pending', aggregate_signal: 'DEGRADED', actors: [answered,
+                { slot_id: 'b', operation_state: 'pending_dispatch' }, unavailable] },
+            { record_id: 'closed', record_state: 'settled', aggregate_signal: 'FAIL', reason: 'passed it', actors: [unavailable] },
+        ] },
+    };
+    const prior = currentPayload();
+    try {
+        controller.updateMany(reviewGroupsFromTaskDetail(records));
+        const retained = JSON.stringify([...controller.groups]);
+        const door = summary.firstChild;
+        assert.match(host.innerHTML, /in progress · 1 of 3 answered · 1 unavailable/);
+        assert.match(host.innerHTML, /passed it · 2 notes/);
+        applyPayload({ language: 'ru', english: false, entries: {
+            'in progress': { text: 'идёт проверка' }, '{answered} of {total} answered': { text: 'ответов: {answered} из {total}' },
+            '{n} unavailable': { text: 'нет ответа: {n}' }, rejected: { text: 'отклонено' }, 'passed it': { text: 'принял' },
+            '{n} notes': { text: 'совета: {n}' }, unavailable: { text: 'нет результата' }, awaiting: { text: 'ожидаем' },
+            'Engine report': { text: 'Сообщение движка' }, 'Reviews {n}': { text: 'Проверки: {n}' },
+            'FAIL': { text: 'не переводить код' }, 'reviewed <literal>': { text: 'не переводить отзыв' },
+        } });
+        const misses = pendingMisses();
+        withPassiveLookups(controller.render);
+        assert.match(host.innerHTML, /идёт проверка · ответов: 1 из 3 · нет ответа: 1/);
+        assert.match(host.innerHTML, /принял · совета: 2/);
+        assert.match(host.innerHTML, />отклонено<|>отклонено ·/);
+        assert.match(host.innerHTML, /Сообщение движка: <\/span><span class="review-line-text">unavailable/);
+        assert.match(host.innerHTML, /passed it: reviewed &lt;literal&gt;/);
+        assert.match(host.innerHTML, /FAIL · passed it/);
+        assert.doesNotMatch(host.innerHTML, /не переводить/);
+        assert.equal(JSON.stringify([...controller.groups]), retained);
+        assert.equal(summary.firstChild, door);
+        assert.match(summary.textContent, /^Проверки: 2/);
+        assert.deepEqual(disclosure.expandedGroups, new Set(['review_record:r:record:held', 'review_record:r:record:closed']));
+        assert.deepEqual(pendingMisses(), misses);
+    } finally { applyPayload(prior); }
 });
 
 test('live lifecycle ignores its synthetic outer task id and updates the same group', () => {
@@ -1008,6 +1159,17 @@ test('a late acceptance settlement is printed verbatim in the Reviews group', ()
         expandedGroups: new Set([group.id]), expandedAttempts: new Set([`${group.id}:${late.id}`]) });
     assert.match(html, /settled after the task ended/);
     assert.match(html, /Reviewers later returned no settled verdict on this answer/);
+    const prior = currentPayload();
+    try {
+        applyPayload({ language: 'ru', english: false, entries: {
+            'panel {id} · settled after the task ended': { text: 'После завершения задачи: {id}' },
+            [note]: { text: 'Мнимый перевод сохранённого отзыва' }, accept: { text: 'Мнимый перевод ID' },
+        } });
+        const translated = withPassiveLookups(() => renderReviewsSection([group], { sectionExpanded: true }));
+        assert.match(translated, /После завершения задачи: accept/);
+        assert.match(translated, /Reviewers later returned no settled verdict on this answer/);
+        assert.doesNotMatch(translated, /Мнимый перевод/);
+    } finally { applyPayload(prior); }
 });
 
 test('author finish is shown beside raw reviewer signal without becoming PASS', () => {
@@ -1683,6 +1845,52 @@ const phaseOf = (group, id) => {
 };
 const NO_VERDICT = ['terminal', false, 'terminal', 'no verdict · 1 of 2 answered'];
 const AS_READ = ['unknown', false, '', 'awaiting answers · 1 of 2 answered'];
+
+test('mergeReviewGroup keeps canonical attribution across equal-revision history replay', () => {
+    const id = 'plan-provider';
+    const actor = { ...answered, model: 'observed-codex-model', observed_model: 'observed-codex-model',
+        provider: 'openrouter', executions: [], cost: { kind: 'usd', usd: 0.37 } };
+    const history = { ...savedRecord(id, 'pending', [actor, owed], 2), authority: 'review_ledger',
+        surface: 'intention', models_from_receipts: true, cost: { usd: 0.37 } };
+    const canonical = { ...history, attribution_from_ledger: true, actors: [{ ...actor, provider: 'unknown' }, owed] };
+    const current = new Map();
+    readRecords(current, 'completed', [canonical]);
+    const replay = readRecords(current, 'completed', [history]);
+    assert.equal(shownRecord(replay, id).panel.actors[0].provider, 'unknown',
+        'same-revision history replay must not restore OpenRouter');
+
+    const restored = new Map();
+    const saved = readRecords(restored, 'completed', [history]);
+    assert.equal(shownRecord(saved, id).panel.actors[0].provider, 'openrouter');
+    const refreshed = readRecords(restored, 'running', [canonical]);
+    assert.equal(shownRecord(refreshed, id).panel.actors[0].provider, 'unknown');
+
+    const newer = { ...canonical, revision: 3, actors: [{ ...actor, provider: 'claudexor',
+        executions: [{ kind: 'harness', harness_id: 'codex', model: actor.model }] }, owed] };
+    for (const [store, group] of [[current, replay], [restored, refreshed]]) {
+        const attempt = shownRecord(group, id);
+        assert.deepEqual(phaseOf(group, id), NO_VERDICT);
+        assert.equal(group.taskPhase, 'terminal');
+        assert.equal(group.activeCount, 0);
+        assert.equal(attempt.panel.cost.usd, 0.37);
+        assert.deepEqual(attempt.panel.actors[0].cost, actor.cost);
+        assert.match(attempt.detailText, /provider=unknown · model=observed-codex-model/);
+
+        const updated = readRecords(store, 'running', [newer]);
+        assert.equal(shownRecord(updated, id).panel.actors[0].provider, 'claudexor');
+        assert.deepEqual(phaseOf(updated, id).slice(0, 3), ['running', true, 'running']);
+        assert.equal(updated.activeCount, 1);
+        const delayed = readRecords(store, 'completed', [canonical]);
+        assert.equal(shownRecord(delayed, id).panel.revision, 3);
+        assert.equal(shownRecord(delayed, id).panel.actors[0].provider, 'claudexor');
+        assert.equal(delayed.taskPhase, 'running');
+
+        const newerSaved = readRecords(store, 'completed', [{ ...history, revision: 4 }]);
+        assert.equal(shownRecord(newerSaved, id).panel.revision, 4);
+        assert.equal(shownRecord(newerSaved, id).panel.actors[0].provider, 'openrouter');
+        assert.deepEqual(phaseOf(newerSaved, id), NO_VERDICT);
+    }
+});
 
 test('Earlier reviews: an older record first shown for a task known finished says no verdict, not awaiting answers', () => {
     // The task read running with one record, then explicitly completed on a small page of other settled records that no

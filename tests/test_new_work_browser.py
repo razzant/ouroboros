@@ -230,10 +230,13 @@ def test_a_room_keeps_its_first_model_until_it_follows_main(direct_server_with_d
             _send(page, prefix, "ROOM_WIRE_FIRST")
             assert provider.held("ROOM_WIRE_FIRST"), "the room's first work never reached its held call"
             card = f"#{prefix}-messages .chat-live-card"
-            page.wait_for_function("(sel) => document.querySelector(sel + ' .card-model-why')?.innerText.includes('initial')",
-                                   arg=card, timeout=60_000)
+            page.wait_for_function(
+                "(sel) => document.querySelector(sel + ' .card-model-fact')?.getAttribute('aria-label')?.includes('initial')",
+                arg=card, timeout=60_000)
             seen["card"] = said = page.evaluate(_CARD, card)
-            assert said["fact"].endswith("· mock-main") and said["why"] == "this room's initial model", said
+            # The room's initial model is the routine basis: the face names the model alone, the control's name (with
+            # its sheet and Details) keeps why (DESIGN principle 7).
+            assert said["fact"].endswith("· mock-main") and said["why"] == "" and "this room's initial model" in said["label"], said
             lead = next(work for work in _state(page)["works"] if work["episode"]["task_id"] == said["task"])["lead"]
             assert lead == {"model": MAIN, "use_local": False, "basis": "room", "copied": True}, lead
             frame(page, "01-card-of-the-first-work-after-main-moved")
@@ -318,7 +321,8 @@ def test_a_room_keeps_its_first_model_until_it_follows_main(direct_server_with_d
             _close_project(page)
             _open_sheet(page, "#chat-model-mode")
             sheet = page.evaluate(_SHEET)
-            assert not [row for group in sheet["groups"] for row in group["rows"] if row["row"] == "main"], ("no row follows Main there", sheet)
+            main_rows = [row for group in sheet["groups"] for row in group["rows"] if row["row"] == "main"]
+            assert len(main_rows) == 1 and main_rows[0]["selected"] is True, ("Main row stands in Main chat sheet", sheet)
             assert page.evaluate(_LEAD).startswith("This model is set in Settings › Models."), page.evaluate(_LEAD)
             page.wait_for_timeout(600)
             frame(page, "06-main-chat-sheet-unchanged")
@@ -642,17 +646,24 @@ def test_a_remembered_model_starts_new_work_and_two_windows_never_send_on_a_stal
             _pick(other, other_capsule, OTHER, "mock-other")
             page.wait_for_function(_VALUE, arg=[capsule, "mock-other"], timeout=30_000)  # this page hears of it
             before = len(frames)
-            page.fill(f"#{prefix}-input", "ROOM_WIRE_TWO_TABS")
-            page.click(f"#{prefix}-send")
-            page.wait_for_function("(words) => [...document.querySelectorAll('.toast')].some((toast) => toast.innerText.includes(words))",
-                                   arg=CHANGED, timeout=10_000)
+            field = page.locator(f"#{prefix}-input")
+            alert = page.locator(f"#{prefix}-send-failure[role=alert]")
+            field.fill("ROOM_WIRE_TWO_TABS")
+            field.press("Enter")
+            alert.wait_for(state="visible", timeout=10_000)
+            assert CHANGED in (alert.text_content() or "")
+            assert alert.get_attribute("id") in (field.get_attribute("aria-describedby") or "").split()
+            assert page.locator(f"#{prefix}-input:focus").count() == 1
+            assert page.locator(".toast").filter(has_text=CHANGED).count() == 0, "the notice is in the field only"
             held = page.evaluate(_SEND, prefix)
             seen["held_back"] = held
             assert held == {"word": "Send", "placeholder": "Message Ouroboros...", "value": "ROOM_WIRE_TWO_TABS"}, held
             assert len(frames) == before and provider.models_of("ROOM_WIRE_TWO_TABS") == [], "nothing went on either model"
             page.screenshot(path=str(evidence / "05-two-windows-words-held-back.png"))
-            page.click(f"#{prefix}-send")
+            page.keyboard.press("Enter")
             page.wait_for_function("(prefix) => document.querySelector('#' + prefix + '-input').value === ''", arg=prefix, timeout=20_000)
+            assert not alert.text_content()
+            assert alert.get_attribute("id") not in (field.get_attribute("aria-describedby") or "").split()
             _answered(page, prefix, "ROOM_WIRE_TWO_TABS")
             _idle(page)
             assert "new_work" not in _frame(frames, "ROOM_WIRE_TWO_TABS"), "pressed again it is an ordinary message"

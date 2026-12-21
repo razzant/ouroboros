@@ -25,12 +25,13 @@ import hashlib
 import logging
 import os
 import pathlib
-import shutil
 import threading
 import urllib.parse
 import uuid
 from typing import Any, Dict, Optional
 
+from ouroboros.git_selection import (BOOT_CHECKOUT_TIMEOUT_SEC, BootCheckoutUnverified, checkout_for_boot,
+                                     without_repository_overrides)
 from ouroboros.secret_masking import redact_known_values
 from ouroboros.utils import atomic_write_json, read_json_dict, utc_now_iso
 
@@ -78,7 +79,7 @@ def read_meta(drive_root: pathlib.Path, row: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _git_env(url: str) -> tuple[Dict[str, str], list[str]]:
-    env = dict(os.environ)
+    env = without_repository_overrides(os.environ)
     env.update({"GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never", "GIT_LFS_SKIP_SMUDGE": "1"})
     env.setdefault("GIT_SSH_COMMAND", "ssh -o BatchMode=yes")
     secrets = []
@@ -163,14 +164,32 @@ def _checkout_source(target: pathlib.Path, revision: str) -> None:
         _git(["config", "--local", "ouroboros.sourceCheckoutPolicy", "1"], cwd=target)
 
 
+def _cache_checkout(target: pathlib.Path) -> bool:
+    """Each cache owns a standalone Git directory; inherited repository paths belong to other children."""
+    from supervisor.git_ops import _run_git_process_bounded, host_git_env
+
+    try:
+        if target.is_symlink():
+            raise BootCheckoutUnverified("the cache directory is a link")
+        if (target / ".git").is_file():
+            raise BootCheckoutUnverified("the cache does not own a standalone Git directory")
+        env = host_git_env(without_repository_overrides(os.environ))
+        return checkout_for_boot(target, lambda args: _run_git_process_bounded(
+            ["git", *args], cwd=target, env=env, text=False, timeout=BOOT_CHECKOUT_TIMEOUT_SEC), env=env)
+    except BootCheckoutUnverified as exc:
+        raise SkillSourceFetchError(f"Cannot use the skill source cache: {exc}") from exc
+
+
 def fetch_tree(target: pathlib.Path, url: str, selector: str, *, depth: int = 1) -> str:
     """Make ``target`` a shallow checkout of ``selector`` (branch, commit or '' for the default branch)
     holding its last ``depth`` commits."""
-    if not (target / ".git").is_dir():
-        if target.exists():
-            shutil.rmtree(target)
-        target.mkdir(parents=True)
+    if not _cache_checkout(target):
+        target.mkdir(parents=True, exist_ok=True)
+        if next(target.iterdir(), None) is not None:
+            raise SkillSourceFetchError("The skill source cache has files but no Git directory; move it aside before retrying")
         _git(["init", "--quiet"], cwd=target)
+        if not _cache_checkout(target):
+            raise SkillSourceFetchError("Git did not create a cache checkout")
         _git(["remote", "add", "origin", _origin_text(url)], cwd=target)
     else:
         _git(["remote", "set-url", "origin", _origin_text(url)], cwd=target)
@@ -243,9 +262,23 @@ def refresh_in_background(drive_root: pathlib.Path, row: Dict[str, Any], refresh
         return True
 
 
+def wait_for_refresh(drive_root: pathlib.Path, row: Dict[str, Any], *, timeout: float = 15.0) -> bool:
+    """Wait up to ``timeout`` seconds for this view's active background refresh to finish without
+    cancelling it; returns True when no refresh thread remains alive."""
+    key = str(view_cache_dir(drive_root, row))
+    with _THREADS_LOCK:
+        thread = _THREADS.get(key)
+    if thread is None or not thread.is_alive():
+        return True
+    thread.join(timeout=max(0.0, float(timeout)))
+    return not thread.is_alive()
+
+
 def fetch_signals(clone: pathlib.Path, branch: str = "signals", *, url: str = "") -> Optional[bytes]:
     """The ``signals.json`` of a hub's signals branch, or ``None`` when it is unavailable."""
     try:
+        if not _cache_checkout(clone):
+            return None
         _git(["fetch", "--depth", "1", "--no-tags", "--quiet", "origin",
               f"+refs/heads/{branch}:refs/remotes/origin/{branch}"], cwd=clone, timeout=60, url=url)
         return _git(["show", f"refs/remotes/origin/{branch}:signals.json"], cwd=clone, timeout=30).encode("utf-8")
@@ -295,7 +328,7 @@ def checkout_at_commit(drive_root: pathlib.Path, url: str, commit: str) -> pathl
     if fd is None:
         raise SkillSourceFetchError("another process is fetching this release; try again shortly")
     try:
-        if (target / ".git").is_dir():
+        if _cache_checkout(target):
             try:
                 current = _git(["rev-parse", "HEAD"], cwd=target, timeout=30).strip()
             except SkillSourceFetchError:
@@ -325,5 +358,5 @@ def scratch_dir(drive_root: pathlib.Path, label: str) -> pathlib.Path:
 __all__ = [
     "FETCH_TIMEOUT_SEC", "HISTORY_DEPTH", "SkillSourceFetchError", "checkout_at_commit", "clone_dir",
     "fetch_signals", "fetch_tree", "is_refreshing", "last_changed", "read_meta", "refresh_in_background",
-    "repo_cache_dir", "scratch_dir", "sources_state_root", "update_clone", "view_cache_dir",
+    "repo_cache_dir", "scratch_dir", "sources_state_root", "update_clone", "view_cache_dir", "wait_for_refresh",
 ]

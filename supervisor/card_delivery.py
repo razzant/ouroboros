@@ -30,7 +30,8 @@ def card_identity(record: Dict[str, Any]) -> Dict[str, Any]:
 def send_card(bridge: Any, record: Dict[str, Any], chat_id: int, *, task_id: str,
               interactive: bool) -> Tuple[bool, str]:
     """Write the card's chat row, then tell the page, the skills and plain transports."""
-    from ouroboros.chat_references import delivery_transport, projection_fields
+    from ouroboros import dialogue_retry
+    from ouroboros.chat_references import delivery_transport, program_turn, projection_fields
     from ouroboros.projects_registry import stamp_project_thread
     from supervisor import message_bus as bus
     from supervisor.state import load_state
@@ -44,27 +45,42 @@ def send_card(bridge: Any, record: Dict[str, Any], chat_id: int, *, task_id: str
         owner_id = int(load_state().get("owner_id") or 0)
     except Exception:
         owner_id = 0
-    # ``feed``: a card is a standalone message, so the room's unread moves with its row (one transaction).
-    stored = bus.log_chat("out", int(chat_id), owner_id, fallback, ts=ts, task_id=task_id,
-                          record_type="card", feed=True, card=identity)
+
+    pending = ""
+
+    def bind_publication(row: Dict[str, Any]) -> None:
+        nonlocal pending
+        pending = record_publication(bus.DATA_DIR, identity["card_id"], int(chat_id), row=row)
+        if not pending:
+            raise ValueError("a different publication of this card already stands")
+
+    # The press must already have this exact name when a history reader or live frame first exposes the row.
+    # Later, the drain only saves the row; it never waits for the card's sidecar.
+    try:
+        stored, held = dialogue_retry.held_write(bus.log_chat, "out", int(chat_id), owner_id, fallback, ts=ts,
+                                                 task_id=task_id, record_type="card", feed=True, card=identity,
+                                                 before_append=bind_publication)
+    except (OSError, ValueError) as exc:
+        return False, f"card publication could not be bound: {exc}"
+    if not pending:
+        return False, "card publication could not be bound"
+    # Even immediate eviction leaves the exact pending name recoverable on a late press.
+    row_fields = projection_fields(stored) if stored else held or {"pending_row": pending}
     # The same ``card`` identity the history row carries (CardOutbound; literal keys for the parity scan).
     frame = {"type": "card", "role": "assistant", "card": identity, "fallback_text": fallback,
              "ts": ts, "chat_id": int(chat_id), "task_id": task_id}
-    if stored:
-        frame.update(projection_fields(stored))
-        try:  # the row a late press answers (the owner's message replies to the card); never blocks delivery
-            record_publication(bus.DATA_DIR, identity["card_id"], int(chat_id), address=str(frame.get("row_address") or ""))
-        except (OSError, TimeoutError, ValueError):
-            pass
+    frame.update(row_fields)
     stamp_project_thread(bus.DATA_DIR, frame)
     bridge.broadcast(frame)
+    if program_turn(bus.DATA_DIR, task_id):  # the app's alone, as the rest of that turn
+        return True, "ok"
     transport = delivery_transport(bus.DATA_DIR, bridge.chat_transport(chat_id), task_id)
     publish_event(CHAT_CARD, {**identity, "chat_id": int(chat_id), "transport": transport,
                               "fallback_text": fallback, "interactive": bool(interactive),
                               "task_id": task_id, "ts": ts})
     publish_event(CHAT_OUTBOUND, {
         "message_origin": bus.message_origin(bus.DATA_DIR, chat_id, task_id),
-        **(projection_fields(stored) if stored else {}),
+        **row_fields,
         "chat_id": int(chat_id), "text": fallback + (f"\n\n{INTERACTIVE_NOTE}" if interactive else ""),
         "markdown": False, "is_progress": False, "ts": ts, "task_id": task_id, "transport": transport,
         "card_id": identity["card_id"],

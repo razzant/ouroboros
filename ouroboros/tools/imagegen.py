@@ -214,7 +214,7 @@ def _read_inputs(ctx: ToolContext, images: list[dict]) -> list[tuple[bytes, str]
             raise ValueError("Every image input needs a file path and its resource root.")
         root = normalize_root(item.get("root"))
         try:
-            binding = build_resolved_resource_binding(ctx, root=root, path=item["path"], operation="read")
+            binding = build_resolved_resource_binding(ctx, root=root, path=item["path"], operation="read", allow_virtual=False)
         except ValueError as exc:
             raise PermissionError(str(exc)) from exc
         path = binding.target_path
@@ -709,9 +709,9 @@ def get_tools() -> list[ToolEntry]:
         "required": ["root", "path"], "additionalProperties": False}
     return [
         ToolEntry(name="recover_image", schema={"name": "recover_image",
-            "description": "Recover a previous image attempt owned by this task by its request_id. Reads retained response bytes or observes its recorded engine operation and reconciles the original accounting attempt. Recreates ordinary image artifacts after a failed download/storage step. Never sends a generation, uploads inputs, changes billing source or reserves another attempt. A lost create reply with no recorded operation id remains unknown. After a bare TOOL_TIMEOUT or any image call that returned no request_id, call recover_image() without arguments BEFORE any new generation: it lists the current task's recorded image attempts, newest first (request_id, model, provider, ledger state, times), from the ledger only, one page at a time. Earlier tasks' attempts are not listed and another task's request_id grants nothing. Listing sends, settles and acknowledges nothing and chooses no attempt; an empty list means none was recorded when read.",
+            "description": "Recover this task's image artifacts and reconcile the original bill from retained bytes or an engine operation. No new order, upload, payer or reservation. An unrecorded outcome stays unknown. After TOOL_TIMEOUT or no request_id call recover_image() without arguments BEFORE any new generation. Lists only current task attempts; another task's ID grants nothing.",
             "parameters": {"type": "object", "properties": {
-                "request_id": {"type": "string", "description": "The original attempt to recover; omit to list this task's attempts."},
+                "request_id": {"type": "string", "description": "Original attempt ID. Omit for a ledger page (newest first: IDs, models, providers, states, times). Listing never selects, sends, settles or acknowledges. Empty means none recorded as of this read."},
                 "after_request_id": {"type": "string", "description": "Listing only: next_after_request_id of the previous page (older attempts)."}},
                 "required": []}}, handler=_recover_image, is_code_tool=False),
         ToolEntry(name="list_image_models", schema={"name": "list_image_models",

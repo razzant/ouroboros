@@ -108,6 +108,18 @@ def test_a_quoted_object_in_a_preamble_is_not_the_reply_and_a_malformed_item_is_
     assert _gate(released)["status"] == "clear" and pr.read_view(released)["asks"][1]["participants"][0]["ignored_items"] == 1
 
 
+def test_unrepresentable_items_do_not_erase_the_raisers_valid_withdrawal():
+    held = _record([_participant(SEAT_A, reply={"objections": [{"id": "o1", "text": "low"}]})])
+    reply, error = pr.parse_reply(r'{"withdrawn": [{"id": "\ud800"}, {"id": "o1", "why": "fixed"}, '
+                                  r'{"id": "o1", "why": "\ud800"}], "objections": [{"id": "o2", "text": "\ud800"}]}')
+    assert not error and reply["withdrawn"] == [{"id": "o1", "why": "fixed"}]
+    assert [(item["key"], item["index"], item["id"]) for item in reply["ignored"]] == [
+        ("objections", 0, "o2"), ("withdrawn", 0, ""), ("withdrawn", 2, "o1")]
+    json.dumps(reply, ensure_ascii=False).encode("utf-8")  # the durable projection is serializable
+    released = _record(held["asks"][0]["participants"], [_participant(SEAT_A, reply=reply)])
+    assert _gate(released)["status"] == "clear"
+
+
 # ---------------------------------------------------------------- the fold
 
 def test_objection_stands_until_its_raiser_withdraws_it():
@@ -152,11 +164,12 @@ def test_unparseable_reply_changes_nothing_and_mind_added_critics_are_named_as_a
 
 def test_participant_views_track_last_seen_revision_and_last_answered_ask():
     record = _record(
-        [_participant(SEAT_A, reply={"prose": "first"}), _participant(SEAT_B)],
+        [_participant(SEAT_A, reply={"prose": "first"}),
+         {**_participant(SEAT_B), "operation_id": "op-b", "delegated_run_id": "run-b"}],
         [_participant(SEAT_A), _participant(SEAT_B, dispatched=False, status="not_dispatched")],
         revisions=2)
     views = pr.participant_views(record)
-    assert views[SEAT_A]["last_seen_revision"] == 2 and views[SEAT_A]["last_answered_ask"] == "a1" and views[SEAT_A]["latest_prose"] == "first"
+    assert views[SEAT_A]["last_seen_revision"] == 1 and views[SEAT_A]["last_answered_ask"] == "a1" and views[SEAT_A]["latest_prose"] == "first"
     assert views[SEAT_B]["last_seen_revision"] == 1 and views[SEAT_B]["last_answered_ask"] == "" and views[SEAT_B]["status"] == "not_dispatched"
     assert [a["ask_id"] for a in pr.pending_asks(record)] == ["a1", "a2"]
 

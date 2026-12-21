@@ -229,6 +229,12 @@ def test_the_ratchet_previous_value_is_read_from_disk_only(isolated_settings, mo
     # A key the file does not carry answers the fail-closed default, never the env.
     monkeypatch.setenv("OUROBOROS_SAFETY_MODE", "off")
     assert cfg._settings_file_value("OUROBOROS_SAFETY_MODE", "full") == "full"
+    # So does a file that cannot be read (bytes that are not UTF-8, text that is not JSON): no error escapes.
+    isolated_settings.write_text(json.dumps({"OUROBOROS_SAFETY_MODE": "light"}), encoding="utf-8")
+    assert cfg._settings_file_value("OUROBOROS_SAFETY_MODE", "full") == "light"
+    for raw in (b'{"OUROBOROS_SAFETY_MODE": "light"\xff}', b'{"OUROBOROS_SAFETY_MODE": "light"'):
+        isolated_settings.write_bytes(raw)
+        assert cfg._settings_file_value("OUROBOROS_SAFETY_MODE", "full") == "full"
 
 
 def test_the_exemption_sets_are_exactly_the_declared_ones():
@@ -239,17 +245,25 @@ def test_the_exemption_sets_are_exactly_the_declared_ones():
     assert cfg._DISK_AUTHORED_SETTINGS == (
         "OUROBOROS_CONTEXT_MODE", "OUROBOROS_CONTEXT_MODE_AUTO_LOW", "OUROBOROS_SAFETY_MODE",
         "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE", "OUROBOROS_SAFETY_OWNER_RULES",
-        "OUROBOROS_MODEL_SAFETY", "OUROBOROS_DESKTOP_KEEP_RUNNING")
+        "OUROBOROS_MODEL_SAFETY", "OUROBOROS_MODEL_SAFETY_RECHECK",
+        "OUROBOROS_MODEL_SAFETY_RECHECK_ACCOUNT", "OUROBOROS_MODEL_SAFETY_RECHECK_PROCESSING",
+        "OUROBOROS_DESKTOP_KEEP_RUNNING")
     assert cfg.ENDPOINT_AUTHORED_SETTINGS == frozenset(
         {"OUROBOROS_SUBSCRIPTION_PRESET_VERSION", "OUROBOROS_SUBAGENT_PRESET_RECEIPT",
          "OUROBOROS_ONBOARDING_COMPLETED_AT", "OUROBOROS_ONBOARDING_ATTEMPT_ID",
          "OUROBOROS_ONBOARDING_CONSCIOUSNESS",
          "OUROBOROS_ONBOARDING_RESET_STARTERS",
          # The Main chat's own model and tier for new work: the composer's two writers alone, never a generic save.
-         "OUROBOROS_MAIN_CHAT_MODEL", "OUROBOROS_MAIN_CHAT_PROCESSING"})
-    # One writer, but an ordinary runtime setting otherwise: exported to the environment like the rest.
-    assert cfg.ENDPOINT_WRITTEN_SETTINGS == frozenset({"OUROBOROS_UI_LANGUAGE"})
+         "OUROBOROS_MAIN_CHAT_MODEL", "OUROBOROS_MAIN_CHAT_PROCESSING",
+         # Each trusted engine's silent period, bound to the subject trusted then: its own endpoint alone.
+         "OUROBOROS_ENGINE_SILENT_PERIODS"})
+    # One writer each, named in a generic save's `ignored_keys`. The language is an ordinary runtime setting
+    # otherwise, exported to the environment like the rest; the silent periods stay disk-only (the set above).
+    assert cfg.ENDPOINT_WRITTEN_SETTINGS == frozenset({"OUROBOROS_UI_LANGUAGE", "OUROBOROS_ENGINE_SILENT_PERIODS"})
+    writer = cfg.ENDPOINT_WRITERS["OUROBOROS_ENGINE_SILENT_PERIODS"]
+    assert writer == "POST /api/engine-connections/{name}/silent-period"
     assert "OUROBOROS_UI_LANGUAGE" not in cfg.SETTINGS_KEYS_NOT_EXPORTED_TO_ENV
+    assert "OUROBOROS_ENGINE_SILENT_PERIODS" in cfg.SETTINGS_KEYS_NOT_EXPORTED_TO_ENV
     assert cfg.ENDPOINT_AUTHORED_SETTINGS <= cfg.SETTINGS_KEYS_NOT_EXPORTED_TO_ENV
     # The exported set is DERIVED, never hand-kept: a new key exports by default and
     # an exclusion is a decision written into the one list.
@@ -362,8 +376,8 @@ def test_an_operator_re_spelling_our_earlier_default_keeps_the_new_value_theirs(
 @pytest.mark.parametrize(("key", "spelled", "projected", "read"), [
     ("OUROBOROS_PRESENCE_MAX_ACTIVE", "03", "3", 3),
     ("OUROBOROS_PRESENCE_MAX_ACTIVE", "02", "2", 2),  # the default, spelled the operator's way
-    ("OUROBOROS_FALLBACK_COOLDOWN_ENABLED", "off", "False", False),
-    ("OUROBOROS_FALLBACK_COOLDOWN_ENABLED", "true", "True", True),  # the default
+    ("OUROBOROS_RETURN_REASONING", "off", "False", False),
+    ("OUROBOROS_RETURN_REASONING", "true", "True", True),  # the default
     ("OUROBOROS_MODEL_CONTEXT_WINDOWS", '{ "main" : 131072, "fallback" : [ 0, 65536 ] }',
      '{"fallback":[0,65536],"main":131072}', '{"fallback":[0,65536],"main":131072}'),
     ("OUROBOROS_EFFORT_TASK", "High", "high", "high"),

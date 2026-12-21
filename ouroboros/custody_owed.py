@@ -75,11 +75,14 @@ def labels() -> List[str]:
         return [label for _apply, label in _FACTS.values() if label]
 
 
-def drain() -> int:
+def drain(only: Callable[[Hashable], bool] | None = None) -> int:
     """Attempt every owed fact once and forget those written; return how many remain.
 
-    One failing root never starves another: every fact gets its attempt. The
-    drain lock is nonblocking, so a producer never waits behind a store writer.
+    ``only`` narrows this pass to the keys it selects: the exit door attempts
+    just its own already-decided refusals and leaves every other driver's
+    facts owed to that driver's ordinary drain. One failing root never
+    starves another: every selected fact gets its attempt. The drain lock is
+    nonblocking, so a producer never waits behind a store writer.
     """
     global _wake_sent
     if not _DRAINING.acquire(blocking=False):
@@ -89,6 +92,8 @@ def drain() -> int:
             _wake_sent = False  # what is owed from now on wakes its driver again
             batch = list(_FACTS.items())
         for key, (apply, label) in batch:
+            if only is not None and not only(key):
+                continue
             try:
                 apply()
             except Exception:

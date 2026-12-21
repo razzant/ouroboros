@@ -263,7 +263,7 @@ def test_reviewer_scope_stays_on_the_target_probed(tmp_path, monkeypatch):
 ])
 def test_helper_uses_one_resolved_identity_without_any_settings_reread(
         tmp_path, monkeypatch, model, endpoint, capability_endpoint):
-    from ouroboros import llm_routing, response_limits
+    from ouroboros import llm_route_options, llm_routing, response_limits
     from ouroboros.provider_models import CONNECTIONS_KEY
     rows = [dict(kind='openai-compatible', name='lab', base_url='http://127.0.0.1:18080/v1'),
             dict(kind='openrouter', name='lab', api_key='fixture'),
@@ -286,6 +286,7 @@ def test_helper_uses_one_resolved_identity_without_any_settings_reread(
         pytest.fail('a resolved capability lookup must not resolve its route or read Settings again')
     monkeypatch.setattr(config, 'runtime_settings', forbidden)
     monkeypatch.setattr(llm_routing, 'runtime_setting', forbidden)
+    monkeypatch.setattr(llm_route_options, 'runtime_setting', forbidden)
     monkeypatch.setattr(response_limits, 'dispatch_target', forbidden)
     assert target['capability_route'] == expected
     assert bound_reply_allowance(target, {'messages': [{'role': 'user', 'content': 'intact'}],
@@ -315,7 +316,7 @@ def test_reviewer_reply_reserve_keeps_the_window_endpoint(tmp_path, monkeypatch)
 
 
 def test_main_probe_does_not_resolve_again_after_metadata_returns(tmp_path, monkeypatch):
-    from ouroboros import llm_routing, model_slots, response_limits, server_runtime
+    from ouroboros import llm_route_options, llm_routing, model_slots, response_limits, server_runtime
     model = 'openai-compatible::fixture'
     settings = {'OPENAI_COMPATIBLE_BASE_URL': 'http://127.0.0.1:18080/v1'}
     monkeypatch.setattr(config, 'DATA_DIR', tmp_path)
@@ -329,6 +330,7 @@ def test_main_probe_does_not_resolve_again_after_metadata_returns(tmp_path, monk
     def metadata(*args, **kwargs):
         settings['OPENAI_COMPATIBLE_BASE_URL'] = 'http://127.0.0.1:28080/v1'
         monkeypatch.setattr(llm_routing, 'runtime_setting', forbidden)
+        monkeypatch.setattr(llm_route_options, 'runtime_setting', forbidden)
         return 80000
     monkeypatch.setattr(ce, '_openai_compatible_metadata_window', metadata)
     route, evidence = context_fit.resolve_context_fit_route({'model': model}, allow_fetch=True)
@@ -337,11 +339,14 @@ def test_main_probe_does_not_resolve_again_after_metadata_returns(tmp_path, monk
 
 
 @pytest.mark.parametrize('model,settings,fields', [
-    # A compatible dispatch also reads its key's consent for a private server that names no program.
+    # A compatible dispatch also reads its key's consent for a private server that names no program, and how long an
+    # Ollama there keeps the model loaded.
     ('openai-compatible::fixture', {'OPENAI_BASE_URL': 'http://127.0.0.1:18080/v1', 'OPENAI_API_KEY': 'fixture'},
-        {'OPENAI_COMPATIBLE_BASE_URL', 'OPENAI_BASE_URL', 'OPENAI_API_KEY', 'OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED'}),
+        {'OPENAI_COMPATIBLE_BASE_URL', 'OPENAI_BASE_URL', 'OPENAI_API_KEY', 'OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED',
+         'OPENAI_COMPATIBLE_OLLAMA_KEEP_ALIVE'}),
     ('openai-compatible::fixture', {'OPENAI_COMPATIBLE_BASE_URL': 'http://127.0.0.1:18080/v1', 'OPENAI_COMPATIBLE_API_KEY': 'fixture'},
-        {'OPENAI_COMPATIBLE_BASE_URL', 'OPENAI_COMPATIBLE_API_KEY', 'OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED'}),
+        {'OPENAI_COMPATIBLE_BASE_URL', 'OPENAI_COMPATIBLE_API_KEY', 'OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED',
+         'OPENAI_COMPATIBLE_OLLAMA_KEEP_ALIVE'}),
     # Direct OpenAI dispatch reads its key and its connection's API (``OPENAI_API_SURFACE``: Chat or Responses body).
     ('openai::fixture', {'OPENAI_BASE_URL': 'http://127.0.0.1:18080/v1',
         'OPENAI_API_KEY': 'fixture'}, {'OPENAI_API_KEY', 'OPENAI_API_SURFACE'}),
@@ -400,9 +405,8 @@ def test_transport_scopes_and_client_caches_ignore_metadata_changes(monkeypatch,
     monkeypatch.setattr(config, 'runtime_settings', lambda: settings)
     target = llm_routing.resolve_target('openai::fixture', settings)
     client = LLMClient()
-    monkeypatch.setattr(client, '_new_remote_client', lambda target: object())
     monkeypatch.setattr(llm_routing, '_remote_http_client', lambda *a, **kw: (None, {}))
-    monkeypatch.setattr(net_transport, 'openai_client_class', lambda *a, **kw: lambda **kwargs: object())
+    monkeypatch.setattr(net_transport, 'new_openai_client', lambda *a, **kw: object())
     monkeypatch.setattr(net_transport, 'extra_ca_bundle', lambda: '')
 
     def identities(target):
@@ -467,11 +471,15 @@ def test_native_reviewer_inspection_and_episode_facts_exclude_capability_carrier
     from types import SimpleNamespace
     from ouroboros import reviewer_window
     from ouroboros.review_native_episode import NativeToolRoundReviewExecutor
+    from ouroboros.density_identity import target_scope
 
     target = llm_routing.resolve_target('openai::fixture', {'OPENAI_API_KEY': 'fixture-key'})
+    tokenizer = target_scope(target)
+    assert tokenizer
+    carrier = {**target['capability_route'], 'dispatch_base_url': _CARRIER_ENDPOINT}
     window = reviewer_window.ReviewerWindow(
         window_tokens=80000, status='confirmed', model='openai::fixture',
-        capability_route=target['capability_route'])
+        capability_route=carrier, density_scope=tokenizer)
     monkeypatch.setattr(reviewer_window, 'resolve_reviewer_window', lambda *a, **kw: window)
     executor = object.__new__(NativeToolRoundReviewExecutor)
     executor.assignment = SimpleNamespace(
@@ -488,9 +496,10 @@ def test_native_reviewer_inspection_and_episode_facts_exclude_capability_carrier
         'model': 'openai::fixture', 'asserted_window_tokens': None,
         'model_route': {}, 'window_record': None,
     }
-    assert 'capability_route' not in json.dumps(facts)
-    # The sizing result still carries its snapshot for reply allowance lookup.
-    assert window.sizing_window().capability_route == target['capability_route']
+    serialized = json.dumps(facts)
+    assert all(value not in serialized for value in ('capability_route', _CARRIER_ENDPOINT, tokenizer))
+    sized = window.sizing_window()
+    assert (sized.capability_route, sized.density_scope) == (carrier, tokenizer)
 
 
 def _split_openrouter(tmp_path, monkeypatch, *, builtin):

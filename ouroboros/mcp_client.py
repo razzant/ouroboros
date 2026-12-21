@@ -123,7 +123,7 @@ class MCPServerConfig:
     secret_values: tuple[str, ...] = field(default=(), repr=False)
     configuration_warnings: tuple[str, ...] = ()
     headers: Dict[str, str] = field(default_factory=dict, repr=False)
-    # Owner pin: call schemas from task start in every request; otherwise loaded on demand (the map lists it).
+    # Owner pin: ask for call schemas from task start (Low/Max; grants and model limits apply), else on demand via the map.
     schemas_at_start: bool = False
     # stdio only: a task loop's calls share one session (mcp_task_session); listings stay per call.
     task_session: bool = False
@@ -134,6 +134,7 @@ class MCPServerConfig:
     skill_revision: str = ""
     skill_settings: str = ""  # digest of the granted settings its start receives (never their values)
     skill_error: str = ""
+    skill_installation: str = ""
 
     def has_auth(self) -> bool:
         return bool(self.auth_token.strip())
@@ -399,7 +400,8 @@ def setting_flag(value: Any) -> bool:
     return value if isinstance(value, bool) else str(value or "").strip().lower() in {"1", "true", "yes", "on"}
 
 
-def _coerce_str_list(value: Any) -> List[str]:
+def allowed_tool_names(value: Any) -> List[str]:
+    """Read the tool names shared by the runtime and Settings' list editor."""
     if value in (None, "", [], ()):
         return []
     if isinstance(value, str):
@@ -480,7 +482,7 @@ def normalize_server_config(
 
     name = str(raw.get("name") or raw.get("label") or server_slug).strip() or server_slug
     enabled = flag("enabled")
-    allowed_tools = _coerce_str_list(raw.get("allowed_tools"))
+    allowed_tools = allowed_tool_names(raw.get("allowed_tools"))
 
     return MCPServerConfig(
         id=server_slug,
@@ -549,11 +551,8 @@ def parse_servers(
                            "configured_count": len(entries), "tool_count": 0, "last_error": message, "code": "MCP_ID_AMBIGUOUS"})
     return out
 
-# Async transport.
-
-
 @contextmanager
-def _redacted_sdk_logs(cfg: MCPServerConfig, logger_name: str):
+def _redacted_sdk_logs(cfg: MCPServerConfig, logger_name: str, *, pinned: bool = False):
     """Project this connection's SDK log records through ``_redact_error_text``.
 
     Invalid server JSON makes the transport logger record a validation traceback,
@@ -568,6 +567,8 @@ def _redacted_sdk_logs(cfg: MCPServerConfig, logger_name: str):
 
     def project_log(record: logging.LogRecord) -> bool:
         if _SDK_DIAGNOSTIC_CONFIG.get() is cfg:
+            if pinned:
+                return False  # a background read does not publish raw wire diagnostics
             message = record.getMessage()
             if record.exc_info:
                 message += "\n" + logging.Formatter().formatException(record.exc_info)
@@ -587,10 +588,10 @@ def _redacted_sdk_logs(cfg: MCPServerConfig, logger_name: str):
 
 
 @asynccontextmanager
-async def _stdio_with_diagnostics(params: Any, cfg: MCPServerConfig, launch: Any = None):
+async def _stdio_with_diagnostics(params: Any, cfg: MCPServerConfig, launch: Any = None, *, pinned: bool = False):
     # SDK stderr otherwise goes straight to the host console, outside masking.
-    with _redacted_sdk_logs(cfg, "mcp.client.stdio"):
-        with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as stderr:
+    with _redacted_sdk_logs(cfg, "mcp.client.stdio", **({"pinned": True} if pinned else {})):
+        with (open(os.devnull, "w") if pinned else tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace")) as stderr:
             if launch is not None:  # a managed domain's server: its container side is the executor's record first
                 try:
                     launch.require_cli()  # the only positive proof that nothing can start: nothing adopted either
@@ -605,7 +606,7 @@ async def _stdio_with_diagnostics(params: Any, cfg: MCPServerConfig, launch: Any
                 # Any failure after adoption may follow the CLI's spawn (the SDK can raise attaching its pipes), so
                 # the container side is settled, never abandoned: an unconfirmed end keeps the executor's record.
                 settled = launch is None or await asyncio.to_thread(launch.settle)
-                diagnostic = _stderr_diagnostic(stderr, cfg, MCP_STDIO_STDERR_TAIL_BYTES)
+                diagnostic = "" if pinned else _stderr_diagnostic(stderr, cfg, MCP_STDIO_STDERR_TAIL_BYTES)
                 if diagnostic:
                     log.warning("MCP stdio stderr (%s): %s", cfg.id, diagnostic)
                     heard_from_server(_stderr_diagnostic(stderr, cfg, MCP_STDIO_STDERR_NOTE_BYTES))
@@ -618,7 +619,7 @@ async def _stdio_with_diagnostics(params: Any, cfg: MCPServerConfig, launch: Any
 
 
 @asynccontextmanager
-async def _http_with_guards(cfg: MCPServerConfig):
+async def _http_with_guards(cfg: MCPServerConfig, *, pinned: bool = False):
     """One HTTP/SSE connection: the SDK transport behind the origin guard, with redacted SDK logs.
 
     Configured headers are the client's defaults and go as written, except names the
@@ -632,7 +633,8 @@ async def _http_with_guards(cfg: MCPServerConfig):
     """
     from ouroboros.mcp_oauth import StoredBearer, applies
 
-    guard, bearer = _CredentialOriginGuard(cfg), (StoredBearer(cfg) if applies(cfg) else None)
+    guard = _CredentialOriginGuard(cfg, pinned=True) if pinned else _CredentialOriginGuard(cfg)
+    bearer = StoredBearer(cfg) if not pinned and applies(cfg) else None
 
     def bearer_client(headers: Any = None, timeout: Any = None, auth: Any = None) -> Any:
         client = guard.client(headers=headers, timeout=timeout, auth=auth)
@@ -641,7 +643,7 @@ async def _http_with_guards(cfg: MCPServerConfig):
 
     client_factory = bearer_client if bearer is not None else guard.client
     sse = cfg.transport == "sse"
-    with _redacted_sdk_logs(cfg, "mcp.client.sse" if sse else "mcp.client.streamable_http"):
+    with _redacted_sdk_logs(cfg, "mcp.client.sse" if sse else "mcp.client.streamable_http", **({"pinned": True} if pinned else {})):
         opened = mcp_catalog.http_transport(sse_client if sse else streamablehttp_client)(  # notes its own 404 stand-ins
             cfg.url, headers=cfg.wire_headers(), httpx_client_factory=client_factory, auth=bearer)
         try:
@@ -658,19 +660,17 @@ async def _http_with_guards(cfg: MCPServerConfig):
             raise
 
 
-def _transport_factory(cfg: MCPServerConfig, host_env: Optional[Dict[str, str]] = None):
+def _transport_factory(cfg: MCPServerConfig, host_env: Optional[Dict[str, str]] = None, *, pinned: bool = False):
     if cfg.transport in ("streamable_http", "sse"):
-        return _http_with_guards(cfg)
-    if cfg.transport == "stdio":
-        # Leaving env/cwd unset uses the SDK's small cross-platform default
-        # environment and its context-managed process shutdown sequence.
-        # The SDK merges a plain dict onto its defaults. Windows env names are
-        # case-insensitive: canonical names prevent a second Path/PATH entry.
-        from ouroboros.execution_domain import attached_launch
-        from ouroboros.node_runtime import forward_playwright_node
-        from ouroboros.process_scope import installation_scope_entries
-        from ouroboros.skill_mcp import work_start  # a skill-bound server: its skill's environment and work copy
+        return _http_with_guards(cfg, pinned=True) if pinned else _http_with_guards(cfg)
+    if cfg.transport != "stdio":
+        raise RuntimeError(f"Unsupported transport: {cfg.transport!r}")
+    from ouroboros.execution_domain import attached_launch
+    from ouroboros.node_runtime import forward_playwright_node
+    from ouroboros.process_scope import installation_scope_entries
+    from ouroboros.skill_mcp import leased_stdio, work_start
 
+    def transport():  # Unset env/cwd keep SDK defaults; canonical Windows keys prevent a second Path/PATH entry.
         try:  # a managed domain runs the server in its pinned executor, never here
             argv, cwd, start_env = work_start(cfg, {**cfg.env, **(host_env or {})})
             launch = attached_launch(argv, cwd, start_env)
@@ -690,18 +690,18 @@ def _transport_factory(cfg: MCPServerConfig, host_env: Optional[Dict[str, str]] 
         params = (StdioServerParameters(command=launch.argv[0], args=launch.argv[1:],
                                         env={**installation_scope_entries(), **launch.env}) if launch is not None
                   else StdioServerParameters(command=argv[0], args=argv[1:], **selected))
-        return _stdio_with_diagnostics(params, cfg, launch)  # every server's stderr: masked, bounded, kept for a failure
-    raise RuntimeError(f"Unsupported transport: {cfg.transport!r}")
+        return _stdio_with_diagnostics(params, cfg, launch, **({"pinned": True} if pinned else {}))  # only foreground calls retain masked stderr
+    return leased_stdio(cfg, transport) if cfg.skill else transport()
 
 
 @asynccontextmanager
-async def _session(cfg: MCPServerConfig):
+async def _session(cfg: MCPServerConfig, *, pinned: bool = False):
     """One fresh client session over ``cfg``'s transport; leaving it joins both contexts."""
     if not _MCP_SDK_AVAILABLE:  # raised before any transport exists: a proven no-send
         missing = RuntimeError("MCP client SDK not installed. Add `mcp>=1.30,<2.0` to the runtime.")
         missing.mcp_unsent_joined = True
         raise missing
-    async with _transport_factory(cfg) as streams:  # every transport yields (read, write, ...)
+    async with (_transport_factory(cfg, pinned=True) if pinned else _transport_factory(cfg)) as streams:
         async with ClientSession(streams[0], streams[1]) as session:
             yield session
 
@@ -756,9 +756,11 @@ async def _list_tools_async(cfg: MCPServerConfig, *, timeout_sec: int) -> List[D
 
 
 async def _call_tool_async(
-    cfg: MCPServerConfig, tool_name: str, arguments: Dict[str, Any], *, timeout_sec: int
+    cfg: MCPServerConfig, tool_name: str, arguments: Dict[str, Any], *, timeout_sec: int, keep_raw: bool = False,
+    before_call: Optional[Callable[[Any], Awaitable[Callable[..., Awaitable[Any]]]]] = None,
+    before_transport: Callable[[], None] | None = None,
 ) -> ToolResult:
-    """Open a fresh session and preserve the SDK-owned error bit."""
+    """One session; an optional host read proof supplies the checked sender for that session."""
     from ouroboros.owner_pause import submit_async_operation, submit_async_preparation, OwnerPauseRefused, _TOOL_OPERATION
     from ouroboros.llm_attempt import PhysicalDispatchInterrupted
     from ouroboros.model_wait import ModelWaitInterrupted
@@ -770,23 +772,25 @@ async def _call_tool_async(
 
     async def _do() -> ToolResult:
         nonlocal unsent_joined, returned, used
+        if before_transport is not None:
+            before_transport()
         refusal = None
-        async with _session(cfg) as session:
+        async with (_session(cfg, pinned=True) if before_call is not None else _session(cfg)) as session:
             used = session  # whether its call was answered outlives a timeout in the SDK's own checks
             try:
                 await session.initialize()
+                send = await before_call(session) if before_call is not None else session.call_tool
             except BaseException as exc:
-                # Includes timeout cancellation before tools/call. Keep the
-                # original exception, but join both contexts before proof.
+                # Retain even a pre-call timeout; join both contexts before proving no send.
                 refusal = exc
             else:
                 try:
-                    pending = submit_async_operation(None, session.call_tool, tool_name, arguments)
+                    pending = submit_async_operation(None, send, tool_name, arguments)
                 except (OwnerPauseRefused, ModelWaitInterrupted, PhysicalDispatchInterrupted, UsageAccountingError, StoreError) as exc:
                     refusal = exc
                 else:
                     result = await pending  # any error here may follow a send
-                    returned = with_returned(_tool_result_from_call_result(result), result)
+                    returned = with_returned(_tool_result_from_call_result(result), result, keep_raw=keep_raw)
         if refusal is not None:
             # Failed/unfinished cleanup never reaches this positive phase fact.
             unsent_joined = True
@@ -834,9 +838,6 @@ def _tool_result_from_call_result(result: Any) -> ToolResult:
         text=_stringify_call_result(result),
         meta={"mcp_is_error": is_error},
     )
-
-
-# Sync wrapper.
 
 
 def _run_async(coro_factory: Callable[[], Awaitable[Any]], *, join_timeout: Optional[int] = None,
@@ -1010,7 +1011,7 @@ class MCPManager:
                 self._tool_timeout_sec = 60
             self._configuration_errors = []
             from ouroboros.skill_mcp import bind_config  # a skill-bound row launches only what its skill derives now
-            new_configs = [bind_config(cfg) for cfg in parse_servers(
+            new_configs = [bind_config(cfg, previous=self.server_config(cfg.id)) for cfg in parse_servers(
                 settings.get("MCP_SERVERS"), settings=settings, errors=self._configuration_errors)]
             self._servers = {cfg.id: self._runtime_for(cfg) for cfg in new_configs}
             from ouroboros.mcp_task_session import retire_changed  # a changed or disabled server ends its sessions
@@ -1097,7 +1098,7 @@ class MCPManager:
                     {"id": rt.config.id, "detail": mcp_catalog.catalog_notice(rt)}
                     for rt in self._servers.values() if rt.config.enabled and (
                         not rt.catalog or not rt.catalog.get("complete") or rt.catalog["latest_attempt"].get("partial")
-                        or rt.last_error or rt.publication_error)]
+                        or rt.config.skill_error or rt.last_error or rt.publication_error)]
 
     # -- introspection ------------------------------------------------------
 
@@ -1129,7 +1130,7 @@ class MCPManager:
             return [{"id": rt.config.id, "last_error": ""} for rt in self._servers.values()
                     if rt.config.enabled and rt.catalog and rt.catalog["complete"] and not rt.catalog["items"]
                     and rt.catalog["latest_attempt"].get("ok") is True
-                    and not rt.catalog["latest_attempt"].get("partial")]
+                    and not rt.catalog["latest_attempt"].get("partial") and not rt.config.skill_error]
 
     def server_records(self) -> Dict[str, Any]:
         """Whether MCP is on, every configured server's ``(config, adopted envelope)`` and the Settings rows that do
@@ -1144,7 +1145,8 @@ class MCPManager:
         with self._lock:
             return {rt.config.id: {"name": rt.config.name, "schemas_at_start": rt.config.schemas_at_start,
                                    "transport": rt.config.transport, "task_session": rt.config.task_session,
-                                   "instructions": _redact_error_text((rt.catalog or {}).get("instructions", ""), rt.config)}
+                                   "instructions": "" if rt.config.skill_error else _redact_error_text(
+                                       (rt.catalog or {}).get("instructions", ""), rt.config)}
                     for rt in self._servers.values() if self._enabled and rt.config.enabled}
 
     def list_tools_for_registry(self) -> List[Dict[str, Any]]:
@@ -1155,7 +1157,7 @@ class MCPManager:
             results: List[Dict[str, Any]] = []
             for runtime in self._servers.values():
                 cfg = runtime.config
-                if not cfg.enabled:
+                if not cfg.enabled or cfg.skill_error:
                     continue
                 allowed = set() if mode_has_unrestricted_agency(get_runtime_mode()) else set(cfg.allowed_tools)
                 for tool in runtime.tools:
@@ -1347,11 +1349,7 @@ class MCPManager:
         from ouroboros.skill_mcp import bind_config
         cfg = bind_config(cfg)
         if cfg.skill_error:
-            return {
-                "ok": False,
-                "code": "MCP_SKILL_UNAVAILABLE",
-                "error": cfg.skill_error,
-            }
+            return {"ok": False, "code": "MCP_SKILL_UNAVAILABLE", "error": cfg.skill_error}
         timeout = self._tool_timeout_sec
         try:
             with mcp_oauth.drafting():  # the draft never replaces a saved server's sign-in
@@ -1424,7 +1422,7 @@ class MCPManager:
 
         with self._lock:
             runtime = self._servers.get(cfg.id) if self._enabled else None
-            if runtime is None or session_identity(runtime.config) != session_identity(cfg):
+            if runtime is None or runtime.config.skill_error or session_identity(runtime.config) != session_identity(cfg):
                 return False
             if register is not None:
                 register()
@@ -1474,8 +1472,11 @@ class MCPManager:
                 raise TypeError("MCP transport returned a non-ToolResult outcome")
         # Two classes before Python 3.11. A runner the join outlived keeps its own outcome.
         except (asyncio.TimeoutError, TimeoutError) as exc:
-            # A task session's own close may still be ending (mcp_task_session): the call stays unsent.
-            not_sent, closing = unsent(exc), getattr(exc, "mcp_unsent_closing", False) is True
+            # A task session can prove no send before it can prove transport exit. An answer
+            # contradicts either no-send fact; do not certify zero effect in either case.
+            answered = getattr(exc, "mcp_server_answered", False) is True
+            closing = getattr(exc, "mcp_unsent_closing", False) is True and not answered
+            not_sent = unsent(exc) and not closing and not answered
             text = (
                 f"⚠️ MCP_TOOL_TIMEOUT: server {cfg.id!r} did not respond in {timeout}s. "
                 + ("The tool call was not submitted; its session and transport have closed."
@@ -1487,7 +1488,8 @@ class MCPManager:
             ) + server_stderr_note(exc)
             mcp_catalog.note_failed_call(cfg, exc, method=tool.raw_name)  # no answer, sent or not
             return ToolResult(status="timeout", code="MCP_TIMEOUT", text=text,
-                              meta={"mcp_call_not_sent": not_sent or closing})
+                              meta={"mcp_call_not_sent": not_sent or closing,
+                                    "operation_outcome": "completed_no_effect" if not_sent else "unknown"})
         except mcp_oauth.MCPAuthRequired as exc:  # the server ran nothing: no grant, refused refresh or token
             mcp_catalog.note_failed_call(cfg, exc, method=tool.raw_name)
             return ToolResult(status="unavailable", code="MCP_AUTH_REQUIRED", text=f"⚠️ {exc}",
@@ -1537,6 +1539,13 @@ def get_manager() -> MCPManager:
         if _manager is None:
             _manager = MCPManager()
         return _manager
+
+
+def adopted_server_records() -> Optional[Dict[str, Any]]:
+    """Read the current manager's records without creating or reconfiguring it."""
+    with _manager_lock:
+        manager = _manager
+    return manager.server_records() if manager is not None else None
 
 
 def reset_manager_for_tests() -> None:

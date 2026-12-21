@@ -9,10 +9,14 @@ belong to ``openrouter_cost`` and the accounting writer, never normalization.
 
 from __future__ import annotations
 
+import hmac
 import logging
 import re
+import secrets
+from dataclasses import dataclass
+from decimal import Decimal, DecimalException
 from math import isfinite
-from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, Mapping, Optional, Tuple
 
 from ouroboros.provider_models import normalize_model_identity
 from ouroboros.config import runtime_setting
@@ -67,6 +71,19 @@ def _openrouter_rate_per_million(value: Any, *, strict: bool = False) -> Optiona
 
 _OPENROUTER_TOKEN_RATES = ("prompt", "input_cache_read", "input_cache_write", "completion", "input_cache_write_1h")
 _OPENROUTER_MODEL_RATE_CAP = 1000
+# Token-billed meters and discount metadata covered by text-token estimation.
+_OPENROUTER_TEXT_METERS = frozenset({
+    "prompt", "completion", "input_cache_read", "input_cache_write",
+    "input_cache_write_1h", "internal_reasoning", "discount",
+})
+# Opt-in add-on and non-text media meters: zero on proven text-only calls, guarded at send time
+# (``transport_custody.carries_add_on_charge`` / ``carries_nontext_input`` / ``carries_nontext_output``) and on Vision display.
+OPENROUTER_MEDIA_METERS = frozenset({
+    "image", "image_token", "audio", "input_audio_cache",
+    "image_output", "audio_output", "video",
+})
+_OPENROUTER_CONDITIONAL_METERS = OPENROUTER_MEDIA_METERS | frozenset({"web_search"})
+_OPENROUTER_KNOWN_METERS = _OPENROUTER_TEXT_METERS | _OPENROUTER_CONDITIONAL_METERS
 
 
 def _openrouter_base_rates(pricing: dict, *, strict: bool = False) -> Tuple[Optional[float], ...]:
@@ -142,7 +159,13 @@ def openrouter_price_row(model: Dict[str, Any]) -> Optional[Tuple[Optional[float
         model_id = str(model.get("id") or "").strip()
         log.warning("Skipping %s: prices seem wrong (prompt=%s, completion=%s)", model_id, prompt_price, completion_price)
         return None
-    return _openrouter_override_schedule(pricing.get("overrides"), rates, model_rate_cap=_OPENROUTER_MODEL_RATE_CAP)
+    condition, conditional = classify_openrouter_tariff(pricing, allow_unreadable_cache_rates=True)
+    if condition:
+        return None
+    source = {"conditional_charges": list(conditional)} if conditional else None
+    return _openrouter_override_schedule(
+        pricing.get("overrides"), rates, source=source, model_rate_cap=_OPENROUTER_MODEL_RATE_CAP,
+    )
 
 
 def _number(value: Any) -> bool:
@@ -150,6 +173,91 @@ def _number(value: Any) -> bool:
         return isfinite(float(value))
     except (TypeError, ValueError, OverflowError):
         return False
+
+
+_OPENROUTER_OPTIONAL_CACHE_METERS = frozenset({"input_cache_read", "input_cache_write", "input_cache_write_1h"})
+
+
+def classify_openrouter_tariff(
+    pricing: Any, *, allow_unreadable_cache_rates: bool = False,
+) -> Tuple[str, Tuple[str, ...]]:
+    """Single classifier for OpenRouter model and endpoint pricing dicts.
+
+    Returns ``(condition, conditional_charges)``:
+    - ``condition == ""``: text token rates price proven text-only calls; ``conditional_charges``
+      lists positive opt-in/media meters present on the base row or any override band.
+    - ``condition == "unpriced"``: readable rates may still compare ceilings, never estimate or display
+      (missing base text rates, negative/non-finite meters, unconditional ``request > 0``, distinct
+      ``internal_reasoning`` rate, unknown positive meters, or $0/$0 text with any paid extra).
+    - ``condition == "unknown"``: unreadable schedule (non-dict, bool meter, base UTC condition, or
+      unreadable UTC bound).
+    """
+    overrides = pricing.get("overrides") if isinstance(pricing, dict) else None
+    overrides = [] if overrides is None else overrides
+    if not isinstance(pricing, dict) or not isinstance(overrides, list) or not all(
+            isinstance(tier, dict) for tier in overrides):
+        return "unknown", ()
+    stated = [pricing, *overrides]
+    if _openrouter_has_utc_condition(pricing) or any(
+            isinstance(value, bool)
+            for part in stated for key, value in part.items()
+            if not (allow_unreadable_cache_rates and key in _OPENROUTER_OPTIONAL_CACHE_METERS)):
+        return "unknown", ()
+    conditional: set[str] = set()
+    # Evaluate provider-order per-key overrides cumulatively (matching _openrouter_override_schedule):
+    # each override inherits prior band values for omitted keys, plus base for bands without a numeric threshold.
+    def _check_band(part: dict, *, is_base: bool) -> str:
+        given = {key: value for key, value in part.items() if key not in ("overrides", "min_prompt_tokens")
+                 and value is not None}
+        if not all(_number(value) for key, value in given.items() if str(key).startswith("utc_")):
+            return "unknown"  # An unreadable window is an unreadable schedule.
+        non_utc = {key: value for key, value in given.items() if not str(key).startswith("utc_")}
+        figures: Dict[str, float] = {}
+        skipped_cache = False
+        for key, value in non_utc.items():
+            if not isinstance(value, bool) and _number(value) and float(value) >= 0:
+                figures[key] = float(value)
+            elif allow_unreadable_cache_rates and key in _OPENROUTER_OPTIONAL_CACHE_METERS:
+                skipped_cache = True
+                continue  # optional cache tier stays None in _openrouter_rate_per_million
+            else:
+                return "unpriced"  # an unreadable, negative or non-finite charge is no free one
+        if is_base and ("prompt" not in figures or "completion" not in figures):
+            for key in _OPENROUTER_CONDITIONAL_METERS:
+                if figures.get(key, 0) > 0:
+                    conditional.add(key)
+            return "unpriced"
+        for key in _OPENROUTER_CONDITIONAL_METERS:
+            if figures.get(key, 0) > 0:
+                conditional.add(key)
+        if any(value != 0 for key, value in figures.items() if key not in _OPENROUTER_KNOWN_METERS):
+            return "unpriced"
+        if figures.get("internal_reasoning", 0) not in (0, figures.get("completion")):
+            return "unpriced"
+        if not (figures.get("prompt") or figures.get("completion")) and (
+                skipped_cache or any(
+                    value > 0 for key, value in figures.items() if key not in ("prompt", "completion", "discount"))):
+            return "unpriced"
+        return ""
+
+    base_cond = _check_band(pricing, is_base=True)
+    if base_cond:
+        return base_cond, tuple(sorted(conditional))
+    # Validate each standalone override against base AND each cumulative prompt-length threshold band.
+    thresholds = sorted({m for tier in overrides if (m := _openrouter_minimum(tier)) is not None})
+    bands: list[dict] = [{**pricing, **tier} for tier in overrides]
+    for minimum in thresholds:
+        assembled = dict(pricing)
+        for tier in overrides:
+            t_min = _openrouter_minimum(tier)
+            if t_min is None or minimum + 1 > t_min:
+                assembled.update(tier)
+        bands.append(assembled)
+    for band in bands:
+        cond = _check_band(band, is_base=False)
+        if cond:
+            return cond, tuple(sorted(conditional))
+    return "", tuple(sorted(conditional))
 
 
 def openrouter_catalog_price(model: Any, cache_ttl: str = "") -> Optional[Dict[str, Any]]:
@@ -171,17 +279,12 @@ def openrouter_catalog_price(model: Any, cache_ttl: str = "") -> Optional[Dict[s
     or charges less than four decimals per 1M print (it would read as free).
     """
     pricing = model.get("pricing") if isinstance(model, dict) else None
-    if not isinstance(pricing, dict):
+    if not isinstance(pricing, dict) or classify_openrouter_tariff(pricing, allow_unreadable_cache_rates=True)[0]:
         return None
     overrides = pricing.get("overrides")
     overrides = [] if overrides is None else overrides
     try:
-        # A per-request fee is part of every call's price, which per-token figures would not say.
-        if pricing.get("request") is not None and float(pricing["request"]) != 0:
-            return None
-        if not isinstance(overrides, list) or not all(
-                isinstance(tier, dict) and _openrouter_minimum(tier) is not None and float(tier.get("request") or 0) == 0
-                and not _openrouter_has_utc_condition(tier) for tier in overrides):
+        if not all(_openrouter_minimum(tier) is not None and not _openrouter_has_utc_condition(tier) for tier in overrides):
             return None
         stated = (pricing.get("prompt"), pricing.get("completion"), *(
             tier[key] for tier in overrides for key in ("prompt", "completion") if key in tier))
@@ -190,9 +293,6 @@ def openrouter_catalog_price(model: Any, cache_ttl: str = "") -> Optional[Dict[s
         for tier in overrides:
             for key in ("input_cache_read", "input_cache_write"):
                 _openrouter_rate_per_million(tier.get(key), strict=True)
-        reasoning = pricing.get("internal_reasoning")
-        if reasoning is not None and float(reasoning) not in (0, float(pricing.get("completion"))):
-            return None  # reasoning tokens billed at their own rate: the output figure is not the output price
         figures = [_openrouter_rate_per_million(value) for value in stated]
         row = openrouter_price_row(model)
     except (TypeError, ValueError, ArithmeticError):
@@ -201,12 +301,6 @@ def openrouter_catalog_price(model: Any, cache_ttl: str = "") -> Optional[Dict[s
     if row is None or any(figure is None or figure > _OPENROUTER_MODEL_RATE_CAP
                           or (figure > 0 and round(figure, 4) == 0) for figure in figures):
         return None
-    if not (row[0] or row[3] or any(tier[0] or tier[3] for _, tier in tiers)):
-        # The picker would say "free". A cache, image or other meter may charge only in a length tier.
-        for band in (pricing, *overrides):
-            if any(_number(value) and float(value) > 0 for key, value in band.items()
-                   if key not in ("prompt", "completion", "overrides", "min_prompt_tokens") and not isinstance(value, bool)):
-                return None
     price = {"input": round(row[0], 4), "output": round(row[3], 4), **({"tiers": [
         {"min_prompt_tokens": minimum, "input": round(tier[0], 4), "output": round(tier[3], 4)}
         for minimum, tier in tiers]} if tiers else {})}
@@ -219,21 +313,35 @@ def openrouter_catalog_price(model: Any, cache_ttl: str = "") -> Optional[Dict[s
     return price
 
 
+class OpenRouterPriceRows(dict):
+    """Model-level OpenRouter price map carrying unpriced models that still state conditional media meters."""
+
+    def __init__(self, *args: Any, unpriced_media_models: frozenset[str] = frozenset(), **kwargs: Any):
+        super().__init__(*args, **kwargs)
+        self.unpriced_media_models = unpriced_media_models
+
+
 def openrouter_pricing_rows(models: Any) -> Dict[str, Tuple[Optional[float], ...]]:
     """OpenRouter ``/models`` records as model_id -> per-1M prices (``openrouter_price_row``), under the id and its
     normalized form: one parser for a fetched answer and for the catalogue the install recorded
     (``recorded_openrouter_pricing``)."""
     pricing_dict = {}
+    unpriced_media: set[str] = set()
     for model in models:
+        model_id = str(model.get("id") or "").strip() if isinstance(model, dict) else ""
         row = openrouter_price_row(model)
         if row is None:
+            if model_id and isinstance(model.get("pricing"), dict):
+                _, charges = classify_openrouter_tariff(model["pricing"], allow_unreadable_cache_rates=True)
+                if OPENROUTER_MEDIA_METERS.intersection(charges):
+                    unpriced_media.add(model_id)
+                    unpriced_media.add(normalize_model_identity(model_id))
             continue
-        model_id = str(model.get("id") or "").strip()
         pricing_dict[model_id] = row
         normalized_model_id = normalize_model_identity(model_id)
         if normalized_model_id != model_id:
             pricing_dict[normalized_model_id] = row
-    return pricing_dict
+    return OpenRouterPriceRows(pricing_dict, unpriced_media_models=frozenset(unpriced_media))
 
 
 def recorded_openrouter_pricing() -> Tuple[Dict[str, Tuple[Optional[float], ...]], str]:
@@ -283,43 +391,8 @@ def fetch_openrouter_pricing(*, timeout_sec: float = 5.0) -> Dict[str, Tuple[Opt
 
 
 def _charge_condition(pricing: Any) -> str:
-    """Read the part of an endpoint tariff that its published token rates cannot account for.
-
-    ``unknown`` denotes an unreadable schedule, including a condition on the base row or an unreadable window bound.
-    ``unpriced`` denotes an unreadable figure, a missing base text rate, or a charge that the
-    token estimator cannot account for. An override may leave individual rates unknown:
-    the schedule handles its numeric UTC bounds without deciding which window applies.
-    An unpriced row still retains its readable rates for comparison, never estimation.
-    """
-    overrides = pricing.get("overrides") if isinstance(pricing, dict) else None
-    overrides = [] if overrides is None else overrides
-    if not isinstance(pricing, dict) or not isinstance(overrides, list) or not all(
-            isinstance(tier, dict) for tier in overrides):
-        return "unknown"
-    stated = [pricing, *overrides]
-    if _openrouter_has_utc_condition(pricing) or any(
-            isinstance(value, bool) for part in stated for value in part.values()):
-        return "unknown"
-    for index, part in enumerate((pricing, *({**pricing, **tier} for tier in overrides))):
-        given = {key: value for key, value in part.items() if key not in ("overrides", "min_prompt_tokens")
-                 and value is not None}
-        if not all(_number(value) for key, value in given.items() if str(key).startswith("utc_")):
-            return "unknown"  # An unreadable window is an unreadable schedule.
-        if not all(_number(value) for key, value in given.items() if not str(key).startswith("utc_")):
-            return "unpriced"  # an unreadable or non-finite charge is no free one
-        figures = {key: float(value) for key, value in given.items() if not str(key).startswith("utc_")}
-        if index == 0 and ("prompt" not in figures or "completion" not in figures):
-            return "unpriced"
-        token_fields = {"prompt", "completion", "input_cache_read", "input_cache_write", "input_cache_write_1h",
-                        "internal_reasoning", "discount"}  # discount is metadata on the published rates
-        if any(value != 0 for key, value in figures.items() if key not in token_fields):
-            return "unpriced"
-        if figures.get("internal_reasoning", 0) not in (0, figures.get("completion")):
-            return "unpriced"
-        if not (figures.get("prompt") or figures.get("completion")) and any(
-                value > 0 for key, value in figures.items() if key not in ("prompt", "completion")):
-            return "unpriced"
-    return ""
+    """Read the part of an endpoint tariff that its published token rates cannot account for."""
+    return classify_openrouter_tariff(pricing)[0]
 
 
 def _endpoint_pricing_schedule(pricing: Any, source: dict):
@@ -414,6 +487,8 @@ def fetch_openrouter_endpoint_pricing(model: str, *, timeout_sec: float = 5.0) -
         if payload.get("id") != model or not isinstance(endpoints, list):
             return {}
         bound, seen = {}, set()
+        duplicate_rows: list[dict[str, Any]] = []
+        duplicate_tags: set[str] = set()
         incomplete = False
         for endpoint in endpoints:
             tag = endpoint.get("tag") if isinstance(endpoint, dict) else None
@@ -421,112 +496,212 @@ def fetch_openrouter_endpoint_pricing(model: str, *, timeout_sec: float = 5.0) -
                 incomplete = True
             elif tag in seen:
                 incomplete = True
-                bound.pop(tag, None)  # No unique endpoint behind this tag, regardless of row order.
+                duplicate_tags.add(tag)
+                prev = bound.pop(tag, None)  # No unique endpoint behind this tag, regardless of row order.
+                if prev is not None:
+                    duplicate_rows.append(prev)
+                duplicate_rows.append(endpoint)
             else:
                 seen.add(tag)
                 bound[tag] = endpoint
+        # Observations ``route_inspection`` shows beside each tariff. The read's own date is the catalogue
+        # snapshot's (``pricing.read_openrouter_endpoint_catalog`` ``observed_at``), never a per-row stamp.
+        _EXTRA_META_KEYS = (
+            "provider_name",
+            "quantization",
+            "supports_implicit_caching",
+            "uptime_last_5m",
+            "uptime_last_30m",
+            "uptime_last_1d",
+            "latency_last_30m",
+            "throughput_last_30m",
+            "is_zdr",
+            "supported_parameters",  # what a ``require_parameters`` send can be served by (``admitted_endpoints``)
+        )
+
+        def _endpoint_source(ep_tag: str, ep: dict[str, Any], *, mode: Optional[str],
+                             price: Optional[dict[str, Any]], condition: str,
+                             conditional_charges: Tuple[str, ...] = ()) -> dict[str, Any]:
+            native = ep.get("service_tier")
+            return {
+                "provider": "openrouter", "model": model, "endpoint_tag": ep_tag, "url": url,
+                "status": ep.get("status"),
+                **({"service_tier": native} if "service_tier" in ep and (
+                    native is None or isinstance(native, str)) else {}),
+                **({"processing": mode} if mode else {}), **({"price": price} if price else {}),
+                **({"unpriced": True} if condition else {}),
+                **({"conditional_charges": list(conditional_charges)} if not condition and conditional_charges else {}),
+                # The endpoint's declared token limits, kept beside its tariff (``pricing.declared_token_limits``).
+                **{key: ep[key] for key in ("context_length", "max_prompt_tokens", "max_completion_tokens")
+                   if ep.get(key) is not None},
+                **{key: ep[key] for key in _EXTRA_META_KEYS if ep.get(key) is not None},
+            }
+
         rows = {}
         for tag, endpoint in bound.items():
             mode, pricing = openrouter_endpoint_mode(endpoint), endpoint.get("pricing")
-            condition = _charge_condition(pricing)
+            condition, conditional_charges = classify_openrouter_tariff(pricing)
             price = None if condition else openrouter_catalog_price({"id": tag, "pricing": pricing})
-            native = endpoint.get("service_tier")
-            source = {"provider": "openrouter", "model": model, "endpoint_tag": tag, "url": url,
-                      "status": endpoint.get("status"),
-                      **({"service_tier": native} if "service_tier" in endpoint and (
-                          native is None or isinstance(native, str)) else {}),
-                      **({"processing": mode} if mode else {}), **({"price": price} if price else {}),
-                      **({"unpriced": True} if condition else {}),
-                      # The endpoint's declared token limits, kept beside its tariff (``pricing.declared_token_limits``).
-                      **{key: endpoint[key] for key in ("context_length", "max_prompt_tokens", "max_completion_tokens")
-                         if endpoint.get(key) is not None}}
+            source = _endpoint_source(
+                tag, endpoint, mode=mode, price=price, condition=condition, conditional_charges=conditional_charges,
+            )
             # An unreadable schedule shows no rates at all; an unpriced one still shows what it is dearer than.
             rows[tag] = _endpoint_pricing_schedule(None if condition == "unknown" else pricing, source)
-        return PartialEndpointCatalog(rows) if incomplete and rows else rows
+        dup_summary = tuple(
+            {
+                "tag": str(ep.get("tag") or ""),
+                "provider_name": ep.get("provider_name"),
+                "quantization": ep.get("quantization"),
+                "status": ep.get("status"),
+                "pricing": ep.get("pricing") if isinstance(ep.get("pricing"), dict) else {},
+                "context_length": ep.get("context_length"),
+                "max_completion_tokens": ep.get("max_completion_tokens"),
+            }
+            for ep in duplicate_rows
+        )
+        if incomplete and (rows or dup_summary):
+            return PartialEndpointCatalog(rows, dup_summary)
+        return rows
     except (requests.RequestException, TypeError, ValueError, AttributeError) as error:
         log.warning("Failed to fetch OpenRouter endpoint pricing for %s: %s", model, error)
         return {}
 
 
-def fetch_cloudru_pricing(*, timeout_sec: float = 5.0) -> Dict[str, Tuple[Optional[float], ...]]:
-    """Fetch cloud.ru Foundation Models pricing as ``cloudru/<id>`` -> per-1M USD.
+_CLOUDRU_CACHE_SALT = secrets.token_bytes(32)
 
-    cloud.ru's ``GET /v1/models`` returns per-model ``metadata`` with token costs
-    (``prompt_tokens_cost``, ``generated_tokens_cost``, ``cache_read_tokens_cost``,
-    ``cache_write_tokens_cost``) in RUB per 1M tokens — i.e. the real resale price
-    the owner pays. We convert to USD via ``OUROBOROS_RUB_USD_RATE`` so the catalog
-    is the SSOT for ALL cloud.ru models (no hardcoded per-model table). Models with
-    ``is_billable=false`` is an exact free row; missing billability or an absent
-    explicit ``OUROBOROS_RUB_USD_RATE`` stays unknown. Returns {} when the catalog
-    cannot be queried. Tuples are ``(input, cached_read, cache_write, output)``."""
-    import logging
-    log = logging.getLogger("ouroboros.llm")
 
+@dataclass(frozen=True)
+class CloudruCatalog:
+    """Secret-free attempt binding. The process-local key tag is not a credential or a ledger field."""
+
+    connection: Tuple[str, str, str, str]
+    credential_tag: str
+    rate: Optional[Decimal]
+
+    @property
+    def cache_key(self) -> tuple:
+        return ("cloudru", self.connection, self.credential_tag, self.rate)
+
+
+def _decimal(value: Any) -> Optional[Decimal]:
+    try:
+        number = Decimal(str(value))
+        return number if number.is_finite() else None
+    except DecimalException:
+        return None
+
+
+def cloudru_catalog(model: str = "", *, target: Optional[Mapping[str, Any]] = None,
+                    settings: Optional[Mapping[str, Any]] = None) -> Optional[CloudruCatalog]:
+    """Select the exact public target; an unqualified usage name never selects another provider."""
+    from ouroboros.llm_attempt import ConnectionUnavailable
+    from ouroboros.llm_routing import provider_reported_cost_only, resolve_target, target_connection_identity
+
+    if target is None:
+        try:
+            route = model if "::" in model else f"cloudru::{model.removeprefix('cloudru/')}"
+            target = resolve_target(route, None if settings is None else dict(settings))
+        except ConnectionUnavailable:
+            return None
+    key = str(target.get("api_key") or "")
+    if target.get("provider") != "cloudru" or not key.strip() or provider_reported_cost_only(target):
+        return None
+    read = runtime_setting if settings is None else settings.get
+    rate = _decimal(read("OUROBOROS_RUB_USD_RATE", ""))
+    return CloudruCatalog(target_connection_identity(target), hmac.digest(_CLOUDRU_CACHE_SALT, key.encode(), "sha256").hex(),
+                          rate if rate is not None and rate > 0 else None)
+
+
+def saved_cloudru_catalog(model: str, settings: Mapping[str, Any], *,
+                          target: Optional[Mapping[str, Any]] = None) -> Optional[CloudruCatalog]:
+    """Match Settings' route view to a runtime quote key, without fetching a tariff.
+
+    Test supplies its already resolved draft target. Use the live resolver's
+    revision for price lookup only, after matching route, endpoint, credential and FX.
+    """
+    shown = cloudru_catalog(model, target=target, settings=settings)
+    if shown is None or (live := cloudru_catalog(model)) is None:
+        return None
+    if (shown.connection[:3], shown.credential_tag, shown.rate) == (live.connection[:3], live.credential_tag, live.rate):
+        return live
+    return None
+
+
+def cloudru_attempt_catalog(target: Mapping[str, Any]) -> Optional[CloudruCatalog]:
+    """Select a catalog binding for the candidate; a Test needs a matching saved binding."""
+    if (draft := target.get("_cloudru_test_price_settings")) is not None:
+        return saved_cloudru_catalog(target["capability_route"]["model"], draft, target=target)
+    return cloudru_catalog(target=target)
+
+
+def _cloudru_row(meta: Mapping[str, Any], rate: Optional[Decimal]) -> Optional[tuple]:
+    if meta.get("is_billable") is False:
+        return (0.0,) * 4
+    if rate is None or meta.get("is_billable") is not True:
+        return None
+    row = []
+    for name in ("prompt", "cache_read", "cache_write", "generated"):
+        raw = meta.get(f"{name}_tokens_cost")
+        rub = _decimal(raw)
+        if raw is None or rub == -1:  # missing / provider's explicit N/A cache meter
+            row.append(None)
+            continue
+        try:
+            usd = float(rub / rate) if rub is not None and rub >= 0 else float("nan")
+        except (DecimalException, OverflowError):
+            return None
+        if not isfinite(usd) or (usd == 0 and rub != 0):
+            return None
+        row.append(usd)
+    return tuple(row) if None not in (row[0], row[3]) and any(row) else None
+
+
+def fetch_cloudru_pricing(*, timeout_sec: float = 5.0, catalog: Optional[CloudruCatalog] = None) -> PriceRows:
+    """Read the public target's /models: USD per million (input, cache read/write, output).
+
+    An explicit bound read may ask for free rows without FX. The legacy default call without a rate makes no GET.
+    The currency setting is RUB per USD; literal nonbillability alone proves a free model.
+    """
+    from ouroboros.llm_attempt import ConnectionUnavailable
     from ouroboros.llm_routing import resolve_target
 
+    name = catalog.connection[1] if catalog else ""
     try:
-        target = resolve_target("cloudru::")  # the built-in connection's key and endpoint, as dispatch reads them
-    except Exception:
-        return {}  # a switched-off built-in connection prices nothing
-    api_key, base_url = str(target.get("api_key") or "").strip(), str(target.get("base_url") or "")
-    if not api_key:
+        target = resolve_target(f"cloudru@{name}::" if name else "cloudru::")
+    except ConnectionUnavailable:
         return {}
+    current = cloudru_catalog(target=target)
+    if current is None:
+        return {}
+    if catalog is None:
+        if current.rate is None:
+            return {}
+        catalog = current
+    elif (current.connection, current.credential_tag) != (catalog.connection, catalog.credential_tag):
+        return {}  # no longer the captured public recipient/revision; FX stays as captured
     try:
         import requests
-    except ImportError:
-        return {}
 
-    try:
-        rate = float(runtime_setting("OUROBOROS_RUB_USD_RATE", ""))
-    except (TypeError, ValueError):
-        return {}
-    if rate <= 0:
-        return {}
-
-    try:
-        resp = requests.get(
-            f"{base_url.rstrip('/')}/models",
-            headers={"Authorization": f"Bearer {api_key}"},
-            timeout=max(0.1, min(5.0, float(timeout_sec))),
-            **requests_verify_kwargs(),
-        )
+        resp = requests.get(f"{catalog.connection[2].rstrip('/')}/models",
+                            headers={"Authorization": f"Bearer {target['api_key']}"}, allow_redirects=False,
+                            timeout=max(0.1, min(5.0, float(timeout_sec))), **requests_verify_kwargs())
         resp.raise_for_status()
-        models = resp.json().get("data", []) or []
-
-        def _rub_per_1m_to_usd(value: Any) -> Optional[float]:
-            try:
-                num = float(value)
-            except (TypeError, ValueError):
-                return None
-            if num < 0:  # cloud.ru uses -1 for "n/a" (e.g. embedding output)
-                return None
-            return round(num / rate, 6)
-
-        pricing_dict: Dict[str, Tuple[Optional[float], ...]] = {}
-        for model in models:
-            model_id = str(model.get("id") or "").strip()
-            meta = model.get("metadata") if isinstance(model.get("metadata"), dict) else {}
-            if not model_id or not meta or meta.get("is_billable") is None:
-                continue
-            if meta.get("is_billable") is False:
-                pricing_dict[normalize_model_identity(f"cloudru::{model_id}")] = (0.0, 0.0, 0.0, 0.0)
-                continue
-            prompt_price = _rub_per_1m_to_usd(meta.get("prompt_tokens_cost"))
-            output_price = _rub_per_1m_to_usd(meta.get("generated_tokens_cost"))
-            if prompt_price is None or output_price is None:
-                continue
-            cached_price = _rub_per_1m_to_usd(meta.get("cache_read_tokens_cost"))
-            cache_write_price = _rub_per_1m_to_usd(meta.get("cache_write_tokens_cost"))
-            row = (
-                prompt_price,
-                cached_price,
-                cache_write_price,
-                output_price,
-            )
-            pricing_dict[normalize_model_identity(f"cloudru::{model_id}")] = row
-
-        log.info(f"Fetched pricing for {len(pricing_dict)} models from cloud.ru")
-        return pricing_dict
-    except (requests.RequestException, ValueError, KeyError) as e:
-        log.warning(f"Failed to fetch cloud.ru pricing: {e}")
+        if resp.status_code != 200:
+            return {}  # a catalogue at a different recipient cannot qualify this connection
+        body = resp.json()
+    except (ImportError, OSError, ValueError, TypeError) as error:
+        log.warning("Cloud.ru pricing catalog unavailable (%s)", type(error).__name__)
         return {}
+    models = body.get("data") if isinstance(body, dict) else None
+    rows, seen = {}, set()
+    for model in models if isinstance(models, list) else ():
+        if not isinstance(model, dict) or not isinstance(model.get("id"), str) or not model["id"].strip():
+            continue
+        name = f"cloudru/{model['id'].strip()}"
+        meta = model.get("metadata")
+        if name in seen:  # duplicate rows cannot certify absence of spend
+            rows.pop(name, None)
+        elif isinstance(meta, dict) and (row := _cloudru_row(meta, catalog.rate)) is not None:
+            rows[name] = row
+        seen.add(name)
+    return rows

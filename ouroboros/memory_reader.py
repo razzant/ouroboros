@@ -336,11 +336,11 @@ def _period_projection(span: Any, address: Mapping[str, Any], budget: List[int],
 
 
 def _dated(store: ChronicleStore, record: Mapping[str, Any], budget: List[int]) -> Dict[str, Any]:
-    """A page's, part's, account's or retold record's period keyed as its story entry is: ``source_period`` and
+    """A page's, part's, account's, telling's or retold record's period keyed as its story entry is: ``source_period`` and
     ``period_basis`` from ``memory_inventory.record_period``, ``period`` as the view prints it; ``{}`` for any other
     kind. No legacy unit is computed: a retold record uses its block's recorded period (``block``), a transfer its
     source's stated period (``stated``); a part reads its members and an account its sources, one ``get`` each."""
-    if record.get("kind") not in ("page", "part", "account", "legacy", "gap"):
+    if record.get("kind") not in ("page", "part", "account", "telling", "legacy", "gap"):
         return {}
     from ouroboros.memory_inventory import record_period
     from ouroboros.memory_view import _legacy_period, _period
@@ -376,9 +376,12 @@ def _record_entry(record: Mapping[str, Any], budget: Optional[List[int]] = None,
              **_preview(_words(record, own=True))}
     if store is not None:
         entry.update(_dated(store, record, budget))
-    for key in ("covers", "task_id", "accepted", "shown", "replaces", "visibility", "scope", "quote", "target_ref", "anchor"):
+    for key in ("covers", "over", "cite", "task_id", "accepted", "shown", "replaces", "visibility", "scope", "quote",
+                "target_ref", "anchor"):  # ``over`` and ``cite``: what a telling stands over and what it cites
         if key in record:
             entry[key] = _project(record[key], address, [key], budget)
+    if record.get("held_by"):  # the telling that stands in this record's place now
+        entry["held_by"] = record["held_by"]
     metadata = record.get("metadata") if isinstance(record.get("metadata"), Mapping) else {}
     for key, name in TRANSFER_FACTS if metadata.get("transfer") else ():
         if metadata.get(name) is not None:
@@ -470,7 +473,8 @@ def _story_entry(entry: Mapping[str, Any]) -> Dict[str, Any]:
 
     out: Dict[str, Any] = {key: entry.get(key) for key in (
         "kind", "id", "room_id", "period", "source_period", "period_basis", "period_bases", "status", "signer", "told_by",
-        "block", "rows", "chars", "messages", "written", "selection", "selection_sequence", "sequence") if key in entry}
+        "block", "rows", "chars", "messages", "written", "selection", "selection_sequence", "sequence",
+        "scope", "holds") if key in entry}  # a telling's: where it stands and how much it stands in place of
     record, budget = _record_address(entry["id"]), [ENTRY_BUDGET]
     if "author" in entry:
         out["author"] = _project(entry["author"], record, ["author"], budget)
@@ -518,11 +522,12 @@ def _story(root: pathlib.Path, params: Dict[str, Any]) -> Dict[str, Any]:
     if store is None or store.activation() is None:
         return {"state": "absent" if store is None else "not_activated", **_empty()}
     from ouroboros.chronicle_store import capture
+    from ouroboros.memory_inventory import tail_read_plan
     from ouroboros.memory_view import capture_story, room_labeler
     from ouroboros.store import StoreError
 
     try:
-        with capture(root, tail="terminal"):  # the one state of the chronicle the view's story reads
+        with capture(root, tail="terminal", view_plan=tail_read_plan()):
             story, status, refusals = capture_story(store, root, room_labeler(root))
     except StoreError as exc:  # dialogue history still importing or unimportable: coverage unknown, never imported here
         raise MemoryReadError("unavailable", f"{type(exc).__name__}: {exc}") from None
@@ -703,7 +708,8 @@ def _later_corrections(store: ChronicleStore, record_id: str, revision: Optional
 
 
 def _source_entry(store: ChronicleStore, account: Mapping[str, Any], index: int, state: Mapping[str, Any]) -> Dict[str, Any]:
-    """One frozen source of an account beside its state now; its growing lists are counts with continuations."""
+    """One frozen source of an account (or record a telling holds) beside its state now; its growing lists are
+    counts with continuations."""
     nested = state.get("nested_changes") or ()
     return {"index": index, "address": _record_address(state.get("id")),
             **{key: state.get(key) for key in ("id", "kind", "room_id", "revision", "sha256", "status", "missing",
@@ -763,14 +769,22 @@ def _relations(root: pathlib.Path, params: Dict[str, Any]) -> Dict[str, Any]:
                 for offset, ident in enumerate(ids[start:start + limit])]
         # A part records its members' ids, never the revision of each it folded: none is invented here.
         return {"count": len(ids), "member_versions": "not_recorded", **_window_page(rows, start, len(ids), limit)}
-    if record["kind"] != "account":
-        raise MemoryReadError("invalid_parameter", "sources are an account's")
-    refs = list(record.get("sources") or ())
+    if record["kind"] not in ("account", "telling"):
+        raise MemoryReadError("invalid_parameter", "sources are an account's, or the records a telling holds")
+    telling = record["kind"] == "telling"  # the records it holds are frozen as an account's sources are
+    refs = list((record.get("over") or {}).get("tellings") or ()) if telling else list(record.get("sources") or ())
+
+    def states(page: List[Any]) -> List[Dict[str, Any]]:
+        """Only these frozen references interpreted: the record's other sources cost nothing here."""
+        if telling:
+            return store.interpret([{**record, "over": {**record["over"], "tellings": page}}])[0]["over"]["tellings"]
+        return store.interpret([{**record, "sources": page}])[0]["sources"]
+
     if relation == "source_changes":  # one source's nested changes: its source graph is walked, the page returned
         source = params.get("source")
         if type(source) is not int or not 0 <= source < len(refs):
-            raise MemoryReadError("invalid_parameter", f"source is an index into the account's {len(refs)} sources")
-        changes = store.interpret([{**record, "sources": [refs[source]]}])[0]["sources"][0].get("nested_changes") or []
+            raise MemoryReadError("invalid_parameter", f"source is an index into the {record['kind']}'s {len(refs)} sources")
+        changes = states([refs[source]])[0].get("nested_changes") or []
         fingerprint = _fingerprint(changes)  # members' later corrections land mid-list: a cursor continues this list
         start = _bound_start(params, fingerprint, "position_mismatch",
                              "the source's nested changes changed since that page: read them again from the start")
@@ -778,9 +792,7 @@ def _relations(root: pathlib.Path, params: Dict[str, Any]) -> Dict[str, Any]:
                  "event": _record_entry(change["event"])} for offset, change in enumerate(changes[start:start + limit])]
         return {"count": len(changes), "fingerprint": fingerprint, "member_versions": "not_recorded",
                 **_window_page(rows, start, len(changes), limit, fingerprint)}
-    # Only this page's frozen references are interpreted: the account's other sources cost nothing here.
-    states = store.interpret([{**record, "sources": refs[start:start + limit]}])[0]["sources"]
-    rows = [_source_entry(store, record, start + offset, state) for offset, state in enumerate(states)]
+    rows = [_source_entry(store, record, start + offset, state) for offset, state in enumerate(states(refs[start:start + limit]))]
     return {"count": len(refs), **_window_page(rows, start, len(refs), limit)}
 
 

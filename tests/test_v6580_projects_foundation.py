@@ -88,6 +88,58 @@ def test_workspace_admission_does_not_disguise_invalid_git_as_plain(tmp_path, ki
         validate_workspace_root(ws, system_repo_dir=tmp_path / "sys", drive_root=tmp_path / "data")
 
 
+@pytest.mark.parametrize("insensitive", [True, False], ids=["case-insensitive", "case-sensitive"])
+@pytest.mark.parametrize("evidence", ["kept-spelling", "file-id"])
+def test_a_git_root_in_another_spelling_is_admitted_only_where_its_volume_keeps_it_as_that_root(tmp_path, monkeypatch,
+                                                                                               insensitive, evidence):
+    """The volume, not Git's spelling or the host running this test, decides if the root has another name."""
+    from ouroboros import workspace_admission
+    from ouroboros.workspace_admission import WorkspaceRootError, validate_workspace_root
+
+    held, variant = tmp_path.resolve() / "Shared", tmp_path.resolve() / "sHARED"
+    for folder in (held, variant, held / "inside"):
+        folder.mkdir(exist_ok=True)
+    # Windows may canonicalize case during resolve, before the simulated volume answers either read.
+    resolve = pathlib.Path.resolve
+    monkeypatch.setattr(pathlib.Path, "resolve", lambda path, *a, **k: path if str(path) == str(variant)
+                        else resolve(path, *a, **k))
+    same_id = insensitive and evidence == "file-id"
+    identities = {str(held): (2, 9), str(variant): (2, 9 if same_id else 10), str(held / "inside"): (2, 11)}
+    monkeypatch.setattr(workspace_admission, "directory_file_id", lambda path: identities.get(str(path)))
+    monkeypatch.setattr(workspace_admission, "kept_path", lambda path: held
+                        if insensitive and evidence == "kept-spelling" and str(path) == str(variant) else path)
+    monkeypatch.setattr("ouroboros.workspace_admission.subprocess.run",
+                        lambda args, **kw: subprocess.CompletedProcess(args, 0, f"false\n{held}\n".encode(), b""))
+    admit = {"system_repo_dir": tmp_path / "sys", "drive_root": tmp_path / "data"}
+    if insensitive:
+        assert validate_workspace_root(str(variant), **admit) == variant, "Git's root, in the spelling it was given"
+    else:
+        with pytest.raises(WorkspaceRootError, match="git worktree root"):
+            validate_workspace_root(str(variant), **admit)
+    with pytest.raises(WorkspaceRootError, match="git worktree root"):
+        validate_workspace_root(str(held / "inside"), **admit)
+    assert validate_workspace_root(str(held), **admit) == held
+
+
+def test_a_real_git_root_named_in_its_other_case_is_admitted_where_this_volume_reads_both_as_it(tmp_path):
+    """#5153 on the volume these tests run on, asked, never assumed: a repository made as ``Shared`` and admitted as
+    ``sHARED``. Where both open one directory it is Git's root, even without a kept spelling; a subfolder refuses."""
+    import os
+
+    from ouroboros.workspace_admission import WorkspaceRootError, validate_workspace_root
+
+    made = git_repository(tmp_path / "Shared", unborn=True)
+    swapped = made.parent / "sHARED"
+    if not (swapped.exists() and os.path.samefile(made, swapped)):
+        pytest.skip("a case-sensitive volume: sHARED is another folder, nothing to admit as Git's root")
+    (made / "inside").mkdir()
+    admit = {"system_repo_dir": tmp_path / "sys", "drive_root": tmp_path / "data"}
+    admitted = validate_workspace_root(str(swapped), **admit)
+    assert admitted is not None and os.path.samefile(admitted, made)
+    with pytest.raises(WorkspaceRootError, match="git worktree root"):
+        validate_workspace_root(str(swapped / "inside"), **admit)
+
+
 def test_resolve_room_workspace_loud_fails_when_registry_is_unreadable(tmp_path, monkeypatch):
     """An UNREADABLE registry is not the same fact as "no working_dir".
 

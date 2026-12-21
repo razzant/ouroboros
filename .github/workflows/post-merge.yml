@@ -14,7 +14,11 @@
 # A lint finding or a red size test is red without a retry. A red test runs once more (passing
 # then = flaky: reported, never handed over); a red again is bisected over the first-parent merges
 # to the merge that broke it and handed to that pull request's author (one comment) and to
-# Ouroboros (a `post-merge-red` issue for that leg's system). The same leg retires settled rows:
+# Ouroboros (a `post-merge-red` issue for that leg's system). A worker crash of the parallel pass
+# (a timeout's kill among them) stays red though the test's retry passes: it is handed to
+# Ouroboros, unbisected since it did not repeat. The serial pass has no workers: a test still
+# running when its session ended (on Windows a timeout ends it) is unfinished, and flaky when its
+# retry passes. The same leg retires settled rows:
 # passes, eligible removals and exact expected failures that ran (not passes). The check never
 # blocks merges, reverts, or runs on a schedule. It uses only this workflow's own GITHUB_TOKEN
 # with the permissions below; see scripts/post_merge_check.py --help and ARCHITECTURE §8.
@@ -217,7 +221,7 @@ jobs:
         run: >-
           python scripts/post_merge_check.py classify --evidence-dir "$RUNNER_TEMP/$EVIDENCE_NAME"
           ${{ matrix.gates }} --base "$BASE" --selected-outcome "${{ steps.selected.outcome }}"
-      - name: Find the merge that broke each FAILED test
+      - name: Find the merge that broke each repeated failure
         id: attribute
         if: ${{ !cancelled() && steps.classify.outcome == 'success' }}
         timeout-minutes: 20

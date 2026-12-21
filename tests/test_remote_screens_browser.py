@@ -15,6 +15,7 @@ Frames (1240 x 689 and 390 x 844, light and dark) go to ``OUROBOROS_UI_EVIDENCE_
 from __future__ import annotations
 
 import json
+import re
 import time
 from urllib.parse import urlparse
 
@@ -137,9 +138,17 @@ def screens(subscription_ui, host, tmp_path, monkeypatch):  # noqa: F811
         page.route("**/api/chat/history*", history_route)
         page.route("**/api/engine-connections**", forward)
         # The serving socket proves the same profile first (gateway/ws.py), as every room's page hears it.
-        page.route_web_socket("**/ws", lambda ws: (ws.send(PROFILE_FRAME), ws.send(json.dumps({"type": "heartbeat"}))))
+        sockets = []
+
+        def connected(ws):
+            sockets.append(ws)
+            ws.send(PROFILE_FRAME)
+            ws.send(json.dumps({"type": "heartbeat"}))
+
+        page.route_web_socket("**/ws", connected)
         page.set_viewport_size(MAC)
-        yield {**ui, "host": host, "producer": producer, "records": folder, "answers": answers, "engine_ref": engine_ref}
+        yield {**ui, "host": host, "producer": producer, "records": folder, "answers": answers,
+               "engine_ref": engine_ref, "sockets": sockets}
         assert not [text for text in answers if TOKEN in text], "no answer ever carries the engine's token"
 
 
@@ -242,6 +251,111 @@ def _show_card(screens, *, expand=True):
     return page, card
 
 
+def test_live_card_separates_the_silent_window_from_the_confirmed_task_bound(screens):
+    """A four-hour window is not a four-hour promise, and a known end is not a confirmed stop."""
+    from playwright.sync_api import expect
+
+    _card_with_two_sessions(screens)
+    now = time.time()
+    bound = int(now) + 30 * 60
+    window = {"period_sec": 4 * 3600, "bound_at": bound, "posted": now - 600}
+    _write(screens, _record(**window, confirmed=None, state="unconfirmed", deadline_state=""))
+    screens["page"].clock.install()
+    page, card = _show_card(screens)
+    facts = card.locator(f'.remote-session-facts[data-remote-session="{INVOCATION}"]')
+    runs_on = facts.locator(".chat-live-fact").filter(has=page.get_by_text("Runs on", exact=True))
+    stop = facts.locator('[data-remote-policy="stop"]')
+    finish = facts.locator('[data-remote-policy="finish_until"]')
+    selected = facts.locator('[data-remote-policy][aria-checked="true"]')
+    # A slightly earlier confirmation makes a UI that substitutes the task bound for ends_at fail this journey.
+    local = bound - 90
+    hhmm = page.evaluate("epoch => new Date(epoch * 1000).toTimeString().slice(0, 5)", local + 10)
+    expect(runs_on).to_contain_text(re.compile(r"not confirmed|unconfirmed", re.IGNORECASE), timeout=20_000)
+    expect(runs_on).not_to_contain_text(hhmm)
+    expect(selected).to_have_count(0)
+
+    # A fresh poll of the real listing brings the recorded engine confirmation to the same open card.
+    confirmed = {"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(local)), "local": local,
+                 "revision": 4, "read": now, "margin": 5.0, "grace": 5.0}
+    _write(screens, _record(**window, confirmed=confirmed, deadline_origin="own"))
+    page.clock.fast_forward(31_000)
+    expect(stop).to_have_attribute("aria-checked", "true", timeout=20_000)
+    expect(stop).to_contain_text(re.compile(r"\b4\s*(?:h\b|hours?\b)", re.IGNORECASE))
+    expect(finish).to_be_disabled()
+    expect(runs_on).to_contain_text(hhmm)
+    _frames(page, "28-card-silent-window-task-bound", facts, center=True)
+
+    # Only seed the ledger state the display would receive; this never presses Emergency Stop or contacts a host.
+    _write(screens, _record(**window, confirmed=confirmed, deadline_origin="own", owed_stop=True))
+    screens["sockets"][-1].send(json.dumps({"type": "heartbeat"}))  # only the remote Stop is unconfirmed
+    page.clock.fast_forward(31_000)
+    line = card.locator(f'.remote-session-line[data-remote-session="{INVOCATION}"]')
+    expect(line).to_contain_text("Stop asked, not confirmed", timeout=20_000)
+    expect(line).to_contain_text(hhmm)
+    expect(facts.locator("[data-remote-policy]:enabled")).to_have_count(0)
+    expect(line).not_to_contain_text("confirmed its processes are gone")
+    assert not screens["host"].ssh_calls(), "reading the deadline and stop status must not attach to the engine"
+    _frames(page, "29-card-bounded-stop-unconfirmed", line, center=True)
+
+
+def test_a_missed_listing_makes_the_deadline_historical_until_a_fresh_read(screens):
+    from playwright.sync_api import expect
+
+    _card_with_two_sessions(screens)
+    _write(screens, _record())
+    screens['page'].clock.install()
+    page, card = _show_card(screens)
+    facts = card.locator(f'.remote-session-facts[data-remote-session="{INVOCATION}"]')
+    expect(facts).to_contain_text('stops no later than', timeout=20_000)
+    # The page misses a poll. Its host may have renewed while it was out of touch.
+    pattern = '**/api/engine-connections**'
+
+    def unavailable(route):
+        route.fulfill(status=503, content_type='application/json', body='{}')
+
+    page.route(pattern, unavailable)
+    with page.expect_response(lambda r: '/api/engine-connections' in r.url and r.status == 503):
+        page.clock.fast_forward(31_000)
+    expect(facts).to_contain_text('Last confirmed deadline', timeout=20_000)
+    expect(facts).not_to_contain_text('stops no later than')
+    _frames(page, '31-card-last-confirmed', facts, center=True)
+    page.unroute(pattern, unavailable)
+    # Keep the socket alive between the two polls: a second, independent loss at the watchdog's 45 s
+    # would invalidate the recovery read. This journey isolates a missed HTTP listing.
+    screens['sockets'][-1].send(json.dumps({'type': 'heartbeat'}))
+    with page.expect_response(lambda r: '/api/engine-connections' in r.url and r.status == 200):
+        page.clock.fast_forward(31_000)
+    expect(facts).to_contain_text('stops no later than', timeout=20_000)
+    expect(facts).not_to_contain_text('Last confirmed deadline')
+    assert not screens['host'].ssh_calls()
+
+
+def test_card_can_keep_stop_when_an_earlier_finish_may_still_land(screens):
+    """A rejected Stop doesn't settle an earlier lost Finish. Show both and keep the selected action usable."""
+    from playwright.sync_api import expect
+
+    _card_with_two_sessions(screens)
+    now = int(time.time())
+    until = now + 3000
+    _write(screens, _record(
+        press_id="keep-stop", deadline_origin="own",
+        change={"at": now - 1, "state": "not_applied", "code": "refused", "policy": "stop"},
+        asked={"id": "first", "press_id": "first", "revision": 3, "sent": now - 30, "pressed": now - 32,
+               "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(until - 10)), "local": until,
+               "policy": "finish_until", "finish_until": until},
+    ))
+    page, card = _show_card(screens)
+    facts = card.locator(f'.remote-session-facts[data-remote-session="{INVOCATION}"]')
+    keep = facts.locator('[data-remote-policy="stop"][aria-checked="true"][data-remote-keep]')
+    expect(keep).to_be_enabled(timeout=20_000)
+    result = facts.locator('[data-remote-result]')
+    expect(result).to_contain_text('not applied there')
+    expect(result).to_contain_text('Earlier choice: Finish')
+    expect(result).to_contain_text('To keep Stop')
+    expect(facts.locator('.chat-live-fact').first).to_contain_text('deadline not confirmed')
+    _frames(page, '30-card-keep-stop', facts, center=True)
+
+
 def test_a_card_says_where_each_session_runs_what_was_sent_what_came_home_and_an_outage(screens):
     from playwright.sync_api import expect
 
@@ -256,7 +370,7 @@ def test_a_card_says_where_each_session_runs_what_was_sent_what_came_home_and_an
     expect(facts).to_contain_text("Runs on", timeout=20_000)
     expect(facts).to_contain_text("build-box")
     expect(facts).to_contain_text("stops no later than")
-    expect(facts).to_contain_text("A copy of the project folder (2,318 files, 41 MB)")
+    expect(facts).to_contain_text("2,318 files (41 MB)")
     expect(facts).to_contain_text("Ouroboros on MacBook Pro")
     # Each delegated row names the computer its own recorded run names: the server glyph for build-box, the monitor for
     # This Mac.
@@ -314,8 +428,8 @@ def test_two_helpers_on_build_box_keep_their_own_facts_and_an_owed_stop_stays_un
     page, card = _show_card(screens)
     first = card.locator(f'.remote-session-facts[data-remote-session="{INVOCATION}"]')
     second = card.locator(f'.remote-session-facts[data-remote-session="{INVOCATION_2}"]')
-    expect(first).to_contain_text("A copy of the project folder (2,318 files, 41 MB)", timeout=20_000)
-    expect(second).to_contain_text("A copy of the project folder (12 files, 300 KB)", timeout=20_000)
+    expect(first).to_contain_text("2,318 files (41 MB)", timeout=20_000)
+    expect(second).to_contain_text("12 files (300 KB)", timeout=20_000)
     expect(first).not_to_contain_text("12 files")
     expect(second).not_to_contain_text("2,318 files")
     for run_id in (REMOTE_RUN, REMOTE_RUN_2):

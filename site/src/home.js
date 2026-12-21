@@ -2,9 +2,6 @@ document.documentElement.classList.add("has-js");
 
 const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
 const finePointer = window.matchMedia("(hover: hover) and (pointer: fine)");
-const motionPaused = () => document.body.classList.contains("motion-paused");
-const still = () => reducedMotion.matches || motionPaused();
-const motionReady = () => document.documentElement.classList.contains("motion-ready");
 
 /* The hero's third line cycles through what the agent does. Every phrase also sits unseen in the line (the sizers),
    so CSS alone reserves the tallest one; from 701px up one font size fits the longest phrase on one row. Both spans
@@ -41,7 +38,7 @@ function initHeroPower() {
   host.addEventListener("mouseenter", () => { hovered = true; });
   host.addEventListener("mouseleave", () => { hovered = false; });
   const swap = () => {
-    if (hovered || document.hidden || still() || !motionReady()) return;
+    if (hovered || document.hidden || reducedMotion.matches) return;
     const leaving = host.querySelector("span.power");
     index = (index + 1) % lines.length;
     const next = document.createElement("span");
@@ -68,21 +65,12 @@ function initHeroPower() {
   window.setTimeout(start, 2600);
 }
 
-/* One control pauses the ticker, the cycling line and the floating windows (WCAG 2.2.2). Endless motion runs only
-   while this control is shown: the class motion-ready switches it on, and reduced motion takes both away. */
-function initMotionToggle() {
-  const button = document.querySelector(".motion");
-  if (!button) return;
-  const sync = () => {
-    button.hidden = reducedMotion.matches;
-    document.documentElement.classList.toggle("motion-ready", !reducedMotion.matches);
-  };
+/* The ticker, the cycling line and the floating windows move unless the visitor's system asks for reduced motion:
+   the class motion-ready switches them on. The page has no motion control of its own. */
+function initMotion() {
+  const sync = () => document.documentElement.classList.toggle("motion-ready", !reducedMotion.matches);
   sync();
   reducedMotion.addEventListener("change", sync);
-  button.addEventListener("click", () => {
-    const paused = document.body.classList.toggle("motion-paused");
-    button.textContent = paused ? "Resume motion" : "Pause motion";
-  });
 }
 
 /* The ticker repeats its own items until half of the track is wider than the widest window this screen can show,
@@ -172,7 +160,7 @@ function initHeroStack() {
   const ask = () => { if (!ticking) { ticking = true; requestAnimationFrame(paint); } };
   if (finePointer.matches) {
     hero.addEventListener("pointermove", (event) => {
-      if (still()) return;
+      if (reducedMotion.matches) return;
       const rect = hero.getBoundingClientRect();
       mx = ((event.clientX - rect.left) / rect.width - 0.5) * 2;
       my = ((event.clientY - rect.top) / rect.height - 0.5) * 2;
@@ -181,7 +169,7 @@ function initHeroStack() {
     hero.addEventListener("pointerleave", () => { mx = 0; my = 0; ask(); });
   }
   window.addEventListener("scroll", () => {
-    if (still()) return;
+    if (reducedMotion.matches) return;
     scroll = Math.min(window.scrollY, window.innerHeight);
     ask();
   }, { passive: true });
@@ -193,7 +181,7 @@ function initShotTilt() {
   if (reducedMotion.matches || !finePointer.matches) return;
   document.querySelectorAll(".shot.lean").forEach((shot) => {
     shot.addEventListener("pointermove", (event) => {
-      if (still()) return;
+      if (reducedMotion.matches) return;
       const rect = shot.getBoundingClientRect();
       const x = ((event.clientX - rect.left) / rect.width - 0.5) * 2;
       const y = ((event.clientY - rect.top) / rect.height - 0.5) * 2;
@@ -231,6 +219,40 @@ function initLogos() {
   });
 }
 
+/* The poster links directly to the small MP4 without JS. Set the player's URL only inside a play gesture:
+   visiting #film from the README should neither start the audio nor download the movie. */
+function initFilm() {
+  const video = document.querySelector("[data-film]");
+  const cover = document.querySelector("[data-film-cover]");
+  const status = document.querySelector("[data-film-status]");
+  if (!video || !cover || !status) return;
+  const description = status.textContent;
+  video.addEventListener("playing", () => { status.textContent = description; });
+  /* A failed download puts the poster back: it stays a link, so the next press asks for the film again. */
+  video.addEventListener("error", () => {
+    const focused = document.activeElement === video;
+    video.hidden = true;
+    cover.hidden = false;
+    status.textContent = "The film didn't load. Press the poster to retry, or try the original video.";
+    if (focused) cover.focus();
+  });
+  document.querySelectorAll("[data-film-play], [data-film-cover]").forEach((link) => {
+    link.addEventListener("click", (event) => {
+      if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      event.preventDefault();
+      if (!video.src || video.error) video.src = cover.href;
+      cover.hidden = true;
+      video.hidden = false;
+      if (link !== cover) document.getElementById("film").scrollIntoView({ behavior: "instant" });
+      // Move keyboard focus without adding a focus ring on pointer activation in Safari.
+      if (event.detail === 0) video.focus({ preventScroll: true });
+      video.play().catch((error) => {
+        if (!video.error && error.name !== "AbortError") status.textContent = "The film didn't start. Press play in the player, or try the original video.";
+      });
+    });
+  });
+}
+
 /* The reveal runs first and every step is fenced: one failing step must not leave the page hidden. */
-const steps = [initReveal, splitWords, initHeroPower, initMotionToggle, initTicker, initPlatformLabel, initHeroStack, initShotTilt, initLogos];
+const steps = [initReveal, splitWords, initHeroPower, initMotion, initTicker, initPlatformLabel, initHeroStack, initShotTilt, initLogos, initFilm];
 steps.forEach((step) => { try { step(); } catch (error) { console.error(step.name, error); } });

@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Ouroboros benchmark scores, publication status, public runs, traces, submissions, and methodology for Terminal-Bench 2.1, OSWorld-Verified, CL-Bench, SWE-bench Pro, and GAIA.">
+  <meta name="description" content="Ouroboros benchmark scores, publication status, public runs, traces, submissions, and methodology for FrontierHarness Eval v1.1, Terminal-Bench 2.1, OSWorld-Verified, CL-Bench, SWE-bench Pro, and GAIA.">
   <meta name="robots" content="index, follow, max-image-preview:large">
   <link rel="canonical" href="https://ouroboros-agent.ai/benchmarks/">
   <meta property="og:type" content="website">
@@ -28,7 +28,7 @@
       "isPartOf": {"@type": "WebSite", "name": "Ouroboros", "url": "https://ouroboros-agent.ai/"}
     }
   </script>
-  <link rel="stylesheet" crossorigin href="/assets/ouroboros-CMTHrJbp.css">
+  <link rel="stylesheet" crossorigin href="/assets/ouroboros-B37AWEYp.css">
 </head>
 <body class="text-page">
   <div class="ambient" aria-hidden="true"></div>
@@ -41,6 +41,7 @@
     <div class="table-scroll" tabindex="0" role="region" aria-label="Ouroboros benchmark results"><table>
       <thead><tr><th>Benchmark</th><th>Model</th><th>Ouroboros</th><th>Comparison</th><th>Status and evidence</th></tr></thead>
       <tbody>
+        <tr><td>FrontierHarness Eval v1.1</td><td>Five open models: GLM-5.3, GLM-5.3-Flash, Kimi-K3, Muse Spark Open, DeepSeek-V4.1-Flash</td><td><strong>63.79%, rank 1 of 23 harnesses</strong>, at $0.77 per task (before the online-lookup screen: 64.68%)</td><td>ZCode: 61.94%. Codex CLI: 61.13%. Claude Code: 58.87% at $0.92 per task.</td><td>Self-reported with a <a href="/benchmarks/frontierharness/">comparison of all 23 harnesses</a> and <a href="https://huggingface.co/datasets/razzant/ouroboros-frontierharness-v1.1">full traces</a>.</td></tr>
         <tr><td>Terminal-Bench 2.1</td><td>Claude Opus-5 high</td><td><strong>86.74%</strong> after zeroing one disclosed reward-hack trial (raw: 86.97%)</td><td>Claude Code + Fable 5: 83.8%</td><td>Self-reported with a <a href="https://github.com/harbor-framework/terminal-bench-2-1/pull/175">submission</a> and a <a href="https://hub.harborframework.com/jobs/2b145543-edeb-4a3b-b46f-4800310f1182">public run</a>; community submissions closed.</td></tr>
         <tr><td>Terminal-Bench 2.1</td><td>Claude Opus-4.8 high</td><td><strong>80.22%</strong></td><td>Claude Code: 78.9%</td><td>Self-reported with a <a href="https://hub.harborframework.com/jobs/4b8e244f-8ab0-4d28-8218-7cf346282faa">public run</a>.</td></tr>
         <tr><td>Terminal-Bench 2.1</td><td>GPT-5.5</td><td><strong>84.3%</strong></td><td>Codex CLI: 83.1%</td><td>Self-reported with a <a href="https://hub.harborframework.com/jobs/f02fd019-23e1-495f-af0a-ebd9a65f3079">public run</a>.</td></tr>
@@ -54,7 +55,7 @@
     </table></div>
 
     <h2>How to read the table</h2>
-    <p>Each comparison binds a model to a harness. A model score from one harness does not describe the same system as the score from another harness. The repository keeps adapters and methods under <a href="https://github.com/razzant/ouroboros/tree/ouroboros/devtools/benchmarks">devtools/benchmarks</a>.</p>
+    <p>Each comparison binds a model to a harness. A model score from one harness does not describe the same system as the score from another harness. FrontierHarness Eval v1.1 turns that around: it runs 23 harnesses on the same five open models, and its row counts all 1,240 attempts on them together. The repository keeps adapters and methods under <a href="https://github.com/razzant/ouroboros/tree/ouroboros/devtools/benchmarks">devtools/benchmarks</a>.</p>
   </main>
   <footer class="text-footer"><a href="/">Home</a><a href="/paper/">Paper</a><a href="/about/">About</a><a href="/install/">Install</a><a href="https://habr.com/ru/companies/airi/articles/1065428/">Launch write-up</a></footer>
 </body>

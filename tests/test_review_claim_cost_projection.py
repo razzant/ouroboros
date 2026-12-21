@@ -1,0 +1,583 @@
+"""Claim diagnostic money and recovered seat provenance, through current custody and real consumers."""
+from __future__ import annotations
+
+from contextlib import contextmanager
+from types import SimpleNamespace
+
+import pytest
+
+from ouroboros import delegate_custody as custody, delegate_custody_current as current
+from ouroboros import delegate_engine_claims as claims, review_operation, review_session_custody, store
+from ouroboros import usage_accounting as usage
+from ouroboros.cost_projection import cost_display
+from ouroboros.delegate_invocation import CLAIM, HANDOFF_UNSENT, MODE, RECEIPT
+from ouroboros.gateways import claudexor_start_claims as wire
+from ouroboros.review_price import skill_result_usage, skill_review_progress
+from ouroboros.review_records import ReviewSlot
+from ouroboros.task_results import write_task_result
+from supervisor.state import reconstruct_task_cost
+from tests.test_delegate_engine_claims import ClaimEngine
+
+
+STAMP = "2026-12-13T12:01:01Z"
+
+
+def _billing_trees(root, *trees):
+    # A child START requires a recorded root; the start API does not invent its payer.
+    for tree in trees:
+        write_task_result(root, tree, "running", root_task_id=tree)
+
+
+def _requested(root, token, *, task="buyer", tree="tree", wave="", reserve=False, **extra):
+    assert custody.record_start_requested(
+        root, task_id=task, root_task_id=tree, invocation_id=token, idempotency_key=token,
+        request={"prompt": "Review the candidate", "access": "readonly", "mode": "ask"},
+        route="test", handshake_store_id="store", review_skill="weather" if wave else "", review_wave_id=wave,
+        **{MODE: True}, **({"handoff": HANDOFF_UNSENT} if reserve else {}), **extra)
+
+
+def _close(root, token, status=None, *, task="buyer"):
+    ref = {"invocation_id": token, "task_id": task}
+    if status is None:
+        assert custody.emit(root, custody.START_UNSENT, {**ref, "definite": True})
+        return
+    turn = status == "turn_sealed"
+    claim = {"claim_id": "sc-" + "1" * 32, "store_id": "store", "operation": wire.TURN if turn else wire.RUN,
+             "thread_id": "thread" if turn else None, "request_digest": "sha256:" + "1" * 64}
+    assert custody.emit(root, custody.ENGINE_CLAIM, {**ref, CLAIM: claim})
+    receipt = {**claim, "status": status, "decided_at": STAMP,
+               **({"turn_id": "retained-turn", "sealed_at": STAMP} if turn else {})}
+    assert custody.emit(root, custody.START_FAILED, {**ref, "definite": True, RECEIPT: receipt})
+
+
+@pytest.mark.parametrize("status", ["refused", "turn_sealed"])
+def test_closed_claim_reader_retains_diagnostic_gap_without_an_open_start(tmp_path, monkeypatch, status):
+    from ouroboros import delegate_pending
+
+    _billing_trees(tmp_path, "tree")
+    _requested(tmp_path, "ordinary")
+    _requested(tmp_path, "other-tree", task="other", tree="other")
+    _requested(tmp_path, "empty", task="empty")
+    _close(tmp_path, "ordinary", status)
+    _close(tmp_path, "other-tree", status, task="other")
+    _close(tmp_path, "empty", task="empty")
+    assert not custody.pending_invocations(tmp_path)
+    assert usage.read_usage_records(tmp_path) == []
+    monkeypatch.setattr(delegate_pending, "request_body", lambda *_a, **_k: pytest.fail("cost display hydrated a request"))
+    for _ in range(2):  # true cold read of the same facts after rebuilding the current projection from custody history
+        own = reconstruct_task_cost("buyer", fields=True, drive_root=tmp_path)
+        assert own["cost_custody"]["closed_unpriced_invocation_ids"] == ["ordinary"]
+        assert not own["cost_custody"]["pending_invocation_ids"]
+        assert own["cost_final"] is False and own["accounted_upper_bound_usd"] is None
+        assert own["cost_presentation"]["accounting_open"] is False
+        assert cost_display(own) == "unknown (diagnostic cost of a closed delegated start)"
+        tree = usage.usage_breakdown(tmp_path, root_task_id="tree", include_custody=True)
+        assert tree["cost_custody"]["closed_unpriced_invocation_ids"] == ["ordinary"] and not tree["cost_final"]
+        assert not tree["by_task"]["buyer"]["cost_final"]
+        empty = reconstruct_task_cost("empty", fields=True, drive_root=tmp_path)
+        assert not empty["cost_presentation"]["has_unpriced"]
+        assert "closed_unpriced_invocation_ids" not in empty["cost_custody"]
+        current.rebuild(tmp_path, replace=True)
+
+
+@pytest.mark.parametrize("opening", ["fresh", "upgrade"])
+def test_claim_cost_indexes_cover_existing_rows_and_seek_from_cost_readers(tmp_path, monkeypatch, opening):
+    from ouroboros.gateway.cost_breakdown import _task_cost_breakdown_view
+    from ouroboros.store_import import ensure_current_store
+
+    indexes = {"claim_cost_by_task", "claim_cost_by_tree"}
+
+    def claim_indexes(txn):
+        return {row["name"]: row["partial"] for row in txn.conn.execute("PRAGMA index_list(obligations)")
+                if row["name"] in indexes}
+
+    with monkeypatch.context() as patch:
+        if opening == "upgrade":
+            # The v17 DDL at 2102adad differs only by these two trailing statements.
+            # Keep its writer ceiling through seeding: a current writer would upgrade on first touch.
+            patch.setattr(store, "_SCHEMA", "\n".join(line for line in store._SCHEMA.splitlines()
+                if not line.startswith("CREATE INDEX IF NOT EXISTS claim_cost_by_")))
+            patch.setattr(store, "SCHEMA_VERSION", 17)
+        ensure_current_store(tmp_path, with_children=False)
+
+        _billing_trees(tmp_path, "tree", "other-tree")
+        for token, task, tree, wave, status in (
+            ("refusal", "buyer", "tree", "wave", "refused"),
+            ("seal", "buyer", "tree", "other-wave", "turn_sealed"),
+            ("sibling", "child", "tree", "wave", "turn_sealed"),
+            ("foreign", "other", "other-tree", "wave", "refused"),
+            ("unsent", "buyer", "tree", "wave", None),
+        ):
+            _requested(tmp_path, token, task=task, tree=tree, wave=wave, reserve=status is None)
+            _close(tmp_path, token, status, task=task)
+        with store.open_store(tmp_path, write=True) as txn:
+            txn.conn.execute("INSERT INTO obligations(set_name,id,facts) VALUES ('custody_refused','legacy-bad','{')")
+
+    if opening == "upgrade":
+        with store.open_store(tmp_path, write=False) as txn:
+            assert txn.meta("schema_version") == 17 and not claim_indexes(txn)
+            identity = store.file_identity(store.store_path(tmp_path))
+            before = [tuple(row) for row in txn.conn.execute("SELECT id,facts FROM obligations "
+                "WHERE set_name='custody_refused' ORDER BY id")]
+        old = reconstruct_task_cost("buyer", fields=True, drive_root=tmp_path)
+        assert old["cost_custody"]["status"] == "unavailable" and not old["cost_final"]
+        with store.open_store(tmp_path, write=False) as txn:
+            assert txn.meta("schema_version") == 17 and not claim_indexes(txn)
+        ensure_current_store(tmp_path, with_children=False)  # the ordinary boot upgrade, in place
+        assert store.file_identity(store.store_path(tmp_path)) == identity
+        with store.open_store(tmp_path, write=False) as txn:
+            assert [tuple(row) for row in txn.conn.execute("SELECT id,facts FROM obligations "
+                "WHERE set_name='custody_refused' ORDER BY id")] == before
+
+    with store.open_store(tmp_path, write=True) as txn:
+        assert txn.meta("schema_version") == store.SCHEMA_VERSION >= 18
+        assert claim_indexes(txn) == dict.fromkeys(indexes, 1)
+        txn.conn.execute("ANALYZE obligations")
+        sizes = {row[0]: int(row[1].split()[0]) for row in txn.conn.execute(
+            "SELECT idx,stat FROM sqlite_stat1 WHERE tbl='obligations'") if row[0] in indexes}
+        assert sizes == dict.fromkeys(indexes, 4)  # neither proven unsent nor invalid legacy JSON enters the indexes
+
+    statements = []
+    real_connection = store.connection
+
+    @contextmanager
+    def trace(*args, **kwargs):
+        with real_connection(*args, **kwargs) as conn:
+            conn.set_trace_callback(statements.append)
+            try:
+                yield conn
+            finally:
+                conn.set_trace_callback(None)
+
+    for axis, keys, read in (
+        ("task", 1, lambda: reconstruct_task_cost("buyer", fields=True, drive_root=tmp_path)),
+        ("tree", 1, lambda: _task_cost_breakdown_view(tmp_path, {"task_id": "tree"})),
+        ("task", 2, lambda: skill_review_progress(tmp_path, "weather", "wave", final=True, task_id="buyer")),
+    ):
+        statements.clear()
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "connection", trace)
+            view = read()
+        # The tree's separate pending lookup names both custody sets in its partial-index predicate.
+        # Select by the tested read's receipt predicate, not the index name we expect EXPLAIN to prove.
+        selected = [sql for sql in statements if sql.lstrip().upper().startswith("SELECT")
+                    and "custody_refused" in sql and "$.failure.engine_claim_receipt.status" in sql]
+        assert len(selected) == 1, (axis, keys, selected)
+        with store.open_store(tmp_path, write=False) as txn:
+            plan = [row[3] for row in txn.conn.execute("EXPLAIN QUERY PLAN " + selected[0])]
+        assert (len(plan) == 1 and plan[0].startswith("SEARCH ") and f"claim_cost_by_{axis}" in plan[0]
+                and plan[0].count("=?") == keys), plan
+        if keys == 2:
+            assert view and view["total_usd"] is None
+        else:
+            expected = ["refusal", "seal"] if axis == "task" else ["refusal", "seal", "sibling"]
+            assert view["cost_custody"]["closed_unpriced_invocation_ids"] == expected
+            assert not view["cost_final"] and view["accounted_upper_bound_usd"] is None
+
+
+def test_wave_price_keeps_closed_diagnostic_gap_beside_priced_evidence(tmp_path):
+    from ouroboros.delegate_supervision import coordination_live_context
+
+    _billing_trees(tmp_path, "tree", "empty-tree")
+    _requested(tmp_path, "closed", wave="wave")
+    _close(tmp_path, "closed", "refused")
+    assert skill_review_progress(tmp_path, "weather", "wave", final=True, task_id="buyer")["total_usd"] is None
+    assert not skill_review_progress(tmp_path, "weather", "other-wave", final=True, task_id="buyer")
+
+    for run, wave in (("paid", "wave"), ("independent", "other-wave")):
+        entry = custody.RunCustody(run_id=run, task_id="buyer", root_task_id="tree", review_skill="weather", review_wave_id=wave)
+        assert custody.record_started(tmp_path, entry)
+        usage.record_subscription_session(run, drive_root=tmp_path, route="test", task_id="buyer",
+                                          root_task_id="tree", spend_usd=0.25,
+                                          review_skill="weather", review_wave_id=wave)
+        assert custody.emit(tmp_path, custody.SETTLED, {"run_id": run, "task_id": "buyer", "state": "succeeded"})
+    amount = skill_review_progress(tmp_path, "weather", "wave", final=True, task_id="buyer")
+    assert amount["total_usd"] is None and amount["priced_usd"] == .25
+    assert skill_review_progress(tmp_path, "weather", "other-wave", final=True, task_id="buyer")["total_usd"] == .25
+    own = reconstruct_task_cost("buyer", fields=True, drive_root=tmp_path)
+    assert cost_display(own) == "Tracked: $0.50 (total unknown)"
+    # The nanny reads the same settled subtotal and its coverage, never a price for the refusal.
+    nanny = SimpleNamespace(task_id="buyer", root_task_id="tree", drive_root=tmp_path, budget_drive_root=str(tmp_path))
+    spend = coordination_live_context(nanny)["settled_spend"]
+    assert (spend["state"], spend["settled_usd"], spend["cost_final"]) == ("partial", .50, False)
+    assert spend["unknown_unmetered"] == 0  # no invented ledger attempt
+    nanny.root_task_id = nanny.task_id = "empty-tree"
+    spend = coordination_live_context(nanny)["settled_spend"]
+    assert (spend["state"], spend["settled_usd"], spend["cost_final"]) == ("known", 0.0, True)
+
+    # A read without its original payer must not promote a stored $0 or fabricate a complete wave.
+    result = {"task_id": "buyer", "record_id": "wave", "review_wave_id": "wave", "state": "settled",
+              "verdict": {"aggregate": "NOT_DISPATCHED"}, "panel": {"assigned": ["slot"]},
+              "rows": [{"seat_id": "slot", "operation_state": "not_dispatched", "failure_details": {
+                  "claim_resolution": {"status": "refused", "cost_kind": "unknown"}}}],
+              "wave_cost": {"usd": 0.0, "unknown": False}}
+    assert skill_result_usage(tmp_path / "unpriced-copy", "weather", result) == {"total_usd": None}
+
+
+@pytest.mark.parametrize("status,operation", [("turn_sealed", "settled"), (None, "not_dispatched")])
+def test_cold_seat_and_attempt_repair_agree_on_exact_claim_closure(tmp_path, status, operation):
+    from ouroboros.tools.review_change_custody import custody_closed_seats
+
+    _billing_trees(tmp_path, "tree")
+    _requested(tmp_path, "seat", source="review_substrate", surface="multi_model_review",
+               slot_id="slot", operation_id="seat-op")
+    _close(tmp_path, "seat", status)
+    record = {**custody.invocation_record(tmp_path, "seat"), "invocation_id": "seat"}
+    row = {"operation_id": "seat-op", "slot_id": "slot", "pending_invocation_id": "seat",
+           "operation_state": "in_flight", "status": "not_dispatched", "usage": {"cost": 0.0}}
+    actor, disposition = review_session_custody.pending_claim_observation(
+        tmp_path, None, ReviewSlot(slot_id="slot", model="test"), row, "seat-op", record,
+        decide=False, usage_ctx=None)
+    assert actor.operation_state == operation
+    assert actor.status == ("error" if status else "not_dispatched")
+    assert not actor.late_result_pending and not actor.usage.get("pending_invocation_id")
+    attempt = SimpleNamespace(task_id="buyer", triad_raw_results=[row], scope_raw_result={})
+    [repaired] = custody_closed_seats(tmp_path, attempt, {})
+    assert repaired["operation_state"] == operation and repaired["status"] == actor.status
+    if status:
+        assert disposition == review_operation.COLLECTED
+        assert actor.usage["cost"] is None and actor.usage["cost_final"] is False
+        assert repaired["failure_details"]["claim_resolution"]["turn_id"] == "retained-turn"
+    else:
+        assert disposition == review_operation.NEVER_DISPATCHED
+        assert "claim_resolution" not in actor.usage
+        result = {"state": "settled", "verdict": {"aggregate": "NOT_DISPATCHED"},
+                  "panel": {"assigned": ["slot"]}, "rows": [{**repaired, "seat_id": "slot"}]}
+        assert skill_result_usage(tmp_path, "weather", result) == {"rounds": 0, "total_tokens": 0, "total_usd": 0.0}
+
+
+@pytest.mark.parametrize("ending", ["live", "accepted_unretained", "accepted_unavailable"])
+def test_observed_review_start_joins_live_or_reports_unviewable_acceptance(tmp_path, monkeypatch, ending):
+    from ouroboros import execution_domain
+    from ouroboros.owner_pause import run_operation
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+
+    _billing_trees(tmp_path, "tree")
+    engine = ClaimEngine(tmp_path)
+    engine.create_result, engine.settle_result = "not_received", (503, {})
+    launch = SimpleNamespace(task_id="buyer", root_task_id="tree", drive_root=tmp_path)
+    with engine.gateway() as gateway:
+        assert custody.record_start_requested(tmp_path, task_id="buyer", root_task_id="tree", invocation_id="live",
+            request={"prompt": "Review it"}, route="test", idempotency_key="live", handshake_store_id=engine.store,
+            source="review_substrate", surface="multi_model_review", slot_id="slot", operation_id="op",
+            **claims.opt_in(gateway))
+        with pytest.raises(ClaudexorUnavailable):
+            run_operation(launch, claims.armed(tmp_path, "live", "buyer",
+                lambda: gateway.start_run({"prompt": "Review it"}, idempotency_key="live"), first=True, required=True))
+
+    if ending == "live":
+        accepted = engine.accept("live", engine.pending["live"]["body"], state="running")
+        engine.pending["live"]["job"], engine.settle_result = accepted, None
+    else:
+        engine.settle_result = (200, {"status": ending, "acceptedAs": {"kind": "job", "id": "original-job"},
+                                      **({"reason": "generation_unavailable"} if ending == "accepted_unavailable" else {})})
+    monkeypatch.setattr(execution_domain, "run_gateway", lambda *a, **k: engine.gateway())
+    observed_runs = []
+
+    def observe(_root, request, _slot, _operation, run_id, invocation, *_args, raise_source_busy, stop=None):
+        assert not raise_source_busy
+        assert invocation["task_id"] == request.task_id and invocation["run_id"] == run_id
+        observed_runs.append(run_id)
+
+    monkeypatch.setattr(review_operation, "_attach_only_run", observe)
+    slot = ReviewSlot(slot_id="slot", model="test")
+    request = SimpleNamespace(task_id="buyer", surface="multi_model_review", reconciliation_identity={"root_task_id": "tree"})
+    row = {"operation_id": "op", "slot_id": "slot", "pending_invocation_id": "live", "usage": {},
+           "operation_state": "in_flight", "status": "not_dispatched"}
+    actor, disposition = review_operation._observe_delegated_review(tmp_path, request, slot, row, "op", controller_known=False)
+    assert actor.status == "error" and len(engine.creates) == 1
+    assert engine.settle_requests[-1] == ("live", True)
+    if ending == "live":
+        assert observed_runs == [actor.usage["delegated_run_id"]]
+        assert actor.operation_state == "in_flight" and disposition == review_operation.DEFERRED
+    else:
+        assert not observed_runs and disposition == review_operation.UNAVAILABLE
+        assert actor.usage["claim_resolution"]["accepted_as"]["id"] == "original-job"
+        assert actor.usage["cost"] is None and not actor.usage.get("delegated_run_id")
+        engine.settle_result = (404, {})
+        again, _ = review_operation._observe_delegated_review(tmp_path, request, slot, row, "op", controller_known=False)
+        assert again.usage["claim_resolution"] == actor.usage["claim_resolution"]
+
+
+def _credited_claim_seat(tmp_path, monkeypatch, body):
+    """A credited claim-mode seat of an ended author whose create reply was lost: its engine, its START's sha and one
+    after-end collection pass, whose wait carries over as the owed duty keeps it."""
+    from dataclasses import asdict
+
+    from ouroboros import delegate_invocation, execution_domain, observability
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+    from ouroboros.owner_pause import run_operation
+    from ouroboros.review_dispatch import review_operation_binding, review_reconciliation_identity
+    from ouroboros.review_records import ReviewRequest, ReviewRouteKind
+
+    _billing_trees(tmp_path, "tree")
+    engine = ClaimEngine(tmp_path)
+    engine.create_result, engine.settle_result = "not_received", (503, {})
+    launch = SimpleNamespace(task_id="buyer", root_task_id="tree", drive_root=tmp_path)
+    with engine.gateway() as gateway:
+        assert custody.record_start_requested(tmp_path, task_id="buyer", root_task_id="tree", invocation_id="credit",
+            request=body, route="test", idempotency_key="credit", handshake_store_id=engine.store,
+            source="review_substrate", surface="multi_model_review", slot_id="slot", operation_id="op",
+            **claims.opt_in(gateway))
+        with pytest.raises(ClaudexorUnavailable):
+            run_operation(launch, claims.armed(tmp_path, "credit", "buyer",
+                lambda: gateway.start_run(body, idempotency_key="credit"), first=True, required=True))
+    monkeypatch.setattr(execution_domain, "run_gateway", lambda *a, **k: engine.gateway())
+    # The seat's retained assignment, as its ended author's wave left it; the collector proves the wave from it.
+    request = ReviewRequest(surface="multi_model_review", task_id="buyer", retry_key="wave-credit", goal="review it",
+                            subject="subject", policy={"parts": ["result"], "output_shape": "array"})
+    slot = ReviewSlot(slot_id="slot", model="test", route=ReviewRouteKind.AGENT_SESSION, session_target="codex")
+    request.reconciliation_identity = review_reconciliation_identity(request, [slot], root_task_id="tree")
+    binding = {**review_operation_binding(request, slot, "op"), "pending_invocation_id": "credit"}
+    observability.persist_call(tmp_path, task_id="buyer", call_id="op_prompt", call_type="review_prompt",
+                               payload={"request": asdict(request), "slot": asdict(slot)},
+                               manifest={"review_operation_binding": binding})
+    row = {"operation_id": "op", "slot_id": "slot", "pending_invocation_id": "credit", "usage": {},
+           "operation_state": "in_flight", "status": "not_dispatched", "recovery_binding": binding}
+    seat = SimpleNamespace(engine=engine, wait={}, sha=delegate_invocation.snapshot(tmp_path, ["credit"])["credit"][0][
+        "request"]["request_ref"]["sha256"])
+    seat.collect = lambda: review_operation.collect_recorded_review_actor(
+        tmp_path, task_id="buyer", surface="multi_model_review", row=row, retry_key=request.retry_key,
+        root_task_id="tree", unattended=True, wait=seat.wait)
+    return seat
+
+
+def test_credited_accepted_claim_with_a_busy_start_body_stays_owed_until_it_reads(tmp_path, monkeypatch):
+    """The after-end collector reads a credited claim whose START envelope is busy: an unread outcome retried at $0,
+    no settle request, no POST and one body read; once readable it is the never-busy outcome, an owed in-flight seat,
+    never closed. Later unchanged passes of the same wait keep only that this exact START asked for credit: each asks
+    its claim again, none reads the envelope (#3813)."""
+    from ouroboros import delegate_invocation, observability
+    from ouroboros.evidence_packs import EvidenceUnavailable
+
+    seat = _credited_claim_seat(tmp_path, monkeypatch, {"prompt": "Review it",
+                                                        "creditApproval": {"client": "test-client", "revisions": ["grant"]}})
+    engine, collect = seat.engine, seat.collect
+    engine.settle_result = (200, {"status": "accepted_unavailable", "acceptedAs": {"kind": "job", "id": "original-job"},
+                                  "reason": "generation_unavailable"})
+    monkeypatch.setattr(review_operation, "_attach_only_run", lambda *a, **k: pytest.fail("no run is bound"))
+    readable, reads, busy = observability.read_blob_ref, [], [True]
+
+    def start_body(root, ref, **kwargs):
+        if isinstance(ref, dict) and ref.get("sha256") == seat.sha:
+            reads.append(ref["sha256"])
+            if busy[0]:
+                raise EvidenceUnavailable("the retained START envelope is temporarily busy", reason="busy")
+        return readable(root, ref, **kwargs)
+
+    monkeypatch.setattr(observability, "read_blob_ref", start_body)
+    settles = len(engine.settle_requests)
+    unread = collect()
+    assert unread["failure_code"] == review_operation.UNREAD_OUTCOME and unread["late_result_pending"], unread
+    assert (len(reads), len(engine.settle_requests), len(engine.creates)) == (1, settles, 1)
+    assert delegate_invocation.snapshot(tmp_path, ["credit"])["credit"][0]["state"] == "pending"
+    busy[0] = False
+    actor = collect()
+    assert (actor["operation_state"], actor["late_result_pending"], len(engine.creates)) == ("in_flight", True, 1)
+    assert actor["usage"]["engine_claim"] == "accepted" and actor["usage"]["start_lookup"] == "found"
+    assert actor["usage"]["claim_resolution"]["accepted_as"]["id"] == "original-job"
+    assert len(reads) == 2 and len(engine.settle_requests) == settles + 1
+    assert set(seat.wait["credit_start"]) == {"source"} and seat.wait["credit_start"]["source"]["source_sha256"] == seat.sha
+    for repeat in (2, 3):
+        assert collect() == actor, "an unchanged pass answers the same owed seat"
+        assert len(reads) == 2 and len(engine.settle_requests) == settles + repeat and len(engine.creates) == 1
+
+
+@pytest.mark.parametrize("busy", [False, True], ids=["start-reads", "start-busy-then-reads"])
+def test_a_claim_bound_run_is_read_only_against_its_original_schema(tmp_path, monkeypatch, busy):
+    """#3813: the after-end read whose claim binds the original run reads that run only against the schema its START
+    asked for, through the same wait. A START that cannot be read right after the binding defers that read (a bound
+    pending seat, nothing read without its schema), and the next pass reads the run against the original schema."""
+    from ouroboros import delegate_accepted, delegate_invocation, observability
+    from ouroboros.evidence_packs import EvidenceUnavailable
+    from ouroboros.review_execution import review_session_output_schema
+
+    schema = review_session_output_schema("multi_model_review", "array")
+    assert schema
+    seat = _credited_claim_seat(tmp_path, monkeypatch, {"prompt": "Review it", "outputSchema": schema, "harnesses": ["codex"],
+                                                        "creditApproval": {"client": "test-client", "revisions": ["grant"]}})
+    engine = seat.engine
+    engine.pending["credit"]["job"] = engine.accept("credit", engine.pending["credit"]["body"], state="running")
+    engine.settle_result = None  # the claim settles to the original accepted job, a running run
+    observed, readable, bind, unreadable = [], observability.read_blob_ref, delegate_accepted.recover, [False]
+
+    def attach(_root, _request, _slot, _operation, run_id, invocation, _usage_ctx, _prompt_ref, wait, *, raise_source_busy,
+               stop=None):
+        observed.append((run_id, invocation["request"].get("outputSchema"), wait is seat.wait))  # the run is still live
+
+    def start_body(root, ref, **kwargs):
+        if unreadable[0] and isinstance(ref, dict) and ref.get("sha256") == seat.sha:
+            raise EvidenceUnavailable("the retained START envelope is temporarily busy", reason="busy")
+        return readable(root, ref, **kwargs)
+
+    def bound_then_busy(*args, **kwargs):  # the START envelope turns busy right after the claim's binding lands
+        try:
+            return bind(*args, **kwargs)
+        finally:
+            unreadable[0] = busy
+
+    monkeypatch.setattr(review_operation, "_attach_only_run", attach)
+    monkeypatch.setattr(observability, "read_blob_ref", start_body)
+    monkeypatch.setattr(delegate_accepted, "recover", bound_then_busy)
+    first = seat.collect()
+    run_id = first["usage"]["delegated_run_id"]
+    assert run_id and delegate_invocation.snapshot(tmp_path, ["credit"])["credit"][0]["state"] == "started"
+    assert (first["operation_state"], first["late_result_pending"], len(engine.creates)) == ("in_flight", True, 1)
+    if busy:
+        assert observed == [] and "wire" not in seat.wait, "no answer read without its schema, no unread wire kept"
+        unreadable[0] = False
+        again = seat.collect()
+        assert (again["operation_state"], again["usage"]["delegated_run_id"]) == ("in_flight", run_id)
+    assert observed == [(run_id, schema, True)] and len(engine.creates) == 1
+    assert seat.wait["wire"]["body"]["outputSchema"] == schema
+
+
+def test_fresh_claim_create_checks_stop_after_its_registered_handoff(tmp_path, monkeypatch):
+    import ouroboros.budget_pause as budget_pause
+
+    stop = SimpleNamespace(state="")
+    operation = SimpleNamespace(control=lambda: None, result_root=tmp_path, task_id="buyer")
+    monkeypatch.setattr(review_operation, "current_review_operation", lambda: operation)
+    monkeypatch.setattr(review_operation, "operation_stop_state", lambda *_: stop.state)
+    monkeypatch.setattr(budget_pause, "dispatch_fenced", lambda *_: False)
+    callbacks = []
+
+    def before_create(key, check, *, on_create):
+        callbacks.append((key, check, on_create))
+
+    monkeypatch.setattr(claims, "before_create", before_create)
+    with wire.routing("seat", lambda *a: pytest.fail("this test only observes the final guard")):
+        review_session_custody.continuation_send_admitted(
+            SimpleNamespace(operation_id="fresh", owner_deadline_at=""), None, tmp_path,
+            launch_source=SimpleNamespace(task_id="buyer"), token="seat")
+    [(key, check, on_create)] = callbacks
+    assert key == "seat" and on_create is None  # this is neither a continuation nor a reconciliation send
+    check()
+    stop.state = "cancelled"
+    from ouroboros.review_execution import ReviewRouteUnavailable
+    with pytest.raises(ReviewRouteUnavailable) as exc:
+        check()
+    assert exc.value.code == "review_claim_author_fenced"
+
+
+def test_remote_continuation_only_first_handoff_enters_remote_staging(tmp_path, monkeypatch):
+    from ouroboros import remote_deadline
+    from ouroboros.delegate_invocation import HANDOFF_ENTERED
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+    from ouroboros.review_continuation import PREFIX
+    from ouroboros.review_execution import ReviewRouteUnavailable
+
+    _billing_trees(tmp_path, "tree")
+    _requested(tmp_path, "seat", reserve=True)
+    monkeypatch.setattr(review_session_custody, "_check_review_send", lambda *a, **k: None)
+    monkeypatch.setattr(remote_deadline, "_load", lambda *_: ("absent", None))
+
+    class Gateway:
+        stages_workspace = True
+        custody_root = tmp_path
+
+        def start_run(self, request, *, idempotency_key, recovering=False):
+            return remote_deadline.check_start(self, idempotency_key, recovering=recovering)
+
+    invocation = SimpleNamespace(operation_id=PREFIX + "test", task_id="buyer",
+                                 retry_state={"pending_invocation_id": "seat"}, first_send_only=True)
+    gateway = Gateway()
+    reserved = custody.invocation_record(tmp_path, "seat")
+    assert reserved["handoff"] == HANDOFF_UNSENT
+    with pytest.raises(ClaudexorUnavailable) as exc:
+        review_session_custody.send_review_start(gateway, None, {}, "seat", True)
+    assert exc.value.code == "remote_start_not_replayed"
+    assert custody.invocation_record(tmp_path, "seat") == reserved
+
+    first = review_session_custody.continuation_send_admitted(invocation, None, tmp_path)
+    assert first is True
+    assert review_session_custody.send_review_start(gateway, None, {}, "seat", not first)
+    entered = custody.invocation_record(tmp_path, "seat")
+    assert (entered["state"], entered["handoff"], entered["request"]) == (
+        "pending", HANDOFF_ENTERED, reserved["request"])
+
+    with pytest.raises(ReviewRouteUnavailable) as exc:
+        review_session_custody.continuation_send_admitted(invocation, None, tmp_path)
+    assert exc.value.code == "review_continuation_handoff_unknown"
+    assert custody.invocation_record(tmp_path, "seat") == entered
+    assert sum(row["type"] == custody.START_HANDOFF and row.get("invocation_id") == "seat"
+               for row in custody.custody_rows(tmp_path)) == 1
+
+
+def test_start_held_wrapper_keeps_claim_and_original_failure_distinct(tmp_path):
+    from ouroboros.delegate_resume import StartHeld
+    from ouroboros.review_custody import _ReviewAttemptHistory, _review_exception_projection, retryable_review_exception
+
+    original = StartHeld("custody_unreadable")
+    original.engine_claim = "unknown"
+    wrapped, fate = review_session_custody.review_start_failure(
+        original, tmp_path, SimpleNamespace(operation_id="fresh"), None,
+        recovering=True, claimed=True, attempted=False, run_id="")
+    facts, _, _, operation, code = _review_exception_projection(
+        wrapped, {"pending_invocation_id": "key"}, _ReviewAttemptHistory(), {"pending_invocation_id": "key"})
+    assert code == "custody_unreadable" and facts["engine_claim"] == fate == "unknown"
+    assert operation == "in_flight" and not retryable_review_exception(wrapped, None)
+
+
+def test_read_only_lookup_and_admitted_claim_settlement_are_different_steps(tmp_path, monkeypatch):
+    from dataclasses import asdict
+
+    from ouroboros import claudexor_daemon, execution_domain, review_substrate
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+    from ouroboros.observability import persist_call
+    from ouroboros.owner_pause import run_operation
+    from ouroboros.review_dispatch import review_operation_binding, review_reconciliation_identity
+    from ouroboros.review_execution import ReviewRouteKind
+    from ouroboros.review_records import ReviewRequest
+    from ouroboros.tools.review_change_custody import collect_recorded_commit_actor
+
+    _billing_trees(tmp_path, "tree")
+    engine = ClaimEngine(tmp_path)
+    engine.create_result, engine.settle_result = "not_received", (503, {})
+    launch = SimpleNamespace(task_id="buyer", root_task_id="tree", drive_root=tmp_path)
+    with engine.gateway() as gateway:
+        body = {"prompt": "Read it", "mode": "ask", "access": "readonly", "harnesses": ["test"],
+                "primaryHarness": "test", "scope": {"kind": "project", "root": str(tmp_path)},
+                "authPreference": "subscription"}
+        assert custody.record_start_requested(tmp_path, task_id="buyer", root_task_id="tree", invocation_id="key",
+            request=body, route="test", idempotency_key="key", handshake_store_id=engine.store,
+            source="review_substrate", surface="multi_model_review", slot_id="slot", operation_id="op",
+            **claims.opt_in(gateway))
+        with pytest.raises(ClaudexorUnavailable):
+            run_operation(launch, claims.armed(tmp_path, "key", "buyer",
+                lambda: gateway.start_run(body, idempotency_key="key"), first=True, required=True))
+    engine.settle_result = None
+    monkeypatch.setattr(execution_domain, "seat_gateway", lambda *a, **k: ({}, engine.gateway()))
+    monkeypatch.setattr(claudexor_daemon, "read_owned_gateway", lambda **_kw: engine.gateway())
+    monkeypatch.setattr(review_substrate, "run_review_request", lambda *_a, **_kw: pytest.fail("started a new review"))
+    request = ReviewRequest(task_id="buyer", surface="multi_model_review", goal=body["prompt"],
+                            session_root=str(tmp_path), retry_key="wave")
+    slot = ReviewSlot(slot_id="slot", model="test", route=ReviewRouteKind.AGENT_SESSION)
+    request.reconciliation_identity = review_reconciliation_identity(request, [slot], root_task_id="tree")
+    binding = {**review_operation_binding(request, slot, "op"), "pending_invocation_id": "key"}
+    persist_call(tmp_path, task_id="buyer", call_id="op_prompt", call_type="review_prompt",
+                 payload={"request": asdict(request), "slot": asdict(slot)}, manifest={"review_operation_binding": binding})
+    row = {"operation_id": "op", "slot_id": "slot", "operation_state": "in_flight", "pending_invocation_id": "key",
+           "model": slot.model, "route": slot.route.value, "recovery_binding": binding}
+    launch._review_frozen_rows = {request.surface: {slot.slot_id: row}}
+
+    offset = len(engine.settle_requests)
+    bound, pending = review_session_custody.lookup_recorded_continuation_start(tmp_path, request, slot, row, "key")
+    assert not bound and pending.usage["pending_invocation_id"] == "key"
+    assert engine.settle_requests[offset:] == [("key", True)] and not engine.pending["key"]["sealed"]
+    assert custody.invocation_record(tmp_path, "key")["state"] == "pending"
+
+    actor = collect_recorded_commit_actor(launch, request.surface, slot.slot_id, request.retry_key)
+    assert engine.settle_requests[offset:] == [("key", True), ("key", None)] and engine.pending["key"]["sealed"]
+    assert engine.creates == [("key", engine.store, body)] and not engine.commands and not engine.cancels
+    assert (actor["status"], actor["operation_state"]) == ("error", "settled")
+    assert actor["usage"]["cost"] is None and actor["usage"]["cost_final"] is False
+    saved = custody.invocation_record(tmp_path, "key")
+    assert saved["state"] == "failed_definite" and not saved["run_id"]
+    assert saved[RECEIPT]["status"] == "refused" and saved[RECEIPT]["claim_id"] == engine.pending["key"]["echo"]["claimId"]
+    resolution = actor["failure_details"]["claim_resolution"]
+    assert resolution["status"] == "refused" and resolution["cost_kind"] == "unknown"
+    assert usage.read_usage_records(tmp_path) == []  # a diagnostic receipt is not a synthetic ledger attempt
+    own = reconstruct_task_cost("buyer", fields=True, drive_root=tmp_path)
+    assert own["cost_custody"]["closed_unpriced_invocation_ids"] == ["key"]
+    assert not own["cost_final"] and own["accounted_upper_bound_usd"] is None

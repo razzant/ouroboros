@@ -1090,7 +1090,8 @@ def test_a_watcher_failure_recovers_only_current_slots_still_booting(pool, seam,
 def test_assignment_skips_a_booting_slot_and_dispatches_to_an_open_one_unchanged(tmp_path, monkeypatch):
     from supervisor import queue, state, workers
 
-    state.init(tmp_path, total_budget_limit=10.0)
+    state.init(tmp_path)
+    monkeypatch.setenv("TOTAL_BUDGET", "10")
     queue.init(tmp_path)
     monkeypatch.setattr(workers, "DRIVE_ROOT", tmp_path)
     monkeypatch.setattr(queue, "DRIVE_ROOT", tmp_path)
@@ -1137,7 +1138,8 @@ def test_assignment_mirrors_the_running_status_for_a_root_not_only_a_subagent(tm
     from ouroboros.task_results import STATUS_RUNNING, load_task_result, write_task_result
     from supervisor import queue, state, workers
 
-    state.init(tmp_path, total_budget_limit=10.0)
+    state.init(tmp_path)
+    monkeypatch.setenv("TOTAL_BUDGET", "10")
     queue.init(tmp_path)
     monkeypatch.setattr(workers, "DRIVE_ROOT", tmp_path)
     monkeypatch.setattr(queue, "DRIVE_ROOT", tmp_path)

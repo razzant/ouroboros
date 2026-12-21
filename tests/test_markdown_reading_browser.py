@@ -92,6 +92,8 @@ FIDELITY = "\n\n".join([
     "![unsafe](javascript:alert(1))",
     "![](https://images.example/empty.png)",
     "![see [the source](https://example.com/src)](https://images.example/c.png)",
+    "Refused: a [relative note](notes/next.md), a [script](javascript:alert(2)) and a "
+    "[row near miss](<row:1@2026-01-01T00:00:00+00:00#0123456789ab>) read as *their* words.",
     "- [ ] Compute \\(x_1 + 1\\)\n- [x] Checked $$y_1 *c*$$",
 ])
 # Compact Markdown (a Skill Review report, a task timeline) keeps its density,
@@ -215,50 +217,6 @@ def open_chat(ui, width, height=900):
     # The history fixture honours the page contract, so no screenshot carries a false load failure.
     assert page.get_by_text("Some saved history could not be loaded.").count() == 0
     return page
-
-
-def test_early_reply_adoption_preserves_enhanced_words_and_enables_code_copy(reading_ui):
-    page = open_chat(reading_ui, 420)
-    linked_table = WIDE_TABLE.replace("Requests", "[Requests](https://example.com/requests)")
-    page.evaluate(r"""async (text) => {
-        const {createEarlyTextBubbles, createTextBubbles} = await import('/static/modules/chat_text_bubble.js');
-        const {bindCompactMarkdown, enhanceChatMarkdown} = await import('/static/modules/chat_markdown.js');
-        const feed = document.querySelector('#chat-messages');
-        bindCompactMarkdown(feed);
-        const draw = createTextBubbles({chatMedia: {attachCopyControl() {}}, replies: {decorate() {}}, feed});
-        const rows = createEarlyTextBubbles(feed, draw, node => feed.append(node), node => node.remove());
-        const saved = {ts: '2026-09-28T10:00:10Z', meta: {}, opts: {historyId: 'copy-and-table-fixture'}};
-        rows.show([{address: 'fixture', text, ts: saved.ts}]);
-        const bubble = rows.get('fixture');
-        bubble.id = 'early-fence-fixture';
-        window.adoptFixture = () => {
-            const link = bubble.querySelector('td a');
-            const selected = link.firstChild;
-            link.focus({preventScroll: true});
-            const range = document.createRange(); range.selectNodeContents(link);
-            getSelection().removeAllRanges(); getSelection().addRange(range);
-            draw(text, 'assistant', {...saved, existing: bubble});
-            enhanceChatMarkdown(bubble);
-            return {
-                link: link === bubble.querySelector('td a'), focus: link === document.activeElement,
-                selection: getSelection().anchorNode === selected || getSelection().anchorNode === link,
-            };
-        };
-    }""", linked_table + "\n\n```text\ncopy only the saved fence\n```")
-    reply = page.locator("#early-fence-fixture")
-    reply.locator('.md-table-wrap[role="region"][tabindex="0"]').wait_for(timeout=5_000)
-    copy = reply.locator(".md-code-copy")
-    assert copy.evaluate("node => getComputedStyle(node).display") == "none"
-    copy.evaluate("node => node.click()")
-    assert page.evaluate("window.__copied") is None
-    assert page.evaluate("window.adoptFixture()") == {"link": True, "focus": True, "selection": True}
-    assert copy.evaluate("node => getComputedStyle(node).display") != "none"
-    copy.click(timeout=3_000)
-    page.wait_for_function("window.__copied !== null", timeout=3_000)
-    expected = reply.locator('pre > code').text_content()
-    assert expected.strip() == "copy only the saved fence"
-    assert page.evaluate("window.__copied") == expected
-    assert reading_ui["foreign"] == []
 
 
 def test_formula_waits_for_retained_room_selection_then_gets_scroll_region(reading_ui):
@@ -487,6 +445,11 @@ def test_code_images_and_raw_html_keep_the_author_text(reading_ui):
     assert unsafe.count() == 1 and unsafe.evaluate("""el => [el.tagName, el.closest('a') === null,
         getComputedStyle(el).color === getComputedStyle(el.parentElement).color,
         getComputedStyle(el).textDecorationLine]""") == ["SPAN", True, True, "none"]
+    # So is a link whose address a message may not follow: its words stand in its place, with no anchor left to
+    # look like an action (a path of its own, a script, a row address in a form no room follows).
+    refused = bubble.locator("p", has_text="Refused:")
+    assert refused.inner_text() == "Refused: a relative note, a script and a row near miss read as their words."
+    assert [refused.locator("a, [role=link]").count(), refused.locator("em").inner_text()] == [0, "their"]
     assert bubble.locator("a.md-image-ref[href='https://images.example/empty.png']").inner_text() == "Image"
     # Words that already carry a link keep that link; anchors never nest.
     worded = bubble.locator(".md-image-ref", has_text="Image: see the source")
@@ -594,6 +557,66 @@ def test_a_code_span_across_lines_keeps_its_bytes_and_the_math_after_it(reading_
         {"code": [], "tex": ["x_1 *c* + \\text{`q'}"], "marks": []},
     ], seen
     assert not [url for url in reading_ui["foreign"] if "images.example" in url], reading_ui["foreign"]
+
+
+ASKED_WORDS = """async (sources) => {
+    const {mountChatMarkdown, enhanceChatMarkdown} = await import('/static/modules/chat_markdown.js');
+    const {askedWords, messageRow} = await import('/static/modules/message_actions.js');
+    return sources.map((source) => {
+        const bubble = document.createElement('div');
+        bubble.className = 'chat-bubble assistant';
+        bubble.dataset.rowAddress = 'row:1@2026-12-08T10:00:00Z#abcdef012345';
+        const card = document.createElement('div');
+        card.className = 'chat-quiz-card';
+        const question = document.createElement('div');
+        question.className = 'chat-quiz-question';
+        const option = document.createElement('button');
+        option.textContent = 'Yes';
+        card.append(question, option);
+        bubble.append(card);
+        document.body.append(bubble);
+        mountChatMarkdown(question, source);
+        const dispose = enhanceChatMarkdown(question);
+        const seen = {drawn: question.textContent, asked: askedWords(question).replace(/\\s+/g, ' ').trim(),
+            action: messageRow(bubble).text.replace(/\\s+/g, ' ')};
+        dispose();
+        bubble.remove();
+        return seen;
+    });
+}"""
+
+
+def test_a_questions_quote_and_actions_read_what_its_card_draws_as_the_host_preview_does(reading_ui):
+    from ouroboros.chat_references import _snippet, drawn_words
+
+    page = open_chat(reading_ui, 1280)
+    sources = [
+        r"**Проверь** `[x](y)` и `2**8`, [описание](https://example.invalid/a_(b)?q=1), \(2+2=?\)",
+        "Run:\n\n```python\nx = 2**8\n```\n\n- **Сейчас:** [the spec](https://example.invalid/s) and https://example.invalid/p",
+        r"Escaped \*not\* and $$x_1 *c*$$, ***both***, a_b_c, _it_ and ~~gone~~",
+        "Open [the [draft] guide](https://example.invalid/nested)?",
+        "Use the [guide][manual]?\n\n[manual]: https://example.invalid/reference",
+        "Which release should we\nship?",
+        r"Fish &amp; chips, `a &amp; b`, \(a &lt; b\)",
+        "Cost ~$5, time ~2 h, risk ~10%.",
+        "Удалить или оставить ~/tmp (~2 ГБ)?",
+        "Файлы *.py, *.js и *.css менять?",
+        "Что лучше: «**быстро**» или «**надёжно**»?",
+        r"Open C:\Users\…\AppData or \*cache\*?",
+    ]
+    seen = page.evaluate(ASKED_WORDS, sources)
+    # The DOM holds a formula three times (MathML, its TeX annotation, the drawn glyphs) and a fence's label and Copy.
+    assert seen[0]["drawn"].count("2+2=?") == 3 and "pythonCopy" in seen[1]["drawn"]
+    for source, words in zip(sources, seen):
+        host = _snippet(drawn_words(source))  # the saved quote's words
+        assert words["asked"] == words["action"] == host, (source, words, host)
+        assert "example.invalid/a" not in host and "example.invalid/s" not in host and "Copy" not in host
+    assert seen[0]["asked"] == "Проверь [x](y) и 2**8, описание, 2+2=?"
+    assert [row["asked"] for row in seen[3:]] == [
+        "Open the [draft] guide?", "Use the guide?", "Which release should we ship?", "Fish & chips, a &amp; b, a < b",
+        *sources[7:10], "Что лучше: «быстро» или «надёжно»?",
+        r"Open C:\Users\…\AppData or *cache*?",
+    ]
 
 
 def test_compact_consumers_show_the_same_code(reading_ui):

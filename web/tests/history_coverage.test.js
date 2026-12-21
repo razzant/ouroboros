@@ -36,6 +36,30 @@ test('a complete recent read cannot certify protected rows from a replaced archi
     assert.equal(historyCoverage(coverage(0, 100), [tainted]).complete, true, 'a clean reread heals its bytes');
 });
 
+test('a changed view that took over the rows on screen answers for itself: whole, it names no gap; partial, it keeps one', () => {
+    const before = coverage(60, 100);  // the recent read of the view the room had
+    const changed = (from, to, upper) => ({ ...coverage(from, to, upper), view: 'room-2' });
+    // One read around the oldest row shown, after that recent, delivered the whole small room in its new view
+    // (re-anchored Load more).
+    assert.deepEqual(historyCoverage(before, [changed(0, 104, 104)], true), { complete: true, gaps: false, horizonGap: false });
+    // Part of it: what lies below is ordinary older history; rows under its own horizon never delivered stay a gap.
+    assert.deepEqual(historyCoverage(before, [changed(40, 104, 104)], true), { complete: false, gaps: false, horizonGap: false });
+    assert.equal(historyCoverage(before, [changed(0, 90, 104)], true).gaps, true, 'rows above it in the new view were never delivered');
+    assert.equal(historyCoverage(before, [changed(0, 104, 104), coverage(0, 60)], true).gaps, true,
+        'a page of the old view left on screen still names one');
+});
+
+test('pages of another view read before the recent are no authority: they stay a gap under its horizon', () => {
+    const present = { ...coverage(60, 120, 120), view: 'room-3' };  // a recent read of a newer view, after the pages
+    const earlier = (from, to, upper) => ({ ...coverage(from, to, upper), view: 'room-2' });
+    // Whole in the view they were read in, they still prove nothing of the present's: the window is not complete,
+    // and Load more goes on from the present (`horizonGap`, chat.js rebaseOlderEdge).
+    for (const pages of [[earlier(0, 104, 104)], [earlier(0, 40, 104), earlier(40, 104, 104)]]) {
+        assert.deepEqual(historyCoverage(present, pages), { complete: false, gaps: true, horizonGap: true });
+        assert.deepEqual(historyCoverage(present, pages, false), historyCoverage(present, pages));
+    }
+});
+
 test('a newer recent horizon does not heal bytes beyond the frozen old snapshot', () => {
     const recent = coverage(180, 200, 200);
     assert.equal(historyCoverage(recent, [coverage(0, 100)]).horizonGap, true);
@@ -102,4 +126,59 @@ test('rotation keeps earlier prefix witnesses; a replaced later archive cannot c
     assert.equal(replaced.gaps, true, 'bytes read before a later archive was replaced are disclosed');
     assert.equal(historyCoverage(at(80, 140, 140, 'ab.abc.abcd'), [at(0, 80, 100, 'abc.x')]).gaps, true,
         'only the span\'s own last witness proves its coordinates');
+});
+
+test('a changed view\'s present certifies the rows on screen: an older view\'s page they keep names no gap; a row of its own does', async () => {
+    const view = (name, from, to) => ({ ...coverage(from, to), view: name });
+    const read = (cov, ids) => ({ messages: ids.map(id => ({ history_id: id })), page_cursor: `p:${cov.view}:${ids[0]}`,
+        next_cursor: null, has_more: false, coverage: cov });
+    let next = null, mounted = new Set();
+    const onScreen = new Set();  // chains whose pages hold a row the reader sees (prune keeps them)
+    const pager = createChatHistoryPager({
+        fetchPage: () => next, applyPage() {}, releasePage() {},
+        isPageProtected: descriptor => onScreen.has(descriptor.chain),
+        mountedIds: () => mounted,
+    });
+    // View A is the present; binding a task makes view B, whose page around the reader's row re-anchors Load more;
+    // another makes view C, and ↓ reads the present in it. The same rows stay on screen throughout.
+    next = read(view('A', 0, 100), ['a', 'b', 'c']);
+    await pager.latest();
+    onScreen.add(1);
+    next = read(view('B', 0, 100), ['a', 'b', 'c']);
+    await pager.around('row:1@2026-01-01T00:00:00+00:00#0123456789ab', () => true);
+    onScreen.add(2);
+    next = read(view('C', 0, 100), ['a', 'b', 'c']);
+    mounted = new Set(['a', 'b', 'c']);
+    await pager.latest();
+    assert.equal(pager.getState().cachedPages.length, 3, 'the older views\' pages stay cached while their rows are seen');
+    assert.deepEqual(historyCoverage(view('C', 0, 100), pager.getState().coverage), { complete: true, gaps: false, horizonGap: false },
+        'they mount nothing the present does not hold: no gap is named after ↓');
+    // A row only an older view's page holds is shown from that page: the window is not the present's, and says so.
+    next = read(view('C', 0, 100), ['b', 'c']);
+    await pager.latest();
+    mounted = new Set(['a', 'b', 'c']);
+    assert.equal(historyCoverage(view('C', 0, 100), pager.getState().coverage).gaps, true);
+    pager.destroy();
+});
+
+test('islands of one view left on screen keep their gap: an older chain\'s page counts through the rows it mounts', async () => {
+    const read = (from, to, ids) => ({ messages: ids.map(id => ({ history_id: id })), page_cursor: `p:${from}`,
+        next_cursor: null, has_more: false, coverage: coverage(from, to) });
+    let next = null, mounted = null;
+    const pager = createChatHistoryPager({
+        fetchPage: () => next, applyPage() {}, releasePage() {},
+        isPageProtected: descriptor => descriptor.chain === 1,
+        mountedIds: () => mounted,
+    });
+    next = read(0, 40, ['x', 'y']);
+    await pager.around('row:1@2026-01-01T00:00:00+00:00#0123456789ab', () => true);
+    next = read(60, 100, ['c', 'd']);
+    mounted = new Set(['x', 'y', 'c', 'd']);
+    await pager.latest();
+    assert.equal(historyCoverage(coverage(60, 100), pager.getState().coverage).gaps, true, 'bytes 40-60 were never delivered');
+    mounted = null;  // a window that cannot say what it mounts keeps every cached page, as before
+    assert.equal(historyCoverage(coverage(60, 100), pager.getState().coverage).gaps, true);
+    mounted = new Set(['c', 'd']);  // the island left the window: its page delivers nothing shown
+    assert.equal(historyCoverage(coverage(60, 100), pager.getState().coverage).gaps, false);
+    pager.destroy();
 });

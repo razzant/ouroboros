@@ -126,6 +126,156 @@ def _answer(r, tid, qid):
                          "option_index": 0, "comment": "Read the public context only; do not promise implementation."})
 
 
+@pytest.mark.parametrize("case", ["live", "fresh_words", "changed_prefix", "deferred", "legacy"])
+def test_private_main_contact_can_first_enter_delivery_on_retry(contact_runtime, monkeypatch, case):
+    from ouroboros.loop_messages import _record_owner_directive, owner_reply_owed
+    from ouroboros.task_store import patch_document
+    from ouroboros.tools.owner_delivery import publish_pending_owner_dialogue
+    from supervisor import terminal_delivery
+
+    r = contact_runtime
+    places.edit_place(r.root, r.place.place_id, "set_state", author="owner", state="silent")
+    report = "The requested table has two rows."
+    first_register = terminal_delivery.register_pending_delivery
+    refused = []
+
+    def reports():
+        return [entry.row for entry in dialogue_store.iter_rows(r.root, "chat")
+                if entry.row.get("text") == report]
+
+    def refuse_once(root, event, **kwargs):
+        if event.get("text") == report and not refused:
+            refused.append(event["delivery_id"])
+            return False
+        return first_register(root, event, **kwargs)
+
+    monkeypatch.setattr(terminal_delivery, "register_pending_delivery", refuse_once)
+
+    def during(ctx, task, _agent):
+        def send(key="table"):
+            return ctx._consumer_tools.execute("send_user_message", {
+                "text": report, "destination": "main", "request_id": key})
+
+        def tell(ident, text):
+            _record_owner_directive(ctx, source="owner_mailbox", msg_id=ident, content=text)
+
+        tell("source-1", "Count the rows in this table.")
+        assert "delivery registration is unavailable" in send()
+        assert not pending_owner_dialogue(ctx) and not ctx.pending_events and owner_reply_owed(ctx)
+        assert not reports()
+        if case == "fresh_words":
+            tell("source-2", "Now explain what the columns mean.")
+        if case == "changed_prefix":
+            # Same ordinal after restore, but a different addressed input: no evidence this text answered it.
+            ctx._owner_directives = []
+            tell("different-source", "Tell me which column gives the date.")
+        if case == "legacy":
+            def legacy_contact(row):
+                for contact in row["owner_contacts"].values():
+                    contact.pop("reply_scope", None)
+                return row
+            patch_document(r.root, ctx.task_id, legacy_contact)
+        live_queue = ctx.event_queue
+        if case == "deferred":
+            ctx.event_queue = None
+
+        assert send().startswith("OK: rejoined existing Main delivery")
+        expected_credit = 1 if case in {"live", "fresh_words"} else None
+        assert getattr(ctx, "_owner_reply_revision", None) == expected_credit
+        assert owner_reply_owed(ctx) is (case != "live")
+        # Publish the pending words by the existing recovery producer, not by another external send.
+        publish_pending_owner_dialogue(ctx, ctx.messages)
+        if case == "legacy":
+            assert not ctx.messages  # no witness of whether an older contact already entered the working view
+        else:
+            assert len(ctx.messages) == 1 and ctx.messages[0]["content"].endswith(report)
+        if case == "deferred":
+            assert len(ctx.pending_events) == 1
+            flush_owner_events(r.root, ctx.pending_events)
+            r.pump()
+            ctx.event_queue = live_queue
+
+        assert send().startswith("OK: rejoined existing Main delivery")
+        assert not pending_owner_dialogue(ctx) and getattr(ctx, "_owner_reply_revision", None) == expected_credit
+        assert len(reports()) == 1
+        assert send("new-report").startswith("OK: Main message")
+        assert not owner_reply_owed(ctx)
+        assert len(pending_owner_dialogue(ctx)) == 1
+        assert len(reports()) == 2
+
+    assert _run(r, during).outcome == "silent"
+    assert len(refused) == 1
+
+
+@pytest.mark.parametrize("case", ["recorded", "different_time", "unavailable_address", "unreadable", "different_origin"])
+def test_retry_private_main_contact_after_cache_eviction(contact_runtime, monkeypatch, case):
+    from ouroboros.loop_messages import _record_owner_directive, owner_reply_owed
+    from ouroboros.presence_owner_contact import contact_identity
+    from ouroboros import terminal_outbox
+    from ouroboros.task_store import patch_document
+    from supervisor import terminal_delivery as td
+
+    r = contact_runtime
+    places.edit_place(r.root, r.place.place_id, "set_state", author="owner", state="silent")
+    monkeypatch.setattr(terminal_outbox, "_REGISTRY_CAP", 1)
+    monkeypatch.setattr(events_chat_delivery, "_DELIVERED_MESSAGE_IDS", deque(maxlen=1))
+    checked = []
+    words = "The two rows are ready."
+
+    def during(ctx, task, _agent):
+        _record_owner_directive(ctx, source="owner_mailbox", msg_id="first", content="Count these rows.")
+        args = dict(text=words, destination="main", request_id="rows")
+        assert _send_user_message(ctx, **args).startswith("OK: Main message")
+        key, _ = contact_identity(task["id"], "message", {"text": words}, "rows")
+        did = f"presence-owner:{task['id']}:{key}"
+        assert td.already_delivered(r.root, did)
+        later = _send_user_message(ctx, "A later private note.", destination="main", request_id="later")
+        assert later.startswith("OK: Main message")
+        assert not td.already_delivered(r.root, did)
+        assert all(saved != did for saved, _ in events_chat_delivery._DELIVERED_MESSAGE_IDS)
+        original, = (entry.row for entry in dialogue_store.iter_rows(r.root, "chat")
+                     if entry.row.get("delivery_id") == did)
+        assert (original["chat_id"], original["task_id"], original["text"]) == (1, task["id"], words)
+        assert original["type"] == "main_notice" and original["ts"]
+
+        if case in {"different_time", "different_origin"}:
+            def adjust_frozen_event(row):
+                event = row["owner_contacts"][key]["event"]
+                if case == "different_time":
+                    event["ts"] = "2001-01-01T00:00:00+00:00"
+                    assert event["ts"] != original["ts"]
+                else:
+                    event["progress_meta"]["presence_contact"]["source_event_id"] = "different-focus"
+                return row
+
+            patch_document(r.root, task["id"], adjust_frozen_event)
+        before = len(r.frames)
+        fresh = ToolContext(repo_dir=r.root, drive_root=r.root, budget_drive_root=r.root,
+                            task_id=task["id"], current_chat_id=task["chat_id"],
+                            task_metadata=task["metadata"], task_contract=task["task_contract"],
+                            is_direct_chat=True, event_queue=r.bus)
+        fresh.messages = []
+        _record_owner_directive(fresh, source="owner_mailbox", msg_id="second", content="Explain the totals now.")
+        if case in {"unavailable_address", "unreadable"}:
+            def broken(*args, **kwargs):
+                raise OSError("synthetic history read failure")
+            monkeypatch.setattr(dialogue_store, "rows_by_identity", broken)
+            if case == "unreadable":
+                monkeypatch.setattr(dialogue_store, "iter_probes", broken)
+        result = _send_user_message(fresh, **args)
+        assert ("OWNER_CONTACT_UNAVAILABLE" if case in {"unreadable", "different_origin"} else "recorded in Main") in result
+        assert not pending_owner_dialogue(fresh) and not fresh.pending_events
+        assert owner_reply_owed(fresh) and r.bus.empty()
+        assert not any(row["delivery_id"] == did for row in td.pending_deliveries(r.root))
+        assert len(r.frames) == before
+        assert sum(entry.row.get("delivery_id") == did for entry in dialogue_store.iter_rows(r.root, "chat")) == 1
+
+        checked.append(did)
+
+    assert _run(r, during).outcome == "silent"
+    assert len(checked) == 1
+
+
 @pytest.mark.parametrize("uncertain,lent", [(False, False), (True, False), (False, True)])
 def test_silent_live_inline_contact_main_history_and_real_owner_answer(contact_runtime, uncertain, lent):
     r = contact_runtime

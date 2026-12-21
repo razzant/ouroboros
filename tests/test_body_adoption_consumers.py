@@ -121,6 +121,24 @@ def test_adoption_authorization_refuses_an_update_that_already_owns_the_checkout
         update_merge.release_update_lock(lock)
 
 
+def test_switched_adoption_is_not_superseded_when_head_cannot_be_read(scene, monkeypatch):
+    _switch(scene)
+    observed = body_adoption._git
+
+    def temporarily_unreadable(repo, *args, **kwargs):
+        if args == ("rev-parse", "HEAD"):
+            return SimpleNamespace(returncode=128, stdout="", stderr="fixture read failed")
+        return observed(repo, *args, **kwargs)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(body_adoption, "_git", temporarily_unreadable)
+        result = body_adoption.finalize_on_boot(scene.data, scene.serving, supervisor_ready=False)
+    assert result["outcome"] == "unconfirmed" and "could not read HEAD" in result["note"]
+    assert body_adoption.read(scene.data)["phase"] == "switched"
+    final = body_adoption.finalize_on_boot(scene.data, scene.serving, supervisor_ready=True)
+    assert final["outcome"] == "adopted" and final["sha"] == scene.cand
+
+
 def test_the_restart_carrying_an_authorized_adoption_is_serialized_while_an_update_is_refused(scene, monkeypatch):
     """An ``authorized`` handoff holds nothing (``holds_checkout``): the restart that binds it passes the one
     update/restart serialization, as ``_perform_supervisor_restart`` sends it; an update is still refused."""
@@ -129,6 +147,7 @@ def test_the_restart_carrying_an_authorized_adoption_is_serialized_while_an_upda
 
     monkeypatch.setattr(update_merge._g, "DRIVE_ROOT", scene.data)
     monkeypatch.setattr(update_merge._g, "REPO_DIR", scene.serving)
+    monkeypatch.setattr(server_restart, "DATA_DIR", scene.data)  # its real preflight exports into this installation
     body_adoption.authorize(scene.ctx, scene.cand, reason="adopt it")
     restart_receipt(scene.data, scene.cand, "adopt it")
     assert server_restart._safe_restart_serialized(

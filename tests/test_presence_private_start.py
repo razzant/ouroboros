@@ -24,6 +24,7 @@ from ouroboros.presence_owner_contact import flush_owner_events
 from ouroboros.tools.registry import ToolContext
 from supervisor import queue as task_queue
 from supervisor import workers
+from tests._owner_relay_shared import continuation_metadata
 from tests.test_place_focus import focus as focus  # fixture
 from tests.test_presence_owner_contact import _answer, _ask, _exercise_related_root, _pooled_metadata, _run
 from tests.test_presence_owner_contact import contact_runtime as contact_runtime  # fixture
@@ -131,12 +132,12 @@ def _source_lane(r, monkeypatch, ctx, host, *, busy=False):
 
 
 def _cloning(monkeypatch, where, *, failure=(), meanwhile=None):
-    """The one double of a source start, ``project_sources.clone_project_repo``: the real folder its clone would leave
+    """Double for ``project_sources.clone_project_repo``: the folder its clone leaves
     (under ``where``, outside the data drive and the system repository), or the typed ``(code, detail)`` failure it
     reports. Its calls are every clone attempted; ``meanwhile`` is what happens while one runs."""
     calls = []
 
-    def clone(git_url, dest_name=""):
+    def clone(git_url, dest_name="", **_roots):
         calls.append((git_url, dest_name))
         if meanwhile:
             meanwhile()
@@ -713,7 +714,8 @@ def test_the_recorded_successor_holding_the_answer_starts_it_and_a_card_row_is_a
     monkeypatch.setattr("ouroboros.owner_continue.recorded_continuation",
                         lambda _root, asker, task: (asker, task) == (seen["asker"], "successor"))
     metadata = {"presence_binding_authority": {"binding_id": binding}, "root_task_id": "successor",
-                "delegation_role": "root", "continuation": {"owner_sources": {"held_owner_messages": seen["held"]}}}
+                "delegation_role": "root",
+                **continuation_metadata(seen["asker"], {"held_owner_messages": seen["held"]})}
     events = []
     successor = SimpleNamespace(pending_events=[], event_queue=None, current_chat_id=1, drive_root=r.root, project_id="",
                                 budget_drive_root=str(r.root), task_id="successor", is_direct_chat=False,
@@ -895,7 +897,8 @@ def test_a_file_only_private_answer_starts_the_owners_private_work_and_stages_it
     snapshot = event["origin_message_snapshot"]
     assert snapshot["placeholder_text"] == "(file attached)" and snapshot["projectable"] is False
     assert snapshot["input"] == {"source": "owner_quiz_answer", "source_task_id": seen["tid"],
-                                 "content": "", "quiz_id": seen["qid"]}
+                                 "content": "", "quiz_id": seen["qid"],
+                                 "answer_accepted_at": stored["quiz"]["answered_at"]}
 
     # Measured synthetic file is staged; the place's decoy attachment never rides along.
     for started in (root, project_root):
@@ -939,6 +942,7 @@ def test_a_file_only_private_answer_starts_the_owners_private_work_and_stages_it
         lambda e: e.update(attachment_uploads=[]),
         lambda e: e.update(source_text="fabricated words"),
         lambda e: e["origin_message_snapshot"].pop("placeholder_text"),
+        lambda e: e["origin_message_snapshot"]["input"].update(answer_accepted_at="2026-01-01T00:00:00+00:00"),
         lambda e: e.pop("origin_message_snapshot"),
     ):
         changed = copy.deepcopy(event)
@@ -1024,11 +1028,13 @@ def test_a_private_answer_with_file_opens_first_with_or_without_caption_even_aft
     assert event["source_text"] == expected_source_text
     assert "row_sha256" in event["source_ref"]
     assert event["source_ref"]["text_sha256"] == _text_sha256(expected_source_text)
-    assert private_answer_row(r.root, event["source_ref"])["client_message_id"] == f"quiz_answer:{seen['tid']}:{seen['q2']}"
+    stored = private_answer_row(r.root, event["source_ref"])
+    assert stored and stored["client_message_id"] == f"quiz_answer:{seen['tid']}:{seen['q2']}"
     snapshot = event["origin_message_snapshot"]
     assert snapshot["projectable"] is False and snapshot["attachments"][0]["name"] == "north-bed.csv"
     assert snapshot["input"] == {"source": "owner_quiz_answer", "source_task_id": seen["tid"],
-                                 "content": caption, "quiz_id": seen["q2"]}
+                                 "content": caption, "quiz_id": seen["q2"],
+                                 "answer_accepted_at": stored["quiz"]["answered_at"]}
     if caption:
         assert "placeholder_text" not in snapshot
     else:
@@ -1156,7 +1162,7 @@ def test_restart_with_retained_approved_private_source_and_earlier_answer_puts_s
             "root_task_id": "restarted-presence",
             "delegation_role": "root",
             "chat_attachment_uploads": [{"upload": "caller-decoy", "name": "caller-decoy.txt"}],
-            "continuation": {"owner_sources": {"held_owner_messages": copy.deepcopy(seen["held"])}},
+            **continuation_metadata(seen["asker"], {"held_owner_messages": copy.deepcopy(seen["held"])}),
         }
         successor = SimpleNamespace(
             pending_events=[], event_queue=None, current_chat_id=1, drive_root=r.root, project_id="",

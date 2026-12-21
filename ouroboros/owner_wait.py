@@ -38,6 +38,7 @@ from ouroboros.transcript_prefix import route_key, sanction_rewrite
 from ouroboros.observability import without_finalization_timing
 from ouroboros.owner_held_state import capture_held_rows, restore_held_rows
 from ouroboros.owner_mailbox import OwnerMailboxPeek
+from ouroboros.serving_preferences import restore_work_route_checkpoint, work_route_checkpoint
 from ouroboros.task_results import _TRULY_TERMINAL_STATUSES, load_task_result
 from ouroboros.utils import utc_now_iso
 from ouroboros.task_store import patch_document
@@ -47,7 +48,10 @@ from ouroboros.transport_custody import legacy_transport_round, restore_transpor
 # about, a refusal), each JSON at its owner; carried by value, never decided here.
 _RESULT_REVIEW_SHOWN = ("_result_review_shown", "_result_review_request_asked", "_result_review_refused",
                         "_result_review_revision_asked")
-
+# Saved and restored across a resume: exposure gating compaction, ``mark_anchors``, Max wish, forms, breakage told.
+_CONTEXT_OBSERVATION_KEYS = ("_last_context_observation", "_inspected_context_view", "_pending_compaction",
+                             "_max_wish", "_view_forms", "_historical_author_inputs", "_pending_owner_dialogue",
+                             "_mark_changes_since", *_SEND_OBSERVER_KEYS, "_capability_breakage_told", "_held_note_relay", "_update_quiz_post_answer")
 log = logging.getLogger(__name__)
 
 
@@ -100,13 +104,13 @@ def classify_wake(entries: list[dict], quiz_id: str, *, peer_question_id: str = 
     return "mail:unknown" if entries else "unknown"
 
 
-def _wait_entries(ctx: Any) -> list[dict]:
-    """Observe on a private seen-set; only the loop may ACK or deliver."""
+def _wait_entries(ctx: Any, read_status: dict | None = None) -> list[dict]:
+    """Observe on a private seen-set; only the loop may ACK or deliver; ``read_status`` learns if the read was whole."""
     from ouroboros.owner_mailbox import drain_owner_entries
 
     return drain_owner_entries(
         pathlib.Path(ctx.drive_root), ctx.task_id,
-        set(getattr(ctx, "_loop_mailbox_seen_ids", None) or ()), ctx.task_attempt or 1,
+        set(getattr(ctx, "_loop_mailbox_seen_ids", None) or ()), ctx.task_attempt or 1, _read_status=read_status,
     )
 
 
@@ -218,11 +222,12 @@ def continuation_state(ctx: Any, messages: list, trace: dict, usage: dict,
     model_state = model_wait.continuation_state() if model_wait is not None else {}
     plan = getattr(ctx, "context_fit_plan", None)
     from ouroboros.context_fit import UNKNOWN_START
+    from ouroboros.delegate_resume import without_answer_projection  # a continuation states no exit's projection
     from ouroboros.held_notes import continuation_capture
     from ouroboros.settings_integrity import captured_cognition
     from ouroboros.start_lease import lease_record
 
-    return {
+    return without_answer_projection({
         "task_id": ctx.task_id, "task_attempt": int(getattr(ctx, "task_attempt", None) or 1),
         "started_at": getattr(ctx, "task_started_at", None),
         # A successor of this source records its attempt before worker handoff;
@@ -244,13 +249,8 @@ def continuation_state(ctx: Any, messages: list, trace: dict, usage: dict,
         # An armed hint has not gone out; its chosen form proves no start (``context_fit.restored_start``).
         "context_start": list(UNKNOWN_START if getattr(plan, "first_contact_normal", None) is not None
                               else getattr(plan, "start", None) or ("", "")),
-        # Exposure facts gate automatic compaction; a resumed task keeps them, and the journal boundary of its first
-        # memory capture, from which mark changes are read again after a new capture (``mark_anchors``).
-        "context_observations": {key: getattr(ctx, key) for key in (
-            "_last_context_observation", "_inspected_context_view", "_pending_compaction",
-            "_historical_author_inputs", "_pending_owner_dialogue", "_mark_changes_since", *_SEND_OBSERVER_KEYS,
-            "_capability_breakage_told",  # what this work was told of broken capabilities: a resume tells the rest
-        ) if getattr(ctx, key, None) is not None},
+        "context_observations": {key: value for key in _CONTEXT_OBSERVATION_KEYS
+                                 if (value := getattr(ctx, key, None)) is not None},
         "round_idx": round_idx, "tool_schemas": tool_schemas,
         **capture_schema_choices(ctx),
         "seen": sorted(seen), "owner_directives": getattr(ctx, "_owner_directives", []),
@@ -280,7 +280,7 @@ def continuation_state(ctx: Any, messages: list, trace: dict, usage: dict,
             "reason": getattr(ctx, "pending_restart_reason", None),
             "evolution": bool(getattr(ctx, "pending_restart_is_evolution", False)),
         },
-        "route": {key: getattr(ctx, key, None) for key in (
+        "route": {**{key: getattr(ctx, key, None) for key in (
             "active_model", "active_effort", "active_use_local", "active_context_mode",
             "active_model_override", "active_effort_override", "active_use_local_override",
             "active_role_override", "_switch_role", "route_wait_on_primary", "primary_route", "_route_facts_pending",
@@ -288,21 +288,21 @@ def continuation_state(ctx: Any, messages: list, trace: dict, usage: dict,
             "_lead_episode", "_lead_cause", "_lead_return_from", "_lead_role",  # one departure fact, including an unaccepted return
             "_owner_model_applied_id",  # only a completed handover survives a checkpoint
             "_owner_processing_applied_id",  # a tier act the mind was already told of
-        )},
+        )}, "work_route_options": work_route_checkpoint(ctx)},
         "delivery_candidate": asdict(candidate) if candidate is not None else None,
         "delivery": {key: getattr(ctx, key, None) for key in (
-            "_delivery_candidate_revision", "_delivery_control_required",
+            "_delivery_candidate_revision", "_delivery_control_required", "_delivery_author",  # who wrote its bytes
             "_delivery_evidence_revision", "_delivery_evidence_fingerprint", "_restored_owner_revision",
             "_delivery_effective_criteria", "_delivery_material_tool_indices",
             "_acceptance_ack_source_sha256", "_completion_request", "_completion_conflict", "_completion_selected",
-            "_completion_observation", "_completion_held_sha256", "_completion_riding_send", "_presence_completion",
+            "_completion_observation", "_completion_held_sha256", "_completion_offered", "_completion_riding_send", "_presence_completion",
             "_presence_completion_owner_revision", "_acceptance_observation",
             "_place_message_calls", "_records_only_noted", "_restored_send_unknown",
             "_presence_forced_declaration", "_presence_forced_pending", "_presence_completion_accepted",
             "_presence_selection_seq", "_presence_released", "_presence_delivered", "_presence_covered",
             "_swarm_handoff_attempt", "_task_acceptance_sealed_fence_token", "_task_acceptance_sealed_fence_generation",
-            "_owner_reply_revision", "_answered_reply_rows", "_owner_message_sent", "_pre_delivery_noticed",
-            "_red_check_noticed", "_subagent_handoff_shown",
+            "_owner_reply_revision", "_answered_reply_rows", "_owner_message_sent", "_main_message_sent", "_main_message_sent_latest", "_pre_delivery_noticed", "_pre_delivery_ask_shown",
+            "_red_check_noticed", "_subagent_handoff_shown", "_delivery_repair", "_display_checked", "_display_repaired",
         ) if getattr(ctx, key, None) is not None},
         # The block keeps its stored name; the task-acceptance flags it once carried are gone
         # (a pre-fold continuation still has them: ``restore_continuation_state`` ignores them).
@@ -312,20 +312,18 @@ def continuation_state(ctx: Any, messages: list, trace: dict, usage: dict,
             "_acceptance_pending_review_choice": str(getattr(ctx, "_acceptance_pending_review_choice", "") or ""),
             # A left commit/change review wait, by value; its owner token says whether a
             # restored copy still has live custody in the resuming process.
-            "_left_review_wait": (dict(getattr(ctx, "_left_review_wait", None))
-                                  if isinstance(getattr(ctx, "_left_review_wait", None), dict) else None),
+            "_left_review_wait": dict(w) if isinstance(w := getattr(ctx, "_left_review_wait", None), dict) else None,
             # What the result review already put before the mind, as its owner keeps it (JSON); a review
             # still running is read again from its ledger, never carried.
             **{key: getattr(ctx, key) for key in _RESULT_REVIEW_SHOWN if getattr(ctx, key, None)},
         },
-    }
+    })
 
 
 def store_continuation_source(ctx: Any, state: dict, source_id: str) -> dict:
     """Persist one continuation state through the existing actor source store."""
     root = pathlib.Path(ctx.budget_drive_root or ctx.drive_root)
-    return store_actor_source_bytes(root, ctx.task_id, category="context_checkpoints",
-                                    source_id=source_id,
+    return store_actor_source_bytes(root, ctx.task_id, category="context_checkpoints", source_id=source_id,
                                     data=json.dumps(state, ensure_ascii=False).encode(), extension="json")
 
 
@@ -343,9 +341,9 @@ def _resume_point(round_idx: int, pending: list[str], *, selected: bool, budget_
 def pause_resume_point(limit_ctx: Any, ctx: Any, *, delivery_candidate: bool = False) -> dict:
     """Capture the phase once, whether the pause keeps its stack or releases it."""
     from ouroboros.budget_pause import pending_tool_call_ids
-
+    from ouroboros.loop_output_exhaustion import pause_round
     return _resume_point(
-        int(limit_ctx.round_idx), pending_tool_call_ids(limit_ctx.messages),
+        pause_round(limit_ctx), pending_tool_call_ids(limit_ctx.messages),
         selected=bool(delivery_candidate or getattr(limit_ctx, "resume_candidate", False)),
         budget_tail=getattr(limit_ctx, "budget_tail", "tool"),
         abandoned=list(getattr(ctx, "_abandoned_model_attempts", None) or []),
@@ -487,32 +485,27 @@ def load_owner_wait(ctx: Any, handoff: dict | None = None) -> dict:
     return state
 
 
-def restore_owner_wait_allowed(root: Any, task: dict, *, strict: bool = False, expiring: bool = False) -> bool:
-    """Current wait and acknowledged restart authorize a locator; strict preserves read failures.
+def restore_owner_wait_allowed(root: Any, task: dict, *, strict: bool = False, expiring: bool = False, naming: bool = False,
+                               boot_look=None, protect_delegates: bool = False, reselect: bool = False) -> bool:
+    """An acknowledged restart and current wait authorize return; a held choice needs a separate Resume.
 
-    ``expiring``: the caller is settling the task's explicit deadline (#939), so only that
-    elapsed deadline is not a refusal; every other check and read still binds."""
+    A boot uses its own receipt; live admission obeys later Restart. Strict reads preserve faults, expiry
+    waives only the explicit deadline, and run protection requires a door that keeps runs."""
     from ouroboros.cancel_intents import has_active_intent
     from ouroboros.deadline_utils import parse_deadline_ts, utc_now
-    from ouroboros.delegate_recovery import _ack_direct_exec_successor, _read_restart_transaction, _restart_transaction_path
+    from ouroboros.delegate_recovery import owner_restart_in_progress
+    from ouroboros.delegate_restart_records import RestartLook, receiver_revoked
+    from ouroboros.owner_wait_restart import native_wait_source, same_native_wait
     from ouroboros.config import resolve_task_execution_timeout_sec
     from ouroboros.model_wait import execution_elapsed_seconds
-    import time
 
-    handoff = task.get("_owner_wait_resume")
-    if not isinstance(handoff, dict):
+    if (not isinstance(handoff := task.get("_owner_wait_resume"), dict)
+            or (protect_delegates and handoff.get("without_delegates"))
+            or (not naming and boot_look is None and owner_restart_in_progress(root))
+            or (boot_look is not None and receiver_revoked())):
         return False
     root = pathlib.Path(root)
-    from ouroboros.delegate_recovery import owner_restart_in_progress
-    if owner_restart_in_progress(root):
-        return False
-    _ack_direct_exec_successor(root)
     task_id = str(task.get("id") or "")
-    transaction_id = str(handoff.get("restart_transaction_id") or "")
-    transaction = {} if strict else _read_restart_transaction(root, transaction_id)
-    if not strict and (transaction.get("status") != "normal_exit_acknowledged"
-                       or task_id not in transaction.get("task_ids", [])):
-        return False
     row = load_task_result(root, task_id, strict=True) or {}
     wait = row.get("owner_wait") or {}
     if (row.get("status") in _TRULY_TERMINAL_STATUSES
@@ -524,30 +517,31 @@ def restore_owner_wait_allowed(root: Any, task: dict, *, strict: bool = False, e
     if deadline is not None and deadline <= utc_now() and not expiring:
         return False
     started = float(handoff.get("started_at") or wait.get("started_at") or 0)
-    now = time.time()
     ceiling = resolve_task_execution_timeout_sec(task)  # None = no execution bound to have outlived
     # ONE shared clock (``model_wait.execution_elapsed_seconds``): wall time minus
     # the quota union minus the budget-paused carrier. A task that was paused and
     # then parked in an owner wait must not have that paused time charged to its
     # finite lifetime by this reader alone (#1196, F5).
-    # The durable row is the authority whenever it carries the field (0.0 included);
-    # the handoff is the fallback for a row written before it existed.
-    paused_carrier = wait.get("budget_paused_sec")
-    if paused_carrier is None:
-        paused_carrier = handoff.get("budget_paused_sec") or 0.0
+    paused = wait.get("budget_paused_sec")  # a durable zero wins over the legacy handoff clock
     executed = execution_elapsed_seconds(
         {"task": task, "started_at": started,
          "model_wait_quota_clock": wait.get("model_wait_quota_clock") or {},
-         "budget_paused_sec": paused_carrier}, now)
+         "budget_paused_sec": (handoff.get("budget_paused_sec") or 0.0) if paused is None else paused}, time.time())
     if started and ceiling is not None and executed >= ceiling:
         return False
     # Independent controls apply even when restart/replay evidence is unreadable.
-    if strict:
-        transaction = json.loads(_restart_transaction_path(root, transaction_id).read_text(encoding="utf-8"))
-    if not isinstance(transaction, dict):
-        raise ValueError("Owner-wait restart transaction is unreadable")
-    if transaction.get("status") != "normal_exit_acknowledged" or task_id not in transaction.get("task_ids", []):
+    look = boot_look if boot_look is not None else RestartLook(root)
+    try:
+        source = native_wait_source(look, handoff, task_id, naming=naming, reselect=reselect)
+        if not source or protect_delegates and source.get("door") == "owner_restart":
+            return False
+    except (OSError, ValueError):
+        if strict or naming:
+            raise
         return False
+    if (reselect or handoff.get("resume_only_from")) and (not same_native_wait(handoff, wait)
+            or wait.get("task_attempt") != task.get("_attempt", 1)):
+        return False  # a retained choice cannot name another source or episode
     read_actor_source_bytes(root, task_id, wait["source_ref"])
     return True
 
@@ -566,11 +560,9 @@ def worker_owner_wait(wid: int, in_q: Any, out_q: Any, ctx: Any,
     identity = {"type": "owner_wait", "worker_id": wid, "pid": os.getpid(),
                 "task_id": ctx.task_id, "task_attempt": int(ctx.task_attempt or 1),
                 "wait_id": checkpoint["wait_id"]}
-    # The existing deferred buffer must reach the supervisor before parking.
-    # Remove only a successfully submitted prefix; its final flush cannot repeat it.
-    while ctx.pending_events:
-        out_q.put({**ctx.pending_events[0], "worker_id": wid})
-        del ctx.pending_events[0]
+    # Drain the deferred prefix before the park; ambiguous child choices do not replay.
+    from ouroboros.tools.control_events import drain_pending_events
+    drain_pending_events(ctx, lambda event: out_q.put({**event, "worker_id": wid}))
     out_q.put({**identity, "phase": "park", "checkpoint": checkpoint})
     peek = OwnerMailboxPeek()
     # The bound's absolute instant; None = an unbounded wait.
@@ -765,7 +757,8 @@ def park_owner_pause_warm(limit_ctx: Any, ctx: Any, *, fence: dict, detached: li
     # once, including capacity reacquisition. Reviewer owners keep their own clocks.
     model_sleep.begin(ctx)
     try:
-        checkpoint = checkpoint_owner_wait(ctx, messages, trace, usage_for_state, int(limit_ctx.round_idx),
+        from ouroboros.loop_output_exhaustion import pause_round
+        checkpoint = checkpoint_owner_wait(ctx, messages, trace, usage_for_state, pause_round(limit_ctx),
                                            list(limit_ctx.tool_schemas or []),
                                            set(limit_ctx.owner_msg_seen or ()), pause=pause)
         checkpoint["sleep_started_at"] = ctx._model_sleep_started
@@ -917,13 +910,12 @@ def direct_owner_wait(ctx: Any, checkpoint: dict) -> str:
 
     control = ctx.model_wait_context
     root = pathlib.Path(ctx.budget_drive_root or ctx.drive_root)
-    if getattr(ctx, "event_queue", None) is None:
+    if getattr(ctx, "event_queue", None) is None:  # Presence can keep events for its final flush
         from ouroboros.presence_owner_contact import flush_owner_events
         flush_owner_events(root, ctx.pending_events)
-    # Without a queue (a Presence turn may have none) the buffer keeps its events for the final flush.
-    while ctx.pending_events and getattr(ctx, "event_queue", None) is not None:
-        ctx.event_queue.put(dict(ctx.pending_events[0]))
-        del ctx.pending_events[0]
+    else:
+        from ouroboros.tools.control_events import drain_pending_events
+        drain_pending_events(ctx, lambda event: ctx.event_queue.put(dict(event)))
     wait = set_owner_wait(root, ctx.task_id, {**checkpoint, "state": "waiting", "is_direct_chat": True})
     get_direct_activity_registry().mark_parked(ctx.task_id, wait, drive_root=root)
     peek = OwnerMailboxPeek(waking_only=True)  # an inline author still hears place arrivals here
@@ -1242,28 +1234,30 @@ def park_for_left_review(tools: Any, limit_ctx: Any, content: Any, emit_progress
 
 
 def restore_continuation_state(tools: Any, state: dict, messages: list, trace: dict,
-                               usage: dict, seen: set) -> None:
-    """Rebind the saved cognition onto the live loop objects (shared by every
-    same-ID continuation). Python handles (browser, executors, services) are
-    NOT restored: they died with the previous process and stay invalidated."""
+                               usage: dict, seen: set, *, context_source_task_id: str | None = None) -> None:
+    """Restore saved cognition onto the live loop objects for every continuation.
+    Only frozen working recovery can bind another exposure source task, granting no other authority.
+    Python handles (browser, executors, services) are not restored and stay invalidated."""
     from ouroboros.continuation_tools import restore_schema_choices
-    from ouroboros.loop_delivery import FRESH_ANSWER_CONTROLS, DeliveryCandidate
+    from ouroboros.loop_delivery import FRESH_ANSWER_CONTROLS, DeliveryCandidate, owed_repair
     from ouroboros.primary_route_observation import ROUND_REFUSALS_KEY  # a round's refusal record: this process's only
     from ouroboros.context_view_facts import FRESH_FACTS_KEY  # so is a facts row's freshness: a cold return keeps the row
     from ouroboros.model_wait import adopt_handoff_clock, budget_paused_seconds
     from ouroboros.settings_integrity import restore_cognition
+    from ouroboros.context_source_view import restore_context_exposure
+    from ouroboros.delegate_resume import without_answer_projection
 
-    ctx = tools._ctx
+    ctx, state = tools._ctx, without_answer_projection(state)  # an older snapshot's stamped projection retires too
     restore_cognition(state.get("cognition"))
     # Missing old observations are unknown, not this new process's startup seed.
     # None is the known fresh state; an empty mark has no historical anchor.
     for key in ("_nanny_metered_progress", "_nanny_delegate_baseline"):
         setattr(ctx, key, (state.get("nanny_activity") or {}).get(key, {}))
     for key, value in (state.get("context_observations") or {}).items():
-        if key in {"_last_context_observation", "_inspected_context_view", "_pending_compaction", "_historical_author_inputs",
-                   "_pending_owner_dialogue", "_mark_changes_since", "_capability_breakage_told", *_SEND_OBSERVER_KEYS}:
+        if key in _CONTEXT_OBSERVATION_KEYS:
             setattr(ctx, key, value)
     messages[:] = state["messages"]
+    restore_context_exposure(ctx, messages, source_task_id=context_source_task_id)
     restore_schema_choices(ctx, state)
     trace.update(state["trace"])
     usage.update({key: value for key, value in state["usage"].items() if key not in (ROUND_REFUSALS_KEY, FRESH_FACTS_KEY)})
@@ -1308,8 +1302,9 @@ def restore_continuation_state(tools: Any, state: dict, messages: list, trace: d
     # result review's shown facts cannot say what was shown: those findings are shown once more.
     review = {key: value for key, value in state["acceptance"].items()
               if key in {"_acceptance_pending_review_choice", "_left_review_wait", *_RESULT_REVIEW_SHOWN}}
-    for key, value in {**state["route"], **state["delivery"], **review}.items():
-        setattr(ctx, key, value)
+    for key, value in {**restore_work_route_checkpoint(ctx, state["route"]), **state["delivery"], **review}.items():
+        if key != "_completion_offered" or state.get("task_id") == ctx.task_id:
+            setattr(ctx, key, value)
     from ouroboros.loop_nudges import restore_authoring_handover
     from ouroboros.task_finalization import schedule_report_ctx
 
@@ -1345,6 +1340,7 @@ def restore_continuation_state(tools: Any, state: dict, messages: list, trace: d
     candidate = state.get("delivery_candidate")
     ctx._delivery_candidate = DeliveryCandidate(**{key: value for key, value in candidate.items()
         if key != "repair_attempted"}) if candidate else None
+    ctx._delivery_repair = owed_repair(state, ctx._delivery_candidate)  # only its writer's own row, for these bytes
     if (value := ctx._delivery_candidate) is not None:
         if schedule_report:
             value.quiet = True  # a pre-upgrade report, selected or not, stays a record on every place state
@@ -1470,6 +1466,7 @@ def rebind_restored_route(tools: Any, state: dict, messages: list) -> tuple:
     from ouroboros.context_fit import restored_start
     from ouroboros.context_timing import timed
     from ouroboros.loop_round_limits import COLD_RETURN_ATTR
+    from ouroboros.primary_route_observation import restored_selection
     from ouroboros.start_lease import rebind_kept
 
     ctx = tools._ctx
@@ -1488,6 +1485,7 @@ def rebind_restored_route(tools: Any, state: dict, messages: list) -> tuple:
     frozen, sent, shown = state["tool_schemas"], list(messages), messages[0] if messages else None
     basis, _ = refresh_runtime_for_resume(ctx, messages, ctx.context_fit_plan)
     added, start = restore_omissions(tools), restore_mode or owner
+    basis = restored_selection(ctx, basis, added)  # my forms on the refreshed capture; a kept start tells it too
     source, limit = [*messages, *added], tool_schema_limit(route["model"], use_local=route["use_local"])
 
     @cache
@@ -1567,6 +1565,8 @@ def prepare_owner_wait_handoffs(root: Any, running: dict, transaction_id: str, *
     Planned restarts and updates may return a sleeper to its existing wait.
     Manual Restart excludes sleep: it stays held until explicit Resume.
     """
+    from ouroboros.owner_wait_restart import same_native_wait
+
     selected = set()
     reasons = {"owner", "review", "sleep"} if include_sleep else {"owner", "review"}
     if direct is None:
@@ -1584,15 +1584,17 @@ def prepare_owner_wait_handoffs(root: Any, running: dict, transaction_id: str, *
         if not task_id or task_id in selected:
             continue
         try:
-            row = load_task_result(root, task_id, strict=True) or {}
-        except (OSError, ValueError, TypeError, RuntimeError):
-            log.warning("Restart handoff could not read task %s; its retention stays unresolved", task_id, exc_info=True)
+            wait = (load_task_result(root, task_id, strict=True) or {}).get("owner_wait")
+            if (not isinstance(wait, dict) or wait.get("state") != "waiting"
+                    or wait.get("reason") not in reasons or not wait.get("source_ref")):
+                continue
+            read_actor_source_bytes(root, task_id, wait["source_ref"])
+        except (OSError, ValueError, TypeError, RuntimeError, KeyError):
+            log.warning("Restart handoff of %s could not verify its wait source", task_id, exc_info=True)
             continue
-        wait = row.get("owner_wait") or {}
-        if (wait.get("state") != "waiting" or wait.get("reason") not in reasons
-                or not wait.get("source_ref")):
-            continue
-        read_actor_source_bytes(root, task_id, wait["source_ref"])
+        prior = task.get("_owner_wait_resume") or {}
         task["_owner_wait_resume"] = {**wait, "restart_transaction_id": transaction_id}
+        if prior.get("without_delegates") and same_native_wait(prior, wait):
+            task["_owner_wait_resume"]["without_delegates"] = True
         selected.add(task_id)
     return selected

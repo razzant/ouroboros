@@ -17,6 +17,12 @@ from tests.system_e2e.interfaces import FAKE_HANG_MARKER, FakeClaudexorDaemon
 from tests.test_restart_saved_work import _working_run
 
 
+def _boot_and_first_pass(maintenance):
+    """A boot's custody sweep, then its generation's first delegated reconcile: the periodic pass's step (a boot
+    itself never waits on an engine)."""
+    maintenance._startup_custody_sweep()
+    maintenance._reconcile_delegated_runs(maintenance._live_task_ids)
+
 
 @pytest.mark.parametrize("owner_stop", [False, True], ids=["natural-completion", "owner-stop"])
 def test_saved_parent_boot_retains_then_settles_original_run(tmp_path, monkeypatch, owner_stop):
@@ -70,7 +76,7 @@ def test_saved_parent_boot_retains_then_settles_original_run(tmp_path, monkeypat
         assert server_maintenance._live_task_ids() == set()
 
         for _ in range(2):
-            server_maintenance._startup_custody_sweep()
+            _boot_and_first_pass(server_maintenance)
         reconciled = oracle.events(custody.RECONCILED)
         assert [row["action"] for row in reconciled] == ["left_live", "left_live"]
         assert all(row["run_id"] == run_id and row["state"] == "running" for row in reconciled)
@@ -91,8 +97,8 @@ def test_saved_parent_boot_retains_then_settles_original_run(tmp_path, monkeypat
         # The boot/periodic reconciler now observes either the deliberate owner
         # terminal or the engine's natural completion; neither starts another run.
         custody._CUSTODY.clear()
-        server_maintenance._startup_custody_sweep()
-        server_maintenance._startup_custody_sweep()
+        _boot_and_first_pass(server_maintenance)
+        _boot_and_first_pass(server_maintenance)
         expected = "cancelled" if owner_stop else "succeeded"
         settled = oracle.events(custody.SETTLED)
         assert len(settled) == 1 and settled[0]["run_id"] == run_id and settled[0]["state"] == expected

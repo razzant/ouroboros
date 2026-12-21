@@ -7,22 +7,27 @@ never as an empty success; hard-linked outputs and supplied member provenance; s
 work-domain end; a foreground command's whole group; staged inputs held by their task; a native skill-payload run
 drafted in its work copy; an installed script skill run from its verified work copy with dependencies built there;
 a task's own evidence over a work folder: an exact-bytes write, an ignored output, the attribution baseline and the
-result-review material.
+result-review material; a review checkout's registration, read in the work repository's own spellings.
 """
 
 from __future__ import annotations
 
 import base64
+import errno
 import hashlib
 import io
 import json
 import os
 import pathlib
+import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import zipfile
+from contextlib import nullcontext
+from types import SimpleNamespace
 
 import pytest
 
@@ -207,7 +212,7 @@ def test_a_work_domain_deadline_without_a_confirmed_end_reaches_query_code_with_
         assert observed.stdout == b"PARTIAL SOURCE" and observed.stderr == b"PARTIAL DIAGNOSTIC"
         assert isinstance(raised[0].__cause__, subprocess.TimeoutExpired)
         answer = result.text
-        assert "timed out without the container confirming" in answer, answer
+        assert "container process group" in answer and "unconfirmed" in answer, answer
         assert "exit_code=unknown" in answer and "PARTIAL SOURCE" in answer and "PARTIAL DIAGNOSTIC" in answer, answer
         assert result.status == "error" and result.meta.get("backend_settled") is False, result
         # The registry's invocation drive owns these records, not fake_docker's standalone data root.
@@ -239,6 +244,33 @@ def test_a_workspace_at_the_mapping_root_lists_reads_searches_and_captures(env, 
     assert "src/main.py" in tree and "readme" in read and "src/main.py:1" in found, (tree, read, found)
     assert "main.py" in status and manifest["status"] == "ready_with_changes", (status, manifest)
     assert b"VALUE = 2" in (env.root / "capture" / "workspace.patch").read_bytes()
+
+
+@pytest.mark.parametrize("staging", [True, False], ids=["staging_root", "no_staging_root"])
+def test_a_work_capture_diffs_untracked_files_in_one_container_call(env, monkeypatch, staging):
+    """#3747 in the work domain: the batched diff's private index lives under ``staging_root``
+    and it runs in the container; a domain naming no staging root keeps the per-file command there, with an
+    advisory note. Either way the patch holds that command's bytes and the service opens nothing in the tree by
+    its own pathname."""
+    from ouroboros.workspace_patch_capture import write_workspace_patch_artifacts
+
+    docker = _managed(env, monkeypatch, **({"staging_root": str(env.work / "staging")} if staging else {}))
+    repo = _work_repo(env.work / "app", {"README.md": "readme\n"})
+    for rel, text in (("src/new.py", "NEW = 1\n"), ("notes with space.md", "notes\n")):
+        (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+        (repo / rel).write_text(text, encoding="utf-8")
+    task = {"metadata": {"workspace_preflight": {"git": {"head": _git(repo, "rev-parse", "HEAD").decode().strip()}}}}
+    with service_effects_on(env.work, allowed_opens=(str(env.work),)) as seen:
+        _records_out, manifest = write_workspace_patch_artifacts(repo, env.root / "capture", task=task)
+    assert seen == [], seen
+    assert manifest["status"] == "ready_with_changes", manifest["errors"]
+    per_file = [subprocess.run(["git", "diff", "--no-index", "--binary", "--no-ext-diff", "--no-textconv", "--no-color",
+                                "--", os.devnull, rel], cwd=repo, capture_output=True).stdout
+                for rel in manifest["untracked_included"]]
+    assert len(per_file) == 2 and (env.root / "capture" / "workspace.patch").read_bytes() == b"\n".join(per_file)
+    assert len(attached(docker, "--ita-invisible-in-index")) == len(attached(docker, "--pathspec-from-file")) == staging
+    unavailable = [row for row in manifest["diagnostics"] if row.get("reason") == "untracked_patch_batch_unavailable"]
+    assert bool(unavailable) is not staging, manifest["diagnostics"]
 
 
 def test_an_unlistable_work_subtree_is_a_hold_or_a_failure_never_an_empty_success(env, monkeypatch):
@@ -334,6 +366,113 @@ def test_patches_and_file_results_stream_to_the_work_domain(env, monkeypatch):
     assert (repo / "big.bin").read_bytes() == payload
 
 
+@pytest.mark.parametrize("restore_fails", [False, True])
+def test_mapped_work_file_result_prepares_sparse_bytes_and_keeps_failed_rollback(env, monkeypatch, restore_fails):
+    from ouroboros.workspace_file_outputs import prepare_file_outputs
+    from tests._sparse_files import assert_sparse_like_native
+
+    _managed(env, monkeypatch)
+    monkeypatch.setattr(tempfile, "tempdir", str(env.root))  # owned by tmp_path, even on the failure path
+    source = env.work / "disk.bin"
+    size = (2 << 20) + 17
+    with source.open("xb") as handle:
+        handle.write(b"first block")
+        handle.truncate(size)
+    source.chmod(0o644)
+    body = source.read_bytes()
+    before = {"kind": "file", "size": size, "sha256": hashlib.sha256(body).hexdigest(), "mode": 0o644}
+    offset = 1 << 20
+    payload = bytes(offset) + b"new block" + bytes(size - offset - len(b"new block"))
+    archive = env.root / "replacement.zip"
+    with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as zipped:
+        zipped.writestr(source.name, payload)
+    after = {"kind": "file", "size": size, "sha256": hashlib.sha256(payload).hexdigest(), "mode": 0o640}
+    row = {"path": source.name, "before": before, "after": after, "archive_path": str(archive), "member": source.name}
+    restore_error = OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+    outcome = pytest.raises(OSError) if restore_fails else nullcontext()
+    with outcome as caught, prepare_file_outputs([row], env.work) as prepared:
+        backup, replacement = (prepared.temporary / name for name in ("0.before", "0.after"))
+        assert backup.read_bytes() == body and replacement.read_bytes() == payload
+        assert_sparse_like_native(backup, size, [(0, b"first block")])
+        assert_sparse_like_native(replacement, size, [(offset, b"new block")])
+        prepared.apply()
+        assert source.read_bytes() == payload and stat.S_IMODE(source.stat().st_mode) == after["mode"]
+        if restore_fails:
+            def refuse_restore(path, data, **kwargs):
+                assert path == source and data == backup and kwargs == {"mode": before["mode"]}
+                raise restore_error
+
+            monkeypatch.setattr(work_domain, "write_file", refuse_restore)
+        prepared.rollback()
+    if restore_fails:
+        assert caught.value is restore_error
+        assert str(prepared.recovery_manifest) in prepared.recovery
+        assert backup.read_bytes() == body  # the caller already exited preparation despite the error
+        recovery = json.loads(prepared.recovery_manifest.read_text(encoding="utf-8"))
+        assert recovery == {"target": str(env.work), "preimages": [{"path": source.name, **before, "file": backup.name}]}
+        assert not replacement.exists()
+        assert source.read_bytes() == payload
+    else:
+        assert not backup.parent.exists()
+        assert source.read_bytes() == body and stat.S_IMODE(source.stat().st_mode) == before["mode"]
+
+
+def test_mapped_file_materializations_skip_holes_before_publication(env, monkeypatch):
+    """Inspect the plaintext stages themselves; their consumers could sparsify a dense input and hide the defect."""
+    from ouroboros import artifact_directories, artifacts
+    from ouroboros.result_material import _retained_copy
+    from tests._sparse_files import assert_sparse_like_native, native_allocation
+
+    _managed(env, monkeypatch)
+    monkeypatch.setattr(tempfile, "tempdir", str(env.root))
+    source, out = env.work / "disk.bin", env.work / "outputs"
+    out.mkdir()
+    position, data, size = 1 << 20, b"mapped data", (2 << 20) + 17
+    with source.open("xb") as handle:
+        handle.seek(position)
+        handle.write(data)
+        handle.truncate(size)
+    extents, payload = [(position, data)], source.read_bytes()
+    identity = {"size": size, "sha256": hashlib.sha256(payload).hexdigest()}
+    ctx = _registry(env, env.work)._ctx
+    copy, package = artifacts.copy_artifact_file, artifact_directories._package_directory
+    checked = []
+
+    def observe_copy(spool, target, **kwargs):
+        if isinstance(spool, pathlib.Path) and spool.name == source.name:
+            assert spool != source
+            assert_sparse_like_native(spool, size, extents)
+            checked.append("artifact")
+        elif hasattr(spool, "fileno") and kwargs.get("expected") == identity:
+            info = os.fstat(spool.fileno())
+            native = native_allocation(env.root, size, extents)
+            assert info.st_size == size
+            assert info.st_blocks * 512 <= max(native, size // 8 - 1)
+            checked.append("result")
+        return copy(spool, target, **kwargs)
+
+    def observe_package(ctx, root, entries, *args, **kwargs):
+        [(name, spool)] = entries
+        assert name == "disk.bin" and spool != source
+        assert_sparse_like_native(spool, size, extents)
+        checked.append("archive")
+        return package(ctx, root, entries, *args, **kwargs)
+
+    monkeypatch.setattr(artifacts, "copy_artifact_file", observe_copy)
+    monkeypatch.setattr(artifact_directories, "_package_directory", observe_package)
+    artifact = artifacts.copy_file_to_task_artifacts(ctx, source)
+    assert artifact["source_path"] == str(source) and artifact["sha256"] == identity["sha256"]
+    assert pathlib.Path(artifact["path"]).read_bytes() == payload
+    retained = _retained_copy(ctx.drive_root, ctx.task_id, {"path": str(source), **identity})
+    assert "retained" in retained, retained
+    assert pathlib.Path(retained["retained"]).read_bytes() == payload
+    ledger, archive = artifact_directories.copy_directory_to_task_artifacts(ctx, out, member_sources=[("disk.bin", source)])
+    assert json.loads(pathlib.Path(ledger["path"]).read_text(encoding="utf-8"))["files"] == [{"path": "disk.bin", **identity}]
+    with zipfile.ZipFile(archive["path"]) as zipped:
+        assert zipped.read("disk.bin") == payload
+    assert checked == ["artifact", "result", "archive"]
+
+
 def test_an_unconfirmed_work_domain_end_reaches_its_consumer_and_keeps_its_record(env, monkeypatch):
     """When the container does not confirm a process group ended, a write and a Git read report it
     (``WorkDomainUnsettled``, never ``process_not_started``) with what arrived, and the executor records stay."""
@@ -345,10 +484,14 @@ def test_an_unconfirmed_work_domain_end_reaches_its_consumer_and_keeps_its_recor
     with pytest.raises(work_domain.WorkDomainUnsettled) as wrote:
         work_domain.write_text(repo / "b.txt", "two\n")
     assert (repo / "b.txt").read_text() == "two\n" and wrote.value.process_not_started is False
+    before_git = set(docker.records())
     with pytest.raises(work_domain.WorkDomainUnsettled) as ran:
-        work_domain.run(["git", "status", "--porcelain"], cwd=str(repo), capture_output=True, text=True)
-    assert "b.txt" in ran.value.result.stdout
-    assert docker.records()  # kept for Panic and shutdown to settle
+        work_domain.run(["git", "status", "--porcelain"], cwd=str(repo), capture_output=True,
+                        text=True, encoding="utf-16-le", errors="strict")
+    observed = ran.value.result
+    assert ran.value.process_not_started is False and observed.backend_settled is False
+    assert observed.stdout == b"?? b.txt\n"  # odd byte count: strict UTF-16LE decoding would raise
+    assert set(docker.records()) > before_git  # the Git launch remains recorded too
 
 
 def test_a_foreground_command_keeps_custody_of_its_group_until_every_member_ended(env, monkeypatch):
@@ -372,7 +515,8 @@ def test_a_foreground_command_keeps_custody_of_its_group_until_every_member_ende
     assert _records(env)  # an unconfirmed group keeps its record for settlement
 
 
-def test_staged_inputs_are_held_by_their_task_and_retired_with_it(env, monkeypatch):
+@pytest.mark.parametrize("partial", [False, True], ids=["normal", "partial_removal"])
+def test_staged_inputs_are_held_by_their_task_and_retired_with_it(env, monkeypatch, partial):
     """A native run's staged inputs sit in a session scratch its task's drive owns: the custody release retires the
     folder with the task, and a producer's retention marker keeps it as a visible hold instead."""
     from ouroboros import delegate_readonly_inputs, session_scratch
@@ -380,19 +524,57 @@ def test_staged_inputs_are_held_by_their_task_and_retired_with_it(env, monkeypat
 
     staging = env.work / "staging"
     _managed(env, monkeypatch, staging_root=str(staging))
-    repo = _work_repo(env.work / "app", {"input.txt": "selected input\n", "kept.txt": "kept input\n"})
+    repo = _work_repo(env.work / "app", {"kept.txt": "kept input\n"})
     registry = _registry(env, repo)
     drive = env.root / "drive" / "task_drives" / "exec-task"
+    source = repo / "input.bin"
+    with source.open("xb") as handle:
+        handle.seek(1 << 18)
+        handle.write(b"\xffselected extent\n")
+        handle.truncate(2 << 20)
+    expected = source.read_bytes()
     folders = []
-    for invocation, name in (("inv-1", "input.txt"), ("inv-2", "kept.txt")):
+    for invocation, name in (("inv-1", source.name), ("inv-2", "kept.txt")):
         inputs = delegate_readonly_inputs.prepare_readonly_inputs(
             registry._ctx, invocation, [{"root": "active_workspace", "path": name}])
-        folder = pathlib.Path(inputs.selected[0]["local"]).parents[3]
+        [row] = inputs.selected
+        local = pathlib.Path(row["local"])
+        if name == source.name:
+            retained = pathlib.Path(row["retained"])
+            assert (row["size"], row["sha256"]) == (len(expected), hashlib.sha256(expected).hexdigest())
+            assert retained.read_bytes() == local.read_bytes() == expected
+            if source.stat().st_blocks * 512 < len(expected) // 8:
+                assert retained.stat().st_blocks * 512 < len(expected) // 8
+        folder = local.parents[3]
         record = json.loads((drive / "session_scratch_owners" / f"inputs-{invocation}" / "scratch.json").read_text())
         assert folder.name == "w" and folder.parent.parent == staging / "scratch" and record["path"] == str(folder.parent), (folder, record)
         folders.append(folder)
     (folders[1] / RETENTION_MARKER).write_text("the producer kept these inputs\n", encoding="utf-8")
-    retained = session_scratch.release_session_scratch(drive)
+    if partial:
+        workspace, marker = folders[0], folders[0].parent / session_scratch.SCRATCH_MARKER
+        before = marker.read_bytes()
+        disposable = workspace / "removable.txt"
+        disposable.write_bytes(b"disposable")
+        original, calls = work_domain._effect, []
+
+        def fail_after_one_file(verb, path, argv, **kwargs):
+            if verb == "remove" and path in (str(workspace), str(workspace.parent)):
+                calls.append(argv)
+                work_domain.remove(disposable)
+                if path == str(workspace.parent):  # model the old recursive removal spending its marker too
+                    work_domain.remove(marker)
+                raise OSError("synthetic managed removal failed after one file")
+            return original(verb, path, argv, **kwargs)
+
+        with monkeypatch.context() as fault, service_effects_on(env.work, allowed_opens=(str(env.work),)) as seen:
+            fault.setattr(work_domain, "_effect", fail_after_one_file)
+            with pytest.raises(OSError, match="after one file"):
+                session_scratch.release_session_scratch(drive)
+        assert not seen and calls == [["rm", "-rf", "--", work_domain.container_path(workspace)]]
+        assert not disposable.exists() and (workspace / "inputs.json").is_file() and marker.read_bytes() == before
+    with service_effects_on(env.work, allowed_opens=(str(env.work),)) as seen:
+        retained = session_scratch.release_session_scratch(drive)
+    assert not seen
     assert not folders[0].exists() and folders[1].exists()
     assert [row["path"] for row in retained] == [str(folders[1].parent)] and "kept these inputs" in retained[0]["example"]
     from tests._shared import retire_synthetic_retention
@@ -557,6 +739,15 @@ def _installed_skill(env, monkeypatch, root: pathlib.Path, name: str, script: st
     return ToolContext(repo_dir=env.root / "repo", drive_root=drive), drive
 
 
+def _managed_skill_flow(env, monkeypatch, staging, state):
+    # Keep the fake CLI's shebang short even if the project's venv path is long.
+    fixture_python = env.root / "python"
+    fixture_python.symlink_to(sys.executable)
+    with monkeypatch.context() as patch:
+        patch.setattr(sys, "executable", str(fixture_python))
+        return _managed(env, monkeypatch, staging_root=str(staging), skill_state_root=str(state))
+
+
 def test_an_installed_script_skill_runs_from_its_verified_work_copy_with_dependencies_built_there(
         env, monkeypatch, tmp_path):
     """An installed skill under the service's data (outside every mapping), managed: the one dependency owner
@@ -572,7 +763,7 @@ def test_an_installed_script_skill_runs_from_its_verified_work_copy_with_depende
     installed = tmp_path / "installed-skills"
     ctx, drive = _installed_skill(env, monkeypatch, installed, "probe", script, dependencies=["ouroprobe"])
     staging, state = env.work / "staging", env.work / "skill-state"
-    docker = _managed(env, monkeypatch, staging_root=str(staging), skill_state_root=str(state))
+    docker = _managed_skill_flow(env, monkeypatch, staging, state)
     wheels = env.work / "wheelhouse"
     wheels.mkdir()
     _wheel(wheels)
@@ -594,6 +785,186 @@ def test_an_installed_script_skill_runs_from_its_verified_work_copy_with_depende
     assert again["stdout"].split()[0] == "from-the-work-venv" and not (home / "scripts" / "planted.py").exists()
     assert (installed / "probe" / "scripts" / "run.py").read_text() == script  # the installed payload: untouched
     assert not docker.records()
+
+
+@pytest.mark.parametrize("change", ["executable", "directory"])
+def test_managed_script_runs_the_layout_of_an_activated_same_release(env, monkeypatch, change):
+    from ouroboros import capability_evidence, skill_lifecycle_queue
+    from ouroboros.skill_loader import find_skill
+    from ouroboros.tools import skill_exec
+    from tests._skill_candidate_activation_shared import SEATS, _activate, _receipt, _review
+    from tests.review_pool_rosters import pool_roster, pool_seat, set_review_pool
+
+    drive = env.root / "drive"
+    script = ("import os\nfrom pathlib import Path\nfrom stat import S_IXUSR\n"
+              "assert os.environ['IN_FAKE_CONTAINER'] == '1'\n"
+              "print(bool(Path(__file__).stat().st_mode & S_IXUSR), Path('assets/empty').is_dir())\n")
+    ctx, drive = _installed_skill(env, monkeypatch, drive / "skills" / "external", "probe", script)
+    monkeypatch.setenv("OUROBOROS_SKILLS_REPO_PATH", "")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "fixture-review-key")
+    monkeypatch.setattr(skill_lifecycle_queue, "_send_progress", lambda *_a, **_kw: None)
+    probe = capability_evidence.probe
+    monkeypatch.setattr(capability_evidence, "probe", lambda *a, **kw: probe(*a, **{**kw, "allow_fetch": False}))
+    set_review_pool(monkeypatch, pool_roster(*(pool_seat(f"seat-{i}", route) for i, route in enumerate(SEATS))))
+    staging = env.work / "staging"
+    docker = _managed_skill_flow(env, monkeypatch, staging, env.work / "skill-state")
+    workspace = env.work / "workspace"
+    workspace.mkdir()
+    installed = find_skill(drive, "probe")
+    assert installed and not installed.load_error
+    live, digest = installed.skill_dir, installed.content_hash
+    assert not work_domain.is_work(live)
+    source = workspace / "replacement"
+    shutil.copytree(live, source)
+    if change == "executable":
+        (source / "scripts" / "run.py").chmod(0o755)
+    else:
+        (source / "assets" / "empty").mkdir(parents=True)
+
+    def run_script():
+        raw = skill_exec._handle_skill_exec(ctx, skill="probe", script="run.py", args=[])
+        result = json.loads(raw)
+        assert result["exit_code"] == 0, result
+        return result["stdout"].split()
+
+    assert run_script() == ["False", "False"]
+    home = staging / "skills" / "probe" / digest
+    assert (home / "scripts" / "run.py").is_file()  # The old installation already has a cached work copy.
+    dependency_marker = home / ".ouroboros_env" / "built-marker.txt"
+    dependency_marker.parent.mkdir()
+    dependency_marker.write_bytes(b"built dependencies stay")
+    writer = _registry(env, workspace, task_id="candidate-writer")
+    writer._ctx.workspace_mode = "external_workspace"
+    candidate = {"root": "active_workspace", "path": source.name}
+    world = SimpleNamespace(live=live, writer=writer, sent=[], candidate=candidate)
+    old = live.stat().st_ino
+    review = _review(world, monkeypatch)
+    assert review["content_hash"] == digest
+    assert _receipt(_activate(world, review))["ok"]
+    assert live.stat().st_ino != old
+    expected = ["True", "False"] if change == "executable" else ["False", "True"]
+    assert [str(bool((live / "scripts" / "run.py").stat().st_mode & stat.S_IXUSR)),
+            str((live / "assets" / "empty").is_dir())] == expected
+    assert run_script() == expected
+    assert dependency_marker.read_bytes() == b"built dependencies stay"
+
+    with monkeypatch.context() as patch:
+        def no_recopy(*_args):
+            pytest.fail("an unchanged admitted work copy should be reused")
+
+        patch.setattr(work_domain, "import_tree", no_recopy)
+        assert run_script() == expected
+
+    if change == "executable":
+        (home / "scripts" / "run.py").chmod(0o644)
+    else:
+        (home / "assets" / "empty").rmdir()
+    assert run_script() == expected  # Same installation and bytes: the changed work copy is repaired.
+    assert dependency_marker.read_bytes() == b"built dependencies stay"
+    assert not docker.records()
+
+
+@pytest.mark.parametrize("bucket", ["external", "ouroboroshub"])
+def test_managed_script_activation_reports_and_runs_a_ready_replacement(env, monkeypatch, bucket):
+    from ouroboros import capability_evidence, skill_lifecycle_queue, work_skill_payloads
+    from ouroboros.marketplace import isolated_deps
+    from ouroboros.marketplace.install_specs import install_specs_hash
+    from ouroboros.skill_loader import find_skill, skill_state_dir
+    from ouroboros.skill_readiness import skill_readiness_for_execution
+    from ouroboros.tools import skill_exec
+    from tests._skill_candidate_activation_shared import SEATS, _activate, _receipt, _review
+    from tests.review_pool_rosters import pool_roster, pool_seat, set_review_pool
+
+    drive = env.root / "drive"
+    ctx, drive = _installed_skill(env, monkeypatch, drive / "skills" / bucket, "probe", "print('old')\n")
+    monkeypatch.setenv("OUROBOROS_SKILLS_REPO_PATH", "")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "fixture-review-key")
+    monkeypatch.setattr(skill_lifecycle_queue, "_send_progress", lambda *_a, **_kw: None)
+    probe = capability_evidence.probe
+    monkeypatch.setattr(capability_evidence, "probe", lambda *a, **kw: probe(*a, **{**kw, "allow_fetch": False}))
+    set_review_pool(monkeypatch, pool_roster(*(pool_seat(f"seat-{i}", route) for i, route in enumerate(SEATS))))
+    docker = _managed_skill_flow(env, monkeypatch, env.work / "staging", env.work / "skill-state")
+    installed = find_skill(drive, "probe")
+    assert installed and not installed.load_error and not work_domain.is_work(installed.skill_dir)
+    live = installed.skill_dir
+    note = ".ouroboroshub.json"
+    workspace = env.work / "workspace"
+    workspace.mkdir()
+    source = workspace / "replacement"
+    shutil.copytree(live, source)
+    if bucket == "ouroboroshub":
+        (live / note).write_text('{"source":"ouroboroshub","slug":"probe"}', encoding="utf-8")
+    manifest = source / "SKILL.md"
+    manifest.write_text(manifest.read_text(encoding="utf-8").replace(
+        "scripts:\n", "dependencies:\n  npm:\n    - fixture-package\nscripts:\n"), encoding="utf-8")
+    (source / "scripts" / "run.py").write_text(
+        "import os\nfrom pathlib import Path\n"
+        "assert os.environ['IN_FAKE_CONTAINER'] == '1'\n"
+        "assert not Path('.ouroboroshub.json').exists()\n"
+        "print('new', Path('.ouroboros_env/built-marker.txt').read_text())\n", encoding="utf-8")
+    builds = []
+
+    def record_synthetic_build(root, name, home, specs, *, review_dir):
+        assert root == drive and name == "probe" and review_dir == live and work_domain.is_work(home)
+        assert [(spec["kind"], spec["package"]) for spec in specs] == [("npm", "fixture-package")]
+        builds.append(home)
+        dep_dir = isolated_deps.isolated_env_dir(home)
+        dep_dir.mkdir()
+        (dep_dir / "built-marker.txt").write_text("synthetic", encoding="utf-8")
+        record = {"status": "installed", "specs_hash": install_specs_hash(specs), "work_dir": str(home)}
+        for path in (dep_dir / isolated_deps.FINGERPRINT_FILENAME,
+                     skill_state_dir(drive, name) / isolated_deps.DEPS_STATE_FILENAME):
+            path.write_text(json.dumps(record), encoding="utf-8")
+
+    monkeypatch.setattr(isolated_deps, "install_isolated_dependencies", record_synthetic_build)
+
+    def run_script():
+        raw = skill_exec._handle_skill_exec(ctx, skill="probe", script="run.py", args=[])
+        assert raw.startswith("{"), raw
+        return json.loads(raw)
+
+    writer = _registry(env, workspace, task_id="candidate-writer")
+    writer._ctx.workspace_mode = "external_workspace"
+    world = SimpleNamespace(live=live, writer=writer, sent=[],
+                            candidate={"root": "active_workspace", "path": source.name})
+    review = _review(world, monkeypatch)
+    assert run_script()["stdout"].strip() == "old" and not builds
+    receipt = _receipt(_activate(world, review))
+    assert receipt["ok"], receipt
+    assert receipt["readiness_blockers"] == [], receipt
+    assert receipt["activation"] == "active", receipt
+    assert receipt["deps_status"] == "installed" and len(builds) == 1, receipt
+    current = find_skill(drive, "probe")
+    home = work_skill_payloads.deps_home(drive, current)
+    assert home == builds[0] and not (live / ".ouroboros_env").exists()
+    assert (live / note).is_file() == (bucket == "ouroboroshub")
+    assert note not in work_skill_payloads.recorded_copy(drive, "probe")["entries"]
+
+    def no_recopy(*_args):
+        pytest.fail("readiness and execution reuse the existing work copy")
+
+    monkeypatch.setattr(work_domain, "import_tree", no_recopy)
+    assert skill_readiness_for_execution(drive, current).ready
+    ran = run_script()
+    assert ran["exit_code"] == 0 and ran["stdout"].strip() == "new synthetic", ran
+    (isolated_deps.isolated_env_dir(home) / isolated_deps.FINGERPRINT_FILENAME).unlink()
+    readiness = skill_readiness_for_execution(drive, current)
+    assert not readiness.ready and readiness.blockers == ["deps_not_ready:missing"]
+    assert not docker.records()
+
+
+def test_managed_script_keeps_a_marketplace_filename_outside_its_install_bucket(env, monkeypatch):
+    from ouroboros import work_skill_payloads
+    from ouroboros.skill_loader import find_skill
+
+    installed_root = env.root / "external"
+    _, drive = _installed_skill(env, monkeypatch, installed_root, "probe", "print('unused')\n")
+    note = installed_root / "probe" / ".ouroboroshub.json"
+    note.write_text("ordinary payload\n", encoding="utf-8")
+    _managed_skill_flow(env, monkeypatch, env.work / "staging", env.work / "skill-state")
+    loaded = find_skill(drive, "probe")
+    home = work_skill_payloads.materialize_skill(drive, loaded, loaded.content_hash)
+    assert (home / note.name).read_bytes() == note.read_bytes()
 
 
 def _clean_filter_witness(env, repo):
@@ -862,3 +1233,234 @@ def test_a_browser_file_intake_reads_a_work_file_as_read_file_does_never_through
         guard.close()
     kept = b"".join(path.read_bytes() for path in store.rglob("*") if path.is_file())
     assert b"SERVICE SENTINEL" not in kept
+
+
+@pytest.mark.parametrize("mapping", ["identical", "another_address"])
+def test_a_checkout_registration_in_a_work_repository_is_read_confined_by_its_own_spelling(env, monkeypatch, mapping):
+    """A work repository's Git directory and a checkout's registration there are read through the confined descent
+    and compared by the repository's own spellings (``worktree_removal``); the service opens, lists or resolves nothing
+    in the work tree by its pathname. A Finder file or a folder without ``gitdir`` is an entry Git lists nowhere; a link
+    there is unread evidence and refuses. Git's list matches only as spelled. Where the container spells a checkout
+    otherwise, or a wave would put the checkout in the service's data root, preparation refuses before creating the
+    copy. The successful call to the lower-level helper tests identical work paths, not a wave spanning domains."""
+    from types import SimpleNamespace
+
+    from ouroboros import worktree_removal
+    from ouroboros.tools.review_checkout import (
+        CheckoutPreparationUnconfirmed, _checkout_offer_hold, _discard_checkout, _materialize_checkout, _registration,
+    )
+    from ouroboros.tools.review_subject import ReviewSubjectSpec, freeze_subject, isolated_checkout
+    from ouroboros.worktree_removal import directory_identity, listed_worktree, worktree_registration_identity
+
+    executor = section(env)["executor"]
+    if mapping == "another_address":
+        executor = {**executor, "path_mappings": [{"host_path": str(env.work), "backend_path": str(env.root / "view")}]}
+    docker = _managed(env, monkeypatch, executor=executor)
+    repo = _work_repo(env.work / "app", {"a.txt": "one\n"})
+    checkout, common = env.work / "checkouts" / "repo.noindex", repo / ".git"
+    _git(repo, "worktree", "add", "--detach", str(checkout), "HEAD")
+    service_checkout = env.root / "service" / "state" / "review_checkouts" / "token" / "repo.noindex"
+    assert _registration(str(repo), service_checkout).startswith("unknown (worktree list failed: WorkDomainRefused(")
+    for exists in (False, True):
+        if exists:
+            service_checkout.mkdir(parents=True)
+            (service_checkout / "unrelated").write_bytes(b"service files")
+        with service_effects_on(env.work, env.root / "service", allowed_opens=(str(env.work),)) as seen:
+            with pytest.raises(CheckoutPreparationUnconfirmed, match="registration could not be read: .*same domain"):
+                _materialize_checkout(str(repo), service_checkout.parent, service_checkout, None, task_id="task-one")
+        assert not seen and (env.root / "service").exists() is exists
+    assert (service_checkout / "unrelated").read_bytes() == b"service files"
+    if mapping == "another_address":
+        assert _registration(str(repo), checkout).startswith("unknown (worktree list failed: WorkDomainRefused(")
+        assert _checkout_offer_hold(checkout, {}, "") == "checkout_ownership_unproven"
+        with pytest.raises(ValueError, match="at another address"):
+            worktree_registration_identity(common, checkout)
+        with pytest.raises(CheckoutPreparationUnconfirmed, match="identical paths"):
+            _materialize_checkout(str(repo), checkout.parent, checkout, None, task_id="task-one")
+        return
+    ctx = SimpleNamespace(drive_root=env.root / "data")
+    spec = ReviewSubjectSpec(root_kind="active_workspace", root=str(repo), kind="index",
+                             governance_root=str(env.root / "service"))
+    reserved = ctx.drive_root / "state" / "review_checkouts" / "service-round"
+    (repo / "a.txt").write_bytes(b"two\n")
+    _git(repo, "add", "a.txt")
+    with service_effects_on(env.work, reserved, allowed_opens=(str(env.work),)) as seen:
+        with pytest.raises(CheckoutPreparationUnconfirmed, match="isolated checkout domain unavailable: .*same domain"):
+            with isolated_checkout(ctx, spec, token=lambda _frozen: reserved.name):
+                pytest.fail("a service-root checkout cannot become the work-domain reader")
+        frozen = freeze_subject(ctx, spec)
+    assert not seen and not reserved.exists(), seen
+    assert not any(attached(docker, verb) for verb in ("worktree add", "read-tree", "worktree remove"))
+
+    assert _registration(str(repo), checkout) == "registered"  # Git in the container prints the service's spelling
+    with service_effects_on(env.work, allowed_opens=(str(env.work),)) as seen:
+        identity, linked = directory_identity(common), worktree_registration_identity(common, checkout)
+        with monkeypatch.context() as reads:
+            reads.setattr(worktree_removal, "_registry_entries", lambda *_: pytest.fail("preview may not list Git"))
+            reads.setattr(work_domain, "run_in_work", lambda *_a, **_k: pytest.fail("preview may not run commands"))
+            assert _checkout_offer_hold(checkout, {}, "") == ""
+    assert seen == [], seen
+    assert identity[0] == str(common) and linked[0] == str(common / "worktrees" / "repo.noindex"), (identity, linked)
+    _git(repo, "worktree", "lock", "--reason", "retained outside Free", str(checkout))
+    with service_effects_on(env.work, allowed_opens=(str(env.work),)) as seen, monkeypatch.context() as reads:
+        reads.setattr(worktree_removal, "_registry_entries", lambda *_: pytest.fail("preview may not list Git"))
+        reads.setattr(work_domain, "run_in_work", lambda *_a, **_k: pytest.fail("preview may not run commands"))
+        assert _checkout_offer_hold(checkout, {}, "") == "checkout_git_locked"
+    assert seen == [], seen
+    _git(repo, "worktree", "unlock", str(checkout))
+    service_admin = env.root / "service" / "fake-admin"
+    service_admin.mkdir()
+    (service_admin / "gitdir").write_text(str(checkout / ".git"), encoding="utf-8")
+    gitfile = (checkout / ".git").read_bytes()
+    (checkout / ".git").write_text(f"gitdir: {service_admin}\n", encoding="utf-8")
+    with monkeypatch.context() as host, service_effects_on(env.work, service_admin, allowed_opens=(str(env.work),)) as seen:
+        lstat = work_domain.lstat
+
+        def no_service_stat(path):
+            assert not pathlib.Path(path).is_relative_to(service_admin)
+            return lstat(path)
+
+        host.setattr(work_domain, "lstat", no_service_stat)
+        assert _checkout_offer_hold(checkout, {}, "") == "checkout_ownership_unproven"
+        with pytest.raises(ValueError, match="outside its registry"):
+            worktree_registration_identity(common, checkout)
+    assert not seen
+    (checkout / ".git").write_bytes(gitfile)
+    os.unlink(checkout / ".git")  # no forward link: the registration is found by its backlink among Git's entries
+    (common / "worktrees" / ".DS_Store").write_bytes(b"\0\0\0\1Bud1")
+    (common / "worktrees" / "half-made").mkdir()
+    with service_effects_on(env.work, allowed_opens=(str(env.work),)) as seen:
+        found = worktree_registration_identity(common, checkout)
+        assert worktree_registration_identity(common, checkout, linked_only=True) == []
+    assert seen == [] and found == linked, (seen, found)
+    (common / "worktrees" / "linked").symlink_to(common / "worktrees" / "repo.noindex", target_is_directory=True)
+    with pytest.raises(ValueError, match="is a link this cannot read"):
+        worktree_registration_identity(common, checkout)
+
+    def git(rc, rows=(), err=""):
+        out = "".join(f"worktree {row}\0HEAD {'0' * 40}\0detached\0\0" for row in rows)
+        return lambda _args, _timeout: (rc, out, err)
+    with monkeypatch.context() as host:
+        for name in ("realpath", "samefile"):
+            host.setattr(os.path, name, lambda *_a, **_k: pytest.fail("a work path is never resolved on this host"))
+        host.setattr(worktree_removal, "repo_worktrees_registry", lambda *_a, **_k: pytest.fail("no host fallback"))
+        assert listed_worktree(repo, checkout, git=git(0, [str(checkout)]), literal=True) == (
+            "registered", str(checkout), "")
+        elsewhere = str(env.root / "view" / "checkouts" / "repo.noindex")
+        assert listed_worktree(repo, checkout, git=git(0, [elsewhere]), literal=True)[0] == "not listed"
+        unknown = git(129, err="error: unknown switch `z'\n")
+        assert listed_worktree(repo, checkout, git=unknown, literal=True) == ("unknown", "", "")
+
+    new = env.work / "state" / "review_checkouts" / "token" / "repo.noindex"
+    with service_effects_on(env.work, allowed_opens=(str(env.work),)) as seen:
+        _materialize_checkout(str(repo), new.parent, new, frozen)
+        assert work_domain.read_bytes(new / "a.txt", strict=True) == b"two\n"
+        assert _discard_checkout(str(repo), new.parent, new) == ""
+    assert not seen and not new.parent.exists(), seen
+    assert attached(docker, "worktree add") and attached(docker, "read-tree") and attached(docker, "worktree remove")
+
+
+def _finished_work_copies(env, monkeypatch, *, linked=False):
+    """A managed work repository and a maker of finished plain copies of it. ``linked``: the administrator's mapping
+    names a folder that is a link on this host; the container knows only that name, so its Git writes it."""
+    from ouroboros import subagent_worktrees as trees
+    from tests._store_shared import seed_result
+    from tests.test_store import document
+
+    work = env.work
+    if linked:
+        work = env.root / "mapped"
+        work.symlink_to(env.work, target_is_directory=True)
+    _managed(env, monkeypatch, staging_root=str(work / "staging"), executor={
+        **section(env)["executor"], "path_mappings": [{"host_path": str(work), "backend_path": str(work)}]})
+    data = env.root / "service-data"
+    data.mkdir()
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(data))
+    monkeypatch.setenv("OUROBOROS_SUBAGENT_WORKTREE_ROOT", str(env.root / "service-copies"))
+    repo = _work_repo(work / "app", {"a.txt": "base\n", "still.txt": "untouched\n"})
+
+    def finished(task):
+        # ``provision_worktree`` resolves its source, which a linked mapping refuses: the inner maker keeps the spelling.
+        copy = pathlib.Path(trees._provision_git_copy(target_root=repo, task_id=task, snapshot_id=f"task_{task}",
+                                                      data_dir=data, task_copy=True).path)
+        seed_result(data, task, document(task, "completed"))
+        assert copy.parent == work / "staging" / "copies"
+        for link in (copy / ".git", repo / ".git" / "worktrees" / copy.name / "gitdir"):
+            link.write_text(link.read_text(encoding="utf-8").replace(str(env.work), str(work)), encoding="utf-8")
+        return copy
+
+    return data, finished
+
+
+@pytest.mark.parametrize("linked", [False, True], ids=["plain_root", "linked_root"])
+def test_a_finished_copy_in_the_work_container_is_held_saved_and_retried_like_any_other(env, monkeypatch, linked):
+    """One copy, one root: the check and the removal both use the staging root a work copy lives under, so the
+    automatic pass holds it by name, saves it before the first unlink and finishes an interrupted removal from that
+    save, and the owner's discard reaches what no save can take."""
+    from ouroboros import subagent_worktrees as trees, task_source_store as tss, workspace_residual as residual
+    from tests.test_body_candidate_retention import owe
+
+    data, finished = _finished_work_copies(env, monkeypatch, linked=linked)
+
+    def sweep():
+        reasons = {}
+        return trees.prune_orphans(data_dir=data, retention_days=0, live=lambda _task: False,
+                                   reasons=reasons)["removed"], reasons
+
+    def saved():
+        return {row["path"]: tss.get_source_bytes(data, "child", row["path"])
+                for row in tss.list_sources(data, "child", category="workspace_residual")}
+
+    copy = finished("child")
+    (copy / "a.txt").write_text("the helper's edit\n", encoding="utf-8")
+    (copy / "new.txt").write_text("the helper's file\n", encoding="utf-8")
+    debt = owe(data, "another", copy)
+    assert sweep() == (0, {str(copy): "kept_service_capture_owed"}) and (copy / "new.txt").is_file() and not saved()
+    debt.unlink()
+
+    def cut(path, **_options):  # the removal ends after one file and Git's own link
+        (path / "a.txt").unlink()
+        (path / ".git").unlink()
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(work_domain, "remove_tree", lambda path, **options: cut(path) if path == copy else None)
+        with pytest.raises(KeyboardInterrupt):
+            sweep()
+    first = saved()
+    assert trees._record_at(copy, data)["retiring"] and {b"the helper's edit\n", b"the helper's file\n"} <= set(first.values())
+    assert sweep() == (1, {}) and not copy.exists() and saved() == first
+
+    nested = finished("nested")
+    _work_repo(nested / "vendored", {"kept.txt": "a repository no save can take\n"})
+    assert sweep() == (0, {str(nested): "capture_unproven"}) and nested.is_dir()
+    row = trees._record_at(nested, data)
+    offer = residual.discard_offer(row, data, lambda _task: False, trees._resolve_root(None, nested))
+    assert residual.discard_unsaved_copy(row, offer["signature"], data_dir=data, live=lambda _task: False,
+                                         nested=offer["nested"]) and not nested.exists()
+
+
+def test_a_work_copy_reached_through_a_planted_link_is_never_measured_on_the_service(env, monkeypatch):
+    """The work owns its folders and may make one of them a link. The service measures a copy by the confined descent,
+    so a checkout of its own behind such a link is neither marked nor removed; the copy itself still retires."""
+    from ouroboros import subagent_worktrees as trees, worktree_removal
+
+    data, finished = _finished_work_copies(env, monkeypatch)
+    copy = finished("child")
+    row, aside = trees._record_at(copy, data), copy.parent.with_name("aside")
+    assert worktree_removal.candidate_subject(row, copy)["checkout"][4].endswith("/worktrees/child")
+    copy.parent.rename(aside)
+    service = env.root / "service-folder"
+    subprocess.run(["cp", "-Rp", str(aside), str(service)], check=True)
+    copy.parent.symlink_to(service, target_is_directory=True)
+    with service_effects_on(service) as seen:
+        with pytest.raises((OSError, ValueError)):
+            worktree_removal.checkout_identity(copy, pathlib.Path(row["git_dir"]))
+    assert seen == []
+    reasons = {}
+    assert trees.prune_orphans(data_dir=data, retention_days=0, live=lambda _task: False, reasons=reasons)["removed"] == 0
+    assert reasons == {str(copy): "changed"} and (service / "child" / "a.txt").is_file()
+    copy.parent.unlink()
+    aside.rename(copy.parent)
+    assert trees._record_at(copy, data) == row
+    assert trees.prune_orphans(data_dir=data, retention_days=0, live=lambda _task: False)["removed"] == 1 and not copy.exists()

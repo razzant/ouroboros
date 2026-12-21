@@ -26,32 +26,102 @@ def test_unchanged_window_is_not_rewritten_but_a_change_or_aging_is(tmp_path, mo
 
 
 @pytest.mark.parametrize("bound", [False, True], ids=["resolve-at-probe", "bound-target"])
-def test_settings_window_replaces_cached_loaded_window_and_respects_model_max(install_http, monkeypatch, bound):
+@pytest.mark.parametrize("requested", [80_000, 200_000], ids=["fits-the-tag", "above-the-tag-maximum"])
+def test_manual_probe_sizes_the_next_request_without_replacing_the_auto_load(install_http, monkeypatch, bound, requested):
     import httpx
-    from tests._ollama import OllamaHTTP, _compatible_target
-    from ouroboros import capability_evidence as ce, config
-    from ouroboros.llm_ollama_policy import record_window
+    from types import SimpleNamespace
+    from tests._ollama import TOOLS, OllamaHTTP, _compatible_target, chat
+    from ouroboros import capability_evidence as ce, config, context_window as cw, llm_attempt
+    from ouroboros.llm_ollama import OllamaRouteUnsettledError, _identity
+
     target = _compatible_target(monkeypatch, TARGET['base_url'])
     settings = config.runtime_settings()
     server = OllamaHTTP(window=4096)
+    maximum = 131_072
+
     def handler(request):
         if request.url.path == '/api/show':
-            return httpx.Response(200, json={'model_info': {'general.architecture': 'qwen35', 'qwen35.context_length': 131072}})
+            return httpx.Response(200, json={'model_info': {'general.architecture': 'qwen35', 'qwen35.context_length': maximum},
+                                             'capabilities': ['completion']})
         return server(request)
+
     install_http(handler)
     route = dict(provider=target['provider'], model=TARGET['requested_model'], base_url=target['base_url'])
     if bound:
         route.update(target=target, api_key=target['api_key'])
     root = ce.canonical_evidence_root()
-    assert ce.probe(root, **route).window_tokens == 4096
-    settings['OUROBOROS_MODEL_CONTEXT_WINDOWS'] = {'main': 80000}
-    ev = ce.probe(root, **route)
-    assert ev.server_window['tokens'] == 80000
-    assert ce.with_role_window(ev, 80000).server_window['tokens'] == 80000
-    record_window(target, 80000, requested=80000)
-    assert ce.probe(root, **route).server_window['tokens'] == 80000
-    settings['OUROBOROS_MODEL_CONTEXT_WINDOWS'] = {}
-    assert ce.probe(root, **route).window_tokens == 4096
+    key = _identity(target)
+    scope = key.removeprefix('ollama:')
+    auto = ce.probe(root, **route)
+    auto_plan = SimpleNamespace(provider=target['provider'], window_record=cw.resolve_window(auto, 0, root=root, observation_fp=scope, load=0))
+    assert auto_plan.window_record.total.tokens == 4096
+    before = ce._read(root)['main_windows'][scope]
+    settings['OUROBOROS_MODEL_CONTEXT_WINDOWS'] = {'main': requested}
+    wanted = min(requested, maximum)
+    manual = ce.probe(root, **route)
+    assert (manual.window_tokens, manual.source, manual.server_window) == (wanted, ce.SOURCE_USER_SETTING, {})
+    manual = ce.with_role_window(manual, requested)
+    record = cw.resolve_window(manual, 0, root=root, observation_fp=scope, load=requested)
+    assert (record.total.tokens, record.load, record.total.source) == (wanted, requested, ce.SOURCE_USER_SETTING)
+    assert ce._read(root)['probes'][key]['window_tokens'] == 4096
+    planned = ce._read(root)['main_windows'][scope]
+    plan_nonce = planned['manual_plan']
+    assert isinstance(plan_nonce, str) and plan_nonce and plan_nonce != before.get('manual_plan')
+    assert planned == {**before, 'manual_plan': plan_nonce}
+    assert cw.resolve_window(auto_plan, 0, root=root).total.tokens == 4096
+
+    execute, leave = llm_attempt._execute_candidate, [True]
+
+    def revoke(*args, **kwargs):
+        leave[0] = False
+        return execute(*args, **kwargs)
+
+    with monkeypatch.context() as revoked:
+        revoked.setattr(llm_attempt, '_execute_candidate', revoke)
+        with pytest.raises(OllamaRouteUnsettledError, match='route changed while waiting'):
+            chat(target=dict(target), tools=TOOLS, tools_optional=lambda: leave[0])
+    assert not server.posts and ce._read(root)['main_windows'][scope] == planned
+
+    # Only the native chat and its answering /ps witness advance the load of the already captured Auto plan.
+    _, usage = chat(target=dict(target))
+    [post] = server.posts
+    assert post['options']['num_ctx'] == wanted
+    assert usage['ollama_load_statement'] == [scope, before['reads'][0]['sequence'] + 1]
+    assert cw.resolve_window(auto_plan, 0, root=root).total.tokens == wanted
+
+    if requested > maximum:
+        # The same owner setting plans from the new maximum both ways, independent of the old /ps capacity.
+        def repulled(request):
+            if request.url.path == '/api/ps':
+                return httpx.Response(200, json={'models': [{'name': 'mock-model', 'digest': f'reloaded-{maximum}',
+                                                             'context_length': server.window}]})
+            return handler(request)
+        install_http(repulled)
+        for old, maximum in ((wanted, 65_536), (65_536, wanted)):
+            snapshot = ce._read(root)
+            frontier = snapshot['main_windows'][scope]
+            previous_show = snapshot['native_protocols'][key]
+            assert previous_show['local_model'] is True
+            assert previous_show['digest'] != f'reloaded-{maximum}'
+            withdrawn = [previous_show.get(field) for field in (
+                'version', 'shown_at', 'tools_at', 'selected', 'digest',
+            )]
+            assert withdrawn != frontier.get('ollama_density_withdrawn')
+            manual = ce.with_role_window(ce.probe(root, **route), requested)
+            assert manual.window_tokens == maximum
+            plan = cw.resolve_window(manual, 0, root=root, observation_fp=scope, load=requested)
+            assert (plan.total.tokens, plan.next_load, plan.contradicted_by) == (maximum, maximum, None)
+            replanned = ce._read(root)['main_windows'][scope]
+            replan_nonce = replanned['manual_plan']
+            assert isinstance(replan_nonce, str) and replan_nonce and replan_nonce != frontier.get('manual_plan')
+            assert replanned == {
+                **frontier, 'manual_plan': replan_nonce, 'ollama_density_withdrawn': withdrawn,
+            }
+            assert cw.resolve_window(auto_plan, 0, root=root).total.tokens == old
+            _, reloaded_usage = chat(target=dict(target))
+            assert server.posts[-1]['options']['num_ctx'] == maximum
+            assert reloaded_usage['ollama_context']['loaded'] == maximum
+            assert cw.resolve_window(auto_plan, 0, root=root).total.tokens == maximum
 
 
 @pytest.mark.parametrize("light_window", [0, 80_000], ids=["light-auto", "light-explicit"])
@@ -94,7 +164,8 @@ def test_role_load_windows_on_two_named_connections_at_one_url(install_http, mon
         route = {"provider": "openai-compatible", "model": model, "use_local": False, "options": {}}
         bind_context_route(route, settings)
         evidence = probe_context_route(ce.canonical_evidence_root(), route, task={"route_start_read": True})
-        assert evidence.server_window["tokens"] == (load or 4096)
+        assert evidence.window_tokens == (load or 4096)
+        assert evidence.source == (ce.SOURCE_USER_SETTING if load else ce.SOURCE_SERVER_METADATA)
         client.chat(MESSAGES, model, model_role=role, no_proxy=True, max_tokens=64)
         (post,) = servers[f"Bearer test-{name}"].posts
         if load:
@@ -484,15 +555,13 @@ def test_round_cache_projection_carries_the_load_statement():
 
 @pytest.mark.parametrize("number", ["current", "ordinary", "stale", "missing", "another scope", "malformed"])
 def test_an_answer_without_a_current_load_number_raises_no_capacity_in_the_next_fit(install_http, monkeypatch, number):
-    """A 100k answer from a 120k load settles after the runner reloaded at 80k. Read as the next round reads it
-    (``measure_main_fit`` over the plan the new load's own probe builds), a number that is missing (the store was
-    busy at dispatch), stale, of another scope or malformed adds no capacity, durable or this task's own floor,
-    while the answer and its counts stay recorded and anchor the estimate. A current number, and an ordinary
-    provider's answer which carries none, are recorded as before."""
+    """A current native load number admits capacity; a stale, missing or malformed number
+    does not. An answer with a confirmed tokenizer can still anchor its own conversation.
+    A foreign scope binds neither anchor nor capacity. An ordinary provider needs no load number."""
     from dataclasses import replace
-    from types import SimpleNamespace
-    from ouroboros import capability_evidence as ce, context_window as cw, llm_ollama
-    from ouroboros.context_anchor import main_input_anchor, record_input_anchor
+    import httpx
+    from ouroboros import capability_evidence as ce, context_window as cw, llm_ollama, usage_accounting as ua
+    from ouroboros.context_anchor import ACCEPTED_INPUTS_KEY, INPUT_ANCHOR_KEY, main_input_anchor, record_input_anchor
     from ouroboros.context_fit import measure_main_fit
     from ouroboros.llm_ollama import _identity
     from ouroboros.loop_llm_call import _record_round_cache_facts
@@ -504,13 +573,26 @@ def test_an_answer_without_a_current_load_number_raises_no_capacity_in_the_next_
     target = _compatible_target(monkeypatch, TARGET["base_url"])
     scope = _identity(dict(target)).removeprefix("ollama:")
     server = OllamaHTTP(completed(prompt_eval_count=100_000), window=120_000)
-    install_http(server)
+
+    def handle(request):
+        response = server(request)
+        if request.url.path != "/api/show":
+            return response
+        shown = response.json()
+        shown["model_info"]["general.architecture"] = "qwen35"
+        return httpx.Response(200, json=shown)
+
+    install_http(handle)
     root = ce.canonical_evidence_root()
     route = dict(provider=target["provider"], model=TARGET["requested_model"], base_url=target["base_url"])
     ce.probe(root, **route, target=target, force=True)  # the plan's own read of the 120k load
     if number == "missing":
         monkeypatch.setattr(llm_ollama, "record_window", lambda *args, **kw: None)  # the store was busy at dispatch
-    message, usage = chat(target=dict(target), window=0)
+    with ua.usage_scope(ua.UsageScope(drive_root=root, task_id="load-proof", root_task_id="load-proof")):
+        message, usage = chat(target=dict(target), window=0)
+        capture = ua.last_physical_attempt_capture()
+    assert capture.state == "settled"
+    assert capture.density_scope.startswith("tokenizer-v1:ollama:")
     assert message["content"] == "391" and (usage["prompt_tokens"], usage["completion_tokens"]) == (100_000, 4)
     if number == "missing":
         assert usage["ollama_load_statement"] == [scope, None]  # a native answer says it has no number
@@ -528,14 +610,25 @@ def test_an_answer_without_a_current_load_number_raises_no_capacity_in_the_next_
         last["ollama_load_statement"][0] = "another-scope"
     elif number == "malformed":
         last["ollama_load_statement"][1] = True
-    plan = SimpleNamespace(provider=TARGET["provider"], model=TARGET["requested_model"], route_fp=scope,
-                           window_record=None if number == "ordinary" else cw.WindowRecord(scope, load=0),  # Auto's
-                           window_witness_bound=True, output_reserve_tokens=8192, view_kind="")
-    record_input_anchor(accumulated, plan, round_idx=1, estimate_tokens=98_000)
-    anchor, floor = main_input_anchor(accumulated, plan, rewrite_epoch=0)
+    plan = replace(
+        _plan(model=TARGET["requested_model"], provider=TARGET["provider"], window=120_000),
+        route_fp=scope, window_record=None if number == "ordinary" else cw.WindowRecord(scope, load=0),
+        output_reserve_tokens=8192,
+    )
+    # The ordinary control is the projected provider shape without an Ollama receipt.
+    answered = record_input_anchor(
+        accumulated, plan, round_idx=1, estimate_tokens=98_000,
+        candidate=None if number == "ordinary" else capture,
+    )
+    anchor, floor = main_input_anchor(accumulated, answered, rewrite_epoch=0)
     recorded = number in ("current", "ordinary")
-    # The paid usage still anchors this task; it floors it only under the load statement it was accepted under.
-    assert (anchor.input_tokens, floor) == (100_000, 100_000 if recorded else None)
+    if number == "another scope":
+        assert answered is plan
+        assert (anchor, floor) == (None, None)
+        assert INPUT_ANCHOR_KEY not in accumulated and ACCEPTED_INPUTS_KEY not in accumulated
+    else:
+        assert answered.density_scope == ("" if number == "ordinary" else capture.density_scope)
+        assert (anchor.input_tokens, floor) == (100_000, 100_000 if recorded else None)
 
     window = cw.resolve_window(evidence, 8_192, root=root, observation_fp=scope)
     fit_plan = replace(_plan(), provider=TARGET["provider"], model=TARGET["requested_model"], route_fp=scope,
@@ -550,12 +643,13 @@ def test_an_answer_without_a_current_load_number_raises_no_capacity_in_the_next_
 @pytest.mark.parametrize("binding", ["routing-header", "api-key"])
 def test_named_targets_use_the_same_window_receipt_for_planning_and_dispatch(install_http, monkeypatch, binding):
     import httpx
-    from tests._ollama import OllamaHTTP, chat
     from ouroboros import capability_evidence as ce, config
     from ouroboros.context_window import route_observation_scope
+    from ouroboros.llm import LLMClient
     from ouroboros.llm_routing import resolve_target
     from ouroboros.provider_models import CONNECTIONS_KEY
     from ouroboros.response_limits import probe_context_route
+    from tests._ollama import MESSAGES, OllamaHTTP
 
     model = "openai-compatible@lab::mock-model"
     settings = {CONNECTIONS_KEY: [dict(kind="openai-compatible", name="lab", base_url=TARGET["base_url"])],
@@ -584,16 +678,28 @@ def test_named_targets_use_the_same_window_receipt_for_planning_and_dispatch(ins
                  use_local=False, options={})
     a, b = ({**base, **({"default_headers": {"X-Runner": key}} if binding == "routing-header"
                         else {"api_key": key})} for key in ("a", "b"))
-    assert route_observation_scope(route, settings, target=a) != route_observation_scope(route, settings, target=b)
+    scopes = [route_observation_scope(route, settings, target=target) for target in (a, b)]
+    assert all(scopes) and scopes[0] != scopes[1]
+    client = LLMClient()
+
+    def send(target):
+        # Supply the resolved route, not a native admission. The first send to B must discover its own runner.
+        monkeypatch.setattr(client, "_resolve_remote_target", lambda _model: dict(target))
+        message, usage = client.chat(MESSAGES, model, no_proxy=True, max_tokens=64)
+        assert message["content"] == "391"
+        return usage["ollama_load_statement"]
+
     evidence_a = probe_context_route(root, {**route, "_resolved_target": a}, task={"route_start_read": True})
-    assert evidence_a.window_tokens == maxima["a"]
+    assert (evidence_a.window_tokens, evidence_a.source, evidence_a.server_window) == (maxima["a"], ce.SOURCE_USER_SETTING, {})
+    assert probe_context_route(root, {**route, "_resolved_target": b}, task={}, allow_fetch=False).window_tokens == 0
     reads = list(shows)
-    chat(target=a)
+    statement_a = send(a)
     assert shows == reads
-    chat(target=b)
+    statement_b = send(b)
     assert shows == [*reads, "b"]
+    assert [s[0] for s in (statement_a, statement_b)] == scopes and all(s[1] for s in (statement_a, statement_b))
     evidence_b = probe_context_route(root, {**route, "_resolved_target": b}, task={}, allow_fetch=False)
-    assert evidence_b.window_tokens == maxima["b"]
+    assert (evidence_b.window_tokens, evidence_b.source, evidence_b.server_window) == (maxima["b"], ce.SOURCE_USER_SETTING, {})
     if binding == "routing-header":
         assert evidence_a.route_fp != evidence_b.route_fp
     assert probe_context_route(root, {**route, "_resolved_target": a}, task={}, allow_fetch=False).window_tokens == maxima["a"]

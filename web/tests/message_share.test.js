@@ -10,8 +10,9 @@ import { PREPARE_SHARE_ROUTE, SHARE, prepareTelegramShare, registerMessageShare,
 
 function bubble(role, address = 'row:1@2026-11-09T10:00:00Z#aaaaaaaaaaaa') {
     const classes = new Set(['chat-bubble', role]);
+    const message = { textContent: 'Shown words Copy' };
     return { dataset: { rowAddress: address }, classList: { contains: (name) => classes.has(name) },
-        querySelector: () => ({ textContent: 'Shown words Copy' }) };
+        querySelector: (selector) => selector === ':scope > .message' ? message : null };
 }
 
 test('Share applies to the Ouroboros row whose host recorded its words, and to no other row', () => {

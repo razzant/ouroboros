@@ -936,7 +936,12 @@ def test_git_paths_are_utf8_whatever_the_process_default_encoding(tmp_path, monk
     with monkeypatch.context() as patch:
         patch.setattr(subprocess, "run", windows_default)
         assert mutation_attribution._git_status_paths(root) == ["файл.txt", "я.txt"]
-        assert _unstage_sensitive_paths(project) == [".env"]
+
+        def git(*args, **options):
+            return subprocess.run(["git", *args], cwd=project, capture_output=True, **options)
+
+        # The attach snapshot unstages through the caller's Git; its credential names never ride the process default.
+        assert _unstage_sensitive_paths(project, git, managed=False) == [".env"]
     staged = subprocess.run(["git", "diff", "--cached", "--name-only", "-z"], cwd=project, check=True,
                             capture_output=True).stdout
     assert staged == "я.txt".encode("utf-8") + b"\0", "the credential is unstaged and the other name kept"

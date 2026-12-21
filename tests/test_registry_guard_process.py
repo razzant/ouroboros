@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import inspect
+import os
 import pathlib
 import subprocess
 from types import SimpleNamespace
@@ -288,6 +289,31 @@ def test_light_repo_formatter_preserves_sorted_bounded_path_disclosure():
     assert "Affected/dirty paths: (status changed; no paths parsed)." in (
         process_guard._format_light_repo_write_note({}, {})
     )
+
+
+def test_light_repo_snapshot_names_each_file_as_it_is_named_and_sees_an_untracked_rewrite(tmp_path):
+    """Git's line status C-quotes a non-ASCII name and reads a literal arrow as a rename; the snapshot reads Git's NUL
+    records, so the note names each file as it is named, and rewriting an already-untracked file with another length
+    changes the digest (its real path is statted). The note prints a byte name or a name with a control character as its
+    exact JSON literal and every other name as itself (``utils.path_for_prose``, the one rule for a path in prose)."""
+    repo = git_repository(tmp_path / "repo")
+    names = ["данные.txt", *(["a -> b.txt"] if os.name != "nt" else [])]  # Windows refuses ">" in a name
+    for name in names:
+        (repo / name).write_text("first\n", encoding="utf-8")
+    before = process_guard._light_repo_snapshot(repo)
+    for name in names:
+        (repo / name).write_text("rewritten with another length\n", encoding="utf-8")
+    after = process_guard._light_repo_snapshot(repo)
+
+    assert before is not None and after is not None
+    assert before["paths"] == after["paths"] == sorted(names)
+    assert before["digest"] != after["digest"], "a rewrite of an already-untracked file changes the digest"
+    note = process_guard._format_light_repo_write_note(before, after)
+    assert f"Affected/dirty paths: {', '.join(sorted(names))}. Inspect" in note
+    exceptional = ["отчёт.txt", "byte\udcff.txt", "tab\there.txt", "a\rb.txt", "a\nb.txt"]
+    shown = process_guard._format_light_repo_write_note({"paths": exceptional}, {})
+    assert ('Affected/dirty paths: "a\\nb.txt", "a\\rb.txt", "byte\\udcff.txt", "tab\\there.txt", отчёт.txt. Inspect'
+            in shown), shown  # one line; a CR and an LF print apart
 
 
 def test_git_ref_snapshot_detects_a_ref_only_change(tmp_path):

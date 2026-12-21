@@ -24,6 +24,7 @@ from ouroboros.task_results import load_task_result
 from ouroboros.task_status import SETTLED_STATUSES
 from ouroboros.work_stop import parked_stop_view, queue_control
 from supervisor.cancel_publication import CANCEL_ALREADY_SETTLED, CANCEL_CANCELLED, CANCEL_FAILED, CANCEL_NOT_FOUND
+from supervisor.queue_snapshot import without_app_stop_resume_notice
 
 log = logging.getLogger(__name__)
 CHANGED = "expired_park_changed"
@@ -31,6 +32,12 @@ PARTIAL = "expired_park_partly_closed"
 NOTICE = "_expired_park_notice"  # the reminder's own mark on the row; no part of the park
 _reminders_in_flight: set[tuple[str, str]] = set()
 WITHHELD_RECHECK_SEC = 120.0  # a withheld park's reminder re-reads it at most this often (its row's NOTICE)
+_UNSURE_OWNER = frozenset({"store_busy", "liveness_unknown", "review_unconfirmed", "presence_unconfirmed"})
+
+
+def _park_row(row):
+    """Mail receipt changes are not park changes; the control and its exact bound limit still are."""
+    return {key: value for key, value in without_app_stop_resume_notice(row).items() if key != NOTICE}
 
 
 def observe_due_child(q, row):
@@ -141,18 +148,19 @@ def _parent_of(q):
     return parent_of
 
 
-def _reaper_expires(row: dict, *, nested=False) -> bool:
+def _reaper_expires(row: dict, *, nested=False, unsure=None) -> bool:
     """The #939 reaper's own decision (``queue_timeouts.pending_deadline_expirable``): a row it expires without dispatch
     once due is no park Close takes. A root's frozen member counts only when its own deadline is already due (without
-    one, or before it, only the root's limit binds it). Unknown withholds the offer; the reaper decides alone."""
+    one, or before it, only the root's limit binds it). Unknown withholds the offer (``unsure`` notes it); the reaper
+    decides alone."""
     from ouroboros.deadline_utils import task_deadline
 
     if nested and ((own := task_deadline(row)) is None or own.timestamp() > time.time()):
         return False
-    return _reaper_would_expire(row)
+    return _reaper_would_expire(row, unsure)
 
 
-def _reaper_would_expire(row: dict) -> bool:
+def _reaper_would_expire(row: dict, unsure=None) -> bool:
     """The reaper's predicate alone, without its clock: whether this row is its to expire once its own limit is due."""
     from supervisor.queue_timeouts import pending_deadline_expirable
 
@@ -160,6 +168,8 @@ def _reaper_would_expire(row: dict) -> bool:
         return pending_deadline_expirable(row, strict=True)
     except Exception:
         log.debug("The reaper's reading of %s failed; its Close is withheld", row.get("id"), exc_info=True)
+        if unsure is not None:
+            unsure.append(row.get("id"))
         return True
 
 
@@ -189,13 +199,15 @@ def _queue_view(q, memo=None) -> _QueueView:
     return view
 
 
-def _observation(q, task_id, *, late=False, nested=False, owned=None, memo=None):
+def _observation(q, task_id, *, late=False, nested=False, owned=None, memo=None, unsure=None):
     """Read one current row. A missing park is not authority to use the miss lane.
 
     A helper with live descendants of its own is no Close target (Close never alters them); only a root's
     frozen membership (``nested``) observes members whose own descendants it closes first. Live ownership (a review
     operation, a registered actor) is no park; only ``observe`` passes ``owned`` to still read the park's own hard
-    limit for display, recording the owner there instead of refusing. ``memo``: one publication's queue copy."""
+    limit for display, recording the owner's reason there instead of refusing. ``memo``: one publication's queue copy.
+    ``unsure`` collects a row refused only because this reading could not confirm its owner (``_UNSURE_OWNER``), its
+    control (``unknown``, an invalid fence among them) or whether the reaper expires it: no blocker, nor its absence."""
     from supervisor.queue_transitions import _task_ownership_reason
     from supervisor.worker_assignment import _direct_actor_still_registered
     from supervisor.queue_snapshot import saved_queue_unowned
@@ -211,23 +223,27 @@ def _observation(q, task_id, *, late=False, nested=False, owned=None, memo=None)
     stored = load_task_result(q.DRIVE_ROOT, task_id, strict=True) or {}
     if not stored or stored.get("superseded_by") or str(stored.get("retry_task_id") or task_id) != task_id:
         return {}, {}, {}
-    if _task_ownership_reason(task_id) or _direct_actor_still_registered(task_id):
+    if (reason := _task_ownership_reason(task_id)) or _direct_actor_still_registered(task_id):
         if owned is None:
+            if unsure is not None and reason in _UNSURE_OWNER:
+                unsure.append(task_id)
             return {}, {}, {}
-        owned.append(task_id)
+        owned.append(reason)
     if not row:
         if not late or stored.get("status") not in SETTLED_STATUSES or stored.get("parent_task_id"):
             return {}, {}, {}
         row = {**stored, "id": task_id}
         view = parked_stop_view(q.DRIVE_ROOT, row, task_id, fences.get(task_id) or {})
         return row, parked_binding(q.DRIVE_ROOT, row, view, late_phase=True), stored
-    row.pop(NOTICE, None)
+    row = _park_row(row)
     if (stored.get("status") in SETTLED_STATUSES or row.get("parent_task_id") != stored.get("parent_task_id")
             or not same_episode(stored, row)
             or str(stored.get("root_task_id") or task_id) != str(row.get("root_task_id") or task_id)):
         return {}, {}, {}
     control = queue_control(q.DRIVE_ROOT, row, fences)
     if control["phase"] != "budget_paused" or control["owner_resumed"]:
+        if unsure is not None and control["phase"] == "unknown":
+            unsure.append(task_id)
         return {}, {}, {}
     binding = parked_binding(q.DRIVE_ROOT, row, control["view"])
     if not binding:
@@ -236,7 +252,7 @@ def _observation(q, task_id, *, late=False, nested=False, owned=None, memo=None)
         tree = view.by_tree.get(binding["root_task_id"], [])  # a helper's descendants live in its own tree
         if binding["parent_task_id"] and close_withheld(binding, tree, parent_of=_parent_of(q)):
             return {}, {}, {}
-    if _reaper_expires(row, nested=nested):  # its own due deadline is the reaper's: a root's Close waits for it
+    if _reaper_expires(row, nested=nested, unsure=unsure):  # its own due deadline is the reaper's: Close waits
         return {}, {}, {}
     return row, binding, stored
 
@@ -342,25 +358,28 @@ def observe(q, task_id, *, late=False, now=None, closures=None) -> dict:
     ``{}``: no positive park. Otherwise ``row``, ``binding`` and ``limit``; past the limit, ``offer`` is the exact
     Close (its token binds the park, limit and frozen member bindings) or ``withheld`` names work Close would not
     take (a live or unbound member, an unsettled delegated run, a reservation, open late work); ``unread`` adds that
-    the tree was not read (a transient failure, no known blocker). Ordinary Stop stays. ``closures``: one
+    the tree was not read (a transient failure, no known blocker), ``unconfirmed`` that a fact it met (an owner, a
+    control, the reaper's) was not confirmed (``_observation``'s ``unsure``; on an absent park, its only key): a
+    display reads it again, a door refuses it like any absent offer. Ordinary Stop stays. ``closures``: one
     publication's memo (custody per tree, one queue copy); without one each call reads afresh, once for all members."""
     closures = {} if closures is None else closures
     owned: list = []
-    row, binding, stored = _observation(q, task_id, late=late, owned=owned, memo=closures)
+    unsure: list = []
+    row, binding, stored = _observation(q, task_id, late=late, owned=owned, memo=closures, unsure=unsure)
     if not binding:
-        return {}
+        return {"unconfirmed": True} if unsure else {}
     limit = park_limit(row, binding)
     seen = {"row": row, "binding": binding, "stored": stored, "limit": limit}
     now = time.time() if now is None else now
     if limit is None or now < limit:
         return {**seen, **({"withheld": True} if owned else {})}
-    if owned:  # a positively read owner (a late review, a live actor) holds it: the expiry shows, Close waits
-        return {**seen, "withheld": True}
+    if owned:  # an owner holds it (a late review, a live actor) or was not confirmed: the expiry shows, Close waits
+        return {**seen, "withheld": True, **({"unconfirmed": True} if _UNSURE_OWNER.intersection(owned) else {})}
     members = []
     for member in _membership(q, binding, closures):
-        item = _observation(q, member, nested=True, memo=closures)[1]
+        item = _observation(q, member, nested=True, memo=closures, unsure=unsure)[1]
         if not item or item["root_task_id"] != binding["root_task_id"]:
-            return {**seen, "withheld": True}
+            return {**seen, "withheld": True, **({"unconfirmed": True} if unsure else {})}
         members.append(item)
     try:
         if (_tails_hold(q, binding, [item["task_id"] for item in members], closures)
@@ -506,6 +525,7 @@ def _kept_alone(q, task_id, claim, stored):
 
 def _finish_replay(q, task_id, claim, stored):
     """The cancelled write committed before an interruption: finish what follows it, once, from that record."""
+    from supervisor.cancel_publication import with_terminal_parent
     from supervisor.ended_work_helpers import stop_closed_runs, stored_helper_lineage
     from supervisor.task_lifecycle import _settle_intent
 
@@ -516,7 +536,8 @@ def _finish_replay(q, task_id, claim, stored):
             q.persist_queue_snapshot(reason="cancel_pending")
         return CANCEL_FAILED
     _settle_intent(q, task_id, outcome=CANCEL_CANCELLED, detail="expired deadline closed", intent=claim)
-    q._emit_cancel_task_done(residual[0] if residual else {**stored_helper_lineage(stored), "id": task_id}, task_id)
+    task = with_terminal_parent(residual[0], stored) if residual else {**stored_helper_lineage(stored), "id": task_id}
+    q._emit_cancel_task_done(task, task_id)
     if residual:
         q.persist_queue_snapshot(reason="cancel_pending")
     return CANCEL_CANCELLED
@@ -578,7 +599,7 @@ def _close_one(q, binding, claim, group, *, token="", limit=None):
     bound = limit if limit is not None else spec.get("group_limit")
     with q._queue_lock:
         original = next((item for item in q.PENDING if item.get("id") == task_id), None)
-    if original is None or {k: v for k, v in original.items() if k != NOTICE} != row:
+    if original is None or _park_row(original) != row:
         return _withdraw(q, task_id, claim)
 
     def kept():
@@ -586,7 +607,7 @@ def _close_one(q, binding, claim, group, *, token="", limit=None):
         from supervisor import workers
 
         queued = [item for item in q.PENDING if item.get("id") == task_id]
-        return (len(queued) == 1 and queued[0] is original and {k: v for k, v in original.items() if k != NOTICE} == row
+        return (len(queued) == 1 and queued[0] is original and _park_row(original) == row
                 and task_id not in q.RUNNING and not any(w.busy_task_id == task_id for w in workers.WORKERS.values()))
 
     reaper: dict = {}

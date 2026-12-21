@@ -1,12 +1,9 @@
-// V12: a task's nested result tree is ONE folder record on its card (name, file count,
-// size, member paths in its tooltip); a root file stays one row. A root file offers
-// bytes only while its record still serves them, a nested file is never addressed by
-// its bare name, a folder offers its `.zip` only where the host's `artifact_archives`
-// confirms it (with the host's count/size), and a stat-only listing says `unverified`.
-// Wrap up's saved work (`wrap_up_document`) leads the row past any number of files, uncounted.
+// Ordinary folders stay one row with the host's ZIP facts. Earlier captures can
+// expose exact individual addresses. Wrap up's saved work stays uncounted.
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { projectResultArtifacts, resultFilesItemHtml, syncQuestionMaterials, syncResultFilesItem } from '../modules/result_files.js';
+import { applyPayload } from '../modules/i18n.js';
 import { installDom, restoreDom } from './chat_dom_fixture.js';
 
 const TASK = 'task-files';
@@ -42,6 +39,39 @@ function render(view) {
     finally { restoreDom(prior); }
 }
 
+test('the Files row translates and escapes chrome but keeps the recorded filename and download', (t) => {
+    t.after(() => applyPayload({ language: 'en' }));
+    applyPayload({ language: 'ru', entries: { Files: { text: 'Файлы <тест>' },
+        '{count} file': { text: 'Файлов: {count}' }, 'report.md': { text: 'не имя' } } });
+    const html = render(projectResultArtifacts(TASK, [RECORDS[0]]));
+    assert.match(html, /Файлы &lt;тест&gt;/);
+    assert.match(html, /Файлов: 1/);
+    assert.match(html, /download="report\.md">report\.md<\/a>/);
+});
+
+test('kept Files view translates fixed notes and a capture gap at paint, with literal unknown diagnostics', (t) => {
+    const { prior } = installDom();
+    t.after(() => { restoreDom(prior); applyPayload({ language: 'en' }); });
+    applyPayload({ language: 'en' });
+    const record = { groupId: TASK, items: [] };
+    const gap = "The task's execution files are no longer available. The shared folder was not captured again.";
+    const detail = { status: 'completed', artifact_status: 'missing', workspace_capture_gap: 'retired_source', artifact_error: gap,
+        artifacts: [{ kind: 'workspace_capture_history', name: 'report.md', relpath: 'old/report.md', status: 'missing' }] };
+    assert.equal(syncResultFilesItem(record, detail), true);
+    const [item] = record.items;
+    assert.match(resultFilesItemHtml(item), /earlier capture, missing/);
+    applyPayload({ language: 'ru', entries: { [gap]: { text: 'Предыдущие файлы недоступны <сведения>' },
+        Files: { text: 'Файлы' }, missing: { text: 'отсутствует' }, 'earlier capture, {status}': { text: '{status} в прежнем снимке' },
+        'OSError: <custom>': { text: 'DO NOT TRANSLATE' } } });
+    const html = resultFilesItemHtml(item);
+    assert.match(html, />Файлы</);
+    assert.match(html, /Предыдущие файлы недоступны &lt;сведения&gt;/);
+    assert.match(html, /old\/report\.md · отсутствует в прежнем снимке/);
+    assert.equal(syncResultFilesItem(record, { ...detail, artifact_error: 'OSError: <custom>' }), true);
+    assert.equal(record.items[0], item);
+    assert.match(resultFilesItemHtml(item), /OSError: &lt;custom&gt;/);
+});
+
 const ARCHIVES = {
     repo: { name: 'repo.zip', files: 1, size: 500, excluded: 1, available: true },
     venv: { name: 'venv.zip', files: 0, size: 0, excluded: 1, available: false },
@@ -58,6 +88,34 @@ test('the Files row renders real links and a folder tooltip, never a nested file
     assert.match(html, /<span title="venv\/lib\/json\.py">venv\/ · folder · 1 file · 1\.0 KB · no archive<\/span>/);
     assert.equal((html.match(/href=/g) || []).length, 3);
     assert.doesNotMatch(html, /artifacts\/json\.py|artifacts\/README|relpath=/, 'no bare or nested member address');
+});
+
+test('earlier capture members keep distinct exact addresses under one folder disclosure', () => {
+    const earlier = (row) => ({ kind: 'workspace_capture_history', status: 'ready', sha256: 'a'.repeat(64), ...row });
+    const history = [
+        earlier({ name: 'report.txt', relpath: 'captures/first/report.txt' }),
+        earlier({ name: 'report.txt', relpath: 'captures/second/report.txt' }),
+        earlier({ name: 'missing.txt', relpath: 'captures/second/missing.txt', status: 'missing' }),
+        earlier({ name: 'released.txt', relpath: 'captures/second/released.txt', released: {} }),
+        earlier({ name: 'pending.txt', relpath: 'captures/second/pending.txt', release_pending: true }),
+        earlier({ name: 'manifest.json', relpath: 'captures/before&after/manifest.json', measured: false }),
+        earlier({ name: 'invalid.txt', relpath: 'captures/./invalid.txt' }),
+        { name: 'current.txt', relpath: 'captures/current/current.txt' },
+    ];
+    const view = projectResultArtifacts(TASK, history, { captures: { available: true, files: 4 } });
+    assert.equal(view.folders.length, 1);
+    assert.equal(view.fileCount, history.length);
+    assert.deepEqual(view.folders[0].earlierFiles.map(({ url }) => url), [
+        `/api/tasks/${TASK}/artifacts/report.txt?relpath=captures%2Ffirst%2Freport.txt`,
+        `/api/tasks/${TASK}/artifacts/report.txt?relpath=captures%2Fsecond%2Freport.txt`,
+        '', '', '', `/api/tasks/${TASK}/artifacts/manifest.json?relpath=captures%2Fbefore%26after%2Fmanifest.json`, '',
+    ]);
+    const html = render(view);
+    assert.match(html, /captures\.zip\?archive=captures/);
+    assert.match(html, /<details class="ui-disclosure md-li"><summary>Files from earlier captures<\/summary>/);
+    assert.match(html, /captures\/second\/report\.txt<\/a> · earlier capture, checked on download/);
+    assert.match(html, /captures\/before&amp;after\/manifest\.json<\/a> · earlier capture, unverified/);
+    assert.doesNotMatch(html, /href="[^"]*\/(current|missing|released|pending|invalid)\.txt/);
 });
 
 test('the row bounds its length, escapes names and lists at most twenty tooltip paths', () => {
@@ -146,6 +204,73 @@ test('a card keeps one Files row in step with a settled detail only', () => {
     assert.equal(syncResultFilesItem(record, { status: 'completed', artifacts: RECORDS, artifact_archives: ARCHIVES }), false);
     assert.equal(syncResultFilesItem(record, { status: 'completed', artifacts: [] }), true);
     assert.deepEqual(record.items, []);
+});
+
+test('earlier files remain downloadable beside the missing current capture', () => {
+    const record = { groupId: TASK, items: [] };
+    const detail = { status: 'completed', artifact_status: 'missing',
+        artifact_error: 'The earlier workspace capture could not be confirmed <for this run>.',
+        artifacts: [{ kind: 'workspace_capture_history', name: 'earlier.zip', status: 'ready', size: 17, sha256: 'a'.repeat(64) }] };
+    assert.equal(syncResultFilesItem(record, detail), true);
+    const html = render(record.items[0].resultArtifacts);
+    assert.match(html, /capture could not be confirmed &lt;for this run&gt;/);
+    assert.match(html, /earlier\.zip<\/a> · 17 bytes · earlier capture, checked on download/);
+    assert.match(html, /href="\/api\/tasks\/task-files\/artifacts\/earlier\.zip"/);
+    assert.equal(syncResultFilesItem(record, { ...detail, artifact_status: 'ready' }), true);
+    assert.doesNotMatch(render(record.items[0].resultArtifacts), /capture could not be confirmed/);
+    const withExportFailure = { ...detail, artifact_status: 'failed', workspace_capture: { status: 'missing', manifest: '' },
+        artifact_error: `${detail.artifact_error} The child’s memory export could not be saved.`,
+        artifacts: [...detail.artifacts, { kind: 'workspace_capture_history', name: 'legacy.json', measured: false }] };
+    assert.equal(syncResultFilesItem(record, withExportFailure), true);
+    const failedHtml = render(record.items[0].resultArtifacts);
+    assert.match(failedHtml, /capture could not be confirmed.*memory export could not be saved/s);
+    assert.match(failedHtml, /legacy\.json.*earlier capture, unverified/);
+});
+
+test('a retired capture source keeps Files openable even with no file rows', () => {
+    const record = { groupId: TASK, items: [] };
+    const detail = { status: 'completed', workspace_capture: { status: 'missing', manifest: '' },
+        artifact_error: 'The shared folder was not captured again.', artifacts: [] };
+    assert.equal(syncResultFilesItem(record, detail), false, 'ordinary missing or prose alone is not a historical gap');
+    assert.equal(syncResultFilesItem(record, { ...detail, workspace_capture_gap: 'retired_source' }), true);
+    const html = render(record.items[0].resultArtifacts);
+    assert.match(html, /data-result-files/);
+    assert.match(html, /The shared folder was not captured again\./);
+    assert.doesNotMatch(html, /href=|0 files|earlier capture,/);
+    assert.equal(syncResultFilesItem(record, { ...detail, workspace_capture_gap: 'retired_source' }), false);
+    assert.equal(syncResultFilesItem(record, { ...detail, workspace_capture_gap: 'retired_source',
+        workspace_capture: { status: 'ready', manifest: 'workspace_patch.json' } }), true);
+    assert.deepEqual(record.items, []);
+});
+
+test('the typed capture gap keeps earlier rows out of the ordinary limit even without an error message', () => {
+    const record = { groupId: TASK, items: [] };
+    const ordinary = Array.from({ length: 12 }, (_, i) => ({ name: `report-${i}.txt`, status: 'ready' }));
+    const earlier = [
+        { name: 'missing.zip', status: 'missing', sha256: 'a'.repeat(64) },
+        { name: 'unreadable.txt', status: 'ready', errors: ['read failed'] },
+        { name: 'workspace_patch.json', status: 'ready' },
+        { name: 'notes.txt', relpath: 'registered_outputs/notes.txt', status: 'missing' },
+    ].map((row) => ({ ...row, kind: 'workspace_capture_history' }));
+    const detail = { status: 'completed', artifact_status: 'missing',
+        workspace_capture: { status: 'missing', manifest: '' }, artifacts: [...ordinary, ...earlier] };
+    assert.equal(syncResultFilesItem(record, detail), true);
+    const html = render(record.items[0].resultArtifacts);
+    assert.match(html, /The earlier capture could not be linked to this run\. The shared folder was not captured again\. Earlier files may be incomplete\./);
+    assert.match(html, /missing\.zip · earlier capture, missing/);
+    assert.match(html, /unreadable\.txt · earlier capture, unavailable/);
+    assert.match(html, /workspace_patch\.json<\/a> · earlier capture, unverified/);
+    assert.match(html, /registered_outputs\/ · folder · 1 file · 1 unavailable/);
+    assert.match(html, /registered_outputs\/notes\.txt · earlier capture, missing/);
+    assert.doesNotMatch(html, /href="[^"]*\/(missing\.zip|unreadable\.txt|notes\.txt)/);
+    assert.ok(html.indexOf('missing.zip') < html.indexOf('report-0.txt'));
+    assert.match(html, /\+4 more files/);
+    for (const artifact_error of ['', ' \n ']) {
+        assert.equal(syncResultFilesItem(record, { ...detail, artifact_error }), false, 'same visible gap');
+    }
+    assert.equal(syncResultFilesItem(record, { ...detail,
+        workspace_capture: { status: 'ready', manifest: 'captures/1/workspace_patch.json' } }), true);
+    assert.doesNotMatch(render(record.items[0].resultArtifacts), /could not be linked|missing\.zip/);
 });
 
 const SAVED = { name: 'work-saved-at-wrap-up-task-files.md', request_id: 'ci_1' };

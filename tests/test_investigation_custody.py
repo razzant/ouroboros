@@ -12,6 +12,7 @@ from ouroboros.delegate_registration_policy import (
     independent_review_without_apply,
 )
 from ouroboros.subagents import delegated_run_shape
+from tests._private_scratch import assert_synthetic_scratch_sent, use_synthetic_temp_parent
 
 
 @pytest.mark.parametrize("facts,possible", [
@@ -222,11 +223,18 @@ def test_directory_investigation_explicit_wait_retries_discard_in_same_generatio
     drive, target = tmp_path / "drive", tmp_path / "folder"
     target.mkdir()
     engine = DirectoryEngine(target)
+    engine.store_identity = "store-a"
+    foreign = DirectoryEngine(target, body=b"foreign file")
+    foreign.store_identity = "store-b"
+    foreign_closed = []
+    monkeypatch.setattr(foreign, "close", lambda: foreign_closed.append(True))
+    monkeypatch.setattr(foreign, "get_run", lambda *_a, **_kw: pytest.fail("read a foreign run"))
     entry = custody.RunCustody(
         run_id="dir-inv-1", task_id="task-inv", invocation_id="inv-dir-1", route_id="test",
         model="test", access="workspace_write", mode="agent", target_root=str(target),
         resource_ref={"workspace_kind": "directory", "strategy": "copy", "scopePaths": ["."]},
-        authority_source=INVESTIGATION_AUTHORITY, ledger_root=str(drive))
+        authority_source=INVESTIGATION_AUTHORITY, ledger_root=str(drive),
+        daemon_store_id="store-a", window_started_at="")
     answer = "directory investigation findings"
     detail = {"summary": {"runId": entry.run_id, "state": "succeeded", "spendUsd": 0.1,
                           "spendEstimated": False, "effectiveAccess": "workspace_write"},
@@ -260,9 +268,12 @@ def test_directory_investigation_explicit_wait_retries_discard_in_same_generatio
             opens.append(mode[0])
             if mode[0] == "offline":
                 raise ClaudexorUnavailable("daemon_unavailable", "daemon offline")
+            if mode[0] == "foreign":
+                return foreign
             return engine
 
         monkeypatch.setattr(claudexor_daemon, "read_owned_gateway", attach_only)
+        monkeypatch.setattr(claudexor_daemon, "ensure_owned_gateway", lambda *_a, **_kw: pytest.fail("started a daemon"))
         # Passive retained reads and absent-gateway fallback deliver text without opening a gateway.
         passive = retained_terminal_result(ctx, entry.run_id)
         gap = retained_terminal_after_gap(ctx, entry.run_id, "daemon_unavailable")
@@ -270,29 +281,44 @@ def test_directory_investigation_explicit_wait_retries_discard_in_same_generatio
         assert gap["primary_output"]["text"] == answer and gap["collection"] == {"status": "pending"}
         assert opens == []
 
-        # 2. Same-generation explicit wait stays pending while gateway is unavailable or discard is unconfirmed.
-        for state in ("offline", "unconfirmed"):
+        # 2. Same-generation explicit wait delivers the saved answer while A is offline or B has replaced it.
+        for state in ("offline", "foreign", "unconfirmed"):
             mode[0] = state
             pending = json.loads(delegate._read_run(ctx, entry.run_id))
             fresh = current.run(drive, entry.run_id)
             assert pending["primary_output"]["text"] == answer and pending["collection"] == {"status": "pending"}
             assert not fresh.patch_disposed and current.collection_pending(fresh)
-        assert opens == ["offline", "unconfirmed"] and len(engine.decisions) == 1 and len(closes) == 1
+        assert not foreign.decisions and foreign_closed == [True] and not foreign.streamed
+        assert opens == ["offline", "foreign", "unconfirmed"] and len(engine.decisions) == 1 and len(closes) == 1
 
-        # 2b. A failed local read of a saved file blocks discard while still returning retained terminal text.
-        saved_file = custody.delegated_capture_dir(drive, entry.task_id, entry.run_id) / "after-0"
-        backup = saved_file.with_suffix(".bak")
-        mode[0] = "local_unreadable"
-        saved_file.rename(backup)
+        # An absent local manifest would otherwise fall through to reading B's colliding run.
+        manifest = custody.delegated_capture_dir(drive, entry.task_id, entry.run_id) / "workspace_patch.json"
+        saved = manifest.rename(manifest.with_suffix(".saved"))
         try:
+            mode[0] = "foreign"
+            pending = json.loads(delegate._read_run(ctx, entry.run_id))
+            assert pending["primary_output"]["text"] == answer and pending["collection"] == {"status": "pending"}
+            assert not manifest.exists() and not foreign.decisions and foreign_closed == [True, True]
+        finally:
+            saved.rename(manifest)
+
+        # 2b. A failed local read of a saved file (the task's container keeps it) blocks discard while still
+        # returning retained terminal text.
+        import sqlite3
+
+        from ouroboros import task_source_store as tss
+
+        def unreadable_container(*_args, **_kwargs):
+            raise sqlite3.OperationalError("disk I/O error")
+
+        mode[0] = "local_unreadable"
+        with monkeypatch.context() as local:
+            local.setattr(tss, "verify_source_sha256", unreadable_container)
             unreadable = json.loads(delegate._read_run(ctx, entry.run_id))
             fresh = current.run(drive, entry.run_id)
             assert unreadable["primary_output"]["text"] == answer and unreadable["collection"] == {"status": "pending"}
             assert not fresh.patch_disposed and current.collection_pending(fresh)
             assert len(engine.decisions) == 1 and len(closes) == 2
-        finally:
-            if backup.exists():
-                backup.rename(saved_file)
 
         # 3. Same-generation explicit wait with a healthy attach-only gateway confirms discard and closes custody.
         mode[0] = "ok"
@@ -303,14 +329,19 @@ def test_directory_investigation_explicit_wait_retries_discard_in_same_generatio
         assert fresh.patch_disposed == custody.EVIDENCE_RETAINED and not current.collection_pending(fresh)
         assert entry.run_id not in current.runs(drive, "state=?", (current.HELD,))
         assert not engine.posts and not engine.applies and len(closes) == 3
-        assert len(engine.decisions) == 2 and engine.decisions[0] == engine.decisions[1]
-        assert engine.decisions[1][0] == {"action": "discard"}
+        assert len(engine.decisions) == 2 and engine.decisions[0][0] == engine.decisions[1][0] == {"action": "discard"}
+        # The engine answers a key again with its first outcome: the documented unaccepted answer is final for its
+        # key, recorded, so the confirmed discard went under the next attempt's (``delegate_directory._discard``).
+        base = engine.decisions[0][1]
+        assert engine.decisions[1][1] == f"{base}:1"
+        assert [row.get("discard_attempt") for row in custody.custody_rows(drive) if row.get("run_id") == entry.run_id
+                and row.get("type") == custody.PATCH_DISCARD_REFUSED] == [0]
         disposed = [row for row in custody.custody_rows(drive)
                     if row.get("type") == custody.PATCH_DISPOSED and row.get("run_id") == entry.run_id]
         assert len(disposed) == 1 and disposed[0]["engine_receipt"] == {"accepted": True, "status": "discarded"}
         # Once disposed, another explicit wait opens no gateway.
         assert json.loads(delegate._read_run(ctx, entry.run_id))["collection"] == {"status": "retained"}
-        assert opens == ["offline", "unconfirmed", "local_unreadable", "ok"]
+        assert opens == ["offline", "foreign", "unconfirmed", "foreign", "local_unreadable", "ok"]
     finally:
         custody._CUSTODY.clear()
 
@@ -499,6 +530,7 @@ def test_fresh_public_start_after_an_unretained_investigation_capture_keeps_evid
     from ouroboros.tools.delegate_integration import capture_terminal_patch_for_drive
     from ouroboros.tools.subagent_integration import _integrate_delegated_patch
 
+    use_synthetic_temp_parent(tmp_path, monkeypatch)
     target, drive, entry, copy, handle = _real_investigation(tmp_path, monkeypatch)
     entry.invocation_id = "original-invocation"
     assert custody.record_started(drive, entry)
@@ -522,6 +554,10 @@ def test_fresh_public_start_after_an_unretained_investigation_capture_keeps_evid
         request, invocation = starts[0]
         assert request["access"] == access
         assert request["mode"] == ("ask" if access == "readonly" else "agent")
+        if access == "full":
+            assert_synthetic_scratch_sent(tmp_path, request)
+        else:  # This catalog does not offer workspace_write auxiliary roots.
+            assert not list((tmp_path / "temp").iterdir())
         runs = custody.replay(drive)
         assert runs["fresh-run"].invocation_id == invocation
         prior = runs[entry.run_id]

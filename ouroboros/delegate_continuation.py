@@ -10,7 +10,7 @@ engine (``continueFrom``: the same native session, a session moved to another
 account, or an evidence packet); the host decides only WHETHER this task may
 continue that run and WHAT the continuing child is told.
 
-Four floor invariants, read from durable custody (each refusal is typed and a
+Floor invariants, read from durable custody (each refusal is typed and a
 definite no-run):
 
 1. own task line — the run is this task's, or this task is its host-confirmed
@@ -25,7 +25,9 @@ definite no-run):
 4. authority does not widen — native access is not wider than the run's
    recorded access, and a writing run writes for the target the old run held.
    An omitted ``access`` keeps that recorded access (``inherited_access``),
-   so a continuation never refuses itself; an explicit one is the caller's.
+   so a continuation never refuses itself; an explicit one is the caller's;
+5. a Persistent run keeps its mode and exact harness and model, regardless
+   of carrier (``persistent_reasoning``); this does not pin the account.
 
 Everything else is a FACT, never a refusal: the cause (any terminal cause), an
 unread result, the patch disposition, another actor, route or configuration, a
@@ -59,6 +61,8 @@ from pathlib import Path
 from typing import Any, Dict, Iterator, List, NamedTuple, Optional, Tuple
 
 from ouroboros import delegate_custody as custody
+from ouroboros.delegate_shared import SubagentSelectionError
+from ouroboros.route_spec import is_model_context_selector
 
 log = logging.getLogger(__name__)
 
@@ -122,11 +126,29 @@ class ContinuationStart(NamedTuple):
     words: str = ""                  # my human's rows of the starter's set, all of them (``continuation_words``)
     owner_rows: Dict[str, Any] = {}  # what ``words`` printed, for its START_REQUESTED (``start_owner_evidence``)
     folder: Optional[str] = None    # fixed read scope: thread folder ("" if unknown) or payload target
+    heads: Optional[list] = None    # a continuation's: the held heads its instructions hand to its prompt
+    thread: Optional[Dict[str, Any]] = None  # a plan turn's: the engine's own record of its thread (``GET /v2/threads/:id``)
 
 
 NO_CONTINUATION = ContinuationStart()
 CUSTODY_KEYS = ("continuation_of", "capture_id", "snapshot_task_id", "thread_id",
                 "execution_mode", "effective_access", "authority_ceiling", "promotion")
+
+
+def earlier_held_heads(drive: Any, token: str) -> bool:
+    """Only this continuation line's indexed STARTs can establish heads to retire."""
+    from ouroboros.delegate_custody_current import run
+
+    seen = set()
+    while token and token not in seen:
+        seen.add(token)
+        row = run(drive, token)
+        if row is None:
+            break
+        if row.request_event.get("held_heads"):
+            return True
+        token = row.continuation_of
+    return False
 
 
 def _task_line(ctx: Any, drive: Any, state: Dict[str, Any], entry: Any) -> str:
@@ -148,9 +170,11 @@ def _task_line(ctx: Any, drive: Any, state: Dict[str, Any], entry: Any) -> str:
 
 # ``owner_continue.continuation_eligibility`` refusals a later fact may still turn into an offer: a budget whose close
 # is not recorded yet, a deadline that cannot be read, a non-completed end (or a rail's) whose cause is neither an owner
-# stop, a hard limit nor a recorded technical cause (a reconciliation may still record one). An ordinary completed row
-# is ``author_finished`` before that test. ``every_offer`` holds them as offers; the registration reading does not.
-_UNDECIDED_OFFERS = frozenset({"execution_budget_unknown", "deadline_unknown", "interruption_cause_unrecorded"})
+# stop, a hard limit nor a recorded technical cause, or an adopted answer without a bound delivery proof.
+# An ordinary completed row is ``author_finished`` before that test. ``every_offer`` holds them as offers;
+# the registration reading does not.
+_UNDECIDED_OFFERS = frozenset({"execution_budget_unknown", "deadline_unknown", "interruption_cause_unrecorded",
+                               "finalization_delivery_unconfirmed", "resource_refusal_continue_unconfirmed"})
 
 
 def still_continuable(drive: Any, entry: Any, live_task_ids=None, *, recoverable_handles=(),
@@ -253,26 +277,40 @@ def still_continuable(drive: Any, entry: Any, live_task_ids=None, *, recoverable
         return True
 
 
+def _read_predecessor(drive: Any, token: str) -> Tuple[Any, str]:
+    """Addressed custody row or read problem; a known missing row has no read problem."""
+    from ouroboros.delegate_custody_current import run
+    from ouroboros.store import StoreError
+
+    try:
+        return run(drive, token), ""
+    except (StoreError, OSError, ValueError):
+        return None, f"The custody of run {token!r} could not be read; nothing was sent. Continue it again."
+
+
+def predecessor_for_start(ctx: Any, run_id: Any) -> Any:
+    """One selection read for inherited plan mode and reasoning mode, before the floor binds the run."""
+    prior, problem = _read_predecessor(custody.custody_root(ctx), str(run_id or "").strip())
+    if problem:
+        raise SubagentSelectionError(REFUSAL_SOURCE_UNKNOWN, problem, {"definitely_unrun": True})
+    return prior
+
+
 def bind_continuation(ctx: Any, drive: Any, run_id: str, *, actor: Dict[str, Any], route: Any,
                       authority: Any, target_root: str,
-                      canonical_work_order_fingerprint: str = "", plan_promotion: bool = False) -> Tuple[Dict[str, Any], str, str]:
-    """``(facts, refusal_code, detail)``: the four floors, from durable custody only.
+                      canonical_work_order_fingerprint: str = "", plan_promotion: bool = False,
+                      _prior: Any = None) -> Tuple[Dict[str, Any], str, str]:
+    """``(facts, refusal_code, detail)``: the floors, from durable custody only.
 
     Nothing here reads the engine, so a daemon that is gone cannot turn an
     unknown run into an admitted one; ``facts`` is complete only when
-    ``refusal_code`` is empty.
+    ``refusal_code`` is empty. ``start_binding`` passes the row just read for
+    this binding, so source, mode and snapshot decisions all use the same row.
     """
-    from ouroboros.delegate_custody_current import run
-
     rid = str(run_id or "").strip()
-    if custody.custody_log_unreadable(drive):
-        return {}, REFUSAL_SOURCE_UNKNOWN, (
-            f"The custody log cannot be read, so run {rid!r} cannot be proven this task's or settled.")
-    entry = run(drive, rid)
+    entry, problem = (_prior, "") if _prior is not None else _read_predecessor(drive, rid)
     if entry is None:
-        return {}, REFUSAL_SOURCE_UNKNOWN, (
-            f"No durable custody record names run {rid!r} on this drive; a continuation binds to a "
-            "run this task can prove it holds.")
+        return {}, REFUSAL_SOURCE_UNKNOWN, problem or _missing_predecessor(rid)
     from ouroboros.delegate_plan import promotion_permitted
 
     promoted = plan_promotion and promotion_permitted(
@@ -318,6 +356,11 @@ def bind_continuation(ctx: Any, drive: Any, run_id: str, *, actor: Dict[str, Any
         return {}, REFUSAL_TARGET_MISMATCH, (
             f"Run {rid} wrote for {entry.target_root or 'an unrecorded target'}; this task's present target is "
             f"{target_root or 'unrecorded'}. A writing continuation writes for the target the prior run held.")
+    from ouroboros.persistent_reasoning import continuation_refusal
+
+    code, detail = continuation_refusal(entry, actor, route, getattr(authority, "mode", None))
+    if code:
+        return {}, code, detail
     needs_disposition = bool(entry.snapshot_id or (
         ref.get("workspace_kind") == "directory" and ref.get("strategy") == "copy"))
     advice: List[str] = []
@@ -350,6 +393,11 @@ def bind_continuation(ctx: Any, drive: Any, run_id: str, *, actor: Dict[str, Any
         "advice": advice,
     }
     return facts, "", ""
+
+
+def _missing_predecessor(rid: str) -> str:
+    return (f"No durable custody record names run {rid!r} on this drive; a continuation binds to a "
+            "run this task can prove it holds.")
 
 
 def inherited_access(ctx: Any, run_id: Any) -> Optional[str]:
@@ -529,7 +577,8 @@ def continuation_words(ctx: Any, evidence: Optional[Dict[str, Any]] = None) -> s
     one, and ``packet`` always starts one, that reads only the line's earlier prompts, cut to the engine's index budget
     and without their instructions; a plan thread re-briefs a new lane from earlier prompts the same way. A START of
     the line, or a live frame, may have given a row already: it rides again (in a resumed history a duplicate is the
-    cheaper error). "" when the set holds none."""
+    cheaper error). Linked conversation rows are separate: the final request takes them with its held heads
+    after preparation, not with this owner-word evidence."""
     from ouroboros.subagent_work_order import continuation_words_tail
 
     return continuation_words_tail(ctx, evidence)
@@ -560,7 +609,8 @@ def run_start_evidence(root: Any, run_id: str) -> Optional[Tuple[set, set, list]
 
 
 def with_run_binding(start: ContinuationStart, authority: Any, binding: str, workdir: str,
-                     inputs: str = "", *, named_notes: str = "") -> ContinuationStart:
+                     inputs: str = "", *, named_notes: str = "", linked_rows: str = "",
+                     selection: Any = None, prior_held: bool = False, linked_notice_only: bool = False) -> ContinuationStart:
     """Restate THIS run's access and workspace in an ordinary continuation's prompt (#2513).
 
     The engine's ``auto`` carrier may resume a native session that keeps an earlier
@@ -569,31 +619,73 @@ def with_run_binding(start: ContinuationStart, authority: Any, binding: str, wor
     not only a changed root, so carries the exact text its own instructions got from the
     same renderers after provisioning, or, where none applies, the directory it starts
     in, plus this run's own selected ``input_files`` note. A new named-note selection
-    is sent only in the current prompt, which is read by both the native and packet carriers.
-    A plan-thread turn (no ``workspace`` fact) keeps its own contract, plus my human's rows (``words``)
-    and that note, even when the caller's text is empty. A turn owing either, or a
+    and the heads its situation holds now (``start.heads``, whole, as its instructions were prepared and only name
+    them: no earlier start proves one held) are sent only in the current prompt, which is read by both the native
+    and packet carriers. A shared turn states a read problem or retirement of proven earlier heads: retained
+    instructions are historical, not evidence that their notes are still held. Declared input supplies no selection.
+    A plan-thread turn (no ``workspace`` fact) keeps its own contract, plus my human's rows (``words``),
+    those heads and that note, even when the caller's text is empty. A turn owing any of them, or a
     promotion (whose access the thread's first instructions do not hold), restates this turn's typed
-    access, without inventing a new binding or cwd; one owing none is returned untouched, as a fresh
-    start (``NO_CONTINUATION``, no facts) always is.
+    access, without inventing a new binding or cwd: only a promotion of the plan's own private copy
+    (``start.snapshot``) adds the binding its instructions got, naming the scratch a full-access turn owns,
+    else none (a thread's turn carries no grant); one owing none is returned untouched, as a fresh start
+    (``NO_CONTINUATION``, no facts) always is.
     """
     from ouroboros.delegate_start_instructions import access_instruction, no_copy_binding_instruction
 
     if not start.facts:
         return start
+    heads = "".join(start.heads or ())
+    status = ""
+    if selection is not None and not heads:
+        problem = bool(selection.problem or selection.entries)
+        if problem or prior_held:
+            state = "could not be read" if problem else "is empty"
+            status = (f"[Host: the current linked or room-claiming note selection {state}. Any earlier automatically "
+                      "held note heads remain history only and are not current on this turn.]")
+    # The state of held notes is host context. Keep the owner's heading and the caller's final direction intact.
     if "workspace" not in start.facts:
-        if not (start.words or inputs or named_notes or start.facts.get("promotion")):
-            return start
+        if not ((linked_rows and not linked_notice_only) or start.words or inputs or named_notes or heads
+                or start.facts.get("promotion")):
+            # Notices may annotate a real turn, but not turn silence into a clarification or add ACCESS.
+            if not start.prompt or not (status or linked_rows):
+                return start
+            return start._replace(prompt="\n\n".join(filter(None, (start.prompt, status, linked_rows))))
         current = access_instruction(authority.access, investigation=authority.investigation).strip() if authority else ""
-        prompt = "\n\n".join(part for part in (start.prompt, start.words, current, inputs) if part)
+        adopted = binding.strip() if start.facts.get("promotion") and start.snapshot is not None else ""
+        prompt = "\n\n".join(part for part in (start.prompt, status, linked_rows, start.words, current, adopted, inputs)
+                             if part)
     else:
         current = (access_instruction(authority.access, investigation=authority.investigation)
                    + (binding or no_copy_binding_instruction(workdir)) + inputs)
-        prompt = continuation_prompt(start.facts, start.note, current, start.words)
-    if named_notes:
+        words = "\n\n".join(part for part in (status, linked_rows, start.words) if part)
+        prompt = continuation_prompt(start.facts, start.note, current, words)
+    if named_notes or heads:
         from ouroboros.held_notes import HELPER_NOTE
 
-        prompt = "\n\n".join(part for part in (prompt, named_notes, HELPER_NOTE) if part)
+        prompt = "\n\n".join(part for part in (prompt, heads, named_notes, HELPER_NOTE) if part)
     return start._replace(prompt=prompt)
+
+
+def continuation_floors(ctx: Any, drive: Any, token: str, *, requested_mode: Any = None,
+                        **binding: Any) -> Tuple[Any, Dict[str, Any], str, str]:
+    """``(prior, facts, code, detail)``: ``bind_continuation``'s floors over one fresh read of the continued run.
+    Custody alone: ``_delegate_start`` binds them before any engine is reached, and ``start_binding`` again on its
+    own read once an engine serves the start."""
+    prior, problem = _read_predecessor(drive, token)
+    if prior is None:
+        return None, {}, REFUSAL_SOURCE_UNKNOWN, problem or _missing_predecessor(token)
+    return (prior, *bind_continuation(ctx, drive, token, plan_promotion=prior.mode == "plan" and requested_mode == "agent",
+                                      _prior=prior, **binding))
+
+
+def floor_refusal(ctx: Any, token: str, code: str, detail: str) -> Any:
+    """A continuation refused before any snapshot or registration: a definite no-run with its start-blocked row."""
+    from ouroboros.delegate_evidence import record_start_blocked
+    from ouroboros.delegate_shared import _fail
+
+    record_start_blocked(ctx, str(getattr(ctx, "task_id", "") or ""), code)
+    return _fail("delegate_start", code, detail, continue_from=token, definitely_unrun=True)
 
 
 def engine_continues(gateway: Any) -> bool:
@@ -616,16 +708,11 @@ def start_binding(ctx: Any, drive: Any, token: str, *, gateway: Any, actor: Dict
     evidence packet, or the plan thread) already holds, on a plan turn too; my
     human's rows ride beside it (``continuation_words``).
     """
-    from ouroboros.delegate_custody_current import runs as current_runs
-    from ouroboros.delegate_evidence import record_start_blocked
-    from ouroboros.delegate_shared import _fail
-
-    prior = current_runs(drive, "run_id=?", (token,)).get(token)
+    token = str(token or "").strip()
+    prior, facts, code, detail = continuation_floors(
+        ctx, drive, token, requested_mode=requested_mode, actor=actor, route=route, authority=authority,
+        target_root=target_root, canonical_work_order_fingerprint=canonical_work_order_fingerprint)
     plan_turn = prior is not None and prior.mode == "plan"
-    facts, code, detail = bind_continuation(
-        ctx, drive, token, actor=actor, route=route, authority=authority, target_root=target_root,
-        canonical_work_order_fingerprint=canonical_work_order_fingerprint,
-        plan_promotion=plan_turn and requested_mode == "agent")
     if not code and override_plan_readiness is not None and not plan_turn:
         code, detail = "plan_override_conflict", "override_plan_readiness requires a recorded plan predecessor."
     caller = coordination_context if bool(actor.get("compiled_work_order")) else text
@@ -643,12 +730,11 @@ def start_binding(ctx: Any, drive: Any, token: str, *, gateway: Any, actor: Dict
 
                 inherit_source_obligations(prior, source_binding)
             owner_rows: Dict[str, Any] = {}
-            return bound._replace(words=continuation_words(ctx, owner_rows), owner_rows=owner_rows), None
+            return bound._replace(words=continuation_words(ctx, owner_rows), owner_rows=owner_rows, heads=[]), None
         except ClaudexorUnavailable as exc:
             code, detail = exc.code, str(exc)
     adopted = None
-    if not code:  # use the bound row even if it only became visible during the floor check
-        prior = current_runs(drive, "run_id=?", (token,))[token]
+    if not code:
         if prior.resource_ref.get("root") == "skill_payload":
             code, detail = _payload_baseline_refusal(prior, authority, requested_mode)
         if not code:
@@ -659,8 +745,7 @@ def start_binding(ctx: Any, drive: Any, token: str, *, gateway: Any, actor: Dict
             "not accept continueFrom, so the stopped run cannot be continued here. Start a plain new run whose "
             "prompt carries the remaining work, or continue after the engine is updated.")
     if code:
-        record_start_blocked(ctx, str(getattr(ctx, "task_id", "") or ""), code)
-        return NO_CONTINUATION, _fail("delegate_start", code, detail, continue_from=token, definitely_unrun=True)
+        return NO_CONTINUATION, floor_refusal(ctx, token, code, detail)
     entry = prior
     preference = str(carrier or "")
     facts.update(workspace="same_snapshot" if adopted else "fresh", carrier_preference=preference or "auto",
@@ -672,6 +757,14 @@ def start_binding(ctx: Any, drive: Any, token: str, *, gateway: Any, actor: Dict
         inherit_source_obligations(entry, source_binding)
         record.update(capture_id=invocation_id, snapshot_task_id=entry.snapshot_task_id or entry.task_id)
     request = {"continueFrom": token, **({"continueCarrier": preference} if preference else {})}
+    if (is_model_context_selector(entry.route_id, entry.model)
+            and not is_model_context_selector(route.route_id, route.model)):
+        # Claudexor 6.8.0 inherits model/models and strictModel as separate groups.
+        # Leaving a chosen window clears its strictness. An empty map explicitly
+        # selects the engine default instead of inheriting the old model or effort.
+        request["strictModel"] = False
+        if not route.model:
+            request["models"] = {}
     if authority.access == "readonly" and entry.access != "readonly":
         from ouroboros.workspace_preflight import _route_row, route_grants_auxiliary_roots
 
@@ -687,7 +780,7 @@ def start_binding(ctx: Any, drive: Any, token: str, *, gateway: Any, actor: Dict
     return ContinuationStart(
         facts=facts, prompt=continuation_prompt(facts, caller), request=request, custody=record, snapshot=adopted,
         note=caller, words=continuation_words(ctx, owner_rows), owner_rows=owner_rows,
-        folder=read_scope), None
+        folder=read_scope, heads=[]), None
 
 
 def replayed_custody(record: Dict[str, Any]) -> ContinuationStart:
@@ -698,12 +791,12 @@ def replayed_custody(record: Dict[str, Any]) -> ContinuationStart:
 
 
 def retry_matches_caller_text(record: Dict[str, Any], text: str) -> bool:
-    """A continuation's recorded prompt is host facts plus the caller's text, so its
-    retry names the caller's own text, whose digest the start recorded as its brief."""
+    """A recorded prompt may hold more than its caller's text (a continuation's host facts, a fresh start's rows of
+    the sources its held notes link), so its retry may name the caller's own text, whose digest the start recorded
+    as its brief: a recorded fact, never a comparison of the two texts."""
     from hashlib import sha256
 
-    return bool(record.get("continuation_of")) and str(record.get("work_order_fingerprint") or "") == sha256(
-        str(text).encode("utf-8")).hexdigest()
+    return str(record.get("work_order_fingerprint") or "") == sha256(str(text).encode("utf-8")).hexdigest()
 
 
 def _handover_refusal(drive: Any, row: Dict[str, Any]) -> Dict[str, Any]:

@@ -1,4 +1,6 @@
 """REV1 speech regressions, adapted from Astra's executable review probes."""
+import json
+from pathlib import PurePosixPath
 from types import SimpleNamespace
 
 import pytest
@@ -78,8 +80,8 @@ def test_cached_reply_uses_current_state_without_changing_answer(focus, monkeypa
                         assert poll["outputs"][0]["output_ref"] == "same-output"
         assert load_task_result(root, task["id"]) == original
     notices = [r.row for r in dialogue_store.iter_rows(root, "chat") if r.row.get("type") == "place_notice"]
-    assert len(notices) == 1 and "Reply held:" in notices[0]["text"]
-    assert notices[0]["held_text"] == "Old unsent reply"
+    assert len(notices) == 1 and notices[0]["text"] == "Reply held."
+    assert "held_text" not in notices[0]
     assert notices[0]["held"] is True and notices[0]["checked"] is False
 
 
@@ -110,7 +112,7 @@ def test_reply_advises_hold_and_acts_check_follow_the_carrier(focus, monkeypatch
     notices = [r.row for r in dialogue_store.iter_rows(root, "chat") if r.row.get("type") == "place_notice"]
     if level == "observe":
         notice, = notices
-        assert notice["held_text"] == "Deferred public answer"
+        assert notice["text"] == "Reply held." and "held_text" not in notice
         assert notice["held"] is True and notice["checked"] is False
     else:
         assert notices == []
@@ -121,7 +123,7 @@ def test_reply_advises_hold_and_acts_check_follow_the_carrier(focus, monkeypatch
 
 
 @pytest.mark.parametrize("state,level,held", [("silent", "act", True), ("active", "observe", True), ("active", "act", False)])
-def test_reply_hold_retains_complete_text_before_safety(focus, monkeypatch, state, level, held):
+def test_reply_hold_shows_only_status_before_safety(focus, monkeypatch, state, level, held):
     root, place, _, _ = focus
     places.edit_place(root, place.place_id, "set_state", author="owner", state=state)
     task = task_for(focus)
@@ -136,8 +138,40 @@ def test_reply_hold_retains_complete_text_before_safety(focus, monkeypatch, stat
     rows = [r.row for r in dialogue_store.iter_rows(root, "chat")]
     if held:
         notice, = rows
-        assert notice["held_text"] == text and notice["held"] is True and notice["checked"] is False
-        assert notice["text"] == (f"Reply held: {place.label} is Silent" if state == "silent"
-                                  else "Reply held: autonomy is Advises")
+        assert "held_text" not in notice and notice["held"] is True and notice["checked"] is False
+        assert notice["text"] == "Reply held."
     else:
         assert rows == []
+
+
+@pytest.mark.parametrize("allowed", [False, True], ids=["held", "warned"])
+def test_final_reply_safety_receipt_stays_in_its_task(focus, monkeypatch, allowed):
+    from ouroboros.gateway.place_history import record_facts
+    from ouroboros.gateway.task_archive import serve_task_source
+
+    root, _, _, _ = focus
+    task = task_for(focus)
+    draft = "A fictional draft which was checked."
+    token = "TEST" * 6
+    receipt = f'Private reason.\nPrivate quote: "fictional owner words".\nCredential: Bearer {token}.'
+    monkeypatch.setattr("ouroboros.safety.check_safety", lambda *_a, **_kw: (allowed, receipt))
+    write_task_result(root, task["id"], "running", metadata=task["metadata"])
+    ctx = SimpleNamespace(task_metadata=task["metadata"], task_id=task["id"], drive_root=root)
+    event = runner.build_presence_result_event(task, draft, ctx, terminal_origin="model_final",
+                                               retain_scheduled_handoff=True)
+    notice, = [entry.row for entry in dialogue_store.iter_rows(root, "chat") if entry.row.get("type") == "place_notice"]
+    assert record_facts(notice) == {"kind": "notice"}
+    assert notice["text"] == ("Safety warning on this turn's reply." if allowed else "Reply held after finalization.")
+    assert not any(words in json.dumps(notice) for words in ("Private", draft, token, "source_ref"))
+    assert (event["outcome"], event["text"]) == (("message", draft) if allowed else ("silent", ""))
+    assert "Private" not in json.dumps(event)
+
+    stored = write_task_result(root, task["id"], "completed", metadata=task["metadata"], result=draft)
+    ref = stored["presence_reply_safety"]["warned" if allowed else "held"]["source_ref"]
+    name, path = PurePosixPath(ref["path"]).name, ref["path"]
+    response = serve_task_source(root, [], stored, task["id"], name, path)
+    expected = receipt.replace(f"Bearer {token}.", "***REDACTED***")
+    assert (response.status_code, json.loads(response.body)) == (200, {
+        "status": "warned" if allowed else "held", "receipt": expected})
+    assert serve_task_source(root, [], {"task_id": "another-task"}, "another-task", name, path).status_code == 404
+    assert "presence_reply_safety" not in json.dumps(runner.presence_result_from_stored(stored, task["id"]).__dict__)

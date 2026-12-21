@@ -8,12 +8,134 @@ callers need them at module import time.
 from __future__ import annotations
 
 import ast
+import functools
 import json
 import os
 import pathlib
 import re
+import sys
 from contextlib import contextmanager
 from unittest.mock import MagicMock
+
+
+def installed_closure(names=("pytest", "pytest-xdist", "pytest-timeout", "starlette", "typing_extensions")):
+    """NAMES as installed for this session (by default pytest, its two plugins the gate uses and what this suite's
+    conftest imports besides), with their dependencies: ``files``, each ``(file, its path in a site)``, to copy into an
+    interpreter's site, and the lock lines naming them (``pins``). Nothing is installed or fetched."""
+    from importlib import metadata
+    from types import SimpleNamespace
+
+    from packaging.requirements import Requirement
+
+    pending, pins, files = list(names), {}, []
+    while pending:
+        dist = metadata.distribution(pending.pop())
+        name = dist.metadata["Name"].lower().replace("_", "-")
+        if name in pins:
+            continue
+        pins[name] = dist.version
+        direct = json.loads(dist.read_text("direct_url.json") or "{}")
+        assert not direct.get("dir_info", {}).get("editable"), f"editable test dependency: {name}"
+        assert dist.files is not None, f"missing installed file inventory: {name}"
+        files += [(dist.locate_file(file), pathlib.Path(*file.parts)) for file in dist.files
+                  if not (file.is_absolute() or ".." in file.parts or "__pycache__" in file.parts)]
+        for text in dist.requires or ():
+            requirement = Requirement(text)
+            if requirement.marker is None or requirement.marker.evaluate({"extra": ""}):
+                pending.append(requirement.name)
+    return SimpleNamespace(files=files, pins="".join(f"{name}=={version}\n" for name, version in pins.items()))
+
+
+def base_interpreter() -> str:
+    """This interpreter outside a venv, else the one its venv was made from: what reads its own site-packages and a user
+    site. Before Python 3.11 a POSIX venv names itself as its base executable, a link to the base interpreter's file."""
+    if sys.prefix == sys.base_prefix:
+        return sys.executable
+    base = getattr(sys, "_base_executable", "") or sys.executable
+    return base if os.name == "nt" else os.path.realpath(base)
+
+
+def visible_filesystem(path):
+    """The type names of the Linux filesystem PATH itself opens to, as coreutils ``stat -f -c %T`` reads it with
+    ``statfs`` on PATH (``ext2/ext3`` split in two): the one that serves it, whatever a mount table lists at that
+    path, a mount hidden under a later one included. None without ``stat`` or with no known name. Apart from the
+    ``mountinfo`` and mount ID ``test_environment.disk_alternate`` reads."""
+    import shutil
+    import subprocess
+
+    stat = shutil.which("stat")
+    if stat is None:
+        return None
+    result = subprocess.run([stat, "-f", "-c", "%T", str(path)], capture_output=True, text=True, timeout=30)
+    name = result.stdout.strip()
+    return None if result.returncode or not name or name.startswith("UNKNOWN") else frozenset(name.split("/"))
+
+
+def expected_bulky_parent():
+    """Where new bulky scratch should go on this host (#5072), read apart from the selector under test: the real
+    ``/var/tmp`` on Linux when ``/tmp`` is served by a memory filesystem and ``/var/tmp`` by a local disk one
+    (``visible_filesystem``) mounted without ``ro``/``noexec``, writable and enterable, outside Git, short enough for
+    the deepest socket and with ``BULKY_PEAK_BYTES`` free to an unprivileged writer (``statvfs``, whose refusal keeps
+    ``/tmp`` as it does for the selector); ``/tmp`` otherwise. None on a Linux host whose filesystems ``stat`` cannot
+    name (the caller skips)."""
+    from ouroboros import test_environment as te
+
+    former = pathlib.Path("/tmp")
+    if not sys.platform.startswith("linux"):
+        return former
+    alternate = pathlib.Path(os.path.realpath("/var/tmp"))
+    held, other = visible_filesystem(os.path.realpath(former)), visible_filesystem(alternate)
+    if held is None or other is None:
+        return None
+    try:
+        room = os.statvfs(alternate)
+    except OSError:
+        return former
+    if (held & te.MEMORY_FILESYSTEMS and other & te.DISK_FILESYSTEMS and not room.f_flag & (os.ST_RDONLY | os.ST_NOEXEC)
+            and os.access(alternate, os.W_OK | os.X_OK) and te.git_ancestor(alternate) is None
+            and len(os.fsencode(str(alternate))) <= te.SUN_PATH - 1 - len(te.SOCKET_LAYOUT)
+            and room.f_bavail * room.f_frsize >= te.BULKY_PEAK_BYTES):
+        return alternate
+    return former
+
+
+# What an isolated nested session imports beyond the standard library: pytest and its plugins, and what the conftest's
+# fixtures import of ouroboros (starlette, httpx, PyYAML, typing_extensions), with their dependencies.
+SUITE = ("pytest", "pytest-xdist", "pytest-timeout", "starlette", "typing_extensions", "httpx", "PyYAML")
+
+
+@functools.cache
+def suite_python() -> str:
+    """The interpreter of a test's own isolated child: a pytest or run_tests.py command, or a host it starts under
+    ``isolated_environment`` (a server, worker or launcher), which imports what this session imports although that
+    environment and scripts/safe_test.py give it an empty user base and no user site on purpose.
+
+    That is this interpreter, unless this session reads a commit gate's verified copy of the managed packages as its
+    user site (``test_environment.active_managed_user_base``), which such a child does not read. Then it is a venv made
+    once per process from the base interpreter with its site-packages, and ahead of them a byte copy (a clone where the
+    filesystem makes one) of that copy's site, as the gate selected and verified it: the gate's own order without a
+    user site, whatever the child imports, and nothing from elsewhere, so what the base holds (a browser driver's heavy
+    distribution included) is never copied. A host that restarts by exec keeps it, as its ``sys.executable``. Nothing
+    is installed or fetched, and no copied file runs while it is made; the session's temp directory disposes of it."""
+    import shutil
+    import subprocess
+    import tempfile
+
+    from ouroboros.artifact_storage import clone_or_copy2
+    from ouroboros.test_environment import active_managed_user_base
+
+    startup = sys.modules.get("site")
+    if not active_managed_user_base(startup):
+        return sys.executable
+    root = pathlib.Path(tempfile.mkdtemp(prefix="suite-python-"))
+    env = {key: value for key, value in os.environ.items() if key != "__PYVENV_LAUNCHER__"}  # the base stays itself
+    subprocess.run([base_interpreter(), "-I", "-m", "venv", "--without-pip", "--system-site-packages", str(root)],
+                   env=env, capture_output=True, check=True, timeout=120)
+    python = str(root / ("Scripts/python.exe" if os.name == "nt" else "bin/python"))
+    purelib = subprocess.run([python, "-I", "-c", "import sysconfig; print(sysconfig.get_paths()['purelib'])"],
+                             env=env, capture_output=True, text=True, check=True, timeout=60).stdout.strip()
+    shutil.copytree(startup.USER_SITE, purelib, copy_function=clone_or_copy2, dirs_exist_ok=True)
+    return python
 
 
 def answer_projects(route, rows):
@@ -131,17 +253,26 @@ def retention_left_in(directory) -> str:
     """Name the retention markers beneath ``directory`` with each one's first reason; "" when none.
 
     The conftest retention guard's report over release_scratch's own walk: an unreadable
-    subtree, which that walk also counts, is not a marker a test left.
+    subtree, which that walk also counts, is not a marker a test left; nor is a line holding an
+    explicitly selected output (``retain_selected_output``), whose folder stays for its reader.
+    Any other line in the same marker, or an unreadable one, is named.
     """
-    from ouroboros.test_environment import RETENTION_MARKER, retention_markers
+    from ouroboros.test_environment import (
+        RETENTION_MARKER, SELECTED_CHILD_REASON, SELECTED_OUTPUT_REASON, retention_markers)
 
     left = []
     for marker in retention_markers(directory):
         if marker.name != RETENTION_MARKER:
             continue
         try:
-            reason = marker.read_text(encoding="utf-8").splitlines()[0]
-        except (OSError, UnicodeError, IndexError):
+            lines = marker.read_text(encoding="utf-8").splitlines()
+            reason = next(line for line in lines
+                          if not line.startswith((SELECTED_OUTPUT_REASON, SELECTED_CHILD_REASON)))
+        except StopIteration:
+            if lines:
+                continue
+            reason = "unreadable"
+        except (OSError, UnicodeError):
             reason = "unreadable"
         left.append(f"{marker.parent} ({reason})")
     return "; ".join(left[:3]) + (f" (+{len(left) - 3} more)" if len(left) > 3 else "")
@@ -524,6 +655,33 @@ def run_absent_in(store_id):
     error = ClaudexorUnavailable("http_404", "no such run", status_code=404)
     error.problem = {"error": "no such run", "context": {"storeId": store_id}}
     return error
+
+
+def reset_request(root, body, *, path="/api/reset/v1", alive=True, restarts=None, with_callback=True):
+    """A ``POST`` to the Reset endpoint as the gateway hands it over: its body, path and the app state it reads."""
+    from types import SimpleNamespace
+
+    async def payload():
+        return body
+
+    app_state = {
+        "drive_root": root,
+        "restart_consumer": SimpleNamespace(is_alive=lambda: alive),
+        "reset_launch_protection": lambda _root: "local",
+    }
+    if with_callback:
+        app_state["request_restart"] = lambda *, owner: restarts.append(owner) if restarts is not None else None
+    return SimpleNamespace(method="POST", json=payload, url=SimpleNamespace(path=path),
+                           app=SimpleNamespace(state=SimpleNamespace(**app_state)))
+
+
+def call_reset(request):
+    """The Reset endpoint's answer to ``request`` (``reset_request``)."""
+    import asyncio
+
+    from ouroboros.gateway import control
+
+    return asyncio.run(control.api_reset(request))
 
 
 def _finish_reset(drive):

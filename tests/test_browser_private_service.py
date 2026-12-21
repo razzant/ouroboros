@@ -27,6 +27,7 @@ from ouroboros.vision_routing import VisionRoutingContext, prepare_messages_for_
 from tests.test_ui_smoke_playwright import direct_server_with_data  # noqa: F401
 from tests._shared import configure_test_subagent
 from tests._browser_fakes import run_on
+from tests._safety_fixtures import disable_safety
 
 
 @pytest.fixture(params=["chromium", "webkit"])
@@ -92,6 +93,7 @@ def private_browser(request, direct_server_with_data, tmp_path, monkeypatch):  #
         parent = ToolContext(repo_dir=tmp_path, drive_root=canonical, is_direct_chat=True)
         parent.task_id, parent.task_depth, parent.current_chat_id = "browser-parent", 0, 1
         parent.event_queue = queue.Queue()
+        disable_safety(monkeypatch)  # page resources and control identity are under test, no script reading
         selected = configure_test_subagent(monkeypatch)
         scheduled = _schedule_task(parent, subagent_id=selected, objective="Verify the assigned private UI",
                                    expected_output="Screenshot and findings", allowed_origins=[origin, named_origin])

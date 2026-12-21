@@ -14,12 +14,14 @@ import http.client
 import logging
 import sys
 from collections.abc import Callable
+from contextlib import nullcontext
 
 from ouroboros import config as _config
 from ouroboros.config import (
     apply_settings_to_env as _apply_settings_to_env,
     load_settings,
 )
+from ouroboros.desktop_renderer import Face
 from ouroboros.launcher_appearance import NativeAppearance
 from ouroboros.launcher_window_chrome import fit_to_work_area, paint_room
 from ouroboros.server_runtime import apply_runtime_provider_defaults, has_startup_ready_provider
@@ -41,6 +43,8 @@ _NO_SETUP = ("Setup cannot open", "The local Ouroboros server answered, but neit
              "page was found.", "Before reopening Ouroboros, check that its repository contains web/index.html. "
              "See logs/launcher.log in the Ouroboros data directory for details. Keep the repository and data "
              "directory in place.")
+_SETUP_FACE = Face("This window cannot show setup", "Closing this window continues starting Ouroboros.",
+                   path="/onboarding")
 
 
 def _answer(port: int, method: str, path: str) -> int | None:
@@ -205,7 +209,7 @@ def prepare_first_run_settings() -> tuple[dict, bool]:
 def present_first_run_onboarding(
     settings: dict, port: int, *, open_external_url: Callable[[str], dict],
     headless: bool = False, read_endpoint: _SetupEndpointReader | None = None, attach: Callable | None = None,
-    stopping: Callable[[], bool] = lambda: False, register_notice: Callable | None = None,
+    stopping: Callable[[], bool] = lambda: False, renderer=None, crash_fuse=None, background=None,
 ) -> dict | None:
     """Show first-run onboarding served by the ALREADY-RUNNING managed gateway.
 
@@ -219,15 +223,14 @@ def present_first_run_onboarding(
     Returns ``{"saved": bool, "restart_required": bool}`` — reported BY the page
     through the lifecycle bridge, not written here: this module persists
     nothing. Closing the window without saving stays non-fatal: startup
-    continues and the main window's blocking overlay still offers the same
-    wizard. A core without ``/onboarding`` gets no setup window: its own main
-    page offers its setup and saves it, with nothing reported here. A core
-    serving neither page gets a terminal notice; ``None`` tells the launcher
-    to end startup on dismissal instead of opening the known missing main page.
+    continues and the main window's blocking overlay still offers the wizard.
+    An older core's own main page offers its setup. If neither page exists,
+    the two-404 notice has no bridge and its dismissal returns ``None`` to end startup.
 
     ``settings`` is the already-normalized snapshot, unused here: completion
-    reloads and validates for itself. A stop latched while probing creates no
-    window and leaves the existing startup-abort path in charge.
+    reloads and validates for itself. A stop latched while probing creates no window. The fuse can close
+    either live Setup window through ``background``'s native close; only that close replaces the notice
+    with the stopped page. Desktop fuse handoff requires that native close owner.
     """
     outcome = {"saved": False, "restart_required": False}
 
@@ -246,7 +249,9 @@ def present_first_run_onboarding(
             flush=True,
         )
         return outcome
-    if stopping():
+    if crash_fuse is not None and background is None:
+        raise ValueError("Setup crash-fuse handoff needs the desktop background owner")
+    if stopping() or (crash_fuse is not None and crash_fuse.failure is not None):
         return outcome
     unrouted = _setup_page_status(port) == 404
     if stopping():
@@ -261,6 +266,33 @@ def present_first_run_onboarding(
 
     import webview
 
+    window = close = None
+
+    def show(create, face, *, appearance=None, handed_off=None):
+        nonlocal window, close
+        scope = (nullcontext((create(), None)) if background is None
+                 else background.pre_main_window(create, webview.windows))
+        with scope as (window, close):
+            if window is None:
+                return False
+            if appearance is not None:
+                fit_to_work_area(window)  # Windows: the requested size may exceed a laptop's screen
+                appearance.attach(window)
+            if attach is not None:
+                attach(window)  # app-level Quit, not a change to the window's own close policy
+            if crash_fuse is not None:
+                crash_fuse.attach(window, background, renderer, face=face,
+                                  handoff=lambda active: close(active, handed_off=handed_off))
+            elif renderer is not None:
+                renderer.watch(window, face)
+            paint_room(window)  # the room colour until the page paints its saved choice
+            if appearance is None:
+                webview.start(private_mode=False)  # no recovery menu on a terminal explanation
+            else:
+                # Share cookies and website data with the same-origin main window, not just appearance.
+                webview.start(private_mode=False, menu=setup_recovery_menu(window, read_endpoint) if read_endpoint else [])
+            return True
+
     if unrouted:
         log.warning("The core on port %d answers 404 for /onboarding and for its main page (its checkout may lack "
                     "web/index.html); the setup window says why setup cannot open.", port)
@@ -272,27 +304,29 @@ def present_first_run_onboarding(
         def create_notice():
             return webview.create_window("Ouroboros — Setup", html=page, width=520, height=300)
 
-        notice = register_notice(create_notice) if register_notice is not None else create_notice()
-        if notice is None:
-            return outcome
-        if attach is not None:
-            attach(notice)  # the setup window's app-level Quit: a Quit here never falls through to the main window
-        paint_room(notice)
-        # Once registered, this window still needs its native loop: the startup closer
-        # dispatches its close at shown if teardown gets there before the backend.
-        webview.start(private_mode=False)  # no recovery menu on a terminal explanation
-        return None
+        replaced = False
+
+        def handed_off():
+            nonlocal replaced
+            replaced = True
+
+        shown = show(create_notice, Face(heading, f"{message} {hint}"), handed_off=handed_off)
+        return None if shown and not replaced else outcome
 
     appearance = NativeAppearance()  # this window's own caption tint (the main window keeps its own)
+
+    def active() -> bool:
+        return window in webview.windows and not stopping() and (
+            crash_fuse is None or (crash_fuse.failure is None and not window.events.closing.is_set()))
 
     class OnboardingHostApi:
         """Window lifecycle, caption tint and external-link bridge for desktop setup.
 
         NOT a settings authority, and no longer even capable of being one. The
         page completes through ``POST /api/onboarding/complete`` exactly as a
-        browser owner does, and that endpoint authors the fresh-install
-        ``light`` safety coverage on its OWN server-side freshness proof — the
-        one reason a desktop-only save path ever existed. A bridge method that
+        browser owner does, and the server gives a fresh install its ``light``
+        safety coverage on its OWN proof that no settings file exists — what a
+        desktop-only save path once existed for. A bridge method that
         can write ``settings.json`` while nothing calls it is not dead code but
         a live authority nobody audits, so it is gone. External links use the
         same launcher-owned handoff as the main window, without settings writes.
@@ -306,36 +340,22 @@ def present_first_run_onboarding(
 
         def onboarding_finished(self, result: dict | None = None) -> str:
             payload = result if isinstance(result, dict) else {}
-            # Absent/malformed payload means the wizard told us NOTHING, and on
-            # the flag that says "the owner's settings were saved" the honest
-            # default is no (BIBLE P1). Unreachable today — the wizard only
-            # calls this with the completion envelope — but the default must
-            # not be the one that invents a save.
-            if payload.get("ok", False):
-                outcome["saved"] = True
-            if payload.get("restart_required"):
-                outcome["restart_required"] = True
-            for window in webview.windows:
+            if payload.get("ok") is not True or not active():
+                return "ignored"
+            outcome.update(saved=True, restart_required=payload.get("restart_required") is True)
+            if close is None:
                 window.destroy()
+            else:
+                close(active)
             return "ok"
 
-    window = webview.create_window(
-        "Ouroboros — Setup",
-        url=f"http://127.0.0.1:{port}/onboarding",
-        js_api=OnboardingHostApi(),
-        width=980,
-        height=780,
-        min_size=(840, 640),
-    )
-    fit_to_work_area(window)  # Windows: the size asked for, scaled by the display, may exceed a laptop's screen
-    appearance.attach(window)
-    if attach is not None:
-        attach(window)  # the launcher's app-level Quit (``Background.attach_setup``), never a close policy
-    paint_room(window)  # macOS: opens in the Mac's room colour until its page paints the saved choice
-    # Share persistent local UI storage with the same-origin main window.
-    # This includes cookies and website data, not only the appearance choice.
-    webview.start(private_mode=False, menu=setup_recovery_menu(window, read_endpoint) if read_endpoint else [])
-    if not outcome["saved"]:
+    def create_wizard():
+        return webview.create_window("Ouroboros — Setup", url=f"http://127.0.0.1:{port}/onboarding",
+                                     js_api=OnboardingHostApi(), width=980, height=780, min_size=(840, 640))
+
+    if not show(create_wizard, _SETUP_FACE, appearance=appearance):
+        return outcome
+    if not outcome["saved"] and not stopping() and (crash_fuse is None or crash_fuse.failure is None):
         log.info("Setup was closed without saving. Launching anyway "
                  "(the blocking onboarding overlay and Settings remain available).")
     return outcome

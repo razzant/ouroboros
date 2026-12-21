@@ -40,11 +40,13 @@ def source_reader(tmp_path, monkeypatch, mode, *, trace=None):
 
 @pytest.mark.parametrize('mode', ['canonical_same', 'split_later', 'split_readonly'])
 def test_native_selector_retains_source_task_and_canonical_drive(tmp_path, monkeypatch, mode):
-    reg, ref, path, _canonical, execution, _row = source_reader(tmp_path, monkeypatch, mode)
+    from tests._source_store_helpers import read_retained_source_bytes
+
+    reg, ref, _path, canonical, execution, _row = source_reader(tmp_path, monkeypatch, mode)
     selector = ref['reader']
     assert selector == {'tool': 'get_task_result',
                         'arguments': {'task_id': 'source-task', 'include_completion_source': True}}
-    raw = path.read_bytes()
+    raw = read_retained_source_bytes(canonical, 'source-task', ref)
     text = raw.decode('utf-8')
     assert raw == json.dumps(json.loads(text), ensure_ascii=False, sort_keys=True).encode('utf-8')
     assert len(raw) > len(text)  # offsets count characters, not UTF-8 bytes
@@ -68,18 +70,20 @@ def test_native_selector_retains_source_task_and_canonical_drive(tmp_path, monke
             **selector['arguments'], 'source_start_char': 0, 'source_end_char': len(text),
         }))['completion_source']
         assert result['text'] == text
-    assert path.read_bytes() == raw
+    assert read_retained_source_bytes(canonical, 'source-task', ref) == raw
 
 
 def test_completion_source_keeps_byte_names_and_exact_displaced_ranges(tmp_path, monkeypatch):
+    from tests._source_store_helpers import read_retained_source_bytes
+
     raw_name = b'notes-\xff.txt'
     name = raw_name.decode('utf-8', 'surrogateescape')
     answers = [f'Résumé: {name}', r'Résumé: notes-\udcff.txt']
     delivery = {'tool': 'send_file', 'status': 'error', 'code': 'LEGACY_TOOL_ERROR',
                 'result': f'Not delivered: {name}', 'is_error': True}
-    reg, ref, path, _, _, row = source_reader(tmp_path, monkeypatch, 'split_readonly',
+    reg, ref, _path, canonical, _, row = source_reader(tmp_path, monkeypatch, 'split_readonly',
         trace={'tool_calls': [delivery], 'displaced_answer': answers})
-    raw = path.read_bytes()
+    raw = read_retained_source_bytes(canonical, 'source-task', ref)
     text = raw.decode('utf-8')
     snapshot = json.loads(text)
     assert snapshot['delivery_results'] == [delivery] and snapshot['displaced_answer'] == answers
@@ -120,8 +124,10 @@ def test_an_end_past_the_source_reads_to_its_end_and_names_both_ranges(tmp_path,
     """A piecewise read's last piece overshoots by nature, and a receipt's `size` counts bytes: the end
     is lowered to the source's and the answer names the range asked and the range delivered. The text
     is the same exact slice an exact range returns; a start at the end is still an argument fault."""
-    reg, _ref, path, _canonical, _execution, _row = source_reader(tmp_path, monkeypatch, 'split_readonly')
-    raw = path.read_bytes()
+    from tests._source_store_helpers import read_retained_source_bytes
+
+    reg, ref, _path, canonical, _execution, _row = source_reader(tmp_path, monkeypatch, 'split_readonly')
+    raw = read_retained_source_bytes(canonical, 'source-task', ref)
     total = len(raw.decode('utf-8'))
     assert len(raw) > total  # the byte size a receipt names is itself an end past the source
     base = {'task_id': 'source-task', 'include_completion_source': True}
@@ -145,7 +151,9 @@ def test_an_end_past_the_source_reads_to_its_end_and_names_both_ranges(tmp_path,
 
 @pytest.mark.parametrize('fault', ['digest', 'bytes', 'missing'])
 def test_completion_reader_does_not_claim_a_different_or_missing_source(tmp_path, monkeypatch, fault):
-    reg, ref, path, canonical, _execution, row = source_reader(tmp_path, monkeypatch, 'split_readonly')
+    from tests._source_store_helpers import delete_retained_source
+
+    reg, ref, _path, canonical, _execution, row = source_reader(tmp_path, monkeypatch, 'split_readonly')
     if fault == 'digest':
         ref['sha256'] = '0' * 64
     elif fault == 'bytes':
@@ -153,7 +161,7 @@ def test_completion_reader_does_not_claim_a_different_or_missing_source(tmp_path
     elif fault == 'traversal':
         ref['path'] = '../outside.json'
     else:
-        path.unlink()
+        delete_retained_source(canonical, 'source-task', ref)
     write_task_result(canonical, 'source-task', 'completed', **row)
     result = json.loads(reg.execute('get_task_result', {
         'task_id': 'source-task', 'include_completion_source': True,
@@ -164,9 +172,11 @@ def test_completion_reader_does_not_claim_a_different_or_missing_source(tmp_path
 
 
 def test_completion_source_follows_the_effective_retry_identity(tmp_path, monkeypatch):
-    reg, ref, path, canonical, _execution, _row = source_reader(tmp_path, monkeypatch, 'split_readonly')
+    from tests._source_store_helpers import read_retained_source_bytes
+
+    reg, ref, _path, canonical, _execution, _row = source_reader(tmp_path, monkeypatch, 'split_readonly')
     write_task_result(canonical, 'original-task', 'interrupted', superseded_by='source-task')
-    text = path.read_text(encoding='utf-8')
+    text = read_retained_source_bytes(canonical, 'source-task', ref).decode('utf-8')
     result = json.loads(reg.execute('get_task_result', {
         'task_id': 'original-task', 'include_completion_source': True,
         'source_start_char': 0, 'source_end_char': len(text),

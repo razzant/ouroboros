@@ -1,5 +1,5 @@
 import { apiClient } from './api_client.js';
-import { PROCESSING_PREFERENCE_KEY, rosterHandles } from './route_editor_primitives.js';
+import { rosterHandles } from './route_editor_primitives.js';
 
 /** `/review` runs on one enabled catalog row (absent `enabled` = on), named as its Settings card; none = the Main model. */
 export async function chooseAndSendReview({ openConfirmDialog, ws, readSettings = apiClient.settings }) {
@@ -10,7 +10,7 @@ export async function chooseAndSendReview({ openConfirmDialog, ws, readSettings 
         rows = roster ? (typeof roster === 'string' ? JSON.parse(roster) : roster).items : [];
     } catch {}
     if (!Array.isArray(rows)) rows = null;
-    const handles = rosterHandles(rows, settings?.[PROCESSING_PREFERENCE_KEY]);
+    const handles = rosterHandles(rows, '');
     const answer = await openConfirmDialog({
         title: 'Deep self-review', input: true, confirmLabel: 'Queue review',
         body: `Who reviews the whole system?${rows ? '' : '\nThe subagent catalog could not be read, so only Main is available.'}`,

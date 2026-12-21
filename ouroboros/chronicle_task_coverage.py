@@ -70,7 +70,7 @@ def _bound_owner_rows(root: Path, room: str, wanted: set, exact: list, partial: 
     """The same owner rows read at the key the store files each under (``dialogue_store.rows_by_identity``), with the
     walk's identity checks and the rows the room's own read yields (``chat_chain.room_holds``: of an opening only a binding
     names, its first stored occurrence), below ``upper``, one read per key. A complete ref or a receipt address names
-    its row's chat and written time, the stored stamp only where ``chat_chain.written_stamp_is_stored`` proves it; a
+    its row's chat and written time, the stored stamp only where ``chat_chain.indexed_stamps`` gives one key; a
     partial ref keeps the canonical resolver (``owner_message_entries``), whose row is read at its own key
     (``chat_chain.row_slot``). An unproven time, a resolved row stored by reference (``ROW_SHA_KEY``), whose identity
     other slots may wear, and an unparseable receipt address raise ``_OwnerRowsUnpinned``."""
@@ -87,7 +87,7 @@ def _bound_owner_rows(root: Path, room: str, wanted: set, exact: list, partial: 
         return ds.rows_by_identity(root, chat, stamp)
 
     def at(chat: int, stamp: str) -> list:  # a written address: chat 1 is also a row stored without a chat id
-        if not chat_chain.written_stamp_is_stored(stamp):
+        if len(chat_chain.indexed_stamps(stamp)) != 1:
             raise _OwnerRowsUnpinned  # its stored stamp may differ (a falsy, dict or list time): the room walk decides
         return slot(chat, stamp) + (slot(None, stamp) if chat == 1 else [])
 

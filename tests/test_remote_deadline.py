@@ -222,15 +222,25 @@ def test_after_panic_nothing_is_renewed_and_the_screen_names_what_is_unconfirmed
         deadline.change_policy("inv-p", deadline.POLICY_STOP, gateway_for=_gateway_for)
 
 
-def test_an_unreachable_or_stopped_engine_leaves_its_deadline_and_is_said_so(host, tmp_path):
+@pytest.mark.parametrize("code", ["daemon_unreachable", "remote_engine_not_running"])
+def test_an_unreachable_or_stopped_engine_leaves_its_deadline_and_is_said_so(host, tmp_path, code):
     _gateway, _handle = _start(tmp_path, key="inv-u")
+    prior_end = deadline.promised_end(deadline.view(deadline.read("inv-u")))
+    assert prior_end is not None
 
     def gone(_record):
-        raise ClaudexorUnavailable("remote_engine_not_running", "no engine")
+        raise ClaudexorUnavailable(code, "the engine did not answer")
 
-    assert deadline.renew_due(now=time.time() + 400, gateway_for=gone) == {"inv-u": "remote_engine_not_running"}
-    view = deadline.view(deadline.read("inv-u"))
-    assert view["engine_not_running"] and view["unreachable_since"] and view["confirmed"]
+    assert deadline.renew_due(now=time.time() + 400, gateway_for=gone) == {"inv-u": code}
+    record = deadline.read("inv-u")
+    view = deadline.view(record)
+    not_running = code == "remote_engine_not_running"
+    assert view["engine_not_running"] is not_running and view["unreachable_since"] and view["confirmed"]
+    assert view["ends_at"] == prior_end
+    promised = None if not_running else prior_end
+    assert deadline.promised_end(view) == promised
+    [summary] = deadline.panic_summary(rows=[record])
+    assert (summary["unconfirmed"], summary["latest_end"], summary["ends_unknown"]) == (1, promised, int(not_running))
 
 
 def test_a_renewal_pass_reuses_only_the_exact_failed_binding(tmp_path, monkeypatch):
@@ -262,7 +272,7 @@ def test_an_untrusted_computer_takes_no_new_session(host, tmp_path):
 def test_an_ignored_output_comes_home_before_the_host_copy_may_go_and_a_large_one_holds_it(host, tmp_path):
     from types import SimpleNamespace
 
-    from ouroboros import remote_returns, remote_workspace
+    from ouroboros import remote_retirement, remote_returns, remote_workspace
 
     copy = _copy(tmp_path)
     (copy / ".gitignore").write_text("build/\n.env\nnode_modules/\n")
@@ -301,8 +311,8 @@ def test_an_ignored_output_comes_home_before_the_host_copy_may_go_and_a_large_on
     assert remote_returns.hold("inv-out") == "files_not_returned"
     row = SimpleNamespace(settled=True, snapshot_id="", patch_disposed=True, superseded_by="", patch_captured=True,
                           invocation_id="inv-out")
-    assert remote_workspace._row_hold(row) == "files_not_returned"
-    assert remote_returns.release("inv-out") == 1 and remote_workspace._row_hold(row) == ""
+    assert remote_retirement._row_hold(row) == "files_not_returned"
+    assert remote_returns.release("inv-out") == 1 and remote_retirement._row_hold(row) == ""
 
 
 def test_a_queued_session_is_renewed_too_and_expires_unstarted_without_renewals(host, tmp_path):
@@ -385,14 +395,21 @@ def test_add_computers_test_session_runs_one_tiny_session_and_says_its_answer(ho
 def test_a_deadline_is_changed_only_while_armed_and_an_unknown_state_is_said_never_guessed(host, tmp_path):
     _gateway, handle = _start(tmp_path, key="inv-arm")
     run_id = handle["runId"]
+    armed = deadline.view(deadline.read("inv-arm"))
+    assert armed["boundary"] == "cgroup" and deadline.promised_end(armed) is not None
     host.state["deadline_states"] = {run_id: "enforcing"}  # the engine is stopping it: nothing to renew
     assert deadline.renew_due(now=time.time() + 400, gateway_for=_gateway_for) == {"inv-arm": "enforcing"}
     view = deadline.view(deadline.read("inv-arm"))
     assert view["deadline_state"] == "enforcing" and not view["ended"] and not host.state.get("deadline_sets")
     host.state["deadline_states"] = {run_id: "paused"}  # a word outside the contract
     assert deadline.renew_due(now=time.time() + 400, gateway_for=_gateway_for) == {"inv-arm": "unknown"}
-    view = deadline.view(deadline.read("inv-arm"))
+    record = deadline.read("inv-arm")
+    view = deadline.view(record)
     assert (view["deadline_state"], view["deadline_word"]) == ("unknown", "paused") and not host.state.get("deadline_sets")
+    assert view["confirmed"] and view["ends_at"] is None and deadline.promised_end(view) is None
+    assert deadline.promised_end({**view, "ends_at": armed["ends_at"]}) is None  # even a retained projection
+    [group] = deadline.panic_summary(rows=[record])
+    assert (group["unconfirmed"], group["ends_unknown"], group["latest_end"]) == (1, 1, None)
     host.state["deadline_states"] = {run_id: "expired"}
     host.state["enforcement"] = {run_id: {"result": "unresolved", "reason": "a process of another user"}}
     assert deadline.renew_due(now=time.time() + 400, gateway_for=_gateway_for) == {"inv-arm": "terminal"}
@@ -402,7 +419,7 @@ def test_a_deadline_is_changed_only_while_armed_and_an_unknown_state_is_said_nev
 
 
 def test_a_change_the_deadline_refuses_keeps_what_its_snapshot_says(host, tmp_path, monkeypatch):
-    _start(tmp_path, key="inv-race")
+    _, handle = _start(tmp_path, key="inv-race")
     armed = deadline.read_remote
 
     def read_armed(gateway, rid):  # the read saw it armed; by the set the engine had begun to stop it
@@ -415,7 +432,9 @@ def test_a_change_the_deadline_refuses_keeps_what_its_snapshot_says(host, tmp_pa
     record = deadline.read("inv-race")
     assert record["deadline_state"] == "enforcing" and record["state"] != "terminal" and record["confirmed"]["revision"] == 0
     monkeypatch.setattr(deadline, "read_remote", armed)
-    host.state["deadline_states"] = {}
+    run_id = handle["runId"]
+    host.state["deadlines"][run_id]["revision"] += 1  # only fresh evidence can permit a set after enforcing
+    host.state["deadline_states"] = {run_id: "armed"}
     host.state["record_unavailable"] = "PATCH"  # the engine could not save the record: nothing changed, ask again
     assert deadline.renew_due(now=time.time() + 400, gateway_for=_gateway_for) == {"inv-race": "record_unavailable"}
     record = deadline.read("inv-race")

@@ -48,15 +48,23 @@ def test_api_all_fields_form_queues_without_changing_write_surface(registry, acc
         "may_fan_out": True, "max_children": 0, "requested_depth": 0,
         "required_capabilities": [], "deadline_at": "", "acceptance_claims": [], "effort": "auto",
         "input_files": [],  # an explicit none gates no surface
+        "inherited_attachment_paths": [],  # skip attachment copies independently of shared context
         "memory_view": {},  # an explicit none widens no view; the child's start, not the schedule, judges it
         "knowledge_notes": [],  # an explicit none names no note, and says so
+        "route_options": None,  # an explicit none inherits: a filled form's default never opts out (#4951)
     }
     schema = registry.get_schema_by_name("schedule_subagent")["function"]["parameters"]
     # Session-only choices have no API-child default; omission preserves native execution.
-    # API children refuse document selection (attachment_paths_unsupported), so it is session-only too;
+    # Documents are session-only (attachment_paths_unsupported on API children), as is the owner's
+    # verbatim opt-in to Persistent reasoning. Neither belongs in the ordinary API form.
     # computer_confirmation applies only when repeating an explicit computer offer after Run once.
     assert set(args) == set(schema["properties"]) - {
-        "mode", "supervisor", "workspace", "attachment_paths", "attachment_import", "computer_confirmation"}
+        "mode", "supervisor", "workspace", "attachment_paths", "attachment_import", "computer_confirmation",
+        "persistent",
+    }
+    persistent = schema["properties"]["persistent"]
+    assert persistent["type"] == "string" and "default" not in persistent
+    assert "persistent" not in schema.get("required", ())
     assert schema["properties"]["computer_confirmation"]["type"] == "string"
     assert "computer_confirmation" not in schema.get("required", ())
     access_schema = schema["properties"]["access"]
@@ -78,6 +86,7 @@ def test_api_all_fields_form_queues_without_changing_write_surface(registry, acc
     assert event["task_constraint"]["mode"] == (
         "local_readonly_subagent" if surface == "read_only" else "acting_subagent")
     assert "access" not in event["configured_subagent"]
+    assert "route_options" not in event["configured_subagent"] and "Serving:" not in result.text  # inherits
     saved = read_result(registry._ctx.drive_root, event["task_id"])
     assert saved["configured_subagent"] == event["configured_subagent"]
     # The result's receipt line repeats the ignored request from the saved record, never from the event.

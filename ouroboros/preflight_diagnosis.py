@@ -21,6 +21,17 @@ def _strip_decoration(line: str) -> str:
     return _ANSI_DECORATION.sub("", line).strip()
 
 
+def gate_command_timeout(exc) -> str:
+    """The refusal for a timeout of a command of the gate's own (``subprocess.TimeoutExpired``): its program, its
+    first sub-command and the budget, never its arguments (a private path the gate made rides there)."""
+    words = [str(word) for word in (exc.cmd if isinstance(exc.cmd, (list, tuple)) else str(exc.cmd).split())]
+    verb = next((word for before, word in zip(words, words[1:])
+                 if re.fullmatch(r"[A-Za-z][\w-]*", word) and not re.fullmatch(r"-[A-Za-z]", before)), "")
+    name = " ".join(filter(None, (re.split(r"[\\/]", words[0])[-1] if words else "", verb))) or "a command"
+    return (f"⚠️ PRE_PUSH_TEST_ERROR: the gate could not complete: `{name}` timed out after {exc.timeout:g} seconds "
+            "(the gate's own command, not a test)")
+
+
 # xdist signatures for a worker that DIED rather than reported a failure. A
 # crashed worker is a hard block, never a retryable flake.
 #

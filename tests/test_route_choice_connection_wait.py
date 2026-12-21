@@ -39,7 +39,8 @@ class _RouteLLM:
         model = kwargs["model"]
         self.sent.append(model)
         if model in self.gone:
-            raise ConnectionUnavailable("openrouter@credits", "disabled")
+            connection, reason = ("openrouter@credits", "disabled") if model == PRIMARY else ("openai", "missing")
+            raise ConnectionUnavailable(connection, reason)
         return {"role": "assistant", "content": f"answer from {model}"}, {"prompt_tokens": 1, "completion_tokens": 1}
 
 
@@ -52,8 +53,6 @@ def data_root(tmp_path, monkeypatch):
     monkeypatch.setenv("OUROBOROS_TASK_REVIEW_MODE", "off")
     monkeypatch.setattr(loop_mod, "_rebind_context_fit_plan", lambda plan, *_a, **_kw: (plan, "max"))
     monkeypatch.setattr(loop_mod, "_server_web_allowed_by_task", lambda _ctx: False)
-    from ouroboros import fallback_cooldown
-    monkeypatch.setattr(fallback_cooldown, "is_cooling_down", lambda *_a: False)
     return root
 
 
@@ -79,8 +78,11 @@ def test_a_gone_connection_walks_the_chain_then_waits_for_the_owner_instead_of_f
     saved_settings(monkeypatch, tmp_path, OUROBOROS_MODEL=PRIMARY, OUROBOROS_MODEL_FALLBACKS=FALLBACK, OPENAI_API_KEY="key")
     asked = []
 
-    def owner_switches(self, llm, error, kwargs, caller_cancel=None):
-        asked.append((model_wait.model_wait_reason(error), kwargs["model"], kwargs["model_role"], getattr(error, "reason", "")))
+    def owner_switches(self, llm, error, kwargs, caller_cancel=None, *, after_fallback_walk=False):
+        assert after_fallback_walk is True and llm.sent == [PRIMARY, FALLBACK]
+        assert isinstance(error, ConnectionUnavailable)
+        asked.append((model_wait.model_wait_reason(error), kwargs["model"], kwargs["model_role"],
+                      error.connection, error.reason))
         before_card.extend(notes)
         self.overrides[kwargs["model_role"]] = {"model": HEALTHY, "use_local": False, "model_account_override": ""}
         return {**kwargs, **self.overrides[kwargs["model_role"]]}
@@ -91,7 +93,7 @@ def test_a_gone_connection_walks_the_chain_then_waits_for_the_owner_instead_of_f
 
     assert text == f"answer from {HEALTHY}"
     assert llm.sent == [PRIMARY, FALLBACK, HEALTHY]  # the walk first, then the owner's choice re-sends the retained call
-    assert asked == [("connection_unavailable", PRIMARY, "main", "disabled")]
+    assert asked == [("connection_unavailable", PRIMARY, "main", "openrouter@credits", "disabled")]
     assert usage.get("execution_status") != RESULT_INFRA_FAILED and not usage.get("resource_refusal")
     assert registry._ctx.route_choice == {"kind": "explicit", "source": "wait_card"}
     assert any("Fallback:" in note and "refusal before any provider was reached" in note for note in notes)
@@ -107,7 +109,8 @@ def test_without_configured_routes_the_card_opens_on_the_refusal_itself(data_roo
     saved_settings(monkeypatch, tmp_path, OUROBOROS_MODEL=PRIMARY, OUROBOROS_MODEL_FALLBACKS="", OPENAI_API_KEY="key")
     asked = []
 
-    def owner_retries_after_re_enabling(self, llm, error, kwargs, caller_cancel=None):
+    def owner_retries_after_re_enabling(self, llm, error, kwargs, caller_cancel=None, *, after_fallback_walk=False):
+        assert after_fallback_walk is False and llm.sent == [PRIMARY]
         asked.append(model_wait.model_wait_reason(error))
         llm.gone.discard(kwargs["model"])  # the owner re-enabled the connection in Settings and pressed Try again
         return kwargs

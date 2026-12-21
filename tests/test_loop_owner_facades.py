@@ -71,7 +71,7 @@ LOOP_LEAF_OWNERS: dict[str, str] = {
     "loop_forced_finalization": (
         "_direct_child_results "
         "_project_child_result_dispositions _record_forced_finalization "
-        "_forced_orphan_note _claimed_child_dispositions _undispositioned_children "
+        "_forced_orphan_note _claimed_child_dispositions "
         "_enforce_plan_gate _finalize_forced_services _disclose_service_finalization "
         "_drain_forced_owner_directives "
         "_call_forced_model_once _publish_model_forced_candidate "

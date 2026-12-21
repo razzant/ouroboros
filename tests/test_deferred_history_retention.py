@@ -147,10 +147,11 @@ def test_public_exact_review_reader_works_while_history_is_deferred(tmp_path):
     assert json.loads(after.text)["review_source"] == before
 
 
-def test_gc_rechecks_call_inventory_after_preparation(tmp_path, monkeypatch):
+@pytest.mark.parametrize("task_id", ["late-inventory", "late-inventory_"])
+def test_gc_rechecks_call_inventory_after_preparation(tmp_path, monkeypatch, task_id):
     from ouroboros import task_custody
 
-    parent, task_id = tmp_path / "parent", "late-inventory"
+    parent = tmp_path / "parent"
     child = headless.prepare_task_drive(parent, task_id, "empty")
     write_task_result(child, task_id, "completed", result="saved", artifact_status="ready")
     observability.persist_call(child, task_id=task_id, call_id="first", call_type="tool_call", payload={"data": "first"})
@@ -173,6 +174,60 @@ def test_gc_rechecks_call_inventory_after_preparation(tmp_path, monkeypatch):
     assert settle_child_drive(parent, task_id, child, live=lambda _: False)["status"] == "removed"
     stored = observability.read_call_manifest_ref(parent, late[0], task_id=task_id)
     assert observability.read_blob_ref(parent, stored["full_payload_ref"]) == {"data": "late physical result"}
+
+
+@pytest.mark.parametrize("already_placed", ["native", "promoted", "during_publication"])
+def test_call_name_collision_keeps_existing_owner_and_holds_until_slot_changes(tmp_path, monkeypatch, already_placed):
+    from ouroboros import platform_file_rename
+
+    parent, task, call = tmp_path / "parent", "report_", "llm_a_response"
+    child = headless.prepare_task_drive(parent, task, "empty")
+    target = observability.call_manifest_path(parent, task, call)
+    assert target == observability.call_manifest_path(parent, "report", call)
+
+    def place_other(scope):
+        observability.persist_call(scope, task_id="report", call_id=call, call_type="llm_response",
+                                   payload={"message": {"content": "first owner's answer"}})
+
+    if already_placed == "promoted":
+        other_drive = headless.prepare_task_drive(parent, "report", "empty")
+        place_other(other_drive)
+        assert observability.promote_child_task_refs(parent, other_drive, "report", {})[1]["status"] == "complete"
+    elif already_placed == "native":
+        place_other(parent)
+
+    expected = {"message": {"content": "second owner's answer"}}
+    source = observability.persist_call(child, task_id=task, call_id=call, call_type="llm_response", payload=expected)
+    write_task_result(child, task, "completed", result="saved", artifact_status="ready")
+    headless.copy_child_task_result(parent, {"id": task, "drive_root": str(child)})
+    if already_placed == "during_publication":
+        rename = platform_file_rename.rename_exclusive
+        with monkeypatch.context() as concurrent:
+            def wins_first(staged, path):
+                if path == target:
+                    place_other(parent)
+                return rename(staged, path)
+            concurrent.setattr(platform_file_rename, "rename_exclusive", wins_first)
+            assert observability.retry_pending_child_ref_promotions(parent)["pending"] == [task]
+
+    original = target.read_bytes()
+    assert observability.retry_pending_child_ref_promotions(parent)["pending"] == [task]
+    state = load_task_result(parent, task)["child_ref_promotion"]
+    assert not state["call_inventory_preserved"]
+    assert any(str(target) in row.get("watched_paths", []) for row in state["pending_refs"])
+    assert observability.retry_pending_child_ref_promotions(parent)["unchanged"] == [task]
+    assert settle_child_drive(parent, task, child, live=lambda _: False)["reason"] == "child_refs_pending"
+    assert child.exists() and target.read_bytes() == original
+    assert observability.latest_llm_response_text(parent, task) == ""
+    assert observability.read_call_payload(child, task_id=task, call_id=call)[1] == expected
+    assert observability.read_call_payload(parent, task_id="report", call_id=call)[1] == {
+        "message": {"content": "first owner's answer"}}
+
+    target.rename(tmp_path / "preserved-first-owner-manifest.json")
+    assert observability.retry_pending_child_ref_promotions(parent)["completed"] == [task]
+    assert settle_child_drive(parent, task, child, live=lambda _: False)["status"] == "removed"
+    assert observability.read_call_payload(parent, task_id=task, call_id=call)[1] == expected
+    assert observability.read_call_manifest_ref(parent, source["manifest_ref"], task_id=task)["task_id"] == task
 
 
 @pytest.mark.parametrize("late", [False, True])
@@ -220,6 +275,7 @@ def _shared_drive(parent, layout):
     drive) and wrote its own result, mailbox and one call whose blob is missing, so the
     successor's canonical row carries real pending refs inside the owner's drive."""
     from ouroboros import owner_mailbox
+    from tests._legacy_packs import as_an_earlier_body_wrote_it
 
     owner, successor = "shared-owner", "shared-successor"
     if layout == "headless":
@@ -229,6 +285,7 @@ def _shared_drive(parent, layout):
         (child / "task_results").mkdir(parents=True)
     call = observability.persist_call(child, task_id=successor, call_id="response",
                                       call_type="llm_response", payload={"answer": "exact successor"})
+    as_an_earlier_body_wrote_it(child)  # its loose blob is the one an earlier body lost
     manifest = json.loads((child / "observability" / "calls" / successor / "response.json").read_text(encoding="utf-8"))
     blob = child / manifest["full_payload_ref"]["path"]
     exact = blob.read_bytes()
@@ -293,9 +350,16 @@ def test_shared_drive_is_kept_while_a_successor_is_live_or_unknown(tmp_path, gua
     probe = {"live": lambda task: True if task == successor else False,
              "liveness_unknown": lambda task: None if task == successor else False}.get(guard, lambda _task: False)
 
-    report = headless.prune_headless_task_drives(parent, retention_days=1, now=4_000_000_000, live=probe)
+    rest = {}
+    report = headless.prune_headless_task_drives(parent, retention_days=1, now=4_000_000_000, live=probe, rest=rest)
 
     assert not report["pruned"] and child.exists(), report
     reason = {"live": "task_live", "liveness_unknown": "liveness_unknown"}.get(guard, "drive_occupant_unknown")
-    assert {"task_id": "shared-owner", "reason": reason} in report["custody_pending"], report
+    held = {"task_id": "shared-owner", "reason": reason}
+    assert report["skipped"] == [held] and not report["errors"], report
+    if guard == "unknown_occupant":
+        assert report["custody_pending"] == [held], report
+    else:
+        # Selection holds the physical drive for another look before spending a settlement attempt.
+        assert report["cursor"] == "" and rest["waiting"] == ["shared-owner"], (report, rest)
     assert load_task_result(child, successor)["result"] == "successor answer"

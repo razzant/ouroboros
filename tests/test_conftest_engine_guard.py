@@ -60,6 +60,20 @@ def test_an_engine_left_at_the_root_is_stopped_by_ledger_identity_and_the_home_r
             proc.wait(timeout=5)
 
 
+def test_a_served_engine_record_left_without_a_marker_is_reported_and_removed(tmp_path):
+    """A normal handshake writes ``ouroboros-served-engine.json`` into an existing home (``claudexor_served_runtime``):
+    left at the shared root it would steer every later test's cold start, so the leaker is named; a home holding
+    neither file stays quiet."""
+    home = tmp_path / "claudexor"
+    home.mkdir()
+    assert engine_left_at_the_shared_root(tmp_path) is None, "an empty home is no leak"
+    (home / "ouroboros-served-engine.json").write_text("{}", encoding="utf-8")
+    report = engine_left_at_the_shared_root(tmp_path)
+    assert report is not None and report["record"] is True and report["stopped"] == []
+    assert not (home / "ouroboros-served-engine.json").exists()
+    assert engine_left_at_the_shared_root(tmp_path) is None, "quiet once the leak is settled"
+
+
 def test_a_stale_marker_alone_is_reported_without_pid_authority(tmp_path):
     bystander = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

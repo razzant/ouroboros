@@ -41,6 +41,13 @@ export class NodeStub {
         if (key === 'disabled' || key === 'hidden') this[key] = true;
     }
     getAttribute(key) { return this.attrs[key] ?? null; }
+    getAttributeNames() { return Object.keys(this.attrs); }
+    // As the engine's: the same tag, attributes and words, and children equal one by one.
+    isEqualNode(other) {
+        const attrs = (node) => JSON.stringify(Object.entries(node.attrs).sort());
+        return other instanceof NodeStub && other.tagName === this.tagName && attrs(other) === attrs(this) && other._text === this._text
+            && other.children.length === this.children.length && this.children.every((child, at) => child.isEqualNode?.(other.children[at]));
+    }
     hasAttribute(key) { return key in this.attrs; }
     toggleAttribute(key, force) {
         const on = force ?? !this.hasAttribute(key);
@@ -98,6 +105,7 @@ export class NodeStub {
         this.append(...nodes);
     }
     after(node) { this.parentElement.insertBefore(node, this.nextElementSibling); }
+    before(node) { this.parentElement.insertBefore(node, this); }
     remove() {
         if (this.parentElement) this.parentElement.children.splice(this.parentElement.children.indexOf(this), 1);
         this.parentElement = null;
@@ -188,3 +196,74 @@ export function setup(t) {
     return { mount, window, document, ws, routes, calls, toasts };
 }
 
+// An engine keeps an element's words as text nodes, in order beside its child elements; the bookkeeping DOM keeps them in
+// one field. For a test's duration its elements keep that order, so a word said again in place is seen to keep its text
+// node, and a name beside it its own.
+export function orderedText(t) {
+    const proto = NodeStub.prototype, names = ['childNodes', 'firstChild', 'lastChild', 'textContent', 'innerHTML',
+        'isEqualNode', 'removeChild', 'remove', 'insertBefore', 'appendChild', 'append', 'prepend', 'replaceChildren', 'after'];
+    const kept = names.map((name) => [name, Object.getOwnPropertyDescriptor(proto, name)]);
+    t.after(() => kept.forEach(([name, was]) => (was ? Object.defineProperty(proto, name, was) : delete proto[name])));
+    const isText = (node) => node.nodeType === 3;
+    // Kept out of enumeration: an assertion that prints a node then walks each child once, as on the stub itself.
+    const hidden = (el, name, value) => Object.defineProperty(el, name, { value, writable: true, configurable: true });
+    const link = (child, parent) => { hidden(child, 'parentNode', parent); child.parentElement = parent; return child; };
+    const nodesOf = (el) => el._nodes
+        || hidden(el, '_nodes', [...(el._text ? [new TextStub(el._text)] : []), ...el.children].map((child) => link(child, el)))._nodes;
+    const sync = (el) => { el.children = nodesOf(el).filter((node) => !isText(node)); };
+    const node = (item) => (typeof item === 'string' ? new TextStub(item) : item);
+    const decode = (text) => text.replace(/&quot;|&#39;|&lt;|&gt;|&amp;/g,
+        (entity) => ({ '&quot;': '"', '&#39;': "'", '&lt;': '<', '&gt;': '>', '&amp;': '&' })[entity]);
+    Object.defineProperties(proto, {
+        childNodes: { configurable: true, get() { return nodesOf(this); } },
+        firstChild: { configurable: true, get() { return nodesOf(this)[0] || null; } },
+        lastChild: { configurable: true, get() { return nodesOf(this).at(-1) || null; } },
+        textContent: { configurable: true, get() { return nodesOf(this).map((child) => child.textContent).join(''); },
+            set(text) { this.replaceChildren(...(String(text ?? '') ? [String(text)] : [])); } },
+        // The stub's own parse, each run of words a text node where it stands.
+        innerHTML: { configurable: true, get: kept.find(([name]) => name === 'innerHTML')[1].get, set(html) {
+            this.replaceChildren();
+            const stack = [this];
+            for (const token of String(html).match(/<[^>]+>|[^<]+/g) || []) {
+                if (token.startsWith('</')) { stack.pop(); continue; }
+                if (!token.startsWith('<')) { stack.at(-1).append(decode(token)); continue; }
+                const tag = token.match(/^<([\w-]+)/)?.[1];
+                if (!tag) continue;
+                const el = new NodeStub(tag);
+                for (const attr of token.slice(tag.length + 1, -1).matchAll(/([\w-]+)(?:="([^"]*)")?/g)) el.setAttribute(attr[1], decode(attr[2] ?? ''));
+                stack.at(-1).appendChild(el);
+                const closesSvg = token.endsWith('/>') && (tag === 'svg' || stack.at(-1).closest('svg, foreignObject, desc, title')?.tagName === 'svg');
+                if (!closesSvg && !['input', 'br', 'hr', 'img', 'meta', 'link', 'wbr'].includes(tag)) stack.push(el);
+            }
+        } },
+    });
+    Object.assign(proto, {
+        isEqualNode(other) {
+            const attrs = (el) => JSON.stringify(Object.entries(el.attrs).sort());
+            const [mine, theirs] = [this, other].map((el) => (el instanceof NodeStub ? nodesOf(el) : null));
+            return Boolean(theirs) && other.tagName === this.tagName && attrs(other) === attrs(this) && mine.length === theirs.length
+                && mine.every((child, at) => (isText(child) ? isText(theirs[at]) && theirs[at].data === child.data : child.isEqualNode(theirs[at])));
+        },
+        removeChild(child) {
+            const nodes = nodesOf(this), at = nodes.indexOf(child);
+            if (at >= 0) nodes.splice(at, 1);
+            link(child, null);
+            sync(this);
+            return child;
+        },
+        remove() { this.parentElement?.removeChild(this); },
+        insertBefore(child, before) {
+            if (child === before) return child;
+            (child.parentElement || child.parentNode)?.removeChild(child);
+            const nodes = nodesOf(this), at = before ? nodes.indexOf(before) : -1;
+            nodes.splice(at < 0 ? nodes.length : at, 0, link(child, this));
+            sync(this);
+            return child;
+        },
+        appendChild(child) { return this.insertBefore(child, null); },
+        append(...items) { items.forEach((item) => this.appendChild(node(item))); },
+        prepend(...items) { const first = nodesOf(this)[0] || null; items.forEach((item) => this.insertBefore(node(item), first)); },
+        replaceChildren(...items) { [...nodesOf(this)].forEach((child) => this.removeChild(child)); this.append(...items); },
+        after(item) { const nodes = nodesOf(this.parentElement); this.parentElement.insertBefore(node(item), nodes[nodes.indexOf(this) + 1] || null); },
+    });
+}

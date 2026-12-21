@@ -23,6 +23,9 @@ class BootStep(TypedDict):
     started_at: str
     ended_at: Optional[str]
     error: Optional[str]
+    # A running step's wait (startup:queue_restore, startup:delegate_pre_adopt): {code, step?}, closed cause codes and
+    # the owner's optional move, retried by the start itself and gone when the step ends (CLIENT_CONTRACT §5).
+    wait: NotRequired[Dict[str, str]]
 
 
 class BootJob(TypedDict):
@@ -45,8 +48,8 @@ class BootDocument(TypedDict):
 
     ``phase``: ``starting`` (socket not serving yet), ``serving`` (boot steps run while requests
     are answered), ``ready``, ``failed`` (the generation cannot become ready; ``error`` says why).
-    ``dialogue_ready``: an owner message is accepted durably. ``tasks_ready``: pooled task starts
-    are admitted. ``steps``: the boot coordinator's and the supervisor init's named steps.
+    ``dialogue_ready``: an owner message is accepted durably. ``tasks_ready``: startup task recovery
+    reached readiness; the task POST still checks pool availability. ``steps``: named boot and supervisor init steps.
     ``jobs``: the store's named background jobs as the last state publication read them (``{}`` while the
     store is unpublished or before the first publication).
     """

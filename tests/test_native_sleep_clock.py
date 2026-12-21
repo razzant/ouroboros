@@ -18,6 +18,7 @@ from tests._execution_clock_seams import agent_start
 from tests.test_execution_clock_resume_handover import clock  # noqa: F401
 from tests.test_resume_handover import _dispatch_one
 from tests.test_warm_restart_retention import _handoff, _pool_events, _stop_boot
+from tests.worker_pool_support import ParkedWorkerInbox
 
 
 
@@ -101,29 +102,17 @@ def _run_native(env, monkeypatch, now):
     worker.in_q = commands
     phases, at_grant = [], []
 
-    class Inbox:
-        advanced = False
+    def arrive():
+        now[0] += 60
+        assert write_owner_message(env.root, "continue", env.task_id, msg_id="wake", kind="owner_text")
 
-        def get(self, timeout):
-            if not commands.empty():
-                command = commands.get_nowait()
-                phases.append(command["phase"])
-                return command
-            if not self.advanced:
-                self.advanced = True
-                now[0] += 60
-                assert write_owner_message(env.root, "continue", env.task_id, msg_id="wake", kind="owner_text")
-                raise stdqueue.Empty
-            assert env.meta.get("owner_wait_resume_requested"), "the real worker must request its wake"
-            assert worker_owner_wait._grant_resume(env.task_id, env.meta, worker)
-            at_grant.append(execution_elapsed_seconds(env.meta, now[0]))
-            now[0] += 7  # The worker still waits while the already-issued grant is delivered.
-            command = commands.get_nowait()
-            phases.append(command["phase"])
-            return command
+    def granted():
+        at_grant.append(execution_elapsed_seconds(env.meta, now[0]))
+        now[0] += 7  # The worker still waits while the already-issued grant is delivered.
 
     def callback(ctx, checkpoint):
-        return owner_wait.worker_owner_wait(0, Inbox(), SimpleNamespace(
+        inbox = ParkedWorkerInbox(commands, env.task_id, env.meta, worker, arrive=arrive, granted=granted, phases=phases)
+        return owner_wait.worker_owner_wait(0, inbox, SimpleNamespace(
             put=lambda event: worker_owner_wait.handle_owner_wait(event, env.workers)), ctx, checkpoint)
 
     env.ctx.owner_wait_callback = callback

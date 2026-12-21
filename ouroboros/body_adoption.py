@@ -82,6 +82,20 @@ def read(data_dir: Any) -> Dict[str, Any]:
         return {}
 
 
+def transition_pending(data_dir: Any) -> bool:
+    """Whether an adoption transition is still open on this data root (its handoff in a pending phase); a handoff that
+    exists but cannot be read counts as open. A boot reads it before its finalization: ``settle_on_boot`` archives
+    outcomes it did not accept too, so a boot that inherited one leaves its speculative engine warm-up to the first
+    caller (``server_boot.pending_transition``)."""
+    try:
+        handoff = body_switch.read_handoff(str(helper_dir(data_dir)))
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError):
+        return True
+    return not isinstance(handoff, dict) or handoff.get("phase") in _PENDING
+
+
 def _git(repo: Any, *args: str, check: bool = True) -> subprocess.CompletedProcess:
     from supervisor.git_ops import _run_git_process_bounded, host_git_env
     from ouroboros.update_channels import get_rescue_git_timeout_sec
@@ -593,6 +607,10 @@ def bound_candidate_file(data_dir: Any, rel_path: str) -> Optional[bytes]:
         return None
     if not any(row.get("path") == rel_path for row in handoff.get("switch") or []):
         return None
+    return _candidate_bytes(handoff, rel_path)
+
+
+def _candidate_bytes(handoff: Dict[str, Any], rel_path: str) -> Optional[bytes]:
     from supervisor.git_ops import _run_git_process_bounded, host_git_env
     from ouroboros.update_channels import get_rescue_git_timeout_sec
 
@@ -609,12 +627,34 @@ def candidate_file_state(data_dir: Any, rel_path: str) -> Tuple[str, Optional[by
     without a bound adoption, ``("untouched", None)`` when the candidate does not change it (the candidate derives
     from HEAD, so HEAD's file is the answer), ``("changed", bytes)``, and ``("unknown", None)`` when the candidate
     removed it or reading it failed (a Git timeout included): no answer may be assumed then."""
-    handoff = read(data_dir)
+    from ouroboros.git_observation import local_git_objects
+    from ouroboros.installation_stop import confirm_absent
+
+    directory = helper_dir(data_dir)
+    try:
+        handoff = body_switch.read_handoff(str(directory))
+    except FileNotFoundError:
+        try:
+            confirm_absent(directory / body_switch.HANDOFF_NAME)
+        except OSError:
+            return "unknown", None
+        return "none", None
+    except (OSError, ValueError):
+        return "unknown", None
+    if not isinstance(handoff, dict) or not isinstance(handoff.get("phase"), str):
+        return "unknown", None
     if handoff.get("phase") != "authorized" or not handoff.get("restart_bound"):
         return "none", None
-    if not any(row.get("path") == rel_path for row in handoff.get("switch") or []):
+    switch = handoff.get("switch")
+    if not isinstance(switch, list) or not all(isinstance(row, dict) and isinstance(row.get("path"), str) for row in switch):
+        return "unknown", None
+    if not any(row["path"] == rel_path for row in switch):
         return "untouched", None
-    raw = bound_candidate_file(data_dir, rel_path)
+    try:
+        with local_git_objects():
+            raw = _candidate_bytes(handoff, rel_path)
+    except (KeyError, OSError, ValueError, subprocess.SubprocessError):
+        return "unknown", None
     return ("changed", raw) if raw is not None else ("unknown", None)
 
 
@@ -719,7 +759,19 @@ def finalize_on_boot(data_dir: Any, repo_dir: Any, *, supervisor_ready: bool,
                                                 f"The serving body is at its previous commit.{interpreter}")
     if phase != "switched":
         return {}
-    head = _git(repo_dir, "rev-parse", "HEAD", check=False).stdout.strip()
+    from ouroboros.git_observation import local_git_objects
+    from supervisor.git_ops_updates import boot_checkout_refusal
+
+    if reason := boot_checkout_refusal(pathlib.Path(repo_dir)):
+        _log(data_dir, "body_adoption_unconfirmed", handoff, reason="git_checkout_unverified", detail=reason)
+        return {**_waiting(data_dir, handoff, f"Adoption of {cand} is unconfirmed: {reason}."), "git_unverified": True}
+    with local_git_objects():
+        seen_head = _git(repo_dir, "rev-parse", "HEAD", check=False)
+    head = seen_head.stdout.strip()
+    if seen_head.returncode or not head:
+        _log(data_dir, "body_adoption_unconfirmed", handoff, reason="head_unreadable")
+        return {**_waiting(data_dir, handoff, f"Adoption of {cand} is unconfirmed because Git could not read HEAD."),
+                "git_unverified": True}
     if head != handoff.get("cand"):
         _archive(data_dir, handoff, f"superseded:head={head[:12]}")
         return _settled(handoff, "superseded", f"Adoption of {cand} landed, then the checkout moved to {head[:12]}.")
@@ -850,7 +902,8 @@ def settle_on_boot(data_dir: Any, repo_dir: Any, *, supervisor_ready: bool) -> D
         lines.append(sentence)
         result["note"] += f" {sentence}"
 
-    if result.get("note") and result.get("outcome") in ("adopted", "unconfirmed"):  # the adoption record: running
+    if (result.get("note") and not result.get("git_unverified")
+            and result.get("outcome") in ("adopted", "unconfirmed")):
         from ouroboros.review_overrides import landed_line
 
         gate = landed_line(repo_dir, data_dir, base=str(result.get("previous") or ""), target=result["candidate"],
@@ -892,14 +945,12 @@ def settle_on_boot(data_dir: Any, repo_dir: Any, *, supervisor_ready: bool) -> D
 
         owner_chat = int((load_state() or {}).get("owner_chat_id") or 0)
         if owner_chat:  # a handoff that names no task stays a runtime fact; its commits are the notice's details
-            from ouroboros.host_notice import fields
+            from ouroboros.host_notice import fields, fixed_source
 
-            said = {"adopted": "A change Ouroboros prepared for its own code is now running.",
-                    "superseded": "A change Ouroboros adopted for its own code was replaced by a later checkout.",
-                    "not_applied": "A change Ouroboros prepared for its own code was not applied; the running code is unchanged."}
-            send_with_budget(owner_chat, said.get(str(result.get("outcome") or ""),
-                                                  "A change Ouroboros prepared for its own code is not confirmed yet."),
-                             progress_meta=fields(f"body_adoption_{result.get('outcome') or 'unconfirmed'}",
+            outcome = str(result.get("outcome") or "unconfirmed")
+            code = f"body_adoption_{outcome}"
+            text = fixed_source(code if outcome in {"adopted", "superseded", "not_applied"} else "body_adoption_unconfirmed")
+            send_with_budget(owner_chat, text, progress_meta=fields(code,
                                                   details=result["note"]), role="system", system_type="restart_notice")
 
     for applies, step in ((result.get("outcome") == "adopted", record_and_push), (bool(result.get("note")), notify)):

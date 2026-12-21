@@ -7,7 +7,7 @@ import pytest
 
 from tests import _dialogue as dialogue_test
 from tests.test_chat_history_paging_browser import (
-    MAIN, _append, _human, _idle, _open, _open_project, _reads, _screenshot, _step,
+    MAIN, _human, _idle, _open, _open_project, _reads, _screenshot, _step,
     _to_beginning,
 )
 from tests.test_ui_smoke_playwright import direct_server_with_data as direct_server_with_data
@@ -143,10 +143,15 @@ def _wait_recent_state(page, feed, predicate):
 
 def _is_seen_ack(project):
     def match(request):
-        body = request.post_data or ""
         return (request.method == "POST" and request.url.endswith("/api/ui/preferences")
-                and "project_seen_revision" in body and project["id"] in body)
+                and project["id"] in (request.post_data_json.get("project_seen_revision") or {}))
     return match
+
+
+def _assert_seen(page, url, response, project):
+    key, revision = project["id"], project["visible_revision"]
+    assert response.ok and response.request.post_data_json["project_seen_revision"][key] == revision
+    assert page.request.get(f"{url}/api/ui/preferences").json()["project_seen_revision"][key] == revision
 
 
 @pytest.mark.parametrize("browser_engine", ["chromium", "webkit"])
@@ -155,15 +160,21 @@ def test_project_panel_shows_a_slow_first_read_as_loading_and_a_failed_one_as_re
     direct_server_with_data, browser_engine, theme, tmp_path,
 ):
     from playwright.sync_api import sync_playwright
-    from ouroboros.projects_registry import create_project
+    from ouroboros import dialogue_store
+    from ouroboros.projects_registry import create_project, get_project
 
     root, url = direct_server_with_data["data_dir"], direct_server_with_data["url"]
     slow = create_project(root, "history-slow", name="Slow history room")
     failing = create_project(root, "history-failing", name="Failing history room")
-    _append(root, "chat", [
-        *[_human(index, slow["chat_id"]) for index in range(1, 6)],
-        *[_human(index, failing["chat_id"]) for index in range(11, 16)],
-    ])
+    # A revision-zero room owes no receipt once the panel's first paint was withheld by its entrance.
+    # Give each room a real unread tail so both the delay and recovery test the shared cursor.
+    for project, first in ((slow, 1), (failing, 11)):
+        for index in range(first, first + 5):
+            dialogue_store.append(root, "chat", _human(index, project["chat_id"]))
+        dialogue_store.append(root, "chat", {"ts": "2026-09-12T10:00:01Z", "chat_id": project["chat_id"],
+                                            "direction": "out", "text": "New reply"}, feed=True, room_revisions=True)
+        project["visible_revision"] = get_project(root, project["id"])["visible_revision"]
+        assert project["visible_revision"] > 0
     with sync_playwright() as pw:
         browser = getattr(pw, browser_engine).launch(headless=True)
         try:
@@ -190,8 +201,9 @@ def test_project_panel_shows_a_slow_first_read_as_loading_and_a_failed_one_as_re
                 _screenshot(page, tmp_path, f'project-loading-{theme}-{width}-{browser_engine}')
             page.set_viewport_size({'width': 1280, 'height': 850})
 
-            with page.expect_request(_is_seen_ack(slow), timeout=30_000):
+            with page.expect_response(lambda r: _is_seen_ack(slow)(r.request), timeout=30_000) as ack:
                 page.evaluate("() => { window.__recentFault = null; window.__releaseRecent(); }")
+            _assert_seen(page, url, ack.value, slow)
             _idle(page, feed)
             loaded = page.evaluate(_RECENT_STATE, feed)
             assert not loaded["busy"] and loaded["button"] != "Loading saved history…", loaded
@@ -223,8 +235,9 @@ def test_project_panel_shows_a_slow_first_read_as_loading_and_a_failed_one_as_re
             note.get_by_role("button", name="Dismiss notice").click()
             note.wait_for(state="detached")
             assert "could not be loaded" in page.evaluate(_RECENT_STATE, feed)["note"], "the edge still says it"
-            with page.expect_request(_is_seen_ack(failing), timeout=30_000):
+            with page.expect_response(lambda r: _is_seen_ack(failing)(r.request), timeout=30_000) as ack:
                 page.locator(f"{feed} .chat-load-older button").click()
+            _assert_seen(page, url, ack.value, failing)
             _idle(page, feed)
             retried = page.evaluate(
                 "id => window.__historyReads.slice(window.__readsAtRetry).filter(read => read.chatId === id)",
@@ -292,25 +305,28 @@ def test_project_membership_refresh_keeps_reading_anchor_and_replaces_cursor(
             _screenshot(page, tmp_path, f"project-before-membership-change-{browser_engine}")
 
             bind_task_to_project(root, "newly-bound-old-task", project["id"], origin={"absent": "system"})
+            before = len(_reads(page, project["chat_id"]))
             _step(page, feed)
-            changed = _reads(page, project["chat_id"])[-1]
-            assert changed["status"] == 409
+            # Load more goes on in the changed view where the reader is (DESIGN "History edges"): its cursor's 409,
+            # then, in the same gesture, the page around the oldest message shown, a new chain, in place.
+            gesture = _reads(page, project["chat_id"])[before:]
+            changed = next(read for read in gesture if read["cursor"])
+            refreshed = next(read for read in gesture if "anchor" in (read.get("body") or {}))
+            assert changed["status"] == 409 and gesture.index(changed) < gesture.index(refreshed)
             assert changed["body"]["reason_code"] == "history_view_changed"
-            assert page.locator(f"{feed} .chat-load-older button").inner_text() == "Refresh history"
-            _assert_reading_preserved(page, feed)
-
-            _step(page, feed)
-            refreshed = _reads(page, project["chat_id"])[-1]
             assert refreshed["status"] == 200 and refreshed["cursor"] is None
+            assert refreshed["body"]["anchor"]["state"] == "found"
             assert refreshed["body"]["page_cursor"] != old_page
+            assert page.locator(f"{feed} .chat-load-older button").inner_text() == "Load more history"
             _assert_reading_preserved(page, feed)
             _screenshot(page, tmp_path, f"project-after-membership-refresh-{browser_engine}")
-            # Follow the new handle through the same visible control. A renamed
-            # button alone must not leave the reader retrying an invalid cursor.
+            # Follow the new handle through the same visible control: the refused cursor is never read again.
+            before = len(_reads(page, project["chat_id"]))
             _step(page, feed)
-            advanced = _reads(page, project["chat_id"])[-1]
+            advanced = next(read for read in _reads(page, project["chat_id"])[before:] if read["cursor"])
             assert advanced["status"] == 200
             assert advanced["cursor"] == refreshed["body"]["next_cursor"]
+            assert [read["cursor"] for read in _reads(page, project["chat_id"])].count(changed["cursor"]) == 1
             _assert_reading_preserved(page, feed)
             _assert_unique_rows(page, feed)
             page.evaluate("() => getSelection().removeAllRanges()")

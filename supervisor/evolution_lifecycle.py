@@ -16,7 +16,7 @@ import uuid
 from typing import Any, Dict, Optional
 
 from ouroboros.consciousness_authority import consciousness_origin_metadata
-from ouroboros.host_notice import fields
+from ouroboros.host_notice import fields, fixed_source, phrase
 from ouroboros.cost_projection import honest_cost_pair_amount
 from ouroboros.evolution_fingerprint import canonical_objective_fingerprint
 from ouroboros.outcomes import normalize_outcome_axes
@@ -39,14 +39,14 @@ def current_evolution_boot_generation() -> str:
         return ""
 
 
-def _evolution_campaign_path() -> pathlib.Path:
+def _evolution_campaign_path(drive_root: Optional[pathlib.Path] = None) -> pathlib.Path:
     from supervisor import queue
 
-    return pathlib.Path(queue.DRIVE_ROOT) / EVOLUTION_CAMPAIGN_FILE
+    return pathlib.Path(queue.DRIVE_ROOT if drive_root is None else drive_root) / EVOLUTION_CAMPAIGN_FILE
 
 
-def _read_evolution_campaign() -> Dict[str, Any]:
-    data = read_json_dict(_evolution_campaign_path()) or {}
+def _read_evolution_campaign(drive_root: Optional[pathlib.Path] = None) -> Dict[str, Any]:
+    data = read_json_dict(_evolution_campaign_path(drive_root)) or {}
     return data if isinstance(data, dict) else {}
 
 
@@ -58,24 +58,26 @@ _STOP_LATCH = {"stopped": False}
 _OWNER_START_SOURCES = frozenset({"owner", "owner_chat"})
 
 
-def record_evolution_stop_intent(source: str, reason: str = "") -> bool:
+def record_evolution_stop_intent(source: str, reason: str = "", *, drive_root: Optional[pathlib.Path] = None) -> bool:
     """Latch the Stop, then record it in the EXISTING campaign record (no invented
     terminal status). False: the durable intent could not be written (the caller
-    discloses it). An absent campaign gets only the intent, never a fake status."""
+    discloses it). An absent campaign gets only the intent, never a fake status.
+    ``drive_root``: the data folder (Panic's pinned one, #5015); default this process's queue."""
     from supervisor import state
 
     _STOP_LATCH["stopped"] = True
-    lock_fd = state.acquire_file_lock(state.STATE_LOCK_PATH, timeout_sec=1.0)
+    lock_path = state._state_paths(drive_root)[3]
+    lock_fd = state.acquire_file_lock(lock_path, timeout_sec=1.0)
     if lock_fd is None:
         return False
     try:
-        campaign = _read_evolution_campaign()
+        campaign = _read_evolution_campaign(drive_root)
         campaign["stop_intent"] = {"at": utc_now_iso(), "source": str(source or "owner"), "reason": str(reason or "")}
-        return _write_evolution_campaign(campaign, _state_lock_held=True)
+        return _write_evolution_campaign(campaign, _state_lock_held=True, drive_root=drive_root)
     except OSError:
         return False
     finally:
-        state.release_file_lock(state.STATE_LOCK_PATH, lock_fd)
+        state.release_file_lock(lock_path, lock_fd)
 
 
 def evolution_stop_reason(campaign: Optional[Dict[str, Any]] = None) -> str:
@@ -154,7 +156,7 @@ def enqueue_evolution_task_if_needed() -> None:
     q._deliver_pending_owner_report()
     if q.PENDING or q.project_running():
         return
-    from supervisor.state import StateUnavailable, control_is, update_state
+    from supervisor.state import control_is
 
     st = q.load_state()
     # Autonomy needs KNOWN current controls (#1307): an unknown flag is not "enabled".
@@ -170,15 +172,18 @@ def enqueue_evolution_task_if_needed() -> None:
     has_authority = all(str(campaign.get(key) or "").strip() for key in ("id", "source"))
     if campaign.get("status") != "active" or not has_authority:
         q.disable_evolution_authority("bare_flag_disabled", campaign_id=str(campaign.get("id") or ""))
+        text, said = phrase("evolution_authority_missing", "Evolution stayed off: the enable flag had no active "
+                            "campaign authority. Use /evolve start to begin a fresh campaign.")
         q.send_with_budget(
-            int(owner_chat_id),
-            "🧬 Evolution stayed off: the enable flag had no active campaign authority. Use /evolve start to begin a fresh campaign.",
+            int(owner_chat_id), f"🧬 {text}", progress_meta=said,
             role="system", system_type="evolution_notice")
         return
     active_tx = campaign.get("active_transaction") if isinstance(campaign.get("active_transaction"), dict) else {}
     if active_tx and (
         str(active_tx.get("commit_sha") or "").strip()
         or str(active_tx.get("dispatch_status") or "") == "reaping"
+        # Out of the queue, still decided: no second task yet. A refusal proved it has no row: nothing else decides it.
+        or (not active_tx.get("admission_refused") and q.taken_out(str(active_tx.get("task_id") or "")))
     ):
         return
 
@@ -189,11 +194,17 @@ def enqueue_evolution_task_if_needed() -> None:
     if block:
         q.pause_evolution_campaign("blocked in light runtime mode")
         q.disable_evolution_projection()
-        q.send_with_budget(int(owner_chat_id), block, role="system", system_type="evolution_notice")
+        q.send_with_budget(int(owner_chat_id), block, progress_meta=evolution_light_notice(),
+                           role="system", system_type="evolution_notice")
         return
+
+    from ouroboros.usage_admission import global_limit_refuses
 
     try:  # on the supervisor loop: ride the snapshot; an exhausted answer is decided on the exact read
         remaining = q.budget_remaining(st, strict=True, allow_stale=True)
+        # Owner 2A's one question for a task that opens on Main: cached tariffs only, a cold one read in the
+        # background (None while it is read: asked again next tick).
+        refused = remaining <= 0 and global_limit_refuses({"metadata": {}}, root=q.DRIVE_ROOT, read="warm")
     except Exception:
         log.error("Evolution scheduling deferred: cost accounting unavailable", exc_info=True)
         q.append_jsonl(q.DRIVE_ROOT / "logs" / "events.jsonl", {
@@ -201,9 +212,7 @@ def enqueue_evolution_task_if_needed() -> None:
             "action": "dispatch_deferred", "owner_visible": True,
         })
         return
-    from supervisor.worker_assignment import needs_paid_admission
-
-    if remaining <= 0 and needs_paid_admission({"metadata": {}}):  # an evolution task opens on Main
+    if refused is not False:
         return  # the limit refuses new paid admission; the campaign and its switch stay as they are
     cycle = int(st.get("evolution_cycle") or 0) + 1
     from ouroboros.task_results import new_task_id
@@ -212,9 +221,10 @@ def enqueue_evolution_task_if_needed() -> None:
     transaction = q.begin_evolution_transaction(tid, cycle=cycle, campaign=campaign)
     if not transaction:
         q.disable_evolution_authority("transaction_attach_failed", campaign_id=str(campaign.get("id") or ""), task_id=tid)
+        text, said = phrase("evolution_attach_unavailable", "Evolution stayed off: the campaign changed before its "
+                            "next task could be attached. Start it again when ready.")
         q.send_with_budget(
-            int(owner_chat_id),
-            "🧬 Evolution stayed off: the campaign changed before its next task could be attached. Start it again when ready.",
+            int(owner_chat_id), f"🧬 {text}", progress_meta=said,
             role="system", system_type="evolution_notice")
         return
     tid = transaction["task_id"]  # only a positively refused attempt retains its identity
@@ -231,7 +241,16 @@ def enqueue_evolution_task_if_needed() -> None:
             row["metadata"]["evolution_transaction"] = refreshed
         return bool(refreshed)
 
-    admitted = q.enqueue_with_admission_receipt(task, prepare_admission=prepare_admission)
+    admitted = q.enqueue_with_admission_receipt(  # a row it kept, unread too, is marked; a durable one is already saved
+        task, prepare_admission=prepare_admission, mark="evolution_task_enqueued")
+    if isinstance(admitted, dict) and admitted.get("_admission_uncertain"):
+        # Neither admitted nor refused: no cycle is counted and nothing retries it; its transaction keeps this task id,
+        # and the row its admission kept holds the next pass (``q.PENDING`` above) until it runs once its own receipt
+        # reads accepted (``q.release_read_receipts`` counts it then), or a restart holds it; out of the queue while a
+        # Stop or its withdrawal still decides it, it holds the pass all the same (``q.taken_out``).
+        log.warning("evolution cycle %s: admission unconfirmed (%s); its transaction keeps this task id",
+                    tid, admitted["_admission_uncertain"])
+        return
     if isinstance(admitted, dict) and admitted.get("_admission_blocked"):
         # Preserve positive no-handoff evidence, never infer it from an idle queue.
         if admitted.get("_admission_never_admitted") is True:
@@ -246,11 +265,19 @@ def enqueue_evolution_task_if_needed() -> None:
         q.pause_evolution_campaign(f"admission_refused:{reason}")
         q.disable_evolution_projection()
         q.send_with_budget(  # the admission's code and detail are the notice's details (DESIGN principle 7)
-            int(owner_chat_id), "Evolution is paused: its next cycle was not admitted.",
+            int(owner_chat_id), fixed_source("evolution_admission_refused"),
             progress_meta=fields("evolution_admission_refused", step="evolution_start",
                                  details=f"{reason}{': ' + detail if detail else ''}"),
             role="system", system_type="evolution_notice")
         return
+    record_evolution_cycle(cycle, tid)
+
+
+def record_evolution_cycle(cycle: int, tid: str) -> None:
+    """Count an admitted cycle once its receipt is confirmed: here after its admission, or once its own receipt read
+    back unknown later reads accepted (``queue.release_read_receipts``, its transaction's cycle). Unknown counts no
+    cycle."""
+    from supervisor.state import StateUnavailable, update_state
 
     def _record_cycle(live: Dict[str, Any]) -> None:
         live["evolution_cycle"] = cycle
@@ -265,22 +292,22 @@ def enqueue_evolution_task_if_needed() -> None:
 def _write_evolution_campaign(
     data: Dict[str, Any], *, expected_campaign_id: Optional[str] = None,
     expected_active_transaction: Optional[Dict[str, Any]] = None,
-    _state_lock_held: bool = False, _lock_timeout_sec: float = 4.0,
+    _state_lock_held: bool = False, _lock_timeout_sec: float = 4.0, drive_root: Optional[pathlib.Path] = None,
 ) -> bool:
-    path = _evolution_campaign_path()
+    path = _evolution_campaign_path(drive_root)
     from supervisor import state
     from supervisor import git_ops
 
     state.assert_test_data_path(path)
-    lock_fd = None
+    lock_fd, lock_path = None, state._state_paths(drive_root)[3]
     if not _state_lock_held:
         lock_fd = state.acquire_file_lock(
-            state.STATE_LOCK_PATH, timeout_sec=float(_lock_timeout_sec),
+            lock_path, timeout_sec=float(_lock_timeout_sec),
         )
         if lock_fd is None:
             return False
     try:
-        with git_ops.bootstrap_transition_lock(timeout_sec=float(_lock_timeout_sec)):
+        with git_ops.bootstrap_transition_lock(timeout_sec=float(_lock_timeout_sec), data_dir=drive_root):
             current = read_json_dict(path)
             if current is None and path.is_file():   # present but unreadable is NOT "no campaign"
                 log.warning("Refusing evolution campaign write: %s exists but is unreadable", path)
@@ -315,7 +342,17 @@ def _write_evolution_campaign(
         return False
     finally:
         if lock_fd is not None:
-            state.release_file_lock(state.STATE_LOCK_PATH, lock_fd)
+            state.release_file_lock(lock_path, lock_fd)
+
+
+_LIGHT_MODE_BLOCK = ("Evolution campaigns are self-modification work and require runtime "
+                     "mode 'advanced' or 'pro'. The runtime is in 'light' mode "
+                     "(self-modification is disabled), so no campaign was started. Switch "
+                     "the runtime mode in Settings to evolve.")
+
+
+def evolution_light_notice() -> dict:
+    return fields("evolution_light_mode", template=_LIGHT_MODE_BLOCK)
 
 
 def evolution_block_reason() -> str:
@@ -329,14 +366,26 @@ def evolution_block_reason() -> str:
     """
     from ouroboros.config import get_runtime_mode
 
-    if get_runtime_mode() == "light":
-        return (
-            "🧬 Evolution campaigns are self-modification work and require runtime "
-            "mode 'advanced' or 'pro'. The runtime is in 'light' mode "
-            "(self-modification is disabled), so no campaign was started. Switch "
-            "the runtime mode in Settings to evolve."
-        )
-    return ""
+    return f"🧬 {_LIGHT_MODE_BLOCK}" if get_runtime_mode() == "light" else ""
+
+
+def evolution_stop_notices(outcomes: Dict[str, list[str]]) -> tuple[list[tuple[str, dict]], bool]:
+    """Render both Stop ingresses from the same typed cancellation outcome."""
+    lines: list[tuple[str, dict]] = []
+    if cancelled := outcomes.get("cancelled"):
+        text, said = phrase("evolution_tasks_stopped", "Stopped evolution task(s): {task_ids}", task_ids=", ".join(cancelled))
+        lines.append((f"🛑 {text}", said))
+    settled = [*outcomes.get("already_settled", []), *outcomes.get("not_found", [])]
+    if settled:
+        text, said = phrase("evolution_tasks_settled", "Already settled (nothing left to cancel): {task_ids}", task_ids=", ".join(settled))
+        lines.append((f"ℹ️ {text}", said))
+    still_live = [*outcomes.get("failed", []), *outcomes.get("intent_write_failed", [])]
+    if still_live:
+        text, said = phrase("evolution_stop_incomplete", "Evolution stop INCOMPLETE — still live: {task_ids}. "
+                            "These tasks were kept (cancellation could not be made durable or the teardown failed); "
+                            "retry the stop or cancel them individually.", task_ids=", ".join(still_live))
+        lines.append((f"⚠️ {text}", said))
+    return lines, bool(still_live)
 
 
 def start_evolution_campaign(objective: str = "", *, source: str = "owner", origin: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -435,19 +484,21 @@ def pause_evolution_campaign(reason: str = "") -> Dict[str, Any]:
 
 
 def complete_evolution_campaign(
-    reason: str = "", *, status: str = "stopped", cleanup_worktree: bool = True
+    reason: str = "", *, status: str = "stopped", cleanup_worktree: bool = True,
+    drive_root: Optional[pathlib.Path] = None,
 ) -> Dict[str, Any]:
     """Close rather than pause: a later owner start creates a fresh campaign.
 
     Archive/remove the active transaction and backlog claim so boot cannot absorb
     a stopped cycle. The owner's sticky evolution_owner_stopped flag independently
     prevents autonomous re-arm. Never raises. Panic passes cleanup_worktree=False:
-    no git work may delay its hard exit; boot custody owns later recovery.
+    no git work may delay its hard exit; boot custody owns later recovery. It also
+    passes its pinned ``drive_root`` (#5015); default this process's queue.
     """
     try:
         from supervisor import state
 
-        snapshot = _read_evolution_campaign()
+        snapshot = _read_evolution_campaign(drive_root)
         snapshot_tx = snapshot.get("active_transaction")
         cleanup_updates: Dict[str, Any] = {}
         if cleanup_worktree and isinstance(snapshot_tx, dict):
@@ -458,15 +509,16 @@ def complete_evolution_campaign(
                 snapshot_tx.update(cleanup_status="error", cleanup_error=f"{type(exc).__name__}: {exc}")
             cleanup_updates = cleanup_fields(snapshot_tx)
             # The Git move stands whether or not the campaign write below lands: owed first.
-            publish_cleanup(snapshot_tx, task_id, _evolution_campaign_path().parents[1])
-        state.assert_test_data_path(state.STATE_PATH)
+            publish_cleanup(snapshot_tx, task_id, _evolution_campaign_path(drive_root).parents[1])
+        _root, state_path, _backup, lock_path = state._state_paths(drive_root)
+        state.assert_test_data_path(state_path)
         lock_fd = state.acquire_file_lock(
-            state.STATE_LOCK_PATH, timeout_sec=0.001 if not cleanup_worktree else 4.0,
+            lock_path, timeout_sec=0.001 if not cleanup_worktree else 4.0,
         )
         if lock_fd is None:
             return {}
         try:
-            campaign = _read_evolution_campaign()
+            campaign = _read_evolution_campaign(drive_root)
             if not campaign:
                 return campaign or {}
             now = utc_now_iso()
@@ -489,10 +541,10 @@ def complete_evolution_campaign(
             campaign["completed_at"] = now
             campaign["completion_reason"] = str(reason or "")
             return campaign if _write_evolution_campaign(
-                campaign, _state_lock_held=True,
+                campaign, _state_lock_held=True, drive_root=drive_root,
             ) else {}
         finally:
-            state.release_file_lock(state.STATE_LOCK_PATH, lock_fd)
+            state.release_file_lock(lock_path, lock_fd)
     except Exception:
         log.debug("complete_evolution_campaign failed", exc_info=True)
         return {}
@@ -1315,17 +1367,11 @@ def notify_owner_cycle_outcome(campaign: Dict[str, Any], tx: Dict[str, Any]) -> 
         commit_sha = str(tx.get("commit_sha") or "").strip()
         # The bounded landing list cannot establish a PASS, even when readable and empty.
         review = landed_outcome(queue.DRIVE_ROOT, commit_sha)
-        msg = (
-            "After restart, the running version's history included the evolution commit; "
-            + ("it landed despite a failed review or check, or without a review verdict." if review else
-               "the recent landing records could not be read to check its review outcome." if review is None
-               else "it is not on the recent list of commits that landed despite a failed review or check, "
-                    "or without a review verdict.")
-        )
+        msg = fixed_source("evolution_cycle_absorbed", 1 if review else 2 if review is None else 0)
         notice = fields("evolution_cycle_absorbed", step="reply_to_revert", details=f"commit {commit_sha[:12]}"
                         + (f"; review: {review}" if review else "") + f"; {objective}")
     else:
-        msg = "An evolution cycle was abandoned: no change was absorbed, and the next cycle can start."
+        msg = fixed_source("evolution_cycle_abandoned")
         notice = fields("evolution_cycle_abandoned", details=f"{tx.get('abandoned_reason') or 'unspecified'}; {objective}")
     send_with_budget(owner_chat_id, msg, progress_meta=notice, role="system", system_type="evolution_cycle_outcome")
 

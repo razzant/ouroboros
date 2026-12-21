@@ -14,15 +14,21 @@ The two-part brief (Part 2 — the coupling questions) and the retrieving seat's
 window sizing live in tests/test_review_brief_coupling.py.
 """
 
+import contextlib
+import contextvars
 import importlib
 import inspect
 import os
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
+from tests._review_change_fixtures import staged_body as staged_body  # the shared staged-repository fixture
+
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_PROBE = contextvars.ContextVar("helpers_pack_dispatch_probe", default="unset")
 
 
 def _get_module(name):
@@ -286,8 +292,6 @@ class TestGitWiring:
         assert "_prepare_unified_review" in parallel_source
         assert "_dispatch_unified_review" in parallel_source
         assert "run_scope_review" not in parallel_source and "_run_scope" not in parallel_source
-        # ThreadPoolExecutor must be used for the dispatch under a copied context
-        assert "ThreadPoolExecutor" in parallel_source
 
     def test_repo_commit_not_bypass_the_wave(self):
         """repo_commit must reach the review wave via the shared stage helper."""
@@ -302,19 +306,77 @@ class TestGitWiring:
         assert "run_commit_preflight" in inspect.getsource(git._preflight_and_tests_gate)
         assert "_run_parallel_review" in shared_source
 
-    def test_assembly_precedes_admission_precedes_dispatch(self):
-        """Q25=A ordering for the one wave: every seat's brief is assembled first,
-        the whole wave is admitted (money) next, and only then is the dispatch
-        submitted to the pool — each step before the result() collection."""
-        git = _get_module("ouroboros.tools.git")
-        source = inspect.getsource(git._run_parallel_review)
-        prepare = source.find("_prepare_unified_review(")
-        admit = source.find("admit_commit_gate_wave(")
-        submit = source.find("copy_context().run, _dispatch_unified_review")
-        result = source.find("future.result()")
-        for position in (prepare, admit, submit, result):
-            assert position > 0
-        assert prepare < admit < submit < result
+    @pytest.mark.parametrize("refused", [False, True], ids=["admitted", "refused"])
+    def test_assembly_precedes_admission_precedes_one_dispatch(self, refused, staged_body, tmp_path, monkeypatch):
+        """Q25=A ordering for the one wave, observed on the real gate: every seat's brief is
+        assembled, the whole wave is admitted (money), its roster reserved, and only then is
+        it dispatched, once, sending its one seat under a COPY of the admitting context (it
+        reads the caller's values; nothing it sets leaks back). Known spend at the fence
+        declines the wave after admission: nothing is reserved, dispatched or sent."""
+        import ouroboros.review_substrate as substrate
+        from ouroboros import usage_accounting as ua
+        from ouroboros.tools import git as git_mod
+        from ouroboros.tools import parallel_review, review, review_admission
+        from ouroboros.tools.git_review_cycle import _run_non_committing_review_cycle
+        from ouroboros.tools.registry import ToolContext
+        from tests import _contributor_packet_shared as shared
+        from tests._review_change_fixtures import GOAL, SCOPE
+
+        monkeypatch.setattr(git_mod, "get_runtime_mode", lambda: "cyber_pro")
+        monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "cyber_pro")
+        events, seen, sends = [], [], []
+        seam, dispatch = shared.golden_physical_seam(sends), review._dispatch_unified_review
+
+        def boundary(name, real):
+            def observed(*args, **kwargs):
+                events.append(name)
+                return real(*args, **kwargs)
+            return observed
+
+        def dispatching(*args, **kwargs):
+            events.append("dispatch")
+            seen.append(_PROBE.get())
+            _PROBE.set("dispatch")
+            return dispatch(*args, **kwargs)
+
+        def sending(self, request, slot, **kwargs):
+            events.append("send")
+            return seam(self, request, slot, **kwargs)
+
+        monkeypatch.setattr(review, "_prepare_unified_review", boundary("prepare", review._prepare_unified_review))
+        monkeypatch.setattr(review_admission, "admit_commit_gate_wave",
+                            boundary("admit", review_admission.admit_commit_gate_wave))
+        monkeypatch.setattr(parallel_review, "_reserve_parallel_review_roster",
+                            boundary("reserve", parallel_review._reserve_parallel_review_roster))
+        monkeypatch.setattr(review, "_dispatch_unified_review", dispatching)
+        monkeypatch.setattr(substrate.ReviewCoordinator, "_run_slot", sending)
+        drive, budget = tmp_path / "gate-drive", contextlib.nullcontext()
+        if refused:  # one settled $1 row already at the work's $1 fence: the real admission declines
+            monkeypatch.setenv("TOTAL_BUDGET", "100")
+            fence = ua.UsageScope(drive_root=drive, task_id="wave-root", root_task_id="wave-root", root_limit_usd=1.0)
+            with ua.usage_scope(fence):
+                row = ua.reserve_attempt(ua.AttemptRequest(model="seed/model", provider="test", source="main"))
+                ua.mark_dispatched(row)
+                ua.settle_attempt(row, {"prompt_tokens": 1, "completion_tokens": 1}, cost_usd=1.0, cost_final=True)
+            budget = ua.usage_scope(fence)
+        ctx = ToolContext(repo_dir=Path(staged_body["repo"]), drive_root=drive)
+        token = _PROBE.set("caller")
+        try:
+            with budget:
+                outcome = _run_non_committing_review_cycle(
+                    ctx, "fix: one wave", skip_advisory_review=True, goal=GOAL, scope=SCOPE, reviewers=["s1"],
+                    reason="One api seat suffices for this ordering check.")
+            assert _PROBE.get() == "caller", "nothing the dispatch sets leaks back to its caller"
+        finally:
+            _PROBE.reset(token)
+        if refused:
+            assert events == ["prepare", "admit"] and sends == [] and seen == [], outcome
+            assert ctx._last_review_block_reason == "review_wave_budget_insufficient", outcome
+            assert [r["status"] for r in ctx._last_triad_raw_results] == ["not_dispatched"]
+            return
+        assert outcome["status"] == "passed", outcome
+        assert events == ["prepare", "admit", "reserve", "dispatch", "send"] and len(sends) == 1
+        assert seen == ["caller"], "the dispatch reads the admitting context"
 
     def test_aggregated_verdict_carries_the_coupling_note_beside_the_block(self):
         """When the wave blocks for a reason other than critical findings and the

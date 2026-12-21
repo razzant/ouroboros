@@ -9,7 +9,6 @@ transport or a lane outcome a test fixes on purpose.
 
 from __future__ import annotations
 
-import functools
 import json
 import multiprocessing
 import os
@@ -19,123 +18,20 @@ import subprocess
 import sys
 import uuid
 import venv
-from importlib import metadata
 from types import SimpleNamespace
 
 import pytest
 
 from ouroboros import preflight_receipts as receipts
 from ouroboros import preflight_runner as pr
-from tests._worlds import clone, clone_repository, world
+from tests._preflight_gate import (  # noqa: F401 -- the gate's shared fixtures, as before
+    GIT_IDENTITY, _ctx, _git, _lay_tiny_repo, _receipt_files, _tiny_repo, _usable_node, gate_env, receipt_python,
+)
+from tests._worlds import clone, world
 
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
-GIT_IDENTITY = ["-c", "user.name=T", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"]
 SECTION = "## Preflight test execution (host fact)"
-
-
-@pytest.fixture(autouse=True)
-def gate_env(monkeypatch, receipt_python):
-    monkeypatch.setenv("OUROBOROS_PRE_PUSH_TESTS", "1")
-    monkeypatch.setenv("OUROBOROS_PREFLIGHT_TEST_WORKERS", "2")
-    # Real nested lanes keep their parent's allocation. A bare pytest child defaults to one slot.
-    monkeypatch.setenv("OURO_TEST_WORKER_BUDGET", os.environ.get("OURO_TEST_WORKER_BUDGET", "1"))
-    monkeypatch.setenv("OUROBOROS_AGENT_PYTHON", receipt_python)
-    for key in ("OUROBOROS_PREFLIGHT_SERIAL", "OUROBOROS_PREFLIGHT_TIMEOUT_SEC"):
-        monkeypatch.delenv(key, raising=False)
-
-
-@pytest.fixture(scope="session")
-def receipt_python(tmp_path_factory):
-    """Real dependency-only lane interpreter, even when CI installed this checkout
-    editable. Copy the installed pytest dependency closure without installing or
-    changing the caller's environment. The production installation probe remains real;
-    the explicit editable-decline test below uses its own deliberately editable venv.
-    """
-    from packaging.requirements import Requirement
-
-    root = tmp_path_factory.mktemp("receipt-python")
-    venv.EnvBuilder(with_pip=False, symlinks=os.name != "nt").create(root)
-    python = str(root / ("Scripts/python.exe" if os.name == "nt" else "bin/python"))
-    purelib = pathlib.Path(subprocess.run(
-        [python, "-I", "-c", "import sysconfig; print(sysconfig.get_paths()['purelib'])"],
-        capture_output=True, text=True, check=True).stdout.strip())
-    pending, copied = ["pytest", "pytest-xdist", "pytest-timeout"], set()
-    while pending:
-        dist = metadata.distribution(pending.pop())
-        name = dist.metadata["Name"].lower().replace("_", "-")
-        if name in copied:
-            continue
-        copied.add(name)
-        direct = json.loads(dist.read_text("direct_url.json") or "{}")
-        assert not direct.get("dir_info", {}).get("editable"), f"editable test dependency: {name}"
-        assert dist.files is not None, f"missing installed file inventory: {name}"
-        for file in dist.files:
-            # Console entrypoints outside site-packages are unnecessary for python -m pytest.
-            if file.is_absolute() or ".." in file.parts or "__pycache__" in file.parts:
-                continue
-            target = purelib / file
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(dist.locate_file(file), target)
-        for text in dist.requires or ():
-            requirement = Requirement(text)
-            if requirement.marker is None or requirement.marker.evaluate({"extra": ""}):
-                pending.append(requirement.name)
-    return python
-
-
-def _git(repo, *args) -> str:
-    return subprocess.run(["git", *GIT_IDENTITY, *args], cwd=str(repo), capture_output=True, text=True,
-                          check=True).stdout.strip()
-
-
-def _lay_tiny_repo(repo: pathlib.Path, *, web: bool, lanes: tuple) -> None:
-    (repo / "tests").mkdir()
-    (repo / "pytest.ini").write_text("[pytest]\nmarkers =\n    serial: serial lane\n", encoding="utf-8")
-    if "parallel" in lanes:
-        (repo / "tests" / "test_parallel.py").write_text(
-            "def test_one():\n    assert True\n\n\ndef test_two():\n    assert True\n", encoding="utf-8")
-    if "serial" in lanes:
-        (repo / "tests" / "test_serial.py").write_text(
-            "import pytest\n\n\n@pytest.mark.serial('exclusive')\ndef test_serial():\n    assert True\n", encoding="utf-8")
-    if web:
-        (repo / "web" / "tests").mkdir(parents=True)
-        (repo / "web" / "tests" / "tiny.test.js").write_text(
-            "const test = require('node:test');\nconst assert = require('node:assert');\n"
-            "test('tiny', () => assert.ok(true));\n", encoding="utf-8")
-    _git(repo, "init", "-q")
-    _git(repo, "add", "-A")
-    # Finish maintenance before world() inventories and clones this immutable template.
-    _git(repo, "-c", "maintenance.autoDetach=false", "commit", "-qm", "tiny suite")
-
-
-def _tiny_repo(root, *, web=False, lanes=("parallel", "serial")) -> pathlib.Path:
-    """A real repository carrying every lane of the complete default recipe: two
-    parallel tests, one serial test and, with ``web``, one ``node --test`` file. A
-    pytest lane missing from ``lanes`` has no test file, so that lane collects none."""
-    template = world("-".join(("tiny-repo", "web" if web else "python", *lanes)),
-                     functools.partial(_lay_tiny_repo, web=web, lanes=tuple(lanes)))
-    return clone_repository(template, pathlib.Path(root) / "tiny")
-
-
-def _receipt_files(canonical) -> list:
-    return sorted((pathlib.Path(canonical) / "state" / receipts.RECEIPTS_DIR).glob("*.json"))
-
-
-def _ctx(repo, canonical, task="task-a"):
-    """A caller ctx naming its canonical root the production way (the task's budget root)."""
-    return SimpleNamespace(repo_dir=pathlib.Path(repo), drive_root=pathlib.Path(canonical).parent / f"drive-{task}",
-                           task_id=task, task_metadata={"budget_drive_root": str(canonical)},
-                           emit_progress_fn=lambda *_a: None)
-
-
-def _usable_node() -> bool:
-    from ouroboros.node_runtime import probe_node_version
-    from ouroboros.preflight_node import NODE_MIN_VERSION, _version_tuple, resolve_node
-
-    node = resolve_node()
-    version = probe_node_version(node) if node else ""
-    return bool(version) and _version_tuple(version) >= NODE_MIN_VERSION
 
 
 def _launch_env(tag: str) -> dict:
@@ -361,13 +257,13 @@ class _HeldEvents:
         return self.queue.put_nowait(event)
 
 
-def entry(wid, in_q, out_q, *rest):
+def entry(wid, in_q, out_q, *rest, **kwargs):
     from supervisor import worker_process
-    getattr(worker_process, "real_worker_main", worker_process.worker_main)(wid, _Tasks(in_q), out_q, *rest)
+    getattr(worker_process, "real_worker_main", worker_process.worker_main)(wid, _Tasks(in_q), out_q, *rest, **kwargs)
 
 
-def held_entry(wid, in_q, out_q, *rest):
-    entry(wid, in_q, _HeldEvents(out_q, in_q), *rest)
+def held_entry(wid, in_q, out_q, *rest, **kwargs):
+    entry(wid, in_q, _HeldEvents(out_q, in_q), *rest, **kwargs)
 '''
 
 # One server life. Its workers start through the real spawn_worker_process on forkserver,
@@ -515,7 +411,8 @@ def test_the_standalone_review_entry_pins_its_source_before_the_gate_loads(tmp_p
     out = json.loads(done.stdout.strip().splitlines()[-1])
     assert out["loaded"] is not None and out["baseline"] == out["disk"]
     assert not {"ouroboros.preflight_runner", "ouroboros.commit_admission", "ouroboros.config",
-                "ouroboros.tools.review_change", "scripts.contributor_review_evidence"} & set(out["loaded"])
+                "ouroboros.tools.review_change", "scripts.contributor_review_evidence",
+                "scripts.contributor_session_evidence"} & set(out["loaded"])
 
 
 def test_the_server_seam_pins_the_executing_source_and_a_later_capture_never_replaces_it(monkeypatch):
@@ -570,7 +467,8 @@ def test_the_installation_identity_separates_venvs_and_same_version_reinstalls_a
 
 
 @pytest.mark.skipif(os.name == "nt", reason="a POSIX shell shim")
-def test_a_git_shim_whose_own_file_never_changes_is_identified_by_its_version(tmp_path, receipt_python):
+def test_a_git_shim_whose_own_file_never_changes_is_identified_by_its_version(
+        tmp_path, receipt_python):  # noqa: F811 -- pytest fixture injection
     temp, env = _gate_env(tmp_path)
     shim_dir = tmp_path / "shim"
     shim_dir.mkdir()
@@ -594,11 +492,15 @@ def test_a_git_shim_whose_own_file_never_changes_is_identified_by_its_version(tm
 def stubbed_lanes(monkeypatch):
     """A green lane outcome fixed on purpose: these tests are about the identity a run
     binds and what may be written, not about the lanes themselves."""
+    from ouroboros.preflight_node import candidate_node_tests
+
     calls = []
     monkeypatch.setattr(pr, "_execute_pytest_pass", lambda *args: calls.append(list(args[3])) or (0, "green", ""))
     monkeypatch.setattr(pr, "observed_worker_ids", lambda *_args: {"gw0", "gw1"})
-    monkeypatch.setattr(pr, "run_node_tests",
-                        lambda *_args: calls.append(["node"]) or {"returncode": 0, "error": None, "reap_error": ""})
+    # Green as the real lane reports it: with the files its argv named, which the gate matches to the workload.
+    monkeypatch.setattr(pr, "run_node_tests", lambda worktree, _temp, _timeout, _output, files: calls.append(
+        ["node"]) or {"returncode": 0, "error": None, "reap_error": "",
+                      "ran": candidate_node_tests(worktree) if files is None else list(files)})
     return calls
 
 
@@ -671,6 +573,33 @@ def test_each_bound_input_misses_while_launch_descriptors_and_containment_do_not
         assert (status, len(stubbed_lanes), len(_receipt_files(canonical))) == ("reused", ran, 1)
     else:
         assert (status, len(_receipt_files(canonical))) == ("published", 2) and len(stubbed_lanes) > ran
+
+
+@pytest.mark.parametrize("proved", ["the floor", "another file"])
+def test_a_green_node_lane_that_proved_other_web_tests_than_its_workload_names_mints_nothing(tmp_path, monkeypatch,
+                                                                                            stubbed_lanes, proved):
+    """#5253: an exit 0 stands only for the files the lane proved, and only when they are exactly the ones its
+    workload names: the six floor files in place of every web test, or as many files with one other, block the gate
+    before any Python pass, with no proof and no receipt."""
+    from ouroboros.test_selection import NODE_FLOOR_TESTS
+
+    receipts.capture_executing_source_baseline()
+    repo = _tiny_repo(tmp_path, web=True)
+    floor = sorted(NODE_FLOOR_TESTS)
+    for name in floor:  # untracked, so the candidate carries seven web tests and its full workload names them all
+        (repo / "web" / name).write_text("// a floor file\n", encoding="utf-8")
+    every = sorted([*floor, "tests/tiny.test.js"])
+    ran = floor if proved == "the floor" else [*every[:-1], "tests/zz_other.test.js"]
+    node = _fake_node(tmp_path / "node-bin")
+    monkeypatch.setattr("ouroboros.preflight_node.resolve_node", lambda: node)
+    monkeypatch.setattr(pr, "run_node_tests", lambda *_args: {"returncode": 0, "error": None, "reap_error": "",
+                                                               "ran": ran})
+    ctx = _ctx(repo, tmp_path / "canonical")
+    error = pr.run_hermetic_pytest(repo, ctx=ctx)
+    assert "PREFLIGHT_NODE_SCOPE" in error
+    assert f"proved {len(ran)} web test file(s), not exactly the {len(every)}" in error
+    assert (ctx._preflight_test_proof, ctx._preflight_tests_passed, stubbed_lanes) == (None, False, [])
+    assert _receipt_files(tmp_path / "canonical") == []
 
 
 @pytest.mark.parametrize("case", ["serial_escape", "focused_args", "no_root", "no_baseline"])
@@ -844,7 +773,7 @@ def test_the_exhibit_never_claims_a_run_for_a_candidate_edited_after_it(tmp_path
     # The green run stays visible as what it was: a pass of the earlier bytes, not of these.
     assert (run["outcome"], run["relation"], run["differs"]) == ("passed", "other_bytes", ["tree"])
     section = receipts.execution_section({**exhibit, "observed": [run]})
-    assert "gate passed" not in section and "PASSED, on OTHER bytes (differs: tree)" in section
+    assert "gate passed" not in section and "PASSED; recorded Git inputs differ from the live checkout" in section
     assert "Not proof here" in section
 
 

@@ -23,7 +23,7 @@ from ouroboros.task_results import load_task_result, write_task_result
 from starlette.routing import Route
 from tests._shared import retire_synthetic_retention
 from tests._store_shared import seed_result
-from tests.test_body_candidate_retention import candidate  # noqa: F401 -- the body fixture
+from tests.test_body_candidate_retention import candidate, owe  # noqa: F401 -- the body fixture
 from tests.test_storage_free import _drives, _fake_sizer, _group, _join, _owner, _preview, _run, OLD
 from tests.test_storage_free_safety import copies, _copy  # noqa: F401 -- the plain copies fixture
 from tests.test_store import document
@@ -90,6 +90,7 @@ def test_an_excluded_or_saved_work_item_is_not_offered_to_the_ordinary_action(co
     root, _repo, wtroot = copies
     (wtroot / "dlg_lost-task_0123456789abcdef").mkdir(parents=True)
     held, live = _copy(copies, "held"), _copy(copies, "live")
+    seed_result(root, "held", {**document("held", "completed"), "artifact_status": "failed"})
     (Path(held.path) / "work.txt").write_text("unsaved\n", encoding="utf-8")
     owner = _owner({"held": False, "live": True, "lost-task": False})
     _preview(owner, root, root.parent)
@@ -170,7 +171,7 @@ def test_an_outcome_page_says_when_the_trash_settled_it(tmp_path, monkeypatch):
     root = tmp_path / "data"
     probes = _drives(root, [("done", "direct", "completed", OLD)])
     _fake_sizer(monkeypatch)
-    monkeypatch.setattr("ouroboros.maintenance.child.request", lambda: None)
+    monkeypatch.setattr("ouroboros.maintenance.child.request", lambda **_asked: None)
     env = (root, tmp_path)
     owner = _owner(probes)
     _preview(owner, root, tmp_path)
@@ -272,7 +273,7 @@ def test_a_kept_drive_is_never_moved_and_a_moved_drive_is_never_called_kept(tmp_
     root = tmp_path / "data"
     _drives(root, [("kept", "direct", "completed", OLD), ("gone", "direct", "completed", OLD)])
     _fake_sizer(monkeypatch)
-    monkeypatch.setattr("ouroboros.maintenance.child.request", lambda: None)
+    monkeypatch.setattr("ouroboros.maintenance.child.request", lambda **_asked: None)
     assert owner_keep.set_owner_keep(root, "kept", keep=True, source=KEEP)["status"] == "kept"
     outcome = task_custody.settle_child_drive(root, "kept", root / "task_drives" / "kept", live=lambda _t: False)
     assert (outcome["status"], outcome["reason"]) == ("retained", "owner_keep") and (root / "task_drives" / "kept").is_dir()
@@ -590,6 +591,37 @@ def test_a_retained_old_environment_a_saved_group_offers_is_counted_by_that_grou
     assert retire_synthetic_retention(env_root / "tmp", REASON)
 
 
+@pytest.mark.parametrize("declaration", ["this_copy", "absent"])
+def test_an_environment_left_alone_stays_while_a_kept_service_owes_outputs_in_it(copies, declaration):  # noqa: F811
+    """Its copy is gone, so nothing else asks: the background pass and both of Free's groups leave a folder with owed
+    outputs, read again at the removal itself, and the same folder goes once the debt ended."""
+    root, env = _old_environment(copies, "copies", "absent")
+    if declaration == "this_copy":
+        environment.declare_scratch(env, "body-process", owner=json.dumps(
+            {"task_id": "old-task", "copy": str(env.with_name(env.name[:-len(".env")]))}))
+    debt = owe(root, "another", env)
+    live = lambda _task: False  # noqa: E731
+    owner = _owner({"old-task": False}, offered=("service_folders",))
+    assert environments.prune_environments(root, live, retention_days=0)["removed"] == []
+    view = _preview(owner, root, root.parent)
+    assert (view["pool"]["count"], _group(view, "service_folders")["count"]) == (0, 0)
+    [row] = _page(owner, copies, "excluded")["items"]
+    assert (row["reason"], row["cause"]) == ("results_pending", "kept_service_capture_owed")
+    debt.unlink()
+    _preview(owner, root, root.parent)  # offered while nothing is owed; the debt appears before the removal
+    debt = owe(root, "another", env)
+    assert _run(owner, root, root.parent, groups=("service_folders",))["run"]["removed"] == 0
+    assert [row["cause"] for row in _page(owner, copies, "outcomes")["items"]] == ["kept_service_capture_owed"]
+    assert (env / "venv" / "old.bin").read_bytes() == b"older"
+    debt.unlink()
+    if declaration == "this_copy":
+        assert environments.prune_environments(root, live, retention_days=0)["removed"] == [env.name]
+    else:
+        _preview(owner, root, root.parent)
+        assert _run(owner, root, root.parent, groups=("service_folders",))["run"]["removed"] == 1
+    assert not env.exists()
+
+
 # ---- one name in both copy roots: two objects, two ids ------------------------------------------------
 
 
@@ -848,18 +880,14 @@ def test_the_passive_reader_follows_the_owners_rule_for_a_record_and_never_parse
     assert read.import_pending and "/elsewhere/copy" not in {row["path"] for row in read.rows}
 
 
-def test_the_genesis_owner_imports_one_way_and_the_old_names_still_answer():
+def test_the_genesis_owner_imports_one_way():
     import ast
     import subprocess
     import sys
 
-    from ouroboros import genesis_project
-
-    assert sw.provision_genesis_project is genesis_project.provision_genesis_project
-    assert sw.remove_genesis_project is genesis_project.remove_genesis_project
     module_level = [node for node in ast.parse(Path(sw.__file__).read_text(encoding="utf-8")).body
                     if isinstance(node, (ast.Import, ast.ImportFrom))]
     assert not [node for node in module_level if "genesis_project" in ast.dump(node)]
     for first in ("genesis_project", "subagent_worktrees"):
-        subprocess.run([sys.executable, "-c", f"import ouroboros.{first}; from ouroboros.subagent_worktrees import remove_genesis_project"],
+        subprocess.run([sys.executable, "-c", f"import ouroboros.{first}; from ouroboros.genesis_project import remove_genesis_project"],
                        check=True, cwd=Path(sw.__file__).parents[1])

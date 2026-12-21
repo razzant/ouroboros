@@ -9,7 +9,7 @@ import json
 
 import pytest
 
-from ouroboros import delegate_message_store, dialogue_provenance, owner_quiz, owner_words
+from ouroboros import chat_references, delegate_message_store, dialogue_provenance, owner_quiz, owner_words
 from ouroboros.delegate_message_store import placement_text
 from ouroboros.owner_relay import SOURCE_AVAILABLE, _quote_body, reply_source_available, with_reply_source
 from tests._delegated_transport_shared import _owned_gateway_uses_each_test_transport  # noqa: F401  (autouse)
@@ -32,11 +32,11 @@ def _block(**more):
 
 @pytest.mark.parametrize("index", [None, 1])
 def test_a_live_frame_quotes_an_answer_once_and_its_card_frame_points_at_it(tmp_path, index):
-    block = _block(comment=COMMENT, answered_index=index)
+    block = _block(comment=COMMENT, answered_index=index, option_details=["Print run only", "Digital edition only"])
     row = {"direction": "system", "source": "owner_quiz_answer", "chat_id": 1, "type": "quiz_answer", "quiz": block,
            "task_id": "asker", "client_message_id": "quiz_answer:asker:q7", "ts": block["answered_at"]}
     line = "[Owner words quoted verbatim; 2026-10-04T07:00:00+00:00; Main; handle row:1@x]"
-    body = _quote_body(row, line, root=tmp_path, once=True)
+    body = _quote_body(row, line, root=tmp_path)
     assert body.count(COMMENT) == 1 and body.startswith(f"{line}\n{COMMENT}\n"), body
     assert owner_quiz.ANSWER_WORDS_ABOVE in body and "(the words quoted above)" not in body and "Verbatim:" not in body
     act = "pressed option 2 («Lines»" if index == 1 else "without choosing an offered option"
@@ -45,13 +45,27 @@ def test_a_live_frame_quotes_an_answer_once_and_its_card_frame_points_at_it(tmp_
         assert part in body, (part, body)
     # Read anywhere else (a frame not under those words), the card's frame quotes them whole, once; the pointer frame
     # differs from it in the words alone: the same lines before them, the same files and facts after them.
-    whole = owner_quiz.recorded_answer_frame(block, asker="asker")
-    pointed = owner_quiz.recorded_answer_frame(block, asker="asker", words_above=True)
+    whole = owner_quiz.recorded_answer_frame(block, asker="asker", model_input=True)
+    pointed = owner_quiz.recorded_answer_frame(block, asker="asker", words_above=True, model_input=True)
     assert whole.count(COMMENT) == 1 and owner_quiz.ANSWER_WORDS_ABOVE not in whole and pointed in body
+    assert ("Digital edition only" in whole) is (index == 1)
+    assert ("Digital edition only" in body) is (index == 1)
+    assert "Print run only" not in whole + body
     lines = pointed.split("\n")
     at = next(i for i, part in enumerate(lines) if owner_quiz.ANSWER_WORDS_ABOVE in part)
     assert whole.split("\n")[:at] == lines[:at] and pointed.endswith(whole.split(COMMENT, 1)[1])
     assert "south.png" in whole.split(COMMENT, 1)[1]  # the files' note follows the words in both
+
+
+def test_an_older_bubble_does_not_replace_the_accepted_comment(tmp_path):
+    comment = "  Keep the alignment\nas shown.  "
+    card = _block(comment=comment, answered_index=1, answered_after_terminal=True,
+                  option_details=["Print run only", "Digital edition only"])
+    row = {"text": comment.strip(), "late_answer": {"task_id": "asker", "quiz_id": card["quiz_id"],
+            "answer_snapshot": {"task_id": "asker", "quiz": card}}}
+    body = _quote_body(row, "[Owner words quoted verbatim; handle row:1@x]", root=tmp_path)
+    assert body.count(comment) == 1 and body.count(comment.strip()) == 1
+    assert owner_quiz.ANSWER_WORDS_ABOVE in body and "Digital edition only" in body and "Print run only" not in body
 
 
 def test_the_card_frame_keeps_its_assumption_and_names_no_words_it_was_not_shown(tmp_path):
@@ -66,11 +80,12 @@ def test_the_card_frame_keeps_its_assumption_and_names_no_words_it_was_not_shown
 def _reading(monkeypatch, found):
     calls = []
 
-    def read(root, reference, with_source=False):
+    def read(root, reference, with_source=False, visible=False):
         calls.append((dict(reference), with_source))
         return dict(found)
     monkeypatch.setattr(dialogue_provenance, "excerpt_citation", lambda reply: "> north" if reply.get("excerpt") else "")
     monkeypatch.setattr(owner_words, "reply_target", read)
+    monkeypatch.setattr(chat_references, "reply_target", read)
     return calls
 
 
@@ -118,18 +133,60 @@ def test_an_ordinary_reply_frame_reads_the_message_it_answers_by_the_typed_fact(
     assert SOURCE_AVAILABLE not in _quote_body(dict(row), "[Owner words quoted verbatim; handle row:1@later]") and not calls
     text, marker = placement_text({"attachments": [], "source": {"chat_id": 1, "ts": "2026-10-04T08:00:00+00:00"},
                                     "owner_row": row}, "row:1@later", "")
-    assert [with_source for _reference, with_source in calls] == [True] and bool(marker.get("unread")) is (fact is False)
-    assert _shown(text) == (row["reply_to"] if fact is None else
-                            {**WHOLE, **({"text": found["text"]} if fact else {}), SOURCE_AVAILABLE: fact})
+    assert [with_source for _reference, with_source in calls] == ([] if fact is None and "kind" in held else [True])
+    assert bool(marker.get("unread")) is (fact is False)
+    expected = dict(row["reply_to"])
+    if fact is False:
+        expected.pop("author_label")
+    elif fact is True:
+        expected["text"] = found["text"]
+    if fact is not None:
+        expected[SOURCE_AVAILABLE] = fact
+    assert _shown(text) == expected
 
 
-def test_an_ordinary_reply_holding_its_messages_body_is_not_read_again(monkeypatch, tmp_path):
+def test_an_ordinary_reply_holding_proved_authored_bytes_is_not_read_again(monkeypatch, tmp_path):
+    from ouroboros import dialogue_store
+    from ouroboros.chat_chain import format_address, row_address
+    from ouroboros.delegated_owner_projection import AUTHORED_SOURCE
+
+    source = dialogue_store.append(tmp_path, "chat", {"chat_id": 7, "direction": "out", "text": "The north leads.",
+                                                       "ts": "2026-10-04T06:30:00+00:00"}).row
+    proof = chat_references.reply_target(tmp_path, {"address": format_address(row_address(source))}, with_source=True)
+    assert proof.get(AUTHORED_SOURCE)
     calls = _reading(monkeypatch, {"text": "", SOURCE_AVAILABLE: False})
-    row = {"text": "Change that line", "reply_to": {**WHOLE, "text": "The north leads."}, "_owner_source_root": str(tmp_path)}
+    row = {"text": "Change that line", "reply_to": proof, "_owner_source_root": str(tmp_path)}
     assert with_reply_source(row, whole=True) is row and not calls  # the body rides by value: nothing to read
     text, marker = placement_text({"attachments": [], "source": {"chat_id": 1, "ts": "2026-10-04T08:00:00+00:00"},
                                     "owner_row": row}, "row:1@later", "")
-    assert _shown(text) == row["reply_to"] and "unread" not in marker and not calls
+    assert _shown(text) == {k: v for k, v in proof.items() if k != AUTHORED_SOURCE} and "unread" not in marker and not calls
+
+
+@pytest.mark.parametrize("replied", ["project-card", "ordinary-row"])
+def test_an_ordinary_reply_to_a_project_card_frames_the_answer_my_human_saw_and_keeps_the_stored_notice(tmp_path, replied):
+    """A live frame of an ordinary Reply to a Project lifecycle card shows what my human saw on it: its authored answer
+    under Ouroboros (``reply_source.shown_target``), context beside their words. The held row is not changed, and the
+    target the Safety check reads (``owner_words.reply_target``) keeps the stored notice. A Reply to any other row is
+    framed as read."""
+    from ouroboros import dialogue_store
+    from ouroboros.chat_chain import format_address, row_address
+    from ouroboros.chat_references import resolve_reply
+
+    answer = "The East Gallery tour stays on Thursday; the printed programme is updated."
+    stored = ({"direction": "system", "type": "project_completion_summary", "text": "Project completed",
+               "completion_answer": answer} if replied == "project-card" else {"direction": "out", "text": answer})
+    address = format_address(row_address(dialogue_store.append(tmp_path, "chat", {
+        **stored, "chat_id": 1, "ts": "2026-10-04T07:30:00+00:00", "client_message_id": "replied"}).row))
+    # The reference the Reply's acceptance stored on my human's row (``resolve_reply``), its source not yet read.
+    row = {"text": "Print it.", "reply_to": resolve_reply(tmp_path, address), "_owner_source_root": str(tmp_path)}
+    held = json.loads(json.dumps(row))
+    text, marker = placement_text({"attachments": [], "source": {"chat_id": 1, "ts": "2026-10-04T08:00:00+00:00"},
+                                   "owner_row": row}, "row:1@later", "")
+    shown, checked = _shown(text), owner_words.reply_target(tmp_path, {"address": address})
+    assert (shown["address"], shown["text"], shown[SOURCE_AVAILABLE]) == (address, answer, True)
+    assert shown.get("author") == "Ouroboros"
+    assert "Project completed" not in text and "unread" not in marker and row == held
+    assert checked["text"] == stored["text"]  # the check reads the stored row: a Project card's notice stays its own
 
 
 def test_a_source_proved_available_is_not_read_again_and_a_locator_alone_stays_as_it_was(monkeypatch, tmp_path):
@@ -169,3 +226,27 @@ def test_a_finished_runs_receipt_names_words_whose_source_never_followed(monkeyp
     assert helper_receipt.run_result_line(SimpleNamespace(), entry, {"effective": "readonly"}) == (
         "my human's later words: 1 accepted (taken by the engine, not read), "
         "1 delivered without the message it replies to [observed]")
+
+
+def test_a_carried_answers_withdrawal_rides_in_the_shared_quote_and_the_session_frame(tmp_path):
+    """The restriction on an answer is rendered by the one internal quote every catch-up path uses (``_quote_body``
+    for a carried helper frame, ``placement_text`` for a running session), once; a row without one gains no marker.
+    The visible relay envelope is built from the quotes' source/text, never from this body, so it stays off the card."""
+    from ouroboros.answer_facts import AFTER_ANSWER
+
+    block = _block(comment="", answered_index=0)
+    reply = {"address": "quiz q7 of task asker", "author": "Ouroboros, task asker", "text": "Which chart?"}
+    restriction = {"source": AFTER_ANSWER, "content": "Don't send the draft.", "ts": "2026-10-04T07:05:00+00:00",
+                   "msg_id": "row:1@2026-10-04T07:05:00+00:00#abcdefabcdef", "after_quiz": "q7",
+                   "source_task_id": "asker", "row_sha256": "b" * 64}
+    row = {"direction": "system", "source": "owner_quiz_answer", "chat_id": 1, "type": "quiz_answer", "quiz": block,
+           "task_id": "asker", "client_message_id": "quiz_answer:asker:q7", "ts": block["answered_at"],
+           "reply_to": dict(reply), "_owner_source_root": str(tmp_path), AFTER_ANSWER: [restriction]}
+    line = "[Owner words quoted verbatim; handle row:1@x]"
+    body = _quote_body(dict(row), line, root=tmp_path)
+    assert body.count("Don't send the draft.") == 1 and "not a new permission" in body
+    quote = {"attachments": [], "source": {"chat_id": 1, "ts": block["answered_at"]}, "owner_row": dict(row)}
+    text, _marker = placement_text(quote, "row:1@later", "", root=tmp_path)
+    assert text.count("Don't send the draft.") == 1
+    plain = {key: value for key, value in row.items() if key != AFTER_ANSWER}
+    assert "not a new permission" not in _quote_body(dict(plain), line, root=tmp_path)

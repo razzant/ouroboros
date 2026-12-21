@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 import queue
+import re
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -28,7 +29,10 @@ from supervisor import events_chat_delivery, message_bus
 from tests.test_delegated_activity import Daemon, _gateway, _harness, _run_event
 from tests.test_reconnect_feed_browser import HISTORY_LANDED
 from tests._room_browser_shared import history_client
-from tests.test_subscription_setup_browser import PREVIEW_SCOPE, PROFILE_FRAME, capture, subscription_ui as subscription_ui
+from tests._task_map_shared import pick_on_map
+from tests.test_subscription_setup_browser import (
+    PREVIEW_SCOPE, PROFILE_FRAME, capture, capture_window_themes, subscription_ui as subscription_ui,
+)
 from tests.test_task_file_serving import _client
 
 pytestmark = [pytest.mark.ui_browser]
@@ -111,7 +115,7 @@ class Producer:
         rendering of saved pre-feed records: their final gaps must remain readable in live/replayed views."""
         from ouroboros.gateways.claudexor_run_events import read_run_events
 
-        ctx, events = worker
+        ctx, _events = worker
         after = delegate_activity.shown_cursor(ctx, ctx.task_id, run_id, after)
         read = read_run_events(gateway, run_id, after_seq=after, through_seq=None, timeout_sec=2)
         problem = read.problem
@@ -119,8 +123,12 @@ class Producer:
         gaps = [{"after_seq": read.through_seq, "through_seq": through, "reason": reason,
                  **({"retryable": problem["retryable"]} if problem else {}),
                  **({"final": True} if drain is not None else {})}] if read.through_seq < through else []
-        for activity, commit in delegate_activity.stream_observations(
-                ctx, run_id, read, after=after, through=through, gaps=gaps):
+        return self.publish(worker, delegate_activity.stream_observations(
+            ctx, run_id, read, after=after, through=through, gaps=gaps))
+
+    def publish(self, worker, observations):
+        ctx, events = worker
+        for activity, commit in observations:
             ctx.emit_progress_fn(delegate_activity.progress_text(activity), delegated_activity=activity)
             commit()
         return self._deliver(events)
@@ -133,7 +141,7 @@ class Producer:
 
 
 def _journals():
-    child = Daemon([
+    child = Daemon.for_run("run-kid", [
         [_harness(1, "tool_call", tool={"name": "Read", "target": "web/modules/chat.js"}),
          _harness(2, "tool_result", tool={"name": "Read", "status": "ok"}),
          _harness(3, "message", text=LONG),
@@ -148,10 +156,10 @@ def _journals():
         [_harness(16, "message", text="All checks", delta=True), _harness(17, "message", text=" pass.", delta=True),
          _harness(18, "message", text="Summary: the card leads with the executor. " + "detail " * 400),
          _run_event(19, "run.completed")],
-    ], run_id="run-kid")
-    root = Daemon([[_harness(1, "message", text="Delegated the UI check; watching it."),
-                    _run_event(2, "reviewer.failed", error="Reviewer setup failed: model unavailable"),
-                    _harness(3, "tool_call", tool={"name": "Read"})]], run_id="run-root")
+    ])
+    root = Daemon.for_run("run-root", [[_harness(1, "message", text="Delegated the UI check; watching it."),
+                                      _run_event(2, "reviewer.failed", error="Reviewer setup failed: model unavailable"),
+                                      _harness(3, "tool_call", tool={"name": "Read"})]])
     return child, root
 
 
@@ -234,6 +242,8 @@ def test_delegated_rows_live_reconnect_reload_root_child_source_and_final_gap(en
     root_card.wait_for()
     root_card.locator("[data-live-disclosure]").first.click()
     kid_card = page.locator(f'.chat-live-card[data-task-id="{KID}"]').first
+    kid_card.wait_for(state="attached")
+    pick_on_map(page, KID)  # the helper is read under its root's map once the reader picks it there
     kid_card.wait_for()
     kid_card.locator("[data-live-disclosure]").first.click()
     page.wait_for_function(f"() => document.querySelector('#chat-live-timeline-{KID} .chat-delegated-final')")
@@ -248,8 +258,9 @@ def test_delegated_rows_live_reconnect_reload_root_child_source_and_final_gap(en
     assert "Maybe the key lives" not in first, "thinking stays behind its labelled disclosure"
     assert kid_card.locator(".chat-delegated-problem").first.inner_text() == \
         "Problem: claude · a01 · Bash: exit 1: 2 failed"
-    assert "technical activity" in stretch and "6 technical events since seq 7 · Grep ×3" in stretch, \
+    assert "technical activity" in stretch and "6 technical events since seq 7" in stretch, \
         "two silent observations read as one row"
+    assert re.search(r"\bGrep\s*×\s*3\b", stretch), stretch
     assert repeated.count("Reading the consumer.") == 2, "equal words at distinct seqs are two utterances"
     assert repeated.count("😀") == 1 and "😀" not in final and "\ude00" not in final, \
         "overlap after an astral fragment uses the producer's code point offset"
@@ -278,9 +289,23 @@ def test_delegated_rows_live_reconnect_reload_root_child_source_and_final_gap(en
     live_snapshot = page.evaluate(SNAPSHOT, [ROOT, KID])
     stretch_row = page.locator(f"#chat-live-timeline-{KID} > .chat-live-line", has_text="technical activity").first
     stretch_row.locator("[data-live-line-toggle]").click()
-    detail = stretch_row.inner_text()
-    assert "#7 Grep — delegated_activity" in detail and "#12 Bash" in detail, detail
-    assert stretch_row.locator("a.chat-delegated-source").count() == 2, "each folded observation's source is one click away"
+    assert stretch_row.locator(".chat-delegated-seq").all_text_contents() == [f"#{seq}" for seq in range(7, 13)]
+    details = stretch_row.locator(".chat-delegated-events li").all_inner_texts()
+    assert re.search(r"\bGrep\b.*\bdelegated_activity\b", details[0]), details
+    assert re.search(r"\bBash\b", details[-1]), details
+    links = stretch_row.locator(".chat-delegated-sources a.chat-delegated-source").all()
+    assert len(links) == 2, "each folded observation's source is one click away"
+    for link, first_seq in zip(links, (7, 10)):
+        label = link.inner_text()
+        with page.expect_download() as original_download:
+            link.click()
+        raw = Path(original_download.value.path()).read_bytes()
+        rows = [json.loads(line) for line in raw.splitlines()]
+        assert [(row["run_id"], row["seq"]) for row in rows] == [
+            ("run-kid", seq) for seq in range(first_seq, first_seq + 3)]
+        assert re.search(rf"\bseq\s+{first_seq}\s*[-–—]\s*{first_seq + 2}\b", label), label
+        assert re.search(rf"\b{len(rows)}\s+events?\b", label), label
+        assert re.search(rf"\b{len(raw)}\s+bytes?\b", label), label
     stretch_row.scroll_into_view_if_needed()
     capture(page, "1350-live-stretch-expanded")
     stretch_row.locator("[data-live-line-toggle]").click()
@@ -288,6 +313,37 @@ def test_delegated_rows_live_reconnect_reload_root_child_source_and_final_gap(en
     # A later read of the ended run catches the tail up: no new run, only the journal read.
     push(producer.observe(kid_worker, child_gateway, "run-kid", 19, after=19, drain=30))
     page.wait_for_function(f"() => !document.querySelector('#chat-live-timeline-{KID} .chat-delegated-final')")
+
+    # Restore both sides of an already delivered middle fragment from one retained original.
+    from playwright.sync_api import expect
+    from supervisor.event_observation import minus_spans
+    from tests.test_delegated_activity_speech import K1, _stream
+
+    run = "run-backfill"
+    words = ["I ", "would", " not", " merge."]
+    daemon = Daemon.for_run(run, [_stream(1, words, K1, complete=False)])
+    daemon.revealed = 1
+    gateway = _gateway(daemon)
+    read_mid = real_read(gateway, run, after_seq=2, through_seq=3, timeout_sec=2)
+    ctx = kid_worker[0]
+    push(producer.publish(kid_worker, delegate_activity.stream_observations(ctx, run, read_mid, after=2)))
+    backfill = kid_card.locator(f'.chat-live-line[data-run-id="{run}"]:visible')
+    expect(backfill.locator(".chat-delegated-message")).to_have_text([words[2]])
+    original = real_read(gateway, run, after_seq=0, through_seq=4, timeout_sec=2)
+    ref = delegate_activity._persist(ctx, KID, run, original.events)
+    assert ref
+    push(producer.publish(kid_worker, delegate_activity.retained_observations(
+        ctx, run, lambda _task, spans: minus_spans(spans, [(3, 3)]))))
+    expect(backfill.locator(".chat-delegated-message")).to_have_text(["".join(words)])
+    backfill.locator("[data-live-line-toggle]").click()
+    links = backfill.locator(".chat-delegated-sources a")
+    expect(links).to_have_count(2)
+    source = backfill.locator(f'.chat-delegated-sources a[download="{Path(ref["path"]).name}"]')
+    with page.expect_download() as recovered:
+        source.click()
+    assert Path(recovered.value.path()).read_bytes() == "".join(event.data + "\n" for event in original.events).encode()
+
+    backfill.locator("[data-live-line-toggle]").click()
     caught_up = page.evaluate(SNAPSHOT, [ROOT, KID])
     assert any("Summary: the card leads with the executor." in row for row in caught_up[1])
     capture(page, "1350-live-caught-up")
@@ -316,19 +372,30 @@ def test_delegated_rows_live_reconnect_reload_root_child_source_and_final_gap(en
     page.reload()
     page.locator(f'#chat-messages .chat-live-card[data-task-id="{ROOT}"]').first.wait_for()
     page.evaluate(EXPAND, [ROOT])
-    page.locator(f'.chat-live-card[data-task-id="{KID}"]').first.wait_for()
+    page.locator(f'.chat-live-card[data-task-id="{KID}"]').first.wait_for(state="attached")
+    pick_on_map(page, KID)  # a reloaded page opens with no helper picked
     page.evaluate(EXPAND, [KID])
     page.wait_for_function(f"() => document.querySelectorAll('#chat-live-timeline-{KID} > .chat-live-line').length > 3")
     reloaded = page.evaluate(SNAPSHOT, [ROOT, KID])
     assert [row for row in reloaded[1] if "run-kid" in row] == [row for row in caught_up[1] if "run-kid" in row], \
         "history replay presents the same executor rows as live"
+    expect(backfill.locator(".chat-delegated-message")).to_have_text(["".join(words)])
     capture(page, "1350-reload-desktop")
+    desktop = page.viewport_size
     page.set_viewport_size({"width": 390, "height": 844})
     capture(page, "1350-reload-mobile")
     with page.expect_download() as replayed:
         page.locator(f'.chat-live-card[data-task-id="{KID}"]').first.locator(
             "a.chat-delegated-source", has_text="open the full source").first.click()
     assert Path(replayed.value.path()).read_bytes() == body, "the replayed row opens the same retained original"
+    if os.environ.get("OUROBOROS_UI_EVIDENCE_DIR"):
+        single = kid_card.locator('.chat-live-line[data-run-id="run-kid"]', has_text="Reading the consumer.").first
+        for kind, row in (("single", single), ("folded", backfill)):
+            row.locator("[data-live-line-toggle]").click()
+            source_note = row.locator(".chat-delegated-sources")
+            for layout, size in (("mobile", {"width": 390, "height": 844}), ("desktop", desktop)):
+                page.set_viewport_size(size)
+                capture_window_themes(page, f"1350-sources-{kind}-{layout}", source_note)
     _evidence("1350-frames.json", frames)
     _evidence("1350-history-pages.json", served)
     _evidence("1350-dom.json", {"live_with_gap": live_snapshot, "caught_up": caught_up, "reconnected": reconnected,
@@ -366,7 +433,7 @@ def test_later_permanent_refusal_updates_earlier_gap_without_losing_words(engine
     words = "I read the candidate before the journal was removed."
     if empty_tail:
         words += " Extra detail." * 1000
-        monkeypatch.setattr(delegate_activity, "_persist", lambda *_a: {})
+        monkeypatch.setattr(delegate_activity, "_persist", lambda *_a, **_kw: {})
     engine = LoopbackEngine([_harness(1, "message", text=words)], tail=_refusal("run_event_not_found", True))
     variant = "empty-tail" if empty_tail else "gap"
     with engine.serving() as gateway:

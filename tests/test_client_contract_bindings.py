@@ -13,43 +13,19 @@ from datetime import datetime, timedelta, timezone
 import json
 import pathlib
 import threading
-import typing
 
 import pytest
 from starlette.applications import Starlette
 from starlette.testclient import TestClient
 
 from ouroboros.gateway.router import collect_routes
-from ouroboros.gateway.schema import contract_document, contract_typed_dict, validate_ingress
+from ouroboros.gateway.schema import contract_typed_dict, validate_ingress
+from tests._client_contract import BY_TOKEN, DOCUMENT, assert_bound
+from tests._client_contract import declared as _declared
 
 pytest_plugins = ("tests._remote_engine_stand",)  # ``host``: a stand-in OpenSSH and engine, no real host
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
-DOCUMENT = contract_document()
-BY_TOKEN = {f"{entry['method']} {entry['path']}": entry for entry in DOCUMENT["http"]}
-
-
-def _declared(name: str) -> set:
-    return set(typing.get_type_hints(contract_typed_dict(name), include_extras=True))
-
-
-def assert_bound(token: str, response, *, closed: bool = True) -> str:
-    """The shape name the answer matched; fails when the status or the body is not the contract's."""
-    entry = BY_TOKEN[token]
-    status = str(response.status_code)
-    assert status in entry["responses"], f"{token} answered {status}; its contract lists {sorted(entry['responses'])}"
-    names = entry["responses"][status]["schemas"]
-    if not names:
-        return entry["responses"][status]["content_type"]
-    payload = response.json()
-    failures = []
-    for name in names:
-        errors = validate_ingress(payload, contract_typed_dict(name))
-        extra = (set(payload) - _declared(name)) if closed and status.startswith("2") else set()
-        if not errors and not extra:
-            return name
-        failures.append((name, errors[:4], sorted(extra)))
-    raise AssertionError(f"{token} {status} matches none of its shapes: {failures}\n{payload}")
 
 
 @pytest.fixture
@@ -273,10 +249,21 @@ def test_model_mcp_and_control_routes_answer_their_published_shapes(client, monk
     assert preflight.json()["state"] == "hard_block" and preflight.json()["ok"] is False
 
 
-def test_the_update_status_review_pool_and_spend_answer_their_published_shapes(client, monkeypatch):
+def test_the_update_status_review_pool_and_spend_answer_their_published_shapes(client, monkeypatch, tmp_path):
+    from supervisor import git_ops
+    from tests._workspace_git import git_repository
+
     # A row's price is measured from the process data root's usage ledger, which this disposable
     # root does not own; the shape does not need it, so every row reads as unpriced.
     monkeypatch.setattr("ouroboros.review_price.review_price_table", lambda *_a, **_kw: {})
+    # Passive status distinguishes an unverified directory from a checkout awaiting its first check.
+    monkeypatch.setattr(git_ops, "REPO_DIR", tmp_path)
+    refused = client.get("/api/update/status")
+    assert assert_bound("GET /api/update/status", refused) == "UpdateStatusResponse"
+    assert refused.json()["check_ok"] is False and refused.json()["available"] is False
+    assert any(w.startswith("git_checkout_unverified:") for w in refused.json()["warnings"])
+
+    monkeypatch.setattr(git_ops, "REPO_DIR", git_repository(tmp_path / "repo"))
     status = client.get("/api/update/status")
     assert assert_bound("GET /api/update/status", status) == "UpdateStatusResponse"
     assert status.json()["check_ok"] is None and status.json()["update_tx"]["active"] in {True, False}
@@ -662,3 +649,21 @@ def test_place_conflict_lookup_keeps_its_id_after_handler_cancellation(client, m
         assert json.loads(json.dumps(current())) == place
 
     asyncio.run(exercise())
+
+
+def test_the_windows_hosting_setup_request_is_what_the_card_sends():
+    """Carbon RR1 N2, Neon RR1 N3: ``interfaces`` holds the connection-profile ids (strings) of the Public networks
+    the owner ticked, as the Host computer card sends them; integers are not that contract."""
+    shape = contract_typed_dict("WindowsHostingSetupRequest")
+    card = {"key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl",
+            "interfaces": ["{5C1A4B4E-0D35-4E8E-9A51-3F1C0A1D2B3C}"]}
+    assert not validate_ingress(card, shape)
+    assert validate_ingress({"interfaces": [7]}, shape)
+    published = DOCUMENT["schemas"]["WindowsHostingSetupRequest"]["properties"]["interfaces"]
+    assert published["items"] == {"type": "string"}
+    assert BY_TOKEN["POST /api/windows-hosting/commands"]["request"]["schemas"] == ["WindowsHostingSetupRequest"]
+    # Setup sends the same fields and the owner's approved preview of exactly them (an empty one is no approval).
+    assert BY_TOKEN["POST /api/windows-hosting/setup"]["request"]["schemas"] == ["WindowsHostingSetupPressRequest"]
+    press = contract_typed_dict("WindowsHostingSetupPressRequest")
+    assert not validate_ingress({**card, "approval": "ab" * 16}, press)
+    assert validate_ingress(card, press)

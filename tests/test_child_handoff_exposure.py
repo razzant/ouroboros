@@ -416,8 +416,8 @@ def test_early_compact_batch_marks_only_complete_direct_children(wire_env, monke
     }
     compact = results._compact_child_projection
 
-    def clipped(tid, data, known):
-        row = compact(tid, data, known)
+    def clipped(tid, data, known, *, reader, dispatch):
+        row = compact(tid, data, known, reader=reader, dispatch=dispatch)
         if tid == "kid-clipped":
             row["result"] = BODY[:-1]
         return row

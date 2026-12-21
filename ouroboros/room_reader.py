@@ -12,9 +12,11 @@ from __future__ import annotations
 from pathlib import Path
 
 # The dispatcher's own holds on a row (``worker_assignment._candidate_ineligible``; an unknown cancel authority from
-# restore, which ``workers`` resolves before any dispatch): no drain comes while one stands. Money, saved pauses and
-# continuation refusals are ``budget_pause_fact``'s. Readers name no hold key of their own.
-DISPATCH_HOLDS = ("_owner_hold", "_project_admission_restore_hold", "_cancel_intent_authority_hold")
+# restore, which ``workers`` resolves before any dispatch; a host admission's undecided receipt,
+# ``task_admission.ADMISSION_RECEIPT_HOLD``): no drain comes while one stands. Money, saved pauses and continuation
+# refusals are ``budget_pause_fact``'s. Readers name no hold key of their own.
+DISPATCH_HOLDS = ("_owner_hold", "_project_admission_restore_hold", "_cancel_intent_authority_hold",
+                  "_admission_receipt_hold")
 
 
 def dispatch_held(task) -> bool:

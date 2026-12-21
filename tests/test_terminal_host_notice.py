@@ -15,7 +15,7 @@ from ouroboros import agent_task_pipeline as pipeline, loop
 from ouroboros.task_results import load_task_result, write_task_result
 from ouroboros.test_evidence import diagnostic_directory
 from tests._delivery_candidate_shared import write_child, write_confirmed_disposition_fixture
-from tests.test_delivery_forced_finalization import _bind_host_pass, _forced_test_context
+from tests.test_delivery_forced_finalization import _bind_host_pass, _forced_test_context, _select_completion
 from tests.test_ui_smoke_playwright import direct_server_with_data as _direct_server_with_data
 
 direct_server_with_data = _direct_server_with_data
@@ -137,6 +137,98 @@ def test_simultaneous_plan_and_deferred_limitations_stay_one_notice_beside_a_cle
     assert execution["reason_code"] == "child_results_deferred"
     assert execution["failure"]["deferred_count"] == 1
     assert outcome["outcome_axes"]["objective"]["status"] == "best_effort"
+
+
+@pytest.mark.parametrize("rail", ["finish", "forced", "fallback", "stop"])
+def test_unreadable_exact_child_decision_stays_unknown_beside_the_answer(tmp_path, monkeypatch, rail):
+    from ouroboros import task_tree_ledger
+    from ouroboros.outcomes import derive_loop_outcome
+
+    write_child(tmp_path, status="cancelled", parent_decision="cancelled")
+    write_confirmed_disposition_fixture(tmp_path, disposition="integrated", rationale="Read the retained result.")
+    loop_mod, registry, ctx, trace = _forced_test_context(tmp_path)
+    if rail == "stop":
+        _select_completion(registry, ctx, trace, answer=ANSWER, action="stop", rationale="More work is owed.")
+    if rail == "fallback":
+        loop_mod._replace_delivery_candidate(registry, ctx, trace, ANSWER, control="candidate")
+    read = task_tree_ledger.child_result_disposition_row
+
+    def broken(*args, **kwargs):
+        if args[:3] == ("parent1", "parent1", "child1"):
+            raise OSError("ledger temporarily unreadable")
+        return read(*args, **kwargs)
+
+    monkeypatch.setattr(task_tree_ledger, "child_result_disposition_row", broken)
+    monkeypatch.setattr(loop_mod, "_compute_subagent_handoff", lambda *_a, **_k: "")
+    monkeypatch.setattr(loop_mod, "_maybe_inject_finalization_nudges", lambda *_a, **_k: False)
+    monkeypatch.setenv("OUROBOROS_TASK_REVIEW_MODE", "off")
+    if rail == "forced":
+        monkeypatch.setattr(loop_mod, "call_llm_with_retry", lambda *_a, **_k: ({"role": "assistant", "content": ANSWER}, 0.0))
+        text, usage, returned = loop_mod._handle_round_limit(ctx)
+        assert returned["forced_finalization"]["evidence_current"] is False
+    elif rail == "fallback":
+        ctx.accumulated_usage.update(execution_status="failed", reason_code="round_limit")
+        text, usage, returned = loop_mod._forced_fallback_result(ctx, trace, ANSWER, "round_limit", host_words=False)
+        assert returned["forced_finalization"]["evidence_current"] is False
+        assert "STALE-EVIDENCE NOTICE" in usage["terminal_host_notice"]
+    else:
+        text, usage, returned = loop_mod._no_tool_final_answer(
+            ANSWER, ctx, trace, registry, queue.Queue(), set(), lambda _text: None, explicit_candidate=rail == "stop")
+    assert text == ANSWER and usage["terminal_origin"] == ("host_salvage" if rail == "fallback" else "model_final")
+    assert usage["terminal_host_notice"].count("could not verify child result decisions: child1.") == 1
+    assert "DEFERRED CHILD RESULTS" not in usage["terminal_host_notice"]
+    assert returned["child_result_dispositions"] == {
+        "current": [], "deferred_count": None, "undecided": [], "unavailable": ["child1"]}
+    axes = derive_loop_outcome(text, usage, returned)["outcome_axes"]
+    assert "child_dispositions_unavailable" in axes["objective"]["warnings"]
+    assert "deferred_count" not in axes["objective"]
+    if rail == "stop":
+        assert axes["objective"]["reason"] == "author_stop" and axes["objective"]["status"] == "fail"
+        assert axes["execution"]["task_completion"]["rationale"] == "More work is owed."
+    if rail in {"forced", "fallback"}:
+        assert axes["execution"]["reason_code"] == "round_limit" and axes["execution"]["status"] == "best_effort"
+
+
+def test_a_disposition_gap_keeps_the_running_child_and_all_ids_on_the_stored_result(tmp_path, monkeypatch):
+    from ouroboros import task_tree_ledger
+    from ouroboros.tools.join_ledger import _load_direct_child_results
+
+    loop_mod, registry, ctx, trace = _forced_test_context(tmp_path)
+    ids = [f"child{i:02}" for i in range(12)]
+    for child_id in ids:
+        write_child(tmp_path, child_id, status="running" if child_id == ids[0] else "completed")
+    write_confirmed_disposition_fixture(tmp_path, child_id=ids[0], disposition="irrelevant", rationale="Discarded while live.")
+    assert not loop_mod._forced_orphan_note(ctx, include_terminal=False)
+    read = task_tree_ledger.child_result_disposition_row
+
+    def broken(*args, **kwargs):
+        if args[2] in ids:
+            raise OSError("temporary ledger read error")
+        return read(*args, **kwargs)
+
+    monkeypatch.setattr(task_tree_ledger, "child_result_disposition_row", broken)
+    observed = _load_direct_child_results(tmp_path, ctx.task_id, ctx.task_id)
+    assert {row["task_id"] for row in observed if row.get("child_result_disposition_read_status") == "unavailable"} == set(ids)
+    monkeypatch.setenv("OUROBOROS_TASK_REVIEW_MODE", "off")
+    monkeypatch.setattr(loop_mod, "_compute_subagent_handoff", lambda *_a, **_k: "")
+    monkeypatch.setattr(loop_mod, "_maybe_inject_finalization_nudges", lambda *_a, **_k: False)
+    text, usage, returned = loop_mod._no_tool_final_answer(
+        ANSWER, ctx, trace, registry, queue.Queue(), set(), lambda _text: None)
+    notice = usage["terminal_host_notice"]
+    assert text == ANSWER and f"{ids[0]} [running; disposition unavailable]" in notice
+    assert notice.count("NOTE: finalized with 1 child task(s)") == 1
+    assert "unavailable dispositions" in notice and "not explicitly absorbed or discarded" not in notice
+    reader = ('query_data(op="json", kind="task_result", ids=["parent1"], '
+              'select="trace_refs.child_result_dispositions.unavailable")')
+    assert reader in notice and returned["child_result_dispositions"]["deferred_count"] is None
+    pipeline._store_task_result(SimpleNamespace(drive_root=tmp_path, repo_dir=tmp_path),
+        {"id": "parent1", "type": "task", "chat_id": 1, "text": "Report", "_skip_post_task_synthesis": True},
+        text, usage, returned)
+    stored = load_task_result(tmp_path, "parent1")
+    assert stored["result"] == ANSWER and reader in stored["terminal_host_notice"]
+    assert stored["outcome_axes"]["execution"]["status"] == "degraded"
+    assert "child_dispositions_unavailable" in stored["outcome_axes"]["objective"]["warnings"]
+    assert sorted(stored["trace_refs"]["child_result_dispositions"]["unavailable"]) == ids
 
 
 @pytest.mark.parametrize("verdict", ["FAIL", "PASS"])
@@ -509,9 +601,9 @@ def _open_delegated_custody(tmp_path, task_id):
 def test_open_custody_is_its_own_card_row_live_and_on_history_replay(tmp_path, monkeypatch, base):
     """Issue #1006: open delegated execution is a typed row OF the task card.
 
-    It rides its own field on the send event, is owed before the answer is
-    sent, never carries the answer's phase, and replays under the same
-    placement identity. Without a base notice it is the ONLY extra row.
+    The registered answer carries the complete debt before transport. The
+    companion is minted after the answer, never carries its phase, and
+    replays under the same placement identity.
     """
     from ouroboros.gateway.history import make_chat_history_endpoint
     from ouroboros.utils import append_jsonl
@@ -541,14 +633,18 @@ def test_open_custody_is_its_own_card_row_live_and_on_history_replay(tmp_path, m
     owed_while_sending = []
 
     def send(chat_id, text, **kwargs):
-        owed_while_sending.append({row["delivery_id"] for row in pending_deliveries(tmp_path)})
+        owed_while_sending.append({row["delivery_id"]: row for row in pending_deliveries(tmp_path)})
         return message_bus.send_with_budget(chat_id, text, **kwargs)
 
     ctx = SimpleNamespace(DRIVE_ROOT=tmp_path, RUNNING={}, append_jsonl=append_jsonl,
                           send_with_budget=send)
     delivery._handle_send_message(event, ctx)
     delivery._handle_send_message(event, ctx)
-    assert row_id in owed_while_sending[0], "the custody row is owed before the answer is sent"
+    parent_id = event["delivery_id"]
+    assert parent_id in owed_while_sending[0] and row_id not in owed_while_sending[0]
+    bundled, = delivery.bundled_rows(owed_while_sending[0][parent_id])[1]
+    assert bundled["delivery_id"] == row_id and bundled["text"] == custody
+    assert row_id in owed_while_sending[1]  # the split had durable custody before its own first send
     # With or without a stored host notice the custody row is the ONLY extra row.
     expected = [("assistant", ANSWER), ("system", custody)]
     chats = [row for row in frames if row.get("type") == "chat"]
@@ -613,9 +709,13 @@ def test_a_failed_answer_send_stays_owed_and_owes_no_second_row(tmp_path, monkey
     attempts = []
 
     def fail_first(_chat, text, **kwargs):
+        from ouroboros.store import StoreError
+
         attempts.append(text)
         if len(attempts) == 1:
-            raise OSError("transport failed")
+            refused = StoreError("the answer's room cannot be read now")
+            refused.before_room_send = True  # proven pre-effect refusal; a raw error is an unknown effect, never resent
+            raise refused
         sent.append(text)
 
     monkeypatch.setattr(delivery, "_DELIVERED_MESSAGE_IDS", deque(maxlen=256))
@@ -714,21 +814,33 @@ def test_a_custody_split_never_mints_a_task_independent_row_id(tmp_path, monkeyp
 
     real = ecd._handle_send_message
     sent = []
-    monkeypatch.setattr(ecd, "_handle_send_message", lambda evt, ctx: sent.append(dict(evt)))
+    lineages = []
+
+    def capture(evt, received_ctx, *, progress_lineage):
+        assert received_ctx is ctx
+        sent.append(dict(evt))
+        lineages.append(progress_lineage)
+
+    monkeypatch.setattr(ecd, "_handle_send_message", capture)
     monkeypatch.setattr("supervisor.terminal_delivery.register_pending_delivery", lambda root, row: True)
     ctx = SimpleNamespace(DRIVE_ROOT=tmp_path)
     custody = "Open delegated execution: run-x."
+    lineage = ("t1", "parent")
     real({"type": "send_message", "chat_id": 1, "task_id": "t1", "text": "the answer",
-          "terminal_custody_notice": custody}, ctx)
+          "terminal_custody_notice": custody}, ctx, progress_lineage=lineage)
     answer, row = sent
+    assert lineages == [lineage, lineage]
     assert row["delivery_id"] == delivery_id_for("t1", "the answer") + ":custody_notice"
     assert row["progress_meta"]["card_row_id"] == row["delivery_id"]
     assert row["system_type"] == "custody_notice" and row["text"] == custody
     assert "terminal_custody_notice" not in answer and "delivery_id" not in answer
     sent.clear()
+    lineages.clear()
     real({"type": "send_message", "chat_id": 1, "text": "the answer",
-          "terminal_host_notice": "Budget stop retained.", "terminal_custody_notice": custody}, ctx)
+          "terminal_host_notice": "Budget stop retained.", "terminal_custody_notice": custody}, ctx,
+         progress_lineage=None)
     answer, custody_row = sent
+    assert lineages == [None, None]
     assert answer["text"] == "the answer" and "terminal_custody_notice" not in answer
     assert custody_row["system_type"] == "custody_notice" and custody_row["text"] == custody
     assert custody_row["role"] == "system" and "delivery_id" not in custody_row

@@ -167,10 +167,13 @@ def test_the_next_answer_to_a_live_head_of_the_same_asker_arrives_as_mail_withou
     assert _intake(root, monkeypatch, bridge) == []
     [entry] = drain_owner_entries(root, "head-1", set())
     assert (entry["late_answer"]["task_id"], entry["text"]) == (ASKER, "2. postgres")
-    owner_ctx = SimpleNamespace()
+    # A worker's context names its canonical root; only there can the letter's accepted row be checked.
+    owner_ctx = SimpleNamespace(drive_root=root)
     messages = [{"role": "user", "content": "the first late answer"}]
     _drain_incoming_messages(messages, queue_mod.Queue(), root, "head-1", None, set(), owner_ctx=owner_ctx)
     delivered = json.dumps(messages[1:], ensure_ascii=False)
+    assert "canonical source could not be verified" not in delivered
+    assert owner_ctx.last_owner_delivery["text"] == "2. postgres", "the verified accepted row, not unverified mail"
     assert LATE_HEAD.format(ASKER) in delivered and (
         f"The owner pressed option 2 and wrote no words. The label «postgres» is the text of task {ASKER}") in delivered
     assert NOTE not in delivered and "[ASKER_NOTES]" not in delivered
@@ -302,20 +305,20 @@ def test_an_askers_open_continue_is_named_and_a_finished_asker_without_notes_sta
 
 @pytest.mark.parametrize("damage", ["source_missing", "field_malformed", "result_unreadable"])
 def test_an_unreadable_asker_source_is_a_typed_gap_row_and_nothing_is_inferred(tmp_path, damage):
-    from ouroboros.artifacts import task_artifact_dir_path
     from ouroboros.main_context_authority import (
         LATE_ANSWER_NOTES_NAME, WORKING_NOTES_FIELD, late_answer_notes_message, publish_working_notes,
     )
     from ouroboros.task_results import write_task_result
     from ouroboros.task_store import patch_document
 
+    from tests._source_store_helpers import corrupt_retained_source, delete_retained_source
+
     write_task_result(tmp_path, ASKER, "running", result="")
     ref = publish_working_notes(SimpleNamespace(task_id=ASKER, drive_root=tmp_path), _noted(tmp_path))
-    source = task_artifact_dir_path(tmp_path, ASKER, create=False) / ref["path"]
     if damage == "source_missing":
-        source.unlink()
+        delete_retained_source(tmp_path, ASKER, ref)
     elif damage == "source_altered":
-        source.write_bytes(json.dumps({"task_id": ASKER, "notes": ["forged"]}).encode("utf-8"))
+        corrupt_retained_source(tmp_path, ASKER, ref, json.dumps({"task_id": ASKER, "notes": ["forged"]}).encode("utf-8"))
     elif damage == "field_malformed":
         write_task_result(tmp_path, ASKER, "running", strict_existing_dict=True, _field_projector=lambda existing, _new: {
             "status": existing.get("status"), WORKING_NOTES_FIELD: ref["path"]})

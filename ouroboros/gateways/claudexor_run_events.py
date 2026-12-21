@@ -33,6 +33,7 @@ from typing import Any, Dict, FrozenSet, Iterable, Iterator, List, Optional, Tup
 import httpx
 
 from ouroboros.gateways.claudexor import ClaudexorUnavailable
+from ouroboros.gateways.claudexor_metadata import routes_listed
 
 RUN_EVENTS_OPERATION = ("GET", "/v2/runs/:id/events")
 # One wait poll's worth of journal is far below this; a read that reaches it stops at the
@@ -75,14 +76,19 @@ def engine_identity(gateway: Any) -> Tuple[str, str]:
 
 def route_listed(gateway: Any, operation: Tuple[str, str], *, timeout_sec: Optional[float]) -> bool:
     """Does the engine's catalog list ``operation`` (``(method, path)``)? One catalog read per
-    exact engine identity, shared by every route question; a hole on that read propagates
-    typed, so no caller reads a timeout as "not listed"."""
+    exact engine identity, shared by every route question; a hole on that read, or an answer that
+    lists no route at all (``claudexor_metadata.routes_listed``), propagates typed and is not
+    remembered, so no caller reads a timeout or an empty answer as "not listed"."""
     key = engine_identity(gateway)
     with _SUPPORT_LOCK:
         listed = _SUPPORT.get(key)
     if listed is None:
-        listed = frozenset((str(row.get("method") or ""), str(row.get("path") or ""))
-                           for row in gateway.operations(timeout_sec=timeout_sec) if isinstance(row, dict))
+        rows = gateway.operations(timeout_sec=timeout_sec)
+        if not routes_listed(rows):  # every engine lists its routes: none is a read that failed, never an absence
+            raise ClaudexorUnavailable("malformed_response", "The engine's operation catalog listed no route.",
+                                       status_code=200)
+        listed = frozenset((row["method"], row["path"]) for row in rows
+                           if isinstance(row.get("method"), str) and isinstance(row.get("path"), str))
         with _SUPPORT_LOCK:
             _SUPPORT[key] = listed
     return operation in listed

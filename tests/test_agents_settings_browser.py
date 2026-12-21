@@ -17,7 +17,8 @@ import json
 import pytest
 
 from tests import test_subscription_setup_browser as setup_browser
-from tests.settings_browser_helpers import go_back, open_entry, open_settings, press_editor_save, settings_page, top_path
+from tests.settings_browser_helpers import (
+    LANGUAGES, go_back, install_language, open_entry, open_settings, press_editor_save, settings_page, top_path, wait_language)
 from tests.settings_section_helpers import lead_name
 
 subscription_ui = setup_browser.subscription_ui
@@ -118,11 +119,17 @@ class RosterServer:
         return page
 
 
-def _agents(ui, items, *, viewport, saved=True):
+def _agents(ui, items, *, viewport, saved=True, language=None):
+    """Settings › Agents over `items`; with `language` the install is in that language throughout
+    (settings_browser_helpers.install_language)."""
     page = ui["new_page"](viewport=viewport, has_touch=viewport["width"] < 720)
     server = RosterServer(ui, items, saved=saved)
     server.serve(page)
+    if language:
+        install_language(page, language)
     page.goto(ui["url"] + "/#settings")
+    if language:
+        wait_language(page, language)
     level = open_settings(page, "agents")
     level.locator("[data-entry-id]").first.wait_for(state="visible")
     return page, server, level
@@ -302,11 +309,98 @@ def test_the_list_and_an_agents_page_keep_their_shape(subscription_ui, width, he
     editor.locator("[data-editor-save]").wait_for(state="visible")
     assert [title.inner_text().strip() for title in editor.locator(".agents-card-title").all()] == [
         "In use", "What it is good at", "Runs on"]
-    assert editor.locator('[data-subagent-field="rechecks_flags"]').count() == 1, "a packet reviewer may take the re-check"
+    assert editor.locator('[data-subagent-field="rechecks_flags"]').count() == 0, "second check now lives on Permissions and checks › Second check"
     assert editor.locator("[data-editor-save]").is_visible() and editor.locator("[data-editor-remove]").count() == 1
     _no_sideways_scroll(page, "agents/a05")
     setup_browser.capture(page, name.format("agent"))
     editor.locator("[data-editor-remove]").scroll_into_view_if_needed()
     _no_sideways_scroll(page, "agents/a05")
     setup_browser.capture(page, name.format("agent-end"))
+    assert not ui["errors"].unexpected(), ui["errors"].report()
+
+
+@pytest.fixture(params=["chromium", "webkit"])
+def engine_ui(request, monkeypatch):
+    monkeypatch.setenv("OUROBOROS_UI_BROWSER_ENGINE", request.param)
+    return request.getfixturevalue("subscription_ui")
+
+
+# Each of an unsaved agent's In use rows as the page draws it: whether its box has one label and it is the row, the
+# row's height against the touch minimum, its writing direction and how far the box stands from the row's inline end,
+# and its name and description.
+DRAFT_ROWS = """(page) => [...page.querySelectorAll('.agent-use')].map((row) => {
+    const box = row.querySelector('input[data-subagent-field]'), r = row.getBoundingClientRect(), b = box.getBoundingClientRect();
+    const style = getComputedStyle(row), px = (value) => parseFloat(value) || 0;
+    const end = style.direction === 'rtl' ? b.left - r.left - px(style.borderLeftWidth) - px(style.paddingLeft)
+        : r.right - px(style.borderRightWidth) - px(style.paddingRight) - b.right;
+    return {name: box.dataset.subagentField, labels: box.labels.length, own: box.labels[0] === row, height: r.height,
+        direction: style.direction,
+        minimum: px(getComputedStyle(document.documentElement).getPropertyValue('--touch-target-min')), end: Math.round(end),
+        label: box.getAttribute('aria-label'), described: (box.getAttribute('aria-describedby') || '').split(' ')
+            .includes(row.querySelector('.ui-row-meta').id),
+        cursor: [row, row.querySelector('.ui-row-title'), row.querySelector('.ui-row-meta')].map((node) => getComputedStyle(node).cursor)};
+})"""
+
+
+@pytest.mark.parametrize("width,height,direction", [(390, 844, "ltr"), (1087, 740, "ltr"), (390, 844, "rtl")])
+def test_a_new_agents_boxes_are_pressed_by_their_rows(engine_ui, width, height, direction):
+    """#4376: on an unsaved agent's page Available and Reviewer are boxes of the form with their own Save, and each row
+    is its box's label: a press on the words or beside the box toggles that box and never its neighbour's, the box keeps
+    the row's end where a saved agent's switch stands, under a finger the label is at least the touch minimum tall, Space
+    and Save work, and a saved agent's switch still writes at once. The direction is the install's language's, which
+    every dictionary read keeps, and each measure reads it."""
+    ui = engine_ui
+    page, server, level = _agents(ui, SCENE, viewport={"width": width, "height": height}, language=LANGUAGES[direction])
+    level.locator("[data-subagent-add]").click()
+    # The level and its boxes have geometry during their entrance. Read and press only after the level settles.
+    new = settings_page(page, "agents/new").and_(page.locator(":not([data-settings-arrive])"))
+    new.wait_for(state="visible")
+    boxes = {name: new.locator(f'[data-subagent-field="{name}"]') for name in ("enabled", "review_eligible")}
+    boxes["enabled"].wait_for(state="visible")
+    rows = new.evaluate(DRAFT_ROWS)
+    assert [row["name"] for row in rows] == ["enabled", "review_eligible"], rows
+    for row, words in zip(rows, ("Available", "Reviewer")):
+        assert row["labels"] == 1 and row["own"] and row["label"] == words and row["described"], row
+        assert row["direction"] == direction and row["height"] >= row["minimum"] and abs(row["end"]) <= 1, row
+        assert row["cursor"] == ["pointer"] * 3, row  # the whole row reads as its press, as the product's other label rows
+
+    def press(locator, dx=0.0):
+        """A finger's tap on a phone, the mouse on a desk: at the centre of `locator`, or `dx` px past its inline start."""
+        assert locator.evaluate("node => getComputedStyle(node).direction") == direction, "the install's direction holds"
+        box = locator.bounding_box()
+        x = box["x"] + box["width"] / 2 if not dx else (box["x"] + box["width"] + dx if direction == "rtl" else box["x"] - dx)
+        (page.touchscreen.tap if width < 720 else page.mouse.click)(x, box["y"] + box["height"] / 2)
+
+    for name in boxes:
+        before = {key: box.is_checked() for key, box in boxes.items()}
+        press(new.locator(f'.agent-use:has([data-subagent-field="{name}"]) > .ui-row-title'))
+        after = {key: box.is_checked() for key, box in boxes.items()}
+        assert after == {**before, name: not before[name]}, (name, before, after)
+        press(boxes[name], dx=6)  # just beside the box, inside its row
+        assert {key: box.is_checked() for key, box in boxes.items()} == before, name
+    boxes["enabled"].focus()
+    page.keyboard.press("Space")
+    assert not boxes["enabled"].is_checked() and server.posts == [], "a box of the form writes nothing by itself"
+    new.locator('[data-subagent-field="model"]').fill("qwen/qwen3.8-max")
+    new.locator("[data-editor-save]").click()
+    page.wait_for_function("() => document.querySelectorAll('#page-settings [data-settings-page=\"agents\"] [data-entry-id]').length === 4")
+    assert server.roster["items"][-1]["enabled"] is False and "review_eligible" not in server.roster["items"][-1]
+    # A saved agent's Available is still the switch that writes at once.
+    writes = len(server.posts)
+    open_entry(page, "scout").locator('.agent-use:has([data-subagent-field="enabled"]) .ui-switch').click()
+    page.wait_for_function("""() => { const input = [...document.querySelectorAll('#page-settings [data-settings-page="agents/scout"] [data-subagent-field="enabled"]')].at(-1);
+        return input && !input.checked && input.getAttribute('aria-busy') !== 'true'; }""")
+    assert len(server.posts) == writes + 1 and server.agent("scout").get("enabled") is False
+    # A short drag across a draft row's word selects no letters, as on the switch a saved agent shows; what the press
+    # does then is the engine's, as on the product's other label rows, so it is not asserted.
+    open_settings(page, "agents/new")
+    new.wait_for(state="visible")
+    word = new.locator('.agent-use:has([data-subagent-field="enabled"]) > .ui-row-title').evaluate(
+        """title => { const range = document.createRange(); range.selectNodeContents(title);
+            const r = range.getBoundingClientRect(); return {x: r.x, y: r.y + r.height / 2, width: r.width}; }""")
+    page.mouse.move(word["x"] + 3, word["y"])
+    page.mouse.down()
+    page.mouse.move(word["x"] + word["width"] - 3, word["y"], steps=5)
+    page.mouse.up()
+    assert page.evaluate("() => getSelection().toString()") == "", "a drag across the words selects nothing"
     assert not ui["errors"].unexpected(), ui["errors"].report()

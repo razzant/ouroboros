@@ -109,6 +109,17 @@ def _assignment_form(value: Any) -> str:
     return str(value or "").strip()
 
 
+def _composed_assignment_lead(objective: str, task: Mapping[str, Any]) -> bool:
+    """The objective is the description an admitted task's text opens with, and only the host's own appended
+    blocks follow it (``workspace_admission.description_then_host_blocks``)."""
+    from ouroboros.workspace_admission import description_then_host_blocks
+
+    description, text = task.get("description"), task.get("text")
+    return (isinstance(description, str) and isinstance(text, str) and bool(_assignment_form(objective))
+            and _assignment_form(objective) == _assignment_form(description)
+            and description_then_host_blocks(description, text))
+
+
 def _assignment_reference(objective: str, task: Mapping[str, Any]) -> Dict[str, Any]:
     """The objective as a reference to the assignment as a request actually delivers it.
 
@@ -222,6 +233,11 @@ def project_main_task_authority(task: Mapping[str, Any], *, owner_rows: Any = No
         if (isinstance(objective, str) and _assignment_form(objective)
                 and _assignment_form(objective) == _assignment_form(task.get("text"))):
             projected_contract["objective"] = _assignment_reference(objective, task)
+        elif isinstance(objective, str) and _composed_assignment_lead(objective, task):
+            projected_contract["objective"] = _shown_elsewhere(objective, "assignment_lead", (
+                "The objective is the task description that precedes the host's workspace or attachment blocks "
+                "in this task's opening assignment; when a tight start delivers a source pointer instead, it "
+                "stands at that stored source. It is not repeated here."))
         context = projected_contract.get("context")
         if isinstance(context, str) and context and context == task.get("context"):
             projected_contract["context"] = _shown_elsewhere(context, "task_context", (
@@ -242,10 +258,10 @@ def project_main_task_authority(task: Mapping[str, Any], *, owner_rows: Any = No
             **({"display_text": origin_text, "input": opening} if opening else
                {"text": origin_text} if isinstance(origin_text, str) and origin_text else {}),
         }
-    # A drafted objective (a start, a follow-up) shows the words of my human its drafter carried, beside it.
+    # A drafter or the schedule's host-owned definition supplies these words separately from the objective.
     author = metadata.get("objective_author") if isinstance(metadata.get("objective_author"), Mapping) else {}
     carried = _carried_beside_origin(metadata.get("owner_corpus"), origin_ref, origin_text, typed_opening=opening)
-    if author.get("kind") == "task" and carried:
+    if carried and (author.get("kind") == "task" or metadata.get("schedule_id")):
         from ouroboros.dialogue_provenance import PROGRAM_REPLY_SOURCES
         from ouroboros.owner_relay import mark_context_files  # D03->D01 is lazy-only
 
@@ -257,6 +273,14 @@ def project_main_task_authority(task: Mapping[str, Any], *, owner_rows: Any = No
             if isinstance(target, Mapping) and target.get("program_source") in PROGRAM_REPLY_SOURCES:
                 row["reply_to"] = {key: target[key] for key in ("address", "program_source") if key in target}
         projection["task_owner_words"] = {"carried_by": str(author.get("task_id") or ""), "rows": carried}
+    if metadata.get("schedule_id") or (author.get("kind") == "continuation" and metadata.get("continuation")):
+        from ouroboros.owner_words import PRIOR_ASSIGNMENT_SOURCE, SCHEDULE_FIELD, render_schedule_text, task_schedule_items
+
+        # A fresh occurrence has the materialized items; Continue keeps that scoped view in its sealed corpus.
+        schedule = {SCHEDULE_FIELD: metadata.get("owner_corpus")} if author.get("kind") == "continuation" else task
+        history = [row for row in task_schedule_items(schedule) if row.get("supplier") == PRIOR_ASSIGNMENT_SOURCE]
+        if history:
+            projection["prior_schedule_sources"] = render_schedule_text(history, audience="root")
     if isinstance(task.get("authority_historical_gaps"), list):
         projection["authority_historical_gaps"] = copy.deepcopy(task["authority_historical_gaps"])
     return projection
@@ -391,6 +415,8 @@ def late_answer_notes_message(task: Mapping[str, Any], *, drive_root: Any) -> Op
     from ouroboros.terminal_time import terminal_time_fact
 
     metadata = task.get("metadata") if isinstance(task.get("metadata"), Mapping) else {}
+    if metadata.get("schedule_id"):  # no local answer opening in a scheduled occurrence, including a legacy row
+        return None
     asker = str((late_answer_ref(metadata.get("late_answer")) or {}).get("task_id") or "")
     if not asker or asker in {str(task.get("id") or ""), _materialized_predecessor(task)}:
         return None

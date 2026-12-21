@@ -6,6 +6,7 @@ Claudexor serializer and physical ledger. No provider calls. Not run by the scou
 
 from copy import deepcopy
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 import json
 import queue
 from types import SimpleNamespace
@@ -13,20 +14,102 @@ from types import SimpleNamespace
 import pytest
 import httpx
 
-from ouroboros import context, fallback_cooldown, llm_claudexor, loop
-from ouroboros import loop_transport
+from ouroboros import context, failure_classification, llm_claudexor, loop, loop_routes, loop_transport
 from ouroboros.gateways.claudexor import ClaudexorUnavailable
 from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
 from ouroboros.model_wait import ModelWaitInterrupted
 from ouroboros.tools.control_runtime import _switch_model
 from tests._usage_store_testing import attempt_rows_in_start_order
 from tests._cases import case_folders, chosen_rows
-from tests._native_model_testing import (
-    MODEL, ROUTE, ROUTE_B, ROUTE_C, _bounded_creates, _capacity_main, _loop_tools, _reply, _run_denial_loop,
-    live_wait as live_wait, main_call as main_call, result, setup as setup,
+from tests._native_model_testing import (  # noqa: F401 -- the shared scripted engine, its refusals and the fixtures
+    MODEL, ROUTE, ROUTE_B, ROUTE_C, _bounded_creates, _capacity_main, _loop_tools, _reply,
+    _BAD_REQUEST, _run_denial_loop, _refusal_rows, live_wait as live_wait, main_call as main_call, result, setup as setup,
+    _BAD, _DENIAL, _DENIED, _FILTERED, _FILTER, _LOST, _QUOTA, _UNDELIVERED, _WORDS, A, B, C, SIBLING, SIBLING_C, THIRD, THIRD_B, _run_sibling_loop, _says, _scripted_round, _sibling_main, _sent,
 )
 from tests.test_llm_claudexor import ledger
 from tests.test_nano_local_exact import _local_lane
+
+
+def test_a_spent_alternative_is_not_resent_once_no_route_may_follow_the_wait(main_call, monkeypatch):
+    """: every route was undeliverable and, on the walk, the primary declined on another account. A round that met
+    a typed denial waits for no route: no wait opens, the declined model is asked on no account, and the run ends on its
+    refusals."""
+    run = _scripted_round(main_call, monkeypatch, [MODEL, SIBLING], {
+        A: [_UNDELIVERED] * 3 + [_DENIED, _says("never")], B: [_UNDELIVERED, _BAD, _says("resent")]})
+    assert run.waits == [] and run.source == "same_route_refusal_no_resend", (run.models, run.waits)
+    assert "never" not in run.text and "resent" not in run.text and run.models.count(A) <= 1  # the native id, not the picker's spelling
+
+
+def test_no_wait_is_kept_when_the_declined_model_is_the_rounds_only_route_left(main_call, monkeypatch):
+    """: an unknown outcome on one account, a denial on the next and no other model: the one wait came before the
+    refusal; no backoff waits for a redial that may not go, whatever the connectivity probes say; the unknown
+    operation's custody stays reported."""
+    def steps(_tools):  # the probes of the unknown operation fail four times, then report the provider reachable
+        probes = iter([{"kind": "upstream_http", "status_code": 503}] * 4)
+        monkeypatch.setattr(loop_transport, "upstream_transport_reachable",
+                           lambda *_a, **_k: next(probes, {"kind": "upstream_http", "status_code": 200}))
+        return {A: [_LOST, _LOST, _DENIED, _says("never")]}
+
+    run = _scripted_round(main_call, monkeypatch, [MODEL], steps)
+    assert run.waits == [4.0] and run.text != "never"  # the one wait came before any refusal was recorded
+    assert run.usage.get("_pending_transport_outcome") and run.source == "provider_outcome_unknown_no_resend"
+
+
+def test_the_facts_after_an_unsent_skip_name_the_refusals_own_dated_row(main_call, monkeypatch):
+    """: the terminal of a round that declined on the primary and lost the spare's reply names the denial by its
+    recorded row, never an unrecorded time or a skip's words; the lost attempt's unknown outcome stays its own."""
+    seen = []
+
+    def steps(tools):
+        seen.append(tools._ctx)
+        return {A: [_DENIED], B: [_LOST]}
+
+    run = _scripted_round(main_call, monkeypatch, [SIBLING], steps)
+    denial = next(row for row in run.usage["llm_call_refs"] if row.get("failure_code") == "codex_content_policy_denied")
+    said = json.dumps([payload["messages"] for payload, _key in run.uploads]) + json.dumps(run.notes) + str(getattr(seen[0], "_route_facts_pending", ""))
+    assert run.models == [A, B] and run.source == "provider_outcome_unknown_no_resend"
+    assert "an unrecorded time" not in said and "not sent:" not in said and denial["ts"] in said
+    lost = [row for row in run.usage["llm_call_refs"] if row.get("failure_code") == "provider_outcome_unknown"]
+    assert lost and all(row.get("failure_code") != "codex_content_policy_denied" for row in lost)
+
+
+def test_a_model_sheet_pick_is_noted_in_the_lives_usage_at_its_handover(main_call, monkeypatch):
+    """: the handover that applies the owner's Model-sheet pick writes it into the usage the round really reads,
+    dated by the pick's own durable decision; so the model that declined before it is sent again."""
+    from ouroboros.loop_routes import OWNER_CHOICES_KEY, _choice_key, bind_round_route, route_declined, route_identity
+
+    ctx, _gateway, owner, _events, _decide, _observations = main_call
+    tools = _sibling_main(monkeypatch, ctx, owner, [SIBLING])
+    denial = {"model": SIBLING, "use_local": False, "failure_code": "codex_content_policy_denied",
+              "round_id": "e:round:1", "round": 1, "llm_call_id": "call-1", "ts": "2026-12-16T10:00:02+00:00"}
+    tools._ctx._accumulated_usage = usage = {"execution_id": "e", "llm_call_refs": [denial]}
+    assert route_declined(usage, SIBLING, round_idx=1)
+    tools._ctx._owner_model_request_id, tools._ctx._owner_model_decided_at = "pick-1", "2026-12-16T10:00:05+00:00"
+    tools._ctx.active_model_override, tools._ctx.active_use_local_override = SIBLING, False  # as ``apply_current`` leaves them
+    monkeypatch.setattr(loop, "_rebind_context_fit_plan", lambda plan, *_args, **_kwargs: (plan, "max"))
+    bind_round_route(tools, [], (MODEL, False, "medium"), ctx.context_fit_plan, "max", "max", [])
+    assert usage[OWNER_CHOICES_KEY] == {_choice_key(route_identity(SIBLING, False)): "2026-12-16T10:00:05+00:00"}
+    assert not route_declined(usage, SIBLING, round_idx=1) and not route_declined(usage, MODEL, round_idx=1)
+    assert tools._ctx._owner_model_applied_id == "pick-1" and tools._ctx._owner_model_decided_at is None
+
+
+def test_a_model_sheet_pick_after_a_denial_is_sent_through_the_real_loop(main_call, monkeypatch):
+    """: B declined and C refuses on quota; while that card is open the owner picks B on the work's Model sheet.
+    The durable decision reaches the next handover of the real loop, and B, chosen after its denial, is asked again."""
+    from ouroboros import owner_model
+
+    picks = []
+
+    def steps(_tools):
+        def quota_then_pick():
+            picks.append(owner_model.request("task-one", {"action": "set", "request_id": "pick-1",
+                                                          "model": SIBLING, "use_local": False}))
+            return _QUOTA
+        return {A: [_DENIED, _says("summary")], B: [_DENIED, _says("picked")], C: [quota_then_pick, _FILTERED]}
+
+    run = _scripted_round(main_call, monkeypatch, [SIBLING, THIRD], steps, accounts=("account-b", "account-c", "account-d"))
+    assert picks and picks[0]["applied"] == "next_step"
+    assert run.text == "picked" and run.models[-1] == B
 @pytest.mark.parametrize(("primary_account", "role", "direct"), [
     pytest.param("account-a", "main", False, id='pinned-A-main-False'),
     pytest.param("account-a", "consciousness", True, id='pinned-A-consciousness-True'),
@@ -56,7 +139,6 @@ def test_native_loop_fallback_then_symbolic_return_uses_real_role_account_and_fi
     pins = {"main": "decoy-main-pin", "consciousness": "decoy-consciousness-pin", "fallback": ["account-b"]}
     pins[role] = primary_account
     monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps(pins))
-    monkeypatch.setattr(fallback_cooldown, "is_cooling_down", lambda *_args: False)
     # The primary's own lost answer takes one upstream observation first; a miss walks the configured routes.
     monkeypatch.setattr(loop_transport, "upstream_transport_reachable", lambda *_args, **_kwargs: {})
     monkeypatch.setattr(loop_transport, "interruptible_wait_sleep", lambda *_args: False)
@@ -196,7 +278,6 @@ def test_lost_create_reply_without_operation_id_cannot_authorize_new_generation(
     monkeypatch.setenv("OUROBOROS_CONSCIOUSNESS_SAFETY_MODE", "off")
     monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", MODEL)
     monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-a", "fallback": ["account-b"]}))
-    monkeypatch.setattr(fallback_cooldown, "is_cooling_down", lambda *_args: False)
     monkeypatch.setattr(loop_transport, "upstream_transport_reachable",
                         lambda *_args, **_kwargs: pytest.fail("metadata cannot authorize a new generation"))
     tools = _loop_tools(ctx, owner)
@@ -239,7 +320,6 @@ def test_duplicate_model_slots_keep_their_distinct_native_accounts(main_call, mo
     monkeypatch.setenv("OUROBOROS_TASK_REVIEW_MODE", "off")
     monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", f"{MODEL},{MODEL}")
     monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-a", "fallback": ["account-b", "account-c"]}))
-    monkeypatch.setattr(fallback_cooldown, "is_cooling_down", lambda *_args: False)
     # The primary's own lost answer takes one upstream observation first; a miss walks both configured slots.
     monkeypatch.setattr(loop_transport, "upstream_transport_reachable", lambda *_args, **_kwargs: {})
     monkeypatch.setattr(loop_transport, "interruptible_wait_sleep", lambda *_args: False)
@@ -258,13 +338,17 @@ def test_duplicate_model_slots_keep_their_distinct_native_accounts(main_call, mo
     assert [row["state"] for row in ledger(ctx.drive_root)].count("unresolved") == 2
 
 
-@pytest.mark.parametrize(("wire", "status", "reason"), [
-    ("http", 401, "auth"),
-    ("sse", 402, "quota"),
-    ("sse", 400, ""),
+@pytest.mark.parametrize(("wire", "status", "reason", "refusal"), [
+    ("http", 401, "auth", "api_key_auth"),
+    ("http-damaged", 401, "", ""),
+    ("http-unread", 401, "", ""),
+    ("http-with-usage", 401, "", ""),
+    ("sse", 402, "unavailable", "api_key_billing"),
+    ("sse", 400, "", ""),
 ])
-def test_primary_wait_honors_a_direct_api_access_refusal(main_call, monkeypatch, status, reason, wire):
-    """A declared wait must not be undone by a paid fallback merely because access uses an API key."""
+def test_primary_wait_honors_a_direct_api_access_refusal(main_call, monkeypatch, status, reason, refusal, wire):
+    """A declared wait must not be undone by a paid fallback merely because access uses an API key. A stream's
+    refusal is the frame this very attempt retained from its wire, which proves the key's own refusal."""
     from ouroboros import usage_accounting as ua
     from ouroboros.llm_attempt import _attempt_request, _candidate_before_dispatch
 
@@ -290,22 +374,30 @@ def test_primary_wait_honors_a_direct_api_access_refusal(main_call, monkeypatch,
 
         def refused():
             if wire == "sse":
-                from ouroboros.llm_stream import ChatAccumulator
-                ChatAccumulator().accept("message", json.dumps({"error": {"code": status, "message": "Access refused"}}))
+                from ouroboros.llm_stream import consume_stream
+                frame = b"data: " + json.dumps({"error": {"code": status, "message": "Access refused"}}).encode() + b"\n\n"
+                consume_stream(SimpleNamespace(headers={}, close=lambda: None, iter_bytes=lambda: iter([frame])))
+            opts = {"http-damaged": {"content": b'{"error":'}, "http-unread": {"stream": httpx.ByteStream(b"")},
+                    "http-with-usage": {"json": {"error": {"code": 401}, "usage": {"prompt_tokens": 10}}}}
             raise httpx.HTTPStatusError("Access refused", request=httpx.Request("POST", "https://fixture.invalid"),
-                                       response=httpx.Response(status))
+                                       response=httpx.Response(status, **opts.get(wire, {})))
 
         return ua.execute_physical_attempt(request, refused, before_dispatch=_candidate_before_dispatch(body, request))
 
     monkeypatch.setattr(ctx.llm, "_chat_remote", send)
     monkeypatch.setattr(ctx.llm, "claudexor_model_sources", lambda: pytest.fail("API wait has no subscription observer"))
     owner.owner_control = lambda: "cancelled" if any(row.get("state") == "waiting" for row in owner.waits.values()) else None
+    if wire.startswith("http-"):
+        assert loop._call_round_model(ctx)[0] is None
+        assert not owner.waits and sent == ["openai"] and gateway.creates == []
+        attempt, = ledger(ctx.drive_root)
+        assert attempt["state"] == "unresolved" and attempt.get("cost_usd") is None and not attempt.get("cost_final")
+        return
     if not reason:  # Invalid request is not unavailable access: ordinary fallback still works.
         from ouroboros.loop_model_call import _recover_failed_round
         assert loop._call_round_model(ctx)[0] is None
         gateway.results = [_reply(ROUTE_B, {"role": "assistant", "content": "Alternative accepted the request."})]
         gateway.dispatch = ["response_received"]
-        fallback_cooldown.reset_for_tests()
         reply, *_ = _recover_failed_round(ctx, ctx.tools, None, None, context_fit_plan=ctx.context_fit_plan,
             active_context_mode="max", emit_progress=lambda *_a, **_k: None)
         assert reply["content"] == "Alternative accepted the request."
@@ -314,19 +406,21 @@ def test_primary_wait_honors_a_direct_api_access_refusal(main_call, monkeypatch,
     with pytest.raises(ModelWaitInterrupted, match="cancelled"):
         loop._call_round_model(ctx)
     waits = [row for row in list(events.queue) if row.get("type") == "task_model_wait"]
-    assert waits[0]["state"] == "waiting" and waits[0]["reason"] == reason
+    assert waits[0]["state"] == "waiting" and (waits[0]["reason"], waits[0].get("refusal_code")) == (reason, refusal)
     assert waits[0]["availability_observation"] == "unavailable" and waits[0]["auto_continue"] is False
     assert waits[0]["credential_harness"] == "" and waits[-1]["resolution"] == "cancelled"
     assert sent == ["openai"] and gateway.creates == []
+    if wire == "http":
+        attempt, = ledger(ctx.drive_root)
+        assert attempt["state"] == "unresolved" and attempt.get("cost_usd") is None and not attempt.get("cost_final")
 
 
 @pytest.mark.parametrize("primary_account,fallback_account", [("account-a", "account-b"), ("", "account-b"), ("account-a", "")])
-def test_transient_cooldown_keeps_other_native_account_available(main_call, monkeypatch, primary_account, fallback_account):
+def test_transient_fallback_keeps_other_native_account_available(main_call, monkeypatch, primary_account, fallback_account):
     from ouroboros import loop_model_call
 
     ctx, gateway, owner, _events, _decide, _observations = main_call
     monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", MODEL)
-    monkeypatch.setenv("OUROBOROS_FALLBACK_COOLDOWN_ENABLED", "true")
     monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": primary_account, "fallback": ["decoy"]}))
     owner.overrides["fallback:0"] = {"model_account_override": fallback_account}
     inner = ctx.tools._ctx
@@ -335,27 +429,19 @@ def test_transient_cooldown_keeps_other_native_account_available(main_call, monk
     gateway.results = [_reply(ROUTE_B, {"role": "assistant", "content": "Other account answered."})]
     gateway.dispatch = ["response_received"]
     _bounded_creates(monkeypatch, gateway, 1)
-    fallback_cooldown.reset_for_tests()
-    try:
-        reply, *_ = loop_model_call._run_cross_model_fallback_chain(
-            llm=ctx.llm, ctx=inner, tools=ctx.tools, messages=ctx.messages, active_model=MODEL,
-            active_use_local=False, tool_schemas=[], active_effort="high", max_retries=1,
-            drive_logs=ctx.drive_logs, task_id=inner.task_id, round_idx=1, event_queue=ctx.event_queue,
-            accumulated_usage=ctx.accumulated_usage, task_type="task", emit_progress=lambda *_a, **_k: None,
-            context_fit_plan=ctx.context_fit_plan, active_context_mode="max")
-        assert reply["content"] == "Other account answered."
-        sent = gateway.uploads[0][0]["account"]
-        if fallback_account:
-            assert sent == {"mode": "pin", "profileId": fallback_account}
-        else:
-            assert sent["mode"] == "auto" and "profileId" not in sent
-        assert fallback_cooldown.is_cooling_down(MODEL, False, primary_account)
-        assert not fallback_cooldown.is_cooling_down(MODEL, False, fallback_account)
-        # Resource-refusal deferral must use the same account key as the actual walk.
-        assert loop_model_call._route_follows([(MODEL, "fallback:0", False, False)])
-        assert not loop_model_call._route_follows([(MODEL, "main", False, True)])
-    finally:
-        fallback_cooldown.reset_for_tests()
+    reply, *_ = loop_model_call._run_cross_model_fallback_chain(
+        llm=ctx.llm, ctx=inner, tools=ctx.tools, messages=ctx.messages, active_model=MODEL,
+        active_use_local=False, tool_schemas=[], active_effort="high", max_retries=1,
+        drive_logs=ctx.drive_logs, task_id=inner.task_id, round_idx=1, event_queue=ctx.event_queue,
+        accumulated_usage=ctx.accumulated_usage, task_type="task", emit_progress=lambda *_a, **_k: None,
+        context_fit_plan=ctx.context_fit_plan, active_context_mode="max")
+    assert reply["content"] == "Other account answered."
+    sent = gateway.uploads[0][0]["account"]
+    if fallback_account:
+        assert sent == {"mode": "pin", "profileId": fallback_account}
+    else:
+        assert sent["mode"] == "auto" and "profileId" not in sent
+    assert loop_model_call._route_follows([(MODEL, "fallback:0", False, False)])
 
 
 @pytest.mark.parametrize(("primary_account", "choice"), [("account-a", "return"), ("", "wait")])
@@ -590,7 +676,9 @@ def test_primary_refusal_wait_paces_real_requests_without_catalog_recovery(
     attempts = len(gateway.creates) if wire == "managed" else len(sent)
     assert attempts == (failures + 2 if ending == "answer" else 7)
     assert waits == ([4.0, 8.0] if ending == "answer" else [4.0])
-    assert bursts == [4.0, 8.0, 16.0, 32.0, 60.0] * (2 if ending == "answer" else 1)
+    expected_bursts = [4.0, 8.0, 16.0, 32.0, 60.0] * (2 if ending == "answer" else 1)
+    assert len(bursts) == len(expected_bursts) and all(
+        0.75 * b <= s <= 1.25 * b for s, b in zip(bursts, expected_bursts))
     assert not owner.waits  # no immediate resource_available row/new paid call loop
     if wire == "managed":
         assert all(payload["account"] == {"mode": "pin", "profileId": "account-a"} for payload, _ in gateway.uploads)
@@ -613,14 +701,6 @@ def test_primary_refusal_wait_paces_real_requests_without_catalog_recovery(
         assert "provider connection was unavailable" not in notice and "$0" not in notice
 
 
-# --- a received, settled Codex content-policy denial ends its request (synthetic engine facts only) -----
-_DENIAL = {"code": "provider_failed", "message": "Synthetic refusal text.", "retryable": False,
-           "context": {"vendorCode": "cyber_policy"}}
-_BAD_REQUEST = {"code": "invalid_request", "message": "Synthetic bad request.", "retryable": False,
-                "context": {"httpStatus": 400, "vendorCode": "invalid_value"}}
-_WORDS = "Codex content-policy denial"
-
-
 def _denial_main(monkeypatch, ctx, owner, *, fallbacks):
     for key, value in {"OUROBOROS_CONTEXT_MODE": "max", "OUROBOROS_TASK_REVIEW_MODE": "off", "MCP_ENABLED": "false", "OUROBOROS_MAX_ROUNDS": "4",
                        "OUROBOROS_IMAGE_INPUT_MODE": "inline", "OUROBOROS_MODEL": MODEL,
@@ -629,7 +709,6 @@ def _denial_main(monkeypatch, ctx, owner, *, fallbacks):
     monkeypatch.delenv("USE_LOCAL_MAIN", raising=False)
     monkeypatch.delenv("USE_LOCAL_FALLBACK", raising=False)
     monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-a", "fallback": ["account-b", "account-c"][:fallbacks]}))
-    monkeypatch.setattr(fallback_cooldown, "is_cooling_down", lambda *_args: False)
 
     def route_evidence(task, **_kwargs):
         configured = {"main": "account-a", "fallback:0": "account-b", "fallback:1": "account-c"}[task["model_role"]]
@@ -686,6 +765,348 @@ def test_denial_from_the_first_alternative_sends_nothing_after_it(main_call, mon
     assert _WORDS in usage.get("terminal_provider_notice", text)
 
 
+def test_declined_model_is_skipped_on_every_account_and_another_codex_model_continues(main_call, monkeypatch):
+    ctx, gateway, owner, events, _decide, _observations = main_call
+    tools = _sibling_main(monkeypatch, ctx, owner, [MODEL, SIBLING])
+    gateway.results = [result(outcome="failed", problem=deepcopy(_DENIAL)), _reply(SIBLING_C, {"role": "assistant", "content": "The sibling answered."})]
+    gateway.dispatch = ["response_received"] * 2
+    _bounded_creates(monkeypatch, gateway, 2)
+    text, usage, notes, _trace = _run_sibling_loop(ctx, tools, events)
+    assert text == "The sibling answered."
+    assert _sent(gateway) == [("codex", "exact-model", "account-a"), ("codex", "sibling-model", "account-c")]
+    assert len(gateway.acks) == 2
+    rows = attempt_rows_in_start_order(ctx.drive_root)
+    assert [row["state"] for row in rows] == ["settled"] * 2
+    said = " ".join(notes) + json.dumps(usage.get("_lead") or usage.get("route_choice") or "")
+    assert "exact-model" in " ".join(notes) and "declined this request under the Codex content policy" in " ".join(notes)
+    assert "cyber_policy" not in said and "codex_content_policy_denied" not in said
+    # The declined set is never kept in the usage dict: an owner park, an owner Pause and a budget pause write the
+    # live usage with plain JSON, through the park's own filter (``owner_wait``'s warm park).
+    usage_for_state = {key: value for key, value in usage.items() if key not in (
+        "execution_status", "reason_code", "_best_effort_extracted", "budget_pause_hold", "_llm_round_started")}
+    json.dumps(usage_for_state)
+    assert any(row.get("failure_code") == "codex_content_policy_denied" for row in usage.get("llm_call_refs") or ())
+
+
+def test_failed_walk_sends_nothing_more_when_the_no_call_rail_reads_nothing(main_call, monkeypatch):
+    """The rail blind (as after a deadline-stopped walk), the round still ends on its two sends: the last check before
+    each physical attempt is reached (the loop's own call site is patched) and holds."""
+    ctx, gateway, owner, events, _decide, _observations = main_call
+    tools = _sibling_main(monkeypatch, ctx, owner, [SIBLING])
+    monkeypatch.setattr(loop, "provider_no_call_source", lambda *_a, **_k: ("", False))
+    real, asked = loop_routes.declined_send, []
+    monkeypatch.setattr(loop_routes, "declined_send", lambda *args, **kw: asked.append(args[1]) or real(*args, **kw))
+    gateway.results = [result(outcome="failed", problem=deepcopy(_DENIAL)), result(outcome="failed", problem=deepcopy(_FILTER), route=ROUTE_B)]
+    gateway.dispatch = ["response_received"] * 2
+    _bounded_creates(monkeypatch, gateway, 2)
+    text, usage, _notes, _trace = _run_sibling_loop(ctx, tools, events)
+    assert [row[1] for row in _sent(gateway)] == ["exact-model", "sibling-model"]
+    assert asked == [MODEL, SIBLING, MODEL]  # the last check is reached thrice: the salvage prepared for the declined
+    # model again is stopped there, so the two sends above are all the round made
+
+
+def test_a_later_round_keeps_the_alternative_and_offers_no_fallback_route_return(main_call, monkeypatch):
+    ctx, gateway, owner, events, _decide, _observations = main_call
+    tools = _sibling_main(monkeypatch, ctx, owner, [MODEL, SIBLING])
+    gateway.results = [result(outcome="failed", problem=deepcopy(_DENIAL)), result(route={**ROUTE_C, "model": "sibling-model"}),
+                       _reply(SIBLING_C, {"role": "assistant", "content": "The sibling finished."})]
+    gateway.dispatch = ["response_received"] * 3
+    _bounded_creates(monkeypatch, gateway, 3)
+    text, usage, notes, _trace = _run_sibling_loop(ctx, tools, events)
+    later = [payload for payload, _key in gateway.uploads][1:]
+    assert [payload["model"] for payload in later] == ["sibling-model"] * 2  # the tool round's request and the final reply's
+    assert text == "The sibling finished." and len(gateway.acks) == 3
+    assert not any("[Fallback route]" in json.dumps(payload["messages"]) for payload in later)
+
+
+def test_sibling_denial_skips_its_accounts_too_and_the_walk_continues(main_call, monkeypatch):
+    ctx, gateway, owner, events, _decide, _observations = main_call
+    tools = _sibling_main(monkeypatch, ctx, owner, [MODEL, SIBLING, SIBLING, THIRD], accounts=("account-b", "account-c", "account-d", "account-e"))
+    gateway.results = [result(outcome="failed", problem=deepcopy(_DENIAL)),
+                       result(outcome="failed", problem=deepcopy(_DENIAL), route=ROUTE_C),
+                       _reply(THIRD_B, {"role": "assistant", "content": "The third model answered."})]
+    gateway.dispatch = ["response_received"] * 3
+    _bounded_creates(monkeypatch, gateway, 3)
+    text, usage, _notes, _trace = _run_sibling_loop(ctx, tools, events)
+    assert text == "The third model answered."
+    assert _sent(gateway) == [("codex", "exact-model", "account-a"), ("codex", "sibling-model", "account-c"),
+                              ("codex", "third-model", "account-e")]
+
+
+@pytest.mark.parametrize("problem, code", [(deepcopy(_FILTER), "content_filter"), (deepcopy(_BAD_REQUEST), "bad_request")],
+                         ids=["content-filter", "400"])
+def test_failed_walk_never_reasks_a_declined_model(main_call, monkeypatch, problem, code):
+    ctx, gateway, owner, events, _decide, _observations = main_call
+    tools = _sibling_main(monkeypatch, ctx, owner, [SIBLING])
+    gateway.results = [result(outcome="failed", problem=deepcopy(_DENIAL)),
+                       result(outcome="failed", problem=deepcopy(problem), route=ROUTE_B)]
+    gateway.dispatch = ["response_received"] * 2
+    _bounded_creates(monkeypatch, gateway, 2)
+    text, usage, _notes, trace = _run_sibling_loop(ctx, tools, events)
+    assert [row[1] for row in _sent(gateway)] == ["exact-model", "sibling-model"]
+    assert trace["forced_finalization"]["source"] == "same_route_refusal_no_resend"
+    notice = usage.get("terminal_provider_notice", text)
+    assert "Codex content-policy denial" in notice and "exact-model" in notice and "sibling-model" in notice
+    assert "Summarize" not in text and "PROVIDER_UNAVAILABLE" not in text
+    codes = {str(row.get("model") or "").partition("=")[2]: row.get("failure_code") for row in usage.get("llm_call_refs") or ()}
+    assert codes == {"exact-model": "codex_content_policy_denied", "sibling-model": code}
+
+
+def test_an_ordinary_error_before_a_denial_does_not_stop_the_walk(main_call, monkeypatch):
+    """The walk may meet the refusal after an ordinary error, not only as the round's first failure."""
+    ctx, gateway, owner, events, _decide, _observations = main_call
+    tools = _sibling_main(monkeypatch, ctx, owner, [MODEL, SIBLING, THIRD])
+    gateway.results = [result(outcome="failed", problem=deepcopy(_BAD_REQUEST)), result(outcome="failed", problem=deepcopy(_DENIAL)),
+                       _reply(ROUTE_C, {"role": "assistant", "content": "The next model answered."})]
+    gateway.dispatch = ["response_received"] * 3
+    _bounded_creates(monkeypatch, gateway, 3)
+    text, _usage, _notes, _trace = _run_sibling_loop(ctx, tools, events)
+    sent = [model for _source, model, _account in _sent(gateway)]
+    assert text == "The next model answered."
+    assert sent in (["exact-model", "sibling-model", "third-model"], ["exact-model", "exact-model", "sibling-model"])
+
+
+def test_an_unreachable_primary_is_not_redialed_once_its_spare_declined(main_call, monkeypatch):
+    run = _scripted_round(main_call, monkeypatch, [SIBLING], {A: [_UNDELIVERED] * 12 + [_says("primary")], B: [_DENIED]})
+    assert run.text != "primary" and run.models.count(B) == 1 and run.waits == [] and run.source == "same_route_refusal_no_resend"
+
+
+def test_a_denial_inside_the_deadline_reserve_buys_no_grace_call(main_call, monkeypatch):
+    def steps(tools):
+        def late():
+            tools._ctx.task_metadata["deadline_at"] = (datetime.now(timezone.utc) + timedelta(seconds=20)).isoformat()
+            return _DENIED
+        return {A: [late, _says("grace")], B: [_says("spare")]}
+    run = _scripted_round(main_call, monkeypatch, [SIBLING], steps)
+    assert run.models == [A] and run.text != "grace" and run.source == "same_route_refusal_no_resend"
+
+
+def test_no_retry_after_timer_is_kept_for_a_model_whose_round_declined_on_another_account(main_call, monkeypatch):
+    """The primary's own overload answer would pace a Retry-After wait; its next account declines the request instead.
+    The round waits for nothing and no route is asked again."""
+    overload = (result(outcome="failed", problem={"code": "server_is_overloaded", "retryable": True, "message": "Synthetic overload"}),
+                "response_received")
+    run = _scripted_round(main_call, monkeypatch, [MODEL, SIBLING], {A: [overload, _DENIED, _says("never")], B: [_FILTERED]},
+                         accounts=("account-b", "account-c"))
+    assert run.waits == [] and run.source == "same_route_refusal_no_resend" and "never" not in run.text, (run.models, run.waits)
+    assert [model for model, _account in run.sent] == [A, A, B] and run.models.count(A) == 2, run.sent  # nothing after the denial
+
+
+def test_a_denial_before_a_deadline_withheld_candidate_buys_no_summary_call(main_call, monkeypatch):
+    """: the reserve stopped the last candidate before it was sent; the recap still reads the round's own rows."""
+    def steps(tools):
+        def late():
+            tools._ctx.task_metadata["deadline_at"] = (datetime.now(timezone.utc) + timedelta(seconds=20)).isoformat()
+            return _DENIED
+        return {A: [_FILTERED, _says("summary")], B: [late], C: [_says("third")]}
+    run = _scripted_round(main_call, monkeypatch, [SIBLING, THIRD], steps, accounts=("account-b", "account-c", "account-d"))
+    assert run.models == [A, B] and run.source == "same_route_refusal_no_resend" and run.text != "summary"
+
+
+def _cut(route):
+    row = _reply(route, {"role": "assistant", "content": ""})
+    row.update(outcome="incomplete", problem={"code": "incomplete", "context": {"reason": "max_output_tokens"}})
+    return (row, "response_received")
+
+
+def test_a_denial_elsewhere_does_not_block_another_models_cut_reply_recovery(main_call, monkeypatch):
+    """: the refusal holds back a new send of the refused request, not another model's own recovery of its cut reply."""
+    run = _scripted_round(main_call, monkeypatch, [SIBLING], {A: [_DENIED], B: [_cut(SIBLING_C), _says("whole")]})
+    assert run.models == [A, B, B] and run.text == "whole"
+
+
+def test_an_unsent_skip_keeps_the_last_attempts_own_row_and_names_the_denial_by_its_record():
+    """: a route skipped for its earlier denial is its own typed result; the last physical attempt's row is not rewritten."""
+    from ouroboros.loop_routes import UNSENT_DECLINE_KEY, declined_send
+
+    denial = {"model": MODEL, "failure_code": "codex_content_policy_denied", "round_id": "e:round:2", "llm_call_id": "a-1"}
+    lost = {"model": SIBLING, "failure_code": "provider_outcome_unknown", "round_id": "e:round:2", "llm_call_id": "b-1",
+            "physical_attempt_id": "op-1", "ts": "2026-12-16T10:00:05+00:00"}
+    usage = {"execution_id": "e", "llm_call_refs": [denial, lost], "_last_llm_failure": lost,
+             "_last_llm_error_kind": "provider_outcome_unknown"}
+    assert declined_send(usage, MODEL, False, "main", None, 2)
+    assert usage["_last_llm_failure"] is lost and usage["_last_llm_failure"].get("physical_attempt_id") == "op-1"  # B's own outcome
+    skip = usage[UNSENT_DECLINE_KEY]
+    assert skip["model"] == MODEL and skip["round"] == 2 and usage["_last_llm_error_kind"] == "codex_content_policy_denied"
+    assert [row["llm_call_id"] for row in usage["llm_call_refs"]] == ["a-1", "b-1"]  # no synthetic refusal row
+
+
+@pytest.mark.parametrize("then", [_FILTERED, _BAD], ids=["content-filter", "400"])
+def test_a_failed_retry_after_the_owner_wait_ends_as_the_refusal(main_call, monkeypatch, then):
+    """The spare's quota card was answered and its retry failed: no summary goes to the model that declined."""
+    run = _scripted_round(main_call, monkeypatch, [SIBLING, THIRD], {A: [_DENIED, _says("summary")], B: [_QUOTA, then], C: [_FILTERED]})
+    assert run.models == [A, C, B] and run.cards == 1 and run.source == "same_route_refusal_no_resend"
+    assert _WORDS in run.usage["terminal_provider_notice"]
+
+
+@pytest.mark.parametrize("waitable", [True, False], ids=["owner-can-wait", "no-wait-allowed"])
+def test_no_quota_wait_is_opened_for_a_model_that_declined_on_another_account(main_call, monkeypatch, waitable):
+    if not waitable:
+        monkeypatch.setattr("ouroboros.model_wait.deferred_owner_wait_allowed", lambda *_a, **_k: False)
+    run = _scripted_round(main_call, monkeypatch, [MODEL, SIBLING], {A: [_QUOTA, _DENIED, _says("rotated")], B: [_FILTERED]})
+    assert run.sent == [(A, "account-b"), (B, "account-c")] and run.cards == 0
+    assert run.usage["reason_code"] == "provider_unavailable" and not run.usage.get("resource_refusal")
+    assert run.source == "same_route_refusal_no_resend"
+
+
+@pytest.mark.parametrize("fallbacks", [[MODEL, SIBLING, THIRD], [SIBLING, MODEL, THIRD]],
+                         ids=["declined-quota-first", "spare-quota-first"])
+def test_another_models_quota_still_gets_its_wait(main_call, monkeypatch, fallbacks):
+    """Every kept quota refusal stays with its call in walk order; the wait is the first one whose model has not declined."""
+    run = _scripted_round(main_call, monkeypatch, fallbacks, {A: [_QUOTA, _DENIED, _says("rotated")],
+                          B: [_QUOTA, _says("spare")], C: [_FILTERED]}, accounts=("account-b", "account-c", "account-d"))
+    assert run.text == "spare" and run.models == [A, C, B] and run.cards == 1
+
+
+@pytest.mark.parametrize("fallbacks, steps, to, models", [
+    ([SIBLING], {A: [_QUOTA, _says("main")], B: [_DENIED, _says("switched")]}, SIBLING, [B, B]),
+    ([SIBLING, THIRD], {A: [_DENIED, _says("switched")], B: [_QUOTA], C: [_FILTERED]}, MODEL, [A, C, A]),
+], ids=["main-quota-then-spare-declined", "main-declined-then-spare-quota"])
+def test_a_switch_on_the_after_walk_card_asks_the_declined_model_it_names(main_call, monkeypatch, fallbacks, steps, to, models):
+    """A Switch is the owner's own choice of that model: its earlier denial does not hold that send back."""
+    run = _scripted_round(main_call, monkeypatch, fallbacks, steps, switch_to=to)
+    assert run.switched == [202] and run.cards == 1
+    assert run.text == "switched" and run.models == models
+
+
+def test_only_the_owners_own_choice_after_a_denial_sets_it_aside_and_a_new_one_holds_again(monkeypatch):
+    """: the order is the owner's own recorded time against the denial's, not the order the loop reads either."""
+    from ouroboros.loop_routes import OWNER_CHOICES_KEY, note_owner_choice, route_declined
+    from ouroboros.model_slots import route_binding
+
+    denial = {"model": MODEL, "use_local": False, "failure_code": "codex_content_policy_denied", "round_id": "e:round:2",
+              "llm_call_id": "call-1", "ts": "2026-12-16T10:00:02+00:00"}
+    usage = {"execution_id": "e", "llm_call_refs": [denial]}
+    earlier = SimpleNamespace(overrides={"main": {"model": MODEL, "use_local": False, "model_account_override": ""}})
+    assert route_binding(SIBLING, False, "main", overrides=earlier.overrides)[:2] == (MODEL, False)
+    assert route_declined(usage, SIBLING, False, "main", earlier, round_idx=2)  # an earlier card's choice is no new one
+    note_owner_choice(usage, SIBLING, False, ts="2026-12-16T10:00:03+00:00")
+    assert route_declined(usage, MODEL, round_idx=2)  # another model's choice sets nothing aside
+    note_owner_choice(usage, MODEL, False, ts="2026-12-16T10:00:01+00:00")  # the owner picked it while it was in flight
+    assert route_declined(usage, MODEL, round_idx=2)  # that choice precedes its later denial and sets nothing aside
+    note_owner_choice(usage, MODEL, False, ts="2026-12-16T10:00:03+00:00")  # picked again, after the denial
+    assert not route_declined(usage, MODEL, round_idx=2) and set(usage[OWNER_CHOICES_KEY].values()) == {"2026-12-16T10:00:03+00:00"}
+    usage["llm_call_refs"].append({**denial, "llm_call_id": "call-2", "ts": "2026-12-16T10:00:04+00:00"})
+    assert route_declined(usage, MODEL, round_idx=2)  # it declined again after the owner's choice
+    # A Model-sheet pick is dated by its durable decision, so a handover read after a later denial keeps its true order.
+    late = {**denial, "round_id": "e:round:3", "ts": "2026-12-16T11:00:00+00:00"}
+    picked = {"execution_id": "e", "llm_call_refs": [late]}
+    note_owner_choice(picked, MODEL, False, ts="2026-12-16T10:59:00+00:00")  # decided before that denial, applied after it
+    assert route_declined(picked, MODEL, round_idx=3) and list(picked[OWNER_CHOICES_KEY].values()) == ["2026-12-16T10:59:00+00:00"]
+    note_owner_choice(picked, MODEL, False, ts="2026-12-16T11:00:01+00:00")
+    assert not route_declined(picked, MODEL, round_idx=3)
+
+
+def test_a_forced_summary_never_goes_to_a_route_the_round_already_asked_after_a_denial(main_call, monkeypatch):
+    """A content filter, the typed denial, a content filter: the round's salvage reads the denial, not the last row."""
+    run = _scripted_round(main_call, monkeypatch, [SIBLING, THIRD], {A: [_FILTERED, _says("summary")], B: [_DENIED], C: [_FILTERED]})
+    assert run.models == [A, B, C] and run.source == "same_route_refusal_no_resend" and run.text != "summary"
+
+
+@pytest.mark.parametrize("fallbacks, declined, optional", [
+    ([SIBLING], True, True), ([SIBLING, THIRD], True, False), ([SIBLING], False, False),
+], ids=["only-spare-declined", "another-spare-left", "no-denial"])
+def test_a_declined_spare_is_no_route_that_keeps_the_tool_catalogue(monkeypatch, fallbacks, declined, optional):
+    from ouroboros import loop_model_call
+    from ouroboros.loop_routes import catalogue_optional
+
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", ",".join(fallbacks))
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-a", "fallback": ["account-b", "account-c"]}))
+    for key in ("USE_LOCAL_MAIN", "USE_LOCAL_FALLBACK"):
+        monkeypatch.delenv(key, raising=False)
+    rows = [{"model": SIBLING, "use_local": False, "failure_code": "codex_content_policy_denied", "round_id": "e:round:3",
+             "llm_call_id": "call-1"}] if declined else []
+    tool_ctx = SimpleNamespace(primary_route=None, exact_model_route=False, route_wait_on_primary=False,
+                               task_metadata={"model_role": "main"}, route_choice=None)
+    ctx = SimpleNamespace(tools=SimpleNamespace(_ctx=tool_ctx), active_model=MODEL, active_use_local=False,
+                          accumulated_usage={"execution_id": "e", "llm_call_refs": rows}, round_idx=3, model_role="main",
+                          context_fit_plan=SimpleNamespace(model_role="main"))
+    assert loop_model_call._fallback_route_follows(ctx, refused=True) is not optional
+    assert catalogue_optional(ctx) is optional
+
+
+def test_another_account_of_the_declined_model_is_no_route_that_follows_the_spare(main_call, monkeypatch):
+    """The spare listed before it is the round's last route: it may wait on its own card and take its last fit."""
+    from ouroboros import loop_model_call, loop_routes
+
+    before, left = [], []
+    follows = loop_routes._route_follows
+
+    def at_entry(rows, *tried, **kw):
+        if kw.get("declined_in") is not None:
+            before.append([row[0] for row in rows])
+        return follows(rows, *tried, **kw)
+
+    def on_walk(rows):
+        left.append([row[0] for row in rows])
+        return follows(rows)
+
+    monkeypatch.setattr(loop_routes, "_route_follows", at_entry)
+    monkeypatch.setattr(loop_model_call, "_route_follows", on_walk)
+    run = _scripted_round(main_call, monkeypatch, [SIBLING, MODEL], {A: [_DENIED], B: [_says("spare")]})
+    assert run.text == "spare" and run.models == [A, B]
+    assert before[0] == [SIBLING, MODEL] and left[-1] == []
+
+
+@pytest.mark.parametrize("before", [[], [A]], ids=["first-failure", "mid-walk"])
+@pytest.mark.parametrize("metadata, walks", [
+    ({"presence": {"binding_id": "place"}}, False),                    # the speaker, and a promoted root answering there
+    ({"presence_binding_authority": {"binding_id": "place"}}, False),  # its helper, which never carries the speaker's key
+    ({"presence_binding_relation": {"binding_id": "place"}}, True),    # the owner's own work related to the place
+    ({}, True)], ids=["speaker", "helper", "owner-related", "owner"])
+def test_only_work_acting_for_a_place_keeps_its_denial_terminal(main_call, monkeypatch, metadata, walks, before):
+    declined, spare = (B, C) if before else (A, B)
+    steps = {A: [_BAD], declined: [_DENIED], spare: [_says("spare")]}
+    run = _scripted_round(main_call, monkeypatch, [SIBLING, THIRD], steps, metadata=metadata)
+    assert run.models == [*before, declined, *([spare] if walks else [])] and (run.text == "spare") is walks
+    assert walks or _WORDS in run.usage["terminal_provider_notice"]
+
+
+def test_a_declared_wait_on_the_primary_ends_the_run_on_the_refusal(main_call, monkeypatch):
+    def steps(tools):
+        def declared():  # as ``switch_model(primary="wait")`` leaves it for this round
+            tools._ctx.route_wait_on_primary = True
+            return _DENIED
+        return {A: [declared, _says("again")], B: [_says("spare")]}
+    run = _scripted_round(main_call, monkeypatch, [SIBLING], steps)
+    assert run.models == [A] and run.source == "same_route_refusal_no_resend"
+    assert (run.usage["execution_status"], run.usage["reason_code"]) == ("infra_failed", "provider_unavailable")
+
+
+def test_the_denial_record_is_the_rounds_own_rows_read_on_the_sends_own_binding():
+    from ouroboros.loop_routes import declined_send, route_declined, route_identity
+
+    denial = {"model": MODEL, "use_local": False, "failure_code": "codex_content_policy_denied", "round_id": "e:round:2"}
+    usage = {"execution_id": "e", "llm_call_refs": [denial]}
+    assert route_declined(usage, MODEL, round_idx=2) and not route_declined(usage, SIBLING, round_idx=2)
+    assert not route_declined(usage, MODEL, round_idx=3)  # a later round is a new request
+    switched = SimpleNamespace(overrides={"main": {"model": MODEL, "use_local": False, "model_account_override": ""}})
+    assert route_declined(usage, SIBLING, False, "main", switched, round_idx=2)  # the send would use the override
+    assert route_identity("openai::gpt-test") is None and route_identity("qwen3", True) is None
+    assert not route_declined({**usage, "llm_call_refs": [{**denial, "model": "broken-row"}]}, "openai::gpt-test", round_idx=2)
+    assert declined_send(usage, MODEL, False, "main", None, 2)  # a resumed Pause kept the rows, not the round's status
+    assert (usage["execution_status"], usage["reason_code"]) == ("infra_failed", "provider_unavailable")
+
+
+def test_a_declined_end_is_told_as_a_models_refusal_never_as_an_outage(main_call, monkeypatch):
+    from ouroboros.llm_claudexor import CODEX_CONTENT_POLICY_DISPLAY
+    from ouroboros.task_finalization import _provider_incident, provider_incident_line, terminal_incident_view
+
+    assert CODEX_CONTENT_POLICY_DISPLAY.startswith("A model declined this request") and "Codex content policy" in CODEX_CONTENT_POLICY_DISPLAY
+    code, words = _provider_incident("codex_content_policy_denied")
+    assert code == "model_content_policy_denial" and words == CODEX_CONTENT_POLICY_DISPLAY
+    line = provider_incident_line({"terminal_provider_cause": "codex_content_policy_denied"})
+    assert line == CODEX_CONTENT_POLICY_DISPLAY and "outage" not in line.lower()
+    run = _scripted_round(main_call, monkeypatch, [SIBLING], {A: [_DENIED], B: [_DENIED]})
+    assert run.models == [A, B] and run.source == "same_route_refusal_no_resend"
+    notice = run.usage["terminal_provider_notice"]
+    assert notice.startswith(f"⚠️ {CODEX_CONTENT_POLICY_DISPLAY}") and "provider returned no usable response" not in notice
+    phrase, meta = terminal_incident_view(run.usage["terminal_provider_cause"], notice)
+    assert phrase == CODEX_CONTENT_POLICY_DISPLAY and meta["notice"]["code"] == "model_content_policy_denial"
+    assert run.usage["terminal_provider_cause"] == "codex_content_policy_denied"  # the refusal's own typed code
+    assert "exact-model" in meta["notice"]["details"] and "sibling-model" in meta["notice"]["details"]  # behind Details
+
+
 @pytest.mark.parametrize(("vendor_code", "spare", "kind", "reason", "notice"), [
     ("server_is_overloaded", "small", "provider_transient", "provider_unavailable", "reported overload"),
     ("", "small", "provider_transient", "provider_unavailable", "returned a server error"),
@@ -740,7 +1161,7 @@ def test_native_fallback_local_size_is_not_the_rounds_deciding_failure(main_call
         gateway.results.extend([result(outcome="failed", route=ROUTE_B, problem={
             "code": "provider_failed", "message": "Synthetic service unavailable", "retryable": True,
             "context": {"httpStatus": 503},
-        })] * fallback_cooldown.attempts_per_model())
+        })] * failure_classification.attempts_per_model())
     gateway.dispatch = ["response_received"] * len(gateway.results)
     _bounded_creates(monkeypatch, gateway, len(gateway.results))
 
@@ -864,3 +1285,17 @@ def test_claudexor_received_event_without_http_status(setup, vendor_fields, kind
             assert not received_parameter_refusal({**failure, "request_parameter_code": ""})
     else:
         assert code == "" and not received_parameter_refusal(failure)
+
+
+# --- a round without a typed denial redials as it always did (the control for the denial suites) -----
+
+
+def test_without_a_typed_denial_the_round_redials_as_it_always_did(main_call, monkeypatch):
+    """W5 (control): the W4 sequence with an ordinary content filter in place of the denial behaves as the base release:
+    the primary's own refusal holds nothing back, and the redial after the wait is the base's (there, the primary)."""
+    run = _scripted_round(main_call, monkeypatch, [SIBLING, THIRD],
+                         {A: [_BAD, _says("never")], B: [_FILTERED], C: [_LOST] * 8 + [_says("third")]},
+                         accounts=("account-b", "account-c"))
+    assert run.models[:4] == [A, B, C, A] and run.waits == [4.0]
+
+

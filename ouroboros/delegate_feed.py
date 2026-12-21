@@ -10,9 +10,10 @@ one made for a run:
   turn), is followed: one journal read at a time (``gateways.claudexor_run_events``; the compact wait
   carries no speech) on the run's own transport and thread, so a quiet run's held read delays no other
   run's words. Each read lasts one observation beat from the run's cursor; its events become one typed
-  record, published as the wait published it (``delegate_progress.emit_stream``) and committed only once
-  the frame was handed over. A new body resumes at the last retained range (re-read once: a reader keeps
-  each seq once). After the body records the run's terminal the follow drains the journal to its end. An
+  record, or consecutive records where skipped seqs would need more gap names than one record carries
+  (``delegate_activity._frames``), each published as the wait published it (``delegate_progress.emit_stream``)
+  and committed only once its frame was handed over. A new body resumes at the last retained range (re-read once: a
+  reader keeps each seq once). After the body records the run's terminal the follow drains the journal to its end. An
   engine without the stream, or a journal the engine refused for good (``journal_refused``: what it served is
   shown first, it is never read again), keeps the window view: each detail the body reads gives the record of
   its new timeline rows (``delegate_progress.emit``).
@@ -46,6 +47,7 @@ from types import SimpleNamespace
 from typing import Any, Dict, Iterable, Optional
 
 from ouroboros.utils import atomic_write_json
+from supervisor.event_observation import PROGRESS_ANCESTORS_FIELD, progress_ancestors
 
 log = logging.getLogger(__name__)
 _TICK_SEC = 3  # the body's observation beat
@@ -118,12 +120,14 @@ def live_tasks(task_ids: Iterable[str]) -> Dict[str, Dict[str, Any]]:
                 metadata = getattr(getattr(turn, "actor", None), "_current_task_metadata", None)
                 rows[task_id] = {**(metadata if isinstance(metadata, dict) else {}), "id": task_id,
                                  "chat_id": turn.chat_id, "_is_direct_chat": True}
+    from ouroboros.terminal_time import source_task_attempt
+
     targets = {}
     for task_id, row in rows.items():
         meta = subagent_message_meta(row, task_id=task_id, event="progress")
         meta.update(initiator_meta(row))
-        targets[task_id] = {"chat_id": row.get("chat_id"), "meta": meta, "attempt": row.get("_attempt"),
-                            "direct": bool(row.get("_is_direct_chat"))}
+        targets[task_id] = {"chat_id": row.get("chat_id"), "meta": meta, "attempt": source_task_attempt(row),
+                            "direct": bool(row.get("_is_direct_chat")), PROGRESS_ANCESTORS_FIELD: progress_ancestors(row)}
     return targets
 
 
@@ -144,6 +148,8 @@ def publisher(task_id: str, target: Dict[str, Any]):
         _bus().put({"type": "send_message", "chat_id": target["chat_id"], "text": f"💬 {text}",
                     "format": "markdown", "is_progress": True, "role": "system", "system_type": "host_progress",
                     "task_id": task_id, "ts": utc_now_iso(), "progress_meta": meta,
+                    **({PROGRESS_ANCESTORS_FIELD: ancestors} if (ancestors := target.get(PROGRESS_ANCESTORS_FIELD)) else {}),
+                    **({"task_attempt": target["attempt"]} if target["attempt"] is not None else {}),
                     **({"_is_direct_chat": True} if target["direct"] else {})})
     return emit
 
@@ -310,16 +316,21 @@ class Feed:
         the engine refused for good is not read again; what it served is shown first (``emit_stream``), the window
         view shows the rest. Its retryable refusal is a failed read: the next beat asks again."""
         from ouroboros import delegate_activity, delegate_progress
-        from ouroboros.execution_domain import run_gateway
+        from ouroboros.execution_domain import run_gateway, run_store_refusal
+        from ouroboros.gateways.claudexor_metadata import endpoint_generation
         from ouroboros.gateways.claudexor_run_events import read_run_events
 
         if journal_refused(entry):
             return _ENDED
-        handed: list = []
-        ctx = _context(self.root, entry, target, handed)
+        ctx = _context(self.root, entry, target, [])
         try:
             if not transport:  # the run's own engine and transport: a held read never waits for another's
                 transport.append(run_gateway(entry, runtime._gateway))
+            if run_store_refusal(transport[0], entry):
+                endpoint = getattr(transport[0], "_endpoint", None)
+                if getattr(endpoint, "descriptor_path", "") and endpoint_generation(endpoint) is None:
+                    transport.pop().close()  # reconnect only after the descriptor changes
+                return None
             if cursor.seq is None:
                 cursor.seq = delegate_activity.shown_cursor(ctx, entry.task_id, entry.run_id)
             read = read_run_events(transport[0], entry.run_id, after_seq=cursor.seq, through_seq=None,
@@ -329,9 +340,13 @@ class Feed:
             while transport:
                 transport.pop().close()  # the next beat opens a fresh transport, as the observation pass does
             return None
-        delegate_progress.emit_stream(ctx, entry.run_id, read, after_seq=cursor.seq)
+        handed = delegate_progress.emit_stream(ctx, entry.run_id, read, after_seq=cursor.seq)
         if read.events and not handed:
-            return None  # not handed over (the bus is away): the same range is read again
+            # not all handed over (the bus is away, a frame failed): read again after the last one committed, never
+            # ended past it; a journal refused for good ends at the next beat, its unhanded frame left to the replay
+            memo = delegate_activity._memo(entry.task_id, entry.run_id)
+            cursor.seq = max(cursor.seq, int(memo.shown_through or 0))
+            return None
         cursor.seq = max(cursor.seq, read.through_seq)
         return _ENDED if read.ended or journal_refused(entry) else bool(read.events)
 

@@ -34,7 +34,7 @@ from typing import Any
 from ouroboros import platform_layer as platform, utils
 from ouroboros.contracts.chat_id_policy import project_chat_id
 from ouroboros.install_identity import recorded_id
-from ouroboros.platform_file_rename import rename_exclusive
+from ouroboros.platform_file_rename import UNAVAILABLE_ERRNOS, rename_exclusive
 from ouroboros.installation_stop import confirm_absent
 from ouroboros.project_facts import can_be_workspace_shelf, sanitize_project_id
 from ouroboros.temp_sweep import atomic_temp_path
@@ -673,7 +673,7 @@ def _restore_status(path, primary, raw):
     return "ordinary"
 
 
-def _qualify(writer, witness, snapshot, restore_status="ordinary", *, identity=None) -> bool:
+def _qualify(writer, witness, snapshot, restore_status="ordinary", *, identity=None, prepared=None) -> bool:
     """The caller validated these bytes and observed or published the file containing them."""
     if identity is None:
         identity = _local_identity(writer.path, writer.fd)
@@ -683,13 +683,17 @@ def _qualify(writer, witness, snapshot, restore_status="ordinary", *, identity=N
     primary = list(utils.file_identity(info))
     if _stamp(writer.path) != primary:
         return True
-    with _staged_bytes(witness, raw, 0o600) as temporary:
+    with (contextlib.nullcontext(prepared) if prepared else _staged_bytes(witness, raw, 0o600)) as temporary:
+        staged_copy = _stamp(temporary)[:4] if prepared else None
         utils.replace_atomic(temporary, witness)
+    copy = _stamp(witness)
+    if staged_copy is not None and copy[:4] != staged_copy:
+        raise OSError("Project registry witness changed during publication")
     if _stamp(writer.path) != primary:
         return True
     writer.certify({"identity": identity, "digest": hashlib.sha256(raw).hexdigest(),
                     "primary": primary, "mode": stat.S_IMODE(info.st_mode),
-                    "copy": _stamp(witness), "restore_status": restore_status})
+                    "copy": copy, "restore_status": restore_status})
     return restore_status != "ordinary"
 
 
@@ -716,7 +720,7 @@ def _publish_initial_file(temporary, path, *, context_still_valid):
     except FileExistsError:
         return False
     except OSError as error:
-        if error.errno not in {errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EINVAL}:
+        if error.errno not in UNAVAILABLE_ERRNOS:
             raise
 
         def still_owns_name():
@@ -760,7 +764,7 @@ def _record_existence(witness):
         utils.fsync_folder(witness.parent)
 
 
-def _certify_commit(writer, witness, *, staged=None, raw=None, data=None):
+def _certify_commit(writer, witness, *, staged=None, raw=None, data=None, prepared_witness=None):
     if not writer.enforced:
         return
     try:
@@ -775,7 +779,10 @@ def _certify_commit(writer, witness, *, staged=None, raw=None, data=None):
                 return
             validated_registry(data)
             snapshot = published, raw
-        _qualify(writer, witness, snapshot)
+        if prepared_witness is None:
+            _qualify(writer, witness, snapshot)
+        else:
+            _qualify(writer, witness, snapshot, prepared=prepared_witness)
     except (OSError, ValueError):
         # Targeted writes can preserve an invalid unrelated row.
         log.warning("Project registry committed without a recovery certificate", exc_info=True)
@@ -822,17 +829,81 @@ def require_primary(root, path):
         raise FileNotFoundError(str(path))
 
 
-def save(root, data):
+def _publish_bytes(writer, witness, data, raw):
+    writer.revoke()
+    staged = utils.write_bytes_atomic(writer.path, raw, fsync=True, attest=writer.enforced)
+    _certify_commit(writer, witness, staged=staged, raw=raw, data=data)
+
+
+def _save_cell(writer, witness, data, cell):
+    """On APFS, publish two independent inodes from a certified 0600 source.
+
+    Use Darwin's mode-preserving clone, not Linux's current umask-mode staging
+    helper. A refusal before staging never adds a second linear read or write.
+    """
+    proof, path = writer.certificate, writer.path
+    if not (platform.IS_MACOS and writer.enforced and proof
+            and proof.get("identity") == _local_identity(path, writer.fd)):
+        return False
+    try:
+        primary = path.lstat()
+        source = witness.lstat()
+    except FileNotFoundError:
+        return False
+    if not (stat.S_ISREG(primary.st_mode) and list(utils.file_identity(primary)) == proof.get("primary")
+            and stat.S_ISREG(source.st_mode) and stat.S_IMODE(source.st_mode) == 0o600
+            and source.st_uid == os.geteuid() and source.st_gid == path.parent.stat().st_gid
+            and list(utils.file_identity(source)) == proof.get("copy")):
+        return False
+    from ouroboros.artifact_storage import clone_file
+    from ouroboros.project_registry_layout import cell_edit, padded_pins
+
+    primary_stage, witness_stage = atomic_temp_path(path), atomic_temp_path(witness)
+    with contextlib.ExitStack() as cleanup:
+        for temporary in (primary_stage, witness_stage):
+            if not clone_file(witness, temporary):
+                return False
+            cleanup.callback(temporary.unlink, missing_ok=True)
+        stamps = [_stamp(temporary)[:2] for temporary in (primary_stage, witness_stage)]
+        if stamps[0] == stamps[1] or proof["copy"][:2] in stamps:
+            raise OSError("Project registry clone did not produce independent files")
+        raw = primary_stage.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != proof.get("digest"):
+            raise OSError("Project registry clone does not match its certificate")
+        edit = cell_edit(raw, read_bytes(raw), data, *cell)
+        if edit is not None:
+            offset, payload = edit
+            expected = raw[:offset] + payload + raw[offset + len(payload):]
+            for temporary, mode in ((primary_stage, stat.S_IMODE(primary.st_mode)), (witness_stage, 0o600)):
+                with temporary.open("r+b", buffering=0) as stream:
+                    stream.seek(offset)
+                    utils._write_fd_fully(stream.fileno(), payload, temporary)
+                    os.fchmod(stream.fileno(), mode)
+                    os.fsync(stream.fileno())
+                    stream.seek(0)
+                    if stream.read() != expected:
+                        raise OSError("Project registry clone differs from the staged commit")
+        if _stamp(path) != proof["primary"] or _stamp(witness) != proof["copy"]:
+            raise OSError("Project registry changed during clone preparation")
+        if edit is None:
+            _publish_bytes(writer, witness, data, padded_pins(data))
+        else:
+            staged = primary_stage.lstat()
+            writer.revoke()
+            utils.replace_atomic(primary_stage, path)
+            _certify_commit(writer, witness, staged=staged, raw=expected, data=data, prepared_witness=witness_stage)
+        return True
+
+
+def save(root, data, *, cell=None):
     path, witness = registry_path(root), witness_path(root)
     with writer_lock(path) as writer:
         require_primary(root, path)
         # Even the first non-empty commit starts from a real primary. A cut
         # before its replacement leaves an empty registry that can be retried.
         _record_existence(witness)
-        raw = utils.machine_json(data).encode("utf-8")
-        writer.revoke()
-        staged = utils.write_bytes_atomic(path, raw, fsync=True, attest=writer.enforced)
-        _certify_commit(writer, witness, staged=staged, raw=raw, data=data)
+        if cell is None or not _save_cell(writer, witness, data, cell):
+            _publish_bytes(writer, witness, data, utils.machine_json(data).encode("utf-8"))
 
 
 def _restore_missing(writer, witness, local):

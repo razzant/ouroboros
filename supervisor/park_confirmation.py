@@ -547,7 +547,12 @@ class ParkJournal:
     incomplete last line outside the indexed prefix. Replacements, truncation
     and same-size changes the file's revision shows restart that segment's
     scan, not the whole chain (on Windows a same-size edit shows by its write
-    time alone).
+    time alone). A closed segment's stat is a hint (``_closed_segments`` keeps
+    the one of its name's first listing, which may predate a compression's
+    replacement): the last hint given is remembered beside the revision
+    indexed, either one returns the kept keys without an open, and any other
+    is settled by the opened file's own ``fstat``: the indexed revision keeps
+    its keys, only another one is scanned.
     """
 
     def __init__(self):
@@ -576,16 +581,17 @@ class ParkJournal:
         return offset
 
     def _keys(self, segment, *, live, stat=None):
-        current = self._revision(segment.stat() if stat is None else stat)
-        previous, offset, keys = self._segments.get(segment, ((), 0, set()))
-        if current == previous:
+        given = self._revision(segment.stat() if stat is None else stat)
+        previous, offset, keys, hint = self._segments.get(segment, ((), 0, set(), ()))
+        if given in (previous, hint):
             return keys
         with segment.open("rb") as handle:
             current = self._revision(os.fstat(handle.fileno()))
-            if not (live and previous[:2] == current[:2] and previous[2] < current[2]):
-                offset, keys = 0, set()
-            offset = self._scan(handle, offset, current[2], keys, archived=not live)
-        self._segments[segment] = current, offset, keys
+            if current != previous:
+                if not (live and previous[:2] == current[:2] and previous[2] < current[2]):
+                    offset, keys = 0, set()
+                offset = self._scan(handle, offset, current[2], keys, archived=not live)
+        self._segments[segment] = current, offset, keys, given
         return keys
 
     def contains(self, path, event, *, not_before=""):

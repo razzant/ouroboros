@@ -77,12 +77,12 @@ test('/panic sends once without a confirmation and then stops page work', () => 
 // ---------------------------------------------------------------------------
 
 const REVIEW_ROSTER = { enabled: true, items: [
-    { subagent_id: 'sol', name: 'stale label', effort: 'high', route: { kind: 'api_model', target_id: 'openai/gpt-5.6-sol' } },
+    { subagent_id: 'sol', name: 'stale label', effort: 'high', processing_preference: 'fast', route: { kind: 'api_model', target_id: 'openai/gpt-5.6-sol' } },
     { subagent_id: 'off', enabled: false, route: { kind: 'agent_session', target_id: 'claude=claude-fable-5-1' } },
-    { subagent_id: 'r1', effort: 'xhigh', route: { kind: 'agent_session', target_id: 'codex=gpt-6-astra' } },
-    { subagent_id: 'r2', effort: 'xhigh', route: { kind: 'agent_session', target_id: 'codex=gpt-6-astra' } },
+    { subagent_id: 'r1', effort: 'xhigh', processing_preference: 'fast', route: { kind: 'agent_session', target_id: 'codex=gpt-6-astra' } },
+    { subagent_id: 'r2', effort: 'xhigh', processing_preference: 'fast', route: { kind: 'agent_session', target_id: 'codex=gpt-6-astra' } },
 ] };
-const REVIEW_SETTINGS = { OUROBOROS_SUBAGENTS: JSON.stringify(REVIEW_ROSTER), OUROBOROS_PROCESSING_PREFERENCE: 'fast' };
+const REVIEW_SETTINGS = { OUROBOROS_SUBAGENTS: JSON.stringify(REVIEW_ROSTER) };
 const REVIEW_CHOICES = [
     { value: '', label: 'Main model (default)' },
     { value: 'sol', label: 'Subagent 1 — openai/gpt-5.6-sol/high/fast' },

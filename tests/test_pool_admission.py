@@ -246,6 +246,32 @@ def test_room_admits_k_starts_and_starting_processes_of_both_lanes_take_their_sh
         4 * GIB, GIB, GIB, 2, 1, "memory_room")
 
 
+def test_a_starts_price_is_its_worker_and_the_view_job_that_loads_it(assigning, monkeypatch):
+    """A start reads its memory view in a job that is gone when the read is (``memory_view_job``), so no process's own
+    size holds it: the job's peak rides its worker's size reading under that reading's own checks, and a start is
+    priced ``T`` plus the largest a live worker reported. ``T`` itself stays the workers' size; a reading of another
+    process, an earlier read or a dead process sizes nothing."""
+    slot = assigning.original
+    slot.rss = {"rss_bytes": GIB, "rss_measure": "current"}
+    machine(monkeypatch, 1 + 6)
+    assert starts() == 6 and pool_admission.view_job_size(workers.WORKERS.values()) == 0
+    assert "view_job_bytes" not in pool_admission.facts()
+    conversation_lane.note_carrier_rss(slot, {"rss_bytes": GIB, "rss_measure": "current", "view_job_bytes": 2 * GIB}, "owner")
+    assert starts() == 2  # 6 GiB of room hold two starts of 1 + 2 GiB
+    facts = pool_admission.facts()
+    assert (facts["typical_worker_bytes"], facts["view_job_bytes"]) == (GIB, 2 * GIB), "two measures, never one sum"
+    # macOS: the first loaded reading after a build carries that build's job; it replaces by the read's own time.
+    reading = {"rss_bytes": GIB, "rss_measure": "current", "loaded": True, "pid": slot.proc.pid, "at": 10.0}
+    conversation_lane.note_loaded_rss(slot, {**reading, "view_job_bytes": GIB}, slot.busy_task_id, handoff(slot))
+    assert pool_admission.view_job_size(workers.WORKERS.values()) == GIB
+    conversation_lane.note_loaded_rss(slot, {**reading, "at": 9.0, "view_job_bytes": 5 * GIB}, slot.busy_task_id, handoff(slot))
+    conversation_lane.note_carrier_rss(slot, {**reading, "pid": 7, "at": 11.0, "phase_generation": handoff(slot),
+                                              "view_job_bytes": 4 * GIB}, slot.busy_task_id, generation=handoff(slot))
+    assert pool_admission.view_job_size(workers.WORKERS.values()) == GIB, "an earlier read or another process sizes nothing"
+    slot.proc.alive = False
+    assert pool_admission.view_job_size(workers.WORKERS.values()) == 0, "a dead process reports nothing"
+
+
 def test_confirmed_critical_pressure_admits_no_start_and_an_unread_verdict_admits_as_before(assigning, monkeypatch):
     """Pressure refuses only a new process. A confirmed critical verdict admits none, the floor included (owner
     choice, 2026-11-14); without it the floor (nothing acting, nothing starting) still admits exactly one, with room
@@ -550,7 +576,7 @@ def test_the_machine_is_read_once_a_pass_outside_q_and_the_serializer_and_never_
     assert calls == [] and len(workers.RUNNING) == 6
     from supervisor import worker_assignment
 
-    def contended(_queue, row, _worker, deferred=None):  # the launch defers it: the same work retries, still demand
+    def contended(_queue, row, _worker, *, deferred=None, off_q=None):  # the same work retries, still demand
         deferred.add(row["id"])
         return False
 
@@ -932,6 +958,11 @@ def test_an_acting_unsized_process_is_charged_its_growth_to_the_loaded_mean_unti
         idle.rss = {"rss_bytes": GIB // 8, "rss_measure": "current"}
     charge = 2 * GIB - GIB // 8
     assert starts() == 3, "(8 GiB - (2 GiB - 128 MiB)) // 2 GiB"
+    worker.view_job = {"bytes": GIB, "pid": worker.proc.pid, "at": 1.0}  # a start's view job, as a live worker measured it
+    assert starts() == 1, "(8 GiB - (2 + 1 GiB - 128 MiB)) // (2 + 1) GiB: the unsized one's job may still be reading"
+    assert pool_admission.facts()["unsized_charge_bytes"] == charge + GIB
+    del worker.view_job
+    assert starts() == 3
     facts = pool_admission.facts()
     assert (facts["typical_worker_bytes"], facts["typical_basis"], facts["unsized_processes"],
             facts["unsized_charge_bytes"], facts["reason"], facts["read_at"] != "") == (
@@ -1124,8 +1155,8 @@ def test_a_late_read_or_a_wall_clock_set_back_never_reorders_the_sizes_of_one_pr
     thread may see the phase change too): the 1 GiB reading read first and served last never displaces the 2 GiB one.
     The wall clock is set back between two beats: the 3 GiB one, read after the call though spoken before it, is its
     growth (2 starts, not 4), and the 2 GiB one read before it, served late once the clock came forward, moves liveness
-    as before but never displaces it. Set back again behind the recorded liveness, a newer 5 GiB beat leaves
-    ``last_heartbeat_at`` as it was and still counts."""
+    as before but never displaces it. Set back again behind the recorded liveness, a newer 5 GiB beat replaces
+    a now-future liveness stamp. Its size still counts by the order of the readings."""
     import datetime as dt
     from itertools import count
     from types import SimpleNamespace
@@ -1173,7 +1204,7 @@ def test_a_late_read_or_a_wall_clock_set_back_never_reorders_the_sizes_of_one_pr
     assert meta["last_heartbeat_at"] == start + 100, "liveness takes its newest spoken beat, as before"
     assert slot.rss["rss_bytes"] == 3 * GIB and starts() == 2, "read before the 3 GiB one, it never displaces it"
     events_worker_reports._handle_task_heartbeat(beat(20), ctx)
-    assert meta["last_heartbeat_at"] == start + 100, "a beat spoken behind it never moves liveness back"
+    assert meta["last_heartbeat_at"] == start + 20, "Restart needs the valid beat after a wall-clock rollback"
     assert slot.rss["rss_bytes"] == 5 * GIB and starts() == 1, "its read still orders its size: growth"
     assert taken == [GIB, 2 * GIB, 2 * GIB, 3 * GIB, 5 * GIB], "one read per reading"
 
@@ -1252,6 +1283,32 @@ def test_the_published_facts_reach_the_mind_dated_and_the_worker_never_reads_the
     assert fact["max_active_subagents_per_root"] is None and "max_active_subagents_per_root" in fact["note"]
     assert "owner cap none (the machine's memory is the limit)" in line
     assert "available 4.0 GiB of 10.0 GiB, reserve 1.0 GiB" in line and "new processes admitted 3 (memory_room)" in line
+
+
+def test_a_view_jobs_measured_size_is_published_to_operators_and_never_reaches_the_minds_text(assigning, monkeypatch,
+                                                                                         tmp_path):
+    """The size rides the published admission facts (the queue snapshot and its certificate, what the mind's reader
+    loads) and is taken out where the mind's fact is made; the other admission fields reach the mind as before."""
+    from ouroboros import context_runtime_facts, task_status
+
+    assigning.original.rss = {"rss_bytes": GIB, "rss_measure": "current"}
+    assigning.original.view_job = {"bytes": GIB // 2, "pid": None, "at": None}
+    machine(monkeypatch, 4)
+    workers.PENDING.append(task("work"))
+    workers.assign_tasks()
+    queue.persist_queue_snapshot("facts")
+    loaded, real = [], task_status._load_queue_snapshot
+
+    def load(*args, **kwargs):
+        loaded.append(real(*args, **kwargs))
+        return loaded[-1]
+
+    monkeypatch.setattr(task_status, "_load_queue_snapshot", load)
+    memory = context_runtime_facts._queue_context_fact({"budget_drive_root": str(tmp_path)})["memory_admission"]
+    published = next(doc["memory_admission"] for doc in loaded if isinstance(doc, dict) and doc.get("memory_admission"))
+    assert published["view_job_bytes"] == GIB // 2, "what the mind's reader loaded carries the measure"
+    assert "view_job_bytes" not in memory
+    assert memory == {name: value for name, value in published.items() if name not in ("view_job_bytes", "vm_measurement")}
 
 
 # ---- D8: one count; the owner's cap counts acting tasks; the root's limit counts acting children -----------------

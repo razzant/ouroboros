@@ -75,8 +75,9 @@ class TestGlobalBudgetGuard:
         result = _check_budget_limits(**args)
         assert result is None
 
-    def test_budget_exhausted(self, tmp_path):
-        """Remaining ≤ 0 → immediate stop."""
+    def test_budget_exhausted(self, tmp_path, monkeypatch):
+        """Remaining ≤ 0, and the live limit reached → immediate stop."""
+        monkeypatch.setattr("ouroboros.settings_setup_contract.resolve_total_budget_usd", lambda: 0.0)
         args = _make_args(budget_remaining_usd=0.0, accumulated_usage={"cost": 0.01}, drive_logs=tmp_path)
         with (
             patch.dict(os.environ, {"OUROBOROS_PER_TASK_COST_USD": "999"}),
@@ -90,8 +91,9 @@ class TestGlobalBudgetGuard:
 
     @pytest.mark.parametrize("model, local, stops", [
         ("claudexor::codex=gpt-6-astra", False, False), ("test-model", True, False), ("test-model", False, True)])
-    def test_exhausted_global_limit_stops_only_a_paid_round(self, tmp_path, model, local, stops):
+    def test_exhausted_global_limit_stops_only_a_paid_round(self, tmp_path, monkeypatch, model, local, stops):
         """A reached global limit refuses paid admission only: a $0 subscription or local round goes on."""
+        monkeypatch.setattr("ouroboros.settings_setup_contract.resolve_total_budget_usd", lambda: 0.0)
         args = _make_args(budget_remaining_usd=0.0, accumulated_usage={"cost": 0.01}, drive_logs=tmp_path,
                           active_model=model, use_local=local,
                           cost_ceiling=task_pacing.resolve_cost_ceiling(0.0, normalize_budget_profile({})))
@@ -99,6 +101,65 @@ class TestGlobalBudgetGuard:
             result = _check_budget_limits(**args)
         assert (result is not None) is stops
         model_call.assert_not_called()
+
+    def test_a_limit_raised_mid_task_lets_its_next_round_go_on(self, tmp_path, monkeypatch):
+        """R7 (#5062): the start-time number says spent, the live limit on the payer's ledger says room (the owner
+        raised it): the round is not stopped, and no tariff is read while the limit is not reached."""
+        from tests._usage_store_testing import FREE_TARIFFS, fresh_tariff_reads
+
+        tariffs = fresh_tariff_reads(monkeypatch, FREE_TARIFFS)
+        args = _make_args(budget_remaining_usd=0.0, accumulated_usage={"cost": 0.01}, drive_logs=tmp_path,
+                          active_model="vendor/paid-model",
+                          cost_ceiling=task_pacing.resolve_cost_ceiling(0.0, normalize_budget_profile({})))
+        with patch("ouroboros.loop.call_llm_with_retry") as model_call:
+            assert _check_budget_limits(**args) is None
+        model_call.assert_not_called()
+        assert tariffs.reads == []
+
+    @pytest.mark.parametrize("model, stops", [("vendor/free-model", False), ("vendor/paid-model", True)])
+    def test_a_round_on_a_zero_tariff_goes_on_at_the_reached_limit(self, tmp_path, monkeypatch, model, stops):
+        """The round's own route, read on the worker's thread at the reached limit: a $0 tariff goes on (its every
+        send still meets its reservation), a positive one stops."""
+        from tests._usage_store_testing import FREE_TARIFFS, fresh_tariff_reads
+        import threading
+
+        tariffs = fresh_tariff_reads(monkeypatch, FREE_TARIFFS)
+        monkeypatch.setattr("ouroboros.settings_setup_contract.resolve_total_budget_usd", lambda: 0.0)
+        args = _make_args(budget_remaining_usd=0.0, accumulated_usage={"cost": 0.01}, drive_logs=tmp_path,
+                          active_model=model,
+                          cost_ceiling=task_pacing.resolve_cost_ceiling(0.0, normalize_budget_profile({})))
+        with patch("ouroboros.loop.call_llm_with_retry") as model_call:
+            assert (_check_budget_limits(**args) is not None) is stops
+        model_call.assert_not_called()
+        assert [(read[0], read[1]) for read in tariffs.reads] == [(model, threading.current_thread().name)]
+
+    @pytest.mark.parametrize("model, readable, stops", [
+        ("claudexor::codex=gpt-6-astra", False, False),  # its money cannot be read: no budget stop
+        ("test-model", True, True),  # a paid route on a readable reached limit still stops
+    ])
+    def test_an_unreadable_ledger_is_no_spent_budget(self, tmp_path, monkeypatch, model, readable, stops):
+        """F4 (#5062): the loop's paid question raises typed on a ledger it cannot read; the loop leaves that to the
+        reservation every send meets, so neither the round gate nor an authored stop says the budget is spent."""
+        from types import SimpleNamespace
+        from ouroboros import usage_admission
+        from ouroboros.loop_budget import authored_completion_budget_exhausted
+        from tests._usage_store_testing import fresh_tariff_reads
+
+        fresh_tariff_reads(monkeypatch)
+        monkeypatch.setattr("ouroboros.settings_setup_contract.resolve_total_budget_usd", lambda: 0.0)
+        if not readable:
+            def held(_root, _decide):  # the deciding read's own typed answer at its deadline
+                raise usage_admission.UsageLockUnavailable("usage store busy", reason="contention")
+            monkeypatch.setattr(usage_admission, "_deciding_read", held)
+        args = _make_args(budget_remaining_usd=0.0, accumulated_usage={"cost": 0.01}, drive_logs=tmp_path,
+                          active_model=model,
+                          cost_ceiling=task_pacing.resolve_cost_ceiling(0.0, normalize_budget_profile({})))
+        with patch("ouroboros.loop.call_llm_with_retry") as model_call:
+            assert (_check_budget_limits(**args) is not None) is stops
+        model_call.assert_not_called()
+        monkeypatch.setattr("ouroboros.loop_budget._wrapup_global_remaining", lambda: 0)
+        ctx = SimpleNamespace(active_use_local=False, active_model=model, accumulated_usage={"cost": 0.0})
+        assert authored_completion_budget_exhausted(ctx, 0, None) is stops
 
     def test_under_50pct_passes(self, tmp_path):
         """Task cost < 50% of remaining → no stop."""

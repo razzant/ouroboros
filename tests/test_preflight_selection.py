@@ -8,7 +8,7 @@ import pytest
 from ouroboros import commit_admission as admission, preflight_runner as pr, test_selection as selection
 from ouroboros.preflight_qualification import adoption_test_evidence
 from tests.test_preflight_runner import _make_repo, _commit_all
-from tests.test_preflight_receipts import receipt_python  # noqa: F401 -- dependency-only lane fixture
+from tests._preflight_gate import _git, _usable_node, receipt_python  # noqa: F401 -- dependency-only lane fixture
 from tests.test_selected_test_cli import TEMPLATE_FIELDS, plugin_values
 from ouroboros.preflight_qualification import full_proof_error
 from tests.test_selected_test_cli import refuse_long_pytest_launches
@@ -70,6 +70,44 @@ def test_real_selected_run_records_inventory_and_cannot_qualify_managed_update(c
     assert ctx._preflight_test_disclosure["inventory"] == inventory
 
 
+@pytest.mark.skipif(not _usable_node(), reason="no Node.js >= 20.11 here, so the Node lane cannot run")
+def test_a_server_change_runs_the_node_floor_never_a_red_web_test_beside_it_and_its_proof_binds_the_six(candidate,
+                                                                                                       monkeypatch):
+    """#5253 over the real gate and ``preflight_test_workload``: the base carries the six Node floor tests and a red
+    seventh web test, the candidate changes one ordinary server file. The selected run is green because its Node lane
+    ran the floor alone; its proof binds those six (a workload naming every web test, or a lane running them, would
+    run the seventh red or fail the scope match), the disclosure and the reviewer exhibit name the floor, and the
+    unchanged candidate reuses the proof without starting a lane."""
+    from ouroboros import preflight_receipts
+
+    ctx, floor = candidate, sorted(selection.NODE_FLOOR_TESTS)
+    for path in floor:
+        (ctx.repo_dir / "web" / path).parent.mkdir(parents=True, exist_ok=True)
+        (ctx.repo_dir / "web" / path).write_text("const test = require('node:test');\ntest('floor', () => {});\n",
+                                                 encoding="utf-8")
+    (ctx.repo_dir / "web/tests/zz_red_sentinel.test.js").write_text(
+        "const test = require('node:test');\nconst assert = require('node:assert');\n"
+        "test('beyond the floor', () => assert.fail('a server change ran a web test beyond the Node floor'));\n",
+        encoding="utf-8")
+    _git(ctx.repo_dir, "add", "web")  # on the base: leaf.py stays the candidate's only change
+    _git(ctx.repo_dir, "commit", "-qm", "web suite")
+    assert pr.run_hermetic_pytest(ctx.repo_dir, ctx=ctx, selected=True, phase=pr.PRE_COMMIT_PHASE) is None
+    proof = ctx._preflight_test_proof
+    assert proof.selection.changed == ("leaf.py",) and proof.selection.node_tests == tuple(floor)
+    assert proof.workload[4][1] == tuple(floor)  # what the proof covers: the floor, never the seventh
+    row = ctx._preflight_test_disclosure
+    assert (row["action"], row["tier"], row["node_tests"]) == ("created", "selected", floor)
+    exhibit = preflight_receipts.execution_exhibit(ctx)
+    assert exhibit["node_lane"] == {"web_test_files": len(floor), "scope": "floor"} and exhibit["lanes"][0] == "node"
+    assert "the selection's floor" in preflight_receipts.execution_section(exhibit)
+    for lane in ("run_node_tests", "_execute_pytest_pass"):
+        monkeypatch.setattr(pr, lane, lambda *a, **kw: pytest.fail("an unchanged selected proof is reused"))
+    assert pr.run_hermetic_pytest(ctx.repo_dir, ctx=ctx, selected=True, phase=pr.PRE_COMMIT_PHASE) is None
+    assert ctx._preflight_test_disclosure["action"] == "reused" and ctx._preflight_test_proof == proof
+    again = preflight_receipts.execution_exhibit(ctx)
+    assert (again["evidence"], again["node_lane"]) == ("process_proof", exhibit["node_lane"])
+
+
 def test_selected_widening_executes_the_named_consumer(candidate):
     error = pr.run_hermetic_pytest(candidate.repo_dir, ctx=candidate, selected=True, phase=pr.PRE_COMMIT_PHASE,
                                   extra_tests=["tests/test_unrelated.py"], test_reason="dynamic dispatch")
@@ -99,7 +137,7 @@ def test_a_long_selected_scope_reaches_every_gate_pass_off_the_command_line(cand
     assert len(subprocess.list2cmdline([sys.executable, "-m", "pytest", *inline])) > 3_000  # the control
     launches = refuse_long_pytest_launches(monkeypatch, limit=3_000)
     snapshot, tracked_start = update_candidate.worktree_snapshot_tree, shell_process.tracked_start
-    commands = (("read-tree", "HEAD"), ("add", "-A"), ("write-tree",))
+    commands = (("read-tree", "HEAD"), ("add", "-A"), ("ls-files", "-t", "--stage", "-z", "--", ":/"), ("write-tree",))
     owner, snapshots = threading.get_ident(), []
 
     def record_snapshot(ref, *, cwd=None):
@@ -172,18 +210,42 @@ def test_a_selected_run_of_uncommitted_bytes_is_refused_durability_before_instal
     assert receipt.reason == "a selected run is durable only as an exact commit"
 
 
-def test_undisclosed_execution_keeps_the_proofs_actual_tier(tmp_path, monkeypatch):
+def test_undisclosed_execution_keeps_the_proofs_actual_tier_and_scope(tmp_path, monkeypatch):
+    """#5253: with no disclosure the exhibit still states the proof's own scope, Python and Node apart (the
+    selection's floor or every web test file, with their count, or no lane), in both forms; an exhibit frozen before it
+    kept the Node scope says it is not recorded, never that no web test ran."""
     from ouroboros.preflight_receipts import execution_exhibit, execution_section
     from ouroboros.preflight_inventory import scope_record
 
-    workload = ((("custom", ("tests/test_leaf.py",), False),), 1800, "env", (), (), "probe")
-    proof = admission.PreflightTestProof("tree", "index", workload, "head")
-    ctx = SimpleNamespace(repo_dir=tmp_path, _preflight_test_proof=proof, _preflight_tests_passed=True)
+    floor = tuple(sorted(selection.NODE_FLOOR_TESTS))
+    custom = ((("custom", ("tests/test_leaf.py",), False),), 1800, "env", (), (), "probe")
+    node = ("⟨node⟩",)
+    plan = selection.TestSelection("selected", "base", ("tests/test_floor.py",), (), ("leaf.py",), "policy", 3,
+                                   node_tests=floor)
+    bare = admission.PreflightTestProof("tree", "index", custom, "head")
+    every = admission.PreflightTestProof("tree", "index", (*custom[:4], (node, (*floor, "tests/x.test.js")), "probe"),
+                                         "head")
+    selected = admission.PreflightTestProof("tree", "index", (*custom[:4], (node, floor), "probe"), "head", plan)
     monkeypatch.setattr(admission, "preflight_test_proof_matches", lambda *a, **kw: True)
-    exhibit = execution_exhibit(ctx)
-    assert exhibit["tier"] == "selected" and exhibit["evidence"] == "undisclosed"
-    assert "The selected hermetic test gate" in execution_section(exhibit)
-    assert scope_record(proof)["rule"] == "custom pytest selection"
+    exhibits = {}
+    for scope, proof, count in (("none", bare, 0), ("every", every, len(floor) + 1), ("floor", selected, len(floor))):
+        exhibits[scope] = execution_exhibit(SimpleNamespace(repo_dir=tmp_path, _preflight_test_proof=proof,
+                                                            _preflight_tests_passed=True))
+        assert (exhibits[scope]["tier"], exhibits[scope]["evidence"], exhibits[scope]["node_lane"]) == (
+            "selected", "undisclosed", {"web_test_files": count, "scope": scope})
+        assert "The selected hermetic test gate passed" in execution_section(exhibits[scope])
+    exhibits["unrecorded"] = {key: value for key, value in exhibits["floor"].items() if key != "node_lane"}
+
+    def node_line(text):
+        return next(line for line in text.splitlines() if "Node lane" in line)
+    for compact in (False, True):  # both forms tell the four apart, each stated count the proof's own
+        lines = {scope: node_line(execution_section(exhibit, compact=compact)) for scope, exhibit in exhibits.items()}
+        assert len(set(lines.values())) == len(lines), lines
+        assert str(len(floor)) in lines["floor"] and str(len(floor) + 1) in lines["every"], lines
+    assert scope_record(bare)["rule"] == "custom pytest selection" and "files" not in exhibits["none"]
+    exhibit = exhibits["floor"]
+    assert exhibit["files"] == ["tests/test_floor.py"] and exhibit["omitted_files"] == 2  # the proof's selection
+    assert "over 1 selected Python test modules (2 not run; " in execution_section(exhibit)
 
 
 def test_adoption_accepts_a_full_receipt_of_exactly_the_named_commit(candidate):
@@ -421,3 +483,92 @@ def test_a_selected_scope_qualifies_only_its_exact_base_policy_paths_and_declare
     # A declared consumer the commit no longer carries has nothing left to run.
     gone = {**local, "widening": {"extra_tests": ["tests/test_gone.py"]}}
     assert _scope_gap(repo, sha, scope, gone) == ""
+
+
+def test_a_selected_record_names_the_web_tests_its_node_lane_ran_and_a_full_one_keeps_its_old_lanes():
+    """#5253: a selected run's Node lane may be its floor of the web tests, so its record states which (a count and
+    a digest) and a reader requiring another set rejects it; a full record ran every one and names none."""
+    from ouroboros.preflight_receipts import _node_facts, _record_problem
+
+    floor = ["tests/a b.test.js", "tests/floor.test.js"]
+    every = [*floor, "tests/x.test.js"]
+    selected = _coherent(2, tier="selected", scope=SCOPE)
+    ran = {**selected, "lanes": {**selected["lanes"], "node": "passed", "node_tests": _node_facts(floor)}}
+    assert _record_problem(ran, ran["identity"], floor) == _record_problem(ran, ran["identity"], floor[::-1]) == ""
+    assert "did not run the web tests" in _record_problem(ran, ran["identity"], every)
+    legacy = {**ran, "lanes": {key: value for key, value in ran["lanes"].items() if key != "node_tests"}}
+    assert "did not run the web tests" in _record_problem(legacy, legacy["identity"], floor)  # names none
+    assert "node lane does not match" in _record_problem(ran, ran["identity"], [])  # no web tests: no lane
+    full = _coherent()
+    full = {**full, "lanes": {**full["lanes"], "node": "passed"}}
+    assert _record_problem(full, full["identity"], every) == ""
+
+
+def test_a_published_record_states_the_web_tests_its_lane_proved_never_the_ones_its_identity_owes(tmp_path,
+                                                                                                    monkeypatch):
+    """#5253: a record's Node facts come from the files the lane proved (the gate matched them to the workload
+    first), so a record of other files than its identity owes, even as many, is never reused."""
+    from ouroboros import preflight_receipts as receipts
+
+    floor = sorted(selection.NODE_FLOOR_TESTS)
+    monkeypatch.setattr(pr, "observed_worker_ids", lambda *_args: {"gw0", "gw1"})
+    monkeypatch.setattr(pr, "allocated_worker_count", lambda *_args: 2)
+    monkeypatch.setattr(pr, "_preflight_env", lambda *_args, **_kwargs: {})
+    monkeypatch.setattr(receipts, "_source_status", lambda: ("source", ""))
+    monkeypatch.setattr(receipts, "_installation_identity", lambda *_args: ("installation", ""))
+    identity = {"schema": receipts.SELECTED_SCHEMA, "tier": "selected", "scope": SCOPE,
+                "installation": receipts._digest("installation")}
+    for name, ran, reused in (("same", floor[::-1], True), ("other", [*floor[:-1], "tests/other.test.js"], False)):
+        written = receipts.GateReceipt(tmp_path / f"{name}.json", identity, node_tests=floor)
+        written.publish(SimpleNamespace(task_id="t"), tmp_path, tmp_path, "python", [], pr.PRE_COMMIT_PHASE,
+                        [("parallel", 1.0), ("serial", 1.0)], ran)
+        lanes = json.loads(written.path.read_text(encoding="utf-8"))["lanes"]
+        assert written.status == "published" and lanes["node"] == "passed"
+        assert lanes["node_tests"] == receipts._node_facts(ran)  # what ran, never the identity's expectation
+        assert receipts.GateReceipt(written.path, identity, node_tests=floor).covered() is reused, name
+
+
+def test_a_commits_receipt_must_have_run_the_web_tests_its_tier_owes_named_as_the_lane_lists_them(tmp_path,
+                                                                                                    monkeypatch):
+    """The reader lists a commit's web tests as the lane does (names with spaces whole, nested and other files out),
+    asks every one of a full record and the Node floor of a selected one whose changes leave it a floor, reads
+    nothing more of another commit's record (malformed ones never stop the search), and a tree Git cannot list
+    qualifies nothing."""
+    from ouroboros import preflight_qualification as qualification
+    from ouroboros.preflight_receipts import RECEIPTS_DIR, _node_facts
+
+    floor = sorted(selection.NODE_FLOOR_TESTS)
+    files = {f"web/{path}": "// floor\n" for path in floor}
+    repo = _make_repo(tmp_path, {**files, "web/tests/a b.test.js": "// spaced\n", "web/tests/deep/x.test.js": "//\n",
+                                 "web/tests/helper.js": "export {};\n"})
+    sha = pr._run_git(repo, ["rev-parse", "HEAD"]).stdout.strip()
+    every = sorted([*floor, "tests/a b.test.js"])
+    assert qualification._web_tests(repo, sha) == every and qualification._web_tests(repo, "0" * 40) is None
+    exact = {"head": sha, "tree": pr._run_git(repo, ["rev-parse", "HEAD^{tree}"]).stdout.strip()}
+    exact["index_tree"] = exact["tree"]
+    receipts = tmp_path / "data" / "state" / RECEIPTS_DIR
+    receipts.mkdir(parents=True)
+
+    def record(name, document, ran):
+        lanes = {**document["lanes"], "node": "passed", **({"node_tests": _node_facts(ran)} if ran else {})}
+        (receipts / f"{name}.json").write_text(json.dumps({**document, "lanes": lanes}), encoding="utf-8")
+
+    scope = {**SCOPE, "base": "serving", "policy": selection.policy_digest()}
+    for changed, owed in ((["ouroboros/leaf.py"], floor), (["web/app.js"], every)):  # the lane's input: every one
+        for path in receipts.iterdir():
+            path.unlink()
+        document = _coherent(2, tier="selected", scope={**scope, "changed": changed}, **exact)
+        record("a-floor", document, floor)
+        record("b-every", document, every)
+        local = {"onto": "serving", "paths": changed, "widening": {}}
+        found = qualification.receipt_for_commit(tmp_path / "data", repo, sha, local=local)
+        assert found["key"] == ("a-floor" if owed == floor else "b-every") and found["tier"] == "selected"
+        assert qualification.receipt_for_commit(tmp_path / "data", repo, sha) == {}  # never a full one
+    record("c-full", _coherent(**exact), None)  # a full record from before #5253 names no web tests
+    malformed = {"0-list": "[]", "0-text": "not json", "0-scope": json.dumps(  # other commits' records, sorted first
+        {"identity": {"schema": 2, "head": "f" * 40, "tree": "t", "index_tree": "t", "scope": {"changed": 7}}})}
+    for name, text in malformed.items():
+        (receipts / f"{name}.json").write_text(text, encoding="utf-8")
+    assert qualification.receipt_for_commit(tmp_path / "data", repo, sha)["key"] == "c-full"
+    monkeypatch.setattr(qualification, "_web_tests", lambda repo, commit: None)  # Git could not list the tree
+    assert qualification.receipt_for_commit(tmp_path / "data", repo, sha) == {}

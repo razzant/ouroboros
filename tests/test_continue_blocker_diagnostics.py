@@ -288,7 +288,7 @@ def test_beside_a_helper_held_since_an_app_stop_every_other_census_fact_stands(t
     held helper's start of unknown outcome, its unreadable record and the root's unanswered model send stay
     named for every purpose."""
     from supervisor.continuation_admission import CONTINUE_PURPOSE, conflicting_writers
-    from supervisor.restart_retention import hold_stopped_queue
+    from supervisor.restart_returns import hold_stopped_queue
     from tests.test_continue_independent_review import _open_attempt, _readonly_seat_request
     from tests.test_tree_census_damage import _damage
 

@@ -39,13 +39,13 @@ ALLOWED: Dict[Site, str] = {
     ("supervisor/queue_transitions.py in _resume_budget_paused_task", "store.read"):
         "manual Resume rereads the addressed task, stop, lineage and durable pause under Q before granting",
     ("supervisor/queue_transitions.py in _resume_budget_paused_task", "store.write"):
-        "manual Resume records the exact grant before the installed queue snapshot; the same hold projects it",
+        "manual Resume's pause CAS records the exact grant before the installed snapshot; its card projects after Q",
     ("supervisor/queue_transitions.py in _resume_budget_paused_task", "open"):
-        "manual Resume reads its source, fresh budget and controls, writes the queue documents and journals the grant",
+        "manual Resume reads its source, fresh budget and controls and writes the queue documents",
     ("supervisor/queue_transitions.py in _resume_budget_paused_task", "os.mkdir"):
-        "manual Resume's synchronous publication and journal open their state and log directories",
+        "manual Resume's synchronous publication prepares its state directory",
     ("supervisor/queue_transitions.py in _resume_budget_paused_task", "os.remove"):
-        "manual Resume removes the prior alive stamp and releases its file-append lock",
+        "manual Resume removes the prior alive stamp before replacing the snapshot",
     ("supervisor/queue_transitions.py in _resume_budget_paused_task", "os.rename"):
         "manual Resume publishes queue companion documents and the next alive stamp",
     ("supervisor/queue_transitions.py in _resume_budget_paused_task", "os.rename:queue_snapshot.json"):
@@ -61,48 +61,35 @@ ALLOWED: Dict[Site, str] = {
     ("supervisor/continuation_admission.py in _replay", "store.read"):
         "the recorded admission of the same nonce is read and decided under Q (the successor's row and its record are "
         "one state for the replay); its barrier runs outside Q; a residual named in the journal",
+    ("supervisor/queue.py in enqueue_with_admission_receipt", "store.write"):
+        "a host admission's scheduled receipt (task_admission._host_receipt), one short store transaction under the hold "
+        "that finds its row still queued; a durable admission's queue barrier, and a restart list's wait for it, run "
+        "between its two holds, outside Q (#2799). Project receipts carry the closure seen by the existing "
+        "admission guard; their reopen writes off Q",
+    ("supervisor/queue.py in enqueue_with_admission_receipt", "store.read"):
+        "that receipt's readback when its write did not land or must not (unsaved, missed by a restart's list): one "
+        "short read of that one card under the hold that decides its row, never a scan of other rows (#2799)",
     ("supervisor/task_admission.py in reserve_task_admission", "store.read"):
         "the reservation reads the task's stored record under its own hold (task_admission.py: not this item's file; "
         "the hunk that moves the read before the hold is in the journal)",
-    # Known debt: placement holds Q across the whole conversion (``project_placement.move_task_to_project``: the
-    # binding and the queue row's lease are one decision); moving its durable work out of Q is invariant 24's own debt.
-    ("ouroboros/project_placement.py in move_task_to_project", "store.read"):
-        "the work's own binding read (store_bindings.task_row) that decides whether this move adopts its room",
-    ("ouroboros/project_placement.py in move_task_to_project", "store.write"):
-        "the bind itself: one short row transaction under the registry writer lock (the whole-file rewrite is gone)",
-    ("ouroboros/project_placement.py in move_task_to_project", "open"):
-        "the room's registration and activity stamp: the settings read for its cognition and the registry's lock "
-        "and atomic write (create_project, touch_project)",
-    ("ouroboros/project_placement.py in move_task_to_project", "os.mkdir"):
-        "the registry's state folder and writer gate, on a root's first Project",
-    ("ouroboros/project_placement.py in move_task_to_project", "os.remove"):
-        "the registry's atomic write cleaning its temporary file",
-    ("ouroboros/project_placement.py in move_task_to_project", "os.rename"):
-        "the registry's atomic write publishing the new registry",
-    # Known debt: Phase B of a drive's settlement (task_custody.settle_child_drive) runs under Q, the ownership
-    # interlock that keeps any occupant from being admitted before the move; one hold reached 95 s (sprint S8), and
-    # its steps' seconds now ride the settlement pass's report (``under_q_sec``) until the work leaves Q.
+    # Drive settlement keeps its final ownership decision and rename under Q. Preparing trash, reading the
+    # file-backed SQLite census and draining the pool happen before Q; timings distinguish preparation from the hold.
     ("supervisor/queue_transitions.py in task_settlement_interlock", "open"):
-        "Phase B's census and hold rechecks and its custody and mail lock files",
+        "Phase B's census witness and hold rechecks and its custody and mail lock files",
     ("supervisor/queue_transitions.py in task_settlement_interlock", "os.mkdir"):
-        "Phase B's lock and trash folders",
+        "Phase B's custody and mail lock folders; trash is already prepared outside Q",
     ("supervisor/queue_transitions.py in task_settlement_interlock", "os.remove"):
         "Phase B releasing its custody and mail lock files",
     ("supervisor/queue_transitions.py in task_settlement_interlock", "os.rename"):
         "Phase B's move itself: the drive into the trash the maintenance child removes",
     ("supervisor/queue_transitions.py in task_settlement_interlock", "store.read"):
         "Phase B's occupant recheck of the stored record",
-    # The scheduler pass (#3787): ``check_scheduled_tasks`` decides claims, reconciles settled outcomes and
-    # collects aged withdrawals under Q then the table sidecar, and the occurrence admission writes its durable
-    # receipt under the same hold. ``_drive_schedule_tick`` runs that real pass on a small synthetic table; these
-    # are the I/O sites it leaves under Q. Each is fenced by the mixed decision (lock order Q->sidecar is the
-    # admission interlock; the write commits what Q just decided), so none can leave Q without breaking the
-    # one-writer atomicity or letting a worker see half an admission. Outcome scan and receipt preparation
-    # run outside the hold. The final queue publication is still a barrier under Q, distinct from table I/O.
+    # Scheduler effects (#3787), driven by _drive_schedule_tick; a quiet pass has its own zero-I/O test below.
+    # The Q->sidecar order keeps live occurrence decisions and their commit together. This is not an allowance
+    # for preparing every row under Q. The final publication barrier is distinct from table I/O.
     ("supervisor/queue_schedules.py in schedule_transaction", "open"):
         "the scheduler sweep's table-sidecar lock file, its decision re-read of scheduled_tasks.json, the "
-        "intent-first audit append and the receipt reads its claim/reconcile/retention decide on, all under the "
-        "Q->sidecar interlock that keeps admission and the table write one state",
+        "intent-first audit, live control reads and addressed receipt rechecks, not off-Q body preparation",
     ("supervisor/queue_schedules.py in schedule_transaction", "os.mkdir"):
         "the same sweep creating the table sidecar's lock directory on a fresh root before it takes the lock",
     ("supervisor/queue_schedules.py in schedule_transaction", "os.remove"):
@@ -125,6 +112,7 @@ _STORE_SEAMS = (("ouroboros.task_results", "read_document", "store.read"),
                 ("ouroboros.task_results", "list_documents", "store.read"),
                 ("ouroboros.task_store", "documents_by_ids", "store.read"),
                 ("ouroboros.task_results", "patch_document", "store.write"),
+                ("ouroboros.task_store", "patch_document", "store.write"),  # direct writers, e.g. the pause CAS
                 ("ouroboros.store_bindings", "_current", "store.read:bindings_projection"),
                 ("ouroboros.store_bindings", "task_row", "store.read"),
                 ("ouroboros.store_bindings", "bind", "store.write"))
@@ -296,6 +284,25 @@ def _drive_restart_pending_admission(tmp_path, monkeypatch) -> None:
     assert (data / "state" / "queue_snapshot.json").exists(), "durable before the reply"
 
 
+def _drive_durable_host_admission(tmp_path, monkeypatch) -> None:
+    """A host admission saved before its answer (#2799: a turn saved for Restart, the first meeting): the row is
+    published between its two holds; under Q only its receipt's store write and, when that write does not land, that
+    receipt's one readback (here read absent: the row is withdrawn and refused, never admitted)."""
+    from supervisor import task_admission
+
+    data = tmp_path / "data"
+    _own_queue(data, monkeypatch)
+    admitted = queue.enqueue_with_admission_receipt({"id": "host-audit", "type": "task", "chat_id": 0, "text": "audit",
+                                                     "root_task_id": "host-audit", "metadata": {}}, durable=True)
+    assert not admitted.get("_admission_blocked") and not admitted.get("_admission_uncertain"), admitted
+    assert (data / "state" / "queue_snapshot.json").exists(), "saved before its receipt"
+    monkeypatch.setattr(task_admission, "write_task_result", lambda *a, **k: None)  # a receipt write that lands nothing
+    refused = queue.enqueue_with_admission_receipt({"id": "host-unwritten", "type": "task", "chat_id": 0, "text": "x",
+                                                    "root_task_id": "host-unwritten", "metadata": {}}, durable=True)
+    assert refused.get("_admission_blocked") == "scheduled_result_persist_failed", refused
+    assert refused.get("_admission_never_admitted") and not any(row["id"] == "host-unwritten" for row in queue.PENDING)
+
+
 def _drive_api_task(tmp_path, monkeypatch) -> None:
     from ouroboros.gateway.tasks import _enqueue_api_task_durably
 
@@ -312,7 +319,7 @@ def _drive_api_task(tmp_path, monkeypatch) -> None:
 
 
 def _drive_conversion(tmp_path, monkeypatch) -> None:
-    """The owner's move of a queued work into a Project: placement binds under Q (``move_task_to_project``)."""
+    """The owner's move of a queued work into a Project: placement binds off Q (``move_task_to_project``)."""
     from ouroboros.project_placement import move_task_to_project, placement_basis
     from supervisor import workers
 
@@ -327,6 +334,182 @@ def _drive_conversion(tmp_path, monkeypatch) -> None:
 
 def _drive_tick() -> None:
     assert queue_publication.publish_queue_changes() in (True, None)
+
+
+@pytest.mark.parametrize("door", ["button", "mind_event"])
+def test_placement_and_neighbour_reopen_do_not_convoy_the_queue(lane, tmp_path, monkeypatch, door):
+    """Pause a real placement inside the registry writer, then drive a closed neighbour's real API receipt."""
+    import asyncio
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+
+    from ouroboros import projects_registry as registry
+    from ouroboros.gateway.projects import api_project_from_task
+    from ouroboros.gateway.tasks import _enqueue_api_task_durably
+    from ouroboros.task_results import load_task_result, write_task_result
+    from supervisor import events, workers, workspace_preparation
+
+    data = tmp_path / "data"
+    _own_queue(data, monkeypatch)
+    alpha = registry.create_project(data, "alpha")
+    beta = registry.create_project(data, "beta")
+    registry.update_project(data, "alpha", closed={"at": "2026-01-01T00:00:00Z", "by": "owner", "note": "A"})
+    registry.update_project(data, "beta", closed={"at": "2026-01-01T00:00:00Z", "by": "owner", "note": "B"})
+    write_task_result(data, "mover", "scheduled", chat_id=1, title="Mover")
+    queue.PENDING.append({"id": "mover", "type": "task", "chat_id": 1, "text": "audit", "metadata": {}})
+    assert queue.reserve_task_admission("neighbour", "request", drive_root=data)["status"] == "reserved"
+    task = {"id": "neighbour", "type": "task", "chat_id": beta["chat_id"], "project_id": "beta", "text": "audit",
+            "_admission_token": "request", "_project_admission": registry.project_admission_view(data, "beta"),
+            "metadata": {}}
+    fields = {"chat_id": beta["chat_id"], "project_id": "beta", "metadata": {}, "result": "accepted",
+              "api_admission": {"token": "request", "status": "accepted"}}
+    entered, unblock, reopen, activity = (threading.Event() for _ in range(4))
+    real_save, real_update = registry._save, registry.update_project
+
+    def save(root, document, *, cell=None):
+        if cell is not None and cell[1] == "last_active_at" and document["projects"][cell[0]]["id"] == "alpha":
+            activity.set()
+            assert not queue._queue_lock._is_owned()
+            entered.set()
+            assert unblock.wait(8), "the test did not release the simulated writer"
+        return real_save(root, document, cell=cell)
+
+    def update(root, pid, **kwargs):
+        if pid == "beta" and "closed" in kwargs:
+            reopen.set()
+            assert not queue._queue_lock._is_owned()
+        return real_update(root, pid, **kwargs)
+
+    monkeypatch.setattr(registry, "_save", save)
+    monkeypatch.setattr(registry, "update_project", update)
+    monkeypatch.setattr("supervisor.message_bus.get_bridge", lambda: SimpleNamespace(broadcast=lambda _: None))
+    generation = workspace_preparation.PreparationGeneration()
+    monkeypatch.setattr(workspace_preparation, "current_generation", lambda: generation)
+    ctx = SimpleNamespace(DRIVE_ROOT=data, RUNNING=workers.RUNNING, PENDING=workers.PENDING, append_jsonl=lambda *_: None)
+
+    async def body():
+        return {"task_id": "mover", "project_id": "alpha", "name": "Mover"}
+
+    def move():
+        if door == "button":
+            request = SimpleNamespace(json=body, app=SimpleNamespace(state=SimpleNamespace(drive_root=data)))
+            return asyncio.run(api_project_from_task(request))
+        events.dispatch_event({"type": "ensure_project_scope", "task_id": "mover", "project_id": "alpha"}, ctx)
+        return None
+
+    with ThreadPoolExecutor(max_workers=2) as threads:
+        a = threads.submit(move)
+        try:
+            assert entered.wait(3), "placement must reach the real registry writer"
+            if door == "mind_event":
+                assert a.result(1) is None, "worker event drain returned while Project I/O is outstanding"
+            b = threads.submit(_enqueue_api_task_durably, task, drive_root=data, task_id="neighbour",
+                               admission_token="request", result_fields=fields)
+            assert reopen.wait(2), "neighbour committed its receipt and reached its reopen"
+            assert not b.done(), "the registry writer, not the queue, still holds the neighbour's reopen"
+            assert queue._queue_lock.acquire(blocking=False), "independent queue work must be able to take Q"
+            try:
+                assert any(row["id"] == "neighbour" for row in queue.PENDING)
+            finally:
+                queue._queue_lock.release()
+            assert load_task_result(data, "neighbour")["api_admission"] == fields["api_admission"]
+        finally:
+            unblock.set()
+        assert not b.result(5).get("_admission_uncertain")
+        output = a.result(5)
+        if door == "button":
+            assert output.status_code == 200, output.body
+        assert generation.wait_idle(5)
+    assert activity.is_set(), "the real binding's activity stamp was attempted under the writer lock"
+    assert registry.project_binding_for_task(data, "mover")["project_id"] == alpha["id"]
+    assert "closed" not in registry.get_project(data, "beta")
+
+
+@pytest.mark.parametrize("new_closure", [False, True])
+def test_api_admission_reopens_only_the_closure_seen_before_its_receipt(lane, tmp_path, monkeypatch, new_closure):
+    from ouroboros import projects_registry as registry, task_store
+    from ouroboros.gateway import tasks
+
+    data = tmp_path / "data"
+    _own_queue(data, monkeypatch)
+    room = registry.create_project(data, "room")
+    closed = {"at": "2026-01-01T00:00:00Z", "by": "owner", "note": "Finished"}
+    registry.update_project(data, "room", closed=closed)
+    assert queue.reserve_task_admission("admission", "token", drive_root=data)["status"] == "reserved"
+    task = {"id": "admission", "type": "task", "chat_id": room["chat_id"], "project_id": "room", "text": "new work",
+            "_admission_token": "token", "_project_admission": registry.project_admission_view(data, "room")}
+    fields = {"project_id": "room", "chat_id": room["chat_id"], "api_admission": {"token": "token", "status": "accepted"}}
+    real_write = task_store.prepared_write
+
+    def write(*args, **kwargs):
+        stored = real_write(*args, **kwargs)
+        if new_closure and stored.get("api_admission") == fields["api_admission"]:
+            # After the actual commit, before write_task_result can inspect a display snapshot.
+            registry.update_project(data, "room", closed=None)
+            registry.update_project(data, "room", closed=closed)  # identical fields, a new closure epoch
+        return stored
+
+    monkeypatch.setattr(task_store, "prepared_write", write)
+    assert not tasks._enqueue_api_task_durably(task, drive_root=data, task_id="admission",
+                                                admission_token="token", result_fields=fields).get("_admission_uncertain")
+    current = registry.get_project(data, "room", strict=True)
+    assert current.get("closed") == (closed if new_closure else None)
+    assert current.get("closures") == (2 if new_closure else 1)
+
+
+@pytest.mark.parametrize(("mirror_first", "new_closure"), [(True, True), (False, False), (False, True)],
+                         ids=["running-new-close", "marked-same-close", "marked-new-close"])
+def test_api_receipt_in_the_dispatch_mark_window_reopens_only_its_captured_closure(
+        tmp_path, monkeypatch, mirror_first, new_closure):
+    from ouroboros import projects_registry as registry, task_results
+    from ouroboros.gateway.tasks import _enqueue_api_task_durably
+    from supervisor import task_admission, worker_assignment
+    from tests.test_project_closure import CLOSED
+
+    data = tmp_path / "data"
+    _own_queue(data, monkeypatch)
+    room = registry.create_project(data, "room")
+    registry.update_project(data, "room", closed=CLOSED)
+    assert queue.reserve_task_admission("early", "token", drive_root=data)["status"] == "reserved"
+    task = {"id": "early", "type": "task", "chat_id": room["chat_id"], "project_id": room["id"], "text": "work",
+            "drive_root": str(data), "_admission_token": "token", "_project_admission": registry.project_admission_view(data, "room")}
+    fields = {"project_id": "room", "chat_id": room["chat_id"], "api_admission": {"token": "token", "status": "accepted"}}
+    publish = queue.publish_queue_snapshot
+
+    def barrier(reason=""):
+        saved = publish(reason=reason)
+        if reason == "api_task_create" and saved is True:
+            [queued] = queue.PENDING
+            if new_closure:
+                registry.update_project(data, "room", closed=None)
+                registry.update_project(data, "room", closed=CLOSED)
+            assert task_admission.record_project_dispatch_possible(queued)
+            marked = task_results.load_task_result(data, "early")
+            assert marked["status"] == "requested" and marked["admitted_dispatch"] == "possible"
+            assert "api_admission" not in marked
+            if mirror_first:
+                worker_assignment._mirror_assigned_running_status(queued)
+                assert task_results.load_task_result(data, "early")["status"] == "running"
+            assert registry.get_project(data, "room")["closed"] == CLOSED
+        return saved
+
+    monkeypatch.setattr(queue, "publish_queue_snapshot", barrier)
+    admitted = _enqueue_api_task_durably(task, drive_root=data, task_id="early", admission_token="token", result_fields=fields)
+    assert not admitted.get("_admission_uncertain"), admitted
+    stored = task_results.load_task_result(data, "early")
+    assert stored["api_admission"] == fields["api_admission"]
+    assert stored["status"] == ("running" if mirror_first else "requested")
+    current = registry.get_project(data, "room")
+    assert current.get("closed") == (CLOSED if new_closure else None)
+    assert current["closures"] == (2 if new_closure else 1)
+    if not mirror_first:
+        if not new_closure:  # a Close after successful admission still beats the delayed RUNNING mirror
+            registry.update_project(data, "room", closed=CLOSED)
+        worker_assignment._mirror_assigned_running_status(admitted)
+        assert task_results.load_task_result(data, "early")["status"] == "running"
+        current = registry.get_project(data, "room")
+        assert current["closed"] == CLOSED and current["closures"] == 2
 
 
 def _drive_schedule_tick(tmp_path, monkeypatch) -> None:
@@ -386,12 +569,84 @@ def _drive_settlement(tmp_path) -> None:
     """A settled task's drive moves under Q (``task_settlement_interlock``, Phase B of ``settle_child_drive``)."""
     from ouroboros import task_custody
     from supervisor.queue_transitions import task_settlement_interlock
-    from tests.test_child_drive_settlement import TASK, _cancelled_with_capture, not_live
+    from tests._child_drive_fixtures import TASK, _cancelled_with_capture, not_live
 
     tmp_path.mkdir(parents=True)
     data, drive, _record = _cancelled_with_capture(tmp_path)
+    from ouroboros import task_source_store as tss
+
+    tss.put_source(drive, TASK, "workspace_residual/q.json", b'{"q":1}', category="workspace_residual", source_id="q1")
     assert task_custody.settle_child_drive(data, TASK, drive, live=not_live,
                                            guard=task_settlement_interlock)["status"] == "removed"
+    assert tss.get_source_bytes(data, TASK, "workspace_residual/q.json") == b'{"q":1}'
+
+
+def test_drive_settlement_opens_zero_wait_write_barrier_before_move(tmp_path, monkeypatch):
+    """Audit the direct barrier site as well as the ordinary inventory's read wrappers."""
+    import contextlib
+
+    from ouroboros import store, task_custody
+
+    settlement = tmp_path / "settlement"
+    data = (settlement / "data").resolve()
+    layout = data / "state" / "headless_tasks"
+    actual_open, actual_move = task_custody.open_store, os.replace
+    steps = []
+
+    @contextlib.contextmanager
+    def open_store(root, **options):
+        assert queue._queue_lock._is_owned() and root == data
+        assert options == {"write": True, "wait_sec": 0, "barrier": True}
+        assert store.bounded_wait(store.STORE_WAIT_SEC) == 0
+        with actual_open(root, **options) as txn:
+            steps.append("barrier")
+            yield txn
+        steps.append("released")
+
+    def move(source, destination):
+        if pathlib.Path(source).parent == layout:
+            assert queue._queue_lock._is_owned() and steps == ["barrier"]
+            steps.append("move")
+        return actual_move(source, destination)
+
+    monkeypatch.setattr(task_custody, "open_store", open_store)
+    monkeypatch.setattr(os, "replace", move)
+    _drive_settlement(settlement)
+    assert steps == ["barrier", "move", "released"]
+
+
+def test_quiet_schedule_pass_touches_no_files_or_store_under_q(tmp_path, monkeypatch, audited, store_seams):
+    from supervisor import queue_schedules as schedules, schedule_time
+    from tests.test_schedule_responsiveness import automatic_pass
+
+    root = tmp_path / "quiet"
+    _own_queue(root, monkeypatch)
+    schedules._write_scheduled_tasks({"tasks": [
+        {"id": str(i), "source": "owner", "timezone": "UTC", "enabled": True,
+         "trigger": {"type": "once", "run_at": "2099-01-01T00:00:00Z"}} for i in range(40)]}, root)
+    table = root / "state" / "scheduled_tasks.json"
+    before = table.read_bytes()
+    assert schedule_time.pass_due(root, 0)
+    audited.clear()
+    real_stat, table_stats = os.stat, []
+
+    def stat(path, *args, **kwargs):
+        if isinstance(path, (str, pathlib.Path)) and pathlib.Path(path) == table:
+            table_stats.append(queue._queue_lock._is_owned())  # Python's audit hook does not report stat
+        return real_stat(path, *args, **kwargs)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(os, "stat", stat)
+        automatic_pass()
+    assert table_stats and not any(table_stats)
+    assert not audited, _STATE["samples"]
+    assert table.read_bytes() == before and not queue.PENDING and not schedule_time.pass_due(root, 0)
+
+    # Negative control: running the identical consumer inside the old outer Q really
+    # exposes its file work to the hook. This is not an assertion about a function name.
+    with queue._queue_lock:
+        automatic_pass()
+    assert any(event == "open" for _site, event in audited), _STATE["samples"]
 
 
 # ---- the laws --------------------------------------------------------------------------------------------------------
@@ -420,6 +675,8 @@ def test_no_io_under_q_beyond_the_named_inventory(lane, tmp_path, monkeypatch, a
     _drive_settlement(tmp_path / "settlement")
     with monkeypatch.context() as scoped:
         _drive_restart_pending_admission(tmp_path / "restart", scoped)
+    with monkeypatch.context() as scoped:
+        _drive_durable_host_admission(tmp_path / "host", scoped)
     with monkeypatch.context() as scoped:
         _drive_exact_pause_and_wake(tmp_path / "sleep", scoped)
     with monkeypatch.context() as scoped:
@@ -555,7 +812,10 @@ def _drive_park_and_manual_publication(root, monkeypatch):
         queue_publication.publish_queue_changes()
         assert queue_publication.drain_writer() and budget_pause.budget_pause_row(root, tid)["state"] == "paused"
         with owner_door("api_task_resume"):
-            assert q.resume_budget_paused_task(tid)["ok"]
+            answer = q.resume_budget_paused_task(tid)
+        assert answer["ok"], answer
+        grant = budget_pause.budget_pause_row(root, tid)
+        assert grant["state"] == budget_pause.STATE_RESUME_GRANTED and grant["grant"]["grant_id"] == answer["grant_id"]
         assert not workers.WORKERS
     finally:
         queue_publication.stop_queue_writer()

@@ -165,6 +165,89 @@ def test_no_tiny_raw_font_sizes_in_any_sheet() -> None:
     )
 
 
+# The small size, as a size declaration (the token or the raw 12px still written in places) or inside a `font`
+# shorthand; a block states its leading by a `line-height` or the shorthand's `/`, or is one line by `nowrap`.
+SMALL_SIZE = re.compile(r"(?:^|;)\s*font-size\s*:\s*(?:var\(--type-meta(?:\s*,[^()]*)?\)|12px)\s*(?:!important\s*)?(?=;|$)")
+FONT_SHORTHAND = re.compile(r"(?:^|;)\s*font\s*:([^;]*)")
+SMALL_IN_SHORTHAND = re.compile(r"var\(--type-meta(?:\s*,[^()]*)?\)|(?<![\d.])12px")
+LEADING = re.compile(r"(?:^|;)\s*line-height\s*:")
+ONE_LINE = re.compile(r"(?:^|;)\s*white-space\s*:\s*nowrap\b")
+
+
+def _small_text_without_leading(sheets: dict[str, str]) -> list[str]:
+    """Every rule block that sets the small size and neither states its leading nor keeps its text on one line. The
+    block is what an author reads: a rule whose leading also reaches it from a role on the same element (a `.ui-field`,
+    a `.ui-status`) or from its parent still says it, so the reader of the block sees the leading the size takes.
+    The size is the token, with or without a fallback, or raw 12px. What it does not see: a later `font` shorthand in
+    the same block that resets the leading the block stated before it (the order of declarations is not read)."""
+    found = []
+    for name, source in sheets.items():
+        for match in RULE.finditer(source):
+            selector, body = match.groups()
+            shorthands = [value for value in FONT_SHORTHAND.findall(body) if SMALL_IN_SHORTHAND.search(value)]
+            if not (SMALL_SIZE.search(body) or shorthands):
+                continue
+            if LEADING.search(body) or any("/" in value for value in shorthands) or ONE_LINE.search(body):
+                continue
+            line = source.count("\n", 0, match.start() + len(selector) - len(selector.lstrip())) + 1
+            found.append(f"{name}:{line}: {' '.join(selector.split())}")
+    return found
+
+
+def test_a_rule_that_sets_the_small_size_states_its_leading() -> None:
+    """Small text meant for several lines takes the scale's leading (`--line-meta`, docs/DESIGN.md "Type scale") where
+    its rule sets the size: a block that sets the small size states a line height, or keeps its text on one line. A
+    one-line control, and small text its context already leads looser, keeps its context's leading by stating
+    `inherit`, or states `normal` where a wrapping parent would hand it the scale. The product root carries no leading
+    of its own (test_the_product_root_states_no_leading)."""
+    assert _small_text_without_leading(_sheet_sources()) == []
+    # Both ways, on a sheet of its own: a new small caption without a leading is caught, in either spelling of the size
+    # and in a shorthand; a stated leading, a shorthand's leading and a one-line chip are not.
+    probe = {"web/probe.css": ".new-caption { color: var(--text-meta); font-size: var(--type-meta); }\n"
+                              ".new-note { font-size: 12px; }\n"
+                              ".new-label { font: 600 var(--type-meta) var(--font-sans); }\n"
+                              "@media (pointer: coarse) { .new-hint { font-size: var(--type-meta); } }\n"
+                              ".led { font-size: var(--type-meta); line-height: var(--line-meta); }\n"
+                              ".code-tag { font: var(--type-meta)/var(--line-meta) var(--font-mono); }\n"
+                              ".chip { font-size: var(--type-meta); white-space: nowrap; }\n"
+                              ".body { font-size: var(--type-body); }\n"
+                              ".fallback { font-size: var(--type-meta, 12px); }\n"}
+    assert _small_text_without_leading(probe) == [
+        "web/probe.css:1: .new-caption", "web/probe.css:2: .new-note", "web/probe.css:3: .new-label",
+        "web/probe.css:4: .new-hint", "web/probe.css:9: .fallback"]
+
+
+# A rule whose whole selector is the product's root (`:root`, `html`, `body`, the `.ouro-ui` class on the root), with or
+# without its own attributes or states, as opposed to an element under it.
+ROOT_COMPOUND = re.compile(r"^(?::root|html|body|\.ouro-ui)(?:[.:\[][^\s>+~]*)*$")
+
+
+def _root_leading(sheets: dict[str, str]) -> list[str]:
+    found = []
+    for name, source in sheets.items():
+        for match in RULE.finditer(source):
+            selector, body = match.groups()
+            roots = [each for each in (" ".join(part.split()) for part in _top_level(selector, ",")) if ROOT_COMPOUND.match(each)]
+            shorthands = [value for value in FONT_SHORTHAND.findall(body)]
+            if roots and (LEADING.search(body) or any("/" in value for value in shorthands)):
+                line = source.count("\n", 0, match.start() + len(selector) - len(selector.lstrip())) + 1
+                found.append(f"{name}:{line}: {', '.join(roots)}")
+    return found
+
+
+def test_the_product_root_states_no_leading() -> None:
+    """The product root carries no leading of its own: one there would lengthen every row and one-line control that
+    keeps its context's leading (the Files list's 207 rows by 1.9 px each, every badge, time and sender by 1.19 px)."""
+    assert _root_leading(_sheet_sources()) == []
+    probe = {"web/probe.css": ".ouro-ui, body { line-height: var(--line-meta); }\n"
+                              ":root[data-theme=\"dark\"] { line-height: 1.5; }\n"
+                              "html { font: 14px/1.5 var(--font-sans); }\n"
+                              "body .row { line-height: 1.5; }\n"
+                              "html { font-size: 16px; }\n"}
+    assert _root_leading(probe) == [
+        "web/probe.css:1: .ouro-ui, body", 'web/probe.css:2: :root[data-theme="dark"]', "web/probe.css:3: html"]
+
+
 def test_no_uppercase_label_pattern_in_any_sheet() -> None:
     violations: list[str] = []
     for label, source in _sheet_sources().items():

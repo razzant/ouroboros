@@ -1,0 +1,383 @@
+"""Publish, forward, spend or withdraw a restart's queue selections.
+
+Naming work belongs to restart_retention; generation/exit and owner-door
+proofs belong to delegate_recovery. This writer takes one strict receipt look
+before replacing the pointer, even when the queue has already been decided.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import pathlib
+from contextlib import contextmanager
+from functools import partial
+from typing import Any
+
+from ouroboros import delegate_restart_records as records
+from ouroboros.utils import utc_now_iso
+
+log = logging.getLogger(__name__)
+
+
+def returned_ids(receipt: dict) -> set[str]:
+    return set().union(*(receipt.get(key) or () for key in ("task_ids", "return_ids", "queue_ids")))
+
+
+def return_read_gap(exc: Exception) -> bool:
+    """The selected return's policy: a store that did not answer is not evidence of absence."""
+    from ouroboros.store import StoreError
+    from supervisor.schedule_occurrence import unanswered_read
+
+    return isinstance(exc, StoreError) or unanswered_read(exc)
+
+
+def require_return_read_answer(exc: Exception) -> bool:
+    """Do not convert an unanswered read into a verdict for a selected return."""
+    if return_read_gap(exc):
+        raise exc
+    return False
+
+
+def _retry_return_read(waiting, task_id, operation, /, *args, **kwargs):
+    """Retry one selected boot return's unanswered observation, never a freeze or a queue effect."""
+    try:
+        return operation(*args, **kwargs)
+    except Exception as exc:
+        if not return_read_gap(exc) or (waiting is not None and not waiting(
+                "unreadable", f"saved work task:{task_id}: {exc}")):
+            raise
+    return operation(*args, **kwargs)
+
+
+def return_reader(waiting, task_id):
+    """A per-row reader for boot assessment off Q; the callback owns wait and stop policy."""
+    return partial(_retry_return_read, waiting, task_id)
+
+
+def read_selected_return_result(read, root, task_id):
+    from ouroboros.store import acquisition_budget
+    with acquisition_budget(0):  # Late admission under Q: one immediate retry, no wait callback.
+        return _retry_return_read(None, task_id, read, root, task_id, strict=True)
+
+
+def retain_selected_binding(read, /, *args) -> bool:
+    """Keep a named row for boot on a read gap; this is custody, never proof of a move."""
+    from ouroboros.store import acquisition_budget
+
+    with acquisition_budget(0):  # Teardown holds Q: boot owns the retry, not the stop door.
+        try:
+            return bool(read(*args))
+        except Exception as exc:
+            if not return_read_gap(exc):
+                raise
+            return True
+
+
+def queued_stopped_seed(task: dict, meta: dict, seed: dict) -> dict:
+    """D5 after confirmed slot death and a zero-call proof; older boot reads the pending attempt."""
+    from ouroboros.model_wait import stamp_execution_handoff
+    from ouroboros.work_stop import continuation_refusal
+    from supervisor.task_admission import SEED_RETURN
+
+    row = {**task, "_attempt": seed["from_attempt"] + 1, SEED_RETURN: {**seed, "cause": "restart"}}
+    if task.get("admitted_dispatch") == "possible" and not continuation_refusal(task).get("dispatch_unknown"):
+        # This new attempt has not been put. The earlier actual dispatch remains in its stored result.
+        row["admitted_dispatch"] = "none"
+    stamp_execution_handoff(row, meta)
+    return row
+
+
+def hold_stopped_queue(task: dict, drive_root: Any, cause: str, *,
+                       proof: dict | None = None, persist_result: bool = True) -> dict:
+    """Boot after a holding stop: accepted, never-started work waits for Resume at any age.
+
+    ``proof``: a lane turn's pre-body return (``task_admission.prestart_returned_unsent``); this hold
+    replaces the result's record of it, so the hold carries it by value. An unreadable
+    proof keeps only the queue hold: its result must survive until recheck/Resume."""
+    from supervisor.events_budget import HOLD_SAVED_WORK, hold_budget_row
+    from supervisor.task_admission import PRESTART_PROOF
+
+    hold_budget_row(task, reason=HOLD_SAVED_WORK,
+                    result_root=pathlib.Path(task.get("budget_drive_root") or drive_root) if persist_result else None,
+                    existing_result_only=True,
+                    detail=f"accepted before the application stopped ({cause}); starts after an explicit Resume",
+                    extra={"root_task_id": str(task.get("root_task_id") or task.get("id") or ""), "door": cause,
+                           **({PRESTART_PROOF: dict(proof)} if proof else {})})
+    return task
+
+
+def hold_revoked_return(task: dict, root: Any) -> bool:
+    """Under Q: turn a boot return back into a held row, with no new file reads or writes."""
+    from supervisor.events_budget import budget_hold_fact
+    from ouroboros.working_checkpoint import SOURCE_OWNER_WAIT
+
+    if budget_hold_fact(task) or task.get("_budget_pause") or task.get("_terminalization_retry"):
+        return False
+    if wait := task.get("_owner_wait_resume"):
+        # Keep the checkpoint, not the revoked choice to run it. Resume revalidates this exact source.
+        attempt = task.get("_attempt") or 1
+        if isinstance(wait, dict) and wait.get("wait_id") and wait.get("source_ref") and type(attempt) is int:
+            task["_working_recovery"] = {**{key: wait[key] for key in (
+                "source_ref", "wait_id", "started_at", "model_wait_quota_clock", "budget_paused_sec") if key in wait},
+                "source_kind": SOURCE_OWNER_WAIT, "source_task_id": task["id"], "from_attempt": attempt,
+                "cause": "app_stop", "boundary": f"{wait.get('reason')}_wait"}
+            task["_attempt"] = attempt + 1
+            task.pop("_owner_wait_resume")
+    hold_stopped_queue(task, root, "app_stop", persist_result=False)
+    return True
+
+
+def revoke_receiver(root: Any) -> None:
+    """Restore settled without proving no effect. Check the same selection when later rows enter Q."""
+    from supervisor import queue
+    from supervisor.queue_publication import mark_dirty_locked
+    from supervisor.queue_snapshot import saved_return_basis
+
+    with queue._queue_lock:
+        os.environ[records.RECEIVER_ENV] = "-"
+        names = returned_ids(saved_return_basis(root))
+        for task in queue.PENDING:
+            if task.get("id") in names and hold_revoked_return(task, root):
+                mark_dirty_locked("queue_return_revoked")
+
+
+def _legacy_restart_origins(root: Any) -> set[str]:
+    from ouroboros.delegate_recovery import _read as read_delegation
+    from ouroboros.queue_observation import read_saved_queue
+    from supervisor.queue_snapshot import QUEUE_SNAPSHOT_SCHEMA_VERSION
+
+    saved = read_saved_queue(root, schema_version=QUEUE_SNAPSHOT_SCHEMA_VERSION, with_liveness=False)
+    if saved.status not in {"ok", "missing"}:
+        raise OSError(f"Cannot fence legacy restart grants: {saved.detail}")
+    origins = set()
+    for row in [*saved.document.get("pending", ()), *saved.document.get("running", ())]:
+        task = row.get("task") or {}
+        wait = task.get("_owner_wait_resume")
+        if isinstance(wait, dict) and isinstance(origin := wait.get("restart_transaction_id"), str) and origin:
+            origins.add(origin)
+        if task_id := task.get("id") or row.get("id"):
+            if origin := read_delegation(root, str(task_id), strict=True).get("restart_transaction_id"):
+                origins.add(str(origin))
+    return origins
+
+
+class RestoreRestartReceiptUnavailable(OSError):
+    """Restore never entered the checkout and did not leave a provisional receipt fence."""
+
+    before_tree_effects = True
+
+
+@contextmanager
+def interrupt_restart_return(root: Any, *, legacy_reader: bool = False):
+    """Arm the non-returning door before code can move, without holding the receipt lock over Git."""
+    from ouroboros.delegate_recovery import _owner_restriction, _prepared_owner_restart
+
+    key = pathlib.Path(root).absolute()
+    with records.transition:
+        look = records.RestartLook(root)
+        guard, previous, fenced = {}, {}, []
+        publishing = False
+        try:
+            try:
+                row = look.decision()
+                restricted = bool(_owner_restriction(look))
+            except ValueError:
+                row, restricted = {}, True
+            status = row.get("status")
+            if (restricted or status == "prepared" and row.get("supervisor_pid") == os.getpid()
+                    or status in (records.EXIT_ACK, records.RETURN_BOUND) and not row.get("returns_restored_at")):
+                previous = look.previous_pointer()
+                guard = _prepared_owner_restart(legacy=True)
+                if isinstance(previous, dict) and previous.get("transaction_id"):
+                    guard["restore_previous"] = previous["transaction_id"]
+                if not restricted:
+                    guard.update(door="restore", status="superseded_by_restore")
+            if legacy_reader:
+                records.fence_legacy_grants(look, _legacy_restart_origins(root), fenced)
+            if guard:
+                publishing = True
+                records.publish(root, guard, previous=previous)
+        except Exception as exc:
+            records.undo_legacy_grants(fenced)
+            # A failed pointer write can have landed. If publication's undo did not leave the
+            # prior pointer, or readback is unavailable, do not promise readmission or a safe retry.
+            if publishing and records.RestartLook(root).previous_pointer() != previous:
+                raise OSError("Restore's previous restart receipt could not be verified") from exc
+            raise RestoreRestartReceiptUnavailable(str(exc)) from exc
+        records.active_restores.add(key)
+
+    unapplied = False
+
+    def settle(outcome):
+        nonlocal unapplied
+        if getattr(outcome, "before_tree_effects", False):
+            with records.transition:
+                records.undo_legacy_grants(fenced)
+                if guard:
+                    records.restore_pointer(root, guard, previous)
+            unapplied = True
+
+    try:
+        yield settle
+    except BaseException as exc:
+        settle(exc)
+        raise
+    finally:
+        try:
+            # Undo only on the switch owner's positive proof; otherwise order revocation against Q.
+            if not unapplied:
+                revoke_receiver(root)
+        finally:
+            with records.transition:
+                records.active_restores.remove(key)
+
+
+def unrestored_returns(root: Any, *, look: records.RestartLook | None = None) -> dict:
+    """Keep the unspent queue and old restriction. Displacing the pointer also keeps the live naming basis."""
+    from ouroboros import delegate_recovery as restart
+    from supervisor.queue_snapshot import saved_queue_decision, saved_queue_undecided, saved_return_unconfirmed
+
+    with records.transition:
+        look = look if look is not None else records.RestartLook(root)
+        try:
+            door = restart._owner_restriction(look)  # strict even if the queue already applied its names
+            undecided = saved_queue_undecided() or saved_queue_decision() is not False or saved_return_unconfirmed(root)
+            source = restart._queue_source(look, as_link=True) if undecided else {}
+            incoming = restart.received_restart_door(look)
+            # After the queue spends its receipt, the same process can still owe these handoffs.
+            # carried_from alone is no longer a queue offer then, and a prepared door grants no names.
+            basis = records.identity(incoming) if incoming and (not incoming.get("returns_restored_at")
+                    or records.named_tasks(incoming) or incoming.get("pending_handoffs")
+                    or "queue_return_seen" in incoming) else {}
+        except ValueError:  # publish only a conservative hold; leave the broken pointer for its owning door
+            source, basis, door = {}, {}, restart._prepared_owner_restart(legacy=True)
+            records.write(root, door)
+        return {**({"carried_from": source} if source else {}),
+                **({"carried_owner_restart": door["transaction_id"]} if door else {}),
+                **({"received_from": basis} if basis else {})}
+
+
+def prepare_forwarding_owner_restart(root: Any) -> dict:
+    from ouroboros import delegate_recovery as restart
+
+    with records.transition:
+        look = records.RestartLook(root)
+        return restart.prepare_owner_restart(root, carried=unrestored_returns(root, look=look), look=look)
+
+
+def _bind_quiz_returns(look, row, own, visible):
+    """Project restrictions into fields older boots already use, without rewriting the prior ACK."""
+    from supervisor.update_quiz_turn import QUIZ_READER
+
+    seen = (set(row.get("queue_return_seen", ())) - set(row.pop(records.QUIZ_UNSEEN_EXCLUDED, ()))) | visible
+    if row.get(QUIZ_READER) is False:
+        for key in ("task_ids", "return_ids", "queue_ids"):
+            if key in row:
+                row[key] = [name for name in row[key] if name not in own]
+        if "pending_handoffs" in row:
+            row["pending_handoffs"] = [locator for locator, _, name in records._pending_names(row) if name not in own]
+        if row.get("carried_from"):
+            # Inspect the same coalesced selection a successor would inherit. The source may
+            # have been spent by this preparer after the cut. Do not lend its ACK here.
+            coalesced = "queue_return_seen" in row
+            if coalesced:
+                row["queue_return_seen"] = sorted(seen)
+            older = look.forwarded(row, has_ack=coalesced, as_link=False)
+            if excluded := records.quiz_return_names(older) - seen:
+                row[records.QUIZ_UNSEEN_EXCLUDED] = sorted(excluded)
+                seen |= excluded
+    if "queue_return_seen" in row or seen:
+        row["queue_return_seen"] = sorted(seen)
+    row[records.QUIZ_RETURN_NAMES] = sorted(own & records.return_task_names(row))
+
+
+def record_named_returns(root: Any, transaction_id: str, *, extension_only: bool, cut=None,
+                         other_visible=(), revoked_at_selection=None, quiz_reader: bool | None = None, quiz_ids=(),
+                         **names: set[str]) -> bool:
+    from ouroboros import delegate_recovery as restart
+    from supervisor.queue_snapshot import saved_return_basis
+
+    with records.transition:
+        if revoked_at_selection is False and records.receiver_revoked():
+            raise OSError("Restore revoked the receiver while Restart was choosing returns")
+        look = records.RestartLook(root)
+        try:
+            active = look.decision()
+        except ValueError:
+            active = {}  # a subsequent forward restates the restriction, not the unreadable contents
+        same = active.get("transaction_id") == transaction_id
+        if extension_only and not same:
+            return False  # a later door now owns the pointer
+        row = look.read(transaction_id)
+        if row and row.get("status") != "prepared":
+            raise ValueError("An acknowledged restart receipt cannot take new names")
+        row = dict(row) if row else {
+            "schema": 1, "transaction_id": transaction_id, "status": "prepared", "supervisor_pid": os.getpid(),
+            "generation": restart._PROCESS_GENERATION, "prepared_at": utc_now_iso(), "expected_exit_code": 42}
+        if not same:
+            row.update(unrestored_returns(root, look=look))
+        from supervisor.update_quiz_turn import QUIZ_READER
+
+        own = records.quiz_return_names(row) | set(quiz_ids)
+        if quiz_reader is not None:
+            row[QUIZ_READER] = quiz_reader
+        if active and getattr(cut, "incomplete", False) and not records.receiver_revoked():
+            # The queue can land (and its receipt be spent) between the actual list cut and this write.
+            # Recover only the exact decision this process already applied, never an unrelated historical ACK.
+            if basis := saved_return_basis(root):
+                source = look.read(basis["transaction_id"])
+                if records.matches(basis, source) and restart._received_here(source):
+                    row["carried_from"] = records.identity(source)
+            if row.get("carried_from"):
+                row.setdefault("queue_return_seen", [])
+        visible = (cut.visible | set(other_visible)) - {""} if "queue_return_seen" in row and hasattr(cut, "visible") else set()
+        row.update({key: sorted(set(row.get(key) or []) | values) for key, values in names.items()})
+        _bind_quiz_returns(look, row, own, visible)
+        if same:
+            records.write(root, row)
+        else:
+            records.publish(root, row, previous=look.previous_pointer())
+        return True
+
+
+def spend_queue_return(root, transaction, waiting) -> bool:
+    """The applied queue's restart receipt, spent once its rows are durable. A failed write waits under its own code,
+    never the queue's: the queue was read, and what its look found (a kept damaged copy) stays the boot's (#5136)."""
+    while True:
+        try:
+            consume_return_transaction(root, transaction)
+            return True
+        except OSError as exc:
+            log.warning("Restart receipt %s still unspent: %s", transaction.get("transaction_id"), exc)
+            if waiting is None or not waiting("restart_record", f"restart receipt: {type(exc).__name__}: {exc}"):
+                return False
+        except ValueError as exc:
+            log.warning("Restart receipt cannot be marked restored; the applied queue is kept: %s", exc)
+            return True
+
+
+def consume_return_transaction(root: Any, row: dict) -> None:
+    """Spend only the exact source whose queue handover landed, never the then-active successor."""
+    from ouroboros import delegate_recovery as restart
+
+    if row:
+        with records.transition:
+            if records.receiver_revoked():
+                return
+            if records.restore_in_progress(root):
+                raise OSError("Restore has not settled this process's restart receipt")
+            current = records.read(root, row["transaction_id"], strict=True)
+            if not records.matches(row, current) or current.get("status") not in {restart._RETURN_BOUND, restart._EXIT_ACK}:
+                raise ValueError("The restart receipt this handover used is no longer at its recorded identity")
+            if not current.get("returns_restored_at"):
+                current.update(status=restart._EXIT_ACK, returns_restored_at=utc_now_iso(),
+                               return_generation=restart._PROCESS_GENERATION, return_pid=os.getpid())
+                current.pop("task_ids", None)  # the old reader treats that field as launch permission even after spend
+                current["applied_task_ids"] = records.named_tasks(row)
+                current.update({key: row.get(key, []) for key in ("return_ids", "queue_ids", "pending_handoffs")
+                                if key in current or key in row})
+                if records.QUIZ_RETURN_NAMES in row:
+                    # The applied selection can include names carried through its own predecessor.
+                    current[records.QUIZ_RETURN_NAMES] = row[records.QUIZ_RETURN_NAMES]
+                records.write(root, current)

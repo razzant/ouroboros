@@ -465,14 +465,79 @@ def backlog(tmp_path):
         walked=lambda: row().get(taken.WALK), waiting=lambda: row()[rt.JOB_FIELD]["waiting"])
 
 
-def test_the_first_pass_walks_what_settled_before_it_and_the_walk_is_written_once(backlog, monkeypatch):
+@pytest.mark.parametrize("missing", [False, True], ids=["bounded", "missing-row"])
+def test_the_first_pass_walks_what_settled_before_it_and_the_walk_is_written_once(backlog, monkeypatch, missing):
+    from contextlib import closing
+
+    from ouroboros import store
+    from tests._store_journal_shared import exclusive_hold, use_journal
+
+    use_journal(monkeypatch, "PERSIST")
     backlog.settle("old-1")
     backlog.settle("old-2")
     backlog.settle("live-1", status="running")  # a captured run of work still running: never walked
-    listed, full = [], delegate_custody_current.runs
-    monkeypatch.setattr(delegate_custody_current, "runs",
-                        lambda root, where="", params=(): listed.append(where) or full(root, where, params))
+    fillers = {f"helper-{i:03}" for i in range(128)}
+    with store.open_store(backlog.root, write=True) as txn:
+        for rid in sorted(fillers):
+            txn.put_custody(rid, vars(RunCustody(run_id=rid, task_id=rid, settled=True)), state="closed")
+        old_2 = txn.custody_row("run-old-2")
+        old_state = txn.conn.execute("SELECT state FROM custody_runs WHERE run_id='run-old-2'").fetchone()[0]
+
+    batches, progress, id_captures, journals, deleted = [], [], [], [], []
+    initial_ids = fillers | {"run-old-1", "run-old-2", "run-live-1"}
+    raw, decode = store.Txn.custody_raw_rows, delegate_custody_current._decode
+    path = store.store_path(backlog.root)
+    assert not store.wal_file(path)
+
+    def decode_ids(text):
+        decoded = json.loads(text)
+        if isinstance(decoded, list) and all(isinstance(rid, str) for rid in decoded) and set(decoded) == initial_ids:
+            with closing(exclusive_hold(path, wait_sec=0)) as writer:
+                writer.rollback()  # the initial ID capture was released before Python decoded it
+            id_captures.append(len(batches))
+            return sorted(decoded, reverse=True)  # ordering cannot depend on the aggregate's traversal
+        return decoded
+
+    def capture(txn, where="", params=()):
+        rows = raw(txn, where, params)
+        if not where or where.startswith("run_id IN"):
+            batches.append(set(rows))
+        return rows
+
+    def after_capture(row):
+        if row["run_id"] in fillers and not progress:
+            progress.append(len(batches))
+            # Use the store's PERSIST writer here: on Windows a DELETE-mode commit cannot unlink the
+            # journal while the cached connection has it open (docs/USAGE_STORE.md §1).
+            with closing(store.connect(path, store.TIER_ENFORCED, wait_sec=0)) as writer:
+                journals.append(writer.execute("PRAGMA journal_mode").fetchone()[0])
+                writer.execute("BEGIN EXCLUSIVE")  # the walk holds no read of the file between its pages
+                if missing:
+                    deleted.append(writer.execute("DELETE FROM custody_runs WHERE run_id='run-old-2'").rowcount)
+                writer.commit()  # independent PERSIST progress before the last page is read
+            if not missing:
+                backlog.settle("z-late")  # the first ID census must exclude this new eligible owner
+        return decode(row)
+
+    monkeypatch.setattr(delegate_custody_current, "json_loads", decode_ids)
+    monkeypatch.setattr(store.Txn, "custody_raw_rows", capture)
+    monkeypatch.setattr(delegate_custody_current, "_decode", after_capture)
     report = backlog.first()  # the step's activation walks the moment custody holds a run
+    assert id_captures == [0]
+    assert progress == [1]
+    assert journals == ["persist"]
+    assert deleted == ([1] if missing else [])
+    if missing:
+        assert backlog.sent() == [] and backlog.waiting() == [] and taken.walk_open(backlog.row())
+        assert len(report["errors"]) == 1 and report["errors"][0].startswith("taken walk: StoreLost:")
+        assert backlog.walked() is None, "a partial census must not publish counts or close the walk"
+        with store.open_store(backlog.root, write=True) as txn:
+            txn.put_custody("run-old-2", old_2, state=old_state)
+        report = backlog.run()
+    else:
+        assert batches[0] == fillers and len(batches) > 1
+        assert max(map(len, batches)) <= 128
+        assert set.union(*batches) == initial_ids
     key = hashlib.sha256(b"taken:run-old-1").hexdigest()
     assert backlog.engine.decisions[0] == ("run-old-1", key) and backlog.sent() == ["run-old-1", "run-old-2"]
     assert backlog.record("run-old-1") == {"state": "taken", "at": backlog.record("run-old-1")["at"], "walk": True}
@@ -480,13 +545,14 @@ def test_the_first_pass_walks_what_settled_before_it_and_the_walk_is_written_onc
     assert walked == {"taken": 2, "absent": 0, "refused": {}, "waiting": 0, "unknown": 0,
                       "done_at": walked["done_at"]}
     assert report["observed"] == [{taken.WALK: {**walked, "tasks": 2}}], "one summary, never a line per run"
-    assert report["activated"] and report["tasks"] == 0, "the first pass asked no task of its own"
-    assert "" in listed and backlog.waiting() == [] and not taken.walk_open(backlog.row())
-    listed.clear()
+    assert report.get("activated", False) is not missing and report["tasks"] == 0
+    assert backlog.waiting() == [] and not taken.walk_open(backlog.row())
+    batches.clear()
     backlog.run()  # its own records were terminal writes: the pass asks those tasks again and sends nothing
     backlog.run()
-    assert backlog.sent() == ["run-old-1", "run-old-2"] and backlog.walked() == walked, "written once"
-    assert "" not in listed, "a walk that is over never lists custody again"
+    assert backlog.sent() == ["run-old-1", "run-old-2"] + ([] if missing else ["run-z-late"])
+    assert backlog.walked() == walked, "written once; the new owner belongs to the ordinary pass"
+    assert not batches, "a walk that is over never lists custody again"
 
 
 def test_a_first_pass_with_nothing_delegated_closes_the_walk_before_it_begins(backlog):
@@ -815,7 +881,7 @@ def test_a_queue_census_that_goes_stale_leaves_the_walk_open(backlog, monkeypatc
     backlog.queue(ts="2000-01-01T00:00:00+00:00")  # stale before the walk starts: nothing is listed or asked
     backlog.first()
     assert backlog.sent() == [] and backlog.walked() is None and taken.walk_open(backlog.row())
-    assert "" not in listed, "a census that proves nothing never lists custody"
+    assert listed == [], "a census that proves nothing never reads custody bodies"
     take = backlog.engine.take_run_result
 
     def answer(run_id, *, idempotency_key):  # the queue's heartbeat stops right after the first decision

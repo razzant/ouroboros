@@ -1,5 +1,7 @@
 """One working task, one exact owner Resume, one unsent required-book refusal (#3773), and the rows a person reads
 beside it: a refused start and an ended call, each compared in one unit (#3206, #3276)."""
+import pytest
+
 from ouroboros.context_view_facts import SIZE_REFUSAL_KEY
 from ouroboros.host_notice import STEPS
 from tests._capacity_round import ended_call_row, refused_start_row, resumed_book_round
@@ -81,17 +83,26 @@ def test_salvaged_copy_keeps_the_exact_utf8_bytes_under_windows_line_endings(tmp
         assert Path(path).read_bytes() == draft.encode("utf-8"), name
 
 
-def test_a_receipt_names_the_saved_copy_only_when_its_bytes_are_that_answer(tmp_path, monkeypatch):
+@pytest.mark.parametrize("legacy", [False, True])
+def test_a_receipt_names_the_saved_copy_only_when_its_bytes_are_that_answer(tmp_path, monkeypatch, legacy):
     """The exact copy is named under any platform line ending; so is one an earlier text write left with the platform's
     own, where it translates. Another answer under the same filename is not named."""
     import os
     from pathlib import Path
 
-    from ouroboros.observability import preserve_salvaged_output
+    from ouroboros.observability import (
+        preserve_salvaged_output, preserve_undelivered_output, preserved_salvage_path, undelivered_copy_paths,
+    )
     from ouroboros.terminal_projection import _answer_copy
 
     answer = "Нашёл две строки.\n\n  Проверяю вторую.\n"
-    path = preserve_salvaged_output(tmp_path, "t1.undelivered", answer)
+    path = preserve_undelivered_output(tmp_path, "t1", answer)
+    assert not preserved_salvage_path(tmp_path, "t1.undelivered")
+    if legacy:
+        _, old = undelivered_copy_paths(tmp_path, "t1")
+        Path(path).rename(old)
+        path = str(old)
+        assert not preserved_salvage_path(tmp_path, "t1.undelivered")
     receipt = {"preserved_path": path}
 
     def named(text):
@@ -105,6 +116,8 @@ def test_a_receipt_names_the_saved_copy_only_when_its_bytes_are_that_answer(tmp_
     assert named(answer) == path  # written before: os.linesep is still CRLF here
     monkeypatch.setattr(os, "linesep", "\n")
     assert named(answer) is None
+    task_copy = preserve_salvaged_output(tmp_path, "t1.undelivered", "real task's draft")
+    assert task_copy != path and preserved_salvage_path(tmp_path, "t1.undelivered") == task_copy
 
 
 def test_answers_differing_only_in_line_endings_share_a_saved_copy_without_either_being_guessed(tmp_path, monkeypatch):
@@ -114,12 +127,12 @@ def test_answers_differing_only_in_line_endings_share_a_saved_copy_without_eithe
     import os
     from pathlib import Path
 
-    from ouroboros.observability import preserve_salvaged_output
+    from ouroboros.observability import preserve_undelivered_output
     from ouroboros.terminal_projection import _answer_copy
 
     lf = "Нашёл две строки.\n\n  Проверяю вторую.\n"
     crlf = lf.replace("\n", "\r\n")
-    path = preserve_salvaged_output(tmp_path, "t1.undelivered", crlf)
+    path = preserve_undelivered_output(tmp_path, "t1", crlf)
     lf_receipt = {"delivery_id": "final:t1:lf", "preserved_path": path, "text": lf}
     crlf_receipt = {"delivery_id": "final:t1:crlf", "preserved_path": path, "text": crlf}
     other = {"delivery_id": "final:t1:other", "preserved_path": path, "text": "Другой ответ.\n"}
@@ -165,8 +178,10 @@ def test_other_terminals_keep_their_own_words(tmp_path):
 def test_a_refused_start_and_an_ended_call_compare_in_one_unit():
     start, call = refused_start_row(), ended_call_row()
     # An input limit is compared with the input alone: nothing names the frame's total (the limit plus the reserve).
-    assert start["text"] == ("This work's start needs about 300,000 tokens of input, and this model's input limit "
-                             "here is 272,000 tokens.")
+    assert "300,000 input tokens" in start["text"] and "272,000-token input limit" in start["text"]
+    assert "No reliable retry size" in start["text"] and "does not enlarge the provider's window" in start["text"]
+    assert start["notice"]["values"] == {"estimate": "300,000", "limit": "272,000"}
+    assert "Measured, in tokens: input 300,000" in start["notice"]["details"]
     assert start["notice"]["step"] == "larger_window" and "296,576" not in start["text"] + start["notice"]["details"]
     assert call["text"] == ("The call on Synthetic · Voice ended: this room needs 300,000 tokens of input, and the "
                             "selected model takes 272,000 on this route today. Its transcript is in this room.")

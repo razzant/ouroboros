@@ -13,6 +13,7 @@ import subprocess
 import time
 from types import SimpleNamespace
 
+import pytest
 from starlette.applications import Starlette
 from starlette.routing import Route
 from starlette.testclient import TestClient
@@ -917,7 +918,14 @@ def test_startup_prune_removes_only_old_terminal_task_scratch(tmp_path):
     assert any(item["task_id"] == "freshterminal" and item["reason"] == "younger_than_retention" for item in report["skipped"])
 
 
-def test_external_child_task_budget_uses_parent_drive_state(tmp_path, monkeypatch):
+@pytest.mark.parametrize("carried", ["row", "metadata", "runner"])
+@pytest.mark.parametrize("spent", ["parent", "child"])
+def test_external_child_task_budget_uses_parent_drive_state(tmp_path, monkeypatch, carried, spent):
+    """The payer bound at the task's start (``budget_drive_root``, on the row or only in its metadata, as the start gate
+    and the reservation read it) is the one the context's room and its tool context read, so the loop's paid stop asks
+    the ledger the reservation charges (S4/B6, #5062): the parent's room, never the child's execution root's. A task
+    that names none is paid by the runner's own budget root (``runner``: a split runner the pool built on the parent's
+    root, ``worker_process.run_worker_task``), before its execution drive (P1, ``usage_origin.payer_root``)."""
     from ouroboros import usage_accounting
     from ouroboros.agent import Env, OuroborosAgent
 
@@ -937,7 +945,7 @@ def test_external_child_task_budget_uses_parent_drive_state(tmp_path, monkeypatc
         model="test/model",
         provider="test",
         reservation_usd=9.0,
-        drive_root=parent,
+        drive_root=parent if spent == "parent" else child,
         task_id="prior-task",
         root_task_id="prior-task",
         source="test",
@@ -949,16 +957,47 @@ def test_external_child_task_budget_uses_parent_drive_state(tmp_path, monkeypatc
     monkeypatch.setattr(OuroborosAgent, "_log_worker_boot_once", lambda self: None)
     monkeypatch.setattr("ouroboros.agent.build_llm_messages", lambda **kwargs: ([], {}))
 
-    agent = OuroborosAgent(Env(repo_dir=repo, drive_root=child))
+    runner_root = parent if carried == "runner" else None  # a split runner's own budget root
+    agent = OuroborosAgent(Env(repo_dir=repo, drive_root=child, budget_drive_root=runner_root))
+    named = {"budget_drive_root": str(parent)}
     ctx, _messages, cap_info = agent._prepare_task_context({
         "id": "budget-task",
         "type": "task",
         "text": "x",
-        "budget_drive_root": str(parent),
+        **({} if carried == "runner" else named if carried == "row" else {"metadata": named}),
     })
 
-    assert cap_info["budget_remaining"] == 1.0
-    assert ctx.task_metadata["budget_drive_root"] == str(parent)
+    assert cap_info["budget_remaining"] == (1.0 if spent == "parent" else 10.0)
+    assert ctx.task_metadata.get("budget_drive_root") == (None if carried == "runner" else str(parent))
+    assert ctx.budget_drive_root == str(parent), "the loop's paid stop asks this ledger (loop_budget._next_round_pays)"
+
+
+def test_task_context_has_no_room_where_the_fence_says_the_limit_is_reached(tmp_path, monkeypatch):
+    """A start's room is the reservation's own number (the projection's ``remaining_known_usd``): $0.30 settled against
+    a total budget of ``repr(0.1 + 0.2)`` leaves none, where the cap minus the settled spend would leave 5.55e-17 and
+    the loop's paid stop would not fire."""
+    from ouroboros import usage_accounting
+    from ouroboros.agent import Env, OuroborosAgent
+
+    repo, data = tmp_path / "repo", tmp_path / "data"
+    repo.mkdir()
+    for folder in ("state", "logs"):
+        (data / folder).mkdir(parents=True)
+    monkeypatch.setattr("ouroboros.config.SETTINGS_PATH", data / "settings.json")  # none saved: the env answers
+    monkeypatch.setenv("TOTAL_BUDGET", repr(0.1 + 0.2))
+    spent = usage_accounting.reserve_attempt(usage_accounting.AttemptRequest(
+        model="test/model", provider="test", reservation_usd=0.3, drive_root=data, task_id="prior-task",
+        root_task_id="prior-task", source="test"))
+    usage_accounting.mark_dispatched(spent)
+    usage_accounting.settle_attempt(spent, {}, cost_usd=0.3, cost_final=True)
+    assert (0.1 + 0.2) - 0.3 > 0, "the float subtraction's room"
+    monkeypatch.setattr(OuroborosAgent, "_log_worker_boot_once", lambda self: None)
+    monkeypatch.setattr("ouroboros.agent.build_llm_messages", lambda **kwargs: ([], {}))
+
+    agent = OuroborosAgent(Env(repo_dir=repo, drive_root=data))
+    _ctx, _messages, cap_info = agent._prepare_task_context({"id": "budget-task", "type": "task", "text": "x"})
+
+    assert cap_info["budget_remaining"] == 0.0 and cap_info["budget_accounting_status"] == "available"
 
 
 def test_task_artifact_endpoint_serves_exact_chat_media_without_task_result(tmp_path):

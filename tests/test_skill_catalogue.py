@@ -267,11 +267,15 @@ def test_native_and_user_repo_pointers_read_through_registry(
     read = registry.execute_result(call["tool"], call["arguments"])
     assert read.status == "ok" and _source(registry, read.text) == manifest
 
-    # A parent may hand this exact pointer to a read-only child. Its existing
-    # file access works, while catalogue discovery and mutation remain refused.
+    # A parent may hand this exact pointer to a read-only child. Read-only
+    # skill discovery (list_skills, skill_search) and file reads work, while
+    # skill mutations (skill_install, write_file) remain refused.
     registry._ctx.task_constraint = TaskConstraint(mode="local_readonly_subagent")
-    assert registry.get_schema_by_name("list_skills") is None
-    refused = registry.execute_result("list_skills", {"name": "playbook"})
+    assert registry.get_schema_by_name("list_skills") is not None
+    assert registry.get_schema_by_name("skill_search") is not None
+    child_list = registry.execute_result("list_skills", {"name": "playbook"})
+    assert child_list.status == "ok" and json.loads(child_list.text)["found"] is True
+    refused = registry.execute_result("skill_install", {"id": "ouroboros/playbook", "reason": "test"})
     assert refused.status != "ok" and "LOCAL_READONLY_SUBAGENT_BLOCKED" in refused.text
     child_read = registry.execute_result(call["tool"], call["arguments"])
     assert child_read.status == "ok" and _source(registry, child_read.text) == manifest
@@ -669,3 +673,8 @@ def test_a_short_note_is_whole_in_the_index_without_an_omission_and_whole_by_nam
     [row] = _listed(registry)["skills"]
     assert row["notes"] == note and "notes" not in row.get("omitted", {})
     assert _listed(registry, name="mini")["skills"][0]["notes"] == [note]
+
+
+def test_named_miss_points_to_skill_search(registry):
+    miss = _listed(registry, name="freshdesk")
+    assert miss["found"] is False and "skill_search" in miss["message"]

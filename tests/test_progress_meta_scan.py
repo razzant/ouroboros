@@ -64,3 +64,18 @@ def test_the_published_chat_frame_keeps_the_optional_receipt_discriminator():
     schema = document["schemas"][name]
     assert schema["properties"]["terminal_receipt"] == {"enum": ["retained_work"]}
     assert "terminal_receipt" not in schema.get("required", ())
+
+
+def test_a_childs_lineage_merges_beneath_the_frames_own_metadata_through_one_helper():
+    """``_send_message`` puts a child's lineage beneath the frame's own metadata through ``_beneath_lineage``, never a
+    dict literal with dynamic keys the wire-contract scan cannot read: the event's facts win, in the order the merge
+    always had (the child's keys first); without child lineage the metadata is returned as it was."""
+    from supervisor.events_chat_delivery import _beneath_lineage
+
+    meta, child = {"delegation_role": "own", "x": 1}, {"delegation_role": "subagent", "subagent_task_id": "c"}
+    merged = _beneath_lineage(meta, child)
+    assert merged == {"delegation_role": "own", "subagent_task_id": "c", "x": 1}
+    assert list(merged) == ["delegation_role", "subagent_task_id", "x"] and merged is not child
+    assert meta == {"delegation_role": "own", "x": 1} and child == {"delegation_role": "subagent", "subagent_task_id": "c"}
+    assert _beneath_lineage(None, {}) is None and _beneath_lineage(meta, {}) is meta
+    assert _beneath_lineage(None, child) == child

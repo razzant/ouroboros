@@ -32,7 +32,7 @@ def author(tmp_path):
     repo.mkdir()
     for args in (("init", "-q"), ("config", "user.email", "a@b"), ("config", "user.name", "a")):
         _git(repo, *args)
-    (repo / ".gitignore").write_text(".review-drive/\nbuild/\n")
+    (repo / ".gitignore").write_text(".review-drive/\nbuild/\n.cache/\n")
     (repo / "f.txt").write_text("v0\n")
     _git(repo, "add", "-A")
     _git(repo, "commit", "-qm", "init")
@@ -139,19 +139,30 @@ def test_terminal_evidence_keeps_patch_named_files_and_ignored_listing_then_rele
     source = rc.freeze_checking_source(author, data_root=data, subject=rc.SUBJECT_INDEX)
     area = pathlib.Path(rc.prepare_seat_area(data, "task", "op-1", source))
     (area / "new_test.py").write_bytes(b"print(1)\n")
-    (area / "build").mkdir()
-    (area / "build" / "out.bin").write_bytes(b"\x00\x01")
+    (area / ".cache").mkdir()
+    (area / ".cache" / "out.bin").write_bytes(b"\x00\x01")
     (area / rc.EVIDENCE_DIRNAME).mkdir()
     (area / rc.EVIDENCE_DIRNAME / "log.txt").write_text("pytest: 1 failed\n")
     evidence = rc.capture_seat_evidence(data, "task", "op-1")
     assert evidence["status"] == "retained" and not area.exists()
     assert "A\tnew_test.py" in evidence["changed"]
     assert all(".review-drive" not in row for row in evidence["changed"])  # host evidence is not reviewer work
-    assert evidence["ignored_not_retained"] == ["build/"]
+    assert evidence["ignored_not_retained"] == [".cache/"]
     assert [row["path"] for row in evidence["named_evidence"]] == [f"{rc.EVIDENCE_DIRNAME}/log.txt"]
     patch = pathlib.Path(evidence["evidence_dir"], "delta.patch").read_bytes()
     assert b"new_test.py" in patch and b"f.txt" not in patch  # the subject itself is not the reviewer's delta
     assert rc.capture_seat_evidence(data, "task", "op-1")["status"] == "retained"  # replayed, not recomputed
+
+    # A non-cache ignored output is listed, not retained: a capture without release keeps the copy,
+    # the receipted replay releases it.
+    area2 = pathlib.Path(rc.prepare_seat_area(data, "task", "op-2", source))
+    (area2 / "build").mkdir()
+    (area2 / "build" / "out.bin").write_bytes(b"built")
+    with rc._seat_locked(rc.seat_dir(data, "task", "op-2")):
+        ev2_norel = rc._capture_locked(data, "task", "op-2", release=False)
+    assert ev2_norel["status"] == "retained" and area2.exists() and ev2_norel["ignored_not_retained"] == ["build/"]
+    ev2_rec = rc.capture_seat_evidence(data, "task", "op-2")
+    assert ev2_rec["status"] == "retained" and not area2.exists()
 
 
 @pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="an unlistable folder needs POSIX modes, not root")
@@ -280,6 +291,39 @@ def test_directory_link_delta_compares_only_copyable_times(tmp_path, monkeypatch
     change = evidence["entries"]["retargeted"]
     assert change["before"]["target"] == "target" and change["after"]["target"] == "different-target"
     assert ("mtime_ns" in change["after"]) is link_times_supported
+
+
+@pytest.mark.parametrize("where", ["entry", "area"])
+def test_a_junction_a_reviewer_made_is_a_link_whose_target_is_never_read(tmp_path, monkeypatch, where):
+    """Windows lists a junction as a folder, and ``os.walk`` enters it. A writable copy's delta records one the reviewer
+    made by its own lstat, a link to its target, never listed, beside the reviewer's ordinary file; a copy replaced
+    by one is refused as a copy replaced by a symlink is, its target unread."""
+    from tests.test_delegated_verification_scratch import _Junctions, _listed, _through
+
+    folder, data, outside = tmp_path / "plain", tmp_path / "data", tmp_path / "outside"
+    (folder / "sub").mkdir(parents=True)
+    (folder / "sub" / "kept.txt").write_bytes(b"as reviewed\n")
+    (outside / "nested").mkdir(parents=True)
+    (outside / "nested" / "marker.log").write_bytes(b"not the reviewer's\n")
+    area = pathlib.Path(rc.prepare_seat_area(data, "task", "op-1", directory_source(folder, data)))
+    if where == "area":
+        shutil.rmtree(area)
+        link = area
+    else:
+        (area / "sub" / "report.txt").write_bytes(b"checked\n")
+        link = area / "sub" / "linked"
+    _Junctions(monkeypatch).make(outside, link)
+    target, listed = os.readlink(link), _listed(monkeypatch)
+    evidence = rc.capture_seat_evidence(data, "task", "op-1")
+    assert _through(listed, link) == [], "its target was listed"
+    if where == "area":
+        assert evidence == {"status": "capture_failed", "area": str(area),
+                            "error": "checking area was replaced by a symlink; target was not read"}
+        return
+    assert (evidence["status"], evidence["gaps"], evidence["changed"]) == ("retained", [], ["sub/linked", "sub/report.txt"])
+    assert [f["path"] for f in evidence["files"]] == ["sub/report.txt"]
+    after = evidence["entries"]["sub/linked"]["after"]
+    assert (after["kind"], after["target"]) == ("symlink", target)
 
 
 def test_a_payload_copy_must_carry_the_reviewed_hash(tmp_path):
@@ -508,3 +552,55 @@ def test_git_checking_delta_obeys_same_settings_floor(author, tmp_path, monkeypa
     assert b"sample result application/json, token sample-fixture-value" in patch  # a mention is evidence
     assert (b'"Authorization": "Bearer sample-fixture-value"' in patch) != configured
     assert b"byproduct.pyc" not in patch
+
+
+def test_receipted_seat_releases_at_run_end_with_ignored_outputs_unless_kept(author, tmp_path, monkeypatch):
+    from ouroboros import owner_keep
+
+    data = tmp_path / "data"
+    (author / ".gitignore").write_text(".review-drive/\nbuild/\n.cache/\ndist/\n.coverage\n.DS_Store\n")
+    _git(author, "add", ".gitignore")
+    source = rc.freeze_checking_source(author, data_root=data, subject=rc.SUBJECT_INDEX)
+    area = pathlib.Path(rc.prepare_seat_area(data, "task-out", "op-out", source))
+    (area / "dist").mkdir()
+    (area / "dist" / "pkg.whl").write_bytes(b"built wheel")
+    (area / ".coverage").write_bytes(b"coverage data")
+    (area / ".DS_Store").write_bytes(b"finder")
+    receipt = rc.capture_seat_evidence(data, "task-out", "op-out")
+    assert receipt["status"] in rc._RECEIPTED and "kept_reason" not in receipt
+    assert not area.exists()  # released at run end, its ignored outputs disclosed by the receipt
+
+    kept = pathlib.Path(rc.prepare_seat_area(data, "task-kept", "op-kept", source))
+    (kept / ".coverage").write_bytes(b"coverage data")
+    monkeypatch.setattr(owner_keep, "is_kept", lambda root, task_id: task_id == "task-kept")
+    assert rc.capture_seat_evidence(data, "task-kept", "op-kept")["status"] in rc._RECEIPTED
+    assert (kept / ".coverage").is_file()  # the owner's Keep holds the captured copy
+
+
+def test_review_starts_while_task_custody_lock_is_briefly_held(author, tmp_path):
+    import threading
+
+    from ouroboros.task_custody import task_custody_lock
+
+    data = tmp_path / "data"
+    source = rc.freeze_checking_source(author, data_root=data, subject=rc.SUBJECT_INDEX)
+    area = pathlib.Path(rc.prepare_seat_area(data, "task-busy", "op-busy", source))
+    assert rc.capture_seat_evidence(data, "task-busy", "op-busy", hold=True)["status"] in rc._RECEIPTED
+    (area / "left-by-run.txt").write_text("old run\n", encoding="utf-8")
+    held, done = threading.Event(), threading.Event()
+
+    def hold_lock():
+        with task_custody_lock(data, "task-busy", timeout_sec=5) as locked:
+            assert locked
+            held.set()
+            done.wait(30)
+
+    worker = threading.Thread(target=hold_lock)
+    worker.start()
+    try:
+        assert held.wait(30)
+        again = pathlib.Path(rc.prepare_seat_area(data, "task-busy", "op-busy", source))
+    finally:
+        done.set()
+        worker.join(30)
+    assert again == area and area.is_dir() and not (area / "left-by-run.txt").exists()  # rebuilt from its frozen source

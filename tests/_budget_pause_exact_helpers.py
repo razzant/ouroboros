@@ -6,6 +6,7 @@ supervisor-side context and parked row (``test_budget_pause_exact``,
 
 from __future__ import annotations
 
+import os
 import time
 from types import SimpleNamespace
 
@@ -49,7 +50,9 @@ def _install_fresh_supervisor_memory(monkeypatch):
 def _install_queue(tmp_path, monkeypatch):
     from supervisor import queue, state, workers
 
-    state.init(tmp_path, total_budget_limit=10.0)
+    state.init(tmp_path)
+    if "TOTAL_BUDGET" not in os.environ:  # the fixture's $10 global limit, unless the test already chose one
+        monkeypatch.setenv("TOTAL_BUDGET", "10")
     queue.init(tmp_path)
     monkeypatch.setattr(workers, "DRIVE_ROOT", tmp_path)
     # The fixture owns these maps. In-place clearing leaked its last live task
@@ -112,6 +115,16 @@ def _controls(*reasons):
     return lambda _ctx: remaining.pop(0) if remaining else ""
 
 
+def _save_warm_sleep(root, task_id, *, attempt=1):
+    from ouroboros import owner_wait
+
+    ctx, loop = _loop_ctx(root, task_id, attempt=attempt)
+    ctx._model_sleep = {"sleep_id": f"sleep-{task_id}", "mode": "warm", "senders": [],
+                        "wake_at": "2099-01-01T00:00:00+00:00"}
+    wait = owner_wait.checkpoint_owner_wait(ctx, loop.messages, {}, loop.accumulated_usage, 4, [], set())
+    return owner_wait.set_owner_wait(root, task_id, {**wait, "state": "waiting"})
+
+
 def _fast_hold(monkeypatch, budget_pause):
     """Poll fast and leave the task's controls quiet unless a test says otherwise."""
     monkeypatch.setattr(budget_pause, "_HOLD_POLL_SEC", 0.01)
@@ -164,7 +177,6 @@ def _daily_wake_pause(tmp_path, monkeypatch, *, scope="global", source="allowanc
     queue, state, _workers = _install_queue(tmp_path, monkeypatch)
     monkeypatch.setattr(config, "SETTINGS_PATH", tmp_path / "settings.json")
     monkeypatch.setenv("TOTAL_BUDGET", "100")
-    monkeypatch.setattr(state, "TOTAL_BUDGET_LIMIT", 100.0)
     state.save_state({"owner_chat_id": 1, "bg_consciousness_enabled": True,
                       OWN_WAKE_STATE_KEY: {"task_id": "own-wake", "wake_cause": "own_clock",
                                            "initiator": "consciousness", "finished": False}})

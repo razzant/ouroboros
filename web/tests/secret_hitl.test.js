@@ -753,6 +753,25 @@ test('Save, allow and turn on sends the shown files and fields; the card says sa
     } finally { fx.restore(); }
 });
 
+test('a saved secret stays saved when allow is refused during replacement; the card says when and where to retry', async () => {
+    const fx = setup({ statusBody: status(false, { skill: SKILL }),
+        save: () => reply(200, allowed({ state: 'refused', reason: 'activation_unsettled',
+            enabled: false, enable_reason: 'not_allowed' })) });
+    try {
+        await opened(fx);
+        type(input(fx), CANARY);
+        allowButton(fx).click();
+        await turn();
+        assert.equal(fx.host.children.length, 0, 'the save settled the form');
+        assert.equal(q(fx.card, 'chat-secret-status').textContent, 'Saved to Settings: botToken.');
+        assert.deepEqual(outcomeLines(fx), [
+            'telegram was not allowed: its replacement had not settled. Try granting access in Skills after the replacement finishes or is rolled back.',
+            'telegram was not turned on: access was not granted.',
+        ]);
+        assert.ok(!everything(fx.card).includes(CANARY));
+    } finally { fx.restore(); }
+});
+
 test('an older server without skill facts, or a skill that already reads the key, offers Save alone', async () => {
     for (const extra of [{}, { skill: { ...SKILL, granted: ['TELEGRAM_BOT_TOKEN'] } }, { skill: { ...SKILL, supported: false } },
         { skill: { ...SKILL, installation: '' } }, { skill: { name: 'telegram', available: false } }]) {

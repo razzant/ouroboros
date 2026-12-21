@@ -494,7 +494,7 @@ sys.exit(server.main())
 ])
 def test_direct_transfer_uses_platform_process_primitive(monkeypatch, tmp_path, platform, failure):
     """Windows must bypass CRT exec; POSIX keeps exec and its spawn fallback."""
-    from ouroboros import config, platform_layer, server_control, process_custody
+    from ouroboros import config, platform_layer, server_control, process_custody, settings_integrity
 
     class Transferred(BaseException):
         pass
@@ -533,7 +533,8 @@ def test_direct_transfer_uses_platform_process_primitive(monkeypatch, tmp_path, 
     monkeypatch.setattr(server_control, "IS_WINDOWS", platform == "nt", raising=False)
     monkeypatch.setattr(server_control, "os", SimpleNamespace(
         name=platform, environ=environment, execvpe=execvpe))
-    monkeypatch.setattr(server_control, "sys", SimpleNamespace(executable="python", argv=argv))
+    monkeypatch.setattr(settings_integrity, "os", server_control.os)  # one parent environment for the handoff
+    monkeypatch.setattr(server_control, "sys", SimpleNamespace(executable="python", argv=argv, modules={}))
     monkeypatch.setattr(config, "load_settings", lambda: {})
     monkeypatch.setattr(config, "DATA_DIR", tmp_path)
     monkeypatch.setattr(process_custody, "spawn_supervised", spawn)
@@ -589,30 +590,41 @@ def test_posix_transfer_observes_panic_accepted_during_its_last_log(monkeypatch,
 
 @pytest.mark.parametrize("panic_during_wait", [False, True], ids=["transfer", "panic-during-wait"])
 def test_posix_transfer_checks_panic_again_after_its_exit_waits(monkeypatch, tmp_path, panic_during_wait):
-    """Exec ends this image as an exit would: first the display projections' last pass, then the socket lines still
-    queued, each bounded inside the stop's deadline. A Panic accepted during those waits owns the exit (its thread
-    and writes would die with an exec), so nothing is exec'd and no fallback spawns; without one, one exec."""
-    from ouroboros import config, display_projections, process_custody, process_logging, server_control
+    """POSIX exec follows the four final waits on one deadline unless Panic claims the exit during those waits."""
+    from ouroboros import (
+        config, display_projections, process_custody, process_logging, server_control, server_event_consumers,
+    )
 
     execs, waits = [], []
-    monkeypatch.setattr(server_control, "_restart_stop_requested", False)
-    monkeypatch.setattr(server_control, "IS_WINDOWS", False)
-    monkeypatch.setattr(server_control, "os", SimpleNamespace(environ={}, execvpe=lambda *a: execs.append(a[1])))
-    monkeypatch.setattr(server_control, "sys", SimpleNamespace(executable="python", argv=["server.py"]))
-    monkeypatch.setattr(config, "load_settings", lambda: {})
-    monkeypatch.setattr(process_custody, "spawn_supervised", lambda *a, **kw: pytest.fail("no fallback was owed"))
+    deadline = time.monotonic() + 10
+    wait_order = ["telemetry", "consciousness", "display projections", "socket lines"]
 
-    def drain(_deadline):
-        waits.append("display projections")
-        if panic_during_wait:
+    def wait(kind, bound):
+        assert bound == deadline
+        waits.append(kind)
+        if kind == "display projections" and panic_during_wait:
             server_control._restart_stop_requested = True  # Panic's claim, taken before any of its I/O
         return True
 
-    monkeypatch.setattr(display_projections, "drain", drain)
-    monkeypatch.setattr(process_logging, "finish_record_handoffs", lambda _deadline: waits.append("socket lines"))
+    def execvpe(_executable, argv, _env):
+        assert waits == wait_order
+        execs.append(argv)
+
+    monkeypatch.setattr(server_control, "_restart_stop_requested", False)
+    monkeypatch.setattr(server_control, "IS_WINDOWS", False)
+    monkeypatch.setattr(server_control, "os", SimpleNamespace(environ={}, execvpe=execvpe))
+    monkeypatch.setattr(server_control, "sys", SimpleNamespace(executable="python", argv=["server.py"], modules={
+        "ouroboros.consciousness": SimpleNamespace(finish_tick=lambda bound: wait("consciousness", bound)),
+    }))
+    monkeypatch.setattr(server_control, "_half_of_the_grace_left", lambda: deadline)
+    monkeypatch.setattr(config, "load_settings", lambda: {})
+    monkeypatch.setattr(process_custody, "spawn_supervised", lambda *a, **kw: pytest.fail("no fallback was owed"))
+    monkeypatch.setattr(server_event_consumers, "finish_telemetry", lambda bound: wait("telemetry", bound))
+    monkeypatch.setattr(display_projections, "drain", lambda bound: wait("display projections", bound))
+    monkeypatch.setattr(process_logging, "finish_record_handoffs", lambda bound: wait("socket lines", bound))
     log = SimpleNamespace(info=lambda *a: None, exception=lambda *a: pytest.fail("the transfer did not fail"))
     server_control.restart_current_process("127.0.0.1", 9123, repo_dir=tmp_path, log=log)
-    assert waits == ["display projections", "socket lines"]
+    assert waits == wait_order
     assert execs == ([] if panic_during_wait else [["python", "server.py"]])
 
 

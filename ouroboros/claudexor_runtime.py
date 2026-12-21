@@ -11,8 +11,8 @@ stages the immutable directory without hot-swapping the process; the next
 daemon start selects it, and a planned restart whose landed checkout changed the
 pin ends the old daemon so that start follows (``server_restart``), except that
 a lower release pin keeps a newer serving engine (status ``newer_serving``).
-Rolling Ouroboros back selects the older executable, not older engine data; a
-migrated home may refuse it. Forward-only recovery is documented in docs/PERSISTENCE.md.
+Engine data is never downgraded (docs/PERSISTENCE.md): under a pin below the release
+that served it, a cold start runs that release's verified kept tree (``claudexor_served_runtime``).
 """
 
 from __future__ import annotations
@@ -38,6 +38,7 @@ from urllib.parse import urlparse
 from ouroboros.claudexor_node_seed import (
     bundled_node, free_generation_index, generation_roots, is_seed_record, node_record, seed_node,
 )
+from ouroboros.claudexor_ca import downloads_trust
 from ouroboros.utils import replace_atomic
 from ouroboros.verified_download import fetch_exact_file as _fetch_exact_file
 from ouroboros.verified_download import verify_exact_file as _verify_exact_file
@@ -328,16 +329,15 @@ def verify_node_archive(
     )
 
 
-
-
 def fetch_runtime_archive(
-    pin: ClaudexorRuntimePin, destination: "str | pathlib.Path"
+    pin: ClaudexorRuntimePin, destination: "str | pathlib.Path", *, extra_ca: bool = False
 ) -> pathlib.Path:
     """Atomically fetch the exact archive; an existing valid file wins.
 
     ``destination`` is the final file path, not a directory.  The response may
     follow the release CDN's redirects because exact size and SHA-256 bind the
     admitted bytes.  A failed download never replaces a valid cache entry.
+    ``extra_ca``: the app's own download, not a build's, also trusts the owner's extra certificates.
     """
     pin.validate()
     return _fetch_exact_file(
@@ -349,14 +349,14 @@ def fetch_runtime_archive(
         failure_code="runtime_download_failed",
         label="managed runtime",
         timeout_sec=_DOWNLOAD_TIMEOUT_SEC,
-        error_type=ClaudexorRuntimeError,
+        error_type=ClaudexorRuntimeError, trust=downloads_trust if extra_ca else None,
     )
 
 
 def fetch_node_archive(
     artifact: NodeRuntimeArtifact, destination: "str | pathlib.Path"
 ) -> pathlib.Path:
-    """Atomically fetch one exact platform Node archive."""
+    """Atomically fetch one exact platform Node archive; only the app fetches one, so the owner's extra certificates too."""
     artifact.validate()
     return _fetch_exact_file(
         url=artifact.archive_url,
@@ -367,7 +367,7 @@ def fetch_node_archive(
         failure_code="runtime_node_download_failed",
         label="managed Node",
         timeout_sec=_DOWNLOAD_TIMEOUT_SEC,
-        error_type=ClaudexorRuntimeError,
+        error_type=ClaudexorRuntimeError, trust=downloads_trust,
     )
 
 
@@ -604,13 +604,13 @@ class ClaudexorRuntimeManager:
                             self._install(self._pin)
                         else:
                             self._last_error = ""
-                            return self._daemon_command(command)
+                            return self._daemon_command(command, self._launch_probe)
                     else:
                         self._install(self._pin)
                     command = self._managed_command(probe=True)
                     if command:
                         self._last_error = ""
-                        return self._daemon_command(command)
+                        return self._daemon_command(command, self._launch_probe)
                     raise ClaudexorRuntimeError(
                         "runtime_install_failed",
                         "the exact managed runtime was not selectable after installation",
@@ -688,10 +688,10 @@ class ClaudexorRuntimeManager:
             # a damaged installation and the UI must offer Fix, not Install.
             state = "error"
             last_error = last_error or "managed runtime files are incomplete or fail identity checks"
+        elif newer_serving and not override_error:  # a live newer engine outranks a failed lower-pin preparation
+            state = "newer_serving"
         elif last_error and (pin is not None or self._pin_error or override_error):
             state = "error"
-        elif newer_serving:  # not installed yet is no update either: ensure installs the lower tree and attaches
-            state = "newer_serving"
         elif pin is not None and (
             installed_meta
             or (
@@ -1299,15 +1299,15 @@ class ClaudexorRuntimeManager:
             self._probe(command, pin)
         return command
 
-    def _daemon_command(self, command: list[str]) -> list[str]:
-        """Apply the engine's heap recommendation only to the actual spawn.
+    def _daemon_command(self, command: list[str], probe: dict[str, Any]) -> list[str]:
+        """Apply the heap recommendation of ``probe``, the probe of exactly this build, only to the actual spawn.
 
         The daemon inherits NODE_OPTIONS unchanged from this same environment;
         an operator's heap option wins. Explicit/external commands bypass this.
         """
-        if "launch" not in self._launch_probe:
+        if "launch" not in probe:
             return command
-        launch = self._launch_probe["launch"]
+        launch = probe["launch"]
         args = launch.get("nodeArgs") if isinstance(launch, dict) else None
         if not isinstance(args, list) or not all(
             isinstance(arg, str) and re.fullmatch(r"--max-old-space-size=\d{3,6}", arg, flags=re.ASCII)
@@ -1403,7 +1403,7 @@ class ClaudexorRuntimeManager:
                     temporary.unlink(missing_ok=True)
                 except OSError:
                     pass
-        return fetch_runtime_archive(pin, cache), "download"
+        return fetch_runtime_archive(pin, cache, extra_ca=True), "download"
 
     def _promote_archive(
         self, pin: ClaudexorRuntimePin, archive: pathlib.Path, archive_source: str
@@ -1495,7 +1495,7 @@ class ClaudexorRuntimeManager:
                 [command[0], command[-1], "--probe"],
                 capture_output=True,
                 text=True,
-                encoding="utf-8",
+                encoding="utf-8", errors="replace",  # a damaged copy's bytes are its typed refusal below, never a crash
                 timeout=_PROBE_TIMEOUT_SEC,
                 env=env,
                 **subprocess_hidden_kwargs(),

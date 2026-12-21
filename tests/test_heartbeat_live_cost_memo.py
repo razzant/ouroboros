@@ -121,9 +121,13 @@ def test_root_heartbeats_read_no_store_and_the_flush_reads_only_a_changed_root(d
     reads = _Reads(monkeypatch)
 
     def beat(task_id):
-        meter = reads.beat(_handle_task_heartbeat, {"task_id": task_id, "phase": "running",
-                                                    "ts": _iso(time.time())}, ctx)
+        # Date each beat inside the running minute. Rounding the current tick to ISO can put it in the future.
+        before = len(pushed)
+        stamp = _iso(started + before + 1)
+        meter = reads.beat(_handle_task_heartbeat, {"task_id": task_id, "phase": "running", "ts": stamp}, ctx)
         assert meter == {}, f"the heartbeat opened a store transaction beside the bindings revision: {meter}"
+        assert len(pushed) == before + 1
+        assert (pushed[-1]["task_id"], pushed[-1]["ts"]) == (task_id, stamp)
         return pushed[-1]
 
     # First sight: no figure yet (absent, never zero) and still no read on the drain.
@@ -177,12 +181,12 @@ def test_heartbeat_liveness_is_the_beats_own_source_time(tmp_path):
     # A beat spoken before this attempt started belongs to an earlier attempt.
     _handle_task_heartbeat({"task_id": "t", "phase": "running", "ts": _iso(now - 200)}, ctx)
     assert meta["last_heartbeat_at"] == pytest.approx(now - 50, abs=0.01)
-    # A beat without a source time is no liveness evidence; one dated ahead is clamped to now.
+    # Neither a missing stamp nor a clock ahead of the supervisor can certify a fresh heartbeat.
     _handle_task_heartbeat({"task_id": "t", "phase": "running"}, ctx)
     assert meta["last_heartbeat_at"] == pytest.approx(now - 50, abs=0.01)
     _handle_task_heartbeat({"task_id": "t", "phase": "running", "ts": _iso(now + 3600)}, ctx)
-    assert now <= meta["last_heartbeat_at"] <= time.time()
-    assert len(pushed) == 5, "every beat of a running task still reaches the live view"
+    assert meta["last_heartbeat_at"] == pytest.approx(now - 50, abs=0.01)
+    assert [row["ts"] for row in pushed] == [_iso(now - 50), _iso(now - 80)]
 
 
 def test_a_failed_figure_read_keeps_the_last_figure_and_retries_no_sooner_than_the_bound(tmp_path, monkeypatch):

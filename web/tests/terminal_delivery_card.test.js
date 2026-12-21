@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
+import { applyPayload, CODE_PREFIX, flushMisses, pendingMisses } from '../modules/i18n.js';
 import {
     summarizeLogEvent, taskReasonDetail, taskTerminalPhase, taskTerminalSummary, terminalDeliveryClause,
 } from '../modules/log_events.js';
@@ -10,7 +11,11 @@ import {
 // objective.warning the pill reads plus the typed terminal_delivery the cause line renders.
 
 const EXHAUSTED = 'Sending the final answer was not confirmed after the delivery attempts ran out';
-const UNKNOWN = 'Delivery of the final answer could not be confirmed because the delivery registry could not be read; the result is in task details.';
+const UNKNOWN = 'Delivery of this final answer is unconfirmed. The result is in task details.';
+const UNREADABLE = 'Delivery of the final answer could not be confirmed because the delivery registry could not be read. The result is in task details.';
+const OLD_UNREADABLE = 'The delivery registry could not be read. The result is in task details.';
+const UNKNOWN_KEY = CODE_PREFIX + 'task.delivery.unconfirmed';
+const REGISTRY_KEY = CODE_PREFIX + 'task.cause.terminal_delivery_unknown';
 
 function card(delivery, extra = {}) {
     const row = {
@@ -46,11 +51,75 @@ test('an exhausted delivery without a preserved copy never claims one', () => {
     assert.doesNotMatch(taskReasonDetail(row), /saved at/);
 });
 
+test('an unconfirmed first delivery uses its cause and copy, rather than saying attempts ran out', async () => {
+    const path = '/saved/answer.txt';
+    const cause = 'The first attempt to send the final answer could not be confirmed';
+    const delivery = { state: 'exhausted', reason: 'first_send_unconfirmed', preserved_path: path };
+    assert.equal(taskReasonDetail(card(delivery)), `${cause}; a copy of the answer is saved at ${path}.`);
+    assert.equal(taskReasonDetail(card({ ...delivery, preserved_path: null })),
+        `${cause}; the saved copy for this answer could not be verified.`);
+    const key = CODE_PREFIX + 'task.delivery.first_send_unconfirmed';
+    const translated = 'Не удалось подтвердить первую отправку ответа';
+    try {
+        applyPayload({ language: 'ru', entries: { [key]: { provenance: 'owner', source: cause, text: translated } } });
+        assert.equal(taskReasonDetail(card(delivery)), `${translated}; a copy of the answer is saved at ${path}.`);
+    } finally {
+        applyPayload({ language: 'en' });
+        await flushMisses();
+    }
+});
+
+test('a task-scoped exhausted delivery stays neutral: unconfirmed, no answer attributed', () => {
+    // Zero replay dispatches can close first_send_unconfirmed into task scope: the sentence
+    // claims no exhausted attempts and attributes nothing to answer bytes or a saved copy.
+    const NEUTRAL = 'Delivery of a terminal message from this task could not be confirmed. The affected answer is unknown.';
+    assert.equal(terminalDeliveryClause({ state: 'exhausted', scope: 'task' }), NEUTRAL);
+    for (const delivery of [
+        { state: 'exhausted', scope: 'task', reason: 'first_send_unconfirmed', preserved_path: '/saved/t1.txt' },
+        { state: 'exhausted', scope: 'task' },
+    ]) assert.equal(taskReasonDetail(card(delivery)), NEUTRAL);
+});
+
 test('an unreadable delivery registry is shown, not hidden', () => {
-    const row = card({ state: 'unknown' });
+    const row = card({ state: 'unknown', registry: 'unreadable' });
     assert.equal(taskTerminalPhase(row), 'warn');
-    assert.equal(taskReasonDetail(row), UNKNOWN);
+    assert.equal(taskReasonDetail(row), UNREADABLE);
     assert.equal(taskTerminalSummary(row).headline, 'Done with warnings');
+});
+
+test('the unreadable registry and generic unknown delivery keep their existing pinned translations', async () => {
+    const unknown = 'Доставка не подтверждена. Ответ в деталях задачи.';
+    const unreadable = 'Не удалось подтвердить доставку: реестр доставки недоступен. Ответ в деталях задачи.';
+    try {
+        for (const provenance of ['owner', 'imported']) {
+            applyPayload({ language: 'ru', entries: {
+                [REGISTRY_KEY]: { provenance, source: OLD_UNREADABLE, text: unreadable },
+                [UNKNOWN_KEY]: { provenance, source: UNKNOWN, text: unknown },
+            } });
+            assert.equal(taskReasonDetail(card({ state: 'unknown', registry: 'unreadable' })), unreadable);
+            assert.equal(taskReasonDetail(card({ state: 'unknown' })), unknown);
+            assert.deepEqual(pendingMisses(), []);
+        }
+    } finally {
+        applyPayload({ language: 'en' });
+        await flushMisses();
+    }
+});
+
+test('only the reworded registry sentence asks to refresh a generated translation', async () => {
+    const unknown = 'Доставка не подтверждена. Ответ в деталях задачи.';
+    try {
+        applyPayload({ language: 'ru', entries: {
+            [REGISTRY_KEY]: { provenance: 'generated', source: OLD_UNREADABLE, text: 'Реестр доставки недоступен.' },
+            [UNKNOWN_KEY]: { provenance: 'generated', source: UNKNOWN, text: unknown },
+        } });
+        assert.equal(taskReasonDetail(card({ state: 'unknown', registry: 'unreadable' })), UNREADABLE);
+        assert.equal(taskReasonDetail(card({ state: 'unknown' })), unknown);
+        assert.deepEqual(pendingMisses(), [REGISTRY_KEY]);
+    } finally {
+        applyPayload({ language: 'en' });
+        await flushMisses();
+    }
 });
 
 test('a failed or cancelled task keeps its own headline and adds the delivery clause after its cause', () => {

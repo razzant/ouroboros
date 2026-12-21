@@ -129,11 +129,11 @@ def test_unreadable_custody_root_is_an_explicit_detach_blocker(tmp_path, monkeyp
 def test_detach_bypasses_selector_readiness_but_keeps_ending_controls(tmp_path, monkeypatch):
     from ouroboros import model_sleep
 
-    monkeypatch.setattr(model_sleep, "wake_reason", lambda *_a: "control:finalize_now")
+    monkeypatch.setattr(model_sleep, "wake_reason", lambda *_a, **_k: "control:finalize_now")
     ctx, _limit, result = _arm(tmp_path, monkeypatch)
     assert result["error"] == "detach_control_pending"
     assert not getattr(ctx, "_model_sleep", None)
-    monkeypatch.setattr(model_sleep, "wake_reason", lambda *_a: "timeout")
+    monkeypatch.setattr(model_sleep, "wake_reason", lambda *_a, **_k: "timeout")
     ctx, _limit, result = _arm(tmp_path, monkeypatch)
     assert result["status"] == "detach_armed" and ctx._model_sleep
 
@@ -184,9 +184,12 @@ def test_the_final_census_withdraws_a_handoff_awake_where_it_holds_a_sleep(tmp_p
     notice = limit.messages[-1]["content"]
     assert "background handoff was not taken" in notice and "'service'" in notice and "'late'" in notice
     ctx._model_sleep = {"sleep_id": "s1", "mode": "cold"}
+    fault = {}  # the caller's own diagnostic dict: the census refuses before any save, so no stage is named
     with pytest.raises(budget_pause.ColdSleepWritersUnsettled, match="'late'"):
         budget_pause._exact_continuation_row(limit, ctx, pause_id="p2", rail=budget_pause.RAIL_MODEL_SLEEP,
-                                             scope="task", reason_text="", root_task_id="head", local={})
+                                             scope="task", reason_text="", root_task_id="head", local={},
+                                             fault=fault)
+    assert fault == {}, fault  # the verified cause is the blocking census, not a failed save
 
 
 def test_frozen_profile_survives_carrier_change_but_not_subagent_ceiling():

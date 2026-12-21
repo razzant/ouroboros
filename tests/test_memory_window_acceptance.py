@@ -1,4 +1,5 @@
 """Owner acceptance: incident shape, both density classes, chosen reads and authored boundaries."""
+from ouroboros.memory_view_job import canonical_view
 import dataclasses
 import json
 from types import SimpleNamespace
@@ -15,7 +16,7 @@ from tests.test_memory_view_lever import plan as lever_plan
 from ouroboros.tools.compact_context import record_context_view, _compact_context
 from ouroboros.loop_round_limits import _run_round_compaction
 from tests.test_context_view_tool import _context
-from tests.test_main_authored_context import main_loop as main_loop, call
+from tests._main_loop import call, main_loop as main_loop
 from tests.test_memory_low_start import sent as sent
 from tests.test_memory_max_room import _crowded_window
 from tests.system_e2e.harness import MOCK_SLUG, ScriptedStubModel
@@ -72,7 +73,7 @@ def _core(mature, root):
     snap = dataclasses.replace(snap, spec=dataclasses.replace(snap.spec, work_room_levels=1))
     core = cf.ContextCore("Required core", "Constitution", "b" * 600_000, "",
         "Identity", "f" * 1_000, '"Assignment"', body_map_parts="## Body map (parts and addresses)\n- Overview: `x.md`",
-        memory_view_json=mv.snapshot_json(snap), section_root=str(root), section_task_id="accept01")
+        memory_view=canonical_view(snap), section_root=str(root), section_task_id="accept01")
     return core, snap
 
 
@@ -98,7 +99,7 @@ def test_fresh_and_mature_envelopes_leave_one_work_room(window, density, mature,
     shown = plan.projection(plan.initial_mode)
     reply = plan.output_reserve_tokens if kind == "total" else 0
     assert shown.calibrated_tokens + reply + -(-window // 8) <= window
-    assert plan.core.memory_view_json == core.memory_view_json
+    assert plan.core.memory_view is core.memory_view
     facts = shown.memory_facts["floor"]
     assert facts["target_tokens"] is None
     if plan.initial_mode == "max":
@@ -264,11 +265,11 @@ def test_a_tight_start_takes_the_body_map_to_its_parts_before_my_humans_returned
 def _replies(core, count):
     """``core`` with the start's only synthetic part: one room of ``count`` short replies without a gist, in the real
     start's own work room (a root task keeps two eighths: ``memory_view.start_room``)."""
-    levels = mv.snapshot_from_json(core.memory_view_json).spec.work_room_levels
+    levels = core.memory_view.spec.work_room_levels
     snap = syn.snapshot(role="integrator", story=syn.pages(2, 200),
         room_facts=syn.room(lane1=[syn.spoken(i, "ouroboros", 400) for i in range(count)], lane2=2))
     snap = dataclasses.replace(snap, spec=dataclasses.replace(snap.spec, work_room_levels=levels))
-    return dataclasses.replace(core, memory_view_json=mv.snapshot_json(snap))
+    return dataclasses.replace(core, memory_view=canonical_view(snap))
 
 
 def _owner_start(env, core, window, schemas):
@@ -291,24 +292,28 @@ def _tipping_window(held):
     return window
 
 
-def _map_band(probe, window, cause, *, target=1_500):
+def _map_band(probe, window, cause, *, target=1_500, map_step=2_700):
     """``(window, gap, plan)`` of a start in the band the resident Body Map opens (BIBLE P1: the Map steps down to its
     parts and addresses before any of my memory goes below a telling): Max misses by ``gap`` (the gate's need at my
     tellings less the window, on the probe's own plan), more than the loop's own host rows (about 630 tokens) and less
-    than the Map's step saves (about 2,800), so the lowered start holds my tellings and its first real send keeps the
+    than the Map's step saves (``map_step``), so the lowered start holds my tellings and its first real send keeps the
     reply reserve and the work room. ``None`` when no window gives ``cause`` inside that band."""
     import math as _math
 
+    # The first real send adds ~630 tokens of loop host rows beyond the start fit (#4351),
+    # so the lowered start keeps both reply reserve and work room only while gap + ~700 < map_step.
+    upper = max(701, int(map_step) - 700)
+    aim = min(int(target), (700 + upper) // 2)
     for _ in range(8):
         plan = probe(window)
         fact = plan.projection(plan.initial_mode).memory_facts["max_room"]
         need = fact.get("telling_need", fact["need"])
         gap = need - fact["window"]
-        if plan.start == ("low", cause) and 700 < gap < 2_700:
+        if plan.start == ("low", cause) and 700 < gap < upper:
             return window, gap, plan
-        if cause == "request" and need - fact["zero_need"] >= 2_700:
+        if cause == "request" and need - fact["zero_need"] >= upper:
             return None  # no memory beside a request-tipped start fits the band: memory alone exceeds the Map's step
-        window = _math.ceil((need - fact["work"] - target) / (1 - fact["levels"] / 8))
+        window = _math.ceil((need - fact["work"] - aim) / (1 - fact["levels"] / 8))
     return None
 
 
@@ -346,10 +351,15 @@ def test_owner_max_or_its_recorded_reason_reaches_what_the_person_sees(main_loop
     env, memory = _installation(tmp_path / "world", monkeypatch)
     real = _capture_context_core(env, memory, {"id": "authored-main", "type": "task", "text": "Assignment"}, None, None)
     schemas, core = f.registry.schemas(), _replies(real, replies)
+    map_step = (
+        cf.estimate_context_prompt_tokens([{"role": "system", "content": [{"type": "text", "text": real.body_map}]}], [], provider="openai")
+        - cf.estimate_context_prompt_tokens([{"role": "system", "content": [{"type": "text", "text": real.body_map_parts}]}], [], provider="openai")
+    )
     if window_of == "crowded":  # half of a 2,400-reply memory's ordinary forms fit beside the Body Map
         held = _owner_start(env, _replies(real, 2_400), 2_000_000, schemas)
         band = _map_band(lambda w: _owner_start(env, _replies(real, 2_400), w, schemas),
-                         _crowded_window(held.projection("max").memory_facts["max_room"]), "memory")
+                         _crowded_window(held.projection("max").memory_facts["max_room"]), "memory",
+                         map_step=map_step)
         assert band, "no window puts the 2,400-reply start in the Body Map's band"
         window = band[0]
         twin = _owner_start(env, _replies(real, 24), window, schemas)
@@ -362,8 +372,8 @@ def test_owner_max_or_its_recorded_reason_reaches_what_the_person_sees(main_loop
                 break
             window = min(window - 1, _tipping_window(probe.projection(probe.initial_mode).memory_facts["max_room"]))
         # No request-tipped window lies in the Map's band: with no memory the request already misses Max, so the gate
-        # misses by at least my 24 replies' tellings (about 3,360 tokens), more than the Map's step saves (about 2,700).
-        assert _map_band(lambda w: _owner_start(env, core, w, schemas), window, "request") is None
+        # misses by at least my 24 replies' tellings (about 3,360 tokens), more than the Map's step saves.
+        assert _map_band(lambda w: _owner_start(env, core, w, schemas), window, "request", map_step=map_step) is None
         band = None
         twin = _owner_start(env, core, window, [])
     plan = _owner_start(env, core, window, schemas)
@@ -391,7 +401,7 @@ def test_owner_max_or_its_recorded_reason_reaches_what_the_person_sees(main_loop
         assert "body_map" in {row["section_id"] for row in shown.get("host_sections_addressed", ())}  # Map at its parts
         if band:  # and none of my memory below a telling
             from ouroboros.memory_forms import stage_of
-            snapshot = mv.snapshot_from_json(core.memory_view_json)
+            snapshot = core.memory_view
             level = mf.kept_level(snapshot, shown)
             assert all(stage_of(snapshot, step, ident) in mf.TELLING_STAGES for step, ids in level.addressed for ident in ids)
     if start[0] == "max":  # the Max measure prices what is sent: an over-count would move every derived window unseen

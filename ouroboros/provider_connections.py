@@ -30,11 +30,15 @@ from ouroboros.provider_models import (
     COMPATIBLE_LEGACY_PAIR, PROVIDER_CREDENTIAL_GROUPS, PROVIDER_KINDS, RouteParts, choice_error, compatible_endpoint,
     compatible_endpoint_configured, connection_id, openai_api_surface, parse_model_route,
 )
+from ouroboros.compatible_profiles import canonical_row, endpoint_refusal, profile_address, profile_error, profile_of, row_error
 from ouroboros.settings_integrity import runtime_setting
 
 log = logging.getLogger(__name__)
 Reader = Callable[..., Any]  # read(flat_setting_key, default) -> the raw saved value
 _ROW_META = ("kind", "name", "label", "enabled")
+# A named row's fields beyond its kind's: OpenRouter's provider routing, a compatible key's explicit profile
+# (``compatible_profiles``; an older Settings can refuse a profile it does not know).
+_ROW_EXTRAS = {"openrouter": {"provider_routing"}, "openai-compatible": {"profile"}}
 _SURFACE_KEY = PROVIDER_KINDS["openai"].flat_key("api_surface")
 # The built-in compatible address: the dedicated key and the legacy one it falls back to (``compatible_endpoint``).
 _COMPATIBLE_ADDRESS = PROVIDER_KINDS["openai-compatible"].flat_key("base_url")
@@ -109,17 +113,31 @@ def connection_values(route: RouteParts, read: Reader, rows: Iterable[Mapping[st
         raise unavailable(route, "kind_mismatch" if named_elsewhere else "missing")
     if not _enabled(row):
         raise unavailable(route, "disabled")
-    if not _ready(route.kind, row.get):
-        if _keyed(route.kind):
-            from ouroboros.credential_refusal import CredentialMissing
-
-            raise CredentialMissing(route.kind, route.connection, route.model)
-        raise unavailable(route, "missing")
+    require_connection_credential(route, read, rows)
+    if profile_of(row):  # it sends to the one endpoint its key is bound to, in that spelling
+        row = canonical_row(row)
     return lambda field, default="": row.get(field, default)
+
+
+def _profile_refusal(route: RouteParts, rows: tuple[dict, ...]) -> str:
+    """Why a named profiled key (``compatible_profiles``) cannot send, or '': ``invalid`` for a profile this body does
+    not know, ``credential`` without its key (no profile's endpoint has a no-auth setting), ``not_a_<profile>_endpoint``
+    at an address that is not its own (a document Settings did not write); each refuses before any request."""
+    row = find_row(rows, route.kind, route.connection) if route.connection else None
+    if not row or route.kind != "openai-compatible":
+        return ""
+    if profile_error(row.get("profile", "")):
+        return "invalid"
+    if profile := profile_of(row):
+        return ("credential" if not _text(row.get("api_key")) else "" if profile_address(profile, row.get("base_url"))
+                else endpoint_refusal(profile))
+    return ""
 
 
 def _has_credential(route: RouteParts, read: Reader, rows: tuple[dict, ...]) -> bool:
     """Whether the connection carries its credential/endpoint, enabled or not."""
+    if _profile_refusal(route, rows):
+        return False
     if route.connection:
         row = find_row(rows, route.kind, route.connection)
         return row is not None and _ready(route.kind, row.get)
@@ -127,6 +145,18 @@ def _has_credential(route: RouteParts, read: Reader, rows: tuple[dict, ...]) -> 
         return compatible_endpoint_configured(lambda key: _text(read(key, "")))
     spec = PROVIDER_KINDS[route.kind]
     return _ready(route.kind, lambda field: read(spec.flat_key(field), ""))
+
+
+def require_connection_credential(route: RouteParts, read: Reader, rows: tuple[dict, ...]) -> None:
+    """Raise the connection's typed refusal for an absent credential or endpoint."""
+    if _has_credential(route, read, rows):
+        return
+    refusal = _profile_refusal(route, rows)
+    if _keyed(route.kind) or refusal == "credential":
+        from ouroboros.credential_refusal import CredentialMissing
+
+        raise CredentialMissing(route.kind, route.connection, route.model)
+    raise unavailable(route, refusal or "missing")
 
 
 def connection_configured(route: RouteParts, read: Reader, rows: Iterable[Mapping[str, Any]]) -> bool:
@@ -163,6 +193,17 @@ def configured_connections(settings: Mapping[str, Any] | None = None) -> list[tu
             if connection_configured(route, read, rows)]
 
 
+def model_connection_profile(model: str, settings: Mapping[str, Any] | None = None,
+                             use_local: bool | None = None) -> str:
+    """The explicit profile of the named row ``model`` routes to, ready or not ('' without one); never its model ID.
+    ``use_local`` is the caller's lane, read as ``parse_model_route`` reads it (None: the legacy label decides)."""
+    route = parse_model_route(model, use_local=use_local)
+    if not (route.valid and route.connection):
+        return ""
+    _read, rows = settings_view(settings)
+    return profile_of(find_row(rows, route.kind, route.connection))
+
+
 def connection_display(kind: str, name: str, rows: Iterable[Mapping[str, Any]]) -> str:
     """The picker label of a connection: ``OpenRouter``, ``OpenRouter · Claude credits``."""
     spec = PROVIDER_KINDS[kind]
@@ -171,7 +212,8 @@ def connection_display(kind: str, name: str, rows: Iterable[Mapping[str, Any]]) 
     return f"{spec.label} · {_text((find_row(rows, kind, name) or {}).get('label')) or name}"
 
 
-def connections_meta(settings: Mapping[str, Any], document: Mapping[str, Any]) -> list[dict]:
+def connections_meta(settings: Mapping[str, Any], document: Mapping[str, Any],
+                     launched: Iterable[str] = ()) -> list[dict]:
     """``GET /api/settings`` ``_meta.connections``: every connection as the picker shows it.
 
     ``source`` says where its credential is read from now: the saved document,
@@ -180,8 +222,10 @@ def connections_meta(settings: Mapping[str, Any], document: Mapping[str, Any]) -
     ``cache_hints: {refused, learned_at}`` (``request_wire_contract.endpoint_cache_hint_refusal``);
     a private one carries ``unidentified``: its ``/v1`` admission at the endpoint it has (``consent``, ``prior``
     or none), the Ollama read at its address and what its own last check identified there
-    (``llm_ollama_guard.connection_facts``)."""
+    (``llm_ollama_guard.connection_facts``). A named row whose id is in ``launched`` (``launch_connection_ids``)
+    carries ``launch_backed: true``, whether or not the document now saves a row for it."""
     read, rows = settings_view(settings)
+    launched = set(launched)
     saved = document if isinstance(document, Mapping) else {}
     saved_read, saved_rows = saved.get, connection_rows(saved.get(CONNECTIONS_KEY))
     out = []
@@ -198,8 +242,21 @@ def connections_meta(settings: Mapping[str, Any], document: Mapping[str, Any]) -
             "source": "none" if not configured else "settings" if in_document else "environment",
             "id": connection_id(route.kind, name), "display": connection_display(route.kind, name, rows),
             **(_compatible_facts(route, read, row) if route.kind == "openai-compatible" and configured else {}),
+            **({"launch_backed": True} if name and connection_id(route.kind, name) in launched else {}),
         })
     return out
+
+
+def launch_connection_ids(environ: Mapping[str, Any] | None = None) -> set[str]:
+    """The ids of the named rows the operator's own launch ``OUROBOROS_CONNECTIONS`` supplies (``environ``, by default
+    ``settings_integrity.skill_environ``: never a value this process tree projected). Settings offers Turn off for
+    these rows, even when a saved choice also names one. Ids only, no values."""
+    from ouroboros.settings_integrity import skill_environ
+
+    source = skill_environ() if environ is None else environ
+    return {connection_id(kind, name) for row in connection_rows(source.get(CONNECTIONS_KEY))
+            if (kind := _text(row.get("kind"))) in PROVIDER_KINDS
+            and (name := _text(row.get("name"))) and name != BUILTIN_CONNECTION}
 
 
 def direct_provider_defaults(provider: str, settings: Mapping[str, Any] | None = None, connection: str | None = "") -> dict:
@@ -404,7 +461,7 @@ def normalize_connections(raw: Any) -> tuple[list[dict], str]:
             return [], f"{where}: enabled must be true or false."
         fields = {field for field, _flat, _secret in spec.fields}
         allowed = {"kind", "name", "enabled"} if name == BUILTIN_CONNECTION else (
-            set(_ROW_META) | fields | ({"provider_routing"} if kind == "openrouter" else set()))
+            set(_ROW_META) | fields | _ROW_EXTRAS.get(kind, set()))
         unknown = sorted(set(row) - allowed)
         if unknown:
             return [], (f"{where}: the built-in {spec.label} connection's row carries only kind, name and enabled; "
@@ -420,9 +477,11 @@ def normalize_connections(raw: Any) -> tuple[list[dict], str]:
                 isinstance(routing, str) and (routing.strip().lower() in _OR_PROVIDER_PRESETS
                                               or isinstance(_json_object(routing), dict))):
             return [], f"{where}: provider_routing must be a preset ({', '.join(_OR_PROVIDER_PRESETS)}) or a JSON object."
+        if "profile" in row and (error := row_error({**row, "kind": kind})):
+            return [], f"{where}: {error}."
         # A consent is saved as the id of the endpoint it names, never that URL.
         consent = {CONSENT_FIELD: consent_token(row[CONSENT_FIELD])} if _text(row.get(CONSENT_FIELD)) else {}
-        rows.append({**row, **consent, "kind": kind, "name": name})
+        rows.append(canonical_row({**row, **consent, "kind": kind, "name": name}))
     return rows, ""
 
 
@@ -546,6 +605,14 @@ def connection_account_matches(account: Any, model: str, use_local: bool) -> boo
     name = api_connection_for_model(model, use_local)
     prefix = f"api:{name}#"
     return bool(name and isinstance(account, str) and account.startswith(prefix) and _REVISION.fullmatch(account[len(prefix):]))
+
+
+def refused_dispatch_account(error: Any, model: str, use_local: bool = False) -> str:
+    """Read the refused attempt's saved connection revision, independent of its fit. A key repaired while trying
+    other routes wakes its wait at once. Without proof for ``model``'s connection, watch from wait entry instead."""
+    capture = getattr(error, "physical_attempt_capture", None)
+    account = getattr(capture, "connection_revision", "")
+    return account if connection_account_matches(account, model, use_local) else ""
 
 
 def plan_connection_revisions(read: tuple | None, before: Mapping[str, Any], proposed: Mapping[str, Any]) -> dict:

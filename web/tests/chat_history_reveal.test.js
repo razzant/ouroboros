@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createChatHistoryPager } from '../modules/chat_history.js';
-import { createHistoryReveal } from '../modules/chat_history_reveal.js';
+import { createHistoryReveal, protectedHistoryRows } from '../modules/chat_history_reveal.js';
 import { installDomDouble } from './dom_double.js';
 
 const recent = { messages: [{ history_id: 'chat:900', text: 'now' }], page_cursor: 'replay:recent', next_cursor: 'before:899',
@@ -121,14 +121,22 @@ test('a landing is the task’s card, else its own row, and nothing when the pag
     const node = (data) => ({ isConnected: true, dataset: data });
     const card = node({ taskId: 't-card' }), reply = node({ taskId: 't-reply' }), stamped = node({ historyId: 'chat:7' });
     const feed = { querySelectorAll: (selector) => (selector === '[data-task-id]' ? [reply, card] : [reply, card, stamped]) };
-    const records = new Map([['t-card', { root: card }], ['t-gone', { root: { isConnected: false } }]]);
+    const records = new Map([['t-card', { root: card }], ['t-gone', { root: { isConnected: false, dataset: { taskId: 't-gone' } } }]]);
     let result = { status: 'applied', anchor: { state: 'found', history_id: 'chat:7' } };
     let atNewest = true;
     const reading = { stick: true, nearBottom: () => atNewest, claim: () => () => true };
     const pages = { 'chat:1': 'replay:here', 'progress:100': 'replay:card' };
     const pager = { around: async () => result, revisit: async () => result, pageOf: (id) => pages[id] ?? null };
     const reveal = createHistoryReveal({ pager, reading, feed, records, present: () => true });
-    assert.deepEqual(reveal.departure({ historyId: 'chat:1' }), { anchor: { historyId: 'chat:1' }, cursor: 'replay:here', present: true });
+    let reads = 0;
+    pager.around = async () => { reads += 1; return result; };
+    const { held, ...left } = reveal.departure({ historyId: 'chat:1' });
+    assert.deepEqual(left, { anchor: { historyId: 'chat:1' }, cursor: 'replay:here', present: true });
+    // At Back's time: whether a page of the chain still holds it (one let go is read again before a mere neighbour).
+    assert.equal(held(), true);
+    delete pages['chat:1'];
+    assert.equal(held(), false, 'its page was let go');
+    pages['chat:1'] = 'replay:here';
     // Held to the newest message but moved off it without a gesture (focus, find in page): a passage, not the present.
     atNewest = false;
     assert.equal(reveal.departure({ historyId: 'chat:1' }).present, false);
@@ -139,6 +147,14 @@ test('a landing is the task’s card, else its own row, and nothing when the pag
     const header = { historyId: '', cardChain: [{ node: { dataset: { taskId: 't-c', historySource: 'progress', historyOffset: '100' } } }] };
     assert.equal(reveal.departure(header).cursor, 'replay:card');
     assert.equal(reveal.departure({ historyId: '' }).cursor, null);
+    // A helper's heading can inherit an outer history ID, which is not evidence for that helper.
+    const child = { root: header.cardChain[0].node, isSubagent: true, historyIds: new Set(['progress:100']) };
+    records.set('t-c', child);
+    const heading = { ...header, cardChain: [{ ...header.cardChain[0], taskId: 't-c' }], historyId: 'chat:1' };
+    assert.equal(reveal.departure(heading).cursor, 'replay:card');
+    child.historyIds.clear();
+    assert.equal(reveal.departure(heading).cursor, null, 'no sibling or ancestor replay for a heading without a source');
+    assert.equal(reveal.departure({ ...heading, lineKey: 'drawn-line' }).cursor, 'replay:here', 'an actual line keeps its own ID');
     assert.equal((await reveal.task('t-card', () => true)).target, card);
     assert.equal((await reveal.task('t-reply', () => true)).target, reply);
     assert.equal((await reveal.task('t-gone', () => true)).target, stamped, 'a released card is not a landing');
@@ -147,7 +163,14 @@ test('a landing is the task’s card, else its own row, and nothing when the pag
     result = { status: 'error' };
     assert.deepEqual(await reveal.task('t-none', () => true), { state: 'unknown' });
     result = { status: 'anchor', anchor: { state: 'moved' } };
-    assert.deepEqual(await reveal.task('t-card', () => true), { state: 'moved' });
+    assert.deepEqual(await reveal.task('t-none', () => true), { state: 'moved' }, 'a card drawn nowhere keeps the read, which says where the work is');
+    reads = 0;
+    result = { status: 'applied' };
+    assert.deepEqual(await reveal.task('t-card', () => true), { target: card });
+    assert.deepEqual(await reveal.task('t-reply', () => true), { target: reply });
+    assert.equal(reveal.exact('task:t-reply'), null, 'an ordinary task reference still takes its canonical read');
+    assert.equal(reveal.exact('task:t-none'), null, 'nothing drawn: the quote keeps its read');
+    assert.equal(reads, 2, 'the history entry point reads; the work list opens its loaded card directly');
     assert.equal(await reveal.task('t-card', () => false), null, 'a navigation the reader left is dropped');
     result = { status: 'applied' };
     assert.equal(await reveal.revisit('replay:here', () => true), true);
@@ -157,6 +180,80 @@ test('a landing is the task’s card, else its own row, and nothing when the pag
     assert.equal(await reveal.revisit('replay:here', () => true), false, 'a read that failed for now: try again');
     result = { status: 'error', error: { status: 409 } };
     assert.equal(await reveal.revisit('replay:here', () => true), 'gone', 'the room changed: that page is no longer there');
+});
+
+test('a visible card heading does not pin unrelated pages; a clipped row is protected if actually selected', () => {
+    const env = installDomDouble();
+    try {
+        const feed = env.el('div'), root = env.el('div', { className: 'chat-live-card',
+            dataset: { historySource: 'progress', historyOffset: '9' } });
+        const head = env.el('div'), timeline = env.el('div', { dataset: { liveTimeline: '1' } });
+        const hidden = env.el('div', { dataset: { historyId: 'progress:12' } });
+        const line = env.el('div', { dataset: { historyId: 'progress:13' } });
+        const rect = (node, top, bottom) => {
+            node.getBoundingClientRect = () => ({ top, bottom });
+            node.getClientRects = () => [node.getBoundingClientRect()];
+        };
+        env.doc.body.append(feed); feed.append(root); root.append(head, timeline); timeline.append(hidden, line);
+        rect(feed, 100, 400); rect(head, 120, 150); rect(timeline, 160, 300);
+        rect(hidden, 135, 155); rect(line, 200, 240);
+        const records = new Map([['child', { root, summaryButtonEl: head, historyIds: new Set(['progress:9', 'progress:12', 'progress:13']) }]]);
+        env.doc.getSelection = () => ({ isCollapsed: true });
+        assert.deepEqual([...protectedHistoryRows(feed, records)].sort(), ['progress:13', 'progress:9']);
+        env.doc.getSelection = () => ({ isCollapsed: false, rangeCount: 1,
+            getRangeAt: () => ({ intersectsNode: candidate => hidden === candidate }) });
+        assert.deepEqual([...protectedHistoryRows(feed, records)].sort(), ['progress:12', 'progress:13', 'progress:9']);
+        root.dataset.laid = '1';
+        rect(root, 500, 900);
+        timeline.getBoundingClientRect = () => assert.fail('measured the contents of a sleeping card');
+        assert.deepEqual([...protectedHistoryRows(feed, records)], ['progress:12'], 'a selection still holds its line');
+        line.focus();
+        assert.deepEqual([...protectedHistoryRows(feed, records)].sort(), ['progress:12', 'progress:13']);
+        env.doc.getSelection = () => ({ isCollapsed: true });
+        env.doc.body.focus();
+        assert.deepEqual([...protectedHistoryRows(feed, records)], [], 'the unread card can retire');
+    } finally { env.restore(); }
+});
+
+test('Back to a heading prefers a page of its own, can revisit its live borrowed placement, and rejects a retired stamp', async () => {
+    const env = installDomDouble();
+    try {
+        const feed = env.el('div');
+        const root = env.el('div', { className: 'chat-live-card',
+            dataset: { taskId: 'parent', historySource: 'progress', historyOffset: '300' } });
+        const head = env.el('button', { dataset: { liveSummaryButton: '' } });
+        const parent = { root, summaryButtonEl: head, historyIds: new Set(['progress:500']), items: [] };
+        const helper = { historyIds: new Set(['progress:300']) };
+        env.doc.body.append(feed); feed.append(root); root.append(head);
+        const records = new Map([['parent', parent], ['helper', helper]]);
+        const cursors = new Map([['progress:300', 'helper-page'], ['progress:500', 'parent-page'], ['chat:20', 'neighbour-page']]);
+        const reads = [];
+        const pager = { pageOf: id => cursors.get(id), revisit: async cursor => { reads.push(cursor); return { status: 'applied' }; } };
+        const reveal = createHistoryReveal({ pager, feed, records, present: () => true, reading: { claim: () => () => true } });
+        const stamp = { node: head, historyId: 'chat:20', cardChain: [{ node: root, taskId: 'parent' }], fallbacks: [{ historyId: 'chat:20' }] };
+        assert.deepEqual([...protectedHistoryRows(feed, records)], ['progress:300'], 'hold the placement, not the later owned row');
+        const own = reveal.departure(stamp);
+        assert.equal(own.cursor, 'parent-page', 'its own row can restore the parent without the helper page');
+        assert.equal(own.held(), true);
+        cursors.delete('progress:500');
+        assert.equal(own.held(), false);
+        parent.historyIds.clear();
+        const borrowed = reveal.departure(stamp);
+        assert.equal(borrowed.cursor, 'helper-page', 'with no own page, the current placement is an eligible revisit');
+        assert.equal(borrowed.anchor.historyId, '', 'without the card, exact Back cannot land on a row inherited by geometry');
+        assert.equal(borrowed.held(), true);
+        cursors.delete('progress:300');
+        assert.equal(borrowed.held(), false);
+        assert.equal(await reveal.revisit(borrowed.cursor, () => true), true);
+        assert.deepEqual(reads, ['helper-page']);
+        root.dataset.historyLater = '1';
+        cursors.set('progress:300', 'helper-page');
+        assert.equal(reveal.departure(stamp).cursor, null, 'a still-loaded source from before a time-only move is not the placement');
+        delete root.dataset.historyLater;
+        helper.historyIds.clear();
+        assert.deepEqual([...protectedHistoryRows(feed, records)], [], 'an unowned retired stamp holds nothing');
+        assert.equal(reveal.departure(stamp).cursor, null, 'do not replay an old placement or a neighbour');
+    } finally { env.restore(); }
 });
 
 test('an exact reference cannot fall back to a task, portal, retained origin or folded repeat', async () => {
@@ -213,6 +310,32 @@ test('after a reload a collapsed child card opens by its System line’s source 
         assert.equal(target.textContent, 'line 1', 'the quoted line, never the one beside it');
         // An address the card does not hold stays unavailable, however its source row is named.
         assert.equal(reveal.exact('row:5@then#cccccccccccc', 'chat:201'), null, 'no node carries that exact address');
+    } finally { env.restore(); }
+});
+
+test('a longer digest lands only through the host\'s read of all of it, on the row drawn under its 12 hex; a near miss nowhere', async () => {
+    const env = installDomDouble();
+    try {
+        const drawn = 'row:7@2025-01-02T03:04:05+00:00#0123456789ab';
+        const right = `${drawn}cdef`, near = `${drawn}f`;  // its first 12 hex, then the wrong 13th
+        const feed = env.el('div');
+        env.doc.body.append(feed);
+        const row = env.el('div', { dataset: { rowAddress: drawn, historyId: 'chat:7' }, text: 'The full post' });
+        feed.append(row);
+        // As the host answers an exact read (gateway/history.py): it matches the whole digest (chat_chain.resolve_row),
+        // echoes the address as asked and names the row it found; a digest that matches no row finds nothing.
+        const reads = [];
+        const reveal = createHistoryReveal({ feed, records: new Map(), present: () => true, reading: { claim: () => () => true },
+            pager: { around: async (address) => {
+                reads.push(address);
+                return address === right ? { status: 'applied', anchor: { state: 'found', row_address: right, chat_id: 7, history_id: 'chat:7' } }
+                    : { status: 'anchor', anchor: { state: 'absent', row_address: address, chat_id: 7 } };
+            } } });
+        assert.equal(reveal.exact(right), null, 'before the read nothing here answers to a longer digest');
+        assert.equal(reveal.exact(near), null);
+        assert.deepEqual(await reveal.reference(right, () => true), { target: row });
+        assert.deepEqual(await reveal.reference(near, () => true), { state: 'absent', row_address: near, chat_id: 7 });
+        assert.deepEqual(reads, [right, near], 'each read asks for the address exactly as written');
     } finally { env.restore(); }
 });
 
@@ -301,5 +424,230 @@ test('around passes server anchor into applyPage and exact reveal never opens or
         assert.equal(landed.target.dataset.rowAddress, oldAddr);
         assert.equal(landed.target.textContent, 'Exact earlier update');
         assert.equal(neighborCard.dataset.expanded, '0');
+    } finally { env.restore(); }
+});
+
+test('a task whose card is an earlier Continue episode lands on the work\'s shown card, never on its hidden shell', async () => {
+    const node = (data, extra = {}) => ({ isConnected: true, dataset: data, closest: () => null, ...extra });
+    const shell = node({ taskId: 't-first', episodeOf: 't-cur' }, { hidden: true, closest: (s) => (s === '[hidden]' ? shell : null) });
+    const shown = node({ taskId: 't-cur' }, { hidden: false });
+    const feed = { querySelectorAll: () => [shell, shown] };
+    const records = new Map([['t-first', { root: shell }], ['t-cur', { root: shown }]]);
+    const reading = { stick: true, nearBottom: () => true, claim: () => () => true };
+    const result = { status: 'applied', anchor: { state: 'found', history_id: 'chat:1' } };
+    const pager = { around: async () => result, revisit: async () => result, pageOf: () => null };
+    const make = (recs) => createHistoryReveal({ pager, reading, feed, records: recs, present: () => true });
+    assert.equal((await make(records).task('t-first', () => true)).target, shown, 'the work\'s one card stands for its first attempt');
+    assert.equal((await make(records).task('t-cur', () => true)).target, shown);
+    // The shown card is not drawn: the shell is no landing, and the read says it shows nothing of it.
+    const alone = new Map([['t-first', { root: shell }]]);
+    assert.deepEqual(await make(alone).task('t-first', () => true), { state: 'unknown', left: true });
+});
+
+// The read's own fallback — the exact row it named — never lands inside that hidden shell either: the work's one
+// shown card stands for a hidden anchor, and without it there is no landing at all.
+test('a task landing whose named row stands in an earlier episode\'s hidden shell goes to the shown card, never the hidden anchor', async () => {
+    const shown = { isConnected: true, hidden: false, dataset: {}, closest: () => null };
+    const shell = { dataset: { episodeOf: 't-cur' }, closest: (sel) => (sel.includes('episode') ? shell : null) };
+    const lateRow = { dataset: { historyId: 'r-late' }, closest: (sel) => (sel.includes('episode') ? shell : null) };
+    const bySelector = { '[data-task-id]': [], '[data-history-id], [data-source-history-id]': [lateRow] };
+    const feed = { querySelectorAll: (sel) => bySelector[sel] || [] };
+    const reading = { stick: true, nearBottom: () => true, claim: () => () => true };
+    const result = { status: 'applied', anchor: { state: 'found', history_id: 'r-late' } };
+    const pager = { around: async () => result, revisit: async () => result, pageOf: () => null };
+    const make = (recs) => createHistoryReveal({ pager, reading, feed, records: recs, present: () => true });
+    // The registry holds no card of the episode asked for; the row its read named lives in the hidden shell.
+    assert.equal((await make(new Map([['t-cur', { root: shown }]])).task('t-2', () => true)).target, shown,
+        'the work\'s shown card stands for the hidden anchor');
+    assert.deepEqual(await make(new Map()).task('t-2', () => true), { state: 'unknown', left: true },
+        'no shown card to stand for it: no landing at all');
+});
+
+// A Main portal is the card quoted there, but never stands in for an exact row.
+test('mounted task quotes focus the shown card without a read, including a portal; nested rows stay exact', async () => {
+    const env = installDomDouble();
+    try {
+        const feed = env.el('div');
+        env.doc.body.append(feed);
+        const shown = env.el('div', { className: 'chat-live-card', dataset: { taskId: 't-cur', rowAddress: 'task:t-cur' }, text: 'The one card' });
+        const shell = env.el('div', { dataset: { taskId: 't-first', rowAddress: 'task:t-first', episodeOf: 't-cur' } });
+        shell.hidden = true;
+        const portal = env.el('div', { className: 'chat-live-card', dataset: { taskId: 't-main', rowAddress: 'task:t-main', portal: '1' } });
+        const gone = env.el('div', { className: 'chat-live-card', dataset: { taskId: 't-gone', episodeOf: 't-away' } });
+        gone.hidden = true;
+        feed.append(shown, shell, portal, gone);
+        const records = new Map([['t-cur', { root: shown }], ['t-first', { root: shell }], ['t-main', { root: portal }], ['t-gone', { root: gone }]]);
+        const reads = [];
+        const reveal = createHistoryReveal({ feed, records, present: () => true, reading: { claim: () => () => true },
+            pager: { around: async (address) => { reads.push(address); return { status: 'error', error: new Error('offline') }; } } });
+        assert.equal(reveal.exact('task:t-first'), shown, 'the quote opens the card drawn in the shell\'s place');
+        assert.equal(reveal.exact('task:t-cur'), shown, 'a current local card owns its stamped address');
+        assert.equal(reveal.exact('task:t-main'), portal, 'a work-card quote in Main returns to its portal');
+        assert.equal(reveal.exact('task:t-gone'), null, 'a shell whose successor is not drawn lands nowhere');
+        assert.deepEqual(await reveal.task('t-gone', () => true), { state: 'unknown' });
+        assert.deepEqual(reads, ['task:t-gone']);
+        assert.equal(await reveal.task('t-first', () => false), null, 'a navigation the reader left is dropped');
+
+        const address = 'row:9@then#aaaaaaaaaaaa';
+        const group = env.el('div', { className: 'chat-live-card', dataset: { taskId: 'team', expanded: '0' } });
+        const child = env.el('div', { className: 'chat-live-card', dataset: { taskId: 'helper', expanded: '0' } });
+        group.append(child);
+        feed.append(group);
+        records.set('team', { groupId: 'team', root: group, items: [] });
+        records.set('helper', { groupId: 'helper', root: child, isSubagent: true, parentGroupId: 'team', items: [{ replyAddress: address, sourceHistoryId: 'chat:9' }] });
+        const opened = [];
+        const lines = createHistoryReveal({ feed, records, present: () => true, reading: {},
+            pager: { around: async () => ({ status: 'applied', anchor: { state: 'found', row_address: address, history_id: 'chat:9' } }) },
+            expand(record) { opened.push(record.groupId); record.root.dataset.expanded = '1';
+                if (record.groupId === 'helper') child.append(env.el('div', { dataset: { rowAddress: address }, text: 'The quoted line' })); } });
+        assert.equal(lines.exact('task:helper'), child, 'a child reference opens the group and reaches that child');
+        assert.deepEqual(opened.splice(0), ['team']);
+        assert.equal(lines.exact(address, 'chat:9').textContent, 'The quoted line', 'the line itself, never the child or group card holding it');
+        assert.deepEqual(opened.sort(), ['helper', 'team'], 'both collapsed owners open, outside in');
+    } finally { env.restore(); }
+});
+
+test('a quote landing in a map member opens that member and an earlier episode\'s successor, never a card holding it only through the map', () => {
+    const env = installDomDouble();
+    try {
+        const feed = env.el('div');
+        env.doc.body.append(feed);
+        const card = (taskId, member = false) => env.el('div', { className: `chat-live-card${member ? ' subagent' : ''}`, dataset: { taskId, expanded: '0' } });
+        const quoted = 'row:7@then#aaaaaaaaaaaa', older = 'row:7@then#bbbbbbbbbbbb';
+        // A root's map holds A, whose own container holds B (task_map.js: a member's container has no map); B's line is quoted.
+        const team = (rootId, address) => {
+            const a = card(`${rootId}-a`, true), b = card(`${rootId}-b`, true);
+            const line = env.el('div', { className: 'chat-live-line', dataset: { rowAddress: address }, text: 'B reported' });
+            b.append(env.el('div', { className: 'chat-live-timeline' }, line));
+            a.append(env.el('div', { className: 'chat-subagents', dataset: { subagentsFor: a.dataset.taskId } }, b));
+            return { a, b, line, box: env.el('div', { className: 'chat-subagents', dataset: { map: '1', subagentsFor: rootId } }, a) };
+        };
+        const root = card('r'), now = team('r', quoted);
+        root.append(now.box);
+        // A collapsed member draws its lines once opened: until then its record alone names the quoted row.
+        const later = 'row:7@then#cccccccccccc', cold = team('c', later), coldRoot = card('c');
+        cold.line.remove();
+        coldRoot.append(cold.box);
+        // An earlier Continue episode's map rides in its successor's card, inside that episode's disclosure (task_episodes.js).
+        const successor = card('s'), then = team('p', older);
+        const episode = env.el('details', { className: 'chat-episode-history', dataset: { episodeTask: 'p' } }, then.box);
+        successor.append(env.el('div', { className: 'chat-live-episode-history' }, episode));
+        feed.append(root, successor, coldRoot);
+        const records = new Map([[root, 'r'], [now.a, 'r'], [now.b, 'r-a'], [successor, ''], [then.a, 'p'], [then.b, 'p-a'],
+            [coldRoot, ''], [cold.a, 'c'], [cold.b, 'c-a']]
+            .map(([el, parent]) => [el.dataset.taskId, { groupId: el.dataset.taskId, root: el, parentGroupId: parent }]));
+        records.get('c-b').items = [{ replyAddress: later }];
+        const opened = [], hydrated = [];
+        const reveal = createHistoryReveal({ feed, records, present: () => true, reading: {}, pager: {},
+            expand(record) { opened.push(record.groupId); if (record.root === cold.b) cold.b.firstElementChild.append(cold.line); },
+            hydrate: (record) => hydrated.push(record.groupId) });
+        assert.equal(reveal.exact(quoted), now.line);
+        assert.deepEqual([opened.splice(0), hydrated.splice(0)], [['r-b'], ['r-b']], 'the member, never A or the map\'s root');
+        assert.equal(reveal.exact(older), then.line);
+        assert.deepEqual([opened.splice(0), hydrated.splice(0), episode.open], [['p-b', 's'], ['p-b', 's'], true],
+            'the member and its successor');
+        assert.equal(reveal.exact(later), cold.line);
+        assert.deepEqual([opened, hydrated], [['c-b'], ['c-b']], 'a line drawn by its opening: still the member alone');
+    } finally { env.restore(); }
+});
+
+// Continue (task_episodes.js) and a team's map at once: the earlier attempt's quote lands on the work's shown card, its
+// helper's on that helper's own card, read under the earlier map inside the successor's Details. A look (app.js asks it
+// before it shows the room) says so first and opens, reads or picks nothing.
+test('an earlier attempt and its helper land without a read: the look moves nothing, the reveal opens the successor alone', () => {
+    const env = installDomDouble();
+    try {
+        const feed = env.el('div');
+        env.doc.body.append(feed);
+        const card = (taskId, member = false) => env.el('div', { className: `chat-live-card${member ? ' subagent' : ''}`, dataset: { taskId, expanded: '0' } });
+        const drawn = 'row:7@then#bbbbbbbbbbbb', undrawn = 'row:7@then#cccccccccccc';
+        const lead = card('p-a', true), helper = card('p-b', true);
+        helper.append(env.el('div', { dataset: { rowAddress: drawn }, text: 'B reported' }));
+        lead.append(env.el('div', { className: 'chat-subagents', dataset: { subagentsFor: 'p-a' } }, helper));
+        const box = env.el('div', { className: 'chat-subagents', dataset: { map: '1', subagentsFor: 'p' } }, lead);
+        const episode = env.el('details', { className: 'chat-episode-history', dataset: { episodeTask: 'p' } }, box);
+        const history = env.el('div', { className: 'chat-live-episode-history' }, episode);
+        const shell = card('p'), successor = card('s');
+        Object.assign(shell.dataset, { rowAddress: 'task:p', episodeOf: 's' });
+        shell.hidden = true;
+        successor.append(history);
+        feed.append(shell, successor);
+        const records = new Map([[shell, ''], [successor, ''], [lead, 'p'], [helper, 'p-a']].map(([el, parent]) => [el.dataset.taskId,
+            { groupId: el.dataset.taskId, root: el, parentGroupId: parent, isSubagent: el.classList.contains('subagent') }]));
+        records.get('p-b').items = [{ replyAddress: undrawn }];
+        const moved = [];
+        const reveal = createHistoryReveal({ feed, records, present: () => true, reading: {}, pager: {},
+            expand: (record) => moved.push(`open ${record.groupId}`), hydrate: (record) => moved.push(`read ${record.groupId}`),
+            surface: (node) => { moved.push(`pick ${node.dataset.taskId}`); return node; } });
+        assert.deepEqual(['task:p', 'task:p-b', drawn, undrawn].map((address) => reveal.draws(address)), [true, true, true, false],
+            'the shell stands for its successor and the helper is drawn in it; a line drawn only by an opening asks a read');
+        assert.deepEqual([moved, episode.open === true], [[], false], 'a look opens, reads and picks nothing');
+        assert.equal(reveal.exact('task:p'), successor, 'the earlier attempt lands on the work\'s shown card');
+        assert.deepEqual(moved.splice(0), ['pick s']);
+        assert.equal(reveal.exact('task:p-b'), helper, 'its helper lands on its own card');
+        assert.deepEqual([moved.splice(0), episode.open], [['open s', 'read s', 'pick p-b'], true],
+            'the successor opens to show the episode; the lead holding the helper only through the map stays as it was');
+        history.hidden = true;  // its earlier episodes' pages left (task_episodes.js)
+        assert.deepEqual([reveal.draws('task:p-b'), reveal.exact('task:p-b'), reveal.draws('task:p')], [false, null, true]);
+    } finally { env.restore(); }
+});
+
+// The same work once its current attempt moved to a Project: Main draws it as a portal (work_portal.js), the earlier
+// attempt folded into it, and that attempt's team and lines live in the room. Only the portal's quote and the earlier
+// attempt's own land on the portal; for anything it holds the read decides, before anything opens, reads or is picked,
+// and a landing after that read never opens the portal either. A copy projected from another room is no landing.
+test('a portal\'s earlier attempt and the portal land on it; what it holds asks a read before anything opens', async () => {
+    const env = installDomDouble();
+    try {
+        const feed = env.el('div');
+        env.doc.body.append(feed);
+        const card = (taskId, member = false) => env.el('div', { className: `chat-live-card${member ? ' subagent' : ''}`, dataset: { taskId, expanded: '0' } });
+        const drawn = 'row:7@then#bbbbbbbbbbbb', undrawn = 'row:7@then#cccccccccccc', own = 'row:7@then#dddddddddddd';
+        const lead = card('p-a', true), helper = card('p-b', true);
+        helper.append(env.el('div', { dataset: { rowAddress: drawn, historyId: 'chat:70' }, text: 'B reported' }));
+        lead.append(env.el('div', { className: 'chat-subagents', dataset: { subagentsFor: 'p-a' } }, helper));
+        const box = env.el('div', { className: 'chat-subagents', dataset: { map: '1', subagentsFor: 'p' } }, lead);
+        const episode = env.el('details', { className: 'chat-episode-history', dataset: { episodeTask: 'p' } }, box);
+        const shell = card('p'), portal = card('s');
+        Object.assign(shell.dataset, { rowAddress: 'task:p', episodeOf: 's' });
+        Object.assign(portal.dataset, { rowAddress: 'task:s', portal: '1' });
+        shell.hidden = true;
+        portal.append(env.el('div', { className: 'chat-live-episode-history' }, episode));
+        const copy = env.el('div', { className: 'chat-bubble', dataset: { taskId: 'q', originProjected: '1' }, text: 'The request, kept' });
+        feed.append(shell, portal, copy);
+        const records = new Map([[shell, ''], [portal, ''], [lead, 'p'], [helper, 'p-a']].map(([el, parent]) => [el.dataset.taskId,
+            { groupId: el.dataset.taskId, root: el, parentGroupId: parent, isSubagent: el.classList.contains('subagent') }]));
+        records.get('p').episodeDisclosure = episode;
+        records.get('p').items = [{ replyAddress: own }];        // the earlier attempt's line, drawn once its card opens
+        records.get('p-b').items = [{ replyAddress: undrawn }];  // the helper's, likewise
+        const moved = [], reads = [];
+        let answer = { status: 'anchor', anchor: { state: 'moved', chat_id: 7 } };
+        const reveal = createHistoryReveal({ feed, records, present: () => true, reading: { claim: () => () => true },
+            pager: { around: async (address) => { reads.push(address); return answer; } },
+            expand: (record) => moved.push(`open ${record.groupId}`), hydrate: (record) => moved.push(`read ${record.groupId}`),
+            surface: (node) => { moved.push(`pick ${node.dataset.taskId}`); return node; } });
+        const held = ['task:p-a', 'task:p-b', drawn, undrawn, own];
+        const untouched = () => [moved.splice(0), episode.open === true, portal.dataset.expanded];
+        assert.deepEqual(['task:s', 'task:p', ...held].map((address) => reveal.draws(address)), [true, true, false, false, false, false, false]);
+        assert.deepEqual(held.map((address) => reveal.exact(address)), [null, null, null, null, null],
+            'what the portal holds lands nowhere here without a read');
+        assert.deepEqual(untouched(), [[], false, '0'], 'and nothing opened, read or picked before that read');
+        // The read says where: another room (the press goes there), or a page drawn here, where nothing of it shows.
+        assert.deepEqual(await reveal.reference('task:p-b', () => true), { state: 'moved', chat_id: 7 });
+        answer = { status: 'applied', anchor: { state: 'found', task_id: 'p-b', history_id: 'chat:70' } };
+        assert.deepEqual(await reveal.reference('task:p-b', () => true), { state: 'unavailable', left: true });
+        assert.deepEqual(await reveal.task('p-b', () => true), { state: 'unknown', left: true });
+        answer = { status: 'applied', anchor: { state: 'found', row_address: drawn, history_id: 'chat:70' } };
+        assert.deepEqual(await reveal.reference(drawn, () => true), { state: 'unavailable', left: true });
+        answer = { status: 'applied', anchor: { state: 'found', task_id: 'q', history_id: 'chat:404' } };
+        assert.deepEqual(await reveal.task('q', () => true), { state: 'unknown', left: true }, 'a projected copy is no landing');
+        assert.deepEqual(untouched(), [[], false, '0']);
+        assert.deepEqual(reads, ['task:p-b', 'task:p-b', 'task:p-b', drawn, 'task:q']);
+        // The portal's quote and the earlier attempt's land on the portal, with a read or without; its history stays shut.
+        assert.equal(reveal.exact('task:s'), portal);
+        assert.equal(reveal.exact('task:p'), portal);
+        answer = { status: 'applied', anchor: { state: 'found', task_id: 'p', history_id: 'chat:60' } };
+        assert.deepEqual(await reveal.task('p', () => true), { target: portal });
+        assert.deepEqual(untouched(), [['pick s', 'pick s', 'pick s'], false, '0']);
     } finally { env.restore(); }
 });

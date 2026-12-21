@@ -4,7 +4,7 @@ One FastMCP app is also its own OAuth server through the SDK's provider interfac
 registration, PKCE, refresh tokens that rotate (a reused one is refused, as for public clients),
 revocation and an ``iss`` in every return. The real SDK transport lists and calls through
 ``StoredBearer``; ``begin``, the provider's redirect and ``complete`` run as the owner's browser and
-the builtin return page would.
+the builtin return page would. Review findings that need no real server run on the shared ``in_memory_provider``.
 """
 
 from __future__ import annotations
@@ -22,7 +22,7 @@ import httpx
 import pytest
 
 from ouroboros import config, mcp_client, mcp_oauth, oauth_engine
-from tests._mcp_loopback import _Provider, loopback  # noqa: F401 -- the SSE fixture
+from tests._mcp_loopback import _Provider, bearer_call, in_memory_provider, loopback  # noqa: F401 -- the SSE fixture
 
 
 def _serve_authorizing_server(running):
@@ -275,62 +275,19 @@ def test_a_bare_401_without_a_bearer_challenge_stays_an_ordinary_error(tmp_path,
 # -- review findings (MCP_RV1), each against its producer ------------------------------------------------------
 
 
-def _mock_as(monkeypatch, tmp_path, *, issuer="https://auth.example", token_scope=None, prm_status=200):
-    """An authorization server in memory: resource metadata (or not), metadata, registration and tokens."""
-    import types
-
-    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
-    cfg = mcp_client.normalize_server_config({"id": "rv1", "enabled": True, "url": "https://mcp.example/mcp"})
-    base = issuer.rstrip("/")
-    metadata = {"issuer": issuer, "authorization_endpoint": base + "/authorize", "token_endpoint": base + "/token",
-                "registration_endpoint": base + "/register", "code_challenge_methods_supported": ["S256"],
-                "authorization_response_iss_parameter_supported": True}
-    seen = types.SimpleNamespace(paths=[])
-
-    def answer(request):
-        seen.paths.append(request.url.path)
-        if "oauth-protected-resource" in request.url.path:
-            if prm_status != 200:
-                return httpx.Response(prm_status)
-            return httpx.Response(200, json={"resource": cfg.url, "authorization_servers": [issuer],
-                                             "scopes_supported": ["files:read"]})
-        if "oauth-authorization-server" in request.url.path:
-            return httpx.Response(200, json=metadata)
-        if request.url.path == "/register":
-            return httpx.Response(201, json={**json.loads(request.content), "client_id": "synthetic-client"})
-        if request.url.path == "/token":
-            body = {"access_token": "synthetic-access", "refresh_token": "synthetic-refresh", "expires_in": 3600,
-                    "token_type": "Bearer", **({"scope": token_scope} if token_scope is not None else {})}
-            return httpx.Response(200, json=body)
-        raise AssertionError(str(request.url))
-
-    monkeypatch.setattr(oauth_engine, "http_client", lambda **_options: httpx.AsyncClient(transport=httpx.MockTransport(answer)))
-    return cfg, metadata, seen
-
-
 def _state_of(started) -> str:
     return dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(started["url"]).query))["state"]
 
 
-def _bearer_call(cfg, resource):
-    async def call():
-        async with httpx.AsyncClient(auth=mcp_oauth.StoredBearer(cfg), transport=httpx.MockTransport(resource)) as client:
-            with pytest.raises(mcp_oauth.MCPAuthRequired) as caught:
-                await client.get(cfg.url)
-            return caught.value
-
-    return asyncio.run(call())
-
-
 def test_an_issuer_published_without_a_trailing_slash_is_compared_as_published(monkeypatch, tmp_path):
-    cfg, _metadata, _seen = _mock_as(monkeypatch, tmp_path)  # "https://auth.example", as the RFC 9207 iss sends it
+    cfg, _metadata, _seen = in_memory_provider(monkeypatch, tmp_path)  # "https://auth.example", as the RFC 9207 iss sends it
     started = asyncio.run(mcp_oauth.begin(cfg))
     assert asyncio.run(mcp_oauth.complete(cfg, state=_state_of(started), code="c", iss="https://auth.example"))["ok"]
     assert _file(cfg)["issuer"] == "https://auth.example"
 
 
 def test_without_resource_metadata_the_issuer_must_be_the_servers_origin(monkeypatch, tmp_path):
-    cfg, metadata, _seen = _mock_as(monkeypatch, tmp_path, issuer="https://mcp.example", prm_status=404)
+    cfg, metadata, _seen = in_memory_provider(monkeypatch, tmp_path, issuer="https://mcp.example", prm=404)
     assert asyncio.run(mcp_oauth.begin(cfg))["url"].startswith("https://mcp.example/authorize")  # legacy, honest
     metadata["issuer"] = "https://elsewhere.example"
     with pytest.raises(mcp_oauth.MCPAuthRequired) as caught:
@@ -339,10 +296,10 @@ def test_without_resource_metadata_the_issuer_must_be_the_servers_origin(monkeyp
 
 
 def test_a_busy_resource_server_stops_discovery_instead_of_trying_another_issuer(monkeypatch, tmp_path):
-    cfg, _metadata, seen = _mock_as(monkeypatch, tmp_path, prm_status=503)
+    cfg, _metadata, seen = in_memory_provider(monkeypatch, tmp_path, prm=503)
     with pytest.raises(httpx.HTTPStatusError):
         asyncio.run(mcp_oauth.begin(cfg))
-    assert not any("oauth-authorization-server" in path for path in seen.paths)
+    assert not any("oauth-authorization-server" in url for url in seen.requests)
 
 
 def test_a_draft_test_of_another_address_never_replaces_the_saved_sign_in(signin):
@@ -381,14 +338,14 @@ def test_an_sse_post_refused_for_sign_in_ends_the_session_at_once(loopback, monk
 
 
 def test_insufficient_scope_keeps_the_grant_and_shows_the_step_up(monkeypatch, tmp_path):
-    cfg, _metadata, _seen = _mock_as(monkeypatch, tmp_path)
+    cfg, _metadata, _seen = in_memory_provider(monkeypatch, tmp_path)
     times = iter(["2026-11-22T10:00:00+00:00", "2026-11-22T11:00:00+00:00"])
     monkeypatch.setattr(mcp_oauth, "utc_now_iso", lambda: next(times))
     grant = {"tokens": {"access_token": "synthetic-access", "scope": "files:read"}}
     mcp_oauth._save(cfg, grant)
 
     def write_refused():
-        return _bearer_call(cfg, lambda request: httpx.Response(403, headers={
+        return bearer_call(cfg, lambda request: httpx.Response(403, headers={
             "WWW-Authenticate": 'Bearer error="insufficient_scope", scope="files:write"'}))
     assert write_refused().reason == "insufficient_scope"
     row = mcp_oauth.status(cfg)
@@ -402,17 +359,18 @@ def test_insufficient_scope_keeps_the_grant_and_shows_the_step_up(monkeypatch, t
 
 
 def test_a_403_after_a_refreshed_retry_is_still_the_typed_step_up(monkeypatch, tmp_path):
-    cfg, _metadata, _seen = _mock_as(monkeypatch, tmp_path)
+    cfg, _metadata, seen = in_memory_provider(monkeypatch, tmp_path)
+    seen.granted = None  # the refresh answer names no scope
     mcp_oauth._save(cfg, {"tokens": {"access_token": "old-access", "refresh_token": "synthetic-refresh"},
                           "metadata": {"token_endpoint": "https://auth.example/token"}, "client": {"client_id": "c"}})
     answers = [httpx.Response(401, headers={"WWW-Authenticate": "Bearer"}),
                httpx.Response(403, headers={"WWW-Authenticate": 'Bearer error="insufficient_scope", scope="write"'})]
-    assert _bearer_call(cfg, lambda request: answers.pop(0)).reason == "insufficient_scope"
+    assert bearer_call(cfg, lambda request: answers.pop(0)).reason == "insufficient_scope"
     assert mcp_oauth._load(cfg)["required_scope"] == "write"
 
 
 def test_two_requests_of_one_event_loop_share_one_refresh_without_blocking_it(monkeypatch, tmp_path):
-    cfg, _metadata, _seen = _mock_as(monkeypatch, tmp_path)
+    cfg, _metadata, _seen = in_memory_provider(monkeypatch, tmp_path)
     mcp_oauth._save(cfg, {"tokens": {"access_token": "old-access", "expires_at": 1, "refresh_token": "synthetic-refresh"},
                           "metadata": {"token_endpoint": "https://auth.example/token"}, "client": {"client_id": "c"}})
     monkeypatch.setattr(oauth_engine, "MCP_OAUTH_LOCK_WAIT_SEC", 0.25)  # only the failure wait is shortened
@@ -432,11 +390,12 @@ def test_two_requests_of_one_event_loop_share_one_refresh_without_blocking_it(mo
 
 
 def test_a_scope_the_token_endpoint_does_not_repeat_survives_a_step_up(monkeypatch, tmp_path):
-    cfg, _metadata, _seen = _mock_as(monkeypatch, tmp_path)  # token answers omit scope (RFC 6749 §5.1: unchanged)
+    cfg, _metadata, seen = in_memory_provider(monkeypatch, tmp_path, prm_scopes=["files:read"])
+    seen.granted = None  # token answers omit scope (RFC 6749 §5.1: unchanged)
     started = asyncio.run(mcp_oauth.begin(cfg))
     asyncio.run(mcp_oauth.complete(cfg, state=_state_of(started), code="c", iss="https://auth.example"))
     assert _file(cfg)["tokens"]["scope"] == "files:read"
-    _bearer_call(cfg, lambda request: httpx.Response(403, headers={
+    bearer_call(cfg, lambda request: httpx.Response(403, headers={
         "WWW-Authenticate": 'Bearer error="insufficient_scope", scope="files:write"'}))
     again = asyncio.run(mcp_oauth.begin(cfg))
     asked = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(again["url"]).query))["scope"]
@@ -448,13 +407,12 @@ def test_a_scope_the_token_endpoint_does_not_repeat_survives_a_step_up(monkeypat
 
 
 def test_a_malformed_refresh_keeps_the_grant_and_a_refused_one_asks_for_sign_in(monkeypatch, tmp_path):
-    cfg, _metadata, _seen = _mock_as(monkeypatch, tmp_path)
+    cfg, _metadata, seen = in_memory_provider(monkeypatch, tmp_path)
     grant = {"tokens": {"access_token": "old-access", "expires_at": 1, "refresh_token": "synthetic-refresh"},
              "metadata": {"token_endpoint": "https://auth.example/token"}, "client": {"client_id": "c"}}
     for error, kept in (("invalid_request", True), ("invalid_grant", False)):
         mcp_oauth._save(cfg, grant)
-        monkeypatch.setattr(oauth_engine, "http_client", lambda error=error, **_options: httpx.AsyncClient(transport=httpx.MockTransport(
-            lambda request: httpx.Response(400, json={"error": error}))))
+        seen.refresh = (400, {"error": error})
         with pytest.raises(httpx.HTTPStatusError if kept else mcp_oauth.MCPAuthRequired):
             asyncio.run(mcp_oauth.current_token(cfg))
         assert ("tokens" in _file(cfg)) is kept, error
@@ -537,13 +495,12 @@ def test_a_revoked_registration_is_not_reused_from_an_unfinished_sign_in(signin,
 
 
 def test_invalid_client_keeps_a_pending_sign_in_of_another_registration(monkeypatch, tmp_path):
-    cfg, _metadata, _seen = _mock_as(monkeypatch, tmp_path)
+    cfg, _metadata, seen = in_memory_provider(monkeypatch, tmp_path)
     pending = {"nonce": "n", "client": {"client_id": "replacement-client", "issuer": "https://auth.example"}}
     mcp_oauth._save(cfg, {"tokens": {"access_token": "a", "refresh_token": "r", "expires_at": 1}, "pending": pending,
                           "metadata": {"token_endpoint": "https://auth.example/token"},
                           "client": {"client_id": "old-client", "issuer": "https://auth.example"}})
-    monkeypatch.setattr(oauth_engine, "http_client", lambda **_options: httpx.AsyncClient(transport=httpx.MockTransport(
-        lambda request: httpx.Response(401, json={"error": "invalid_client"}))))
+    seen.refresh = (401, {"error": "invalid_client"})
     with pytest.raises(mcp_oauth.MCPAuthRequired):
         asyncio.run(mcp_oauth.current_token(cfg))
     assert _file(cfg)["pending"] == pending and not _file(cfg).get("client")
@@ -551,11 +508,10 @@ def test_invalid_client_keeps_a_pending_sign_in_of_another_registration(monkeypa
 
 @pytest.mark.parametrize(("status", "error"), [(400, None), (401, None), (401, "invalid_client")])
 def test_refresh_refusals_without_a_body_ask_for_sign_in(monkeypatch, tmp_path, status, error):
-    cfg, _metadata, _seen = _mock_as(monkeypatch, tmp_path)
+    cfg, _metadata, seen = in_memory_provider(monkeypatch, tmp_path)
     mcp_oauth._save(cfg, {"tokens": {"access_token": "a", "refresh_token": "r", "expires_at": 1},
                           "metadata": {"token_endpoint": "https://auth.example/token"}, "client": {"client_id": "c"}})
-    monkeypatch.setattr(oauth_engine, "http_client", lambda **_options: httpx.AsyncClient(transport=httpx.MockTransport(
-        lambda request: httpx.Response(status, **({"json": {"error": error}} if error else {})))))
+    seen.refresh = (status, {"error": error} if error else None)
     with pytest.raises(mcp_oauth.MCPAuthRequired) as caught:
         asyncio.run(mcp_oauth.current_token(cfg))
     assert caught.value.reason == "refresh_rejected" and not _file(cfg).get("tokens")
@@ -594,7 +550,7 @@ def test_a_contended_lock_does_not_keep_its_finished_event_loop(monkeypatch, tmp
     import gc
     import weakref
 
-    cfg, _metadata, _seen = _mock_as(monkeypatch, tmp_path)
+    cfg, _metadata, _seen = in_memory_provider(monkeypatch, tmp_path)
 
     async def contend():
         loop_ref, ready = weakref.ref(asyncio.get_running_loop()), asyncio.Event()
@@ -624,13 +580,13 @@ def test_a_contended_lock_does_not_keep_its_finished_event_loop(monkeypatch, tmp
 def test_invalid_client_of_the_old_grant_keeps_a_pending_sign_in_with_new_credentials(monkeypatch, tmp_path,
                                                                                          replacement):
     issuer = "https://auth.example"
-    cfg, _metadata, _seen = _mock_as(monkeypatch, tmp_path, issuer=issuer)
+    cfg, _metadata, seen = in_memory_provider(monkeypatch, tmp_path, issuer=issuer)
     first = asyncio.run(mcp_oauth.begin(cfg, client_id="owner-app", client_secret="old-secret"))
     assert asyncio.run(mcp_oauth.complete(cfg, state=_state_of(first), code="first", iss=issuer))["ok"]
     old_access = _file(cfg)["tokens"]["access_token"]
     new_issuer = "https://replacement.example" if replacement == "issuer" else issuer
     new_secret = "new-secret" if replacement == "secret" else "old-secret"
-    _mock_as(monkeypatch, tmp_path, issuer=new_issuer)  # the same MCP address, newly published metadata
+    seen.move(new_issuer)  # the same MCP address, newly published metadata
     started = asyncio.run(mcp_oauth.begin(cfg, client_id="owner-app", client_secret=new_secret))
 
     async def refused_old_client(http, endpoint, client, data):
@@ -702,20 +658,19 @@ def test_a_new_pending_sign_in_survives_an_old_refresh_that_finishes_after_it(si
 
 
 def test_a_repeated_sign_in_refusal_keeps_the_open_states_start_and_a_later_one_starts_anew(monkeypatch, tmp_path):
-    cfg, _metadata, _seen = _mock_as(monkeypatch, tmp_path)
+    cfg, _metadata, seen = in_memory_provider(monkeypatch, tmp_path)
     times = iter(["2026-11-19T09:50:00+00:00", "2026-11-20T08:00:00+00:00"])
     monkeypatch.setattr(oauth_engine, "utc_now_iso", lambda: next(times))
     challenge = lambda request: httpx.Response(401, headers={"WWW-Authenticate": "Bearer"})  # noqa: E731
-    _bearer_call(cfg, challenge)
+    bearer_call(cfg, challenge)
     assert _file(cfg)["sign_in"] == {"state": "sign_in_required", "reason": "not_signed_in",
                                      "since": "2026-11-19T09:50:00+00:00"}
-    _bearer_call(cfg, challenge)  # still not signed in: the open state's start survives the repeat
+    bearer_call(cfg, challenge)  # still not signed in: the open state's start survives the repeat
     assert _file(cfg)["sign_in"]["since"] == "2026-11-19T09:50:00+00:00"
     mcp_oauth._save(cfg, {**_file(cfg), "tokens": {"access_token": "a", "refresh_token": "r", "expires_at": 1},
                           "metadata": {"token_endpoint": "https://auth.example/token"}, "client": {"client_id": "c"},
                           "sign_in": {"state": "signed_in", "since": "2026-11-19T21:47:00+00:00"}})
-    monkeypatch.setattr(oauth_engine, "http_client", lambda **_options: httpx.AsyncClient(transport=httpx.MockTransport(
-        lambda request: httpx.Response(400, json={"error": "invalid_grant"}))))
+    seen.refresh = (400, {"error": "invalid_grant"})
     with pytest.raises(mcp_oauth.MCPAuthRequired):
         asyncio.run(mcp_oauth.current_token(cfg))
     assert _file(cfg)["sign_in"] == {"state": "sign_in_required", "reason": "refresh_rejected",
@@ -726,7 +681,7 @@ def test_a_repeated_sign_in_refusal_keeps_the_open_states_start_and_a_later_one_
 def test_a_completed_sign_in_clears_a_sign_in_refusal_but_not_a_transport_failure(monkeypatch, tmp_path, code, cleared):
     from ouroboros import mcp_catalog
 
-    cfg, _metadata, _seen = _mock_as(monkeypatch, tmp_path)
+    cfg, _metadata, _seen = in_memory_provider(monkeypatch, tmp_path)
     mcp_catalog.publish(cfg, mcp_catalog.attempt_envelope(cfg, None, at="2026-11-22T10:00:00+00:00", items=[],
                                                           complete=True))
     assert mcp_catalog.record_call(cfg, ok=False, code=code, method="echo", at="2026-11-22T10:00:01+00:00")
@@ -771,7 +726,7 @@ def test_a_completed_sign_in_answers_and_lists_even_when_its_call_record_cannot_
 
 def test_an_open_sign_in_requirement_written_before_starts_were_kept_reads_as_unknown_and_a_new_one_is_dated(
         monkeypatch, tmp_path):
-    cfg, _metadata, _seen = _mock_as(monkeypatch, tmp_path)
+    cfg, _metadata, seen = in_memory_provider(monkeypatch, tmp_path)
     times = iter(["2026-11-20T08:00:00+00:00", "2026-11-20T09:00:00+00:00"])
     monkeypatch.setattr(oauth_engine, "utc_now_iso", lambda: next(times))
     old = {"v": 1, "url": cfg.url, "client": {"client_id": "c", "issuer": "https://auth.example"},
@@ -781,25 +736,24 @@ def test_an_open_sign_in_requirement_written_before_starts_were_kept_reads_as_un
     mcp_oauth._path(cfg.id).write_text(json.dumps(old), encoding="utf-8")
     assert mcp_oauth.status(cfg)["since"] is None  # 21:07 was only its latest refusal; the start is unknown
     assert _file(cfg) == old  # reading upgrades in memory only; the v1 file is untouched
-    _bearer_call(cfg, lambda request: httpx.Response(401, headers={"WWW-Authenticate": "Bearer"}))
+    bearer_call(cfg, lambda request: httpx.Response(401, headers={"WWW-Authenticate": "Bearer"}))
     upgraded = _file(cfg)
     assert upgraded["v"] == 2 and upgraded["sign_in"]["since"] is None  # a repeat keeps the unknown start
     assert upgraded["client"] == old["client"] and upgraded["pending"] == old["pending"]
     mcp_oauth._save(cfg, {**upgraded, "tokens": {"access_token": "a", "refresh_token": "r", "expires_at": 1},
                           "metadata": {"token_endpoint": "https://auth.example/token"},
                           "sign_in": {"state": "signed_in", "since": "2026-11-20T07:00:00+00:00"}})
-    monkeypatch.setattr(oauth_engine, "http_client", lambda **_options: httpx.AsyncClient(transport=httpx.MockTransport(
-        lambda request: httpx.Response(400, json={"error": "invalid_grant"}))))
+    seen.refresh = (400, {"error": "invalid_grant"})
     with pytest.raises(mcp_oauth.MCPAuthRequired):
         asyncio.run(mcp_oauth.current_token(cfg))
     assert mcp_oauth.status(cfg)["since"] == "2026-11-20T08:00:00+00:00"  # a fresh requirement is dated
 
 
 def test_sign_out_keeps_an_open_requirements_start_and_dates_one_after_a_sign_in(monkeypatch, tmp_path):
-    cfg, _metadata, _seen = _mock_as(monkeypatch, tmp_path)
+    cfg, _metadata, _seen = in_memory_provider(monkeypatch, tmp_path)
     times = iter(["2026-11-19T09:50:00+00:00", "2026-11-20T10:00:00+00:00"])
     monkeypatch.setattr(oauth_engine, "utc_now_iso", lambda: next(times))
-    _bearer_call(cfg, lambda request: httpx.Response(401, headers={"WWW-Authenticate": "Bearer"}))
+    bearer_call(cfg, lambda request: httpx.Response(401, headers={"WWW-Authenticate": "Bearer"}))
     assert asyncio.run(mcp_oauth.sign_out(cfg))["ok"]  # cancelling an unfinished sign-in: still the same state
     assert _file(cfg)["sign_in"] == {"state": "sign_in_required", "reason": "signed_out",
                                      "since": "2026-11-19T09:50:00+00:00"}

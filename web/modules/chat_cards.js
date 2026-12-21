@@ -11,15 +11,16 @@
 // Frames mount lazily near the viewport, at most three live at once; a far one becomes a static face with Open. A
 // running frame has Close; a closed card, and one whose last start the page did not outlive (the start ledger,
 // holds.js), rests as its face until Open, on this device.
-import { apiClient, apiFetch, fetchJson } from './api_client.js';
+import { apiClient, apiFetch, fetchJson, withinRequestLifetime } from './api_client.js';
 import { createCardPresses, mountCardComponents, setCardPinned } from './card_components.js';
 import { isPlaceChange } from './contributions.js';
+import { fmt, tx, withPassiveLookups } from './i18n.js';
 import { createInlineFit, mountCardApp } from './card_frames.js';
 import { getHolds, HELD_LINES, settleAfterFrameLoad, START_SETTLE_MS } from './holds.js';
 import { errorWords } from './ui_primitives.js';
 import { escapeHtmlText as escapeHtml } from './utils.js';
 import { widgetCodeHoldKey } from './widget_card.js';
-import { widgetPublication } from './widget_list.js';
+import { requestWidgetCards, widgetPublication } from './widget_list.js';
 import { frameHeight, mountModuleWidget, mountRouteIframeWidget } from './widget_module.js';
 import { mountDeclarativeWidget } from './widgets.js';
 
@@ -38,19 +39,110 @@ const appTexts = new Map();
 const presses = new Map();
 let widgetTabs = null;
 
-/** The current body of a card, read again only when `revision` is newer than the one held. */
-export function readCardBody(cardId, revision = 0, read = (url) => fetchJson(url, { cache: 'no-store' })) {
+const fetchCardBody = (url) => withinRequestLifetime((signal) => fetchJson(url, { cache: 'no-store', signal }));
+const CARD_PATH = '/api/cards/';
+const cardUrl = (cardId) => `${CARD_PATH}${encodeURIComponent(cardId)}`;
+const cardOf = (url) => decodeURIComponent(url.slice(CARD_PATH.length));
+// History names the saved text; a live publication carries the same words as its fallback.
+export const cardPublicationWords = (msg) => String(msg.text ?? msg.fallback_text ?? '');
+// A `card_state` can leave the declaration's revision as it was (a press recorded or read), so a body read before it
+// is found by receipts: `signals` counts a card's frames, each once however many rooms hear it (`counted`: a room away
+// hears it again on its return). Each dispatched GET has one stamp, shared by all readers joining it: the count at
+// dispatch and any pin notice heard live after it (one kept for a return marks none: `lifecycle`). A queued reader
+// has no snapshot for a notice to correct yet.
+const signals = new Map();
+const counted = new WeakSet();
+const stamps = new WeakMap();
+const heard = (cardId) => signals.get(cardId) || 0;
+const sentAt = (promise, cardId) => stamps.get(promise)?.signal ?? heard(cardId);
+const sentBefore = (cardId, promise) => sentAt(promise, cardId) < heard(cardId);
+// Anyone joins a body that arrived or is on its way, sent after the card's last receipt. One still queued is its
+// queue's alone (`owner`): its room may hold it until it shows.
+const joins = (cardId, held, revision, read) => held && !held.failed && held.revision >= revision
+    && (held.owner ? held.owner === read : !sentBefore(cardId, held.promise));
+
+// A return, a reconnect or a long history page can ask for many bodies at once. A room sends at most two at a time,
+// the latest asked first, and a body asked again before it was sent goes once: the browser keeps six HTTP/1.1
+// connections to this host, and the history read that brings the room's new messages must not wait behind cards
+// (each shows its words meanwhile). A body whose turn comes while its row cannot paint stays unsent, owed to the
+// room's next ask (`wanted` false); a row gone ends it (`wanted` null, `drop`), so nothing waits on it. A read whose
+// turn comes takes the body another reader has sent or received since; one it sends is cached for any room's queued
+// read of the card.
+export const MAX_CARD_READS = 2;
+const RELEASED = Object.freeze({ name: 'AbortError', message: 'The card left the feed before its body was read.' });
+function queueReads(read, wanted = () => true, max = MAX_CARD_READS) {
+    // url -> [promise, settle, cached] of a read not yet sent, the latest asked last (`cached`: its readCardBody entry)
+    const waiting = new Map();
+    const owed = new Map();  // the same, kept unsent until it is asked again
+    let active = 0;
+    const send = (url, [, settle, cached]) => {
+        active += 1;
+        cached.owner = null;
+        cached.signal = heard(cardOf(url));
+        settle(read(url).finally(() => { active -= 1; next(); }));
+    };
+    const end = (url) => {
+        const entry = waiting.get(url) || owed.get(url);
+        waiting.delete(url);
+        owed.delete(url);
+        return entry;
+    };
+    const next = () => {
+        while (active < max && waiting.size) {
+            const [url, entry] = [...waiting].at(-1);
+            waiting.delete(url);
+            const id = cardOf(url), held = bodies.get(id), cached = entry[2];
+            if (held !== cached && joins(id, held, cached.revision)) {
+                stamps.set(cached.promise, stamps.get(held.promise));
+                entry[1](held.promise);
+                continue;
+            }
+            const want = wanted(url);
+            if (want) {
+                bodies.set(id, cached);
+                send(url, entry);
+            } else if (want === false) owed.set(url, entry);
+            else entry[1](Promise.reject(RELEASED));
+        }
+    };
+    const ask = (url, cached) => {
+        let entry = end(url), settle;
+        if (!entry) entry = [new Promise((resolve) => { settle = resolve; }), settle];
+        entry[2] = cached;
+        // With a read free nothing waits, so the one asked now goes now.
+        if (active < max) send(url, entry);
+        else {
+            cached.owner = ask;
+            waiting.set(url, entry);
+        }
+        return entry[0];
+    };
+    ask.drop = (url) => {
+        const entry = end(url);
+        entry?.[1](Promise.reject(RELEASED));
+        return Boolean(entry);
+    };
+    return ask;
+}
+
+/**
+ * The current body of a card, read again only when `revision` is newer than the one held. A read still queued in a
+ * room is that room's alone (`joins`); once sent, or arrived, it is every room's.
+ */
+export function readCardBody(cardId, revision = 0, read = fetchCardBody) {
     const held = bodies.get(cardId);
-    if (held && (held.failed ? false : held.revision >= revision)) return held.promise;
+    if (joins(cardId, held, revision, read)) return held.promise;
+    const cached = { revision, signal: heard(cardId) };
     // A read that a newer one replaced while it was in flight leaves the newer entry alone.
-    const promise = read(`/api/cards/${encodeURIComponent(cardId)}`).then((body) => {
+    const promise = cached.promise = read(cardUrl(cardId), cached).then((body) => {
         if (bodies.get(cardId)?.promise === promise) bodies.set(cardId, { revision: Number(body?.revision) || revision, promise });
         return body;
     }, (error) => {
         if (bodies.get(cardId)?.promise === promise) bodies.set(cardId, { revision, promise, failed: true });
         throw error;
     });
-    bodies.set(cardId, { revision, promise });
+    stamps.set(promise, cached);
+    bodies.set(cardId, cached);
     return promise;
 }
 
@@ -66,9 +158,10 @@ export function readAppText(url, sha256) {
 }
 
 function liveWidgetTabs() {
-    widgetTabs ||= apiClient.widgets().then((data) => (Array.isArray(data?.ui_tabs) ? data.ui_tabs : []))
-        .catch((error) => { widgetTabs = null; throw error; });
-    return widgetTabs;
+    if (widgetTabs) return widgetTabs;
+    const list = widgetTabs = requestWidgetCards(apiClient, new AbortController()).then((data) => data.ui_tabs)
+        .catch((error) => { if (widgetTabs === list) widgetTabs = null; throw error; });
+    return list;
 }
 
 /** What a skill's widget card draws from; another value draws it again (the board's rule, widget_list.js). */
@@ -117,20 +210,39 @@ export function createFrameBudget({ max = MAX_LIVE_CARD_FRAMES, mount, unmount, 
 }
 
 const button = (label, data) => `<button type="button" class="btn btn-default btn-sm chat-card-action" ${data}>${escapeHtml(label)}</button>`;
+const loading = () => tx('Loading the card…');
+function say(node, text) {
+    if (!node || node.textContent === text) return false;
+    node.textContent = text;
+    return true;
+}
 
 /**
  * One room's card rows. `frameNode(msg, node)` wraps a node in an Ouroboros bubble (sender, time, row address);
  * `decorate(bubble, msg, text, describe)` gives it Copy (the fallback text), Reply and Share, which reads the card as
  * `describe()` answers it now (`{id, revision, title, words, node}`, null once the row is released or drawn again);
  * `composer()` is the room's composer, whose
- * draft an app's submit and "Make it a skill" fill; `onDomWrite(write)` keeps the reading position; `holds` is the
- * start ledger and `settleMs` its settle second (a test seam).
+ * draft an app's submit and "Make it a skill" fill; `onDomWrite(write)` keeps the reading position; `visit()` captures
+ * the room's visit (chat.js `captureCardVisit`): every body or widget read started outside a return paints only while
+ * that visit lasts, history rows included; `holds` is the start ledger and `settleMs` its settle second (a test seam).
  */
 export function createChatCards({ frameNode, decorate = () => {}, composer = () => null, onDomWrite = (write) => write(),
-    holds = getHolds(), settleMs = START_SETTLE_MS }) {
+    visit = () => undefined, holds = getHolds(), settleMs = START_SETTLE_MS }) {
     const records = new Map();
     const byBubble = new WeakMap();
     const messageHandlers = new Set();
+    const pendingBodies = new Set();
+    const pendingWidgets = new Set();
+    // A body's turn: sent while its row can paint; otherwise parked like a read that landed then, for the next ask.
+    const readBody = queueReads(fetchCardBody, (url) => {
+        const read = !destroyed && records.get(cardOf(url))?.read;
+        if (!read) return null;
+        if (!read.parked && read.current?.() !== false) return true;
+        read.parked = true;
+        return false;
+    });
+    let replay = null;
+    let sweep = null;
     let destroyed = false;
     // The owner's Close is this card's; a start hold belongs to the code (an app's bytes, a skill widget's revision).
     const closeKey = (record) => `card:${record.id}`;
@@ -171,11 +283,12 @@ export function createChatCards({ frameNode, decorate = () => {}, composer = () 
         scrolling = false;
         if (pendingNear.size) flushNear();
     };
+    // Only noted here: the place is read on the frame (restTick), once however many scroll events the engine sends it,
+    // and no layout is read inside a scroll event (a read there would lay the page out again at each of them).
     const noteScroll = () => {
         if (destroyed || typeof requestAnimationFrame !== 'function') return;
         scrolling = true;
         restFrames = 0;
-        if (scrollRoot) lastScrollTop = scrollRoot.scrollTop || 0;
         if (!restRaf) restRaf = requestAnimationFrame(restTick);
     };
     const unbindScrollRoot = () => {
@@ -214,20 +327,28 @@ export function createChatCards({ frameNode, decorate = () => {}, composer = () 
         room.insertAtCursor(`${before && !before.endsWith('\n') ? '\n' : ''}${line}`);
         return true;
     };
-    const setStatus = (record, text, tone = 'muted') => {
-        record.status.hidden = !text;
-        record.status.textContent = text;
+    // `text` is the words, or a function that says them again: another interface language repaints a mounted card.
+    const words = (text) => (typeof text === 'function' ? text() : text);
+    const setStatus = (record, text, tone = 'muted', retry = false) => {
+        record.statusText = text;
+        const line = words(text);
+        record.status.hidden = !line && !retry;
+        say(record.statusWords, retry && line ? `${line} ` : line);
         record.status.dataset.tone = tone;
+        const action = record.status.querySelector('[data-card-retry]');
+        if (!retry) action?.remove();
+        else if (!action) record.status.insertAdjacentHTML('beforeend', button(tx('Retry'), 'data-card-retry'));
     };
     const showFallback = (record, note = '', tone = 'muted', retry = false) => write(() => {
         record.body.innerHTML = `<p class="chat-card-fallback">${escapeHtml(record.fallback)}</p>`;
-        setStatus(record, note, tone);
-        if (retry) record.status.insertAdjacentHTML('beforeend', ` ${button('Retry', 'data-card-retry')}`);
+        setStatus(record, note, tone, retry);
     });
     // Every disposal starts a new draw: a draw still resolving (the widget list, a widget's first paint) finds its
     // generation passed and mounts nothing, so overlapping draws never both mount and a later draw always wins.
     const disposeBody = (record) => {
         record.draw += 1;
+        record.widgetRead = null;
+        pendingWidgets.delete(record);
         pendingNear.delete(record);
         observer?.unobserve(record.bubble);
         record.mounted?.dispose?.();
@@ -240,28 +361,31 @@ export function createChatCards({ frameNode, decorate = () => {}, composer = () 
 
     // The foot: "Ouroboros made this", then what the owner can do with it — keep a component card on Widgets (and
     // take it off again), or ask Ouroboros to make an app into a skill. A widget card is a skill's: nothing to keep.
+    const keepFailure = ({ pinned, error }) => pinned ? fmt('Not kept: {error}', { error }) : fmt('Not removed: {error}', { error });
     function paintActions(record, justPinned = false) {
         const body = record.data;
+        record.pinFailure = null;
         let html = '';
         if (body?.kind === 'components') {
             html = body.pinned
-                ? `<span class="ui-status" data-tone="ok">Kept on Widgets</span> ${button(justPinned ? 'Undo' : 'Remove', 'data-card-unpin')}`
-                : button('Keep on Widgets', 'data-card-pin');
-        } else if (body?.kind === 'app') html = button('Make it a skill', 'data-card-make-skill');
-        if (record.framed) html = `${html} ${button('Close', 'data-card-close')}`.trim();
+                ? `<span class="ui-status" data-card-kept data-tone="ok">${escapeHtml(tx('Kept on Widgets'))}</span> ${justPinned
+                    ? button(tx('Undo'), 'data-card-unpin data-card-undo') : button(tx('Remove'), 'data-card-unpin')}`
+                : button(tx('Keep on Widgets'), 'data-card-pin');
+        } else if (body?.kind === 'app') html = button(tx('Make it a skill'), 'data-card-make-skill');
+        if (record.framed) html = `${html} ${button(tx('Close'), 'data-card-close')}`.trim();
         record.actions.innerHTML = html;
     }
 
     async function setPinned(record, pinned) {
         record.actions.querySelectorAll('button').forEach((node) => { node.disabled = true; });
         const result = await setCardPinned(record.id, pinned);
-        if (destroyed || !records.has(record.id)) return;
+        if (destroyed || records.get(record.id) !== record) return;
         if (result.ok && record.data) record.data = { ...record.data, pinned };
         write(() => {
             paintActions(record, pinned && result.ok);
             if (!result.ok) {
-                record.actions.insertAdjacentHTML('afterbegin', `<span class="ui-status" data-tone="danger">${escapeHtml(
-                    `${pinned ? 'Not kept' : 'Not removed'}: ${result.error}`)}</span> `);
+                record.pinFailure = { pinned, error: result.error };
+                record.actions.insertAdjacentHTML('afterbegin', `<span class="ui-status" data-card-pin-error data-tone="danger">${escapeHtml(keepFailure(record.pinFailure))}</span> `);
             }
         });
     }
@@ -269,9 +393,9 @@ export function createChatCards({ frameNode, decorate = () => {}, composer = () 
     function showFace(record) {
         const line = HELD_LINES[heldReason(record)] || '';
         write(() => {
-            record.body.innerHTML = `<div class="chat-card-face"><p class="chat-card-fallback">${escapeHtml(record.fallback)}</p>${button('Open', 'data-card-open')}</div>`;
+            record.body.innerHTML = `<div class="chat-card-face"><p class="chat-card-fallback">${escapeHtml(record.fallback)}</p>${button(tx('Open'), 'data-card-open')}</div>`;
             record.toggle.hidden = true;
-            setStatus(record, line);
+            setStatus(record, () => tx(line));
         });
     }
 
@@ -310,9 +434,9 @@ export function createChatCards({ frameNode, decorate = () => {}, composer = () 
                 onLeave: () => {
                     pendingNear.delete(record);
                     budget.forget(record);
-                    write(() => setStatus(record, 'The app tried to open a page and was stopped.', 'danger'));
+                    write(() => setStatus(record, () => tx('The app tried to open a page and was stopped.'), 'danger'));
                 },
-            }))), (error) => fail(`The app could not be read: ${error.message || error}`));
+            }))), (error) => fail(() => fmt('The app could not be read: {error}', { error: error.message || error })));
         } else {
             const { tab } = record;
             const hooks = { fit: fit.fit, fault };
@@ -324,7 +448,7 @@ export function createChatCards({ frameNode, decorate = () => {}, composer = () 
                     fit.fit(frameHeight(tab.render));
                 }
                 done(fn);
-            }, (error) => fail(`The widget could not start: ${error.message || error}`));
+            }, (error) => fail(() => fmt('The widget could not start: {error}', { error: error.message || error })));
         }
         return () => {
             controller.abort();
@@ -337,22 +461,46 @@ export function createChatCards({ frameNode, decorate = () => {}, composer = () 
         };
     }
 
-    async function mountWidget(record, ref) {
-        const draw = record.draw;
-        const current = () => !destroyed && records.get(record.id) === record && record.draw === draw;
-        let tab = null;
-        try {
-            tab = (await liveWidgetTabs()).find((item) => item.skill === ref?.skill && item.tab_id === ref?.tab_id && !item.pinned_card) || null;
-        } catch (error) {
-            if (!current()) return;
+    function checkWidget(record, current, draw = false) {
+        const prior = record.widgetRead;
+        draw ||= prior?.draw === true;
+        const read = { list: current?.() === false ? null : liveWidgetTabs(), current, draw };
+        if (!prior?.parked && prior?.list === read.list && prior.current === current && prior.draw === draw) return;
+        record.widgetRead = read;
+        pendingWidgets.add(record);
+        if (!read.list) return;
+        const finish = (retry) => {
+            if (destroyed || record.widgetRead !== read) return false;
+            if (current?.() === false) { read.parked = true; return false; }
+            if (retry) { checkWidget(record, current, draw); return false; }
+            record.widgetRead = null;
+            pendingWidgets.delete(record);
+            return true;
+        };
+        read.list.then((tabs) => {
+            if (!finish(widgetTabs !== read.list)) return;
+            const ref = record.data.widget;
+            const tab = tabs.find((item) => item.skill === ref?.skill && item.tab_id === ref?.tab_id && !item.pinned_card) || null;
+            const signature = tab ? chatWidgetSignature(tab) : null;
+            if (!draw && signature === record.widgetSignature) return;
+            if (!draw) {
+                disposeBody(record);
+                write(() => paintActions(record));
+            }
+            record.widgetSignature = signature;
+            mountWidget(record, ref, tab);
+        }, (error) => {
+            if (!finish(widgetTabs && widgetTabs !== read.list) || !draw) return;
             console.warn('widget list read failed', error);
-            showFallback(record, `The widget list could not be read. ${errorWords(error).text}`, 'danger', true);
-            return;
-        }
-        if (!current()) return;
-        if (!tab) { showFallback(record, 'This skill is off.'); return; }
+            showFallback(record, () => fmt('The widget list could not be read. {error}', { error: errorWords(error).text }), 'danger', true);
+        });
+    }
+
+    async function mountWidget(record, ref, tab) {
+        const draw = record.draw;
+        const sameDraw = () => !destroyed && records.get(record.id) === record && record.draw === draw;
+        if (!tab) { showFallback(record, () => tx('This skill is off.')); return; }
         record.tab = tab;
-        record.widgetSignature = chatWidgetSignature(tab);
         if (tab.render?.kind === 'declarative') {
             // Under the message's size policy like a frame: the content is measured, its box is capped (fading where it
             // is cut), Expand lifts the cap. The declarative host paints its first frame synchronously: inside this write.
@@ -375,17 +523,17 @@ export function createChatCards({ frameNode, decorate = () => {}, composer = () 
             resized?.observe(content);
             record.fit.fit(content.offsetHeight);
             const dispose = await mounting;
-            if (!current()) dispose?.();
+            if (!sameDraw()) dispose?.();
             else record.mounted = { dispose };
             return;
         }
-        if (!['module', 'iframe'].includes(tab.render?.kind)) { showFallback(record, 'This widget cannot be shown in a message.'); return; }
+        if (!['module', 'iframe'].includes(tab.render?.kind)) { showFallback(record, () => tx('This widget cannot be shown in a message.')); return; }
         record.framedKind = 'widget';
         showFace(record);
         observeBubble(record.bubble);
     }
 
-    function drawBody(record) {
+    function drawBody(record, current) {
         const body = record.data;
         disposeBody(record);
         write(() => paintActions(record));
@@ -398,18 +546,17 @@ export function createChatCards({ frameNode, decorate = () => {}, composer = () 
                 record.mounted = mountCardComponents(host, body, { presses: pressLedger(record.id), write, onStale: (revision) => load(record, revision) });
             });
         } else if (body.kind === 'widget') {
-            mountWidget(record, body.widget);
+            checkWidget(record, current, true);
         } else if (body.kind === 'app' && body.app?.url) {
             record.framedKind = 'app';
             showFace(record);
             observeBubble(record.bubble);
         } else {
-            showFallback(record, 'This card cannot be shown here.');
+            showFallback(record, () => tx('This card cannot be shown here.'));
         }
     }
 
-    // A replaced card (`show_card replace`) brings its own title and words: the heading, the card's label, the words
-    // Copy, Reply and message actions take, and every fallback face follow them.
+    // Copy, Share and the card's face follow the current body. Reply still names the original publication.
     function retitle(record, body) {
         const title = String(body?.title ?? record.title);
         const fallback = String(body?.fallback_text ?? record.fallback);
@@ -418,32 +565,53 @@ export function createChatCards({ frameNode, decorate = () => {}, composer = () 
         record.fallback = fallback;
         write(() => {
             record.heading.textContent = title;
-            record.node.setAttribute('aria-label', title || 'Card');
+            record.node.setAttribute('aria-label', title || tx('Card'));
             record.bubble.dataset.rowWords = fallback;
         });
     }
 
     // `quiet`: a re-read that fails keeps the body already drawn (a reconnect's check is not the card failing).
-    function load(record, revision, { quiet = false } = {}) {
-        const promise = readCardBody(record.id, revision);
-        if (record.read?.promise === promise) return;
-        const read = record.read = { promise, changed: false };
+    // A read started during a return or its sweep belongs to it (`batch`): one it sends is fresh, so the sweep neither
+    // sends it again nor replaces it; one that joins another reader's GET the sweep's check follows (`refresh`).
+    function load(record, revision, { quiet = false, current = replay ? replay.current : visit(), batch = replay || sweep } = {}) {
+        const previous = record.read;
+        // A parked body is owed, never joined: the next ask for its card (a show, an open, a frame) reads again.
+        if (previous?.parked && bodies.get(record.id)?.promise === previous.promise) bodies.delete(record.id);
+        const held = bodies.get(record.id);
+        // Joining its own read does not replace its right to paint, even sent before a receipt: finishRead reads again
+        // once it lands. A return that retires the old read does so in recover.
+        if (previous && held?.promise === previous.promise && !held.failed && held.revision >= revision) return previous.done;
+        const promise = readCardBody(record.id, revision, readBody);
+        if (held?.promise !== promise) batch?.fresh.add(record);
+        const read = record.read = { promise, current, quiet, batch };
+        pendingBodies.add(record);
         const finishRead = () => {
             if (destroyed || records.get(record.id) !== record || record.read !== read) return false;
+            // A visit that ended, or cannot paint yet, parks the read: it stays owed until its card is asked for again.
+            if (current?.() === false) { read.parked = true; return false; }
             record.read = null;
-            if (!read.changed) return true;
-            // A same-revision receipt arrived during this GET. Read after the signal rather than draw its older snapshot.
-            bodies.delete(record.id);
-            load(record, record.revision, { quiet });
-            return false;
+            pendingBodies.delete(record);
+            if (!read.parked && !sentBefore(record.id, promise)) return true;
+            // A receipt arrived after this GET was sent (its own, or one it joined, as Share's), or a return's pin notice
+            // parked it (`lifecycle`): rather than draw its older snapshot, take a read sent since (Share's, another
+            // room's) or send one.
+            return load(record, record.revision, { quiet, current, batch });
         };
-        promise.then((body) => {
-            if (!finishRead()) return;
+        read.done = promise.then((body) => {
+            const finished = finishRead();
+            if (finished !== true) return finished;
             // An earlier read never draws a body older than the revision the feed already knows.
             const loadedRevision = Number(body.revision) || 0;
             if (loadedRevision < record.revision) return;
             record.revision = loadedRevision;
             retitle(record, body);
+            // A pin notice heard while this body was out is newer than the body (another window's Keep or Remove).
+            // The room draws the notice; the shared body it outranks goes, as a notice drops a drawn one (`lifecycle`).
+            const stamp = stamps.get(promise);
+            if (stamp.pinned !== undefined && body.kind === 'components' && body.pinned !== stamp.pinned) {
+                body = { ...body, pinned: stamp.pinned };
+                if (stamps.get(bodies.get(record.id)?.promise) === stamp) bodies.delete(record.id);
+            }
             const sameBody = record.data && record.data.revision === body.revision && record.data.kind === body.kind;
             const updateComponents = body.kind === 'components' && record.data?.kind === 'components' && record.mounted;
             record.data = body;
@@ -455,25 +623,25 @@ export function createChatCards({ frameNode, decorate = () => {}, composer = () 
                     record.mounted.update(body);
                 }
             });
-            else drawBody(record);
+            else drawBody(record, current);
         }, (error) => {
-            if (!finishRead() || (quiet && record.data)) return;
+            const finished = finishRead();
+            if (finished !== true) return finished;
+            if (quiet && record.data) return;
             if (error?.status === 404) {
                 disposeBody(record);
-                showFallback(record, 'This card is no longer available.');
+                showFallback(record, () => tx('This card is no longer available.'));
             } else if (record.data?.kind === 'components' && record.mounted) {
                 // A failed read did not replace the declaration. Its drafts stay until a new body arrives.
-                write(() => {
-                    setStatus(record, `The card could not be loaded. ${errorWords(error).text}`, 'danger');
-                    record.status.insertAdjacentHTML('beforeend', ` ${button('Retry', 'data-card-retry')}`);
-                });
+                write(() => setStatus(record, () => fmt('The card could not be loaded. {error}', { error: errorWords(error).text }), 'danger', true));
             }
             // The shared failure words (U131); the raw text is the log's.
             else {
                 console.warn('card read failed', error);
-                showFallback(record, `The card could not be loaded. ${errorWords(error).text}`, 'danger', true);
+                showFallback(record, () => fmt('The card could not be loaded. {error}', { error: errorWords(error).text }), 'danger', true);
             }
         });
+        return read.done;
     }
 
     function onClick(record, event) {
@@ -483,11 +651,11 @@ export function createChatCards({ frameNode, decorate = () => {}, composer = () 
             bodies.delete(record.id);
             widgetTabs = null;
             if (record.data?.kind === 'components' && record.mounted) {
-                write(() => setStatus(record, 'Loading the card…'));
+                write(() => setStatus(record, loading));
             } else {
                 record.data = null;
                 disposeBody(record);
-                showFallback(record, 'Loading the card…');
+                showFallback(record, loading);
             }
             load(record, record.revision);
         } else if (target.hasAttribute('data-card-open')) {
@@ -515,29 +683,31 @@ export function createChatCards({ frameNode, decorate = () => {}, composer = () 
         const id = String(card.card_id || '');
         if (destroyed || !id) return null;
         const title = String(card.title || '');
-        const fallback = String(msg.fallback_text ?? msg.text ?? '');
+        const fallback = cardPublicationWords(msg);
         const node = document.createElement('section');
         node.className = 'chat-card';
         node.dataset.cardId = id;
         node.dataset.cardKind = String(card.kind || '');
-        node.setAttribute('aria-label', title || 'Card');
+        node.setAttribute('aria-label', title || tx('Card'));
         node.innerHTML = `<div class="chat-card-title" role="heading" aria-level="3">${escapeHtml(title)}</div>
             <div class="chat-card-body" data-card-body><p class="chat-card-fallback">${escapeHtml(fallback)}</p></div>
-            <div class="chat-card-status ui-status" data-tone="muted" role="status" aria-live="polite">Loading the card…</div>
-            <button type="button" class="btn btn-ghost btn-sm chat-card-expand" aria-expanded="false" hidden>Expand</button>
-            <div class="chat-card-foot"><span class="chat-card-made">Ouroboros made this</span><span class="chat-card-actions" data-card-actions></span></div>`;
+            <div class="chat-card-status ui-status" data-tone="muted" role="status" aria-live="polite"><span data-card-status-words>${escapeHtml(loading())}</span></div>
+            <button type="button" class="btn btn-ghost btn-sm chat-card-expand" aria-expanded="false" hidden>${escapeHtml(tx('Expand'))}</button>
+            <div class="chat-card-foot"><span class="chat-card-made">${escapeHtml(tx('Ouroboros made this'))}</span><span class="chat-card-actions" data-card-actions></span></div>`;
         const bubble = frameNode(msg, node);
         bubble.classList.add('chat-card-bubble');
         bubble.dataset.cardId = id;
-        // A card has no `.message`: its plain words are what Reply quotes and a message action reads.
-        bubble.dataset.rowWords = fallback;
+        // A card shown before its row was written takes the address its receipt names in place (chat_row_receipts.js).
+        if (typeof msg.pending_row === 'string') bubble.dataset.pendingRow = msg.pending_row;
+        bubble.dataset.rowWords = bubble.dataset.publicationWords = fallback;
         const prior = records.get(id);
         if (prior) release(prior.bubble);
         const record = {
             id, title, fallback, node, bubble, revision: Number(card.revision) || 0, heading: node.querySelector('.chat-card-title'),
-            body: node.querySelector('[data-card-body]'), status: node.querySelector('.chat-card-status'),
+            body: node.querySelector('[data-card-body]'), status: node.querySelector('.chat-card-status'), statusWords: node.querySelector('[data-card-status-words]'),
             toggle: node.querySelector('.chat-card-expand'), actions: node.querySelector('[data-card-actions]'),
             data: null, mounted: null, framed: null, framedKind: '', fit: null, tab: null, draw: 0,
+            statusText: loading, pinFailure: null,
         };
         node.addEventListener('click', (event) => onClick(record, event));
         records.set(id, record);
@@ -555,14 +725,18 @@ export function createChatCards({ frameNode, decorate = () => {}, composer = () 
         if (!record) return false;
         const revision = Number(msg.card.revision) || 0;
         if (revision && revision < record.revision) return true;
-        if (record.read) record.read.changed = true;
+        if (!counted.has(msg)) {
+            counted.add(msg);
+            signals.set(record.id, heard(record.id) + 1);
+        }
         record.revision = Math.max(record.revision, revision);
         if (!record.data || revision > record.data.revision) {
-            load(record, revision);
+            load(record, record.revision);
             return true;
         }
+        // The press is drawn in place. The shared cache keeps only bodies the host sent: no read (a queued or returning
+        // check, another room's, Share's) takes this room's copy for the card's current body.
         record.data = { ...record.data, submissions_summary: msg.submissions_summary || [] };
-        bodies.set(record.id, { revision: record.data.revision, promise: Promise.resolve(record.data) });
         write(() => record.mounted?.update?.(record.data));
         return true;
     }
@@ -571,8 +745,22 @@ export function createChatCards({ frameNode, decorate = () => {}, composer = () 
     function lifecycle(msg) {
         if (isPlaceChange(msg)) return;
         if (msg?.skill === '_cards') {
-            const record = records.get(String(msg.data?.card_id || ''));
+            const id = String(msg.data?.card_id || ''), record = records.get(id), read = record?.read;
             const pinned = msg.action === 'card_pinned';
+            if (!replay) {
+                // Heard live, the notice is newer than every GET already sent: the one this room reads, and the one it
+                // may be about to join (e.g. Share's).
+                for (const request of [read, bodies.get(id)]) {
+                    const stamp = stamps.get(request?.promise);
+                    if (stamp && !stamp.owner) stamp.pinned = pinned;
+                }
+            } else if (!replay.fresh.has(record)) {
+                // Kept for this return, it is older than every GET the return sends: the host's answer stands there. One
+                // sent before the return may be older or newer, so nobody joins it now and this room asks again
+                // (`recover`). A read still queued is sent later anyway.
+                bodies.delete(id);
+                if (read && !stamps.get(read.promise).owner) read.parked = true;
+            }
             // The echo of this room's own Keep / Undo changes nothing; another window's does.
             if (record?.data?.kind === 'components' && record.data.pinned !== pinned) {
                 record.data = { ...record.data, pinned };
@@ -582,25 +770,103 @@ export function createChatCards({ frameNode, decorate = () => {}, composer = () 
             return;
         }
         widgetTabs = null;
-        const shown = [...records.values()].filter((record) => record.data?.kind === 'widget');
-        if (!shown.length) return;
-        liveWidgetTabs().then((tabs) => shown.forEach((record) => {
-            const ref = record.data?.widget;
-            const tab = tabs.find((item) => item.skill === ref?.skill && item.tab_id === ref?.tab_id && !item.pinned_card);
-            if (records.get(record.id) !== record || (tab && chatWidgetSignature(tab) === record.widgetSignature)) return;
-            drawBody(record);
-        }), () => {});
+        if (replay) replay.widgetsChanged = true;
+        else checkWidgets(visit());
     }
 
-    /** The socket opened again: a change missed meanwhile is read now (a card drawn already stays as it is). */
-    function reconnect() {
+    function checkWidgets(current) {
+        for (const record of records.values()) if (record.data?.kind === 'widget') checkWidget(record, current);
+    }
+
+    // Another interface language: a mounted card says its host words again in place. Its frame and the
+    // widget's own state are untouched, and a resay reports no missing entry.
+    const resay = () => write(() => withPassiveLookups(() => {
+        let changed = false;
         for (const record of records.values()) {
-            bodies.delete(record.id);
-            load(record, record.revision, { quiet: true });
+            const { node, toggle } = record;
+            for (const [selector, english] of [['.chat-card-made', 'Ouroboros made this'], ['[data-card-open]', 'Open'],
+                ['[data-card-retry]', 'Retry'], ['[data-card-kept]', 'Kept on Widgets'], ['[data-card-pin]', 'Keep on Widgets'],
+                ['[data-card-unpin]', node.querySelector('[data-card-undo]') ? 'Undo' : 'Remove'],
+                ['[data-card-make-skill]', 'Make it a skill'], ['[data-card-close]', 'Close']]) {
+                changed = say(node.querySelector(selector), tx(english)) || changed;
+            }
+            changed = say(toggle, tx(toggle.getAttribute('aria-expanded') === 'true' ? 'Collapse' : 'Expand')) || changed;
+            const line = words(record.statusText);
+            changed = say(record.statusWords, line && record.status.querySelector('[data-card-retry]') ? `${line} ` : line) || changed;
+            if (record.pinFailure) changed = say(node.querySelector('[data-card-pin-error]'), keepFailure(record.pinFailure)) || changed;
+            const label = record.title || tx('Card');
+            if (node.getAttribute('aria-label') !== label) { node.setAttribute('aria-label', label); changed = true; }
         }
+        return changed;
+    }));
+    const languageWindow = typeof globalThis.window?.addEventListener === 'function' ? globalThis.window : null;
+    languageWindow?.addEventListener('ouro:language-changed', resay);
+
+    // Missing same-revision presses are a quiet check. Let the caller begin returning the room first, then
+    // issue one card read at a time. A plain show can resume the unstarted part of an earlier sweep.
+    function refresh(current, batch) {
+        const remaining = batch.needsRefresh ? [...records.values()] : sweep?.remaining;
+        if (!remaining?.length) return;
+        const run = sweep = { remaining, current, fresh: batch.fresh };
+        queueMicrotask(async () => {
+            while (remaining.length) {
+                if (destroyed || sweep !== run || current?.() === false) return;
+                const record = remaining.at(-1), read = record.read;
+                if (records.get(record.id) !== record || batch.fresh.has(record)) { remaining.pop(); continue; }
+                // A read this return took from another reader (a Project's, sent after the receipt it replayed) draws
+                // first; the quiet check follows it. One asked before the return is replaced.
+                if (read?.batch?.fresh === batch.fresh && !read.parked) { await read.done; continue; }
+                remaining.pop();
+                bodies.delete(record.id);
+                await load(record, record.revision, { quiet: true, current });
+            }
+            if (sweep === run) sweep = null;
+        });
+    }
+
+    // A read is owed as soon as it starts. A second show can therefore replace the first visit's read even if
+    // its response has yet to arrive, and asks again for one that arrived while its visit could not paint (parked).
+    // An uneventful show looks only at work already in flight or interrupted.
+    function recover(current, batch) {
+        if (destroyed || current?.() === false) return;
+        for (const record of pendingBodies) {
+            const read = record.read;
+            if (!read.parked && read.current?.() !== false) continue;
+            if (bodies.get(record.id)?.promise === read.promise) bodies.delete(record.id);
+            load(record, record.revision, { quiet: read.quiet, current, batch });
+        }
+        const interrupted = [...pendingWidgets].filter(({ widgetRead: read }) => !read.list || read.parked || read.current?.() === false);
+        if (widgetTabs && interrupted.some((record) => record.widgetRead.list === widgetTabs)) widgetTabs = null;
+        if (batch.widgetsChanged) checkWidgets(current);
+        else for (const record of interrupted) checkWidget(record, current);
+    }
+
+    function returnReads(current, batch) {
+        if (current?.() === false) {
+            // A resumed Project hears open before its parent panel is laid out. Keep debt if this visit ends,
+            // and let the synchronous navigation finish before deciding whether this visit can start its reads.
+            if (batch.widgetsChanged) checkWidgets(current);
+            queueMicrotask(() => recover(current, batch));
+        } else recover(current, batch);
+        if (batch.needsRefresh || sweep?.current?.() === false) refresh(current, batch);
+    }
+
+    // A return owns reads started during its synchronous release. An open within that release joins the sweep;
+    // a cached read or one from an earlier turn cannot cover it, even if it started in the same microtask. The sweep
+    // replaces a read the room asked before its return, and follows one the return took from another reader.
+    function replayCards(current, releaseFrames, { refresh: needsRefresh = false } = {}) {
+        const previous = replay;
+        const batch = replay = { current, needsRefresh, fresh: new Set() };
+        let opened;
+        try { opened = releaseFrames(); } finally { replay = previous; }
+        returnReads(current, batch);
+        return opened;
     }
 
     function releaseRecord(record) {
+        pendingBodies.delete(record);
+        // Its unsent read goes with it, never joined: a row drawn again for the card reads its own.
+        if (readBody.drop(cardUrl(record.id)) && bodies.get(record.id)?.promise === record.read?.promise) bodies.delete(record.id);
         disposeBody(record);
         // Presses can change without changing the declaration revision, including while this room has no row.
         if ((record.data?.kind || record.node.dataset.cardKind) === 'components') bodies.delete(record.id);
@@ -618,16 +884,23 @@ export function createChatCards({ frameNode, decorate = () => {}, composer = () 
         buildCard,
         applyCardState,
         lifecycle,
-        reconnect,
+        reconnect() {
+            widgetTabs = null;
+            if (replay) replay.needsRefresh = replay.widgetsChanged = true;
+            else returnReads(visit(), { needsRefresh: true, widgetsChanged: true, fresh: new Set() });
+        },
+        replayCards,
         /** Every socket message, for module widgets that listen to their skill's events. */
         relay(msg) { messageHandlers.forEach((handler) => handler(msg)); },
         release,
         destroy() {
             if (destroyed) return;
+            sweep = null;
             if (restRaf && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(restRaf);
             restRaf = 0;
             pendingNear.clear();
             unbindScrollRoot();
+            languageWindow?.removeEventListener('ouro:language-changed', resay);
             for (const record of records.values()) releaseRecord(record);
             observer?.disconnect();
             messageHandlers.clear();

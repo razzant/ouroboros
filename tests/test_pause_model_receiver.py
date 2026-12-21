@@ -80,8 +80,14 @@ def _until(predicate, timeout=5.0):
 
 
 def test_pause_abandons_the_sent_wait_at_once_and_the_sender_settles_and_retains_the_late_answer(tmp_path, scope):
+    """The real handover of a NON-streaming send, no HTTP stream: the paused receiver's frame has closed before the
+    provider answers, and the sender still settles that attempt and keeps the whole reply under it, unused."""
     sent, release = threading.Event(), threading.Event()
-    answer = {"choices": [{"message": {"content": "late", "tool_calls": [{"id": "never"}]}}]}
+    answer = {"choices": [{"index": 0, "finish_reason": "tool_calls", "message": {
+        "role": "assistant", "content": "", "tool_calls": [{
+            "id": "call_late_inventory", "type": "function",
+            "function": {"name": "list_available_tools", "arguments": "{}"}}]}}],
+        "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}}
 
     def send():
         sent.set()
@@ -106,21 +112,25 @@ def test_pause_abandons_the_sent_wait_at_once_and_the_sender_settles_and_retains
         # The exact receiver is retired at once: the in-flight attempt is no writer any more.
         retired = load_task_result(tmp_path, "root")["retired_model_consumers"]
         assert retired[consumer]["task_attempt"] == 1 and owner.answer_consumer_id != consumer
+        owner.close()  # the paused task's frame ends before the provider answers, as on a worker
+        assert owner.closed
     finally:
         release.set()
         thread.join(5)
     # The sender still owned its reservation: it settles the late answer exactly once.
     assert _until(lambda: attempt_rows_in_start_order(tmp_path)[0]["state"] == "settled")
     settled = attempt_rows_in_start_order(tmp_path)[0]
-    assert settled["cost_usd"] == pytest.approx(.1)
-    import json
+    assert settled["attempt_id"] == row["attempt_id"] and settled["cost_usd"] == pytest.approx(.1)
+    assert (settled["prompt_tokens"], settled["completion_tokens"]) == (3, 2)
+    from ouroboros.observability import call_manifest_path, read_call_payload
 
-    from ouroboros.observability import call_manifest_path
-
-    path = call_manifest_path(tmp_path, "root", f"physical_{settled['attempt_id']}_response")
-    assert _until(path.exists)  # retention follows the accounting settlement on the sender thread
-    manifest = json.loads(path.read_text(encoding="utf-8"))
-    assert manifest["control_reason"] == "owner_pause_abandoned", "the late paid answer is retained as evidence"
+    call_id = f"physical_{row['attempt_id']}_response"
+    assert _until(call_manifest_path(tmp_path, "root", call_id).exists)  # retention follows the settlement
+    manifest, payload, _ref = read_call_payload(tmp_path, task_id="root", call_id=call_id)
+    assert (manifest["call_type"], manifest["attempt_id"], manifest["state"], manifest["control_reason"]) == (
+        "physical_response", row["attempt_id"], "settled", "owner_pause_abandoned"), "the late paid answer is kept"
+    assert payload["physical_attempt_capture"]["attempt_id"] == row["attempt_id"]
+    assert payload["response"] == answer, "the provider's own reply is kept: its tool call with its id, and usage"
     assert "result" not in outcome, "the late answer never reached the caller"
 
 
@@ -998,3 +1008,118 @@ def test_a_late_typed_refusal_is_logged_once(tmp_path, scope):
     assert len(rows) == 1 and rows[0]["settled_after_its_call"] is True
     assert rows[0]["physical_attempt_id"] == attempt_id
     assert rows[0]["refused_send"]["host"]["input"] == 1000
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("ending", ["answer", "refusal", "not-started", "unknown"])
+def test_abandoned_low_retirement_names_only_a_confirmed_physical_send(tmp_path, scope, asynchronous, ending):
+    import hashlib
+    import json
+    from dataclasses import replace
+
+    import httpx
+
+    from ouroboros.llm_attempt import _attempt_request
+    from ouroboros.loop_routes import first_contact_guard
+    from ouroboros.request_wire_contract import physical_candidate_bytes
+    from ouroboros.transport_custody import ProviderNotDispatched
+
+    sent, release, closed, published = (threading.Event() for _ in range(4))
+    owner = model_wait.TaskModelWait(task={"id": "root", "_attempt": 1}, drive_root=tmp_path,
+                                     event_queue=None, worker_slot_held=True)
+    usage, outcome, progress = {}, {}, []
+    ctx = SimpleNamespace(tools=SimpleNamespace(_ctx=SimpleNamespace()), unsent_max=None,
+                          accumulated_usage=usage, drive_logs=tmp_path / "logs", task_id="root",
+                          event_queue=None, emit_progress=lambda *entry, **row: progress.append((entry, row)))
+    fact = {"index": 2, "cause": "messages", "turns": 1, "blocks": 2}
+    record = {**fact, "round": 1}
+    checkpoint = {"checkpoint_kind": "prompt_prefix_break", "round": 1, "reasoning_retired": fact}
+    trial = SimpleNamespace(reprepared_low_retired=[(fact, record, checkpoint)])
+    payload = {"model": "m", "messages": [{"role": "user", "content": "fixture Low"}]}
+    wire = httpx.Request("POST", "https://provider.invalid/generate", content=physical_candidate_bytes(payload))
+    with ua.bind_physical_attempt_context(_low_context()):
+        request = replace(_attempt_request({"provider": "test"}, json.loads(wire.content)),
+                          reservation_usd=.2, allow_live_fetch=False)
+
+    def conclude():
+        if ending == "not-started":
+            raise ProviderNotDispatched("the fixture proves no provider send")
+        if ending == "unknown":
+            raise RuntimeError("outcome unknown after transport loss")
+        if ending == "refusal":
+            raise httpx.HTTPStatusError("request refused", request=wire, response=httpx.Response(400, request=wire))
+        return {"choices": [{"message": {"content": "late fixture answer"}}]}
+
+    def send():
+        sent.set()
+        assert release.wait(10)
+        return conclude()
+
+    async def send_async():
+        sent.set()
+        assert await asyncio.to_thread(release.wait, 10)
+        return conclude()
+
+    def admit(hint):
+        assert hint.for_low(hint(lambda _: True), trial)(request)
+
+    def closed_guard(error):
+        outcome["error"] = error
+        sender = getattr(error, "model_sender_future", None)
+        if sender is not None:
+            sender.add_done_callback(lambda _: published.set())
+        closed.set()
+        return sender
+
+    async def call_async():
+        try:
+            with first_contact_guard(ctx) as hint:
+                admit(hint)
+                await ua.execute_physical_attempt_async(request, send_async, extractor=_extract)
+        except BaseException as error:  # assert the real receiver interruption below
+            if sender := closed_guard(error):
+                await asyncio.wait_for(sender, 10)
+
+    def run():
+        with ua.usage_scope(scope), model_wait.operation_wait_scope(owner), receiver_abandonable():
+            if asynchronous:
+                asyncio.run(call_async())
+                return
+            try:
+                with first_contact_guard(ctx) as hint:
+                    admit(hint)
+                    ua.execute_physical_attempt(request, send, extractor=_extract)
+            except BaseException as error:
+                closed_guard(error)
+
+    def retirements():
+        path = ctx.drive_logs / "events.jsonl"
+        return [row for line in path.read_text().splitlines()
+                if "reasoning_retired" in (row := json.loads(line))] if path.exists() else []
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    try:
+        assert sent.wait(5), outcome.get("error")
+        owner_pause.install_fence(tmp_path, "root", request_id="pause")
+        assert closed.wait(5) and getattr(outcome["error"], "receiver_abandoned", False)
+        assert retirements() == [] and usage == {} and progress == []
+        assert attempt_rows_in_start_order(tmp_path)[0]["state"] == "dispatched"
+        usage["new_round"] = True  # no late update may touch the receiver's usage
+    finally:
+        release.set()
+        thread.join(10)
+    assert not thread.is_alive() and published.wait(5)
+    [attempt] = attempt_rows_in_start_order(tmp_path)  # the receipt cannot start another send
+    assert attempt["candidate_raw_sha256"] == hashlib.sha256(wire.content).hexdigest()
+    assert attempt["state"] == {"answer": "settled", "refusal": "unresolved",
+                                 "not-started": "released", "unknown": "unresolved"}[ending]
+    assert usage == {"new_round": True} and progress == []
+    rows = retirements()
+    if ending in {"answer", "refusal"}:
+        [row] = rows
+        assert row["type"] == "task_checkpoint" and row["checkpoint_kind"] == "prompt_prefix_break"
+        assert row["task_id"] == "root" and row["physical_attempt_id"] == attempt["attempt_id"]
+        assert row["settled_after_its_call"] is True and row["reasoning_retired"] == fact
+    else:
+        assert rows == []

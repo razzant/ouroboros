@@ -50,7 +50,7 @@ def test_every_child_is_told_the_spawners_transport_policy(monkeypatch):
         def get_start_method(self):
             return self.method
 
-        def Process(self, *, target, args):
+        def Process(self, *, target, args, kwargs):
             captured.append(args)
             return _FakeProcess()
 
@@ -66,29 +66,71 @@ def test_every_child_is_told_the_spawners_transport_policy(monkeypatch):
     assert captured[0][-1] is True
 
 
-def _policy_entry(*args):
-    """The real ``worker_main`` in a real child with only the agent replaced: its task reports the child's policy."""
-    from ouroboros import agent, extension_loader
+def test_only_a_preparatory_start_tells_its_child_to_warm_its_code(monkeypatch):
+    """#2988: a child of the start an assisted update owns is told the clean base it expects, to check before it
+    imports its own code ahead of its ``worker_ready``. Both kinds take the spawner's ordinary launch inputs."""
+    from ouroboros.settings_integrity import PROJECTED_SETTINGS_ENV
+    from supervisor import worker_process
+
+    monkeypatch.setenv(PROJECTED_SETTINGS_ENV, "{}")
+    monkeypatch.setenv("MINIMAX_REGION", "CN_ZH")
+    monkeypatch.setenv("MINIMAX_API_KEY", "fake-key-must-not-ride-bootstrap")
+    started = []
+
+    class Ctx:
+        def get_start_method(self):
+            return "spawn"
+
+        def Process(self, **kwargs):
+            started.append(kwargs)
+            return _FakeProcess()
+
+    worker_process.spawn_worker_process(Ctx(), 0, None, None, "/repo", "/data")
+    worker_process.spawn_worker_process(Ctx(), 1, None, None, "/repo", "/data", preload_base="b" * 40)
+    assert started[0]["target"] is started[1]["target"] is worker_process.worker_main
+    assert [len(item["args"]) for item in started] == [8, 8]
+    inputs = started[0]["kwargs"]["launch_inputs"]
+    assert inputs["MINIMAX_REGION"] == "CN_ZH" and "MINIMAX_API_KEY" not in inputs
+    assert started[0]["kwargs"] == {"launch_inputs": inputs}
+    assert started[1]["kwargs"] == {"launch_inputs": inputs, "preload_base": "b" * 40}
+
+
+def _policy_entry(*args, **kwargs):
+    """The real worker entry and settings reload, without an agent or provider send."""
+    from pathlib import Path
+
+    from ouroboros import agent, config, extension_loader, subagent_runtime
     from supervisor.worker_process import worker_main
+
+    # A previously started forkserver need not see the test parent's current environment.
+    config.SETTINGS_PATH = Path(args[4]) / "settings.json"
 
     class PolicyAgent:
         def handle_task(self, task):
             args[2].put(("transport_policy", utils.transport_no_proxy(), utils.in_worker_process()))
+            errors = []
+            snapshot = subagent_runtime.apply_task_start_settings_or_disclose(
+                task["id"], lambda kind, **_facts: errors.append(kind))
+            args[2].put(("task_region", task["id"], snapshot.settings["MINIMAX_REGION"], errors))
             return []
 
     agent.make_agent = lambda **_: PolicyAgent()
     extension_loader.reload_all = lambda *_a, **_k: None
-    worker_main(*args)
+    worker_main(*args, **kwargs)
 
 
 @pytest.mark.parametrize("method", ["spawn", "forkserver"])
 def test_a_spawned_or_forkserver_carrier_keeps_the_servers_proxy_policy(tmp_path, monkeypatch, method):
     """Trap 1 in the child itself: a carrier started by the default start methods (spawn on macOS/Windows,
-    forkserver on Linux) is a worker AND reaches providers through the proxies the server honours."""
+    forkserver on Linux) keeps the server's proxy policy. #5229: the same child also recovers a shadowed
+    launch setting on its next task after Undo."""
     import multiprocessing
+    import os
     import queue as stdqueue
     import time
 
+    from ouroboros import config
+    from ouroboros.settings_integrity import PROJECTED_PROPOSALS_ENV, PROJECTED_SETTINGS_ENV
     from supervisor import worker_process
     from tests._shared import stop_socket_sharer
 
@@ -97,23 +139,39 @@ def test_a_spawned_or_forkserver_carrier_keeps_the_servers_proxy_policy(tmp_path
     monkeypatch.delenv(utils.TRANSPORT_NO_PROXY_ENV, raising=False)
     monkeypatch.delenv(utils.WORKER_PROCESS_ENV, raising=False)
     assert utils.transport_no_proxy() is False  # the server's own policy
+    document = tmp_path / "settings.json"
+    document.write_text('{"MINIMAX_REGION": "global_en"}', encoding="utf-8")
+    monkeypatch.setattr(config, "SETTINGS_PATH", document)
+    monkeypatch.setenv(PROJECTED_SETTINGS_ENV, "{}")
+    monkeypatch.setenv(PROJECTED_PROPOSALS_ENV, "{}")
+    monkeypatch.setenv("MINIMAX_REGION", "CN_ZH")
+    config.apply_settings_to_env(config.load_settings(strict=True))
+    assert os.environ["MINIMAX_REGION"] == "global_en"
+    assert "cn_zh" not in os.environ[PROJECTED_SETTINGS_ENV].lower()
     monkeypatch.setattr(worker_process, "worker_main", _policy_entry)
     ctx = multiprocessing.get_context(method)
     incoming, outgoing = ctx.Queue(), ctx.Queue()
     proc = worker_process.spawn_worker_process(ctx, 0, incoming, outgoing, tmp_path, tmp_path)
-    report = None
-    try:
-        incoming.put({"id": "policy-probe", "type": "task"})
-        deadline = time.monotonic() + 180  # a cold child imports the worker stack on a loaded machine
-        while report is None and time.monotonic() < deadline:
+
+    def read_report(tag, deadline):
+        while time.monotonic() < deadline:
             try:
                 event = outgoing.get(timeout=1)
             except stdqueue.Empty:
                 assert proc.is_alive(), ("the child ended before its report", proc.exitcode)
                 continue
-            if isinstance(event, tuple) and event[:1] == ("transport_policy",):
-                report = event
-        assert report == ("transport_policy", False, True), report
+            if isinstance(event, tuple) and event[:1] == (tag,):
+                return event
+        pytest.fail(f"No {tag} report from the worker")
+
+    try:
+        incoming.put({"id": "policy-probe", "type": "task"})
+        deadline = time.monotonic() + 180  # a cold child imports the worker stack on a loaded machine
+        assert read_report("transport_policy", deadline) == ("transport_policy", False, True)
+        assert read_report("task_region", deadline) == ("task_region", "policy-probe", "global_en", [])
+        document.write_text("{}", encoding="utf-8")  # the document after Undo removed the saved choice
+        incoming.put({"id": "after-undo", "type": "task"})
+        assert read_report("task_region", deadline) == ("task_region", "after-undo", "CN_ZH", [])
     finally:
         try:
             incoming.put(None)  # the worker loop's own end
@@ -127,6 +185,66 @@ def test_a_spawned_or_forkserver_carrier_keeps_the_servers_proxy_policy(tmp_path
                 channel.close()
                 channel.cancel_join_thread()
             stop_socket_sharer()
+    assert proc.exitcode == 0  # the ordinary queue shutdown was sufficient
+
+
+def _warm_entry(*args, **kwargs):
+    """The real ``worker_main`` in a real child (as ``_policy_entry``), its agent, extension reload, base check and
+    first-party walk replaced: the walk answers, as what it could not import, the steps this child took before it."""
+    from ouroboros import agent, extension_loader
+    from supervisor import worker_chat_lane, worker_process
+
+    seen, authority = [], worker_process._prepare_worker_task_runtime
+    agent.make_agent = lambda **_: SimpleNamespace()
+    extension_loader.reload_all = lambda *_a, **_k: None
+    worker_process._prepare_worker_task_runtime = lambda: seen.append("authority") or authority()
+    worker_process._clean_base_refusal = lambda base: seen.append(f"check:{base}") or ""
+    worker_chat_lane.preload_first_party_code = lambda: [*seen, "walk"]
+    worker_process.worker_main(*args, **kwargs)
+
+
+def test_a_told_child_checks_its_base_then_warms_before_its_worker_ready(tmp_path, monkeypatch):
+    """#2988 in a real spawned child, never this process (its environment, buses and ``sys`` stay the test's): a
+    child told its base loads the update authority, checks that base, walks its own code and only then writes its
+    ``worker_ready``, which says it warmed and carries the check and the walk as the birth's sections."""
+    import json
+    import multiprocessing
+    import queue as stdqueue
+    import time
+
+    from supervisor import worker_process
+    from tests._shared import stop_socket_sharer
+
+    monkeypatch.setattr(worker_process, "worker_main", _warm_entry)
+    ctx = multiprocessing.get_context("spawn")
+    incoming, outgoing = ctx.Queue(), ctx.Queue()
+    proc = worker_process.spawn_worker_process(ctx, 1, incoming, outgoing, tmp_path, tmp_path, preload_base="b" * 40)
+    events, row = tmp_path / "logs" / "events.jsonl", None
+    try:
+        deadline = time.monotonic() + 180  # a cold child imports the worker stack on a loaded machine
+        while row is None and time.monotonic() < deadline:
+            try:
+                outgoing.get(timeout=1)  # its frames keep flowing while it boots
+            except stdqueue.Empty:
+                assert proc.is_alive(), ("the child ended before its worker_ready", proc.exitcode)
+            lines = (events.read_text(encoding="utf-8") if events.exists() else "").split("\n")[:-1]
+            row = next((r for r in map(json.loads, filter(None, lines)) if r.get("type") == "worker_ready"), None)
+    finally:
+        try:
+            incoming.put(None)  # the worker loop's own end
+            proc.join(timeout=15)
+            if proc.is_alive():
+                proc.kill()
+                proc.join(timeout=5)
+        finally:
+            worker_process.close_worker_stop_channel(proc)
+            for channel in (incoming, outgoing):
+                channel.close()
+                channel.cancel_join_thread()
+            stop_socket_sharer()
+    assert row is not None, "no worker_ready within the deadline"
+    assert row["preload"] is True and row["preload_failed"] == ["authority", "check:" + "b" * 40, "walk"]
+    assert {"preload_check", "preload"} <= set(row["sections_ms"])
 
 
 def test_presence_post_task_reads_the_admission_fact_not_the_process():
@@ -169,7 +287,7 @@ def test_a_detach_transfers_its_bound_run_like_any_cold_sleep(monkeypatch, tmp_p
     monkeypatch.setattr("ouroboros.tools.services._SERVICES", {})
     monkeypatch.setattr("ouroboros.tools.services._LOCK", threading.Lock())
     monkeypatch.setattr("ouroboros.owner_pause._member_coordinates", lambda ctx: (tmp_path, "t", "t"))
-    monkeypatch.setattr("ouroboros.owner_pause.tree_model_requests", lambda root, tree: [])
+    monkeypatch.setattr("ouroboros.owner_pause.tree_model_custody", lambda *_a, **_k: (set(), []))
     monkeypatch.setattr("ouroboros.owner_pause.tree_member_results",
                         lambda root, tree, linked=(): SimpleNamespace(unresolved={}, members={}))
     monkeypatch.setattr("ouroboros.delegate_custody_current.tree_task_ids", lambda root, tree: set())
@@ -201,12 +319,20 @@ def test_the_clock_admits_with_its_facts_and_the_carrier_prepares_the_wake(monke
     monkeypatch.setattr(consciousness_wake, "observe_wake", lambda root, **kw: observed.append(kw) or observation)
     monkeypatch.setattr(consciousness_wake, "render_wake_message", lambda *a, **kw: rendered.append(kw) or f"RENDERED:{kw['events']}")
     monkeypatch.setattr(consciousness_wake, "previous_wake_text", lambda *a, **kw: "prev")
-    monkeypatch.setattr(consciousness_wake, "bind_wake_observation",
-                        lambda root, task, obs, render: {"task_id": task["id"], "seq": 4})
+
+    def bind(root, task, obs, render, *, opening, safety):
+        assert obs is observation and opening == "RENDERED:EVENTS"
+        assert safety[0] is observed[0]["safety_mask"]
+        return {"task_id": task["id"], "seq": 4}
+
+    monkeypatch.setattr(consciousness_wake, "bind_wake_observation", bind)
     monkeypatch.setattr("ouroboros.consciousness_view.place_views", lambda root, window: None)
     consciousness_wake.prepare_wake(task, tmp_path)
-    assert observed == [{"boundary": {"seq": 3}, "since": 10.0, "now": 20.0, "reason": "heartbeat",
-                         "clock": {"consciousness_appointment_at": 20.0, "floor": 900, "ceiling": 14400}}]
+    [observation_args] = observed
+    assert callable(observation_args.pop("safety_mask"))
+    assert callable(observation_args.pop("question_mask"))
+    assert observation_args == {"boundary": {"seq": 3}, "since": 10.0, "now": 20.0, "reason": "heartbeat",
+                                "clock": {"consciousness_appointment_at": 20.0, "floor": 900, "ceiling": 14400}}
     assert task["text"] == "RENDERED:EVENTS" and "_wake_prepare" not in task
     assert task["metadata"]["wake_observation"]["accepted_boundary"] == {"task_id": "w1", "seq": 4}
     assert rendered[0]["previous_wake"] == "prev" and rendered[0]["running"] == 0

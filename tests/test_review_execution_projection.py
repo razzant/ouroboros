@@ -308,9 +308,9 @@ def test_an_old_compact_waiting_seat_keeps_its_recorded_execution_apart_from_thi
 
 
 def test_skill_ui_projection_revalidates_the_public_execution_wire():
-    from ouroboros import skill_review_runner
+    from ouroboros.skill_review_history import review_ui_row
 
-    row = skill_review_runner._review_ui_row({
+    row = review_ui_row({
         "status": "completed",
         "executions": [{
             "kind": "harness", "harness_id": "codex", "model": "gpt-5.6-sol",

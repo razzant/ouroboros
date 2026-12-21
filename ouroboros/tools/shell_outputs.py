@@ -51,7 +51,6 @@ from ouroboros.tool_access import (
 )
 from ouroboros.utils import normalized_path_text, safe_relpath, sanitize_tool_result_for_log
 from ouroboros.workspace_executor import BackendPathNoMatch, executor_ref_from_ctx
-from ouroboros.workspace_executor import map_backend_path as executor_map_backend_path
 from ouroboros.workspace_executor import map_backend_path_lexical as executor_map_backend_path_lexical
 from ouroboros.workspace_executor import map_host_path as executor_map_host_path
 from ouroboros.workspace_executor_paths import (
@@ -140,14 +139,20 @@ def _protected_output_source_reason(
 
 
 def _changed_path_covers(rel: str, changed_paths: set[str]) -> bool:
-    clean = str(rel or "").strip().strip("/")
+    """Whether a changed path names ``rel``, a directory holding it, or a file under it. Names compare exactly, as Git
+    lists them: only the directory separator a collapsed directory entry ends with is set aside, never whitespace."""
+    clean = str(rel or "").strip("/")
     if not clean:
         return False
     for item in changed_paths or set():
-        path = str(item or "").strip().strip("/")
+        path = str(item or "").strip("/")
         if path == clean or path.startswith(clean + "/") or clean.startswith(path + "/"):
             return True
     return False
+
+
+class _DeclaredBackendPathError(ValueError):
+    """A backend mapping matched but cannot resolve the requested output."""
 
 
 def _resolve_declared_output(
@@ -165,42 +170,11 @@ def _resolve_declared_output(
     if not text:
         return None, "empty output path"
     try:
-        relative = normalized_path_text(text)
+        lexical_source, source = _declared_output_paths(text, work_dir, executor_ref_from_ctx(ctx), resolved_output)
+    except _DeclaredBackendPathError as exc:
+        return None, f"declared output is not a usable backend path: {exc}"
     except ValueError as exc:
         return None, f"declared output is not a usable path: {exc}"
-    executor_ref = executor_ref_from_ctx(ctx)
-    if executor_ref is not None and executor_ref.kind == "docker_exec" and not _backend_cwd(executor_ref, work_dir):
-        executor_ref = None
-    if not (is_absolute_path_text(text) or text.startswith("~")):
-        # Outputs alone may spell ``..`` (#1797): the root walk below judges the
-        # resolved location as for the absolute spelling, and the original spelling
-        # is resolved, never a collapsed one, so a symlinked parent keeps its meaning.
-        # A local executor runs in this host cwd (workspace_executor.execute), so the host resolves
-        # its ``..`` as it does without an executor; only a backend with its own namespace remaps it.
-        backend = executor_ref if executor_ref is not None and executor_ref.kind != "local" else None
-        backend_cwd = _backend_cwd(backend, work_dir) if ".." in pathlib.PurePosixPath(relative).parts else ""
-        if backend_cwd:
-            # In a mapped cwd the backend resolves ``..``: the same spelling as an absolute backend path.
-            text, relative = f"{backend_cwd.rstrip('/')}/{relative}", ""
-    raw = pathlib.Path(text).expanduser()
-    # is_absolute_path_text (not Path.is_absolute) so a backend output path like
-    # "/workspace/out.txt" maps through the executor on Windows too, where
-    # Path.is_absolute() is False for drive-less roots.
-    if resolved_output is not None:
-        lexical_source, source = resolved_output.lexical_source, resolved_output.source
-    elif executor_ref is not None and is_absolute_path_text(text) and not text.startswith("~"):
-        try:
-            lexical_source = executor_map_backend_path_lexical(executor_ref, text)
-            source = executor_map_backend_path(executor_ref, text)
-        except BackendPathNoMatch:  # Only a genuine no-match keeps the host spelling.
-            lexical_source, source = raw, raw.resolve(strict=False)
-        except ValueError as exc:
-            return None, f"declared output is not a usable backend path: {exc}"
-    elif is_absolute_path_text(text) or text.startswith("~"):
-        lexical_source, source = raw, raw.resolve(strict=False)
-    else:
-        lexical_source = pathlib.Path(work_dir) / relative
-        source = lexical_source.resolve(strict=False)
     changed = changed_paths or set()
 
     # Deliverables may be configured inside the active workspace.  Check that
@@ -285,6 +259,35 @@ def _resolve_declared_output(
         for label, root in _allowed_output_roots(ctx, work_dir, cwd_root, binding)
     )
     return None, f"output escapes allowed artifact roots: {text}; allowed_roots: {allowed}"
+
+
+def _declared_output_paths(text, work_dir, executor_ref, resolved_output=None):
+    """The lexical and physical addresses of an output, before access policy or capture. No backend probe."""
+    relative = normalized_path_text(text)
+    if executor_ref is not None and executor_ref.kind == "docker_exec" and not _backend_cwd(executor_ref, work_dir):
+        executor_ref = None
+    if not (is_absolute_path_text(text) or text.startswith("~")):
+        # Outputs allow ``..`` (#1797) without collapsing symlinked parents. Local executors use host cwd;
+        # only a backend with its own namespace resolves relative traversal there.
+        backend = executor_ref if executor_ref is not None and executor_ref.kind != "local" else None
+        if ".." in pathlib.PurePosixPath(relative).parts and (cwd := _backend_cwd(backend, work_dir)):
+            text = f"{cwd.rstrip('/')}/{relative}"
+    if resolved_output is not None:
+        return resolved_output.lexical_source, resolved_output.source
+    raw = pathlib.Path(text).expanduser()
+    # A backend's absolute path is mapped on Windows too, where drive-less roots aren't Path.is_absolute().
+    absolute = is_absolute_path_text(text)
+    if executor_ref is not None and absolute:
+        try:
+            lexical = executor_map_backend_path_lexical(executor_ref, text)
+            return lexical, lexical.resolve(strict=False)
+        except BackendPathNoMatch:
+            pass  # only a genuine no-match keeps the host spelling
+        except ValueError as exc:
+            raise _DeclaredBackendPathError(str(exc)) from exc
+    elif not (absolute or text.startswith("~")):
+        raw = pathlib.Path(work_dir) / relative
+    return raw, raw.resolve(strict=False)
 
 
 def _backend_cwd(executor_ref, work_dir: pathlib.Path) -> str:

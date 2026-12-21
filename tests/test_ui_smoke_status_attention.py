@@ -4,6 +4,8 @@ import json
 
 import pytest
 
+from tests._room_browser_shared import open_empty_project
+from tests._task_map_shared import pick_on_map
 from tests.ui_chat_viewport_smoke import _OBSERVE_STATE_READS, _wait_state_reads_quiescent, wait_drawer_closed
 
 pytest_plugins = ("tests.test_ui_smoke_playwright",)
@@ -151,14 +153,13 @@ def test_task_status_stays_factual_in_main_and_project_chat(
         )
 
     def assert_card_geometry(page, scope_selector, task_ids):
-        # A finished subagent folds into its finished, collapsed root's Details (owner 09.11 A, DESIGN line
-        # "under a finished, collapsed root a finished subagent folds away"): open the root to measure it.
+        # A subagent stands on its root's map and its card is read there once picked; a finished team under a finished,
+        # collapsed root waits behind the team capsule (DESIGN §5, the subagent map): the reader opens it and picks.
         for task_id in task_ids:
             card = page.locator(f'{scope_selector} .chat-live-card[data-task-id="{task_id}"]')
-            if card.evaluate("node => node.getClientRects().length") == 0:
-                root = card.locator("xpath=ancestor::*[contains(concat(' ', normalize-space(@class), ' '), ' chat-live-card ')][1]")
-                root.locator(":scope > [data-live-summary-button] [data-live-disclosure]").click()
-                card.wait_for(state="visible")
+            if card.evaluate("node => node.classList.contains('subagent')"):
+                pick_on_map(page, task_id, within=scope_selector)
+            card.wait_for(state="visible")
         geometry = page.evaluate(
             """({scopeSelector, taskIds}) => {
                 const scope = document.querySelector(scopeSelector);
@@ -278,6 +279,8 @@ def test_task_status_stays_factual_in_main_and_project_chat(
             f'.chat-live-card.subagent[data-task-id="{child_id}"]'
         )
         parent.wait_for(state="visible", timeout=30_000)
+        child.wait_for(state="attached", timeout=30_000)
+        pick_on_map(page, child_id, within=scope_selector)  # a helper is read under its root's map once picked there
         child.wait_for(state="visible", timeout=30_000)
         assert phase_text(parent) == "Working"
         assert phase_text(child) == "Working"
@@ -355,6 +358,10 @@ def test_task_status_stays_factual_in_main_and_project_chat(
         wait_for_phase(page, scope_selector, continuing_root, "Done")
         assert parent.get_attribute("data-finished") == "1"
         assert phase_text(parent) == "Done"
+        # The reader's pick keeps the map open through the team's end (DESIGN §5): the settled team's fork stands beside
+        # its root and the helper is still read under it, with no new gesture.
+        scope.locator(f'.chat-live-card[data-task-id="{continuing_root}"][data-task-map="fork"]').wait_for()
+        assert child.is_visible()
         assert phase_text(child) == "Failed"
         assert_phase_accessibility(parent, "Task", "Done")
         assert_phase_accessibility(child, "Subagent", "Failed")
@@ -466,24 +473,7 @@ def test_task_status_stays_factual_in_main_and_project_chat(
                     page.locator("#page-chat [data-mobile-nav-toggle]").click()
                     project_row.wait_for(state="visible", timeout=5_000)
                 project_row.scroll_into_view_if_needed()
-                # Same hydration gate for the Project instance: its chat
-                # column mints on open and replays its own durable history;
-                # emits must not race that rebuild (see the Main gate above).
-                with page.expect_response(
-                    lambda response: f"/api/chat/history?chat_id={project_chat_id}"
-                    in response.url,
-                    timeout=30_000,
-                ) as project_hydration:
-                    with page.expect_response(
-                        lambda response: response.url.endswith("/api/ui/preferences")
-                        and response.request.method == "POST",
-                        timeout=30_000,
-                    ):
-                        project_row.click()
-                project_hydration.value.finished()
-                page.wait_for_selector("#project-panel:not([hidden])", timeout=30_000)
-                project_scope = page.locator("#project-panel .chat-instance-panel")
-                project_scope.wait_for(state="visible", timeout=30_000)
+                project_scope = open_empty_project(page, project)
                 # On a phone the arriving room stays inert until the drawer handoff settles.
                 if width <= 640:
                     wait_drawer_closed(page)

@@ -15,6 +15,7 @@ from ouroboros.review_execution import (
     REVIEW_SESSION_ROUTE_ENV,
 )
 from ouroboros.review_substrate import (
+    ReviewCoordinator,
     run_review_request,
 )
 from ouroboros.triad_review import empty_array_is_verified_clean
@@ -43,13 +44,38 @@ from tests._usage_store_testing import ledger_rows
 # ---------------------------------------------------------------------------
 
 
-def test_failed_session_state_is_an_error_actor_not_a_verdict(tmp_path, fake_route):
-    fake_route.detail = _terminal_detail("partial…", state="failed")
-    result = run_review_request(_agent_request(), slots=[_agent_slot()],
-                                drive_root=tmp_path, llm=FakeLLM())
+@pytest.mark.parametrize(("state", "cash", "partial"), [
+    ("failed", 0.37, False), ("cancelled", 0.0, False), ("failed", 0.37, True),
+], ids=["failed-billed", "cancelled-exact-zero", "failed-partial"])
+def test_failed_session_state_is_an_error_actor_not_a_verdict(tmp_path, fake_route, monkeypatch, state, cash, partial):
+    from types import SimpleNamespace
+
+    from ouroboros import delegate_custody_usage, reviewer_slot_config
+    from ouroboros.tools import review_helpers
+
+    fake_route.detail = _terminal_detail("partial…", state=state)
+    fake_route.detail["attemptExecution"] = [{
+        "creditAdmissions": [{"client": "ouroboros", "harnessId": "codex", "profileId": "profile", "payerId": "payer"}],
+        "usageCost": {"cashUsd": cash, "cashKnowledge": "exact"},
+    }, *([{}] if partial else [])]
+    events = []
+    monkeypatch.setattr(delegate_custody_usage, "_EMITTED_SESSION_USAGE", {})
+    monkeypatch.setattr(review_helpers, "emit_review_usage", lambda *_, usage, **kw: events.append(usage))
+    monkeypatch.setattr(reviewer_slot_config, "_last_execution_path", lambda: tmp_path / "last.json")
+    ctx = SimpleNamespace(task_lifecycle_bound=False)
+    slot, llm = _agent_slot(), FakeLLM()
+    result = run_review_request(_agent_request(), slots=[slot], drive_root=tmp_path, llm=llm, usage_ctx=ctx)
     actor = result.actors[0]
-    assert actor["status"] == "error"
-    assert "ended failed" in actor["error"]
+    assert actor["status"] == "error" and f"ended {state}" in actor["error"] and not actor["raw_text"]
+    final = cash if not partial else None
+    [event] = events
+    assert (actor["usage"]["cost"], event["cost"], event["cost_final"]) == (final, final, not partial)
+    assert actor["usage"]["cost_disclosed_usd"] == cash
+    [session] = [row for row in ledger_rows(tmp_path) if row["kind"] == "subscription_session"]
+    assert float(session["cost_usd"]) == cash and bool(session.get("cost_partial")) is partial
+    recorded = reviewer_slot_config.public_slot_executions(reviewer_slot_config.reviewer_slot_last_executions())
+    assert recorded[slot.slot_id]["cost"] == {"kind": "unknown" if partial else "usd", "usd": final}
+    assert sum(len(gateway.start_requests) for gateway in fake_route.instances) == 1 and not llm.calls
 
 
 def test_an_untyped_engine_failure_keeps_its_reported_words_as_a_record_field(tmp_path, fake_route):
@@ -1066,8 +1092,11 @@ def _answers(root):
     return sorted(path.name for path in (root / "observability" / "calls").rglob("*review_session_answer*"))
 
 
-def test_a_runs_whole_answer_is_kept_before_the_host_reads_a_verdict_from_it(tmp_path, fake_route):
-    from ouroboros.review_dispatch import review_operation_binding
+def test_a_runs_whole_answer_is_kept_before_the_host_reads_a_verdict_from_it(tmp_path, fake_route, monkeypatch):
+    from ouroboros import delegate_custody_current, observability
+    from ouroboros.evidence_packs import EvidenceUnavailable
+    from ouroboros.review_dispatch import review_operation_binding, review_reconciliation_identity
+    from ouroboros.review_seat_outcome import read_terminal_answer, stage_terminal_answer_candidate
     from ouroboros.review_session_custody import read_session_answer_checkpoint
 
     words = "The second return path leaks the lock.\nEverything else reads fine."
@@ -1078,8 +1107,9 @@ def test_a_runs_whole_answer_is_kept_before_the_host_reads_a_verdict_from_it(tmp
     fake_route.detail["summary"]["id"] = "run-1"  # the engine's detail names its run, as a real one does
     request = _agent_request(surface="multi_model_review", call_type="multi_model_review")
     slot = _agent_slot()
+    request.reconciliation_identity = review_reconciliation_identity(request, [slot], root_task_id=request.task_id)
     llm = _InterruptedLLM()
-    run_review_request(request, slots=[slot], drive_root=tmp_path, llm=llm)
+    result = run_review_request(request, slots=[slot], drive_root=tmp_path, llm=llm)
     assert llm.calls  # the host's own extraction ran and was interrupted, whatever the seat's outcome became
     assert sum(len(inst.start_requests) for inst in fake_route.instances) == 1  # and nothing was sent again
     [name] = _answers(tmp_path)
@@ -1091,6 +1121,45 @@ def test_a_runs_whole_answer_is_kept_before_the_host_reads_a_verdict_from_it(tmp
     assert kept["words"]["words_identity"] == "unknown" and kept["words"]["masked"] == []
     with pytest.raises(ValueError):  # another operation's binding never reads this answer
         read_session_answer_checkpoint(tmp_path, {**binding, "slot_id": "another"})
+
+    # The observation preceded the checkpoint. Expose that same observation both before and after the manifest arrives.
+    _no_send(monkeypatch)
+    token = kept["invocation_id"]
+    invocation = {**custody.invocation_record(tmp_path, token), "invocation_id": token}
+    entry = delegate_custody_current.run(tmp_path, "run-1")
+    path = observability.call_manifest_path(tmp_path, request.task_id, name.removesuffix(".json"))
+    manifest = path.read_bytes()
+    path.unlink()
+    wait = {}
+    stage_terminal_answer_candidate(tmp_path, request, slot, result.actors[0], invocation, wait)
+    preview_candidate = wait["candidate"]
+    assert preview_candidate["terminal_source"] == entry.terminal_source
+    text, words = read_terminal_answer(tmp_path, preview_candidate)
+    assert not text and words["provenance"] == "unavailable"
+    path.write_bytes(manifest)
+    assert delegate_custody_current.run(tmp_path, "run-1").terminal_source == entry.terminal_source
+
+    # Staging the candidate costs only a manifest read even while the full copy is temporarily unavailable.
+    ref = json.loads(manifest)["full_payload_ref"]
+    read_blob = observability.read_blob_ref
+
+    def busy_checkpoint(root, address, **kwargs):
+        if address == ref:
+            raise EvidenceUnavailable("the retained checkpoint is temporarily busy", reason="busy")
+        return read_blob(root, address, **kwargs)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(observability, "read_blob_ref", busy_checkpoint)
+        stage_terminal_answer_candidate(tmp_path, request, slot, result.actors[0], invocation, wait)
+        candidate = wait["candidate"]
+        assert candidate != preview_candidate and candidate["run_state"] == "succeeded"
+        assert "checkpoint" in candidate and "terminal_source" not in candidate
+        with pytest.raises(EvidenceUnavailable):
+            read_terminal_answer(tmp_path, candidate)
+    assert read_terminal_answer(tmp_path, candidate) == (full, kept["words"])
+    path.write_bytes(manifest + b"\n")  # the content can still parse, but this is a different manifest from the pin
+    with pytest.raises(ValueError, match="manifest mismatch"):
+        read_terminal_answer(tmp_path, candidate)
 
 
 def test_a_preview_or_a_run_that_did_not_succeed_keeps_no_answer(tmp_path, fake_route):
@@ -1381,12 +1450,18 @@ def test_a_preview_whose_whole_text_the_engine_cannot_verify_stays_a_named_gap(t
         assert [call[0] for call in engine.calls] == ["get_run_artifact", "close"]
 
 
-@pytest.mark.parametrize("plan", [False, True])
-def test_paired_terminal_reply_in_real_review_executor_and_saved_response(tmp_path, fake_route, monkeypatch, plan):
+@pytest.mark.parametrize("mode", ["plan", "strict", "settled", "released", "unresolved"])
+def test_paired_terminal_reply_in_real_review_executor_and_saved_response(tmp_path, fake_route, monkeypatch, mode):
+    from types import SimpleNamespace
+
+    from ouroboros import usage_accounting as ua
     from ouroboros.observability import read_call_payload
+    from ouroboros.tools.review_collection import continued_bill
+    from ouroboros.transport_custody import ProviderNotDispatched
     from tests._terminal_answer_pair import A, ANNOUNCED, B, LATCH, Light, meta
 
-    official = '{"prose":"Use the simple design.","objections":[],"withdrawn":[]}' if plan else B
+    plan = mode == "plan"
+    official = {"plan": '{"prose":"Use the simple design.","objections":[],"withdrawn":[]}', "strict": "[]"}.get(mode, B)
     original = _terminal_detail(official)
     original["lastSeq"] = 42
     fake_route.detail = original
@@ -1411,29 +1486,62 @@ def test_paired_terminal_reply_in_real_review_executor_and_saved_response(tmp_pa
     monkeypatch.setattr(FakeGateway, "operations", lambda _self, *, timeout_sec=None: (bounds.append(timeout_sec), ANNOUNCED)[1],
                         raising=False)
     monkeypatch.setattr(FakeGateway, "get_run_with_earlier_output", opted, raising=False)
-    llm = Light(json.dumps([LATCH]))
+    captures = []
+
+    class AccountedLight(Light):
+        def chat(self, **kwargs):
+            assert kwargs["model_role"] == "light" and A in kwargs["messages"][0]["content"]
+
+            def send():
+                if mode == "released":
+                    raise ProviderNotDispatched("the synthetic transport never submitted this request")
+                if mode == "unresolved":
+                    raise RuntimeError("the synthetic transport lost the reply after submission")
+                return super(AccountedLight, self).chat(**kwargs)
+
+            try:
+                request = ua.AttemptRequest(model=kwargs["model"], provider="test", reservation_usd=.01)
+                return ua.execute_physical_attempt(request, send, extractor=lambda reply: (reply[1], .01, True))
+            finally:
+                captures.append(ua.last_physical_attempt_capture().state)
+
+    llm = AccountedLight(json.dumps([LATCH]))
+    held = {}
+    ctx = SimpleNamespace(_review_continuation_sends=held)
     # The shared fixture supplies run detail, not the separate plan-thread API.
     request = _agent_request(surface="result_review", policy={"output_shape": "plan_reply"} if plan else {})
-    result = run_review_request(request, slots=[_agent_slot()], drive_root=tmp_path, llm=llm)
+    coordinator = ReviewCoordinator(llm=llm, drive_root=tmp_path, usage_ctx=ctx)
+    ctx._review_continuation_sends = {}  # an identical reissue's ledger, installed before this call's worker ran
+    result = coordinator.run(request, [_agent_slot()])
+    assert not any(isinstance(key, tuple) for key in ctx._review_continuation_sends), "Light spend is this call's"
     [actor] = result.actors
     from ouroboros.gateways.claudexor import _READ_TIMEOUT_SEC, SHORT_POLL_TIMEOUT_SEC
 
     assert bounds and all(SHORT_POLL_TIMEOUT_SEC <= bound <= _READ_TIMEOUT_SEC for bound in bounds)  # the seat's own bound
-    assert len(llm.calls) == (0 if plan else 1)
-    assert actor["usage"]["verdict_method"] == ("plan_reply" if plan else "light_model_extraction")
+    assert captures == ([] if mode in {"plan", "strict"} else [mode])
+    assert len(llm.calls) == (1 if mode == "settled" else 0)
+    assert continued_bill({"rows": []}, held) == {
+        "usd": 0.0, "unknown": mode in {"settled", "unresolved"},
+    }
+    assert actor["usage"]["verdict_method"] == {
+        "plan": "plan_reply", "strict": "strict", "settled": "light_model_extraction",
+        "released": "paired_verdict_unavailable", "unresolved": "paired_verdict_unavailable",
+    }[mode]
     provenance = actor["usage"]["verdict_provenance"]  # the record names both texts the verdict was read from
     assert provenance["earlier_transcript_chars"] == len(A) and provenance["raw_transcript_chars"] == len(official)
-    if not plan:
+    if mode == "settled":
         assert [d["reason"] for d in actor["usage"]["capability_delta"]
                 if d["reason"].endswith("instead_of_schema")] == ["paired_extraction_instead_of_schema"]
     response = actor["response_ref"]
     _, payload, _ = read_call_payload(tmp_path, task_id=request.task_id or "review", call_id=response["call_id"])
     assert payload["message"]["session_transcript"] == official
     assert payload["message"]["earlier_assistant_output"] == {"text": A}  # no identity beside a maskable copy
-    if plan:
+    if mode in {"plan", "strict"}:
         assert payload["message"]["content"] == official
-    else:
+    elif mode == "settled":
         assert json.loads(payload["message"]["content"]) == [LATCH]
+    else:
+        assert payload["message"]["content"] == ""
 
 
 def test_a_masked_earlier_answer_is_kept_and_read_back_as_the_copy_it_is(tmp_path, monkeypatch):
@@ -1614,3 +1722,674 @@ def test_explicit_review_history_fills_the_bound_earlier_gap_without_reopening_t
 
     monkeypatch.setattr(review_operation, "retained_original_run_answer", lambda *_a, **_k: pytest.fail("re-read"))
     assert _read(ctx, record, attempt)["rows"][0]["original_run_answer"] == found
+
+
+# ---------------------------------------------------------------------------
+# #3813 R3: which masked words of a seat's run reach its originating room
+# ---------------------------------------------------------------------------
+
+
+def test_a_late_mark_shows_a_lost_seats_run_answer_as_explicit_history_does(tmp_path, monkeypatch):
+    """(a) A seat whose custody was lost while its run succeeded keeps its own failure; its late room mark shows the
+    run's masked words exactly where explicit history shows them, under the same binding and eligibility: this host's
+    own copy before history kept a source, that source read back after, never an engine (base: the mark showed words
+    only for a seat closed ``provider_outcome_unknown`` outside lost custody)."""
+    from ouroboros import review_ledger as ledger
+    from ouroboros import review_operation, review_pause
+
+    root, repo = tmp_path / "data", tmp_path / "repo"
+    root.mkdir(), repo.mkdir()
+    record, attempt, ctx = _answered_wave(root, repo, text=_MASKABLE)
+    _no_send(monkeypatch)
+    duty = {"task_id": _TASK, "drive_root": str(root)}
+    seats = [review_pause._left_seat(kind, slot_id, row, row) for kind, slot_id, row in review_pause._left_rows(attempt)]
+
+    def marked():
+        from ouroboros.review_owner_custody import with_run_answers
+
+        [seat] = with_run_answers(duty, attempt, seats, ledger.load_record(root, record["record_id"]))
+        assert (seat["status"], seat["failure_code"], seat["operation_state"]) == ("error", "review_custody_lost", "custody_lost")
+        from ouroboros.review_seat_outcome import room_seat_words
+
+        said = room_seat_words(seat)
+        assert said.startswith("outcome unknown (") and said.endswith("its original run output (no vote) is in the retained source")
+        return seat["original_run_answer"]
+
+    local = marked()
+    kept = _read(ctx, record, attempt)["rows"][0]["original_run_answer"]
+    monkeypatch.setattr(review_operation, "retained_original_run_answer",
+                        lambda *_a, **_k: pytest.fail("a kept source was re-derived from the run"))
+    read_back = marked()
+    assert local["text"] == kept["text"] == read_back["text"] == _MASKABLE.replace("compute_digest(payload)", "***REDACTED***")
+
+
+@pytest.mark.parametrize("fault", ["temporary", "lasting"])
+def test_a_late_mark_waits_for_a_kept_run_answer_that_does_not_read_now(tmp_path, monkeypatch, fault):
+    """(a) Explicit history kept the run's masked answer as the record's source. A read of that source that fails for
+    now fails the pass before anything stands in for it: no mark, the duty stays owed, and the next pass publishes the
+    kept words; no engine is asked. A source that can never be read again yields to this host's own copy of the same
+    words (base: a temporary failure became the source's gap, and the mark settled on whatever the local copy held, a
+    truncated preview included)."""
+    import errno
+
+    from ouroboros import late_review_marks
+    from ouroboros import review_ledger as ledger
+    from tests.test_late_review_return import _answered_left_wave, _published_seat
+
+    world = _answered_left_wave(tmp_path, monkeypatch)
+    kept = _read(world.ctx, world.record, world.attempt)["rows"][0]["original_run_answer"]
+    world.reads.clear()
+    read = ledger.read_source
+    error = OSError(errno.EIO, "the kept answer cannot be read now") if fault == "temporary" else FileNotFoundError("gone")
+    failing = [error]
+
+    def kept_source(root, task, source, *args, **kwargs):
+        if source.get("role") == "redacted_run_answer" and failing:
+            raise failing.pop() if fault == "temporary" else error
+        return read(root, task, source, *args, **kwargs)
+
+    monkeypatch.setattr(ledger, "read_source", kept_source)
+    report = late_review_marks.replay_owed_late_reviews(world.root)
+    if fault == "temporary":
+        assert world.marks == [] and report["failed"] == 1, report
+        late_review_marks.replay_owed_late_reviews(world.root)
+    seat, body = _published_seat(world)
+    assert seat["original_run_answer"]["text"] == kept["text"] and "compute_digest(payload)" not in body
+    assert ("op-answer_review_session_answer" in world.reads) == (fault == "lasting"), world.reads
+
+
+def test_an_earlier_only_checkpoint_shows_its_earlier_words_beside_its_final_gap(tmp_path, monkeypatch):
+    """(c) The live reader kept a run's earlier answer whole while its final could not be read at that moment. Its
+    checkpoint's manifest alone stages it as the run's terminal candidate (no engine), and the words it gives the room
+    are the earlier answer, masked and named so (``answer``), beside the final's named gap (``final``), voting nothing
+    (base: only a checkpoint with a whole final could be staged, so this run's words never reached the room)."""
+    from ouroboros.review_dispatch import review_operation_binding, review_reconciliation_identity
+    from ouroboros.review_execution import ReviewRouteKind
+    from ouroboros.review_records import ReviewRequest, ReviewSlot
+    from ouroboros.review_seat_outcome import read_session_answer_checkpoint, read_terminal_answer, stage_terminal_answer_candidate
+    from tests._terminal_answer_pair import transient
+
+    root, repo = tmp_path / "data", tmp_path / "repo"
+    root.mkdir(), repo.mkdir()
+    final = "y" * 3000
+    _record, attempt, _ctx = _answered_wave(
+        root, repo, checkpoint="paired", outcome="unknown", earlier=_MASKABLE,
+        primary={"text": final[:300], "truncated": True, "path": "final/answer.md", "bytes": len(final)},
+        final_error=transient("the final's artifact"))
+    _no_send(monkeypatch)
+    slot = ReviewSlot(slot_id="a", model="opus", route=ReviewRouteKind.AGENT_SESSION)
+    request = ReviewRequest(surface="multi_model_review", task_id=_TASK, goal="g", retry_key=_RETRY,
+                            call_type="multi_model_review")
+    request.reconciliation_identity = review_reconciliation_identity(request, [slot], root_task_id=_TASK, contract=_CONTRACT)
+    pinned = read_session_answer_checkpoint(root, review_operation_binding(request, slot, "op-answer"), manifest_only=True)
+    wait = {}
+    stage_terminal_answer_candidate(root, request, slot, attempt.triad_raw_results[0],
+                                    {**custody.invocation_record(root, "inv-answer"), "invocation_id": "inv-answer"}, wait)
+    candidate = wait["candidate"]
+    assert candidate["checkpoint"]["manifest_sha256"] == pinned["manifest_sha256"] and "terminal_source" not in candidate
+    text, words = read_terminal_answer(root, candidate)
+    assert text == _MASKABLE.replace("compute_digest(payload)", "***REDACTED***")
+    assert (words["answer"], words["provenance"], words["masked"]) == (
+        "earlier_assistant_output", "redacted_copy", ["secret_literal_assignment"])
+    assert words["final"]["provenance"] == "unavailable" and "could not be read whole" in words["final"]["reason"]
+    assert words["official_final_retry"] == "transient"
+
+
+def test_a_live_stopped_session_carries_its_masked_partial_output_but_its_receipt_keeps_no_copy(tmp_path, fake_route,
+                                                                                               monkeypatch):
+    """(b) A run the engine stopped after writing part of its answer fails its seat. The live actor carries that partial
+    output masked and voting nothing, as cold collection and recovery project it, once its outcome is durable; its
+    producer receipt keeps what was read in its message and no copy in its usage (base: only cold paths kept it, so a
+    live wave's room lost it)."""
+    from types import SimpleNamespace
+
+    from ouroboros import reviewer_slot_config
+    from ouroboros.observability import read_call_payload
+
+    fake_route.detail = _terminal_detail("Partial: the latch fails; auth_token = compute_digest(payload) here.",
+                                         state="cancelled")
+    monkeypatch.setattr(reviewer_slot_config, "_last_execution_path", lambda: tmp_path / "last.json")
+    request = _agent_request()
+    result = run_review_request(request, slots=[_agent_slot()], drive_root=tmp_path, llm=FakeLLM(),
+                                usage_ctx=SimpleNamespace(task_lifecycle_bound=False))
+    [actor] = result.actors
+    kept = actor["usage"]["partial_output"]
+    assert (actor["status"], actor["failure_code"], actor["raw_text"]) == ("error", "review_run_cancelled", "")
+    assert (kept["partial"], kept["votes"]) == (True, False) and kept["text"].startswith("Partial: the latch fails")
+    assert "compute_digest(payload)" not in kept["text"] and "***REDACTED***" in kept["text"]
+    payload = read_call_payload(tmp_path, task_id=request.task_id or "review", call_id=actor["response_ref"]["call_id"])[1]
+    assert "partial_output" not in json.dumps(payload) and "Partial: the latch fails" in payload["message"]["session_transcript"]
+
+
+def test_a_live_stopped_sessions_output_that_did_not_read_in_time_stays_the_same_read_owed(tmp_path, fake_route,
+                                                                                           monkeypatch):
+    """#3813 C3: the engine stopped the run after writing part of its answer, and the whole output (its report is a
+    truncated preview) did not read in time. The live seat still fails and votes nothing, and its masked gap says the
+    same read is owed (``retry: transient``), never a final gap. Recovery reads that output again from the run its own
+    start bound, through an engine read alone, and returns the whole words masked; nothing is sent, started or
+    cancelled (base: the live seat kept the timeout as a final gap, so its words never reached its room)."""
+    from types import SimpleNamespace
+
+    from ouroboros import claudexor_daemon, review_session_custody, reviewer_slot_config
+    from tests._terminal_answer_pair import B_PATH, transient
+
+    whole = "Partial: the latch fails; auth_token = compute_digest(payload) here. " * 4 + "The stop's last words."
+    fake_route.detail = _terminal_detail(whole[:40], state="cancelled", truncated=True, path=B_PATH,
+                                         reported_bytes=len(whole.encode()))
+    fake_route.artifact_error = transient("the artifact read")
+    monkeypatch.setattr(reviewer_slot_config, "_last_execution_path", lambda: tmp_path / "last.json")
+    request = _agent_request()
+    result = run_review_request(request, slots=[_agent_slot()], drive_root=tmp_path, llm=FakeLLM(),
+                                usage_ctx=SimpleNamespace(task_lifecycle_bound=False))
+    [actor] = result.actors
+    kept = actor["usage"]["partial_output"]
+    assert (actor["status"], actor["failure_code"], actor["raw_text"]) == ("error", "review_run_cancelled", "")
+    assert (kept["partial"], kept["votes"], kept["retry"]) == (True, False, "transient") and kept["gap"], kept
+    assert "text" not in kept and not actor.get("quorum_contribution")
+    sent = [(len(gw.start_requests), len(gw.cancels)) for gw in fake_route.instances]
+    fake_route.artifact_error, fake_route.artifact_bytes = transient("the artifact read again"), None
+    engine = fake_route()
+    monkeypatch.setattr(claudexor_daemon, "read_owned_gateway", lambda **_: engine)
+    with pytest.raises(OSError):  # still not whole: the same read stays owed, nothing closes
+        review_session_custody.reread_stopped_output(tmp_path, actor)
+    fake_route.artifact_error, fake_route.artifact_bytes = None, whole.encode()
+    words = review_session_custody.reread_stopped_output(tmp_path, actor)
+    assert (words["partial"], words["votes"]) == (True, False) and "retry" not in words and "gap" not in words, words
+    assert words["text"].endswith("The stop's last words.") and "compute_digest(payload)" not in words["text"]
+    assert engine.start_requests == [] and engine.cancels == [] and len(engine.artifact_gets) == 2
+    assert [(len(gw.start_requests), len(gw.cancels)) for gw in fake_route.instances][:len(sent)] == sent
+
+
+@pytest.mark.parametrize("error", ["evidence", "store"])
+def test_a_closed_seats_verified_assignment_is_kept_on_its_duty_while_its_checkpoint_does_not_read_now(
+        tmp_path, monkeypatch, error):
+    """#3813 C4: a seat closed ``provider_outcome_unknown`` whose run's checkpoint does not read now (an unreadable
+    evidence pack, or a store busy for now) fails each publication pass and its duty stays owed. The first pass
+    verifies the packed assignment and keeps it on the duty (``seat_waits``); unchanged failures read only its
+    manifest, and the pass that reads the checkpoint publishes the kept words; a manifest that no longer matches the
+    kept assignment is read whole again (base: every pass built a fresh wait and decompressed the verified prompt)."""
+    import errno
+
+    from ouroboros import late_review_marks, observability, store
+    from tests.test_late_review_return import _answered_left_wave, _published_seat
+
+    world = _answered_left_wave(tmp_path, monkeypatch)
+    counted, down = observability.read_call_payload, {"left": 3}
+
+    def checkpoint_down(*args, **kwargs):
+        if kwargs.get("call_id") == "op-answer_review_session_answer" and down["left"]:
+            down["left"] -= 1
+            world.reads.append(kwargs.get("call_id"))
+            raise OSError(errno.EIO, "the checkpoint does not read now") if error == "evidence" else store.StoreBusy(
+                "the store is busy now", reason="contention")
+        return counted(*args, **kwargs)
+
+    monkeypatch.setattr(observability, "read_call_payload", checkpoint_down)
+    for _ in range(3):
+        report = late_review_marks.replay_owed_late_reviews(world.root)
+        assert world.marks == [] and report["failed"] == 1, report
+    assert world.reads.count("op-answer_prompt") == 1, world.reads
+    assert world.reads.count("op-answer_review_session_answer") == 3
+    with store.open_store(world.root, write=True) as txn:  # the kept assignment no longer names the saved manifest
+        [(duty_id, row)] = [(key, value) for key, value in txn.set_rows(late_review_marks.OWED_SET).items()
+                            if isinstance(value.get("left_review"), dict)]
+        row["left_review"]["seat_waits"]["op-answer"]["assignment"]["manifest_sha256"] = "0" * 64
+        txn.put_row(late_review_marks.OWED_SET, duty_id, row)
+    late_review_marks.replay_owed_late_reviews(world.root)
+    seat, body = _published_seat(world)
+    assert seat["original_run_answer"]["text"] and "compute_digest(payload)" not in body
+    assert world.reads.count("op-answer_prompt") == 2, world.reads
+
+
+def test_stop_asked_after_a_closed_seats_prompt_is_read_stores_and_publishes_nothing_and_keeps_its_duty_owed(
+        tmp_path, monkeypatch):
+    """#3813 K5: a late pass reads a closed seat's packed assignment (its prompt), then Stop is asked: its run's
+    checkpoint is not read, no room source is stored, nothing is published and the pass waits with its duty owed. The
+    next pass publishes the seat's words (base: Stop was first asked after every run answer was read, so the same pass
+    read the checkpoint and stored the source, stopping only before publication)."""
+    from ouroboros import artifacts, late_review_marks, store
+    from tests.test_late_review_return import _answered_left_wave, _published_seat
+
+    world, kept, keep = _answered_left_wave(tmp_path, monkeypatch), [], artifacts.store_actor_source_bytes
+    monkeypatch.setattr(artifacts, "store_actor_source_bytes", lambda *a, **k: kept.append(a) or keep(*a, **k))
+    report = late_review_marks.replay_owed_late_reviews(world.root, stop=lambda: "op-answer_prompt" in world.reads)
+    assert "op-answer_prompt" in world.reads and "op-answer_review_session_answer" not in world.reads, world.reads
+    assert kept == [] and world.marks == [] and report["waiting"] == 1 and report["failed"] == 0, report
+    with store.open_store(world.root, write=False) as txn:
+        assert [row for row in txn.set_rows(late_review_marks.OWED_SET).values() if isinstance(row.get("left_review"), dict)]
+    late_review_marks.replay_owed_late_reviews(world.root)
+    seat, body = _published_seat(world)
+    assert seat["original_run_answer"]["text"] and "compute_digest(payload)" not in body and kept
+
+
+_PARTIAL = "Partial: the latch fails; auth_token = compute_digest(payload) here. " * 4 + "The stop's last words."
+
+
+def _stopped_panel_seat(tmp_path, fake_route, monkeypatch, state):
+    """A live delegated seat the engine stopped in ``state`` while its whole output did not read in time, taken the way
+    a panel keeps it: the live producer's actor, the response parser's row, the parsed seat on its attempt row."""
+    from types import SimpleNamespace
+
+    from ouroboros import claudexor_daemon, review_pause, reviewer_slot_config
+    from ouroboros.review_dispatch import review_reconciliation_identity
+    from ouroboros.tools.review_response import parse_model_response
+    from ouroboros.triad_review import parse_seat_answers
+    from tests._terminal_answer_pair import B_PATH, transient
+
+    fake_route.detail = _terminal_detail(_PARTIAL[:40], state=state, truncated=True, path=B_PATH,
+                                         reported_bytes=len(_PARTIAL.encode()))
+    fake_route.artifact_error = transient("the artifact read")
+    monkeypatch.setattr(reviewer_slot_config, "_last_execution_path", lambda: tmp_path / "last.json")
+    slot = _agent_slot(slot_id="t1")
+    request = _agent_request(surface="multi_model_review", call_type="multi_model_review", retry_key=_RETRY,
+                             policy={"parts": {"t1": ("change",)}})
+    request.reconciliation_identity = review_reconciliation_identity(request, [slot], root_task_id=request.task_id,
+                                                                     contract=_CONTRACT)
+    [actor] = run_review_request(request, slots=[slot], drive_root=tmp_path, llm=FakeLLM(),
+                                 usage_ctx=SimpleNamespace(task_lifecycle_bound=False)).actors
+    row = parse_model_response(slot.model, actor, {})
+    [parsed] = parse_seat_answers({"results": [row]}, {"t1": ("change",)}).actor_records
+    attempt = SimpleNamespace(task_id=request.task_id, root_task_id=request.task_id, review_retry_key=_RETRY,
+                              review_contract_fingerprint=_CONTRACT, triad_raw_results=[parsed.to_dict()],
+                              scope_raw_result={})
+    [(kind, slot_id, kept)] = review_pause._left_rows(attempt)
+    engine = fake_route()
+    monkeypatch.setattr(claudexor_daemon, "read_owned_gateway", lambda **_: engine)
+    return SimpleNamespace(actor=actor, attempt=attempt, engine=engine, seat=review_pause._left_seat(kind, slot_id, kept, kept))
+
+
+def _start_reads(tmp_path, monkeypatch):
+    """Every decode of the seat's START body (its retained envelope), named by digest; ``fault`` raised instead."""
+    from ouroboros import delegate_invocation, observability
+
+    [token] = [row["invocation_id"] for row in custody.custody_rows(tmp_path) if row["type"] == custody.START_REQUESTED]
+    sha = delegate_invocation.snapshot(tmp_path, [token])[token][0]["request"]["request_ref"]["sha256"]
+    read, reads, fault = observability.read_blob_ref, [], []
+
+    def counted(root, ref, **kwargs):
+        if isinstance(ref, dict) and ref.get("sha256") == sha:
+            reads.append(sha)
+            if fault:
+                raise fault[0]
+        return read(root, ref, **kwargs)
+
+    monkeypatch.setattr(observability, "read_blob_ref", counted)
+    return reads, fault
+
+
+@pytest.mark.parametrize("state", ["failed", "cancelled"])
+def test_a_parsed_stop_whose_output_was_still_owed_brings_its_words_to_its_room(tmp_path, fake_route, monkeypatch, state):
+    """#3813: the engine stopped the run (``failed`` keeps the engine's own code, ``cancelled`` a stop code) and its whole
+    output did not read in time. The response parser puts the run's diagnostic in the seat's text; the late mark still
+    takes the seat for a stop, says so to its room, and reads that same output once it can: the masked words, beside the
+    original failure, voting nothing. The seat's START is decoded once for its receipt and both passes, and nothing is
+    sent, started or cancelled (base: the parser dropped the run's state, so a failed run's diagnostic passed for an
+    answer and its words were never read; the START was decoded again for each read)."""
+    from ouroboros.review_owner_custody import recover_stop_words
+    from ouroboros.review_pause import _owes_stop_read
+    from ouroboros.review_seat_outcome import room_seat_words, unvoted_shape
+
+    world = _stopped_panel_seat(tmp_path, fake_route, monkeypatch, state)
+    seat, waits = world.seat, {}
+    assert seat["status"] == ("error" if state == "failed" else "interrupted") and seat["raw_text"] == world.actor["error"]
+    assert (seat["failure_code"] == "review_run_cancelled") == (state == "cancelled") and seat["failure_code"]
+    assert seat["usage"]["review_run_state"] == state and _owes_stop_read([seat]) and unvoted_shape(seat) == "stopped"
+    said = room_seat_words(seat)
+    assert said.startswith("failed: ") and "its partial output could not be read (" in said, said
+    sent = [(len(gw.start_requests), len(gw.cancels)) for gw in fake_route.instances]
+    starts, _fault = _start_reads(tmp_path, monkeypatch)
+
+    def recover():
+        return recover_stop_words(tmp_path, world.attempt, [seat], wait_for=lambda op: waits.setdefault(op, {}))
+
+    with pytest.raises(OSError):  # the same read is still owed: the pass fails and the seat stays as it was
+        recover()
+    assert len(starts) == 1 and len(world.engine.artifact_gets) == 1
+    fake_route.artifact_error, fake_route.artifact_bytes = None, _PARTIAL.encode()
+    [told] = recover()
+    words = told["usage"]["partial_output"]
+    assert (words["partial"], words["votes"]) == (True, False) and not {"retry", "gap"} & set(words), words
+    assert words["text"].endswith("The stop's last words.") and "compute_digest(payload)" not in words["text"]
+    assert {**told, "usage": None} == {**seat, "usage": None} and not told["parsed_items"]
+    said = room_seat_words(told)
+    assert said.startswith("failed: ") and said.endswith("its partial output (no vote) is in the retained source"), said
+    assert len(starts) == 1 and len(world.engine.artifact_gets) == 2, "one START decode; one artifact read per pass"
+    assert recover_stop_words(tmp_path, world.attempt, [told]) == [told] and len(world.engine.artifact_gets) == 2
+    assert [(len(gw.start_requests), len(gw.cancels)) for gw in fake_route.instances] == sent
+
+
+def test_an_unreadable_start_keeps_a_stops_read_owed_and_its_outcome_collected(tmp_path, fake_route, monkeypatch):
+    """#3813: the START's body does not read now. The stop's complete receipt is still the seat's outcome, proven by
+    the START's recorded facts without that body; only the read of its output, which needs it, stays owed: one attempt
+    a pass, none after Stop, and no engine is asked."""
+    import errno
+
+    from ouroboros import review_pause
+    from ouroboros.review_owner_custody import read_seat_outcome, recover_stop_words
+
+    world = _stopped_panel_seat(tmp_path, fake_route, monkeypatch, "failed")
+    starts, fault = _start_reads(tmp_path, monkeypatch)
+    fault.append(OSError(errno.EIO, "the START does not read now"))
+    row = {**world.attempt.triad_raw_results[0], "surface": "multi_model_review"}
+    outcome, unread = read_seat_outcome(tmp_path, world.attempt, row, wait={})
+    assert unread == "" and outcome["failure_code"] == world.seat["failure_code"] and outcome["status"] == "error"
+    assert starts == [], "the receipt's check opens no START body"
+    with pytest.raises(OSError):
+        recover_stop_words(tmp_path, world.attempt, [world.seat], wait_for=lambda _op: {})
+    assert len(starts) == 1 and world.engine.artifact_gets == []
+    asked = []
+    with pytest.raises(review_pause._StopAsked):  # asked before the seat, between its assignment and receipt, then here
+        recover_stop_words(tmp_path, world.attempt, [world.seat], lambda: asked.append(1) or len(asked) == 3,
+                           wait_for=lambda _op: {})
+    assert len(starts) == 1 and len(asked) == 3 and world.engine.artifact_gets == []
+
+
+def test_a_receipt_of_another_stop_owes_no_engine_read(tmp_path, fake_route, monkeypatch):
+    """#3813: the seat's row names another failure than its receipt. That receipt is not this stop's, so its owed output
+    is not read for it: no START body and no artifact, and the row's own owed read ends as a named gap (base: the
+    artifact was read first and dropped after)."""
+    from ouroboros.review_owner_custody import recover_stop_words
+
+    world = _stopped_panel_seat(tmp_path, fake_route, monkeypatch, "failed")
+    starts, _fault = _start_reads(tmp_path, monkeypatch)
+    fake_route.artifact_error, fake_route.artifact_bytes = None, _PARTIAL.encode()
+    other = {**world.seat, "failure_code": "another_failure"}
+    [told] = recover_stop_words(tmp_path, world.attempt, [other], wait_for=lambda _op: {})
+    assert told["usage"]["partial_output"] == {"partial": True, "votes": False,
+                                               "gap": "its own receipt no longer names this stop"}
+    assert told["failure_code"] == "another_failure" and starts == [] and world.engine.artifact_gets == []
+
+
+@pytest.mark.parametrize("stopped", [True, False])
+def test_stop_between_a_runs_two_kept_answers_leaves_the_second_unread(tmp_path, monkeypatch, stopped):
+    """#3813 K5: explicit history kept a run's earlier report and its final as two sources. Stop that arrives while the
+    first is read leaves the second unread and the duty owed; without it both reach the seat (base: Stop was asked only
+    before the pair, so the final was still read after it)."""
+    from ouroboros import review_ledger as ledger
+    from ouroboros import review_pause
+
+    root, repo = tmp_path / "data", tmp_path / "repo"
+    root.mkdir(), repo.mkdir()
+    record, attempt, ctx = _answered_wave(root, repo, checkpoint="paired", outcome="unknown", earlier="The latch is missing.")
+    _no_send(monkeypatch)
+    _read(ctx, record, attempt)  # the explicit read keeps both as the record's sources
+    read, roles = ledger.read_source, []
+
+    def counted(at, task, source, *args, **kwargs):
+        roles.append(source.get("role"))
+        return read(at, task, source, *args, **kwargs)
+
+    monkeypatch.setattr(ledger, "read_source", counted)
+    seats = [review_pause._left_seat(kind, slot_id, row, row) for kind, slot_id, row in review_pause._left_rows(attempt)]
+    saved = ledger.load_record(root, record["record_id"])
+    roles.clear()
+
+    def answers():
+        from ouroboros.review_owner_custody import with_run_answers
+
+        return with_run_answers({"task_id": _TASK, "drive_root": str(root)}, attempt, seats, saved,
+                                stop=lambda: stopped and bool(roles))
+
+    if stopped:
+        with pytest.raises(review_pause._StopAsked):
+            answers()
+        assert len(roles) == 1 and "earlier" in roles[0], roles
+        return
+    [seat] = answers()
+    found = seat["original_run_answer"]
+    assert (found["text"], found["earlier_assistant_output"]["text"]) == (_WORDS, "The latch is missing.")
+    assert len(roles) == 2 and "earlier" in roles[0] and "earlier" not in roles[1], roles
+
+
+@pytest.mark.parametrize("stopped", [True, False])
+def test_stop_during_a_legacy_output_lookup_leaves_its_terminal_observation_unread(tmp_path, monkeypatch, stopped):
+    from ouroboros import delegate_collection, review_pause, review_seat_outcome
+
+    root, repo = tmp_path / "data", tmp_path / "repo"
+    root.mkdir(), repo.mkdir()
+    saved, attempt, _ = _answered_wave(root, repo, checkpoint="none", outcome="unknown")
+    _no_send(monkeypatch)
+    reads = []
+    payload, terminal = delegate_collection.retained_payload, review_seat_outcome.retained_terminal_detail
+
+    def read_payload(*args):
+        assert payload(*args) is None  # only the legacy terminal observation can provide the text
+        reads.append("collected")
+
+    def read_terminal(*args):
+        reads.append("terminal")
+        return terminal(*args)
+
+    monkeypatch.setattr(delegate_collection, "retained_payload", read_payload)
+    monkeypatch.setattr(review_seat_outcome, "retained_terminal_detail", read_terminal)
+    seats = [review_pause._left_seat(k, sid, row, row) for k, sid, row in review_pause._left_rows(attempt)]
+
+    def collect():
+        from ouroboros.review_owner_custody import with_run_answers
+
+        return with_run_answers({"task_id": _TASK, "drive_root": str(root)}, attempt, seats, saved,
+                                stop=lambda: stopped and "collected" in reads)
+
+    if stopped:
+        with pytest.raises(review_pause._StopAsked):
+            collect()
+        assert reads == ["collected"] and "original_run_answer" not in seats[0]
+    else:
+        [seat] = collect()
+        assert reads == ["collected", "terminal"] and seat["original_run_answer"]["text"] == _WORDS
+
+
+# ---------------------------------------------------------------------------
+# #3813 R5: the after-end pass at the evidence and transport boundary
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def _offline_review_prices(monkeypatch):
+    """No provider catalog is fetched: a simulated review's price lookup fails as offline, as in the R5 witnesses."""
+    import requests
+
+    from tests._shared import offline_provider_catalog
+
+    with offline_provider_catalog(monkeypatch):
+        def offline(*_args, **_kwargs):
+            raise requests.ConnectionError("No catalog for simulated reviews")
+
+        monkeypatch.setattr(requests, "get", offline)
+        yield
+
+
+def _mark_sources(root):
+    from ouroboros.artifacts import read_actor_source_bytes
+    from tests import test_late_review_return as late
+
+    return [read_actor_source_bytes(root, late.TASK, mark["target_ref"]) for mark in late._late_marks(root)]
+
+
+def test_stop_asked_once_the_run_is_read_skips_its_first_artifact_and_keeps_the_duty(
+        tmp_path, monkeypatch, _offline_review_prices):
+    """#3813 Stop: Stop arrives while the final collection reads the stopped run. No artifact is read after that GET,
+    nothing durable is written and the duty stays owed: the next pass reads the run's words once (base: the attach-only
+    read went on to the artifact and closed the seat after Stop)."""
+    from ouroboros import claudexor_daemon, late_review_marks
+    from tests import test_late_review_return as late
+    from tests._terminal_answer_pair import B_PATH, meta
+    from tests.launcher_network_guard import deny_real_network
+
+    world = late._delegated_wave(tmp_path, monkeypatch, state="cancelled")
+    full = world.seat.text
+    detail = {"summary": {"state": "cancelled", "failure": {"code": "run_cancelled", "safeMessage": "The run was cancelled"}},
+              "primaryOutput": meta(B_PATH, full, preview=full[:10]), "lastSeq": 4, "attemptExecution": [{"attemptId": "a01"}]}
+    engine = late._StopEngine(detail, [full.encode()])
+    monkeypatch.setattr(claudexor_daemon, "read_owned_gateway", lambda **_: engine)
+    purchases = late._purchases(world.root)
+    with deny_real_network() as net:
+        late_review_marks.replay_owed_late_reviews(world.root, stop=lambda: ("get_run", world.run) in engine.calls)
+    assert not net and ("get_run", world.run) in engine.calls
+    assert ("artifact", world.run) not in engine.calls, "Stop came before the first artifact read"
+    assert not late._late_marks(world.root) and late._purchases(world.root) == purchases
+    late._pass(world)
+    assert engine.calls.count(("artifact", world.run)) == 1 and len(late._late_marks(world.root)) == 1
+
+
+def test_a_sqlite_fault_on_a_stops_receipt_is_read_again_never_closed_as_lost(
+        tmp_path, monkeypatch, _offline_review_prices):
+    """#3813 finding 2: SQLite answers the stop's error receipt with a disk I/O error once. That pass keeps the duty
+    owed; the next reads the same receipt and the stop's masked words reach the room, never a gap saying the receipt
+    no longer names the stop (base: the raw ``OperationalError`` read as a missing receipt, closed for good)."""
+    import sqlite3
+
+    from ouroboros import observability
+    from ouroboros import task_source_store as tss
+    from tests import test_late_review_return as late
+    from tests import test_owed_roster_publication as debt
+
+    world, owed = debt._returned_whole(tmp_path, monkeypatch)
+    debt._owe(world, owed, "stop_read")
+    manifest, _refs = observability.read_call_manifest(world.root, task_id=late.TASK, call_id="op-t1_error")
+    digest, original, faults = manifest["full_payload_ref"]["sha256"], tss._read_snapshot_chunks, []
+
+    def flaky(conn, name, **opts):
+        if digest in name and not faults:
+            faults.append(name)
+            raise sqlite3.OperationalError("disk I/O error")
+        return original(conn, name, **opts)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(tss, "_read_snapshot_chunks", flaky)
+        late._pass(world)
+    assert len(faults) == 1 and not any(b"no longer names this stop" in body for body in _mark_sources(world.root))
+    late._pass(world)
+    sources = _mark_sources(world.root)
+    assert any(late.TAIL.encode() in body for body in sources)
+    assert not any(b"no longer names this stop" in body for body in sources)
+    assert not any(late.SECRET.encode() in body for body in sources)
+
+
+@pytest.mark.parametrize("earlier_unread", [False, True, "preview-final"], ids=["whole-pair", "retry-earlier", "preview-final"])
+def test_a_final_blockers_earlier_report_reaches_the_room_beside_its_one_vote(
+        tmp_path, monkeypatch, _offline_review_prices, earlier_unread):
+    """#3813 finding 3: the run's final answer alone proves a blocker (``paired_final_blocker``); its earlier report
+    names a separate defect. The blocker stays the receipt's one vote; the earlier report reaches the room's source,
+    voting nothing, and is never written back into that receipt (base: the earlier report was dropped)."""
+    from ouroboros import claudexor_daemon
+    from ouroboros.observability import read_call_payload
+    from tests import test_late_review_return as late
+    from tests._terminal_answer_pair import A_PATH, B_PATH, PairEngine, detail, meta, opted, permanent, transient
+
+    world = late._delegated_wave(tmp_path, monkeypatch)
+    first = "The initial report found a separate defect in accounting"
+    earlier = f"{first} beside {late.SECRET}."
+    last = "Independent blocker in artifact lookup"
+    final = json.dumps([{"item": "code_quality", "severity": "critical", "verdict": "FAIL", "reason": last}])
+    response = detail(final, run=world.run)
+    if earlier_unread == "preview-final":
+        response["primaryOutput"] = meta(B_PATH, final, preview=final[:45])
+    paired, calls = opted(response, meta(A_PATH, earlier)), []
+
+    class Gateway(PairEngine):
+        def get_run(self, run_id, **_kwargs):
+            assert run_id == world.run
+            return response
+
+        def get_run_artifact(self, run_id, path, **_kwargs):
+            assert (earlier_unread, run_id, path) == ("preview-final", world.run, B_PATH)
+            calls.append(("get_final", run_id))
+            if calls.count(("get_final", run_id)) != 1:
+                raise permanent("the final artifact")
+            return final.encode()
+
+        def close(self):
+            pass
+
+    def gateway(**_kwargs):
+        error = transient() if earlier_unread and not any(call[0] == "get_earlier" for call in calls) else None
+        return Gateway(paired, calls, read_error=error)
+
+    monkeypatch.setattr(claudexor_daemon, "read_owned_gateway", gateway)
+    late._pass(world)
+    address = {"task_id": late.TASK, "call_id": f"{world.seat.operation}_response"}
+    if earlier_unread:
+        assert late._record(world.root)["state"] == "pending"
+        assert late._held_and_waiting(world.root) == (True, {"t1"})
+        assert all(late._outcome(mark).get("votes") is False for mark in late._late_marks(world.root))
+        with pytest.raises(FileNotFoundError):
+            read_call_payload(world.root, **address)
+        late._pass(world)
+    data = read_call_payload(world.root, **address)[1]
+    assert data["usage"]["verdict_method"] == "paired_final_blocker" and first in json.dumps(data["message"])
+    assert first not in str(data["message"].get("content") or "") and "paired_output" not in data["usage"]
+    record = late._record(world.root)
+    assert record["state"] == "settled" and record["verdict"]["aggregate"] == "FAIL"
+    [seat] = [row for row in record["rows"] if row["operation_id"] == world.seat.operation]
+    answer = seat["answers"]["change"]
+    assert answer["verdict"] == "FAIL" and [item["reason"] for item in answer["findings"]] == [last]
+    marks = late._late_marks(world.root)
+    [settlement] = [mark for mark in marks if late._outcome(mark).get("verdict") == "FAIL"]
+    assert settlement["room_id"] == str(world.chats["alpha"])
+    texts, sources = late._seen(world)
+    late._no_secret(texts, sources)
+    [body] = [body for body in sources["alpha"] if first in body]
+    [shown] = [row for row in json.loads(body)["seats"] if row["operation_id"] == world.seat.operation]
+    pair = shown["usage"]["paired_output"]
+    assert pair["votes"] is False and last in pair["final"]["text"] and first in pair["earlier"]["text"]
+    late._pass(world)
+    assert {mark["id"] for mark in late._late_marks(world.root)} == {mark["id"] for mark in marks}
+    assert [call[1] for call in calls if call[0] == "get_earlier"] == [world.run] * (1 + bool(earlier_unread))
+    assert [call[1] for call in calls if call[0] == "get_final"] == ([world.run] if earlier_unread == "preview-final" else [])
+    assert late._held_and_waiting(world.root) == (False, set()) and late._purchases(world.root) == world.purchases
+
+
+def _older_parsers_stop(tmp_path, fake_route, monkeypatch):
+    """A delegated run the engine failed with its whole output read, its seat parsed by an older response parser that
+    did not project ``usage``: an engine code and the run's diagnostic, no typed stop."""
+    from types import SimpleNamespace
+
+    from ouroboros import review_pause, reviewer_slot_config
+    from ouroboros.review_dispatch import review_reconciliation_identity
+    from ouroboros.tools.review_response import parse_model_response
+    from ouroboros.triad_review import parse_seat_answers
+
+    fake_route.detail = _terminal_detail(_PARTIAL, state="failed")
+    monkeypatch.setattr(reviewer_slot_config, "_last_execution_path", lambda: tmp_path / "last.json")
+    slot = _agent_slot(slot_id="t1")
+    request = _agent_request(session_root=str(tmp_path), surface="multi_model_review", call_type="multi_model_review",
+                             retry_key=_RETRY, policy={"parts": {"t1": ("change",)}})
+    request.reconciliation_identity = review_reconciliation_identity(request, [slot], root_task_id=request.task_id,
+                                                                     contract=_CONTRACT)
+    [actor] = run_review_request(request, slots=[slot], drive_root=tmp_path, llm=FakeLLM(),
+                                 usage_ctx=SimpleNamespace(task_lifecycle_bound=False)).actors
+    parsed = parse_model_response(slot.model, actor, {})
+    parsed.pop("usage", None)  # the older parser did not project this field
+    [old] = parse_seat_answers({"results": [parsed]}, {"t1": ("change",)}).actor_records
+    attempt = SimpleNamespace(task_id=request.task_id, root_task_id=request.task_id, review_retry_key=_RETRY,
+                              review_contract_fingerprint=_CONTRACT, triad_raw_results=[old.to_dict()], scope_raw_result={})
+    [(kind, slot_id, row)] = review_pause._left_rows(attempt)
+    return attempt, row, review_pause._left_seat(kind, slot_id, row, row)
+
+
+def test_an_older_parsers_failed_row_takes_the_stops_words_from_its_own_receipt(
+        tmp_path, fake_route, monkeypatch, _offline_review_prices):
+    """#3813 finding 7: the row keeps only the engine's code and diagnostic. Its own receipt, the same operation's,
+    records the stop of that same failure with the run's whole words: the late mark shows them masked, voting nothing,
+    the seat otherwise unchanged; the same seat under another operation reads nothing and stays an ordinary error
+    (base: no typed stop on the row, so the receipt was never consulted)."""
+    from ouroboros.review_owner_custody import read_seat_outcome, recover_stop_words
+    from ouroboros.review_seat_outcome import room_seat_words, unvoted_shape
+    from tests.launcher_network_guard import deny_real_network
+
+    with deny_real_network() as net:
+        attempt, row, seat = _older_parsers_stop(tmp_path, fake_route, monkeypatch)
+        assert unvoted_shape(seat) == "" and not (seat.get("usage") or {}).get("partial_output")
+        outcome, unread = read_seat_outcome(tmp_path, attempt, {**row, "surface": seat["surface"]})
+        assert not unread and outcome["usage"]["partial_output"]["text"].endswith("The stop's last words.")
+        [told] = recover_stop_words(tmp_path, attempt, [seat])
+        sent = [(len(gw.start_requests), len(gw.cancels)) for gw in fake_route.instances]
+        elsewhere = {**seat, "operation_id": "op-another"}
+        assert recover_stop_words(tmp_path, attempt, [elsewhere]) == [elsewhere]
+    assert not net
+    words = told["usage"]["partial_output"]
+    assert (words["partial"], words["votes"]) == (True, False) and words["text"].endswith("The stop's last words.")
+    assert "compute_digest(payload)" not in words["text"] and {**told, "usage": None} == {**seat, "usage": None}
+    assert "its partial output (no vote) is in the retained source" in room_seat_words(told)
+    assert [(len(gw.start_requests), len(gw.cancels)) for gw in fake_route.instances] == sent

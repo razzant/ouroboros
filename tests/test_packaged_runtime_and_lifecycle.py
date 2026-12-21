@@ -426,7 +426,8 @@ def _live_finalize_controls(drive, task_id):
     ]
 
 
-def test_resuming_task_has_its_finalize_now_control_withdrawn(monkeypatch, tmp_path):
+@pytest.mark.parametrize("lose_confirmation", [False, True], ids=["confirmed", "unconfirmed"])
+def test_resuming_task_has_its_finalize_now_control_withdrawn(monkeypatch, tmp_path, lose_confirmation):
     """The latch and the mailbox control are ONE episode: clearing the latch while
     the durable finalize_now stays readable let the task drain a stale kill order
     and finalize early with no terminal condition pending. Here the owner lifts the
@@ -438,6 +439,20 @@ def test_resuming_task_has_its_finalize_now_control_withdrawn(monkeypatch, tmp_p
     }
     lifetime = [500]
     tick = _enforce_harness(monkeypatch, tmp_path, {task_id: meta}, ceiling=lifetime)
+
+    if lose_confirmation:
+        from ouroboros import owner_mailbox
+
+        append = owner_mailbox.append_jsonl
+
+        def append_then_lose_confirmation(path, entry, **kwargs):
+            confirmed = append(path, entry, **kwargs)
+            if entry["kind"] == owner_mailbox.KIND_FINALIZE_NOW:
+                assert confirmed, "fault must occur after a real mailbox append"
+                return False
+            return confirmed
+
+        monkeypatch.setattr(owner_mailbox, "append_jsonl", append_then_lose_confirmation)
 
     tick(2000.0)  # past the task lifetime: the grace episode opens
     assert meta["finalization_requested_at"] == 2000.0
@@ -660,6 +675,7 @@ def test_child_settlement_stamps_parent_activity_and_answers_its_silence(
     child's terminal dispatch now stamps the PARENT's own progress. Silence no
     longer kills (#1376); that own progress answers the parent's silence episode,
     which borrowed subtree activity never does."""
+    from ouroboros.terminal_time import task_attempt_witness
     from supervisor import events as events_mod
     from supervisor import queue as queue_mod
 
@@ -685,7 +701,7 @@ def test_child_settlement_stamps_parent_activity_and_answers_its_silence(
     assert "finalization_requested_at" not in orch_meta
     assert _live_finalize_controls(tmp_path, orch) == []
 
-    tick(2050.0)  # still silent; also moves the clock the stamp reads
+    tick(2050.0)  # still silent; terminal publication is 30 seconds behind the result
     # The child's terminal result is DELIVERED — the settled task_done dispatch.
     ctx = types.SimpleNamespace(
         DRIVE_ROOT=tmp_path, RUNNING=running, PENDING=[], WORKERS={},
@@ -694,13 +710,16 @@ def test_child_settlement_stamps_parent_activity_and_answers_its_silence(
         persist_queue_snapshot=lambda **_k: True,
         bridge=types.SimpleNamespace(push_log=lambda _e: None),
     )
+    result = {"task_id": child, "status": "completed"}
+    result["terminal_time"] = {"v": 1, "source": "executor_terminal", "occurred_at": "1970-01-01T00:33:40Z",
+                               "attempt": task_attempt_witness(result)}
     events_mod._finish_task_done_dispatch(
         {}, ctx, task_id=child, worker_id=1, task=child_task,
-        final_task_result={}, task_done_event={"type": "task_done", "task_id": child},
+        final_task_result=result, task_done_event={"type": "task_done", "task_id": child},
     )
 
     assert child not in running
-    assert orch_meta["last_progress_at"] == 2050.0, "settlement did not stamp the parent"
+    assert orch_meta["last_progress_at"] == 2020.0, "settlement did not carry the result's own time"
 
     tick(2055.0)  # own progress: the same episode is answered, parent spared
     assert orch in queue_mod.RUNNING
@@ -711,7 +730,7 @@ def test_child_settlement_stamps_parent_activity_and_answers_its_silence(
     tick(3000.0)  # the stamp is one-shot: a genuinely idle parent gets a fresh episode
     fresh = orch_meta["silence_attention"]
     assert fresh["episode_id"] != first["episode_id"] and fresh["state"] == "pending_attention"
-    assert fresh["last_progress_at"] == 2050.0 and fresh["observed_at"] == 3000.0
+    assert fresh["last_progress_at"] == 2020.0 and fresh["observed_at"] == 3000.0
     assert orch in queue_mod.RUNNING and _live_finalize_controls(tmp_path, orch) == []
 
 
@@ -984,6 +1003,7 @@ def test_cancelling_a_subagent_preserves_the_full_output_on_the_canonical_drive(
     from ouroboros.task_results import load_task_result
     import supervisor.queue as q
     from supervisor import task_lifecycle, workers
+    from tests._cancel_intents_shared import settled_off_loop, stub_worker_retirement
 
     monkeypatch.setattr(q, "DRIVE_ROOT", tmp_path)
     monkeypatch.setattr(q, "PENDING", [])
@@ -1005,7 +1025,7 @@ def test_cancelling_a_subagent_preserves_the_full_output_on_the_canonical_drive(
     )
     worker = types.SimpleNamespace(wid=0, proc=proc, busy_task_id=task_id, reaping=False)
     monkeypatch.setattr(workers, "WORKERS", {0: worker}, raising=False)
-    monkeypatch.setattr(workers, "respawn_worker", lambda wid, **_kwargs: None, raising=False)
+    stub_worker_retirement(q, workers, monkeypatch)
     monkeypatch.setattr(
         "ouroboros.platform_layer.kill_pid_tree",
         lambda *a, **k: state.__setitem__("alive", False),
@@ -1025,8 +1045,7 @@ def test_cancelling_a_subagent_preserves_the_full_output_on_the_canonical_drive(
     request_cancel(tmp_path, task_id, allow_settled_target=True)
 
     assert q.cancel_task_custody(task_id) == q.CANCEL_CANCELLED
-
-    from tests._cancel_intents_shared import settled_off_loop
+    assert not workers.WORKERS
 
     assert not settled_off_loop(tmp_path, task_id, child_drive), "history remains custodied until background retention"
     result = load_task_result(tmp_path, task_id)
@@ -1089,6 +1108,8 @@ def test_start_agent_never_overwrites_an_operator_env_host(monkeypatch, tmp_path
         return types.SimpleNamespace(pid=4242, stdout=io.BytesIO(b""), kill=lambda: None)
 
     monkeypatch.setattr(launcher, "_hidden_popen", _capture_popen)
+    # POSIX start on every host: pid 4242 is no child of this test, so no Windows Job may adopt or resume it.
+    monkeypatch.setattr(launcher, "IS_WINDOWS", False)
     monkeypatch.setattr(launcher, "_write_server_process_record", lambda *a, **k: None)
     monkeypatch.setattr(launcher, "DATA_DIR", tmp_path)
     monkeypatch.setattr(

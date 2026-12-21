@@ -110,8 +110,10 @@ base-to-head range, never uncommitted edits.
 ## 4. Verify the Change
 
 Use [`README.md` → Run from Source](README.md#run-from-source) for setup. Run
-focused tests while developing — you choose the narrowest targets that exercise
-the change — then the full local battery when practical:
+the narrowest tests that exercise the change. Where work repeats or competes
+for a resource, consider what the next real use would cost and whether the
+fix just moves that cost. An existing check can suffice. Run the full local
+battery when practical:
 
 ```bash
 python scripts/run_tests.py            # or: make test
@@ -120,12 +122,13 @@ python scripts/run_tests.py            # or: make test
 This uses `safe_test`: isolated HOME/data, scrubbed owner/provider environment,
 durable logs/source/diagnostics in `<checkout>/../.test-evidence` by default.
 
-That is the one fast recipe (node lane, then every default-lane test in a single
-xdist run); a bare `pytest tests/` runs the same tests in one process and takes
-many times longer. Like CI's default lanes it leaves out the opt-in marker
-lanes (`size_ratchet`, `browser`, `ui_browser`, `portable_detail`,
-`skill_smoke`, `integration`). A change that touches repository size or a
-reference-book chapter also runs the size lane against its contribution base:
+That is the fast recipe: the Node lane (every web test), then the Python lane in
+one xdist pass and its `serial("exclusive")` tests alone; a bare `pytest tests/`
+skips Node and runs one process, many times slower. Like CI's
+default lanes it leaves out the opt-in marker lanes (`size_ratchet`, `browser`,
+`ui_browser`, `portable_detail`, `skill_smoke`, `integration`). A change that
+touches repository size or a reference-book chapter also runs the size lane
+against its contribution base:
 
 ```bash
 OURO_SIZE_RATCHET_BASE_REF=upstream/ouroboros python -m pytest -o addopts="" tests/ -m size_ratchet
@@ -135,18 +138,19 @@ Use the exact target-base SHA when verifying a frozen range. Without a base,
 the reference-book comparison is skipped. `python scripts/run_tests.py tests/test_x.py`
 forwards a focused run. Inside Ouroboros a reviewed commit (`commit_reviewed` /
 `vcs_commit_reviewed`) runs a selected set in its hermetic gate unless `skip_tests`
-is set: the contract floor, changed tests, direct importers of changed code, the
-interface's static tests when a file under `web/` changes and your `extra_tests`;
-`full_tests` asks for the whole battery. A selected pass is
-not the full battery. Ordinary PR/branch cloud CI is disabled: local verification
-and independent review remain.
+is set: the Python floor, changed tests, direct importers of changed code, a
+changed `web/` file's static tests, a changed book's named witnesses and your
+`extra_tests`, with the six-file Node floor (all web tests after a `web/` or
+other Node-input change). Verifier changes and `full_tests` run the whole
+battery (a selected pass is not); post-merge CI selects per commit.
+Ordinary PR/branch cloud CI is disabled: local verification and independent
+review remain.
 Maintainers may dispatch CI for a reviewed candidate; review outside code before
-that secret-bearing run. Release tags retain the full gate. If the full battery could
-not finish on your machine or within your budget, say so — `NOT_RUN` with the
-reason — and deliver the focused evidence; never report it as green.
+that secret-bearing run. Release tags retain the full gate.
 
-Record exact commands, outcomes, and producer exit codes. If a check could not
-run, record `NOT_RUN` and the reason instead of claiming it passed.
+Record exact commands, outcomes and producer exit codes. A check, the full battery
+included, that could not finish on your machine or budget is `NOT_RUN` with its
+reason, beside your focused evidence; never green.
 
 A test that owns its child, its private root and port 0 marks nothing;
 `@pytest.mark.serial("<resource>")` names the one host resource a test cannot
@@ -235,8 +239,9 @@ catalog rows marked Reviewer in Settings → Agents (`review_eligible` rows of
 Treat this command as **maintainer tooling**, not the default contributor
 path. What a retrieving reviewer is owed in full is change-relative: the touched
 protected runtime paths, prompts and frozen contracts, with their declared
-families and cross-language twins. Everything else it reaches itself with
-read-only tools, so the run does not depend on a very large reviewer window.
+families and cross-language twins. It can retrieve the rest with its own tools.
+Configured writable sessions work in private checking copies, not the proposal;
+this does not attest an OS sandbox.
 Reading coverage is diagnostic: incomplete or unobserved ranges are recorded
 beside the received verdict and never remove a responding reviewer from quorum,
 block a commit or automatically buy another review. The author judges whether
@@ -246,34 +251,31 @@ within the contract) ends as a typed block naming its cause in `block_reason`,
 such as `review_not_performed`, with exit 3; the evidence packet is preserved
 and marked incomplete. The agentic checklist review above needs none of this.
 
-The run keeps its own writes off your data root: its review drive
-(`--drive-root`: a new or empty directory, or the drive of the run it
-continues; by default a new temporary one, refused before it is created when
-the temporary directory lies inside your data root) is its whole data root — ledger,
-review state, reviewer markers, locks and logs. It reads your `settings.json`
-in place under an integrity pin (never copied, never written; an edit during
-the run is a typed refusal; the reviewer panel and efforts come from it, or the
-product default where it names none, derived from its own model and provider
-settings — never from a copy inherited in your environment — and from the
-provider keys the run has), and with
-`--attach-host-engine` that engine's ownership marker, loopback descriptor and
-token. A provider key missing from both the environment and settings may still
-come from the wrapper's keys-file fallback (`OUROBOROS_KEYS_FILE`). Every run
-needs an explicit `--run-cap-usd`: the isolated review ledger starts empty, so
-that cap (kept by a continuation on the same `--drive-root`) is its whole
+The review drive (`--drive-root`: new, empty or continuing this run) holds all
+writes: ledger, review state, markers, locks and logs. The default is a new
+temporary directory, refused before creation inside your data root. The wrapper
+reads `settings.json` in place under an integrity pin, never copying or writing
+it. The pin covers live reads; a refused read does not prove panel drift. The
+verified document supplies the frozen panel, not stale process variables.
+An independent environment key can supply a missing credential, as can an
+ordinary entry such as `openrouter:` in `OUROBOROS_KEYS_FILE` if no key is set.
+Named pool entries such as `openrouter_backup:` alone do not change locality:
+in a local-only view only a declared built-in public OpenRouter seat can use
+that pool. Every run needs an explicit `--run-cap-usd`: the isolated review
+ledger starts empty, so that cap (kept by a continuation on the same `--drive-root`) is its whole
 global limit, never your saved `TOTAL_BUDGET`. It does not see your other
 spend. Configured API slots need their provider credentials. Agent-session
-slots need their agent route and account, and `--attach-host-engine`: the run
-then uses the Claudexor engine already running for your data root and never
-starts, prepares, rotates or stops one; a missing, foreign, dead or too old
-engine is a typed refusal, never another engine. That engine records the runs
-it executes for this review in its own home (`<data root>/claudexor`), as it
-does for every delegated run. Without that option the run starts no engine
+slots need their agent route and account, and `--attach-host-engine`. A local
+slot then attaches to the running owned engine at `<data root>/claudexor`; a
+slot placed on a trusted remote engine stages its review files there and that
+engine keeps its own run journal. The wrapper starts no engine and an unavailable
+engine never silently substitutes another. Without that option the run starts no engine
 either: any other Claudexor call it makes (a Claudexor Main or Light model) is a
-typed refusal. The wrapper checks route-specific readiness
+typed refusal. Before a new wave, the wrapper checks route-specific readiness
 where it has a reliable probe; the selected route reports other failures
 explicitly. A paid readiness probe (one token on a configured reviewer model)
-is an attempt in the review ledger, under the cap.
+is an attempt in the review ledger, under the cap. Collecting or reusing an
+eligible round on the same `--drive-root` does not repeat that probe.
 
 Commit the proposal on a branch, then run the command from a clean checkout of
 the target base (a worktree shares the repository's branches and remote refs):
@@ -291,26 +293,37 @@ python scripts/run_external_review.py \
   --scope "<scope>"
 ```
 
-The command creates `review-evidence.json`, `full-output.txt`, and
-`review-packet.zip`. The packet records the configured slots, observed
+The command creates `review-evidence.json`, `outcome.json`, `full-output.txt`
+and `review-packet.zip`. The packet records the configured slots, observed
 route/model/profile facts, absent telemetry, base/head/tree/diff hashes,
-verdicts, and incomplete or degraded actors. It fails closed when the declared
-slot route and observable execution receipt disagree or cannot be correlated,
-or when the review record is missing or names another subject. It names the
-review record the operation wrote (its aggregate verdict, tests and cost), and
-`full-output.txt` carries every seat row with its retained answer. Before any
+verdicts, and incomplete or degraded actors. It fails closed when a slot and
+its observable execution receipt disagree or cannot be correlated (a writable
+seat also needs its own start and retained capture of a private checking copy of
+the reviewed tree; this does not attest an OS sandbox), or when the
+review record is missing or names another subject. It names the review record
+the operation wrote. In `outcome.json` and on stderr the judgment (`review_verdict`
+in JSON) stands apart from readiness (`result` and exit status). A matching
+returned judgment survives a ledger reread failure, failed settlement or failed
+test attachment, with the actual gap named. Writing the ZIP precedes readiness;
+packet publication failure gives exit 3 without replacing the judgment.
+`full-output.txt` carries the seat records and retained answers. Before any
 reviewer is paid the lane runs the proposal's hermetic test suite in an
 isolated checkout of the same frozen `base..head` subject: a failure is the
 typed `tests_preflight_blocked` refusal (exit 3, nothing dispatched, no
-record), and a pass lands on the review record of that exact tree as
-`tests={policy: run, result: passed, proof: candidate_bound, tree_sha}`. The
-review operation itself runs no tests, so a record without that attachment
+record). A pass records `tests.proof: candidate_bound` on that tree and
+`tests.tested`: the proposal's base HEAD, working Git tree and checkout index.
+The review runs no tests, so a record without that attachment
 says `NOT_RUN`; the verification of section 4 is still yours to run and
 report.
 
-Applied reasoning effort is not currently exposed by every route. The packet
-records configured effort as requested and leaves effective effort absent
-rather than presenting the request as observed fact.
+Effective effort stays absent if the route reports none. When the same Claude
+seat's recorded start and final attempt both asked for `<model>[1m]` and the
+attempt names that exact base model, the packet keeps the two names and reports
+`requested_context_window_unverified`; it does not confirm a 1M window.
+
+The same `--drive-root` can collect or reuse an eligible round. Its recorded
+dispatch is compared with the requested pool; a different panel's judgment does
+not verify the new plan. A new intent or review contract can buy a new review.
 
 The lane always executes the installed body's review flow and rules, those of
 the checkout the command runs from, and never the proposal's copy: the review

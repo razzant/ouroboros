@@ -18,9 +18,11 @@ The contract (owner 8 Oct quiz 1b1a2d93, 13 Oct G4 release), for that stored wor
 """
 from __future__ import annotations
 
+import json
 import queue as queue_lib
 import queue as stdqueue
 import threading
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -412,6 +414,7 @@ def test_queued_retry_checks_ordinary_resume_authority_before_accepting_a_start(
         elif rail == "paid":
             fault.setitem(row["metadata"], "lead", {"source": "owner", "model": "openai/gpt-5.2", "use_local": False})
             fault.setattr("supervisor.state.budget_remaining", lambda *_a, **_kw: 0)
+            fault.setattr("ouroboros.usage_admission.global_limit_refusals", lambda works, **_k: dict.fromkeys(works, True))  # its route pays
         elif rail == "global_read":
             fault.setattr("supervisor.state.budget_remaining", unreadable)
         elif rail == "root_cap":
@@ -443,6 +446,49 @@ def test_queued_retry_checks_ordinary_resume_authority_before_accepting_a_start(
     assert _resume("mind", [choice], selected=tid)["ok"]
     decision, = read_fence(host.root, "held")["resume_grant"]["accepted_start_risks"]
     assert decision["resuming_task_id"] == tid and decision["choice_id"] == choice
+
+
+def test_addressed_resume_of_a_queued_retry_resolves_the_logical_roots_original_claim(host, monkeypatch, clock, reaper):  # noqa: F811
+    from ouroboros import claudexor_daemon, delegate_custody as custody, delegate_engine_claims as claims
+    from ouroboros.delegate_invocation import CLAIM
+    from ouroboros.gateways import claudexor_start_claims as wire
+    from tests._owner_pause_ended_helpers import REQUEST, _resume
+    from tests.test_delegate_engine_claims import ClaimEngine
+
+    _hung_first_attempt(host, monkeypatch, clock)
+    engine, token = ClaimEngine(host.root), "lost-claim"
+    with engine.gateway() as gateway:
+        assert custody.record_start_requested(host.root, task_id="held", root_task_id="held",
+            invocation_id=token, idempotency_key=token, request=REQUEST, route="some-route",
+            handshake_store_id=engine.store, **claims.opt_in(gateway))
+        claim = wire.issue(gateway, wire.RUN, None, REQUEST, token)
+    claim.pop("state")
+    assert custody.emit(host.root, custody.ENGINE_CLAIM, {"invocation_id": token, "task_id": "held", CLAIM: claim})
+    historical_timeout_retry(clock)
+    [retry] = _successors(host)
+    assert request_owner_pause(retry["id"], request_id="retry-with-original-claim")["ok"]
+    fence_before = read_fence(host.root, "held")
+
+    def open_engine(*_a, **_kw):
+        assert not queue._queue_lock._is_owned(), "claim settlement must run off Q"
+        return engine.gateway()
+
+    monkeypatch.setattr(claudexor_daemon, "read_owned_gateway", open_engine)
+    assert not _resume("mind", selected=retry["id"])["ok"]
+    assert not engine.settle_requests and custody.invocation_record(host.root, token)["state"] == "pending"
+
+    resumed = _resume("owner", selected=retry["id"])
+    assert resumed["ok"] and resumed["owner_pause_released"], resumed
+    assert (resumed["task_id"], resumed["root_task_id"], resumed["never_started"]) == (retry["id"], "held", False)
+    fence_after = read_fence(host.root, "held")
+    assert (fence_after["fence_id"], fence_after["state"]) == (fence_before["fence_id"], "released")
+    assert fence_after["resume_grant"]["grant_id"] == resumed["grant_id"]
+    assert fence_after["resume_grant"]["generation"] == fence_before["generation"]
+    assert not fence_after["resume_grant"].get("accepted_start_risks")
+    assert custody.invocation_record(host.root, token)["state"] == "failed_definite"
+    assert engine.settle_requests == [(token, None)] and not engine.creates and not engine.cancels
+    [assigned] = _assign(host, monkeypatch)
+    assert (assigned["id"], assigned["_attempt"]) == (retry["id"], retry["_attempt"])
 
 
 @pytest.mark.parametrize("late_start", ["none", "after_grant", "after_new_owner_pause"])
@@ -621,6 +667,406 @@ def test_a_resumed_retry_selects_its_child_under_its_own_grant(host, monkeypatch
     budget_pause.end_dispatch_fence(running["id"])
     install_exact_budget_pause(sctx, running["id"], budget_pause.exact_pause_marker(raised.value.pause)["checkpoint"])
     assert live_root_resume_grant(queue, "held", host.root) == {}
+
+
+@pytest.mark.parametrize("warm_child,stop_at,explicit", [
+    pytest.param(warm, point, False, id=f"{warm}-{point}")
+    for warm in (False, True) for point in ("chooses", "before_selection", "after_selection", "after_claim", "retry_replaced")
+] + [pytest.param(False, f"retry_replaced_{control}", False, id=f"False-retry_replaced_{control}")
+     for control in ("pause", "panic", "unproven")]
+  + [pytest.param(warm, "bindings_stop", grant, id=f"{warm}-bindings-stop-grant-{grant}")
+     for warm in (False, True) for grant in (False, True)]
+  + [pytest.param(warm, "chooses", True, id=f"{warm}-explicit-chooses") for warm in (False, True)]
+  + [pytest.param(True, "stale_request", True, id="exact-grant-stale-request"),
+     pytest.param(False, "inline_bindings_stop", False, id="inline-bindings-stop"),
+     pytest.param(False, "lifetime_before_put", False, id="late-refusal-notifies-physical-retry"),
+     pytest.param(False, "lifetime_before_put_ended", False, id="late-refusal-retires-ended-recipient")])
+def test_current_retry_selects_an_app_stop_child_of_its_logical_root(host, monkeypatch, clock, reaper,  # noqa: F811
+                                                                     stop_at, warm_child, explicit):
+    from contextlib import contextmanager
+
+    from ouroboros import cancel_intents, model_sleep
+    from ouroboros.task_results import STATUS_SCHEDULED, write_task_result
+    from ouroboros.tools import join_ledger
+    from ouroboros.work_stop import direct_selection
+    from supervisor import dispatch_choice, events_budget as eb, queue_publication, worker_assignment, workspace_preparation
+    from supervisor.restart_retention import park_saved_pause, recover_saved_running
+    from supervisor.restart_returns import hold_stopped_queue
+    from tests._budget_pause_exact_helpers import _save_warm_sleep
+    from tests.test_model_sleep import _ctx
+
+    _ordinary_retry(host, monkeypatch, clock, reaper)
+    # The retry advances time.time(), but queue.alive otherwise uses the real datetime clock.
+    monkeypatch.setattr(queue_publication, "utc_now_iso", lambda: datetime.fromtimestamp(clock[0], timezone.utc).isoformat())
+    [dispatch] = _assign(host, monkeypatch)
+    requester = dispatch["id"]
+    assert requester != "held" and not eb.live_root_resume_grant(queue, "held", host.root)
+    if explicit:
+        from ouroboros.owner_pause import FENCE_RELEASED, install_fence, set_fence_state
+
+        fence, _ = install_fence(host.root, "held", request_id="owner-separated-resume", actor_id=requester, late_work=True)
+        set_fence_state(host.root, "held", fence_id=fence["fence_id"], state=FENCE_RELEASED,
+                        resume_grant={"grant_id": "live-grant", "generation": fence["generation"],
+                                      "authority": "explicit_resume"})
+        assert eb.live_root_resume_grant(queue, "held", host.root)["grant_id"] == "live-grant"
+    lineage = {"root_task_id": "held", "parent_task_id": "held", "delegation_role": "subagent"}
+    for tid in ("earlier-child", "unselected-child"):
+        write_task_result(host.root, tid, STATUS_SCHEDULED, chat_id=0, **lineage)
+        admitted = queue.enqueue_task({"id": tid, "type": "task", "chat_id": 0, "text": "child", **lineage})
+        assert not admitted.get("_admission_blocked"), admitted
+        if stop_at.startswith("lifetime_before_put") and tid == "earlier-child":
+            # The prior body saved a checkpoint; use the same recovery writer the stop uses, not a fabricated hold.
+            workers.PENDING.remove(admitted)
+            write_task_result(host.root, tid, "running", task_attempt=1)
+            assert wc.save_round(_loop_ctx(host.root, tid, attempt=1)[1], "pre_effect")
+            [recovered] = recover_saved_running(
+                [{"task": {**admitted, "admitted_dispatch": "possible"}, "attempt": 1, "started_at": clock[0] - 1}],
+                host.root, transaction={}, cause="app_stop")
+            recovered.update(execution_timeout_sec=10, _execution_handoff_sec=9.75)
+            recovered["_working_recovery"].update(started_at=clock[0] - 9.75, model_wait_quota_clock={},
+                                                  budget_paused_sec=0.0)
+            workers.PENDING.append(recovered)
+        elif warm_child and tid == "earlier-child":
+            _save_warm_sleep(host.root, tid)
+            parked = park_saved_pause(admitted, 1, host.root, pause_source="server_shutdown")
+            assert parked["_budget_pause"]["sleep"]["mode"] == "warm"
+            admitted.update(parked)
+        else:
+            hold_stopped_queue(admitted, host.root, "app_stop")
+    assert queue.persist_queue_snapshot(reason="app-stop-helpers")
+    events, outcomes = [], []
+    ctx = _ctx(host.root, requester, root="held")
+    ctx.task_metadata = {key: dispatch[key] for key in ("delegation_role", "original_task_id", "timeout_retry_from")}
+    if stop_at == "chooses":
+        from ouroboros.gateway.tasks import _task_get_response, _tasks_list_payload
+        from ouroboros.task_status import load_effective_task_result
+        from ouroboros.tools import control_task_results as result_tools
+
+        def readers():
+            tid = "earlier-child"
+            result = result_tools._get_task_result(ctx, tid, view="answer")
+            peek = join_ledger._peek_task(ctx, tid)
+            batch = result_tools._batch_wait_payload(ctx, {"tasks": {tid: load_effective_task_result(host.root, tid)}},
+                                                       [tid], {}, [])
+            assert all("retry_request_dispatch" not in text for text in (result, peek, json.dumps(batch)))
+            return (json.loads(result)["current_stop"],
+                    json.loads(next(line.removeprefix("current_stop=") for line in peek.splitlines()
+                                    if line.startswith("current_stop="))),
+                    batch["tasks"][tid]["current_stop"])
+
+        chosen = model_sleep.selectors(ctx, tasks=["earlier-child"])
+        ctx.model_wait_context.task = dispatch
+        with monkeypatch.context() as stale:
+            stale.setattr("ouroboros.task_status._SNAPSHOT_OWNERSHIP_FRESH_SEC", -1)
+            old = model_sleep.request_sleep(ctx, chosen, "warm")
+            assert old["held"][0]["queue_freshness"] == "stale" and "door" not in old["held"][0], old
+        for phase in ("", "another-dispatch"):
+            ctx.model_wait_context.task = {**dispatch, "_phase_generation": phase}
+            unnamed = model_sleep.request_sleep(ctx, chosen, "warm")
+            assert unnamed["reason"] == "dependency_held" and "door" not in unnamed["held"][0], unnamed
+            assert "queue_freshness" not in unnamed["held"][0], unnamed
+            assert all("door" not in stop for stop in readers())
+        ctx.model_wait_context.task = dispatch
+        hinted = model_sleep.request_sleep(ctx, chosen, "warm")
+        assert hinted["reason"] == "dependency_held" and hinted["held"][0].get("door") == "resume_child_task", hinted
+        assert all(stop.get("door") == "resume_child_task" for stop in readers())
+        tid = "earlier-child"
+        internal = load_effective_task_result(host.root, tid)["current_stop"]
+        assert internal["retry_request_dispatch"] and internal["identity"]
+        expected = {key: value for key, value in internal.items() if key != "retry_request_dispatch"}
+        assert "door" not in expected
+        for options in ({"include_authority": True}, {"authority_fields": ["current_stop"]}):
+            raw_text = result_tools._get_task_result(ctx, tid, **options)
+            assert "retry_request_dispatch" not in raw_text
+            assert json.loads(raw_text)["authority"]["current_stop"] == expected
+
+        detail = _task_get_response(SimpleNamespace(
+            path_params={"task_id": tid}, app=SimpleNamespace(state=SimpleNamespace(drive_root=host.root))))
+        assert detail.status_code == 200, detail.body
+        assert json.loads(detail.body)["current_stop"] == expected
+        for wanted in (set(), {"scheduled"}):
+            listed = _tasks_list_payload(host.root, wanted, 50, False)["tasks"]
+            assert next(row["current_stop"] for row in listed if row["task_id"] == tid) == expected
+    else:
+        ctx.model_wait_context.task = dispatch
+    ctx.event_queue = SimpleNamespace(put_nowait=events.append)
+    monkeypatch.setattr(join_ledger, "_record_child_decision_beacon", lambda *_a, **_kw: None)
+    assert "Resume requested" in join_ledger._resume_child_task(ctx, "earlier-child")
+    [request] = events
+
+    def stop_retry():  # the owner's single Stop of the logical root is keyed to its running retry, not to "held"
+        stop = cancel_intents.request_cancel(host.root, "held", source="http_single", reason="owner Stop")
+        assert stop["task_id"] == requester, stop
+
+    if stop_at == "before_selection":
+        stop_retry()
+    if stop_at == "stale_request":
+        workers.RUNNING[requester]["phase_generation"] = "new-phase-same-id"
+    eb._handle_budget_resume_child(request, SimpleNamespace(DRIVE_ROOT=host.root,
+        PENDING=workers.PENDING, RUNNING=workers.RUNNING, bridge=SimpleNamespace(push_log=outcomes.append)))
+    chosen = next(task for task in workers.PENDING if task["id"] == "earlier-child")
+    if stop_at == "stale_request":
+        assert outcomes[-1]["error"] == "child_resume_request_stale" and eb.budget_hold_fact(chosen), outcomes
+        return
+    if stop_at == "before_selection":
+        assert outcomes[-1]["error"] == ("cancel_intent_active" if warm_child else "selection_owner_held"), outcomes
+        assert eb.budget_hold_fact(chosen)
+        return
+    assert outcomes[-1]["ok"], outcomes
+    selection = chosen["_budget_pause_resume" if warm_child else eb.SELECTION_KEY]
+    assert not direct_selection(selection) and bool(selection.get("root_grant_id")) is explicit, selection
+    assert selection["selected_by"] == selection["root_resume_basis"]["actor_id"] == requester
+    sibling = next(task for task in workers.PENDING if task["id"] == "unselected-child")
+    sibling_hold = dict(eb.budget_hold_fact(sibling))
+    if stop_at.startswith("retry_replaced"):
+        if stop_at.endswith("pause"):
+            from ouroboros.owner_pause import install_fence
+
+            install_fence(host.root, "held", request_id="newer-pause")
+        if stop_at.endswith("unproven"):
+            # An older queued selection lacks evidence that it released an ordinary app stop.
+            selection.pop("prior_app_stop")
+        successor = historical_timeout_retry(clock, requester)
+        # The chooser repairs the old selection without granting or putting the child.
+        with monkeypatch.context() as installed:
+            if stop_at.endswith("panic"):
+                installed.setattr("ouroboros.server_control.panic_termination_requested", lambda: True)
+            assert chosen not in dispatch_choice.choose(queue, float("inf"), limit=4)
+        hold = eb.budget_hold_fact(chosen)
+        if stop_at != "retry_replaced":
+            assert hold["reason"] == eb.HOLD_ROOT_FENCE_LIFTED and "door" not in hold, hold
+            return
+        assert hold["reason"] == ("saved_sleep_recovery" if warm_child else eb.HOLD_SAVED_WORK), hold
+        assert eb.SELECTION_KEY not in chosen and "_budget_pause_resume" not in chosen
+        [current] = _assign(host, monkeypatch)
+        assert current["id"] == successor["id"] and current["id"] != requester
+        ctx.task_id, ctx.model_wait_context.task = current["id"], current
+        ctx.task_metadata = {key: current[key] for key in ("delegation_role", "original_task_id", "timeout_retry_from")}
+        events.clear()
+        assert "Resume requested" in join_ledger._resume_child_task(ctx, "earlier-child")
+        [request] = events
+        eb._handle_budget_resume_child(request, SimpleNamespace(DRIVE_ROOT=host.root, PENDING=workers.PENDING,
+            RUNNING=workers.RUNNING, bridge=SimpleNamespace(push_log=outcomes.append)))
+        assert outcomes[-1]["ok"], outcomes
+        assert [row["id"] for row in _assign(host, monkeypatch)] == ["earlier-child"]
+        assert eb.budget_hold_fact(sibling) == sibling_hold
+        return
+    jobs, checks = [], []
+    real_check = dispatch_choice._retry_selection_unstopped
+    real_intents = cancel_intents.active_intents
+
+    def check_retry_stop(q, row, actor, drives, facts, intents):
+        if row["id"] != "earlier-child":
+            return real_check(q, row, actor, drives, facts, intents)
+        reads = []
+
+        def read_intents(*args, **kwargs):
+            reads.append(queue._queue_lock._is_owned())
+            return real_intents(*args, **kwargs)
+
+        # Observe the real Stop read only for this selection, not the queue's pending-cancel cleanup.
+        with monkeypatch.context() as observation:
+            observation.setattr(cancel_intents, "active_intents", read_intents)
+            verdict = real_check(q, row, actor, drives, facts, intents)
+        checks.append((actor, verdict, reads))
+        return verdict
+
+    def assert_stop_checked(phase, expected):
+        assert checks, f"{phase}: no Stop check for the selected child"
+        for actor, verdict, reads in checks:
+            assert actor == requester and verdict is expected, (phase, checks)
+            assert reads and not any(reads), (phase, checks)
+        checks.clear()
+
+    sent = worker(host, monkeypatch)
+    # The old final reader ran before bindings. Trigger Stop in that window, not before the claim.
+    if stop_at in {"bindings_stop", "inline_bindings_stop"}:
+        armed = []
+        real_mirror, real_bindings = worker_assignment._mirror_assigned_running_status, queue.bindings_before_q
+
+        def arm_after_marks(row, *, defer=False):
+            publish = real_mirror(row, defer=defer)
+            if row["id"] == chosen["id"]:
+                armed.append(True)
+            return publish
+
+        @contextmanager
+        def stop_at_bindings(*args, **kwargs):
+            if armed:
+                armed.clear()
+                stop_retry()
+            with real_bindings(*args, **kwargs):
+                yield
+
+        monkeypatch.setattr(worker_assignment, "_mirror_assigned_running_status", arm_after_marks)
+        monkeypatch.setattr(queue, "bindings_before_q", stop_at_bindings)
+        if stop_at == "inline_bindings_stop":
+            workers.assign_tasks()
+            assert not sent and chosen in workers.PENDING and worker_assignment._unsent(chosen) is not None
+            return
+    monkeypatch.setattr(workspace_preparation, "current_generation", lambda: SimpleNamespace(
+        launches_closed=lambda: False, submit=lambda job, lane: jobs.append(job) or True,
+        wait_store=lambda attempt, **kwargs: attempt()))
+    if stop_at == "after_selection":
+        assert not eb.budget_hold_fact(chosen) and "earlier-child" not in workers.RUNNING
+        stop_retry()
+    monkeypatch.setattr(dispatch_choice, "_retry_selection_unstopped", check_retry_stop)
+    workers.assign_tasks()
+    assert_stop_checked("chooser", stop_at != "after_selection")
+    assert not sent, "only the admission lane may put after reserving the worker"
+    if stop_at == "after_selection":
+        assert not jobs, "durable Stop after selection prevents reservation"
+        assert "earlier-child" not in workers.RUNNING
+        assert eb.budget_hold_fact(chosen) and eb.SELECTION_KEY not in chosen
+        if warm_child:
+            assert eb.budget_hold_fact(chosen)["reason"] == "saved_sleep_recovery"
+            assert chosen["_budget_pause"]["checkpoint"]["pause_id"] == selection["pause_id"]
+            assert "_budget_pause_resume" not in chosen
+        else:
+            assert eb.budget_hold_fact(chosen)["reason"] == eb.HOLD_ROOT_FENCE_LIFTED
+    else:
+        [launch] = jobs
+        if stop_at == "after_claim":
+            stop_retry()
+        if stop_at.startswith("lifetime_before_put"):
+            from ouroboros import owner_mailbox
+            from tests.test_resume_handover import _start_record
+
+            marked, original_mark = [], worker_assignment._mark_launch_row
+            original_carry = worker_assignment.settle_execution_carry
+            attempts, original_mail = [], owner_mailbox.write_task_message
+
+            def mail_unavailable_once(drive, text, recipient, **kwargs):
+                assert not queue._queue_lock._is_owned()
+                attempts.append((drive, recipient))
+                return original_mail(drive, text, recipient, **kwargs) if len(attempts) > 1 else False
+
+            def mark(row, projections):
+                accepted = original_mark(row, projections)
+                if row is chosen and accepted:
+                    marked.append(load_task_result(host.root, row["id"], strict=True)["admitted_dispatch_mark"])
+                return accepted
+
+            def close_carry(task, **kwargs):
+                total = original_carry(task, **kwargs)
+                if task["id"] == chosen["id"]:
+                    assert len(marked) == 1 and not sent
+                    clock[0] += 0.5
+                return total
+
+            monkeypatch.setattr(worker_assignment, "_mark_launch_row", mark)
+            monkeypatch.setattr(worker_assignment, "settle_execution_carry", close_carry)
+            monkeypatch.setattr(owner_mailbox, "write_task_message", mail_unavailable_once)
+            jobs.clear()
+            launch()
+            assert_stop_checked("admission lane", True)  # this was a clock refusal, not a lost Stop proof
+            assert not sent and not queue.RUNNING.get(chosen["id"])
+            assert eb.budget_hold_fact(chosen)["door"] == "app_stop" and eb.SELECTION_KEY not in chosen
+            assert attempts == [(host.root, requester)]
+            notice_key = "_app_stop_resume_notice"
+            assert chosen[notice_key]["recipient"] == requester
+            if stop_at.endswith("ended"):
+                write_task_result(host.root, requester, "completed", result="Done without waiting")
+                drive = host.root
+            else:
+                drive = host.root / "state" / "headless_tasks" / requester / "data"
+                physical = queue.RUNNING[requester]["task"]
+                physical.update(drive_root=str(drive), budget_drive_root=str(host.root))
+                _start_record(drive, physical)
+            worker_assignment._tick_parked_work(queue)
+            worker_assignment._tick_parked_work(queue)
+            [deliver] = jobs  # one admission-lane mail job; never another launch
+            jobs.clear()
+            deliver()
+            worker_assignment._tick_parked_work(queue)
+            assert not jobs and not sent and not chosen.get(notice_key) and len(marked) == 1
+            rows = [row for row in owner_mailbox.drain_owner_entries(drive, requester, set(), dispatch["_attempt"])
+                        if row.get("work_attention")]
+            if stop_at.endswith("ended"):
+                assert not rows and attempts == [(host.root, requester)]
+            else:
+                [notice] = rows
+                assert attempts == [(host.root, requester), (drive, requester)]
+                assert notice["source_task_id"] == chosen["id"] and notice["work_attention"]["error"] == "lifetime_exhausted"
+                assert not any(row.get("work_attention") for row in owner_mailbox.drain_owner_entries(host.root, requester))
+            assert not any(row.get("work_attention") for row in owner_mailbox.drain_owner_entries(host.root, "held"))
+            assert eb.budget_hold_fact(sibling) == sibling_hold
+            return
+        if stop_at == "chooses":
+            slot = next(w for w in workers.WORKERS.values() if w.busy_task_id == "earlier-child")
+            real_put, real_mark = slot.in_q.put, worker_assignment._mark_launch_row
+            process_only = {key: {"synthetic": True} for key in (
+                "_folder_spellings", "_folder_file_ids", "_placement_workspace_check")}
+
+            def mark(row, projections):
+                row.update(process_only)
+                return real_mark(row, projections)
+
+            def put(packet):
+                assert not packet.keys() & (process_only.keys() | {"_launch_claim"})
+                assert "prior_app_stop" not in (packet.get("_resume_selection") or {})
+                with pytest.raises(TimeoutError), cancel_intents.cancellation_projection_lock(host.root, wait=False):
+                    pytest.fail("the Stop lock was not held at put")
+                real_put(packet)
+
+            monkeypatch.setattr(worker_assignment, "_mark_launch_row", mark)
+            monkeypatch.setattr(slot.in_q, "put", put)
+            if explicit and warm_child:
+                attempts, real_acquire = [], queue._queue_lock.acquire
+
+                def contend(*, blocking):
+                    assert not blocking, "a reaper holding Q could already be waiting for this Stop lock"
+                    attempts.append(True)
+                    return len(attempts) > 1 and real_acquire(blocking=False)
+
+                monkeypatch.setattr(queue._queue_lock, "acquire", contend)
+        launch()
+        assert_stop_checked("admission lane", stop_at == "chooses")
+        assert [task["id"] for task in sent] == (["earlier-child"] if stop_at == "chooses" else [])
+        assert ("earlier-child" in workers.RUNNING) is (stop_at == "chooses")
+        if stop_at == "chooses":
+            assert all(workers.RUNNING["earlier-child"]["task"][k] == v for k, v in process_only.items())
+            if explicit and warm_child:
+                assert len(attempts) == 2, "one rejected Q attempt leaves the same worker handoff due"
+    assert any(task is sibling and eb.budget_hold_fact(task) == sibling_hold for task in workers.PENDING)
+
+
+@pytest.mark.parametrize("retire_before_write", [True, False], ids=["retired-split-drive", "live-split-drive"])
+def test_late_resume_refusal_creates_mailbox_only_for_live_selector(tmp_path, monkeypatch, retire_before_write):
+    from ouroboros import owner_mailbox
+    from ouroboros.task_results import write_task_result
+    from supervisor.worker_assignment import _append_app_stop_resume_notice
+
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(tmp_path))
+    selector = "selector"
+    drive = tmp_path / "state" / "headless_tasks" / selector / "data"
+    drive.mkdir(parents=True)
+    q = SimpleNamespace(DRIVE_ROOT=tmp_path, _queue_lock=threading.RLock(), PENDING=[],
+                        RUNNING={selector: {"task": {"id": selector, "child_drive_root": str(drive)}}})
+    write_task_result(tmp_path, selector, "running", child_drive_root=str(drive))
+    if retire_before_write:
+        real_write = owner_mailbox.write_task_message
+
+        def finish_selector(drive_root, text, task_id, **kwargs):
+            # The first status read admitted the attempt to send, but not the write under the mail lock.
+            write_task_result(tmp_path, selector, "completed", result="Done without waiting")
+            drive.rmdir()  # Synthetic settlement of an otherwise empty split drive.
+            return real_write(drive_root, text, task_id, **kwargs)
+
+        monkeypatch.setattr(owner_mailbox, "write_task_message", finish_selector)
+    else:
+        write_task_result(drive, selector, "running")
+        assert not owner_mailbox._mailbox_path(drive, selector).parent.exists()
+
+    notice = {"recipient": selector, "episode": "a" * 64}
+    assert _append_app_stop_resume_notice(q, {"id": "helper"}, notice)
+    if retire_before_write:
+        assert not drive.exists(), "refusing mail must not recreate the retired drive"
+    else:
+        [row] = owner_mailbox.drain_owner_entries(drive, selector)
+        assert (row["msg_id"], row["source_task_id"], row["work_attention"]["error"]) == (
+            notice["episode"], "helper", "lifetime_exhausted")
+    assert not owner_mailbox.drain_owner_entries(tmp_path, selector)
 
 
 # --- a child's same-ID retry under the owner's Pause stays in the held tree -------------------------

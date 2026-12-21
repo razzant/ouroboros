@@ -36,6 +36,7 @@ import pytest
 
 from tests import test_room_work_backend_browser as backend
 from tests import test_room_work_browser as rw
+from tests._room_work_model import ALPHA, BRAVO, CHARLIE, ScriptedModel
 
 subscription_ui = rw.subscription_ui
 direct_server_with_data = backend.direct_server_with_data
@@ -989,12 +990,12 @@ def test_offline_http_across_a_socket_reopen_keeps_stale_actions_withdrawn(branc
 
 _SLEEP_ON_HELD = {"state": "waiting", "reason": "sleep", "task_attempt": 1,
                   "sleep": {"mode": "warm", "tasks": ["rw-child"], "senders": ["rw-child"]}}
-# The chosen helper's census row carries no name, so the sleep counts it rather than name it by its id; its mail,
-# chosen too, is said as a message.
-_HELD_LINE = ("Sleeping until the task it chose finishes or a message arrives · 1 subagent it waits for is paused until "
+# The chosen helper's census row carries no name, so the sleep counts it rather than name it by its id; its letter
+# and its end are one clause (a sleep names a task once).
+_HELD_LINE = ("Sleeping until the task it chose writes or finishes · 1 subagent it waits for is paused until "
               "Ouroboros resumes it")
 # A Continue episode holds no request door for its predecessor's helper: no releaser is named.
-_COLD_LINE = "Sleeping until the task it chose finishes · 1 subagent it waits for is paused"
+_COLD_LINE = "Sleeping until the task it chose writes or finishes · 1 subagent it waits for is paused"
 # Whether a status line shows whole where it is drawn: inside the viewport, nothing cut, nothing covering it.
 _LINE_FIT = """(el) => {
     const r = el.getBoundingClientRect();
@@ -1147,10 +1148,10 @@ def test_real_row_hurry_wrap_up_stop_and_restart_with_page_open(direct_server_wi
 
     server = direct_server_with_data
     url, data_dir = server["url"], server["data_dir"]
-    alpha, bravo, charlie = backend.ALPHA, backend.BRAVO, backend.CHARLIE
+    alpha, bravo, charlie = ALPHA, BRAVO, CHARLIE
     evidence = backend.Evidence(data_dir, f"row-actions-restart-{engine}")
     marks = {alpha: "RW-ALPHA-9K", bravo: "RW-BRAVO-9K"}
-    model = backend.ScriptedModel(monkeypatch, holds=marks.values())
+    model = ScriptedModel(monkeypatch, holds=marks.values())
     server["stop_server"]()
     backend._seed_roots(data_dir, (alpha, bravo, charlie), filler=10)
     server["start_server"]()

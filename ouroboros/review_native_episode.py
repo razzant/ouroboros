@@ -43,6 +43,7 @@ import time
 from typing import Any, Dict, List, Optional
 
 from ouroboros.config import get_finalization_grace_sec
+from ouroboros.credit_admission_evidence import captured_create_refusal
 from ouroboros.deadline_utils import caller_deadline_arguments, owner_deadline_exhausted, review_transport_timeout
 from ouroboros.event_usage import event_token_counts
 from ouroboros._usage_response import usage_reply_unfinished, usage_reply_usability
@@ -84,7 +85,7 @@ def review_native_transcript_bound(
     model_id: str, *, output_reserve: int, use_local: Optional[bool] = None,
     mandatory_read_chars: int = 0,
     model_role: str = "", credential_profile_id: Optional[str] = None,
-    model_route: Optional[dict] = None,
+    model_route: Optional[dict] = None, sized: Optional[int] = None, session: bool = False,
 ) -> int:
     """Character sizing hint for inline versus sourced initial delivery.
 
@@ -96,19 +97,20 @@ def review_native_transcript_bound(
     from ouroboros.reviewer_window import reviewer_context_window, window_scaled_reserves
     from ouroboros.tools.review_helpers import calibrated_input_token_limit, REVIEW_PROMPT_TOKEN_BUDGET
 
-    sized = reviewer_context_window(str(model_id or ""), use_local=use_local,
-                                    model_role=model_role, credential_profile_id=credential_profile_id,
-                                    model_route=model_route)
+    binding = dict(use_local=use_local, model_role=model_role,
+                   credential_profile_id=credential_profile_id, model_route=model_route,
+                   **({"session": True} if session else {}))
+    if sized is None:
+        sized = reviewer_context_window(str(model_id or ""), **binding)
     window = int(sized)  # ``sized`` also carries the account the window was observed on
     if window <= 0:
         return _CHARS_PER_ESTIMATED_TOKEN * REVIEW_PROMPT_TOKEN_BUDGET
     reserve, margin = window_scaled_reserves(
         sized, output_reserve=int(output_reserve or 0), tokenizer_margin=window // 8,
-        model_id=model_id, binding=dict(use_local=use_local, model_role=model_role,
-                                       credential_profile_id=credential_profile_id, model_route=model_route))
+        model_id=model_id, binding=binding)
     capacity = _CHARS_PER_ESTIMATED_TOKEN * max(0, int(calibrated_input_token_limit(
         str(model_id or ""), context_window=sized, output_reserve=reserve,
-        tokenizer_margin=margin, budget_cap=window)))
+        tokenizer_margin=margin, budget_cap=window, binding=binding)))
     return max(0, capacity)
 
 
@@ -141,11 +143,12 @@ def native_mandatory_read_chars(request: Any) -> int:
 
 def native_episode_transcript_bound(request: Any, slot: Any, *, model_route: Optional[dict] = None) -> int:
     """The initial delivery hint of this assignment, never a runtime ceiling."""
+    from ouroboros.reviewer_window import reviewer_window_binding
+
     return review_native_transcript_bound(
         slot.model, output_reserve=int(request.max_tokens or slot.max_tokens),
-        use_local=bool(slot.use_local), mandatory_read_chars=native_mandatory_read_chars(request),
-        model_role=f"reviewer:{slot.slot_id}", credential_profile_id=slot.session_profile,
-        **({"model_route": model_route} if model_route else {}))
+        mandatory_read_chars=native_mandatory_read_chars(request),
+        **{**reviewer_window_binding(slot), "model_route": model_route})
 
 
 def native_mandatory_read_facts(request: Any, bound: int) -> Dict[str, Any]:
@@ -180,14 +183,16 @@ def native_or_packet_attempt_rail(slot: Any, two_send_surface: bool) -> Any:
 
 _INSPECTION_TOOL_NAMES = (
     "read_file", "list_files", "search_code", "query_code", "query_data",
-    "vcs_read", "compact_context", "view_image",
+    "vcs_read", "compact_context", "view_image", "extract_pdf_text", "read_archive", "extract_video_frames",
 )
 
 _NATIVE_REVIEW_INSTRUCTIONS = (
     "You are an independent Ouroboros reviewer running a bounded read-only "
     "inspection episode. Retrieve the evidence yourself with the tools you are "
     "given over the bound repository and admitted retained evidence. You cannot "
-    "modify anything and have no shell. Read LARGE files in bounded chunks "
+    "modify anything and have no shell. None of your tools draws a page, a slide or a web page or plays sound: "
+    "what a person would see or hear there and you could not is \"not seen\", never judged from source, file "
+    "names or bytes. Read LARGE files in bounded chunks "
     "(read_file supports start_line/max_lines and start_char for long lines) instead of requesting a whole large "
     "document at once. The full required review surface may need several working views. "
     "compact_context(inspect=true) reports the observed view, complete units, window "
@@ -295,7 +300,10 @@ def inspection_registry(root: str, drive_root: Any, task_id: str = "") -> tuple[
     Reuses the existing capability machinery wholesale instead of a new
     allowlist mechanism: the ``local_readonly_subagent`` constraint gives
     the read-only operation/root matrix, ``disabled_tools`` trims its
-    broader name allowlist down to inspection tools, and the resource
+    broader name allowlist down to inspection tools (a held tool's registered
+    alias stays: the dispatch guard withholds a spelling pair together, so a
+    withheld ``ocr_pdf`` would withhold ``extract_pdf_text``; the schemas name
+    the held tools only), and the resource
     contract keeps extension/MCP discovery off. ``registry._ctx`` is
     per-instance, so the worker's own registry/context is never touched.
     ``drive_root`` is the data plane the inspection tools may read: an
@@ -312,6 +320,8 @@ def inspection_registry(root: str, drive_root: Any, task_id: str = "") -> tuple[
     from ouroboros.tools.review_helpers import REPO_ROOT
 
     registry = ToolRegistry(repo_dir=_pathlib.Path(root), drive_root=_pathlib.Path(drive_root))
+    held = {*_INSPECTION_TOOL_NAMES, *(entry.name for entry in registry._entries.values()
+                                       if entry.alias_for in _INSPECTION_TOOL_NAMES)}
     ctx = ToolContext(
         repo_dir=_pathlib.Path(root),
         system_repo_dir=REPO_ROOT,
@@ -321,9 +331,7 @@ def inspection_registry(root: str, drive_root: Any, task_id: str = "") -> tuple[
         task_constraint={"mode": "local_readonly_subagent"},
         task_contract={
             "allowed_resources": {"network": False, "web": False},
-            "disabled_tools": sorted(
-                set(LOCAL_READONLY_SUBAGENT_TOOL_NAMES) - set(_INSPECTION_TOOL_NAMES)
-            ),
+            "disabled_tools": sorted(set(LOCAL_READONLY_SUBAGENT_TOOL_NAMES) - held),
         },
     )
     from ouroboros.usage_accounting import current_usage_scope
@@ -407,6 +415,7 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
         self._round_messages: list[dict] = []
         self._last_persisted_round = 0
         self._tool_abandoned = False  # a loose worker retires this episode's read attribution
+        self._episode_ended = False  # set as the episode removes its scratch (``_execute_bounded``'s late removal)
         self._images = NativeReviewImages()
 
     def _source_root(self) -> Optional[pathlib.Path]:
@@ -465,14 +474,14 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
 
     def _refresh_window(self, model_route: Optional[dict] = None) -> None:
         """Window evidence for the current route, never an assumed send limit."""
-        from ouroboros.reviewer_window import resolve_reviewer_window
+        from ouroboros.reviewer_window import resolve_reviewer_window, reviewer_window_binding
 
         slot = self.assignment.slot
-        self._window = asdict(resolve_reviewer_window(
-            slot.model, use_local=slot.use_local, model_role=f"reviewer:{slot.slot_id}",
-            credential_profile_id=slot.session_profile, model_route=model_route, allow_fetch=False))
-        for key in ("capability_route", "use_local"):  # its route's facts, held by the slot
-            self._window.pop(key, None)
+        facts = asdict(resolve_reviewer_window(
+            slot.model, allow_fetch=False, **{**reviewer_window_binding(slot), "model_route": model_route}))
+        public = ("window_tokens", "status", "stale", "observed_at", "model", "asserted_window_tokens",
+                  "model_route", "window_record")  # never publish private sizing inputs
+        self._window = {key: facts[key] for key in public}
         for key in ("window_tokens", "asserted_window_tokens"):
             self._window[key] = self._window[key] or None
         self._window["status"] = self._window["status"] or "unknown"
@@ -497,7 +506,7 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
     def _apply_working_view(self, messages: list, schemas: list, round_idx: int) -> bool:
         from ouroboros.context_budget import ContextReclaimRequest, authored_view_fields
         from ouroboros.context_compaction import compact_tool_history_llm, context_reclaim_transcript_sha256
-        from ouroboros.tools.compact_context import FOLD_FACT_KEYS, fold_receipt_facts, residue_by_kind
+        from ouroboros.tools.compact_context import fold_facts_view, fold_receipt_facts, residue_by_kind
 
         pending = getattr(self._inspection_ctx, "_pending_compaction", None)
         if pending is None:
@@ -536,7 +545,7 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
             notice = {"role": "user", "content": json.dumps({"context_view_status": receipt.status,
                        "receipt_source": ref, "reclaimed_tokens": receipt.reclaimed_tokens,
                        **({"residue": residue_by_kind(messages), "basis": "host estimates"} if receipt.status == "applied" else {}),
-                       **{key: self._view_receipt[key] for key in FOLD_FACT_KEYS if self._view_receipt.get(key)}},
+                       **{k: v for k, v in fold_facts_view(self._view_receipt, observed["messages"], stored=bool(ref)).items() if v}},
                        ensure_ascii=False)}
             messages.append(notice)
         return receipt.status == "applied"
@@ -688,7 +697,7 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
             raise
         return self._verdict_result()
 
-    def _inspection_registry(self, root: str, drive_root: Any) -> tuple[Any, List[Dict[str, Any]]]:
+    def _inspection_registry(self, root: str, drive_root: Any, scratch: Any = "") -> tuple[Any, List[Dict[str, Any]]]:
         """``inspection_registry`` pinned to ``root``, read-only, over ``drive_root`` (scratch, or the
         surface's ``policy["native_data_root"]``: a stored paged source or skill index resolves there;
         deep self-review exposes the runtime root while its memory whitelist arrives inline). A body
@@ -696,11 +705,15 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
         task keeps its own folder, ``plan_ask.planning_roots``) becomes the context's workspace edge, the
         one a candidate author's child records (``tool_access_reads.inherited_read_roots``): its absolute
         paths READ as ``active_workspace``; subject, governance, writes and path class are unchanged.
+        ``scratch``, this episode's own folder (removed when it ends), is ``native_episode_scratch``: the frame
+        cutter writes there and view_image reads there, so a seat's frames never enter the reviewed task's store.
         """
         registry, self._inspection_ctx, schemas = inspection_registry(
             root, drive_root, str(self.assignment.request.task_id or "review"))
         if candidate := str((self.assignment.request.policy or {}).get("native_candidate_root") or ""):
             self._inspection_ctx.task_metadata["parent_workspace"] = {"root": candidate, "mode": "", "source": "system_repo"}
+        if scratch:
+            self._inspection_ctx.task_metadata["native_episode_scratch"] = str(scratch)
         return registry, schemas
 
     def _reprepare_model_call(self, values: dict, *, messages: list) -> dict:
@@ -709,14 +722,14 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
         Only routing and provider-private continuation state change. The same
         inspection schemas and completed tool results remain on the call.
         """
-        from ouroboros.llm import LLMClient
+        from ouroboros.loop_routes import working_messages_on_model_switch
         from ouroboros.review_records import apply_review_model_override
 
         slot = self.assignment.slot
         updated = apply_review_model_override(slot, {slot.model_role: {
             "model": values["model"], "use_local": values.get("use_local", False),
             "model_account_override": values.get("model_account_override", slot.session_profile)}})
-        messages[:] = LLMClient.sanitize_reasoning_on_model_switch(messages, slot.model, updated.model)
+        messages[:] = working_messages_on_model_switch(messages, slot.model, updated.model)
         self.assignment = replace(self.assignment, slot=updated)
         self._refresh_window(values.pop("_model_observed_route", None))
         self._retire_reasoning(messages, values.get("tools"), self._rounds_used + 1)
@@ -761,7 +774,7 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
 
         try:
             end_reason = "registry_unavailable"
-            registry, schemas, messages, transcript_chars = self._open_episode(root, data_root or scratch)
+            registry, schemas, messages, transcript_chars = self._open_episode(root, data_root or scratch, scratch)
             end_reason = "running"
             logical_deadline = getattr(self, "_logical_deadline_monotonic", None)
             while True:
@@ -811,14 +824,15 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
                         sent = self._images.sent_messages
                         transcript_chars = _wire_size(sent, schemas)
                         stamp_failed = False  # a strict stamp that failed after this send ends the episode here
-                        if str(getattr(capture, "state", "") or "") in POSITIVE_PHYSICAL_ATTEMPT_STATES:
+                        if (not captured_create_refusal(exc)
+                                and getattr(capture, "state", None) in POSITIVE_PHYSICAL_ATTEMPT_STATES):
                             # A send that was physically dispatched IS a round
                             # of this episode, even when its response never
                             # came back: its receipt keys and custody must not
                             # read as a zero-send refusal.
                             self._rounds_used, last_send_chars = round_idx, transcript_chars  # a dispatched send IS the last one
                             self._observe_sent_view(messages, schemas, confirmed=False)
-                            stamp_failed = invoke_late_review_paid_stamp(self.assignment.dispatch_stamp)
+                            stamp_failed = invoke_late_review_paid_stamp(self.assignment.dispatch_stamp, error=exc)
                         self.attempt_costs.failed(observe_failed_review_send(self.usage_observer, exc))
                         if not stamp_failed and self._images.refuse_send(exc, self.assignment.slot, round_idx, transcript_chars):
                             end_reason = "running"
@@ -915,6 +929,7 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
                 episode.setdefault(key, value)
             # Only the host's own scratch is removed; an opted-in data root
             # belongs to the caller and survives a failed episode untouched.
+            self._episode_ended = True
             shutil.rmtree(scratch, ignore_errors=True)
             if (not final_answer or episode.get("native_incomplete")) and any(
                 m.get("role") == "assistant" for m in messages
@@ -996,14 +1011,15 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
             })
         self._raw_transcript = final_answer
 
-    def _open_episode(self, root: str, drive_root: Any) -> tuple[Any, List[Dict[str, Any]], List[Dict[str, Any]], int]:
-        """Complete the assignment before declaring its stable cache prefix."""
+    def _open_episode(self, root: str, drive_root: Any,
+                      scratch: Any = "") -> tuple[Any, List[Dict[str, Any]], List[Dict[str, Any]], int]:
+        """Complete the assignment before declaring its stable cache prefix (``scratch``: ``_inspection_registry``)."""
         if not root:
             raise ReviewRouteUnavailable(
                 "native tool-round slot has no session root: the surface must name "
                 "the repository root the reviewer episode runs in",
                 code="session_root_missing")
-        registry, schemas = self._inspection_registry(root, drive_root)
+        registry, schemas = self._inspection_registry(root, drive_root, scratch)
         policy = self.assignment.request.policy or {}
         required = policy.get("native_required_sources")
         ref = None if required is None else (
@@ -1081,10 +1097,19 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
         remaining = dispatch_deadline_remaining_sec()
         if remaining is not None:
             timeout = min(timeout, max(0.0, remaining))
+        scratch = (getattr(getattr(registry, "_ctx", None), "task_metadata", None) or {}).get("native_episode_scratch")
+
         def execute():
             from ouroboros.delegate_output import staged_read_delivery_scope
-            with staged_read_delivery_scope():
-                return registry.execute_result(name, args)
+            try:
+                with staged_read_delivery_scope():
+                    return registry.execute_result(name, args)
+            finally:
+                # A loose worker may still write into the episode's scratch (a frame), even while the episode's
+                # own removal runs. Finishing after the episode ended, it removes that scratch before its future
+                # settles, so nothing that waits for settled work sees it done first; earlier, it leaves it.
+                if scratch and self._episode_ended:
+                    shutil.rmtree(scratch, ignore_errors=True)
 
         with abandoned_on_timeout(timeout) as submit:
             from ouroboros.tool_custody import submit_tool_future

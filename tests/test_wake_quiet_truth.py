@@ -20,6 +20,36 @@ def test_quiet_finish_and_projected_row_use_all_delivery_facts(tmp_path, silent,
     assert (projected["text"] == "Done · no message") is quiet
 
 
+# Wakes that did not end clean, as their producers store them: the fields and the outcome word.
+UNCLEAN_ENDINGS = {
+    "warn": ({"reason_code": "tool_failure", "outcome_axes": {"lifecycle": {"status": "completed"},
+              "execution": {"status": "degraded", "reason_code": "tool_failure"}}}, "Done with warnings"),
+    "error": ({"status": "failed", "reason_code": "provider_unavailable", "outcome_axes": {
+        "lifecycle": {"status": "failed"}, "execution": {"status": "failed", "reason_code": "provider_unavailable"}}}, "Failed"),
+    "own_stop": ({"reason_code": "final_message", "outcome_axes": {"lifecycle": {"status": "completed"}, "execution": {
+        "status": "ok", "reason_code": "final_message", "task_completion": {"action": "stop", "rationale": "Nothing left."}},
+        "objective": {"status": "fail", "source": "task_completion", "reason": "author_stop"}}}, "Stopped"),
+}
+
+
+@pytest.mark.parametrize("ending", sorted(UNCLEAN_ENDINGS))
+def test_only_a_clean_quiet_finish_reads_done_no_message(tmp_path, ending):
+    """A quiet wake that ended with warnings, failed or stopped on its own keeps its outcome sentence and cause, and
+    stays quiet; no quiet run quotes an excerpt (here the salvage a loud ending labels). A clean one stays quiet."""
+    from ouroboros.terminal_projection import _project_row
+
+    fields, word = UNCLEAN_ENDINGS[ending]
+    for silent in (True, False):
+        row = seed_wake(tmp_path, task_id=f"wake-{silent}", wake_silent=silent, terminal_origin="host_salvage",
+                        result="Salvaged words.", **fields)
+        projected = _project_row(row["task_id"], row, {}, {"chat_id": 1})
+        assert projected["quiet_effective"] is silent and projected["reason_detail"]
+        assert projected["text"].startswith(f"{word}. Root task {row['task_id']}. {projected['reason_detail']}")
+        assert ("Salvaged words." in projected["text"]) is not silent
+    clean = seed_wake(tmp_path, task_id="wake-clean", terminal_origin="host_salvage", result="Salvaged words.")
+    assert _project_row("wake-clean", clean, {}, {"chat_id": 1})["text"] == "Done · no message"
+
+
 @pytest.mark.parametrize("sent", [True, False])
 def test_terminal_settlement_skips_main_mirror_only_for_a_quiet_wake(tmp_path, monkeypatch, sent):
     from ouroboros import headless, project_dialogue, terminal_projection as projection

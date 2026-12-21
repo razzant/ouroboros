@@ -8,8 +8,11 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
 import { createClaudexorStatusStore, familyLabel } from '../modules/claudexor_status_store.js';
-import { compatibleEndpoint, configuredApiProviders } from '../modules/route_editor_primitives.js';
+import { compatibleEndpoint, configuredApiProviders, MODEL_PROCESSING_PREFERENCES_KEY } from '../modules/route_editor_primitives.js';
+import { setupTiers, tierMapKey } from '../modules/model_role_values.js';
 import { PROVIDER_CARDS } from '../modules/settings_provider_cards.js';
+import { ALLOW_EMPTY_REVIEW_POOL } from '../modules/subagents_settings.js';
+import { accessEditorDom } from './helpers/subagents_editor.js';
 import {
     AGENT_FAMILIES,
     LADDER_FOOTNOTE,
@@ -25,12 +28,14 @@ import {
     familyListHtml,
     familyStatusText,
     followKeptFallback,
+    heldModelPreview,
     keptLocalFallback,
     ladderHtml,
     mainSourceReason,
     onboardingSettingsDraft,
     readCompletionAnswer,
     rotationDiagramSvg,
+    setupMainBinding,
     subscriptionDeclaration,
     subagentPreviewStatusSignature,
 } from '../modules/onboarding_agents_step.js';
@@ -246,6 +251,31 @@ test('a switched-off account is listed disabled, never reused, and Add another s
         'the row asks for the answer it does not have');
 });
 
+// Claudexor #793, synthetic: Google refuses a signed-in Antigravity account where the engine runs, typed on its status.
+const refusedRow = (profileId) => ({
+    profile: { harness_id: 'agy', profile_id: profileId, enabled: true, credential_kind: 'config_dir_login' },
+    status: { harness_id: 'agy', profile_id: profileId, availability: 'available', verification: 'failed',
+        verification_source: 'vendor', verification_reason: 'unsupported_location' },
+});
+const agyFamilyRow = (html) => html.slice(html.indexOf('data-agent-family="agy"')).split('data-agent-family=')[1];
+
+test('an account Google refuses where it runs is listed unavailable, never the press\'s default; Add another stays the way in (#793)', () => {
+    // Alone, with the program installed: never signed in again from the press, and the ordinary Add another is the way on.
+    const sole = agyFamilyRow(familyListHtml(roster([refusedRow('abroad')])));
+    assert.doesNotMatch(sole, /data-agent-profile=/);
+    assert.match(sole, /<option value="abroad" disabled>abroad · unavailable in this location<\/option>/);
+    assert.match(sole, /data-agent-connect="agy" data-agent-new>\s*Add another\s*</);
+    // Beside a usable account: a remembered pick of it is dropped, never substituted, and the usable one stays pickable.
+    const mixed = roster([refusedRow('abroad'), savedRow('agy', 'home')]);
+    const dropped = agyFamilyRow(familyListHtml(mixed, { chosen: { agy: 'abroad' } }));
+    assert.match(dropped, /<option value="" disabled selected>Account…<\/option>/);
+    assert.match(dropped, /<option value="home">home<\/option>/);
+    assert.match(dropped, /disabled data-agent-connect="agy">/, 'a refused pick leaves the press waiting');
+    assert.match(agyFamilyRow(familyListHtml(mixed, { chosen: { agy: 'home' } })), /<option value="home" selected>/);
+    // A refusal is no connected family: nothing is auto-connected from it.
+    assert.deepEqual(connectedHarnesses(roster([refusedRow('abroad')])), []);
+});
+
 // ---------------------------------------------------------------------------
 // The rotation artwork.
 // ---------------------------------------------------------------------------
@@ -369,8 +399,10 @@ test('one connected account declares the preset request and promises nothing cer
     assert.match(text, /Signed in to Claude Code/);
     assert.match(text, /can also move commit, plan, skill and result review\./);
     assert.match(text, /Available subagents/);
-    // Conditional by construction: the compiler may still refuse a seat.
-    assert.match(text, /will try to/);
+    // The preview proposes the rows before Start, and Start saves the list as left (an emptied one too): nothing is
+    // promised for after Start.
+    assert.match(text, /Start saves the list you leave there\./);
+    assert.doesNotMatch(text, /When you finish|will try to|will add/);
     // What Main still needs is said once, beside Continue, and only while true: this paragraph cannot know of a key.
     assert.doesNotMatch(text, /Main still needs|still needs a model/);
     assert.doesNotMatch(text, /guarantee|always/i);
@@ -381,7 +413,7 @@ test('an Antigravity-only setup promises task actors but no reviewer migration',
     assert.deepEqual(connectedHarnesses(snapshot), ['agy']);
     const text = agentsOutcomeText(['agy'], { snapshot });
     assert.match(text, /Signed in to Antigravity/);
-    assert.match(text, /subscription-backed choices to Available subagents/);
+    assert.match(text, /Models → Available subagents/);
     assert.match(text, /task-only/);
     assert.match(text, /does not change reviewer routes/);
     assert.doesNotMatch(text, /move commit review|scope pass|advisory pre-review/);
@@ -920,6 +952,153 @@ test('a generated draft whose rows carry no Reviewer mark is refused, never fini
         assert.equal(step.allowEmptyReviewPool, false);
         assert.match(dom.nodes.get('onboarding-available-subagents').innerHTML,
             /No row is marked Reviewer, so the main model reviews alone: one model, no second opinion\./);
+    } finally {
+        step.detach();
+        store.dispose();
+    }
+});
+
+// Start sends "Save without reviewers" beside the roster it confirms; a preview sent that roster carries the same
+// confirmation, so the server judges the list Start saves and picks no reviewer for it (`keeps_posted`).
+test('a preview sent the roster carries its confirmed empty pool, as Start does', async () => {
+    const store = createClaudexorStatusStore({
+        fetchImpl: async () => json(200, snapshotWith([])),
+        doc: { hidden: false, addEventListener() {}, removeEventListener() {} },
+        pollMs: 5000,
+    });
+    const dom = fakeDom();
+    const editor = accessEditorDom();  // the real editor binder, so the owner's tick can be pressed
+    dom.nodes.set('onboarding-available-subagents', editor.doc.getElementById('onboarding-available-subagents'));
+    const previews = [];
+    const step = createAgentsStep({
+        doc: dom.doc,
+        store,
+        previewTransport: async (payload) => {
+            previews.push(payload);
+            return { source: 'onboarding_default', diagnostics: [], available_subagents: { enabled: true, items: [{
+                subagent_id: 'api_scout', recommended_use: 'Research.',
+                route: { kind: 'api_model', target_id: 'openai/gpt-5.6-luna' },
+            }] } };
+        },
+    });
+    const sent = () => ['OUROBOROS_SUBAGENTS', ALLOW_EMPTY_REVIEW_POOL].map((key) => key in previews.at(-1));
+    try {
+        assert.equal(step.subagentsLoaded, false, 'before the first read the list is a placeholder, no zero');
+        step.mount();
+        await flush();
+        await flush();
+        assert.equal(step.subagentsLoaded, true);
+        assert.deepEqual(sent(), [false, false], 'a generated draft is not sent back');
+        editor.row(0).querySelector('[data-subagent-field="recommended_use"]').emit('input', 'Edited research.');
+        await step.refreshSubagentsPreview({ force: true });
+        assert.deepEqual(sent(), [true, false], 'unconfirmed, the roster goes alone');
+        assert.equal(previews.at(-1).OUROBOROS_SUBAGENTS.items[0].recommended_use, 'Edited research.');
+        editor.toolbar.allowEmpty.toggle(true);
+        assert.equal(step.allowEmptyReviewPool, true);
+        await step.refreshSubagentsPreview({ force: true });
+        assert.deepEqual(sent(), [true, true]);
+        assert.equal(previews.at(-1)[ALLOW_EMPTY_REVIEW_POOL], true);
+        editor.toolbar.allowEmpty.toggle(false);
+        await step.refreshSubagentsPreview({ force: true });
+        assert.deepEqual(sent(), [true, false], 'a withdrawn confirmation is not sent');
+    } finally {
+        step.detach();
+        store.dispose();
+    }
+});
+
+// Skip agent defaults after a refused preview sends the team shown and takes the list returned for it (applyOwnerPreview).
+// The owner's "Save without reviewers" stays with that same team; a different team returned asks for it again.
+test('Skip after a refused preview keeps the confirmed empty pool for the same team only', async () => {
+    const scout = { subagent_id: 'api_scout', recommended_use: 'Research.', route: { kind: 'api_model', target_id: 'openai/gpt-5.6-luna' } };
+    const planner = { subagent_id: 'api_planner', recommended_use: 'Plans.', route: { kind: 'api_model', target_id: 'openai/gpt-5.6-sol' } };
+    for (const [returned, kept] of [[[scout], true], [[scout, planner], false]]) {
+        const store = createClaudexorStatusStore({
+            fetchImpl: async () => json(200, snapshotWith([])),
+            doc: { hidden: false, addEventListener() {}, removeEventListener() {} },
+            pollMs: 5000,
+        });
+        const dom = fakeDom();
+        const editor = accessEditorDom();  // the real editor binder, so the owner's tick can be pressed
+        dom.nodes.set('onboarding-available-subagents', editor.doc.getElementById('onboarding-available-subagents'));
+        const previews = [];
+        let items = [scout];  // null: the preview is refused
+        const step = createAgentsStep({
+            doc: dom.doc,
+            store,
+            previewTransport: async (payload) => {
+                previews.push(payload);
+                if (!items) throw new Error('Automatic assignments unavailable.');
+                return { source: 'onboarding_default', diagnostics: [], available_subagents: { enabled: true, items } };
+            },
+        });
+        try {
+            step.mount();
+            await flush();
+            await flush();
+            editor.toolbar.allowEmpty.toggle(true);
+            items = null;
+            await step.refreshSubagentsPreview({ force: true });
+            assert.ok(step.previewError, 'the preview was refused');
+            assert.equal(step.allowEmptyReviewPool, true, 'a refused preview leaves the confirmation as it was');
+            items = returned;
+            assert.equal(await step.setSkipPresets(true, { replaceReviewers: true }), true);
+            assert.equal(previews.at(-1)[ALLOW_EMPTY_REVIEW_POOL], true, 'Skip sends the team shown with its confirmation');
+            assert.equal(step.availableSubagents.items.length, returned.length);
+            assert.equal(step.allowEmptyReviewPool, kept);
+            assert.equal(/data-review-pool-allow-empty checked/.test(editor.html()), kept, 'the tick shows what Start sends');
+            if (kept) assert.deepEqual(step.validateSubagents(), []);
+            else assert.match(step.validateSubagents().join(' '), /Save without reviewers/);
+            await step.refreshSubagentsPreview({ force: true });  // the next request carries it as Start would
+            assert.equal(ALLOW_EMPTY_REVIEW_POOL in previews.at(-1), kept);
+        } finally {
+            step.detach();
+            store.dispose();
+        }
+    }
+});
+
+// Reload saved agents drops the draft with its "Save without reviewers": a team saved meanwhile elsewhere is asked
+// again once its last reviewer is switched off, and the next request does not carry the old confirmation.
+test('Reload saved agents does not carry an old Save without reviewers to the team read back', async () => {
+    const scout = { subagent_id: 'api_scout', recommended_use: 'Research.', route: { kind: 'api_model', target_id: 'openai/gpt-5.6-luna' } };
+    const planner = { subagent_id: 'api_planner', recommended_use: 'Plans.', route: { kind: 'api_model', target_id: 'openai/gpt-5.6-sol' } };
+    const store = createClaudexorStatusStore({
+        fetchImpl: async () => json(200, snapshotWith([])),
+        doc: { hidden: false, addEventListener() {}, removeEventListener() {} },
+        pollMs: 5000,
+    });
+    const dom = fakeDom();
+    const editor = accessEditorDom();
+    dom.nodes.set('onboarding-available-subagents', editor.doc.getElementById('onboarding-available-subagents'));
+    const previews = [];
+    let items = [scout];
+    const step = createAgentsStep({
+        doc: dom.doc,
+        store,
+        previewTransport: async (payload) => {
+            previews.push(payload);
+            return { source: 'onboarding_default', diagnostics: [], available_subagents: { enabled: true, items } };
+        },
+    });
+    try {
+        step.mount();
+        await flush();
+        await flush();
+        editor.toolbar.allowEmpty.toggle(true);
+        assert.equal(step.allowEmptyReviewPool, true);
+        assert.equal(await step.reloadSavedAgents(), true);  // explicit Reload also drops consent for an identical list
+        assert.equal(step.allowEmptyReviewPool, false);
+        editor.toolbar.allowEmpty.toggle(true);
+        assert.equal(step.allowEmptyReviewPool, true);
+        items = [{ ...scout, review_eligible: true }, planner];  // the saved team, changed meanwhile in another window
+        assert.equal(await step.reloadSavedAgents(), true);
+        assert.equal(step.availableSubagents.items.length, 2);
+        editor.row(0).querySelector('[data-subagent-field="enabled"]').toggle(false);  // its last reviewer off
+        assert.equal(step.allowEmptyReviewPool, false);
+        assert.match(step.validateSubagents().join(' '), /Save without reviewers/);
+        await step.refreshSubagentsPreview({ force: true });
+        assert.equal(ALLOW_EMPTY_REVIEW_POOL in previews.at(-1), false);
     } finally {
         step.detach();
         store.dispose();
@@ -1617,7 +1796,7 @@ test('preview status exposes the typed cause and explicit recovery replacement l
             return response;
         },
         onPreviewStatus: () => notices.push({ pending: step.previewPending, error: step.previewError }),
-        onSetupPreview: (_, options) => calls.push(options),
+        onSetupPreview: (_, { replaceReviewers }) => calls.push(replaceReviewers),
     });
     assert.equal(await step.refreshSubagentsPreview(), false);
     assert.deepEqual(step.previewFailure, { code: 'models_unavailable', canSkip: true,
@@ -1626,7 +1805,7 @@ test('preview status exposes the typed cause and explicit recovery replacement l
     fail = false;
     assert.equal(await step.setSkipPresets(true, { replaceReviewers: true }), true);
     assert.equal(await step.refreshSubagentsPreview({ force: true }), true);
-    assert.deepEqual(calls, [{ replaceReviewers: true }, { replaceReviewers: false }]);
+    assert.deepEqual(calls, [true, false]);
     step.detach();
 });
 
@@ -1747,6 +1926,44 @@ test('a held ask gives the roster, a stale one is asked again, and an engine tha
     step.detach();
 });
 
+// The scout is asked with the proposed routes blank, so a kept old tier fills no role there; Start sends the map on the
+// routes the proposals leave, where it fills a Light proposed onto a model of its own (model_role_values.retainedTierOf).
+// A map that differs so is a held draft too: asked once more, the tiers Start will send in it.
+test('a held ask follows the tier map Start sends on the proposed routes beside a kept old tier', () => {
+    const { contract } = JSON.parse(readFileSync(new URL('./fixtures/onboarding_bootstrap.json', import.meta.url)));
+    const TIERS = MODEL_PROCESSING_PREFERENCES_KEY;
+    const retained = { tier: 'fast', launch: { main: 'standard' } };
+    const picked = { main: 'standard', vision: 'economy' };  // the roles editor's map: a Vision tier picked, nothing filled
+    const sent = (kept) => (draft) => setupTiers({ ...draft, [TIERS]: picked }, contract.modelSlots, null,
+        { token: 'tiers-read', base: tierMapKey(retained.launch), retained: kept, chosen: ['vision'] });
+    const send = sent(retained);
+    const held = { OUROBOROS_MODEL: 'claudexor::codex=main', OUROBOROS_MODEL_LIGHT: '' };
+    const mayPropose = new Set(['OUROBOROS_MODEL_LIGHT']);
+    const request = send(held);
+    assert.deepEqual(request[TIERS], picked, 'Light blank in the scout follows Main: nothing filled there');
+    const own = { model_settings: { OUROBOROS_MODEL_LIGHT: 'claudexor::codex=light' } };
+    const again = heldModelPreview(request, own, held, mayPropose, [], send);
+    assert.deepEqual(again[TIERS], { ...picked, light: 'fast' }, 'the Light proposed onto its own model keeps the old Fast');
+    assert.deepEqual([again.OUROBOROS_MODEL_LIGHT, again.role_tiers_if_unchanged], ['claudexor::codex=light', 'tiers-read']);
+    assert.equal(heldModelPreview(request, { model_settings: { OUROBOROS_MODEL_LIGHT: '' } }, held, mayPropose, [], send), null,
+        'a Light left following Main changes no tier: the answer stands');
+    assert.equal(heldModelPreview(sent(null)(held), own, held, mayPropose, [], sent(null)), null, 'no kept old tier, nothing filled');
+});
+
+// Summary says Main changed after Skip agent defaults when this binding moved since (onboarding_summary.js `recoveryMain`).
+test('Main\'s binding holds the kept old tier it runs on until a tier is picked for Main, Default too', () => {
+    const state = { mainModel: 'claudexor::codex=main', modelAccounts: {}, modelProcessingPreferences: {}, tierChoices: [],
+        retainedTier: { tier: 'fast', launch: {} } };
+    const prepared = setupMainBinding(state);
+    assert.equal(prepared, JSON.stringify(['claudexor::codex=main', '', 'fast']));
+    state.tierChoices.push('vision');
+    assert.equal(setupMainBinding(state), prepared, 'a tier picked for another role leaves Main as prepared');
+    state.tierChoices.push('main');  // Default picked for Main: the old tier no longer fills it
+    assert.equal(setupMainBinding(state), JSON.stringify(['claudexor::codex=main', '', '']));
+    assert.equal(setupMainBinding({ ...state, tierChoices: [], modelProcessingPreferences: { main: 'standard' } }),
+        JSON.stringify(['claudexor::codex=main', '', 'standard']), 'the launch map first');
+});
+
 test('the wizard roster offers the providers whose keys the owner has typed so far', async () => {
     // docs/DESIGN.md §7: a source is CHOSEN. The wizard's keys are typed on the
     // Accounts step, so the provider list is derived from the CURRENT draft on
@@ -1762,7 +1979,7 @@ test('the wizard roster offers the providers whose keys the owner has typed so f
     const step = createAgentsStep({
         doc: dom.doc,
         store,
-        providerProfiles: { openai: { label: 'OpenAI' } },
+        setupContract: { providerProfiles: { openai: { label: 'OpenAI' } } },
         previewPayload: () => ({ ...draft }),
         previewTransport: async () => ({
             source: 'onboarding_default',

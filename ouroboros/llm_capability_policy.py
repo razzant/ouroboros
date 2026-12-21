@@ -19,7 +19,7 @@ import time
 from typing import Any, Dict, Optional
 
 from ouroboros.claudexor_daemon import read_owned_gateway
-from ouroboros.gateways.claudexor import operation_query_supported
+from ouroboros.gateways.claudexor import ClaudexorUnavailable, operation_query_supported
 
 
 # The moved warnings keep the logger identity they were emitted under.
@@ -52,6 +52,16 @@ def _records_prices() -> bool:
         return False
 
 
+def _records_media() -> bool:
+    """Whether a live read of this version left the public catalog's fresh video, audio and file input statements."""
+    from ouroboros.vision_routing import catalog_states_media
+
+    try:
+        return catalog_states_media("openrouter", "https://openrouter.ai/api/v1")
+    except Exception:
+        return False
+
+
 def recorded_openrouter_catalog() -> tuple[dict, str]:
     """Read the host's dated catalogue without fetching or asserting freshness.
 
@@ -71,11 +81,24 @@ def recorded_openrouter_catalog() -> tuple[dict, str]:
     return {}, ""
 
 
+def read_optional_operations(read) -> list:
+    """An unreadable successful catalog supplies no optional flags. Propagate HTTP and transport failures."""
+    try:
+        return read()
+    except ClaudexorUnavailable as exc:
+        if exc.code != "malformed_response" or not 200 <= exc.status_code < 300:
+            raise
+        return []
+
+
 def model_catalog(source: str, credential_profile_id: str | None = None, *,
-                  requested_model: str | None = None, timeout_sec: float | None = None, engine: str = "") -> dict:
+                  requested_model: str | None = None, timeout_sec: float | None = None, engine: str = "",
+                  for_dispatch: bool = False) -> dict:
     """Metadata-only transport under one connect, negotiation and read budget; the capability
     evidence owner interprets the envelope. An elapsed budget reads nothing more. ``engine`` names
-    the remote engine whose catalog answers (``remote_engines``), "" the owned one."""
+    the remote engine whose catalog answers (``remote_engines``), "" the owned one. An operation catalog
+    the engine answered unreadably (``malformed_response``) declares no ``includeAdmission``: the exact
+    model is read by membership as from an engine without it; every other negotiation failure propagates."""
     started = time.monotonic()
     if engine:
         from ouroboros import remote_engines
@@ -94,10 +117,18 @@ def model_catalog(source: str, credential_profile_id: str | None = None, *,
 
     try:
         hint = {"requested_model": requested_model} if requested_model is not None else {}
-        if requested_model is not None and operation_query_supported(
-                gateway.operations(**budget()),
-                method="GET", path="/v2/model-sources/:id/models", name="includeAdmission", value="true"):
-            hint["include_admission"] = True
+        if requested_model is not None:
+            operations = read_optional_operations(lambda: gateway.operations(**budget()))
+            if operation_query_supported(operations, method="GET", path="/v2/model-sources/:id/models",
+                                         name="includeAdmission", value="true"):
+                hint["include_admission"] = True
+                if for_dispatch and not engine:
+                    from ouroboros.claudexor_credit_dispatch import approval_for_send
+
+                    approval = approval_for_send(gateway, source, requested_model, credential_profile_id or "",
+                        operations=operations, require_eligible=True, timeout_sec=budget().get("timeout_sec", 3.0))
+                    if approval is not None:
+                        hint["credit_client"] = approval["client"]
         return gateway.list_source_models(source, credential_profile_id, **hint, **budget())
     finally:
         gateway.close()
@@ -266,10 +297,11 @@ class _CapabilityPolicyMixin:
 
     @classmethod
     def prefetch_openrouter_catalog(cls) -> None:
-        """At boot, off every turn: observe the catalogue unless a process recorded a current one with its prices (a
-        record from before prices were kept is observed once more, so Costs can split a period from the first look)."""
+        """At boot, off every turn: observe the catalogue unless a process recorded a current one with its prices and
+        this version's input-modality statements (a record from before prices were kept, or one whose read predates
+        the video, audio and file input evidence, is observed once more)."""
         adopted = cls._adopt_recorded_catalog()
-        if not adopted or not _records_prices():
+        if not adopted or not _records_prices() or not _records_media():
             cls._fetch_openrouter_capabilities()
             if adopted and not cls._CAPABILITIES_FETCH_OK:
                 cls._adopt_recorded_catalog()  # a failed extra read keeps the record it had adopted

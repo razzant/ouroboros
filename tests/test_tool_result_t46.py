@@ -46,21 +46,26 @@ def test_no_review_verdict_publishes_a_refusal_and_an_owner_stop_publishes_its_o
     Tip adaptation of the reference pin: this tree's stage cycle reads its
     collaborators through the call-time facade handle _git() and gates with
     _free_cycle_gate/_preflight_and_tests_gate, so the facade is the patch point,
-    the aggregate verdict is stubbed per scenario and the handback is captured."""
+    the aggregate verdict is stubbed per scenario and the handback is captured. The checkout is real Git staging
+    ``x.py`` as its working file holds it: the cycle's read-only check that the selected working files still match
+    the index (#5180) reads Git and fails closed where it cannot."""
     from types import SimpleNamespace
 
     import ouroboros.review_custody as review_custody
     from ouroboros.tools import git as git_facade
     from ouroboros.tools import git_review_cycle as git_tools
+    from tests._workspace_git import git as run_git, git_repository
 
+    repo = git_repository(tmp_path / "repo")
+    (repo / "x.py").write_text("x = 1\n", encoding="utf-8")
+    run_git(repo, "add", "x.py")
     sentinel = object()
     ctx = SimpleNamespace(
-        repo_dir=tmp_path,
+        repo_dir=repo,
         _active_builtin_tool_result=sentinel,
         _review_advisory=[],
         emit_progress_fn=lambda *_a, **_k: None,
     )
-    fingerprint = {"ok": True, "fingerprint": "f", "binding": {}}
     monkeypatch.setattr(
         git_facade,
         "_stage_candidate_for_review",
@@ -68,15 +73,12 @@ def test_no_review_verdict_publishes_a_refusal_and_an_owner_stop_publishes_its_o
     )
     monkeypatch.setattr(git_facade, "protected_paths_in", lambda _paths: [])
     monkeypatch.setattr(git_facade, "_current_runtime_mode", lambda: "advanced")
-    monkeypatch.setattr(git_facade, "_fingerprint_staged_diff", lambda *_a: fingerprint)
     monkeypatch.setattr(git_facade, "_free_cycle_gate", lambda *_a, **_k: None)
     monkeypatch.setattr(git_facade, "_preflight_and_tests_gate", lambda *_a, **_k: None)
-    monkeypatch.setattr(git_facade, "_review_binding_precondition_error", lambda *_a, **_k: "")
     monkeypatch.setattr(git_facade, "_record_commit_attempt", lambda *_a, **_k: None)
     monkeypatch.setattr(git_facade, "_install_paid_dispatch_stamp", lambda *_a, **_k: None)
     monkeypatch.setattr(git_facade, "_reconcile_and_clear_review_roster", lambda *_a, **_k: None)
     monkeypatch.setattr(git_facade, "_review_custody_pending", lambda *_a, **_k: False)
-    monkeypatch.setattr(git_facade, "_subject_binding_mismatch_outcome", lambda *_a, **_k: None)
     monkeypatch.setattr(git_facade, "classify_review_block", lambda *_a, **_k: "verdict")
     monkeypatch.setattr(
         git_facade,

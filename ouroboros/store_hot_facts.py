@@ -38,6 +38,9 @@ ORIGIN_VERSION = 10
 CHAT_VERSION = 11
 WORKSPACE_VERSION = 13
 CUSTODY_START_VERSION = 14
+LEGACY_PLAN_READER_VERSION = 16
+PRODUCER_TASK_VERSION = 17
+CLAIM_COST_VERSION = 18
 VERSIONS = (VERSION, LIST_VERSION, ORIGIN_VERSION, CHAT_VERSION, WORKSPACE_VERSION)
 JOB = "hot_facts"
 TASK_COLUMNS = {
@@ -50,15 +53,19 @@ TASK_COLUMNS = {
     "origin": "TEXT",
     # The chat the task was admitted in, as the room rule reads it (``admitted_chat``), "" for none.
     "chat_id": "TEXT",
+    "legacy_plan_reader": "INTEGER",
 }
-SELECTION_COLUMNS = ("list_stable", "origin", "chat_id")  # selection, discovery and room facts no control reader needs
+SELECTION_COLUMNS = ("list_stable", "origin", "chat_id", "legacy_plan_reader")  # no control reader needs these facts
 CUSTODY_COLUMNS = {
     "root_task_id": "TEXT", "billing_group_id": "TEXT", "output_unread": "INTEGER",
     "payload_held": "INTEGER", "facts_derived": "INTEGER", "write_seq": "INTEGER NOT NULL DEFAULT 0",
     "registration_workspace": "TEXT",
 }
 # An older body's INDEXED BY probes name this predicate on a shared store: a later column keeps its own index.
-OWN_UNDERIVED = {"origin": "tasks_underived_origin", "chat_id": "tasks_underived_chat"}
+OWN_UNDERIVED = {"origin": "tasks_underived_origin", "chat_id": "tasks_underived_chat",
+                "legacy_plan_reader": "tasks_underived_legacy_plan_reader"}
+LEGACY_PLAN_READERS_INDEX = ("CREATE INDEX IF NOT EXISTS tasks_legacy_plan_readers ON tasks(task_id) "
+                             "WHERE legacy_plan_reader=1")
 TASK_UNDERIVED = " OR ".join(f"{name} IS NULL" for name in (*TASK_COLUMNS, "root_task_id") if name not in OWN_UNDERIVED)
 CUSTODY_UNDERIVED = "facts_derived IS NULL"
 CUSTODY_WORKSPACE_UNDERIVED = "registration_workspace IS NULL"
@@ -70,6 +77,23 @@ _WORKSPACE_SQL = ("CASE WHEN json_valid({body}) THEN COALESCE(json_extract({body
                   "NULLIF(json_extract({body}, '$.execution_root'), ''), NULLIF(json_extract({body}, '$.request_event.execution_root'), ''), "
                   "json_extract({body}, '$.request_event.request.execution.workspaceRoot')) END")
 CUSTODY_WORKSPACE = _WORKSPACE_SQL.format(body="facts")
+# The task of a measurement producer (``subagent_metrics.PRODUCERS``), the tree receipt's read of it. Any writer's row is
+# indexed, an older body's included; '' without a task; NULL for a body SQLite cannot read as JSON (NaN, Infinity),
+# which the receipt passes to Python (``swarm_receipt_sources._measurements``).
+PRODUCER_TASK = "(CASE WHEN json_valid(facts) THEN COALESCE(json_extract(facts,'$.task_id'),'') END)"
+PRODUCERS_BY_TASK_INDEX = (f"CREATE INDEX IF NOT EXISTS subagent_producers_by_task ON obligations({PRODUCER_TASK})"
+                           " WHERE set_name='subagent_metric_producers'")
+# Closed claim diagnostics are evidence, not another monetary ledger or pending obligation. Index only
+# the exact negative settlements in the current refused-start store; old writers need no new columns.
+_CLAIM_TASK = "json_extract(facts,'$.request.task_id')"
+_CLAIM_TREE = f"COALESCE(NULLIF(json_extract(facts,'$.request.root_task_id'),''),{_CLAIM_TASK})"
+_CLAIM_WAVE = "json_extract(facts,'$.request.review_wave_id')"
+_CLAIM_UNPRICED = ("set_name='custody_refused' AND CASE WHEN json_valid(facts) THEN "
+                   "json_type(facts,'$.failure.definite')='true' AND "
+                   "json_extract(facts,'$.failure.engine_claim_receipt.status') IN ('refused','turn_sealed') ELSE 0 END")
+_CLAIM_COST_INDEXES = tuple(
+    f"CREATE INDEX IF NOT EXISTS claim_cost_by_{axis} ON obligations({expression},{_CLAIM_WAVE},id) WHERE {_CLAIM_UNPRICED}"
+    for axis, expression in (("task", _CLAIM_TASK), ("tree", _CLAIM_TREE)))
 # A rollback's old writer still updates the index: derive from the enduring STARTED fact, not a new
 # writer column. Zero orders missing/corrupt observations separately; only explicit non-use is NULL.
 CUSTODY_START_ORDER = (
@@ -131,6 +155,7 @@ INDEXES = (
     "CREATE INDEX IF NOT EXISTS tasks_underived_root ON tasks(task_id) WHERE root_task_id IS NULL",
     "CREATE INDEX IF NOT EXISTS tasks_origin ON tasks(origin) WHERE origin<>''",
     *(f"CREATE INDEX IF NOT EXISTS {index} ON tasks(task_id) WHERE {name} IS NULL" for name, index in OWN_UNDERIVED.items()),
+    LEGACY_PLAN_READERS_INDEX,
     "CREATE INDEX IF NOT EXISTS tasks_owner_pause ON tasks(owner_pause_state, task_id) WHERE owner_pause_state<>''",
     "CREATE INDEX IF NOT EXISTS tasks_budget_pause ON tasks(budget_pause_state, task_id) WHERE budget_pause_state<>''",
     "CREATE INDEX IF NOT EXISTS tasks_phase ON tasks(post_task_synthesis, task_id) WHERE post_task_synthesis<>''",
@@ -144,6 +169,7 @@ INDEXES = (
     "CREATE INDEX IF NOT EXISTS custody_request_root ON obligations(set_name,request_root_task_id,id) "
     "WHERE set_name IN ('custody_open','custody_refused')",
     f"CREATE INDEX IF NOT EXISTS custody_request_underived ON obligations(set_name,id) WHERE {REQUEST_UNDERIVED}",
+    PRODUCERS_BY_TASK_INDEX,
 )
 # Old custody writers UPSERT facts without advancing the new sequence. Invalidate
 # their projections in that SAME transaction; task REPLACE writers already do so.
@@ -164,7 +190,7 @@ SCHEMA = ";\n".join([
       (("tasks", TASK_COLUMNS), ("custody_runs", CUSTODY_COLUMNS)) for name, kind in columns.items()),
     "ALTER TABLE obligations ADD COLUMN request_root_task_id TEXT",
     *INDEXES, INVALIDATE_CUSTODY, INVALIDATE_REQUEST, INVALIDATE_WORKSPACE, CUSTODY_START_INDEX,
-    CUSTODY_UNORDERED_INDEX, *CUSTODY_UNORDERED_TRIGGERS,
+    CUSTODY_UNORDERED_INDEX, *CUSTODY_UNORDERED_TRIGGERS, *_CLAIM_COST_INDEXES,
 ]) + ";\n"
 
 
@@ -175,6 +201,17 @@ def upgrade(txn, held: int, target: int) -> None:
     if held < CUSTODY_START_VERSION <= target:
         txn.conn.execute(CUSTODY_START_INDEX)  # the existing STARTED fact needs no backfill
         for sql in (CUSTODY_UNORDERED_INDEX, *CUSTODY_UNORDERED_TRIGGERS):
+            txn.conn.execute(sql)
+    if held < LEGACY_PLAN_READER_VERSION <= target and not any(held < version <= target for version in VERSIONS):
+        if not any(row["name"] == "legacy_plan_reader" for row in txn.conn.execute("PRAGMA table_info(tasks)")):
+            txn.conn.execute("ALTER TABLE tasks ADD COLUMN legacy_plan_reader INTEGER")
+        txn.conn.execute("CREATE INDEX IF NOT EXISTS tasks_underived_legacy_plan_reader ON tasks(task_id) "
+                         "WHERE legacy_plan_reader IS NULL")
+        txn.conn.execute(LEGACY_PLAN_READERS_INDEX)
+    if held < PRODUCER_TASK_VERSION <= target:
+        txn.conn.execute(PRODUCERS_BY_TASK_INDEX)  # an expression over the stored facts: no backfill, no writer column
+    if held < CLAIM_COST_VERSION <= target:
+        for sql in _CLAIM_COST_INDEXES:
             txn.conn.execute(sql)
 
 
@@ -299,7 +336,7 @@ def admitted_chat(value: Any) -> str:
 
 def task_columns(document: dict) -> dict:
     from ouroboros.dialogue_store import origin_key
-    from ouroboros.task_results import _TRULY_TERMINAL_STATUSES
+    from ouroboros.task_results import PLAN_REVIEW_STATE_KEY, _TRULY_TERMINAL_STATUSES
     from ouroboros.task_status import stored_list_order_is_final
 
     fence = document.get("owner_pause") or {}
@@ -315,6 +352,11 @@ def task_columns(document: dict) -> dict:
         attempt = int(pause.get("task_attempt") or 0)
     except (TypeError, ValueError, OverflowError):
         attempt = 0  # the exact malformed value remains in budget_pause_facts
+    # A discovery superset: only the packer's exact wave/receipt reader decides settlement.
+    state = document.get(PLAN_REVIEW_STATE_KEY)
+    waves = state.get("waves") if isinstance(state, dict) else None
+    legacy_reader = int(terminal and bool(waves) and (not isinstance(waves, list) or
+                        any(isinstance(wave, dict) and not wave.get("closed") for wave in waves)))
     return {
         "root_task_id": lineage_root(document),
         "owner_pause_state": str(fence.get("state") or "") if isinstance(fence, dict) else "",
@@ -329,7 +371,25 @@ def task_columns(document: dict) -> dict:
         "list_stable": int(stored_list_order_is_final(document)),
         "origin": origin_key(document.get("origin_message_ref")),
         "chat_id": admitted_chat(document.get("chat_id")),
+        "legacy_plan_reader": legacy_reader,
     }
+
+
+def legacy_plan_reader_backfill(txn) -> tuple[bool, set[str]]:
+    """Whether bounded derivation still owes a row; exact named damage needs only its manifests kept."""
+    if int(txn.meta("schema_version") or 1) < LEGACY_PLAN_READER_VERSION:
+        return True, set()
+    job = txn.meta("job:" + JOB)
+    known = {key: row["stamp"] for (scope, key), row in _named_damage(job if isinstance(job, dict) else {}).items()
+             if scope == "tasks"}
+    rows = txn.conn.execute("SELECT task_id,write_seq FROM tasks INDEXED BY tasks_underived_legacy_plan_reader "
+                            "WHERE legacy_plan_reader IS NULL LIMIT ?", (len(known) + 1,))
+    damaged = set()
+    for task, stamp in rows:
+        if known.get(task) != stamp:
+            return True, damaged
+        damaged.add(task)
+    return False, damaged
 
 
 def custody_columns(facts: dict) -> dict:
@@ -378,7 +438,7 @@ def tree_requests(txn, tree: str, *also: str, refused: bool = False) -> list:
     """The named trees' pending/refused requests, preserving each set's insertion order."""
     names = REQUEST_SETS if refused else REQUEST_SETS[:1]
     trees = dict.fromkeys((tree, *also))
-    # A cascade can name a whole branch of starters whose legacy requests omitted their root.
+    # One read can name several trees (``also``); a legacy request that omitted its root is indexed by its owner.
     keys = json.dumps(list(trees))
     rows = []
     for name in names:
@@ -397,11 +457,53 @@ def tree_requests(txn, tree: str, *also: str, refused: bool = False) -> list:
     return rows
 
 
+def tree_has_pending_request(txn, addresses) -> bool:
+    """A lock-bound existence check, using the same root-or-task projection as ``tree_requests``."""
+    keys = json.dumps(sorted(addresses))
+    current = int(txn.meta("schema_version") or VERSION) >= VERSION
+    if current and txn.conn.execute(
+            "SELECT 1 FROM obligations INDEXED BY custody_request_root "
+            "WHERE set_name IN ('custody_open','custody_refused') AND set_name='custody_open' "
+            "AND request_root_task_id IN (SELECT value FROM json_each(?)) LIMIT 1", (keys,)).fetchone():
+        return True
+    # Old writers leave the index key NULL. Project the two address fields in
+    # SQLite; never decode a request body just to check the last move gate.
+    source = (f"obligations INDEXED BY custody_request_underived WHERE {REQUEST_UNDERIVED} AND "
+              if current else "obligations WHERE ")
+    return txn.conn.execute(
+        f"SELECT 1 FROM {source}set_name='custody_open' AND "
+        "COALESCE(NULLIF(json_extract(facts, '$.request.root_task_id'), ''), "
+        "json_extract(facts, '$.request.task_id')) IN (SELECT value FROM json_each(?)) LIMIT 1", (keys,)
+    ).fetchone() is not None
+
+
+def closed_claim_cost_rows(txn, task_id: str, root_task_id: str, wave: str) -> list:
+    """Only addressed closures; the in-memory empty store has the full schema but no version row."""
+    if (version := txn.meta("schema_version")) is not None and int(version) < CLAIM_COST_VERSION:
+        # A failed update or a rollback can have claim receipts on an older schema. No scan on display:
+        # older active stores must upgrade before they can prove this coverage, including its absence.
+        from ouroboros.obligations import ObligationsUnavailable
+
+        raise ObligationsUnavailable("closed start cost coverage requires the current index")
+    axis, expression, owner = (("tree", _CLAIM_TREE, root_task_id) if root_task_id else ("task", _CLAIM_TASK, task_id))
+    scope = f"{expression}=?"
+    args = [owner]
+    for value, extra in ((wave, _CLAIM_WAVE), (task_id if root_task_id else "", _CLAIM_TASK)):
+        if value:
+            scope += f" AND {extra}=?"
+            args.append(value)
+    return txn.conn.execute(
+        f"SELECT id,{_CLAIM_TASK},{_CLAIM_TREE},json_extract(facts,'$.request.engine_ref.kind') "
+        f"FROM obligations INDEXED BY claim_cost_by_{axis} WHERE {_CLAIM_UNPRICED} AND {scope}", args).fetchall()
+
+
 def _recovered_start_root(row) -> str:
     """The tree an underived row's body-kept fence addresses, or "" when the row holds none.
-    Mirrors the derived-column predicate: the fence must be closed and its active
-    delegated start must name this task as its own tree or as the saved successor
-    holding it (``holder_task_id``)."""
+    Mirrors the derived-column predicate: the fence must be closed and either its active
+    delegated start names this task as its own tree or as the saved successor holding it
+    (``holder_task_id``), or it is this answered root's own Pause."""
+    from ouroboros.task_results import _TRULY_TERMINAL_STATUSES
+
     if not (row and row.get("control_valid") and str(row.get("owner_pause_state") or "")
             in ("requested", "paused")):
         return ""
@@ -410,13 +512,18 @@ def _recovered_start_root(row) -> str:
     except (KeyError, TypeError, ValueError):
         return ""  # the body was read; a fact row that does not parse names no root
     start = fence.get("active_delegated_start") if isinstance(fence, dict) else None
-    return row["task_id"] if isinstance(start, dict) and row["task_id"] in (
-        str(start.get("root_task_id") or ""), str(start.get("holder_task_id") or "")) else ""
+    if isinstance(start, dict) and row["task_id"] in (
+            str(start.get("root_task_id") or ""), str(start.get("holder_task_id") or "")):
+        return row["task_id"]
+    own = isinstance(fence, dict) and fence.get("root_task_id") == row["task_id"]
+    return row["task_id"] if own and row.get("status") in _TRULY_TERMINAL_STATUSES else ""
 
 
 def recovered_owner_pause_roots(root) -> list[str]:
-    """Boot's addresses for closed recovered-writer fences, from the existing active state index."""
+    """Boot's addresses for closed fences no queue row carries, from the existing active state index: a recovered
+    writer's, and an answered root's own Pause, whose latch a crash before any publication lost (#5136)."""
     from ouroboros import store
+    from ouroboros.task_results import _TRULY_TERMINAL_STATUSES
 
     with store.open_store(root, write=False) as txn:
         if int(txn.meta("schema_version") or VERSION) < VERSION:
@@ -425,7 +532,10 @@ def recovered_owner_pause_roots(root) -> list[str]:
             "SELECT task_id FROM tasks INDEXED BY tasks_owner_pause WHERE owner_pause_state<>'' "
             "AND owner_pause_state IN ('requested','paused') AND CASE WHEN json_valid(owner_pause_facts) THEN "
             "task_id IN (json_extract(owner_pause_facts, '$.active_delegated_start.root_task_id'), "
-            "json_extract(owner_pause_facts, '$.active_delegated_start.holder_task_id')) ELSE 0 END")}
+            "json_extract(owner_pause_facts, '$.active_delegated_start.holder_task_id')) "
+            "OR (task_id = json_extract(owner_pause_facts, '$.root_task_id') "
+            "AND status IN (SELECT value FROM json_each(?))) ELSE 0 END",
+            (json.dumps(sorted(_TRULY_TERMINAL_STATUSES)),))}
         # A supported older writer keeps a closed fence in the task body while its derived columns stay
         # NULL: the indexed underived rows alone pay their body read (the cold_custody_rows pattern).
         underived = [row[0] for row in txn.conn.execute(
@@ -560,6 +670,16 @@ def read(root, task_id: str) -> dict | None:
     return copy.deepcopy(row)
 
 
+def read_invalid(root, task_id: str, row: dict) -> bool:
+    """Whether this request's read-ahead read the authority of ``task_id`` or of ``row``'s root, in the store ``row``
+    names, as ``control_valid`` 0, which ``read`` and so every control reader of the row refuse: a stored fact that
+    stands until a write moves its store, unlike a store that could not answer, a row it did not read or one that
+    does not say."""
+    held, store = _SNAPSHOT.get() or {}, _root_key(row.get("budget_drive_root") or root)
+    return any(isinstance(fact := held.get((store, str(tid))), dict) and fact.get("control_valid") == 0
+               for tid in (task_id, row.get("root_task_id") or task_id))
+
+
 def controls(root, task_id: str) -> dict:
     row = read(root, task_id)
     if row is None:
@@ -659,6 +779,19 @@ def pausing_envelopes(root):
     return saved
 
 
+def stopped_warm_wait_candidates(root):
+    """The boot's result-only handover: read bodies only for scheduled warm waits, never history."""
+    from ouroboros import store
+
+    with store.open_store(root, write=False) as txn:
+        if int(txn.meta("schema_version") or VERSION) < VERSION:
+            return []
+        ids = txn.conn.execute("SELECT task_id FROM tasks WHERE status='scheduled' AND control_valid=1 "
+                               "AND owner_wait_reason IN ('sleep','owner_pause') "
+                               "AND owner_wait_state IN ('waiting','retained') ORDER BY task_id")
+        return [body for tid, in ids if (body := own_document(tid, txn.body_text(tid))[0])]
+
+
 def cold_custody_rows(root, task_ids) -> dict:
     """Among ``task_ids``, each pause row carrying a saved cold request or receipt, in ONE indexed read:
     the cost follows the rows that carry one, never how many ids the caller holds. A row an older writer has not
@@ -697,7 +830,7 @@ def hot_facts_due(root: Any, row: dict, child: bool) -> bool:
 
     with store.open_store(root, write=False) as txn:
         schema = txn.meta("schema_version")
-        if schema is not None and int(schema) < VERSIONS[-1]:
+        if schema is not None and int(schema) < LEGACY_PLAN_READER_VERSION:
             return True
         if row.get("state") != "failed":
             return not _settled(txn, {})

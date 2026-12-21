@@ -1,22 +1,94 @@
-"""Route-neutral execution evidence for ``run_external_review --contributor``."""
+"""Route-neutral review evidence and contributor packets for ``run_external_review``."""
 
 from __future__ import annotations
 
+import contextlib
+import functools
 import hashlib
 import json
 import os
 import pathlib
 import re
+import shutil
 import subprocess
+import sys
+import tempfile
 import time
 import zipfile
 
-# Capability deltas are disclosures, not a second verdict vocabulary. Most
-# describe a supported fallback (strict parsing, transcript extraction, or a
-# route-resolved model). Only this delta carries an otherwise-unprojected fact
-# that contradicts the configured execution route; model identity, access,
-# profile, custody, and settlement are checked from their typed receipt fields.
-_EXECUTION_CONTRADICTION_DELTAS = frozenset({"session_ran_off_pinned_route"})
+from scripts.contributor_session_evidence import bind_session_execution, read_session_runs
+
+
+def _record_actors(record: dict | None) -> list[tuple[str, dict]]:
+    """``(surface, actor)`` per dispatched seat, in the shape receipt binding reads."""
+    actors = []
+    for row in (record or {}).get("rows") or []:
+        if not isinstance(row, dict) or row.get("status") == "not_dispatched":
+            continue
+        refs = {ref.get("role"): ref.get("ref") for ref in row.get("source_refs") or []
+                if isinstance(ref, dict)}
+        # One wave, one pool: every seat is a pool seat whatever parts it was asked.
+        actors.append(("pool", {
+            "slot_id": str(row.get("seat_id") or ""), "status": str(row.get("status") or ""),
+            "operation_id": str(row.get("operation_id") or ""),  # whose durable start proves the seat's access
+            "model_id": str((row.get("requested") or {}).get("model") or ""), "usd": row.get("usd"),
+            "prompt_ref": refs.get("observability_prompt") or {},
+            "response_ref": refs.get("observability_response") or {},
+        }))
+    return actors
+
+
+def _review_evidence_and_cost(actors: list[tuple[str, dict]]) -> tuple[list[dict], dict]:
+    """A neutral seat-level evidence/cost report.
+
+    Reported zero and positive amounts stay known independently of lifecycle;
+    missing amounts stay unknown. The report does not establish billing finality.
+    """
+    evidence: list[dict] = []
+    reported_cost = 0.0
+    reported_slots: list[str] = []
+    unreported_slots: list[str] = []
+    for idx, (_surface, actor) in enumerate(actors, start=1):
+        slot = actor["slot_id"] or f"actor_{idx}"
+        evidence.append({
+            "slot": slot,
+            "model_id": actor["model_id"],
+            "status": actor["status"],
+            "prompt_ref": actor["prompt_ref"],
+            "response_ref": actor["response_ref"],
+        })
+        cost = actor.get("usd")
+        if isinstance(cost, (int, float)) and not isinstance(cost, bool) and cost >= 0:
+            reported_cost += float(cost)
+            reported_slots.append(slot)
+        else:
+            unreported_slots.append(slot)
+    return evidence, {
+        "reported_actor_cost_usd": round(reported_cost, 8),
+        "reported_cost_slots": reported_slots,
+        "unreported_or_unknown_cost_slots": unreported_slots,
+        "note": (
+            "Actor-reported cost only; unreported/unknown slots are not treated as $0. "
+            "The core usage ledger remains the monetary authority."
+        ),
+    }
+
+
+def _seat_records(record: dict | None, drive_root: pathlib.Path) -> list[dict]:
+    """Every seat row of the record with its retained answer (else failure or pending note), in full."""
+    from ouroboros.review_ledger import read_source, seat_text_source
+
+    seats = []
+    for row in (record or {}).get("rows") or []:
+        answer, ref = "", seat_text_source(row)
+        if ref is not None and ref.get("status") == "retained":
+            try:
+                answer = read_source(drive_root, str(record.get("task_id") or ""), ref).decode(
+                    "utf-8", errors="replace")
+            except Exception as exc:
+                answer = f"<retained answer unreadable: {type(exc).__name__}: {exc}>"
+        seats.append({**row, "answer": answer})
+    return seats
 
 
 def _git_file_at_ref(repo: pathlib.Path, ref: str, path: str) -> str | None:
@@ -170,6 +242,72 @@ def _api_model_identity(model: str) -> str:
     return normalize_model_identity(str(model or ""))  # one identity across route spellings
 
 
+def _object(value) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def read_review_record(ctx, result: dict) -> tuple[dict | None, str]:
+    """Read the operation's own addressed record; an unreadable record is not a verdict."""
+    from ouroboros.review_ledger import ledger_root, load_record
+
+    record_id = str(result.get("record_id") or "")
+    if not record_id:
+        detail = f" ({result['error']})" if result.get("error") else ""
+        return None, f"the review operation returned no record_id{detail}"
+    try:
+        record = load_record(ledger_root(ctx), record_id)
+    except (OSError, ValueError) as exc:
+        return None, str(exc)
+    return (record, "") if record else (None, f"review ledger record {record_id} is absent")
+
+
+def returned_judgment(result: dict, expected_subject: dict, *, task_id: str) -> dict | None:
+    """Render the change operation's own judgment when its exact record cannot supply it.
+
+    The record-shaped view is used to render the returned judgment and its evidence, never written to the
+    review ledger or accepted as proof that its final settlement (or even its reservation) was saved.
+    """
+    from ouroboros.review_ledger import HEAVY_VERDICT_FIELDS
+
+    reference = _object(result.get("review_reference"))
+    record_id = result.get("record_id")
+    subject = _object(result.get("subject"))
+    if (not record_id or result.get("state") != "settled"
+            or not result.get("aggregate") or reference.get("record_id") != record_id
+            or reference.get("surface") != "change" or reference.get("task_id") != task_id
+            or any(subject.get(key) != value for key, value in expected_subject.items())):
+        return None
+    findings = _object(result.get("findings"))
+    verdict = {key: result[key] for key in ("aggregate", "per_question", "degraded_reasons", "wave_failures") if key in result}
+    verdict.update({key: list(findings.get(key) or []) for key in HEAVY_VERDICT_FIELDS})
+    return {
+        "record_id": record_id, "task_id": task_id, "surface": "change", "state": result["state"],
+        "subject": subject, "verdict": verdict, "rows": result.get("rows") or [],
+        "brief": {"checklist": _object(result.get("checklist"))}, "tests": result.get("tests"),
+        "cost": result.get("wave_cost"),
+    }
+
+
+def record_link(record: dict | None, result: dict, drive_root: pathlib.Path, *, returned_only: bool = False) -> dict:
+    """The packet's judgment source, with a path only when the saved record itself supplied it."""
+    if record is None:
+        return {"record_id": str(result.get("record_id") or "") or None, "available": False}
+    from ouroboros.review_ledger import HEAVY_VERDICT_FIELDS, record_path
+
+    verdict = record.get("verdict") or {}
+    return {
+        "record_id": record.get("record_id"), "available": not returned_only, "reused": bool(result.get("reused")),
+        "surface": record.get("surface"), "state": record.get("state"),
+        "aggregate": verdict.get("aggregate"), "per_question": verdict.get("per_question"),
+        **{key: list(verdict.get(key) or []) for key in HEAVY_VERDICT_FIELDS},
+        "subject": record.get("subject"),
+        "checklist": (record.get("brief") or {}).get("checklist") or result.get("checklist") or {},
+        "tests": record.get("tests"), "cost": record.get("cost"),
+        **({"source": "operation_result", "durable": result.get("durable")} if returned_only
+           else {"path": str(record_path(drive_root, str(record.get("record_id"))))}),
+    }
+
+
 def _receipt_payloads(
     actor: dict,
     *,
@@ -214,6 +352,7 @@ def _compare_dispatch(
         mismatches.append(f"prompt_receipt_absent:{surface}:{slot_id}")
         return dispatched
     expected = {
+        "slot_id": slot_id,
         "route": kind,
         "subagent_id": str(row.get("subagent_id") or ""),
         "model": target,
@@ -221,6 +360,12 @@ def _compare_dispatch(
         "session_target": target if kind == "agent_session" else "",
         "session_profile": str(route.get("profile_id") or ""),
     }
+    if kind == "agent_session":
+        expected["engine"] = str(route.get("engine") or "")
+        if "access" in row:
+            expected["session_access"] = row["access"]
+    if row.get("subagent_id"):
+        expected["processing_preference"] = row.get("processing_preference", "")
     for key, value in expected.items():
         actual = str(dispatched_slot.get(key) or "")
         if actual != value:
@@ -228,119 +373,12 @@ def _compare_dispatch(
                 f"dispatch_{key}_mismatch:{surface}:{slot_id}:"
                 f"{value or 'absent'}->{actual or 'absent'}"
             )
+    if kind == "api_chat" and row.get("subagent_id") and row.get("delivery"):
+        if dispatched_slot.get("native_retrieval_override") is not (row["delivery"] == "native"):
+            mismatches.append(f"dispatch_delivery_mismatch:{surface}:{slot_id}")
+    dispatched.update({key: dispatched_slot[key] for key in ("engine", "session_access", "processing_preference")
+                       if dispatched_slot.get(key)})
     return dispatched
-
-
-def _session_evidence(
-    *,
-    surface: str,
-    slot_id: str,
-    route: dict,
-    status: str,
-    observed_model: str,
-    usage: dict,
-    transcript: str,
-    deltas: list[dict],
-    receipt: dict,
-    mismatches: list[str],
-) -> None:
-    from ouroboros.gateways.claudexor_identity import validated_catalog_match
-    from ouroboros.subagents import parse_subagent_harness
-
-    expected = parse_subagent_harness(str(route.get("target_id") or ""))
-    expected_harness = str(getattr(expected, "route_id", "") or "")
-    delegated_route = str(usage.get("delegated_route") or "")
-    if not expected_harness or delegated_route != expected_harness:
-        mismatches.append(
-            f"harness_mismatch:{surface}:{slot_id}:"
-            f"{expected_harness or 'invalid'}->{delegated_route or 'absent'}"
-        )
-    expected_model = str(getattr(expected, "model", "") or "")
-    attempt = usage.get("observed_attempt")
-    attempt = attempt if isinstance(attempt, dict) else {}
-    match = validated_catalog_match(attempt.get("observed_model_catalog_match"), attempt)
-    if any(attempt.get(key) != actual for key, actual in (
-        ("model", observed_model), ("harness_id", delegated_route),
-        ("profile_id", usage.get("applied_profile")),
-    )):
-        match = None
-    if match:
-        receipt["observed"]["observed_model_catalog_match"] = match
-    compared_model = match["id"] if match else observed_model
-    if expected_model and observed_model:
-        exact = (expected_model == compared_model if match else
-                 _api_model_identity(expected_model) == _api_model_identity(observed_model))
-        if exact:
-            receipt["model_verification"] = "catalog_match" if match else "exact"
-        elif not match and any(char.isspace() for char in observed_model):
-            receipt["model_verification"] = "observed_display_label"
-            mismatches.append(
-                f"model_identity_unverified:{surface}:{slot_id}:"
-                f"{expected_model}->{observed_model}"
-            )
-        else:
-            receipt["model_verification"] = "mismatch"
-            mismatches.append(
-                f"model_mismatch:{surface}:{slot_id}:{expected_model}->{compared_model}"
-            )
-    elif expected_model:
-        receipt["model_verification"] = "absent"
-    else:
-        receipt["model_verification"] = "route_resolved"
-
-    requested_profile = str(route.get("profile_id") or "")
-    applied_profile = str(usage.get("applied_profile") or "")
-    if not applied_profile:
-        mismatches.append(f"profile_absent:{surface}:{slot_id}")
-    elif requested_profile and applied_profile != requested_profile:
-        mismatches.append(
-            f"profile_mismatch:{surface}:{slot_id}:{requested_profile}->{applied_profile}"
-        )
-    if str(usage.get("applied_access") or "") != "readonly":
-        mismatches.append(f"readonly_access_unproven:{surface}:{slot_id}")
-    if usage.get("custody_durable") is not True:
-        mismatches.append(f"custody_unproven:{surface}:{slot_id}")
-    if not str(usage.get("delegated_run_id") or ""):
-        mismatches.append(f"delegated_run_id_absent:{surface}:{slot_id}")
-    settlement = usage.get("settlement")
-    settlement = settlement if isinstance(settlement, dict) else {}
-    unsettled = [
-        key for key in ("settled", "ledger_recorded", "registration_discharged")
-        if settlement.get(key) is not True
-    ]
-    if unsettled:
-        mismatches.append(
-            f"session_settlement_unproven:{surface}:{slot_id}:"
-            + ",".join(unsettled)
-        )
-    if status == "responded" and not transcript:
-        mismatches.append(f"session_transcript_absent:{surface}:{slot_id}")
-    for item in deltas:
-        reason = str(item.get("reason") or "unclassified")
-        if reason in _EXECUTION_CONTRADICTION_DELTAS:
-            mismatches.append(f"capability_delta:{surface}:{slot_id}:{reason}")
-
-
-def _final_session_settlements(drive_root: pathlib.Path) -> dict[str, dict] | None:
-    """Project session settlement from custody after every panel slot finished."""
-    try:
-        from ouroboros.delegate_custody import custody_log_unreadable, replay
-
-        if custody_log_unreadable(drive_root):
-            return None
-        rows = replay(drive_root)
-    except Exception:
-        return None
-    return {
-        str(run_id): {
-            "settled": row.settled,
-            "ledger_recorded": row.ledger_recorded,
-            **row.registration_settlement(),
-            "registration_discharged": not row.project_owned and not row.project_persistent,
-            "bound_at": "panel_complete_custody_replay",
-        }
-        for run_id, row in rows.items()
-    }
 
 
 def bind_execution_receipts(
@@ -350,15 +388,20 @@ def bind_execution_receipts(
     drive_root: pathlib.Path,
     live_plan_sha256: str = "",
     task_id: str = "",
+    plan_reread_gap: str = "",
+    subject: dict | None = None,
+    root_task_id: str = "",
 ) -> tuple[list[dict], list[str], list[dict]]:
     """Bind configured, dispatched and observed facts for every reviewer slot (``task_id``: the review's task,
-    whose call records hold every seat's receipts, the packs reader's cost hint)."""
-    from ouroboros.review_execution_projection import api_reply_model
+    whose call records hold every seat's receipts, the packs reader's cost hint). ``plan_reread_gap`` names why
+    the settings could not be reread after the verdict: a gap of that secondary check, disclosed beside the
+    receipts, which alone prove what ran; a plan that reads back different is drift."""
+    from ouroboros.review_execution_projection import api_reply_model, review_executions_from_actor_usage
+    from ouroboros.tools.review_multi_model import review_request_task_id
 
-    requested: dict[tuple[str, str], dict] = {}
-    for row in resolved_config.get("pool_slots") or []:
-        requested[("pool", str(row.get("slot_id") or ""))] = dict(row)
-
+    requested = {
+        ("pool", str(row.get("slot_id") or "")): row for row in resolved_config.get("pool_slots") or []
+    }
     keys = [(surface, str(actor.get("slot_id") or "")) for surface, actor in actors]
     key_set = set(keys)
     mismatches = [f"missing_actor:{s}:{i}" for s, i in sorted(set(requested) - key_set)]
@@ -369,14 +412,17 @@ def bind_execution_receipts(
         if keys.count((surface, slot_id)) > 1
     ]
     expected_plan_sha = str(resolved_config.get("slot_plan_sha256") or "")
-    if expected_plan_sha and live_plan_sha256 != expected_plan_sha:
+    if expected_plan_sha and not plan_reread_gap and live_plan_sha256 != expected_plan_sha:
         mismatches.append(
             f"slot_plan_drift:{expected_plan_sha}->{live_plan_sha256 or 'unreadable'}"
         )
 
     receipts: list[dict] = []
     transcripts: list[dict] = []
-    final_settlements = _final_session_settlements(drive_root)
+    runs = read_session_runs(drive_root) if actors and any(
+        _object(row.get("route")).get("kind") == "agent_session" for row in requested.values()
+    ) else {}
+    owner = task_id or review_request_task_id(None)  # taskless ledger rows use this owner for physical sends
     for surface, actor in actors:
         slot_id = str(actor.get("slot_id") or "")
         row = requested.get((surface, slot_id), {})
@@ -386,34 +432,24 @@ def bind_execution_receipts(
             actor, drive_root=drive_root, surface=surface, slot_id=slot_id,
             mismatches=mismatches, task_id=task_id,
         )
-        dispatched_slot = (
-            dict(prompt.get("slot") or {}) if isinstance(prompt.get("slot"), dict) else {}
-        )
+        operation_id = str(actor.get("operation_id") or "")
+        producer = _object(response.get("producer_outcome"))
+        if operation_id and producer and producer.get("operation_id") != operation_id:
+            mismatches.append(f"response_operation_mismatch:{surface}:{slot_id}")
         dispatched = _compare_dispatch(
             surface=surface, slot_id=slot_id, row=row,
-            dispatched_slot=dispatched_slot, mismatches=mismatches,
+            dispatched_slot=_object(prompt.get("slot")), mismatches=mismatches,
         )
-        usage = dict(response.get("usage") or {}) if isinstance(response.get("usage"), dict) else {}
+        usage = dict(_object(response.get("usage")))
         expected_kind = str(route.get("kind") or "")
-        delegated_run_id = str(usage.get("delegated_run_id") or "")
-        if expected_kind == "agent_session":
-            final_settlement = (
-                final_settlements.get(delegated_run_id)
-                if final_settlements is not None else None
-            )
-            usage["settlement"] = final_settlement
-            if final_settlements is None:
-                mismatches.append(f"session_custody_replay_unreadable:{surface}:{slot_id}")
-            elif not final_settlement:
-                mismatches.append(
-                    f"session_custody_settlement_absent:{surface}:{slot_id}:"
-                    f"{delegated_run_id or 'absent'}"
-                )
+        request = _object(prompt.get("request"))
         delegated_route = str(usage.get("delegated_route") or "")
         provider = str(usage.get("provider") or "")
-        observed_kind = (
-            "agent_session" if delegated_route or provider == "claudexor"
-            else "api_chat" if provider else ""
+        executions = review_executions_from_actor_usage([
+            {"usage": usage, "operation_state": producer.get("operation_state")}
+        ])
+        observed_kind = {"harness": "agent_session", "api": "api_chat", "native": "api_chat"}.get(
+            executions[0]["kind"] if executions else "", ""
         )
         response_target = str(usage.get("resolved_model") or "")
         observed_model = api_reply_model(usage) if "api_chat" in (expected_kind, observed_kind) else response_target
@@ -433,9 +469,10 @@ def bind_execution_receipts(
             "output_conformance": str(usage.get("output_conformance") or "") or None,
             "verdict_method": str(usage.get("verdict_method") or "") or None,
         }
-        deltas = [
-            item for item in (usage.get("capability_delta") or []) if isinstance(item, dict)
-        ]
+        deltas = usage.get("capability_delta") or []
+        if not isinstance(deltas, list) or not all(isinstance(item, dict) for item in deltas):
+            mismatches.append(f"capability_deltas_unreadable:{surface}:{slot_id}")
+            deltas = []
         receipt = {
             "surface": surface, "slot_id": slot_id, "actor_status": status,
             "configured": row, "dispatched": dispatched, "observed": observed,
@@ -444,18 +481,15 @@ def bind_execution_receipts(
         }
         receipts.append(receipt)
 
-        message = dict(response.get("message") or {}) if isinstance(response.get("message"), dict) else {}
+        message = _object(response.get("message"))
         transcript = str(message.get("session_transcript") or "")
         if transcript:
-            provenance = dict(usage.get("verdict_provenance") or {})
+            provenance = _object(usage.get("verdict_provenance"))
             digest = hashlib.sha256(transcript.encode("utf-8", "replace")).hexdigest()
-            redaction_rules = (
-                ((actor.get("response_ref") or {}).get("redaction") or {}).get("rules")
-                or []
-            )
+            redaction_rules = _object(_object(actor.get("response_ref")).get("redaction")).get("rules")
             transcript_redacted = any(
                 str(item.get("path") or "").startswith("$.message.session_transcript")
-                for item in redaction_rules if isinstance(item, dict)
+                for item in (redaction_rules if isinstance(redaction_rules, list) else ()) if isinstance(item, dict)
             )
             try:
                 declared_chars = int(provenance.get("raw_transcript_chars"))
@@ -487,13 +521,11 @@ def bind_execution_receipts(
         if not response_target:
             mismatches.append(f"model_absent:{surface}:{slot_id}")
         if expected_kind == "agent_session":
-            _session_evidence(
-                surface=surface, slot_id=slot_id, route=route, status=status,
-                observed_model=response_target, usage=usage, transcript=transcript,
-                deltas=deltas, receipt=receipt, mismatches=mismatches,
-            )
+            bind_session_execution(drive_root, runs, actor=actor, request=request, usage=usage,
+                                   transcript=transcript, receipt=receipt, subject=subject or {},
+                                   owner=owner, payer=root_task_id, mismatches=mismatches)
         elif expected_kind == "api_chat":
-            from ouroboros.provider_models import provider_for_model
+            from ouroboros.provider_models import parse_claudexor_model, provider_for_model
 
             expected_provider = provider_for_model(expected_target)
             if provider != expected_provider:
@@ -504,15 +536,24 @@ def bind_execution_receipts(
             # This lane binds the configured and response-receipt targets; a missing answer label is
             # not a routing failure. Keep contradictions about that target even if the reply names a model.
             expected_identity = _api_model_identity(expected_target)
+            if expected_provider == "local":
+                from ouroboros.local_model_server import LOCAL_WIRE_MODEL
+
+                expected_identity = _api_model_identity(LOCAL_WIRE_MODEL)
             if response_target and expected_identity != _api_model_identity(response_target):
                 mismatches.append(
                     f"model_mismatch:{surface}:{slot_id}:{expected_target}->{response_target}"
                 )
                 receipt["model_verification"] = "mismatch"
             elif response_target:
+                reported_target = expected_target
+                if expected_provider == "claudexor":
+                    with contextlib.suppress(ValueError):  # a malformed historical target gains no alias
+                        _, reported_target = parse_claudexor_model(expected_target)
                 receipt["model_verification"] = (
                     "not_reported" if not observed_model else
-                    "exact" if expected_identity == _api_model_identity(observed_model) else "reported_different"
+                    "exact" if _api_model_identity(reported_target) == _api_model_identity(observed_model)
+                    else "reported_different"
                 )
         applied_effort = str(usage.get("applied_effort") or "")
         if applied_effort and applied_effort != str(row.get("effort") or ""):
@@ -625,6 +666,51 @@ def contributor_result(exit_code: int) -> str:
     return "READY_FOR_INTEGRATION"
 
 
+def review_verdict(review_record: dict, outcome: dict) -> dict:
+    """What the review itself concluded, read from its record and reported apart from the packet's readiness."""
+    from ouroboros.review_ledger import HEAVY_VERDICT_FIELDS
+
+    keys = ("record_id", "available", "state", "source", "durable")
+    if drift := outcome.get("subject_mismatches"):
+        return {**{key: review_record[key] for key in keys if key in review_record}, "subject_mismatches": drift}
+    return {key: review_record[key] for key in (*keys, "aggregate", "per_question", *HEAVY_VERDICT_FIELDS)
+            if key in review_record}
+
+
+def verdict_summary(verdict: dict, outcome: dict, exit_code: int) -> str:
+    """The console's two lines: the review's own verdict, then the readiness of this packet's evidence."""
+    return f"{_verdict_line(verdict)}\n{_readiness_line(outcome, exit_code)}"
+
+
+def _verdict_line(verdict: dict) -> str:
+    record = verdict.get("record_id") or ""
+    if verdict.get("subject_mismatches"):
+        said = "none for this proposal, the record names another subject"
+    elif not verdict.get("available") and verdict.get("source") != "operation_result":
+        said = "none, no review record is available" + (f" (record {record})" if record else "")
+    else:
+        questions = ", ".join(f"{part} {answer}" for part, answer in (verdict.get("per_question") or {}).items())
+        findings = ", ".join(f"{len(verdict.get(key) or [])} {key.split('_')[0]}"
+                             for key in ("critical_findings", "advisory_findings", "additional_findings"))
+        if verdict.get("source") == "operation_result":
+            gap = "not durably settled" if verdict.get("durable") is False else "ledger could not be reread"
+            source = f"operation result for {record}, {gap}"
+        else:
+            source = f"record {record}, {verdict.get('state') or 'state unknown'}"
+        said = (f"{verdict.get('aggregate') or 'none'} ({source}; "
+                f"{questions or 'no question answered'}; findings: {findings})")
+    return f"Review verdict: {said}."
+
+
+def _readiness_line(outcome: dict, exit_code: int) -> str:
+    reason, gaps = str(outcome.get("block_reason") or ""), len(outcome.get("execution_receipt_mismatches") or [])
+    deferred = ", ".join(str(item.get("item") or "") for item in outcome.get("landing_obligations") or [])
+    return (f"Readiness: {contributor_result(exit_code)}, exit {exit_code}"
+            + (f" ({reason})" if reason else "")
+            + (f"; {gaps} execution-receipt gap(s) in review_execution.mismatches" if gaps else "")
+            + (f"; deferred to the maintainers' landing: {deferred}" if deferred else "") + ".")
+
+
 def write_contributor_packet(
     *,
     output_dir: pathlib.Path,
@@ -642,25 +728,24 @@ def write_contributor_packet(
     session_transcripts: list[dict],
     degraded_reasons: list[str],
     replacements: list[tuple[str, str]],
+    plan_reread_gap: str = "",
 ) -> pathlib.Path:
     result = contributor_result(exit_code)
+    disclosed = {"observed_display_label": "observed_model_is_display_label",
+                 "requested_window_unverified": "requested_context_window_unverified"}
     telemetry_limitations = [
-        f"{item.get('surface')}:{item.get('slot_id')}:observed_model_is_display_label"
+        f"{item.get('surface')}:{item.get('slot_id')}:{disclosed[item['model_verification']]}"
         for item in execution_receipts
-        if item.get("model_verification") == "observed_display_label"
+        if item.get("model_verification") in disclosed
     ]
-    public_transcripts = public_projection(session_transcripts, replacements=replacements)
+    if plan_reread_gap:
+        telemetry_limitations.append(f"slot_plan_reread_unverified:{plan_reread_gap}")
+    public = functools.partial(public_projection, replacements=replacements)
+    public_transcripts = public(session_transcripts)
     for item in public_transcripts:
         transcript = str(item.get("transcript") or "")
         item["chars"] = len(transcript)
-        item["sha256"] = hashlib.sha256(
-            transcript.encode("utf-8", "replace")
-        ).hexdigest()
-    public_snapshot = {
-        key: value
-        for key, value in snapshot.items()
-        if key not in ("patch", "installed_head_sha")
-    }
+        item["sha256"] = hashlib.sha256(transcript.encode("utf-8", "replace")).hexdigest()
     evidence = {
         "schema_version": 3,
         "review_profile": CONTRIBUTOR_PROFILE,
@@ -669,7 +754,7 @@ def write_contributor_packet(
         "exit_code": exit_code,
         "exit_class": EXIT_CLASS.get(exit_code, "unknown"),
         "reviewed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "snapshot": public_snapshot,
+        "snapshot": {key: value for key, value in snapshot.items() if key not in ("patch", "installed_head_sha")},
         "review_config": resolved_config,
         "review_execution": {
             "receipts": execution_receipts,
@@ -729,27 +814,91 @@ def write_contributor_packet(
         },
         "elapsed_sec": round(elapsed_sec, 1),
     }
-    public_evidence = public_projection(evidence, replacements=replacements)
-    public_seats = public_projection(list(seats), replacements=replacements)
-
-    evidence_path = output_dir / "review-evidence.json"
-    outcome_path = output_dir / "outcome.json"
-    full_output_path = output_dir / "full-output.txt"
-    _write_json(evidence_path, public_evidence)
-    _write_json(outcome_path, public_projection({"exit_code": exit_code, "outcome": outcome},
-                                                 replacements=replacements))
+    public_evidence = public(evidence)
     sep = "=" * 80
     full_output = "\n".join([
         sep, "CONTRIBUTOR REVIEW EVIDENCE", sep,
         _json_text(public_evidence),
         sep, "REVIEW POOL SEAT RECORDS (ledger rows with retained answers, full, redacted)", sep,
-        _json_text(public_seats),
+        _json_text(public(seats)),
         sep, "AGENT SESSION TRANSCRIPTS (full, redacted)", sep,
         _json_text(public_transcripts),
     ])
-    full_output_path.write_text(full_output + "\n", encoding="utf-8")
-    packet_path = output_dir / "review-packet.zip"
-    with zipfile.ZipFile(packet_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-        for path in (evidence_path, outcome_path, full_output_path):
-            archive.write(path, arcname=path.name)
-    return packet_path
+    staged = pathlib.Path(tempfile.mkdtemp(prefix=".review-packet-", dir=output_dir))
+    unrestored = []
+    try:
+        evidence_path, full_output_path, outcome_path, packet_path = (
+            staged / name for name in ("review-evidence.json", "full-output.txt", "outcome.json", "review-packet.zip")
+        )
+        _write_json(evidence_path, public_evidence)
+        full_output_path.write_text(full_output + "\n", encoding="utf-8")
+        _write_json(outcome_path, public(_outcome_document(review_record, outcome, exit_code)))
+        with zipfile.ZipFile(packet_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            for path in (evidence_path, outcome_path, full_output_path):
+                archive.write(path, arcname=path.name)
+        # Publish the shareable packet last. Restore changed sidecars on a failed rename;
+        # separate file replacements are not a transaction.
+        published = []
+        try:
+            for path in (full_output_path, evidence_path, outcome_path):
+                target = output_dir / path.name
+                backup = None
+                if target.is_symlink() or target.is_file():
+                    backup = staged / (path.name + ".previous")
+                    shutil.copy2(target, backup, follow_symlinks=False)
+                path.replace(target)
+                published.append((target, backup))
+            packet_path.replace(output_dir / packet_path.name)
+        except OSError as exc:
+            for target, backup in reversed(published):
+                try:
+                    if backup is None:
+                        target.unlink()
+                    else:
+                        backup.replace(target)
+                except OSError:
+                    unrestored.append(target.name)
+            if unrestored:
+                raise OSError(f"{exc}; could not restore {', '.join(unrestored)}; "
+                              f"staging and remaining backups retained at {staged}") from exc
+            raise
+    finally:
+        if not unrestored:
+            shutil.rmtree(staged, ignore_errors=True)
+    return output_dir / packet_path.name
+
+
+def _outcome_document(review_record: dict, outcome: dict, exit_code: int) -> dict:
+    return {"exit_code": exit_code, "result": contributor_result(exit_code), "outcome": outcome,
+            "review_verdict": review_verdict(review_record, outcome)}
+
+
+def emit_contributor_packet(*, output_dir: pathlib.Path, review_record: dict, outcome: dict, exit_code: int,
+                            replacements: list[tuple[str, str]], **evidence) -> int:
+    """Report the judgment immediately; report successful readiness only after publication."""
+    from ouroboros.utils import write_text_atomic
+
+    public = functools.partial(public_projection, replacements=[(str(output_dir), "$OUTPUT_DIR"), *replacements])
+    print(public(_verdict_line(review_verdict(review_record, outcome))), file=sys.stderr)
+    try:
+        packet_path = write_contributor_packet(output_dir=output_dir, review_record=review_record, outcome=outcome,
+                                               exit_code=exit_code, replacements=replacements, **evidence)
+    except (OSError, ValueError, RuntimeError) as exc:
+        incomplete = {**outcome, "status": "blocked", "block_reason": "packet_write_failed",
+                      "message": f"Could not publish the review packet ({type(exc).__name__}: {exc}). "
+                                 "Existing artifacts may be from a previous invocation."}
+        print(public(_readiness_line(incomplete, 3) + "\n" + incomplete["message"]), file=sys.stderr)
+        try:
+            write_text_atomic(output_dir / "outcome.json", _json_text(public(_outcome_document(review_record, incomplete, 3))) + "\n")
+        except (OSError, ValueError) as receipt_error:
+            print(public(f"Could not update outcome.json; do not use it for this invocation ({receipt_error})."),
+                  file=sys.stderr)
+        return 3
+    print(public(_readiness_line(outcome, exit_code)), file=sys.stderr)
+    print(f"Artifacts: {output_dir}", file=sys.stderr)
+    print(f"Shareable packet: {packet_path}", file=sys.stderr)
+    try:
+        print((output_dir / "full-output.txt").read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        print(public(f"Could not display full-output.txt ({exc}); the review packet was written."), file=sys.stderr)
+    return exit_code

@@ -61,7 +61,9 @@ INDENT = "  "
 # A refusal of these kinds is a fact about this input on this route: paying again changes nothing.
 RECEIPT_KINDS = frozenset({"context_overflow", "output_truncated", "empty_summary", "invalid", "quote_mismatch",
                            "target_missing", "revision_required"})
-CONFLICT_REASONS = frozenset({"revision_conflict", "already_sealed", "already_folded"})  # someone sealed first
+# Someone sealed, folded or stood over it first (a telling homed in another room takes a page without moving this
+# room's head): the input was good and is offered again once it is free, so no refusal is kept for it.
+CONFLICT_REASONS = frozenset({"revision_conflict", "already_sealed", "already_folded", "already_held"})
 
 _PAGE = ("You are a helper drafting one memory page for Ouroboros from the rows below. You are not Ouroboros "
          "and did not live these events: write in the third person and attribute every statement to whoever "
@@ -140,13 +142,14 @@ def _light_fit(binding: Mapping[str, Any]) -> Tuple[Optional[int], Callable[[str
         from ouroboros.context_window import resolve_window
         from ouroboros.context_fit import (_route_calibration_ratio, estimate_context_prompt_tokens,
                                            resolve_context_fit_route)
+        from ouroboros.density_identity import route_scope
         from ouroboros.provider_models import provider_for_model
 
         task = {"model": binding["model"], "use_local_model": binding["use_local"], "model_role": "light",
                 "credential_profile_id": binding.get("model_account_override"), "model_route": None}
         route, evidence = resolve_context_fit_route(
             task, allow_fetch=provider_for_model(binding["model"], use_local=bool(binding["use_local"])) in ("local", "claudexor"))
-        density = _route_calibration_ratio(None, evidence.route_fp, route["model"])
+        density = _route_calibration_ratio(None, evidence.route_fp, route["model"], tokenizer=route_scope(route, evidence))
         from ouroboros.response_limits import ResponseLimit
         reserve = ResponseLimit(**(getattr(evidence, "response_limit", {}) or {})).ceiling(ANSWER_RESERVE_TOKENS)
         if binding["use_local"]:
@@ -198,11 +201,14 @@ def _stream_start(record: Mapping[str, Any]) -> float:
 
 
 def _unfolded_run(store: ChronicleStore, room: str, kind: str) -> List[str]:
-    """The room's acting, unfolded records of one kind in story order (the order a part's members keep)."""
+    """The room's acting, unfolded records of one kind in story order (the order a part's members keep). A record
+    a telling holds is not among them, as it is not in the store's own order (``ChronicleStore._unfolded``): it is
+    no longer its room's to fold, and the records on either side of it are adjacent."""
     if kind == "legacy":
         return [p["node_id"] for p in memory_inventory.legacy_pointer_rows(store)
-                if p["kind"] == "legacy" and str(p["room_id"]) == room and not p["folded_into"]]
-    return [r["id"] for r in store.pages_of_room(room) if r["kind"] == kind and not r["folded_into"]]
+                if p["kind"] == "legacy" and str(p["room_id"]) == room and not p["folded_into"] and not p.get("held_by")]
+    return [r["id"] for r in store.pages_of_room(room)
+            if r["kind"] == kind and not r["folded_into"] and not r.get("held_by")]
 
 
 def _narrative_units(store: ChronicleStore, pointer_records: Tuple[str, ...]) -> Iterator[FallbackUnit]:
@@ -262,7 +268,7 @@ def crowded_start(trace: Any) -> bool:
 
 def max_room_units(store: ChronicleStore) -> Iterator[FallbackUnit]:
     """After a root's start that memory crowded (``crowded_start``): a room's runs of unfolded pages no shown
-    account tells (the view's ``told_map``), oldest first, whoever wrote them, the room holding most such text
+    account tells (the view's ``told_map``) and no telling holds, oldest first, whoever wrote them, the room holding most such text
     first; one page is a run too, Light judges whether folding it helps, and a run it kept as it is leaves the
     next one in turn (``select_unit``). Never an account across rooms: that is the mind's."""
     from ouroboros.memory_view_account import told_map
@@ -272,7 +278,7 @@ def max_room_units(store: ChronicleStore) -> Iterator[FallbackUnit]:
                          for r in store.accounts() if (r.get("selection") or {}).get("shown")]))
     sizes: Dict[str, int] = {}
     for record in store.room_records(None, kinds=("page",)):
-        if not record.get("folded_into") and record["id"] not in told:
+        if not record.get("folded_into") and not record.get("held_by") and record["id"] not in told:
             sizes[str(record["room_id"])] = sizes.get(str(record["room_id"]), 0) + len(str(record.get("current_text") or ""))
     for room in sorted(sizes, key=lambda room: (-sizes[room], room)):
         head, run = store.room_head(room), []
@@ -612,7 +618,7 @@ def _page_input(root: pathlib.Path, store: ChronicleStore, unit: FallbackUnit, b
             tail = ("## Earlier helper retelling of this period, not a source, may be wrong\n"
                     + _indented(retold["current_text"]))
     head, label = _head(root, _PAGE, _QUOTES), _room_label(root, unit.room_id)
-    full = host_stamp(root, read["covers"]["task_ids"], rows=read["rows"])
+    full = host_stamp(root, read["covers"]["task_ids"], rows=(item.entry for item in items))
     stamps = {entry["task_id"]: entry for entry in full["tasks"]}
     n, addressed, refs = _floor(items, budget, measure,
                                 lambda k, a, r: _compose(head, label, items, k, a, owners, r, stamps, tail))
@@ -626,7 +632,7 @@ def _page_input(root: pathlib.Path, store: ChronicleStore, unit: FallbackUnit, b
     if trimmed is None:
         return None
     covers, kept = trimmed
-    stamp = host_stamp(root, covers["task_ids"], rows=[(item.entry[0], item.entry[1]) for item in kept])
+    stamp = host_stamp(root, covers["task_ids"], rows=(item.entry for item in kept))
     prompt = _compose(head, label, items, n, addressed, owners, refs,
                       {entry["task_id"]: entry for entry in stamp["tasks"]}, tail)
     return WriterInput(prompt, hashlib.sha256(prompt.encode("utf-8")).hexdigest(),

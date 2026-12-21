@@ -48,7 +48,6 @@
 </head>
 <body class="home">
   <a class="skip" href="#swarm">Skip to the product</a>
-  <button class="motion" type="button" hidden>Pause motion</button>
 
   <nav class="bar" aria-label="Primary navigation">
     <a class="brand" href="#top" aria-label="Ouroboros home"><img src="/assets/icon_1024.png" alt="" width="28" height="28"><span>Ouroboros</span></a>
@@ -68,7 +67,7 @@
       </h1>
       <div class="hero-actions">
         <a class="pill white big" href="/install/">Download<span class="os" data-os></span></a>
-        <a class="pill ghost big" href="#swarm">See it work ↓</a>
+        <a class="pill ghost big" href="#film" data-film-play><svg class="play" viewBox="0 0 12 12" width="11" height="11" aria-hidden="true"><path d="M2.5 1.2v9.6l8-4.8z" fill="currentColor"/></svg>Watch · 1:15</a>
       </div>
       <p class="hero-note">Open source · MIT · Mac (Apple silicon), Windows, Linux · also Docker, CLI and Telegram</p>
       <div class="stack" aria-hidden="true">
@@ -77,6 +76,21 @@
         <figure class="win w-phone"><img src="/ui/phone-answered-light.webp" alt="" width="780" height="1688"></figure>
       </div>
       <div class="ticker" aria-hidden="true"><div class="ticker-track"><span>Swarms Codex, Claude Code, Cursor, Antigravity</span><i></i><span>Talks to you by voice</span><i></i><span>A colleague in your Slack and Telegram</span><i></i><span>One memory, every room</span><i></i><span>Thinks between your messages</span><i></i><span>Keeps your rules</span><i></i><span>Rewrites its own code</span><i></i><span>Plugin-first</span><i></i><span>Open source</span><i></i></div></div>
+    </section>
+
+    <!-- ============ FILM: the showreel, played only on request ============
+         MP4 pinned to untagged orphan branch media: retain it, do not merge or tag. -->
+    <section class="frame black film" id="film" aria-labelledby="film-title">
+      <h2 id="film-title" class="visually-hidden">Ouroboros in 75 seconds</h2>
+      <figure class="shot film-shot">
+        <a data-film-cover href="https://raw.githubusercontent.com/razzant/ouroboros/c1d2e5189bdd707dee528afd91e865dfd1841871/Ouroboros-720p.mp4">
+          <img src="/media/showreel.jpg" width="1280" height="720" loading="lazy" alt="Play Ouroboros in 75 seconds (720p MP4, 9 MB)">
+        </a>
+        <video hidden controls playsinline preload="none" width="1280" height="720" aria-labelledby="film-title" tabindex="0" data-film>
+          <track src="/media/showreel.en.vtt" kind="captions" srclang="en" label="English" default>
+        </video>
+        <figcaption><b>Ouroboros in 75 seconds.</b> <span role="status" data-film-status>With sound and English captions.</span> <a href="https://raw.githubusercontent.com/razzant/ouroboros/c1d2e5189bdd707dee528afd91e865dfd1841871/Ouroboros-1080p.mp4">Original video (1080p MP4, 35 MB)</a></figcaption>
+      </figure>
     </section>
 
     <!-- ============ PROOF ============ -->
@@ -90,7 +104,7 @@
         <li><b>1.7k</b><span>GitHub stars</span></li>
         <li><b>MIT</b><span>open source since 16 Feb 2026</span></li>
       </ul>
-      <p class="proof-note reveal">Self-reported results from summer 2026, with public runs and full traces: state of the art on Terminal-Bench 2.1, OSWorld-Verified and CL-Bench. In the model-matched Terminal-Bench pairs it leads Claude Code, Codex, Cursor and Hermes; on SWE-bench Pro it is in a statistical tie with Codex CLI, and on GAIA it matches Claude Code on strict pass@1. <a href="/benchmarks/">Evidence table →</a></p>
+      <p class="proof-note reveal">Self-reported results from summer 2026, with public runs and full traces: state of the art on Terminal-Bench 2.1, OSWorld-Verified and CL-Bench. In the model-matched Terminal-Bench pairs it leads Claude Code, Codex, Cursor and Hermes; on SWE-bench Pro it is in a statistical tie with Codex CLI, and on GAIA it matches Claude Code on strict pass@1. In a self-reported December 2026 run it ranked first of 23 harnesses on FrontierHarness Eval v1.1, on the same five open models and at a lower cost per task than Claude Code. <a href="/benchmarks/frontierharness/">FrontierHarness results →</a> <a href="/benchmarks/">Evidence table →</a></p>
     </section>
 
     <!-- ============ SWARM ============ -->
@@ -300,7 +314,7 @@
 brew install --cask razzant/ouroboros/ouroboros</code></div>
         <div class="cmd-card"><span>Headless CLI</span><code>uv tool install "git+https://github.com/razzant/ouroboros.git<wbr>@ouroboros"</code></div>
         <div class="cmd-card"><span>Docker</span><code>git clone https://github.com/razzant/ouroboros.git &amp;&amp; cd ouroboros
-docker build -t ouroboros-web . &amp;&amp; docker run --rm -p 127.0.0.1:8765:8765 ouroboros-web</code></div>
+docker build -t ouroboros-web . &amp;&amp; docker compose -f packaging/docker/compose.yaml --profile image up</code></div>
       </div>
       <p class="install-note reveal">Bring your own model access: a Codex account, a provider key or a local GGUF model. <a href="/install/">Every download and the full setup →</a></p>
       <div class="follow reveal">

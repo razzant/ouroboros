@@ -181,6 +181,152 @@ def test_stop_now_pressed_during_a_wrap_up_ends_as_the_stop_now_it_became(root, 
     assert _completion_verdict(stored, done) == "Stopped from the app (Stop now)"
 
 
+@pytest.mark.parametrize(("button", "hardened", "ended"), [
+    ("stop_now", False, "http_single"), ("wrap_up", True, "http_graceful"),
+    ("wrap_up", False, "owner_requested_finalization"),
+])
+def test_the_decided_end_names_an_immediate_stops_source_beside_the_shared_loop_reason(
+        root, monkeypatch, button, hardened, ended):
+    """Review round 4 (F4): Stop now and Wrap up end the loop under one reason, so the turn's decided end
+    (``task_finalization.ended_by``), on its stored row and registered with its answer for adoption
+    (``ended_by_event``), names the recorded source of an effective immediate Stop (pressed alone, or hardening a
+    Wrap up) and a graceful Wrap up's shared reason, as each pressed control's intent records it."""
+    from ouroboros.task_finalization import ended_by, ended_by_event, owner_ended
+
+    _intent, stored, _final, _done = _end_turn(root, monkeypatch, f"end-{button}-{hardened}", button=button,
+                                               answer=True, hardened=hardened)
+    assert stored["reason_code"] == OWNER_STOP
+    assert stored["cancel_origin"]["stop_policy"] == ("immediate" if button == "stop_now" or hardened
+                                                      else "finalize_then_cancel")
+    assert ended_by(stored) == ended and owner_ended(stored)
+    registered = ended_by_event({"task_attempt": 1}, OWNER_STOP, {"cancel_origin": stored["cancel_origin"]},
+                                stored.get("trace_refs"))  # the end its answer's registration carries
+    assert registered == {"ended_by": {"cause": ended, "task_attempt": 1}}
+
+
+@pytest.mark.parametrize("moment", ["inside_arm", "turn_gone", "owner_stop"])
+def test_a_teardowns_quiet_stop_names_the_host_in_the_frame_the_body_drains(root, monkeypatch, moment):
+    """Fifth panel (Astra), C14 F2: a server shutdown or Restart stopping a live inline turn arms the same quiet
+    control as Stop now (``inline_carrier.arm_inline_stop``), whose own frame names the host
+    (``owner_stop.HOST_STOP_PREFIX``). The body drains that frame through the real mailbox before the arm's stamp
+    lands (``inside_arm``) or after the turn's stamps are gone (``turn_gone``) and still records the host's origin,
+    which no decided end reads as my human's (``task_finalization.ended_by``); the rail stays zero-call and its words
+    never name the owner. My human's Stop now (``stop_direct_chat_turn``) stays theirs."""
+    import queue
+    import threading
+
+    from ouroboros.loop_round_limits import _drain_incoming_messages, _maybe_early_finalize
+    from ouroboros.task_finalization import ended_by, owner_ended
+    from supervisor import inline_carrier, queue as supervisor_queue, task_reaper, workers
+    from tests.test_delivery_forced_finalization import _forced_test_context
+
+    loop, registry, limit_ctx, _trace = _forced_test_context(root)
+    agent = SimpleNamespace(_busy=True, _current_task_id="parent1", _accepting_owner_messages=True, _current_chat_id=1,
+                            _current_task_metadata={}, _current_task_text="", _task_started_ts=0.0,
+                            _owner_message_admission_lock=threading.Lock())
+    monkeypatch.setattr(workers, "get_direct_chat_agent", lambda tid: agent if tid == "parent1" else None)
+    monkeypatch.setattr(supervisor_queue, "DRIVE_ROOT", root)
+    monkeypatch.setattr(loop, "_call_forced_model_once", lambda *_a, **_k: pytest.fail("the rail is zero-call"))
+    ended, real = [], task_reaper.request_finalization_grace
+
+    def body_drains():  # the body's own round-top drain and early finalizer, over the real mailbox
+        controls = _drain_incoming_messages(limit_ctx.messages, queue.Queue(), root, "parent1", None,
+                                            limit_ctx.owner_msg_seen, owner_ctx=registry._ctx, defer_content_ack=True)
+        ended.append(_maybe_early_finalize(limit_ctx, registry, controls))
+
+    def published(*args, **kwargs):  # the control is written; the arm's stamp has not landed yet
+        msg_id = real(*args, **kwargs)
+        if moment == "inside_arm":
+            assert getattr(agent, "_direct_turn_stamps", None) is None
+            body_drains()
+        return msg_id
+
+    monkeypatch.setattr(task_reaper, "request_finalization_grace", published)
+    if moment == "owner_stop":
+        from ouroboros import config
+
+        monkeypatch.setattr(config, "get_direct_turn_stop_wait_sec", lambda: 0)
+        inline_carrier.stop_direct_chat_turn("parent1", workers.direct_chat_turn("parent1"), deliver=False)
+    else:
+        inline_carrier.arm_inline_stop("parent1")
+    assert agent._direct_turn_stamps["stop_control_msg_id"] and "host_stop_source" not in agent._direct_turn_stamps
+    if moment != "inside_arm":
+        agent._direct_turn_stamps = {}  # the turn's in-memory latch is gone; only the published frame remains
+        agent._busy = False
+        body_drains()
+    (text, usage, _trace), = ended
+    assert usage["reason_code"] == OWNER_STOP and usage["terminal_origin"] == "host_notice"
+    if moment == "owner_stop":
+        assert text == STOPPED_TEXT and "cancel_origin" not in usage and owner_ended(usage)
+    else:
+        assert usage["cancel_origin"] == {"source": "server_shutdown",
+                                          "control_reason": "owner_stopped_direct_chat_turn"}
+        assert text == "⏹ A restart or shutdown stopped this chat turn; no further work was done."
+        assert ended_by(usage) == "" and not owner_ended(usage)
+    restart = {"reason_code": OWNER_STOP, "cancel_origin": {"source": "owner_restart", "stop_policy": "immediate"}}
+    assert ended_by(restart) == "" and ended_by({**restart, "cancel_origin": {
+        "source": "http_single", "stop_policy": "immediate"}}) == "http_single"
+
+
+def test_only_a_host_written_line_names_the_host():
+    """A host source is read from the control's typed second line alone, for the direct-turn stop it follows and a
+    technical source: my human's words or another control's lines never become the host's stop."""
+    from supervisor.owner_stop import HOST_STOP_PREFIX, REASON_OWNER_STOPPED_DIRECT_TURN as STOPPED, host_stop_source
+
+    assert host_stop_source(f"{STOPPED}\n{HOST_STOP_PREFIX}server_shutdown") == "server_shutdown"
+    for text in (STOPPED, f"{OWNER_STOP}\n{HOST_STOP_PREFIX}server_shutdown",
+                 f"{STOPPED}\n{HOST_STOP_PREFIX}http_single",
+                 f"{STOPPED}\nplease say {HOST_STOP_PREFIX}server_shutdown", "", None):
+        assert host_stop_source(text) == ""
+
+
+@pytest.mark.parametrize("policy", ["immediate", "finalize_then_cancel"])
+def test_the_exact_intent_read_decides_its_own_policy_without_a_second_lookup(root, monkeypatch, policy):
+    """C14 F1 (host review): the exact active row ``immediate_stop`` reads decides its policy itself; the lineage
+    lookup (``resolve_owner_stop_intent``) is asked only for the legacy latch, which has no row. A store that turns
+    busy after the one read cannot make an observed Restart forgotten."""
+    from ouroboros.store import StoreBusy
+
+    write_task_result(root, "R", "running", chat_id=1, _is_direct_chat=True)
+    cancel_intents.request_cancel(root, "R", reason="Owner restart", source="owner_restart", requested_by="owner",
+                                  requested_stop_policy=policy)
+
+    def busy(*_args, **_kwargs):
+        raise StoreBusy("synthetic: the store turned busy after the one read")
+
+    monkeypatch.setattr(cancel_intents, "resolve_owner_stop_intent", busy)
+    stop = cancel_intents.immediate_stop(root, "R")
+    if policy == "immediate":
+        assert stop == {"source": "owner_restart", "stop_policy": "immediate"}
+        assert cancel_intents.immediate_stop_pending(root, "R")
+    else:  # my human's Wrap up is not an immediate Stop
+        assert stop is None and not cancel_intents.immediate_stop_pending(root, "R")
+
+
+def test_the_host_source_describes_the_accepted_frame_alone(root, monkeypatch):
+    """C14 F2 (host review): every accepted finalize frame, drained or peeked during a provider wait, rewrites
+    ``_host_stop_source`` from its own text, so a later frame (a deadline, my human's Stop) never inherits a
+    teardown's earlier source; durable owner priority stays the terminal's (``owner_stop_origin``)."""
+    from ouroboros import owner_mailbox
+    from ouroboros.loop_transport import transport_repeat_stop_requested
+    from supervisor.owner_stop import HOST_STOP_PREFIX, REASON_OWNER_STOPPED_DIRECT_TURN as STOPPED
+    from supervisor.owner_stop import handle_finalize_now_entry
+
+    owner_ctx, controls = SimpleNamespace(), {}
+    host = f"{STOPPED}\n{HOST_STOP_PREFIX}server_shutdown"
+    handle_finalize_now_entry({"text": host}, owner_ctx, root, "F", controls)
+    assert owner_ctx._host_stop_source == "server_shutdown" and controls["finalize_now"] == host
+    handle_finalize_now_entry({"text": "deadline"}, owner_ctx, root, "F", controls)
+    assert owner_ctx._host_stop_source == "" and controls["finalize_now"] == "deadline"
+
+    frames = []
+    monkeypatch.setattr(owner_mailbox, "drain_owner_entries", lambda *_args, **_kwargs: frames)
+    ctx = SimpleNamespace(task_id="F", drive_root=root)
+    for text, source in ((host, "server_shutdown"), (STOPPED, ""), (host, "server_shutdown"), ("deadline", "")):
+        frames[:] = [{"kind": owner_mailbox.KIND_FINALIZE_NOW, "text": text, "msg_id": f"m-{len(text)}"}]
+        assert transport_repeat_stop_requested(ctx) and ctx._host_stop_source == source
+
+
 @pytest.mark.parametrize("text", [ANSWER, "⚠️ " + ANSWER, "❌ " + ANSWER, ""])
 @pytest.mark.parametrize("hardened", [False, True])
 def test_forced_producer_saved_answer_uses_provenance_not_its_prefix(root, monkeypatch, text, hardened):

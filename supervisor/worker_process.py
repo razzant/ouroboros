@@ -111,6 +111,78 @@ def _prepare_worker_task_runtime() -> None:
     import supervisor.update_merge  # noqa: F401
 
 
+_CLEAN_BASE_CHECK_SEC = 5.0  # one budget for the three probes; a probe it cuts short adds the runner's collection
+
+
+def _clean_base_refusal(expected_sha: str, clock=time.monotonic) -> str:
+    """Why this child may not warm its code on ``expected_sha`` (#2988), or "" on Git's positive read of that clean
+    base: HEAD is exactly it, status lists nothing (untracked files too, whatever ``status.showUntrackedFiles``
+    says) and skipped no directory or rule source; no ``MERGE_HEAD`` carrier stands where Git names it, in Git's
+    own bytes. Check each tracked probe's rc first, within one short budget for all three. Doubt skips only the
+    warm-up; readiness still publishes."""
+    import os
+
+    from ouroboros.git_observation import git_scan_env, git_scan_output, git_status_args
+    from supervisor import git_ops as _g
+
+    repo, deadline, answers = _g.current_repo_dir(), clock() + _CLEAN_BASE_CHECK_SEC, {}
+    env = git_scan_env()
+    for probe, args in (("head", ("rev-parse", "--verify", "HEAD")),
+                        ("status", git_status_args()),
+                        ("merge_head", ("rev-parse", "--git-path", "MERGE_HEAD"))):
+        left = deadline - clock()
+        if left <= 0:
+            return f"{probe}_budget"
+        rc, answers[probe], stderr = _g._run_git_process_bounded(["git", *args], timeout=left, cwd=repo,
+                                                                env=env, text=False)
+        if rc != 0:
+            return f"{probe}_rc_{rc}"
+        if probe == "head" and answers[probe].rstrip(b"\r\n") != expected_sha.encode():
+            return "head"
+        if probe == "status":
+            out, _, warning = git_scan_output(answers[probe], stderr)
+            if warning:
+                return f"status_scan_warning: {warning[:240]}"
+            if out:
+                return "status"
+    answer = answers["merge_head"]  # Git prints the path unquoted: a newline before its own end is the path's
+    carrier = answer[:-1] if answer.endswith(b"\n") else b""  # only Git's line end goes, LF or CRLF
+    carrier = carrier[:-1] if carrier.endswith(b"\r") else carrier
+    if os.path.basename(carrier) != b"MERGE_HEAD":
+        return "merge_head_answer"  # not one path named exactly MERGE_HEAD
+    try:
+        os.lstat(os.path.join(repo, os.fsdecode(carrier)))  # a main clone's carrier is relative to its top
+    except FileNotFoundError:
+        return ""  # the one proof of absence
+    except OSError:
+        return "merge_head_unreadable"
+    return "merge_head"  # a carrier stands, whatever it holds
+
+
+def _warm_own_code(wid: int, base: str) -> dict:
+    """A child told the clean ``base`` of the start an assisted update owns (``workers.spawn_workers``, #2988) checks
+    it (``_clean_base_refusal``) and only on that base runs the first-party import walk before its ``worker_ready``,
+    so a later function-local import of a module the walk found is already resident. The row tells what came of the
+    request: ``preload`` with ``preload_failed`` (what the walk could not import) or ``preload_skipped`` (why not);
+    the check and the walk are the birth's ``preload_check`` and ``preload`` sections. Neither withholds readiness."""
+    from ouroboros.context_timing import timed
+
+    try:
+        skipped = timed("preload_check", _clean_base_refusal, base)
+    except Exception as exc:
+        log.warning("Worker %s could not check its base", wid, exc_info=True)
+        skipped = f"check: {type(exc).__name__}"
+    if skipped:
+        return {"preload": False, "preload_skipped": skipped}
+    try:
+        from supervisor.worker_chat_lane import preload_first_party_code
+
+        return {"preload": True, "preload_failed": timed("preload", preload_first_party_code)}
+    except Exception as exc:
+        log.warning("Worker %s could not warm its own code", wid, exc_info=True)
+        return {"preload": True, "preload_failed": [f"preload_first_party_code: {type(exc).__name__}"]}
+
+
 def local_work_settled() -> bool:
     """The idle probe's one answer: no tool future, review or paid sender of this process is owed.
 
@@ -123,9 +195,11 @@ def local_work_settled() -> bool:
     inspection tool between them (tests/test_worker_local_quiescence.py pins both).
     """
     from ouroboros.review_operation import local_reviews_settled
+    from ouroboros.skill_lifecycle_queue import local_skill_reviews_settled
     from ouroboros.tool_custody import local_producers_settled
 
-    return local_producers_settled() and local_reviews_settled() and local_producers_settled()
+    return (local_producers_settled() and local_skill_reviews_settled()
+            and local_reviews_settled() and local_producers_settled())
 
 
 def _retained_rows_after_drain() -> int:
@@ -172,8 +246,8 @@ def _adopt_published_extensions(pool_drive_root: str) -> None:
         log.debug("extension generation adoption failed", exc_info=True)
 
 
-def spawn_worker_process(ctx, wid, in_q, out_q, repo_dir, drive_root):
-    """Bind a private emergency channel to this exact worker before it starts."""
+def spawn_worker_process(ctx, wid, in_q, out_q, repo_dir, drive_root, *, preload_base=""):
+    """Bind a private emergency channel to this exact worker before it starts (``preload_base``: ``worker_main``)."""
     import socket
     import weakref
     from functools import partial
@@ -186,11 +260,15 @@ def spawn_worker_process(ctx, wid, in_q, out_q, repo_dir, drive_root):
         # server's own policy, so a carried conversation reaches the model as the server would. An
         # unstated child falls back to the legacy worker default (no proxy) in ``transport_no_proxy``.
         from ouroboros.utils import transport_no_proxy
+        from ouroboros.settings_integrity import worker_launch_inputs
 
         start_method = getattr(ctx, "get_start_method", None)
         no_proxy = str(start_method() if callable(start_method) else "") == "fork" or transport_no_proxy()
-        proc = ctx.Process(target=worker_main, args=(wid, in_q, out_q, str(repo_dir), str(drive_root),
-                                                   _current_custody_session_id(), child, no_proxy))
+        args = (wid, in_q, out_q, str(repo_dir), str(drive_root), _current_custody_session_id(), child, no_proxy)
+        kwargs = {"launch_inputs": worker_launch_inputs()}
+        if preload_base:  # only an assisted update's start names its base
+            kwargs["preload_base"] = preload_base
+        proc = ctx.Process(target=worker_main, args=args, kwargs=kwargs)
         proc.daemon = True
         proc.start()
     except BaseException:
@@ -306,6 +384,7 @@ def request_worker_owned_stops(drive_root):
     for module_name, method, manager in (
         ("ouroboros.tools.shell_process", "kill_all_tracked_subprocesses", False),
         ("ouroboros.workspace_executor", "kill_all_foreground", False),
+        ("ouroboros.memory_view_job", "stop_jobs", False),
         ("ouroboros.tools.services", "kill_all_services", False),
         ("ouroboros.extension_companion", "panic_kill_all", False),
         ("ouroboros.claudexor_daemon", "get_owned_daemon", True),
@@ -337,7 +416,8 @@ def _configure_worker_logging() -> None:
 
 
 def worker_main(wid: int, in_q: Any, out_q: Any, repo_dir: str, drive_root: str,
-                custody_session_id: str = "", stop_socket=None, transport_no_proxy: Any = None) -> None:
+                custody_session_id: str = "", stop_socket=None, transport_no_proxy: Any = None,
+                preload_base: str = "", *, launch_inputs: dict[str, str] | None = None) -> None:
     import os as _os
     # Mark this process as a worker BEFORE importing the agent/LLM stack (a process fact:
     # ownership, lifelines, custody), and state the spawner's transport policy beside it
@@ -366,6 +446,10 @@ def worker_main(wid: int, in_q: Any, out_q: Any, repo_dir: str, drive_root: str,
     # Before ANY import that resolves the update-tx marker through git_ops (see
     # _bind_worker_repo_root): a spawned child would otherwise gate on the hardcoded default repo.
     _bind_worker_repo_root(repo_dir, drive_root)
+    if launch_inputs is not None:  # only the trusted pool's Process bootstrap passes these, never a task
+        from ouroboros.settings_integrity import bind_worker_launch_inputs
+
+        bind_worker_launch_inputs(launch_inputs)
     try:
         _configure_worker_logging()
     except Exception:
@@ -408,6 +492,11 @@ def worker_main(wid: int, in_q: Any, out_q: Any, repo_dir: str, drive_root: str,
                               before_exit=lambda: request_worker_owned_stops(drive_root))
     except Exception:
         pass
+    # This worker's memory views are captured by short jobs (``memory_view_job``): a read that grows with the
+    # installation's history stays in no process that outlives it. A module changed on disk from here on is another source.
+    from ouroboros import memory_view_job
+
+    memory_view_job.JOBS_SINCE = time.time()
     # Stream this worker's append_jsonl log lines to the dashboard Logs panel.
     # The WS log sink lives only in the main process, so without this every
     # worker-task log line (queued/evolution/review/subagent) is written to file
@@ -518,6 +607,7 @@ def worker_main(wid: int, in_q: Any, out_q: Any, repo_dir: str, drive_root: str,
         log.warning("Worker %s could not measure its own process birth", wid, exc_info=True)
     try:
         _prepare_worker_task_runtime()
+        warmed = _warm_own_code(wid, preload_base) if preload_base else {}
         from ouroboros.utils import append_jsonl as _append_jsonl
         from ouroboros.utils import get_git_info as _get_git_info
         from ouroboros.utils import utc_now_iso as _utc_now_iso
@@ -531,6 +621,7 @@ def worker_main(wid: int, in_q: Any, out_q: Any, repo_dir: str, drive_root: str,
             "git_branch": _branch, "git_sha": _sha,
             **carrier_rss(),  # a fresh worker's own size, on every install (the plan's per-install measurement)
             **section_spans(),  # the birth: sections_ms / sections_cpu_ms of its steps and their counted work
+            **warmed,  # a told child only: preload with preload_failed, or preload_skipped
         })
     except Exception as _e:
         _log_worker_crash(wid, _drive, "worker_ready", _e, _tb.format_exc())
@@ -546,6 +637,7 @@ def worker_main(wid: int, in_q: Any, out_q: Any, repo_dir: str, drive_root: str,
     custody_owed.bind_wake(lambda: in_q.put({"type": "custody_owed_wake"}))
     probe = None  # an idle-retirement token, answered only once no local producer is owed
     while True:
+        task = None  # the wait below holds nothing of the turn before it
         try:
             try:
                 # Only an outstanding probe or an owed custody write is rechecked, at the hold
@@ -622,6 +714,14 @@ def run_worker_task(agent: Any, task: dict, *, wid: int, out_q: Any, repo_dir: s
     task_queue = task_event_queue(out_q, task, **hooks)
     pool_queue = getattr(runner, "_event_queue", None)
     runner._event_queue = task_queue
+    # The turn binds its context on its own copy of the catalog: a producer that outlives the turn keeps reading the
+    # turn's own context, and the process keeps nothing of an ended turn (its plan and memory view go with it).
+    catalog = getattr(runner, "tools", None)
+    if hasattr(catalog, "copy_for"):
+        runner.tools = catalog.copy_for(catalog._ctx)
+    from ouroboros import memory_view_job
+
+    memory_view_job.bind_turn(task.get("id"))
     try:
         try:
             with store_timing.metered() as meter:
@@ -631,16 +731,20 @@ def run_worker_task(agent: Any, task: dict, *, wid: int, out_q: Any, repo_dir: s
         except Exception as task_error:
             if on_failure is not None and on_failure(runner, task_error):
                 return
-            if carrier_turn is not None and not task.get("_presence_run"):
+            events = None
+            if not task.get("_presence_run") and (carrier_turn is not None or _owner_input_refused(task, task_error)):
                 # A conversation turn's failure is its own terminal, with the owner's keyed final (the old
-                # lane's words); a saved pause or unreadable evidence is left to recovery, as below.
+                # lane's words); a saved pause or unreadable evidence is left to recovery, as below. The spent
+                # budget's refusal before the body is returned like a carrier refusal: the slot stays alive. That
+                # refusal of the owner's fresh input ends the same way whatever first step its carrier still owed.
                 from supervisor.worker_chat_lane import conversation_exception_terminal
 
-                conversation_exception_terminal(runner, task, task_error, task_queue, drive_root,
-                                                quiet=carrier_turn.quiet)
+                events = conversation_exception_terminal(runner, task, task_error, task_queue, drive_root,
+                                                         quiet=carrier_turn is not None and carrier_turn.quiet)
             else:
                 _record_task_exception(runner, task, task_error, drive_root)
-            raise
+            if events is None:
+                raise
         finally:
             runner._event_queue = pool_queue
             if carrier_turn is not None:
@@ -668,9 +772,24 @@ def run_worker_task(agent: Any, task: dict, *, wid: int, out_q: Any, repo_dir: s
             task_queue.put(stamp_finalization_enqueue(e2))
     finally:
         task_queue.end_turn()  # after its returned events are stamped: late rows keep the address, the hooks go
+        if hasattr(catalog, "copy_for"):
+            runner.tools = catalog
+        memory_view_job.release_turn()
     _drain_dialogue_retry()
     if task_drive_root != str(drive_root):
         _release_drive_stores(task_drive_root)
+
+
+def _owner_input_refused(task: dict, error: BaseException) -> bool:
+    """Whether ERROR is the start gate's spent-budget refusal before the body (``agent.handle_task``'s typed
+    ``budget_exhausted``) of the owner's own fresh direct input (``usage_admission.start_gate_owns``, never a wake's):
+    by that origin and outcome it is the turn's own end, though the row carries no first step of its carrier, as a
+    message an older release saved for after Restart does (writers before b7316f35463 removed it, #5062)."""
+    from ouroboros.consciousness_authority import is_consciousness_origin
+    from ouroboros.usage_admission import start_gate_owns
+
+    refused = getattr(error, "before_task_start", False) and getattr(error, "control_reason", "") == "budget_exhausted"
+    return bool(refused) and start_gate_owns(task) and not is_consciousness_origin(task.get("metadata"))
 
 
 def _run_task_body(runner: Any, task: dict, task_drive_root: str, task_queue: Any, repo_dir: str = "",
@@ -775,6 +894,10 @@ def _record_task_exception(runner: Any, task: dict, exc: Exception, pool_drive_r
     except Exception:
         log.warning("Pause evidence of task %s is unreadable; recovery decides its exception",
                     task.get("id"), exc_info=True)
+        return
+    from supervisor.worker_chat_lane import attempt_lost
+
+    if attempt_lost(task, exc):
         return
     try:
         from ouroboros.agent import _task_exception_terminal

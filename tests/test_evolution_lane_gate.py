@@ -24,11 +24,35 @@ def _row(task_id, kind):
 @pytest.mark.parametrize("kind, holds", [("direct", False), ("presence", False), ("project", True)])
 def test_only_project_work_holds_the_evolution_idle_gate(tmp_path, monkeypatch, kind, holds):
     from supervisor import queue
-    from tests.test_evolution_redesign import _owner_campaign
+    from tests._usage_store_testing import fresh_tariff_reads
+    from tests.test_evolution_redesign import _owner_campaign, _settle
 
+    monkeypatch.setenv("TOTAL_BUDGET", "5")
+    monkeypatch.setenv("OUROBOROS_MODEL", "openai::gpt-5.2")
+    tariffs = fresh_tariff_reads(monkeypatch)
     pending, _notices, _ctx = _owner_campaign(tmp_path, monkeypatch)
     queue.RUNNING["turn-1"] = _row("turn-1", kind)
     status = queue.get_evolution_status_snapshot()
+    assert status["cost_accounting_status"] == "available"
+    assert (status["status"], status["running_count"]) == (
+        ("waiting_for_idle", 1) if holds else ("idle_ready", 0))
+    if not holds:
+        # The same conversation row leaves the gate open. Only the exact reached limit can refuse here.
+        _settle(tmp_path, "late-charge", 5.25)
+        blocked = queue.get_evolution_status_snapshot()
+        assert (blocked["status"], blocked["cost_accounting_status"]) == ("budget_blocked", "available")
+        from ouroboros import usage_accounting as ua
+        real, reads = ua.usage_projection, []
+
+        def observe(*args, **kwargs):
+            reads.append(kwargs.get("allow_stale", False))
+            return real(*args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(ua, "usage_projection", observe)
+            queue.enqueue_evolution_task_if_needed()
+        assert reads == [True, False]  # the tick confirms a reached limit against the exact ledger
+        assert pending == [] and tariffs.settled()
+        monkeypatch.setenv("TOTAL_BUDGET", "6")
     queue.enqueue_evolution_task_if_needed()
-    assert (status["status"] == "waiting_for_idle") is holds and status["running_count"] == (1 if holds else 0)
     assert [row.get("type") for row in pending] == ([] if holds else ["evolution"])

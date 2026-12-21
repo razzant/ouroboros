@@ -65,7 +65,7 @@ def test_people_words_reach_the_wake_whole_with_author_and_address(tmp_path, pla
                                   "Echoed: " + LONG, "Bot report: " + LONG]):
         assert line.endswith(text) and addresses[text] in line, "whole words under their exact address"
     assert "my human: Anton" in lines[2] and lines[2].startswith("- owner message in ")
-    assert "; the account I send as: " in lines[3] and lines[3].startswith("- message in a place in ")  # my account
+    assert "[the account I send as: " in lines[3] and lines[3].startswith("- message in a place in ")  # my account
     assert "Sasha [" in lines[1] and "my human" not in lines[1] and "a bot" not in lines[1]
     assert "a bot: Ci-Bot" in lines[4], "a connector-marked bot comes whole with its author fact (owner Q2=A)"
     text = observation.full_text()
@@ -255,3 +255,38 @@ def test_a_heard_arrival_says_why_it_woke_nothing_and_a_change_reads_as_one(tmp_
     assert "heard" not in words_line and words_line.endswith("Plain new words")
     stored = [json.loads(line) for line in observation.source_bytes().decode("utf-8").splitlines()[1:]]
     assert change_line in [row["line"] for row in stored], "the stored source (the pointer form's reader) says it too"
+
+
+def test_wake_reuses_a_reply_parent_without_shortening_a_separate_reaction_fact(tmp_path):
+    """A real observation keeps reaction context whole even when a copied reply parent can yield."""
+    connected = places.connect_place(tmp_path, connector="bridge", provider="telegram", account_id="47", label="Design")
+
+    def telegram(name, actor_id, ident, text, **facts):
+        sent = T0 - 100 + ident
+        row = _place_row(connected, name, text, sent, platform_actor_id=str(actor_id), kind="user", is_bot=False)
+        row["source"] = "presence:telegram"
+        row["transport"].update(provider="telegram", account_id="47", conversation_id="-620", thread_id="",
+                                message={"event_kind": "message", "message_id": ident,
+                                         "sent_at_epoch": int(sent), **facts})
+        return row
+
+    body = "The blue panel belongs on the left. " * 12 + "Keep the heading."
+    response = "I kept the heading."
+    parent = telegram("alex", 52, 1, body)
+    reply = telegram("bea", 54, 2, response, reply_to_message_id=1, reply_to_message={
+        "message_id": 1, "date": int(T0 - 99), "text": body,
+        "from": {"id": 52, "first_name": "Alex", "is_bot": False}, "chat": {"id": -620}})
+    gesture = telegram("cam", 55, 3, "", event_kind="message_reaction", message_id=2, reaction={
+        "schema_version": 1, "change": "add", "new": [{"value": "👍"}],
+        "target": {"message_id": "2", "author": {"display_name": "Bea"},
+                   "excerpt": {"text": response, "truncated": False}}})
+    _chat(tmp_path, parent, reply, gesture)
+    observation = _observe(tmp_path)
+    text = observation.full_text()
+    assert text.count(body) == 1 and "same words are shown above (memory_read(source_ref=" in text
+    addresses = _stored(tmp_path)
+    assert f"] {body}" in text and addresses[body] in text
+    assert f"] {response}" in text and addresses[response] in text
+    reaction, = (line for kind, _, line in observation.events if kind == "correspondent_reaction")
+    assert f'[Reaction, not speech: added 👍 on message 2 from Bea: "{response}" (excerpt)]' in reaction
+    assert reaction in text

@@ -103,6 +103,13 @@ def prepared(tmp_path, root, kind="review", *, source_kind="git", operation="op-
     return current.run(root, entry.run_id), area, source
 
 
+def _boot_and_first_pass(maintenance):
+    """A boot's custody sweep, then its generation's first delegated reconcile: the periodic pass's step (a boot
+    itself never waits on an engine)."""
+    maintenance._startup_custody_sweep()
+    maintenance._reconcile_delegated_runs(maintenance._live_task_ids)
+
+
 def quiet_custody(root, monkeypatch, engine):
     from ouroboros import claudexor_daemon, process_custody, process_scope, terminal_projection
     from supervisor import active_activity, terminal_delivery
@@ -131,7 +138,7 @@ def test_recovered_review_uses_native_subject_and_separate_terminal_bytes(tmp_pa
     entry, area, source = prepared(tmp_path, root, source_kind=source_kind)
     quiet_custody(root, monkeypatch, Engine())
     for _ in range(2):
-        maintenance._startup_custody_sweep()
+        _boot_and_first_pass(maintenance)
     saved = current.run(root, entry.run_id)
     assert saved.settled and saved.terminal_state == "succeeded" and saved.terminal_source
     assert body._read_source(root, saved, saved.terminal_source)["primaryOutput"]["text"] == ANSWER
@@ -152,7 +159,7 @@ def test_recovered_review_uses_native_subject_and_separate_terminal_bytes(tmp_pa
         assert receipt["source"]["tree"] == source["tree"]
     elif source_kind == "directory":
         assert (evidence / "files" / "check.py").read_bytes() == b"# reviewer or delegate output\n"
-    maintenance._startup_custody_sweep()
+    _boot_and_first_pass(maintenance)
     maintenance._prune_review_checkouts()
     assert rc._receipt(root, "review", "op-one") == receipt
     assert len(list(evidence.parent.glob("evidence*"))) == 1
@@ -327,7 +334,7 @@ def test_supervisor_reaches_ready_and_real_assignment_while_both_captures_are_bl
         assert not release.is_set() and not current.run(root, entries[0].run_id).patch_captured
         assert not rc._receipt(root, "review", "op-one")
         # Another recovery observes the same settlements without joining either archive.
-        maintenance._startup_custody_sweep()
+        _boot_and_first_pass(maintenance)
         release.set()
         _until(lambda: current.run(root, entries[0].run_id).patch_captured)
         _until(lambda: rc._receipt(root, "review", "op-one").get("status") == "retained")
@@ -354,7 +361,7 @@ def test_body_stop_mid_capture_keeps_named_files_pending_for_the_next_generation
     entry, area, _source = prepared(tmp_path, root, "ordinary")
     engine = Engine()
     quiet_custody(root, monkeypatch, engine)
-    maintenance._startup_custody_sweep()
+    _boot_and_first_pass(maintenance)
     actual = worktrees.capture_result_commit
     entered, release = threading.Event(), threading.Event()
     def blocked(*args, **kwargs):

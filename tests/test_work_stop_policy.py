@@ -304,6 +304,21 @@ def test_restored_row_class_names_what_a_restored_row_needs(tmp_path, monkeypatc
     money = {"r": {"status": "paused", "scope": "root", "root_task_id": "r", "fence_id": "f"}}
     owner = {"r": {**money["r"], "cause": "owner_pause"}}
     assert needs() == needs(fences={"other": owner["r"]}) == "continues"  # nothing stands before a plain row
+    # A queued row whose Project hold promises no start by itself (``HOLD_LABELS``) is never counted as continuing;
+    # one the host rechecks by itself still is, and a Pause beside such a hold still reads first.
+    unproven, unsent, lookup = ({"_project_admission_restore_hold": {"reason": reason}} for reason in (
+        "project_assignment_unproven", "project_dispatch_unconfirmed", "project_routing_fence_lookup_failed"))
+    assert needs(unproven) == needs(unsent) == "not_starting" and needs(lookup) == "continues"
+    assert needs(unproven, owner) == "paused"
+    # A held row whose failure its host already records (a passed deadline, a changed placement) promises no start
+    # either, whatever it was held for; a Pause beside it still reads as its own stop.
+    ending = {"_terminalization_retry": {"status": "failed"}}
+    changed = {"_project_admission_restore_hold": {"reason": "project_routing_fence_changed"}, **ending}
+    assert needs(changed) == needs({**lookup, **ending}) == needs({**unproven, **ending}) == "not_starting"
+    assert needs(ending) == "not_starting"  # a failed result write can be the only marker left by restore
+    assert needs(changed, owner) == needs(ending, owner) == "paused"
+    assert restored_rows_text(tmp_path, [row, {**row, **unproven}], {}) == (
+        "Continuing by themselves: 1; not starting by themselves: 1.")
     # A refusal is no stop for current_stop, yet a row that carries one does not continue by itself.
     assert needs({"_budget_pause": {"refusal": {"reason": "restore_refused:source_missing"}}}) == "resume"
     assert needs({"_budget_pause_hold": {"reason": "dispatch_outcome_unknown"}}) == "resume"

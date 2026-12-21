@@ -11,29 +11,27 @@ Owns at most one supervised ``PeerSshHolder`` per opener channel link for each d
 from __future__ import annotations
 
 import contextlib
-import json
 import logging
 import os
 import pathlib
-import shlex
 import threading
 import time
 from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
 
-from ouroboros import peer_channel, peer_links, peer_ssh
+from ouroboros import peer_channel, peer_channel_tls, peer_links, peer_opener_tls, peer_ssh
 from ouroboros.peer_links import PeerLinkError
+from ouroboros.peer_remote_cli import (
+    _is_peer_code,
+    _parse_remote_cli_result,
+    _remote_code_unreadable,
+    _ssh_failure_to_link_error,
+    run_for_link,
+    run_link_command,
+)
 from ouroboros.peer_ssh import (
-    REASON_AUTH_REQUIRED,
-    REASON_FORWARDING_REFUSED,
-    REASON_HOST_KEY_FAILED,
-    REASON_INVALID_CONFIG,
-    REASON_PLATFORM_UNSUPPORTED,
     REASON_REMOTE_DOOR_UNREACHABLE,
     REASON_SESSION_CLOSED,
-    REASON_SESSION_HUNG,
-    REASON_SOCKET_PATH_TOO_LONG,
-    REASON_SSH_NOT_FOUND,
     STATE_FAILED,
     STATE_STARTING,
     STATE_STOPPED,
@@ -65,176 +63,8 @@ def _canonical_root(root: Any) -> str:
     return os.path.realpath(str(pathlib.Path(root)))
 
 
-def _door_ready_for_holder(root: Any) -> bool:
-    # A socket's inode/UID identifies neither its owning process nor a live listener here.
-    return peer_channel.is_door_supported() and bool(peer_channel.door_status(root).get("listening"))
-
-
-def _remote_cli_cmd(subargs: Sequence[str]) -> str:
-    """Build an injection-safe ``/bin/sh -c`` wrapper locating ``ouroboros`` on minimal SSH PATH."""
-    if not subargs or any(not isinstance(arg, str) or not arg or "\x00" in arg for arg in subargs):
-        raise ValueError("remote CLI arguments must be non-empty strings without NUL bytes")
-    quoted = " ".join(shlex.quote(arg) for arg in subargs)
-    inner = (
-        'PATH="$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; '
-        'if command -v ouroboros >/dev/null 2>&1; then BIN="$(command -v ouroboros)"; '
-        'elif [ -x "$HOME/Ouroboros/.venv/bin/ouroboros" ]; then BIN="$HOME/Ouroboros/.venv/bin/ouroboros"; '
-        'elif [ -x "$HOME/ouroboros/.venv/bin/ouroboros" ]; then BIN="$HOME/ouroboros/.venv/bin/ouroboros"; '
-        'elif [ -x "$HOME/Ouroboros/venv/bin/ouroboros" ]; then BIN="$HOME/Ouroboros/venv/bin/ouroboros"; '
-        'else echo "ouroboros_cli_not_found" >&2; exit 127; fi; '
-        f'exec "$BIN" {quoted}'
-    )
-    return f"/bin/sh -c {shlex.quote(inner)}"
-
-
-def _extract_json_dict(text: str) -> dict[str, Any] | None:
-    """Decode the last top-level JSON object (single- or multi-line) even after shell login banners."""
-    raw = (text or "").strip()
-    if not raw:
-        return None
-    try:
-        parsed = json.loads(raw)
-        if isinstance(parsed, dict):
-            return parsed
-    except ValueError:
-        pass
-    decoder = json.JSONDecoder()
-    best: dict[str, Any] | None = None
-    best_end = -1
-    idx = raw.find("{")
-    while idx != -1:
-        try:
-            obj, end = decoder.raw_decode(raw, idx)
-            if isinstance(obj, dict) and end >= best_end:
-                best, best_end = obj, end
-                idx = raw.find("{", end)
-                continue
-        except ValueError:
-            pass
-        idx = raw.find("{", idx + 1)
-    return best
-
-
-def _ssh_failure_to_link_error(reason: str, subreason: str, detail: str, *, alias: str) -> PeerLinkError:
-    """Map a ``PeerSshHolder`` or ``run_ssh_command`` failure into a plain owner sentence + raw ``ssh_detail``."""
-    who = alias or "remote host"
-    raw = (detail or "").strip()
-    if reason == REASON_PLATFORM_UNSUPPORTED:
-        return PeerLinkError("peer_door_unsupported", "Cross-machine SSH links require macOS or Linux.", 501, raw_detail=raw)
-    if reason == REASON_SSH_NOT_FOUND:
-        return PeerLinkError("ssh_not_found", "The ssh command was not found on this computer.", 503, raw_detail=raw)
-    if reason == REASON_SOCKET_PATH_TOO_LONG:
-        return PeerLinkError("socket_path_too_long", "Data folder path exceeds the 103-byte SSH Unix socket limit.", 400, raw_detail=raw)
-    if reason == REASON_INVALID_CONFIG:
-        if subreason == "channel_session_exhausted":
-            return PeerLinkError(subreason, "Introduce the linked Ouroboros again.", 409, raw_detail=raw)
-        return PeerLinkError("invalid_ssh_alias", f"Enter a valid SSH host name for {who}.", 400, raw_detail=raw)
-    if reason == REASON_AUTH_REQUIRED:
-        return PeerLinkError(
-            "auth_required",
-            f"SSH to {who} needs your sign-in. Run `ssh {who}` in Terminal to unlock your key, then try again.",
-            401,
-            raw_detail=raw,
-        )
-    if reason == REASON_HOST_KEY_FAILED:
-        if subreason == "changed":
-            return PeerLinkError(
-                "host_key_failed",
-                f"SSH host key for {who} changed — stopped for safety. Check ~/.ssh/known_hosts, then try again.",
-                502,
-                raw_detail=raw,
-            )
-        return PeerLinkError(
-            "host_key_failed",
-            f"{who} is not in ~/.ssh/known_hosts yet. Connect once with `ssh {who}` in Terminal, then try again.",
-            502,
-            raw_detail=raw,
-        )
-    if reason == REASON_REMOTE_DOOR_UNREACHABLE:
-        return PeerLinkError(
-            "remote_door_unreachable",
-            f"Ouroboros on {who} is not running or its letters door is closed.",
-            502,
-            raw_detail=raw,
-        )
-    if reason == REASON_FORWARDING_REFUSED:
-        if subreason == "disabled":
-            return PeerLinkError(
-                "forwarding_refused",
-                f"{who} refused Unix-socket forwarding (AllowStreamLocalForwarding).",
-                502,
-                raw_detail=raw,
-            )
-        return PeerLinkError(
-            "forwarding_refused",
-            f"Could not open the SSH letter forward to {who}.",
-            502,
-            raw_detail=raw,
-        )
-    if reason == REASON_COMMAND_TIMEOUT:
-        return PeerLinkError("host_unreachable", f"SSH connection to {who} timed out.", 504, raw_detail=raw)
-    if reason in (REASON_HOST_UNREACHABLE, REASON_SESSION_HUNG, REASON_SESSION_CLOSED):
-        return PeerLinkError("host_unreachable", f"Cannot reach {who} over SSH.", 502, raw_detail=raw)
-    return PeerLinkError(reason or "host_unreachable", f"SSH to {who} failed.", 502, raw_detail=raw)
-
-
-def _remote_code_unreadable(alias: str) -> PeerLinkError:
-    return PeerLinkError("remote_code_unreadable", f"Ouroboros on {alias} did not return a readable code.", 502)
-
-
-def _is_peer_code(code: Any) -> bool:
-    return isinstance(code, str) and len(code) == 6 and code.isascii() and code.isdecimal()
-
-
-def _parse_remote_cli_result(
-    res: PeerSshCommandResult, *, alias: str, reading_code: bool = False,
-) -> dict[str, Any]:
-    """Parse remote ``ouroboros link ... --json`` output or raise a typed owner-readable refusal."""
-    stderr = (res.stderr or "").strip()[-2000:]
-    if getattr(res, "overflow", False):
-        raise PeerLinkError("remote_cli_output_too_large", f"Remote command on {alias} returned too much output.",
-                            502, raw_detail=stderr)
-    if res.timed_out:
-        raise _ssh_failure_to_link_error(REASON_COMMAND_TIMEOUT, "", stderr, alias=alias)
-    if res.reason:
-        failure = peer_ssh.classify_ssh_failure(res.stderr, returncode=255) if res.returncode == 255 else None
-        sub = failure.subreason if failure is not None and failure.reason == res.reason else ""
-        detail = (failure.detail if failure is not None else "") or stderr
-        raise _ssh_failure_to_link_error(res.reason, sub, detail[-2000:], alias=alias)
-    if res.returncode == 127 or "ouroboros_cli_not_found" in (res.stderr or ""):
-        raise PeerLinkError(
-            "remote_cli_not_found",
-            f"Ouroboros CLI was not found on {alias}; install it on PATH or use «I have an invitation» manually.",
-            502,
-        )
-    data = _extract_json_dict(res.stdout)
-    refusal = str(data.get("refusal_code") or data.get("error") or "") if data else ""
-    if refusal == "response_interrupted":
-        raise PeerLinkError(
-            "response_interrupted",
-            f"Connection to Ouroboros on {alias} was interrupted before its reply finished; "
-            "check its status before retrying.",
-            502,
-            raw_detail=str(data.get("detail") or stderr).strip()[:300],
-        )
-    if refusal == "server_unreachable":
-        raise PeerLinkError("remote_server_unreachable", f"Ouroboros on {alias} is not running.", 502)
-    if refusal == "peer_door_not_running":
-        raise PeerLinkError("remote_door_not_running", f"The letters door on {alias} is not running.", 502)
-    if refusal:
-        detail = str(data.get("detail") or data.get("error") or refusal)
-        raw_status = data.get("status")
-        status = {"peer_door_unsupported": 501, "peer_door_dir_invalid": 503, "link_unknown": 401}.get(refusal)
-        if status is None:
-            status = raw_status if type(raw_status) is int and 400 <= raw_status < 600 else 502
-        raise PeerLinkError(refusal, detail, status)
-    if res.returncode != 0:
-        raise PeerLinkError("remote_cli_failed", f"Remote command on {alias} failed.", 502, raw_detail=stderr)
-    if data is None:
-        if reading_code:
-            raise _remote_code_unreadable(alias)
-        raise PeerLinkError("remote_cli_failed", f"Ouroboros on {alias} returned an unreadable response.", 502)
-    return data
+def _door_ready_for_holder(root: Any, row: Mapping[str, Any] | None = None) -> bool:
+    return peer_channel_tls.door_listening(root, row)  # the door ``row`` uses (TLS for v3); without a row, either
 
 
 def _ssh_intro_text(label: str, own_label: str, note: str) -> tuple[str, str, str]:
@@ -244,11 +74,18 @@ def _ssh_intro_text(label: str, own_label: str, note: str) -> tuple[str, str, st
     return label, own_label, peer_links._text(note, "note", limit=2000, required=False)
 
 
+def _invited_door(payload: Mapping[str, Any]) -> Any:
+    """The host's letters door a cross-machine invitation names, as ``_PeerSshManager._remote_door`` reads a link's."""
+    if "door_port" in payload:
+        return peer_opener_tls.named_door(payload["door_port"], payload["door_cert_sha256"])
+    return peer_ssh.validate_remote_door_dir(payload["door_dir"])
+
+
 @dataclass
 class _ManagedHolder:
     link_id: str
     alias: str
-    remote_door_dir: str
+    remote_door: Any  # _PeerSshManager._remote_door
     holder: PeerSshHolder
     pairing: bool = False
     pairing_expires_at: float = 0.0
@@ -311,16 +148,22 @@ class _PeerSshManager:
         status = holder.status()
         if not announce and status.subreason == "channel_check_unsupported":
             return None  # this legacy door rejected the original read-only check for this session
-        op = "announce" if fresh else "check"
+        # Promotion of a pairing holder owes its first delivery announcement. Owner Reconnect on
+        # an established channel does not reannounce the old session; failed proof starts a new one.
+        promoted = announce and not fresh and not status.remote_code_check
+        return_port = peer_opener_tls.return_port(getattr(session, "remote_end", ""))  # 0: a v2 session
+        op, announced = "announce" if fresh else "check", {}
         try:
             with acting_as(self.root):
-                announced = peer_channel.announce_channel(self.root, session.link_id, session.session) if fresh else {}
-                op = "check"
-                ack = peer_channel.check_channel(self.root, session.link_id, session.session)
-                # Promotion of a pairing holder owes its first delivery announcement. Owner Reconnect on
-                # an established channel does not reannounce the old session; failed proof starts a new one.
-                if announce and not fresh and not status.remote_code_check:
-                    if ack.get("return_check") not in ("unavailable", "mismatch", "unreadable"):
+                if return_port and (fresh or promoted):
+                    op = "announce"  # a v3 host answers it after its own check of that port: there is no other to make
+                    ack = peer_opener_tls.propose_return(self.root, session.link_id, session.session, return_port)
+                else:
+                    if fresh:
+                        announced = peer_channel.announce_channel(self.root, session.link_id, session.session)
+                    op = "check"
+                    ack = peer_channel.check_channel(self.root, session.link_id, session.session)
+                    if promoted and ack.get("return_check") not in ("unavailable", "mismatch", "unreadable"):
                         op = "announce"
                         announced = peer_channel.announce_channel(self.root, session.link_id, session.session)
         except PeerLinkError as exc:
@@ -390,15 +233,17 @@ class _PeerSshManager:
         timer.start()
 
     def _stop_entry(self, link_id: str, *, timeout_sec: float = 3.0, expired_entry: _ManagedHolder | None = None,
-                    expected_entry: _ManagedHolder | None = None) -> None:
+                    expected_entry: _ManagedHolder | None = None) -> bool:
+        """Ask the link's holder to stop and wait up to ``timeout_sec``: whether its SSH process is confirmed ended.
+        ``False`` also when this call stopped nothing (no such holder, another one, or one already retiring)."""
         with self._lock:
             entry = self._holders.get(link_id)
             if entry is None or entry.retiring:
-                return
+                return False
             if expected_entry is not None and entry is not expected_entry:
-                return
+                return False
             if expired_entry is not None and (entry is not expired_entry or not entry.pairing):
-                return
+                return False
             entry.retiring = True
             self._owner_reconnected.discard(link_id)
             if entry.pairing_timer is not None:
@@ -408,10 +253,11 @@ class _PeerSshManager:
             entry.holder.stop(timeout_sec=timeout_sec)
         if entry.holder.is_stopped():
             self._finish_retirement(entry)
-        else:
-            # Keep the reservation until this particular supervision thread is done with its sockets.
-            threading.Thread(target=self._finish_retirement, args=(entry,), daemon=True,
-                             name=f"peer-ssh-retire-{link_id[:12]}").start()
+            return True
+        # Keep the reservation until this particular supervision thread is done with its sockets.
+        threading.Thread(target=self._finish_retirement, args=(entry,), daemon=True,
+                         name=f"peer-ssh-retire-{link_id[:12]}").start()
+        return False
 
     def _finish_retirement(self, entry: _ManagedHolder) -> None:
         if not entry.holder.is_stopped():
@@ -422,11 +268,19 @@ class _PeerSshManager:
             self._holders.pop(entry.link_id)
         self.sync_link(entry.link_id)
 
-    def _start_pairing_holder(self, *, link_id: str, ssh_alias: str, remote_door_dir: str,
-                              wait_timeout_sec: float = PAIRING_WAIT_TIMEOUT_SEC) -> tuple[_ManagedHolder, str]:
-        peer_channel.require_door_running(self.root)
-        holder = self._new_holder(link_id, ssh_alias, remote_door_dir)
-        entry = _ManagedHolder(link_id, ssh_alias, remote_door_dir, holder, pairing=True)
+    def _start_pairing_holder(self, *, link_id: str, ssh_alias: str, remote_door: Any, remote_shell: str = "",
+                              wait_timeout_sec: float = PAIRING_WAIT_TIMEOUT_SEC) -> tuple[_ManagedHolder, Any]:
+        """The holder of a link being introduced, and its open channel for ``peer_links.accept_invite``: the session, or
+        an ``OpenedChannel`` to a v3 host."""
+        own_cert = ""
+        if isinstance(remote_door, peer_opener_tls.HostDoor):
+            from ouroboros.peer_door import ensure_tls_door_running
+
+            own_cert = ensure_tls_door_running(self.root)["door_cert_sha256"]
+        else:
+            peer_channel.require_local_door_running(self.root)
+        holder = self._new_holder(link_id, ssh_alias, remote_door)
+        entry = _ManagedHolder(link_id, ssh_alias, remote_door, holder, pairing=True)
         with self._lock:
             if self._stopped or link_id in self._holders:
                 raise PeerLinkError("peer_channel_refused", "an SSH holder already owns this link or is stopping", 409)
@@ -435,20 +289,23 @@ class _PeerSshManager:
         if started:
             snap = holder.wait_for_state((STATE_UP, STATE_FAILED, STATE_WAITING_OWNER, STATE_STOPPED), timeout_sec=wait_timeout_sec)
             if snap.state == STATE_UP and snap.session:
-                return entry, snap.session
+                return entry, snap.session if not own_cert else peer_opener_tls.OpenedChannel(
+                    snap.session, peer_opener_tls.return_port(snap.remote_end), own_cert, remote_shell)
         else:
             snap = holder.status()
         self._stop_entry(link_id, timeout_sec=2.0)
         reason = snap.reason or (REASON_COMMAND_TIMEOUT if snap.state == STATE_STARTING else REASON_HOST_UNREACHABLE)
         raise _ssh_failure_to_link_error(reason, snap.subreason, snap.detail, alias=ssh_alias)
 
-    def _accept_over_ssh(self, invite: str, link_id: str, alias: str, remote_door_dir: str, **choice) -> tuple[dict, _ManagedHolder]:
-        entry = None
+    def _accept_over_ssh(self, invite: str, link_id: str, alias: str, remote_door: Any, *, remote_shell: str = "",
+                         **choice) -> tuple[dict, _ManagedHolder]:
+        entry = opened = None
 
-        def start_channel() -> str:
-            nonlocal entry
-            entry, session = self._start_pairing_holder(link_id=link_id, ssh_alias=alias, remote_door_dir=remote_door_dir)
-            return session
+        def start_channel() -> Any:
+            nonlocal entry, opened
+            entry, opened = self._start_pairing_holder(link_id=link_id, ssh_alias=alias, remote_door=remote_door,
+                                                       remote_shell=remote_shell)
+            return opened
 
         try:
             link = peer_links.accept_invite(self.root, invite, ssh_alias=alias, _start_channel=start_channel, **choice)
@@ -457,17 +314,45 @@ class _PeerSshManager:
                 self._stop_entry(link_id, timeout_sec=2.0)
             raise
         assert entry is not None
+        if isinstance(opened, peer_opener_tls.OpenedChannel):
+            self._propose_first_return(link_id, entry, alias, opened)
         with self._lock:
             if self._holders.get(link_id) is entry and entry.pairing:
                 entry.pairing_expires_at = time.monotonic() + PAIRING_HOLD_TTL_SEC
                 self._arm_pairing_timer(entry)
         return link, entry
 
-    def _new_holder(self, link_id: str, alias: str, remote_door_dir: str) -> PeerSshHolder:
+    def _propose_first_return(self, link_id: str, entry: _ManagedHolder, alias: str,
+                              opened: peer_opener_tls.OpenedChannel) -> None:
+        peer_opener_tls.propose_first_return(
+            self.root, link_id, alias, opened,
+            on_exposed=lambda: self._stop_entry(link_id, timeout_sec=3.0, expected_entry=entry))
+
+    @staticmethod
+    def _remote_door(row: Mapping[str, Any]) -> Any:
+        """The host's letters door an opener's link names: a v2 host's directory, a v3 host's ``HostDoor``; false when it
+        names none. A link with a door certificate is never read as a v2 one."""
+        if peer_channel_tls.wants_tls(row):
+            return peer_opener_tls.host_door(row)
+        return str(row.get("remote_door_dir") or "").strip()
+
+    def _new_holder(self, link_id: str, alias: str, remote_door: Any) -> PeerSshHolder:
         from ouroboros.place_projection import queue_peer_channel_change
 
-        holder = PeerSshHolder(link_id=link_id, alias=alias, remote_door_dir=remote_door_dir,
-                               local_dir=peer_channel.ensure_door_dir(self.root, create=True),
+        windows, holder_cls = peer_channel.IS_WINDOWS, PeerSshHolder
+        if isinstance(remote_door, peer_opener_tls.HostDoor):
+            from ouroboros import peer_ssh_tls
+
+            holder_cls = peer_ssh_tls.WindowsTlsHolder if windows else peer_ssh_tls.PosixTlsHolder
+        elif windows:  # one contained ssh.exe with both forwards; no ControlMaster
+            from ouroboros.peer_win_ssh import WindowsPeerSshHolder as holder_cls
+        if windows:
+            from ouroboros.peer_win_endpoint import descriptor_dir
+
+            local_dir = descriptor_dir(self.root)  # each of its attempts checks it: an unfinished check is retried
+        else:
+            local_dir = peer_channel.ensure_door_dir(self.root, create=True)
+        holder = holder_cls(link_id=link_id, alias=alias, remote_door_dir=remote_door, local_dir=local_dir,
                                next_session=self._next_session_allocator(link_id), drive_root=self.root,
                                ssh_executable=self._effective_ssh(),
                                check_link=lambda session: self._observe_channel(holder, session),
@@ -500,7 +385,7 @@ class _PeerSshManager:
             return False
         if row.get("revoked_at") or row.get("remote_unknown_at") or not row.get("code_confirmed_at"):
             return False
-        if not str(row.get("ssh_alias") or "").strip() or not str(row.get("remote_door_dir") or "").strip():
+        if not str(row.get("ssh_alias") or "").strip() or not self._remote_door(row):
             return False
         if place is None or getattr(place, "connector", "") != peer_links.CONNECTOR:
             return False
@@ -509,9 +394,8 @@ class _PeerSshManager:
     def _ensure_permanent_holder(self, link_id: str, row: Mapping[str, Any], *, reconnect: bool = False,
                                  past_switch: bool = True) -> PeerSshHolder | None:
         """``past_switch``: the owner's retry leaves the mark ``_owner_retry_admits`` reads; a retry on Pause leaves none."""
-        alias = str(row.get("ssh_alias") or "").strip()
-        remote_door_dir = str(row.get("remote_door_dir") or "").strip()
-        if not alias or not remote_door_dir or not _door_ready_for_holder(self.root):
+        alias, remote_door = str(row.get("ssh_alias") or "").strip(), self._remote_door(row)
+        if not alias or not remote_door or not _door_ready_for_holder(self.root, row):
             return None
         with self._lock:
             if self._reconciling.get(link_id):
@@ -526,7 +410,7 @@ class _PeerSshManager:
             if existing is not None and existing.retiring:
                 return None
             if existing is not None and not existing.holder.is_stopped():
-                if existing.holder.stopping or (existing.alias, existing.remote_door_dir) != (alias, remote_door_dir):
+                if existing.holder.stopping or (existing.alias, existing.remote_door) != (alias, remote_door):
                     return None
                 if existing.pairing:
                     existing.pairing = False
@@ -534,9 +418,9 @@ class _PeerSshManager:
                     self._arm_pairing_timer(existing)
                     existing.holder.promote_on_up(self._make_on_up(existing.holder))
                 return existing.holder
-            holder = self._new_holder(link_id, alias, remote_door_dir)
+            holder = self._new_holder(link_id, alias, remote_door)
             holder.set_on_up(self._make_on_up(holder))
-            self._holders[link_id] = _ManagedHolder(link_id, alias, remote_door_dir, holder)
+            self._holders[link_id] = _ManagedHolder(link_id, alias, remote_door, holder)
             holder.start()
             return holder
 
@@ -620,7 +504,7 @@ class _PeerSshManager:
         from ouroboros.places import place_records
 
         if reconnect:
-            peer_channel.require_door_running(self.root)
+            peer_channel_tls.require_door(self.root, link_id=link_id)
         with self._lock:
             entry = self._holders.get(link_id)
         registry = peer_links.read_registry(self.root)
@@ -687,7 +571,8 @@ class _PeerSshManager:
         if self._stopped:
             # A manager that stopped serving holds nothing it can supervise: refuse before the door read.
             raise PeerLinkError("peer_door_not_running", "The letters door is shutting down.", 503)
-        peer_channel.require_door_running(self.root)
+        if not _door_ready_for_holder(self.root):
+            peer_channel.require_local_door_running(self.root)
         label, own_label, note = _ssh_intro_text(label, own_label, note)
         if type(may_start) is not bool:
             raise PeerLinkError("invalid_request", "may_start must be a boolean", 400)
@@ -720,29 +605,22 @@ class _PeerSshManager:
     def _connect_ssh(self, alias: str, *, label: str, own_label: str, note: str,
                      may_start: bool, remote_may_start: bool, attempt_id: str = "") -> dict[str, Any]:
         invite_args = ["link", "invite", "--remote", "--may-start" if remote_may_start else "--no-may-start", "--json"]
-        if own_label:
-            invite_args.append(f"--label={own_label}")
-        res = peer_ssh.run_ssh_command(
-            alias,
-            _remote_cli_cmd(invite_args),
-            drive_root=self.root,
-            timeout_sec=REMOTE_CLI_TIMEOUT_SEC,
-            ssh_executable=self._effective_ssh(),
-        )
+        res, remote_shell = run_link_command(lambda command: self._ssh_once(alias, command, REMOTE_CLI_TIMEOUT_SEC),
+                                             invite_args, alias=alias, label=own_label)
         invite_data = _parse_remote_cli_result(res, alias=alias)
         invite_text = str(invite_data.get("invite") or "").strip()
         payload = peer_links.parse_invite(invite_text)
-        if "door_dir" not in payload:
-            raise PeerLinkError("invite_invalid", f"{alias} did not return a cross-machine v2 invitation", 502)
+        if "url" in payload:
+            raise PeerLinkError("invite_invalid", f"{alias} did not return a cross-machine invitation", 502)
         if payload["may_start"] is not remote_may_start:
             raise PeerLinkError("invite_invalid", "The invitation has different permissions from this attempt.", 502)
         try:
-            remote_door_dir = peer_ssh.validate_remote_door_dir(payload["door_dir"])
+            remote_door = _invited_door(payload)
         except ValueError as exc:
             raise PeerLinkError("invite_invalid", f"invalid remote door_dir: {exc}", 502) from exc
         link_id = payload["link_id"]
 
-        link, _ = self._accept_over_ssh(invite_text, link_id, alias, remote_door_dir,
+        link, _ = self._accept_over_ssh(invite_text, link_id, alias, remote_door, remote_shell=remote_shell,
                                        label=label, own_label=own_label, note=note, may_start=may_start, _ssh_auto=True,
                                        _connect_attempt=attempt_id)
 
@@ -784,37 +662,42 @@ class _PeerSshManager:
         own_label: str = "",
         note: str = "",
     ) -> dict[str, Any]:
-        """Manual v2 acceptance with ``ssh_alias``: start pairing holder, then accept over its channel."""
-        peer_channel.require_door_running(self.root)
+        """Manual acceptance with ``ssh_alias``: start pairing holder, then accept over its channel."""
         label, own_label, note = _ssh_intro_text(label, own_label, note)
         payload = peer_links.parse_invite(invite)
-        if "door_dir" not in payload:
-            raise PeerLinkError("unexpected_fields", "ssh_alias applies only to cross-machine (v2) invitations", 400)
+        if "url" in payload:
+            raise PeerLinkError("unexpected_fields", "ssh_alias applies only to cross-machine invitations", 400)
+        peer_channel_tls.require_door(self.root, tls="door_port" in payload)  # its version's door, before any write
         try:
             alias = peer_ssh.validate_ssh_alias(str(ssh_alias or "").strip())
-            remote_door_dir = peer_ssh.validate_remote_door_dir(payload["door_dir"])
+            remote_door = _invited_door(payload)
         except ValueError as exc:
             raise PeerLinkError("invalid_ssh_alias", str(exc), 400) from exc
 
-        link, _ = self._accept_over_ssh(invite, payload["link_id"], alias, remote_door_dir,
+        link, _ = self._accept_over_ssh(invite, payload["link_id"], alias, remote_door,
                                         label=label, own_label=own_label, note=note, may_start=may_start)
         return link
 
-    def _run_remote_for_link(self, link_id: str, alias: str, subargs: Sequence[str], *, timeout_sec: float) -> PeerSshCommandResult:
-        cmd = _remote_cli_cmd(subargs)
-        with self._lock:
-            entry = self._holders.get(link_id)
-        if entry is not None and entry.holder.status().state == STATE_UP:
-            res = entry.holder.run_command(cmd, timeout_sec=timeout_sec)
-            if res.reason != peer_ssh.REASON_SESSION_NOT_UP:
-                return res
-        return peer_ssh.run_ssh_command(
-            alias,
-            cmd,
-            drive_root=self.root,
-            timeout_sec=timeout_sec,
-            ssh_executable=self._effective_ssh(),
-        )
+    def _ssh_once(self, alias: str, command: str, timeout_sec: float) -> PeerSshCommandResult:
+        return peer_ssh.run_ssh_command(alias, command, drive_root=self.root, timeout_sec=timeout_sec,
+                                        ssh_executable=self._effective_ssh())
+
+    def _run_remote_for_link(self, link_id: str, alias: str, subargs: Sequence[str], *, timeout_sec: float,
+                             row: Mapping[str, Any] | None = None) -> PeerSshCommandResult:
+        """One command at the linked host, over its live channel when there is one. ``row``: what the caller already
+        read, so that after it claimed the step no registry read here can fail before the command is sent."""
+        def run(command: str) -> PeerSshCommandResult:
+            with self._lock:
+                entry = self._holders.get(link_id)
+            if entry is not None and entry.holder.status().state == STATE_UP:
+                res = entry.holder.run_command(command, timeout_sec=timeout_sec)
+                if res.reason != peer_ssh.REASON_SESSION_NOT_UP:
+                    return res
+            return self._ssh_once(alias, command, timeout_sec)
+
+        if row is None:
+            row = peer_links.read_registry(self.root)["links"].get(link_id) or {}
+        return run_for_link(self.root, link_id, row, run, subargs, alias=alias)
 
     def _remote_withdrawn(self, link_id: str, code: str, detail: str) -> PeerLinkError:
         """A withdrawn or absent remote stops matching the pending automatic opener here, so a new
@@ -953,12 +836,13 @@ class _PeerSshManager:
         peer_links.reserve_remote_confirmation(self.root, link_id, row)
         try:
             result = self._run_remote_for_link(link_id, alias, ["link", "confirm", link_id, "--json"],
-                                               timeout_sec=REMOTE_CLI_TIMEOUT_SEC)
+                                               timeout_sec=REMOTE_CLI_TIMEOUT_SEC, row=row)
             remote = _parse_remote_cli_result(result, alias=alias)
         except PeerLinkError as exc:
             # This endpoint issues link_unknown/place_gone before marking consent, or after a revoke won.
             # Other failures (including a store error after marking consent) do not clear submission custody.
-            if exc.code in {"link_unknown", "place_gone", "remote_cli_not_found", "ssh_not_found"}:
+            # A shell that takes no command of ours ran none.
+            if exc.code in {"link_unknown", "place_gone", "remote_cli_not_found", "remote_shell_unsupported", "ssh_not_found"}:
                 peer_links.clear_remote_confirmation(self.root, link_id)
                 raise
             raise PeerLinkError("remote_confirm_unconfirmed", "Confirmation there was not acknowledged.", 503) from exc
@@ -992,10 +876,9 @@ class _PeerSshManager:
 
     def _revoke_remote(self, link_id: str, alias: str) -> None:
         # Local revoke has already requested holder retirement; do not reuse its channel.
-        result = peer_ssh.run_ssh_command(
-            alias, _remote_cli_cmd(["link", "revoke", link_id, "--json"]), drive_root=self.root,
-            timeout_sec=REMOTE_REVOKE_TIMEOUT_SEC, ssh_executable=self._effective_ssh(),
-        )
+        row = peer_links.read_registry(self.root)["links"].get(link_id) or {}
+        result = run_for_link(self.root, link_id, row, lambda command: self._ssh_once(alias, command, REMOTE_REVOKE_TIMEOUT_SEC),
+                              ["link", "revoke", link_id, "--json"], alias=alias)
         data = _parse_remote_cli_result(result, alias=alias)
         remote = data.get("link", data)
         if not isinstance(remote, dict) or remote.get("link_id") != link_id or not remote.get("revoked_at"):
@@ -1007,7 +890,7 @@ class _PeerSshManager:
         if row.get("remote_unknown_at"):
             raise PeerLinkError("link_remote_unknown", "the other Ouroboros no longer knows this link; introduce it again", 409)
         if (not peer_channel.is_channel_link(row) or row.get("channel_role") != peer_channel.ROLE_OPENER
-                or not str(row.get("ssh_alias") or "").strip() or not str(row.get("remote_door_dir") or "").strip()):
+                or not str(row.get("ssh_alias") or "").strip() or not self._remote_door(row)):
             raise PeerLinkError("peer_channel_refused", "reconnect applies only to cross-machine SSH channel links", 400)
         if not row.get("code_confirmed_at"):
             raise PeerLinkError("link_unconfirmed", "confirm the six-digit code before reconnecting", 409)
@@ -1169,7 +1052,7 @@ def _manager_for_pairing(root: Any) -> _PeerSshManager:
     mgr = get_manager(root, create=True)
     if mgr is not None:
         return mgr
-    peer_channel.require_door_running(root)  # use the existing typed unsupported / not-running refusals
+    peer_channel.require_local_door_running(root)  # use the existing typed unsupported / not-running refusals
     raise PeerLinkError("peer_door_not_running", "The letters door is not available for SSH pairing now.", 503)
 
 
@@ -1178,6 +1061,11 @@ def connect_ssh(root: Any, **kwargs: Any) -> dict[str, Any]:
 
 
 def accept_remote_invite(root: Any, **kwargs: Any) -> dict[str, Any]:
+    payload: Mapping[str, Any] = {}
+    with contextlib.suppress(PeerLinkError):
+        payload = peer_links.parse_invite(str(kwargs.get("invite") or ""))
+    if "door_port" in payload:
+        peer_channel_tls.require_door(root, tls=True)
     return _manager_for_pairing(root).accept_remote_invite(**kwargs)
 
 
@@ -1250,7 +1138,7 @@ def revoke_with_remote(root: Any, link_id: str, *, revoke_remote: bool = False, 
 
 
 def reconnect_link(root: Any, link_id: str, *, wait_sec: float = 5.0) -> dict[str, Any]:
-    peer_channel.require_door_running(root)
+    peer_channel_tls.require_door(root, link_id=link_id)
     mgr = get_manager(root)
     if mgr is None:  # the serving registration may disappear after the first check
         raise PeerLinkError("peer_door_not_running", "the letters door is not running on this installation", 503)

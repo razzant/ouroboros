@@ -89,7 +89,10 @@ def test_invalid_selectors_refuse_before_review(tmp_path, invalid):
 
 
 def test_counted_row_handles_freeze_all_asked_copies_and_exclude_additional(tmp_path, monkeypatch):
+    """A pin names the wave its seats bill: the purchase a wave's usage scope names (a review_change wave's record
+    id), else the paid-cycle key (the commit gate); a later key on the context never moves a frozen pin."""
     from ouroboros import reviewer_slot_config as slots
+    from ouroboros.usage_accounting import UsageScope, usage_scope
 
     ctx = _ctx(tmp_path)
     ctx._current_review_retry_key = "wave"
@@ -100,6 +103,10 @@ def test_counted_row_handles_freeze_all_asked_copies_and_exclude_additional(tmp_
     waiting.bind_panel(ctx, panel)
     waiting.bind_roster(ctx, [{"operation_id": op, "slot_id": "seat"} for op in ("copy1", "copy2")])
     assert ctx._review_wait_selection["selection"]["reviewers"] == [_pin(op) for op in ("copy1", "copy2")]
+    with usage_scope(UsageScope(review_wave_id="rl-purchase")):
+        waiting.bind_roster(ctx, [{"operation_id": "copy3", "slot_id": "seat"}])
+    ctx._current_review_retry_key = "a-later-command"
+    assert ctx._review_wait_selection["selection"]["reviewers"] == [_pin("copy3", wave="rl-purchase")]
     for name in ("critic", "missing"):
         waiting.select_helpers(ctx, {"reviewers": [name]})
         with pytest.raises(ValueError):
@@ -179,6 +186,64 @@ def test_wake_schema_is_unconditional_and_shared():
     schemas = [entry.schema["parameters"]["properties"]["wake_on"] for entry in entries
                if entry.name in {"review_change", "commit_reviewed", "vcs_commit_reviewed"}]
     assert len(schemas) == 3 and all(schema == waiting.wake_on_schema() for schema in schemas)
+
+
+def _wake_wave(key, *, subject="index", surface="multi_model_review"):
+    return SimpleNamespace(retry_key=key, frames=None, record_id="", rebuttal_sha="", contract_fp="",
+                           execution=None, usage_wave_id="", rejoin=None,
+                           request=SimpleNamespace(subject=subject, surface=surface, since_review=""))
+
+
+def test_successive_review_change_calls_report_the_current_wake(tmp_path, monkeypatch):
+    from ouroboros import preflight_receipts
+    from ouroboros.tools import review_change as change
+
+    ctx = _ctx(tmp_path)
+    monkeypatch.setattr(preflight_receipts, "execution_exhibit", lambda _ctx: {"status": "unobserved"})
+    calls = iter([("first", "wake_at"), ("second", "addressed_event"),
+                  ("third", "review_in_progress"), ("fourth", None)])
+
+    def run(ctx, **_kwargs):
+        key, reason = next(calls)
+        with change._wave_context(ctx, _wake_wave(key)):
+            if reason:
+                ctx._review_detached_operations.append({"retry_key": key, "reason": reason})
+                ctx._left_review_wait = {"retry_key": key, "surface": "change"}
+        return {"message": "result"}
+
+    monkeypatch.setattr(change, "run_review_change", run)
+    assert change._handle_review_change(ctx).startswith("A selected outcome or wake time was ready")
+    assert change._handle_review_change(ctx).startswith("An addressed message reached you")
+    assert ctx._review_detached_operations == [{"retry_key": "second", "reason": "addressed_event"}]
+    assert change._handle_review_change(ctx).startswith("A progress update was due")
+    assert change._handle_review_change(ctx).startswith("result\n")
+    assert ctx._review_detached_operations == []
+
+
+def test_nested_review_cannot_supply_the_commit_wake(tmp_path, monkeypatch):
+    from ouroboros import review_ledger
+    from ouroboros.tools import commit_gate, git, git_review_cycle, review_change
+
+    ctx = _ctx(tmp_path)
+    with review_change._wave_context(ctx, _wake_wave("empty")):
+        assert ctx._review_detached_operations == []
+    assert not hasattr(ctx, "_review_detached_operations")
+
+    outer = [{"retry_key": "commit", "reason": "addressed_event"}]
+    inner = {"retry_key": "preflight", "reason": "wake_at"}
+    ctx._review_detached_operations, ctx._current_review_retry_key = outer, "commit"
+    with review_change._wave_context(ctx, _wake_wave("preflight", subject="worktree", surface="preflight")):
+        ctx._review_detached_operations.append(inner)
+    assert ctx._review_detached_operations is outer
+    assert outer == [{"retry_key": "commit", "reason": "addressed_event"}, inner]
+    assert ctx._current_review_retry_key == "commit"
+
+    monkeypatch.setattr(commit_gate, "watch_left_commit_review", lambda _ctx: True)
+    monkeypatch.setattr(git, "_record_commit_attempt", lambda *_a, **_kw: None)
+    monkeypatch.setattr(review_ledger, "load_record", lambda *_a, **_kw: None)
+    text = git_review_cycle._finalize_pending_review(
+        ctx, "commit", 0, pre_fingerprint={}, post_fingerprint={})
+    assert "An addressed message reached you" in text
 
 
 @pytest.mark.parametrize(("unavailable", "mode", "enforcement", "install"), [

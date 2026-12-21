@@ -439,7 +439,7 @@ def test_my_accounts_arrival_considers_nothing_and_my_delivery_there_does(tmp_pa
     snapshot, _text = _view(tmp_path, MAIN_TASK)
     item = _room(snapshot, str(room))
     assert item["engaged"] and _rank(snapshot, str(room), asked) == 2  # my account's event is no answer of mine
-    assert any(word["head"].startswith(f"[{mine['ts']}; the account I send as: ") for word in item["words"])
+    assert any(word["head"].startswith("[the account I send as: ") for word in item["words"])
     answer = shared.msg(_ts(42), "Looking.", chat_id=room, direction="out", type="presence_delivery", task_id="p1",
                         source="presence:github", transport={**base, "delivery": {"state": "delivered"}})
     shared.append(tmp_path / "logs" / "chat.jsonl", answer)
@@ -490,7 +490,8 @@ def test_a_later_delivery_of_the_same_words_is_one_line_naming_the_earlier_copy(
     words = {word["address"]: word["line"] for group in snapshot.conversations for item in group["rooms"]
              for word in item["words"]}
     earlier = _addr(first)
-    assert words[_addr(again)].startswith(f"[{again['ts']}; author not recorded [provider=github")
+    assert words[_addr(again)].startswith(f"[author not recorded; {_addr(again)}] delivered again")  # its room line
+    assert "rows via [provider=github; account=me; conversation=repo.1; thread=i1] unless" in _text  # states the rest
     assert words[_addr(again)].endswith(f"] delivered again: the same words as {earlier}; memory_read(room_id="
                                         f"'{room['i1']}', rows=true, from='{earlier}', to='{earlier}')")
     assert chat_chain.row_address(again)["row_sha256"] not in asked  # its text is never read

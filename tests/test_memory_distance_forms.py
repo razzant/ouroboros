@@ -6,6 +6,7 @@ import pytest
 from ouroboros import memory_floor as mf, memory_forms as forms, memory_view as mv
 from ouroboros import memory_view_work as work
 from tests import _memory_view_synthetic as syn
+from tests._chronicle_pages import read_everything
 
 
 def test_remote_work_ranges_stay_in_their_source_rooms_and_read_those_replies(tmp_path):
@@ -58,6 +59,84 @@ def test_remote_work_ranges_stay_in_their_source_rooms_and_read_those_replies(tm
     whole = conv.render_group(group, set(), set(), 0)
     assert "get_task_result(task_id='range001')" in whole
     assert all(row["text"] in whole for row in rows)
+
+
+def test_compact_remote_readers_follow_coordinates_while_unread_sample_follows_ordinal(tmp_path, monkeypatch):
+    import re
+    from dataclasses import replace
+
+    from ouroboros import chat_chain, dialogue_import as di, dialogue_store as ds, store
+    from ouroboros.chronicle_store import ChronicleStore
+    from ouroboros.memory_reading import NOTHING
+    from tests import _dialogue
+    from tests.test_memory_waiting import _ctx, _event_group, _event_row, _memory_read, view
+
+    older = _event_row("harbor", "bounds", 1, "Mara", "Latest unread by ordinal.")
+    later = _event_row("harbor", "bounds", 3, "Nora", "Later in the reader only.")
+    reply = {"direction": "out", "type": "presence_delivery", "task_id": "bound001", "delegation_role": "root"}
+    first = _event_row("harbor", "bounds", 2, text="Read the first reply.", **reply)
+    last = _event_row("harbor", "bounds", 4, text="Read the last reply.", **reply)
+    finish = _event_row("harbor", "bounds", 5, direction="system", type="task_summary", task_id="bound001",
+                        summary_kind="terminal_root_projection", status="completed", read_spans=NOTHING,
+                        wake_summary="Both replies were delivered. Extra detail.")
+
+    def interrupt(*_args):
+        raise SystemExit("interrupted")
+
+    _dialogue.confirm_first_use(tmp_path)
+    di.cutover(tmp_path)
+    ds.append(tmp_path, "chat", {"chat_id": 1, "direction": "in", "ts": older["ts"], "text": "Main opening."})
+    di.export_for_older_body(tmp_path)
+    _dialogue.seed(tmp_path, live={"chat": [older, first]})
+    with monkeypatch.context() as stopped:
+        stopped.setattr(di, "import_segment", interrupt)
+        with pytest.raises(SystemExit, match="interrupted"):
+            di.cutover(tmp_path)
+    store.close_connections()
+    for row in (later, last, finish):
+        ds.append(tmp_path, "chat", row)
+    di.cutover(tmp_path)
+    chronicle = ChronicleStore(tmp_path)
+    assert chronicle.ensure_activated()["kind"] == "activation"
+    assert chronicle.publish([], scan_state={"legacy_frontier": {"status": "exact", "pos": 0}}).ok
+
+    room_id = str(older["chat_id"])
+    observed = [(row["text"], pos) for _a, row, pos in chat_chain.iter_room_rows(tmp_path, room_id)]
+    assert [text for text, _pos in observed] == [row["text"] for row in (older, first, later, last, finish)]
+    assert observed[0][1] > observed[2][1] and observed[1][1] > observed[3][1]
+    snap = view(tmp_path)
+    group = _event_group(snap)
+    room, = group["rooms"]
+    assert room["engaged"] and not room["overheard"]
+    assert [word["text"] for word in room["words"] if word["kind"] == "ouroboros"] == [first["text"], last["text"]]
+    snap = mv.snapshot_from_json(mv.snapshot_json(replace(snap, story=[], room=None, conversations=[group])))
+
+    def address(row):
+        return chat_chain.format_address(chat_chain.row_address(row))
+
+    unread_ids = tuple(word["id"] for word in room["words"] if word["address"] in (address(older), address(later)))
+    assert len(unread_ids) == 2
+    for rung, ids in (("F6g", (group["key"],)), ("F6w", unread_ids)):
+        level = mv.FloorLevel(((rung, ids),))
+        rendered = mv.render_room(snap, level)
+        line = next(line for line in rendered.splitlines() if "No recorded consideration: 2 words" in line)
+        assert f"[{address(older)} → {address(later)};" in line and "«Latest unread by ordinal.»" in line
+        expected = {"unread host facts": (older, later, line)}
+        if rung == "F6g":
+            assert f"[{address(first)} → {address(last)}] «Both replies were delivered.»" in rendered
+            gist = next(line for line in rendered.splitlines() if "«Both replies were delivered.»" in line)
+            expected["work gists"] = (first, last, gist)
+        sizes = forms.holding_room(snap, level)
+        for kind, (begin, end, displayed) in expected.items():
+            unit = next(text for _tokens, text in sizes["largest"] if text.startswith(kind + ","))
+            args = dict(re.findall(r"(\w+)='([^']*)'", unit.split(": memory_read(", 1)[1]))
+            assert args == {"room_id": room_id, "from": address(begin), "to": address(end)}
+            contents = _memory_read(_ctx(tmp_path, "root0001"), rows=True, **args)
+            assert begin["text"] in contents and end["text"] in contents and finish["text"] not in contents
+            match = re.search(r"\[(row:[^ ]+) → (row:[^ ;\]]+)", displayed)
+            assert match is not None
+            assert _memory_read(_ctx(tmp_path, "root0001"), room_id=room_id, rows=True,
+                                **dict(zip(("from", "to"), match.groups()))) == contents
 
 
 @pytest.mark.parametrize("short", ["F5l", "F5", "F5a"])
@@ -691,7 +770,7 @@ def test_a_conversation_count_keeps_its_category_but_only_telling_loss_names_hol
 
 def test_view_facts_do_not_publish_working_parts_and_keep_the_note_bytes(tmp_path):
     from types import SimpleNamespace
-    from ouroboros import observability, working_checkpoint
+    from ouroboros import observability, working_checkpoint_encoding
 
     snap = syn.snapshot(story=syn.pages(3, 40))
     level = mv.FloorLevel((("F5l", ("page-000",)),))
@@ -708,11 +787,11 @@ def test_view_facts_do_not_publish_working_parts_and_keep_the_note_bytes(tmp_pat
     ctx = SimpleNamespace(drive_root=tmp_path, task_id="receipt", task_attempt=1)
     state = {"messages": [{"role": "user", "content": "Frozen working message"}], "trace": {}}
     encode = observability._json_bytes
-    assert working_checkpoint._encode_working(ctx, state, encode)[2] == 1
+    assert working_checkpoint_encoding.encode_working(ctx, tmp_path, state, encode)[2] == 1
     for candidate in (mv.FULL_VIEW, level, mf.fit_memory_view(snap, frame(0))):
         facts = mf.view_facts(snap, candidate, window_tokens=200000, mode="low", allowances={})
         state["trace"]["memory_view"] = facts
-        _data, _whole, written = working_checkpoint._encode_working(ctx, state, encode)
+        _data, _whole, written = working_checkpoint_encoding.encode_working(ctx, tmp_path, state, encode)
         assert written == 0, "view facts (including forms, holding and counts) must stay inline"
 
 
@@ -760,7 +839,7 @@ def _relayed_limit(root, *, quoted):
     ds.append(root, "chat", {"chat_id": beta["chat_id"], "direction": "out", "task_id": "recipient",
                              "root_task_id": "recipient", "delegation_role": "root", "ts": "2026-10-01T00:05:00Z",
                              "text": "Working on the batch now. " + "More. " * 60})
-    sealed = json.loads(_chronicle_write(_ctx(root, "root0001"), kind="page", room_id="1",
+    sealed = json.loads(_chronicle_write(read_everything(_ctx(root, "root0001")), kind="page", room_id="1",
                                          text="The owner set a limit for the Beta work. Details in the rows.",
                                          covers={"to": format_address(row_address(owner))}))
     assert sealed["ok"], sealed

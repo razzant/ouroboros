@@ -113,6 +113,8 @@ def test_reference_resume_keeps_byte_gate(author, monkeypatch, changed):  # noqa
     if changed:  # the settled outcome reads back without the old bytes; changed bytes never inherit its PASS
         assert text.startswith("Review outcome already settled, returned read-only") and _commit_count(a) == 1, text
         assert "value = 3" in _git(a.repo, "diff", "--cached"), "the author's staged change is left as it was"
+        # The readback says what the wave's seats were shown about tests, from its record; this call ran none.
+        assert _handback(text)["tests_exhibit"]["tests_this_call"] == "not run in this call", text
     else:  # the exact bytes: the collected outcome returns, and only the author's continuation lands them
         assert text.startswith("Review outcome returned before commit. ") and _commit_count(a) == 1, text
         with _parent(a):
@@ -212,6 +214,67 @@ def test_fast_completion_subscribes_after_record_and_attempt(author, monkeypatch
     until(lambda: _notices(a, "change"))
     assert len(_notices(a, "change")) == 1
     assert "durable revision" in str(_notices(a, "change"))
+
+
+def test_a_wait_its_record_could_not_keep_returns_the_paid_wave_owed_and_collectable(author, monkeypatch):  # noqa: F811
+    """#3418 (Astra): one failed read of the just-written record while the author's left wait is saved keeps no wait
+    and promises no notice, yet the paid pending wave returns its reference, its bill and that disclosure, owed once as
+    unwaited; its reference then collects the same operations at $0, nothing sent twice and no notice written."""
+    import pathlib
+
+    from ouroboros import review_ledger, review_operation, review_waiting
+    from ouroboros.review_state import load_state
+
+    _pool(monkeypatch)
+    a, out, failed, owed = author, {}, [], []
+    _git(a.repo, "add", "change.py")
+    write_task_result(a.data, "own-child", "running", parent_task_id=TASK)
+    save, read, owe = review_waiting.save_wait, pathlib.Path.read_text, review_pause.owe_unwaited_review
+
+    def save_unread_once(ctx, record_id, state):  # the real save, whose first read of the record fails once
+        path = review_ledger.record_path(review_ledger.ledger_root(ctx), record_id)
+
+        def denied(self, *args, **kwargs):
+            if self == path and not failed:
+                failed.append(record_id)
+                raise PermissionError("one synthetic read of the record failed")
+            return read(self, *args, **kwargs)
+        with monkeypatch.context() as once:
+            once.setattr(pathlib.Path, "read_text", denied)
+            return save(ctx, record_id, state)
+
+    def owing(*args, **kwargs):
+        owed.append((kwargs["record_id"], owe(*args, **kwargs)))
+        return owed[-1][1]
+    monkeypatch.setattr(review_waiting, "save_wait", save_unread_once)
+    monkeypatch.setattr(review_pause, "owe_unwaited_review", owing)
+
+    def run():
+        with _parent(a):
+            out["text"] = change._handle_review_change(a.ctx, **REVIEW, wake_on={"tasks": ["own-child"]})
+    try:
+        thread = _produce(a, run)
+        assert a.reviewer.sent["m1"].wait(60) and a.reviewer.preparing_m2.wait(60)
+        write_task_result(a.data, "own-child", "completed", parent_task_id=TASK)
+        _join(thread)
+        first = _payload(out["text"])
+        record_id = first["record_id"]
+        assert "TOOL_ARG_ERROR" not in out["text"] and "a [Review settled] notice follows" not in out["text"], out["text"]
+        assert (first["state"], first["review_reference"]["record_id"], failed, owed) == (
+            "pending", record_id, [record_id], [(record_id, True)])
+        assert first["cost"] == first["wave_cost"] != {"usd": 0.0, "unknown": False}, first["cost"]
+        [said] = [reason for reason in first["degraded_reasons"] if reason.startswith("review_wait_unsaved:")]
+        assert "no [Review settled] notice follows" in said and "read=true" in said, said
+        assert a.ctx._left_review_wait is None
+        assert [row.paid for row in load_state(a.data).attempts if row.review_record_id == record_id] == [True]
+    finally:
+        a.reviewer.release()
+    until(lambda: not [op for op in review_operation._LIVE.values() if op.task_id == TASK])  # the wave finished alone
+    with _parent(a):
+        collected = _payload(change._handle_review_change(a.ctx, review_reference=first["review_reference"]))
+    assert (collected["record_id"], collected["state"], collected["cost"]["usd"]) == (
+        record_id, "settled", 0), collected
+    assert sorted(a.reviewer.rounds) == ["m1", "m2"] and not _notices(a, "change")
 
 
 def _hold_every_seat_before_its_send(a, monkeypatch):
@@ -521,6 +584,7 @@ def test_a_busy_review_state_lock_while_settling_keeps_the_collected_outcome_and
     record and returned, nothing is resent, and once the lock is free the same reference collected again reconciles
     the row from its original operations' durable outcomes (Astra, 9 Nov: never by a settled record's early return)."""
     from ouroboros.review_ledger import load_record
+    from ouroboros.review_pause import reference_terms
     from ouroboros.review_state import _attempt_has_active_review_custody
     from ouroboros.tools import review_change_custody as custody
 
@@ -553,6 +617,7 @@ def test_a_busy_review_state_lock_while_settling_keeps_the_collected_outcome_and
     payload = _payload(text)
     assert payload["record_id"] == pending["record_id"] and payload["state"] == "settled", text
     assert payload["attempt_row"]["reason"] == "review_state_busy" and payload["cost"]["usd"] == 0
+    assert reference_terms("review_change(review_reference=the original reference)") in payload["attempt_row"]["next"]
     assert sorted(a.reviewer.rounds) == ["m1", "m2"], "no seat was resent"
     assert load_record(a.data, pending["record_id"])["state"] == "settled"
     assert _attempt_has_active_review_custody(_change_row(a, pending["record_id"])), "the row write was deferred"
@@ -620,6 +685,7 @@ def test_a_commit_row_a_busy_state_lock_left_open_is_reconciled_before_the_advis
     import threading
 
     from ouroboros.review_ledger import load_record
+    from ouroboros.review_pause import commit_collection_terms
     from ouroboros.review_state import _attempt_has_active_review_custody, load_state
     from ouroboros.tools import review_change_custody as custody
 
@@ -664,6 +730,8 @@ def test_a_commit_row_a_busy_state_lock_left_open_is_reconciled_before_the_advis
     assert "read-only" in text and "REVIEW_BINDING_BLOCKED" not in text, text
     payload = _payload(text)
     assert payload["state"] == "settled" and payload["attempt_row"]["reason"] == "review_state_busy", text
+    assert commit_collection_terms("commit_reviewed(review_reference=the original reference)") in \
+        payload["attempt_row"]["next"], "#3418: only reading the saved verdict is $0; the commit call may send"
     assert held["fd"] is not None and sorted(a.reviewer.rounds) == ["m1", "m2"]
     record = load_record(a.data, ref["review_record_id"])
     assert record["state"] == "settled"
@@ -827,13 +895,17 @@ def test_locate_commit_source_recovers_evicted_free_replay_on_later_drive_withou
     assert locate_commit_source(ctx, ref, record_id=record_id, recover=True) == (None, None)
 
 
-@pytest.mark.parametrize("initial_state", ["pending", "settled"])
+@pytest.mark.parametrize("initial_state,fail_save", [("pending", False), ("settled", False), ("settled", True)],
+                         ids=["pending", "settled", "settled-write-failure"])
 @pytest.mark.parametrize("caller", ["own_changed_index", "continue_successor"])
-def test_pending_additional_adviser_stays_live_for_readonly_collection_without_dispatch(tmp_path, monkeypatch, caller, initial_state):
+def test_pending_additional_adviser_stays_live_for_readonly_collection_without_dispatch(
+        tmp_path, monkeypatch, caller, initial_state, fail_save):
     """Trigger 1 (#2901): a mixed commit wave whose counted seats closed while an additional adviser is still open —
     whether initially ``state=pending`` or ``state=settled`` — must keep read-only collection live through a synthetic
     read-only gateway (no-op before terminal, zero dispatch), surface the adviser's late terminal answer on the same
-    reference, and preserve earlier counted answers, verdict/both questions, author decision and settled status."""
+    reference, and preserve earlier counted answers, verdict/both questions, author decision and settled status. The
+    scratch its start recorded as unavailable is said on its open row by both collectors (unbound, then bound and
+    running) without a write, and kept on the row its answer settles."""
     from dataclasses import asdict
 
     from ouroboros import claudexor_daemon, delegate_custody, observability, review_ledger as rl, review_substrate
@@ -858,7 +930,7 @@ def test_pending_additional_adviser_stays_live_for_readonly_collection_without_d
         # Settle counted seats s1 & s2 onto a pending record while leaving additional adviser a1 open.
         running_a1 = {**world.attempt.triad_raw_results[-1], "surface": "multi_model_review", "parts": ["change"]}
         with monkeypatch.context() as mp:
-            mp.setattr(review_pause, "_left_seats", lambda _rec: (world.attempt, [_seat("s1"), _seat("s2"), running_a1], ""))
+            mp.setattr(review_pause, "_left_seats", lambda _rec, **_: (world.attempt, [_seat("s1"), _seat("s2"), running_a1], ""))
             assert review_pause._settled_aggregate(world.left) == ""
         a1_policy = {"parts": ["change"], "output_shape": "array", "additional": True}
         terminal_text = FAIL_TEXT
@@ -916,7 +988,13 @@ def test_pending_additional_adviser_stays_live_for_readonly_collection_without_d
         slot_id="a1", operation_id="op-a1", route="codex",
         request={"primaryHarness": "codex", "harnesses": ["codex"], "mode": "ask", "access": "readonly",
                  "authPreference": "subscription", "scope": {"kind": "project", "root": str(world.repo)}},
+        work_order_source_request={"service_gap": "scratch_unavailable"},  # its preparation failed before the start
     )
+
+    def a1_said(payload):  # the adviser's row, and whether any other row says a gap
+        a1 = next(r for r in payload["rows"] if r["seat_id"] == "a1")
+        return a1["status"], a1["operation_id"], a1.get("service_gap"), any(
+            r.get("service_gap") for r in payload["rows"] if r["seat_id"] != "a1")
 
     gateway_state = {"detail": {"summary": {"runId": "run-a1", "state": "running"}}, "calls": []}
 
@@ -964,10 +1042,11 @@ def test_pending_additional_adviser_stays_live_for_readonly_collection_without_d
     # Step 0: before record_started (only an unbound pending invocation token) -> read-only no-op, zero dispatch/gateway.
     unbound = collect_commit_reference(ctx, ref)
     assert unbound.startswith("Review outcome collected read-only"), unbound
-    assert "no new reviewer was sent" in unbound and "still running" in unbound, unbound
+    assert "no new reviewer was sent" in unbound and "Review outcomes are pending" in unbound, unbound
+    assert "still running" not in unbound, unbound
     unbound_payload = _handback(unbound)
     assert unbound_payload["state"] == initial_state
-    assert next(r for r in unbound_payload["rows"] if r["seat_id"] == "a1")["status"] == "pending"
+    assert a1_said(unbound_payload) == ("pending", "op-a1", "scratch_unavailable", False)  # rendered, never written
     assert rl.load_record(world.data, world.record_id) == before_rec
     assert rl.index_path(world.data).read_bytes() == before_index
     assert load_state(world.data).attempts[-1] == saved
@@ -982,10 +1061,10 @@ def test_pending_additional_adviser_stays_live_for_readonly_collection_without_d
     # Step 1: adviser still running on synthetic gateway -> stays live, pure no-op on record/attempt, zero dispatch.
     still_open = collect_commit_reference(ctx, ref)
     assert still_open.startswith("Review outcome collected read-only"), still_open
-    assert "no new reviewer was sent" in still_open and "still running" in still_open, still_open
+    assert "no new reviewer was sent" in still_open and "Review outcomes are pending" in still_open, still_open
     open_payload = _handback(still_open)
     assert open_payload["state"] == initial_state
-    assert next(r for r in open_payload["rows"] if r["seat_id"] == "a1")["status"] == "pending"
+    assert a1_said(open_payload) == ("pending", "op-a1", "scratch_unavailable", False)
     assert rl.load_record(world.data, world.record_id) == before_rec
     assert rl.index_path(world.data).read_bytes() == before_index
     assert load_state(world.data).attempts[-1] == saved
@@ -997,14 +1076,51 @@ def test_pending_additional_adviser_stays_live_for_readonly_collection_without_d
         "summary": {"runId": "run-a1", "state": "succeeded", "outputConformance": "passed"},
         "primaryOutput": {"text": terminal_text, "truncated": False},
     }
+    if fail_save:
+        from ouroboros import review_frames, review_waiting
+        from ouroboros.tools import git
+
+        path, write = rl.record_path(world.data, world.record_id), rl.write_text_atomic
+        before_bytes, index = path.read_bytes(), _git(world.repo, "diff", "--cached")
+        faults = []
+
+        def refuse(target, text, *args, **kwargs):
+            if target == path:
+                [adviser] = [s for s in json.loads(text)["rows"] if s["seat_id"] == "a1"]
+                assert (adviser["operation_id"], adviser["status"]) == ("op-a1", "responded")
+                faults.append(target)
+                raise OSError("injected late commit adviser ledger write failure")
+            return write(target, text, *args, **kwargs)
+
+        def no_effect(*_args, **_kwargs):
+            pytest.fail("the unwritten readback must not acknowledge delivery, change the attempt or release frames")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(rl, "write_text_atomic", refuse)
+            patch.setattr(review_waiting, "publish_delivery", no_effect)
+            patch.setattr(review_frames, "release_recorded_frames", no_effect)
+            patch.setattr(review_pause, "_settle_left_attempt", no_effect)
+            text = git._commit_reviewed(ctx, review_reference=ref)
+        assert "To land the current candidate" not in text
+        preview = _handback(text)
+        assert faults == [path] and path.read_bytes() == before_bytes
+        assert load_state(world.data).attempts[-1] == saved
+        assert _git(world.repo, "diff", "--cached") == index and _git(world.repo, "rev-list", "--count", "HEAD") == "1"
+        assert preview["durable"] is False and preview["review_reference"] == {**ref, "record_id": world.record_id}
+        assert preview["continuable_seats"] == [] and "same reference again at $0" in preview["collection_gap"]
+        assert a1_said(preview) == ("responded", "op-a1", "scratch_unavailable", False)
+        assert (preview["aggregate"], preview["quorum"], preview["cost"]) == (
+            before_rec["verdict"]["aggregate"], before_rec["verdict"]["quorum"], {"usd": 0.0, "unknown": False})
     settled = collect_commit_reference(ctx, ref)
     assert settled.startswith("Review outcome collected read-only") and "no new reviewer was sent" in settled, settled
-    assert "still running" not in settled, settled
+    assert "Review outcomes are pending" not in settled, settled
     payload = _handback(settled)
     assert payload["state"] == "settled", payload
     a1_row = next(r for r in payload["rows"] if r["seat_id"] == "a1")
     assert a1_row["status"] == "responded" and a1_row["operation_id"] == "op-a1", a1_row
+    assert a1_said(payload)[2:] == ("scratch_unavailable", False)  # now the settled row's own, as its answer wrote it
     after_rec = rl.load_record(world.data, world.record_id)
+    assert next(r for r in after_rec["rows"] if r["seat_id"] == "a1")["service_gap"] == "scratch_unavailable"
     assert after_rec["state"] == "settled" and after_rec["revision"] == before_rec["revision"] + 1
     assert after_rec["rows"][:2] == before_rec["rows"][:2], "earlier counted answers must remain untouched"
     assert after_rec["verdict"]["aggregate"] == before_rec["verdict"]["aggregate"] == "PASS"
@@ -1200,7 +1316,7 @@ def test_foreign_attempt_update_does_not_lose_saved_answer(tmp_path, monkeypatch
     ctx, ledger, source, record, attempt, ref = _retained_mixed_commit(tmp_path)
     calls = []
 
-    def collect_then_change_source(_coordinates):
+    def collect_then_change_source(_coordinates, **_):
         calls.append("attach-only read")
         if condition == "retired":
             source.rename(source.with_name("retired-source"))
@@ -1224,7 +1340,7 @@ def test_compacted_mixed_commit_returns_counted_evidence_without_a_live_adviser_
     from ouroboros.tools.review_collection import collect_commit_reference
 
     ctx, _ledger, _source, record, _attempt, ref = _retained_mixed_commit(tmp_path, compacted=True)
-    monkeypatch.setattr(review_pause, "_left_seats", lambda _record: pytest.fail("compacted row has no roster to collect"))
+    monkeypatch.setattr(review_pause, "_left_seats", lambda _record, **_: pytest.fail("compacted row has no roster to collect"))
     text = collect_commit_reference(ctx, ref)
     payload = _handback(text)
     assert payload["aggregate"] == "PASS" and payload["rows"] == record["rows"]
@@ -1262,5 +1378,6 @@ def test_explicit_continuation_storage_failure_reuses_the_same_reference(tmp_pat
     if outcome_saved:
         assert _handback(text)["rows"][1]["status"] == "responded"
     else:
-        assert "may already have been sent" in text and "same review_reference" in text and "at $0" in text
+        assert "may already have been sent" in text and "same review_reference" in text, text
+        assert "saved verdict costs $0" in text and "incur a charge" in text, text
     assert "no new reviewer was sent" not in text and "TOOL_ARG_ERROR" not in text and "new review" not in text

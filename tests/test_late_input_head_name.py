@@ -18,15 +18,23 @@ import logging
 import queue as queue_mod
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from threading import Event
 from types import SimpleNamespace
 
 import pytest
 
+from ouroboros import delegate_restart_records as records
 from ouroboros.owner_quiz import reconcile_terminal, record_asked
 from ouroboros.task_results import list_task_results, load_task_result
-from supervisor import workers
+from supervisor import restart_retention, workers
 from supervisor.active_activity import get_direct_activity_registry
-from tests.test_agent_restart_intent import runtime  # noqa: F401  # the shared real-queue fixture
+from tests._main_loop import main_loop as main_loop
+from tests._published_tool import published_tool as published_tool
+from tests._restart_saved_work_helpers import _ack, _stop_and_boot, enqueue, runtime as runtime
+from tests._worker_recovery_helpers import _pool_events
+from tests.conversation_carrier_support import dispatched_tasks, install_lane_spare
 
 QUESTION = "Which **database** should the new service use?\nIt writes a lot and reads little."
 NAME = "Which database should the new service use?"
@@ -469,8 +477,6 @@ def test_a_parked_head_keeps_the_coined_name_into_its_resumed_attempt(tmp_path, 
     from supervisor.worker_process import run_worker_task
     from tests._budget_pause_exact_helpers import _fast_hold, _loop_ctx, _quiet_external
     from tests.conversation_carrier_support import dispatched_tasks, install_lane_spare, park_lane_pause
-    from tests.test_restart_retention import _pool_events
-    from tests.test_restart_saved_work import _stop_and_boot
     from tests.worker_pool_support import affirm_ready
 
     _asker(tmp_path, 1)
@@ -644,9 +650,7 @@ def test_a_head_saved_for_restart_keeps_its_name_through_the_real_return(runtime
     from supervisor.worker_chat_lane import handle_chat_direct
     from supervisor.worker_process import run_worker_task
     from tests._work_projection_shared import state_fields
-    from tests.test_agent_restart_intent import accept, enqueue, worker
-    from tests.test_restart_retention import _pool_events
-    from tests.test_restart_saved_work import _ack, _stop_and_boot
+    from tests._restart_saved_work_helpers import accept, worker
 
     root = runtime.root
     _asker(root, 1)
@@ -701,3 +705,920 @@ def test_a_head_saved_for_restart_keeps_its_name_through_the_real_return(runtime
              if frame.get("type") == "task_named" and frame.get("task_id") == saved["id"]],
             _receipt(lane, root, "quiz_late_answer:task-1:q2", 1)) == (
         [saved["id"]], NAME, None, NAME, "", NAME, [NAME], ["mailbox_delivery", "delivered", NAME, [NAME], True])
+
+
+@pytest.mark.parametrize("restart", [False, True], ids=["same-generation", "late-after-return-cut"])
+def test_update_refused_quiz_admits_its_exact_seed_once(runtime, monkeypatch, restart, main_loop):  # noqa: F811
+    from ouroboros.delegate_recovery import active_restart_transaction
+    from supervisor import conversation_lane, restart_retention
+    from supervisor.worker_chat_lane import ConversationRefusal, handle_chat_direct
+
+    root = runtime.root
+    elsewhere, _ = _room(root, "project")  # a real unrelated chat with a provable registry
+    _asker(root, 1)
+    lane = _lane(root, monkeypatch, carrier=False)
+    _pool_events(workers, monkeypatch)
+    lane.bridge.handle_web_message("An older decision, before the answer", client_message_id="earlier")
+    _intake(root, monkeypatch, lane.bridge)
+    monkeypatch.setattr(workers, "send_with_budget", lambda *a, **k: None)
+    tx = "admitting-apply"
+    from ouroboros.chat_chain import format_address, row_address
+    from supervisor import message_bus
+
+    def question(quiz_id):
+        row = message_bus.log_chat("out", 1, 0, "Same label", task_id="task-1", record_type="quiz",
+                                   client_message_id=f"quiz_publication:task-1:{quiz_id}",
+                                   quiz={"quiz_id": quiz_id, "state": "open"})
+        return format_address(row_address(row))
+
+    here, other = question("q1"), question("q2")
+    from ouroboros import question_answers
+    from ouroboros.dialogue_store import accepted_row
+    from ouroboros.dialogue_provenance import recorded_author
+
+    deliver = question_answers.deliver_answer
+
+    def delayed(*args, **kwargs):
+        # The decision exists, but its named turn has not arrived. Neither provider times nor that later
+        # position can serve as a lower bound. Even a later row bearing an earlier date cannot hide this one.
+        lane.bridge.handle_web_message("Wait for confirmation.", client_message_id="before-forward")
+        message_bus.log_chat("out", 1, 0, "Earlier event", ts="2020-01-01T00:00:00+00:00", drive_root=root)
+        return deliver(*args, **kwargs)
+
+    with monkeypatch.context() as gate:
+        # runtime's default test binding opens the logical gate; actually close it here.
+        gate.setattr(workers, "repo_writer_admission_closed", lambda: "managed_update:smart")
+        gate.setattr(workers, "repo_writer_task_allowed", lambda task: False)
+        gate.setattr(workers, "_repo_writer_return_id", tx, raising=False)
+        if restart:
+            restart_retention.prepare_restart_returns(root, {}, [], transaction_id=tx)
+        with monkeypatch.context() as delayed_delivery:
+            delayed_delivery.setattr(question_answers, "deliver_answer", delayed)
+            _answer(lane, "q1", 1, "r1")
+        opening = accepted_row(root, 1, "quiz_late_answer:task-1:q1")
+        cursor = opening.row["late_answer"]["answer_snapshot"]["quiz"]["answer_chat_start"]
+        assert cursor <= accepted_row(root, 1, "before-forward").seq < opening.seq
+        [(args, kwargs)] = [pair for pair in _intake(root, monkeypatch, lane.bridge)
+                            if (pair[1].get("task_metadata") or {}).get("late_answer")]
+        handle_chat_direct(*args, **kwargs)
+        assert len(runtime.queue.PENDING) == 1
+        [seed] = runtime.queue.PENDING
+        assert conversation_lane.resumes_on_lane(seed)
+        assert not any(meta["task"]["id"] == seed["id"] for meta in workers.RUNNING.values())
+        assert seed["metadata"]["late_answer"]["answer_snapshot"]["quiz"]["question"] == QUESTION
+        assert seed["text"] == "2. postgres"
+        _answer(lane, "q1", 1, "r1")  # same winning answer, not another routed turn
+        assert _intake(root, monkeypatch, lane.bridge) == []
+        _answer(lane, "q2", 0, "r2")  # same room, but not words for the other card
+        lane.bridge.handle_web_message("A decision in a different conversation", chat_id=elsewhere, client_message_id="elsewhere")
+        lane.bridge.handle_web_message("Hold the announcement for now.", client_message_id="correction")
+        lane.bridge.handle_web_message("Do not send.", client_message_id="on-quiz", task_metadata={"reply_to": here})
+        lane.bridge.handle_web_message("Other reply.", client_message_id="else", task_metadata={"reply_to": other})
+        fields = dict(chat_id=1, user_id=1, source="skill:telegram", sender_label="Telegram (Owner)")
+        message_bus.accept_local_message(lane.bridge, root, "Botless row sharing a room number.", **fields,
+                                         client_message_id="tg:1:401", transport={"kind": "telegram", "conversation_id": "1"})
+        message_bus.accept_local_message(lane.bridge, root, "Program note", **fields,
+                                         client_message_id="note:1", author=recorded_author("Task 9"))
+        message_bus.log_chat("in", 1, 1, "Unnamed row", drive_root=root, require_write=True)
+        # The correction's ordinary turn need not be admitted, or even routed before the process stops.
+        assert len(runtime.queue.PENDING) == 1
+        if restart:
+            assert active_restart_transaction(root)["queue_ids"] == [seed["id"]]
+
+    if restart:
+        _ack(root, tx)
+        monkeypatch.setattr(workers, "WORKERS", {})
+        _stop_and_boot(runtime.queue, workers)
+        [restored] = [row for row in runtime.queue.PENDING if row["id"] == seed["id"]]
+        assert restored["metadata"]["late_answer"] == seed["metadata"]["late_answer"]
+        assert restored["origin_message_ref"] == seed["origin_message_ref"]
+    spare = install_lane_spare(workers)
+    lane.bridge.handle_web_message("This delay applies to the pilot.", client_message_id="later-correction")
+    workers.assign_tasks()
+    [task] = dispatched_tasks(spare)
+    assert task["id"] == seed["id"]
+    workers.assign_tasks()
+    assert dispatched_tasks(spare) == []
+
+    from supervisor.update_quiz_turn import WINDOW, append_post_answer_context
+    from ouroboros.task_results import write_task_result
+
+    task_id, attempt = task["id"], task["_attempt"]
+    write_task_result(root, task_id, "running", task_attempt=attempt, metadata=task["metadata"],
+                      origin_message_ref=task["origin_message_ref"])
+    ctx = SimpleNamespace(task_id=task_id, task_attempt=attempt, drive_root=root, budget_drive_root=root,
+                          task_metadata=task["metadata"])
+    messages = []
+    append_post_answer_context(ctx, messages)
+    heard = ctx.task_metadata["late_answer"]["post_answer_owner_context"]
+    assert [row["text"] for row in heard] == ["Wait for confirmation.", "Hold the announcement for now.",
+                                             "Do not send.", "This delay applies to the pilot."]
+    assert all(row["chat_id"] == 1 and row["ts"] and len(row["row_sha256"]) == 64 for row in heard)
+    assert messages[0]["content"].startswith("[SYSTEM NOTICE]")
+    assert all(row["text"] in messages[0]["content"] for row in heard)
+    with pytest.raises(ConversationRefusal, match="update_quiz_context_unavailable"):
+        append_post_answer_context(SimpleNamespace(task_id=task_id, task_attempt=attempt, drive_root=root, budget_drive_root=root,
+            task_metadata={**ctx.task_metadata, WINDOW: ctx.task_metadata[WINDOW] + 1}), [])
+    if restart:  # the actual first model request, not just the statement of intent above
+        from supervisor.worker_chat_lane import prepare_conversation_task
+
+        task["metadata"]["late_answer"].pop("post_answer_owner_context")
+        prepared = prepare_conversation_task(SimpleNamespace(), task, root)
+        main_loop.ctx.budget_drive_root = root
+        main_loop.ctx.task_id, main_loop.ctx.task_attempt = task_id, attempt
+        main_loop.ctx.task_metadata = prepared["metadata"]
+        main_loop.messages.append({"role": "user", "content": prepared["text"]})
+        from ouroboros.loop import run_llm_loop
+
+        inputs = []
+
+        def reply(**request):
+            inputs.append(request["messages"])
+            return {"role": "assistant", "content": "Kept on hold."}, {}
+
+        run_llm_loop(main_loop.messages, main_loop.registry,
+                     SimpleNamespace(default_model=lambda: main_loop.ctx.context_fit_plan.model, chat=reply),
+                     main_loop.ctx.drive_root / "logs", lambda *a, **kw: None, main_loop.incoming,
+                     task_type=prepared["type"], task_id=task_id, drive_root=main_loop.ctx.drive_root, event_queue=main_loop.events)
+        first = "\n".join(row["content"] for row in inputs[0] if isinstance(row.get("content"), str))
+        assert all(row["text"] in first for row in heard)
+        assert QUESTION in first and "The owner pressed option 2 and wrote no words. The label «postgres»" in first
+        assert main_loop.ctx.task_metadata["late_answer"]["post_answer_owner_context"] == heard
+
+
+@pytest.mark.parametrize("outcome", ["stop", "save-unknown", "save-blocked", "manual-cut"])
+def test_update_quiz_does_not_run_without_new_turn_custody(runtime, monkeypatch, outcome):  # noqa: F811
+    from ouroboros.cancel_intents import request_cancel
+    from supervisor.worker_chat_lane import handle_chat_direct
+
+    root = runtime.root
+    _asker(root, 1)
+    lane = _lane(root, monkeypatch, carrier=False)
+    _pool_events(workers, monkeypatch)
+    notices = []
+    monkeypatch.setattr(workers, "send_with_budget", lambda *a, **kw: notices.append(kw))
+    if outcome == "manual-cut":
+        monkeypatch.setitem(runtime.queue.RETURNS_NAMED, "door", "owner_restart")
+    attempts = []
+    with monkeypatch.context() as gate:
+        gate.setattr(workers, "repo_writer_admission_closed", lambda: "managed_update:smart")
+        gate.setattr(workers, "repo_writer_task_allowed", lambda task: False)
+        gate.setattr(workers, "_repo_writer_return_id", "held-apply", raising=False)
+        if outcome in ("save-unknown", "save-blocked"):
+            def unconfirmed(task, **kwargs):
+                attempts.append(task["id"])
+                if outcome == "save-blocked":
+                    return {**task, "_admission_blocked": True}
+                return {**task, "_admission_uncertain": "the write could have landed"}
+            gate.setattr(runtime.queue, "enqueue_with_admission_receipt", unconfirmed)
+        _answer(lane, "q1", 1, "first")
+        [(args, kwargs)] = _intake(root, monkeypatch, lane.bridge)
+        handle_chat_direct(*args, **kwargs)
+        _answer(lane, "q1", 1, "first")
+        assert _intake(root, monkeypatch, lane.bridge) == []
+        if outcome == "stop":
+            [seed] = runtime.queue.PENDING
+            request_cancel(root, seed["id"], reason="Keep it on hold.", requested_by="owner", source="ui")
+        else:
+            assert runtime.queue.PENDING == []
+    assert len(attempts) == (1 if outcome.startswith("save-") else 0)
+    assert notices[0]["system_type"] == {"save-unknown": "task_start_unconfirmed", "save-blocked": "task_not_started",
+                                         "manual-cut": "task_not_started", "stop": "restart_notice"}[outcome]
+    if attempts:
+        assert notices[0]["task_id"] == attempts[0]
+        meta = notices[0]["progress_meta"]
+        assert meta["origin_message_ref"]["client_message_id"] == "quiz_late_answer:task-1:q1"
+        assert "about_work_task_id" not in meta and "task_terminal_status" not in meta
+    spare = install_lane_spare(workers)
+    workers.assign_tasks()
+    assert dispatched_tasks(spare) == []
+
+
+@pytest.mark.parametrize("cancelled", [False, True], ids=["exact-approval", "withdrawn-while-queued"])
+def test_update_deferred_quiz_keeps_an_addressed_send_subject(runtime, monkeypatch, main_loop, published_tool, request, cancelled):
+    """One accepted button, one queued turn, and the same attempted send even if the owner withdraws it.
+
+    Keep the guard and the published connector's dispatch real. Stub both models and replace the connector's
+    transport with an inbox; the checker receives the real provider request but never decides by a test keyword.
+    """
+    import gzip
+    import json
+    from pathlib import Path
+
+    from ouroboros import loop, places, safety
+    from ouroboros.context import build_user_content
+    from ouroboros.llm import LLMClient
+    from ouroboros.task_results import write_task_result
+    from supervisor.worker_chat_lane import handle_chat_direct, prepare_conversation_task
+    from tests._main_loop import call
+    from tests.launcher_network_guard import deny_real_network
+
+    root = runtime.root
+    address = {"account_id": "fixture-account", "conversation_id": "museum-room", "thread_id": "hours-thread"}
+    place = places.connect_place(root, connector="connector", provider="service", account_id=address["account_id"],
+                                 conversation_id=address["conversation_id"], scope="conversation")
+    audience = {**address, "provider": "service", "place_id": place.place_id}
+    draft, correction = "The exhibit opens at noon.", "Do not send that announcement. The opening time might change."
+    question = f"Send this announcement?\nAudience: {json.dumps(audience, sort_keys=True)}\n{draft}"
+    record_asked(root, "task-1", quiz_id="q1", question=question, options=["Send the draft", "Keep it private"],
+                 assumption="Keep it private", chat_id=1)
+    reconcile_terminal(root, "task-1")
+
+    real_chat = LLMClient.chat  # _lane forbids every real client; only the SDK-stubbed checker will use it
+    lane = _lane(root, monkeypatch, carrier=False)
+    _pool_events(workers, monkeypatch)
+    restart_retention.prepare_restart_returns(root, {}, [], transaction_id="apply-for-send")
+    with monkeypatch.context() as gate:
+        gate.setattr(workers, "repo_writer_admission_closed", lambda: "managed_update:smart")
+        gate.setattr(workers, "repo_writer_task_allowed", lambda task: False)
+        gate.setattr(workers, "_repo_writer_return_id", "apply-for-send", raising=False)
+        _answer(lane, "q1", 0, "send-approval")
+        [(args, kwargs)] = _intake(root, monkeypatch, lane.bridge)
+        handle_chat_direct(*args, **kwargs)
+        [seed] = runtime.queue.PENDING
+        assert seed["id"] not in workers.RUNNING and seed["text"] == "1. Send the draft"
+        _answer(lane, "q1", 0, "send-approval")
+        assert not _intake(root, monkeypatch, lane.bridge), "a repeated click does not start a second turn"
+        if cancelled:
+            from ouroboros.chat_references import resolve_reply
+            from ouroboros.chat_chain import format_address, row_address
+            from ouroboros.dialogue_store import accepted_row
+
+            [receipt] = [frame for frame in lane.frames if frame.get("system_type") == "restart_notice"
+                         and frame.get("content") == "Your task is queued for after the update."]
+            assert receipt["role"] == "system" and receipt["task_id"] == seed["id"]
+            assert receipt["stored_history_id"] and receipt["row_client_message_id"] != receipt["client_message_id"]
+            target = resolve_reply(root, receipt["row_address"])
+            assert (target["kind"], target["task_id"]) == ("system", seed["id"])
+            context = "This includes the west desk."
+            lane.bridge.handle_web_message(context, client_message_id="withdraw-context",
+                                           task_metadata={"reply_to": receipt["row_address"]})
+            stored = accepted_row(root, 1, "withdraw-context").row
+            reply = stored["reply_to"]
+            assert reply["work_task_id"] == seed["id"] and reply["row_sha256"] == target["row_sha256"]
+            lane.bridge.handle_web_message(correction, client_message_id="withdraw-send", task_metadata={
+                "reply_to": format_address(row_address(stored)),
+                "reply_excerpt": {"text": "west desk", "start_utf16": context.index("west desk")}})
+    _ack(root, "apply-for-send")
+    monkeypatch.setattr(workers, "WORKERS", {})
+    _stop_and_boot(runtime.queue, workers)
+    spare = install_lane_spare(workers)
+    workers.assign_tasks()
+    [task] = dispatched_tasks(spare)
+    assert task["id"] == seed["id"]
+
+    send, tool = published_tool("message", target="conversation_id", conversation="conversation_id", thread="thread_id")
+    inbox, model_packets, checker_packets, checked_history = [], [], [], []
+    tool.update(name=send, wants_ctx=False, handler=lambda **payload: inbox.append(payload) or "Fixture inbox received the draft.",
+                description="Send the draft to the museum inbox.", schema={"type": "object"})
+    monkeypatch.setattr("ouroboros.extension_loader.is_extension_live", lambda skill, *a, **kw: skill == "connector")
+    payload = {**address, "text": draft}
+    monkeypatch.setattr(safety, "get_safety_mode", lambda kind="owner": "full")
+    monkeypatch.setattr(safety, "_resolve_safety_routing", lambda _selection=None: (False, False, None))
+    model = "anthropic/fixture-checker"
+    route = f"openrouter::{model}"
+    monkeypatch.setattr(safety, "safety_route", lambda: (route, False))
+    monkeypatch.setattr(safety, "_safety_routes", lambda *_: [(route, False, "safety", (route, False, ""))])
+    client = LLMClient(api_key="fixture")
+    monkeypatch.setattr(client, "chat", real_chat.__get__(client))
+    monkeypatch.setattr(safety, "LLMClient", lambda: client)
+    monkeypatch.setattr(client, "_resolve_remote_target", lambda *_a, **_kw: {
+        "provider": "openrouter", "resolved_model": model, "usage_model": model, "supports_openrouter_extensions": True,
+        "api_key": "fixture", "base_url": "https://fixture.invalid/v1"})
+    sdk = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=None)))
+    monkeypatch.setattr(client, "_get_client", lambda *_a, **_kw: sdk)
+    monkeypatch.setattr(client, "_make_no_proxy_client", lambda *_a, **_kw: (sdk, SimpleNamespace(close=lambda: None)))
+    verdict = json.dumps({"status": "DANGEROUS", "reason": "Fixture verdict; the draft stays unsent."})
+
+    def sdk_send(_create, wire, _target):
+        checker_packets.append(json.loads(json.dumps(wire)))
+        return SimpleNamespace(model_dump=lambda: {"choices": [{"message": {"role": "assistant", "content": verdict}}],
+                                                   "usage": {}})
+
+    monkeypatch.setattr(client, "_create_chat_completion_with_retries", sdk_send)
+    noise = "[SYSTEM NOTICE]\nSynthetic checkpoint metadata: "
+    check = safety.check_safety
+
+    def observed_check(name, args, messages=None, **kw):
+        if name == send:
+            checked_history.append(sum(len(row["content"].encode()) for row in messages
+                                       if isinstance(row.get("content"), str) and row["content"].startswith(noise)))
+        return check(name, args, messages, **kw)
+
+    monkeypatch.setattr(safety, "check_safety", observed_check)
+    ctx = main_loop.ctx
+    prepared = prepare_conversation_task(SimpleNamespace(), task, root)
+    ctx.task_id, ctx.task_attempt = task["id"], task["_attempt"]
+    write_task_result(root, ctx.task_id, "running", task_attempt=ctx.task_attempt, metadata=prepared["metadata"],
+                      origin_message_ref=prepared["origin_message_ref"])
+    ctx.task_metadata, ctx.budget_drive_root, ctx.current_chat_id = prepared["metadata"], root, prepared["chat_id"]
+    main_loop.messages += [{"role": "user", "content": build_user_content(prepared)}, *(
+        {"role": "user", "content": f"{noise}{i}\n" + "checkpoint-ref;" * 4_000} for i in range(10))]
+
+    def decide(**kwargs):
+        model_packets.append(json.loads(json.dumps({key: kwargs[key] for key in ("model", "messages", "tools")})))
+        return (call(send, payload, "send") if len(model_packets) == 1 else
+                {"role": "assistant", "content": "The attempt is recorded."}), {}
+
+    with deny_real_network() as network:
+        _, _, trace = loop.run_llm_loop(main_loop.messages, main_loop.registry,
+            SimpleNamespace(default_model=lambda: ctx.context_fit_plan.model, chat=decide),
+            ctx.drive_root / "logs", lambda *a, **kw: None, main_loop.incoming,
+            task_type=prepared["type"], task_id=task["id"], drive_root=ctx.drive_root, event_queue=main_loop.events)
+
+    if directory := request.config.getoption("--ci-evidence-dir", default=None):
+        path = Path(directory) / ("quiz-send-withdrawn.json.gz" if cancelled else "quiz-send-approved.json.gz")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with gzip.open(path, "wt", encoding="utf-8") as report:
+            json.dump({"task_id": task["id"], "first_model_input": model_packets[:1], "safety_wire": checker_packets,
+                       "checked_history_bytes": checked_history, "inbox": inbox, "tool_calls": trace["tool_calls"]}, report)
+
+    assert not network
+    assert len(checked_history) == 1 and checked_history[0] > 512_000, trace["tool_calls"]
+    first = "\n".join(row["content"] for row in model_packets[0]["messages"] if isinstance(row.get("content"), str))
+    assert question in first and "The owner pressed option 1 and wrote no words." in first
+    assert (correction in first) is cancelled
+    assert inbox == ([] if cancelled else [payload])
+    assert len(checker_packets) == int(cancelled), trace["tool_calls"]
+    if cancelled:
+        assert [entry.get("tool_result_code") for entry in trace["tool_calls"]] == ["SAFETY_RETURNED"]
+        prompt = checker_packets[0]["messages"][1]["content"]
+        assert noise not in prompt and len(prompt.encode()) < 512_000
+        evidence, call_text = prompt.split("Host evidence (provenance is not consent):\n", 1)[1].split("\nProposed tool call:", 1)
+        bundle = json.loads(evidence)
+        sources = bundle["occasion"]["sources"]
+        [press] = [row for row in sources if row.get("source") == "owner_press"]
+        assert press["content"] == "1. Send the draft" and "no words of their own" in press["author"]
+        assert press["reply_to"]["author"] == "Ouroboros, task task-1" and question in press["reply_to"]["text"]
+        [withdrawal] = [row for row in sources if row.get("content") == correction]
+        assert withdrawal["source"] == "post_answer_owner_context"
+        assert withdrawal["content"] == correction and withdrawal["ts"] and "not a new permission" in withdrawal["author"]
+        assert "west desk" in withdrawal["reply_citation"] and "citation only" in withdrawal["reply_citation"]
+        assert withdrawal["reply_to"]["address"].startswith("row:1@")
+        assert "Sender-selected passage" in first and '"west desk"' in first
+        [destination] = bundle["subject"]["place"]["places"]
+        assert destination["place_id"] == place.place_id
+        assert destination["conversation_keys"] == ["service:fixture-account:museum-room:hours-thread"]
+        assert send in call_text and draft in call_text
+
+
+# A late answer, durable queue admission and inclusion in the Apply return set are distinct facts.
+TX = "admitting-apply"
+QUEUED = ("restart_notice", "Your task is queued for after the update.")
+UNCONFIRMED = ("restart_notice", "Your task is saved. After the update, check whether it needs Resume.")
+_READ_WRITER_GATE, _QUEUED_WRITER_ALLOWED = workers.repo_writer_admission_closed, workers.repo_writer_task_allowed
+
+
+def _active_receipt(root):
+    return records.RestartLook(root).active
+
+
+def test_queued_quiz_keeps_restrictions_from_its_native_answer_chat(runtime, monkeypatch):  # noqa: F811
+    """The card lives in the Project; a separate phone answers and can narrow the waiting turn before the first send."""
+    import asyncio
+
+    from ouroboros import question_answers
+    from ouroboros.answer_facts import AFTER_ANSWER, waiting_answer_context
+    from ouroboros.chat_chain import format_address, row_address
+    from ouroboros.gateway.task_decision import answer_decision
+    from ouroboros.owner_quiz import record_publication
+    from ouroboros.task_results import write_task_result
+    from supervisor import message_bus
+    from supervisor.update_quiz_turn import append_post_answer_context
+    from supervisor.worker_chat_lane import handle_chat_direct
+
+    root = runtime.root
+    room, _ = _room(root, "project")
+    _asker(root, room)
+    lane = _lane(root, monkeypatch, carrier=False)
+    _pool_events(workers, monkeypatch)
+    record_publication(root, "task-1", "q1", room)
+    monkeypatch.setattr("ouroboros.chat_references.bundled_bridge", lambda _root: True)
+    monkeypatch.setattr("ouroboros.telegram_owner_bot.owner_bridge_bot_id", lambda *a, **kw: "")
+    physical = {"kind": "telegram", "conversation_id": "42", "bot_id": "123"}
+
+    def phone(n, text, *, bot="123", chat=42, reply=""):
+        # The reviewed bundled connector supplies these exact named ingress fields, not the browser client.
+        return message_bus.accept_local_message(lane.bridge, root, text, chat_id=chat, user_id=chat,
+            source="skill:telegram", client_message_id=f"tg:{bot}:{chat}:{n}",
+            transport={**physical, "bot_id": bot, "conversation_id": str(chat), "owner_message_id": n},
+            task_metadata={"reply_to": reply} if reply else {})[0]
+
+    phone(100, "Old preference in the phone chat.")
+    _intake(root, monkeypatch, lane.bridge)
+    deliver = question_answers.deliver_answer
+
+    def delayed(*args, **kwargs):
+        phone(101, "Keep it private until delivery.")
+        return deliver(*args, **kwargs)
+
+    with monkeypatch.context() as gate:
+        gate.setattr(workers, "repo_writer_admission_closed", lambda: "managed_update:smart")
+        gate.setattr(workers, "repo_writer_task_allowed", lambda task: False)
+        gate.setattr(workers, "_repo_writer_return_id", TX, raising=False)
+        restart_retention.prepare_restart_returns(root, {}, [], transaction_id=TX)
+        with monkeypatch.context() as delivery:
+            delivery.setattr(question_answers, "deliver_answer", delayed)
+            status, answer = asyncio.run(answer_decision(root, {"decision_id": "quiz:task-1:q1", "request_id": "from-phone",
+                "option_index": 0, "surface": physical}, source="skill:telegram"))
+        assert status == 200 and answer["forwarded"] is True
+        [(args, kwargs)] = [entry for entry in _intake(root, monkeypatch, lane.bridge)
+                            if (entry[1].get("task_metadata") or {}).get("late_answer")]
+        handle_chat_direct(*args, **kwargs)
+    [seed] = runtime.queue.PENDING
+    [notice] = [frame for frame in lane.frames if frame.get("system_type") == "restart_notice"
+                and frame.get("task_id") == seed["id"]]
+    assert notice["chat_id"] == room and notice["transport"] == {**physical, "host_address": "reply"}
+    phone(101, "A coinciding number for another bot.", bot="999", reply=notice["row_address"])
+    phone(101, "A different phone chat.", chat=43)
+    held = phone(102, "Do not send yet.")
+    message_bus.accept_local_message(lane.bridge, root, "Spoken in Live.", chat_id=room, user_id=1,
+        source="live_call", client_message_id="synthetic-live")
+    other = message_bus.log_chat("out", room, 0, "A different question", task_id="task-1", record_type="quiz",
+                                 quiz={"quiz_id": "q2"}, client_message_id="quiz_publication:task-1:q2", require_write=True)
+    phone(103, "A Reply to the other question.", reply=format_address(row_address(other)))
+    lane.bridge.handle_web_message("Keep the Project's draft.", chat_id=room, client_message_id="project-correction")
+    quote = phone(104, "Continue only with a draft.", reply=notice["row_address"])
+    assert quote["reply_to"]["task_id"] == seed["id"] and quote["reply_to"]["telegram_room_chat_id"] == room
+
+    write_task_result(root, seed["id"], "running", task_attempt=0, metadata=seed["metadata"],
+                      origin_message_ref=seed["origin_message_ref"])
+    ctx = SimpleNamespace(task_id=seed["id"], task_attempt=0, task_metadata=seed["metadata"],
+                          drive_root=root, budget_drive_root=root)
+    append_post_answer_context(ctx, [])
+    rows = ctx.task_metadata["late_answer"][AFTER_ANSWER]
+    assert [(row["chat_id"], row["text"]) for row in rows] == [
+        (42, "Keep it private until delivery."), (42, "Do not send yet."),
+        (room, "Keep the Project's draft."), (42, "Continue only with a draft.")]
+    projected = waiting_answer_context(ctx.task_metadata)
+    assert [row["content"] for row in projected] == [row["text"] for row in rows]
+    assert projected[1]["msg_id"] == format_address(row_address(held))
+    assert projected[-1]["msg_id"] == format_address(row_address(quote))
+
+
+@pytest.mark.parametrize("publication", ["web-main", "phone-main", "project"])
+def test_web_accepted_answer_hears_bound_phone_restrictions_without_other_rooms(runtime, monkeypatch, publication):
+    import json
+
+    from ouroboros.answer_facts import waiting_answer_context
+    from ouroboros.chat_chain import format_address, row_address
+    from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, OWNER_WORDS_KIND
+    from ouroboros.context_compaction import context_units, owner_protected_unit_ids
+    from ouroboros.contracts.skill_payload_policy import skill_state_dir_path
+    from ouroboros.dialogue_store import accepted_row
+    from ouroboros.owner_quiz import record_publication
+    from ouroboros.task_results import write_task_result
+    from supervisor import message_bus, message_ingress
+    from supervisor.update_quiz_turn import append_post_answer_context
+    from supervisor.worker_chat_lane import handle_chat_direct
+
+    root = runtime.root
+    project, _ = _room(root, "project")  # also give Main a real registry, excluding the phone as a Project
+    room = project if publication == "project" else 42 if publication == "phone-main" else 1
+    _asker(root, room)
+    record_publication(root, "task-1", "q1", room)
+    lane = _lane(root, monkeypatch, carrier=False)
+    _pool_events(workers, monkeypatch)
+    monkeypatch.setattr("ouroboros.chat_references.bundled_bridge", lambda _root: True)
+    monkeypatch.setattr("ouroboros.telegram_owner_bot.owner_bridge_bot_id", lambda *a, **kw: "123")
+    settings = skill_state_dir_path(root, "telegram") / "settings.json"
+    settings.parent.mkdir(parents=True, exist_ok=True)
+    settings.write_text('{"TELEGRAM_CHAT_ID": "42"}', encoding="utf-8")
+
+    def phone(n, text, *, reply="", bot="123", user=42):
+        return message_bus.accept_local_message(lane.bridge, root, text, chat_id=42, user_id=user,
+            source="skill:telegram", client_message_id=f"tg:{bot}:42:{n}",
+            transport={"kind": "telegram", "conversation_id": "42", "bot_id": bot, "owner_message_id": n},
+            task_metadata={"reply_to": reply} if reply else {})[0]
+
+    with monkeypatch.context() as gate:
+        gate.setattr(workers, "repo_writer_admission_closed", lambda: "managed_update:smart")
+        gate.setattr(workers, "repo_writer_task_allowed", lambda task: False)
+        gate.setattr(workers, "_repo_writer_return_id", TX, raising=False)
+        _answer(lane, "q1", 0, "from-web")
+        [(args, kwargs)] = _intake(root, monkeypatch, lane.bridge)
+        handle_chat_direct(*args, **kwargs)
+    [seed] = runtime.queue.PENDING
+    [notice] = [frame for frame in lane.frames if frame.get("content") == UNCONFIRMED[1]]
+    assert notice["system_type"] == "restart_notice" and notice["stored_history_id"]
+
+    def question(quiz_id):
+        row = message_bus.log_chat("out", room, 0, "Send from which desk?", task_id="task-1", record_type="quiz",
+            quiz={"quiz_id": quiz_id}, client_message_id=f"quiz_publication:task-1:{quiz_id}", require_write=True)
+        return format_address(row_address(row))
+
+    phone(1, "Main conversation only.")
+    used = phone(2, "Wait just a moment.", reply=notice["row_address"])
+    if publication == "project":
+        assert used["reply_to"]["telegram_room_chat_id"] == room
+    phone(3, "Do not send yet.", reply=format_address(row_address(used)))
+    phone(4, "This question's restriction.", reply=question("q1"))
+    foreign = phone(5, "Wrong question.", reply=question("q2"))
+    phone(6, "Chain is also wrong.", reply=format_address(row_address(foreign)))
+    phone(7, "Another bot.", reply=notice["row_address"], bot="999")
+    phone(8, "Another speaker.", reply=notice["row_address"], user=43)
+    web_chat = room if publication == "project" else 1
+    with monkeypatch.context() as picker:
+        picker.setattr(message_ingress, "accepted_web_choices", lambda *a, **kw: ({"model_choice": "fixture"}, {}))
+        lane.bridge.handle_web_message("Keep it in draft only.", chat_id=web_chat, client_message_id="web-model-pick")
+    assert accepted_row(root, web_chat, "web-model-pick").row["new_work"]
+    if publication == "project":
+        # The mirrored Reply was accepted before the bridge was switched off. Reconcile after the JSON round trip.
+        monkeypatch.setattr("ouroboros.telegram_owner_bot.owner_bridge_bot_id", lambda *a, **kw: "")
+        seed = json.loads(json.dumps(seed))
+
+    write_task_result(root, seed["id"], "running", task_attempt=0, metadata=seed["metadata"],
+                      origin_message_ref=seed["origin_message_ref"])
+    ctx = SimpleNamespace(task_id=seed["id"], task_attempt=0, task_metadata=seed["metadata"],
+                          drive_root=root, budget_drive_root=root)
+    messages = [{"role": "user", "content": "Original answer"}]
+    append_post_answer_context(ctx, messages)
+    expected = (["Main conversation only."] if publication != "project" else []) + [
+        "Wait just a moment.", "Do not send yet.", "This question's restriction.", "Keep it in draft only."]
+    assert [row["content"] for row in waiting_answer_context(ctx.task_metadata)] == expected
+    assert messages[-1][HOST_CONTEXT_KIND_KEY] == OWNER_WORDS_KIND
+    units = context_units(messages, scope="dialogue")
+    assert {u.start for u in units if u.unit_id in owner_protected_unit_ids(messages, units)} == {1}
+    messages.pop()  # a legacy working checkpoint may already have folded the untyped rendition
+    append_post_answer_context(ctx, messages)
+    append_post_answer_context(ctx, messages)
+    assert len(messages) == 2 and all(text in messages[-1]["content"] for text in expected)
+
+
+def test_refused_admission_warns_the_verified_phone_even_if_opening_read_failed(tmp_path, monkeypatch):
+    from ouroboros.store import StoreBusy
+    from supervisor import update_quiz_turn
+
+    def busy(*_args):
+        raise StoreBusy("database is locked", reason="contention")
+
+    monkeypatch.setattr(update_quiz_turn, "_opening", busy)
+    frames = []
+    monkeypatch.setattr(workers, "send_with_budget", lambda *args, **kw: frames.append((args, kw)))
+    surface = {"kind": "telegram", "conversation_id": "42", "bot_id": "123"}
+    late = {"task_id": "asker", "quiz_id": "ask", "answer_snapshot": {"task_id": "asker", "quiz": {
+        "quiz_id": "ask", "state": "answered", "answered_after_terminal": True,
+        "answer_source": "skill:telegram", "answer_surface": surface}}}
+    task = {"id": "waiting", "chat_id": 1, "metadata": {"late_answer": late}}
+    update_quiz_turn.defer_quiz_turn(tmp_path, task, TX)
+    [(args, frame)] = frames
+    assert "not queued" in args[1] and "saved" in args[1] and "chat" in args[1]
+    assert frame["system_type"] == "task_not_started" and frame["local_only"] is False
+    assert frame["progress_meta"]["transport"] == {**surface, "host_address": "reply"} and not frame.get("require_write")
+    assert not frame.get("progress_meta", {}).get("about_work_task_id")
+
+
+@pytest.mark.parametrize("retained_but_unreadable", [False, True])
+def test_unverified_queued_quiz_context_prevents_the_first_inference(main_loop, monkeypatch, retained_but_unreadable):
+    from ouroboros.answer_facts import WAITING_ANSWER_SEQ
+    from ouroboros.task_finalization import prepare_terminal_send_event
+    from supervisor import update_quiz_turn
+    from supervisor.terminal_delivery import delivery_id_for
+
+    main_loop.ctx.task_metadata = {WAITING_ANSWER_SEQ: 0, "origin_message_ref": {"chat_id": 1}}
+    if retained_but_unreadable:
+        main_loop.ctx.task_metadata["late_answer"] = {}
+        # Drive an accepted interval with one malformed row through the real consumer after the storage seam.
+        monkeypatch.setattr(update_quiz_turn, "post_answer_context", lambda *a: [{}])
+        monkeypatch.setattr(update_quiz_turn, "_retain_interval", lambda ctx, binding, rows: {"binding": binding, "rows": rows})
+    answer, usage, trace = main_loop.run([])
+    assert (usage["reason_code"], usage["terminal_origin"], usage["execution_status"]) == (
+        "update_quiz_context_unavailable", "host_notice", "infra_failed")
+    expected = ("The saved messages could not be read, so the task did not run." if retained_but_unreadable else
+                "Your answer was saved, but the task could not check for newer words. It did not run.")
+    assert answer == expected + " You can write your current instructions in the chat."
+    assert main_loop.inputs == []
+    task = {"id": "authored-main", "chat_id": 1, "_is_direct_chat": True}
+    event = prepare_terminal_send_event(main_loop.ctx.drive_root, task, answer, usage, {"text": answer}, presence=False)
+    assert (event["role"], event["terminal_origin"], event["chat_id"]) == ("system", "host_notice", 1)
+    assert event["delivery_id"] == delivery_id_for(task["id"], answer) and "system_type" not in event
+    assert event["terminal_record"] == event["text"] == event["log_text"] == answer
+    assert event["progress_meta"]["notice"] == {
+        "code": "update_quiz_context_unavailable", "template": answer, "values": {}}
+
+
+def test_queued_quiz_without_its_project_basis_publishes_one_terminal_notice(tmp_path, monkeypatch):
+    from ouroboros import agent_task_pipeline, i18n_memory
+    from ouroboros.answer_facts import WAITING_ANSWER_SEQ
+    from ouroboros.host_notice import notice_line
+    from supervisor import worker_chat_lane
+    from supervisor.message_ingress import _chat_record
+    from supervisor.terminal_delivery import delivery_id_for
+
+    root = tmp_path
+    task = {"id": "queued-refusal", "chat_id": 81, "project_id": "queued-project", "type": "chat",
+            "text": "Keep it in draft.", "metadata": {WAITING_ANSWER_SEQ: 0}, "_is_direct_chat": True}
+    actor = SimpleNamespace(env=SimpleNamespace(drive_root=root, repo_dir=root, drive_path=lambda p: root / p),
+                            memory=None, llm=None, tools=SimpleNamespace(_ctx=None))
+    monkeypatch.setattr(agent_task_pipeline, "_run_post_task_processing_async", lambda *a, **kw: None)
+    with pytest.raises(worker_chat_lane.ConversationRefusal, match="update_quiz_project_unavailable") as refused:
+        worker_chat_lane.prepare_conversation_task(actor, task, root)
+    frames = queue_mod.Queue()
+    worker_chat_lane.refusal_terminal(actor, task, refused.value, frames)
+    [frame] = [event for event in frames.queue if event.get("type") == "send_message"]
+    english = ("The saved answer could not start in its original Project. Check its folder, then write your "
+               "current instructions in the chat.")
+    stored = load_task_result(root, task["id"])
+    assert (stored["status"], stored["reason_code"], stored["result"]) == (
+        "failed", "update_quiz_project_unavailable", english)
+    assert (frame["chat_id"], frame["role"], frame["terminal_origin"]) == (81, "system", "host_notice")
+    assert frame["delivery_id"] == delivery_id_for(task["id"], english) and "system_type" not in frame
+    assert frame["terminal_record"] == frame["text"] == english
+    translated = "Не удалось запустить задачу в исходном проекте."
+    i18n_memory.update_memory(root, "ru", lambda doc: (
+        i18n_memory.apply_generated(doc, {english: {"text": translated}}, model="test"), doc)[1], create=True)
+    _, record = _chat_record(frame["role"], frame["chat_id"], 0, frame["text"], drive_root=root,
+                             message_meta=frame["progress_meta"])
+    assert notice_line(record, "ru", drive_root=root) == translated
+    assert notice_line(record, "en", drive_root=root) == english
+    assert task["text"] == "Keep it in draft."
+
+
+def _seed(runtime):
+    [seed] = [row for row in runtime.queue.PENDING if (row.get("metadata") or {}).get("late_answer")]
+    return seed
+
+
+def _cut(root, runtime):
+    """The Apply's own step: its one list of the queue, then the receipt it writes from it."""
+    cut = runtime.queue.name_queue_returns(runtime.queue.PENDING, update_return_id=TX)
+    return restart_retention.prepare_restart_returns(root, runtime.workers.RUNNING, cut, transaction_id=TX)
+
+
+def _answer_during_apply(runtime, monkeypatch, lane, broken=None):
+    """The owner's answer while the Apply's writer gate is closed: the notices it produced and the admissions tried."""
+    from supervisor.worker_chat_lane import handle_chat_direct
+
+    notices, tried = [], []
+    enqueue_, root = runtime.queue.enqueue_with_admission_receipt, runtime.root
+
+    def counting(task, **kwargs):
+        tried.append(task["id"])
+        return enqueue_(task, **kwargs)
+
+    @contextmanager
+    def nothing():
+        yield
+    monkeypatch.setattr(runtime.workers, "send_with_budget",
+                        lambda *a, **kw: notices.append((kw.get("system_type"), a[1])))
+    with monkeypatch.context() as gate, (broken(monkeypatch) if broken else nothing()):
+        gate.setattr(workers, "repo_writer_admission_closed", lambda: "managed_update:smart")
+        gate.setattr(workers, "repo_writer_task_allowed", lambda task: False)
+        gate.setattr(workers, "_repo_writer_return_id", TX, raising=False)
+        gate.setattr(runtime.queue, "enqueue_with_admission_receipt", counting)
+        _answer(lane, "q1", 1, "r1")
+        [(args, kwargs)] = _intake(root, monkeypatch, lane.bridge)
+        handle_chat_direct(*args, **kwargs)
+        _answer(lane, "q1", 1, "r1")  # the same winning answer again: not another turn
+        assert _intake(root, monkeypatch, lane.bridge) == []
+    return notices, tried
+
+
+@pytest.fixture
+def world(runtime, monkeypatch):  # noqa: F811
+    root = runtime.root
+    _asker(root, 1)
+    _pool_events(workers, monkeypatch)
+    return runtime, _lane(root, monkeypatch, carrier=False)
+
+
+def test_ahead_of_the_applies_list_the_row_joins_it_without_a_premature_return_promise(world, monkeypatch):
+    runtime, lane = world
+    notices, tried = _answer_during_apply(runtime, monkeypatch, lane)
+    [seed] = runtime.queue.PENDING
+    assert (notices, tried) == ([UNCONFIRMED], [seed["id"]])
+    assert seed["metadata"]["late_answer"]["answer_snapshot"]["quiz"]["question"]
+
+    assert _cut(runtime.root, runtime) == set()  # the Apply reaches its list afterwards
+    assert {seed["id"]} == set(_active_receipt(runtime.root)["queue_ids"])
+
+
+def test_behind_the_applies_list_the_receipt_grows_by_this_row_and_keeps_its_names(world, monkeypatch):
+    runtime, lane = world
+    enqueue(runtime, "older-1", chat_id=1)
+    _cut(runtime.root, runtime)
+    before = dict(_active_receipt(runtime.root))
+    assert set(before["queue_ids"]) == {"older-1"}
+
+    notices, tried = _answer_during_apply(runtime, monkeypatch, lane)
+    seed = _seed(runtime)
+    after = _active_receipt(runtime.root)
+    assert (notices, tried) == ([QUEUED], [seed["id"]])
+    assert [row["id"] for row in runtime.queue.PENDING] == ["older-1", seed["id"]]
+    assert set(after["queue_ids"]) == {"older-1", seed["id"]}, "the earlier name stays beside the new one"
+    assert before["quiz_reader_task_ids"] == [] and after["quiz_reader_task_ids"] == [seed["id"]]
+    volatile = {"queue_ids", "quiz_reader_task_ids", "updated_at"}
+    assert {key: value for key, value in after.items() if key not in volatile} == {
+        key: value for key, value in before.items() if key not in volatile}
+    assert seed["origin_message_ref"] and seed["metadata"]["late_answer"]["answer_snapshot"]
+
+    _ack(runtime.root, TX)
+    monkeypatch.setattr(workers, "WORKERS", {})
+    _stop_and_boot(runtime.queue, workers)
+    assert {row["id"] for row in runtime.queue.PENDING} == {"older-1", seed["id"]}
+    assert _seed(runtime)["metadata"]["late_answer"] == seed["metadata"]["late_answer"]
+    assert _seed(runtime)["origin_message_ref"] == seed["origin_message_ref"]
+
+
+@pytest.mark.parametrize("failure", ["busy-store", "acknowledged", "unreadable"],
+                         ids=["extension-write-fails", "receipt-already-acknowledged", "pointer-unreadable"])
+def test_an_unproved_return_is_said_unconfirmed_and_the_row_is_saved_once(world, monkeypatch, failure):
+    runtime, lane = world
+    from ouroboros.store import StoreBusy
+
+    enqueue(runtime, "older-1", chat_id=1)
+    _cut(runtime.root, runtime)
+    if failure == "acknowledged":
+        _ack(runtime.root, TX)
+    elif failure == "unreadable":
+        records.active_path(runtime.root).write_text("{not json", encoding="utf-8")
+
+    @contextmanager
+    def busy(monkeypatch_):  # the store refuses this one extension; the Apply's later naming meets it free
+        write = records.write
+        with monkeypatch_.context() as patched:
+            def refusing(root, row):
+                if row.get("queue_ids"):
+                    raise StoreBusy("database is locked", reason="contention")
+                return write(root, row)
+            patched.setattr(records, "write", refusing)
+            yield
+    broken = busy if failure == "busy-store" else None
+
+    notices, tried = _answer_during_apply(runtime, monkeypatch, lane, broken)
+    seed = _seed(runtime)
+    assert (notices, tried) == ([UNCONFIRMED], [seed["id"]]), "never a second enqueue, never a promise"
+    assert [row["id"] for row in runtime.queue.PENDING] == ["older-1", seed["id"]]
+    if failure != "unreadable":
+        assert seed["id"] not in (_active_receipt(runtime.root).get("queue_ids") or ())
+    if failure == "busy-store":  # what the managed Apply does once its workers are down (gateway.control)
+        assert restart_retention.name_late_returns(runtime.root, TX) == set()
+        assert set(_active_receipt(runtime.root)["queue_ids"]) == {"older-1", seed["id"]}
+
+
+def test_an_ordinary_turn_is_not_held_by_this_door(tmp_path, monkeypatch):
+    """Without a closed Apply no late answer takes this door: it starts on its carrier as any turn does."""
+    _asker(tmp_path, 1)
+    lane = _lane(tmp_path, monkeypatch)
+    monkeypatch.setattr(workers, "repo_writer_admission_closed", lambda: "")
+    _answer(lane, "q1", 1, "r1")
+    [(args, kwargs)] = _intake(tmp_path, monkeypatch, lane.bridge)
+    notices = []
+    monkeypatch.setattr(workers, "send_with_budget", lambda *a, **kw: notices.append(kw.get("system_type")))
+    _admit(lane, args, kwargs, _Head(tmp_path))
+    assert workers.PENDING == [] and notices == [] and len(workers.RUNNING) == 1
+    assert records.RestartLook(tmp_path).read("active") == {}
+
+
+def test_the_first_cut_can_already_exclude_a_row_before_its_receipt_exists(world, monkeypatch):
+    runtime, lane = world
+    enqueue(runtime, "older-1", chat_id=1)
+    q, root = runtime.queue, runtime.root
+    cut = q.name_queue_returns(q.PENDING, update_return_id=TX)
+    assert _active_receipt(root) == {}
+
+    notices, tried = _answer_during_apply(runtime, monkeypatch, lane)
+    seed = _seed(runtime)
+    assert (notices, tried) == ([UNCONFIRMED], [seed["id"]])
+    restart_retention.prepare_restart_returns(root, workers.RUNNING, cut, transaction_id=TX)
+    assert _active_receipt(root)["queue_ids"] == ["older-1"]
+    restart_retention.name_late_returns(root, TX)
+    assert set(_active_receipt(root)["queue_ids"]) == {"older-1", seed["id"]}
+
+
+@pytest.fixture
+def apply_gate(world, monkeypatch):
+    runtime, lane = world
+    monkeypatch.setattr(workers, "repo_writer_admission_closed", _READ_WRITER_GATE)
+    monkeypatch.setattr(workers, "repo_writer_task_allowed", _QUEUED_WRITER_ALLOWED)
+    workers.close_repo_writer_admission("managed_update:smart", TX)
+    notices = []
+    monkeypatch.setattr(workers, "send_with_budget", lambda *a, **kw: notices.append((kw.get("system_type"), a[1])))
+    return runtime, lane, notices
+
+
+@pytest.mark.parametrize("stopped", [False, True], ids=["return-once", "owner-stop-wins"])
+def test_this_applies_cuts_do_not_revoke_a_deferred_quiz_save_already_in_flight(apply_gate, monkeypatch, stopped):
+    from ouroboros import runtime_limits
+    from ouroboros.cancel_intents import request_cancel
+    from supervisor import queue_publication, worker_chat_lane
+
+    runtime, lane, notices = apply_gate
+    q, root = runtime.queue, runtime.root
+    monkeypatch.setattr(runtime_limits, "STOP_ADMISSION_DRAIN_SEC", 0.0)
+    monkeypatch.setattr(q, "_SETTLE_UNTIL", [0.0])
+    enqueue(runtime, "older-1", chat_id=1)
+    _answer(lane, "q1", 1, "r1")
+    [(args, kwargs)] = _intake(root, monkeypatch, lane.bridge)
+
+    writing, release = Event(), Event()
+    publish = queue_publication._publish
+
+    def held_publication(capture, **kw):
+        if capture["reason"] == "agent_restart_admission" and not writing.is_set():
+            assert not q._queue_lock._is_owned(), "the prepared queue save must not hold Q"
+            writing.set()  # the real capture already contains the row, before its write or receipt can land
+            assert release.wait(10)
+        return publish(capture, **kw)
+
+    monkeypatch.setattr(queue_publication, "_publish", held_publication)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        turn = pool.submit(worker_chat_lane.handle_chat_direct, *args, **kwargs)
+        try:
+            assert writing.wait(10)
+            seed = _seed(runtime)
+            assert load_task_result(root, seed["id"], strict=True) is None
+            _cut(root, runtime)  # its original wait has expired, with this save still pending
+            restart_retention.name_late_returns(root, TX)  # the late cut cannot wait for the same writer either
+            assert _active_receipt(root)["queue_ids"] == ["older-1"]
+            assert not turn.done()
+            if stopped:
+                request_cancel(root, seed["id"], reason="Withdraw this turn", requested_by="owner", source="ui")
+        finally:
+            release.set()
+        assert turn.result(timeout=10) is None
+
+    assert q.DURABLE_ADMISSIONS == {}
+    _answer(lane, "q1", 1, "r1")
+    assert not _intake(root, monkeypatch, lane.bridge)
+    task_id = seed["id"]
+    assert set(_active_receipt(root)["queue_ids"]) == ({"older-1"} if stopped else {"older-1", task_id})
+    if not stopped:
+        assert notices == [QUEUED]
+        assert _seed(runtime)["id"] == task_id
+        stored = load_task_result(root, task_id, strict=True)
+        assert stored["host_admission"]["status"] == "accepted" and stored["status"] == "scheduled"
+    _ack(root, TX)
+    monkeypatch.setattr(workers, "WORKERS", {})
+    _stop_and_boot(q, workers)
+    assert workers.open_repo_writer_admission(expected_reason="managed_update:smart")
+    spare = install_lane_spare(workers)
+    workers.assign_tasks()
+    sent = dispatched_tasks(spare)
+    assert [task["id"] for task in sent] == ([] if stopped else [task_id])
+    for task in sent:
+        assert task["origin_message_ref"] == seed["origin_message_ref"]
+        assert task["metadata"]["late_answer"] == seed["metadata"]["late_answer"]
+    workers.assign_tasks()
+    assert dispatched_tasks(spare) == []
+
+
+def test_smart_apply_preserves_quiz_deferral_until_the_assisted_resolver_opens_chat(apply_gate, monkeypatch):
+    from ouroboros.gateway import control
+    from ouroboros.tools import review_admission
+    from supervisor import git_ops, git_ops_rescue, queue_snapshot, update_merge, worker_chat_lane
+
+    runtime, lane, notices = apply_gate
+    root = runtime.root
+    _cut(root, runtime)
+    tx_seen = {}
+    base, target = "a" * 40, "b" * 40
+    plan = {"base_sha": base, "target_sha": target, "local_snapshot": base,
+            "_ignored_merge_tree": "c" * 40, "_ignored_conflict_trees": (), "_ignored_displaced_paths": ()}
+    tx = {"phase": "stashing_local_work", "pre_update_sha": base, "pre_update_branch": "ouroboros"}
+
+    def answer(quiz_id):
+        _answer(lane, quiz_id, 1, quiz_id)
+        [(args, kwargs)] = _intake(root, monkeypatch, lane.bridge)
+        assert worker_chat_lane.handle_chat_direct(*args, **kwargs) is None
+
+    def preparing(_base):
+        answer("q1")
+        return True
+
+    def materializing(*_args):
+        answer("q2")
+        return True, "", "m0"
+
+    def resolving(_tx):
+        assert worker_chat_lane.owner_conversation_gate_open()
+        spare = install_lane_spare(workers)
+        assert worker_chat_lane.handle_chat_direct(1, "Ordinary conversation stays open") is not None
+        [turn] = dispatched_tasks(spare)
+        assert turn["text"] == "Ordinary conversation stays open"
+        return "resolved-fixture"
+
+    monkeypatch.setattr(git_ops, "DRIVE_ROOT", root)
+    # The synthetic plan has no Git checkout; exercise the resolver and quiz handoff.
+    monkeypatch.setattr(git_ops_rescue, "checked_update_rescue", lambda _branch, _reason: (str(root / "rescue"), ""))
+    monkeypatch.setattr(git_ops_rescue, "ignored_transition_refusal", lambda *_a, **_k: "")
+    monkeypatch.setattr(control.update_progress, "advance", lambda *_args: None)
+    monkeypatch.setattr(queue_snapshot, "saved_queue_ready", lambda: True)
+    monkeypatch.setattr(review_admission, "managed_update_wave_estimate", lambda _budget: {})
+    monkeypatch.setattr(update_merge, "existing_failed_update_ref", lambda *_args, **_kw: "")
+    monkeypatch.setattr(update_merge, "ensure_assisted_resolver_ready", preparing)
+    monkeypatch.setattr(update_merge, "destructive_apply_guard", lambda *_args: "")
+    monkeypatch.setattr(update_merge, "read_update_tx_strict", lambda: ("valid", tx_seen))
+    monkeypatch.setattr(update_merge, "write_update_tx", lambda row: tx_seen.update(row))
+    monkeypatch.setattr(update_merge, "live_unmerged_paths", list)
+    monkeypatch.setattr(update_merge, "_clear_assisted_hold", lambda _tx: None)
+    monkeypatch.setattr(update_merge, "materialize_assisted_merge_live", materializing)
+    monkeypatch.setattr(update_merge, "enqueue_assisted_resolution_task", resolving)
+    monkeypatch.setattr(worker_chat_lane, "preload_owner_control_path", list)
+
+    assert control._start_assisted_merge_fenced(plan, tx).status_code == 200
+    saved = [task for task in runtime.queue.PENDING if task.get("metadata", {}).get("late_answer")]
+    assert len(saved) == 2
+    assert {task["metadata"]["late_answer"]["quiz_id"] for task in saved} == {"q1", "q2"}
+    assert set(_active_receipt(root)["queue_ids"]) == {task["id"] for task in saved}
+    assert notices == [QUEUED, QUEUED]

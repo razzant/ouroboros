@@ -1,14 +1,31 @@
 // Resources are engine facts, with independent clocks. This leaf presents them, one explicit confirmation,
 // and the Accounts list's reading place (the controller below); the shared Accounts store owns all transport.
-import { accountCapabilityMarks, accountName, quotaConstraintFact, resourceCapabilitiesRead,
+import { accountCreditsMarkup, confirmAllowCredits, createAccountCreditsStore, creditAccountFor,
+    creditSourceFacts } from './account_credits.js';
+import { accountCapabilityMarks, accountName, applicableQuotaMeasurement, datedQuotaBlock, INCLUDED_USAGE_DENIED,
+    undatedTextQuotaBlock, quotaConstraintFact, quotaWindowCoversText, refusalOutdates, resourceCapabilitiesRead,
     resetRecoverable, READ_OK } from './claudexor_status_store.js';
 import { openConfirmDialog } from './confirm_dialog.js';
+import { writeHtml } from './kept_rows.js';
 import { isRestoringFocus, restoreFocusWithoutReveal } from './scroll_fade.js';
+import { showToast } from './toast.js';
 import { formatRelativeAge } from './ui_helpers.js';
 import { escapeHtmlAttr as esc } from './utils.js';
 
 export const targetFor = row => ({ harness: row.harness, profile_id: row.profile_id });
 export const resourcePanelId = row => `resources-${encodeURIComponent(row.harness)}-${encodeURIComponent(row.profile_id)}`;
+export const resourceSettingsRow = profile => `account-resources:${encodeURIComponent(profile)}`;
+
+// The Settings navigation owner calls this on an exact, still-visible row. Open (do not toggle) its existing More.
+export function revealAccountResources(node) {
+    if (!node.hasAttribute('data-resources')) return false;
+    if (node.getAttribute('aria-expanded') !== 'true') node.click();
+    const panel = node.ownerDocument.getElementById(node.getAttribute('aria-controls'));
+    // The panel can exceed the phone's viewport. Land on its start, not an arbitrary visible piece of its box.
+    (panel?.querySelector('[data-resource-reading="resources"]') || node).scrollIntoView?.({ block: 'center' });
+    node.focus({ preventScroll: true });
+    return true;
+}
 const knownNumber = value => typeof value === 'number' && Number.isFinite(value);
 const dateText = value => {
     const at = Date.parse(value || '');
@@ -19,7 +36,10 @@ const dateText = value => {
     if (minutes < 1440) return `in ${Math.ceil(minutes / 60)}h`;
     return `on ${new Date(at).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' })}`;
 };
-const fact = (label, value, key = '') => `<div class="resource-fact"${key}><dt>${esc(label)}</dt><dd>${esc(value)}</dd></div>`;
+function fact(label, value, key = '', literal = '') {
+    const source = literal ? `<span data-i18n-authored>${esc(literal)}</span>` : '';
+    return `<div class="resource-fact"${key}><dt>${esc(label)}</dt><dd>${esc(value)}${source}</dd></div>`;
+}
 const note = (value, key = '') => value ? `<div class="resource-age"${key}>${esc(value)}</div>` : '';
 const readingKey = (kind, ...ids) => ids.every(Boolean)
     ? ` data-resource-reading="${kind}:${esc(ids.length === 1 ? ids[0] : JSON.stringify(ids))}"` : '';
@@ -64,13 +84,24 @@ export function resourceReadGap(action = {}) {
         || ['pending', 'unknown', 'reset', 'already_redeemed', 'already_used'].includes(action.receipt.outcome);
 }
 
-export function resourceFacetNote(facet, { known = true, lastKnown = false } = {}) {
+const FINANCIAL_ABSENCE = new Map([
+    ['payer_unconfirmed', 'payer not confirmed'],
+    ['not_reported_for_confirmed_payer', 'not reported for this payer'],
+]);
+
+export function resourceFacetNote(facet, { known = true, lastKnown = false, label = '' } = {}) {
     const parts = [];
-    if (!facet || facet.value === null || facet.value === undefined) parts.push('Not reported');
-    else if (!known || lastKnown || facet.freshness !== 'fresh') parts.push('Last known');
+    // These codes describe what an answered check found, not a transport failure. If a later
+    // check replaces last_error, the retained null no longer tells us why it was observed.
+    const absence = label && facet?.value === null && facet.freshness === 'unknown'
+        ? FINANCIAL_ABSENCE.get(facet.last_error) : null;
+    if (facet?.value === null || facet?.value === undefined) {
+        parts.push(label ? `${label}: ${absence || 'not reported'}` : 'Not reported');
+        if (absence && (!known || lastKnown)) parts.push('Last known');
+    } else if (!known || lastKnown || facet.freshness !== 'fresh') parts.push('Last known');
     const at = Date.parse(facet?.observed_at || '');
     if (Number.isFinite(at)) parts.push(`checked ${formatRelativeAge(at, 'just now')}`);
-    if (facet?.last_error) parts.push('Last check failed');
+    if (facet?.last_error && !absence) parts.push('Last check failed');
     if (facet?.last_attempt_at && facet.last_attempt_at !== facet.observed_at) {
         parts.push(`attempted ${dateText(facet.last_attempt_at)}`);
     }
@@ -110,28 +141,41 @@ export function resourceSummary(row, payload, { known = true, action = {} } = {}
         .map(offer => `${offer.label}: ${offer.available_count} available`).join(' · ');
 }
 
-function usageMarkup(row, payload, { known, lastKnown }) {
-    const rows = (payload?.quota || []).filter(snap => snap.subject?.harness === row.harness
-        && snap.subject?.subject_id === row.profile_id);
-    const html = rows.map(snap => {
+const quotaRows = (row, payload) => (payload?.quota || []).filter(snap => snap.subject?.harness === row.harness
+    && snap.subject?.subject_id === row.profile_id);
+
+function usageMarkup(row, payload, { known, lastKnown, nowMs }) {
+    const html = quotaRows(row, payload).map(snap => {
         const stale = !known || lastKnown || snap.freshness !== 'fresh';
-        return (snap.constraints || []).map(window => {
+        const block = stale ? null : undatedTextQuotaBlock(snap, payload?.availability_scope, nowMs);
+        const denied = block?.denied;
+        const heading = block ? note(denied ? INCLUDED_USAGE_DENIED : 'Limit reached', readingKey('usage-denied', usageScope(snap))) : '';
+        return heading + (snap.constraints || []).map(window => {
             const used = window.used_ratio;
             const percent = knownNumber(used) ? `${Math.round(used * 100)}% used` : 'Not reported';
-            const spent = !stale && quotaConstraintFact(window).exhausted;
-            const scope = window.applies_to_models?.length ? `Applies to ${window.applies_to_models.join(', ')}` : '';
+            // The denial is text's. An image-only window keeps its own reading and renewal date beside it.
+            const textDenied = Boolean(denied && quotaWindowCoversText(window));
+            const spent = Boolean(textDenied || (block?.windowId && block.windowId === window.id)
+                || (!stale && quotaConstraintFact(window, nowMs).exhausted));
+            const scope = [window.applies_to_models, window.applies_to_model_prefixes?.map?.(prefix => `${prefix}*`)]
+                .filter(Array.isArray).flat().join(', ');
             return `<div class="resource-window" data-spent="${spent}"${readingKey('usage', usageScope(snap), window.id)}>
                 <dl>${fact(window.label || 'Included usage', `${stale ? 'Last known · ' : ''}${percent}`)}</dl>
                 ${knownNumber(used) ? `<div class="resource-track" aria-hidden="true"><div class="resource-fill" style="--resource-used:${Math.max(0, Math.min(100, used * 100))}%"></div></div>` : ''}
-                ${note([scope, window.resets_at ? `Renews ${dateText(window.resets_at)}` : '',
+                ${note([scope && `Applies to ${scope}`, !textDenied && window.resets_at ? `Renews ${dateText(window.resets_at)}` : '',
                     window.cooldown_until ? `Cooldown until ${dateText(window.cooldown_until)}` : ''].filter(Boolean).join(' · '))}
                 ${note(resourceFacetNote({ ...snap, value: snap.constraints }, { known, lastKnown: stale }))}
             </div>`;
         }).join('');
     }).join('');
+    // A failed read quoting Google's refusal the row already says (#793) is not quoted again under it, and a sign-in
+    // rejection asked before that refusal (`refusalOutdates`) is dated as the earlier answer it is, never a current one.
     const absences = (payload?.quota_absences || []).filter(item => item.subject?.harness === row.harness
-        && item.subject?.subject_id === row.profile_id);
-    return (html || note('Usage not reported')) + absences.map(item => note(item.detail || item.reason,
+        && item.subject?.subject_id === row.profile_id && !(row.location_refusal && item.reason === 'refresh_failed'
+            && String(item.detail || '').trim() === row.location_refusal));
+    const words = item => (refusalOutdates(row, item) ? `Usage check started ${formatRelativeAge(Date.parse(item.observed_at),
+        'just now')}, before Google's refusal: ` : '') + (item.detail || item.reason);
+    return (html || note('Usage not reported')) + absences.map(item => note(words(item),
         readingKey('absence', item.subject?.credential_route, item.reason))).join('');
 }
 
@@ -150,8 +194,8 @@ function balanceMarkup(resource, known) {
         item.enabled === true ? 'Enabled' : item.enabled === false ? 'Disabled' : 'State not reported')}
         ${fact('Spent', resourceAmount(item.used, item))}${fact('Limit', resourceAmount(item.limit, item))}</dl>
         ${note(item.resets_at ? `Renews ${dateText(item.resets_at)}` : '')}${note(readableDetail(item.reason))}</div>`).join('');
-    return `<dl>${values}</dl>${note(resourceFacetNote(balances, { known }))}
-        ${spent}${note(resourceFacetNote(spending, { known }))}`;
+    return `<dl>${values}</dl>${note(resourceFacetNote(balances, { known, label: 'Balance' }), readingKey('facet', 'balances'))}
+        ${spent}${note(resourceFacetNote(spending, { known, label: 'Spending' }), readingKey('facet', 'spending'))}`;
 }
 
 export function resetEffect(offer, grant = null) {
@@ -162,7 +206,7 @@ export function resetEffect(offer, grant = null) {
 
 // Native identifiers and scalar diagnostics stay available without becoming UI copy.
 const readableDetail = value => typeof value === 'string' && !/^(true|false|[\w:.-]+)$/.test(value) ? value : '';
-function provenanceMarkup(row, payload, resource, action) {
+function provenanceMarkup(row, payload, resource, action, credits) {
     const facets = ['balances', 'spending', 'resets', 'diagnostics'].map(name => [name, resource?.[name]]);
     for (const snap of payload?.quota || []) {
         if (snap.subject?.harness === row.harness && snap.subject?.subject_id === row.profile_id) facets.unshift(['usage', snap]);
@@ -178,8 +222,12 @@ function provenanceMarkup(row, payload, resource, action) {
     const receipt = [action.receipt?.detail, action.receipt?.readback?.detail].filter(Boolean).join(' · ');
     const plan = row.identity?.plan ? fact('Plan id', String(row.identity.plan)) : '';
     return `<details class="resource-provenance"><summary data-resource-provenance data-resource-reading="source">Source details</summary><dl>${plan}${details}${diagnostics}${clears}
-        ${receipt ? fact('Reset operation', receipt, readingKey('receipt', action.key)) : ''}</dl></details>`;
+        ${receipt ? fact('Reset operation', receipt, readingKey('receipt', action.key)) : ''}</dl>
+        <dl data-credit-source>${creditSourceMarkup(row, credits)}</dl></details>`;
 }
+
+const creditSourceMarkup = (row, credits) => creditSourceFacts(row, credits)
+    .map(([label, copy, literal]) => fact(label, copy, '', literal)).join('');
 
 function offersMarkup(resource, { known, lastKnown, canReset, action }) {
     const facet = resource?.resets;
@@ -213,7 +261,7 @@ function offersMarkup(resource, { known, lastKnown, canReset, action }) {
             ${note(availability)}${note(readableDetail(offer.reason))}${note(offer.resets_at ? `Available again ${dateText(offer.resets_at)}` : '')}
             ${controls}</div>`;
     }).join('');
-    return offers + note(resourceFacetNote(facet, { known, lastKnown }));
+    return offers + note(resourceFacetNote(facet, { known, lastKnown, label: 'Resets' }), readingKey('facet', 'resets'));
 }
 
 const resetLabel = (offer, prior) => offer.kind === 'session_refill'
@@ -230,11 +278,11 @@ function resetMessage(action, busy, prefix = '') {
         ${resetRecoverable(action) ? `<button type="button" class="btn btn-default" data-recover-reset="${esc(action.key || '')}" aria-disabled="${Boolean(busy)}">${action.busy ? 'Checking…' : 'Check reset status'}</button>` : ''}</div>`;
 }
 
-export function accountResourcesMarkup(row, payload, { quotaRead = READ_OK, action = {} } = {}) {
+export function accountResourcesMarkup(row, payload, { quotaRead = READ_OK, action = {}, credits = null, nowMs = Date.now() } = {}) {
     const resource = resourceSnapshot(row, payload);
     const known = quotaRead === READ_OK || action.resourceRead;
     const capabilitiesKnown = resourceCapabilitiesRead(payload) === READ_OK;
-    const resourcesKnown = (known && capabilitiesKnown) || action.resourceRead;
+    const resourcesKnown = Boolean((known && capabilitiesKnown) || action.resourceRead);
     const lastKnown = resourceReadGap(action) || (action.activity === 'refresh' && Boolean(action.error));
     const capabilities = payload?.resource_capabilities || {};
     const earlier = action.earlierRequests || [];
@@ -246,11 +294,12 @@ export function accountResourcesMarkup(row, payload, { quotaRead = READ_OK, acti
         ${action.error ? `<div class="resource-message" data-tone="warn" role="status">${esc(action.error)}${note('Showing last-known values. Other accounts are unchanged.')}</div>` : ''}
         ${action.refreshDone && !action.error ? note('Refresh completed. Each resource shows its own last successful observation.') : ''}
         ${row.enabled === false ? note('Disabled for automatic routing; account management remains available.') : ''}
-        <div class="resource-columns"><section class="resource-section"><h6 data-resource-reading="included">Included usage</h6>${usageMarkup(row, payload, { known, lastKnown })}</section>
+        <div class="resource-columns"><section class="resource-section"><h6 data-resource-reading="included">Included usage</h6>${usageMarkup(row, payload, { known, lastKnown, nowMs })}</section>
             <section class="resource-section"><h6 data-resource-reading="balance">Balance and spending</h6>${balanceMarkup(resource, resourcesKnown)}</section></div>
         <section class="resource-reset-section"><h6 data-resource-reading="resets">Reset options</h6>${offersMarkup(resource, { known: resourcesKnown, lastKnown, canReset: capabilities.reset, action })}</section>
+        <div data-account-credits>${accountCreditsMarkup(row, credits, { panelId: resourcePanelId(row) })}</div>
         ${(resource?.diagnostics?.value || []).map(item => note(readableDetail(item.detail), readingKey('diagnostic', item.code))).join('')}
-        ${provenanceMarkup(row, payload, resource, action)}
+        ${provenanceMarkup(row, payload, resource, action, credits)}
         ${!capabilitiesKnown ? note('Account resource capabilities could not be checked.')
             : !capabilities.read ? note('This engine does not expose account resources. Existing account actions remain available.') : ''}`;
 }
@@ -280,16 +329,52 @@ export async function confirmAccountReset(row, offer, grant, {
 // What the owner reads from: a resource fact, or a family's sign-in card. A repaint finds either again by its key.
 const READING = '[data-resource-reading], [data-family-login]';
 // What the owner can press where it stands.
-const CONTROL = 'label, button, summary';
+const CONTROL = 'label, button, summary, a';
 const ROW = '[data-harness][data-profile]';
+const CODEX_RESOURCES = '[data-harness="codex"][data-profile] > .account-resource-panel';
+// Consent and eligibility belong to the credits GET. Changed financial or quota facts only tell us to ask again.
+function creditAccountFacts(row, payload, quotaRead, nowMs) {
+    const resource = resourceSnapshot(row, payload);
+    const scope = payload?.availability_scope;
+    const quota = quotaRead === READ_OK ? quotaRows(row, payload).filter(snap => snap.subject.credential_route === 'vendor_native') : [];
+    const dated = datedQuotaBlock(quota, nowMs);
+    const quotaFacts = quota.map(snap => [snap.freshness, snap.availability?.state,
+        undatedTextQuotaBlock(snap, scope, nowMs),
+        ...(snap.constraints || []).filter(window => applicableQuotaMeasurement(window, 'text')).map(window => {
+            const { exhausted, unknown } = quotaConstraintFact(window, nowMs);
+            return [window.id, window.freshness, exhausted, unknown];
+        })]);
+    const spending = resource?.spending;
+    return JSON.stringify([row.enabled, row.identity?.email, row.identity?.plan, row.status?.verification,
+        row.status?.verification_source, row.status?.stale, resource?.balances?.freshness,
+        resource?.balances?.value?.map(balance => [balance.id, balance.amount, balance.has_balance, balance.unlimited]),
+        spending?.freshness, spending?.value?.map(item => [item.id, item.enabled, item.limit, item.reason]),
+        quotaRead === READ_OK, dated?.state, quotaFacts,
+        ...['balances', 'spending', 'resets'].map(name => {
+            const facet = resource?.[name];
+            return facet?.value === null && facet.freshness === 'unknown' && FINANCIAL_ABSENCE.has(facet.last_error)
+                ? facet.last_error : null;
+        })]);
+}
 
 /** Disclosure, native activation and reading position survive account-list repaint. */
-export function createAccountResourcesController({ store }) {
+export function createAccountResourcesController({ store, creditsFetch, onScreen = () => true }) {
     const panelMarkup = new WeakMap();
+    let last = null;
     const room = { start: 0, end: 0 };
     let anchor, press, pointer, lastTop, painting, box, list, pending, movedUnderPress;
 
-    const mounted = () => box?.isConnected && !box.ownerDocument.hidden && box.getClientRects().length;
+    const mounted = () => onScreen() && box?.isConnected && !box.ownerDocument.hidden && box.getClientRects().length;
+    const isOpen = () => mounted() && Boolean(list.querySelector(CODEX_RESOURCES));
+    // Same-origin only, with no binding data or authority: another window's save invalidates our passive read.
+    const Channel = globalThis.window?.BroadcastChannel;
+    const changes = Channel ? new Channel('ouro:account-credits') : null;
+    const credits = createAccountCreditsStore({ fetchImpl: creditsFetch, onChange: repaintPanels, isOpen,
+        onChanged: () => changes?.postMessage(null) });
+    if (changes) changes.onmessage = () => {
+        credits.invalidate();
+        if (isOpen()) repaintPanels();
+    };
     function visible(rect, view) {
         return rect.height && rect.bottom > Math.max(0, view.top) &&
             rect.top < Math.min(box.ownerDocument.defaultView.innerHeight, view.bottom);
@@ -434,7 +519,7 @@ export function createAccountResourcesController({ store }) {
             releaseStart();
         }
     };
-    function dispose() {
+    function detach() {
         box?.removeEventListener('scroll', onScroll);
         box?.removeEventListener('pointermove', onPointerMove);
         box?.removeEventListener('pointerdown', onPointerDown);
@@ -447,7 +532,14 @@ export function createAccountResourcesController({ store }) {
         box?.ownerDocument.removeEventListener('pointercancel', onPointerEnd, true);
         setRoom('start', 0);
         setRoom('end', 0);
+        last = null;
         anchor = press = pointer = lastTop = box = list = pending = movedUnderPress = null;
+    }
+    // The page is gone for good: its credit reader and confirmation go with it.
+    function dispose() {
+        detach();
+        credits.dispose();
+        changes?.close();
     }
     // The page moves on purpose: the shortest way to the whole result, which the owner then reads from.
     function show(node) {
@@ -473,8 +565,8 @@ export function createAccountResourcesController({ store }) {
     function focusIdentity(active) {
         const row = active?.closest?.(ROW);
         const target = row && { harness: row.dataset.harness, profile_id: row.dataset.profile };
-        const attributes = ['BUTTON', 'SUMMARY'].includes(active?.tagName) ? [...active.attributes]
-            .filter(attr => attr.name.startsWith('data-') && attr.name !== 'data-enabled')
+        const attributes = ['BUTTON', 'SUMMARY', 'A'].includes(active?.tagName) ? [...active.attributes]
+            .filter(attr => attr.name.startsWith('data-') && !['data-enabled', 'data-setting-row'].includes(attr.name))
             .map(attr => [attr.name, attr.value]) : [];
         return { target, attributes };
     }
@@ -482,9 +574,11 @@ export function createAccountResourcesController({ store }) {
         if (!target || !attributes.length) return;
         const nextRow = [...host.querySelectorAll(ROW)]
             .find(node => node.dataset.harness === target.harness && node.dataset.profile === target.profile_id);
-        const next = [...(nextRow?.querySelectorAll('button, summary') || [])].find(button =>
+        const next = [...(nextRow?.querySelectorAll('button, summary, a') || [])].find(button =>
             !button.disabled && attributes.every(([name, value]) => button.getAttribute(name) === value));
-        return next || nextRow?.querySelector('[data-refresh-account], [data-resources]');
+        const credit = attributes.some(([name]) => name.startsWith('data-credit-'));
+        return next || (credit && nextRow?.querySelector('[data-credit-allow], [data-credit-revoke], [data-credit-recheck]'))
+            || nextRow?.querySelector('[data-refresh-account], [data-resources]');
     }
     function readingAnchors(host, view) {
         if (!box.scrollTop && !room.start) return [];
@@ -524,7 +618,7 @@ export function createAccountResourcesController({ store }) {
     }
     function preserve(host, update) {
         if (list !== host) {
-            dispose();
+            detach();
             list = host;
             box = host.closest?.('[data-settings-page]');
             lastTop = box?.scrollTop;
@@ -549,7 +643,13 @@ export function createAccountResourcesController({ store }) {
         noticeScroll();
         const view = box.getBoundingClientRect();
         if (anchor && !visible(anchor.node.getBoundingClientRect(), view)) anchor = null;
-        const anchors = readingAnchors(host, view).filter(node => node !== anchor?.node).map(node => snapshot(node));
+        // A row's own control the repaint drops (Sign in, #793) hands the keyboard to the row's More
+        // (harness_account_rows.js): that More then stays where it stood, even at the list's top.
+        const heir = anchor?.node.matches(CONTROL) && !anchor.node.closest('.account-resource-panel')
+            && anchor.node.closest(ROW)?.querySelector('[data-resources]');
+        const anchors = readingAnchors(host, view).filter(node => node !== anchor?.node && node !== heir)
+            .map(node => snapshot(node));
+        if (heir && heir !== anchor.node) anchors.unshift(snapshot(heir));
         if (anchor) anchors.unshift(anchor);
         // A press still held on a control inside what is being read outranks that reading place: while the same
         // control stands it stays where it is pressed, and the card or fact around it is read again from there.
@@ -586,13 +686,43 @@ export function createAccountResourcesController({ store }) {
         setRoom('end', 0);
         lastTop = box.scrollTop;
     }
-    function mount(host, rows, payload, quotaRead) {
+    function mount(host, rows, payload, quotaRead, restarting = false) {
+        const nowMs = Date.now();
+        // Hidden panels still fence older replies, but do not initiate a GET until shown again.
+        const openPanels = new Set([...host.querySelectorAll(CODEX_RESOURCES)].map(panel => panel.id));
+        const bindingChanged = openPanels.size > 0 && rows.some(row => {
+            if (row.harness !== 'codex' || !openPanels.has(resourcePanelId(row))) return false;
+            const before = last?.rows.find(item => item.harness === row.harness && item.profile_id === row.profile_id);
+            return before && creditAccountFacts(before, last.payload, last.quotaRead, last.nowMs)
+                !== creditAccountFacts(row, payload, quotaRead, nowMs);
+        });
+        // Refresh, reset readback and a confirmed Restart can all change the credit answer before they settle.
+        credits.setResourceRefresh(Boolean(restarting || store.resourceAction(null).busy || rows.some(row =>
+            row.harness === 'codex' && store.resourceAction(targetFor(row)).busy)), bindingChanged);
+        last = { host, rows, payload, quotaRead, nowMs };
+        paintAll();
+    }
+
+    function activate() {
+        if (!isOpen()) return;
+        credits.refreshOnReturn();
+        repaintPanels();
+    }
+
+    // Credit facts arrive on their own clock: repaint only the open panels, around the reading place.
+    function repaintPanels() {
+        if (last?.host.isConnected && list === last.host) preserve(last.host, () => paintAll());
+    }
+
+    function paintAll() {
+        const { host, rows } = last;
         for (const element of host.querySelectorAll(ROW)) {
             const row = rows.find(item => item.harness === element.dataset.harness && item.profile_id === element.dataset.profile);
             if (!row) continue;
             const target = targetFor(row);
             const button = element.querySelector('[data-resources]');
             if (!button) continue;
+            button.dataset.settingRow = resourceSettingsRow(row.profile_id);
             button.onclick = () => {
                 preserve(host, () => {
                     const panel = element.querySelector('.account-resource-panel');
@@ -603,48 +733,67 @@ export function createAccountResourcesController({ store }) {
                         opened.className = 'account-resource-panel ui-card';
                         opened.id = resourcePanelId(row);
                         element.append(opened);
+                        if (row.harness === 'codex') credits.refreshOnReturn();
                         paintPanel(opened, row, target);
+                        if (row.harness !== 'codex') void credits.read();
                     }
                 });
             };
             const panel = element.querySelector('.account-resource-panel');
             if (panel) paintPanel(panel, row, target);
         }
-
-        function paintPanel(panel, row, target) {
-            const markup = accountResourcesMarkup(row, payload, { quotaRead, action: store.resourceAction(target) });
-            if (panelMarkup.get(panel) !== markup) {
-                const active = host.ownerDocument.activeElement;
-                const identity = panel.contains(active) && focusIdentity(active);
-                const open = panel.querySelector('.resource-provenance')?.open;
-                panel.innerHTML = markup;
-                panelMarkup.set(panel, markup);
-                if (open) panel.querySelector('.resource-provenance').open = true;
-                if (identity) restoreFocusWithoutReveal(replacementControl(host, identity));
-            }
-            panel.onclick = async event => {
-                const control = event.target.closest('button');
-                if (!control || control.getAttribute('aria-disabled') === 'true') return;
-                const identity = focusIdentity(control);
-                control.focus({ preventScroll: true });
-                if (control.hasAttribute('data-refresh-account')) await store.refreshResources(target);
-                else if (control.hasAttribute('data-recover-reset')) {
-                    const current = store.resourceAction(target);
-                    const request = [current, ...(current.earlierRequests || [])]
-                        .find(entry => entry.key === control.dataset.recoverReset);
-                    if (request) await store.resetAccount(request.request, { recover: true, key: request.key });
-                } else if (control.hasAttribute('data-resource-reset')) {
-                    const offer = resourceSnapshot(row, payload)?.resets?.value?.find(item => item.id === control.dataset.resourceReset);
-                    const grant = offer?.grants?.find(item => item.id === control.dataset.resourceGrant);
-                    if (offer) await confirmAccountReset(row, offer, grant, { store });
-                }
-                // WebKit can blur a detached click target after its handler repaints;
-                // a dialog's trigger can also disappear while the dialog is open.
-                if (host.ownerDocument.activeElement === host.ownerDocument.body) {
-                    restoreFocusWithoutReveal(replacementControl(host, identity));
-                }
-            };
-        }
     }
-    return { preserve, mount, dispose, command };
+
+    function paintPanel(panel, row, target) {
+        const { host, payload, quotaRead, nowMs } = last;
+        const markup = accountResourcesMarkup(row, payload, { quotaRead, action: store.resourceAction(target), credits: null, nowMs });
+        const active = host.ownerDocument.activeElement;
+        const identity = panel.contains(active) && focusIdentity(active);
+        if (panelMarkup.get(panel) !== markup) {
+            const open = panel.querySelector('.resource-provenance')?.open;
+            panel.innerHTML = markup;
+            panelMarkup.set(panel, markup);
+            if (open) panel.querySelector('.resource-provenance').open = true;
+        }
+        writeHtml(panel.querySelector('[data-account-credits]'), accountCreditsMarkup(row, credits.state, { panelId: panel.id }));
+        writeHtml(panel.querySelector('[data-credit-source]'), creditSourceMarkup(row, credits.state));
+        if (identity && !active.isConnected) restoreFocusWithoutReveal(replacementControl(host, identity));
+        panel.onclick = async event => {
+            const control = event.target.closest('button');
+            if (!control || control.getAttribute('aria-disabled') === 'true') return;
+            const identity = focusIdentity(control);
+            control.focus({ preventScroll: true });
+            if (control.hasAttribute('data-refresh-account')) {
+                await store.refreshResources(target);
+            } else if (control.hasAttribute('data-recover-reset')) {
+                const current = store.resourceAction(target);
+                const request = [current, ...(current.earlierRequests || [])]
+                    .find(entry => entry.key === control.dataset.recoverReset);
+                if (request) await store.resetAccount(request.request, { recover: true, key: request.key });
+            } else if (control.hasAttribute('data-resource-reset')) {
+                const offer = resourceSnapshot(row, payload)?.resets?.value?.find(item => item.id === control.dataset.resourceReset);
+                const grant = offer?.grants?.find(item => item.id === control.dataset.resourceGrant);
+                if (offer) await confirmAccountReset(row, offer, grant, { store });
+            } else if (control.hasAttribute('data-credit-allow')) {
+                const account = creditAccountFor(credits.state.accounts, row);
+                if (account && await confirmAllowCredits(row, account, { store: credits,
+                    stillHere: () => mounted() && panel.isConnected && last?.rows.some(item => item.harness === row.harness
+                        && item.profile_id === row.profile_id && item.enabled !== false),
+                    returnFocus: () => mounted() && replacementControl(host, identity) }) === 'saved' && mounted()) {
+                    showToast('Credit permission saved', 'ok');
+                }
+            } else if (control.hasAttribute('data-credit-revoke')) {
+                const account = creditAccountFor(credits.state.accounts, row);
+                if (account && await credits.set(account, false) === 'saved' && mounted()) {
+                    showToast('Credit permission turned off for new requests', 'ok');
+                }
+            } else if (control.hasAttribute('data-credit-recheck')) await credits.read();
+            // WebKit can blur a detached click target after its handler repaints;
+            // a dialog's trigger can also disappear while the dialog is open.
+            if (mounted() && host.ownerDocument.activeElement === host.ownerDocument.body) {
+                restoreFocusWithoutReveal(replacementControl(host, identity));
+            }
+        };
+    }
+    return { preserve, mount, activate, dispose, command };
 }

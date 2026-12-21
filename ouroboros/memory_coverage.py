@@ -1,39 +1,71 @@
-"""A delegated writer's coverage follows what it was shown whole or read (``memory_reading``'s record).
+"""A writer's coverage follows what it was shown whole or read (``memory_reading``'s record).
 
-``bound_delegated`` keeps, of a delegated writer's covers, the rows (each in its own room) and notes it was shown
-whole or read and none of running work; the fallback writer passes the rows it gave Light whole through the same
-call. ``foldable`` bounds a delegated part's members the same way, and ``restrict`` rebuilds covers over exactly
-what is kept.
+One floor for every writer and every kind (``sort_rows``, ``knows``): a record takes a row its author was shown
+whole or read, a row of the author's own work (its own bound output) and the opening that work was delivered; a
+finished work's task rows and established replies it takes through that work's gist when the gist was carried whole
+(``record["gists"]``), kept apart from the rows read; everything else is left where it stood, and only a delegated
+author is kept from running work. ``bound`` applies it to a page's covers and names what stayed open with its exact
+readers; ``restrict`` rebuilds covers over exactly what is kept; a telling sorts its own rows the same way
+(``tools.chronicle_telling``). ``foldable`` names the records a delegated part may not fold because they are another
+writer's.
+
+``bound_delegated`` is the fallback writer's call: every row it gave Light whole is kept, none of running work and
+no note.
 """
 from __future__ import annotations
 
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from functools import cache
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, TypeVar
 
-from ouroboros.memory_reading import inside, row_keys
+from ouroboros.chronicle_rules import own_draft
+from ouroboros.memory_reading import ProjectChats, inside, needs_exact_span, row_keys
 
 
 NOTES_LEFT = "notes not shown to this writer whole or read, or of running work"
 
 
 class NotShown(ValueError):
-    """A delegated writer's covers hold no row or note it was shown whole or read: ``left`` names what stayed open."""
+    """A writer's covers hold no row or note it was shown whole or read: ``left`` names what stayed open."""
 
     def __init__(self, left: Mapping[str, Any]) -> None:
         super().__init__("covers name no row or note this writer was shown whole or read")
         self.left = dict(left)
 
 
-def _shown_row(record: Mapping[str, Any], room: str, entry: Tuple[Any, Mapping[str, Any], int], lane: int) -> bool:
+def _project_chats(root: Any) -> ProjectChats:
+    """At most one reservation lookup per coverage operation, for ambiguous legacy intervals only."""
+    @cache
+    def read():
+        from ouroboros.room_archive import registry_reservations
+        from ouroboros.store import StoreError
+
+        try:
+            return registry_reservations(root)
+        except StoreError:
+            return None  # still allow recorded endpoints, exact reads, and rows that do not depend on reservations
+
+    return read
+
+
+def _shown_row(record: Mapping[str, Any], room: str, entry: Tuple[Any, Mapping[str, Any], int], lane: int,
+               project_chat_ids: ProjectChats) -> bool:
     """A row the writer was shown whole or read: read exactly, my human's row by digest, or (a spoken row) inside a
-    span its view drew whole or named by an event or thread message it was given. A task row stands in a view only as
+    span its view drew whole (its own room's ``spans``; another conversation's words drawn whole, ``drawn``) or
+    named by an event or thread message it was given. A task row stands in a view only as
     its task's line: it counts when read."""
     entry_room = (record.get("rooms") or {}).get(room) or {}
-    if inside(entry_room.get("read") or (), entry[2]) or str(entry[0].get("row_sha256")) in (entry_room.get("shas") or ()):
+    if str(entry[0].get("row_sha256")) in (entry_room.get("shas") or ()):
         return True
+    exact, pos = entry_room.get("exact") or {}, entry[2]
+    for key in (("read", "spans", "drawn") if lane == 1 else ("read",)):
+        if inside(exact.get(key) or (), pos):
+            return True
+        older = entry_room.get(key) or ()
+        if inside(older, pos) and (inside(older, pos, endpoints_only=True)
+                                   or not needs_exact_span(room, entry, project_chat_ids)):
+            return True
     if lane != 1:
         return False
-    if inside(entry_room.get("spans") or (), entry[2]):
-        return True
     event, keys = row_keys(entry[1])
     return bool(event) and event in (record.get("events") or ()) or bool(set(keys) & set(record.get("messages") or ()))
 
@@ -55,13 +87,14 @@ def bound_delegated(root: Any, record: Optional[Mapping[str, Any]], room: Any, c
     notes = [ref for ref in covers.get("rows", ()) if str(ref).startswith("note:")]
     busy = set(task_facts(root, where="status=?", params=("running",))) if rows or notes else set()
     named = set((covers.get("request") or {}).get("task_ids") or ()) & busy
+    projects = _project_chats(root)
     kept, unread, live = [], [], []
     for entry in rows:
         tasks = {str(entry[1].get(key) or "") for key in ("task_id", "root_task_id")} - {""}
         if tasks & busy or not tasks and named:
             live.append(entry)
         elif record is None or _shown_row(record, rooms.get(entry[0]["row_sha256"], str(room)), entry,
-                                          row_class(entry[1], pos=entry[2], **(lineage or {}))["lane"]):
+                                          row_class(entry[1], pos=entry[2], **(lineage or {}))["lane"], projects):
             kept.append(entry)
         else:
             unread.append(entry)
@@ -79,6 +112,137 @@ def bound_delegated(root: Any, record: Optional[Mapping[str, Any]], room: Any, c
     return restrict(covers, kept, notes=held, note_tasks=[note_tasks[ref] for ref in held]), kept, left
 
 
+READ, GIST, UNREAD, RUNNING = "read", "gist", "unread", "running"
+UNREAD_LEFT, RUNNING_LEFT = "not shown to this writer whole or read", "running work"
+_ReaderRow = TypeVar("_ReaderRow")
+
+
+def order_reader_groups(root: Any, groups: Iterable[List[_ReaderRow]], *, position: Callable[[_ReaderRow], int]) -> None:
+    """Order left-open reader bounds by physical coordinate, in one lookup for all multi-row groups."""
+    from ouroboros.dialogue_positions import chat_coordinates
+
+    multiple = [group for group in groups if len(group) > 1]
+    coordinates = chat_coordinates(root, (position(row) for group in multiple for row in group))
+    for group in multiple:
+        group.sort(key=lambda row: coordinates[position(row)])
+
+
+def bound(root: Any, record: Mapping[str, Any], author: Mapping[str, Any], room: Any, covers: Dict[str, Any],
+          rows: List[Tuple[Dict[str, Any], Dict[str, Any], int]], lineage: Optional[Mapping[str, Any]] = None,
+          opening: Iterable[str] = ()) -> Tuple[Dict[str, Any], List[Tuple[Any, Any, int]], Dict[str, Any]]:
+    """``(covers, rows, left)``: a page's covers under the one read floor, whoever writes it.
+
+    Kept: the rows ``sort_rows`` names read or taken through a finished work's gist (those counted on the covers as
+    ``through_gist``, as a telling counts them, never as rows read), each in its own room, and the notes the writer
+    knows (``knows``). A delegated writer keeps no row or note of running work, a row without a task included when
+    its ``task_ids`` selector named a running task. ``left`` names, by reason, how many rows stayed open, their
+    first and last address and one exact reader a room; the notes left by id. Nothing kept raises ``NotShown``."""
+    from ouroboros import chat_chain
+    from ouroboros.chronicle_store import ChronicleStore
+    from ouroboros.task_store import task_facts
+
+    rooms = {sha: str(each) for each, refs in (covers.get("rooms") or {}).items() for sha in refs}
+    placed = [(rooms.get(entry[0]["row_sha256"], str(room)), entry) for entry in rows]
+    asked = [str(task) for task in (covers.get("request") or {}).get("task_ids") or ()]
+    groups = sort_rows(
+        root, record, author, placed, lineage, opening,
+        selected={entry[0]["row_sha256"]: asked for entry in rows} if asked else None)
+    named = {id(entry): name for name, items in groups.items() for _room, entry in items}
+    notes = [ref for ref in covers.get("rows", ()) if str(ref).startswith("note:")]
+    busy = set(task_facts(root, where="status=?", params=("running",))) if delegated(author) and notes else set()
+    kept = [entry for entry in rows if named[id(entry)] in (READ, GIST)]
+    through = [entry for entry in rows if named[id(entry)] == GIST]
+    left: Dict[str, Any] = {}
+    reasons = ((UNREAD_LEFT, groups[UNREAD]), (RUNNING_LEFT, groups[RUNNING]))
+    if covers.get("mode") in ("tasks", "conversation"):
+        # Those selectors return stream order. Only their left-open readers need coordinate order.
+        order_reader_groups(root, (items for _, items in reasons), position=lambda item: item[1][2])
+    for reason, items in reasons:
+        if items:
+            by_room: Dict[str, List[Any]] = {}
+            for where, entry in items:
+                by_room.setdefault(where, []).append(entry)
+            left[reason] = {"count": len(items), "from": chat_chain.format_address(items[0][1][0]),
+                            "to": chat_chain.format_address(items[-1][1][0]),
+                            "readers": [f"memory_read(room_id='{where}', rows=true, from='"
+                                        f"{chat_chain.format_address(held[0][0])}', to='"
+                                        f"{chat_chain.format_address(held[-1][0])}')" for where, held in by_room.items()]}
+    store = ChronicleStore(root) if notes else None
+    found = {ref: store.get(ref[5:]) or {} for ref in notes}
+    held = [ref for ref in notes if knows(record, author, {**found[ref], "id": ref[5:]})
+            and str(found[ref].get("task_id") or "") not in busy]
+    if len(held) < len(notes):
+        left[NOTES_LEFT] = [ref[5:] for ref in notes if ref not in held]
+    if not kept and not held:
+        raise NotShown(left)
+    out = restrict(covers, kept, notes=held, note_tasks=[str(found[ref].get("task_id") or "") for ref in held])
+    if through:
+        gists = record.get("gists") or {}
+        out["through_gist"] = {"count": len(through), "task_ids": sorted({task for entry in through for task in (
+            str(entry[1].get(key) or "") for key in ("task_id", "root_task_id", "parent_task_id")) if task in gists})}
+    return out, kept, left
+
+
+def delegated(author: Mapping[str, Any]) -> bool:
+    """A child or nanny writing under its own focus: a helper that is not the integrating mind."""
+    from ouroboros.chronicle_store import DELEGATED_FOCUS_ROLES
+
+    focus = author.get("focus") if isinstance(author.get("focus"), Mapping) else {}
+    return author.get("kind") == "helper" and focus.get("role") in DELEGATED_FOCUS_ROLES
+
+
+def sort_rows(root: Any, record: Mapping[str, Any], author: Mapping[str, Any],
+              entries: Iterable[Tuple[str, Tuple[Dict[str, Any], Dict[str, Any], int]]],
+              lineage: Optional[Mapping[str, Any]] = None, opening: Iterable[str] = (),
+              selected: Optional[Mapping[str, Iterable[str]]] = None
+              ) -> Dict[str, List[Tuple[str, Tuple[Any, Any, int]]]]:
+    """Each ``(room, (address, row, pos))`` under one of four names, for any writer:
+
+    - ``running``: a row of running work, for a delegated writer only (as ``bound_delegated`` keeps it): by the
+      row's own task, or, for a row that names no task (the opening a work was given, found through its binding),
+      by a running task its ``task_ids`` selector named (``selected``: row digest -> those task ids). One rule for
+      a page and a telling;
+    - ``read``: shown whole or read (``_shown_row``); or a row of the writer's own work (its task, or a task under
+      it, signed the row: its own bound output, never a person's words: my human's answer to the work's question is
+      stored under the work's id before the work is delivered it); or the opening that work was delivered
+      (``opening``: row digests);
+    - ``gist``: a row of a finished work whose gist the writer was carried whole, at or before that gist: one that
+      stands in a view only as its task's line, or a reply of mine the gist is established for. Never a row read;
+    - ``unread``: the rest, a human row of such a work among them."""
+    from ouroboros.dialogue_provenance import row_class
+    from ouroboros.task_store import task_facts
+
+    entries, own, first = list(entries), str(author.get("task_id") or ""), set(opening)
+    busy = set(task_facts(root, where="status=?", params=("running",))) if entries and delegated(author) else set()
+    gists, out = record.get("gists") or {}, {READ: [], GIST: [], UNREAD: [], RUNNING: []}
+    projects = _project_chats(root)
+    for room, entry in entries:
+        address, row, pos = entry
+        tasks = [str(row.get(key) or "") for key in ("task_id", "root_task_id", "parent_task_id") if row.get(key)]
+        cls = row_class(row, pos=pos, **(lineage or {}))
+        told = next((gists[task] for task in tasks if task in gists and pos <= int(gists[task]["pos"])), None)
+        if busy.intersection(tasks) or not any(row.get(key) for key in ("task_id", "root_task_id")) and busy.intersection(
+                (selected or {}).get(address.get("row_sha256"), ())):
+            name = RUNNING
+        elif ((own and own in tasks and cls["author"].get("kind") != "human") or address.get("row_sha256") in first
+              or _shown_row(record, room, entry, cls["lane"], projects)):
+            name = READ
+        elif told is not None and (cls["lane"] != 1 or cls["author"].get("kind") == "ouroboros"
+                                   and pos in (told.get("replies") or {}).get(room, ())):
+            name = GIST
+        else:
+            name = UNREAD
+        out[name].append((room, entry))
+    return out
+
+
+def knows(record: Mapping[str, Any], author: Mapping[str, Any], found: Mapping[str, Any]) -> bool:
+    """Whether the writer was shown whole or read a chronicle record (``record["nodes"]``), or wrote it in this work."""
+    signer = found.get("author") if isinstance(found.get("author"), Mapping) else {}
+    return str(found.get("id")) in (record.get("nodes") or ()) or bool(author.get("task_id")) and (
+        str(signer.get("task_id") or "") == str(author.get("task_id")))
+
+
 def foldable(store: Any, author: Mapping[str, Any], members: Iterable[Any], record: Mapping[str, Any]
              ) -> Tuple[List[str], List[str]]:
     """``(foreign, unshown)`` part members of a delegated writer: foreign ones are neither a legacy section nor its own
@@ -87,9 +251,7 @@ def foldable(store: Any, author: Mapping[str, Any], members: Iterable[Any], reco
     nodes, foreign, unshown = set(record.get("nodes") or ()), [], []
     for member in (str(m) for m in members):
         found = store.get(member)
-        signer = (found or {}).get("author") if isinstance((found or {}).get("author"), dict) else {}
-        own = signer.get("kind") == "helper" and isinstance(signer.get("focus"), dict) and (
-            str(signer.get("task_id") or "") == str(author.get("task_id") or ""))
+        own = own_draft(author, found)
         if found is not None and found.get("kind") != "legacy" and not own:
             foreign.append(member)
         elif found is not None and not own and member not in nodes:

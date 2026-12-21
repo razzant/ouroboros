@@ -287,3 +287,152 @@ def test_a_pass_whose_in_flight_seats_have_only_pending_starts_writes_nothing(tm
     active, _owners = review_checking_prune._review_rounds(world.data, repair=True)
 
     assert writes == [] and len(active) == 1 and load_state(world.data).attempts == before
+
+
+# --- K04 late: a final wave that formed no panel record closes as infrastructure, never as an outcome ------------
+
+@pytest.mark.parametrize("tool", ["commit_reviewed", "vcs_commit_reviewed"])
+@pytest.mark.parametrize("record", ["no_id", "file_absent", "bound"])
+def test_a_recordless_final_wave_closes_as_infrastructure_and_no_commit_continues_from_it(tmp_path, monkeypatch, tool, record):
+    """Its row leaves the held set and the next checkout pass releases its checkout, but the gate never reads it as a
+    returned outcome: the reference resolver refuses it and the default continuation lists none. A wave WITH a record
+    still settles through that record into the commit's returned projection, as it always did."""
+    from ouroboros import review_checking_prune, review_ledger, review_pause
+    from ouroboros.late_review_marks import replay_owed_late_reviews
+    from ouroboros.task_results import write_task_result
+    from ouroboros.tools.commit_gate import resolve_commit_review_reference
+    from ouroboros.tools.review_collection import default_commit_continuation
+    from ouroboros.tools.review_subject import checkout_token
+    from tests.test_unwaited_review_settlement import TASK, _commit_world, _reference, _saved, _seat
+
+    world = _commit_world(tmp_path, monkeypatch)
+    rs.update_state(world.data, lambda state: setattr(state.attempts[-1], "tool_name", tool))
+    if record == "no_id":
+        rs.update_state(world.data, lambda state: setattr(state.attempts[-1], "review_record_id", ""))
+    elif record == "file_absent":
+        review_ledger.record_path(world.data, world.record_id).unlink()
+    lost = {**_seat("s2"), "operation_state": "custody_lost", "late_result_pending": True, "raw_text": "",
+            "reported_cause": "Original review assignment unavailable"}
+    second = _seat("s2", text='[{"item": "bug", "verdict": "FAIL", "severity": "critical", "reason": "x"}]') if record == "bound" else lost
+    monkeypatch.setattr(review_pause, "_left_seats", lambda _record, **_: (_saved(world), [_seat("s1"), second], ""))
+    write_task_result(world.data, TASK, "completed", chat_id=1)
+
+    assert replay_owed_late_reviews(world.data)["settled"] == 1
+    saved = _saved(world)
+    assert not rs._attempt_has_active_review_custody(saved) and saved.paid
+    active, _owners = review_checking_prune._review_rounds(world.data)
+    assert checkout_token("round-1", task_id=TASK) not in active
+    if record == "bound":
+        assert (saved.status, saved.phase) == ("reviewed", "review_only")
+        assert resolve_commit_review_reference(world.ctx, _reference(saved)).attempt == 1
+        return
+    assert (saved.status, saved.phase, saved.block_reason) == ("failed", "infra", "infra_failure")
+    assert "records no verdict of its own" in saved.block_details and "late-review mark" in saved.block_details
+    seats = {row["slot_id"]: row for row in saved.triad_raw_results}
+    assert seats["s1"]["operation_state"] == "settled" and seats["s1"]["raw_text"], "the kept answer merged"
+    assert (seats["s2"]["status"], seats["s2"]["operation_state"]) == ("error", "settled")
+    assert review_pause.AUTHOR_ENDED_CAUSE in seats["s2"]["reported_cause"] and not seats["s2"].get("pending_invocation_id")
+    assert not review_ledger.record_path(world.data, world.record_id).exists() or record == "no_id", "no record is written"
+    with pytest.raises(Exception, match="returned review outcome is missing"):
+        resolve_commit_review_reference(world.ctx, _reference(saved))
+    call = {"author_disposition": {"disposition": "accepted", "rationale": "x"}}
+    assert default_commit_continuation(world.ctx, call) == "" and call["author_disposition"] is None
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_a_recordless_closure_leaves_a_row_a_writer_changed_meanwhile(tmp_path, changed):
+    """Under the lock, only the row that was read closes; a writer in between wins and the next pass decides."""
+    from ouroboros.tools.review_change_custody import close_recordless_attempt
+
+    for sub in ("locks", "state"):
+        (tmp_path / sub).mkdir()
+    read = _attempt([_row("in_flight")], status="reviewing", late_result_pending=True)
+    rs.update_state(tmp_path, lambda state: state.record_attempt(read))
+    read = rs.load_state(tmp_path).attempts[-1]
+    if changed:
+        rs.update_state(tmp_path, lambda state: setattr(state.attempts[-1], "commit_message", "rewritten meanwhile"))
+    lost = {"slot_id": "s1", "operation_id": "op-1", "status": "error", "operation_state": "settled",
+            "late_result_pending": False, "reported_cause": "no retained outcome"}
+    close_recordless_attempt(tmp_path, read, [lost], "details")
+    after = rs.load_state(tmp_path).attempts[-1]
+    assert (after.status, rs._attempt_has_active_review_custody(after)) == (("reviewing", True) if changed else ("failed", False))
+
+
+@pytest.mark.parametrize("status,phase,reason", [("succeeded", "commit", ""), ("blocked", "blocking_review", "critical_findings"),
+                                                 ("reviewing", "late_wait", "")])
+def test_a_recordless_closure_leaves_a_row_that_already_closed_with_its_own_outcome(tmp_path, status, phase, reason):
+    """A record-less paid commit row its author's duty still names: one that already closed with its own outcome (a
+    landing, its own FAIL block) holds no review custody and keeps that outcome; one still held closes as
+    infrastructure, counting as kept only the seats whose words it kept (not the unsent one, nor the failed one with
+    only a saved receipt)."""
+    from ouroboros import late_review_marks, review_pause
+    from ouroboros.task_results import write_task_result
+
+    for sub in ("logs", "locks", "state"):
+        (tmp_path / sub).mkdir(parents=True, exist_ok=True)
+    answer = '[{"item": "bug", "verdict": "FAIL", "severity": "critical", "reason": "the amount is wrong"}]'
+    rows = [{"slot_id": f"s{n}", "model_id": f"m{n}", "status": "ok", "operation_id": f"op-s{n}", "operation_state": "settled",
+             "late_result_pending": False, "raw_text": answer} for n in (1, 2)] + [
+        {"slot_id": "s3", "model_id": "m3", "status": "not_dispatched", "operation_id": "op-s3",
+         "operation_state": "not_dispatched", "late_result_pending": False, "raw_text": ""},
+        {"slot_id": "s4", "model_id": "m4", "status": "error", "operation_id": "op-s4", "operation_state": "settled",
+         "late_result_pending": False, "raw_text": "", "error": "provider refused", "response_ref": {"call_id": "op-s4"}}]
+    rs.update_state(tmp_path, lambda state: state.record_attempt(rs.CommitAttemptRecord(
+        ts="2026-12-01T10:00:00+00:00", commit_message="candidate", status=status, phase=phase, block_reason=reason,
+        block_details="its own outcome", task_id="author", repo_key="/repo", tool_name="commit_reviewed", attempt=1,
+        paid=True, late_result_pending=status == "reviewing", review_retry_key="round-1", review_record_id="",
+        finished_ts="2026-12-01T10:05:00+00:00", triad_raw_results=rows)))
+    assert review_pause._owe_left_review({"surface": "commit", "task_id": "author", "attempt": 1, "record_id": "",
+                                          "retry_key": "round-1", "unknown_seats": 0, "msg_id": "commit-review-settled:t",
+                                          "drive_root": str(tmp_path), "canonical_root": str(tmp_path)})
+    write_task_result(tmp_path, "author", "completed", chat_id=1)
+    late_review_marks.replay_owed_late_reviews(tmp_path)
+    after = rs.load_state(tmp_path).attempts[-1]
+    if status == "reviewing":  # only the two seats that answered count as kept; the mark was placed in its room
+        assert (after.status, after.phase, after.block_reason) == ("failed", "infra", "infra_failure")
+        assert "2 seat(s) kept an answer" in after.block_details and "in room 1" in after.block_details, after.block_details
+    else:
+        assert (after.status, after.phase, after.block_reason, after.block_details) == (status, phase, reason, "its own outcome")
+
+
+@pytest.mark.parametrize("landed", [True, False])
+def test_a_landed_commit_with_a_seat_still_out_keeps_its_landing_when_its_wave_closes(tmp_path, monkeypatch, landed):
+    """The row the post-Git writer records (``succeeded``/``commit``) while a seat is still out, its record file absent:
+    once its author ended, the pass merges its seats and releases its custody with its landing intact, and its one mark
+    claims no effect of the review call and says only that no panel record was kept (its gate formed a verdict); the
+    same wave that never got an outcome of its own closes as infrastructure, its mark saying no verdict was formed."""
+    from ouroboros import review_ledger, review_pause
+    from ouroboros.chronicle_store import ChronicleStore, is_late_review_mark
+    from ouroboros.late_review_marks import replay_owed_late_reviews
+    from ouroboros.task_results import write_task_result
+    from ouroboros.tools.commit_gate import record_bound_commit_success
+    from tests.test_unwaited_review_settlement import TASK, _commit_world, _saved, _seat
+
+    world = _commit_world(tmp_path, monkeypatch)
+    review_ledger.record_path(world.data, world.record_id).unlink()
+    if landed:
+        world.ctx._current_review_attempt_number = 1
+        world.ctx._last_triad_raw_results = _saved(world).triad_raw_results
+        record_bound_commit_success(world.ctx, "candidate", 0, {"fingerprint": "fp-reviewed"}, {"fingerprint": "fp-reviewed"})
+    held = _saved(world)
+    assert rs._attempt_has_active_review_custody(held)
+    assert (held.status, held.phase) == (("succeeded", "commit") if landed else ("reviewing", "late_wait"))
+    lost = {**_seat("s2"), "operation_state": "custody_lost", "late_result_pending": True, "raw_text": "",
+            "reported_cause": "Original review assignment unavailable"}
+    monkeypatch.setattr(review_pause, "_left_seats", lambda _record, **_: (_saved(world), [_seat("s1"), lost], ""))
+    write_task_result(world.data, TASK, "completed", chat_id=1)
+
+    assert replay_owed_late_reviews(world.data)["settled"] == 1
+    saved = _saved(world)
+    assert not rs._attempt_has_active_review_custody(saved) and saved.paid
+    if landed:
+        assert (saved.status, saved.phase, saved.block_reason, saved.block_details) == (
+            held.status, held.phase, held.block_reason, held.block_details)
+    else:
+        assert (saved.status, saved.phase, saved.block_reason) == ("failed", "infra", "infra_failure")
+    [mark] = [mark for mark in ChronicleStore(world.data).active_marks(None) if is_late_review_mark(mark)]
+    assert "committed or applied nothing" not in mark["text"]
+    if landed:
+        assert "No panel record was kept for it" in mark["text"] and "No panel verdict was formed" not in mark["text"]
+    else:
+        assert "No panel verdict was formed for it, and none can be formed from these answers now" in mark["text"]

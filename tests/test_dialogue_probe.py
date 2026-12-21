@@ -33,7 +33,7 @@ class CountedConnection:
                 self.body_rows += 1
             elif "seq" in row.keys():
                 self.seq_rows += 1
-            elif len(values) == 1 and str(row.keys()[0]).startswith("json_group_array"):
+            elif len(values) == 1 and "json_group_array" in str(row.keys()[0]):  # a page, as text or as its bytes
                 for item in json.loads(values[0] or "[]"):
                     self.body_rows += isinstance(item, dict) and "body" in item
                     self.seq_rows += type(item) is int
@@ -105,6 +105,15 @@ def test_selection_matches_the_addressed_union(connection, records, stream, newe
             assert actual == expected, (keys, lower, before)
             assert [r.history_id for r in actual] == [f"{stream}:{r.seq}" for r in expected]
             assert [r.end for r in actual] == [r.seq + 73 for r in expected]
+
+
+@pytest.mark.parametrize(("newest_first", "expected"), [(True, [522, 421]), (False, [118, 219])])
+def test_exact_origin_positions_share_the_winning_candidate_budget(connection, newest_first, expected):
+    measured = CountedConnection(connection)
+    rows = probe(measured, [("chat_id", 1)], seqs=(17, 118, 219, 421, 522, 522, 523, 724),
+                 lower=118, before=724, limit=3, max_bytes=74, newest_first=newest_first)
+    assert [row.seq for row in rows] == expected
+    assert measured.body_rows == 2, "the exact rows join before the byte cut and the crossing row is whole"
 
 
 @pytest.mark.parametrize("limit", [-1, 0, 2])
@@ -323,7 +332,6 @@ def test_public_readers_decode_after_releasing_the_snapshot(tmp_path, monkeypatc
     monkeypatch.setattr(ds, "decode", outside)
     keys = [("chat_id", 1), ("task_id", "task")]
     readers = [lambda: ds.probe_rows(tmp_path, "chat", keys),
-               lambda: ds.main_candidates(tmp_path, "chat", exclude_chats=[]),
                lambda: ds.task_rows(tmp_path, ["task"], stream="chat"),
                lambda: list(ds.iter_probes(tmp_path, "chat", keys, batch=5)),
                lambda: ds.newest(tmp_path, "chat", limit=12)]

@@ -6,6 +6,7 @@ import uuid
 import pytest
 
 from devtools.benchmarks.common.server_runner import _api
+from tests._task_map_shared import pick_on_map
 from tests.ci_evidence import output_dir
 from tests.system_e2e.harness import (
     ArtifactOracle, KeylessIsolatedServer, ModelGate, keyless_settings, message_text,
@@ -458,13 +459,20 @@ def test_unfinished_project_parent_preserves_running_child_and_full_output(
             return {"tool": "schedule_subagent", "arguments": {"subagent_id": "completion-child",
                 "objective": child_marker + ": read VERSION and report your complete result.",
                 "expected_output": "The full selected child result including its final marker."}}
-        assert gate.arrived.wait(90), "child never reached its held model call"
+        # The scenario's `finally` sets `release` too: a run that fails before the child arrives ends this wait at once,
+        # so the stub's request does not outlive the test.
+        wait_until(lambda: gate.arrived.is_set() or gate.release.is_set(), 90, interval=0.05)
+        assert gate.arrived.is_set(), "child never reached its held model call"
         return _finish(parent_answer, stop=True)
 
     _environment(tmp_path, monkeypatch)
     evidence = _evidence(request, tmp_path)
     with ToolCallOnlyModel([response] * 4, gate=gate, model_ids=["mock-model", "completion-child"]) as stub:
-        settings = keyless_settings(stub, OUROBOROS_MAX_WORKERS=2, OUROBOROS_SUBAGENTS=json.dumps({
+        # The parent's second call is answered only once the child's call has arrived, so both are at the one local
+        # endpoint at once, which takes one request at a time unless a number is chosen (#5130): two places. With one,
+        # the child waits behind the parent's call that waits for it. The two workers stay.
+        settings = keyless_settings(stub, OUROBOROS_MAX_WORKERS=2, OUROBOROS_MODEL_MAX_CONCURRENCY=2,
+                                    OUROBOROS_SUBAGENTS=json.dumps({
             "enabled": True, "items": [{"subagent_id": "completion-child", "recommended_use": "Local completion fixture",
                 "route": {"kind": "api_model", "target_id": "openai-compatible::completion-child"}, "effort": "max"}]}))
         server = start_server(wait_clone, tmp_path / "instance", settings)
@@ -496,7 +504,10 @@ def test_unfinished_project_parent_preserves_running_child_and_full_output(
                     parent_order = _wire_order(page, parent_id, chat_id=project["chat_id"])
                     page.locator(f'{feed} .chat-live-card[data-task-id="{parent_id}"][data-finished="1"]').wait_for(timeout=30000)
                     _presentation(page, feed, parent_id, parent_answer, "unfinished_stop", project, managed=True)
-                    page.locator(f'{feed} .chat-live-card[data-task-id="{child_id}"]').wait_for(timeout=30000)
+                    running_child = page.locator(f'{feed} .chat-live-card[data-task-id="{child_id}"]')
+                    running_child.wait_for(state="attached", timeout=30000)
+                    pick_on_map(page, child_id, within=feed)  # the running helper is read under its root's map once picked
+                    running_child.wait_for(timeout=30000)
                     page.screenshot(path=str(evidence / "parent-stopped-child-running.png"), full_page=True, animations="disabled")
                     child_at_release = oracle.task_result(child_id)
                     assert child_at_release["status"] in {"scheduled", "running"}, child_at_release
@@ -519,6 +530,8 @@ def test_unfinished_project_parent_preserves_running_child_and_full_output(
                         child_card = page.locator(f'{feed} .chat-live-card[data-task-id="{child_id}"]')
                         for card in (parent, child_card):
                             card.wait_for(state="attached", timeout=30000)
+                            if card is child_card:  # a helper is read under its root's map once picked there
+                                pick_on_map(page, child_id, within=feed)
                             if card.get_attribute("data-expanded") != "1":
                                 card.locator(":scope > [data-live-summary-button] [data-live-disclosure]").click()
                         # Replay can insert a lifecycle preview before the selected

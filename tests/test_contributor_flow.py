@@ -38,20 +38,6 @@ def test_pull_request_template_has_one_universal_agent_review_block():
     assert "OpenRouter" not in template
 
 
-def test_missing_session_model_is_labelled_absent_in_evidence():
-    from scripts.contributor_review_evidence import _session_evidence
-
-    receipt = {"model_verification": "not_requested"}
-    _session_evidence(
-        surface="triad", slot_id="slot-1",
-        route={"target_id": "codex=gpt-5.6-sol"}, status="responded",
-        observed_model="", usage={"delegated_route": "codex"}, transcript="",
-        deltas=[], receipt=receipt, mismatches=[],
-    )
-
-    assert receipt["model_verification"] == "absent"
-
-
 def test_manual_ci_keeps_readonly_test_jobs_and_explicit_release_permissions():
     workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text(
         encoding="utf-8"

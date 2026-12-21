@@ -9,6 +9,7 @@ upstream retry-race hardening reads it from both the mint suite and the custody 
 """
 
 from __future__ import annotations
+import os
 import pathlib
 import subprocess
 import sys
@@ -27,6 +28,23 @@ def settled_off_loop(drive, task_id: str, child) -> bool:
 
     return child.is_dir() and settle_child_drive(drive, task_id, child, live=lambda _task: False)["status"] == "removed" \
         and not child.exists()
+
+
+def stub_worker_retirement(queue, workers, monkeypatch):
+    """Model the respawn boundary without launching a replacement worker in this test."""
+    monkeypatch.setattr(queue, "INITIALIZED", True)
+    monkeypatch.setattr(queue, "OWNER_PID", os.getpid())
+
+    def retire(wid, *, expected_worker):
+        with queue._queue_lock:
+            if (workers.WORKERS.get(wid) is not expected_worker or expected_worker.proc.is_alive() is not False
+                    or any(meta.get("worker_id") == wid for meta in queue.RUNNING.values())):
+                return False
+            del workers.WORKERS[wid]
+            return True
+
+    monkeypatch.setattr(workers, "respawn_worker", retire)
+    return retire
 
 
 def _write_root_retry_pair(tmp_path, old_id: str, new_id: str, *, new_status="scheduled"):
@@ -57,6 +75,10 @@ def qenv(tmp_path, monkeypatch):
     from supervisor import task_lifecycle, workers
 
     monkeypatch.setattr(q, "DRIVE_ROOT", tmp_path)
+    # A Stop miss also consults the saved queue and its restore handoff.
+    monkeypatch.setattr(q, "QUEUE_SNAPSHOT_PATH", tmp_path / "state" / "queue_snapshot.json")
+    monkeypatch.setattr(q, "QUEUE_PUBLICATION", None)
+    monkeypatch.setattr(q, "PRIOR_DIRECT_ROOTS", {})
     monkeypatch.setattr(q, "PENDING", [])
     monkeypatch.setattr(q, "RUNNING", {}, raising=False)
     monkeypatch.setattr(workers, "WORKERS", {}, raising=False)
@@ -118,6 +140,27 @@ class DeliveryBus(_DeliveryMembership, __import__("queue").Queue):
     def put(self, item, block=True, timeout=None):
         super().put(item, block, timeout)
         self._count(item)
+
+
+def local_answer_host(root, monkeypatch):
+    """Use the native sender and chat store with an isolated local bridge and an in-memory FIFO."""
+    from collections import deque
+
+    from ouroboros.utils import append_jsonl
+    from supervisor import events_chat_delivery as sender, message_bus as bus
+
+    queue, bridge, sent = DeliveryBus(), bus.LocalChatBridge({}), []
+    bridge._broadcast_fn = sent.append
+    monkeypatch.setattr("supervisor.workers.get_event_q", lambda *, create=True: queue)
+    monkeypatch.setattr(bus, "DATA_DIR", root)
+    monkeypatch.setattr(bus, "get_bridge", lambda: bridge)
+    monkeypatch.setattr(bus, "load_state", lambda: {"session_id": "qualification", "owner_id": 7})
+    monkeypatch.setattr(bus, "publish_event", lambda *_a, **_k: None)
+    monkeypatch.setattr(sender, "_DELIVERED_MESSAGE_IDS", deque(maxlen=256))
+    monkeypatch.setattr(sender, "_DEFERRED_DELIVERIES", set())
+    return types.SimpleNamespace(DRIVE_ROOT=root, RUNNING={}, EVENT_Q=queue,
+                                 append_jsonl=append_jsonl, send_with_budget=bus.send_with_budget), sent
+
 
 class _LiveProc:
     """A REAL OS process behind the worker-proc surface custody expects.

@@ -17,7 +17,7 @@ import hashlib
 from typing import Any, Dict
 from urllib.parse import quote, urlencode
 
-from ouroboros.gateways.claudexor_metadata import STORE_IDENTITY
+from ouroboros.gateways.claudexor_metadata import ACCOUNT_CREDITS_DETAIL, STORE_IDENTITY
 from ouroboros.runtime_limits import CLAUDEXOR_WHOLE_BYTES_READ_SEC
 
 THREAD_RETIRE_OPERATION = ("POST", "/v2/threads/:id/retire")
@@ -57,7 +57,10 @@ class ClaudexorThreadGateway:
         """Append one turn through the public v3 thread pipeline; its receipt names the admitting store. A turn the
         engine refuses on a limit asks the subscription census for a read (no run exists to settle)."""
         from ouroboros.gateways.claudexor import ClaudexorUnavailable
+        from ouroboros.gateways.claudexor_start_claims import TURN, routed
 
+        if (claimed := routed(idempotency_key)) is not None:  # this append creates only through its saved claim (#5147)
+            return claimed(self, TURN, thread_id, dict(request))
         try:
             body = self._request("POST", _thread_path(thread_id, "turns"), json_body=dict(request),
                                  headers={"Idempotency-Key": str(idempotency_key), **STORE_IDENTITY})
@@ -77,7 +80,7 @@ class ClaudexorThreadGateway:
 
     def get_thread(self, thread_id: str) -> Dict[str, Any]:
         """Read turns, native-session bindings, and continuity receipts."""
-        body = self._request("GET", _thread_path(thread_id))
+        body = self._request("GET", _thread_path(thread_id), headers=ACCOUNT_CREDITS_DETAIL)
         return body if isinstance(body, dict) else {}
 
     def thread_retirement_supported(self) -> bool:

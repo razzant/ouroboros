@@ -11,25 +11,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from ouroboros.task_results import load_task_result, write_task_result
+from ouroboros.task_results import list_task_results, load_task_result, write_task_result
+from tests._schedule_inputs import _clock, _gateway, _owner_root, _project, _write, q as _q
 from tests._store_shared import delete_result, unreadable_result
 
 
-@pytest.fixture
-def q(tmp_path, monkeypatch):
-    from supervisor import queue, state, workers
-
-    root = tmp_path / "data"  # project folders live beside, never inside, the data root
-    root.mkdir()
-    state.init(root)
-    state.save_state({"owner_chat_id": 1})
-    queue.init(root)
-    pending: list = []
-    queue.init_queue_refs(pending, {}, {"value": 0})
-    monkeypatch.setattr(workers, "REPO_DIR", tmp_path / "repo")
-    (tmp_path / "repo").mkdir()
-    monkeypatch.setattr("ouroboros.config.get_bg_wakeup_min_sec", lambda: 0)  # waits end at once here
-    return SimpleNamespace(queue=queue, pending=pending, root=root)
+q = _q
 
 
 def _row(q, schedule_id="s1", *, intent=None, cron=False, project_id="", chat_id=42, metadata=None, **extra):
@@ -56,10 +43,47 @@ def _rows(q):
     return {row["id"]: row for row in q.queue.list_scheduled_tasks(q.root)["tasks"]}
 
 
-def _project(q, pid="proj", folder=None):
-    from ouroboros.projects_registry import create_project
+_PUBLISHED_AT = "2026-08-01T06:00:00+00:00"
 
-    return create_project(q.root, pid, name="Room", working_dir=str(folder or ""))
+
+def _store_rows(q, *rows):
+    """Put rows on the table exactly as an older release left them, beside the rows already there."""
+    from supervisor import queue_schedules
+
+    store = q.queue.load_schedule_store(q.root)
+    queue_schedules._write_scheduled_tasks({**store, "tasks": [*(store.get("tasks") or []), *rows]}, q.root)
+
+
+def _published_owner(q, schedule_id="a1b2c3d4", *, once=False, marks=None, **template):
+    """A row in the form the owner's Schedules door stored through v7.5.1 (its CLI ``schedule add`` body plus
+    the upsert's clocks): no source, relationship, origin or resource intent. ``template`` adds what that door
+    accepted in the task, ``marks`` what a later writer set on the row; a cron row keeps the run history that
+    release's scheduler wrote on it."""
+    text = "Summarize the morning notes"
+    row = {"id": schedule_id, "name": "Morning digest", "description": text, "enabled": True, "timezone": "",
+           "trigger": ({"type": "once", "run_at": "2000-01-01T00:00:00+00:00"} if once
+                       else {"type": "cron", "expr": "0 9 * * *"}),
+           "task": {"type": "task", "text": text, "description": text, **template},
+           "created_at": _PUBLISHED_AT, "updated_at": _PUBLISHED_AT, "next_run_at": "2000-01-01T00:00:00+00:00",
+           **(marks or {})}
+    if not once:
+        write_task_result(q.root, "earlier-run", "completed", chat_id=template.get("chat_id", 1))
+        row.update(last_run_at="2026-08-02T09:00:00+00:00", last_task_id="earlier-run")
+    _store_rows(q, row)
+    return row
+
+
+def _followup_v744(q, *, origin="origin1"):
+    """A follow-up in the form the task tool stored through v7.4.4, as that release's Activity toggle wrote it
+    back: its top-level ``source`` lost, its template's own source and origin kept."""
+    text = "Check the ledger again"
+    row = {"id": f"followup-{origin}-0a1b2c", "name": f"Follow-up of task {origin}", "description": text,
+           "enabled": True, "timezone": "", "trigger": {"type": "once", "run_at": "2000-01-01T00:00:00+00:00"},
+           "task": {"type": "task", "text": text, "description": text, "chat_id": 1, "metadata": {
+               "source": "task_followup", "origin_task_id": origin, "origin_root_task_id": origin}},
+           "created_at": _PUBLISHED_AT, "updated_at": _PUBLISHED_AT, "next_run_at": "2000-01-01T00:00:00+00:00"}
+    _store_rows(q, row)
+    return row
 
 
 def test_one_occurrence_one_receipt_with_the_room_address(q, monkeypatch):
@@ -142,6 +166,10 @@ def test_final_schedule_snapshot_has_its_own_q_phase(q, monkeypatch, write_snaps
 
 def test_capacity_waits_on_the_row_without_phantom_roots(q, monkeypatch):
     from ouroboros import consciousness_allowance
+    from supervisor import state
+
+    # The wake row is the mind's own work: confirm the switch On, so the cap (not own time) holds it.
+    state.update_state(lambda st: st.update(bg_consciousness_enabled=True), confirm=("bg_consciousness_enabled",))
     monkeypatch.setenv("OUROBOROS_CONSCIOUSNESS_MAX_TASKS", "1")
     monkeypatch.setattr(consciousness_allowance, "allowance_window", lambda _root: {
         "status": "available", "limit_usd": 10.0, "settled_usd": 0.0, "accounted_usd": 0.0, "unknown_unmetered": 0, "resets_at": ""})
@@ -169,7 +197,10 @@ def test_capacity_waits_on_the_row_without_phantom_roots(q, monkeypatch):
 
 def test_a_named_continuation_is_outside_the_cap_but_not_outside_money(q, monkeypatch):
     from ouroboros import consciousness_allowance
+    from supervisor import state
 
+    # The wake rows are the mind's own work: confirm the switch On, so the cap and the money window decide.
+    state.update_state(lambda st: st.update(bg_consciousness_enabled=True), confirm=("bg_consciousness_enabled",))
     monkeypatch.setenv("OUROBOROS_CONSCIOUSNESS_MAX_TASKS", "1")
     window = {"status": "available", "limit_usd": 10.0, "settled_usd": 0.0, "accounted_usd": 0.0, "unknown_unmetered": 0, "resets_at": ""}
     monkeypatch.setattr(consciousness_allowance, "allowance_window", lambda _root: dict(window))
@@ -322,6 +353,219 @@ def test_a_legacy_followup_recovers_only_from_its_origin_record(q, tmp_path, ori
         assert not task.get("workspace_root") and task["metadata"]["resource_intent"]["kind"] == "system_repo"
 
 
+@pytest.mark.parametrize("form,shape", [
+    *((form, "published") for form in ("main_cron", "main_once", "room_named", "room_folderless", "room_chat_only")),
+    *((form, shape) for shape in ("chosen_id", "empty_task_id", "owner_metadata", "owner_source") for form in ("main_cron", "room_named")),
+])
+def test_a_published_owner_door_row_runs_in_place_under_that_doors_rule(q, tmp_path, form, shape):
+    """Before v7.6.0 the owner's door stamped no resource intent. Such a row fires again under its own id,
+    history and result room, with that door's resource: Main's system repo, or the room its task names.
+    That door kept the id and template metadata it was sent; its ``source=owner`` and relationship stamp
+    reached development builds days before its intent stamp."""
+    folder = tmp_path / "room-folder"
+    folder.mkdir()
+    room = _project(q, folder=None if form == "room_folderless" else folder)
+    template = {"room_named": {"project_id": "proj"}, "room_folderless": {"project_id": "proj"},
+                "room_chat_only": {"chat_id": room["chat_id"]}}.get(form, {})
+    if shape == "owner_metadata":
+        template["metadata"] = {"source": "owner"}
+    marks = ({"source": "owner", "followup_relation": {"kind": "independent", "revision": "r1"}}
+             if shape == "owner_source" else None)
+    owner_id = {"chosen_id": "followup-invoices", "empty_task_id": "followup--0a1b2c"}.get(shape, "a1b2c3d4")
+    published = _published_owner(q, owner_id,
+                                 once=form == "main_once", marks=marks, **template)
+    q.queue.check_scheduled_tasks()
+    q.queue.check_scheduled_tasks()  # a repeat pass adds nothing
+    [task] = q.pending
+    row = _rows(q)[published["id"]]
+    assert not row.get("hold") and row["occurrence"]["task_id"] == task["id"]
+    assert task["metadata"]["schedule_id"] == published["id"]
+    assert load_task_result(q.root, task["id"])["schedule_admission"]["token"] == row["occurrence"]["token"]
+    # The definition stays what that door wrote: the recovered intent rides the occurrence's task alone.
+    stored = ("task", "created_at", "source", "followup_relation")
+    assert {key: row.get(key) for key in stored} == {key: published.get(key) for key in stored}
+    in_room = form in {"room_named", "room_folderless"}
+    assert task["metadata"]["resource_intent"] == {**({"kind": "room_default", "project_id": "proj"} if in_room
+                                                       else {"kind": "system_repo"}), "recovered_from": "owner_door"}
+    assert task["chat_id"] == (room["chat_id"] if form == "room_chat_only" else 1)  # its room, else the owner's
+    # A room's chat address alone never selects that room or its folder.
+    assert str(task.get("project_id") or "") == ("proj" if in_room else "")
+    assert task.get("workspace_root", "") == (str(folder.resolve()) if form == "room_named" else "")
+    if form != "main_once":
+        assert task["metadata"]["schedule_occurrence"]["previous_task_id"] == "earlier-run"
+
+
+@pytest.mark.parametrize("case", ["explicit_none", "explicit_resource", "lost_source", "lost_source_origin_proves",
+                                  "lost_source_edited", "lost_source_replaced", "skill_id", "foreign_source",
+                                  "template_source", "relation_only", "no_template"])
+def test_only_an_owner_door_row_takes_that_doors_rule(q, tmp_path, case):
+    """A recorded intent outranks that rule, and no other writer's row, with or without its marks, gets it."""
+    folder, other = tmp_path / "room-folder", tmp_path / "other-folder"
+    folder.mkdir()
+    other.mkdir()
+    _project(q, folder=folder)
+    if case.startswith("explicit"):
+        intent = ({"kind": "explicit_none", "project_id": "proj"} if case == "explicit_none"
+                  else {"kind": "explicit_resource", "root": str(other)})
+        _published_owner(q, once=True, project_id="proj", metadata={"resource_intent": intent})
+        q.queue.check_scheduled_tasks()
+        [task] = q.pending
+        assert task["metadata"]["resource_intent"] == intent  # as recorded: nothing recovered
+        assert task.get("workspace_root", "") == ("" if case == "explicit_none" else str(other.resolve()))
+        return
+    if case.startswith("lost_source"):
+        sid = _followup_v744(q)["id"]
+        if case == "lost_source_origin_proves":
+            write_task_result(q.root, "origin1", "completed", workspace_root=str(other), workspace_mode="external")
+        elif case == "lost_source_edited":
+            # A later agent edit normalizes the template (its origin ids go, its own source stays); the owner then
+            # turns it off and on again: neither writer is the door that made it.
+            assert q.queue.patch_scheduled_task(sid, {"objective": "Check the ledger once more"}, reason="edit",
+                                                actor="agent:schedule_update")["status"] == "updated"
+            assert _rows(q)[sid]["task"]["metadata"]["source"] == "task_followup"
+            assert "origin_task_id" not in _rows(q)[sid]["task"]["metadata"]
+            for action in ("disable", "restore"):
+                assert q.queue.mutate_scheduled_task(action, sid, reason="owner", actor="owner:gateway",
+                                                     writer_kind="owner")["ok"]
+        elif case == "lost_source_replaced":
+            # A replacement drops the template stamp. The retained lookup alone proves no resource.
+            with _gateway(q.root) as client:
+                response = client.post("/api/schedules", json={
+                    "id": sid, "name": "Ledger", "trigger": {"type": "once", "run_at": "2000-01-01T00:00:00Z"},
+                    "task": {"type": "task", "text": "Ledger", "chat_id": 1},
+                })
+            assert response.status_code == 200 and response.json()["ok"], response.text
+            assert "source" not in str(_rows(q)[sid]["task"].get("metadata"))
+    else:
+        sid = "skill-weekly-report" if case == "skill_id" else "a1b2c3d4"
+        marks = {"foreign_source": {"source": "migration_import"},
+                 "relation_only": {"followup_relation": {"kind": "independent"}}}.get(case)
+        template = {"metadata": {"source": "task_followup"}} if case == "template_source" else {}
+        row = _published_owner(q, sid, once=True, marks=marks, **template)
+        if case == "no_template":
+            from supervisor import queue_schedules
+
+            store = q.queue.load_schedule_store(q.root)
+            queue_schedules._write_scheduled_tasks({**store, "tasks": [
+                {key: value for key, value in row.items() if key != "task"}]}, q.root)
+    q.queue.check_scheduled_tasks()
+    if case == "lost_source_origin_proves":  # the origin's own record wins
+        [task] = q.pending
+        assert task["metadata"]["resource_intent"]["recovered_from"] == "origin1"
+        assert task["workspace_root"] == str(other.resolve())
+        return
+    assert q.pending == [] and _rows(q)[sid]["hold"]["reason"] == "resource_intent_unknown"
+    assert "resource_intent" not in str(_rows(q)[sid].get("task"))
+
+
+@pytest.mark.parametrize("door", ["tool", "post", "post-hidden", "python"])
+def test_edit_of_a_followup_with_lost_source_recovers_only_its_proven_folder(q, tmp_path, monkeypatch, door):
+    import datetime
+    import json
+
+    from ouroboros.cancel_intents import request_cancel
+    from ouroboros.owner_pause import install_fence
+    from ouroboros.owner_words import SCHEDULE_TEXT, scheduled_text_items
+    from ouroboros.tools.followup import _manage_schedules
+
+    clock = _clock(monkeypatch)
+    folder = tmp_path / "origin-folder"
+    folder.mkdir()
+    origin = "origin1"
+    row = _followup_v744(q, origin=origin)
+    write_task_result(q.root, origin, "running", root_task_id=origin,
+                      workspace_root=str(folder.resolve()), workspace_mode="external")
+    stop = request_cancel(q.root, origin, source="http_single", reason="Stop the origin", requested_by="owner")
+    _, paused = install_fence(q.root, origin, request_id="pause-origin")
+    assert stop["followup_stop"]["control_id"] and paused
+    due = clock.instant + datetime.timedelta(minutes=5)
+    chat_id, objective = row["task"]["chat_id"], row["task"]["text"]
+    if door == "tool":
+        reply = json.loads(_manage_schedules(_owner_root(tmp_path), action="update", schedule_id=row["id"],
+                                            reason="Retime the digest", run_at=due.isoformat()))
+        assert reply["ok"] and "trigger" in reply["changed_fields"], reply
+    elif door == "python":
+        row["origin_task_id"] = row["task"]["metadata"].pop("origin_task_id")
+        _write(q.root, [row])
+        saved = q.queue.upsert_scheduled_task({**row, "origin_task_id": "stale-origin",
+            "retarget_recovered_resource": True, "trigger": {"type": "once", "run_at": due.isoformat()}},
+            drive_root=q.root)
+        assert saved["origin_task_id"] == origin and "retarget_recovered_resource" not in saved
+    else:
+        with _gateway(q.root) as client:
+            listing = client.get("/api/schedules")
+            assert listing.status_code == 200, listing.text
+            [shown] = listing.json()["tasks"]
+            # Echo the old description, not the reserved source metadata.
+            template = {key: shown["task"][key] for key in ("type", "text", "description", "chat_id")}
+            assert template["description"] == objective
+            if door == "post-hidden":
+                chat_id = 0
+                template["chat_id"] = chat_id
+            else:
+                objective = template["text"] = "Check the reconciled ledger"
+
+            def save_at(instant):
+                response = client.post("/api/schedules", json={
+                    "id": row["id"], "name": row["name"], "trigger": {"type": "once", "run_at": instant.isoformat()},
+                    "task": template,
+                })
+                assert response.status_code == 200 and response.json()["ok"], response.text
+
+            save_at(due)
+            if door == "post":
+                supplier_at = _rows(q)[row["id"]]["task"]["metadata"]["objective_author"]["at"]
+                monkeypatch.setattr("supervisor.schedule_lifecycle.utc_now_iso", lambda: clock.instant.isoformat())
+                save_at(due)  # retry with the same old description and the same new assignment
+            if door == "post-hidden":
+                assert _rows(q)[row["id"]]["task"]["chat_id"] == 0
+                template.pop("chat_id")  # the second edit never chooses another destination
+                save_at(due + datetime.timedelta(minutes=5))
+                clock.instant = due  # the first firing point must no longer admit work
+                due += datetime.timedelta(minutes=5)
+        assert "source" not in (_rows(q)[row["id"]]["task"].get("metadata") or {})
+    q.queue.check_scheduled_tasks()
+    assert not q.pending
+    clock.instant = due
+    q.queue.check_scheduled_tasks()
+    assert len(q.pending) == 1, _rows(q)[row["id"]]
+    [admitted] = q.pending
+    result = load_task_result(q.root, admitted["id"])
+    receipt = result["schedule_admission"]
+    assert (receipt["status"], receipt["due_at"], result["chat_id"]) == ("accepted", due.isoformat(), chat_id)
+    for task in (admitted, receipt["task"]):
+        meta = task["metadata"]
+        assert task["workspace_root"] == str(folder.resolve()) and task["chat_id"] == chat_id
+        assert meta["resource_intent"]["recovered_from"] == origin
+        assert not meta.get("origin_task_id") and not meta.get("origin_root_task_id")
+        assert (meta.get("billing_group") or {}).get("billing_group_id", task["id"]) == task["id"]
+        assert not any((meta.get("followup_origin") or {}).values())
+        assert (meta.get("objective_author") or {}).get("task_id") != origin
+    frozen = receipt["task"]
+    [item] = scheduled_text_items(frozen["metadata"], frozen["task_contract"])
+    assert (item["source"], item["schedule_id"], item["field"], item["content"]) == (
+        SCHEDULE_TEXT, row["id"], "objective", objective)
+    assert "supplier_task_id" not in item
+    if door == "post":
+        assert supplier_at
+        assert (item["supplier"], item["supplied_at"]) == ("schedule_api", supplier_at)
+        for published in (admitted, frozen, result):
+            assert (published.get("objective"), published["description"]) == (objective, row["task"]["description"])
+
+
+def test_a_spent_published_one_shot_never_fires_again(q):
+    """That rule changes only what a firing row runs with: v7.5.1's spent one-shot, even after its owner
+    turned it back on, stays history. (Rows that are off or deleted are never claimed at all.)"""
+    write_task_result(q.root, "earlier-run", "completed", chat_id=1)
+    row = _published_owner(q, once=True, marks={"completed_at": "2026-08-02T09:00:00+00:00", "next_run_at": "",
+                                                 "last_run_at": "2026-08-02T09:00:00+00:00",
+                                                 "last_task_id": "earlier-run"})
+    for _ in range(2):
+        q.queue.check_scheduled_tasks()
+    assert q.pending == [] and "occurrence" not in _rows(q)[row["id"]]
+    assert {result["task_id"] for result in list_task_results(q.root)} == {"earlier-run"}
+
+
 @pytest.mark.parametrize("change", ["disable", "rebind", "delete"])
 def test_a_change_during_prepare_never_launches_the_old_choice(q, tmp_path, monkeypatch, change):
     from supervisor import schedule_occurrence as occurrences
@@ -454,6 +698,108 @@ def test_dispatch_barrier_restore_and_settlement(q, monkeypatch):
     assert row["last_task_id"] == task["id"] and row["next_run_at"] > "2026"
     unreadable_result(monkeypatch, task["id"])
     assert occurrences.restore_allowed(task) is False  # unreadable is unknown, never revived
+
+
+@pytest.mark.parametrize(("kind", "step"), [
+    ("once", "queue-entry"), ("once", "before-claim"), ("once", "after-claim"),
+    ("cron", "queue-entry"), ("cron", "before-claim"), ("cron", "after-claim"),
+    ("uninitialized-cron", "queue-entry"),
+])
+def test_clock_rollback_delays_new_work_without_losing_its_due_point(q, monkeypatch, kind, step):
+    import datetime
+    from contextlib import contextmanager
+
+    from supervisor import queue_schedules as schedules, schedule_occurrence as occurrences, schedule_time
+
+    utc = datetime.timezone.utc
+    due = datetime.datetime(2026, 12, 13, 12, tzinfo=utc)
+    before = due - datetime.timedelta(seconds=1)
+    instant = due + datetime.timedelta(seconds=2)
+    neighbour = due + datetime.timedelta(seconds=3)
+
+    _row(q, cron=kind != "once", intent={"kind": "system_repo"}, timezone="UTC")
+    _row(q, "neighbour", intent={"kind": "system_repo"}, timezone="UTC")
+    data = schedules.load_schedule_store(q.root)
+    first, second = data["tasks"]
+    if kind == "cron":
+        first["next_run_at"] = due.isoformat()
+    elif kind == "uninitialized-cron":
+        first["trigger"]["expr"] = "0 12 * * *"
+        first.pop("next_run_at", None)
+    else:
+        first["trigger"]["run_at"] = due.isoformat()
+    second["trigger"]["run_at"] = neighbour.isoformat()
+    schedules._write_scheduled_tasks(data, q.root)
+
+    class Clock(datetime.datetime):
+        @classmethod
+        def now(cls, tz):
+            return instant.astimezone(tz)
+
+    fake = SimpleNamespace(datetime=Clock, timezone=datetime.timezone, timedelta=datetime.timedelta)
+    monkeypatch.setattr(schedules, "datetime", fake)
+    monkeypatch.setattr(occurrences, "datetime", fake)
+    transaction, probe, prepare = schedules.schedule_transaction, schedules.own_time_waits, occurrences.prepare
+
+    @contextmanager
+    def queue_entry(*args, **kwargs):
+        nonlocal instant
+        with transaction(*args, **kwargs):
+            instant = before
+            yield
+
+    def before_claim(record, *args, **kwargs):
+        nonlocal instant
+        if record["id"] == "s1":
+            instant = before
+        return probe(record, *args, **kwargs)
+
+    def after_claim(item):
+        nonlocal instant
+        assert item["occurrence"]["due_at"] == due.isoformat()
+        instant = before
+        return prepare(item)
+
+    owner, name, hook = {
+        "queue-entry": (schedules, "schedule_transaction", queue_entry),
+        "before-claim": (schedules, "own_time_waits", before_claim),
+        "after-claim": (occurrences, "prepare", after_claim),
+    }[step]
+    with monkeypatch.context() as patch:
+        patch.setattr(owner, name, hook)
+        q.queue.check_scheduled_tasks()
+    pending_claim = _rows(q)["s1"].get("occurrence")
+    assert q.pending == []
+    if step == "after-claim":
+        assert pending_claim["phase"] == "claimed"
+        assert _rows(q)["s1"]["hold"]["reason"] == "occurrence_not_due"
+        assert not load_task_result(q.root, pending_claim["task_id"])
+        # Re-observe the changed table once; the claim then waits for its exact retry time.
+        q.queue.check_scheduled_tasks()
+    else:
+        assert pending_claim is None
+    if kind == "uninitialized-cron":
+        assert _rows(q)["s1"]["next_run_at"] == due.isoformat()
+    assert not schedule_time.pass_due(q.root, before.timestamp())
+    assert schedule_time.pass_due(q.root, due.timestamp())
+
+    instant = due
+    q.queue.check_scheduled_tasks()
+    [task] = q.pending
+    assert task["metadata"]["schedule_occurrence"]["due_at"] == due.isoformat()
+    if pending_claim:
+        assert task["id"] == pending_claim["task_id"]
+    saved = _rows(q)["s1"]
+    delta = {"cron": datetime.timedelta(minutes=1), "uninitialized-cron": datetime.timedelta(days=1)}.get(kind)
+    assert saved["next_run_at"] == ((due + delta).isoformat() if delta else "")
+    instant = before
+    q.pending.clear()  # the accepted receipt survives lost queue publication and the clock step
+    q.queue.check_scheduled_tasks()
+    assert [t["id"] for t in q.pending] == [task["id"]]
+    instant = neighbour
+    assert schedule_time.pass_due(q.root, neighbour.timestamp())
+    q.queue.check_scheduled_tasks()
+    assert [t["metadata"]["schedule_id"] for t in q.pending] == ["s1", "neighbour"]
 
 
 def test_running_cron_task_blocks_a_second_due_occurrence(q):
@@ -611,7 +957,10 @@ def test_receipt_and_dispatch_mark_are_monotonic_and_require_committed_identity(
 def test_the_allowance_is_read_just_before_admission_not_during_prepare(q, monkeypatch):
     from ouroboros import consciousness_allowance
     from supervisor import schedule_occurrence as occurrences
+    from supervisor import state
 
+    # The wake row is the mind's own work: confirm the switch On, so admission reads the allowance itself.
+    state.update_state(lambda st: st.update(bg_consciousness_enabled=True), confirm=("bg_consciousness_enabled",))
     window = {"status": "available", "limit_usd": 10.0, "settled_usd": 0.0, "accounted_usd": 0.0, "unknown_unmetered": 0, "resets_at": ""}
     monkeypatch.setattr(consciousness_allowance, "allowance_window", lambda _root: dict(window))
     _row(q, intent={"kind": "system_repo"}, metadata={"initiator": "consciousness"})
@@ -654,6 +1003,66 @@ def test_deleting_a_row_never_takes_back_an_accepted_occurrence(q, monkeypatch):
     _row(q, "s3", intent={"kind": "system_repo"}, cron=True)
     assert q.queue.mutate_scheduled_task("delete", "s3", reason="owner", actor="owner")["status"] == "withdrawn"
     assert _rows(q)["s3"]["delete_requested_at"]
+
+
+@pytest.mark.parametrize("frozen_capture", [False, True])
+def test_republished_occurrence_uses_only_its_own_place_capture_proof(q, frozen_capture):
+    from ouroboros import places
+    from ouroboros.dialogue_provenance import presence_metadata_binding
+    from ouroboros.loop_messages import _initialize_owner_directives
+    from ouroboros.owner_words import PLACE_CONFIRMED, cited_owner_basis, safety_sources
+    from ouroboros.safety_evidence import call_sources
+    from ouroboros.schedule_contract import PLACE_CAPTURE_SHA, place_capture_sha
+    from supervisor import schedule_occurrence as occurrences
+
+    _row(q, intent={"kind": "system_repo"})
+    row = _rows(q)["s1"]
+    due = row["trigger"]["run_at"]
+    claim = occurrences.claim(row, due)["occurrence"]
+    token, task_id = claim["token"], claim["task_id"]
+    place = places.connect_place(q.root, connector="bridge", provider="telegram", account_id="account",
+                                conversation_id="chat")
+    places.edit_place(q.root, place.place_id, "confirm_owner_account", author="owner",
+                      platform_actor_id="author", account_id="account")
+    carrier = {"binding_id": "b" * 32, "observed_text": "Frozen event", "place_id": place.place_id,
+               "event": {"source_event_id": "fixed", "conversation_key": "telegram:account:chat:0",
+                         "provider": "telegram", "account_id": "account", "conversation_id": "chat",
+                         "actor": {"platform_actor_id": "author"}, "message": {"message_id": "9"}},
+               "place": {"notes": [{"text": "Frozen notes", "author": "owner"}]}}
+    assert places.owner_event_now(q.root, place.place_id, carrier["event"])
+    digest = place_capture_sha(carrier)
+    timing = {"schedule_id": "s1", "token": token, **({PLACE_CAPTURE_SHA: digest} if frozen_capture else {})}
+    task = {"id": task_id, "chat_id": 42, "metadata": {"presence": carrier, "schedule_occurrence": timing,
+            "schedule_id": "s1", PLACE_CAPTURE_SHA: digest}}  # an arbitrary legacy metadata key proves nothing
+    write_task_result(q.root, task_id, "scheduled", schedule_admission={"schedule_id": "s1", "token": token,
+                      "due_at": due, "dispatch": "none", "status": "accepted", "task": task})
+    # The current definition would attest those very bytes, but the already accepted occurrence must stand alone.
+    row[PLACE_CAPTURE_SHA] = digest
+    row["followup_origin"] = {"task_id": "origin", "root_task_id": "origin"}
+    row["task"]["metadata"]["presence"] = carrier
+    verdict, frozen = occurrences.reconcile(row)
+    assert verdict == "republish"
+    prepared = occurrences.prepare(occurrences.view(row, frozen))
+    metadata = prepared["task"]["metadata"]
+    assert prepared["task"]["id"] == task_id and metadata["presence"] == carrier
+    assert presence_metadata_binding(metadata) == carrier["binding_id"]
+    def read_opening(meta):
+        turn = SimpleNamespace(task_id=task_id, drive_root=q.root, task_metadata=meta)
+        _initialize_owner_directives(turn, [{"role": "user", "content": "The scheduled work"}])
+        rows = safety_sources(turn)
+        assert not any(r["source"] == PLACE_CONFIRMED for r in rows)
+        assert cited_owner_basis(turn, carrier["observed_text"])[0] is None
+        [source] = [r for r in call_sources(rows, meta, []) if "event" in r or r["source"] == "schedule_place_gap"]
+        return source
+
+    if frozen_capture:
+        [source] = call_sources([], metadata, [])
+        assert source["event"]["source_event_id"] == "fixed" and source["notes_at_event"] == carrier["place"]["notes"]
+        # A different copy with the same event id is still unproved; the digest also binds notes, sender and text.
+        amended = {**carrier, "place": {"notes": [{"text": "Changed notes", "author": "owner"}]}}
+        metadata = {**metadata, "presence": amended}
+    source = read_opening(metadata)
+    assert source["source"] == "schedule_place_gap" and "event" not in source and "notes_at_event" not in source
 
 
 def test_a_folderless_direct_parent_dispatches_a_readonly_child_with_its_own_scratch(tmp_path, monkeypatch):

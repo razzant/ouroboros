@@ -36,7 +36,7 @@ def accepted_receipt(task_id: str, row: dict) -> dict:
     binding = _binding(task_id, row)
     required = ("pause_id", "task_attempt", "source_ref") + (("sleep_id",) if row.get("reason") == "sleep" else ())
     if (row.get("reason") not in RETAINED_REASONS or row.get("state") not in {"pausing", "paused", "resume_granted"}
-            or receipt.get("state") != "accepted" or receipt.get("binding") != binding
+            or not isinstance(receipt, dict) or receipt.get("state") != "accepted" or receipt.get("binding") != binding
             or not all(binding.get(k) for k in required)):
         return {}
     return receipt
@@ -61,8 +61,17 @@ def transferable_pairs(root: Any, task_id: str, *, panel_keeps_reviews: bool = F
     return sorted(pairs)
 
 
+def custody_project(ctx: Any) -> str:
+    """The Project a pause of this task records (``budget_pause``), which decides whether its accepted custody keeps
+    the tree's folder lane (``request_fields``): the sleep's arming answer reads the same fact. An exact return
+    with accepted folder custody may be speaking in a new room while it still executes in the old one."""
+    return str(getattr(ctx, "_retained_execution_project_id", "") or getattr(ctx, "project_id", "")
+               or (getattr(ctx, "task_metadata", None) or {}).get("project_id") or "")
+
+
 def request_fields(ctx: Any, row: dict) -> dict:
-    """Open custody keeps the tree's project lane whatever a run may write (``project_lease.lane_holders``)."""
+    """Open custody of work with a Project keeps its tree's folder lane whatever a run may write
+    (``project_lease.lane_holders``)."""
     from ouroboros.delegate_custody import custody_root
 
     pairs = transferable_pairs(custody_root(ctx), str(ctx.task_id), panel_keeps_reviews=row.get("reason") == "authority")
@@ -196,7 +205,7 @@ def accepted_owner_ids(q: Any = None, *, direct: Any = ()) -> set[str]:
         tasks = [dict(t) for t in q.PENDING]
         tasks.extend(dict(meta.get("task") or {}) for meta in q.RUNNING.values())
     tasks.extend(dict(t) for t in direct if isinstance(t, dict))
-    return {str(t["id"]) for t in tasks if t.get("id") and carrier_receipt(t)}
+    return {str(t["id"]) for t in tasks if t.get("id") and carrier_keeps_custody(t)}
 
 
 def reconcile(q: Any = None, *, direct: Any = (), runtime: Any = None, stop_requested: Any = None) -> set[str]:
@@ -216,11 +225,11 @@ def reconcile(q: Any = None, *, direct: Any = (), runtime: Any = None, stop_requ
         from supervisor import queue as q
     with q._queue_lock:
         tasks = [dict(meta.get("task") or {}) for meta in q.RUNNING.values()]
-        tasks.extend(dict(t) for t in q.PENDING if carrier_receipt(t))
+        tasks.extend(dict(t) for t in q.PENDING if carrier_keeps_custody(t))
     tasks.extend(dict(t) for t in direct if isinstance(t, dict))
     # An unreadable current row must not turn an accepted parked owner into an
     # orphan. The canonical read still gates acceptance and every return grant.
-    retained = {str(t["id"]) for t in tasks if t.get("id") and carrier_receipt(t)}
+    retained = {str(t["id"]) for t in tasks if t.get("id") and carrier_keeps_custody(t)}
     by_store: dict = {}
     for task in tasks:
         if task.get("id"):
@@ -317,3 +326,32 @@ def carrier_receipt(task: dict) -> dict:
            "root_task_id": marker.get("root_task_id"), "project_id": task.get("project_id") or "",
            "external_custody": marker.get("external_custody")}
     return accepted_receipt(str(task.get("id") or ""), row)
+
+
+def carrier_keeps_custody(task: dict, *, project_lane: bool = False) -> bool:
+    """Passive retention, not dispatch: a grant also carries its verified body observation of the exact pause.
+
+    If its other copy of the receipt is unreadable, keep the owner and its current lane; never substitute this
+    observation for the strict marker and durable grant checks that authorize an execution.
+    """
+    if receipt := carrier_receipt(task):
+        return not project_lane or receipt.get("retains_project_lane") is True
+    if project_lane and not task.get("project_id"):
+        return False
+    handoff = task.get("_budget_pause_resume") or {}
+    marker = handoff.get("pause") or {}
+    external = handoff.get("external_runs") or {}
+    observed = external.get("body_custody") or {}
+    tid = str(task.get("id") or "")
+    binding = _binding(tid, {**handoff, "reason": marker.get("reason"), "sleep": marker.get("sleep"),
+                            "root_task_id": str(task.get("root_task_id") or tid), "project_id": task.get("project_id") or ""})
+    return bool(tid and handoff.get("grant_id") and binding["pause_id"] and binding["source_ref"]
+                and binding["task_attempt"] == task.get("_attempt") and binding["task_attempt"]
+                and marker.get("reason") in RETAINED_REASONS and external.get("custody_read") == "ok"
+                and observed.get("active") is True and observed.get("binding") == binding and observed.get("runs"))
+
+
+def remember_execution_project(ctx: Any, task: dict) -> None:
+    """At worker context setup, pin only a proved retained scope; grant consumption clears its handoff, not its folder."""
+    if task.get("_budget_pause_resume") and task.get("project_id") and carrier_receipt(task).get("retains_project_lane"):
+        ctx._retained_execution_project_id = task["project_id"]

@@ -891,8 +891,9 @@ def test_a_retier_leaves_wal_under_the_old_tier_before_the_header_names_the_new_
 
 
 def test_a_wal_evidence_index_another_runtime_built_is_rebuilt_not_converted(tmp_path, monkeypatch):
-    """The evidence index is a cache with its own private build: a WAL index that this runtime must not
-    share fails its builder's validation instead of being converted (a reader's open answers this runtime's
+    """The evidence index is a cache with its own private build: between lifecycle boundaries (boot and a switch
+    demote a known WAL index in place, ``store_journal.prepare_evidence_index``) a WAL index that this runtime must
+    not share fails its builder's validation instead of being converted (a reader's open answers this runtime's
     verdict and marks nothing: no fact of the file), and the rebuild publishes this runtime's choice with the
     same rows (lazy child stores keep their creator's choice the same way)."""
     from ouroboros import evidence_packs as packs

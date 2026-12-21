@@ -94,6 +94,27 @@ def test_mcp_configuration_facts_join_the_notice(monkeypatch, tmp_path):
     assert breakage.start_notice_rows(odd, blocked) == blocked
 
 
+def test_preview_uses_adopted_server_facts_without_configuring_or_telling_main(monkeypatch, tmp_path):
+    work = _work(tmp_path)
+    work.is_direct_chat, work.current_chat_id = True, 1
+    omissions = [{"surface": "mcp", "reason": "catalog_provenance", "servers": [{"id": "demo"}], "error": "Cached"}]
+    manager = _manager(("demo", True))
+    _call(manager, "demo", TimeoutError("slow"))
+    expected = breakage.start_notice_rows(_work(tmp_path), omissions)
+    assert expected != omissions and len(expected) == 1
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("a start preview configured MCP or touched Main's told record")
+
+    monkeypatch.setattr(mcp_client, "ensure_configured_from_settings", unexpected)
+    monkeypatch.setattr(breakage, "_keep_main", unexpected)
+    assert breakage.preview_start_messages(work, omissions) == [breakage.start_notice_message(expected)]
+    assert not hasattr(work, breakage._TOLD)
+    monkeypatch.setattr(mcp_client, "_manager", None)
+    assert breakage.preview_start_messages(work, omissions) == [breakage.start_notice_message(omissions)]
+    assert mcp_client._manager is None
+
+
 def test_a_skill_not_live_or_missing_a_permission_is_dated_and_a_live_one_is_not(monkeypatch, tmp_path):
     monkeypatch.setattr("ouroboros.skill_loader.find_skill", lambda _root, name: SimpleNamespace(enabled=True))
     path = extension_health.health_path(tmp_path, "desk")
@@ -357,7 +378,7 @@ def test_an_unreadable_source_is_unknown_not_repaired_and_a_switched_off_or_remo
     _call(manager, "demo", TimeoutError("slow"))
     mcp_work = _work(tmp_path)
     breakage.start_notice_rows(mcp_work, [])
-    monkeypatch.setattr(breakage, "_mcp_facts", lambda: (_ for _ in ()).throw(RuntimeError("manager unreadable")))
+    monkeypatch.setattr(breakage, "_mcp_facts", lambda **_kw: (_ for _ in ()).throw(RuntimeError("manager unreadable")))
     assert _round(mcp_work) is None  # a surface whose reader failed is unknown as a whole
 
 
@@ -412,11 +433,19 @@ def test_main_hears_at_its_next_turn_that_what_it_was_told_broke_recovered_and_a
     assert "mcp:demo" in json.loads((tmp_path / "state" / "capability_breakage_main.json").read_text(encoding="utf-8"))[
         "facts"]  # and still told: the next turn that reads it settles it
     _call(manager, "demo", ToolResult(status="ok", code="OK", text="pong"))  # repaired while Main was idle
+    opening = SimpleNamespace(drive_root=tmp_path, current_chat_id=1, is_direct_chat=True)
+    saved = breakage._main_path(opening)
+    before = saved.read_bytes()
+    [preview] = breakage.preview_start_messages(opening, [])
+    assert preview.get("_host_context_kind") == breakage.CHANGE_KIND
+    assert saved.read_bytes() == before and not hasattr(opening, breakage._TOLD)
+    assert breakage.preview_start_messages(SimpleNamespace(**{**vars(opening), "current_chat_id": 7}), []) == []
     for other in (turn("room-1", chat_id=7)[0], turn("child-1", depth=1)[0]):
         assert _round(other) is None  # a room's work, or Main's child, was never told the break (and keeps Main's)
     second, notice = turn("main-2")
     assert notice == []  # its start says nothing is broken now...
-    assert "- MCP server demo: no longer reported broken (a call answered at" in _round(second)  # ...its round, the repair
+    assert "- MCP server demo: no longer reported broken (a call answered at" in preview["content"]
+    assert _round(second) == preview["content"]  # ...its round, the same repair the preview priced
     assert _round(second) is None and _round(turn("main-3")[0]) is None
 
 
@@ -731,7 +760,7 @@ def test_the_round_appends_the_change_row_before_its_facts(monkeypatch, tmp_path
         raise Reached
     monkeypatch.setattr(loop_messages, "append_context_facts", facts)
     monkeypatch.setattr(loop_mod, "_retire_main_reasoning", lambda _ctx: None)
-    ctx = SimpleNamespace(messages=[], tools=SimpleNamespace(_ctx=work))
+    ctx = SimpleNamespace(messages=[], tools=SimpleNamespace(_ctx=work), accumulated_usage={}, round_idx=1)  # no send started yet
     with pytest.raises(Reached):
         _dispatch_round_model(ctx, None, attempt_cap=None)
     assert kinds == [[breakage.CHANGE_KIND]]  # the change row stands before the round's facts

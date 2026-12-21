@@ -109,6 +109,81 @@ def test_voice_owner_selects_my_humans_rows_and_matches_every_field_of_them(tmp_
     assert "question (task asker-1): Merge plan B?" in mine and "press (my human): (1) Yes" in mine
 
 
+@pytest.mark.parametrize("comment, program, speaker", [
+    ("", False, "task asker-1"), ("", True, "host"), ("After the rehearsal.", False, "owner"),
+], ids=["task-label", "program-label", "typed-comment"])
+def test_words_reader_keeps_a_late_answer_visible_under_the_texts_author(tmp_path, comment, program, speaker):
+    from ouroboros.chat_chain import format_address, row_address, source_row_id
+    from ouroboros.gateway import recall
+
+    quiz = {"quiz_id": "q1", "state": "answered", "answered_after_terminal": True,
+            "publication_chat_id": 1, "publication_evidence": "pre_exposure", "answered_index": 1,
+            "question": "Where should we rehearse?", "options": ["Skip rehearsal", "Replica only"],
+            "comment": comment, **({"computer_offer": "a" * 64} if program else {})}
+    shown = comment or "2. Replica only"
+    receipt = _say(tmp_path, "2026-11-01T10:02:00Z", shown, source="web",
+                   client_message_id="quiz_late_answer:asker-1:q1",
+                   late_answer={"task_id": "asker-1", "quiz_id": "q1",
+                                "answer_snapshot": {"task_id": "asker-1", "quiz": quiz}})
+    query = [f'"{shown}"']
+    generic = _read(tmp_path, words=query)
+    assert _addresses(generic) == [format_address(row_address(receipt.row))]
+    assert _addresses(_read(tmp_path, words=query, voice="owner")) == (_addresses(generic) if comment else [])
+    assert "total=0;" in _read(tmp_path, words=["where should"])
+    status, opened, _ = recall.answer(tmp_path, [("row", _addresses(generic)[0])])
+    assert status == 200 and opened["row"]["address"].endswith(source_row_id(receipt.row))
+    assert [(field["speaker"], field["text"]) for field in opened["row"]["fields"]] == [(speaker, shown)]
+    assert [entry.row for entry in ds.iter_rows(tmp_path, "chat")] == [receipt.row]
+
+
+@pytest.mark.parametrize("defect", ["legacy", "only-delivery-id", "other-id", "unproved-room", "other-room", "other-text"])
+def test_words_reader_keeps_unproved_late_answer_text_searchable_without_owner_voice(tmp_path, defect):
+    from ouroboros.gateway import recall
+
+    quiz = {"quiz_id": "q1", "state": "answered", "answered_after_terminal": True,
+            "publication_chat_id": 7 if defect == "other-room" else 1,
+            "publication_evidence": None if defect == "unproved-room" else "pre_exposure",
+            "comment": "Unrelated snapshot text" if defect == "other-text" else "The retained answer"}
+    late = {"task_id": "asker-1", "quiz_id": "q1"}
+    if defect != "legacy":
+        late["answer_snapshot"] = {"task_id": "asker-1", "quiz": quiz}
+    shown = "The retained answer"
+    receipt = _say(tmp_path, "2026-11-01T10:02:00Z", shown, source="web",
+                   client_message_id="other-id" if defect == "other-id" else "quiz_late_answer:asker-1:q1",
+                   **({} if defect == "only-delivery-id" else {"late_answer": late}))
+    hit = _read(tmp_path, words=["retained answer"])
+    assert len(_addresses(hit)) == 1 and shown in hit
+    assert "total=0;" in _read(tmp_path, words=["retained answer"], voice="owner")
+    status, opened, _ = recall.answer(tmp_path, [("row", _addresses(hit)[0])])
+    assert status == 200
+    assert [(field["speaker"], field["text"]) for field in opened["row"]["fields"]] == [("host", shown)]
+    assert [entry.row for entry in ds.iter_rows(tmp_path, "chat")] == [receipt.row]
+
+
+@pytest.mark.parametrize("phase", ["quiz", "quiz_answer", "quiz_closed"])
+def test_words_search_names_host_written_card_fields_separately_from_a_task(tmp_path, phase):
+    for offset, asker, offer in ((0, "program-task", True), (1, "ordinary-task", False)):
+        quiz = {"quiz_id": f"q-{offset}", "question": "Pick a worker?", "options": ["Specific worker"],
+                "option_details": ["For this call"], "computer_offer": offer}
+        if phase == "quiz_answer":
+            quiz.update(answered_index=0, comment="After lunch, please.")
+        elif phase == "quiz_closed":
+            quiz.update(closed_actor="owner", closed_reason="Owner closed this card.")
+        _say(tmp_path, f"2026-11-01T10:00:0{offset}Z", "Pick a worker?", type=phase, quiz=quiz, task_id=asker,
+             direction="out" if phase == "quiz" else "system")
+
+    answer = _read(tmp_path, words=['"specific worker"'], order="oldest")
+    assert "total=2;" in answer and len(_addresses(answer)) == 2
+    assert "question (host): Pick a worker?" in answer
+    assert "option 1 (host): Specific worker — For this call" in answer
+    assert "option 1 (task program-task):" not in answer
+    ordinary = "Ouroboros (task ordinary-task)" if phase == "quiz" else "task ordinary-task"
+    assert f"option 1 ({ordinary}): Specific worker — For this call" in answer
+    if phase == "quiz_answer":
+        assert answer.count("press (my human): (1) Specific worker — For this call") == 2
+        assert answer.count("comment (my human): After lunch, please.") == 2
+
+
 def test_the_api_door_stamp_is_named_and_an_unstamped_row_claims_nothing(tmp_path):
     _say(tmp_path, "2026-11-01T10:00:00Z", "stamped words", client_surface={"channel": "api_command"})
     _say(tmp_path, "2026-11-01T10:01:00Z", "plain words")
@@ -387,14 +462,19 @@ def test_the_seal_lookup_chunks_its_variables(tmp_path):
     assert gap == "" and found == {(1, "f" * 64): "page-x"}
 
 
-def test_a_store_error_reads_like_the_old_readers_sentence(tmp_path, monkeypatch):
+@pytest.mark.parametrize("arguments", [{}, {"words": ["match"]}], ids=["history", "words"])
+def test_a_failed_store_open_is_an_error_in_either_reader(tmp_path, monkeypatch, arguments):
+    from ouroboros.tools.registry import ToolRegistry
+
     _say(tmp_path, "2026-11-01T10:00:00Z", "match")
 
     def broken(*_args, **_kwargs):
         raise sqlite3.OperationalError("disk I/O error")
 
     monkeypatch.setattr(ds, "stream_end", broken)
-    assert _read(tmp_path, words=["match"]) == "(error reading history: disk I/O error)"
+    result = ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path).execute_result("chat_history", arguments)
+    assert (result.status, result.code) == ("error", "TOOL_ERROR")
+    assert result.meta["operation_outcome"] == "completed_no_effect" and "disk I/O error" in result.text
 
 
 def test_the_structured_result_is_what_the_text_renders(tmp_path):
@@ -446,6 +526,68 @@ def test_every_malformed_continuation_is_a_typed_refusal(tmp_path, bad):
         assert answer.startswith("CHAT_HISTORY_SNAPSHOT_INVALID")
     if bad.startswith("{valid}") or ":" in bad:  # a suffix is never a snapshot
         assert answer.startswith("CHAT_HISTORY_SNAPSHOT_INVALID")
+
+
+def test_showing_keeps_independent_room_proofs_when_one_lineage_is_unavailable(tmp_path, monkeypatch):
+    from ouroboros import projects_registry
+    from ouroboros.store import StoreBusy
+
+    reservations = {"alpha": {"id": "alpha", "chat_id": 1400}}
+    monkeypatch.setattr(projects_registry, "_map", lambda *_: {
+        "known": {"project_id": "alpha", "project_chat_id": 1400}})
+
+    def unavailable(*_args, **_kwargs):
+        raise StoreBusy("fixture lineage unavailable")
+
+    monkeypatch.setattr(projects_registry, "_read_lineage", unavailable)
+    resolver = projects_registry.RoomResolver(tmp_path, strict=True, reserved=reservations)
+    known = {"chat_id": 1500, "direction": "out", "task_id": "known"}
+    unknown = {"chat_id": 1500, "direction": "out", "task_id": "unavailable"}
+    independent = {"chat_id": 1, "direction": "out", "task_id": "unavailable", "presence_contact": {
+        "task_id": "unavailable", "binding_id": "fixture", "source_event_id": "fixture"}}
+    shown = dialogue_recall.Showing(tmp_path, [known, unknown, independent], resolver=resolver)
+    assert shown.rooms(known) == [1400]
+    assert shown.rooms(unknown) == []
+    assert shown.rooms(independent) == [1]
+    assert shown.gap.startswith("rooms_unreadable (StoreBusy)")
+    _say(tmp_path, "2026-11-01T10:00:00Z", "public rehearsal", **unknown)
+    answer = _read(tmp_path, words=["rehearsal"])
+    assert "observed=1; total_unknown" in answer and " · no confirmed room · " in answer
+    certified = dialogue_recall.Showing(tmp_path, [independent], resolver=resolver, certified_room=1400)
+    assert certified.rooms(independent) == [1, 1400]
+
+
+@pytest.mark.parametrize("source", ["reservations", "bindings", "both"])
+def test_showing_distinguishes_whole_source_failure_from_an_empty_map(tmp_path, monkeypatch, source):
+    from ouroboros import projects_registry
+    from ouroboros.store import StoreBusy
+
+    reads = []
+
+    def reservations(*_args, **_kwargs):
+        reads.append("reservations")
+        if source in ("reservations", "both"):
+            raise OSError("fixture reservations unavailable")
+        return [{"id": "alpha", "chat_id": 1400}]
+
+    def bindings(*_args, **_kwargs):
+        reads.append("bindings")
+        if source in ("bindings", "both"):
+            raise StoreBusy("fixture bindings unavailable")
+        return {}
+
+    monkeypatch.setattr(projects_registry, "list_reserved_projects", reservations)
+    monkeypatch.setattr(projects_registry, "_map", bindings)
+    plain = {"chat_id": 1, "direction": "in"}
+    unresolved = {"chat_id": 1500, "direction": "out", "task_id": "work"}
+    stamped = {**unresolved, "logical_room_chat_id": 1}
+    shown = dialogue_recall.Showing(tmp_path, [plain, unresolved, stamped])
+    assert reads == ["reservations", "bindings"]
+    assert shown.rooms(plain) == [1]
+    assert shown.rooms(unresolved) == []
+    assert shown.rooms(stamped) == ([1] if source == "reservations" else [])
+    assert ("project reservations" in shown.gap) is (source in ("reservations", "both"))
+    assert ("task bindings" in shown.gap) is (source in ("bindings", "both"))
 
 
 def test_learning_the_rooms_of_hits_never_reads_a_room(tmp_path, monkeypatch):

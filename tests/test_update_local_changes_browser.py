@@ -1,11 +1,13 @@
 """The update pill and Updates panel name a checkout's own content, not its commit count (#1718).
 
 The real SPA from the real candidate server, light and dark, wide and narrow; only the
-status reply is synthetic, one per content state the server reports.
+status reply is synthetic, one per content state the server reports, of the channel the
+server's own settings hold.
 """
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 
@@ -32,8 +34,18 @@ STATES = {
 }
 
 
+def _seed_channel(data_dir):
+    # The server's own settings hold the channel the status reports, as one server's two reads agree (#5210). A status
+    # of another channel reads to the Updates page as a choice saved elsewhere: it drops the record's facts, reads the
+    # status again and keeps the settings' choice marked.
+    path = data_dir / "settings.json"
+    path.write_text(json.dumps({**json.loads(path.read_text(encoding="utf-8")),
+                                "OUROBOROS_UPDATE_CHANNEL": _BASE["update_channel"]}), encoding="utf-8")
+
+
 @pytest.mark.ui_browser
-@pytest.mark.parametrize("engine", ["chromium", "webkit"])
+@pytest.mark.parametrize("direct_server_with_data, engine", [(_seed_channel, "chromium"), (_seed_channel, "webkit")],
+                         indirect=["direct_server_with_data"], ids=["chromium", "webkit"])
 def test_update_pill_and_panel_name_local_content_not_commit_counts(direct_server_with_data, engine):
     from playwright.sync_api import expect, sync_playwright
 
@@ -63,11 +75,18 @@ def test_update_pill_and_panel_name_local_content_not_commit_counts(direct_serve
                     else:
                         pill.click()
                     summary = page.locator("#updates-summary")
+                    # Nothing is read off the panel before both its reads are in (#5210): the settings' choice is
+                    # marked, and the headline, its channel and the Details then hold that channel's record.
+                    chosen = page.locator('[data-updates-settings] [data-setting-value][aria-pressed="true"]')
+                    expect(chosen).to_have_attribute("data-setting-value", status["update_channel"], timeout=30_000)
                     expect(summary).to_contain_text("Update available", timeout=30_000)
+                    expect(page.locator("#updates-meta")).to_contain_text(f"{status['update_channel']} channel")
+                    expect(page.locator("#updates-facts-more")).to_be_visible()
                     # The record's facts are the card's Details (label, value); the headline keeps one mark.
                     chips = page.evaluate("() => Object.fromEntries([...document.querySelectorAll('#updates-facts dt')]"
                                           ".map((dt) => [dt.textContent, dt.nextElementSibling.textContent]))")
                     commits = "1 incoming" if fields.get("ahead") == 0 else f"1 incoming / {status['ahead']} local"
+                    assert chips.get("Target") == status["target_ref"], chips
                     assert chips.get("Commits") == commits and chips.get("Local changes") == local_chip, chips
                     assert (chips.get("Uncommitted") == "3 file(s)") == (name == "dirty")
                     dot = page.locator(".updates-mark").get_attribute("data-hue")

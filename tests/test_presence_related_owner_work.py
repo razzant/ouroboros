@@ -695,20 +695,35 @@ def test_a_still_running_forked_origin_proves_the_relation_from_its_own_drive(q,
     assert presence_task_binding(task) == (None if converted else BINDING)
 
 
-def test_an_unreadable_origin_converts_nothing_and_the_next_repair_reads_it_again(q):
-    """Unread is no proof either way: the queued occurrence keeps its carrier, and converges when the origin reads."""
+@pytest.mark.parametrize("error", ["contention", "unreadable"])
+def test_an_unreadable_origin_converts_nothing_and_the_next_repair_reads_it_again(q, error):
+    """Unread is no proof either way. An origin held by confirmed contention leaves a fresh occurrence unprepared for
+    the next pass (nothing queued, received or held), and that pass reads the origin: the occurrence is admitted
+    converted. An origin unreadable for another reason proves nothing: the occurrence is admitted with its carrier,
+    and the queued one converges when a later repair reads its origin."""
     from ouroboros.store import StoreBusy
-    from tests.test_schedule_occurrence import _row
+    from tests.test_schedule_occurrence import _row, _rows
 
-    def busy(*_a, **_k):
-        raise StoreBusy("origin busy", reason="contention")
+    def unread(*_a, **_k):
+        raise StoreBusy("origin busy", reason="contention") if error == "contention" else OSError("origin damaged")
 
     _old_root(q.root, "old-root")
     with pytest.MonkeyPatch.context() as held:
-        held.setattr("ouroboros.task_status.load_effective_task_result", busy)
+        held.setattr("ouroboros.task_status.load_effective_task_result", unread)
         _row(q, metadata={**AUTHORITY, "origin_task_id": "old-root", "work_kind": "owner"})
         q.queue.check_scheduled_tasks()
         q.queue.check_scheduled_tasks()
+        claimed = _rows(q)["s1"]
+    if error == "contention":
+        assert q.pending == [] and "hold" not in claimed and not claimed.get("followup_hold")
+        assert claimed["occurrence"]["phase"] == "claimed"
+        assert not load_task_result(q.root, claimed["occurrence"]["task_id"])
+        q.queue.check_scheduled_tasks()
+        [task] = q.pending
+        assert task["id"] == claimed["occurrence"]["task_id"]
+        assert task["metadata"]["presence_binding_relation"] == RELATION["presence_binding_relation"]
+        assert "presence_binding_authority" not in task["metadata"]
+        return
     [task] = q.pending
     assert "presence_binding_authority" in task["metadata"] and "presence_binding_relation" not in task["metadata"]
     before = load_task_result(q.root, task["id"])["schedule_admission"]
@@ -717,6 +732,26 @@ def test_an_unreadable_origin_converts_nothing_and_the_next_repair_reads_it_agai
 
     _read_back(q, task["id"], before, converted=True)
 
+
+
+def test_an_unexpected_failure_relating_an_origin_is_held_visibly_never_retried_as_busy(q, monkeypatch):
+    """Only confirmed contention defers a fresh occurrence a pass (the test above). Another failure while its origin's
+    relation is read or adopted is no wait: the occurrence is held visibly as a failed resource resolution, nothing
+    is queued, and the next pass keeps that hold instead of reading it again as busy."""
+    from supervisor import schedule_occurrence
+    from tests.test_schedule_occurrence import _row, _rows
+
+    def broken(*_a, **_k):
+        raise RuntimeError("relation carrier malformed")
+
+    _old_root(q.root, "old-root")
+    monkeypatch.setattr(schedule_occurrence, "_adopt_relation", broken)
+    _row(q, metadata={**AUTHORITY, "origin_task_id": "old-root", "work_kind": "owner"})
+    for _ in range(2):
+        q.queue.check_scheduled_tasks()
+        row = _rows(q)["s1"]
+        assert q.pending == [] and row["hold"]["reason"] == "resource_resolution_failed"
+        assert "relation carrier malformed" in row["hold"]["detail"]
 
 # What the previous body's Continue admission wrote on the successor's record: everything but its role.
 _PREVIOUS_SUCCESSOR_ROW_KEYS = ("deadline_at", "reasoning_effort", "workspace_root", "workspace_mode",

@@ -10,10 +10,14 @@ records a route transition.
 from __future__ import annotations
 
 import json
+import logging
 import time
 from typing import Any
 
+from ouroboros.context_budget import PLANNED_REPLY_CAP_PREFIX
 from ouroboros.model_slots import local_lane_label
+
+log = logging.getLogger(__name__)
 
 OBSERVATION_INTERVAL_SEC = 120.0
 OBSERVATION_TIMEOUT_SEC = 3.0
@@ -76,6 +80,7 @@ def failure_facts(usage: dict) -> dict:
 # What a failed call leaves as the turn's reason (``loop_llm_call._record_llm_call_error``, ``note_withheld_route``).
 TURN_REASON_KEYS = ("_last_llm_failure", "_last_llm_error", "_last_llm_resource_refusal", "_last_llm_error_kind",
                     "_last_llm_retry_same_request", "_last_llm_attempt_custody", "_last_llm_reset_at",
+                    "_last_llm_retry_after_sec", "_last_llm_other_clean_accounts",
                     "_last_llm_status_code", "_last_llm_provider_code", "_last_llm_route_withheld",
                     "_last_llm_provider_message", "_last_llm_provider_message_cut", "_last_llm_provider_answer",
                     "_last_llm_provider_fields", "_last_llm_provider_call_id")
@@ -164,12 +169,19 @@ def _prepared_binding(tool_ctx, model: str, use_local: bool, role: str, waiter) 
 
 
 def _route_words(binding, *, pin_note: bool = False) -> str:
-    from ouroboros.provider_models import provider_for_model
+    from ouroboros.provider_models import parse_model_route, provider_for_model
+    from ouroboros.route_health import connection_display_for_route
 
     name, local, account = binding
     note = ""
-    if provider_for_model(name, use_local=local) == "claudexor" and account is not None:
-        note = f" (account: {account or 'Auto'}{'; pinned account: siblings were not tried' if pin_note and account else ''})"
+    if not local:
+        provider = provider_for_model(name, use_local=False)
+        if provider == "claudexor" and account is not None:
+            note = f" (account: {account or 'Auto'}{'; pinned account: siblings were not tried' if pin_note and account else ''})"
+        elif parse_model_route(name, use_local=False).connection:
+            conn_disp = connection_display_for_route(name, use_local=False)
+            if conn_disp:
+                note = f" ({conn_disp})"
     return f"{local_lane_label(name, local)}{note}"
 
 
@@ -206,6 +218,19 @@ def recorded_stream_403(failure: dict) -> bool:
         failure.get("status_code") == 403 and failure.get("reported_stream_timeout") is True)
 
 
+def recorded_denial(usage: dict, failure: dict, model: str, round_idx) -> dict:
+    """An unsent skip carries only its refusal's code and words; the explanation of the refusal it answers names
+    that refusal's own dated row from the round's records."""
+    from ouroboros.llm_claudexor import CODEX_CONTENT_POLICY_DENIED
+
+    if failure.get("failure_code") != CODEX_CONTENT_POLICY_DENIED or failure.get("ts"):
+        return failure
+    named = failure.get("refusal_id")  # the skipped send names its refusal's own row, whatever spelling it was sent under
+    return next((row for row in reversed(usage.get("llm_call_refs") or ()) if isinstance(row, dict)
+                 and row.get("failure_code") == CODEX_CONTENT_POLICY_DENIED and row.get("round") == round_idx
+                 and (row.get("llm_call_id") == named if named else row.get("model") == model)), failure)
+
+
 def route_facts_text(tool_ctx, *, model: str, use_local: bool, role: str, failed_model: str,
                      failure: dict, waiter, usage: dict | None = None, round_idx: int | None = None,
                      answered: bool = True, own_call: dict | None = None) -> str:
@@ -235,13 +260,22 @@ def route_facts_text(tool_ctx, *, model: str, use_local: bool, role: str, failed
     target = _prepared_binding(tool_ctx, primary["model"], bool(primary["use_local"]), primary["role"], waiter)
 
     def label(binding, route_role: str) -> str:
+        from ouroboros.provider_models import parse_model_route
+        from ouroboros.route_health import connection_display_for_route
+
         name, local, account = binding
         if local:
             return f"{local_lane_label(name, local)} (role {route_role})"
         provider = provider_for_model(name, use_local=False)  # the configured transport, never a payment basis
         account_text = f"; account {account or 'Auto'}" if provider == "claudexor" and account is not None else ""
-        return f"{name} (role {route_role}{account_text}) via {provider}"
+        conn_text = ""
+        if not account_text and parse_model_route(name, use_local=False).connection:
+            conn_disp = connection_display_for_route(name, use_local=False)
+            if conn_disp:
+                conn_text = f"; connection {conn_disp}"
+        return f"{name} (role {route_role}{account_text}{conn_text}) via {provider}"
 
+    failure = recorded_denial(usage or {}, failure, failed_model, round_idx)
     usage = usage or {}
     call = accepted_call(usage, round_idx) if answered else {}
     reported = event_token_counts(call) if isinstance(call.get(REPORTED_TOKENS_KEY), dict) else {}
@@ -288,6 +322,21 @@ def route_facts_text(tool_ctx, *, model: str, use_local: bool, role: str, failed
                  if failure.get("error") else "")
     acting = (route_binding(model, use_local, role, overrides=overrides) if own_call is None
               else (*call_route(own_call, model, use_local), call_account(own_call)))
+    from ouroboros.deadline_utils import parse_deadline_ts
+    from ouroboros.failure_classification import format_wait_duration, reopen_iso_from_retry_after
+    reopen = str(failure.get("retry_after_until_iso") or "")
+    retry_sec = failure.get("retry_after_sec")
+    if not reopen and isinstance(retry_sec, (int, float)) and retry_sec > 0:
+        ts_dt = parse_deadline_ts(failure.get("ts"))
+        if ts_dt is not None:
+            reopen = reopen_iso_from_retry_after(retry_sec, now_ts=ts_dt.timestamp())
+    other_clean = failure.get("other_clean_accounts_available")
+    sibling_note = ("; no clean sibling account reported" if other_clean is False
+                    else "; clean sibling account reported" if other_clean is True else "")
+    reopen_note = (f" (vendor Retry-After until {reopen}{sibling_note})" if reopen
+                   else f" (vendor Retry-After ~{format_wait_duration(float(retry_sec))}{sibling_note})"
+                   if isinstance(retry_sec, (int, float)) and retry_sec > 0
+                   else f" ({sibling_note.lstrip('; ')})" if sibling_note else "")
     from ouroboros.lead_fact import chooser_words, primary_basis
 
     chooser = chooser_words(primary_basis(tool_ctx), (getattr(tool_ctx, "task_metadata", None) or {}).get("lead"))
@@ -296,7 +345,7 @@ def route_facts_text(tool_ctx, *, model: str, use_local: bool, role: str, failed
             f"{label(acting, role)} "
             f"{'answered this round' if answered else 'is now acting without a usable answer this round'} after "
             f"{failure.get('model') or failed_model} failed with {code}{f' ({detail})' if detail else ''} at {failure.get('ts') or 'an unrecorded time'}"
-            f"{f' (its engine dated a reset at {reset})' if reset else ''}.{meaning}{error} {answer} {before} {_SPARE_CLOSING}")
+            f"{f' (its engine dated a reset at {reset})' if reset else ''}{reopen_note}.{meaning}{error} {answer} {before} {_SPARE_CLOSING}")
 
 
 #: How the host recognised a size refusal, in the continuing request's facts (``failed_attempt_facts``).
@@ -342,9 +391,16 @@ def failed_attempt_facts(usage: dict, model: str, use_local: bool, *, fresh: boo
     estimate, raw, window = (usage.get(f"_context_{name}") for name in ("prompt_estimate", "raw_input_tokens", "window"))
     density = ("at the density of this conversation's own last accepted request"
                if usage.get("_context_anchor_input_tokens") is not None else "density not measured on this conversation")
-    size = (f" That request: input estimated {int(estimate):,} tokens from about {int(raw or 0) * 4:,} characters "
-            f"({density}), reply allowance {int(usage.get('_context_reply_allowance_tokens') or 0):,}"
-            f"{'; ' + window['text'] if isinstance(window, dict) and window.get('text') else ''}." if estimate else "")
+    sizes = []
+    if estimate:
+        sizes.append(f"input estimated {int(estimate):,} tokens from about {int(raw or 0) * 4:,} characters ({density})")
+    if reply := failure.get("physical_reply_allowance"):
+        sizes.append(f"sent reply allowance {reply:,}")
+    elif estimate and (planned := usage.get("_context_reply_allowance_tokens")):
+        sizes.append(f"{PLANNED_REPLY_CAP_PREFIX}{int(planned):,}")
+    if sizes and isinstance(window, dict) and window.get("text"):
+        sizes.append(window["text"])
+    size = f" That request: {'; '.join(sizes)}." if sizes else ""
     if kind == "context_overflow":
         basis = (f"a cited {answer['limit']:,} equal to the {answer.get('limit_kind')} limit of {answer.get('declaration')}"
                  if answer.get("limit") else _BASIS_WORDS.get(str(answer.get("basis") or ""), "its own measurement"))
@@ -389,7 +445,7 @@ def _round_content_stop(usage: dict, round_idx: int) -> bool:
     if any(row.get("round") == round_idx for row in usage.get(ROUND_REFUSALS_KEY, ())):
         return True
     this_round = f"{usage.get('execution_id')}:round:{round_idx}"
-    return any(row.get("round_id") == this_round and (row.get("failure_code") == "content_filter"
+    return any(row.get("round_id") == this_round and (row.get("failure_code") in {"content_filter", "codex_content_policy_denied"}
                                                        or stream_403_display_kind(row) in {"content_filter", "unattributed_403"})
                for row in _round_rows(usage, round_idx))
 
@@ -565,17 +621,26 @@ def round_failure_words(usage: dict, round_idx) -> str:
                 "server_timeout" if row.get("reported_stream_timeout") else row.get("failure_code")):
             routes, route = kinds.setdefault(code, {}), _ask_route(row)
             routes[route] = routes.get(route, 0) + 1
-    return "" if not ({"content_filter", "stream_content_policy_stop"} & kinds.keys()) else " This round's failed asks: " + "; ".join(
+    return "" if not ({"content_filter", "stream_content_policy_stop", "codex_content_policy_denied"} & kinds.keys()) else " This round's failed asks: " + "; ".join(
         f"{_failure_words(code)} on " + ", ".join(f"{route} {_times(count)}" for route, count in routes.items())
         for code, routes in kinds.items()) + "."
 
 
 def round_display_failure(usage: dict, round_idx) -> dict:
-    """The exact round's last potentially sent failure (display only). A later summary answer or skipped route
-    cannot displace it. If every recorded attempt stayed local, keep the acting route's pre-send fact instead."""
+    """The exact round's failure for both terminal text and cause. A final host credit veto owns the display,
+    subject to unresolved custody; ordinary skips and summary answers leave the last potentially sent failure.
+    If every recorded attempt stayed local, keep the acting route's pre-send fact instead."""
+    from ouroboros.loop_llm_call import HOST_DISPATCH_WITHHELD
     from ouroboros.loop_transport import _unsent_call, deciding_failure
 
     this_round = f"{usage.get('execution_id')}:round:{round_idx}"
+    if usage.get("_last_llm_error_kind") == HOST_DISPATCH_WITHHELD:
+        from ouroboros.loop_routes import round_unknown_attempt
+
+        veto = usage.get("_last_llm_failure") or {}
+        if (veto.get("failure_code") == HOST_DISPATCH_WITHHELD
+                and (round_idx is None or veto.get("round_id") == this_round)):
+            return round_unknown_attempt(usage, veto.get("round") if round_idx is None else round_idx) or veto
     deciding = deciding_failure(usage)
     if round_idx is None or not usage.get("llm_call_refs"):
         return deciding if round_idx is None or deciding.get("round_id") == this_round else {}
@@ -611,15 +676,19 @@ def terminal_display_cause(usage: dict, round_idx) -> str:
     cause = reported_failure_cause(failure)
     if server := server_refusal_cause(failure):
         # Keep the received server seam (including its Details) even when there is a finer diagnostic.
-        return ({"diagnostic:server_overloaded": "server_is_overloaded", "diagnostic:request_timeout": "server_timeout"}
+        return ({"diagnostic:server_overloaded": "server_is_overloaded",
+                 "diagnostic:server_is_overloaded": "server_is_overloaded",
+                 "diagnostic:overloaded_error": "server_is_overloaded",
+                 "diagnostic:service_unavailable_error": "server_is_overloaded",
+                 "diagnostic:request_timeout": "server_timeout"}
                 .get(cause, server) if server == "server_error" else server)
     code = str(failure.get("failure_code") or "")
-    return cause or (code if code == "content_filter" or (code in _REFUSAL_CAUSES and received_terminal_failure(failure)) else "")
+    return cause or (code if code in {"content_filter", "codex_content_policy_denied"} or (code in _REFUSAL_CAUSES and received_terminal_failure(failure)) else "")
 
 
 def unasked_refusal_row(usage: dict, model: str, use_local: bool) -> str:
     """The feed's row for the acting route's content refusal when no configured route is asked after it (none
-    configured, every one cooling, an exact route, a declared wait): the refusal and its words, no attempt claimed."""
+    configured, an exact route, a declared wait): the refusal and its words, no attempt claimed."""
     from ouroboros.loop_transport import fallback_reason_text
 
     kept = (usage.get(ROUND_REFUSALS_KEY) or [{}])[-1]
@@ -840,17 +909,145 @@ def held_primary_view(owner, plan, start_mode, *, model: str, use_local: bool, r
 
 
 def hold_selection(owner, addresses, *, owner_note: bool) -> None:
-    """Forms I select while another route acts stay mine on the held primary view too; a form the held view
-    cannot take releases the hold, so a return keeps the acting view with my choice instead of losing it."""
-    held = getattr(owner, "_primary_view", None)
-    if held is None or not addresses:
+    """Forms I select stay mine (``_view_forms``): each applied selection's addresses in the order I gave and applied
+    them, an address chosen again moving to its latest place, so the list never outgrows the forms there are; the rows
+    of my human my note took in with them (``memory_floor.capsule_rows``: beside a range, the open rows it groups)
+    stand before them as rows I named. Replayed in that order on another level or capture
+    (``memory_floor.level_with``: a Max I ask back, ``loop_routes._max_frame``; a cold restore, ``restored_selection``)
+    it does what my choices did, a later one still undoing or unfolding an earlier one (a page's link, its lead, its
+    link again; a list, then a note's label or ``:whole``); the window's other cuts never enter it. While another route
+    acts they stand on the held primary view too; a form the held view cannot take without folding other owner words
+    releases the hold, so a return keeps the acting view with my choice instead of losing it."""
+    if not addresses:
         return
-    from ouroboros.memory_floor import select_view
+    from ouroboros.memory_floor import capsule_rows, kept_level, select_view
+    from ouroboros.section_floor import own_view
 
+    taken_in = capsule_rows(getattr(owner, "context_fit_plan", None), addresses,
+                            getattr(owner, "active_context_mode", "") or "max") if owner_note else {}
+    selected = [*(f"F7:{ident}" for ident in taken_in), *addresses]
+    history = [*(getattr(owner, "_view_forms", None) or ()), *selected]
+    owner._view_forms = list(reversed(dict.fromkeys(reversed(history))))
+    held = getattr(owner, "_primary_view", None)
+    if held is None:
+        return
+    plan, mode = own_view(held[1]), held[1].initial_mode  # the capture select_view draws from, a kept start aside
     try:
-        owner._primary_view = (held[0], select_view(held[1], held[1].initial_mode, addresses, owner_note=owner_note))
+        if any(form.startswith("F7a:") for form in addresses):
+            snapshot = plan.core.memory_view
+            if waiting_ranges(snapshot, kept_level(snapshot, plan.projection(mode).memory_facts), owner._view_forms):
+                owner._primary_view = None
+                return
+        owner._primary_view = (held[0], select_view(plan, mode, selected, owner_note=owner_note))
     except ValueError:
         owner._primary_view = None
+
+
+WAITS = " (it waits: my human's newer words there keep their own addresses)"  # a range a replay holds back
+
+
+def _unnamed_words(snapshot, shown, forms) -> bool:
+    """``shown`` (a level's addressed ids by step) keeps uncovered words of my human at their own addresses that no row
+    I chose names: the window shortened them, and no note of mine covers them."""
+    named = {form[3:] for form in forms if form.startswith("F7:")}
+    unnamed = set(shown.get("F7", ())) - named
+    return bool(unnamed) and any(row["address"] in unnamed and not (row.get("carried") or row.get("immune"))
+                                 for row in (snapshot.room or {}).get("lane1") or ())
+
+
+def waiting_ranges(snapshot, level, forms) -> list:
+    """My ranges of rows (``F7a``) that wait on ``level`` (``replay_forms``): it holds none, beside such words."""
+    shown = dict(level.addressed)
+    return [] if shown.get("F7a") or not _unnamed_words(snapshot, shown, forms) else [
+        form for form in forms if form.startswith("F7a:")]
+
+
+def replay_forms(snapshot, level, forms, absent: list):
+    """``(level, waiting)``: the forms I chose replayed in my order on ``level`` of a capture (``memory_floor.level_with``
+    with my note's authority; ``absent`` collects what this capture lacks) and the ranges that wait. A range of rows
+    (``F7a``) never takes in uncovered words of my human that no row I chose names (``_unnamed_words``): they keep
+    their own addresses and the range stays in my list. Where ``level`` already held the range (it stood there with
+    them, or it is the window's own cut), nothing waits; a walk never adds such words to a range (``fit_memory_view``)."""
+    from ouroboros.memory_floor import level_with
+
+    chosen = level_with(snapshot, level, forms, owner_note=True, refused=absent)
+    shown = dict(chosen.addressed)
+    if not shown.get("F7a") or dict(level.addressed).get("F7a") or not _unnamed_words(snapshot, shown, forms):
+        return chosen, []
+    ranges = [form for form in forms if form.startswith("F7a:")]
+    return level_with(snapshot, level, [form for form in forms if form not in ranges], owner_note=True, refused=[]), ranges
+
+
+class FormReplay:
+    """``choose_level`` of a fit (``context_fit._view_projections``): the forms I chose replayed on each level it prices,
+    reusing only the last result; numeric prices already have their own memo. ``absent`` names what this capture lacks. A capture that
+    cannot read my memory now (``journal_unreadable``, an import still filling it) takes none and proves none gone."""
+
+    def __init__(self, forms) -> None:
+        self.forms, self.absent, self.last, self.snapshot = tuple(forms), [], None, None
+
+    def __call__(self, snapshot, level):
+        if snapshot is not self.snapshot:
+            self.snapshot, self.last = snapshot, None
+            self.absent.clear()
+        if not snapshot.active:
+            return level
+        if self.last is None or level != self.last[0]:
+            absent: list = []
+            self.last = level, replay_forms(snapshot, level, self.forms, absent)[0]
+            self.absent[:] = list(dict.fromkeys(absent))
+        return self.last[1]
+
+    def waiting(self, facts) -> list:
+        """The ranges that wait on the level a projection's ``facts`` name (``memory_floor.kept_level``)."""
+        from ouroboros.memory_floor import kept_level
+
+        snapshot = self.snapshot
+        return [] if snapshot is None or not snapshot.active else waiting_ranges(snapshot, kept_level(snapshot, facts), self.forms)
+
+
+def form_replay(owner, plan=None):
+    """A ``FormReplay`` of the forms I chose (``_view_forms``) for work my human runs in Max (``plan``'s, else the work's
+    own plan): there a Max I ask back and a restore keep them. None where I chose none, or my human chose Low or Nano:
+    their view is theirs, my earlier choices replayed nowhere."""
+    forms = tuple(getattr(owner, "_view_forms", None) or ())
+    plan = getattr(owner, "context_fit_plan", None) if plan is None else plan
+    return FormReplay(forms) if forms and getattr(plan, "preferred_mode", "") == "max" else None
+
+
+def restored_selection(owner, plan, messages: list):
+    """``plan``, a cold restore's new capture before its route fits it (``owner_wait.rebind_restored_route``), with the
+    forms I chose replayed in my order on each of its views (``replay_forms``): that fit then counts and keeps them,
+    and its view shows them, as the work I left did, whether or not a Max I asked back still waits; its walk prices
+    every cut with them again (``FormReplay``, ``loop_model_call._rebind_context_fit_plan``). An address this capture
+    lacks leaves my list; it and a range that waits are named once in a host row of ``messages``. Unchanged where
+    there is no such replay (``form_replay``: none chosen, or my human's own Low or Nano), the capture holds no memory,
+    cannot read it now (``journal_unreadable``, an import still filling it: that proves no form gone, so my list stays
+    whole) or a replay fails (logged)."""
+    from ouroboros.memory_floor import MODES, kept_level, select_view
+
+    forms, memory = list(getattr(owner, "_view_forms", None) or ()), getattr(getattr(plan, "core", None), "memory_view", None)
+    absent, waiting, chosen = [], [], plan
+    try:
+        snapshot = memory if form_replay(owner, plan) is not None else None
+        for mode in MODES if snapshot is not None and snapshot.active else ():
+            if getattr(plan, f"{mode}_projection", None) is not None:
+                waits = replay_forms(snapshot, kept_level(snapshot, chosen.projection(mode).memory_facts), forms, absent)[1]
+                waiting += waits
+                chosen = select_view(chosen, mode, [form for form in forms if form not in waits], owner_note=True, refused=[])
+    except Exception:  # an optional replay never costs the restore its work: the capture stays as it was
+        log.warning("The forms I chose could not be replayed on this capture", exc_info=True)
+        return plan
+    absent, waiting = list(dict.fromkeys(absent)), list(dict.fromkeys(waiting))
+    if absent:
+        owner._view_forms = [form for form in forms if form not in absent]
+    if absent or waiting:
+        from ouroboros.loop_messages import _append_or_merge_user_message
+
+        _append_or_merge_user_message(messages, "[Context view] The memory forms I chose stand on this capture of my "
+                                      "memory too, except these, which this capture does not take: "
+                                      f"{', '.join([*absent, *(form + WAITS for form in waiting)])}.")
+    return chosen
 
 
 def _record_authoring_handover(

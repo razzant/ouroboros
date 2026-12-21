@@ -18,7 +18,7 @@ Design contract:
   threshold, text, and time computation lives here.
 - Threshold notices carry ``resource_facts`` (``with_resource_facts``): per-tool
   call/error counts, producer-reported durations, own/tree/delegated ledger buckets and
-  the unreserved global remainder. Counts use the delivered status and known phase for an interrupted voice batch;
+  the unreserved global remainder. Counts use the delivered status and known phase for an interrupted batch;
   no argv, stdout or sleep/poll classification selects behaviour. The every-round
   carrier is the facts line (``loop_messages``), not these notices.
 """
@@ -419,12 +419,12 @@ COST_STOP_EXPLICIT, COST_STOP_PRODUCER, COST_STOP_NONE, COST_STOP_UNKNOWN = (
     "explicit", "producer", "none", "unknown")
 
 
-def _root_cost_stop_fact(scope: Any) -> Tuple[str, Optional[float], bool, bool]:
-    """``(authority, value, own_wake, resumed_wake)`` authored on the root's canonical row.
+def _root_cost_stop_fact(scope: Any) -> Tuple[str, Optional[float], bool, bool, Optional[float]]:
+    """``(authority, value, own_wake, resumed_wake, separate_producer_usd)`` from one canonical root read.
 
-    ONE strict read for an ambiguous member (an inherited number, no explicit percentage of its
-    own): tells explicit profile, producer allowance (including an initial or renewed own-clock
-    wake without ``task_contract``), removed default, or unreadable (``unknown``: keep number)."""
+    A member's inherited number is not necessarily a producer allowance. When the root authored
+    a percentage as well, report its actual producer allowance separately from the percentage.
+    An initial or renewed own-clock wake can author an allowance without a ``task_contract``."""
     from ouroboros.consciousness_allowance import resumed_allowance
     from ouroboros.consciousness_authority import is_own_clock_wake
     from ouroboros.contracts.task_contract import normalize_budget_profile
@@ -434,9 +434,9 @@ def _root_cost_stop_fact(scope: Any) -> Tuple[str, Optional[float], bool, bool]:
         row = load_task_result(pathlib.Path(scope.drive_root), scope.root_task_id, strict=True)
     except Exception:
         log.warning("Root %s cost-stop authority unreadable", getattr(scope, "root_task_id", ""), exc_info=True)
-        return COST_STOP_UNKNOWN, None, False, False
+        return COST_STOP_UNKNOWN, None, False, False, None
     if not isinstance(row, dict):
-        return COST_STOP_UNKNOWN, None, False, False
+        return COST_STOP_UNKNOWN, None, False, False, None
     meta = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
     own_wake = is_own_clock_wake(meta)
     renewal = resumed_allowance(row)
@@ -444,23 +444,24 @@ def _root_cost_stop_fact(scope: Any) -> Tuple[str, Optional[float], bool, bool]:
     if isinstance(contract, dict):
         pct = normalize_budget_profile(contract.get("budget_profile")).get("cost_hard_stop_pct")
         if pct is not None:
-            return COST_STOP_EXPLICIT, float(pct), False, False
+            producer = None if isinstance(meta.get("producer_allowance_lifted"), dict) else recorded_producer_ceiling(row)
+            return COST_STOP_EXPLICIT, float(pct), False, False, producer
     elif not renewal and not own_wake:
-        return COST_STOP_UNKNOWN, None, False, False
+        return COST_STOP_UNKNOWN, None, False, False, None
     if renewal:
         limit = _positive(renewal.get("ceiling_usd"))
-        return (COST_STOP_PRODUCER, limit, True, True) if limit is not None else (COST_STOP_UNKNOWN, None, True, True)
+        return (COST_STOP_PRODUCER if limit is not None else COST_STOP_UNKNOWN), limit, True, True, None
     producer = recorded_producer_ceiling(row)
     if producer is not None:
-        return COST_STOP_PRODUCER, producer, own_wake, False
+        return COST_STOP_PRODUCER, producer, own_wake, False, None
     if own_wake and not isinstance(contract, dict):
-        return COST_STOP_UNKNOWN, None, True, False
-    return COST_STOP_NONE, None, False, False
+        return COST_STOP_UNKNOWN, None, True, False, None
+    return COST_STOP_NONE, None, False, False, None
 
 
 def _root_cost_stop_authority(scope: Any) -> Tuple[str, Optional[float]]:
     """Who authored the number a member inherited, from the root's canonical row."""
-    authority, value, _own, _resumed = _root_cost_stop_fact(scope)
+    authority, value, _own, _resumed, _producer = _root_cost_stop_fact(scope)
     return authority, value
 
 
@@ -513,8 +514,21 @@ def _cost_stop_inputs(ctx: Any) -> Dict[str, Any]:
     metadata = getattr(ctx, "task_metadata", None)
     lifted = isinstance(metadata, dict) and isinstance(metadata.get("producer_allowance_lifted"), dict)
     own_wake = resumed_wake = False
-    if profile.get("cost_hard_stop_pct") is not None:
+    separate_producer = None
+    producer_unverified = False
+    pct = profile.get("cost_hard_stop_pct")
+    if pct is not None:
         authority = COST_STOP_EXPLICIT
+        if pct and not lifted:
+            if non_root_member:
+                # A local percentage determines the planning stop, not who authored the scope's number.
+                source, value, _own, _resumed, separate_producer = _root_cost_stop_fact(scope)
+                if source == COST_STOP_PRODUCER:
+                    separate_producer = value
+                producer_unverified = source == COST_STOP_UNKNOWN
+            else:
+                separate_producer = _positive(root_ceiling)
+                producer_unverified = root_ceiling is not None and separate_producer is None
     elif _positive(root_ceiling) is None or lifted:
         authority, root_ceiling = COST_STOP_NONE, None
     elif not non_root_member:
@@ -538,14 +552,17 @@ def _cost_stop_inputs(ctx: Any) -> Dict[str, Any]:
                 except (OSError, ValueError, TypeError, RuntimeError):
                     authority, resumed_wake = COST_STOP_UNKNOWN, True
     else:
-        authority, value, own_wake, resumed_wake = _root_cost_stop_fact(scope)
+        authority, value, own_wake, resumed_wake, separate_producer = _root_cost_stop_fact(scope)
         if authority == COST_STOP_EXPLICIT:
             # The root's authored percentage governs the member it handed its number to.
             profile = {**profile, "cost_hard_stop_pct": int(value)}
+            if not value:  # the explicit zero-percent bench contract disables the in-task stop
+                separate_producer = None
         elif authority != COST_STOP_UNKNOWN:
             root_ceiling = value
     return {"authority": authority, "profile": profile, "root_cap_usd": root_cap,
             "non_root_member": non_root_member, "root_ceiling_usd": root_ceiling,
+            "separate_producer_ceiling_usd": separate_producer, "producer_ceiling_unverified": producer_unverified,
             "producer_allowance_lifted": lifted, "own_wake_allowance": own_wake,
             "resumed_wake_allowance": resumed_wake}
 
@@ -654,14 +671,17 @@ def restore_cost_ceiling(ctx: Any, saved: Any, *, producer_resume=None) -> Optio
 
 
 def cost_ceiling_disclosure(ceiling: CostCeiling) -> Dict[str, Any]:
-    """The start-of-task shape of the ceiling the loop will actually decide on."""
+    """The start-of-task shape of the ceiling the loop decides on; a known disabled stop says what still stops it."""
+    shown = {"state": ceiling.state, "ceiling_usd": ceiling.ceiling_usd, "root_cap_usd": ceiling.root_cap_usd,
+             "planning_margin_usd": ceiling.planning_margin_usd, "basis": ceiling.basis,
+             "allocation": "unreserved_shared_pool"}
+    if ceiling.state == COST_CEILING_DISABLED and not str(ceiling.basis or "").startswith(COST_BASIS_POLICY_UNVERIFIED):
+        return {**shown, "rule": ("No early in-task cost stop for this task: monetary caps stop new model calls only "
+            "when known spend (confirmed and estimated, subagents included) reaches a configured hard tree cap or "
+            "whole-work group cap, and new paid calls at the shared Total budget. At any of these a task with an exact "
+            "continuation pauses with its work saved; an actor without one ends budget_exhausted instead. Nothing here reserves money.")}
     return {
-        "state": ceiling.state,
-        "ceiling_usd": ceiling.ceiling_usd,
-        "root_cap_usd": ceiling.root_cap_usd,
-        "planning_margin_usd": ceiling.planning_margin_usd,
-        "basis": ceiling.basis,
-        "allocation": "unreserved_shared_pool",
+        **shown,
         "rule": (
             "The early in-task cost stop of THIS task's whole tree, if any. Ordinary tasks have none: new model calls "
             "are refused only when known spend (confirmed and estimated, subagents included) reaches the hard tree "
@@ -827,16 +847,18 @@ def prospective_wrapup_attempt_request(
     from ouroboros.loop_llm_call import MAIN_LOOP_MAX_TOKENS
     from ouroboros.request_wire_recovery import request_wire_call_scope
     from ouroboros.provider_models import provider_for_model
-    from ouroboros.send_clock import alternating_layout, stamp_clock_note
+    from ouroboros.send_clock import alternating_layout, joined_tail_layout, stamp_clock_note
     from ouroboros.usage_accounting import AttemptRequest, _merge_scope
     from ouroboros.model_slots import processing_on_target, resolve_processing_preference
     from ouroboros.tools.tool_discovery import schema_reader_for
+    from ouroboros.tools.vision_media import bind_for_target, bind_projected_originals
 
     processing_preference = resolve_processing_preference(model_role, override=processing_preference)
     if use_local:
+        # The copy the send dispatches: an original bound to its destination, the marker off (``LLMClient.chat``).
         target, candidate = llm._prepared_local_candidate(
-            messages, tools, MAIN_LOOP_MAX_TOKENS, "auto", processing_preference, reasoning_effort,
-            model_role=work_role or model_role)
+            bind_projected_originals(messages, model, {}, False), tools, MAIN_LOOP_MAX_TOKENS, "auto", processing_preference, reasoning_effort,
+            model_role=work_role or model_role, paged=True)  # the form its send takes
         return _merge_scope(_attempt_request(target, candidate, source="llm.local"))[0]
 
     resolved = None
@@ -856,6 +878,9 @@ def prospective_wrapup_attempt_request(
             force_unknown_reservation=True,
         ))[0]
 
+    # priced, never dispatched: the send's binding (``LLMClient.chat``), its record untouched, so a wire read only
+    # now (native Ollama) notes each original from the history the send's own notes read
+    messages, resolved = bind_for_target(messages, model, resolved, record=False)
     processing_preference = processing_on_target(resolved, processing_preference, processing_connection)
     target = {**resolved, "processing_preference": processing_preference,
               "chat_conversation_id": task_chat_conversation_id(task_id)}
@@ -906,7 +931,8 @@ def prospective_wrapup_attempt_request(
         llm._normalize_payload_cache_ttl(target, candidate)
         anthropic = target.get("provider") == "anthropic"
         candidate = _finalized_physical_candidate(
-            target, stamp_clock_note(candidate, blocks=anthropic, alternating=alternating_layout(target)),
+            target, stamp_clock_note(candidate, blocks=anthropic, alternating=alternating_layout(target),
+                                     joined=joined_tail_layout(target)),
             _wire_surface(target),
         )
         llm._pop_thread_disclosure("_cache_breakpoint_tls")
@@ -1419,10 +1445,9 @@ def record_tool_activity(ctx: Any, result: Dict[str, Any]) -> None:
         "reported_duration_ms": None,
     })
     meta = result.get("result_meta") or {}
-    # Only a cut voice batch delivers a synthetic host settlement. Registry answers retain their delivery counts.
+    # A batch cut by a control delivers the host's own settlement; registry answers keep their delivery counts.
     from ouroboros.tool_call_log import HOST_INTERRUPTED, HOST_SETTLED_STATUSES
-    settlement = (getattr(ctx, "_live_tool_step", None) and result.get("tool_result") is None
-                  and meta.get("status") in HOST_SETTLED_STATUSES)
+    settlement = result.get("tool_result") is None and meta.get("status") in HOST_SETTLED_STATUSES
     row["calls"] += int(not (settlement and meta.get("invocation_not_started") is True))
     row["error_calls"] += int(bool(result.get("is_error")) and not (settlement and meta.get("status") == HOST_INTERRUPTED))
     from ouroboros.task_activity_facts import record_tool_count

@@ -165,9 +165,9 @@ def test_start_service_hands_safety_the_original_list(tmp_path, monkeypatch):
 
 def test_start_service_direct_handler_refuses_with_the_same_predicate(tmp_path, monkeypatch):
     """A direct caller skips dispatch: the handler asks the same owner and keeps its string result."""
-    from ouroboros.tools import services
+    from ouroboros.tools import process_facts, services
 
-    monkeypatch.setattr(services, "validate_process_env", _must_not_pass_validation)
+    monkeypatch.setattr(process_facts, "settings_reference_refusal", _must_not_pass_validation)
     ctx = ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path / "data")._ctx
     cmd = ["python3", "", 7]
 
@@ -1257,6 +1257,120 @@ def test_two_demo_launches_keep_exact_stop_results(tmp_path, monkeypatch):
     assert registry._ctx._execution_trace["verification_events"] == [
         {"kind": "service_stop", "service_stop": a}, {"kind": "service_stop", "service_stop": b},
     ]
+
+
+@pytest.mark.parametrize("mode", ["main", "project", "busy_binding", "held_progress", "worker", "worker_busy_binding"])
+def test_service_stop_reply_reads_canonical_checkpoint(tmp_path, monkeypatch, mode):
+    """The real publisher, producer queue and Web bridge; no process or service is launched."""
+    import queue
+
+    from starlette.routing import Route
+
+    from ouroboros import dialogue_retry, dialogue_store, projects_registry, store
+    from ouroboros.chat_references import resolve_reply
+    from ouroboros.gateway.chat_receipts import make_chat_receipts_endpoint
+    from ouroboros.gateway.history import make_chat_history_endpoint
+    from ouroboros.tools.service_stop import publish_stop
+    from ouroboros.utils import WORKER_PROCESS_ENV
+    from supervisor import message_bus, worker_chat_lane
+    from supervisor.events import dispatch_event
+    from supervisor.log_addressing import TurnEventQueue
+    from supervisor.worker_process import _drain_dialogue_retry
+    from tests._task_file_http import task_file_client
+
+    canonical, execution = tmp_path / "data", tmp_path / "worker"
+    task_id, parent = "stop-worker", "project-root"
+    worker = mode.startswith("worker")
+    busy_binding = mode in {"busy_binding", "worker_busy_binding"}
+    room = 1
+    if mode != "main":
+        project = projects_registry.create_project(canonical, "stop-project", name="Service checks")
+        projects_registry.bind_task_to_project(canonical, parent, "stop-project", origin={"absent": "system"})
+        room = int(project["chat_id"])
+    wire = queue.Queue()
+    endpoint = TurnEventQueue(wire, task_id, 1, direct_chat=(mode == "main"), telemetry_only=worker,
+                              lineage=({"root_task_id": task_id} if mode == "main" else dict(
+                                  parent_task_id=parent, root_task_id=parent, delegation_role="subagent")))
+    ctx = SimpleNamespace(drive_root=execution, budget_drive_root=canonical, drive_logs=lambda: execution / "logs",
+                          task_id=task_id, current_chat_id=1, event_queue=endpoint)
+    monkeypatch.setattr(message_bus, "DATA_DIR", canonical)
+    bridge = message_bus.LocalChatBridge()
+    messages = []
+    bridge._broadcast_fn = messages.append
+    server = SimpleNamespace(DRIVE_ROOT=canonical, RUNNING={}, bridge=bridge)
+
+    def worker_without_bridge(patch):
+        patch.setenv(WORKER_PROCESS_ENV, "1")
+        patch.setattr(message_bus, "DATA_DIR", None)
+        patch.setattr(message_bus, "_BRIDGE", None)
+
+    def busy(*_args, **_kwargs):
+        raise store.StoreBusy("synthetic contention", reason="contention")
+
+    if worker:
+        monkeypatch.setattr(worker_chat_lane, "_WORKER_BUS", None)
+        worker_chat_lane.bind_worker_bus(wire)
+    with monkeypatch.context() as fault:
+        if worker:
+            worker_without_bridge(fault)
+        if busy_binding:
+            fault.setattr(projects_registry, "_map", busy)
+        if worker or mode == "held_progress":
+            fault.setattr(dialogue_store, "append", busy)
+        publish_stop(ctx, {"launch_id": "launch-a012", "name": "demo", "returncode": 0}, confirmed=True)
+        frame = wire.get_nowait()
+        assert wire.empty()
+        if worker:
+            assert dialogue_retry.drain(wait_sec=0) == 0 and wire.empty()
+    [log] = (execution / "logs" / "events.jsonl").read_text().splitlines()
+    assert json.loads(log)["task_id"] == task_id and "row_address" not in log
+    assert not dialogue_store.present(execution)
+    dispatch_event(frame, server)
+    [live] = messages
+    assert live["chat_id"] == room and live["data"]["role"] == "system"
+    shown = live["data"]
+    physical = 1 if busy_binding else room
+    if worker:
+        pending = shown["pending_row"]
+        assert pending.startswith(f"pending:progress:{physical}@") and "row_address" not in shown
+        with monkeypatch.context() as process:
+            worker_without_bridge(process)
+            endpoint.end_turn()
+            _drain_dialogue_retry()
+            confirmation = wire.get_nowait()
+            _drain_dialogue_retry()
+            assert wire.empty()
+        assert set(confirmation) == {"type", "root_key", "receipt", "checkpoint_lineage"}
+        assert "demo" not in json.dumps(confirmation)
+        dispatch_event(confirmation, SimpleNamespace(DRIVE_ROOT=execution, RUNNING={}, bridge=bridge))
+        assert messages == [live]  # a fork's server can never publish an installation receipt
+        dispatch_event(confirmation, server)
+        _, shown = messages
+        assert shown["type"] == "chat_row_saved" and shown["pending_row"] == pending
+        assert shown["chat_id"] == physical and shown["project_thread"] is True
+        assert shown.get("also_rooms", []) == ([room] if busy_binding else [])
+        assert not {"root_key", "receipt", "checkpoint_lineage", "text", "content", "data", "service_stop"} & shown.keys()
+    with task_file_client(canonical) as client:
+        client.app.router.routes.extend([
+            Route("/api/chat/history", make_chat_history_endpoint(canonical)),
+            Route("/api/chat/receipts", make_chat_receipts_endpoint(canonical)),
+        ])
+        if mode == "held_progress":
+            assert "row_address" not in shown and shown["pending_row"].startswith(f"pending:progress:{room}@")
+            dialogue_retry.drain()
+            [shown] = client.get("/api/chat/receipts", params={"chat_id": room,
+                                 "pending": shown["pending_row"]}).json()["receipts"]
+        rows = client.get("/api/chat/history", params={"chat_id": room}).json()["messages"]
+        [saved] = [row for row in rows if row.get("checkpoint_kind") == "service_stop"]
+        if room != 1:
+            main_rows = client.get("/api/chat/history").json()["messages"]
+            assert all(row.get("checkpoint_kind") != "service_stop" for row in main_rows)
+        assert saved["row_address"] == shown["row_address"] and saved["history_id"] == shown["stored_history_id"]
+        assert saved["card_row_revision"] == 2 and saved["service_stop"]["launch_id"] == "launch-a012"
+        address = resolve_reply(canonical, saved["row_address"], strict_transient=True)
+        assert (address["kind"], address["author_label"], address["task_id"]) == ("system", "System", task_id)
+        assert address["chat_id"] == physical
+        assert "demo: stopped (exit 0)" in address["snippet"]
 
 
 def _start_sleeper(registry, name, **extra_args):

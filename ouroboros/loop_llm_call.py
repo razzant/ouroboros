@@ -5,22 +5,23 @@ from __future__ import annotations
 from ouroboros.config import NETWORK_WAIT_BACKOFF_MAX_SEC, get_finalization_grace_sec, runtime_setting  # noqa: F401 - get_finalization_grace_sec: legacy monkeypatch seam
 
 import contextlib
-import hashlib
 import pathlib
 import queue
-import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import logging
 
 from ouroboros import model_concurrency, working_checkpoint
 from ouroboros.llm_observability import (
-    SendRefusals, _remember_llm_call as _remember_llm_call, emit_main_call_state as _emit_main_llm_call_state,
-    host_step, persist_observed_call, record_main_request, record_main_response, round_receipt,
+    SendRefusals, _remember_llm_call as _remember_llm_call, answered_receipt, emit_main_call_state as _emit_main_llm_call_state,
+    emit_main_live_log, emit_main_round_finished, failed_call_last, fold_retrieval_usage, host_step,
+    persist_observed_call,
+    record_main_request, record_main_response, short_error_text as _short_error_text, solve_send_mark, work_attempt,
 )
 from ouroboros.context_timing import timed
+from ouroboros.context_anchor import sent_reply_tokens
 from ouroboros.deadline_utils import (
     main_deadline_kwargs, owner_deadline_exhausted,
     main_transport_timeout_sec as _main_transport_timeout,
@@ -34,31 +35,37 @@ from ouroboros.llm_claudexor import (
 from ouroboros.llm_substitution import (
     request_parameter_refusal, same_route_refusal, stamp_parameter_refusal, stamp_substitutions,
 )
+from ouroboros.loop_routes import declined_in_round, send_refused
+from ouroboros.model_slots import send_binding_options
 from ouroboros.model_wait import (
-    OWNER_WORDS_WAITING, ModelWaitInterrupted, current_model_wait, model_wait_reason, propagate_model_control,
+    RoundQuotaAttempt, OWNER_WORDS_WAITING, ModelWaitInterrupted, current_model_wait, model_wait_reason, propagate_model_control,
 )
-from ouroboros.llm_stream import LATER_OUTPUT_LIMIT_USAGE_KEY, ProviderStreamError
-from ouroboros.primary_route_observation import recorded_stream_403
+from ouroboros.llm_stream import LATER_OUTPUT_LIMIT_USAGE_KEY, STREAM_403_WORDS, ProviderStreamError
+from ouroboros.held_note_relay import LinkedRowsWithheld, queue_wait_admission, revalidate_acting
+from ouroboros.primary_route_observation import note_content_refusal, recorded_stream_403
 from ouroboros.openai_chat_dispatch import CUSTOM_RECEIPTS_USAGE_KEY, pop_custom_validation_receipts
 from ouroboros.llm_attempt import PROVIDER_POLICY_REFUSAL, _is_provider_policy_refusal, is_size_refusal, single_physical_send, track_physical_attempts
 from ouroboros.observability import mark_last_answer, new_call_id, new_execution_id, persist_call
-from ouroboros.pricing import emit_llm_usage_event, infer_model_category, normalize_usage_cost as _normalize_usage_cost
+from ouroboros.pricing import emit_llm_usage_event, normalize_usage_cost as _normalize_usage_cost
 from ouroboros.llm_routing import _resolver_route
+from ouroboros.qwencloud import qwencloud_refusal
 from ouroboros.send_clock import main_send_scope
 from ouroboros.task_pacing import main_loop_wire_options, task_chat_conversation_id
 from ouroboros.task_custody import canonical_owner_root
-from ouroboros.transport_custody import (LEGACY_RESUME_SEND_KEY, RESTORED_UNKNOWN_ROUND_KEY, ProcessingNotStarted, ProviderNotDispatched,
-                                        attempt_custody_event_fields, is_pre_dispatch_transport_failure,
-                                        legacy_transport_round, outcome_unknown_on_chain, round_provider_outcome_unknown)
+# Keep the repeat key and reader available here to the round and finalization callers.
+from ouroboros.transport_custody import (LEGACY_RESUME_SEND_KEY, RESTORED_UNKNOWN_ROUND_KEY, ProcessingNotStarted, ProviderNotDispatched, answer_on_chain,
+                                        TIMEOUT_REPEAT_KEY, _capture_on_chain, attempt_custody_event_fields, changed_repeat_handover,
+                                        claim_timeout_repeat, exact_repeat_admission, exact_repeat_grant,
+                                        http_response_on_chain, is_pre_dispatch_transport_failure, legacy_transport_round,
+                                        outcome_unknown_on_chain, round_provider_outcome_unknown, timeout_repeat_blocked)
 from ouroboros._usage_response import (CONTENT_REFUSAL_FINISH_REASONS, INTERMEDIATE_FINISH_REASONS, OUTPUT_LIMIT_FINISH_REASONS,
-                                       TOOL_CALL_FINISH_REASONS, finish_reason_field, output_exhaustion_facts, provider_answer,
+                                       TOOL_CALL_FINISH_REASONS, output_exhaustion_facts, provider_answer, refusal_failure_payload,
                                        reply_usability, response_finish_reason, typed_values, usage_reply_usability)
 from ouroboros.usage_accounting import PhysicalAttemptContext, PhysicalAttemptPreconditionFailed, UsageAccountingError, bind_physical_attempt_context, current_usage_scope, last_physical_attempt_capture, physical_attempt_capture_from_exception
-from ouroboros.physical_attempt_context import observe_dispatch
-from ouroboros.primary_route_observation import note_content_refusal
+from ouroboros.physical_attempt_context import OBSERVED, observe_dispatch
+from ouroboros.effort_evidence import asked_and_sent_effort
 from ouroboros.transcript_prefix import note_prefix_answer, refresh_attempt_prefix, served_account_fields, settle_rewrite_reread
-from ouroboros.contracts.record_contract import RECORD_CONTRACT_VERSION
-from ouroboros.context_budget import MAIN_REPLY_RESERVE_TOKENS
+from ouroboros.context_budget import MAIN_REPLY_CEILING_TOKENS, MAIN_REPLY_RESERVE_TOKENS
 from ouroboros.event_usage import REPORTED_TOKENS_KEY, event_token_counts
 from ouroboros.utils import (
     append_jsonl,
@@ -66,87 +73,14 @@ from ouroboros.utils import (
     emit_log_event,
     has_log_sink,
     sanitize_tool_result_for_log,
-    truncate_review_artifact,
     utc_now_iso,
 )
 
 log = logging.getLogger(__name__)
+HOST_DISPATCH_WITHHELD = "host_dispatch_withheld"
 # What a Main request asks without a planned raise (``MainFitMeasurement.raised_reply_tokens``): the reserve.
 MAIN_LOOP_MAX_TOKENS = MAIN_REPLY_RESERVE_TOKENS
 
-
-# Preserve native retrieval evidence across calls; add_usage only folds numbers.
-# Counts and capped URLs inform review, without retaining titles or snippets here.
-_RETRIEVAL_URL_CAP = 20
-_RETRIEVAL_URL_CHARS = 200
-
-
-def fold_retrieval_usage(accumulated_usage: Dict[str, Any], usage: Dict[str, Any]) -> None:
-    """Accumulate ONE call's native-retrieval facts onto the running usage dict.
-
-    Bounding here is DISCLOSED, never silent (BIBLE P1), on the same three-part contract
-    as ``_outcome_receipts.disclosed_list_projection``: bounded values, an exact
-    ``urls_omitted`` count, and ``urls_identity_sha256`` over the FULL set — which the
-    reviewer-facing projection in ``review_evidence`` then re-uses through that shared
-    helper. This function cannot BE that helper: it is a streaming accumulator folded
-    once per LLM call over a whole task, so it never holds the complete list the
-    one-shot projection takes as input. What it can share, and does, is the per-string
-    bound (the SSOT ``truncate_review_artifact``, so a clipped URL carries its own
-    omission note instead of being silently shortened) and an O(1)-memory rolling chain
-    hash standing in for the full-set hash."""
-    sources = usage.get("web_search_sources")
-    sources = [s for s in sources if isinstance(s, dict)] if isinstance(sources, list) else []
-    server_tool_use = usage.get("server_tool_use") if isinstance(usage.get("server_tool_use"), dict) else {}
-    try:
-        requests = int(server_tool_use.get("web_search_requests") or 0)
-    except (TypeError, ValueError):
-        requests = 0
-    if not requests and sources:
-        requests = 1  # provider reported citations without a request counter
-    if not requests and not sources:
-        return
-    record = accumulated_usage.get("retrieval")
-    record = record if isinstance(record, dict) else {"web_search_requests": 0, "source_count": 0, "urls": []}
-    record["web_search_requests"] = int(record.get("web_search_requests") or 0) + requests
-    # Total fetched sources, so a `urls` list clipped at the cap stays disclosed.
-    record["source_count"] = int(record.get("source_count") or 0) + len(sources)
-    urls = record.get("urls")
-    urls = list(urls) if isinstance(urls, list) else []
-    # Dedup keys over the FULL RAW url, one per RETAINED entry (stays O(cap) memory).
-    # Round 3: deduping on the RENDERED value silently lost evidence — two DISTINCT
-    # long URLs sharing the retained prefix and length render byte-identically, so the
-    # second was skipped while `urls_omitted` reported 0, i.e. a fetched URL vanished
-    # from evidence promising an exact omission count (BIBLE P1). Raw keys make a
-    # repeat a true repeat and every distinct URL either carried or counted.
-    seen = record.get("urls_dedup_sha256")
-    seen = list(seen) if isinstance(seen, list) else []
-    omitted = int(record.get("urls_omitted") or 0)
-    identity = str(record.get("urls_identity_sha256") or "")
-    for source in sources:
-        raw = str(source.get("url") or "").strip()
-        if not raw:
-            continue
-        # Rolling chain hash over every fetched URL's RAW value (never the rendered one,
-        # which two distinct URLs can share) in arrival order: an O(1)-memory
-        # durable identity of the FULL set (recomputable from the per-call `llm_response`
-        # observability payloads, which keep the raw `usage`), so the bounded list below
-        # stays checkable against what the model actually fetched.
-        identity = hashlib.sha256(f"{identity}\n{raw}".encode("utf-8")).hexdigest()
-        key = hashlib.sha256(raw.encode("utf-8")).hexdigest()
-        if key in seen:
-            continue  # the SAME url fetched again, already carried in `urls`
-        if len(urls) < _RETRIEVAL_URL_CAP:
-            urls.append(truncate_review_artifact(raw, limit=_RETRIEVAL_URL_CHARS))
-            seen.append(key)
-        else:
-            omitted += 1
-    record["urls"] = urls
-    record["urls_dedup_sha256"] = seen
-    # Exact count of fetched URLs the capped list does NOT carry (repeats among the
-    # omitted are counted each time — the identity hash covers the exact full sequence).
-    record["urls_omitted"] = omitted
-    record["urls_identity_sha256"] = identity
-    accumulated_usage["retrieval"] = record
 
 # Per-class retry policy: TRANSIENT provider failures (finish_reason=null glitches, 429/5xx/overloaded)
 # get a larger same-model attempt budget than permanent classes, because the owner deliberately runs
@@ -179,16 +113,21 @@ _TRANSIENT_BACKOFF_CAP_SEC = NETWORK_WAIT_BACKOFF_MAX_SEC
 # sleep plus a useful follow-up attempt — burning the last minutes of a task
 # deadline sleeping between retries is worse than failing visibly.
 _DEADLINE_RETRY_FLOOR_SEC = 10.0
-# Stamped by the round gate before each round call: an open wait episode paces its own redials, so its call sends once.
+# An open wait paces redials; a live primary continuation can separately earn ordinary non-delivery repeats.
 TRANSPORT_WAIT_REDIAL_KEY = "_transport_wait_redial"
 # A local pre-dispatch refusal's own candidate facts (``LocalContextTooLargeError.refused_candidate``), for the
-# round's one strict-shrink retry; a wait's reprepare rebinds the physical context of the remaining attempts.
-REFUSED_CANDIDATE_KEY, REBOUND_PHYSICAL_CONTEXT_KEY = "_refused_candidate", "_physical_context_rebound"
+# round's one strict-shrink retry; a wait's reprepare rebinds the remaining attempts' fit and send options.
+REFUSED_CANDIDATE_KEY, REBOUND_SEND_KEY = "_refused_candidate", "_main_send_rebound"
 # The logical round's first started frame ({"round_id", "at": monotonic}); retries, fallbacks and redials keep it.
 ROUND_STARTED_KEY = "_llm_round_started"
-# A round's timeout repeat ({"round_id", "first": the timed-out attempt's failure row, "budget_spent"}), written when
-# it is planned or refused: while it stands the round makes no call but that repeat; only a usable response clears it.
-TIMEOUT_REPEAT_KEY = "_llm_timeout_repeat"
+# This call's attempts that carried the candidate its send seam admitted for my Max ask ({attempt: sha}, written by
+# ``loop_routes._FirstContactHint.heard``); a timeout repeat granted over one names it and its recipient (``exact_repeat_grant``).
+MAX_ASK_ATTEMPTS_KEY = "_max_ask_attempts"
+
+
+def round_sent_before(usage: Dict[str, Any], round_idx: Any) -> bool:
+    """Whether this logical round already started a send (``ROUND_STARTED_KEY``): its next one is prepared anew."""
+    return (usage.get(ROUND_STARTED_KEY) or {}).get("round_id") == f"{usage.get('execution_id')}:round:{round_idx}"
 
 
 def _save_timeout_repeat(usage: Dict[str, Any], *, failed: bool = False) -> None:
@@ -205,31 +144,6 @@ def _save_timeout_repeat(usage: Dict[str, Any], *, failed: bool = False) -> None
                 record["repeat"]["attempt_custody_state"] = (receipt.state if receipt is not None
                     and receipt.attempt_id == record["repeat"].get("physical_attempt_id") else None)
         working_checkpoint.save_model_call()
-
-
-def timeout_repeat_blocked(usage: Dict[str, Any]) -> bool:
-    """A restored dispatch has no answer receipt; neither a new ID nor round renews it."""
-    record = usage.get(TIMEOUT_REPEAT_KEY) or {}
-    if record.get("state") not in {"dispatched", "spent"}:
-        return False
-    failure = record.get("repeat") or {}
-    if record["state"] == "dispatched":
-        failure = {**failure, "failure_code": "provider_outcome_unknown",
-                   "error": "Repeat dispatch was recorded; its provider outcome is UNKNOWN."}
-        record["repeat"] = failure
-    usage.update(execution_status="infra_failed", reason_code="provider_unavailable",
-                 _last_llm_failure=failure, _last_llm_error_kind=failure.get("failure_code", "provider_unavailable"),
-                 _last_llm_error=failure.get("error", ""))
-    return True
-
-
-def _claim_timeout_repeat(usage: Dict[str, Any], call_ids: Dict[str, Any], reservation: Any) -> None:
-    record = usage[TIMEOUT_REPEAT_KEY]
-    if record.get("state") != "granted":
-        raise PhysicalAttemptPreconditionFailed("timeout repeat already dispatched")
-    record.update(state="dispatched", repeat={**call_ids, "physical_attempt_id": reservation.attempt_id,
-                                              "attempt_custody_state": "reserved"})  # write-ahead, not a wire receipt
-    _save_timeout_repeat(usage)
 
 
 def transient_retry_max(default_retries: int) -> int:
@@ -285,6 +199,9 @@ def _classify_empty_response(usage: Dict[str, Any], msg: Dict[str, Any]) -> Tupl
     if finish in _STRUCTURED_CONTEXT_OVERFLOW_CODES:
         return "remote_context_overflow", False, True
     body_err = usage.get("provider_error") if isinstance(usage, dict) else None
+    if ((isinstance(body_err, dict) and body_err.get("kind") == "content_filter")
+            or (not body_err and finish in CONTENT_REFUSAL_FINISH_REASONS)):
+        return "provider_content_refusal", False, True
     # A refusal under its body's own status; a typed cause of another kind keeps its kind, as on an exception.
     typed_other = isinstance(body_err, dict) and any(
         _provider_code_kind(str(body_err.get(key) or "")) in ("quota_exhausted", "auth_error") for key in ("type", "code"))
@@ -304,8 +221,6 @@ def _classify_empty_response(usage: Dict[str, Any], msg: Dict[str, Any]) -> Tupl
             return "remote_context_overflow", False, True
     if not body_err and finish in OUTPUT_LIMIT_FINISH_REASONS:
         return "llm_empty_response", False, True
-    if not body_err and finish in CONTENT_REFUSAL_FINISH_REASONS:
-        return "provider_content_refusal", False, True
     is_provider_glitch = not finish
     transient_body = isinstance(body_err, dict) and body_err.get("kind") in ("rate_limit", "provider_transient")
     permanent = bool(body_err) and not transient_body
@@ -326,15 +241,21 @@ def _record_and_emit_empty_response(
     *, usage, msg, accumulated_usage, event_queue, drive_logs, task_id, execution_id,
     round_id, llm_call_id, round_idx, attempt, model, task_type, content, tool_calls,
     request_ref, response_ref, transient_budget, context_fit_event_fields,
-    task_attempt=None, attempts=None,
+    task_attempt=None, attempts=None, role="",
 ) -> tuple:
     """Classify an empty / no-tool-call response, log + emit its events, and stamp
     accumulated_usage (last error / execution_status / reason_code / F1 cooldown kind).
     Returns ``(event_type, is_provider_glitch, permanent)`` for the caller's retry
     decision. Extracted from call_llm_with_retry to keep that loop readable."""
+    from ouroboros.route_choice import primary_wait_holds
+
     finish_reason = response_finish_reason(usage, msg)[1]
     body_error = usage.get("provider_error") if isinstance(usage, dict) and isinstance(usage.get("provider_error"), dict) else {}
     event_type, is_provider_glitch, permanent = _classify_empty_response(usage, msg)
+    unproven_access = body_error.get("unproven_access_kind")
+    held_access = unproven_access if unproven_access and primary_wait_holds(getattr(current_model_wait(), "tool_context", None), role) else ""
+    if held_access:  # a returned body may report an access error without proving there was no work
+        event_type, is_provider_glitch, permanent = "provider_body_error", False, True
     body_ids = (usage.get("ledger_attempt_ids") or ()) if event_type == "remote_context_overflow" else ()
     refused_send = attempts.close(None, accumulated_usage, refused_body_ids=body_ids) if attempts is not None else None
     exhausted = event_type == "llm_empty_response" and permanent  # the classifier's output exhaustion
@@ -362,13 +283,15 @@ def _record_and_emit_empty_response(
     else:
         status = "infra_failed" if (is_provider_glitch and not permanent) else "failed"
         reason = event_type
-        # Cooldown signal for the F1 fallback gate (see helper; not a retry change); exhaustion never cools.
-        kind = ("llm_output_exhausted" if exhausted else "content_filter" if refused
-                else _cooldown_kind_for_empty_response(body_error, event_type))
+        # Failure kind surfaced to recovery on empty/body-error replies; exhaustion never triggers transient recovery.
+        kind = held_access or ("llm_output_exhausted" if exhausted else "content_filter" if refused
+                              else _cooldown_kind_for_empty_response(body_error, event_type))
     accumulated_usage.update({
         "_last_llm_error": _short_error_text(log_msg), "execution_status": status,
         "reason_code": reason, "_last_llm_error_kind": kind, "_last_llm_attempt_custody": "",  # a response arrived
     })
+    accumulated_usage.pop("_last_llm_retry_after_sec", None)
+    accumulated_usage.pop("_last_llm_other_clean_accounts", None)
     if exhausted:  # this attempt's own facts for the next round's host fact (loop.run_llm_loop)
         capture = last_physical_attempt_capture()  # the response's own receipt, read as send_clock reads it
         sent = capture.max_completion_tokens if capture is not None and capture.state in {"settled", "dispatched"} else None
@@ -377,6 +300,8 @@ def _record_and_emit_empty_response(
     failure = accumulated_usage["_last_llm_failure"] = accumulated_usage.get("_last_llm_call_meta", {})
     stamp_owner_provider_message(accumulated_usage, {"message": words.get("provider_message")} if refused else body_error)
     failure.update(failure_code=kind, error=accumulated_usage["_last_llm_error"])
+    if unproven_access:
+        failure["connection_refusal_unproven"] = True
     stamp_parameter_refusal(failure, body_error.get("request_parameter_code"), body_error.get("refused_output_limit"))
     finish = str(finish_reason or "").strip().lower()
     failure.pop("size_finish", None)
@@ -387,14 +312,8 @@ def _record_and_emit_empty_response(
 
 
 def _cooldown_kind_for_empty_response(body_error: Dict[str, Any], event_type: str) -> str:
-    """Pick the kind exposed as ``_last_llm_error_kind`` for the F1 fallback-chain cooldown
-    gate on an empty/body-error response, from the caller's validated body error ({} when
-    there is none). PREFER the provider body-error kind (a 429 surfaces as ``rate_limit``)
-    so a rate-limited model cools down regardless of finish_reason; otherwise fall back to
-    ``event_type`` (``provider_incomplete_response`` cools; ``provider_body_error`` /
-    ``llm_empty_response`` are not in the cooldown set, so they correctly do not). Purely
-    the cooldown SIGNAL — it does not change the same-model transient-retry layering (the
-    primary keeps its full plan-preserved budget; cooldown is the second layer)."""
+    """Pick the failure kind exposed on an empty/body-error response, preferring the validated
+    provider body-error kind (e.g. `rate_limit` / `provider_transient`) over `event_type`."""
     body_kind = str(body_error.get("kind") or "")
     if body_error:
         if _output_or_body_size_message(str(body_error.get("message") or "")):
@@ -403,8 +322,9 @@ def _cooldown_kind_for_empty_response(body_error: Dict[str, Any], event_type: st
 
 
 def _retry_backoff_sec(attempt: int, is_transient: bool) -> float:
-    """Seconds before retrying the same request; no reset instant ever schedules one."""
-    return min(2.0 ** attempt * 4, _TRANSIENT_BACKOFF_CAP_SEC if is_transient else 30.0)
+    from ouroboros.failure_classification import jittered_backoff_sec
+    cap = _TRANSIENT_BACKOFF_CAP_SEC if is_transient else 30.0
+    return jittered_backoff_sec(min(2.0 ** attempt * 4, cap), cap_sec=cap)
 
 
 def _sleep_within_deadline(
@@ -519,22 +439,6 @@ class LlmErrorClassification:
     untyped: bool = False
 
 
-def _emit_live_log(event_queue: Optional[queue.Queue], payload: Dict[str, Any]) -> None:
-    """Thin wrapper around the SSOT helper — keeps the call-site signature stable."""
-    timed(
-        "event_put", emit_log_event, event_queue,
-        {"ts": utc_now_iso(), **payload},
-        log_label="LLM live",
-    )
-
-
-def _short_error_text(value: Any, limit: int = 220) -> str:
-    text = " ".join(sanitize_tool_result_for_log(str(value or "")).split()).strip()
-    if len(text) <= limit:
-        return text
-    return text[: limit - 3] + "..."
-
-
 from ouroboros.context_budget import (  # one overflow vocabulary for every seam
     CONTEXT_OVERFLOW_CODES as _STRUCTURED_CONTEXT_OVERFLOW_CODES,
     OUTPUT_OR_BODY_SIZE_MARKERS, SIZE_REFUSAL_STATUSES,
@@ -574,112 +478,45 @@ def forced_response_cut(response_meta: Optional[Dict[str, Any]]) -> str:
     return finish if meta.get("finish_reason_present") is True and finish in OUTPUT_LIMIT_FINISH_REASONS else ""
 
 
+from ouroboros.llm_probe import BILLING_CREDIT_CODES as _BILLING_CREDIT_CODES
+from ouroboros.route_health import ANTHROPIC_BYOK_LOW_CREDIT_PHRASE as _BYOK_LOW_CREDIT
 _NON_RETRYABLE_PROVIDER_MARKERS = {
     "quota_exhausted": (
-        "insufficient credits",
-        "insufficient_credit",
-        "insufficient_quota",
-        "1113",  # Z.ai "Insufficient balance" (HTTP 429): billing, not a rate limit
-        "quota exceeded",
-        "billing",
-        "payment required",
-        "402",
+        *_BILLING_CREDIT_CODES, _BYOK_LOW_CREDIT, "insufficient credits", "insufficient_credit",
+        "quota exceeded", "billing", "payment required", "402",
     ),
-    "auth_error": (
-        "invalid_api_key",
-        "unauthorized",
-        "forbidden",
-        "401",
-        "403",
-    ),
+    "auth_error": ("invalid_api_key", "unauthorized", "forbidden", "401", "403"),
     "request_too_large": (*OUTPUT_OR_BODY_SIZE_MARKERS, "too many tokens"),
     "bad_request": (
-        "badrequest",
-        "bad request",
-        "conversation must end with a user message",
-        "prefill",
-        "unsupported",
-        "invalid request",
-        "400",
+        "badrequest", "bad request", "conversation must end with a user message",
+        "prefill", "unsupported", "invalid request", "400",
     ),
 }
-_RETRYABLE_PROVIDER_MARKERS = (
-    "rate limit",
-    "rate_limit",
-    "timeout",
-    "temporarily",
-    "server error",
-    "502",
-    "503",
-    "504",
+from ouroboros.failure_classification import (
+    RECEIVED_SERVER_CODES,
+    RETRYABLE_PROVIDER_CODES as _RETRYABLE_PROVIDER_CODES,
+    RETRYABLE_PROVIDER_MARKERS as _RETRYABLE_PROVIDER_MARKERS,
+    exception_provider_code as _fc_exception_provider_code,
+    exception_status_code as _exception_status_code,
+    is_rate_limit_text as _is_rate_limit_text,
+    provider_code_kind as _fc_provider_code_kind,
+    classify_claudexor_failure_fact, extract_retry_after_sec, raised_refusal_conflicts,
 )
-_RATE_LIMIT_TEXT_MARKERS = (
-    "rate limit",
-    "rate_limit",
-    "tokens per minute",
-    "requests per minute",
-    "token per minute",
-    "request per minute",
-)
-# Short markers count only as whole tokens, so "1004290 tokens" or "req_1f429ab0" is not a rate limit.
-_RATE_LIMIT_TEXT_PATTERN = re.compile(r"(?<![a-z0-9])(?:429|tpm|rpm)(?![a-z0-9])")
-# The second is OpenRouter's 402 for money held by requests still in flight (``error.metadata.limit_source``, its limits page of 13 Nov 2026): a pause.
-_RETRYABLE_PROVIDER_CODES = frozenset({"rate_limit_exceeded", "openrouter_in_flight_budget"})
-RECEIVED_SERVER_CODES = frozenset({"server_is_overloaded", "server_error"})
-
-
-def _is_rate_limit_text(text: str) -> bool:
-    low = str(text or "").lower()
-    return any(marker in low for marker in _RATE_LIMIT_TEXT_MARKERS) or bool(_RATE_LIMIT_TEXT_PATTERN.search(low))
-
 
 is_rate_limit_text = _is_rate_limit_text  # public SSOT aliases for the safety lane
 NON_RETRYABLE_PROVIDER_MARKERS = _NON_RETRYABLE_PROVIDER_MARKERS
 
 
-def _exception_status_code(exc: Exception) -> Optional[int]:
-    for attr in ("status_code", "status", "code"):
-        value = getattr(exc, attr, None)
-        if isinstance(value, int):
-            return value
-        if isinstance(value, str) and value.isdecimal():  # int() reads every decimal digit, no other
-            return int(value)
-    response = getattr(exc, "response", None)
-    value = getattr(response, "status_code", None)
-    if isinstance(value, int):
-        return value
-    capture = getattr(exc, "physical_attempt_capture", None)
-    value = getattr(capture, "provider_status_code", None)
-    return value if isinstance(value, int) else None
+def _provider_code_kind(provider_code: str) -> str:
+    return _fc_provider_code_kind(provider_code, _NON_RETRYABLE_PROVIDER_MARKERS)
 
 
 def _exception_provider_code(values: List[str], body_values: List[str], size_family: bool) -> str:
-    """The failure's leading typed value: a size code inside the client family, a retryable code, else the first
-    named code the classifier types."""
-    generic_bad_request_wrappers = {
-        "badrequest",
-        "badrequesterror",
-        "invalidrequest",
-        "invalidrequesterror",
-        "error",
-    }
-
-    def generic(value: str) -> bool:
-        return value == "400" or value.lower().replace("_", "").replace("-", "").replace(" ", "") in generic_bad_request_wrappers
-
-    for wanted in ((_STRUCTURED_CONTEXT_OVERFLOW_CODES,) if size_family else ()) + (_RETRYABLE_PROVIDER_CODES,):
-        for value in values:
-            if value.lower() in wanted:
-                return value
-    for value in values:
-        if not value.isdigit() and not generic(value) and _provider_code_kind(value):
-            return value
-    # A response body that repeats only the generic numeric 400 is not a
-    # provider-specific code. Leave it empty so its message can classify the
-    # actual context/output failure; attr-only numeric codes stay available.
-    if body_values and all(generic(value) for value in body_values):
-        return ""
-    return values[0] if values else ""
+    return _fc_exception_provider_code(
+        values, body_values, size_family,
+        structured_overflow_codes=_STRUCTURED_CONTEXT_OVERFLOW_CODES,
+        non_retryable_markers=_NON_RETRYABLE_PROVIDER_MARKERS,
+    )
 
 
 def _exception_provider_message(exc: Exception, safe_error: str = "") -> str:
@@ -695,20 +532,6 @@ def _exception_provider_message(exc: Exception, safe_error: str = "") -> str:
         (engine.get("message") if isinstance(engine, dict) else "") or safe_error or "").strip())[:600]
 
 
-def _provider_code_kind(provider_code: str) -> str:
-    code = str(provider_code or "").strip().lower()
-    if not code:
-        return ""
-    for kind, markers in _NON_RETRYABLE_PROVIDER_MARKERS.items():
-        if code == kind:
-            return kind
-        for marker in markers:
-            normalized = str(marker).lower()
-            if code == normalized or (not normalized.isdigit() and normalized in code):
-                return kind
-    return ""
-
-
 def classify_llm_exception(exc: Exception, safe_error: str = "") -> LlmErrorClassification:
     """Classify provider errors without changing model/request semantics."""
 
@@ -717,63 +540,99 @@ def classify_llm_exception(exc: Exception, safe_error: str = "") -> LlmErrorClas
         return LlmErrorClassification("provider_outcome_unknown", False, _exception_status_code(exc))
     if isinstance(exc, ProcessingNotStarted):
         return LlmErrorClassification("provider_error", False, _exception_status_code(exc))
+    from ouroboros.route_health import API_KEY_AUTH, API_KEY_WAIT_REASONS, ApiKeyBodyRefusal, api_key_refusal_reason, provider_content_refusal
+    status_code = _exception_status_code(exc)
+    refusal_status = None if getattr(exc, "stream_rejected", False) else status_code
+    stream = isinstance(exc, ProviderStreamError)
+    if (exc.stream_403_display_kind == "content_filter" if stream else
+            status_code == 403 and http_response_on_chain(exc) and provider_content_refusal(provider_answer(exc), status_code)):
+        return LlmErrorClassification("content_filter", False, status_code, "content_filter")
+    reason = model_wait_reason(exc)
+    if not reason and ((stream and not exc.explicit_timeout and refusal_status in {None, 400})
+                       or (not stream and refusal_status == 400 and http_response_on_chain(exc))):
+        # A typed access refusal controls routing even when prior work disqualifies it from key recovery.
+        answer = provider_answer(refusal_failure_payload(exc))
+        if answer.walk_complete:
+            reason = api_key_refusal_reason(refusal_status, answer.own_codes(), answer=answer,
+                provider=getattr(_capture_on_chain(exc), "provider", ""), qwencloud=getattr(exc, "qwencloud_attempt", False))
+    if reason in API_KEY_WAIT_REASONS:
+        auth = reason == API_KEY_AUTH
+        vendor, code = exc.profile_refusal if isinstance(exc, ApiKeyBodyRefusal) else ("", "")
+        if not auth and getattr(exc, "qwencloud_attempt", False):
+            vendor, code = qwencloud_refusal(refusal_status, typed_values(exc, provider_answer(exc)))
+        return LlmErrorClassification("auth_error" if auth else "quota_exhausted", False, refusal_status, code if vendor == "billing" else "")
     if getattr(exc, "stream_rejected", False): return LlmErrorClassification("provider_error", False)  # complete wire judged unusable: a local verdict, never a same-model repeat
-    if str(getattr(exc, "code", "")).startswith("ollama_") and hasattr(exc, "retryable"): return LlmErrorClassification(exc.kind, exc.retryable, _exception_status_code(exc), exc.code)  # native Ollama verdicts (llm_ollama_wire) type their own repeat
+    if isinstance(exc, LinkedRowsWithheld):  # the host's own refusal after a queue wait: a next attempt, if any, prepares anew
+        return LlmErrorClassification("provider_error", getattr(exc, "retryable", True), None, exc.code)
+    if str(getattr(exc, "code", "")).startswith("ollama_") and hasattr(exc, "retryable"):
+        return LlmErrorClassification(exc.kind, exc.retryable, _exception_status_code(exc), exc.code,
+                                      retry_after_sec=extract_retry_after_sec(exc) if exc.retryable else None)
     if getattr(exc, "code", "") == "model_outcome_unknown":
         return LlmErrorClassification("provider_outcome_unknown", False)
+    if getattr(exc, "code", "") == "credit_dispatch_not_admitted":
+        kind = HOST_DISPATCH_WITHHELD if getattr(exc, "credit_withheld_before_create", False) else "provider_error"
+        return LlmErrorClassification(kind, False, status_code, exc.code)
     if getattr(exc, "tool_exchange_refused", False):  # a local chat template refused the tool exchange (local_role_order)
         return LlmErrorClassification("bad_request", False, _exception_status_code(exc), "tool_exchange_refused")
     if codex_content_policy_denial(exc):
         return LlmErrorClassification(CODEX_CONTENT_POLICY_DENIED, False, _exception_status_code(exc), exc.code)
     if getattr(exc, "code", "") == "model_substituted": return LlmErrorClassification("model_substituted", False, 0, exc.code)  # a well-formed request the route answered with another model: chain-eligible, never cools the requested one
+    answer = provider_answer(exc)
+    if _is_provider_policy_refusal(exc):
+        pcode = _exception_provider_code(typed_values(exc, answer), answer.own_codes(), not status_code or status_code in SIZE_REFUSAL_STATUSES)
+        return LlmErrorClassification(PROVIDER_POLICY_REFUSAL, False, status_code, pcode or PROVIDER_POLICY_REFUSAL)
+    if (cx := classify_claudexor_failure_fact(exc, status_code)) is not None:
+        if cx[0] == "context_overflow":
+            said = (size_refusal(answer, status_code, [cx[3]]) or (*[""] * 2, *answer.innermost()))[2:]
+            return LlmErrorClassification("context_overflow", False, cx[2], cx[3], basis="typed", said=said)
+        return LlmErrorClassification(cx[0], cx[1], cx[2], cx[3], retry_after_sec=cx[4], reset_at=cx[5])
     if getattr(exc, "code", "") in {"unsupported_parameter", "invalid_continuation", "auth_changed", "model_unavailable", "model_source_unavailable", "model_catalog_identity_mismatch", "model_capability_refused", "model_retry_invalid"}:
-        return LlmErrorClassification("bad_request", False, _exception_status_code(exc), exc.code)
+        return LlmErrorClassification("bad_request", False, status_code, exc.code)
     if getattr(exc, "code", "") in {"auth_required", "auth_unavailable", "auth_refresh_failed"}:
-        return LlmErrorClassification("auth_error", False, _exception_status_code(exc), exc.code)
+        return LlmErrorClassification("auth_error", False, status_code, exc.code, retry_after_sec=extract_retry_after_sec(exc))
     if isinstance(exc, LocalContextTooLargeError):
         return LlmErrorClassification("context_overflow", False)
     # A reset forecast is evidence, not proof that an unavailable pool exhausted quota.
     wcode, reset_at = str(getattr(exc, "code", "") or ""), str(getattr(exc, "reset_at", "") or "")
+    retry_after = extract_retry_after_sec(exc)
     if wcode == SUBSCRIPTION_WINDOW_EXHAUSTED:
-        return LlmErrorClassification(wcode, False, _exception_status_code(exc), reset_at=reset_at)
+        return LlmErrorClassification(wcode, False, status_code, retry_after_sec=retry_after, reset_at=reset_at)
     if wcode == "credential_pool_exhausted" and reset_at:
-        return LlmErrorClassification("provider_error", False, _exception_status_code(exc), wcode, reset_at=reset_at)
-    status_code = _exception_status_code(exc)
+        return LlmErrorClassification("provider_error", False, status_code, wcode, reset_at=reset_at)
     # The final status sets the family: only a client refusal, or an answer with no status, is read for size.
     size_family = not status_code or status_code in SIZE_REFUSAL_STATUSES
-    answer = provider_answer(exc)
     values = typed_values(exc, answer)
     provider_code = _exception_provider_code(values, answer.own_codes(), size_family)
-    # Typed refusal (llm_attempt.ProviderPolicyRefusal): nothing upstream answered,
-    # permanent by class — structural, and it outranks every prose heuristic below.
-    if _is_provider_policy_refusal(exc):
-        return LlmErrorClassification(PROVIDER_POLICY_REFUSAL, False, status_code, provider_code or PROVIDER_POLICY_REFUSAL)
-    # Claudexor's retained terminal, not its create/lookup error or a vendor word in prose.
+    # Legacy Claudexor fallback (engines predating problem.context.failure).
     vendor_code = str(getattr(exc, "type", None) or "").lower()
     if (wcode == "provider_failed" and getattr(exc, "provider_response_received", False) is True
             and vendor_code in RECEIVED_SERVER_CODES and (not status_code or 500 <= status_code <= 599)
-            and (getattr(exc, "retryable", False) is True or (not status_code  # SSE's engine flag depends on HTTP status
-                and isinstance(exc, ClaudexorModelError) and (exc.problem.get("context") or {}).get("stage") == "event"
+            and (getattr(exc, "retryable", False) is True or (not status_code
+                and isinstance(exc, ClaudexorModelError) and (exc.problem.get("context") or {}).get("stage") in {"event", "terminal"}
                 and getattr(physical_attempt_capture_from_exception(exc), "state", None) == "settled"))):
-        return LlmErrorClassification("provider_transient", True, status_code, vendor_code)
+        return LlmErrorClassification("provider_transient", True, status_code, vendor_code, retry_after_sec=retry_after)
     # Its current path's own words, else its printed form: an earlier upstream attempt never re-types the final answer.
     low = "\n".join([text for _speaker, text, history in answer.said if not history] or [safe]).lower()
     if size_family and provider_code.lower() in _STRUCTURED_CONTEXT_OVERFLOW_CODES:
         return LlmErrorClassification("context_overflow", False, status_code, provider_code, basis="typed",
                                       said=(size_refusal(answer, status_code, [provider_code]) or (*[""] * 2, *answer.innermost()))[2:])
+    if getattr(exc, "qwencloud_attempt", False):  # this send's own target was QwenCloud's (ouroboros.qwencloud)
+        vendor, vendor_code = qwencloud_refusal(status_code, values)
+        if vendor:  # its token-rate quota waits like any rate limit; its billing refusals are final
+            return LlmErrorClassification("provider_transient" if vendor == "rate" else "quota_exhausted", vendor == "rate", status_code, vendor_code, retry_after_sec=retry_after if vendor == "rate" else None)
+    if kimi := getattr(exc, "kimi_code_refusal", None):  # only its transient membership check keeps a Retry-After
+        transient = kimi[0] == "provider_transient"
+        return LlmErrorClassification(kimi[0], transient, status_code, provider_code, reset_at=reset_at, said=kimi[1:],
+                                      retry_after_sec=retry_after if transient else None)
     provider_kind = _provider_code_kind(provider_code)
     # Named codes and numeric auth/quota codes are typed authority. Only a
     # numeric code that maps to generic bad_request defers to the semantic body
     # classifiers below, which can distinguish output/context failures.
-    generic_numeric_bad_request = (
-        provider_kind == "bad_request" and provider_code == "400"
-    )
-    if provider_kind and not generic_numeric_bad_request:
+    if provider_kind and (provider_code, provider_kind) != ("400", "bad_request"):
         return LlmErrorClassification(provider_kind, False, status_code, provider_code)
-    if provider_code.lower() in _RETRYABLE_PROVIDER_CODES:
-        return LlmErrorClassification("provider_transient", True, status_code, provider_code)
-    if status_code == 429 or (not status_code and _is_rate_limit_text(low)):
-        return LlmErrorClassification("provider_transient", True, status_code, provider_code)
+    if (provider_code.lower() in _RETRYABLE_PROVIDER_CODES or status_code == 429
+            or (not status_code and _is_rate_limit_text(low))):
+        return LlmErrorClassification("provider_transient", True, status_code, provider_code, retry_after_sec=retry_after)
     if size := size_refusal(answer, status_code, printed=safe):  # size evidence outranks output words on the same answer
         return LlmErrorClassification("context_overflow", False, status_code, size[1] or provider_code, basis=size[0], said=size[2:])
     # A refusal the provider's own code and wording explain is no untyped client refusal, so the secondary
@@ -807,7 +666,7 @@ def classify_llm_exception(exc: Exception, safe_error: str = "") -> LlmErrorClas
         }[status_code]
         return LlmErrorClassification(kind, False, status_code, provider_code, untyped=untyped)
     if status_code == 408 or (status_code is not None and 500 <= status_code <= 599):
-        return LlmErrorClassification("provider_transient", True, status_code, provider_code)
+        return LlmErrorClassification("provider_transient", True, status_code, provider_code, retry_after_sec=retry_after)
     if status_code is not None and 400 <= status_code <= 499:
         return LlmErrorClassification("provider_error", False, status_code, provider_code)
     capture = getattr(exc, "physical_attempt_capture", None)
@@ -835,8 +694,8 @@ def classify_llm_exception(exc: Exception, safe_error: str = "") -> LlmErrorClas
             "transport_unavailable", True, status_code, provider_code,
         )
     if any(marker in low for marker in _RETRYABLE_PROVIDER_MARKERS):
-        return LlmErrorClassification("provider_transient", True, status_code, provider_code)
-    return LlmErrorClassification("provider_error", True, status_code, provider_code)
+        return LlmErrorClassification("provider_transient", True, status_code, provider_code, retry_after_sec=retry_after)
+    return LlmErrorClassification("provider_error", True, status_code, provider_code, retry_after_sec=retry_after)
 
 
 def _scope_lineage() -> Dict[str, str]:
@@ -852,9 +711,10 @@ def _record_llm_call_error(
     Return whether the caller must stop retrying the unchanged request."""
     safe_error = sanitize_tool_result_for_log(repr(error))
     classification = classify_llm_exception(error, safe_error)
-    if ctx.task_type == "presence":  # stays True only while every attempt so far provably never started
-        ctx.accumulated_usage["_presence_pre_dispatch_only"] = bool(ctx.accumulated_usage.get("_presence_pre_dispatch_only", True) and presence_refusal_unstarted(error, ctx.round_idx))
-    provider_message = _exception_provider_message(error, safe_error)
+    policy_words = STREAM_403_WORDS.get(classification.kind)  # a policy refusal's diagnostic may quote the input
+    # Shared first-round no-send observation; inline Presence consumes it under its own separate retry policy.
+    ctx.accumulated_usage["_presence_pre_dispatch_only"] = bool(ctx.accumulated_usage.get("_presence_pre_dispatch_only", True) and presence_refusal_unstarted(error, ctx.round_idx))
+    provider_message = policy_words or _exception_provider_message(error, safe_error)
     # Display metadata must not enter the classifier's text heuristics.
     private_frame = isinstance(error, ProviderStreamError) and error.numeric_stream_403
     display_fields = {}
@@ -862,22 +722,22 @@ def _record_llm_call_error(
         display_fields["diagnostic_vendor_type"] = vendor_type
     if isinstance(error, ProviderStreamError) and error.stream_403_display_kind:
         display_fields["stream_403_display_kind"] = error.stream_403_display_kind
-    display_message = getattr(error, "display_message", None)
+    display_message = policy_words or getattr(error, "display_message", None)
     display_error = sanitize_tool_result_for_log(display_message) if isinstance(display_message, str) and display_message else safe_error
     custody_fields = attempt_custody_event_fields(error)
     public_custody = {key: value for key, value in custody_fields.items() if key != "provider_error_type"} if private_frame else custody_fields
     tier_conflict = getattr(error, "processing_refusal_conflict", False)
     timed_out = bool(not tier_conflict and ctx.configured_api_child and custody_fields.get("explicit_timeout") and custody_fields.get("model_output_received"))
-    will_retry = classification.retry_same_request or timed_out or ctx.plain_request_follows  # a typed timeout after output, HTTP-shaped or not (#1886)
+    will_retry = classification.kind != HOST_DISPATCH_WITHHELD and (
+        classification.retry_same_request or timed_out or ctx.plain_request_follows)
     if classification.kind == "provider_outcome_unknown":
         ctx.accumulated_usage["_pending_transport_outcome"] = {
             **public_custody, "model": ctx.model, "operation_id": str(getattr(error, "operation_id", "") or ""),
             "model_role": str(getattr(error, "model_role", "") or ""),
             "route": dict(getattr(error, "route", {}) or {}), "outcome": "unknown",
             "request_ref": ctx.request_ref.get("manifest_ref") if ctx.request_ref else None,
-            **({"processing_refusal_conflict": True} if tier_conflict else {}),
-            **({"retain_partial_reply": True} if getattr(error, "retain_partial_reply", False) else {}),
-            **({"same_operation_recoverable": True} if getattr(error, "same_operation_recoverable", False) else {}),
+            **{flag: True for flag in ("processing_refusal_conflict", "retain_partial_reply", "same_operation_recoverable", "new_generation_forbidden")
+               if getattr(error, flag, False)},
         }
     elif (isinstance(ctx.accumulated_usage.get(RESTORED_UNKNOWN_ROUND_KEY), dict)
           and classification.kind != "transport_unavailable"):
@@ -888,11 +748,26 @@ def _record_llm_call_error(
         "model": ctx.model,
     }
     display_code = "403" if private_frame else classification.provider_code
+    err_resp_provider = str(
+        (getattr(error, "usage", None) or {}).get("response_provider")
+        or (getattr(error, "route", None) or {}).get("response_provider")
+        or getattr(error, "response_provider", "")
+        or ""
+    ).strip()
+    from ouroboros.provider_connections import PROVIDER_KINDS, refused_dispatch_account
+    from ouroboros.route_health import observe_connection_unavailable
+    parsed_route = None if ctx.use_local else _resolver_route(ctx.model)
+    err_provider = "local" if ctx.use_local else parsed_route.kind
+    err_connection = "" if ctx.use_local else (parsed_route.connection or ("default" if err_provider in PROVIDER_KINDS else ""))
+    if getattr(error, "code", "") == "connection_unavailable":
+        observe_connection_unavailable(ctx.drive_logs.parent, ctx.model, error, use_local=bool(ctx.use_local))
     error_event = {
         "ts": utc_now_iso(), "type": "llm_api_error", **identity, "error": display_error,
         "error_kind": classification.kind, "retry_same_request": will_retry,
         "status_code": classification.status_code, "provider_code": display_code,
-        "provider_message": provider_message, "use_local": ctx.use_local, "provider": "local" if ctx.use_local else _resolver_route(ctx.model).kind,  # where it went
+        "provider_message": provider_message, "use_local": ctx.use_local, "provider": err_provider,  # where it went
+        **({"connection": err_connection} if err_connection else {}),
+        **({"response_provider": err_resp_provider} if err_resp_provider else {}),
         "requested_profile": ((getattr(error, "usage", {}) or {}).get("claudexor") or {}).get("requested_profile", ctx.requested_profile),
         "observed_route": dict(getattr(error, "route", {}) or {}),
         **public_custody, **display_fields, **({"operation_id": str(error.operation_id)} if getattr(error, "operation_id", "") else {}),
@@ -910,9 +785,16 @@ def _record_llm_call_error(
         "operation_id": str(getattr(error, "operation_id", "") or ""),
         "not_dispatched_provider": (getattr(getattr(error, "physical_attempt_capture", None), "provider", "")
                                     if isinstance(error, ClaudexorModelNotDispatched) else ""),
-        **{key: error_event[key] for key in ("ts", "llm_call_id", "round", "round_id", "model", "requested_profile", "observed_route", "status_code")},
+        **{key: error_event[key] for key in ("ts", "llm_call_id", "round", "round_id", "model", "requested_profile", "observed_route", "status_code", "ledger_attempt_ids")},
         "provider_code": classification.provider_code, "use_local": ctx.use_local, "failure_code": classification.kind, "reset_at": classification.reset_at, **display_fields, **{key: value for key, value in custody_fields.items()
             if key in ("physical_attempt_id", "attempt_custody_state", "attempt_end_known", "generation_id", "explicit_timeout", "model_output_received")}}
+    if err_provider in PROVIDER_KINDS and custody_fields.get("physical_attempt_id"):
+        failure["connection_revision"] = refused_dispatch_account(error, ctx.model, ctx.use_local)
+        if isinstance(error, ProviderStreamError) or http_response_on_chain(error):
+            failure["connection_refusal_unproven"] = raised_refusal_conflicts(error, classification.status_code)
+    capture = _own_capture(_capture_on_chain(error), ctx.prior_attempt_id)
+    if getattr(capture, "state", None) in OBSERVED and (reply := sent_reply_tokens(capture)) > 0:
+        failure["physical_reply_allowance"] = reply
     if isinstance(error, LocalContextTooLargeError) and getattr(error, "refused_candidate", None) and not custody_fields:
         failure["size_refused_before_dispatch"] = True  # exact sizing before a reservation, not released custody
     if isinstance(error, ProviderNotDispatched):
@@ -934,12 +816,14 @@ def _record_llm_call_error(
     ctx.accumulated_usage["_last_llm_failure"] = failure  # reuse this attempt's row, not the wait's kind
     ctx.accumulated_usage.update(_last_llm_error=failure["error"], _last_llm_resource_refusal=failure["resource_refusal"],
                                  _last_llm_error_kind=classification.kind, _last_llm_retry_same_request=will_retry, _last_llm_attempt_custody=custody_fields.get("attempt_custody_state", ""))
+    from ouroboros.failure_classification import stamp_failure_classification_fields
+    stamp_failure_classification_fields(error, classification, failure, ctx.accumulated_usage)
     if classification.reset_at:  # a disclosed fact for the terminal hint, never a retry schedule
         ctx.accumulated_usage["_last_llm_reset_at"] = classification.reset_at
     else:
         ctx.accumulated_usage.pop("_last_llm_reset_at", None)
     from ouroboros.size_refusal import stamp_failure
-    stamp_failure(ctx.accumulated_usage, error, classification)  # the event above keeps the diagnostic provider_message
+    stamp_failure(ctx.accumulated_usage, {} if policy_words else error, classification)
     for key, value in (("_last_llm_status_code", classification.status_code),
                        ("_last_llm_provider_code", classification.provider_code)):
         if value:
@@ -967,38 +851,37 @@ def _record_llm_call_error(
     return False
 
 
-def _stop_after_llm_error(ctx: _LlmErrorContext) -> bool:
-    """Retry decision for the exception path: ``True`` stops the attempt loop. Every stop except a one-attempt
-    transport stop, an unknown outcome and a granted timeout repeat's own failure stamps the OB-01 marker (a spent
-    not-delivered burst does): permanent classes stopped earlier, so a stop here means "the same-model wall is spent"."""
+def _stop_after_llm_error(ctx: _LlmErrorContext, sent: Any = None, *, continuation=None, not_delivered=False) -> bool:
+    """Stop at custody fences or the ordinary retry wall. An open wait paces its own redials, except this fresh grant."""
     accumulated_usage = ctx.accumulated_usage
     error_kind = str(accumulated_usage.get("_last_llm_error_kind") or "")
     failure = accumulated_usage.get("_last_llm_failure") or {}
-    if TIMEOUT_REPEAT_KEY in accumulated_usage:
-        return True  # its repeat failed, whatever the class: the no-call terminal reads the record and this row
-    if error_kind == "transport_unavailable" and (
-            (failure.get("provider_code") != "transport_not_delivered" and not daemon_not_delivered(failure))
-            or accumulated_usage.get(TRANSPORT_WAIT_REDIAL_KEY) or isinstance(accumulated_usage.get(RESTORED_UNKNOWN_ROUND_KEY), dict)):
-        # One free attempt: configured routes and the round's episode own an unreachable route's recovery, an open episode
-        # paces its own redials and a restored unresolved round sends nothing more. The engine's not-delivered receipt and a typed
-        # Claudexor prepare failure before create first repeat within the ordinary bound, as an overloaded route does.
+    if TIMEOUT_REPEAT_KEY in accumulated_usage or error_kind == "provider_outcome_unknown":
+        return True  # the spent repeat or current unknown belongs to its no-resend rail
+    if continuation is not None and not (error_kind == "transport_unavailable" and not_delivered):
+        return True  # a fresh continuation adds no repeat over a dispatched, missing or mixed receipt
+    if error_kind == "transport_unavailable" and (isinstance(accumulated_usage.get(RESTORED_UNKNOWN_ROUND_KEY), dict)
+            or (continuation is None and (accumulated_usage.get(TRANSPORT_WAIT_REDIAL_KEY)
+                or (failure.get("provider_code") != "transport_not_delivered" and not daemon_not_delivered(failure))))):
         return True
-    if error_kind == "provider_outcome_unknown":
-        return True
-    is_transient = error_kind in _TRANSIENT_RETRY_KINDS
-    timed_out = ctx.configured_api_child and failure.get("explicit_timeout") and failure.get("model_output_received")
-    # Non-transient retryables: max_retries capped by the loop ceiling (primary: no-op); a timeout after output: one.
-    attempt_budget = (min(ctx.transient_budget, ctx.attempt + 2) if timed_out else ctx.transient_budget if is_transient
-                      else min(ctx.max_retries, ctx.transient_budget))
-    backoff = (  # a resource refusal or spent window never resends nor sleeps to a reset
-        _retry_backoff_sec(ctx.attempt, is_transient)
-        if ctx.attempt < attempt_budget - 1 and not accumulated_usage.get("_last_llm_resource_refusal")
-        and error_kind != SUBSCRIPTION_WINDOW_EXHAUSTED else None
+    from ouroboros.failure_classification import decide_inline_retry_backoff
+    from ouroboros.loop_transport import inline_presence
+    tool_ctx = getattr(current_model_wait(), "tool_context", None)
+    can_wait = not bool(getattr(tool_ctx, "exact_model_route", False) or inline_presence(tool_ctx))
+    timed_out = bool(ctx.configured_api_child and failure.get("explicit_timeout") and failure.get("model_output_received"))
+    backoff, attempt_budget = decide_inline_retry_backoff(
+        attempt=ctx.attempt, round_id=ctx.round_id, max_retries=ctx.max_retries,
+        transient_budget=ctx.transient_budget, is_transient=(error_kind in _TRANSIENT_RETRY_KINDS),
+        timed_out=timed_out, error_kind=error_kind, accumulated_usage=accumulated_usage,
+        transient_cap_sec=_TRANSIENT_BACKOFF_CAP_SEC, subscription_window_kind=SUBSCRIPTION_WINDOW_EXHAUSTED,
+        can_episode_wait=can_wait, is_pinned=bool(ctx.requested_profile), floor_backoff_fn=_retry_backoff_sec,
     )
     if timed_out:  # recorded before any sleep: a repeat the loop ceiling or the deadline refuses still hands over
         first = dict(failure, provider_code="403") if recorded_stream_403(failure) else dict(failure)
+        asked = (accumulated_usage.get(MAX_ASK_ATTEMPTS_KEY) or {}).get(first.get("physical_attempt_id"))
         accumulated_usage[TIMEOUT_REPEAT_KEY] = {"round_id": ctx.round_id, "first": first,
-            "state": "granted" if backoff is not None else "spent", "budget_spent": backoff is None}
+            "state": "granted" if backoff is not None else "spent", "budget_spent": backoff is None,
+            **exact_repeat_grant(asked, sent, first.get("physical_attempt_id"))}
         _save_timeout_repeat(accumulated_usage)
     if backoff is not None:
         # A granted repeat re-sends the request as built. Owner words that arrived meanwhile end its wait: the round start
@@ -1006,7 +889,8 @@ def _stop_after_llm_error(ctx: _LlmErrorContext) -> bool:
         # met cannot wake again (a row that drain leaves unread); a timeout repeat resends its own bytes.
         unread = None if timed_out else ctx.owner_input_check
         fresh = (lambda: not set(unread()) <= set(accumulated_usage.get("_owner_words_met") or ())) if unread else None
-        if _sleep_within_deadline(backoff, ctx.deadline_ts, **({"wake_check": fresh} if fresh else {})):
+        if (continuation.sleep(backoff, ctx.deadline_ts, fresh, _sleep_within_deadline) if continuation is not None
+                else _sleep_within_deadline(backoff, ctx.deadline_ts, **({"wake_check": fresh} if fresh else {}))):
             return False
         if fresh is not None and fresh():  # woken for them, or out of time: the round start reads them first
             accumulated_usage["_owner_words_met"] = [mark for mark in unread() if mark != "direct_incoming"]  # drained
@@ -1030,7 +914,7 @@ def _empty_response_wall_spent(is_provider_glitch: bool, permanent_body_error: b
 
 
 def provider_no_call_source(accumulated_usage: Dict[str, Any], deadline_exhausted: bool, *,
-                            compare_output_limit: bool = False) -> Tuple[str, bool]:
+                            compare_output_limit: bool = False, recap_round: Any = None) -> Tuple[str, bool]:
     """The provider-unavailable rail's no-call decision → (typed source, wall_spent).
     Unknown in-flight outcome forbids a RESEND (outranks the wall); a SPENT same-model wall makes one more forced
     call a second full retry window; the deadline_local rail keeps its grace call, so ``deadline_exhausted``
@@ -1043,8 +927,13 @@ def provider_no_call_source(accumulated_usage: Dict[str, Any], deadline_exhauste
     if round_provider_outcome_unknown(accumulated_usage):
         return "provider_outcome_unknown_no_resend", False
     if accumulated_usage.get("resource_refusal"): return "resource_refusal_no_resend", True  # typed temporary refusal: no route or owner wait recovered it
+    # A failed walk leaves the still-acting route's own refusal beside the last trial's result.
+    acting = accumulated_usage.get("_acting_route_failure") or accumulated_usage.get("_last_llm_failure") or {}
     if (same_route_refusal(accumulated_usage, compare_output_limit=compare_output_limit)
-            or str(accumulated_usage.get("_last_llm_error_kind") or "") == CODEX_CONTENT_POLICY_DENIED):
+            or acting.get("stream_403_display_kind") == "content_filter"
+            or (acting.get("failure_code") == "content_filter" and 403 in (acting.get("status_code"), acting.get("provider_body_status_code")))
+            or accumulated_usage.get("_last_llm_error_kind") == HOST_DISPATCH_WITHHELD
+            or declined_in_round(accumulated_usage, recap_round)):
         return "same_route_refusal_no_resend", False  # a salvage call is another send of the refused request
     if TIMEOUT_REPEAT_KEY in accumulated_usage: return "timeout_repeat_spent_no_resend", True  # its repeat answered nothing
     if not deadline_exhausted and bool(accumulated_usage.get(RETRY_WALL_EXHAUSTED_KEY)):
@@ -1063,7 +952,7 @@ def _emit_empty_response_events(
     """
     content = details.get("content")
     tool_calls = details.get("tool_calls")
-    _emit_live_log(event_queue, {"type": event_type, "task_type": task_type, **base})
+    emit_main_live_log(event_queue, {"type": event_type, "task_type": task_type, **base}, now=utc_now_iso)
     append_jsonl(drive_logs / "events.jsonl", {
         "ts": utc_now_iso(), "type": event_type,
         **base,
@@ -1099,8 +988,7 @@ def _record_round_cache_facts(
     reported = event_token_counts(usage)  # #1578: REPORTED counters; an unreported one makes these null
     prompt_tokens, cached_tokens = reported["prompt_tokens"], reported["cached_tokens"]
     prompt_cache_ttl = str(usage.get("prompt_cache_ttl") or "")
-    known = None not in (prompt_tokens, cached_tokens)
-    cache_hit_rate = (cached_tokens / prompt_tokens if prompt_tokens else 0.0) if known else None
+    cache_hit_rate = None if None in (prompt_tokens, cached_tokens) else (cached_tokens / prompt_tokens if prompt_tokens else 0.0)
     now, prev_finished = time.monotonic(), accumulated_usage.get("_last_llm_round_finished_monotonic")
     gap_since_prev_round_sec = round(max(0.0, now - float(prev_finished)), 1) if isinstance(prev_finished, (int, float)) else None
     started = accumulated_usage.pop(ROUND_STARTED_KEY, None)
@@ -1115,6 +1003,7 @@ def _record_round_cache_facts(
         # The native load statement it was dispatched under, a pair (what it binds: context_anchor.record_input_anchor).
         **({"ollama_load_statement": list(pair)} if isinstance(pair := usage.get("ollama_load_statement"), (list, tuple)) and len(pair) == 2 else {}),
         "finished_at": time.time(), **served_account_fields(usage, earlier, provider, model),  # wall clock: survives a restart
+        **asked_and_sent_effort(usage),  # this call's own wire record: the aggregate may still hold an earlier call's
         REPORTED_TOKENS_KEY: reported}  # cache routing reads the billing-shaped counters above; route facts these
     settle_rewrite_reread(accumulated_usage)  # this answer measures the history change it carried
     return prompt_cache_ttl, cache_hit_rate, gap_since_prev_round_sec, duration_ms
@@ -1136,15 +1025,22 @@ def _prepare_main_messages(
     model_account_override: Optional[str] = None,
     local_consideration: bool = False,
     round_idx: int | None = None,
+    fresh_attempt: bool = False,
 ) -> List[Dict[str, Any]]:
     from ouroboros import vision_routing
 
     if local_consideration:
         return vision_routing._rewrite(messages, lambda _: "[Image omitted from local letter consideration.]")
+    # Caption leases use the running ordinal, even on a first turn with no _attempt on its input.
+    if task_attempt is None and task_id and (owner := current_model_wait()) is not None:
+        if getattr(owner, "task_id", None) == task_id and not getattr(owner, "closed", False):
+            task_attempt = owner.attempt
+    if fresh_attempt:
+        vision_routing.clear_start_captions()
     old = legacy_transport_round(accumulated_usage)
     cached_only = old is not None and round_idx is not None and old.get("round_id") == f"{accumulated_usage.get('execution_id')}:round:{round_idx}"
     try:
-        return vision_routing.prepare_messages_for_send(
+        prepared = vision_routing.prepare_messages_for_send(
             messages,
             routing=vision_routing.VisionRoutingContext(
                 model=model, llm=llm, accumulated_usage=accumulated_usage,
@@ -1156,7 +1052,12 @@ def _prepare_main_messages(
     except Exception as error:  # a failed projection never falls back to the canonical pixels
         propagate_model_error(error)
         log.warning("image preparation failed; images withheld per the image-input mode", exc_info=True)
-        return vision_routing.withhold_images(messages, error)
+        prepared = vision_routing.withhold_images(messages, error)
+    if use_local:
+        from ouroboros.local_index_form import note_attachment_projection
+
+        note_attachment_projection(messages, prepared)
+    return prepared
 
 
 def _main_schema_reader(schemas, *, use_local):
@@ -1167,27 +1068,46 @@ def _main_schema_reader(schemas, *, use_local):
         return schema_reader_for(schemas)
     return None
 
+
+def _main_work_route_scope(tool_ctx, model, use_local):
+    """Bind the work layer to this prepared send, including a replacement inside a waitable call."""
+    if tool_ctx is None:
+        return contextlib.nullcontext()
+    from ouroboros.config import get_runtime_mode
+    from ouroboros.consciousness_authority import effective_runtime_mode
+    from ouroboros.llm_routing import with_work_route_options
+    from ouroboros.serving_preferences import work_route_state
+
+    work = None if use_local else work_route_state(tool_ctx).choice(model)
+    mode = effective_runtime_mode(get_runtime_mode(), getattr(tool_ctx, "task_metadata", None) or {})
+    return with_work_route_options(work.options if work else None, route=model, by=work.by if work else "mind", runtime_mode=mode)
+
+
 def _send_main_candidate(
     llm: LLMClient, kwargs: Dict[str, Any], *, model: str, use_local: bool, deadline_ts: Optional[float],
     physical_context: Optional[PhysicalAttemptContext],
     candidate_predicate: Optional[Callable[[Any], Any]],
     physical_fit_predicate: Optional[Callable[[Any], Any]] = None,
     send_clock_policy: Any = None, canonical_messages: Optional[List[Dict[str, Any]]] = None,
+    native_source_target: tuple | None = None,
 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     predicate = candidate_predicate if candidate_predicate is not None else physical_fit_predicate
     if candidate_predicate is not None and physical_fit_predicate is not None:
         predicate = lambda request: candidate_predicate(request) is not False and physical_fit_predicate(request) is not False
+        predicate.start_room = getattr(physical_fit_predicate, "start_room", None)  # a Max asked back takes no pages
+    tool_ctx = getattr(current_model_wait(), "tool_context", None)
     if physical_context is not None:
         from ouroboros.context_assembly_trace import bind_contribution_input
 
-        physical_context = bind_contribution_input(physical_context, kwargs, canonical_messages,
-                                                  getattr(current_model_wait(), 'tool_context', None))
+        physical_context = bind_contribution_input(physical_context, kwargs, canonical_messages, tool_ctx)
     binding = (contextlib.nullcontext() if physical_context is None and predicate is None else
                bind_physical_attempt_context(physical_context, candidate_predicate=predicate))
     if (reader := _main_schema_reader(kwargs.get("tools"), use_local=use_local)) is not None:
         kwargs = {**kwargs, "schema_reader": reader}
     # Main's clock line per physical send; the consumed one joins ``canonical_messages``.
-    with model_concurrency.model_call_scope(model, use_local, deadline_ts), binding, main_send_scope(send_clock_policy, canonical_messages):
+    with (model_concurrency.model_call_scope(model, use_local, deadline_ts), binding,
+          _main_work_route_scope(tool_ctx, model, use_local),
+          main_send_scope(send_clock_policy, canonical_messages, source_target=native_source_target)):
         return llm.chat(**kwargs)
 
 
@@ -1198,6 +1118,7 @@ def _take_response_facts(usage: Dict[str, Any], msg: Dict[str, Any], accumulated
     accumulated_usage["_model_substitutions"] = model_facts.get("substituted") or []
     for stale in ("_last_llm_error", "_last_llm_error_kind", "_last_llm_failure", "_acting_route_failure", "_last_llm_retry_same_request",
                   "_last_llm_status_code", "_last_llm_provider_code", "_last_llm_provider_message",
+                  "_last_llm_retry_after_sec", "_last_llm_other_clean_accounts", "_round_retry_budget",
                   "_last_llm_provider_fields", "_last_llm_provider_answer", "_last_llm_provider_message_cut", "_last_llm_provider_call_id", "_last_llm_resource_refusal",
                   "_last_llm_output_exhausted", "_last_llm_attempt_custody", "_last_llm_size_refusal"):
         accumulated_usage.pop(stale, None)
@@ -1211,22 +1132,34 @@ def _take_response_facts(usage: Dict[str, Any], msg: Dict[str, Any], accumulated
 
 
 def _own_capture(capture: Any, prior_attempt_id: Optional[str]) -> Any:
-    """``capture`` when it is the current logical call's own physical attempt, else None: the attempt captured last
-    before the call began (``prior_attempt_id``) stays its own call's fact, so a call that dispatched nothing (a
-    fallback refused before its send) carries none rather than borrowing the preceding attempt's."""
+    """A pre-send refusal cannot borrow the capture left by the preceding call."""
     return capture if capture is not None and getattr(capture, "attempt_id", None) != prior_attempt_id else None
 
 
+def _refuse_attempt(e: BaseException, attempt: int, quota: Any, prior: Any) -> None:
+    """The attempt loop's refused-attempt bookkeeping, both exception paths alike: stamp the attempt's own place in
+    its call — a resend, or a forced Low in its place (``final_send``), goes on from it — and account it on the
+    call's open quota row, when one is."""
+    e.attempt_position = attempt
+    if quota is not None:
+        quota.refused(e, prior)
+
+
 def _handle_main_llm_call_exception(
-    error: Exception, ctx: _LlmErrorContext, call_identity: Tuple[Any, ...],
+    error: Exception, ctx: _LlmErrorContext, call_identity: Tuple[Any, ...], *, continuation, attempts, quota,
+    response_received_at: str | None,
 ) -> bool:
-    """Close the exact call and decide whether the attempt loop must stop."""
+    """Close the exact call (its Last call too, once its provider provably answered); decide whether the loop stops."""
     _emit_main_llm_call_state(ctx.event_queue, call_identity, "failed",
-                              capture=_own_capture(physical_attempt_capture_from_exception(error), ctx.prior_attempt_id))
+                              capture=_own_capture(physical_attempt_capture_from_exception(error), ctx.prior_attempt_id),
+                              processing_last=failed_call_last(error, ctx.accumulated_usage),
+                              response_received_at=response_received_at)
     ctx.accumulated_usage.pop(CUSTOM_RECEIPTS_USAGE_KEY, None)
     propagate_model_control(error)  # Task control never enters provider fallback/retry.
     repeat = TIMEOUT_REPEAT_KEY in ctx.accumulated_usage
-    stopped = _record_llm_call_error(error, ctx) or _stop_after_llm_error(ctx)
+    stopped = _record_llm_call_error(error, ctx) or _stop_after_llm_error(ctx, _capture_on_chain(error), continuation=continuation,
+        not_delivered=bool(continuation and quota is not None and continuation.matches(error)
+                           and attempts.all_not_delivered(error, quota.seen, ctx.prior_attempt_id)))
     if repeat:
         _save_timeout_repeat(ctx.accumulated_usage, failed=True)
     return stopped
@@ -1272,6 +1205,43 @@ def _admit_letter(letter, request, candidate, reservation) -> None:
         raise PhysicalAttemptPreconditionFailed("letter input was not admitted", attempt_id=reservation.attempt_id)
 
 
+def _end_unanswered(accumulated_usage: Dict[str, Any], route_caution: tuple,
+                    exchange: Optional[Callable[[], Any]]) -> Tuple[None, float]:
+    """How a call that ends with no answer closes: its last send's caution is noted, and a refused tool exchange
+    still standing at the end is settled and typed only now (``local_role_order``)."""
+    from ouroboros.loop_transport import note_route_caution
+    note_route_caution(accumulated_usage, route_caution[0], withheld=route_caution[1], route=route_caution[2])
+    if exchange is not None:
+        exchange()
+        accumulated_usage["_last_llm_provider_code"] = "tool_exchange_refused"  # its words (``loop_transport``)
+        (accumulated_usage.get("_last_llm_failure") or {})["tool_exchange_refused"] = True  # the ended call's own record
+    return None, 0.0
+
+
+def note_main_reprepare(usage, physical, kwargs):
+    """Hand back fit, binding and the logical reply ask, never the inner adapter's repair options."""
+    prior_fit, prior_options, _ = usage.get(REBOUND_SEND_KEY, (None, None, None))
+    options = (send_binding_options(kwargs.get("model_account_override"), kwargs["processing_preference"],
+                                    kwargs.get("processing_connection")) if "processing_preference" in kwargs else prior_options)
+    usage[REBOUND_SEND_KEY] = (physical if physical is not None else prior_fit, options, kwargs["max_tokens"])
+
+
+def _take_main_reprepare(usage, physical, options, max_tokens):
+    fit, rebound, reply_ask = usage.pop(REBOUND_SEND_KEY, (None, None, max_tokens))
+    return fit if fit is not None else physical, rebound if rebound is not None else options, reply_ask
+
+
+def _init_call_round_usage(accumulated_usage: Dict[str, Any], round_idx: int) -> Tuple[str, str]:
+    from ouroboros.failure_classification import sync_round_avoid_profiles
+    for key in (RETRY_WALL_EXHAUSTED_KEY, RETRY_ATTEMPTS_SPENT_KEY, REFUSED_CANDIDATE_KEY, REBOUND_SEND_KEY,
+                MAX_ASK_ATTEMPTS_KEY, "_last_llm_retry_after_sec", "_last_llm_other_clean_accounts"):
+        accumulated_usage.pop(key, None)
+    execution_id = str(accumulated_usage.setdefault("execution_id", new_execution_id()))
+    round_id = f"{execution_id}:round:{round_idx}"
+    sync_round_avoid_profiles(round_id)
+    return execution_id, round_id
+
+
 def call_llm_with_retry(
     llm: LLMClient, messages: List[Dict[str, Any]], model: str,
     tools: Optional[List[Dict[str, Any]]], effort: str, max_retries: int,
@@ -1291,23 +1261,23 @@ def call_llm_with_retry(
     send_clock_policy: Any = None, max_tokens: int = MAIN_LOOP_MAX_TOKENS, configured_api_child: bool = False,
     physical_fit_predicate: Optional[Callable[[Any], Any]] = None,  # every send; candidate_predicate is first-attempt-only
     local_consideration: bool = False, letter_send: Any = None,
-    processing_connection: tuple[str, str] | None = None, work_role: str = "", tools_optional: Callable = bool,
+    processing_connection: tuple[str, str] | None = None, work_role: str = "", first_attempt: int = 0,
+    tools_optional: Callable = bool, continuation_retry=None,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[float]]:
     """Call one model with bounded retries and deadline-aware transport.
 
-    ``max_tokens`` is the LOGICAL caller ceiling (the strict-shrink retry passes the failed
-    attempt's sent allowance); the sent value lives on the physical candidate. ``tools_optional``: every
-    send asks it whether it may go without its catalogue (``loop_routes.catalogue_optional``; ``LLMClient.chat``)."""
+    ``max_tokens`` is the LOGICAL caller ceiling (the strict-shrink retry passes the failed attempt's sent allowance);
+    the sent value lives on the physical candidate. ``first_attempt``: the place in its call of an attempt this one
+    replaces (a refused candidate's ordinary resend), whose limits and pauses go on. ``tools_optional``: every send
+    asks it whether it may go without its catalogue (``loop_routes.catalogue_optional``; ``LLMClient.chat``)."""
     from ouroboros.model_slots import resolve_processing_preference
-    from ouroboros.physical_attempt_context import with_wire_admission
+    from ouroboros.physical_attempt_context import with_queue_wait_admission, with_wire_admission
     from ouroboros.transport_custody import LegacyResumeSend, legacy_resume_send, legacy_resume_send_available
-    processing_preference = resolve_processing_preference(model_role, override=processing_preference)
+    send_options = send_binding_options(model_account_override, resolve_processing_preference(model_role, override=processing_preference),
+                                        processing_connection)
     _replace_response_meta(response_meta_out)
     drive_root = pathlib.Path(drive_logs).parent
-    for key in (RETRY_WALL_EXHAUSTED_KEY, RETRY_ATTEMPTS_SPENT_KEY, REFUSED_CANDIDATE_KEY, REBOUND_PHYSICAL_CONTEXT_KEY):
-        accumulated_usage.pop(key, None)  # last-invocation markers (see the keys)
-    execution_id = str(accumulated_usage.setdefault("execution_id", new_execution_id()))
-    round_id = f"{execution_id}:round:{round_idx}"
+    execution_id, round_id = _init_call_round_usage(accumulated_usage, round_idx)
     resume_send = legacy_resume_send(accumulated_usage, round_idx)
     if resume_send is not None and not legacy_resume_send_available(resume_send, task_id, round_id):
         return None, None
@@ -1329,14 +1299,14 @@ def call_llm_with_retry(
     from ouroboros.loop_transport import note_route_caution, note_withheld_route
     route_caution = (None, False, "")  # a failed send's caution, whether it was withheld and its route; noted when no answer came
     exchange = None  # an ambiguous refusal of a tool exchange: typed only if the call ends with it (``local_role_order``)
-    for attempt in range(transient_budget):
+    for attempt in range(first_attempt, transient_budget):
+        quota, request_ref = None, {}
+        response_received_at = None
         letter = letter_send if attempt == 0 else None
-        account = (letter.route.get("credential_profile_id") or model_account_override) if letter else model_account_override
-        for stale in ("_last_llm_failure", "_acting_route_failure"): accumulated_usage.pop(stale, None)  # a pre-send refusal cannot borrow the previous attempt
-        if _deadline_not_dispatched(
-            deadline_ts, accumulated_usage, drive_logs,
-            task_id=task_id, model=model, round_idx=round_idx, round_id=round_id, reserve_sec=transport_reserve_sec,
-        ):
+        account = (letter.route.get("credential_profile_id") if letter else None) or send_options["model_account_override"]
+        if send_refused(accumulated_usage, model, use_local, model_role, owner, round_idx, lambda: _deadline_not_dispatched(
+                deadline_ts, accumulated_usage, drive_logs, task_id=task_id, model=model, round_idx=round_idx,
+                round_id=round_id, reserve_sec=transport_reserve_sec)):
             return None, None
         llm_call_id = new_call_id("llm")
         call_identity = (task_id, activity_attempt, llm_call_id, execution_id, round_id, attempt + 1)
@@ -1344,41 +1314,42 @@ def call_llm_with_retry(
         call_ids = {"llm_call_id": llm_call_id, "execution_id": execution_id, "round_id": round_id,
                     "round": round_idx, "attempt": attempt + 1}  # this physical call in every record of it below
         # This call's physical sends, its own retries included: each refused one's two counts, logged and told once.
-        attempts = SendRefusals(physical_send_claim, drive_logs, event_queue, {"task_id": task_id, **call_ids, **_scope_lineage(), "model": model}, usage=accumulated_usage)
+        attempts = SendRefusals(physical_send_claim, drive_logs, event_queue, {"task_id": task_id, **call_ids, **_scope_lineage(), "model": model},
+                                usage=accumulated_usage, continuation=continuation_retry)
 
-        def observed_dispatch(capture, tracker=attempts, identity=call_identity):
-            _emit_main_llm_call_state(event_queue, identity, "dispatched", capture=capture)
-            tracker.dispatched(capture)
-
-        request_ref: Dict[str, Any] = {}
         try:
             timed("event_put", emit_cognitive_operation_event, event_queue, task_id=task_id, operation_id=llm_call_id,
                   phase="started", kind="llm", task_attempt=task_attempt, execution_id=execution_id, round_id=round_id)
+            if continuation_retry is not None and attempt > first_attempt:
+                account = continuation_retry.repeat_account(model, use_local, model_role, account)
+            withheld = attempt > first_attempt and revalidate_acting(getattr(owner, "tool_context", None), messages, send_messages)
             if send_messages is None or TIMEOUT_REPEAT_KEY not in accumulated_usage or (letter_send and attempt == 1):
-                send_messages = initial_messages if attempt == 0 and initial_messages is not None else _prepare_main_messages(
+                withheld, send_messages = False, initial_messages if attempt == 0 and initial_messages is not None else _prepare_main_messages(
                     messages, model=model, model_role=model_role, model_account_override=account,
                     llm=llm, accumulated_usage=accumulated_usage, drive_root=drive_root, task_id=task_id,
-                    event_queue=event_queue, use_local=use_local, task_attempt=task_attempt, deadline_ts=deadline_ts, round_idx=round_idx,
+                    event_queue=event_queue, use_local=use_local, task_attempt=task_attempt, deadline_ts=deadline_ts,
+                    round_idx=round_idx, fresh_attempt=attempt > first_attempt,
                     **({"local_consideration": True} if local_consideration else {}),
                 )
             if letter and letter.frame:
                 send_messages = [*send_messages, {"role": "user", "content": letter.frame}]
             if (accumulated_usage.get(ROUND_STARTED_KEY) or {}).get("round_id") != round_id:
                 accumulated_usage[ROUND_STARTED_KEY] = {"round_id": round_id, "at": time.monotonic()}
-            _emit_live_log(event_queue, {
+            emit_main_live_log(event_queue, {
                 "type": "llm_round_started", "task_id": task_id, "task_type": task_type, **call_ids, "task_attempt": task_attempt,
                 "model": model, "reasoning_effort": effort, "use_local": bool(use_local),
-            })
+            }, now=utc_now_iso)
+            if ((grant := accumulated_usage.get(TIMEOUT_REPEAT_KEY) or {}).get("round_id") == round_id
+                    and physical_context is not None and max_tokens > MAIN_REPLY_CEILING_TOKENS):
+                physical_context = replace(physical_context, repeat_reply_cap=(grant.get("first") or {}).get("physical_reply_allowance", 0))
             kwargs = {
                 "messages": send_messages, "tools": tools, "model": model,
                 "chat_conversation_id": task_chat_conversation_id(task_id),
                 "model_role": model_role, "model_turn_state": model_turn_state,
                 "model_operation_observer": lambda fact, identity=call_identity, prior=prior: _emit_main_llm_call_state(
                     event_queue, identity, "observed", fact.get("model_activity"),
-                    _own_capture(last_physical_attempt_capture(), prior)),  # sent: its own attempt's fact
-                "model_account_override": account,
-                "processing_preference": processing_preference,
-                **({"processing_connection": processing_connection} if processing_connection else {}),
+                    _own_capture(last_physical_attempt_capture(), prior), dispatch_evidence=fact.get("dispatch_evidence")),
+                **send_options, "model_account_override": account,
                 **({"work_role": work_role} if work_role else {}),
                 "reasoning_effort": effort,
                 "max_tokens": max_tokens,
@@ -1410,27 +1381,39 @@ def call_llm_with_retry(
             _emit_main_llm_call_state(event_queue, call_identity, "started")
             repeat = TIMEOUT_REPEAT_KEY in accumulated_usage
             if repeat or letter or resume_send is not None: kwargs["wait_for_resources"] = False
-            strict = (single_physical_send(LegacyResumeSend(resume_send, task_id, round_id, auth_reissue=not (repeat or letter)))
-                      if resume_send is not None else single_physical_send(lambda r: _claim_timeout_repeat(accumulated_usage, call_ids, r)) if repeat
+            ordinary_resume = not (repeat or letter)
+            strict = (single_physical_send(LegacyResumeSend(resume_send, task_id, round_id, auth_reissue=ordinary_resume,
+                                                           prefer_alternating=ordinary_resume and not local_consideration))
+                      if resume_send is not None else single_physical_send(lambda r: claim_timeout_repeat(accumulated_usage, call_ids, r)) if repeat
                       else single_physical_send(lambda _reservation: None) if letter else contextlib.nullcontext())
             physical_context = refresh_attempt_prefix(physical_context, accumulated_usage, model, use_local)  # a retry after its own answer
             attempts.prepared_messages(send_messages)
             wire = (lambda request, candidate, reservation: _admit_letter(letter, request, candidate, reservation)) if letter else None
-            with strict, with_wire_admission(wire), track_physical_attempts(attempts), observe_dispatch(observed_dispatch):
+            quota = RoundQuotaAttempt(accumulated_usage, activity_attempt, round_idx)
+            wire = exact_repeat_admission(accumulated_usage.get(TIMEOUT_REPEAT_KEY), wire, call_ids, withheld=withheld)
+            queued = queue_wait_admission(getattr(owner, "tool_context", None), messages, send_messages, candidate_predicate is not None)
+            with (strict, with_wire_admission(wire), with_queue_wait_admission(queued), track_physical_attempts(attempts),
+                  observe_dispatch(attempts.dispatch_observer(call_identity, quota.seen)),
+                  solve_send_mark(accumulated_usage, event_queue, task_id, work_attempt(getattr(owner, "tool_context", None), task_id),
+                                  drive_root=canonical_owner_root(drive_root))):  # the work's own store, its task drive's too
                 msg, usage = _send_main_candidate(
                     llm, kwargs, model=model, use_local=use_local, deadline_ts=deadline_ts,
                     physical_context=physical_context, candidate_predicate=candidate_predicate if attempt == 0 else None,
-                    physical_fit_predicate=physical_fit_predicate, send_clock_policy=send_clock_policy, canonical_messages=messages)
+                    physical_fit_predicate=physical_fit_predicate, send_clock_policy=send_clock_policy,
+                    canonical_messages=messages, native_source_target=(drive_root, task_id))
+                response_received_at = utc_now_iso()
+            quota = None  # A returned response cannot attest a pre-dispatch refusal.
             physical = _own_capture(last_physical_attempt_capture(), prior)
             included = letter.observe(physical, usage) if letter else None
             mark_last_answer(accumulated_usage)
             host_route = usage.get("model_role_route") or {}
             model, use_local = host_route.get("model", model), host_route.get("use_local", use_local)
             note_prefix_answer(accumulated_usage, usage, model, use_local)  # a reply that read its input moves its route's base
-            physical_context = accumulated_usage.pop(REBOUND_PHYSICAL_CONTEXT_KEY, physical_context)
+            physical_context, send_options, max_tokens = _take_main_reprepare(accumulated_usage, physical_context, send_options, max_tokens)
             context_fit_event_fields = _context_fit_event_fields(accumulated_usage, usage) if physical_context is not None else {}
             later_output_limit = _take_response_facts(usage, msg, accumulated_usage)
-            cost, display_model, provider, cost_estimated = _normalize_usage_cost(usage, model=model, use_local=use_local)
+            cost, display_model, provider, cost_estimated = _normalize_usage_cost(
+                usage, model=model, use_local=use_local, provider=getattr(physical, "provider", "") or "unknown")
             accumulated_usage["_observed_route"] = observed_route_stamp(usage)
             add_usage(accumulated_usage, usage)
             fold_retrieval_usage(accumulated_usage, usage)
@@ -1439,7 +1422,7 @@ def call_llm_with_retry(
                 msg=msg, usage=usage, accumulated_usage=accumulated_usage, call_ids=call_ids,
                 model=model, display_model=display_model, provider=provider, use_local=use_local,
                 request_ref=request_ref, physical=physical, host_route=host_route,
-                model_account_override=model_account_override,
+                model_account_override=send_options["model_account_override"],
                 persist=persist_observed_call, writer=persist_call, now=utc_now_iso,
             )
             category = task_type if task_type in ("evolution", "consciousness", "review", "summarize") else "task"
@@ -1448,14 +1431,16 @@ def call_llm_with_retry(
                 {**usage, "llm_call_id": llm_call_id, "execution_id": execution_id,
                  "round_id": round_id, "round": round_idx},
                 cost, category, provider=provider, source="loop", cost_estimated=cost_estimated,
+                response_received_at=response_received_at,
             )
             tool_calls = msg.get("tool_calls") or []
             content = msg.get("content")
             if local_consideration and not included:
                 attempts.close(None, accumulated_usage)
-                _emit_main_llm_call_state(event_queue, call_identity, "failed", capture=physical)
+                _emit_main_llm_call_state(event_queue, call_identity, "failed", capture=physical,
+                                          processing_last=answered_receipt(usage), response_received_at=response_received_at)
                 return None, cost  # the reply is retained above, but cannot act for the original room
-            if task_type == "presence": accumulated_usage["_presence_pre_dispatch_only"] = False  # a response reached the model
+            accumulated_usage["_presence_pre_dispatch_only"] = False  # a response has been received
             _replace_response_meta(response_meta_out, usage, msg, later_output_limit=later_output_limit)
             # A provider-stated terminal that is no result reads as a reply without usable output (``reply_usability``).
             if usage_reply_usability(usage, msg) == "unusable" or (not tool_calls and (not content or not content.strip())):
@@ -1463,16 +1448,17 @@ def call_llm_with_retry(
                     usage=usage, msg=msg, accumulated_usage=accumulated_usage,
                     event_queue=event_queue, drive_logs=drive_logs, task_id=task_id,
                     execution_id=execution_id, round_id=round_id, llm_call_id=llm_call_id,
-                    round_idx=round_idx, attempt=attempt, model=model, task_type=task_type,
+                    round_idx=round_idx, attempt=attempt, model=model, role=host_route.get("role", model_role), task_type=task_type,
                     content=content, tool_calls=tool_calls, request_ref=request_ref,
                     response_ref=response_ref, transient_budget=transient_budget,
                     context_fit_event_fields=context_fit_event_fields, task_attempt=task_attempt, attempts=attempts)
-                _emit_main_llm_call_state(event_queue, call_identity, "failed")
-                if not permanent and attempt < transient_budget - 1 and accumulated_usage.keys().isdisjoint((RESTORED_UNKNOWN_ROUND_KEY, TIMEOUT_REPEAT_KEY)):
+                _emit_main_llm_call_state(event_queue, call_identity, "failed", processing_last=answered_receipt(usage),
+                                          response_received_at=response_received_at)
+                if (continuation_retry is None or attempt == first_attempt) and not permanent and attempt < transient_budget - 1 and accumulated_usage.keys().isdisjoint((RESTORED_UNKNOWN_ROUND_KEY, TIMEOUT_REPEAT_KEY)):
                     if _sleep_within_deadline(min(2.0 ** attempt, _TRANSIENT_BACKOFF_CAP_SEC), deadline_ts):
                         # Only a glitch that is actually retried asks the gateway for a fresh response.
-                        response_cache_bypass_requested |= (
-                            event_type == "provider_incomplete_response" and not usage.get("provider_error"))
+                        continuation_retry = None  # a received reply on entry used its existing recovery, not the upload retry
+                        response_cache_bypass_requested |= event_type == "provider_incomplete_response" and not usage.get("provider_error")
                         continue
                     _emit_retry_deadline_exhausted(
                         drive_logs, task_id=task_id, execution_id=execution_id,
@@ -1483,51 +1469,33 @@ def call_llm_with_retry(
                     accumulated_usage[RETRY_WALL_EXHAUSTED_KEY] = True
                 return None, cost
             attempts.close(None, accumulated_usage)  # a refusal outlived by its own retry still has one row and fact
-            for stale in ("execution_status", "result_status", "reason_code", RETRY_WALL_EXHAUSTED_KEY, RETRY_ATTEMPTS_SPENT_KEY,
+            for stale in ("_quota_round", "execution_status", "result_status", "reason_code", RETRY_WALL_EXHAUSTED_KEY, RETRY_ATTEMPTS_SPENT_KEY,
                           RESTORED_UNKNOWN_ROUND_KEY, LEGACY_RESUME_SEND_KEY, TIMEOUT_REPEAT_KEY, "_pending_transport_outcome"):
                 accumulated_usage.pop(stale, None)  # a USABLE response closes the round's repeat records and Resume claim
             accumulated_usage["rounds"] = accumulated_usage.get("rounds", 0) + 1
             prompt_cache_ttl, cache_hit_rate, gap_since_prev_round_sec, duration_ms = (
                 _record_round_cache_facts(accumulated_usage, usage, round_idx=round_idx, round_id=round_id,
                                           model=display_model, provider=provider))
-            ledger_ids = list(usage.get("ledger_attempt_ids") or [])  # the last one carried this response (#807)
-            _round_event = {
-                "ts": utc_now_iso(), "type": "llm_round", "record_contract_version": RECORD_CONTRACT_VERSION,
+            emit_main_round_finished(event_queue, drive_logs, {
                 **{key: accumulated_usage[key] for key in ("first_request_at", "first_answer_at")},
-                "task_id": task_id, "execution_id": execution_id, **_scope_lineage(),
-                "round_id": round_id, "llm_call_id": llm_call_id, "round": round_idx, "model": display_model,
-                "reasoning_effort": effort,
-                **{key: usage[key] for key in ("effort", "effort_resolution", "request_wire", "claudexor") if key in usage},
-                "provider": provider, "source": "loop", "model_category": infer_model_category(display_model),
-                **event_token_counts(usage),  # each counter reported, a reported 0, or null (#1578)
+                **_scope_lineage(), "reasoning_effort": effort, "provider": provider,
                 "prompt_cache_ttl": prompt_cache_ttl, "cache_hit_rate": cache_hit_rate,
-                "gap_since_prev_round_sec": gap_since_prev_round_sec,
-                "duration_ms": duration_ms, "cost_usd": cost, **context_fit_event_fields,
-                "ledger_attempt_ids": ledger_ids, "physical_attempt_id": ledger_ids[-1] if ledger_ids else None,
+                "gap_since_prev_round_sec": gap_since_prev_round_sec, "duration_ms": duration_ms, "cost_usd": cost,
                 "request_ref": request_ref.get("manifest_ref") if request_ref else None,
                 "response_ref": response_ref.get("manifest_ref") if response_ref else None,
-                **round_receipt(), **finish_reason_field(usage, msg),  # host preparation counted; recognised finish label (#3242)
-            }
-            _emit_live_log(event_queue, {
-                "type": "llm_round_finished", "task_id": task_id, "task_type": task_type, **call_ids,
-                "task_attempt": task_attempt, "model": display_model,
-                **{key: _round_event[key] for key in (
-                    "record_contract_version", "reasoning_effort", "cost_usd", "prompt_tokens", "completion_tokens", "cached_tokens", "cache_write_tokens",
-                    "prompt_cache_ttl", "effort", "effort_resolution", "request_wire", "claudexor", "duration_ms") if key in _round_event},
-                "response_kind": "tool_calls" if tool_calls else "message",
-                "tool_call_count": len(tool_calls) if isinstance(tool_calls, list) else 0, "rounds": accumulated_usage["rounds"],
-                "has_text": bool(content and str(content).strip()),
-            })
-            append_jsonl(drive_logs / "events.jsonl", _round_event)
-            _emit_main_llm_call_state(event_queue, call_identity, "finished",
-                                      capture=_own_capture(last_physical_attempt_capture(), prior))
+            }, {"task_id": task_id, "task_type": task_type, **call_ids, "task_attempt": task_attempt, "model": display_model},
+                usage=usage, message=msg, context_fit_fields=context_fit_event_fields, rounds=accumulated_usage["rounds"], now=utc_now_iso)
+            _emit_main_llm_call_state(event_queue, call_identity, "finished", capture=physical,
+                                      processing_last=answered_receipt(usage), response_received_at=response_received_at)
             return msg, cost
         except UsageAccountingError as e:  # a known pre-send refusal keeps the letter; any other end retires it
+            _refuse_attempt(e, attempt, quota, prior)
             if letter: letter.settle(_own_capture(physical_attempt_capture_from_exception(e), prior))
             attempts.close(None, accumulated_usage)
-            _emit_main_llm_call_state(event_queue, call_identity, "failed")
-            raise  # Monetary/ledger rails are not provider failures.
+            _emit_main_llm_call_state(event_queue, call_identity, "failed", response_received_at=response_received_at)
+            return changed_repeat_handover(e, lambda: timeout_repeat_blocked(accumulated_usage))  # others re-raise: Monetary/ledger rails are not provider failures.
         except Exception as e:
+            _refuse_attempt(e, attempt, quota, prior)
             if getattr(e, "route_caution_used", None):  # an earlier send of the call went on that route
                 note_route_caution(accumulated_usage, e.route_caution_used[0], route=e.route_caution_used[1])
             if getattr(e, "route_caution", None):
@@ -1536,7 +1504,7 @@ def call_llm_with_retry(
             exchange = getattr(e, "tool_exchange_settle", None)
             if letter:
                 capture = _own_capture(physical_attempt_capture_from_exception(e), prior)
-                if letter.settle(capture) and not local_consideration:  # provably unsent: the plain request goes
+                if letter.settle(capture) and not (local_consideration or getattr(e, "credit_withheld_before_create", False)):
                     attempts.close(e, accumulated_usage)
                     _emit_main_llm_call_state(event_queue, call_identity, "failed", capture=capture)
                     raise PhysicalAttemptPreconditionFailed("optional letter send was not started",
@@ -1545,8 +1513,9 @@ def call_llm_with_retry(
             model, use_local = host_route.get("model", model), host_route.get("use_local", use_local)
             if isinstance(getattr(e, "route", None), dict):  # a failed operation's route may name no model: the one it asked
                 accumulated_usage["_model_route"] = {**e.route, "model": e.route.get("model") or str(model).partition("=")[2]}
-            if REBOUND_PHYSICAL_CONTEXT_KEY in accumulated_usage:  # a wait's reprepare bound a new route inside this attempt
-                physical_context = accumulated_usage.pop(REBOUND_PHYSICAL_CONTEXT_KEY)
+            if continuation_retry is not None and attempt == first_attempt and answer_on_chain(e): continuation_retry = None
+            if REBOUND_SEND_KEY in accumulated_usage:  # a wait's reprepare bound a new route inside this attempt
+                physical_context, send_options, max_tokens = _take_main_reprepare(accumulated_usage, physical_context, send_options, max_tokens)
                 context_fit_event_fields = _context_fit_event_fields(accumulated_usage)
             if _handle_main_llm_call_exception(e, _LlmErrorContext(
                     task_id=task_id, task_type=task_type, execution_id=execution_id,
@@ -1559,16 +1528,12 @@ def call_llm_with_retry(
                     max_retries=max_retries, transient_budget=transient_budget,
                     owner_input_check=owner_input_check,
                     configured_api_child=configured_api_child,
-                    requested_profile=host_route.get("credential_profile_id", model_account_override),
+                    requested_profile=host_route.get("credential_profile_id", send_options["model_account_override"]),
                     prior_attempt_id=prior, refused_send=attempts.close(e, accumulated_usage),
                     plain_request_follows=bool(letter and not local_consideration and getattr(e, "role_order_unrepaired", False)),
                 ),
-                call_identity,
+                call_identity, continuation=continuation_retry, attempts=attempts, quota=quota,
+                response_received_at=response_received_at,
             ):
                 break
-    note_route_caution(accumulated_usage, route_caution[0], withheld=route_caution[1], route=route_caution[2])
-    if exchange is not None:
-        exchange()
-        accumulated_usage["_last_llm_provider_code"] = "tool_exchange_refused"  # its words (``loop_transport``)
-        (accumulated_usage.get("_last_llm_failure") or {})["tool_exchange_refused"] = True  # the ended call's own record
-    return None, 0.0
+    return _end_unanswered(accumulated_usage, route_caution, exchange)

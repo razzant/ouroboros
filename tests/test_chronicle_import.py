@@ -103,8 +103,9 @@ def _pos(root, address):
 
 
 def _copies(root):
-    directory = root / COPIES
-    return sorted(p.name for p in directory.iterdir()) if directory.exists() else []
+    from tests._source_store_helpers import list_retained_sources
+
+    return list_retained_sources(root, "chronicle-import")
 
 
 # --- one record per room section, aligned by position ---------------------------------------------
@@ -422,8 +423,13 @@ def test_a_failed_publication_still_retains_every_readable_source(tmp_path, monk
     monkeypatch.setattr(store, "publish", reject)
     with pytest.raises(OSError, match="publication unavailable"):
         store.ensure_activated()
+    from tests._source_store_helpers import read_retained_source_bytes
+
     assert store.activation() is None
-    assert set(inputs.values()) <= {(tmp_path / COPIES / name).read_bytes() for name in _copies(tmp_path)}
+    assert set(inputs.values()) <= {
+        read_retained_source_bytes(tmp_path, "chronicle-import", f"source_handles/context_checkpoints/{name}")
+        for name in _copies(tmp_path)
+    }
     assert {name: (memory / name).read_bytes() for name in inputs} == inputs
 
 

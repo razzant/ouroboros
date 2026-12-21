@@ -1,5 +1,6 @@
 """Real dependency-bearing child responses retain ASGI semantics and lifetime."""
 import asyncio
+import base64
 import json
 import pathlib
 import sys
@@ -9,6 +10,7 @@ import pytest
 from ouroboros import extension_loader
 from ouroboros.extension_process_runner import dispatch_extension_route_subprocess
 from tests._shared import clean_extension_runtime_state
+from tests._starlette_forms import _BOUNDARY, _FORM, _READ
 from tests.test_extension_loader import _prepare_extension, _add_fake_native_dep, _mark_isolated_deps_installed
 from tests.test_widget_stream_download_ui import widget_server as widget_server
 
@@ -31,9 +33,9 @@ def prepare_route(tmp_path, plugin, *, name="stream_skill"):
     return loaded, spec, drive_root
 
 
-def route_response(spec, drive_root, *, method="GET", headers=()):
+def route_response(spec, drive_root, *, method="GET", headers=(), body=b""):
     return dispatch_extension_route_subprocess(spec, {
-        "method": method, "path": spec["path"], "headers": list(headers), "body_b64": "",
+        "method": method, "path": spec["path"], "headers": list(headers), "body_b64": base64.b64encode(body).decode(),
     }, drive_root=drive_root, repo_dir=pathlib.Path(__file__).resolve().parents[1])
 
 
@@ -70,6 +72,26 @@ def register(api):
     assert b"".join(e.get("body", b"") for e in events) == b"isolated-native-risk-tail"
     assert events[-1]["more_body"] is False
     assert list((root / 'state/skills/stream_skill/extension_calls').glob('*.result.json')) == []
+
+
+def test_a_route_child_enables_the_starlette_backport_before_its_skill_loads(tmp_path):
+    _, spec, root = prepare_route(tmp_path, '''import dummy_pkg
+from starlette.responses import JSONResponse
+from starlette.routing import compile_path  # bound when the skill loads
+async def stream(request):
+    async with request.form() as form:
+        read = {key: getattr(value, "filename", value) for key, value in form.multi_items()}
+    return JSONResponse({"read": read, "pattern": compile_path("/users")[0].pattern, "value": dummy_pkg.VALUE})
+def register(api):
+    api.register_route('stream', stream, methods=['POST'])
+''')
+    assert spec["out_of_process"] is True
+    headers = [("content-type", f"multipart/form-data; boundary={_BOUNDARY}; charset=latin-1")]
+    response = route_response(spec, root, method="POST", headers=headers, body=_FORM)
+    events = asyncio.run(collect_response(response, method="POST"))
+    assert events[0]["status"] == 200, events
+    answer = json.loads(b"".join(event.get("body", b"") for event in events))
+    assert answer == {"read": _READ, "pattern": r"^/users\Z", "value": "isolated-native-risk"}
 
 
 def test_child_failure_before_headers_is_502(tmp_path):

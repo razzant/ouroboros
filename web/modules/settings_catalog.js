@@ -1,8 +1,10 @@
-import { accountRows, claudexorStatus, READ_OK } from './claudexor_status_store.js';
+import { accountRows, claudexorStatus, nextUpAccount, READ_OK } from './claudexor_status_store.js';
 import { apiFetch, fetchJson } from './api_client.js';
 import { setResult } from './ui_primitives.js';
 import { catalogEntryIdentity } from './route_editor_primitives.js';
 export const MODEL_CATALOG_TIMEOUT_MS = 25000;
+// Context discovery reads the engine operations and then its account catalogs, each with the gateway's own bound.
+const MODEL_CONTEXT_CATALOG_TIMEOUT_MS = 135000;
 let catalogRefreshSeq = 0;
 const buttonRefreshes = new WeakMap();
 
@@ -10,9 +12,12 @@ const buttonRefreshes = new WeakMap();
 // one small signature of the confirmed account facts so a newly settled login
 // (or a changed account) can refresh the existing catalog without polling or
 // replacing the owner's in-memory model draft.
-export function accountCatalogRefreshKey(view) {
+export function accountCatalogRefreshKey(view, { harness = '', profile = '', includeNext = true } = {}) {
     if (view?.reads?.accounts !== READ_OK) return null;
-    return JSON.stringify(accountRows(view.snapshot || {}).map((row) => ({
+    // Auto can get a new recipient without a row changing. The pool verdict only invalidates a read; it never pins it.
+    const next = includeNext && harness && !profile ? nextUpAccount(view.snapshot, harness) : null;
+    const rows = accountRows(view.snapshot).filter(row => (!harness || row.harness === harness)
+        && (!profile || row.profile_id === profile)).map((row) => ({
         harness: row.harness,
         profile_id: row.profile_id,
         display_name: row.display_name,
@@ -23,7 +28,9 @@ export function accountCatalogRefreshKey(view) {
         },
         verification: row.status?.verification || '',
         availability: row.status?.availability || '',
-    })));
+        verified_at: row.status?.last_verified_at || '',  // a new sign-in can keep the profile name and identity label
+    }));
+    return JSON.stringify([next?.kind, next?.profileId, rows]);
 }
 
 /** Own the Accounts subscription beside catalog refresh; never reload Settings. */
@@ -180,7 +187,7 @@ export function createScopedModelCatalog({ fetchCatalog = fetchJson, onUpdate = 
                 timer = setTimeout(() => {
                     resolve({ read_state: 'transport', errors: [{ error: 'Model catalog read timed out.' }] });
                     controller.abort();
-                }, MODEL_CATALOG_TIMEOUT_MS);
+                }, new URLSearchParams(key).get('contexts') === '1' ? MODEL_CONTEXT_CATALOG_TIMEOUT_MS : MODEL_CATALOG_TIMEOUT_MS);
             });
             const read = Promise.resolve().then(() => fetchScope(key, controller.signal)).then(data => {
                 const field = key === 'view=sources' ? 'model_sources' : 'items';

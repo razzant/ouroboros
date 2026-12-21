@@ -25,6 +25,7 @@ if __package__ in {None, ""}:
 
 from devtools.benchmarks.common.manifests import (
     ACTIVE_MODEL_SLOT_KEYS,
+    SAFETY_RECHECK_KEYS,
     admit_benchmark_run,
     finalize_run_manifest,
     model_slot_snapshot,
@@ -117,6 +118,7 @@ def apply_all_model(model: str, review_slots: int = 1,
         review_slots=review_slots,
         review_effort=review_effort,
         target=os.environ,
+        target_is_env=True,
     )
 
 
@@ -622,6 +624,7 @@ def _write_agent_job_config(config: HarborCommandConfig) -> tuple[pathlib.Path, 
 # class of lie as recording the wrong one, just in the other direction.
 _UNFORWARDED_MODEL_SLOT_KEYS = (
     "OUROBOROS_MODEL_VISION", "OUROBOROS_MODEL_CONSCIOUSNESS",
+    *SAFETY_RECHECK_KEYS,
 )
 
 

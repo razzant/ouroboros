@@ -414,7 +414,7 @@ def test_a_managed_change_is_refused_before_any_effect_and_free_without_a_policy
     before = install.path.read_bytes()
 
     def write():  # an owner writer that may lower Safety: the policy binds it all the same
-        _owner_write_settings({**document, key: value}, allow_safety_lowering=True)
+        _owner_write_settings({**document, key: value}, authored_keys=(key,), allow_safety_lowering=True)
 
     if managed:
         with pytest.raises(DeploymentPolicyRefusal, match="deployment's policy file"):
@@ -443,18 +443,58 @@ def test_choices_the_policy_allows_still_save(install, monkeypatch):
 
 
 def test_a_wizard_form_with_blank_managed_fields_completes_a_fresh_install(install, monkeypatch):
-    """The setup form writes every model slot it shows; a blank Safety field over no saved value authors nothing."""
+    """The setup form writes every model slot it shows; a blank Safety field over no saved value authors nothing.
+    Under a ``full`` floor the write that creates the file saves no ``light``: own life ``full`` alone."""
     from ouroboros import config
     from ouroboros.gateway.owner_settings import _owner_write_settings
 
     manage(install, monkeypatch)
     form = {**config.load_settings(), "OUROBOROS_MODEL_SAFETY": "", "OUROBOROS_MODEL": "openai@mine::main"}
-    _owner_write_settings(form, authored_keys=("OUROBOROS_SAFETY_MODE", "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE"),
-                          allow_safety_lowering=True)
+    _owner_write_settings(form, allow_safety_lowering=True)  # the setup's own write authors no coverage
     saved = stored(install)
     assert saved["OUROBOROS_MODEL"] == "openai@mine::main"
     assert "OUROBOROS_MODEL_SAFETY" not in saved and "OUROBOROS_SAFETY_MODE" not in saved, "no effective value authored"
+    assert saved["OUROBOROS_CONSCIOUSNESS_SAFETY_MODE"] == "full"
     assert config.load_settings()["OUROBOROS_MODEL_SAFETY"] == CHECKER
+    assert config.get_safety_mode() == "full"
+
+
+@pytest.mark.parametrize("floor", ["full", "light"])
+@pytest.mark.parametrize("writer", ["owner_field", "save_settings", "own_life_choice", "own_work_choice"])
+def test_a_coverage_floor_decides_a_new_install_and_its_first_save(install, monkeypatch, floor, writer):
+    """A ``full`` floor reads ``full`` on a new install, on its Settings page and in its tasks, and the write that
+    creates the file saves no ``light``. A ``light`` floor leaves the new install its ``light``, which that write
+    saves, so no first save moves it to an existing file's ``full`` (a partial owner save included). Own life stays
+    ``full`` through the next locked read, also where that write is the owner's own "+ Commands" for it. The owner's
+    "+ Commands" for their work, which a ``light`` floor takes back as the level shown, leaves the key out: ``full``."""
+    from ouroboros import config
+    from ouroboros.gateway.owner_settings import _owner_update_settings, fields_on_saved_document
+    from ouroboros.safety_config import supervisor_levels
+    from ouroboros.settings_integrity import task_settings_scope
+    from ouroboros.subagent_runtime import apply_task_start_settings
+
+    manage(install, monkeypatch, {"version": 1, "safety": {"min_coverage": floor}})
+    levels = (floor, "full")
+    assert (config.get_safety_mode(), config.get_safety_mode("consciousness")) == levels
+    assert supervisor_levels(None, environ={})["OUROBOROS_SAFETY_MODE"] == {
+        "source": "deployment_policy" if floor == "full" else "default", "next_task": floor}
+    if writer == "owner_field":
+        _owner_update_settings(fields_on_saved_document({"TOTAL_BUDGET": 25.0}))
+    elif writer == "own_life_choice":  # the owner's own "+ Commands" for own life (/api/owner/safety-mode)
+        _owner_update_settings(lambda current: {**current, "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE": "full"},
+                               authored_keys=("OUROBOROS_CONSCIOUSNESS_SAFETY_MODE",), allow_safety_lowering=True)
+    elif writer == "own_work_choice":  # the owner's own "+ Commands" for the work they give it
+        _owner_update_settings(lambda current: {**current, "OUROBOROS_SAFETY_MODE": "full"},
+                               authored_keys=("OUROBOROS_SAFETY_MODE",), allow_safety_lowering=True)
+        levels = ("full", "full")
+    else:
+        config.save_settings({**config.load_settings(), "TOTAL_BUDGET": 25.0})
+    saved = stored(install)
+    assert (saved.get("OUROBOROS_SAFETY_MODE"), saved["OUROBOROS_CONSCIOUSNESS_SAFETY_MODE"]) == (
+        "light" if levels[0] == "light" else None, "full")
+    assert (config.get_safety_mode(), config.get_safety_mode("consciousness")) == levels
+    with task_settings_scope(apply_task_start_settings()):  # a task's admission: the next locked read
+        assert (config.get_safety_mode(), config.get_safety_mode("consciousness")) == levels
 
 
 @pytest.mark.parametrize("managed", [True, False])
@@ -667,6 +707,65 @@ def _settings_app(install, monkeypatch):
 
 
 @pytest.mark.parametrize("managed", [True, False])
+@pytest.mark.parametrize("key", ["OUROBOROS_UPDATE_CHANNEL", "OPENAI_COMPATIBLE_BASE_URL", "OUROBOROS_CONNECTIONS"])
+def test_unset_judges_the_document_that_lands(install, monkeypatch, booted, managed, key):
+    from ouroboros import composer_cognition, config, review_pool_receipts
+    from ouroboros.llm_routing import resolve_target
+    from ouroboros.settings_launch_inputs import list_layer_key
+
+    list_marker = list_layer_key("OUROBOROS_CONNECTIONS")
+    if key == "OUROBOROS_UPDATE_CHANNEL":
+        document, launch, route = {key: "qa"}, None, None
+    elif key == "OPENAI_COMPATIBLE_BASE_URL":
+        document, launch, route = {**DEDICATED_PAIR, "OPENAI_BASE_URL": "https://legacy.invalid/v1"}, None, COMPATIBLE
+    else:
+        row = {"kind": "openai", "name": "safety", "api_key": "fixture-saved-key"}
+        document, launch, route = {key: [row], list_marker: False}, [dict(row, api_key="fixture-launch-key")], FALLBACK
+    if launch is not None:
+        monkeypatch.setenv(key, json.dumps(launch))
+    if route:
+        document["OUROBOROS_MODEL_SAFETY"] = route
+    use_undo_receipt = not managed and not route
+    if use_undo_receipt:
+        document.pop(key)  # make a real scalar choice over omission, then Undo with its receipt
+    write_document(install, {**document, "TOTAL_BUDGET": 50})
+    if managed:
+        manage(install, monkeypatch, {"version": 1, **({"safety": {"checker": {"model": route}}} if route else {})})
+    booted()
+    effects = []
+    monkeypatch.setattr(review_pool_receipts, "persist_write_receipts", lambda *_a: effects.append("receipt"))
+    monkeypatch.setattr(composer_cognition, "preserve_project_cognition", lambda *_a, **_k: effects.append("cognition"))
+    with TestClient(_settings_app(install, monkeypatch)) as client:
+        if use_undo_receipt:
+            saved = client.post("/api/settings", json={key: "qa"})
+            assert saved.status_code == 200, saved.text
+            change = saved.json()["changes"][key]
+            assert change["old_absent"] and config.load_settings()[key] == "qa"
+            token = change["token"]
+            effects.clear()
+        else:
+            token = client.get("/api/settings").json()["_meta"]["tokens"][key]
+        before = install.path.read_bytes()
+        answer = client.post("/api/settings", json={"unset": [key], "if_unchanged": {key: token}})
+    if managed:
+        assert answer.status_code == 403 and answer.json()["code"] == "managed_by_deployment", answer.text
+        assert answer.json()["saved"] is False and install.path.read_bytes() == before
+        assert effects == []
+    else:
+        assert answer.status_code == 200, answer.text
+        assert key not in stored(install) and list_marker not in stored(install)
+        assert effects == ["receipt", "cognition"]
+    if not route:
+        assert config.load_settings()[key] == ("qa" if managed else "stable")
+    else:
+        target = resolve_target(route)
+        if route == COMPATIBLE:
+            assert target["base_url"] == ("https://organization.invalid/v1" if managed else "https://legacy.invalid/v1")
+        else:
+            assert target["api_key"] == ("fixture-saved-key" if managed else "fixture-launch-key")
+
+
+@pytest.mark.parametrize("managed", [True, False])
 @pytest.mark.parametrize("pair", ["legacy", "dedicated"])
 def test_settings_fix_exactly_the_fields_a_built_in_checker_reads(install, monkeypatch, managed, pair):
     """A built-in compatible checker reads one pair (``provider_models.compatible_endpoint``). Settings names those
@@ -678,11 +777,12 @@ def test_settings_fix_exactly_the_fields_a_built_in_checker_reads(install, monke
     write_document(install, document)
     if managed:
         manage(install, monkeypatch, {"version": 1, "safety": {"checker": {"model": COMPATIBLE}}})
-    consent = ("OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED", "https://organization.invalid/v1")  # the connection's own field
+    own = [("OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED", "https://organization.invalid/v1"),  # the connection's own fields
+           ("OPENAI_COMPATIBLE_OLLAMA_KEEP_ALIVE", "30m")]
     bound = {"legacy": [("OPENAI_API_KEY", "fixture-other-key"), ("OPENAI_BASE_URL", "https://employee.invalid/v1"),
-                        ("OPENAI_COMPATIBLE_BASE_URL", "https://employee.invalid/v1"), consent],
+                        ("OPENAI_COMPATIBLE_BASE_URL", "https://employee.invalid/v1"), *own],
              "dedicated": [("OPENAI_COMPATIBLE_API_KEY", "fixture-other-key"), ("OPENAI_COMPATIBLE_BASE_URL", ""),
-                           ("OPENAI_COMPATIBLE_BASE_URL", "https://employee.invalid/v1"), consent]}[pair]
+                           ("OPENAI_COMPATIBLE_BASE_URL", "https://employee.invalid/v1"), *own]}[pair]
     free = {"legacy": {}, "dedicated": {"OPENAI_API_KEY": "fixture-new-employee-key",
                                          "OPENAI_BASE_URL": "https://employee.invalid/v1"}}[pair]
     with TestClient(_settings_app(install, monkeypatch)) as client:
@@ -703,7 +803,7 @@ def test_settings_fix_exactly_the_fields_a_built_in_checker_reads(install, monke
     assert deployment["checker"]["connections"] == ["openai-compatible"], "the OpenAI row is not the checker's"
     assert deployment["checker"]["fields"] == [
         *(["OPENAI_API_KEY", "OPENAI_BASE_URL"] if pair == "legacy" else ["OPENAI_COMPATIBLE_API_KEY"]),
-        "OPENAI_COMPATIBLE_BASE_URL", consent[0]]
+        "OPENAI_COMPATIBLE_BASE_URL", *(key for key, _value in own)]
     assert {key: answer.status_code for key, answer in refused.items()} == dict.fromkeys(refused, 403), {
         key: answer.text for key, answer in refused.items()}
     kept = stored(install)
@@ -1014,7 +1114,8 @@ def test_a_wait_card_cannot_switch_the_managed_supervisor(install, monkeypatch, 
     monkeypatch.setattr(task_queue, "DRIVE_ROOT", root)
     write_task_result(root, "task-one", "running")
     mutate_wait(root, "task-one", "wait-one",
-                lambda _previous: {"state": "waiting", "revision": 1, "task_attempt": 1, "role": "safety"})
+                lambda _previous: {"wait_id": "wait-one", "state": "waiting", "revision": 1,
+                                   "task_attempt": 1, "role": "safety"})
     response = gateway._decide(root, {"request_id": "r1", "decision_id": "model_wait:task-one:wait-one", "revision": 1,
                                       "action": "switch", "model": "openai::switched", "credential_profile_id": "",
                                       "use_local": False})
@@ -1030,16 +1131,20 @@ def test_a_wait_card_cannot_switch_the_managed_supervisor(install, monkeypatch, 
 def test_a_wait_row_from_another_generation_is_served_as_the_door_now_answers(install, monkeypatch, managed):
     """Rows an earlier generation wrote (history, the task's stored rows, Main's list, a carried wait's live event)
     carry ``managed`` exactly when the switch door now refuses that role; no other role ever carries it."""
-    from ouroboros.gateway import main_decisions, task_model_wait as gateway
+    from ouroboros import dialogue_store
+    from ouroboros.gateway import main_decisions
+    from ouroboros.gateway.history import _assemble_history_response
     from ouroboros.gateway.state import _task_activity_facts
     from ouroboros.model_wait import mutate_wait
-    from ouroboros.task_results import write_task_result
+    from ouroboros.task_results import load_task_result, write_task_result
+    from ouroboros.utils import utc_now_iso
     from supervisor.task_model_wait import handle_task_model_wait
 
     if managed:
         manage(install, monkeypatch, {"version": 1, "safety": {"checker": {"model": CHECKER}}})
     base = {"state": "waiting", "revision": 2, "task_attempt": 1, "reason": "quota", "requires_owner_action": True}
-    rows = {"before": {**base, "wait_id": "before", "role": "safety"},  # written before the policy
+    rows = {"before": {**base, "wait_id": "before", "role": "safety",
+                       "_settings_unwritten_request_id": "private"},  # written before the policy
             "stamped": {**base, "wait_id": "stamped", "role": "safety", "managed": True},  # by a managed generation
             "main": {**base, "wait_id": "main", "role": "main"}}
     expected = {"before": True if managed else None, "stamped": True if managed else None, "main": None}
@@ -1047,12 +1152,18 @@ def test_a_wait_row_from_another_generation_is_served_as_the_door_now_answers(in
     def marks(served):
         return {key: served[key].get("managed") for key in rows}
 
-    _other, owners, _cut = gateway.history_wait_overlay(
-        [{"system_type": "task_model_wait", "task_id": "t", "ts": "1", "model_waits": rows}], 5)
-    assert marks(owners[0]["model_waits"]) == expected
     write_task_result(install.data, "t", "running")
     for key, row in rows.items():
         mutate_wait(install.data, "t", key, lambda _previous, row=row: dict(row))
+        older = {key: value for key, value in row.items() if not key.startswith("_")}
+        dialogue_store.append(install.data, "progress", {**older, "revision": 1, "type": "task_model_wait",
+                              "task_id": "t", "chat_id": 1, "ts": utc_now_iso(), "is_progress": False})
+    history = json.loads(_assemble_history_response(install.data, 1, 0, 5))
+    [replayed] = [row["model_waits"] for row in history["messages"] if row.get("system_type") == "task_model_wait"]
+    assert all(row["revision"] == 2 for row in replayed.values()), "the result overlays the older event rows"
+    assert marks(replayed) == expected
+    assert not any(key.startswith("_") for row in replayed.values() for key in row)
+    assert load_task_result(install.data, "t")["model_waits"] == rows
     assert marks(_task_activity_facts(install.data, "t")["display"]["model_waits"]) == expected
     waits, _resume = main_decisions.owner_actions({"phase": "running", "task_attempt": 1, "model_waits": rows})
     assert marks(waits) == expected

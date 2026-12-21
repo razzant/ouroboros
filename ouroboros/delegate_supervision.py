@@ -191,18 +191,17 @@ def _time_fact(ctx: Any) -> dict[str, Any]:
 
 
 def _settled_spend_fact(ctx: Any, root_task_id: str) -> dict[str, Any]:
-    """The tree's accounted spend: the usage store's root summary read through
-    ``usage_accounting.usage_breakdown`` in every state (a root with no recorded
-    attempt is the reader's own known-zero). The fact writes nothing of its own."""
+    """Project the usage store's root subtotal and whether custody covers its total."""
     try:
+        from ouroboros.delegate_custody_usage import cost_coverage_open
         from ouroboros.usage_accounting import usage_breakdown
 
         root = custody.custody_root(ctx)
-        projection = usage_breakdown(root, root_task_id=root_task_id)
+        projection = usage_breakdown(root, root_task_id=root_task_id, include_custody=True)
         integrity = bool(projection.get("integrity_degraded"))
         unknown = int(projection.get("unknown_unmetered") or 0)
         return {
-            "state": "partial" if integrity or unknown else "known",
+            "state": "partial" if integrity or unknown or cost_coverage_open(projection) else "known",
             "settled_usd": float(projection.get("settled_usd") or 0.0),
             "accounted_usd": float(projection.get("accounted_usd") or 0.0),
             "cost_final": bool(projection.get("cost_final")),
@@ -307,8 +306,8 @@ def _active_descendants_fact(ctx: Any) -> dict[str, Any]:
 def coordination_live_context(ctx: Any) -> dict[str, Any]:
     """One LLM-first planning snapshot for startup and meaningful nanny wakes.
 
-    Polling writes nothing of its own; the settled-spend fact is one read of the
-    usage store's root summary (``usage_accounting.usage_breakdown``).
+    Polling writes nothing of its own; spend joins this root's execution coverage
+    to its recorded amounts (``usage_accounting.usage_breakdown``).
     """
 
     root_task_id = _coordination_root_id(ctx)
@@ -747,13 +746,13 @@ def unseen_wake_view(payload: dict[str, Any], seen: Any, ctx: Any = None, transc
     """The delivered wake without text mail this attempt's transcript already holds.
 
     Only the view narrows; the pending wake keeps every mailbox id for its ACK. Given the transcript, mail a
-    still-present view showed only cut stays in it (``delegate_recovery.seen_without_cut_mail``).
+    still-present view showed only cut stays in it (``delegate_cut_mail.seen_without_cut_mail``).
     """
     events = payload.get("wake_events")
     if not seen or not isinstance(events, list):
         return payload
     if ctx is not None:
-        from ouroboros.delegate_recovery import seen_without_cut_mail
+        from ouroboros.delegate_cut_mail import seen_without_cut_mail
 
         seen = seen_without_cut_mail(ctx, seen, canonical or payload, transcript)
     kept = [event for event in events if not any(item in seen for item in _text_mailbox_ids([event]))]
@@ -1472,7 +1471,7 @@ def run_wait(ctx: Any, run_id: str | list[str], *, since_seq: Optional[int] = No
     return delegate_result({
         "reason": "sleep_armed", "sleep_id": outcome["sleep_id"], "mode": outcome["mode"], "slept": False,
         "runs": run_ids, **({"wake_at": chosen["wake_at"]} if chosen["wake_at"] else {}),
-        **{key: outcome[key] for key in ("kept_process", "membership_gaps") if outcome.get(key)},
+        **{key: outcome[key] for key in model_sleep.ARMED_FACTS if outcome.get(key)},
         "note": ("The sleep begins after this tool batch completes. A selected run's terminal, a question from a "
                  "run you own, a direct child's attention or terminal, addressed mail, owner input, a cancel or "
                  "your deadline" + (" or your checkpoint" if delay is not None else "") + " wakes you; this "

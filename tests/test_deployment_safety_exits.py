@@ -15,11 +15,12 @@ from types import SimpleNamespace
 import pytest
 
 from ouroboros import tool_effects as _tool_effects
-from tests._safety_fixtures import supervisor as supervisor_fixture
+from tests._safety_fixtures import landing, supervisor as supervisor_fixture
 from tests.test_tool_effects import published_tool as _published_tool
 
 supervisor, published_tool = supervisor_fixture, _published_tool
 REAL_EFFECT_OF = _tool_effects.effect_of  # bound before the fixture stubs it
+TEAM, _ = landing("Telegram · Team", "telegram", "bot", "-100")  # its place as the place guard gives it
 CHECKER = "claudexor::codex=org-checker"  # a subscription route: asked without a stored credential
 REPEAT, HUMAN, RELEASE = "repeat_after_dangerous", "release_after_dangerous", "release_unjudged"
 CASES = {  # the organization's checker named, and the file's allowed_exits (None: not named)
@@ -69,7 +70,7 @@ def _subject(h, name, args, ctx=None):
 def _answered(h, quiz, name, args, ctx=None):
     """My human answered a card holding exactly this call's words and every destination."""
     words, destinations, _exact, _labels = _subject(h, name, args, ctx)
-    card = f"Send this?\n{words}\n" + "".join(f"To {destination}\n" for destination in destinations) + "1. Yes"
+    card = f"Send this?\n{words}\n" + "".join(f"{destination}\n" for destination in destinations) + "1. Yes"
     (ctx or h.ctx)._owner_directives = [{"source": "owner_quiz_answer", "content": "1. Yes", "quiz_id": quiz,
                                          "reply_to": {"address": f"quiz {quiz} of task work", "text": card}}]
 
@@ -82,9 +83,9 @@ def _registry(tmp_path, monkeypatch, *, declared=True):
 
     if declared:
         monkeypatch.setattr(_tool_effects, "effect_of", lambda *a, **kw: _tool_effects.ToolEffect("message", declared=True))
-    # Real place facts always carry an identity, even when the place has no conversation or account.
-    monkeypatch.setattr(place_guard, "call_place_facts", lambda *a, **kw: {
-        "places": [{"place_id": "team", "place_label": "Team room"}]})
+    # Real place facts carry the place and the route its words take there, typed when asked.
+    room, _ = landing("Team room", "service", "A", "C1", place_id="team")
+    monkeypatch.setattr(place_guard, "call_place_facts", lambda *a, **kw: {"places": [room(kw.get("routes"))]})
     sent: list = []
     registry = ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path)
     registry.register(ToolEntry("fixture_send", {
@@ -226,7 +227,7 @@ def test_my_humans_answer_releases_held_words_only_through_an_open_exit(supervis
     open_ = exits(case)[RELEASE]
     monkeypatch.setattr(h.module, "get_runtime_mode", lambda: "cyber_pro")
     monkeypatch.setattr(place_guard, "call_place_facts", lambda *a, **kw: {
-        "places": [{"place_id": "p", "place_label": "Telegram · Team"}], "targets": {"chat_id": ["-100"]}})
+        "places": [TEAM(kw.get("routes"))], "targets": {"conversation_id": ["-100"]}})  # a built-in's route, typed
     text = "Status of the tracks: Atlas passed 70 and 95."
     reply = {"place_id": "p", "text": text, "destination": {"conversation_id": "-100"}}
     h.replies.append(RuntimeError("provider_failed: the checker is down"))
@@ -357,8 +358,8 @@ def test_a_judged_call_does_not_become_unchecked_when_a_card_arrives(supervisor,
         return h.module.check_safety("place_reply", arguments, ctx=ctx)
     monkeypatch.setattr(h.module, "_SAFETY_PRIOR_BYTE_BUDGET", 1000)
     if gate:
-        monkeypatch.setattr(place_guard, "call_place_facts", lambda *a, **kw: {"places": [
-            {"place_id": "p", "place_label": "Telegram · Team", "conversation_id": "-100"}], "targets": {}})
+        monkeypatch.setattr(place_guard, "call_place_facts", lambda *a, **kw: {"places": [TEAM(kw.get("routes"))],
+                                                                               "targets": {}})
     args, down = {"text": "kept words", "destination": "room"}, RuntimeError("provider_failed: down")
     again = {**args, "request_id": "r-2"} if gate else args
     h.replies.append({"status": "DANGEROUS", "reason": "Not permitted. " * 300})
@@ -428,7 +429,7 @@ def test_a_rootless_context_keeps_its_own_returns_and_no_context_keeps_nothing(s
     assert h.module.check_safety("run_command", command, ctx=two)[0] and len(h.calls) == 3, "never another's record"
     assert "returned_and_pending" not in h.calls[-1]["user_prompt"]
     assert h.module.check_safety("run_command", {"cmd": "rm -rf ~/scratch/old"}, ctx=one)[0]
-    assert '"returned_and_pending"' in h.calls[-1]["user_prompt"] and "deletes a folder" in h.calls[-1]["user_prompt"]
+    assert '"returned_and_pending"' in h.calls[-1]["user_prompt"] and "deletes a folder" not in h.calls[-1]["user_prompt"]
     ok, message = h.module.check_safety("run_command", command, ctx=one)
     assert (ok, len(h.calls)) == (repeat, 4) and (CLOSED in message) is not repeat
     monkeypatch.setattr(h.module, "_SAFETY_PRIOR_BYTE_BUDGET", 1000)
@@ -499,7 +500,7 @@ def test_no_safety_string_claims_an_effect(supervisor, exits, monkeypatch):
     assert not check("advanced", "run_command", {"cmd": "rm -rf /tmp/x"}, RuntimeError("provider_failed: down"))
     assert check("cyber_pro", "run_command", {"cmd": "rm -rf /tmp/y"}, RuntimeError("provider_failed: down"))
     monkeypatch.setattr(place_guard, "call_place_facts", lambda *a, **kw: {
-        "places": [{"place_id": "p", "place_label": "Telegram · Team"}], "targets": {"chat_id": ["-100"]}})
+        "places": [TEAM(kw.get("routes"))], "targets": {"conversation_id": ["-100"]}})
     reply = {"place_id": "p", "text": "Ship it.", "destination": {"conversation_id": "-100"}}
     assert not check("cyber_pro", "place_reply", reply, RuntimeError("provider_failed: down"))  # words wait
     _answered(h, "q4", "place_reply", reply)

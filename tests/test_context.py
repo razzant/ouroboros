@@ -234,29 +234,23 @@ class TestAdditionalHealthInvariantCoverage:
         assert "VERSION DESYNC" in result
         assert "README badge URL token" in result
 
-    def test_duplicate_processing_warning(self, tmp_path):
-        env = _make_health_env(tmp_path)
-        (tmp_path / "logs" / "events.jsonl").write_text(
-            json.dumps({
-                "type": "owner_message_injected",
-                "text": "same message",
-                "task_id": "task-a",
-            }) + "\n",
-            encoding="utf-8",
-        )
+    def test_one_owner_message_reaching_two_tasks_is_no_alarm(self, tmp_path):
+        """One owner message may lawfully reach several tasks ("yes" to two of them): the same text under two task
+        ids is no health line. The provider row in the same tail shows the log was read."""
+        env = _make_health_env(tmp_path, events_lines=[
+            json.dumps({"type": "owner_message_injected", "text": "yes", "task_id": "task-a"}),
+            json.dumps({"type": "owner_message_injected", "text": "yes", "task_id": "task-b"}),
+            json.dumps({"type": "llm_api_error", "model": "provider/model"}),
+        ])
         (tmp_path / "logs" / "supervisor.jsonl").write_text(
-            json.dumps({
-                "event_type": "owner_message_injected",
-                "text": "same message",
-                "task_id": "task-b",
-            }) + "\n",
+            json.dumps({"event_type": "owner_message_injected", "text": "yes", "task_id": "task-c"}) + "\n",
             encoding="utf-8",
         )
 
         result = build_health_invariants(env)
-        assert "DUPLICATE PROCESSING" in result
-        assert "task-a" in result
-        assert "task-b" in result
+        assert "PROVIDER/ROUTING ERRORS" in result
+        assert "DUPLICATE" not in result
+        assert "CRITICAL" not in result
 
     def test_provider_and_overflow_warnings(self, tmp_path):
         env = _make_health_env(
@@ -337,10 +331,10 @@ def test_health_invariants_come_first_in_dynamic_context(tmp_path):
     assert dynamic_text.index("## This room (Main [chat_id=1])") < dynamic_text.index("## Health Invariants")
     assert dynamic_text.index("## Health Invariants") < dynamic_text.index("## Scratchpad")
     assert dynamic_text.index("## Health Invariants") < dynamic_text.index("## Drive state")
-    # #1731: the root keeps its contract discipline, and no root context orders a result review
-    # before finalizing: under Auto the review is the author's own typed nomination.
-    assert "## Task Contract Discipline" in dynamic_text and "state your success criteria early" in dynamic_text
-    assert "task_acceptance_review" not in dynamic_text.split("## Task Contract Discipline", 1)[1].split("\n## ", 1)[0]
+    # Duplicate dynamic ## Task Contract Discipline removed: contract discipline lives once in prompts/SYSTEM.md,
+    # and no root context orders a retired task_acceptance_review before finalizing.
+    assert "## Task Contract Discipline" not in dynamic_text
+    assert "task_acceptance_review" not in dynamic_text
 
 
 def test_health_invariants_come_first_in_a_consciousness_wake_context(tmp_path):

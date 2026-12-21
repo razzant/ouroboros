@@ -1,7 +1,7 @@
 """Connected computers' HTTP envelopes (``gateway/engine_connections.py``, ``remote_engines``): saved remote
 engines and this installation's observation of each, remote sessions and their Panic lines, Check, the test session,
-install, Disconnect, an engine's catalog and an update's effect on connected computers. Descriptive
-TypedDicts published via ``GET /api/contract``. Never an engine's token."""
+install, Disconnect, a trusted engine's silent period, an engine's catalog and an update's effect on connected
+computers. Descriptive TypedDicts published via ``GET /api/contract``. Never an engine's token."""
 
 from __future__ import annotations
 
@@ -36,14 +36,6 @@ class EngineOwedStops(TypedDict):
     starts: int
 
 
-class EngineSessionPolicy(TypedDict):
-    """Per-engine startup preference for new ordinary remote agent sessions (``OUROBOROS_ENGINE_SESSION_POLICIES``)."""
-
-    policy: Literal["stop", "finish_until"]
-    duration_sec: Optional[int]  # explicit finite duration in seconds when finish_until; null when stop
-    subject: NotRequired[Dict[str, str]]  # finish_until only: ssh_host, engine_home, store and principal of the grant
-
-
 class EngineConnectionRow(TypedDict):
     """One saved ``OUROBOROS_ENGINE_CONNECTIONS`` row with its defaults, observation and owed stops (``None`` when
     custody could not be read). A connection no longer saved that Emergency Stop still owes a stop on is listed too,
@@ -56,8 +48,7 @@ class EngineConnectionRow(TypedDict):
     remote_root: str
     workspaces: List[str]
     enabled: bool  # "Accepts new sessions"
-    trusted: NotRequired[bool]  # configured connections only: consent to send this installation's context there
-    session_policy: NotRequired[EngineSessionPolicy]  # absent for a removed connection retained only for an owed stop
+    trusted: bool  # the owner's consent to send this installation's context there
     observation: EngineConnectionObservation
     owed_stops: Optional[EngineOwedStops]
     removed: NotRequired[bool]
@@ -82,13 +73,22 @@ class RemoteSent(TypedDict):
 
 
 class RemoteReturned(TypedDict):
-    """What came home from the session's host copy (its card's Still to come, once it returned)."""
+    """What came home from the session's host copy (its card's Still to come, once it returned), or, ``unlisted``,
+    how its return settled with nothing delivered."""
 
-    state: str  # applied | already_applied | no_changes | outputs_returned (full receipt still owed)
+    # Delivered: applied | already_applied | no_changes | outputs_returned (full receipt still owed) | returned (a
+    # No-folder room's folder copy: its results came home as files, never applied; ``RemoteReturn.settle``).
+    # Settled with nothing delivered: unlisted (a folder copy whose list of changed files never came back, once
+    # nothing of it waits; ``delegate_folder_results._unlisted``), its changed and evidence counts and ``at`` null
+    state: str
     changed_files: Optional[int]
     ignored: Optional[int]
     evidence_files: Optional[int]
     at: Optional[float]  # an observed delivery time, never a verification time; null if never recorded
+    # unlisted only: released (the owner let its files go) | unavailable (its engine no longer held that list, so its
+    # files could not be fetched) | ended (the run ended without success and made no list: no file work product);
+    # absent from a delivered receipt and from any receipt kept before it
+    outcome: NotRequired[Literal["released", "unavailable", "ended"]]
 
 
 class RemoteEnforcement(TypedDict):
@@ -99,10 +99,9 @@ class RemoteEnforcement(TypedDict):
 
 
 class RemotePolicyChange(TypedDict):
-    """An initial finish request or the owner's last silence-policy press the engine did not confirm: ``unconfirmed`` (sent, its
-    answer lost: a later read settles it), ``not_applied`` (nothing changed there; ``code`` says why) or ``unknown``
-    (sent; the deadline moved on before a read settled it, so whether it applied is not known). A confirmed press is
-    the session's ``policy`` and leaves none."""
+    """A press awaiting confirmation or left unresolved. ``unconfirmed`` can still apply at renewal, even if
+    the first attempt never reached the engine. ``not_applied`` gives a definitive reason in ``code``; ``unknown``
+    means the deadline moved on before confirmation. A confirmed choice becomes ``policy`` and clears the press."""
 
     policy: str
     finish_until: Optional[float]
@@ -111,20 +110,22 @@ class RemotePolicyChange(TypedDict):
     at: float
 
 
-class RemoteSessionFacts(TypedDict):
-    """One remote session's card facts (``remote_deadline.view``): ``policy`` is the one its engine confirmed;
+class RemotePermissionView(TypedDict):
+    """The permission record's view (``remote_deadline.view``): ``policy`` is the effective policy;
     ``ends_at`` is "stops no later than" in this Mac's epoch seconds, null until the engine confirmed a deadline and
-    while a set that may have moved it later is unsettled ("not confirmed yet")."""
+    while a set that may have moved it is unsettled ("not confirmed yet")."""
 
-    invocation_id: str
-    run_id: str
     computer: str
     policy: Literal["stop", "finish_until"]
     finish_until: Optional[float]
-    period_sec: int
+    record_revision: Optional[int]  # local permission record order, null before first versioned write
+    period_sec: int  # the silent period captured when it started (remote_session_policy)
+    bound_at: Optional[float]  # the absolute limit recorded here (UTC epoch seconds); null: none recorded
+    deadline_origin: str  # whose deadline its engine reports: own | successor | inherited | "" (unknown)
     ends_at: Optional[float]
     boundary: str  # what its engine last declared a deadline stops: cgroup (its control group) | marker | "" (none)
     change: Optional[RemotePolicyChange]
+    pending_change: NotRequired[Optional[RemotePolicyChange]]  # a distinct earlier press whose command may still land
     confirmed: bool
     ended: str  # "" while it runs; the engine's word once it ended (expired, interrupted, completed ...) or the code
     # of a start it accepted nothing for (run_deadline_passed ...)
@@ -140,10 +141,17 @@ class RemoteSessionFacts(TypedDict):
     stop_owed: bool  # Emergency Stop owes its stop: an intent recorded here, never a delivered stop
     stop_requested: bool  # the owner's Stop of it was asked here: an intent too, until its engine says it ended
     started_by: str  # the installation that started it
-    started_here: bool  # this installation started it
     sent: Optional[RemoteSent]  # null: not recorded (a session staged before this was kept)
     returned: Optional[RemoteReturned]  # null: no readable delivery receipt
     state: str
+
+
+class RemoteSessionFacts(RemotePermissionView):
+    """One listed remote session: its permission plus the listing's identity and waiting files."""
+
+    invocation_id: str
+    run_id: str
+    started_here: bool  # this installation started it
     files_waiting: List[RemoteFileWaiting]
 
 
@@ -186,19 +194,35 @@ class RemotePermissionResponse(TypedDict, total=False):
 
     # set | terminal | enforcing | unknown | record_unavailable | stopping | conflict | unconfirmed | refused | unreachable
     # | moved (sent; whether it applied is not known) | pending (an earlier set may land yet) | unbound | clock_unknown
-    # | record_busy: the last four sent nothing
+    # | inherited | record_busy (registration or a later write was busy; outcome alone cannot prove non-delivery)
     outcome: Required[str]
-    view: RemoteSessionFacts
+    view: RemotePermissionView
     code: str
     message: str
 
 
+class RemoteImpactEngine(TypedDict):
+    """The same target's effect on this computer's own Claudexor (``update_impact.engine_impact``): the pin rule's
+    transition (``engine_pin_policy``) and the lines it says, empty for an unchanged or forward pin; never a refusal."""
+
+    target: Optional[Dict[str, str]]  # the target's pin (version, build_sha); null when it pins none or is unreadable
+    serving: Optional[Dict[str, str]]  # the engine's own handshake; null when it did not answer or is not provisioned
+    action: str  # keep | replace | unknown
+    direction: str  # unchanged | backward | forward | same_release | unordered | unknown
+    data_direction: str  # forward_only
+    source_sha: str
+    error: str  # what could not be read, "" when nothing failed
+    lines: List[str]  # the rule's sentence, or that the effect could not be checked; empty when nothing changes
+
+
 class RemoteImpactResponse(TypedDict):
-    """``GET /api/update/remote-impact``: what a code change to ``target`` does to connected computers."""
+    """``GET /api/update/remote-impact``: what a code change to ``target`` does to connected computers (``supported``,
+    ``lines``) and, asked with ``engine=1`` (Restore's dialog), to this computer's own engine (``engine``)."""
 
     target: str
     supported: bool
     lines: List[str]
+    engine: NotRequired[RemoteImpactEngine]
 
 
 class SshHostsResponse(TypedDict):
@@ -336,6 +360,7 @@ class EngineCatalogAccount(TypedDict):
     enabled: bool
     verification: str
     availability: str
+    location_refused: NotRequired[bool]  # only true: that engine types Google refusing this Antigravity account (#793)
 
 
 class EngineCatalogError(TypedDict):
@@ -384,24 +409,42 @@ class RemotePermissionRequest(TypedDict):
     finish_until: NotRequired[Optional[float]]
 
 
+class EngineSilentPeriodRequest(TypedDict):
+    """The silent period of new sessions on one trusted engine: 900 (the default), 3600, 7200 or 14400 seconds.
+    ``if_unchanged`` holds the read tokens of OUROBOROS_ENGINE_CONNECTIONS, OUROBOROS_ENGINE_TRUST and
+    OUROBOROS_ENGINE_SILENT_PERIODS, all three; the choice binds to the subject trusted when it is saved."""
+
+    period_sec: int
+    if_unchanged: Dict[str, str]
+
+
+class EngineSilentPeriodResponse(TypedDict):
+    """Saved: the period new sessions on that engine get while it stays trusted with the same subject."""
+
+    period_sec: int
+
+
 __all__ = [
     "EngineTestSessionRequest",
     "EngineInstallRequest",
     "RemotePermissionRequest",
+    "EngineSilentPeriodRequest",
+    "EngineSilentPeriodResponse",
     "EngineConnectionObservation",
     "EngineOwedStops",
-    "EngineSessionPolicy",
     "EngineConnectionRow",
     "RemoteFileWaiting",
     "RemoteSent",
     "RemoteReturned",
     "RemoteEnforcement",
     "RemotePolicyChange",
+    "RemotePermissionView",
     "RemoteSessionFacts",
     "RemotePanicLine",
     "RemoteRunPlace",
     "EngineConnectionsResponse",
     "RemotePermissionResponse",
+    "RemoteImpactEngine",
     "RemoteImpactResponse",
     "SshHostsResponse",
     "RemoteCopyReleaseResponse",

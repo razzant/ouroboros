@@ -25,13 +25,15 @@ def _tool_result(call, call_id):
                 if message.get("tool_call_id") == call_id)
 
 
-def _executor(tmp_path, llm, *, task="Review the exact source.", sources=True):
+def _executor(tmp_path, llm, *, task="Review the exact source.", sources=True, model=""):
     repo = tmp_path / "subject"
     repo.mkdir(exist_ok=True)
     source = repo / "source.txt"
     if not source.exists():
         source.write_text("first source fact\nlast source fact\n", encoding="utf-8")
     assignment = dataclasses.replace(_assignment(repo, llm, session_task=task), custody_root=tmp_path / "custody")
+    if model:
+        assignment = dataclasses.replace(assignment, slot=dataclasses.replace(assignment.slot, model=model))
     assignment.request.policy["native_required_sources"] = [_source(source)] if sources else []
     return native.NativeToolRoundReviewExecutor(assignment, llm=llm)
 
@@ -45,6 +47,196 @@ class UsageReviewer(_ScriptedLLM):
         self.calls.append({**kwargs, "messages": copy.deepcopy(kwargs["messages"])})
         entry = self.script.pop(0)
         return (entry(kwargs) if callable(entry) else entry), next(self.usage)
+
+
+@pytest.mark.parametrize(("terminal", "credit_at", "kind"), [
+    ("answer", "earlier", "unknown"), ("error", "last", "unknown"),
+    ("answer", "neither", "subscription"),
+], ids=["earlier-credit", "failed-credit", "included-only"])
+def test_native_episode_does_not_lose_unpriced_credit_selections(tmp_path, monkeypatch, terminal, credit_at, kind):
+    from types import SimpleNamespace
+
+    from ouroboros import capability_evidence as ce, delegate_custody_usage, reviewer_slot_config
+    from ouroboros.review_records import ReviewActorRecord
+
+    model = "claudexor::codex=raw-reviewer"
+    # Building the episode imports tool modules. Stub the late-bound evidence read, not
+    # the resolver that the retrieving-brief module can capture at import time.
+    monkeypatch.setattr(ce, "probe", lambda _root, **route: ce.CapabilityEvidence(
+        872_000, ce.STATUS_CONFIRMED, ce.SOURCE_PROVIDER_METADATA, ce.route_fingerprint(**{
+            key: route[key] for key in ("provider", "base_url", "model", "options")}),
+        model=route["model"], provider=route["provider"], ts=ce.utc_now_iso()))
+    credit = {"credit_admissions": [{"client": "ouroboros", "harnessId": "codex", "profileId": "fixture", "payerId": "credits"}],
+              "credit_operation_id": "model-operation"}
+    rows = {key: {"state": "settled", "model": model, "provider": "claudexor", "cost_final": False,
+                  **(credit if key == credit_at else {})} for key in ("earlier", "last")}
+    monkeypatch.setattr(delegate_custody_usage, "_review_attempt_rows", lambda ids: {key: rows[key] for key in ids})
+
+    def fail(_kwargs):
+        err = RuntimeError("Failed after physical dispatch")
+        err.physical_attempt_capture = SimpleNamespace(attempt_id="last", state="settled", model=model, provider="claudexor")
+        raise err
+
+    llm = UsageReviewer([
+        {"tool_calls": [_tool_call("read_file", {"path": "source.txt"}, "read")]},
+        {"content": _VERDICT} if terminal == "answer" else fail,
+    ], [{"provider": "claudexor", "ledger_attempt_ids": [key]} for key in ("earlier", "last")])
+    executor = _executor(tmp_path, llm, model=model)
+    slot = executor.assignment.slot
+    if terminal == "error":
+        with pytest.raises(RuntimeError, match="Failed after physical dispatch"):
+            executor.execute()
+        facts = executor.failure_custody()
+    else:
+        facts = executor.execute().usage
+
+    assert facts["cost"] is None and facts["cost_partial"] is (credit_at != "neither") and len(llm.calls) == 2
+    actor = ReviewActorRecord(slot.slot_id, model, "ok" if terminal == "answer" else "error", usage=facts)
+    recorded = reviewer_slot_config.reviewer_slot_execution_rows("commit_gate", [actor], {slot.slot_id: slot})
+    assert (recorded[slot.slot_id]["cost_kind"], recorded[slot.slot_id]["cost_usd"]) == (kind, None)
+
+
+@pytest.mark.parametrize(("earlier", "last", "expected"), [
+    ("included", "charged", "measured"), ("charged", "included", "measured"),
+    ("unpriced-credit", "charged", "unknown"), ("open", "charged", "unknown"),
+    ("abandoned", "charged", "unknown"), ("unread", "charged", "unknown"),
+], ids=["included-then-credit", "credit-then-included", "unpriced-credit", "open", "abandoned", "unread"])
+def test_native_episode_cash_fold_agrees_with_addressed_ledger(tmp_path, monkeypatch, earlier, last, expected):
+    from ouroboros import review_ledger, reviewer_slot_config, usage_accounting as ua, usage_store
+    from ouroboros.review_records import ReviewActorRecord, reported_review_cost
+    from ouroboros.review_session_usage import review_wave_cost, seat_operation_cost
+
+    model = "claudexor::codex=raw-reviewer"
+    monkeypatch.setattr("ouroboros.reviewer_window.resolve_reviewer_window", lambda *a, **k: ReviewerWindow(model=model))
+    admissions = [{"client": "ouroboros", "harnessId": "codex", "profileId": "fixture", "payerId": "credits"}]
+    ledger_root = tmp_path / "ledger"
+    round_usage = [{"provider": "claudexor"}, {"provider": "claudexor"}]
+    llm = UsageReviewer([
+        {"tool_calls": [_tool_call("read_file", {"path": "source.txt"}, "read")]}, {"content": _VERDICT},
+    ], round_usage)
+    executor = _executor(tmp_path, llm, model=model)
+    slot = executor.assignment.slot
+    request = ua.AttemptRequest(model=model, provider="claudexor", force_unknown_reservation=True,
+                                provider_reported_cost_only=True, allow_live_fetch=False)
+    scope = ua.UsageScope(drive_root=ledger_root, non_task_operation=True, global_limit_usd=10,
+                          category="review", review_wave_id="wave", review_slot_id=slot.slot_id)
+    # The display reader consumes current attempt rows, not a legacy journal of terminal-only records.
+    with ua.usage_scope(scope):
+        for usage, mode in zip(round_usage, (earlier, last)):
+            if mode == "unread":
+                usage["ledger_attempt_ids"] = ["missing-attempt"]
+                continue
+            attempt = ua.reserve_attempt(request)
+            usage["ledger_attempt_ids"] = [attempt.attempt_id]
+            ua.mark_dispatched(attempt)
+            if mode == "open":
+                ua.mark_unresolved(attempt, "fixture_missing_reply")
+            elif mode == "abandoned":
+                ua.terminalize_abandoned_attempt(attempt, reason="fixture_owner_ended")
+            else:
+                credit = ({"credit_admissions": admissions, "credit_operation_id": f"op-{attempt.attempt_id}"}
+                          if mode in {"charged", "unpriced-credit"} else {})
+                ua.settle_attempt(attempt, credit, cost_usd=.37 if mode == "charged" else None,
+                                  cost_final=mode == "charged")
+        facts = executor.execute().usage
+    with usage_store.read(ledger_root) as txn:
+        priced, = txn.review_seat_costs("category=?", ("review",), limit=1)
+        if earlier == "unread":
+            assert txn.attempt("missing-attempt") is None
+    assert (priced["wave_id"], priced["row_id"]) == ("wave", slot.slot_id)
+    assert priced["usd"] == .37
+    # A store aggregate cannot see the referenced id missing from that store. The actor can.
+    assert bool(priced["priced"]) is (expected == "measured" or earlier == "unread")
+    assert facts["ledger_attempt_ids"] == [usage["ledger_attempt_ids"][0] for usage in round_usage]
+    assert facts["credit_selection_observed"] is True and facts["cost"] == .37
+    assert facts["cost_final"] is (expected == "measured")
+    assert facts["cost_partial"] is (expected == "unknown")
+    actor = ReviewActorRecord(slot.slot_id, model, "ok", usage=facts)
+    price = .37 if expected == "measured" else None
+    execution = reviewer_slot_config.reviewer_slot_execution_rows("commit_gate", [actor], {slot.slot_id: slot})[slot.slot_id]
+    assert (execution["cost_kind"], execution["cost_usd"]) == (expected, price)
+    seat, = review_ledger.build_rows({"triad_raw": [{"slot_id": slot.slot_id, "model_id": model, "status": "responded",
+                                                    "cost_usd": reported_review_cost(actor.usage), "usage": facts}], "structured": {"rows": [{
+        "slot_id": slot.slot_id, "model": model, "route": "api_chat"}]}, "slot_executions": {slot.slot_id: execution}})
+    assert (seat["cost_kind"], seat["cost_usd"]) == (expected, price)
+    assert review_wave_cost([seat], [seat_operation_cost(seat)])["usd"] == price
+
+
+@pytest.mark.parametrize("prior", [False, True], ids=["refused-first-round", "refused-after-paid-round"])
+def test_native_raw_review_create_veto_does_not_emit_or_stamp_an_unsent_round(tmp_path, monkeypatch, prior):
+    from ouroboros import credit_admission_evidence as credit, usage_accounting as ua
+    from ouroboros.physical_attempt_context import defer_api_review_paid_stamp
+    from ouroboros.review_custody import _ReviewAttemptHistory, _review_exception_projection, finalize_review_actor, retryable_review_exception
+    from ouroboros.review_dispatch import ReviewPaidStamp
+    from ouroboros.review_execution_projection import api_review_dispatch_evidence
+    from ouroboros.review_records import ReviewActorRecord
+    from ouroboros.store import StoreBusy
+    from ouroboros.transport_custody import ProviderNotDispatched
+    from tests._usage_store_testing import ledger_rows, request
+
+    model = "claudexor::codex=raw-reviewer"
+    monkeypatch.setattr("ouroboros.reviewer_window.resolve_reviewer_window", lambda *a, **k: ReviewerWindow(model=model))
+    ledger_root = tmp_path / "ledger"
+    refusal = ProviderNotDispatched("Host veto before create")
+    refusal.code = "credit_dispatch_not_admitted"
+    physical = request(ledger_root, model=model, provider="claudexor", reservation_usd=None,
+                       force_unknown_reservation=True, provider_reported_cost_only=True, allow_live_fetch=False)
+    transition = ua._transition
+    blocked, observed, stamps = [], [], []
+
+    def busy_release(reservation, state, **fields):
+        if state == "released" and reservation.attempt_id in blocked:
+            raise StoreBusy("synthetic contention releasing the vetoed reservation", reason="contention")
+        return transition(reservation, state, **fields)
+
+    monkeypatch.setattr(ua, "_transition", busy_release)
+
+    def refuse(_kwargs):
+        def prepare(reservation):
+            blocked.append(reservation.attempt_id)
+            setattr(refusal, credit.HOST_REFUSAL, reservation.attempt_id)
+
+        def before_create():
+            raise refusal
+
+        with defer_api_review_paid_stamp(True):
+            return ua.execute_physical_attempt(physical, before_create, before_dispatch=prepare)
+
+    first = ua.reserve_attempt(physical) if prior else None
+    if first:
+        ua.mark_dispatched(first)
+        ua.settle_attempt(first, cost_usd=.37, cost_final=True)
+    llm = UsageReviewer([
+        *([{"tool_calls": [_tool_call("read_file", {"path": "source.txt"}, "read")]}] if first else []), refuse,
+    ], [{"provider": "claudexor", "ledger_attempt_ids": [first.attempt_id]}] if first else [])
+    executor = _executor(tmp_path, llm, model=model)
+    executor.assignment = dataclasses.replace(executor.assignment, dispatch_stamp=ReviewPaidStamp(
+        lambda: stamps.append("stamped"), fail_closed=True))
+    executor.usage_observer = observed.append
+    with ua.usage_scope(ua.UsageScope(drive_root=ledger_root, non_task_operation=True)):
+        with pytest.raises(ProviderNotDispatched) as caught:
+            executor.execute()
+    assert caught.value is refusal
+    aid, = blocked
+    row = next(row for row in ledger_rows(ledger_root) if row["attempt_id"] == aid)
+    assert row["state"] == "unresolved" and credit.host_refused_create(row, aid)
+    assert not stamps and len(llm.calls) == 1 + prior
+    assert [e["ledger_attempt_ids"] for e in observed] == ([[first.attempt_id]] if first else [])
+    facts = executor.failure_custody()
+    assert facts["native_rounds"] == int(prior)
+    assert facts["ledger_attempt_ids"] == ([first.attempt_id] if first else []) + [aid]
+    assert facts["cost"] == (.37 if first else None) and facts["cost_final"] is prior
+    history = _ReviewAttemptHistory()
+    history.observe(refusal)
+    assert not retryable_review_exception(refusal, None, history)
+    usage, _, status, state, code = _review_exception_projection(refusal, facts, history, {})
+    actor = ReviewActorRecord(executor.assignment.slot.slot_id, model, "error", usage=usage, http_status=status,
+                              operation_state=state, failure_code=code)
+    finalize_review_actor(actor, operation_id="review-fixture")
+    assert actor.operation_state == "settled" and actor.failure_code == "credit_dispatch_not_admitted"
+    assert api_review_dispatch_evidence(actor.usage, operation_state=actor.operation_state) is prior
+    if first:
+        assert actor.usage["physical_attempt_state"] == "settled"
 
 
 @pytest.mark.parametrize("surface", ["multi_model_review", "deep_self_review"])
@@ -437,6 +629,11 @@ def test_main_and_native_review_apply_one_request_to_the_same_notes(tmp_path, mo
     expected = ([{"unit_id": first.unit_id, "raw_sha256": first.raw_sha256,
                   "first_line": "Goal: a few generalizable fixes."}] if named else None)
     assert named_notes == [expected] * 4
+    # One compact form in both receipt rows: what left counted beside the stored receipt's address, a bounded sample of
+    # its turns, and none of the lists the stored receipt keeps.
+    assert main_notice["at_source"] == native_notice["at_source"] and main_notice["sample"] == native_notice["sample"]
+    assert native_notice["at_source"]["tool_turns"] == native_notice["at_source"]["tool_calls"] == 1
+    assert not {"bodies_removed", "notes_kept", "restore_checkpoint"} & (set(main_notice) | set(native_notice))
 
     def accounts(rows):
         return [row["content"][0]["text"].partition("\n")[2] for row in rows if _capsule_metadata(row)[1]]

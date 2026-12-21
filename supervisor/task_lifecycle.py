@@ -28,6 +28,7 @@ from supervisor.cancel_publication import (  # noqa: F401 -- intentional public 
     _audit_delegated_runs_on_kill,
     _cancel_result_fields,
     _cascade_delivery_row_locked,
+    _cascade_result_guard,
     _custody_disclosure_fields,
     _deliver_on_miss,
     _finalize_cancel_intent_on_miss,
@@ -35,12 +36,15 @@ from supervisor.cancel_publication import (  # noqa: F401 -- intentional public 
     _is_workspace_task_record,
     _load_result_row,
     _publish_cancelled_task,
+    _recover_cascade_retry_leaf,
     _reconcile_delegated_runs_on_kill,
     _reconstructed_cost_fields,
     _register_owed_terminal_delivery,
     _salvage_cancelled_output,
     _settle_or_reopen_intent,
     _stop_open_tree_runs,
+    CascadeObservation,
+    report_unsettled_cascade,
     shutdown_cancel_text,
 )
 
@@ -229,55 +233,38 @@ def _queue_module():
     return queue
 
 
-def cancel_task_by_id(task_id: str) -> bool:
-    """Cancel a task and its atomically captured live subtree.
+def cancel_task_by_id(task_id: str, *, observation: Optional[CascadeObservation] = None) -> bool:
+    """Drive a recorded cascade to custody and intent settlement (invariant 14).
 
-    The cascade is SYNCHRONOUS end to end (v6.82.0): the caller is answered only
-    once the tree is actually torn down. That single decision is what removes the
-    whole family of split-transaction hazards an ack-before-teardown design needs
-    machinery for — no durable pre-acknowledgement latch, no partial-latch
-    taxonomy, no fence ownership handed between a begin and a background teardown,
-    no rollback that could withdraw a concurrent cascade's fences. What remains is
-    the ADMISSION FENCE plus bounded re-sweeps.
-
-    A cascade RE-SWEEPS: the snapshot is taken under the queue lock, but a
-    `schedule_subagent` event already in the supervisor's drain queue can be
-    admitted after it, so one snapshot alone could leave a late descendant
-    running under a Cancelled root. Each sweep cancels what it saw; the loop
-    stops when a fresh snapshot finds nothing new (bounded, so a pathological
-    spawner cannot wedge the caller — the cancelled root's own worker is dead by
-    then, so late arrivals are a draining queue, not an ongoing source).
-
-    Every id gets a TYPED outcome from `queue.cancel_task_custody` — a boolean
-    OR-aggregate would report success while a child that REFUSED to die is still
-    live. Only terminalized ids are marked done; a failed id is retried by the
-    next sweep. The call ends with an UNCONDITIONAL postcondition: it returns True
-    only if nothing of the subtree is live any more.
-
-    Completion always wins: custody is never taken from a task that already
-    reached its own terminal result, and the durable write is refused by the
-    result writer's monotonic guard if it settles mid-teardown.
-
-    Cascade-only: a single cancel is ``cancel_task_custody`` with its typed
-    outcome; the no-intent boolean facade is gone (invariant 14).
+    Fence admission before the first snapshot; bounded re-sweeps catch launches already in the drain queue
+    without letting a spawner wedge the caller. Keep per-member custody outcomes: a boolean OR would report
+    success over a live child. Only terminalized ids leave the work set; failures stay for the next pass.
+    Natural completion wins through the result writer's monotonic guard. A single Stop uses custody directly.
+    Return True only once the summary is durably accounted for and this request's settle commits.
+    ``observation`` carries diagnostic facts of this pass only; no diagnostic can settle or retry a Stop.
     """
     q = _queue_module()
     task_id = str(task_id or "").strip()
     if not task_id:
         return False
+    from ouroboros.cancel_intents import INTENT_REQUESTED, SCOPE_CASCADE, SETTLED_NOT_FOUND, active_intent, settle_intent
+
+    # An unreadable projection is not an empty tree. Only the ingress can widen
+    # a Stop; this driver neither turns a single Stop into a cascade nor drives Close.
+    try:
+        cascade_claim = active_intent(q.DRIVE_ROOT, task_id, strict=True)
+    except Exception:
+        log.warning("Cascade authority could not be read for %s", task_id, exc_info=True)
+        return False
+    if not cascade_claim or cascade_claim.get("scope") != SCOPE_CASCADE or not cascade_claim.get("request_id"):
+        return False
+    request_id = cascade_claim["request_id"]
     # Close admission for the TARGET before the first snapshot (a schedule event
     # already draining would otherwise slip in), then each sweep fences every id it
     # captures — so a child naming a since-removed descendant as its parent is still
     # refused. The fence is the authority; the sweeps only catch children admitted
     # before it existed.
     cascade_token = _next_cascade_token(task_id)
-    # Scope on the ROOT intent: a watchdog replay must re-run the cascade, not a
-    # single cancel that would settle the root and leave descendants live.
-    _record_cascade_scope(q, task_id)
-    # That root intent is the tree's explicit authority (A2): every custody of
-    # this cascade runs under it, so a child whose own mint failed is still
-    # stopped; a tree nobody asked to cancel has none and nothing is touched.
-    cascade_claim = _active_intent(q, task_id)
     with q._queue_lock:
         CANCELLED_ROOT_FENCES[task_id] = utc_now_iso()
         _ACTIVE_CASCADE_FENCES[cascade_token] = {task_id}
@@ -304,11 +291,13 @@ def cancel_task_by_id(task_id: str) -> bool:
             root_task_row = _cascade_delivery_row_locked(q, task_id)
     cancelled = False
     already: set[str] = set()
-    failed: set[str] = set()
     all_outcomes: Dict[str, str] = {}
+    observation = observation if observation is not None else CascadeObservation()
     try:
         for _sweep in range(4):
-            swept, outcomes = _cancel_subtree_sweep(q, task_id, already, cascade_token, cascade_claim)
+            observation.member_waits.clear()
+            observation.carriers.clear()
+            swept, outcomes = _cancel_subtree_sweep(q, task_id, already, cascade_token, cascade_claim, observation=observation)
             cancelled = swept or cancelled
             if not outcomes:
                 break
@@ -319,87 +308,106 @@ def cancel_task_by_id(task_id: str) -> bool:
             already.update(
                 tid for tid, state in outcomes.items() if state in q._CANCEL_TERMINALIZED
             )
-            failed = {tid for tid, state in outcomes.items() if state == q.CANCEL_FAILED}
+        leaf_settled = _recover_cascade_retry_leaf(q, task_id, cascade_claim, all_outcomes)
         # Delegated runs a settled member's end spared wait for this Stop (its verdict); the check below sees the rest.
-        _stop_open_tree_runs(q, task_id, cascade_claim)
-        # UNCONDITIONAL postcondition. For a CASCADE the answer is a property of the
-        # TREE, not a tally of who did the killing: success means nothing of the
-        # subtree is live and nothing refused custody. (A concurrent cascade over
-        # an overlapping subtree may legitimately have done the work — reporting
-        # that as a failure would turn a settled tree into a 503. The endpoint's
-        # own liveness pre-check still answers 404 for a tree that was never live.)
+        run_observations = _stop_open_tree_runs(q, task_id, cascade_claim)
+        if not leaf_settled:
+            return False  # an unconfirmed retry leaf is not a diagnosed cooperative wait
+        from supervisor.cancel_publication import failed_cancel_is_resolved, live_presence_row
+
+        # Restore can publish held PENDING without a result; check the saved queue before live custody.
+        reads, absence_generation = None, None
+        if all_outcomes.get(task_id) == CANCEL_NOT_FOUND:
+            from supervisor.queue_publication import saved_queue_blocks_absence
+            from supervisor.task_ownership import TaskOwnershipRead
+
+            reads = TaskOwnershipRead(q.DRIVE_ROOT)
+            try:
+                if not reads.load(task_id):
+                    if saved_queue_blocks_absence():
+                        return False
+                    # A competing claim can hide a PENDING row until a failed write requeues it.
+                    absent = active_intent(q.DRIVE_ROOT, task_id, strict=True) or {}
+                    absence_generation = absent.get("generation")
+                    if (absent.get("request_id") != request_id or absent.get("scope") != SCOPE_CASCADE
+                            or absent.get("state") != INTENT_REQUESTED or type(absence_generation) is not int):
+                        return False
+            except Exception:
+                log.warning("Cascade absence could not be confirmed for %s", task_id, exc_info=True)
+                return False
+        # A concurrent cascade may have done the work: judge the tree, not who killed it.
         # PHYSICAL liveness only (GR2-1e): the root's own cascade intent stays
         # open until this very check passes, so counting it would be circular.
-        still_live = task_subtree_is_live(task_id, ignore_intents=True)
-        # GR3-8: `failed` holds the LAST sweep's refusals, but a CONCURRENT
-        # cascade/custody may have settled those very ids after that sweep ran
-        # (its claim refused ours, then it finished the teardown). Re-judge each
-        # against the CURRENT durable status — only a genuinely-unsettled
-        # refusal vetoes a converged tree; a stale one must not turn a settled
-        # subtree into a skipped summary and a 503.
+        waiting = task_subtree_live_reason(task_id, ignore_intents=True,
+                                           **({"witnessed_carrier": observation.witnessed_carrier}
+                                              if observation.carriers else {}))
+        # Leaving the live maps does not resolve a refusal; a concurrent teardown
+        # must prove both ready terminal files and released custody.
         failed = {
-            tid for tid in failed
-            if tid and not _settled_status(q.DRIVE_ROOT, tid)
+            tid for tid, state in all_outcomes.items()
+            if state == q.CANCEL_FAILED and not failed_cancel_is_resolved(q, tid)
         }
-        if failed or still_live:
-            log.error(
-                "Subtree cancellation for %s did not settle (failed=%s, still_live=%s)",
-                task_id, sorted(failed), still_live,
-            )
+        if failed or waiting:
+            report_unsettled_cascade(q, task_id, cascade_claim, sorted(failed), waiting,
+                                     run_observations=run_observations, observation=observation)
             return False
         if not cancelled:
             log.info("Subtree %s was already down when this cascade ran", task_id)
-        # GR3-1c: the tree's ONE summary is ALWAYS registered as owed BEFORE the
-        # settle — INCLUDING the replay/already-down path (`not cancelled`), the
-        # exact branch a crash mid-cascade replays through; skipping the message
-        # there replays the incident to silence. Idempotent by the per-intent
-        # delivery_id (GR4-2); a chat-less tree records a typed handoff row.
-        # A2: sweeps suppress per-task delivery; this is the tree's one message.
-        summary_owed = True
+        outcome = CANCEL_CANCELLED
         try:
-            from supervisor.owner_stop import graceful_summary_suppressed
+            if reads is not None:
+                from ouroboros.presence_runner import presence_execution_witness
+
+                # Recheck the signed result; a miss also covers an interrupted predecessor or Presence.
+                result = reads.prepared(task_id)
+                if result:
+                    result = reads.load(task_id)
+                if ((not result or live_presence_row(result))
+                        and presence_execution_witness(task_id, drive_root=reads.root) is not False):
+                    return False
+                if not result:
+                    if task_has_live_ownership(task_id, ownership=reads):
+                        return False
+                    outcome = SETTLED_NOT_FOUND
+            root_intent = active_intent(q.DRIVE_ROOT, task_id, strict=True) or {}
+        except Exception:
+            log.warning("Cascade completion authority could not be read for %s", task_id, exc_info=True)
+            return False
+        if (root_intent.get("request_id") != request_id
+                or root_intent.get("scope") != SCOPE_CASCADE or root_intent.get("state") != INTENT_REQUESTED
+                or type(root_intent.get("generation")) is not int
+                or (absence_generation is not None and root_intent["generation"] != absence_generation)):
+            return False
+        # Owe the tree's one idempotent summary even on an already-down replay.
+        # Sweeps suppress per-task sends; a chatless miss requires a written handoff.
+        try:
+            from supervisor.owner_stop import graceful_completion_delivery
             from supervisor.terminal_delivery import deliver_cascade_summary
 
-            # Q4=A: a graceful stop whose root COMPLETED (owner-requested
-            # finalization) is confirmed by the model's own answer + card
-            # state; the cascade receipt would be a duplicate and is
-            # consciously suppressed (typed forensic row inside the helper).
-            if not graceful_summary_suppressed(q, task_id):
+            summary_owed = graceful_completion_delivery(q, task_id, root_intent)
+            if summary_owed is None:
                 summary_owed = deliver_cascade_summary(
-                    pathlib.Path(q.DRIVE_ROOT), task_id, root_task_row, all_outcomes,
+                    pathlib.Path(q.DRIVE_ROOT), task_id, root_task_row, all_outcomes, intent=root_intent,
+                    **({"require_chatless_handoff": True} if outcome == SETTLED_NOT_FOUND else {}),
                 ) is not False
         except Exception:
             log.warning("Cascade summary delivery failed for %s", task_id, exc_info=True)
             summary_owed = False
-        # GR3-1: the root's cascade coordination intent settles HERE and ONLY
-        # here — the postcondition is the exclusive cascade settle owner (the
-        # atomic scope guard in `settle_intent` refuses every other site), and
-        # the summary above was registered as owed first, so a crash in between
-        # still replays the message. Fenced (GR3-1d) by the freshly-read row's
-        # generation/request_id. GR4-1 (the uniform rule): a summary that could
-        # NOT be durably owed leaves the cascade intent OPEN — the watchdog
-        # re-runs the cascade next tick and re-attempts the registration.
-        try:
-            from ouroboros.cancel_intents import SCOPE_CASCADE, active_intent, settle_intent
-
-            root_intent = active_intent(q.DRIVE_ROOT, task_id)
-            if root_intent and str(root_intent.get("scope") or "") == SCOPE_CASCADE:
-                if summary_owed:
-                    settle_intent(
-                        q.DRIVE_ROOT, task_id, outcome="cancelled",
-                        detail="cascade postcondition: no live subtree remains",
-                        expected_generation=root_intent.get("generation"),
-                        request_id=str(root_intent.get("request_id") or ""),
-                        allow_cascade_scope=True,
-                    )
-                else:
-                    log.warning(
-                        "Cascade summary for %s could not be durably owed; leaving "
-                        "the cascade intent open for the watchdog", task_id,
-                    )
-        except Exception:
-            log.debug("cascade root-intent settle failed for %s", task_id, exc_info=True)
-        return True
+        # The scope CAS reserves retirement for this postcondition. Its checked
+        # request and generation fence settlement; failed delivery leaves watchdog debt.
+        if summary_owed:
+            try:
+                return settle_intent(
+                    q.DRIVE_ROOT, task_id, outcome=outcome,
+                    detail="cascade postcondition: no live subtree remains",
+                    expected_generation=root_intent["generation"], request_id=request_id,
+                    allow_cascade_scope=True,
+                ) is not None
+            except Exception:
+                log.debug("cascade root-intent settle failed for %s", task_id, exc_info=True)
+        else:
+            log.warning("Cascade summary for %s could not be durably owed; leaving the intent open", task_id)
+        return False
     finally:
         # The protected set is dropped only HERE — after the postcondition — so a
         # concurrent cascade's pruning can never evict this cascade's fences while
@@ -408,7 +416,7 @@ def cancel_task_by_id(task_id: str) -> bool:
             _ACTIVE_CASCADE_FENCES.pop(cascade_token, None)
 
 
-def drive_cancel_intent_scope(task_id: str, *, deliver: bool = True) -> str:
+def drive_cancel_intent_scope(task_id: str, *, deliver: bool = True, observation: Optional[CascadeObservation] = None) -> str:
     """Execute the CURRENT durable cancel scope through its existing owner.
 
     Ingress may widen a previously-single request to ``cascade`` and Stop-now
@@ -454,80 +462,30 @@ def drive_cancel_intent_scope(task_id: str, *, deliver: bool = True) -> str:
     if str(intent.get("scope") or "") == SCOPE_CASCADE:
         return (
             CANCEL_CANCELLED
-            if q.cancel_task_by_id(task_id)
+            if q.cancel_task_by_id(task_id, **({"observation": observation} if observation is not None else {}))
             else CANCEL_FAILED
         )
     return q.cancel_task_custody(task_id, deliver=deliver)
 
 
-def _record_cascade_scope(q: Any, task_id: str) -> None:
-    """Stamp ``scope=cascade`` on the root's EXISTING intent.
-
-    Every cancel ingress records the durable intent (owner batch-4 1=A); this
-    records the SHAPE the supervisor is actually running, because a crash
-    mid-cascade leaves that intent open and a watchdog replaying it as a SINGLE
-    cancel would settle the root while its live descendants kept running and
-    spending. Deliberately no minting: an intent this call created would be one
-    nobody promised to settle.
-
-    A failure here is LOUD (GR2-1c): the HTTP cascade ingress now mints its
-    intent with the cascade scope itself, which makes this call the second
-    line of defense — but for other ingresses it can still be the write that
-    decides whether a crash replays the cascade or silently drops the
-    descendants, so it is a warning plus a typed forensic row, never a debug
-    whisper.
-    """
-    try:
-        from ouroboros.cancel_intents import SCOPE_CASCADE, mark_intent_scope
-
-        mark_intent_scope(q.DRIVE_ROOT, task_id, SCOPE_CASCADE)
-    except Exception:
-        log.warning("cascade scope record failed for %s", task_id, exc_info=True)
-        try:
-            q.append_jsonl(
-                pathlib.Path(q.DRIVE_ROOT) / "logs" / "supervisor.jsonl",
-                {"ts": utc_now_iso(), "type": "cascade_scope_record_failed",
-                 "task_id": task_id},
-            )
-        except Exception:
-            log.debug("cascade-scope forensic append failed for %s", task_id, exc_info=True)
-
-
 def cancel_task_custody(
     task_id: str, *, deliver: bool = True, cascade_claim: Optional[Dict[str, Any]] = None,
+    observation: Optional[CascadeObservation] = None,
 ) -> str:
     """Cancel one task and return a TYPED outcome, never a bare boolean.
 
-    The ONE settle owner for cancellation (phase A): every ingress records a
-    durable cancel intent first (``ouroboros.cancel_intents``); this custody
-    CLAIMS that intent before teardown and SETTLES it with the terminal outcome.
-    The supervisor watchdog only re-feeds open intents back here — it never
-    settles on its own.
+    The sole settle owner follows the durable intent; the watchdog only re-feeds it.
+    Claim before any capture so concurrent callers cannot both settle and emit
+    ``task_done``. A refused claim means ``failed`` without mutation; no intent
+    is a typed no-op unless the root's open ``cascade_claim`` covers the descendant.
 
-    CUSTODY model, in strictly ordered phases:
-
-    0. CLAIM FIRST (GR2-2). The durable intent is claimed BEFORE any custody
-       mutation. Two custody attempts racing the same task used to interleave —
-       the loser entered the capture-miss lane before the winner claimed, saw
-       no live claim, and double-settled (two ``cancelled`` writes, two
-       ``task_done`` events). A refused claim is ``failed`` with ZERO
-       mutation; no intent at all is a typed no-op with ZERO mutation (A2,
-       invariant 14) unless ``cascade_claim`` — the root's open cascade intent
-       a subtree sweep runs under — authorizes this descendant.
-    1. UNDER THE QUEUE LOCK — capture. A pending task leaves q.PENDING; a running
-       task keeps its authoritative q.RUNNING row and its worker slot is marked
-       ``reaping`` so no other actor can dispatch, reap, or respawn it.
-       A task that already reached its OWN settled result is not captured at
-       all: natural completion wins, keeps its result AND its own event.
-    2. OUTSIDE THE LOCK — kill and JOIN the worker. Process teardown must never
-       hold the global queue lock (it blocks every admission and dispatch for
-       the duration), and the death must be CONFIRMED, not assumed.
-    3. Only after confirmed death AND a successful durable write does the task
-       become publicly cancelled: terminal result, `task_done`, worker respawn,
-       drive cleanup, snapshot. If either step fails, custody is RESTORED (the
-       task goes back where it came from), the intent claim is released for the
-       watchdog to retry, and the outcome is ``failed`` — the caller must not
-       report a cancellation that did not happen.
+    Capture under the queue lock: remove pending work or mark its worker
+    ``reaping`` while leaving the RUNNING row visible to other custody readers.
+    Natural completion keeps its terminal result and event, but a still-live
+    worker can be captured. Kill and join off-lock so admission can continue.
+    Public cancellation (terminal result, ``task_done``, respawn, drive cleanup,
+    snapshot) requires confirmed worker death and a durable outcome. On failure,
+    restore custody and release the claim so the watchdog can retry; return ``failed``.
 
     A workspace task's cancelled result carries ``artifact_attribution:
     "shared_unproven"``: the shared tree is captured outside the normal
@@ -557,8 +515,12 @@ def cancel_task_custody(
         _release_intent_claim(q, task_id, error="An ordinary Stop joined Close", intent=exact)
         return CANCEL_FAILED
 
-    from supervisor.task_ownership import observe_cancel_retry
-    retry = observe_cancel_retry(q, task_id)
+    from ouroboros.cancel_intents import SCOPE_SINGLE, _LATCH_SOURCE
+    from supervisor.task_ownership import TaskOwnershipRead, observe_cancel_retry
+    intent_before = _active_intent(q, task_id)
+    # A proven physical latch can have a successor; its debt stays on the physical id.
+    exact_latch = intent_before.get("source") == _LATCH_SOURCE and intent_before.get("scope") == SCOPE_SINGLE
+    retry = (TaskOwnershipRead(q.DRIVE_ROOT), task_id, "") if exact_latch else observe_cancel_retry(q, task_id)
     if retry is None:
         return CANCEL_FAILED
     reads, retry_target, settled_retry_status = retry
@@ -574,6 +536,12 @@ def cancel_task_custody(
     # under the queue lock makes every admission wait on SQLite, and a result
     # landing meanwhile is re-read after the kill (completion wins) or on miss.
     prepared = reads.prepared(task_id)
+    if ((cascade_claim or {}).get("task_id") == task_id and prepared.get("status") == "interrupted"
+            and prepared.get("superseded_by")):
+        with q._queue_lock:
+            if (task_id not in q.RUNNING and not any(isinstance(r, dict) and r.get("id") == task_id for r in q.PENDING)
+                    and not any(w.busy_task_id == task_id for w in workers.WORKERS.values())):
+                return CANCEL_NOT_FOUND  # only the addressed physical retry still owes custody
     settled = settled_status_of(prepared)
     from supervisor.cancel_publication import runner_takes_stop  # a witnessed Presence author's Stop is its runner's
     runner_owned = not settled and runner_takes_stop(q, task_id, prepared)
@@ -586,8 +554,6 @@ def cancel_task_custody(
     # slot), so the watchdog would re-feed the intent into a permanent
     # CANCEL_FAILED loop. An ABANDONED claim is the proof the previous owner is
     # gone, and the only condition under which its slot is taken over.
-    intent_before = _active_intent(q, task_id)
-
     # ---- phase 0: claim the intent BEFORE any mutation (GR2-2) -------------
     # Exclusivity comes from the claim, not from capture order: whichever
     # custody claims first owns the settle; the loser exits with ``failed``
@@ -601,7 +567,7 @@ def cancel_task_custody(
     if not intent and not cascade_claim:
         # No durable request, no authority: typed from the stored result, nothing touched.
         return CANCEL_ALREADY_SETTLED if settled else CANCEL_NOT_FOUND
-    generation = intent.get("generation")
+    deliver = deliver and not intent.get("cascade_latch")  # only the tree summarizes this recovery
     request_id = str(intent.get("request_id") or "")
     # Takeover authority (AR2-11, re-based on claim-first): our claim proves a
     # takeover ONLY if the pre-claim row was an ABANDONED custody claim on the
@@ -625,29 +591,18 @@ def cancel_task_custody(
     captured_meta = None
     captured_running = None
     with q._queue_lock:
-        if settled:
-            # Natural completion (or an earlier cancel) already decided this task.
-            # A QUEUED row for a task with a terminal result is a ghost and is
-            # dropped. A live WORKER is a different fact (GR6-1: the pipeline
-            # persists the terminal result BEFORE post-task cognition ends), so
-            # a settled RESULT does not mean a dead PROCESS — a busy worker is
-            # captured below exactly like the unsettled path and driven through
-            # kill/join. Completion wins on the write (the monotonic guard
-            # keeps the stored terminal result) and the intent settles
-            # ``already_settled`` only after the confirmed death.
-            for index, item in enumerate(list(q.PENDING)):
-                if str(item.get("id")) == task_id:
-                    q.PENDING.pop(index)
-                    break
-        else:
-            for index, item in enumerate(list(q.PENDING)):
-                if str(item.get("id")) == task_id:
-                    captured_pending = q.PENDING.pop(index)
-                    break
-            if captured_pending is None:
-                from supervisor.conversation_lane import take_awaiting_turn
-                captured_awaiting = take_awaiting_turn(task_id)
-                captured_pending = captured_awaiting["task"] if captured_awaiting else None
+        # Drop a queued terminal as a ghost, but still check for a worker
+        # spending in post-task cognition. Only confirmed death settles its
+        # intent; the monotonic guard keeps the terminal result (GR6-1).
+        for index, item in enumerate(q.PENDING):
+            if str(item.get("id")) == task_id:
+                item = q.PENDING.pop(index)
+                captured_pending = None if settled else item
+                break
+        if not settled and captured_pending is None:
+            from supervisor.conversation_lane import take_awaiting_turn
+            captured_awaiting = take_awaiting_turn(task_id)
+            captured_pending = captured_awaiting["task"] if captured_awaiting else None
         if captured_pending is None:
             for worker in workers.WORKERS.values():
                 if worker.busy_task_id == task_id and not runner_owned:
@@ -697,10 +652,15 @@ def cancel_task_custody(
     if captured_pending is None and captured_worker is None:
         from ouroboros.review_operation import task_has_live_review_operation
 
-        if task_has_live_review_operation(q.DRIVE_ROOT, task_id):
+        unsure: List[str] = []
+        if task_has_live_review_operation(q.DRIVE_ROOT, task_id, unsure=unsure):
             # The operation reads this durable Stop. Keep it open until paid
             # workers release custody; a terminal author is not proof of that.
-            _release_intent_claim(q, task_id, error="review operation still owns paid work", intent=intent)
+            waiting_for = "review_controller_unverified" if unsure else "review_operation"
+            if observation is not None:
+                observation.member_waits[task_id] = waiting_for
+            error = "review controller liveness could not be confirmed" if unsure else "review operation still owns paid work"
+            _release_intent_claim(q, task_id, error=error, intent=intent, waiting_for=waiting_for)
             return CANCEL_FAILED
         # A settled row does not prove the direct turn is done: the pipeline
         # persists the terminal BEFORE post-task cognition, whose in-process
@@ -711,10 +671,17 @@ def cancel_task_custody(
         turn = workers.direct_chat_turn(task_id)
         from supervisor.cancel_publication import finish_in_process_turn  # a live inline Presence turn too
         in_process = finish_in_process_turn(q, task_id, turn, prepared, intent=intent, deliver=deliver,
-                                            runner_owned=runner_owned)
+                                            runner_owned=runner_owned, observation=observation)
         if in_process is not None:
             return in_process
     if settled and captured_worker is None and not captured_was_reaping:
+        if intent or cascade_claim:
+            from ouroboros.headless import terminal_task_files_ready
+            from ouroboros.cancel_retry_lineage import retry_root_shape
+
+            if (not terminal_task_files_ready(q.DRIVE_ROOT, prepared, prepared)
+                    or not prepared.get("child_drive_root") and retry_root_shape(task_id, prepared)["is_retry_root_attempt"]):
+                return _finalize_cancel_intent_on_miss(q, task_id, intent=intent, deliver=deliver)
         # A slot stranded at ``reaping`` by a custody attempt that crashed is
         # recovered HERE too: the task settled on its own afterwards, so nothing
         # else will ever revisit that worker.
@@ -759,13 +726,18 @@ def cancel_task_custody(
         if intent:
             _release_intent_claim(
                 q, task_id, error="slot owned by reaper or live custody",
-                expected_generation=generation, request_id=request_id,
+                intent=intent,
             )
         return CANCEL_FAILED
     try:
+        from ouroboros.cancel_retry_lineage import retry_root_shape
+
+        # A logical cascade aliases the physical retry instead of minting an exact leaf claim.
+        covering = (cascade_claim if not intent and cascade_claim
+                    and retry_root_shape(task_id, prepared)["is_retry_root_attempt"] else None)
         if captured_pending is not None:
             return _finish_captured_pending(task_id, captured_pending, intent=intent, awaiting=captured_awaiting,
-                                            may_close=not cascade_claim)
+                                            may_close=not cascade_claim, covering_retry_stop=covering)
         if captured_worker is not None:
             # ``settled_status`` (GR6-1b): a settled RESULT with a live WORKER
             # goes through the SAME kill/join path — the stored terminal truth
@@ -773,9 +745,9 @@ def cancel_task_custody(
             return _finish_captured_running(
                 task_id, captured_worker, captured_meta or {},
                 intent=intent, deliver=deliver, settled_status=settled,
-                captured_running=captured_running,
+                captured_running=captured_running, observation=observation, covering_retry_stop=covering,
             )
-        return _finalize_cancel_intent_on_miss(q, task_id, intent=intent)
+        return _finalize_cancel_intent_on_miss(q, task_id, intent=intent, deliver=deliver)
     except Exception:
         # A crash BETWEEN the capture and the respawn is what strands a slot at
         # ``reaping`` forever (the reaper's step-5 self-heal has the same
@@ -786,7 +758,7 @@ def cancel_task_custody(
                          awaiting=captured_awaiting)
         _release_intent_claim(
             q, task_id, error="custody raised mid-teardown",
-            expected_generation=generation, request_id=request_id,
+            intent=intent,
         )
         return CANCEL_FAILED
 
@@ -926,6 +898,14 @@ def _settle_retry_lineage_completion(
     if intent.get("claim_refused"):
         return CANCEL_FAILED
     if intent:
+        from supervisor.cancel_publication import _settled_retry_files_ready
+
+        try:
+            if not _settled_retry_files_ready(q, retry_task_id):
+                raise RuntimeError("retry terminal not ready")
+        except Exception:
+            _release_intent_claim(q, intent_task_id, error="retry terminal file publication unresolved", intent=intent)
+            return CANCEL_FAILED
         _settle_intent(
             q,
             intent_task_id,
@@ -1007,12 +987,11 @@ def _cancel_live_retry_successor(
 def _settle_intent(
     q: Any, task_id: str, *, outcome: str, detail: str = "",
     intent: Optional[Dict[str, Any]] = None,
-) -> None:
-    """Settle (remove) the durable intent with its terminal outcome (fail-soft).
+) -> bool:
+    """Report whether this exact claim settled (fail-soft).
 
-    ``intent`` is the row this custody CLAIMED: its generation fences the write,
-    so a custody attempt that was taken over cannot delete an intent the new
-    owner is still working.
+    Only this custody's exact request and generation fence the write. Cascade
+    coverage alone does not let a member settle another claim.
 
     CASCADE OWNERSHIP (GR3-1, superseding the GR2-1e live-descendants gate): a
     ``scope=cascade`` intent is the WHOLE TREE's watchdog replay trigger AND
@@ -1025,33 +1004,35 @@ def _settle_intent(
     cannot settle it either — and this caller's fenced claim is released in
     the same write, keeping the intent watchdog-replayable.
     """
+    if not intent or not intent.get("request_id") or type(intent.get("generation")) is not int:
+        return False
     try:
         from ouroboros.cancel_intents import settle_intent
 
-        settle_intent(
+        return settle_intent(
             q.DRIVE_ROOT, task_id, outcome=outcome, detail=detail,
-            expected_generation=(intent or {}).get("generation"),
-            request_id=str((intent or {}).get("request_id") or ""),
-        )
+            expected_generation=intent["generation"], request_id=intent["request_id"],
+        ) is not None
     except Exception:
         log.debug("cancel-intent settle failed for %s", task_id, exc_info=True)
+        _release_intent_claim(q, task_id, error="cancel-intent settlement failed", intent=intent)
+        return False
 
 
 def _release_intent_claim(
     q: Any, task_id: str, *, error: str,
-    expected_generation: Optional[int] = None, request_id: str = "",
-    intent: Optional[Dict[str, Any]] = None,
+    intent: Optional[Dict[str, Any]] = None, waiting_for: str = "",
 ) -> None:
-    """Return a claimed intent to ``requested`` so the watchdog retries (fail-soft)."""
-    if intent is not None:
-        expected_generation = intent.get("generation")
-        request_id = str(intent.get("request_id") or "")
+    """Return this exact claim to ``requested`` so the watchdog retries (fail-soft)."""
+    if not intent or not intent.get("request_id") or type(intent.get("generation")) is not int:
+        return
     try:
         from ouroboros.cancel_intents import release_claim
 
         release_claim(
             q.DRIVE_ROOT, task_id, error=error,
-            expected_generation=expected_generation, request_id=request_id,
+            expected_generation=intent["generation"], request_id=intent["request_id"],
+            waiting_for=waiting_for, observed_intent=intent,
         )
     except Exception:
         log.debug("cancel-intent claim release failed for %s", task_id, exc_info=True)
@@ -1085,13 +1066,23 @@ def _restore_custody(
 
 
 def _finish_captured_pending(task_id: str, task: Dict[str, Any], *, intent: Optional[Dict[str, Any]] = None,
-                             awaiting: Any = None, may_close: bool = True, exact_park: Any = None) -> str:
+                             awaiting: Any = None, may_close: bool = True, exact_park: Any = None,
+                             covering_retry_stop: Optional[Dict[str, Any]] = None) -> str:
     """A queued task (or a lane turn ``awaiting`` its carrier) has no process: persist first, publish second. Under a
     cascade (``may_close`` False) a closure intent it joined is an ordinary cancel of the row."""
     q = _queue_module()
     from ouroboros.task_results import STATUS_CANCELLED, load_task_result, write_task_result
+    from supervisor.cancel_publication import with_terminal_parent
     from supervisor.ended_work_helpers import prepare_closure, stop_closed_runs
 
+    answer_waiter = None
+    if awaiting is not None:
+        from supervisor.conversation_lane import armed, spawn_refusal
+
+        if not armed() and spawn_refusal():  # the failed initializer left no task_done consumer
+            from ouroboros.presence_carrier import unstarted_stop_waiter
+
+            answer_waiter = unstarted_stop_waiter(task_id, awaiting)
     cost_fields = _reconstructed_cost_fields(q, task_id, task)
     closure = prepare_closure(q, task_id, task, intent, awaiting, cost_fields, exact=exact_park) if may_close else None
     if isinstance(closure, str):
@@ -1099,9 +1090,11 @@ def _finish_captured_pending(task_id: str, task: Dict[str, Any], *, intent: Opti
     closing = closure or {}
     try:
         existing = load_task_result(q.DRIVE_ROOT, task_id) or {}
+        publication = ({"_last_word": closing.get("last_word"), "_publication": closing.get("commit_guard")}
+                       if closing else _cascade_result_guard(q, task_id, intent, covering_retry_stop=covering_retry_stop))
         stored = write_task_result(
-            q.DRIVE_ROOT, task_id, STATUS_CANCELLED, _last_word=closing.get("last_word"), _cancel_observed=True,
-            _publication=closing.get("commit_guard"), **{**closing.get("lineage", {}), **_cancel_result_fields(
+            q.DRIVE_ROOT, task_id, STATUS_CANCELLED, _cancel_observed=True,
+            **publication, **{**closing.get("lineage", {}), **_cancel_result_fields(
                 task, existing=existing, result=closing.get("result") or "Task cancelled by user/agent request.",
                 **closing.get("cancel_fields", {}), **cost_fields, **_intent_outcome_fields(intent or {}),
             )},
@@ -1118,14 +1111,19 @@ def _finish_captured_pending(task_id: str, task: Dict[str, Any], *, intent: Opti
         # The writer's monotonic guard refused it: it settled on its own between capture and write; that stands.
         if not announce(CANCEL_ALREADY_SETTLED):
             return CANCEL_FAILED
-        _settle_intent(q, task_id, outcome=SETTLED_ALREADY, detail=str((stored or {}).get("status") or ""), intent=intent)
+        if covering_retry_stop is None:
+            _settle_intent(q, task_id, outcome=SETTLED_ALREADY, detail=str((stored or {}).get("status") or ""), intent=intent)
         return CANCEL_ALREADY_SETTLED
     if closing:  # the closure won its write; its helper's delegated runs stop only now, before the intent settles
         stop_closed_runs(q, task_id)
     if not announce(CANCEL_CANCELLED):  # the written verdict stands; the replay delivers, then settles and publishes
         return CANCEL_FAILED
-    _settle_intent(q, task_id, outcome="cancelled", detail=closing.get("detail") or "cancelled while pending", intent=intent)
-    q._emit_cancel_task_done(task, task_id, cost_fields=cost_fields)
+    if covering_retry_stop is None:  # only the logical cascade's postcondition settles its claim
+        _settle_intent(q, task_id, outcome="cancelled", detail=closing.get("detail") or "cancelled while pending", intent=intent)
+    if answer_waiter is not None:
+        answer_waiter()  # the durable cancellation answers the exact request, even without a draining loop
+    q._emit_cancel_task_done(with_terminal_parent(task, stored), task_id, cost_fields=cost_fields,
+                             **({"presence_waiter_retired": True} if answer_waiter is not None else {}))
     q.persist_queue_snapshot(reason="cancel_pending")
     return CANCEL_CANCELLED
 
@@ -1134,6 +1132,8 @@ def _finish_captured_running(
     task_id: str, worker: Any, meta: Dict[str, Any], *,
     intent: Optional[Dict[str, Any]] = None, deliver: bool = True,
     settled_status: str = "", captured_running: Optional[Dict[str, Any]] = None,
+    observation: Optional[CascadeObservation] = None,
+    covering_retry_stop: Optional[Dict[str, Any]] = None,
 ) -> str:
     """A running task: CONFIRM the process is dead, persist, then publish.
 
@@ -1172,12 +1172,31 @@ def _finish_captured_running(
         _release_intent_claim(q, task_id, error="worker teardown raised", intent=intent)
         return CANCEL_FAILED
     if worker.proc.is_alive():
-        # A stubborn process is NOT a cancelled task: restoring custody keeps the
-        # tree honest (still live, still owned by this worker) so the caller can
-        # report a refusal instead of an imaginary success.
-        log.error("Worker for %s survived kill escalation; cancellation refused", task_id)
+        from supervisor import workers
+        from supervisor.cancel_publication import _carrier_stamp
+        from supervisor.inline_carrier import InlineCarrier
+
+        wait = ""
+        inline = isinstance(worker.proc, InlineCarrier)
+        if inline and worker.proc.stop_requested and not worker.proc.stop_request_failed:
+            with q._queue_lock:
+                if (captured_running is not None and q.RUNNING.get(task_id) is captured_running
+                        and _carrier_stamp(captured_running) == _carrier_stamp(meta)
+                        and meta.get("worker_id") == worker.wid and workers.WORKERS.get(worker.wid) is worker):
+                    wait = "inline_executor"
+                    if observation is not None:
+                        observation.member_waits[task_id] = wait
+                        observation.carriers[task_id] = (captured_running, _carrier_stamp(meta))
+        # Both branches restore custody. A cooperative thread is still live, but no OS kill was attempted.
+        if wait:
+            error = "inline executor has not exited"
+        else:
+            error = "worker survived kill escalation"
+            if inline:
+                error = "inline Stop request failed" if worker.proc.stop_request_failed else "inline executor ownership unconfirmed"
+            log.error("Cancellation not confirmed for %s: %s", task_id, error)
         _restore_custody(task_id, worker=worker)
-        _release_intent_claim(q, task_id, error="worker survived kill escalation", intent=intent)
+        _release_intent_claim(q, task_id, intent=intent, waiting_for=wait, error=error)
         return CANCEL_FAILED
 
     _reconcile_dead_review_owner(q.DRIVE_ROOT, int(getattr(worker.proc, "pid", 0) or 0))
@@ -1214,8 +1233,9 @@ def _finish_captured_running(
             owed_ok = _register_owed_terminal_delivery(
                 q, task, task_id, stored, deliver=deliver, unreconciled_runs=unreconciled,
             )
-            _settle_or_reopen_intent(q, task_id, owed_ok=owed_ok, intent=intent,
-                                     outcome=SETTLED_ALREADY, detail=str(stored["status"]))
+            if covering_retry_stop is None:
+                _settle_or_reopen_intent(q, task_id, owed_ok=owed_ok, intent=intent,
+                                         outcome=SETTLED_ALREADY, detail=str(stored["status"]))
             return _publish_cancelled_task(
                 q, task_id, task, worker, stored, stored_cost,
                 deliver=deliver, unreconciled_runs=unreconciled,
@@ -1313,6 +1333,7 @@ def _finish_captured_running(
         existing = load_task_result(q.DRIVE_ROOT, task_id) or {}
         stored = write_task_result(
             q.DRIVE_ROOT, task_id, STATUS_CANCELLED, _cancel_observed=True,
+            **_cascade_result_guard(q, task_id, intent, covering_retry_stop=covering_retry_stop),
             **_cancel_result_fields(
                 task, existing=existing, artifact_capture=captured, **cost_fields,
                 **_intent_outcome_fields(intent or {}),
@@ -1347,26 +1368,21 @@ def _finish_captured_running(
     # released for the watchdog) instead of settling over an unowed answer; the retry finds
     # the settled result and re-delivers on the miss lane. Completion wins (owner 4=A).
     if stored_status != STATUS_CANCELLED:
+        if not terminal_task_files_ready(q.DRIVE_ROOT, task, stored):
+            _restore_custody(task_id, worker=worker)
+            _release_intent_claim(q, task_id, error="concurrent completion still owes terminal files", intent=intent)
+            return CANCEL_FAILED
         owed_ok = _register_owed_terminal_delivery(
             q, task, task_id, stored, deliver=deliver,
             salvage_text=salvage_text, salvage_path=salvage_path,
             unreconciled_runs=unreconciled,
         )
-    if not owed_ok and intent and intent.get("request_id"):
-        _release_intent_claim(
-            q, task_id, error="owed terminal-delivery registration failed",
-            intent=intent,
-        )
-    elif stored_status == STATUS_CANCELLED:
-        _settle_intent(q, task_id, outcome="cancelled", detail="worker terminated",
-                       intent=intent)
-    else:
-        # Completion wins (owner 4=A): the worker persisted its own terminal
-        # result and the monotonic guard refused ours. Stamping a forensic
-        # ``cancelled`` outcome over a task that COMPLETED would put the lie back
-        # into the ledger the redesign exists to clean.
-        _settle_intent(q, task_id, outcome=SETTLED_ALREADY, detail=stored_status,
-                       intent=intent)
+    if covering_retry_stop is None:
+        # Use the stored winner; the logical cascade settles only after its own summary is owed.
+        cancelled = stored_status == STATUS_CANCELLED
+        _settle_or_reopen_intent(q, task_id, owed_ok=owed_ok, intent=intent,
+                                 outcome="cancelled" if cancelled else SETTLED_ALREADY,
+                                 detail="worker terminated" if cancelled else stored_status)
     return _publish_cancelled_task(
         q, task_id, task, worker, stored, cost_fields,
         deliver=deliver, salvage_text=salvage_text, salvage_path=salvage_path,
@@ -1401,39 +1417,42 @@ def sweep_cancel_intents(*, now: Optional[float] = None) -> Dict[str, str]:
 
     current = now if now is not None else _time.time()
     outcomes: Dict[str, str] = {}
-    try:
-        # GR5-6: the watchdog is THE enforcement read — a corrupt projection is
-        # disclosed (typed forensic row) instead of reading as "no intents".
-        intents = active_intents(q.DRIVE_ROOT, disclose_corruption=True, include_close=True)
-    except Exception:
-        log.debug("cancel-intent sweep read failed", exc_info=True)
-        return {}
-    for task_id, intent in intents.items():
-        if intent.get("state") == INTENT_CLAIMED and not claim_is_abandoned(intent, now=current):
-            continue  # custody in flight; its owner settles or releases
-        if sweep_owner_stop_hold(q, task_id, intent, now=current):
-            # S3 policy-aware hold (§12.2 item 9): the graceful episode owns
-            # this intent until its shared deadline; custody is NOT fed.
-            outcomes[task_id] = OWNER_STOP_HOLDING
-            continue
-        raw = str(intent.get("requested_at") or "").replace("Z", "+00:00")
+    from supervisor.worker_health import retry_stop_handoff_sweep
+
+    with retry_stop_handoff_sweep(q.DRIVE_ROOT):
         try:
-            requested_ts = datetime.fromisoformat(raw).timestamp()
-        except (TypeError, ValueError):
-            requested_ts = 0.0
-        if requested_ts and (current - requested_ts) < _INTENT_WATCHDOG_MIN_AGE_SEC:
-            continue  # give the in-band control event its tick first
-        try:
-            outcomes[task_id] = drive_cancel_intent_scope(task_id)
+            # GR5-6: the watchdog is THE enforcement read — a corrupt projection is
+            # disclosed (typed forensic row) instead of reading as "no intents".
+            intents = active_intents(q.DRIVE_ROOT, disclose_corruption=True, include_close=True)
         except Exception:
-            log.warning("cancel-intent sweep custody failed for %s", task_id, exc_info=True)
-            outcomes[task_id] = CANCEL_FAILED
+            log.debug("cancel-intent sweep read failed", exc_info=True)
+            return {}
+        for task_id, intent in intents.items():
+            if intent.get("state") == INTENT_CLAIMED and not claim_is_abandoned(intent, now=current):
+                continue  # custody in flight; its owner settles or releases
+            if sweep_owner_stop_hold(q, task_id, intent, now=current):
+                # S3 policy-aware hold (§12.2 item 9): the graceful episode owns
+                # this intent until its shared deadline; custody is NOT fed.
+                outcomes[task_id] = OWNER_STOP_HOLDING
+                continue
+            raw = str(intent.get("requested_at") or "").replace("Z", "+00:00")
+            try:
+                requested_ts = datetime.fromisoformat(raw).timestamp()
+            except (TypeError, ValueError):
+                requested_ts = 0.0
+            if requested_ts and (current - requested_ts) < _INTENT_WATCHDOG_MIN_AGE_SEC:
+                continue  # give the in-band control event its tick first
+            try:
+                outcomes[task_id] = drive_cancel_intent_scope(task_id)
+            except Exception:
+                log.warning("cancel-intent sweep custody failed for %s", task_id, exc_info=True)
+                outcomes[task_id] = CANCEL_FAILED
     return outcomes
 
 
 def _cancel_subtree_sweep(
     q: Any, task_id: str, already: set[str], cascade_token: str = "",
-    cascade_claim: Optional[Dict[str, Any]] = None,
+    cascade_claim: Optional[Dict[str, Any]] = None, *, observation: Optional[CascadeObservation] = None,
 ) -> Tuple[bool, Dict[str, str]]:
     """One snapshot pass over the live subtree of ``task_id``: fence what it sees,
     then cancel it under the root's ``cascade_claim``. Returns
@@ -1494,7 +1513,7 @@ def _cancel_subtree_sweep(
         _prune_cancellation_fences(protected={task_id, *cancel_order})
     if not cancel_order:
         return False, {}
-    _append_cascade_snapshot_log(q, task_id, cancel_order, already)
+    (observation or CascadeObservation()).snapshot_subtree(q, task_id, cascade_claim or {}, cancel_order, bool(already))
     # Every captured descendant gets its OWN durable intent before custody runs
     # (owner batch-4 1=A applies to the whole tree, not only the id the owner
     # named): a crash mid-cascade otherwise leaves the descendants with no
@@ -1547,36 +1566,10 @@ def _cancel_subtree_sweep(
         # Children first (cancel_order is depth-sorted), each with its own typed
         # result — the parent's success can never mask a child's refusal.
         # deliver=False: the cascade delivers ONE root summary, not N messages.
-        outcomes[live_id] = q.cancel_task_custody(live_id, deliver=False, cascade_claim=cascade_claim)
+        outcomes[live_id] = q.cancel_task_custody(live_id, deliver=False, cascade_claim=cascade_claim,
+                                                **({"observation": observation} if observation is not None else {}))
         cancelled = outcomes[live_id] == q.CANCEL_CANCELLED or cancelled
     return cancelled, outcomes
-
-
-def _append_cascade_snapshot_log(
-    q: Any, task_id: str, cancel_order: List[str], already: set[str],
-) -> None:
-    """Record the captured snapshot — FAIL-SOFT.
-
-    The durable latch and the fences are already committed by the time this runs,
-    so letting a telemetry write raise would abort the transaction after the tree
-    was fenced and latched: the caller would answer 503 and never schedule the
-    teardown, leaving a cancel-requested tree still running. Losing a log line is
-    the strictly smaller loss.
-    """
-    try:
-        q.append_jsonl(
-            pathlib.Path(q.DRIVE_ROOT) / "logs" / "supervisor.jsonl",
-            {
-                "ts": utc_now_iso(),
-                "type": "task_cancel_subtree_snapshot",
-                "root_task_id": task_id,
-                "descendant_task_ids": [tid for tid in cancel_order if tid != task_id],
-                "descendant_count": len([tid for tid in cancel_order if tid != task_id]),
-                "resweep": bool(already),
-            },
-        )
-    except Exception:
-        log.warning("Failed to log the cascade snapshot for %s", task_id, exc_info=True)
 
 
 # Acceptance-fence, budget-resume and Project-deletion transitions live in
@@ -1595,5 +1588,6 @@ from supervisor.queue_transitions import (  # noqa: E402, F401 -- intentional pu
     start_project_deletion,
     task_has_live_ownership,
     task_subtree_is_live,
+    task_subtree_live_reason,
     transition_acceptance_fence,
 )

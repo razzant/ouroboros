@@ -2,7 +2,8 @@
 
 Descent through my own tellings. Each relation is named as what it is, and no other is invented: a page
 *seals* rows and notes, a part *folds* members, an account *cites* source versions, a selection *replaces*
-records, a ``legacy`` section *retells* a positional range of its room. No common parent and no containment
+records, a ``legacy`` section *retells* a positional range of its room, a telling *stands over* rows of any rooms
+and over record versions. No common parent and no containment
 tree is claimed; a room is no record, only the place its records and rows belong to.
 
 - **A room** (``room_id``): its acting tellings in publication order: its own records as
@@ -17,7 +18,8 @@ tree is claimed; a room is no record, only the place its records and rows belong
   each sealed room's reading order, recorded, found and missing counted per room, then its notes (a withdrawn page
   says it formerly sealed them); a part's members; an account's sources, each at the version it cites with what
   changed since (``ChronicleStore._source_state``); a selection's account and the records it replaces; a legacy
-  section's range. A record with no such relation says so.
+  section's range; a telling's rows as a page's, by room, then the records it holds and those it cites, each at the
+  version it froze. A record with no such relation says so.
 
 A run is shown in reading order, but rows=true reads stored order, so each run's readers are its maximal
 stored-contiguous slices: following them returns exactly the run's rows.
@@ -50,7 +52,7 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
 from ouroboros import chat_chain, memory_inventory
 from ouroboros.chronicle_import import LEGACY_ROOM_ID, legacy_frontier, row_lineage
-from ouroboros.chronicle_store import ChronicleStore, capture, draft_signer
+from ouroboros.chronicle_store import STORY_KINDS, ChronicleStore, capture, draft_signer
 from ouroboros.dialogue_provenance import in_reading_order, rooms_read_by_time, row_author
 from ouroboros.store import StoreError
 from ouroboros.text_sentences import first_sentence
@@ -58,9 +60,11 @@ from ouroboros.tool_capabilities import result_window
 
 NO_LEAD = " (record opening, no lead)"  # the view's label (``memory_view._page_label``, ``_note_pointer``)
 NOT_ACTIVATED = "chronicle not activated"
-RELATIONS = {"page": "seals", "part": "folds", "account": "cites", "selection": "replaces", "legacy": "retells"}
-_SELECTORS = ("rows", "story", "owner_words", "source_ref", "proposed_selection", "after_seq", "revision", "task_id",
-              "period", "from", "to")
+RELATIONS = {"page": "seals", "part": "folds", "account": "cites", "selection": "replaces", "legacy": "retells",
+             "telling": "stands over"}
+_FORMER = {"seals": "formerly sealed", "folds": "formerly folded", "stands over": "formerly stood over"}
+_LISTED = (*STORY_KINDS, "telling")  # a room's acting tellings of every kind, in publication order
+_SELECTORS = ("rows", "story", "owner_words", "source_ref", "after_seq", "revision", "task_id", "period", "from", "to")
 _ORDER = "listed order"
 
 
@@ -190,13 +194,13 @@ class _Lister:
     def room(self, room: str) -> Tuple[str, List[_Entry]]:
         head = (f"members of room:{room}: its acting tellings in publication order, then its untold rows as runs in "
                 "the room's reading order")
-        own = self.store.room_records(room)
+        own = self.store.room_records(room, kinds=_LISTED)
         held = {record["id"] for record in own}
         elsewhere = [page for ident in self._sealing_pages(room) - held if (page := self.store.get(ident)) is not None]
         acting = [record for record in (self.store.interpret(elsewhere) if elsewhere else [])
                   if record.get("status") not in ("rejected", "candidate")]
         records = sorted(own + acting, key=lambda record: record["sequence"])
-        withdrawn = [record for record in self.store.interpreted(room, kinds=("page", "part"))
+        withdrawn = [record for record in self.store.interpreted(room, kinds=("page", "part", "telling"))
                      if record.get("status") in ("rejected", "candidate")]
         entries = self._record_entries(records, here=room) + self._record_entries(withdrawn)
         if withdrawn:
@@ -240,7 +244,7 @@ class _Lister:
                     if kind == "note" else f"a {kind} has no members relation")
             return f"{head}: {what}; memory_read(node_id='{record['id']}') reads it", []
         if record.get("status") == "rejected":  # a withdrawn page or part holds nothing now: what it once named
-            relation, head = {"seals": "formerly sealed", "folds": "formerly folded"}[relation], head + ", withdrawn"
+            relation, head = _FORMER[relation], head + ", withdrawn"
         elif record.get("status") == "candidate":
             head += ", a candidate, not acting"
         lines = getattr(self, f"_under_{kind}")(record)
@@ -249,19 +253,18 @@ class _Lister:
     # --- what each relation holds ---------------------------------------------------------------------
 
     def _under_page(self, record: Dict[str, Any]) -> Tuple[str, List[_Entry]]:
-        covers = record.get("covers") if isinstance(record.get("covers"), dict) else {}
         entries: List[_Entry] = []
         notes: List[str] = []
         counted: List[str] = []
         for room, refs in _rooms_of(record).items():
+            first, last = _bounds(record, room)
             notes += [ref[5:] for ref in refs if str(ref).startswith("note:") and ref[5:] not in notes]
             wanted = {str(ref) for ref in refs if not str(ref).startswith("note:")}
             if not wanted:
                 continue
             try:
                 try:
-                    rows = list(chat_chain.iter_room_rows(self.root, room, from_addr=covers.get("first"),
-                                                          to_addr=covers.get("last")))
+                    rows = list(chat_chain.iter_room_rows(self.root, room, from_addr=first, to_addr=last))
                 except (chat_chain.RowAddressError, ValueError):  # a span bound that no longer resolves: the room whole
                     rows = list(chat_chain.iter_room_rows(self.root, room))
             except StoreError as exc:  # an interval still importing or unreadable: named, never "no rows"
@@ -299,12 +302,28 @@ class _Lister:
         return [listed[ident] if ident in listed else _Entry(f"- record {ident}: NOT in this chronicle; its words "
                                                             "cannot be read here") for ident in ids]
 
+    def _under_telling(self, record: Dict[str, Any]) -> Tuple[str, List[_Entry]]:
+        """Its rows as a page's (runs in each room's reading order, with their readers), then the records it holds
+        and those it cites, each at the version it froze with what changed since."""
+        rows, entries = self._under_page(record)
+        over = record.get("over") if isinstance(record.get("over"), Mapping) else {}
+        held = self._versions(over.get("tellings"), "holds", "telling")
+        cited = self._versions(record.get("cite"), "cites", "telling")
+        return (f"{rows}; then {_n(len(held), 'record')} it holds" + (f" and {_n(len(cited), 'record')} it cites, which "
+                "keep their place" if cited else "") + ", each at the version it froze", entries + held + cited)
+
     def _under_account(self, record: Dict[str, Any]) -> Tuple[str, List[_Entry]]:
-        sources = [src for src in record.get("sources") or () if isinstance(src, Mapping)]
+        entries = self._versions(record.get("sources"), "cites", "account")
+        return f"{_n(len(entries), 'source version')}, in its recorded order; nothing sealed or folded", entries
+
+    def _versions(self, refs: Any, verb: str, of: str) -> List[_Entry]:
+        """Frozen record versions as interpreted (``ChronicleStore._source_state``): an account's sources, a
+        telling's held and cited records, each with the revision frozen and what changed since."""
+        sources = [src for src in refs or () if isinstance(src, Mapping)]
         entries = []
         for src in sources:
-            cited = f"cites revision {src.get('revision')}" + (f" ({src['status']} then)" if src.get("status") and
-                                                               src["status"] != "final" else "")
+            cited = f"{verb} revision {src.get('revision')}" + (f" ({src['status']} then)" if src.get("status") and
+                                                                src["status"] != "final" else "")
             found = None if src.get("missing") else self.store.get(str(src.get("id") or ""))
             if found is None:
                 entries.append(_Entry(f"- source {src.get('kind')} {src.get('id')} (room:{src.get('room_id')}); {cited}; "
@@ -318,7 +337,7 @@ class _Lister:
                     fields = self._fields(self.store.interpret([found], revision=str(src.get("revision")))[0])
                 except ValueError:
                     known = False
-            since = [f"later corrections not in this account: {', '.join(src['later_corrections'])}"
+            since = [f"later corrections not in this {of}: {', '.join(src['later_corrections'])}"
                      if src.get("later_corrections") else "",
                      "" if known else "that revision is not in this chronicle; its words cannot be judged here",
                      f"now {src['status_now']}" if src.get("status_now") and src.get("status_now") != src.get("status") else ""]
@@ -326,7 +345,7 @@ class _Lister:
                       else f"memory_read(node_id='{src['id']}')")
             entries.append(_Entry(self._record_line(source, extra=[cited, *filter(None, since)], reader=reader),
                                   source, fields))
-        return f"{_n(len(sources), 'source version')}, in its recorded order; nothing sealed or folded", entries
+        return entries
 
     def _under_selection(self, record: Dict[str, Any]) -> Tuple[str, List[_Entry]]:
         ids = [str(ident) for ident in record.get("replaces") or ()]
@@ -378,6 +397,7 @@ class _Lister:
                  f"{_n(len(record['corrections']), 'correction')} under it (revision {record.get('revision')})"
                  if record.get("corrections") else "",
                  f"folded into part {record['folded_into']}" if record.get("folded_into") else "",
+                 f"under my telling {record['held_by']}" if record.get("held_by") else
                  f"told in my story by account {told}" if told else "", _selected(record), *extra]
         meta = record.get("metadata") if isinstance(record.get("metadata"), Mapping) else {}
         words = first_sentence(" ".join(str(record.get("text") or "").split()))
@@ -506,6 +526,11 @@ def _counts(record: Mapping[str, Any]) -> str:
     if kind == "selection":
         shown = "shows" if record.get("shown") else "withdraws"
         return f"{shown} account {record.get('target_id')}, replaces {len(record.get('replaces') or ())}"
+    if kind == "telling":
+        over = record.get("over") if isinstance(record.get("over"), Mapping) else {}
+        refs = [str(ref) for held in (over.get("rooms") or {}).values() for ref in held]
+        return (f"stands over {_n(sum(not ref.startswith('note:') for ref in refs), 'row')} of "
+                f"{_n(len(over.get('rooms') or {}), 'room')} and {_n(len(over.get('tellings') or ()), 'record')}")
     if kind == "legacy":
         raw = covers.get("raw_range") if isinstance(covers.get("raw_range"), Mapping) else {}
         return (f"retells positions {raw['pos'][0]}–{raw['pos'][1]}" if raw.get("status") == "exact" and raw.get("pos")
@@ -518,10 +543,24 @@ def _counts(record: Mapping[str, Any]) -> str:
 
 
 def _rooms_of(page: Mapping[str, Any]) -> Dict[str, Any]:
-    """The row refs a page seals, by room: a conversation page's ``covers.rooms``, any other page's own room."""
+    """The row refs a page seals, by room: a conversation page's ``covers.rooms``, any other page's own room; a
+    telling's ``over.rooms``."""
+    if page.get("kind") == "telling":
+        return dict((page.get("over") or {}).get("rooms") or {})
     covers = page.get("covers") if isinstance(page.get("covers"), Mapping) else {}
     rooms = covers.get("rooms")
     return dict(rooms) if isinstance(rooms, Mapping) else {str(page.get("room_id")): covers.get("rows") or []}
+
+
+def _bounds(record: Mapping[str, Any], room: str) -> Tuple[Any, Any]:
+    """The first and last row a record seals in ``room``, as it recorded them: a page's ``covers``, a telling's
+    ``over.scope.rooms``; ``(None, None)`` reads the room whole (a telling from before that fact)."""
+    if record.get("kind") != "telling":
+        covers = record.get("covers") if isinstance(record.get("covers"), Mapping) else {}
+        return covers.get("first"), covers.get("last")
+    scope = (record.get("over") or {}).get("scope")
+    held = (scope.get("rooms") or {}).get(room) if isinstance(scope, Mapping) else None
+    return (held.get("from"), held.get("to")) if isinstance(held, Mapping) else (None, None)
 
 
 def _n(count: Any, word: str) -> str:

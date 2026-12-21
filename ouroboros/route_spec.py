@@ -15,6 +15,7 @@ target (``claudexor@<engine>::source=model``) and carries neither field.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Any, Mapping
 
@@ -156,10 +157,79 @@ def route_spec_dict(route: RouteSpec, *, api_kind: str, pin_key: str, placement:
 # level is the model's identity, in a session target and in a Claudexor-managed API model alike.
 _SLUG_EFFORT_HARNESSES = frozenset({"cursor", "agy"})
 
+# Claudexor's family selector (``family/<key>``): a model chosen apart from its effort. The engine
+# alone resolves it to a listed native id of the running account, from the run's effort; the host
+# never reads a level from it, never derives a native id from it and never strips the prefix.
+MODEL_FAMILY_SELECTOR_PREFIX = "family/"
+# ECMAScript WhiteSpace and LineTerminator (``trim``, ``/\\s/``), the engine's reading of a selector. Python's
+# ``str.isspace`` differs (adds U+001C-U+001F and U+0085, lacks U+FEFF), so it would let a selector pass unseen.
+_ENGINE_WHITESPACE = ("\t\n\v\f\r \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009"
+                      "\u200a\u2028\u2029\u202f\u205f\u3000\ufeff")
+
+
+def is_model_family_selector(model: Any) -> bool:
+    """Whether the engine reads ``model`` as its selector grammar (a malformed key included): the namespace
+    after leading whitespace, as the engine trims it there. A native id is never trimmed or rewritten."""
+    return isinstance(model, str) and model.lstrip(_ENGINE_WHITESPACE).startswith(MODEL_FAMILY_SELECTOR_PREFIX)
+
+
+def model_family_selector_error(model: Any) -> str:
+    """Why a selector cannot be saved ('' when it is well formed or not a selector at all), as a clause that
+    follows its row's name. Any engine whitespace refuses it, at its edges too: the browser refuses such a saved
+    target as a whole (``/\\s/``), so accepting it here would leave a roster the page cannot reopen."""
+    if not is_model_family_selector(model):
+        return ""
+    key = model[len(MODEL_FAMILY_SELECTOR_PREFIX):] if model.startswith(MODEL_FAMILY_SELECTOR_PREFIX) else ""
+    if key and not any(ch in _ENGINE_WHITESPACE for ch in key):
+        return ""
+    return f"names model {model!r}, which is not a family selector (family/<key> without whitespace)"
+
+
+# A context offer (``context/<window>/<model>``): Cursor's ``modelContexts`` selector, expanded by the engine to one
+# composed vendor id, its level staying in the model name; ``subagent_route_health.family_admission`` admits it. It is
+# engine vocabulary only on Cursor: on every other harness the same string is an ordinary manual id (engine INV-104),
+# so it is read from the harness a request NAMES, never from one a run fell back to.
+MODEL_CONTEXT_SELECTOR_PREFIX = "context/"
+_CONTEXT_SELECTOR_HARNESSES = frozenset({"cursor"})
+
+
+def is_model_context_selector(harness: Any, model: Any) -> bool:
+    """Whether the engine reads ``model``, requested on ``harness``, as a context offer (a malformed one included)."""
+    return (str(harness or "").strip().lower() in _CONTEXT_SELECTOR_HARNESSES and isinstance(model, str)
+            and model.lstrip(_ENGINE_WHITESPACE).startswith(MODEL_CONTEXT_SELECTOR_PREFIX))
+
+
+# The engine selector's window token (``model-context.ts``), not a token count.
+_CONTEXT_VALUE = re.compile(r"[a-z0-9][a-z0-9._-]*")
+
+
+def model_context_selector_error(harness: Any, model: Any) -> str:
+    """Validate the selector's form as in ``modelContextSelectorError``. Keep inner slashes in the model id;
+    the engine alone expands the vendor request. Other harnesses keep their ordinary manual ids."""
+    if not is_model_context_selector(harness, model):
+        return ""
+    from ouroboros.settings_scales import EFFORT_SCALE
+
+    rest = model[len(MODEL_CONTEXT_SELECTOR_PREFIX):]
+    window, slash, model_id = rest.partition("/")
+    key, _, level = model_id.rpartition("-")
+    if (slash and _CONTEXT_VALUE.fullmatch(window) and key and level in EFFORT_SCALE
+            and not any(token in EFFORT_SCALE for token in key.split("-"))
+            and not any(ch in _ENGINE_WHITESPACE or ch in "[]=," for ch in model)):
+        return ""
+    return f"names model {model!r}, which is not a context selector (context/<window>/<model>-<level>)"
+
+
+def is_engine_model_selector(harness: Any, model: Any) -> bool:
+    """A family, or on its harness a context offer: a selector the engine resolves, never a model that ran."""
+    return is_model_family_selector(model) or is_model_context_selector(harness, model)
+
 
 def harness_model_named_effort(harness: str, model: str) -> str:
     """THE detector: the tier a ``harness``'s model slug encodes (a trailing ``-fast``
-    stripped), '' for every other harness or slug."""
+    stripped), '' for every other harness or slug. A raw Claudexor API model keeps this reading
+    whatever its spelling (``api_model_named_effort``): family selectors are an agent-session
+    contract, excluded only on that side (``session_model_named_effort``)."""
     if str(harness or "").strip().lower() not in _SLUG_EFFORT_HARNESSES:
         return ""
     from ouroboros.settings_scales import EFFORT_SCALE
@@ -170,12 +240,18 @@ def harness_model_named_effort(harness: str, model: str) -> str:
     return encoded if encoded in EFFORT_SCALE else ""
 
 
+def session_model_named_effort(harness: str, model: str) -> str:
+    """The tier an agent-session model names: a family selector names none (the engine picks its member from the
+    run's effort, whatever words its key holds); any other model reads the shared detector."""
+    return "" if is_model_family_selector(str(model or "")) else harness_model_named_effort(harness, model)
+
+
 def compound_session_effort(route: RouteSpec) -> str:
     """Effort already encoded in a Cursor/Agy compound session slug, if any."""
     if not route.is_session:
         return ""
     harness, separator, model = route.target_id.partition("=")
-    return harness_model_named_effort(harness, model) if separator else ""
+    return session_model_named_effort(harness, model) if separator else ""
 
 
 def api_model_named_effort(model: str) -> str:
@@ -220,6 +296,13 @@ __all__ = [
     "api_model_named_effort",
     "compound_session_effort",
     "harness_model_named_effort",
+    "is_engine_model_selector",
+    "is_model_context_selector",
+    "is_model_family_selector",
+    "MODEL_CONTEXT_SELECTOR_PREFIX",
+    "MODEL_FAMILY_SELECTOR_PREFIX",
+    "model_context_selector_error",
+    "model_family_selector_error",
     "model_named_effort",
     "ROUTE_KIND_AGENT_SESSION",
     "ROUTE_KIND_API_MODEL",
@@ -227,5 +310,6 @@ __all__ = [
     "parse_route_spec",
     "route_spec_dict",
     "session_location",
+    "session_model_named_effort",
     "validate_compound_session_effort",
 ]

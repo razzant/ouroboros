@@ -266,8 +266,9 @@ def test_download_can_finish_after_the_first_three_seconds_of_a_33_sec_outer_win
     monkeypatch.setattr(model_wait, 'dispatch_deadline_remaining_sec', lambda: 33)
 
     async def exercise():
-        clock = [time.monotonic()]
-        monkeypatch.setattr(browser_download.time, 'monotonic', lambda: clock[0])
+        # Exact seconds keep a fractional starting tick from rounding 30 s down to 29,999 ms.
+        clock = [1000.0]
+        monkeypatch.setattr(browser_download, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
         deadline = browser_download.navigation_deadline(30_000)
         assert browser_download.goto_timeout(deadline) == 30_000
         clock[0] += 4
@@ -281,14 +282,11 @@ def test_download_can_finish_after_the_first_three_seconds_of_a_33_sec_outer_win
 
         monkeypatch.setattr(browser_download, 'retain', save)
         ctx = SimpleNamespace(browser_state=object())
-        try:
-            assert (await browser_download.capture_file(ctx, ctx.browser_state, observation, deadline, False, None)
-                    == ('download', ('saved', {})))
-            while len(effects) < 2:
-                await asyncio.sleep(0)
-            assert effects == ['path', 'delete']
-        finally:
-            monkeypatch.undo()  # Do not leave asyncio's monotone clock patched at loop teardown.
+        assert (await browser_download.capture_file(ctx, ctx.browser_state, observation, deadline, False, None)
+                == ('download', ('saved', {})))
+        while len(effects) < 2:
+            await asyncio.sleep(0)
+        assert effects == ['path', 'delete']
 
     asyncio.run(exercise())
 
@@ -515,11 +513,13 @@ def check_delayed_failure_retry(ctx, base, hits, root, navigate, check_download,
 ])
 def test_receipt_only_recommends_applicable_readers(tmp_path, name, mime, reader):
     path = tmp_path / 'completed-browser-file'
-    path.write_bytes(TEXT)
+    body = TEXT if reader else TEXT + bytes(8192)
+    path.write_bytes(body)
     ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path / 'data', task_id='a4018002')
-    candidate = browser_download.Candidate(None, ('fixture',), 200, mime, len(TEXT), None)
+    candidate = browser_download.Candidate(None, ('fixture',), 200, mime, len(body), None)
     report, ref = browser_download.retain(ctx, path, candidate, name, time.monotonic() + 5, lambda: True)
-    assert 'Absolute path:' in report and hashlib.sha256(TEXT).hexdigest() == ref['sha256']
+    assert 'Absolute path:' in report and hashlib.sha256(body).hexdigest() == ref['sha256']
+    assert (ctx.drive_root / 'task_results' / 'artifacts' / ctx.task_id / ref['path']).read_bytes() == body
     suggestions = [line for line in report.splitlines() if line.startswith(('read_', 'extract_'))]
     if reader:
         assert len(suggestions) == 1 and suggestions[0].startswith(reader)

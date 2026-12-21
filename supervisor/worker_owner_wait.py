@@ -66,6 +66,17 @@ def waiting_on_owner(meta: dict, task_attempt: int) -> bool:
             and (bool(wait.get("source_ref")) if pending else wait.get("state") == "waiting"))
 
 
+def child_resume_dispatch_matches(meta: dict, phase: str) -> bool:
+    """The grantless app-stop door needs the issuing dispatch, not an active warm park.
+
+    The warm-return producer keeps its ``resumed`` receipt on the running row.
+    """
+    wait = meta.get("owner_wait")
+    return bool(phase and phase == meta.get("phase_generation")
+                and (not wait or isinstance(wait, dict) and wait.get("state") == "resumed")
+                and not waiting_on_owner(meta, meta.get("attempt", 1)))
+
+
 def _park_clock(meta: dict, wait: dict, pending: dict) -> tuple[bool, Any, Any]:
     """Validate this worker's closed total and actual open interval; missing is not zero."""
     cold = (meta["task"].get("_budget_pause_resume") or {}).get("sleep_exclusion_since")
@@ -347,6 +358,7 @@ def _resume_attempt(task_id: str, meta: dict, worker: Any, token: str, generatio
     """
     from ouroboros.owner_wait import OwnerWaitSuperseded
     from supervisor import queue
+    from supervisor.events_worker_reports import note_progress
 
     with _queue_lock:
         if not _resume_claim_held(task_id, meta, worker, token):
@@ -396,8 +408,9 @@ def _resume_attempt(task_id: str, meta: dict, worker: Any, token: str, generatio
             meta.pop("owner_wait_resume_requested", None)
             quiz_id, chat_id = str(resumed.get("quiz_id") or ""), int((meta.get("task") or {}).get("chat_id") or 0)
             control_wake = str(resumed.get("resume_reason") or "").startswith("control:")
-            # A mailbox wake is the start of useful model work, not a new attempt.
-            meta["last_progress_at"] = _pool().time.time()
+            # The local grant just took effect on this stack. Date that transition, not the earlier wake request.
+            clock = _pool().time.time
+            note_progress({"ts": clock()}, meta, clock=clock)
     finally:
         if not granted:
             # The durable grant stands without its put: rewrite ``waiting`` outside Q, best effort.

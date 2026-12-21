@@ -45,6 +45,7 @@ _HOST_META_KEYS = frozenset(
     {
         "route_note",
         "safety_warning",
+        "safety_overridden",  # the mind's identical repeat let a DANGEROUS reading's call run (``SafetyNote``)
         "tripwire",
         "owner_state_restored",
         "light_repo_changed",
@@ -382,8 +383,10 @@ TOOL_CODE_SPECS: Mapping[str, ToolCodeSpec] = MappingProxyType(
             "error",
             "choose a safe alternative",
         ),
-        "SAFETY_RETURNED": _code_spec(
-            "blocked", "safety_returned", "warning", "change the call, drop it, or issue it again in a later step",
+        "SAFETY_RETURNED": _code_spec(  # its exit (the mind's repeat or the owner's card) is the one its text states
+            "blocked", "safety_returned", "warning",
+            "check the sources named in the return (text, account, recipient), then change or drop the call, or use "
+            "the exit this return states",
         ),
         "SAFETY_UNAVAILABLE": _code_spec(  # one code, two next steps: its text names which cause held the call
             "unavailable", "safety_unavailable", "warning",
@@ -457,6 +460,19 @@ TOOL_CODE_SPECS: Mapping[str, ToolCodeSpec] = MappingProxyType(
             "error",
             "call recover_image for the original request_id; inspect retained artifacts; do not generate again",
         ),
+        "VIDEO_GENERATION_PENDING": _code_spec("ok", "video_generation_pending", "info", "observe the original job with recover_video"),
+        "VIDEO_OUTCOME_UNKNOWN": _code_spec("error", "error", "error", "use recover_video for the original order; never repeat the create to check its outcome"),
+        "VIDEO_ARTIFACT_UNAVAILABLE": _code_spec("error", "error", "error", "recover the result of the same video job"),
+        "VIDEO_GENERATION_ENDED": _code_spec("error", "error", "error", "read the provider's final state"),
+        "VIDEO_NOT_DISPATCHED": _code_spec("unavailable", "unavailable", "warning", "repair the original connection or pre-dispatch cause"),
+        "VIDEO_RATE_LIMITED": _code_spec("unavailable", "unavailable", "warning", "observe the provider limit; do not switch payers"),
+        "VIDEO_PROVIDER_REJECTED": _code_spec("error", "error", "error", "read the original provider refusal"),
+        "VIDEO_DOWNLOAD_FAILED": _code_spec("error", "error", "error", "do not start generation to repair a download"),
+        "VIDEO_ROUTE_UNAVAILABLE": _code_spec("unavailable", "unavailable", "warning", "inspect documented connection eligibility"),
+        "VIDEO_TASK_REQUIRED": _code_spec("unavailable", "unavailable", "warning", "use a task with its own attempt records"),
+        "VIDEO_RECIPIENT_UNPROVEN": _code_spec("blocked", "blocked", "warning", "keep the original account bound; no transfer"),
+        "VIDEO_POLICY_UNSUPPORTED": _code_spec("blocked", "blocked", "warning", "keep the owner's constraints"),
+        "VIDEO_INPUT_INVALID": _code_spec("error", "error", "error", "check the generation inputs and selected connection"),
         "PATH_BLOCKED": _code_spec(
             "blocked",
             "blocked",
@@ -471,6 +487,12 @@ TOOL_CODE_SPECS: Mapping[str, ToolCodeSpec] = MappingProxyType(
             "unavailable",
             "warning",
             "enable or repair the MCP provider",
+        ),
+        "SKILL_REVIEW_CONNECTION_UNAVAILABLE": _code_spec(
+            "unavailable", "unavailable", "warning", "check the reviewer connection under Settings › Accounts and keys, then run Review",
+        ),
+        "SKILL_REVIEW_AUTH_REQUIRED": _code_spec(
+            "unavailable", "unavailable", "warning", "add a key or sign in for the reviewer, then run Review",
         ),
         "MCP_AUTH_REQUIRED": _code_spec(
             "unavailable",
@@ -625,8 +647,9 @@ class ToolResult:
 
     Optional producer fact: ``meta.operation_outcome="completed_no_effect"``
     describes a pre-effect refusal or completed read; ``completed`` describes
-    a foreground process exit, including nonzero. Neither metadata nor business
-    success grants custody settlement: the host observes handler unwind/join,
+    a confirmed operation (a process can exit nonzero); ``unknown`` describes an
+    unconfirmed effect even when the wrapper returned normally. Neither metadata
+    nor business success grants custody settlement: the host observes handler unwind/join,
     while independent process, receipt, model and delegated owners retain their
     own unfinished work. Missing metadata does not keep a joined local call live.
     """
@@ -1254,6 +1277,8 @@ def _compose_execute_result_result(
     meta = dict(base_result.meta)
     if route_note:
         meta["route_note"] = True
+    if getattr(safety_msg, "overridden", False):  # a typed fact the work's outcome reads, never parsed from the note
+        meta["safety_overridden"] = True
     # ``ambiguous_safety_wrapper`` retired with the leading wrapper (#447 H1):
     # the host no longer inserts a ``---`` separator around the payload, so a
     # separator in the composed text is the producer's own markdown rule and

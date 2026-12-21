@@ -63,11 +63,15 @@ def origin_outside(origin: PresenceEndpoint, provider: str, account_id: str, con
             or bool(origin.thread_id and thread_id != origin.thread_id))
 
 
-def _scoped_place(root, records, connector, binding_id, *, provider, account_id, conversation_id, thread_id, live_event,
-                  connected_revision=None):
+def scoped_place(root, records, connector, binding_id, *, provider, account_id, conversation_id, thread_id, live_event,
+                 connected_revision=None, owner_bot=None):
+    """``(place, origin)`` an arrival of exactly these coordinates through ``connector`` meets in ``records`` (the
+    place ``binding_id`` names, else the most specific one that admits it), else ``PresenceAdmissionError``: the event
+    door's resolution, which the held-note relay repeats for the conversations a note links (``held_note_sources``).
+    ``owner_bot``: the owner's own bot as the caller read it in the same pass (``None``: read here)."""
     from ouroboros.telegram_owner_bot import FEED_CONNECTOR, admits, is_owner_bot_place, owner_bridge_bot_id
     # The owner's own bot (A) enters only through its exact owner_bot place, named, never a broader or B place.
-    owner_bot = owner_bridge_bot_id(root) if connector == FEED_CONNECTOR else ""
+    owner_bot = (owner_bridge_bot_id(root) if owner_bot is None else owner_bot) if connector == FEED_CONNECTOR else ""
     if binding_id:
         place = next((p for p in records.places.values() if binding_id in (p.place_id, *p.legacy_binding_ids)), None)
         if place is not None and place.connector != connector:
@@ -106,9 +110,9 @@ def admit_presence_turn(*, drive_root: Path, authenticated_transport_skill: str,
 
     def read_place():
         records = place_records(drive_root, persist_import=persist_import)
-        place, origin = _scoped_place(drive_root, records, authenticated_transport_skill, binding_id, provider=provider,
-                                      account_id=account_id, conversation_id=conversation_id, thread_id=thread_id,
-                                      live_event=live_event, connected_revision=connected_revision)
+        place, origin = scoped_place(drive_root, records, authenticated_transport_skill, binding_id, provider=provider,
+                                     account_id=account_id, conversation_id=conversation_id, thread_id=thread_id,
+                                     live_event=live_event, connected_revision=connected_revision)
         return records, place, origin
 
     try:
@@ -145,43 +149,73 @@ def admit_captured_wakes(root: Path, admission: PresenceAdmission, event) -> Pre
 
 
 def switch_causes(drive_root: Path, *, include_channel: bool = False) -> tuple[str, str]:
-    """(Presence, SSH startup) from one state projection. Known Off suffices for Presence to say it only hears;
-    an automatic SSH start also needs to know that this was an ordinary stop."""
-    from ouroboros.consciousness import PANIC_STOP, STOP_SOURCE_KEY, panic_blocks_wake
+    """(Place display, SSH startup) from one state projection. SSH keeps its saved On at boot, and needs a
+    confirmed ordinary stop to start on Off. Neither result is the Presence attention gate."""
+    from ouroboros.consciousness import PANIC_STOP, STOP_SOURCE_KEY
+    from supervisor.consciousness_carriers import own_time_observation
     from supervisor.state import control_value, read_state
 
-    if panic_blocks_wake(drive_root):
-        return "panic", "panic"
     projection = read_state(drive_root).projection()
-    known, enabled = control_value(projection, "bg_consciousness_enabled")
-    if known and enabled is True:
-        return "on", "on"
-    if not known:
-        return "unknown", "unknown"
+    observation, server_saved_on = own_time_observation(drive_root, projection=projection)
+    if observation in {"on", "panic"}:
+        return observation, observation
+    if observation != "off":
+        return "unknown", "on" if include_channel and server_saved_on else "unknown"
     known, source = control_value(projection, STOP_SOURCE_KEY)  # an unconfirmed source names no Panic
     plain = "panic" if known and source == PANIC_STOP else "off"
     if not include_channel:
         return plain, plain
     from supervisor.panic_choice import start_needs_proof
 
-    return plain, start_needs_proof(projection) or plain
+    # The local veto tells Presence to listen only. The earlier saved On cannot tell SSH
+    # why the clock is now Off; only a stopping reason confirmed by the existing reader can.
+    enabled_known, enabled = control_value(projection, "bg_consciousness_enabled")
+    return plain, start_needs_proof(projection) or (plain if enabled_known and enabled is False else "unknown")
 
 
 def switch_cause(drive_root: Path, *, require_stop_source: bool = False) -> str:
-    """The cause behind intake and place quiet words; the stricter reading only gates automatic SSH startup."""
+    """The place's quiet words, or the distinct control reading for SSH startup."""
     plain, channel = switch_causes(drive_root, include_channel=require_stop_source)
     return channel if require_stop_source else plain
 
 
-def focus_state(drive_root: Path) -> str:
-    """``on``; ``off`` (the owner's switch known Off, or a Panic); ``unknown`` (a switch this read cannot know).
-    Intake admits only ``on``; a view claims Off only for ``off``. ``switch_cause`` folded: a Panic is Off here."""
-    cause = switch_cause(drive_root)
-    return "off" if cause == "panic" else cause
+def assignment_hold(root: Any) -> str:
+    """The veto for new linked work, independent of passive clock or SSH observations.
+    Unreadable Panic input or its receipt holds work; unconfirmed saved stop provenance alone does not."""
+    from ouroboros.consciousness import panic_blocks_wake
+    from supervisor.panic_choice import start_needs_proof
+    from supervisor.state import read_state
+
+    try:
+        if panic_blocks_wake(root, strict=True):
+            return "panic"
+    except (OSError, ValueError):
+        return "panic_input_unreadable"
+    return "panic" if start_needs_proof(read_state(root).projection()) == "panic" else ""
+
+
+def linked_speech_switch_cause(drive_root: Path) -> str:
+    """Saved control for the existing linked-speech gate; not a passive clock observation."""
+    from ouroboros.consciousness import PANIC_STOP, STOP_SOURCE_KEY
+    from supervisor.consciousness_carriers import own_time_observation
+    from supervisor.state import control_value, read_state
+
+    projection = read_state(drive_root).projection()
+    observation, server_saved_on = own_time_observation(drive_root, projection=projection)
+    if observation == "saved_on" or server_saved_on:
+        return "on"  # speech uses the saved control; the place still cannot say the clock is running
+    if observation == "off":
+        known, source = control_value(projection, STOP_SOURCE_KEY)
+        if known and source == PANIC_STOP:
+            return "panic"
+    return observation
 
 
 def focus_enabled(drive_root: Path) -> bool:
-    return focus_state(drive_root) == "on"
+    """Recheck the actual switch guard at the Host and again where the carrier starts."""
+    from supervisor.consciousness_carriers import own_time_enabled
+
+    return own_time_enabled(drive_root)
 
 
 def focus_allowance(drive_root: Path) -> dict:

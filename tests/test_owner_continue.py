@@ -93,6 +93,62 @@ def test_the_successor_seeds_its_owner_corpus_with_the_owners_words_only(tmp_pat
         "the host-composed work order never becomes an owner directive"
 
 
+@pytest.mark.parametrize("interval", [None, [], ["Keep the draft private."]], ids=["unobserved", "checked-empty", "withdrawn"])
+def test_continue_after_interruption_keeps_the_waiting_answers_recorded_interval(tmp_path, monkeypatch, interval):
+    from types import SimpleNamespace
+
+    from ouroboros.answer_facts import AFTER_ANSWER, ANSWER_INTERVAL
+    from ouroboros.loop_messages import _initialize_owner_directives
+    from ouroboros.safety import _exact_call
+    from ouroboros.safety_records import owner_card
+    from ouroboros.task_results import load_task_result, write_task_result
+    from supervisor import update_quiz_turn
+    from supervisor.continuation_admission import admit_continuation
+
+    _, _, workers = _install_queue(tmp_path, monkeypatch)
+    _running_predecessor(tmp_path, "pred-1")
+    tool, args = "github_write", {"method": "comment", "repo": "fixture/board", "number": 1, "body": "Draft"}
+    raw = _exact_call(tool, args)
+    origin = {"chat_id": 7, "client_message_id": "quiz_late_answer:asker:q1"}
+    block = {"quiz_id": "q1", "state": "answered", "answered_after_terminal": True,
+             "question": raw, "options": ["Send the draft"], "answered_index": 0}
+    metadata = {"origin_message_ref": origin, update_quiz_turn.WINDOW: 12, "late_answer": {
+        "task_id": "asker", "quiz_id": "q1", "answer_snapshot": {"task_id": "asker", "quiz": block}}}
+    write_task_result(tmp_path, "pred-1", "running", task_attempt=1, metadata=metadata,
+                      origin_message_ref=origin, origin_message_text="1. Send the draft")
+    if interval is not None:
+        observed = [{"chat_id": 7, "ts": "2026-12-16T08:01:00Z", "row_sha256": "a" * 64, "text": text}
+                    for text in interval]
+        monkeypatch.setattr(update_quiz_turn, "post_answer_context", lambda *_: observed)
+        ctx = SimpleNamespace(task_id="pred-1", task_attempt=1, drive_root=tmp_path, task_metadata=dict(metadata))
+        update_quiz_turn.append_post_answer_context(ctx, [])
+    # The worker dies before review evidence or its model's transcript is captured. Only CURRENT survives.
+    write_task_result(tmp_path, "pred-1", "cancelled", cancel_origin={"source": "snapshot_restore"}, result="Interrupted")
+    stored = load_task_result(tmp_path, "pred-1")
+    assert not stored.get("review_evidence") and AFTER_ANSWER not in stored["metadata"]["late_answer"]
+    assert (ANSWER_INTERVAL in stored) == (interval is not None)
+    monkeypatch.setattr(update_quiz_turn, "post_answer_context", lambda *_: pytest.fail("Continue may not read the source room"))
+    admitted = admit_continuation("pred-1", action_nonce=NONCE)
+    if interval is None:
+        assert admitted == {"ok": False, "error": "owner_source_missing", "gaps": ["post_answer_owner_context_unavailable"]}
+        assert not workers.PENDING
+        return
+
+    assert admitted["ok"], admitted
+    row = next(task for task in workers.PENDING if task["id"] == admitted["successor_task_id"])
+    ctx = SimpleNamespace(task_metadata=row["metadata"], _owner_directives=[], drive_root=tmp_path)
+    _initialize_owner_directives(ctx, [{"role": "user", "content": row["text"]}])
+    [pressed] = ctx._owner_directives
+    assert pressed["source"] == "owner_press" and pressed["content"] == "1. Send the draft"
+    subject = lambda: (raw, [], True, [])
+    match, stale = owner_card(ctx, subject, with_stale=True)
+    assert stale == bool(interval) and (match is None) == bool(interval)
+    assert raw in row["text"]
+    if interval:
+        assert row["text"].count(interval[0]) == 1
+        assert row["metadata"]["owner_corpus"][0][AFTER_ANSWER][0]["content"] == interval[0]
+
+
 def test_the_opening_names_the_predecessors_tree_and_its_reader_without_counters_or_an_owner_door(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
@@ -133,6 +189,44 @@ def test_continue_is_refused_after_a_stop_a_panic_or_an_unrecorded_cause(tmp_pat
     outcome = admit_continuation("pred-1", action_nonce=NONCE)
     assert outcome["ok"] is False and outcome["error"] == refusal
     assert "continued_by" not in load_task_result(tmp_path, "pred-1") and workers.PENDING == []
+
+
+@pytest.mark.parametrize("case", [
+    "confirmed", "received", "caller-classified", "inline", "unrelated", "old-attempt", "ready", "unknown", "hard-stop",
+    "spent-group", "late", "unknown-route", "old-round", "string-round", "string-attempt", "accepted", "accepted-not-started",
+    "generic-429", "candidate", "retained-candidate", "selected-answer", "commentary", "tool-prose", "stored-commentary",
+    "progress", "merged", "queued", "interrupted-tool", "timeout-tool", "unknown-image",
+    "finish-tool", "malformed-finish", "browser-unknown", "browser-legacy-error", "pending-tool", "live-delegate",
+    "recovered-final", "other-request"])
+def test_promoted_project_quota_requires_a_proven_no_send_before_manual_continue(tmp_path, monkeypatch, case):
+    from tests.test_quota_fallback import check_promoted_project_quota_continue
+
+    check_promoted_project_quota_continue(tmp_path, monkeypatch, case)
+
+
+@pytest.mark.parametrize("answer,bound,origin,attempt", [("delivered", True, "model_final", 2),
+    ("owed", True, "model_final", 2),  # answer is the snapshot at adoption, unchanged by the own late receipt
+    ("delivered", True, "model_final", 1), ("owed", False, "model_final", 2),
+    ("exhausted", False, "model_final", 2), ("delivered", False, "model_final", 2),
+    ("delivered", True, "host_salvage", 2)])
+def test_an_adopted_final_does_not_admit_another_answer(tmp_path, monkeypatch, answer, bound, origin, attempt):
+    from ouroboros.owner_continue import continuation_offer
+    from ouroboros.task_results import load_task_result
+    from supervisor.continuation_admission import admit_continuation
+
+    _queue, _state, workers = _install_queue(tmp_path, monkeypatch)
+    _interrupted(tmp_path, reason_code="finalization_incomplete", terminal_origin=origin, task_attempt=2,
+                 finalization_recovery={"answer": answer, "delivery_bound": bound, "attempt": attempt,
+                                        "delivery_id": "final:pred-1:0000000000000000"})
+    row = load_task_result(tmp_path, "pred-1")
+    expected = ("finalization_incomplete_delivered", "final_answer_delivered") if bound and attempt == 2 and origin == "model_final" else (
+        "finalization_incomplete", "finalization_delivery_unconfirmed")
+    assert (row["status"], row["reason_code"]) == ("failed", "finalization_incomplete")
+    offer = continuation_offer(row, "pred-1")
+    assert (offer["eligible"], offer["cause"], offer["refusal"]) == (False, *expected)
+    assert admit_continuation("pred-1", action_nonce=NONCE) == {
+        "ok": False, "cause": expected[0], "error": expected[1]}
+    assert not workers.PENDING and "continued_by" not in load_task_result(tmp_path, "pred-1")
 
 
 @pytest.mark.parametrize("terminal,refusal", [
@@ -921,7 +1015,7 @@ def test_legacy_card_carriers_agree_only_for_the_same_input(tmp_path, carrier, s
 
     from ouroboros.answer_facts import unrecorded_entry_input
     from ouroboros.owner_continue import owner_sources
-    from ouroboros.owner_words import _held_twin
+    from ouroboros.owner_source import held_twin
 
     opening = {"source": "origin_message", "content": "Summarize the tea menu."}
     label, asker, card_id = "Keep this menu", "tea-desk", "card_1234567890abcdef"
@@ -959,8 +1053,8 @@ def test_legacy_card_carriers_agree_only_for_the_same_input(tmp_path, carrier, s
         physical = {"direction": "in", "chat_id": 1, "client_message_id": "tea-1",
                     "ts": "2040-01-01T00:00:00Z", "text": label, "card_press": rows[0]["card_press"]}
         projected = {**unrecorded_entry_input(previous), "client_message_id": "tea-1"}
-        assert _held_twin(projected, {"tea": physical}, root=tmp_path) == physical
-        assert not _held_twin({**projected, "content": "A different selection."}, {"tea": physical}, root=tmp_path)
+        assert held_twin(projected, {"tea": physical}, root=tmp_path) == physical
+        assert not held_twin({**projected, "content": "A different selection."}, {"tea": physical}, root=tmp_path)
 
 
 def test_malformed_mailbox_chained_and_original_shapes_are_gaps(tmp_path, monkeypatch):
@@ -1022,6 +1116,10 @@ def _rail_result(tmp_path, monkeypatch, rail, *, reason="absolute_ceiling"):
     elif rail == "finalization_grace":
         text, usage, trace = loop._handle_forced_finalization(limit_ctx, reason)
     elif rail == "budget_exhausted":
+        from tests._usage_store_testing import fresh_tariff_reads
+
+        fresh_tariff_reads(monkeypatch)  # no catalog prices the round's route: unknown, so it pays
+        monkeypatch.setattr("ouroboros.settings_setup_contract.resolve_total_budget_usd", lambda: 0.0)  # live: spent
         limit_ctx.round_idx = 1
         text, usage, trace = loop._check_budget_limits(limit_ctx, 0.0)
     else:  # deadline_local / owner_requested_finalization through the one forced-answer rail
@@ -1353,6 +1451,103 @@ def test_a_relayed_answer_kept_in_a_mailbox_reaches_the_successor_with_its_card(
     assert [peer["msg_id"] for peer in sources["peer_context"]] == ["relay:r1:pred-1"]  # the note is a peer; the carried entry none
 
 
+@pytest.mark.parametrize("earlier", ["none", "physical", "alias-only"])
+def test_continue_keeps_the_writer_kind_of_an_attested_relay_and_of_its_exact_twin(tmp_path, monkeypatch, earlier):
+    """Rebuild the successor's Safety corpus from a physical relay, with and without an earlier by-value row.
+    A previously listed exact twin keeps its address and time and gains its missing kind; a legacy alias alone
+    cannot borrow a writer's kind from that relay."""
+    from types import SimpleNamespace
+
+    from ouroboros import dialogue_store
+    from ouroboros.chat_chain import format_address, row_address
+    from ouroboros.loop_messages import _initialize_owner_directives
+    from ouroboros.owner_continue import owner_corpus_rows, owner_sources
+    from ouroboros.owner_relay import owner_quote, write_relay
+    from ouroboros.owner_words import safety_sources
+    from ouroboros.safety_evidence import call_sources, locate_safety_quote
+    from ouroboros.task_results import load_task_result
+
+    _install_queue(tmp_path, monkeypatch)
+    _interrupted(tmp_path, root_phase_checkpoint={}, child_ref_promotion={})
+    result = load_task_result(tmp_path, "pred-1")
+    source = {"chat_id": 1, "direction": "in", "source": "web", "ts": "2026-10-01T00:03:00Z",
+              "client_message_id": "gallery-words", "text": "The painting stays in the west wing."}
+    dialogue_store.append(tmp_path, "chat", source)
+    identity = row_address(source)
+    address, digest = format_address(identity), identity["row_sha256"]
+    expected_address = "retained-west-wing" if earlier == "physical" else address
+    if earlier != "none":
+        original = owner_sources(tmp_path, result, "pred-1")["original"]
+        prior = {"msg_id": expected_address, "source": "owner_mailbox", "ts": source["ts"], "carried": True,
+                 "content": source["text"], **({"row_sha256": digest} if earlier == "physical" else {})}
+        result = {**result, "metadata": {**result.get("metadata", {}), "continuation": {"owner_sources": {
+            "original": original, "later": [prior]}}}}
+    write_relay(tmp_path, "pred-1", relay_id="gallery", note="This is the owner's caption correction.",
+                quotes=[owner_quote(tmp_path, source, address=address)], chat_id=1, teller_task_id="catalog")
+    sources = owner_sources(tmp_path, result, "pred-1")
+    assert not sources["gaps"]
+    assert [peer["msg_id"] for peer in sources["peer_context"]] == ["relay:gallery:pred-1"]
+    ctx = SimpleNamespace(task_id="successor", drive_root=tmp_path, task_metadata={
+        "objective_author": {"kind": "continuation", "task_id": "pred-1"}, "owner_corpus": owner_corpus_rows(sources)})
+    _initialize_owner_directives(ctx, [{"role": "user", "content": "Continue the gallery notes."}])
+    rows = call_sources(safety_sources(ctx), ctx.task_metadata, [])
+    [listed] = [row for row in rows if row.get("content") == source["text"]]
+    assert listed["carried"] is True and listed["msg_id"] == expected_address and listed["ts"] == source["ts"]
+    quote = locate_safety_quote(source["text"], {"occasion": {"retained_host_sources": True, "sources": rows}})
+    assert quote == ({"kind": "unconfirmed", "author": "unrecorded-kind mail row"} if earlier == "alias-only" else
+                     {"kind": "owner", "address": expected_address})
+
+
+@pytest.mark.parametrize("exact", [True, False], ids=["same-physical-relay", "another-row-with-the-same-words"])
+def test_continue_keeps_a_relayed_answers_clock_from_its_exact_captured_copy(tmp_path, monkeypatch, exact):
+    """The owner's earlier captured reading can complete the same listed relay even after the card lost its clock."""
+    from types import SimpleNamespace
+
+    from ouroboros import dialogue_store, owner_quiz
+    from ouroboros.answer_facts import ANSWER_ACCEPTED_AT, card_input
+    from ouroboros.loop_messages import _initialize_owner_directives
+    from ouroboros.owner_relay import owner_quote, owner_row_address, owner_row_source, write_relay
+    from ouroboros.task_results import write_task_result
+    from supervisor.continuation_admission import admit_continuation
+    from tests.test_safety_focus_bundle import _sources
+
+    _, _, workers = _install_queue(tmp_path, monkeypatch)
+    asker, quiz, comment = "map-asker", "map-legend", "For the printed copy only."
+    owner_quiz.record_asked(tmp_path, asker, quiz_id=quiz, question="Which legend?", options=["Blue"])
+    block = owner_quiz.record_answered(tmp_path, asker, quiz_id=quiz, option_index=0, comment=comment,
+                                       request_id="map-answer")["block"]
+    late = {"task_id": asker, "quiz_id": quiz}
+    row = dialogue_store.append(tmp_path, "chat", {"direction": "in", "chat_id": 1, "source": "web",
+        "client_message_id": "map-1", "ts": "2040-01-01T00:00:01+00:00", "text": comment, "late_answer": late}).row
+    _interrupted(tmp_path)
+    assert write_relay(tmp_path, "pred-1", relay_id="map-relay", teller_task_id="map-reader", chat_id=1,
+                       note="The submitted correction", quotes=[owner_quote(tmp_path, row)])[1]
+    read_row = row if exact else dialogue_store.append(tmp_path, "chat", {
+        "direction": "in", "chat_id": 1, "source": "web", "client_message_id": "map-2",
+        "ts": "2040-01-01T00:00:02+00:00", "text": comment, "late_answer": late}).row
+    captured = {**card_input(read_row, tmp_path), "msg_id": owner_row_address(read_row),
+                "row_sha256": owner_row_source(read_row)[0]["row_sha256"], "ts": read_row["ts"]}
+    assert captured[ANSWER_ACCEPTED_AT] == block["answered_at"]
+    write_task_result(tmp_path, "pred-1", "cancelled", review_evidence=_corpus(captured))
+    read_quizzes = owner_quiz.quiz_states
+    old_block = {key: value for key, value in block.items() if key != "answered_at"}
+    monkeypatch.setattr(owner_quiz, "quiz_states", lambda root, task, *a, **kw:
+                        {quiz: old_block} if task == asker else read_quizzes(root, task, *a, **kw))
+    assert ANSWER_ACCEPTED_AT not in card_input(row, tmp_path)
+
+    ack = admit_continuation("pred-1", action_nonce=NONCE)
+    assert ack.get("ok"), ack
+    [successor] = workers.PENDING
+    ctx = SimpleNamespace(task_id=successor["id"], drive_root=tmp_path, task_metadata=successor["metadata"])
+    _initialize_owner_directives(ctx, [{"role": "user", "content": successor["text"]}])
+    readings = [(item["msg_id"], item.get(ANSWER_ACCEPTED_AT)) for item in _sources(ctx)["occasion"]["sources"]
+                if item.get("content") == comment]
+    expected = [(owner_row_address(row), block["answered_at"] if exact else None)]
+    if not exact:
+        expected.append((owner_row_address(read_row), block["answered_at"]))
+    assert readings == expected
+
+
 # --- one owner image message, one identity (#2941) ---------------------------------------------------------
 
 IMAGE_WORDS = "Keep this exact wording.\n[image: literal owner syntax]\nDo not publish yet."  # image-like words are words
@@ -1585,6 +1780,95 @@ def test_a_carried_rendering_keeps_its_reference_and_its_words_through_each_cont
         current, nonce = successor["id"], f"hop-{hop}-press-2941"
 
 
+@pytest.mark.parametrize("revoke_before", [None, 0, 1], ids=["confirmed", "revoked", "revoked_between_continues"])
+def test_continue_rechecks_a_delivered_place_quote_against_its_held_row(tmp_path, monkeypatch, revoke_before):
+    """A retained review corpus and a chained Continue keep the old reading, while fresh work uses current authorship."""
+    from ouroboros import dialogue_store, places
+    from ouroboros.loop_messages import _initialize_owner_directives
+    from ouroboros.owner_mailbox import acknowledge_transcript_entry, write_owner_message
+    from ouroboros.owner_relay import held_owner_messages, inject_relay, owner_quote, owner_row_address, owner_row_identity, write_relay
+    from ouroboros.owner_words import safety_sources
+    from ouroboros.post_task_synthesis import capture_task_inputs
+    from ouroboros.project_dialogue import chat_annotation_receipt
+    from ouroboros.task_results import load_task_result, write_task_result
+    from supervisor.continuation_admission import admit_continuation
+    from tests._owner_relay_shared import context
+
+    _, _, workers = _install_queue(tmp_path, monkeypatch)
+    source_root = tmp_path / "place-source"
+    place = places.connect_place(source_root, connector="bridge", provider="chat", account_id="qa", label="Book club")
+    account = dict(author="owner", platform_actor_id="reader", account_id="qa")
+    places.edit_place(source_root, place.place_id, "confirm_owner_account", **account)
+    words = "Leave the blue bookmark in the library."
+    dialogue_store.append(source_root, "chat", {
+        "direction": "in", "chat_id": 321, "ts": "2026-11-04T10:00:00Z", "source": "presence:chat",
+        "client_message_id": "bookmark-1", "text": words,
+        "place_id": place.place_id, "presence_provenance": {"place_id": place.place_id},
+        "transport": {"provider": "chat", "account_id": "qa", "conversation_id": "library",
+                      "actor": {"platform_actor_id": "reader", "display_name": "Reader"}},
+    })
+    [stored] = [entry.row for entry in dialogue_store.rows_by_client_id(source_root, "bookmark-1")]
+    digest, address = owner_row_identity(stored)["row_sha256"], owner_row_address(stored)
+    current = "pred-1"
+    _running_predecessor(tmp_path, current)
+    receiver = context(tmp_path)
+    receiver.task_id = current
+    relay, created = write_relay(tmp_path, current, relay_id="book-club", note="Book club note",
+                                 quotes=[owner_quote(source_root, stored)], chat_id=321,
+                                 teller_task_id="quote-reader", canonical_root=source_root)
+    assert created
+    messages = []
+    inject_relay(receiver, relay, messages)
+    assert acknowledge_transcript_entry(tmp_path, current, relay)
+    assert chat_annotation_receipt(source_root, "bookmark-1", "book-club")["status"] == "read"
+    assert any(row.get("row_sha256") == digest and row["mail_kind"] == "owner_text"
+               for row in safety_sources(receiver, _private=True))
+
+    # Equal text from a different delivery keeps its own authority and proves the filter is source-specific.
+    assert write_owner_message(tmp_path, words, current, msg_id="other-bookmark-wording", kind="owner_text")
+    frozen = capture_task_inputs(receiver, {"id": current}, tmp_path, [])
+    assert any(row.get("row_sha256") == digest and row["source"] == "owner_mailbox"
+               for row in frozen["owner_requirements_and_decisions"])
+    write_task_result(tmp_path, current, "cancelled", result="interrupted", review_evidence={"task_inputs": frozen},
+                      cancel_origin={"source": "snapshot_restore", "reason": "server_shutdown"})
+    for hop in range(2):
+        if hop == revoke_before:
+            places.edit_place(source_root, place.place_id, "revoke_owner_account", **account)
+        revoked = revoke_before is not None and hop >= revoke_before
+        if hop == 0 and revoked:
+            assert any(row.get("row_sha256") == digest and row["source"] == "unconfirmed_place_message"
+                       for row in safety_sources(receiver, _private=True))
+        ack = admit_continuation(current, action_nonce=f"bookmark-press-{hop}")
+        assert ack["ok"], ack
+        successor = next(row for row in workers.PENDING if row["id"] == ack["successor_task_id"])
+        meta = successor["metadata"]
+        carry = meta["continuation"]["owner_sources"]
+        assert owner_row_identity(carry["held_owner_messages"][address])["row_sha256"] == digest
+        [recorded] = [row for row in carry["later"] if row.get("row_sha256") == digest]
+        assert recorded["content"] == words and recorded["source"] == "owner_mailbox"
+        assert "mail_kind" not in recorded, "a current Place reading is not a permanent kind"
+        assert any(row.get("msg_id") == "other-bookmark-wording" for row in meta["owner_corpus"])
+        context_line = f"{address} · Place context (owner account unconfirmed):\n{words}"
+        assert (context_line in successor["text"]) is revoked
+        assert "Mail of an unrecorded kind" not in successor["text"]  # known while confirmed, context after revocation
+        assert successor["text"].count(words) == 2
+        assert any(row.get("row_sha256") == digest for row in meta["owner_corpus"]) is not revoked
+        ctx = context(tmp_path)
+        ctx.task_id, ctx.task_metadata = successor["id"], meta
+        held_owner_messages(ctx)
+        _initialize_owner_directives(ctx, [{"role": "user", "content": successor["text"]}])
+        inputs = capture_task_inputs(ctx, {"id": ctx.task_id}, tmp_path, [])
+        assert any(row.get("row_sha256") == digest and row["source"] == "owner_mailbox"
+                   for row in inputs["owner_requirements_and_decisions"]) is not revoked
+        workers.PENDING[:] = []
+        write_task_result(tmp_path, ctx.task_id, "cancelled", result="interrupted", review_evidence={"task_inputs": inputs},
+                          cancel_origin={"source": "snapshot_restore", "reason": "server_shutdown"})
+        current = ctx.task_id
+
+    assert load_task_result(tmp_path, "pred-1")["review_evidence"]["task_inputs"] == frozen
+    assert chat_annotation_receipt(source_root, "bookmark-1", "book-club")["status"] == "read"
+
+
 from ouroboros.owner_continue import continuation_eligibility
 
 
@@ -1653,6 +1937,56 @@ def test_opening_answer_keeps_its_authorship_in_continue_and_start(tmp_path, mon
     chained = load_task_result(tmp_path, successor["id"])
     chained["owner_mailbox"] = {"read_complete": True, "rows": []}
     assert not owner_sources(tmp_path, chained, successor["id"])["gaps"]
+
+
+@pytest.mark.parametrize("physical", [True, False], ids=["exact-inbound-row", "only-flat-snapshot"])
+def test_late_opening_comment_keeps_its_physical_authorship_in_safety(tmp_path, monkeypatch, physical):
+    from types import SimpleNamespace
+
+    from ouroboros import dialogue_store
+    from ouroboros.loop_messages import _initialize_owner_directives
+    from ouroboros.owner_relay import origin_snapshot, owner_row_source
+    from ouroboros.safety_evidence import locate_safety_quote
+    from ouroboros.task_results import write_task_result
+    from supervisor.continuation_admission import admit_continuation
+    from tests.test_safety_focus_bundle import _sources
+
+    _, _, workers = _install_queue(tmp_path, monkeypatch)
+    asker, qid, label = "mosaic-desk", "tile-order", "Turn the tiles"
+    words, ts = "  only the blue tiles  ", "2040-01-01T00:00:00Z"
+    block = {"state": "answered", "quiz_id": qid, "question": "Which side?", "options": [label],
+             "answered_index": 0, "comment": words, "answered_after_terminal": True}
+    late = {"task_id": asker, "quiz_id": qid, "answer_snapshot": {"task_id": asker, "quiz": block}}
+    row = {"direction": "in", "source": "web", "chat_id": 7, "ts": ts, "text": words,
+           "client_message_id": f"quiz_late_answer:{asker}:{qid}", "late_answer": late}
+    ref, _ = owner_row_source(row)
+    if physical:
+        dialogue_store.append(tmp_path, "chat", row)
+    # This is the ingress's compact opening, which can survive loss of the physical row.
+    meta = {"origin_message_ref": ref, "origin_message_text": words, "late_answer": late,
+            "origin_message_snapshot": origin_snapshot(row, tmp_path)}
+    _interrupted(tmp_path, metadata=meta, origin_message_ref=ref, origin_message_text=words,
+                 owner_mailbox={"read_complete": True, "rows": []})
+
+    current = "pred-1"
+    for hop in range(2):
+        ack = admit_continuation(current, action_nonce=f"mosaic-continue-{hop}")
+        assert ack["ok"], ack
+        [successor] = workers.PENDING
+        ctx = SimpleNamespace(task_id=successor["id"], task_metadata=successor["metadata"], drive_root=tmp_path)
+        _initialize_owner_directives(ctx, [{"role": "user", "content": successor["text"]}])
+        [opening] = ctx._owner_directives
+        assert (opening["source"], opening["content"], opening["row_sha256"], opening["client_message_id"]) == (
+            "owner_mailbox", words, ref["row_sha256"], ref["client_message_id"])
+        bundle = _sources(ctx)
+        quote = locate_safety_quote(words, bundle)
+        assert quote["kind"] == ("owner" if physical else "unconfirmed"), quote
+        assert locate_safety_quote(label, bundle)["kind"] == "quoted_context"
+        if hop == 0:
+            workers.PENDING.clear()
+            write_task_result(tmp_path, ctx.task_id, "cancelled", result="interrupted",
+                              cancel_origin={"source": "snapshot_restore", "reason": "server_shutdown"})
+            current = ctx.task_id
 
 
 @pytest.mark.parametrize("kind", ["press", "comment", "message"])
@@ -2046,6 +2380,7 @@ def test_unread_committed_work_reply_keeps_return_address_on_continue(tmp_path, 
     successor_id = admitted["successor_task_id"]
     [succ] = [row for row in workers.PENDING if row["id"] == successor_id]
     owner_sources_meta = succ["metadata"]["continuation"]["owner_sources"]
+    assert succ["metadata"]["continuation"]["peer_context"] == []  # this delivery includes no peer note
     assert list(owner_sources_meta["open_relays"]) == [rid]
     carried = owner_sources_meta["open_relays"][rid]
     assert carried["work_reply"] is True and carried["source"]["chat_id"] == 1 and carried["source"]["address"] == address

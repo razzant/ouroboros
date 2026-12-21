@@ -16,7 +16,9 @@ from types import SimpleNamespace
 import pytest
 
 import supervisor.git_ops as git_ops
+import supervisor.update_merge as update_merge
 from supervisor.git_ops_updates import compute_managed_update_status, local_changes_since_shared_base
+from tests import test_update_dirty_stash as tds
 
 
 
@@ -328,3 +330,187 @@ def test_another_checkout_over_the_launch_data_neither_persists_nor_reads_its_ca
     assert passive["current_sha"] == managed.base and "official_status_requires_check" in passive["warnings"]
     assert passive.get("from_cache") is not True and not passive.get("checked_at")
     assert json.dumps(managed.state["managed_update_cache"], sort_keys=True) == saved
+
+
+# ---------------------------------------------------------------------------
+# #5610 — update lanes leave Git-ignored files in place: no stash, apply or merge
+# may expose or overwrite one, and nothing of theirs reaches a stash or the rescue archive.
+# ---------------------------------------------------------------------------
+
+
+def _ignored_update_repo(tmp_path, monkeypatch, rules, official, *, conflict=False):
+    """Fork both tips from the same base so the Assisted case has a real conflict."""
+    repo, branch = tds._init_repo(tmp_path)
+    tds._git(repo, "config", "core.autocrlf", "false").check_returncode()
+    (repo / ".gitignore").write_bytes(rules)
+    (repo / "config").write_bytes(b"tracked config\n")
+    tds._git(repo, "add", "-f", "--", ".gitignore", "config").check_returncode()
+    tds._git(repo, "commit", "-qm", "base rules").check_returncode()
+    tds._git(repo, "checkout", "-qb", "remote-sim").check_returncode()
+    for name, data in official.items():
+        _owner_file(repo, name, data)
+    tds._git(repo, "add", "-f", "--", *official).check_returncode()
+    tds._git(repo, "commit", "-qm", "official").check_returncode()
+    tds._git(repo, "checkout", "-q", branch).check_returncode()
+    if conflict:
+        (repo / "a.txt").write_bytes(b"local change\n")
+        tds._git(repo, "commit", "-qam", "local").check_returncode()
+    tds._point_at(monkeypatch, tmp_path, repo, branch)
+    return repo, branch
+
+
+def _owner_file(repo, name, data):
+    (repo / name).parent.mkdir(parents=True, exist_ok=True)
+    (repo / name).write_bytes(data)
+    return name
+
+
+def _files(repo):
+    """Every file of the checkout outside ``.git`` with its bytes."""
+    return {path.relative_to(repo).as_posix(): path.read_bytes()
+            for path in repo.rglob("*") if path.is_file() and ".git" not in path.relative_to(repo).parts}
+
+
+def _checkout_state(repo):
+    return (_files(repo), _git(repo, "symbolic-ref", "HEAD"), _git(repo, "rev-parse", "HEAD"),
+            _git(repo, "ls-files", "--stage", "-z"), _git(repo, "stash", "list", "--format=%H"))
+
+
+def _assert_update_untouched(repo, before, tmp_path):
+    assert _checkout_state(repo) == before
+    assert not (repo / ".git" / "MERGE_HEAD").exists()
+    assert update_merge.read_update_tx_strict()[0] == "absent"
+    assert not list((tmp_path / "data" / "archive" / "rescue").glob("*"))
+
+
+def _refused(response, path):
+    body = json.loads(response.body)
+    assert response.status_code == 409 and body["reason"] == "ignored_files_at_risk", body
+    assert path in body["error"]
+
+
+def _stash_prologue(monkeypatch, control, repo, branch):
+    """The real stash prologue of both update lanes over the checkout under test."""
+    monkeypatch.setattr(control, "_respawn_workers_after_failed_update", lambda *_a, **_k: None)
+    head, target = (_git(repo, "rev-parse", ref) for ref in ("HEAD", "remote-sim"))
+    return control._stash_local_work_fenced(branch=branch, base_sha=head, target_sha=target, plan={})
+
+
+@pytest.mark.parametrize(("change", "path"), [
+    pytest.param("local-rules", "личное/черновик.txt", id="local-gitignore-edit"),
+    pytest.param("nested-rules", "dir/local.json", id="untracked-nested-gitignore"),
+    pytest.param("staged-deletion", "config", id="staged-deletion-of-a-now-ignored-file"),
+])
+def test_smart_update_refuses_before_stashing_when_an_ignored_file_would_be_lost(tmp_path, monkeypatch, change, path):
+    """``git stash push -u`` resets the rules to HEAD or the index to HEAD, losing what they protected."""
+    from ouroboros.gateway import control
+
+    repo, branch = _ignored_update_repo(tmp_path, monkeypatch, b"*.log\n", {"remote.txt": b"official\n"})
+    if change == "local-rules":
+        (repo / ".gitignore").write_bytes("*.log\nличное/\n".encode())
+    elif change == "nested-rules":
+        _owner_file(repo, "dir/.gitignore", b"local.json\n")
+    else:
+        assert tds._git(repo, "rm", "--cached", "config").returncode == 0
+        (repo / ".gitignore").write_bytes((repo / ".gitignore").read_bytes() + b"config\n")
+    _owner_file(repo, path, b"owner's draft\n")
+    assert tds._git(repo, "check-ignore", "-q", "--", path).returncode == 0
+    before = _checkout_state(repo)
+    monkeypatch.setattr(update_merge, "stash_local_changes_for_update",
+                        lambda *_a, **_k: pytest.fail("the stash touched the checkout"))
+
+    tx, error = _stash_prologue(monkeypatch, control, repo, branch)
+
+    assert tx is None and error is not None
+    _refused(error, path)
+    _assert_update_untouched(repo, before, tmp_path)
+
+
+def test_smart_update_refuses_to_apply_a_merge_that_would_expose_an_ignored_file(tmp_path, monkeypatch):
+    """A clean tree carries an ignored file; the official side narrows the rule, so the apply's clean deletes it."""
+    from ouroboros.gateway import control
+
+    repo, branch = _ignored_update_repo(tmp_path, monkeypatch, b"private.txt\n", {".gitignore": b"*.log\n"})
+    private = _owner_file(repo, "private.txt", b"owner's private\n")
+    assert tds._git(repo, "check-ignore", "-q", "--", private).returncode == 0
+    before = _checkout_state(repo)
+    monkeypatch.setattr(update_merge, "apply_managed_merge_update",
+                        lambda *_a, **_k: pytest.fail("the merge was applied"))
+    tx, error = _stash_prologue(monkeypatch, control, repo, branch)
+    assert error is None and tx["local_work_carrier"] == "none"
+    plan = update_merge.plan_managed_update_merge(build=True)
+    assert plan["kind"] == "clean", plan
+
+    response = control._apply_clean_merge_fenced(object(), plan, tx)
+
+    _refused(response, private)
+    _assert_update_untouched(repo, before, tmp_path)
+
+
+def test_assisted_update_refuses_before_staging_when_official_force_adds_an_ignored_file(tmp_path, monkeypatch):
+    """A real conflicting plan retains the official forced addition in its projected index."""
+    from ouroboros.gateway import control
+    from ouroboros.tools import review_admission
+    from supervisor import state, worker_chat_lane, workers
+
+    path = "clash.tmp"
+    repo, branch = _ignored_update_repo(tmp_path, monkeypatch, b"*.tmp\n",
+                                        {"a.txt": b"remote change\n", path: b"official\n"}, conflict=True)
+    _owner_file(repo, path, b"owner's file\n")
+    assert tds._git(repo, "check-ignore", "-q", "--", path).returncode == 0
+    before = _checkout_state(repo)
+    monkeypatch.setattr(state, "load_state", lambda: {})
+    monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_k: 10.0)
+    monkeypatch.setattr(review_admission, "managed_update_wave_estimate", lambda _room: {})
+    monkeypatch.setattr(update_merge, "ensure_assisted_resolver_ready", lambda *_a, **_k: True)
+    monkeypatch.setattr(worker_chat_lane, "preload_owner_control_path", lambda: None)
+    monkeypatch.setattr("supervisor.queue_snapshot.saved_queue_ready", lambda: True)
+    monkeypatch.setattr(workers, "handoff_repo_writer_admission", lambda *_a, **_k: None)
+    monkeypatch.setattr(workers, "kill_workers_for_update", lambda **_kw: pytest.fail("stopped workers"))
+    monkeypatch.setattr(update_merge, "enqueue_assisted_resolution_task", lambda _tx: pytest.fail("enqueued resolver"))
+    monkeypatch.setattr(update_merge, "materialize_assisted_merge_live",
+                        lambda *_a, **_k: pytest.fail("the merge was staged"))
+    monkeypatch.setattr(control, "_rollback_fenced_update",
+                        lambda *_a, **_k: pytest.fail("the rollback ran"))
+    tx, error = _stash_prologue(monkeypatch, control, repo, branch)
+    assert error is None and tx["local_work_carrier"] == "none"
+    plan = update_merge.plan_managed_update_merge(fetch=False, build=True)
+    assert plan["kind"] == "conflicting" and not plan.get("merge_commit"), plan
+    assert set(plan["code_conflict_paths"] + plan["doc_conflict_paths"]) == {"a.txt"}, plan
+
+    response = control._start_assisted_merge_fenced(plan, tx)
+
+    _refused(response, path)
+    assert _git(repo, "show", f"{plan['_ignored_merge_tree']}:{path}") == "official"
+    _assert_update_untouched(repo, before, tmp_path)
+
+
+@pytest.mark.parametrize("eol", [b"\n", b"\r\n"], ids=["lf", "crlf"])
+def test_smart_update_lands_around_an_ignored_file_whose_rule_stays(tmp_path, monkeypatch, eol):
+    """A comment in ``.gitignore`` changes nothing for an ignored file: the update lands and the edit returns."""
+    from ouroboros.gateway import control
+
+    repo, branch = _ignored_update_repo(tmp_path, monkeypatch, b".venv/" + eol, {"remote.txt": b"official\n"})
+    rules = b".venv/" + eol + b"# owner's note" + eol
+    (repo / ".gitignore").write_bytes(rules)
+    (repo / "untracked.txt").write_bytes(b"scratch\n")
+    _owner_file(repo, ".venv/lib.py", b"ignored library\n")
+    expected = {**_files(repo), "remote.txt": b"official\n"}
+    monkeypatch.setattr(control, "_restart_response", lambda _request, **_kw: {"ok": True})
+    monkeypatch.setattr(update_merge, "update_restart_smoke", lambda **_kw: {"ok": True})
+    monkeypatch.setattr(update_merge, "external_host_restart_smoke", lambda: {"ok": True})
+    monkeypatch.setattr("supervisor.update_quiz_turn.bind_apply_quiz_reader", lambda _commit: None)
+    tx, error = _stash_prologue(monkeypatch, control, repo, branch)
+    assert error is None and tx["stash_sha"]
+    plan = update_merge.plan_managed_update_merge(build=True)
+    assert plan["kind"] == "clean", plan
+
+    assert control._apply_clean_merge_fenced(object(), plan, tx) == {"ok": True}
+    result = update_merge.finalize_managed_update_on_boot(supervisor_ready=True)
+
+    assert result.get("finalized") is True, result
+    assert _git(repo, "rev-parse", "HEAD") == plan["merge_commit"]
+    assert _files(repo) == expected
+    for pin in (tx["stash_sha"], tx["stash_sha"] + "^3"):
+        assert ".venv/lib.py" not in _git(repo, "ls-tree", "-r", "--name-only", pin).splitlines()
+    assert not list((tmp_path / "data" / "archive" / "rescue").glob("*/untracked/.venv/lib.py"))

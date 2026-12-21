@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 
 from ouroboros.test_environment import SCRATCH_MARKER, isolated_environment, owned_process_temp
+from tests._shared import suite_python
 
 pytest_plugins = ("tests.test_ui_smoke_playwright",)
 REPO = Path(__file__).resolve().parents[1]
@@ -99,7 +100,7 @@ def test_launcher_sessions_give_a_long_named_case_its_process_temp(tmp_path, fla
     node = "tests/test_process_temp_consumers.py::test_a_process_temp_gives_a_long_named_case_the_manager_its_own_root_cannot"
     result = subprocess.run(
         [sys.executable, "-I", "-S", str(REPO / "scripts" / "safe_test.py"), "--evidence-dir", str(tmp_path / "evidence"),
-         "--timeout", "280", "--", sys.executable, "-m", "pytest", node, "-o", "addopts=", "-rP", *flags],
+         "--timeout", "280", "--", suite_python(), "-m", "pytest", node, "-o", "addopts=", "-rP", *flags],
         cwd=REPO, env={**os.environ, "OURO_TEST_WORKER_BUDGET": "2"}, text=True, capture_output=True, timeout=300)
     assert result.returncode == 0 and "1 passed" in result.stdout, result.stdout + result.stderr
 

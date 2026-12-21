@@ -26,15 +26,16 @@ import functools
 import logging
 import threading
 import uuid
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from ouroboros import dialogue_store, host_notice
-from ouroboros.chat_uploads import attachment_views, same_message, stored_refs
-from ouroboros.dialogue_provenance import author_words, declared_author
-from ouroboros.store import StoreBusy, StoreError, StoreMigrating
+from ouroboros import dialogue_retry, dialogue_store, host_notice
+from ouroboros.chat_uploads import attachment_placeholder, attachment_views, local_message_words, same_message, stored_refs
+from ouroboros.dialogue_provenance import agent_note_text, author_words, declared_author
+from ouroboros.store import StoreBusy, StoreError, StoreMigrating, acquisition_budget
 from ouroboros.subagent_messages import CARD_ROW_PLACEMENTS, SUBAGENT_MESSAGE_FIELDS
-from ouroboros.utils import utc_now_iso
+from ouroboros.utils import read_json_dict, utc_now_iso
 
 log = logging.getLogger(__name__)
 
@@ -42,6 +43,11 @@ _INGRESS_LOCK = threading.Lock()
 LATE_RESULT_DISPATCHER = "late_result"
 AGENT_NOTE_DISPATCHER = "agent_note"
 _PROGRAM_DISPATCHERS = frozenset({AGENT_NOTE_DISPATCHER, LATE_RESULT_DISPATCHER})
+# What a note's row keeps beside its words and recorded author. Its sender's own declarations, which a same-id retry
+# must repeat exactly: the return address, and the digest of a label supplied in another spelling than the recorded one
+# (a row without it says the label was supplied as recorded). Then the host's routing, never compared.
+_NOTE_DECLARED = ("agent_note_origin", "agent_note_label_sha256")
+_NOTE_FIELDS = (*_NOTE_DECLARED, "agent_note_routing")
 # The dispatchers an obligation can name: replayable from the recorded input and the stored row.
 _DISPATCHERS: Dict[str, Callable[..., Any]] = {}
 
@@ -50,6 +56,14 @@ class NotAccepted(RuntimeError):
     """This attempt was refused before it wrote anything: tried again, the same delivery is decided afresh.
     Raised only where this attempt's acceptance is known not to have begun (it says nothing of earlier
     attempts under the same id); its cause says why."""
+
+
+class AcceptedIngressRow(dict):
+    """A canonical row lent to the local bridge after the host takes its dispatch, never a wire field."""
+
+    def __init__(self, root, row):
+        super().__init__(row)
+        self.root = Path(root).resolve()
 
 
 def _bus_dispatch(bridge: Any, text: str, **message: Any) -> None:
@@ -229,16 +243,16 @@ def _chat_record(
     drive_root=None,
     require_write: bool = False,
     room_echo: bool = False,
+    reply_attempt: Optional[int] = None,  # the attempt that wrote an outgoing row's words, as its producer stamped it
+    task_attempt: Optional[int] = None,  # the attempt whose answer an outgoing row is, as its producer stamped the frame
 ) -> Tuple[Any, Optional[dict]]:
     """``(root, the chat row as every reader expects it)``; ``(None, None)`` without a data root."""
     from supervisor import message_bus
 
     root = drive_root if drive_root is not None else message_bus.DATA_DIR
     if root:
-        from pathlib import Path
-        from ouroboros.utils import read_json_dict
-
         root = Path(root)
+        meta = dict(message_meta or {})
         record = {
             "ts": ts or utc_now_iso(),
             "session_id": ((read_json_dict(root / "state" / "state.json") or {})
@@ -254,14 +268,13 @@ def _chat_record(
             "client_message_id": client_message_id,
             "transport": dict(transport or {}),
             "task_id": str(task_id or ""),
+            **({"dequeued_inject": True} if direction == "in" and meta.get("dequeued_inject") is True else {}),
         }
-        meta = dict(message_meta or {})
         author = declared_author(meta) if direction == "in" else {}
         if direction == "in":
             record["message_accepted_at"] = utc_now_iso()
         if direction == "in" and not author:  # a program's note does not express the owner's Swarm request
             from ouroboros.settings_integrity import effective_subagents_mode
-
             sent = meta.get("reply_to") if source == "skill:telegram" else None
             room = sent.get("telegram_room_chat_id") if isinstance(sent, dict) else None  # the turn's room, not this chat
             try:
@@ -277,9 +290,7 @@ def _chat_record(
             if room_echo:
                 record["kind"] = "room_echo"
         if direction == "in" and client_message_id and require_write:  # a named acceptance: which process took it
-            from ouroboros.process_custody import current_custody_session_id
-
-            record["ingress_process"] = current_custody_session_id()  # message_ingress.accepted_here
+            record["ingress_process"] = _process()  # message_ingress.accepted_here
         # Media rows (e.g. delivered documents) carry a variable ``type`` plus
         # lightweight metadata so /api/chat/history can rebuild the bubble on
         # reload WITHOUT persisting base64. ``type`` is set from a variable (not a
@@ -296,8 +307,7 @@ def _chat_record(
         if direction != "in" and not client_message_id and meta.get("row_client_message_id"):
             record["client_message_id"] = str(meta["row_client_message_id"])  # an outgoing row saved under its own name
         if meta.get("role") == "system":
-            record["role"] = "system"
-            record["system_type"] = str(meta.get("system_type") or "")
+            record.update(role="system", system_type=str(meta.get("system_type") or ""))
         if notice := host_notice.stored(meta):  # a host notice's step and details (DESIGN principle 7)
             record["notice"] = notice
         if isinstance(meta.get("host_fact"), dict) and meta["host_fact"].get("kind") == "call_open":
@@ -308,7 +318,7 @@ def _chat_record(
         if author:  # the host's own record (``recorded_author``)
             # Older bodies must see a host receipt, never these data as their owner's or system instructions.
             record.update(role="system", system_type="agent_note_received", text="Program message received.",
-                          agent_note_text=text)
+                          agent_note_text=text, **{key: meta[key] for key in _NOTE_FIELDS if meta.get(key)})
             record["declared_author"], record["sender_label"] = author, author_words(author)
             if meta.get("late_report_sha256"):
                 record["late_report_sha256"] = meta["late_report_sha256"]
@@ -317,10 +327,17 @@ def _chat_record(
                 record["sender_label"] += f" · Letter {letter_id}"
         if isinstance(meta.get("execution_transport"), dict):
             record["execution_transport"] = dict(meta["execution_transport"])
-        if direction == "in" and isinstance(meta.get("new_work"), dict):
-            record["new_work"] = dict(meta["new_work"])  # what this acceptance assigned (``new_work_choice``)
+        if direction == "in":  # the acceptance's choices, not the dispatcher’s current settings
+            for key in ("new_work", "_attachment_route"):
+                if isinstance(meta.get(key), dict):
+                    record[key] = dict(meta[key])
         if direction == "out" and meta.get("logical_room_chat_id") == 1:
             record["logical_room_chat_id"] = 1
+        if direction == "out" and record_type != "relay_entry" and record.get("role") != "system":  # host words: neither
+            if type(reply_attempt) is int and reply_attempt >= 0:
+                record["reply_attempt"] = reply_attempt  # a first attempt's is 0 (``ToolContext.authoring_attempt``)
+            if type(task_attempt) is int and task_attempt >= 0:  # its own ending's attempt (``recorded_attempt``)
+                record["task_attempt"] = task_attempt
         if direction == "out" and task_id and record_type != "relay_entry" and "reply_to" not in meta:
             from ouroboros.chat_references import origin_reply
             meta["reply_to"] = origin_reply(root, task_id, meta, chat_id=chat_id, display_row={**meta, **record, "quiz": quiz})
@@ -333,7 +350,10 @@ def _chat_record(
                 record[key] = stored_reply(meta[key]) if key == "reply_to" else dict(meta[key])  # no captured source
         if meta.get("reply_to_relay"):
             record["reply_to_relay"] = str(meta["reply_to_relay"])
-        if direction == "out" and isinstance(meta.get("about_work_task_id"), str) and meta["about_work_task_id"]:
+        if direction == "out" and isinstance(meta.get("answers_owner_rows"), list):
+            record["answers_owner_rows"] = [str(address) for address in meta["answers_owner_rows"]]
+        if (direction == "out" or direction == "system" and record_type == "restart_notice") and isinstance(
+                meta.get("about_work_task_id"), str) and meta["about_work_task_id"]:
             record["about_work_task_id"] = meta["about_work_task_id"]
         if isinstance(meta.get("presence_contact"), dict):
             record["presence_contact"] = dict(meta["presence_contact"])
@@ -356,7 +376,7 @@ def _chat_record(
         if "narration" in meta:
             record["narration"] = bool(meta["narration"])
         if record_type in ("project_started", "project_handoff", "project_completion_summary"):
-            for key in ("project_id", "project_name", "task_name", "target_label", "status", "completion_answer", "completion_reason", "completion_notice", "handoff_id", "terminal_time", "outcome_axes", "wake_summary", "place_origin"):
+            for key in ("project_id", "project_name", "task_name", "target_label", "status", "completion_answer", "completion_reason", "completion_notice", "handoff_id", "terminal_time", "outcome_axes", "wake_summary", "named_by_summary", "place_origin", "project_row_address"):
                 if key in meta:
                     record[key] = meta[key]
         if meta.get("delivery_id"):
@@ -434,30 +454,41 @@ def reopen_for_owner_message(drive_root, row: dict) -> None:
 
 
 def log_chat(direction: str, chat_id: int, user_id: int, text: str, *, feed: bool = False,
-             require_write: bool = False, ensure_record_boundary: bool = False, **fields: Any) -> Optional[dict]:
+             require_write: bool = False, ensure_record_boundary: bool = False,
+             before_append: Optional[Callable[[dict], None]] = None,
+             on_stored: Optional[Callable[[dialogue_store.Receipt], None]] = None,
+             on_held_rooms: Optional[Callable[[dict, list[int]], None]] = None, **fields: Any) -> Optional[dict]:
     """Store one chat row (``dialogue_store.append``): the stored row, or None on a best-effort
     failure; ``require_write`` raises instead. ``feed`` moves the room's revision in the same
     transaction (a standalone message the owner has not read). A named inbound row is a named
-    acceptance: an existing row of that id answers (no second row). ``ensure_record_boundary`` is
-    the retired chain writer's parameter, accepted for its callers."""
+    acceptance. Outgoing cards deduplicate against a press's on-demand repair. ``before_append``
+    sees the built row outside the transaction; ``on_held_rooms`` sees confirmed placement only.
+    ``ensure_record_boundary`` belongs to the retired chain writer."""
     root, record = _chat_record(direction, chat_id, user_id, text, require_write=require_write, **fields)
     if record is None:
         return None
+    if before_append:
+        before_append(record)
     try:
         shown = _shown_elsewhere(root, record, feed)
         receipt = (dialogue_store.append(root, "chat", record, feed=feed, idempotent=direction != "in", **shown)
-                   if require_write else dialogue_store.append_quietly(root, "chat", record, feed=feed, **shown))
+                   if require_write else dialogue_store.append_quietly(root, "chat", record, feed=feed,
+                       idempotent=direction == "out" and record.get("type") == "card", **shown))
     except (StoreError, OSError, ValueError) as exc:
         if require_write:
             raise RuntimeError("canonical message acceptance could not be persisted") from exc
         log.warning("chat row not stored in %s", root, exc_info=True)
         return None
     if receipt is None:
+        if on_held_rooms and shown.get("shown_in"):
+            on_held_rooms(record, shown["shown_in"])
         return None
     from ouroboros.notice_receipts import record as record_notice_receipt
     record_notice_receipt(root, record)  # idempotent: a duplicate also repairs a receipt its first write lost
     if not receipt.duplicate:
         reopen_for_owner_message(root, receipt.row)
+    if on_stored:
+        on_stored(receipt)
     return receipt.row
 
 
@@ -507,49 +538,21 @@ class ClientMessageIdConflict(ValueError):
     """A submission id already belongs to different accepted input."""
 
 
-class ModelChoiceChanged(ValueError):
-    """A message sent as new work named a saved model choice that is no longer the room's: refused before
-    anything was saved or handed over. ``reason_code`` is the typed fact a page acts on."""
-
-    reason_code = "model_choice_changed"
-
-
-def new_work_choice(root, chat_id: int, text: str, reply: Any, token: Any) -> Optional[Dict[str, Any]]:
-    """What a web message sent as new work starts on: the room's saved model and tier as this first acceptance reads
-    them, kept on the accepted row so every later reader takes the same answer. The frame only names the choice its
-    owner's pick was answered with (``composer_cognition.model_choice_token``): one that is no longer saved raises
-    ``ModelChoiceChanged``. ``None`` for a frame that asks for none, a slash command, and a Reply addressed to a
-    work (it reaches that work): none of them spends the choice."""
-    if not isinstance(token, str) or not token or text.startswith("/") or (isinstance(reply, dict) and "work_task_id" in reply):
-        return None
-    from ouroboros.composer_cognition import saved_choice
-    from ouroboros.project_admission import reserved_project_for_chat
-
-    try:
-        # A room's row is read once, by the strict routing read; a chat that is neither Main nor a room has no choice.
-        project = reserved_project_for_chat(root, chat_id) if chat_id != 1 else None
-        if project is not None and not project:
-            raise ValueError(f"Chat {chat_id!r} is not a room")
-        saved = saved_choice(root, str(project["id"]) if project else "", project=project)
-    except Exception as exc:
-        raise ModelChoiceChanged("The model for new work here could not be confirmed, so nothing was sent. "
-                                 "Check the model, then send again.") from exc
-    if saved["choice_token"] != token:
-        raise ModelChoiceChanged("The model for new work here was changed elsewhere before this message was saved. "
-                                 "Nothing was sent: check the model, then send again.")
-    # An Ultrafast confirmed for one destination is assigned with it, so the work asks it of that one alone.
-    return {"model_choice": saved["model_choice"], "processing_choice": saved["processing_choice"],
-            **{key: saved[key] for key in ("model_choice_copied", "processing_route", "processing_connection") if key in saved}}
+from ouroboros.composer_cognition import ModelChoiceChanged, new_work_choice, accepted_web_choices  # noqa: E402,F401
 
 
 def rejoin_or_refuse(root, row: dict, source: str, logged: str, refs: Any, reply: Optional[dict] = None,
-                    *, execution_transport: Optional[dict] = None, author: Optional[dict] = None, report_digest: str = "") -> None:
+                    *, execution_transport: Optional[dict] = None, author: Optional[dict] = None,
+                    report_digest: str = "", note: Optional[dict] = None) -> None:
     """A redelivered frame may rejoin the accepted row only as the same message of the same source
-    (text, ordered attachment content and the Reply it points at)."""
+    (text, ordered attachment content and the Reply it points at). A program's words are data: they compare
+    character for character, and an agent's note also by what it declared (``note``, its ``_NOTE_FIELDS``)."""
     if row.get("source") != source:
         raise ClientMessageIdConflict("client_message_id is already bound to another source")
     if declared_author(row) != (author or {}):
         raise ClientMessageIdConflict("client_message_id already names another author")
+    if note is not None and any(row.get(key) != note.get(key) for key in _NOTE_DECLARED):
+        raise ClientMessageIdConflict("client_message_id already names a note with another label or return address")
     if (row.get("late_report_sha256") or "") != report_digest:
         raise ClientMessageIdConflict("another result is already recorded")
     if row.get("execution_transport") != execution_transport:
@@ -561,10 +564,8 @@ def rejoin_or_refuse(root, row: dict, source: str, logged: str, refs: Any, reply
 
         raise RealtimeSetupError("realtime_restart_required", "this call's accepting process ended; start a new call")
     from ouroboros.chat_references import same_reply
-    from ouroboros.dialogue_provenance import agent_note_text
-    visible = {**row, "text": agent_note_text(row)} if author else row
-    if (not same_message(visible, logged, refs)
-            or not same_reply(root, row.get("reply_to") or {}, reply or {})):
+    same_words = agent_note_text(row) == logged if author else same_message(row, logged, refs)
+    if not same_words or not same_reply(root, row.get("reply_to") or {}, reply or {}):
         raise ClientMessageIdConflict("client_message_id was already used for a different message")
 
 
@@ -577,24 +578,24 @@ def hand_over(root: Path, chat_id: int, message_id: str, name: Optional[str], *,
 
 
 def accept_local_message(bridge, drive_root, text: str, *, retain_inputs=None, dispatch=None, author=None,
-                         report_digest: str = "", letter_id: str = "", before_accept=None,
+                         label_digest: str = "", report_digest: str = "", letter_id: str = "", before_accept=None,
                          room_echo: bool = False, **message) -> tuple[dict, bool]:
     """Accept a named skill delivery once, then schedule/queue its exact source: ``(row, rejoined)``.
     The ingress lock serializes receipt-before-dispatch. A same-id retry rejoins without dispatch
     unless the row's dispatch is still owed (``pending``: the acceptor died before the handoff):
     then it dispatches, not ``rejoined``. ``retain_inputs`` takes custody of the request's copies
     once a write is attempted or a row is handed over; a refusal before that adopts nothing.
-    ``author``: the host's ``recorded_author`` for an agent's note, written on its row; never request data.
+    ``author``: the host's ``recorded_author`` for an agent's note, written on its row; never request data
+    (``label_digest``: of the label its sender supplied, when recording it changed the spelling).
     """
     from ouroboros.owner_relay import owner_row_source
-    from ouroboros.chat_uploads import attachment_placeholder, local_message_words
     from ouroboros.owner_quiz import late_answer_ref
     from supervisor import message_bus
 
     root = Path(drive_root)
     chat_id = int(message["chat_id"])
     message_id = str(message["client_message_id"])
-    source = str(message["source"])
+    source, transport = str(message["source"]), message.get("transport")
     from ouroboros.card_store import late_press_ref
     task_metadata = message.get("task_metadata") or {}
     press = late_press_ref(task_metadata.get("card_press"))
@@ -606,13 +607,16 @@ def accept_local_message(bridge, drive_root, text: str, *, retain_inputs=None, d
         raise ValueError("message is empty")
     from ouroboros.chat_references import delivery_reply, exact_reply_ingress, ingress_reply, telegram_reply_room, with_turn_address
 
-    exact = bool(task_metadata.get("reply_to")) and exact_reply_ingress(
-        root, source, chat_id, message_id, message.get("transport"))
+    exact = bool(task_metadata.get("reply_to")) and exact_reply_ingress(root, source, chat_id, message_id, transport)
     refs = stored_refs((message.get("task_metadata") or {}).get("chat_attachments"))
     placeholder = not words.strip()
     # A late result's obligation is the actual local routing, not the in-memory put.
     name = LATE_RESULT_DISPATCHER if report_digest else AGENT_NOTE_DISPATCHER if author else dispatcher_name(dispatch)
     claim = uuid.uuid4().hex if name == LATE_RESULT_DISPATCHER else ""
+    note = None
+    if name == AGENT_NOTE_DISPATCHER:
+        note = {**{key: task_metadata[key] for key in _NOTE_FIELDS if task_metadata.get(key)},
+                **({"agent_note_label_sha256": label_digest} if label_digest else {})}
     with _INGRESS_LOCK:
         try:
             row = accepted_chat_message(root, chat_id, message_id)
@@ -634,10 +638,14 @@ def accept_local_message(bridge, drive_root, text: str, *, retain_inputs=None, d
                     raise NotAccepted("the store was busy before this attempt was accepted") from exc
                 except (OSError, ValueError, StoreError):
                     room, decided = None, True
+                if "reply_project_chat_id" in transport:  # the shown Project narrows a fresh exact reply; never supplies its room
+                    expected = transport["reply_project_chat_id"]
+                    if not (decided and type(expected) is int and expected > 1 and room == expected):
+                        room, decided = None, True
                 if decided:
                     reply = {**reply, "telegram_room_chat_id": room}
             carried = with_turn_address(task_metadata, {
-                "source": source, "direction": "in", "transport": message.get("transport"),
+                "source": source, "direction": "in", "transport": transport,
                 "client_message_id": message_id, "chat_id": chat_id, "reply_to": reply})
             if reply:
                 carried["reply_reference"] = reply
@@ -652,11 +660,11 @@ def accept_local_message(bridge, drive_root, text: str, *, retain_inputs=None, d
                 receipt = message_bus.accept_chat(
                     chat_id, int(message.get("user_id") or 0), logged, ts=utc_now_iso(), source=source,
                     client_message_id=message_id, sender_label=str(message.get("sender_label") or ""),
-                    transport=message.get("transport"), drive_root=root, room_echo=room_echo,
+                    transport=transport, drive_root=root, room_echo=room_echo,
                     message_meta={"attachments": refs, "text_placeholder": placeholder, "reply_to": reply,
                                   **({"late_answer": late_answer} if late_answer else {}), **({"card_press": press} if press else {}),
                                   "execution_transport": (message.get("task_metadata") or {}).get("execution_transport"),
-                                  **({"declared_author": author} if author else {}),
+                                  **({"declared_author": author, **(note or {})} if author else {}),
                                   **({"late_report_sha256": report_digest, "late_report_id": letter_id} if report_digest else {})},
                     dispatch=obligation(name, "" if author else text, message))  # canonical receipt holds program data
             finally:
@@ -665,6 +673,7 @@ def accept_local_message(bridge, drive_root, text: str, *, retain_inputs=None, d
                 if retain_inputs is not None:
                     retain_inputs()
             row, fresh = receipt.row, not receipt.duplicate
+        row = dialogue_store.whole_row(root, row)  # an owed connector row may keep its thread by reference
         if fresh:
             if not hand_over(root, chat_id, message_id, name, claim=claim):
                 return row, True  # another process took the persisted obligation
@@ -672,7 +681,7 @@ def accept_local_message(bridge, drive_root, text: str, *, retain_inputs=None, d
             # The row an earlier delivery landed (or the race lost by a hair): rejoin it, or take its owed dispatch.
             rejoin_or_refuse(root, row, source, logged, refs, reply,
                             execution_transport=(message.get("task_metadata") or {}).get("execution_transport"),
-                            author=author, report_digest=report_digest)
+                            author=author, report_digest=report_digest, note=note)
             if saved_press := late_press_ref(row.get("card_press")):
                 message["task_metadata"] = {**(message.get("task_metadata") or {}), "card_press": saved_press}
             saved_answer = late_answer_ref(row.get("late_answer"))
@@ -693,9 +702,12 @@ def accept_local_message(bridge, drive_root, text: str, *, retain_inputs=None, d
         if claim:
             message["task_metadata"] = {**(message.get("task_metadata") or {}), "_late_dispatch_claim": claim}
         ref, _ = owner_row_source(row)
-        # record_inbound_message gets the row witness and receipt time.
+        # The retry can supply identical input bytes, but it cannot replace the sender
+        # or return transport the accepted row stamped (including an unknown sender, 0).
+        message.update(user_id=row["user_id"], sender_label=row["sender_label"], transport=row["transport"])
         # Dispatch only schedules/queues; slow work must not hold the ingress lock.
-        (dispatch or bridge.enqueue_local_message)(text, **message, accepted_source_ref=ref, accepted_source_row=row, received_at=ts)
+        (dispatch or bridge.enqueue_local_message)(text, **message, accepted_source_ref=ref,
+                                                   accepted_source_row=AcceptedIngressRow(root, row), received_at=ts)
         if name != LATE_RESULT_DISPATCHER:
             dialogue_store.complete_dispatch(root, chat_id, message_id)
         return row, False
@@ -718,20 +730,20 @@ def recover_pending_dispatches(bridge, drive_root) -> int:
             dialogue_store.abandon_dispatch(root, chat_id, message_id, f"dispatcher_unknown:{name or 'none'}")
             log.warning("Owed dispatch of %s:%s abandoned: dispatcher %r unknown", chat_id, message_id, name)
             continue
+        row = dialogue_store.whole_row(root, row)  # expand before taking custody, not while dequeuing it
         with _INGRESS_LOCK:
             claim = uuid.uuid4().hex if name == LATE_RESULT_DISPATCHER else ""
             if not dialogue_store.claim_dispatch(root, chat_id, message_id, process=_process(), claim=claim):
                 continue  # a retry took it meanwhile
             ts = str(row.get("ts") or "")
-            from ouroboros.dialogue_provenance import agent_note_text
-
             text = agent_note_text(row) if name in _PROGRAM_DISPATCHERS else str(payload.get("text") or "")
             message = dict(payload.get("message") or {})
             if claim:
                 message["task_metadata"] = {**(message.get("task_metadata") or {}), "_late_dispatch_claim": claim}
             ref, _ = owner_row_source(row)
             try:
-                dispatcher(bridge, text, **message, accepted_source_ref=ref, accepted_source_row=row, received_at=ts)
+                dispatcher(bridge, text, **message, accepted_source_ref=ref,
+                           accepted_source_row=AcceptedIngressRow(root, row), received_at=ts)
             except Exception:
                 log.error("Owed dispatch of %s:%s raised after entry; its outcome is unknown", chat_id, message_id, exc_info=True)
                 continue
@@ -749,25 +761,30 @@ def record_inbound_message(bridge, message: dict, *, chat_id: int, user_id: int,
         resolve_owner_message_source,
     )
     from ouroboros.owner_relay import origin_snapshot, owner_row_source
-    from ouroboros.dialogue_provenance import agent_note_text
     from supervisor import message_bus
 
     message.pop("_origin_snapshot", None)
     message.pop("_origin_unkept", None)
     source = str(message.get("source") or "web")
-    ref = message.get("accepted_source_ref")
+    ref, held = message.get("accepted_source_ref"), {}
+    accepted = message.get("accepted_source_row")
+    if isinstance(accepted, AcceptedIngressRow) and not ref:
+        raise ValueError("accepted source does not match the queued message")
     if ref:
-        # A web acceptance (socket or late quiz answer) wrote this row in-process
-        # before enqueue; its returned row is the item's exact witness. A skill
-        # source, or a web item without a witness (the queue's empty default is
-        # absent, not a row to match), re-reads the retained row.
-        accepted_row = message.get("accepted_source_row")
-        row = (accepted_row if source == "web" and isinstance(accepted_row, dict) and accepted_row
-               else resolve_owner_message_source(message_bus.DATA_DIR, ref)) if owner_message_ref_is_valid(ref) else None
+        root = message_bus.DATA_DIR
+        row = None
+        if owner_message_ref_is_valid(ref):
+            if isinstance(accepted, AcceptedIngressRow):
+                if (root is not None and accepted.root == Path(root).resolve() and ref.get("row_sha256")
+                        and accepted.get("direction") == "in" and accepted.get("user_id") == user_id):
+                    row = accepted
+            else:
+                row = resolve_owner_message_source(root, ref)  # a dict or a partial ref proves no acceptance
         if (not row or row.get("source") != source or row.get("chat_id") != chat_id
                 or row.get("client_message_id") != client_message_id or not entry_matches_source_ref(row, [ref])
                 or (agent_note_text(row) != text if declared_author(row) else ref["text_sha256"] != _text_sha256(text))):
             raise ValueError("accepted source does not match the queued message")
+        message["accepted_source_row"] = row  # only a validated canonical row reaches the router
         ref, _ = owner_row_source(row)
         ts = ref["ts"]
         placeholder = row.get("text_placeholder") is True
@@ -789,13 +806,19 @@ def record_inbound_message(bridge, message: dict, *, chat_id: int, user_id: int,
             text = str(control["owner_text"])  # exactly what my human typed into the control, not its command
         # no words or caption from the sender: TEXT is the host's placeholder
         placeholder = not str(message.get("text") or "").strip() and not str(message.get("image_caption") or "").strip()
-        from ouroboros.chat_references import ingress_reply
+        from ouroboros.chat_references import _project_notice_preview, ingress_reply, stored_reply
         reply = message.get("accepted_reply") or ingress_reply(message_bus.DATA_DIR, metadata)
         if reply:
             metadata["reply_reference"] = reply
             message["task_metadata"] = metadata
-        row = message_bus.log_chat(
-            "in", chat_id, user_id, text, ts=ts, source=source,
+        inject = message.get("_authenticated_inject") is True
+        placement = {}
+
+        def held_rooms(_record, rooms):
+            placement["also_rooms"] = rooms  # the writer's proof; a later room read can give a different answer
+
+        row, held = dialogue_retry.held_write(
+            message_bus.log_chat, "in", chat_id, user_id, text, ts=ts, source=source,
             sender_label=str(message.get("sender_label") or ""),
             sender_session_id=str(message.get("sender_session_id") or ""),
             client_message_id=client_message_id, transport=message.get("transport"),
@@ -803,8 +826,19 @@ def record_inbound_message(bridge, message: dict, *, chat_id: int, user_id: int,
                             and isinstance(metadata.get("client_surface"), dict) else None),
             message_meta={"attachments": metadata.get("chat_attachments") if isinstance(metadata, dict) else None,
                           "text_placeholder": placeholder, "reply_to": reply,
+                          "dequeued_inject": inject,  # not an owed dispatch
                           **({"ui_control": control} if control is not None else {})},
+            on_held_rooms=held_rooms if inject else None,
         )
+        if held and inject:
+            held.update(placement)
+            if reply and not reply.get("unresolved"):
+                public = stored_reply(reply)  # the captured passage source is only for the recipient
+                if public.get("project_notice") is True:
+                    # Same exact read as history; an unreadable original leaves the author and locator, not a quote.
+                    with acquisition_budget(0):
+                        public = _project_notice_preview(message_bus.DATA_DIR, public)
+                held["reply_to"] = public
         # A best-effort write that kept no row leaves my human's accepted words their identity by value, as every
         # earlier ingress gave it: the four older fields, never a row digest or a visibility no row attests. This door
         # states that fact for its router (``_origin_unkept``, process-local like ``_origin_snapshot``): only then
@@ -816,10 +850,22 @@ def record_inbound_message(bridge, message: dict, *, chat_id: int, user_id: int,
     from ouroboros.chat_references import owner_frame_fields
     author = declared_author(row)
     if author or source != "web":
+        entered = isinstance(row, AcceptedIngressRow)
+        # This dequeue has a verified local handoff, not a claim that the worker has read it. Optional display
+        # enrichment must not make it wait for the progress writer. Historical receipts still use delivery_facts.
+        try:
+            with acquisition_budget(0) if entered else nullcontext():
+                shown = owner_frame_fields(message_bus.DATA_DIR, chat_id, row) if row else {}
+        except (StoreBusy, StoreMigrating):
+            if not entered:
+                raise
+            from ouroboros.chat_chain import format_address
+
+            shown = {"row_address": format_address(ref)}  # the canonical row's address, no guessed projection
         # A parked inline photo is one of the views: one bubble, never a second photo frame;
         # its text is the row's, placeholder mark included, as history replays it.
         views = attachment_views((message.get("task_metadata") or {}).get("chat_attachments"))
-        bridge.broadcast({
+        frame = {
             "type": "photo" if message.get("image_base64") and not views else "chat", "role": "user",
             "content": text if views else str(message.get("text") or ""),
             "caption": str(message.get("image_caption") or ""), **({"text_placeholder": True} if views and placeholder else {}),
@@ -828,13 +874,15 @@ def record_inbound_message(bridge, message: dict, *, chat_id: int, user_id: int,
             "sender_label": str(row.get("sender_label") if author else message.get("sender_label") or ""),
             "sender_session_id": str(message.get("sender_session_id") or ""),
             "client_message_id": client_message_id, "transport": message.get("transport") or {},
-            "chat_id": chat_id, **(owner_frame_fields(message_bus.DATA_DIR, chat_id, row) if row else {}),
+            "chat_id": chat_id, **(shown if row else held),
             **({"declared_author": author, "system_type": str(row.get("system_type") or row.get("type") or ""), "ingress_accepted": True,
-                **delivery_facts(row, chat_id)} if author else {}),
+                **({"ingress_dispatched": True} if entered else delivery_facts(row, chat_id))} if author else {}),
             **({"kind": "room_echo"} if author and row.get("kind") == "room_echo" else {}),
             **({"late_report_id": row["late_report_id"]} if author and row.get("late_report_id") else {}),
             **({"subagents_mode": "swarm"} if row and not author and row.get("subagents_mode") == "swarm" else {}),
-        })
+        }
+        message_bus.stamp_project_thread(message_bus.DATA_DIR, frame)
+        bridge.broadcast(frame)
     if row:
         message["_origin_snapshot"] = origin_snapshot(row, message_bus.DATA_DIR)
     return ref
@@ -873,22 +921,20 @@ def handle_web_message(
         return
     if not clean_text and not image_base64 and not (task_metadata or {}).get("chat_attachment_uploads"):
         return
-    import uuid
-
-    from ouroboros.process_custody import current_custody_session_id
     from ouroboros.owner_relay import owner_row_source
 
     ts = utc_now_iso()
     message_id = client_message_id or f"web-{uuid.uuid4().hex}"
     metadata = dict(task_metadata or {})
     new_work_token = metadata.pop("new_work_token", None)
+    shown_recipient = metadata.pop("attachment_recipient_shown", None)  # compared at acceptance, never stored
     metadata.pop("new_work", None)  # host-only: the accepted row's own answer below, never a caller's
+    metadata.pop("_attachment_route", None)
     host_fact = metadata.get("host_fact") or {}  # host call admission; browser ingress constructs its own metadata
     call_open = isinstance(host_fact, dict) and host_fact.get("kind") == "call_open"
     project_id = str(project_id or "").strip()
     if project_id:
         metadata.setdefault("project_id", project_id)
-    from ouroboros.chat_uploads import attachment_placeholder
 
     log_text = clean_text or str(image_caption or "").strip() or attachment_placeholder(image_base64, metadata)
     # Web words arrive only as TEXT; a web caption is the gateway's own attachment label, like a host
@@ -898,6 +944,12 @@ def handle_web_message(
     # The row, its receipt and the dispatch obligation are ONE store transaction; the
     # returned witness lets dequeue validation avoid any chat read.
     name = dispatcher_name(dispatch)
+    message = dict(
+        chat_id=thread_id, user_id=1, source="web",
+        sender_session_id=sender_session_id, client_message_id=message_id,
+        image_base64=image_base64, image_mime=image_mime,
+        image_caption=image_caption, task_metadata=metadata,
+    )
     with _INGRESS_LOCK:
         row = accepted_chat_message(bus.DATA_DIR, thread_id, client_message_id) if client_message_id else None
         reply = ingress_reply(bus.DATA_DIR, metadata, accepted=row, route_work=True)
@@ -906,16 +958,14 @@ def handle_web_message(
         fresh = False
         if row is None:
             # Before anything is claimed or saved: a choice that changed refuses the whole message.
-            new_work = new_work_choice(bus.DATA_DIR, thread_id, clean_text, reply, new_work_token)
+            new_work, attachment_route = accepted_web_choices(
+                bus.DATA_DIR, thread_id, clean_text, reply, new_work_token, stored_refs(metadata.get("chat_attachments")),
+                shown=shown_recipient)
             if new_work:
                 metadata["new_work"] = new_work  # the obligation replays this same answer
+            if attachment_route:
+                metadata["_attachment_route"] = attachment_route
             attachments = claim_refs(metadata.get("chat_attachments"), bus.DATA_DIR)  # DELETE refuses them now
-            message = dict(
-                chat_id=thread_id, user_id=1, source="web",
-                sender_session_id=sender_session_id, client_message_id=message_id,
-                image_base64=image_base64, image_mime=image_mime,
-                image_caption=image_caption, task_metadata=metadata,
-            )
             receipt = bus.accept_chat(
                 thread_id, 1, log_text, ts=ts, source="web",
                 sender_session_id=sender_session_id, client_message_id=message_id,
@@ -926,6 +976,7 @@ def handle_web_message(
                 client_surface=(metadata.get("client_surface") if isinstance(metadata.get("client_surface"), dict) else None),
                 message_meta={"attachments": attachments, "text_placeholder": placeholder, "reply_to": reply,
                               "execution_transport": metadata.get("execution_transport"), "new_work": new_work,
+                              "_attachment_route": attachment_route,
                               **({"role": "system", "system_type": "call_open", "host_fact": dict(host_fact)}
                                  if call_open else {})},
                 dispatch=obligation(name, clean_text, message))
@@ -942,7 +993,7 @@ def handle_web_message(
             ts, attachments = str(row.get("ts") or ts), row.get("attachments")
             log_text, placeholder = str(row.get("text") or log_text), row.get("text_placeholder") is True
             handed, reply = dialogue_store.claim_dispatch_with_reply(bus.DATA_DIR, thread_id, message_id,
-                                                                    process=current_custody_session_id())
+                                                                    process=_process())
             if handed:
                 claim_refs(metadata.get("chat_attachments"), bus.DATA_DIR)  # the copies it stages are kept
         if handed:
@@ -950,18 +1001,12 @@ def handle_web_message(
                 metadata["reply_reference"] = delivery_reply(row["reply_to"], reply)
             if isinstance(row.get("new_work"), dict):  # likewise what the first acceptance assigned, whatever a repeat names
                 metadata["new_work"] = dict(row["new_work"])
+            if isinstance(row.get("_attachment_route"), dict):
+                metadata["_attachment_route"] = dict(row["_attachment_route"])
             ref, _ = owner_row_source(row)
-            message = dict(
-                chat_id=thread_id, user_id=1, source="web",
-                sender_session_id=sender_session_id, client_message_id=message_id,
-                image_base64=image_base64, image_mime=image_mime,
-                image_caption=image_caption, task_metadata=metadata,
-                accepted_source_ref=ref, accepted_source_row=row,
-            )
-            if dispatch is None:
-                if fresh:
-                    hand_over(bus.DATA_DIR, thread_id, message_id, name)  # the durable "entered" mark
-                self.enqueue_local_message(clean_text, **message)
+            message["accepted_source_ref"] = ref
+            if dispatch is None and (not fresh or hand_over(bus.DATA_DIR, thread_id, message_id, name)):
+                self.enqueue_local_message(clean_text, **message, accepted_source_row=AcceptedIngressRow(bus.DATA_DIR, row))
                 dialogue_store.complete_dispatch(bus.DATA_DIR, thread_id, message_id)
     try:
         if self._broadcast_fn:
@@ -989,8 +1034,7 @@ def handle_web_message(
             bus.stamp_project_thread(bus.DATA_DIR, echo)
             self._broadcast_fn(echo)
     finally:
-        if dispatch is not None and handed:
-            if fresh:
-                hand_over(bus.DATA_DIR, thread_id, message_id, name)  # entered now, not at the echo
-            dispatch(clean_text, **message)  # Accepted work survives an echo/disconnect failure.
+        if dispatch is not None and handed and (not fresh or hand_over(bus.DATA_DIR, thread_id, message_id, name)):
+            # Accepted work survives an echo/disconnect failure.
+            dispatch(clean_text, **message, accepted_source_row=AcceptedIngressRow(bus.DATA_DIR, row))
             dialogue_store.complete_dispatch(bus.DATA_DIR, thread_id, message_id)

@@ -134,9 +134,11 @@ def test_canonical_debt_survives_capacity_and_retry_limits_without_reset_or_scan
     assert bus.empty() and bus.delivery_outstanding(ordinary["delivery_id"])
 
 
-def test_strict_chat_failure_cannot_acknowledge_then_repair_survives_registry_aging(owed, monkeypatch):
+@pytest.mark.parametrize("refusal", ["proven", "unknown"])
+def test_strict_chat_failure_cannot_acknowledge_then_repair_survives_registry_aging(owed, monkeypatch, refusal):
     from supervisor import events_chat_delivery as handler, message_bus as bus
     from ouroboros.obligations import members
+    from ouroboros.terminal_outbox import FIRST_SEND_UNCONFIRMED
     from ouroboros.utils import append_jsonl
 
     frames = []
@@ -150,13 +152,39 @@ def test_strict_chat_failure_cannot_acknowledge_then_repair_survives_registry_ag
     context = SimpleNamespace(DRIVE_ROOT=owed.root, RUNNING={}, send_with_budget=bus.send_with_budget,
                               append_jsonl=append_jsonl)
     real_append = dialogue_store.append
-    monkeypatch.setattr(dialogue_store, "append", lambda *_a, **_kw: (_ for _ in ()).throw(store.StoreBusy("refused")))
+
+    def refused(*_args, **_kwargs):
+        failure = store.StoreBusy("refused")
+        if refusal == "proven":
+            failure.rollback_confirmed = True  # the store proved no row was touched
+        raise failure
+
+    monkeypatch.setattr(dialogue_store, "append", refused)
     handler._handle_send_message(owed.event, context)
     assert not frames
     assert not delivery.already_delivered(owed.root, owed.event["delivery_id"])
+    monkeypatch.setattr(dialogue_store, "append", real_append)
+    if refusal == "unknown":
+        # No rollback proof: the effect is closed unconfirmed and never resent, by a direct
+        # copy or by the sweep; the canonical debt retires with that exact fact, recorded
+        # on its own marker without ever claiming a delivered send.
+        kept = delivery._read_registry(owed.root)["exhausted"][owed.event["delivery_id"]]
+        assert kept["reason"] == FIRST_SEND_UNCONFIRMED and not kept.get("emitted")
+        assert owed.event["delivery_id"] not in {r["delivery_id"] for r in delivery.pending_deliveries(owed.root)}
+        settled = load_task_result(owed.root, "root")
+        assert settled["canonical_terminal_projection_ready"] is None
+        marker = settled["canonical_terminal_projection"]
+        assert marker["main_disposition"] == FIRST_SEND_UNCONFIRMED
+        assert marker["main_delivery_id"] == owed.event["delivery_id"]
+        assert marker.get("main_delivered_at") is None
+        assert not handler._handle_send_message(owed.event, context)
+        assert delivery.replay_pending_deliveries(owed.root) == []
+        assert not frames
+        return
+    # A proven pre-effect refusal keeps the exact debt; the queued original reclaims
+    # the free first send, so the repair performs exactly one real send.
     assert load_task_result(owed.root, "root")["canonical_terminal_projection_ready"]
     assert owed.event["delivery_id"] in {r["delivery_id"] for r in delivery.pending_deliveries(owed.root)}
-    monkeypatch.setattr(dialogue_store, "append", real_append)
     handler._handle_send_message(owed.event, context)
     assert frames[-1]["delivery_id"] == owed.event["delivery_id"]
     row = load_task_result(owed.root, "root")
@@ -227,6 +255,7 @@ def test_unbound_notice_requires_its_durable_row_without_a_delivery_receipt(tmp_
 ])
 def test_bound_delivery_keeps_debt_without_a_positive_transport_receipt(owed, monkeypatch, fmt, receipt):
     from supervisor import events_chat_delivery as handler, message_bus as bus
+    from supervisor.event_observation import ObservedEventQueue
     from ouroboros.utils import append_jsonl
 
     frames = []
@@ -240,17 +269,33 @@ def test_bound_delivery_keeps_debt_without_a_positive_transport_receipt(owed, mo
     context = SimpleNamespace(DRIVE_ROOT=owed.root, RUNNING={}, send_with_budget=bus.send_with_budget,
                               append_jsonl=append_jsonl)
     event = {**owed.event, "format": fmt}
+    ready = load_task_result(owed.root, "root")["canonical_terminal_projection_ready"]
+    ready["main_delivery"]["event"] = event  # the same publication's offered copy carries its format
+    write_task_result(owed.root, "root", "completed", canonical_terminal_projection_ready=ready)
     send = bridge.send_message
     monkeypatch.setattr(bridge, "send_message", lambda *_a, **_kw: receipt)
     handler._handle_send_message(event, context)
     assert not frames
     assert not delivery.already_delivered(owed.root, event["delivery_id"])
     assert load_task_result(owed.root, "root")["canonical_terminal_projection_ready"]
-    assert event["delivery_id"] in {r["delivery_id"] for r in delivery.pending_deliveries(owed.root)}
+    [registered] = [row for row in delivery.pending_deliveries(owed.root)
+                     if row["delivery_id"] == event["delivery_id"]]
+    assert registered.get("transport_failed") is True and not registered.get("emitted")  # a registered transport retry
     assert any(row.get("delivery_id") == event["delivery_id"] for row in chat_rows(owed.root))
 
+    # A direct copy cannot bypass the ordinary retry clock; only the canonical owner
+    # repairs it, and only after a sweep handed the retry back to its clock.
     monkeypatch.setattr(bridge, "send_message", send)
-    handler._handle_send_message(event, context)
+    assert not handler._handle_send_message(event, context)
+    offers = ObservedEventQueue()
+    assert delivery.replay_pending_deliveries(owed.root, event_queue=offers) == []
+    assert not frames and offers.qsize() == 0
+    _due(owed.root)
+    assert delivery.replay_pending_deliveries(owed.root, event_queue=offers) == []
+    assert offers.qsize() == 1  # exactly one re-offered copy from the canonical clock
+    requeued = offers.get_nowait()
+    assert requeued["delivery_id"] == event["delivery_id"]
+    assert handler._handle_send_message(requeued, context)
     assert len(frames) == 1
     assert frames[0]["markdown"] is bool(fmt)
     assert delivery.already_delivered(owed.root, event["delivery_id"])
@@ -302,9 +347,11 @@ def test_obsolete_attempt_cannot_acknowledge_or_suppress_new_main_publication(ow
 
 
 @pytest.mark.parametrize("branch", ["final", "cancel", "cascade"])
-def test_every_terminal_delivery_id_requires_durable_chat_before_ack(tmp_path, monkeypatch, branch):
+@pytest.mark.parametrize("refusal", ["proven", "unknown"])
+def test_every_terminal_delivery_id_requires_durable_chat_before_ack(tmp_path, monkeypatch, branch, refusal):
     """Exercise real producer events and the shared handler, including generic outbox callers."""
     from ouroboros.cancel_intents import request_cancel
+    from ouroboros.terminal_outbox import FIRST_SEND_UNCONFIRMED
     from ouroboros.utils import append_jsonl
     from supervisor import events_chat_delivery as handler, message_bus as bus
 
@@ -337,16 +384,37 @@ def test_every_terminal_delivery_id_requires_durable_chat_before_ack(tmp_path, m
     context = SimpleNamespace(DRIVE_ROOT=tmp_path, RUNNING={}, append_jsonl=append_jsonl,
                               send_with_budget=bus.send_with_budget)
     real_append = dialogue_store.append
-    monkeypatch.setattr(dialogue_store, "append", lambda *_a, **_kw: (_ for _ in ()).throw(store.StoreBusy("refused")))
+
+    def refused(*_args, **_kwargs):
+        failure = store.StoreBusy("refused")
+        if refusal == "proven":
+            failure.rollback_confirmed = True  # the store proved no row was touched
+        raise failure
+
+    monkeypatch.setattr(dialogue_store, "append", refused)
     handler._handle_send_message(event, context)
     assert frames == []
     assert not delivery.already_delivered(tmp_path, did)
-    assert did in {row["delivery_id"] for row in delivery.pending_deliveries(tmp_path)}
     stored = load_task_result(tmp_path, "task")
     assert not (stored.get("cancel_receipt") or {}).get("delivered_chat_id")
     assert not stored.get("canonical_terminal_projection_ready")
-
     monkeypatch.setattr(dialogue_store, "append", real_append)
+    if refusal == "unknown":
+        # No rollback proof: the effect is closed unconfirmed and never resent, by a
+        # direct copy or by the sweep; the receipt stays unacknowledged.
+        kept = delivery._read_registry(tmp_path)["exhausted"][did]
+        assert kept["reason"] == FIRST_SEND_UNCONFIRMED and not kept.get("emitted")
+        assert did not in {row["delivery_id"] for row in delivery.pending_deliveries(tmp_path)}
+        assert not handler._handle_send_message(event, context)
+        assert delivery.replay_pending_deliveries(tmp_path) == []
+        assert frames == []
+        assert not delivery.already_delivered(tmp_path, did)
+        stored = load_task_result(tmp_path, "task")
+        assert not (stored.get("cancel_receipt") or {}).get("delivered_chat_id")
+        return
+    # A proven pre-effect refusal keeps the exact debt; the repair performs exactly
+    # one real send and acknowledges it durably.
+    assert did in {row["delivery_id"] for row in delivery.pending_deliveries(tmp_path)}
     handler._handle_send_message(event, context)
     assert len(frames) == 1 and frames[0]["delivery_id"] == did
     assert delivery.already_delivered(tmp_path, did)
@@ -375,7 +443,7 @@ def test_main_mirror_qualifies_source_delivery_without_mutating_result_axes(tmp_
         assert register_final_answer_owed(task, final, env_drive_root=tmp_path) == "registered"
         monkeypatch.setattr("ouroboros.utils.in_worker_process", lambda: True)
         if not save_copy:
-            monkeypatch.setattr("ouroboros.observability.preserve_salvaged_output", lambda *_: "")
+            monkeypatch.setattr("ouroboros.observability.preserve_undelivered_output", lambda *_: "")
         delivery._retire_exhausted(tmp_path, [final])
         [failed] = delivery.terminal_answer_receipts(tmp_path, "root")["exhausted"]
         path = failed["preserved_path"]
@@ -394,7 +462,10 @@ def test_main_mirror_qualifies_source_delivery_without_mutating_result_axes(tmp_
     assert mirror["progress_meta"]["completion_answer"] == answer
     reason = mirror["progress_meta"]["completion_reason"]
     assert reason.count("Source Project:") == 1
-    assert "could not be confirmed" in reason if state == "unknown" else "attempts ran out" in reason
+    if state == "unknown":
+        assert "could not be confirmed" in reason and "delivery registry could not be read" in reason
+    else:
+        assert "attempts ran out" in reason
     if path:
         assert path in reason
     elif state == "exhausted":

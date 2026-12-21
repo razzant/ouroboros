@@ -294,6 +294,8 @@ def _zero_call_app_stop_tree(tmp_path, monkeypatch):
                for row in rows.values())
     money = [5.0]
     monkeypatch.setattr(state, "budget_remaining", lambda *a, **k: money[0])
+    monkeypatch.setattr("ouroboros.usage_admission.global_limit_refusals",  # at $0: its route pays
+                        lambda works, **_k: dict.fromkeys(works, True))
     return q, workers, rows, money
 
 
@@ -570,6 +572,8 @@ def _consumed_exact_generation_two(tmp_path, monkeypatch):
     q, state, workers = _install_queue(tmp_path, monkeypatch)
     money = [5.0]
     monkeypatch.setattr(state, "budget_remaining", lambda *a, **k: money[0])
+    monkeypatch.setattr("ouroboros.usage_admission.global_limit_refusals",  # at $0: its route pays
+                        lambda works, **_k: dict.fromkeys(works, True))
     task, _row = _parked(tmp_path, monkeypatch, task_id=ROOT)
     first = q.resume_budget_paused_task(ROOT)
     assert first["ok"] and first["grant_generation"] == 1
@@ -681,6 +685,8 @@ def test_a_spent_budget_parks_children_selected_under_the_unstarted_roots_grant(
     assert _model_selects(tmp_path, workers, q, CHOSEN, ROOT)["ok"] is True
     money = [0.0]
     monkeypatch.setattr(state, "budget_remaining", lambda *a, **k: money[0])
+    monkeypatch.setattr("ouroboros.usage_admission.global_limit_refusals",  # at $0: its route pays
+                        lambda works, **_k: dict.fromkeys(works, True))
     for _ in range(2):  # spent, then replenished: neither releases a parked choice by itself
         sent.clear()
         _idle_worker(workers, sent)
@@ -946,7 +952,7 @@ def test_a_failed_resume_write_keeps_no_refusal_and_a_retry_records_it(tmp_path,
     q = system.queue
     paused, basis = _pause(q, tmp_path, ROOT)
     before = copy.deepcopy(rows)
-    real_snapshot, real_fence = q.persist_queue_snapshot, owner_pause.set_fence_state
+    real_snapshot, real_fence = q.publish_queue_snapshot, owner_pause.set_fence_state
 
     def snapshot(*args, **kwargs):
         return False if kwargs.get("reason") == "owner_pause_root_resumed" else real_snapshot(*args, **kwargs)
@@ -957,7 +963,7 @@ def test_a_failed_resume_write_keeps_no_refusal_and_a_retry_records_it(tmp_path,
         return real_fence(*args, **kwargs)
 
     with monkeypatch.context() as fault:
-        fault.setattr(*((q, "persist_queue_snapshot", snapshot) if failure == "snapshot"
+        fault.setattr(*((q, "publish_queue_snapshot", snapshot) if failure == "snapshot"
                         else (owner_pause, "set_fence_state", fence)))
         refused = q.resume_budget_paused_task(ROOT)
     assert refused["ok"] is False and refused["error"] == {
@@ -1008,6 +1014,8 @@ def _globally_held_children_tree(tmp_path, monkeypatch, *, owner_resumed_root=Fa
     _pool_events(workers, monkeypatch)
     money = [5.0]
     monkeypatch.setattr(state, "budget_remaining", lambda *a, **k: money[0])
+    monkeypatch.setattr("ouroboros.usage_admission.global_limit_refusals",  # at $0: its route pays
+                        lambda works, **_k: dict.fromkeys(works, True))
     write_task_result(tmp_path, ROOT, STATUS_SCHEDULED, chat_id=0, root_task_id=ROOT)
     q.PENDING.append({"id": ROOT, "type": "task", "chat_id": 0, "_attempt": 1, "text": ROOT,
                       "root_task_id": ROOT, "admitted_dispatch": "none"})
@@ -1239,6 +1247,8 @@ def test_direct_owner_resume_after_second_global_stop_keeps_only_a_choice_its_ro
     _pool_events(workers, monkeypatch)
     money = [5.0]
     monkeypatch.setattr(state, "budget_remaining", lambda *a, **k: money[0])
+    monkeypatch.setattr("ouroboros.usage_admission.global_limit_refusals",  # at $0: its route pays
+                        lambda works, **_k: dict.fromkeys(works, True))
     for tid in (ROOT, CHOSEN, OTHER):
         lineage = {"root_task_id": ROOT} if tid == ROOT else {
             "root_task_id": ROOT, "parent_task_id": ROOT, "delegation_role": "subagent"}

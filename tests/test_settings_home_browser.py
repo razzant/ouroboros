@@ -61,7 +61,7 @@ def test_the_home_answers_from_passive_reads_and_the_card_lists_what_waits(subsc
     assert home_answer(page, "rules") == "Written"
     assert home_answer(page, "agents") == "1 of 1 on"
     assert home_answer(page, "accounts").startswith("2 accounts")
-    assert home_answer(page, "dashboard:storage") == "Not measured"
+    assert home_answer(page, "storage") == "Not measured"
     assert [url for url in ui["reads"] if _passive_roster(url)], "the list asks the engine's passive roster"
     assert not _starts(ui), ui["reads"]
 

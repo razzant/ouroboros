@@ -57,7 +57,7 @@ def test_the_schedules_door_records_its_own_supply_and_ignores_a_forged_attestat
     assert row["writer_kind"] == "owner" and row["source"] == "owner"
 
 
-@pytest.mark.parametrize("key", ["governing_owner_words", "governing_schedule_text", "ui_control"])
+@pytest.mark.parametrize("key", ["governing_owner_words", "governing_schedule_text", "ui_control", "schedule_place"])
 def test_a_template_cannot_carry_a_tree_s_words_or_a_press(door, tmp_path, key):
     response = door.post("/api/schedules", json={"id": "forged", "trigger": {"type": "cron", "expr": "0 9 * * *"},
                                                  "task": {"type": "task", "text": OBJECTIVE, "metadata": {key: [{"text": "x"}]}}})
@@ -259,3 +259,41 @@ def test_safety_sees_the_text_on_the_plain_and_the_drafted_paths(fired, tmp_path
     drafted["metadata"]["owner_corpus"] = [{"source": "owner_mailbox", "content": "Keep it internal.", "msg_id": "m1"}]
     _occasion, path = sources(_run(drafted, tmp_path))
     assert ("owner_mailbox", "Keep it internal.") in path and ("schedule_text", CONTEXT) in path
+
+
+def test_full_save_preserves_cited_history_under_its_source_not_the_api_objective(door, tmp_path, monkeypatch):
+    from ouroboros.tools.tool_context import ToolContext
+    from tests.test_schedule_edit_words import _assert_mixed_source_rendered, _cited_schedule
+
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="draft-report",
+                      task_metadata={"root_task_id": "draft-report", "delegation_role": "root",
+                                     "origin_message_ref": {"chat_id": 1, "client_message_id": "registration"}},
+                      task_contract={"objective": "Prepare reports.", "delegation_role": "root"})
+    record, quote, rule = _cited_schedule(ctx, monkeypatch)
+    listed = door.get("/api/schedules").json()["tasks"][0]
+    assert "source_install_id" not in json.dumps(listed)
+    edited = {key: listed[key] for key in ("id", "name", "trigger", "task")}
+    edited["task"]["context"] = ""  # the usual full edit form, previously absent in the tool template
+    saved = _post(door, **edited)
+    assert saved["ok"] and "source_install_id" not in json.dumps(saved)
+    [same] = _rows(tmp_path)
+    corpus = _metadata(record)["owner_corpus"]
+    [prior] = [word for word in corpus if word.get("basis") == "cited"]
+    [condition] = [word for word in corpus if word.get("content") == rule[0]]
+    assert prior in _metadata(same)["owner_corpus"] and condition in _metadata(same)["owner_corpus"]
+    assert not same.get("prior_owner_corpus")
+    before = queue_schedules._task_from_schedule(same, task_id="admitted-before-edit")
+    edited["task"]["text"] = "Write a documentation index."
+    assert _post(door, **edited)["ok"]
+    assert _post(door, **edited)["ok"]  # repeat ordinary Save, not a new assignment
+    [stored] = _rows(tmp_path)
+    assert stored["prior_owner_corpus"] == [prior, condition]
+    assert stored["writer_origin"] == record["writer_origin"]
+    assert before["text"] == "Check the build."
+    assert condition["source_install_id"] == prior["source_install_id"]
+    for old in (prior, condition):
+        assert {key: value for key, value in old.items() if key != "source_install_id"} in before["metadata"]["owner_corpus"]
+    assert "source_install_id" not in json.dumps(before)
+    fired = queue_schedules._task_from_schedule(stored, task_id="future-occurrence")
+    assert fired["metadata"]["objective_author"]["kind"] == "schedule_api"
+    _assert_mixed_source_rendered(fired, quote, rule, tmp_path)

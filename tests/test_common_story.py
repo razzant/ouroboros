@@ -26,6 +26,7 @@ from ouroboros.tools.chronicle import _chronicle_write, _memory_read
 from ouroboros.tools.registry import ToolContext
 from tests import _memory_inventory_shared as shared
 from tests._chronicle_pages import _page
+from tests._chronicle_pages import read_everything
 
 MAIN = {"id": "turn0001", "chat_id": 1}
 KID = {"id": "kid00001", "chat_id": 1, "delegation_role": "subagent", "root_task_id": "turn0001"}
@@ -38,7 +39,11 @@ NEXT_TEXT = "Told once more, with both earlier accounts behind me."
 
 def _ctx(root, task_id="turn0001", **fields):
     fields.setdefault("current_chat_id", 1)
-    return ToolContext(repo_dir=root, drive_root=root, task_id=task_id, **fields)
+    ctx = ToolContext(repo_dir=root, drive_root=root, task_id=task_id, **fields)
+    # These tests' subject is not the read floor (tests/test_chronicle_telling.py owns it): their integrating mind
+    # read what it writes over. A delegated focus keeps its real, empty record: its floor is tested here.
+    delegated = (fields.get("task_metadata") or {}).get("delegation_role") == "subagent"
+    return ctx if delegated else read_everything(ctx)
 
 
 def _write(root, **args):

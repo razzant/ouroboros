@@ -65,6 +65,7 @@ def test_confirmed_pause_persists_system_row_and_repeated_confirmation_does_not_
     assert row["direction"] == "system" and row["type"] == "task_pause_notice"
     assert row["task_id"] == "task" and row["chat_id"] == 1
     assert row["card_row_id"] == "pause:task:one"
+    assert row["notice"] == {"code": "pause_budget", "template": row["text"], "values": {}}
     assert "pause_notices" not in load_task_result(root, "task")
     assert load_task_result(root, "task")["status"] == "running"
     # Discharged: the membership and the transient receipt are both gone.
@@ -86,6 +87,8 @@ def test_a_saved_tasks_start_decision_reaches_its_history_once(notices):
     assert row["task_id"] == "task" and row["chat_id"] == 1
     assert row["card_row_id"] == "pause:task:delegate_start:task/task/lost"
     assert "The owner accepted" in row["text"] and REASON in row["text"] and "spending money" in row["text"]
+    assert REASON not in row["notice"]["template"] and row["notice"]["values"]["reason"] == REASON
+    assert row["notice"]["template"].format_map(row["notice"]["values"]) == row["text"]
     assert custody.invocation_record(root, "lost")["state"] == "pending" and not _owing(root)
 
 
@@ -179,13 +182,18 @@ def test_each_pause_generation_keeps_the_author_its_own_fence_declared(notices):
     pending = load_task_result(root, "task")["pause_notices"]
     assert pending[f"pause:task:{first['fence_id']}"]["by"] == owner
     pause_notices.reconcile_pause_notices(root)
-    words = {row["card_row_id"]: row["text"] for row in _rows(root)}
+    rows = {row["card_row_id"]: row for row in _rows(root)}
+    words = {identity: row["text"] for identity, row in rows.items()}
     assert words == {
         f"pause:task:{first['fence_id']}": "You paused this task. Its work is retained; Resume continues it.",
         f"pause:task:{second['fence_id']}": ("Ouroboros paused this task: Freeing the worker for the update. "
                                              "Its work is retained; Resume continues it."),
     }
     assert len(sent) == 2 and not _owing(root)
+    notice = rows[f"pause:task:{second['fence_id']}"]["notice"]
+    assert notice["template"] == "Ouroboros paused this task: {words} Its work is retained; Resume continues it."
+    assert notice["values"] == {"words": "Freeing the worker for the update."}
+    assert notice["template"].format_map(notice["values"]) == words[f"pause:task:{second['fence_id']}"]
 
 
 def test_owner_pause_words_name_its_declared_author_and_never_default_to_the_owner():
@@ -327,6 +335,26 @@ def test_an_authority_pause_says_it_is_technical_and_never_a_budget_limit(notice
     assert "Fix the cause" not in text
 
 
+def test_safety_write_pause_names_the_failure_and_manual_resume(notices):
+    from ouroboros.gateway.work_status import said_works
+    from ouroboros.safety_records import UNWRITABLE
+    from ouroboros.work_stop import stop_presentation
+
+    root, sent = notices
+    pause = {"pause_id": "safety-write", "state": "paused", "reason": "authority", "cause": UNWRITABLE}
+    set_budget_pause(root, "task", pause)
+    pause_notices.reconcile_pause_notices(root)
+
+    expected = "The task could not save a Safety objection. Use Resume to check again."
+    assert [entry[1] for entry in sent] == [f"{expected} Its work is saved."]
+    view = stop_presentation({"id": "task", "_budget_pause": pause})
+    assert view["reason"] == {"code": "technical_pause", "text": expected}
+    assert view["resumable"] and not view["waiting"]
+    spoken, = said_works({"works_complete": True, "works": [
+        {"name": "Test work", "activity": "paused", "because": [view["reason"]]}]})
+    assert spoken["reason_parts"] == {"text": expected}
+
+
 # The browser fills a press's recorded words into its translated frame by cutting this module's sentence
 # (web/modules/host_notice_text.js hostSentenceText); these shared cases pin both sides. Run this module as a script
 # to regenerate web/tests/fixtures/pause_notice_parity.json after an intended change of the sentence.
@@ -350,6 +378,7 @@ PARITY_CASES = (  # name, notice, the author's words as the sentence carries the
     ("budget", {"reason": "budget"}, None),
     ("authority", {"reason": "authority"}, None),
     ("dispatch_read", {"reason": "authority", "cause": "dispatch_fence_unreadable"}, None),
+    ("safety_write", {"reason": "authority", "cause": "safety_record_unwritable"}, None),
 )
 
 
@@ -392,6 +421,41 @@ def test_technical_repark_names_the_read_and_owes_one_notice_per_work(notices):
     activity = {"phase": "budget_paused", "can_resume": True, "live": False}
     assert owner_actions({**activity, "pause_cause": "authority"}) == ({}, False)
     assert owner_actions({**activity, "pause_cause": "owner"}) == ({}, True)
+
+
+@pytest.mark.parametrize("order", [("automatic", "manual"), ("manual", "automatic")])
+def test_manual_safety_write_notice_has_its_own_episodes(notices, monkeypatch, order):
+    root, sent = notices
+    types = {"automatic": "dispatch_fence_unreadable", "manual": pause_notices.SAFETY_RECORD_UNWRITABLE}
+
+    def park(episode, kind):
+        set_budget_pause(root, "task", {"pause_id": episode, "state": "paused", "reason": "authority",
+                                       "cause": types[kind], "auto_resume": kind == "automatic",
+                                       "reason_text": "PRIVATE TEST DETAIL"})
+
+    for kind in order:
+        park(kind, kind)
+    # Both notices are owed even if neither has landed yet. Lose one acknowledgement after append.
+    with monkeypatch.context() as patch:
+        # A raised ack leaves the receipt intact for the next maintenance pass.
+        def failed_ack(*_):
+            raise OSError("synthetic acknowledgement failure")
+
+        patch.setattr(pause_notices, "_acknowledge", failed_ack)
+        pause_notices.reconcile_pause_notices(root)
+    pause_notices.reconcile_pause_notices(root)
+    park("another-read", "automatic")
+    park("another-write", "manual")
+    park("another-write", "manual")
+    pause_notices.reconcile_pause_notices(root)
+
+    recorded = {row["card_row_id"]: row["text"] for row in _rows(root)}
+    assert len(sent) == len(recorded) == 3
+    assert "continue automatically" in recorded["pause:task:authority"]
+    assert recorded["pause:task:manual"] == recorded["pause:task:another-write"]
+    assert "Use Resume" in recorded["pause:task:manual"]
+    assert all("PRIVATE TEST DETAIL" not in text for text in recorded.values())
+    assert not _owing(root) and not obligations.members(root, "pause_notice_receipts")
 
 
 def test_cap_exhausted_error_separates_the_works_own_cap_from_an_independent_fence():

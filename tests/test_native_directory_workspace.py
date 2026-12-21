@@ -118,7 +118,8 @@ def test_registered_output_after_drive_retirement(tmp_path, monkeypatch, held, c
              else drive / "task_drives" / drive_owner)
     child.mkdir(parents=True, exist_ok=True)
     if case == "retry":
-        write_task_result(drive, drive_owner, "failed", child_drive_root=str(child), retry_task_id="child")
+        write_task_result(drive, drive_owner, "failed", child_drive_root=str(child), retry_task_id="child",
+                          parent_task_id="parent", root_task_id="parent", delegation_role="subagent")
         task.update(original_task_id=drive_owner, timeout_retry_from=drive_owner)
     task.update(parent_task_id="parent", root_task_id="parent", delegation_role="subagent")
     ctx.drive_root = child
@@ -145,6 +146,7 @@ def test_registered_output_after_drive_retirement(tmp_path, monkeypatch, held, c
         # Older result fields can still describe the canonical projection, not the drive occupied by this retry.
         write_task_result(child, "child", "completed", child_drive_root=str(drive),
                           headless_child_drive_root=str(drive))
+    write_task_result(drive, "parent", "completed")
     retire_published_capture(drive, child, "child", drive_owner=drive_owner)
     store = task_artifacts_dir(drive, "child")
     assert (store / "workspace_patch.json").read_bytes() == original_manifest
@@ -403,7 +405,7 @@ def test_self_worktree_provisioning_reports_external_git_probe_failure(tmp_path,
     monkeypatch.setenv("OUROBOROS_ALLOW_MUTATIVE_SUBAGENTS", "1")
     original_run = subprocess.run
     sensitive_url = "https://fixture-user:fixture-password@example.invalid/path"
-    stderr = f"fatal: invalid Git metadata\n{sensitive_url}\t\x1b" + "noise " * 250
+    stderr = (f"fatal: invalid Git metadata\n{sensitive_url}\t\x1b" + "noise " * 250).encode()
     seen = []
 
     def fail_probe(args, **kwargs):
@@ -417,8 +419,8 @@ def test_self_worktree_provisioning_reports_external_git_probe_failure(tmp_path,
         if failure == "oserror":
             raise PermissionError(13, sensitive_url)
         if failure == "incomplete":
-            return subprocess.CompletedProcess(args, 0, "false\n", stderr)
-        return subprocess.CompletedProcess(args, 128, "", stderr)
+            return subprocess.CompletedProcess(args, 0, b"false\n", stderr)
+        return subprocess.CompletedProcess(args, 128, b"", stderr)
 
     monkeypatch.setattr(subprocess, "run", fail_probe)
     monkeypatch.setattr(subagent_worktrees, "provision_worktree", lambda **_: pytest.fail("created a copy after refusal"))
@@ -428,7 +430,8 @@ def test_self_worktree_provisioning_reports_external_git_probe_failure(tmp_path,
     )
     assert seen == [str(workspace.resolve())]
     assert constraint["mode"] == "local_readonly_subagent" and (root, mode) == (str(workspace), "external")
-    assert "failed to provision self_worktree" in detail and reason in detail
+    assert detail.startswith("Subagent rejected: invalid external workspace: workspace_root Git worktree could not be "
+                             "resolved: ") and reason in detail  # the validator's own refusal, not a provisioning one
     assert "fixture-password" not in detail and "fixture-user" not in detail and "\x1b" not in detail
     if failure == "nonzero":
         assert "***REDACTED***" in detail and detail.endswith("…") and len(detail) < 850
@@ -456,9 +459,13 @@ def test_native_directory_parent_cannot_verify_another_folder(tmp_path, monkeypa
 @pytest.mark.parametrize("surface,mixed,drift", [("self_worktree", False, ""), ("self_worktree", True, ""),
                                                  ("external_workspace", False, ""),
                                                  ("self_worktree", False, "worktree"),
-                                                 ("self_worktree", False, "index")])
+                                                 ("self_worktree", False, "index"),
+                                                 ("self_worktree", True, "unmerged"),
+                                                 ("self_worktree", True, "stage_failure")])
 def test_native_git_receives_complete_file_outputs(tmp_path, monkeypatch, surface, mixed, drift):
     from ouroboros import workspace_patch_capture as capture
+    from ouroboros.tools import patch_staging as staging
+
     monkeypatch.setattr(capture, "_PATCH_FILE_REFERENCE_BYTES", 4)
     source, target, drive = (tmp_path / name for name in ("source", "target", "data"))
     source.mkdir()
@@ -497,21 +504,25 @@ def test_native_git_receives_complete_file_outputs(tmp_path, monkeypatch, surfac
                        input=conflict.encode(), check=True, capture_output=True)
         index_before = git(target, "ls-files", "--stage", "-z")
         assert git(target, "ls-files", "--unmerged")
-        run = subprocess.run
+        apply = staging.git_apply
 
-        def no_apply(args, *a, **kw):
-            if args[:2] == ["git", "apply"] and "--3way" in args:
+        def no_apply(root, patch, flags, **options):
+            if "--numstat" not in flags:
                 pytest.fail("an unmerged index must be reported before patch apply")
-            return run(args, *a, **kw)
+            return apply(root, patch, flags, **options)
 
-        monkeypatch.setattr(subprocess, "run", no_apply)
+        monkeypatch.setattr(staging, "git_apply", no_apply)
     elif drift == "stage_failure":
-        run = subprocess.run
-        def fail_stage(args, *a, **kw):
-            if args[:1] == ["git"] and "add" in args[1:3] and not {"--refresh", "-N"} & set(args):  # staging only
+        git_paths = staging._git_paths
+
+        def fail_stage(root, args, paths, prefix=b""):
+            if args[1:3] == ["add", "-u"] and paths == ["large.bin"]:
+                assert git(root, "show", ":text.txt").splitlines() == [b"b"]
+                assert (root / "large.bin").read_bytes() == payload
                 return subprocess.CompletedProcess(args, 1, b"", b"index write failed")
-            return run(args, *a, **kw)
-        monkeypatch.setattr(subprocess, "run", fail_stage)
+            return git_paths(root, args, paths, prefix)
+
+        monkeypatch.setattr(staging, "_git_paths", fail_stage)
     elif drift:
         (target / "large.bin").write_bytes(b"parent change")
         if drift == "index":
@@ -529,7 +540,7 @@ def test_native_git_receives_complete_file_outputs(tmp_path, monkeypatch, surfac
             assert (target / "text.txt").read_text() == "a\n" and not git(target, "diff", "--cached", "--name-only")
             verdict = json.loads((task_artifacts_dir(drive, "parent") / "subagent_patch_verdict_child-git.json").read_text())
             assert (verdict["outcome"], verdict["applied"]) == ("conflict", False)
-            assert "nothing is half-applied" in output
+            assert "nothing is half-applied" in output and "index write failed" in output
         assert (target / "large.bin").read_bytes() == (b"parent change" if drift == "worktree" else b"original\x00data")
         if drift == "index":
             assert git(target, "show", ":large.bin") == b"parent change"

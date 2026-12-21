@@ -45,9 +45,13 @@ def test_local_readonly_subagent_execute_blocks_forbidden_tools(tmp_path, monkey
     assert "TOOL_ACCESS_BLOCKED" not in registry.execute("vcs_read", {"action": "status", "root": "system_repo"})
     # Memory written in the child's own name is open (signed with its focus), chronicle
     # pages only as its drafts (tests/test_child_chronicle_drafts.py); identity and
-    # scratchpad stay with the integrating parent.
-    for name in ("knowledge_write", "memory_mark", "memory_read", "chronicle_write"):
+    # scratchpad stay with the integrating parent. Read-only skill discovery stays open,
+    # while installing/updating/reviewing/running skills stay blocked.
+    for name in ("knowledge_write", "memory_mark", "memory_read", "chronicle_write", "list_skills", "skill_search"):
         assert registry.get_schema_by_name(name) is not None
+    assert "LOCAL_READONLY_SUBAGENT_BLOCKED" not in registry.execute("list_skills", {})
+    monkeypatch.setenv("OUROBOROS_SKILL_SOURCES", "[]")
+    assert "LOCAL_READONLY_SUBAGENT_BLOCKED" not in registry.execute("skill_search", {})
     blocked_tools = [
         "write_file",
         "edit_text",
@@ -57,10 +61,10 @@ def test_local_readonly_subagent_execute_blocks_forbidden_tools(tmp_path, monkey
         "commit_reviewed",
         "preflight_review",
         "skill_review",
+        "skill_install",
         "request_restart",
         "run_command",
         "skill_exec",
-        "list_skills",
     ]
     for name in blocked_tools:
         assert registry.get_schema_by_name(name) is None

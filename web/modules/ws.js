@@ -18,7 +18,12 @@ import { documentScope, provenScope, dropPaintedPreviews } from './chat_preview.
  * second overdue wait with no frame since the first one's wake closes it, assuming
  * frames could arrive between them: true where only timers are throttled; a
  * suspending runtime that hands over no frame on two consecutive short wakes is
- * closed too, never a socket the 45 s rule alone would keep.
+ * closed too, never a socket the 45 s rule alone would keep. A socket still closing
+ * (a dead peer can hold that handshake for a minute) or closed without its close event
+ * yet, when the next one starts, ends first, once and without a retry of its own (#4486).
+ * Every observer of an end hears it before the next socket exists: one that throws is
+ * reported, a connect from among them (a send) waits for the last, and the ended socket's
+ * late events change nothing.
  * Panic returns `intercepted`: an emergency control, never a sent chat or queued submission.
  *
  * A scoped document names its own profile on chat frames. Its current socket's first
@@ -173,6 +178,10 @@ export class WS {
         // and the positive-mismatch flag it sets (#3294).
         this._servingScope = '';
         this._foreignProfile = false;
+        this._endSocket = null;  // ends the registered socket, once, without a retry (connect)
+        // While an end is being heard, and whether a connect from among its observers waits for the last of them.
+        this._ending = false;
+        this._connectAfterEnd = false;
     }
 
     /** While the socket is down: the core answered its state read, and a socket attempt started after that
@@ -192,7 +201,7 @@ export class WS {
     _setServerAnswers(value) {
         if (this._serverAnswers === value) return;
         this._serverAnswers = value;
-        this.emit(SERVER_ANSWERS_EVENT, { serverAnswers: value });
+        this._emitEach(SERVER_ANSWERS_EVENT, { serverAnswers: value });
     }
 
     _getUrl() {
@@ -421,12 +430,13 @@ export class WS {
         this.reconnectDelay = Math.min(Math.round(this.reconnectDelay * 1.5), this.maxDelay);
     }
 
-    _refreshStateAfterOpen(previouslyConnected, delay = POST_OPEN_RETRY_MS) {
-        // Capture the socket this refresh belongs to: if the connection cycles
-        // while the fetch is in flight, the NEWER open's refresh owns the SHA
-        // decision — a stale response must not overwrite _lastSha or reload
-        // (mirror of the recovery probe's OPEN bail).
-        const socket = this.ws;
+    // Only this still-open socket owns the census publication and version decision. onclose can arrive late.
+    _openOwner(socket = this.ws) {
+        return () => this.ws === socket && (!socket || this.isConnected());
+    }
+
+    _refreshStateAfterOpen(previouslyConnected, delay = POST_OPEN_RETRY_MS, recover = null, first = null, signal = null,
+        owns = this._openOwner()) {
         this._clearPostOpenRetryTimer();
         // A non-OK answer or a failed request is no answer, not a "keep": a
         // server seconds into its life can answer 500, and an open that gave
@@ -434,21 +444,29 @@ export class WS {
         // repeats with a growing pause until the server answers or this socket
         // is gone; a non-answer itself still never reloads.
         const retry = () => {
-            if (this.ws !== socket) return;
+            if (!owns()) return;
             this._postOpenRetryTimer = setTimeout(() => {
                 this._postOpenRetryTimer = null;
-                if (this.ws !== socket) return;
+                if (!owns()) return;
                 this._refreshStateAfterOpen(previouslyConnected,
-                    Math.min(Math.round(delay * 1.5), POST_OPEN_RETRY_MAX_MS));
+                    Math.min(Math.round(delay * 1.5), POST_OPEN_RETRY_MAX_MS), recover, null, signal, owns);
             }, delay);
         };
         // One bounded read. A body that does not parse is still an answer (decided
         // as unknown below); a request or body that outlives the read's lifetime
         // is a non-answer and repeats like a failed request.
-        readState().then(({ response: resp, state: served }) => {
-            if (this.ws !== socket) return;
-            if (!resp.ok) { retry(); return; }
-            const decision = this._applyServedDecision(served, previouslyConnected, true);
+        const standalone = () => readState(undefined, { signal });
+        const outcome = async () => {
+            // Share only the initial read. A timed retry never waits for or occupies the page gate.
+            if (!first) return recover ? recover(signal, owns) : standalone();
+            const result = await first;
+            // A confirmed page mutation can retire the initial read without ending this socket.
+            return owns() ? result ?? standalone() : null;
+        };
+        outcome().then((result) => {
+            if (!owns()) return;
+            if (!result?.response?.ok) { retry(); return; }
+            const decision = this._applyServedDecision(result.state, previouslyConnected, true);
             if (decision !== 'keep') this._reloadForDecision(decision);
         }, retry).catch(() => {});
     }
@@ -510,8 +528,12 @@ export class WS {
     }
 
     connect() {
-        if (this.foreignProfile() || (this.ws && [WebSocket.OPEN, WebSocket.CONNECTING].includes(this.ws.readyState))) {
-            return;
+        if (this._ending) { this._connectAfterEnd = true; return; }  // after the end's last observer (module note)
+        const live = () => this.ws && [WebSocket.OPEN, WebSocket.CONNECTING].includes(this.ws.readyState);
+        if (this.foreignProfile() || live()) return;
+        if (this.ws) {
+            this._endSocket?.();  // registered, closing or closed before its close event came: it ends here
+            if (this.foreignProfile() || live()) return;  // an observer's connect (a send) started the next one
         }
         const socket = new WebSocket(this._getUrl());
         this.ws = socket;
@@ -519,24 +541,27 @@ export class WS {
         this._foreignProfile = false;
         const previouslyConnected = this._wasConnected;
         const attempt = ++this._attempts;
-        let disconnected = false;
+        const openRead = new AbortController();  // owns independent reads after this socket opens
 
-        const handleDisconnect = () => {
-            if (disconnected) return;
-            disconnected = true;
-            // A newer socket owns its own retry; an older socket's late close leaves it alone.
-            if (this.ws === socket) {
-                this.ws = null;
-                this._servingScope = '';
-                this._profileWasDisconnected = true;
-                this._clearPostOpenRetryTimer();
-            }
+        // Only the registered socket ends, once: ending unregisters it, and connect() ends it before registering
+        // the next, so its late close or error never reaches the next socket's watchdog, retry or status.
+        const handleDisconnect = (retry = true) => {
+            if (this.ws !== socket) return;
+            this.ws = null;
+            this._servingScope = '';
+            this._profileWasDisconnected = true;
+            this._clearPostOpenRetryTimer();
+            openRead.abort();
             this._clearWatchdogTimer();
+            this._ending = true;
             // Only an attempt begun after the core's answer counts (an open clears the answer).
             if (this._answeredAtAttempt !== null && attempt > this._answeredAtAttempt) this._setServerAnswers(true);
-            this.emit('close');
-            this._scheduleReconnect();
+            this._emitEach('close');
+            this._ending = false;
+            if (retry) this._scheduleReconnect();
+            if (this._connectAfterEnd) { this._connectAfterEnd = false; this.connect(); }
         };
+        this._endSocket = () => handleDisconnect(false);
 
         socket.onopen = () => {
             if (this.ws !== socket) return;
@@ -560,10 +585,19 @@ export class WS {
             // instance created while the socket was already open would read its
             // per-instance "seen an open before" flag as false on the next real
             // reconnect and skip the full rebuild; previouslyConnected cannot.
+            let first, recover;
+            const owns = this._openOwner(socket);
+            const event = { previouslyConnected, offerStateRead(initial, retry) {
+                if (!event.offerStateRead || first) return;
+                first = initial(owns); recover = retry;
+            } };
             try {
-                this.emit('open', { previouslyConnected });
+                this.emit('open', event);
             } finally {  // a throwing listener still surfaces; the version read and the queued frames do not wait on it
-                this._refreshStateAfterOpen(previouslyConnected);
+                delete event.offerStateRead;  // a room may replay this event after it is shown; its offer lives only here
+                if (this.ws === socket) {
+                    this._refreshStateAfterOpen(previouslyConnected, POST_OPEN_RETRY_MS, recover, first, openRead.signal, owns);
+                }
                 this._flushPendingAfterProfileCheck(socket);
             }
         };
@@ -694,6 +728,13 @@ export class WS {
     // Listener errors propagate to the caller, matching the old array path.
     emit(event, data) {
         [...(this.listeners[event] || [])].forEach(fn => fn(data));
+    }
+
+    // An end and its status reach every observer: a failing one is reported and its neighbors still hear it.
+    _emitEach(event, data) {
+        for (const fn of [...(this.listeners[event] || [])]) {
+            try { fn(data); } catch (error) { (globalThis.reportError || console.error)(error); }
+        }
     }
 }
 

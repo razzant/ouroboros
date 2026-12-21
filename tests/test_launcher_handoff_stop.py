@@ -473,3 +473,71 @@ def test_panic_while_a_window_leaves_full_screen_exits_at_once_and_tears_nothing
         for owner in owners:
             owner.join(5)
     assert not worker.is_alive() and events == ["persisted", ("exit", 99)], "no icon, unlock, exec or restore"
+
+
+@pytest.mark.parametrize("press", ["after the decision", "after a close's stop", "before the decision"])
+def test_a_press_between_the_last_look_and_the_exec_is_owned_or_not_accepted(native_guard, monkeypatch, tmp_path,
+                                                                             press):
+    """#5015 r5 A-R5-5: on POSIX the last look's verdict and the exec are one decision with the launcher's Panic
+    acceptance. A press after that decision (here: as the exec starts) is not accepted, so no accepted Panic and its
+    unscheduled writer are replaced; one accepted before it keeps this process, whose Panic owns the exit: no exec.
+    A close's own bootstrap stop after the decision never turns a later press into an accepted one."""
+    from ouroboros import server_control
+    from tests.test_launcher_source_handoff import context
+
+    events, owners, exited = [], [], threading.Event()
+
+    class Replaced(BaseException):  # an image replacement never returns
+        pass
+
+    def persist(*args, **kwargs):
+        owners.append(threading.current_thread())
+        events.append("persisted")
+        kwargs.get("exit_fn", os._exit)(99)
+        exited.set()
+
+    def look(*_args, **_kwargs):  # no Panic stands; a press lands as the last look ends, before the decision
+        if press == "before the decision" and threading.current_thread().name == "panic-handoff-look":
+            bg.request_panic()
+        return ""
+
+    def execve(*_args):
+        if press == "after a close's stop":
+            boot.stop_bootstrap_commands()  # a window close's stop lands after the decision, before the press
+        if press != "before the decision":
+            bg.request_panic()  # the decision is taken: the exec is starting
+        events.append("exec")
+        raise Replaced()
+
+    monkeypatch.setattr(boot, "_BOOTSTRAP_COMMANDS", [])
+    monkeypatch.setattr(boot, "source_launcher_importable", lambda *a, **kw: True)
+    monkeypatch.setattr(boot, "standing_panic", look)
+    monkeypatch.setattr(boot, "HANDOFF_PANIC_LOOK_SEC", 30.0)  # the look always ends here: no "unknown" verdict
+    monkeypatch.setattr(platform_layer, "IS_WINDOWS", False)
+    monkeypatch.setattr(os, "_exit", lambda code: events.append(("exit", code)))
+    monkeypatch.setattr(os, "execve", execve)
+    monkeypatch.setattr(background, "indicator_class", lambda: None)
+    monkeypatch.setattr(background, "request_tray_cleanup", lambda: None)
+    monkeypatch.setattr(server_control, "execute_panic_stop", persist)
+    monkeypatch.setattr("ouroboros.panic_source.record_source", lambda *a, **kw: None)
+    bg = background.Background(lambda: events.append("ordinary quit"), lambda: 1, threading.Event())
+    try:
+        with contextlib.suppress(Replaced):
+            boot.exec_source_launcher(
+                context(tmp_path), [], release_lock=lambda: events.append("release"),
+                acquire_lock=lambda: events.append("acquire") or True,
+                before_release=lambda: events.append("remove icon"), on_failure=lambda: events.append("restore"),
+                desktop=True, macos=False, cancelled=bg.shutdown.is_set, carried={})
+    finally:
+        if bg.panic.is_set():
+            exited.wait(5)
+        for owner in owners:
+            owner.join(5)
+    if press != "before the decision":
+        assert not bg.panic.is_set() and owners == [], "a press after the decision is not accepted"
+        assert events == ["remove icon", "release", "exec"]
+        assert boot.source_handoff.committed is False, "a returning exec gives the decision back"
+    else:
+        assert bg.panic.is_set() and exited.is_set(), "an accepted press keeps its owner"
+        assert "exec" not in events and events[:2] == ["remove icon", "release"]
+        assert events.count("persisted") == 1 and ("exit", 99) in events

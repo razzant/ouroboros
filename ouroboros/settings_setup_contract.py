@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import re
-from typing import Any, Dict, Optional, Tuple
+from hashlib import sha256
+from typing import Any, Dict, Mapping, Optional, Tuple
 
-from ouroboros.config import SETTINGS_DEFAULTS, VALID_RUNTIME_MODES
+from ouroboros.config import SETTINGS_DEFAULTS, VALID_RUNTIME_MODES, retained_tier_fact, tier_edit_facts
 from ouroboros.local_model_launch import local_model_settings
 from ouroboros.review_run_isolation import run_cap_from_env
 from ouroboros.provider_models import (
@@ -19,9 +21,9 @@ from ouroboros.secret_masking import (
 )
 from ouroboros.model_slots import (
     MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, MODEL_PROCESSING_PREFERENCES_KEY,
-    PROCESSING_PREFERENCE_KEY, normalize_model_role_options, normalize_processing_preference,
+    normalize_model_role_options,
 )
-from ouroboros.provider_models import compatible_endpoint_configured, parse_claudexor_model, provider_for_model
+from ouroboros.provider_models import parse_claudexor_model, provider_for_model
 from ouroboros.provider_connections import canonical_builtin_consent, configured_connections, connection_rows, normalize_connections
 from ouroboros.gateway.secret_rows import mask_connections, rehydrate_connections, typed_connection_secrets
 from ouroboros.settings_integrity import operator_variables, skill_environ
@@ -31,8 +33,9 @@ from ouroboros.settings_integrity import operator_variables, skill_environ
 _SAVED_TOTAL_BUDGET: Dict[str, Any] = {"stamp": None, "raw": ""}
 
 
-def _saved_total_budget() -> str:
-    """The owner's CURRENT saved ``TOTAL_BUDGET``, or "" when the document has none.
+def _saved_total_budget() -> Optional[str]:
+    """The owner's CURRENT saved ``TOTAL_BUDGET``, "" when the verified document has none, None when no verified
+    document answers (a missing file, a refused pin, a failed read).
 
     ``TOTAL_BUDGET`` is an immediate setting, but a worker process re-projects the
     settings document into its environment only when a task STARTS, so for the
@@ -53,7 +56,7 @@ def _saved_total_budget() -> str:
     try:
         found = path.stat()
     except OSError:
-        return ""
+        return None
     stamp = (str(path), found.st_dev, found.st_ino, found.st_mtime_ns, found.st_size)
     if _SAVED_TOTAL_BUDGET["stamp"] != stamp:
         try:
@@ -62,12 +65,12 @@ def _saved_total_budget() -> str:
             # Never remembered: a refused pin or a transient read error must not
             # become a sticky answer; the environment (the last verified
             # projection of this same document) answers until a read succeeds.
-            return ""
+            return None
         if not isinstance(document, dict):
             # Without a pin the verified reader answers None for an absent,
             # unreadable or undecodable file instead of raising: the same
             # failure, the same rule -- the environment answers, nothing is kept.
-            return ""
+            return None
         saved = document.get("TOTAL_BUDGET")
         _SAVED_TOTAL_BUDGET.update(stamp=stamp, raw="" if saved is None else str(saved).strip())
     return str(_SAVED_TOTAL_BUDGET["raw"])
@@ -81,12 +84,10 @@ def resolve_total_budget_usd() -> Optional[float]:
     reader used to invent its own fallback for an absent key and they disagreed
     threefold on the same install ($1, no limit at all, $200): the same machine
     could reject a task at round one on the loop's money axis while the ledger
-    fence still allowed $200 of work. An absent key is not an owner decision --
-    ``config.apply_settings_to_env`` deliberately projects only what the
-    settings file actually says, so a raw harness run with no settings.json has
-    no entry at all -- so absence resolves to the product default here. A
-    non-positive value IS an owner decision and keeps its historical meaning of
-    no finite global budget.
+    fence still allowed $200 of work. An absent key is not an owner decision,
+    so absence (no saved value and no launch variable) resolves to the product
+    default here. A non-positive value IS an owner decision and keeps its
+    historical meaning of no finite global budget.
 
     A run cap a launcher set BEFORE settings load (``review_run_isolation``; its one
     producer is the isolated contributor review lane) is that process tree's whole
@@ -97,7 +98,13 @@ def resolve_total_budget_usd() -> Optional[float]:
     run_cap = run_cap_from_env()
     if run_cap is not None:
         return run_cap
-    raw = _saved_total_budget() or str(os.environ.get("TOTAL_BUDGET", "") or "").strip()
+    raw = _saved_total_budget()
+    if not raw:
+        # A verified document without the key ("") leaves it to an operator's own launch variable, one a save
+        # shadowed included, never to this process tree's projection of an earlier save
+        # (``settings_integrity.skill_environ``, as the server reads it after an Undo); with no verified document
+        # (None) the environment answers as it is (a launch-only install, the last verified projection).
+        raw = str((os.environ if raw is None else skill_environ()).get("TOTAL_BUDGET", "") or "").strip()
     default = float(SETTINGS_DEFAULTS["TOTAL_BUDGET"])
     if not raw:
         return default
@@ -151,7 +158,7 @@ _STEPS = _rows(("id", "title", "railTitle", "railCopy", "copy", "footer"), (
     ("review_mode", "Choose access", "Access", "Reach", "Choose how much access Ouroboros gets.", ""),
     ("consciousness", "Consciousness", "Consciousness", "When it acts", "", ""),
     ("skills", "Skills", "Skills", "What it can do", "Ouroboros starts with the ticked skills; clear any you do not want.", "Add or remove skills any time in Extensions."),
-    ("budget", "Review limits", "Limits", "Quota + API budget", "Review subscription quotas and optional API spending limits.", ""),
+    ("budget", "Review limits", "Limits", "Quota + API budget", "Review subscription quotas and API spending limits.", ""),
     ("summary", "Review before launch", "Review", "Final check", "Check your choices. Start Ouroboros saves them.", "The same onboarding values remain editable later in Settings."),
 ))
 _STEP_ORDER = [step["id"] for step in _STEPS]
@@ -172,6 +179,7 @@ _PROVIDER_FIELDS = _rows(("id", "stateKey", "settingKey", "settingsInputId", "la
     ("minimax-key", "minimaxKey", "MINIMAX_API_KEY", "s-minimax-key", "MiniMax API Key", "MiniMax API key", "", "password", "more"),
     ("minimax-region", "minimaxRegion", "MINIMAX_REGION", "s-minimax-region", "MiniMax Region", "global_en or cn_zh", "Choose global_en for the global endpoint or cn_zh for the China endpoint.", "text", "more"),
     ("deepseek-key", "deepseekKey", "DEEPSEEK_API_KEY", "s-deepseek-key", "DeepSeek API Key", "sk-...", "", "password", "more"),
+    ("aimlapi-key", "aimlapiKey", "AIMLAPI_API_KEY", "s-aimlapi-key", "AI/ML API Key", "...", "AI/ML API chooses the provider for each request. This connection does not request zero data retention.", "password", "more"),
     ("zai-key", "zaiKey", "ZAI_API_KEY", "s-zai-key", "Z.ai API Key (GLM)", "...", "", "password", "more"),
     ("zai-plan", "zaiPlan", "ZAI_PLAN", "s-zai-plan", "Z.ai Plan", "payg or coding", "Choose payg (pay-as-you-go, default) or coding (Coding Plan endpoint; officially intended for supported coding tools only).", "text", "more"),
     ("anthropic-key", "anthropicKey", "ANTHROPIC_API_KEY", "s-anthropic", "Anthropic API Key", "sk-ant-...", "Saved for models routed straight to Anthropic, and for Claude tooling.", "password", "primary"),
@@ -195,6 +203,7 @@ _PROFILE_SPECS = {
     "minimax": ("MiniMax", "MiniMax is present, so the next step prefills MiniMax's own model ids.", "MiniMax-only setup detected. These defaults include MiniMax-M3 and MiniMax-M3.1-Flash."),
     "deepseek": ("DeepSeek", "DeepSeek is present, so the next step prefills DeepSeek's own model ids.", "DeepSeek-only setup detected. These defaults use deepseek-v4-pro for main work and deepseek-flash for the light lane."),
     "zai": ("Z.ai (GLM)", "Z.ai is present, so the next step prefills Z.ai's own GLM model ids.", "Z.ai-only setup detected. These defaults use glm-5.3 for main work and glm-5.3-flash for the light lane. The plan setting selects the pay-as-you-go or Coding Plan endpoint."),
+    "aimlapi": ("AI/ML API", "AI/ML API is present, so the next step prefills model ids from its catalog.", "AI/ML API-only setup detected. These defaults use anthropic/claude-sonnet-5.5 for main work and google/gemini-3.8-flash for the light lane."),
     "anthropic": ("Anthropic", "Anthropic is present, so the next step prefills Anthropic's own model ids.", "Anthropic-only setup detected. These defaults are explicit and official."),
     "openai-compatible": ("OpenAI-compatible endpoint", "An OpenAI-compatible base URL is configured. Enter the model names your server exposes in the next step.", "OpenAI-compatible endpoint detected. Choose the OpenAI-compatible endpoint as the source and enter the model names your server exposes. The model list is whatever your server supports."),
     "direct-multi": ("Direct multi-provider", "Multiple direct providers are present, so the next step keeps your model values editable without forcing one provider family.", "Multiple direct providers are configured. Start here, then split model slots across them if you want."),
@@ -205,7 +214,7 @@ _MODEL_SLOTS = _rows(("slot", "stateKey", "settingKey", "inputId", "label", "not
     ("main", "mainModel", "OUROBOROS_MODEL", "main-model", "Main Model", "Primary reasoning and long-form work.", "s-model", "s-local-main"),
     ("light", "lightModel", "OUROBOROS_MODEL_LIGHT", "light-model", "Light Model", "Memory consolidation, Light subagents, review verdicts, duplicate checks, names and translation; Safety when it inherits. Empty uses Main.", "s-model-light", "s-local-light"),
     ("safety", "safetyModel", "OUROBOROS_MODEL_SAFETY", "safety-model", "Safety Supervisor", "Empty uses the Light model.", "s-model-safety", ""),
-    ("vision", "visionModel", "OUROBOROS_MODEL_VISION", "vision-model", "Vision Model", "Caption and VLM lane. Empty uses Main.", "s-model-vision", ""),
+    ("vision", "visionModel", "OUROBOROS_MODEL_VISION", "vision-model", "Vision Model", "Reads images for models that cannot; empty uses Main for them. A separate model gets video, audio and PDF files only when one is chosen here; empty sends them to none.", "s-model-vision", ""),
     ("consciousness", "consciousnessModel", "OUROBOROS_MODEL_CONSCIOUSNESS", "consciousness-model", "Consciousness Model", "High-horizon background consciousness. Empty uses Main.", "s-model-consciousness", "s-local-consciousness"),
     ("fallback", "fallbackModel", "OUROBOROS_MODEL_FALLBACKS", "fallback-model", "Fallback Model", "Fallback and resilience path.", "s-model-fallback", "s-local-fallback"),
 ))
@@ -232,10 +241,12 @@ _BUDGET_NOTE = (
     "known $0 local calls are priced at $0 and do not use the limit. Unpriced calls stay without a price "
     "and are not counted as $0: they add nothing to known spend, so unpriced spending alone never triggers a limit. "
     "Open reservations and unresolved charges are not counted as spending. The Total Budget covers all work: once "
-    "known spend reaches it, new paid calls are refused, API calls with an unknown price included, while known $0 "
-    "calls and subscription or local calls on a route that has charged nothing continue. The Per-task Cost Cap "
-    "covers one task's whole tree, subagents included: once that tree's known spend reaches it, every new model call "
-    "of the tree is refused, known $0 and unpriced calls included. A resumable task pauses with its work saved; "
+    "known spend reaches it, new paid calls are refused, API calls with an unknown price included (a call that "
+    "sends an image or other media to a model whose tariff charges media separately among them), while known $0 "
+    "calls and subscription or local calls on a route that has charged nothing continue; a route whose receipt "
+    "shows a charge is refused from its next call, so a tariff that turns paid overshoots by one call. The Per-task "
+    "Cost Cap covers one task's whole tree, subagents included: once that tree's known spend reaches it, every new "
+    "model call of the tree is refused, known $0 and unpriced calls included. A resumable task pauses with its work saved; "
     "without a continuation it ends budget-exhausted. Calls already in flight settle normally and can overshoot the "
     "limit. Raising the cap does not resume a paused task; it must be resumed explicitly."
 )
@@ -299,6 +310,9 @@ ONBOARDING_COMPLETED_KEY = "OUROBOROS_ONBOARDING_COMPLETED_AT"
 # still ask about its own save when the answer is lost. The same write carries it.
 ONBOARDING_ATTEMPT_KEY = "OUROBOROS_ONBOARDING_ATTEMPT_ID"
 ATTEMPT_ID_FIELD = "attempt_id"
+# The token of the tier source and effective role map setup read; a draft that sends it posts that map only
+# as the owner's choice, and Start refuses it once the saved tiers moved (``gateway/onboarding._tiers_refusal``).
+TIERS_READ_FIELD = "role_tiers_if_unchanged"
 # The setup's Consciousness switch (owner decision 2026-11-20): the optional completion field, and the completion fact
 # that carries "on" into the first state a mint creates (``state_initialization.first_state``). It counts only while
 # that first state is still to come; afterwards the state's flag alone decides and the fact is history.
@@ -339,7 +353,7 @@ def parse_budget_setting(
         return None, f"{name} must be a number."
     try:
         value = float(raw_value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None, f"{name} must be a number."
     if not math.isfinite(value):
         return None, f"{name} must be a number."
@@ -377,28 +391,34 @@ def _is_secret_placeholder(value: str) -> bool:
 
 
 def derive_provider_profile(settings: dict) -> str:
-    flags = {field["settingKey"]: bool(_string(settings.get(field["settingKey"]))) for field in _PROVIDER_FIELDS}
-    if flags["OPENROUTER_API_KEY"]:
-        return "openrouter"
-    # The legacy OPENAI_BASE_URL pair counts too: its OPENAI_API_KEY then belongs to that endpoint.
-    if compatible_endpoint_configured(lambda key: _string(settings.get(key))):
-        return "openai-compatible"
-    direct = [
-        ("OPENAI_API_KEY", "openai"),
-        ("CLOUDRU_FOUNDATION_MODELS_API_KEY", "cloudru"),
-        ("MINIMAX_API_KEY", "minimax"),
-        ("DEEPSEEK_API_KEY", "deepseek"),
-        ("ZAI_API_KEY", "zai"),
-        ("ANTHROPIC_API_KEY", "anthropic"),
-    ]
-    configured = [name for key, name in direct if flags[key]]
-    if len(configured) > 1:
-        return "direct-multi"
-    from ouroboros.provider_connections import direct_provider_defaults
+    """The profile the settings propose: what the connections that serve NOW (enabled and credentialed, built-in key
+    or named row, the legacy compatible pair included, as ``provider_connections.configured_connections`` reads them)
+    say. OpenRouter, then a compatible endpoint, several kinds, the one kind, a local model alone, else OpenRouter's
+    shipped defaults. Several keys of one kind are one kind; a profiled compatible row (QwenCloud, Kimi Code) counts
+    only when nothing else serves, as in the wizard's ``setupProviderProfile`` and ``exclusive_direct_kind``. A flat key
+    the default override switched off does not serve."""
+    from ouroboros.compatible_profiles import profile_of
+    from ouroboros.provider_connections import BUILTIN_CONNECTION, direct_provider_defaults, find_row
+    from ouroboros.provider_models import proposal_connection
 
-    if configured == ["openai"] and direct_provider_defaults("openai", settings) is OPENAI_RESPONSES_DIRECT_DEFAULTS:
-        return "openai-responses"
-    return configured[0] if configured else ("local" if _string(settings.get("LOCAL_MODEL_SOURCE")) else "openrouter")
+    rows = list(connection_rows(settings.get("OUROBOROS_CONNECTIONS")))
+    served = [(kind, name) for kind, name in configured_connections(settings) if kind in _PROFILE_SPECS]
+    counted = [(kind, name) for kind, name in served
+               if not (name and name != BUILTIN_CONNECTION and profile_of(find_row(rows, kind, name)))]
+    serving = counted or served
+    kinds = list(dict.fromkeys(kind for kind, _name in serving))
+    if "openrouter" in kinds:
+        return "openrouter"
+    if "openai-compatible" in kinds:
+        return "openai-compatible"
+    if len(kinds) > 1:
+        return "direct-multi"
+    if kinds == ["openai"]:
+        # The surface is the serving key's own (the built-in one, or the only named one); several named keys and no
+        # built-in one leave it unguessed (``proposal_connection`` is None), so the chat profile stays.
+        if direct_provider_defaults("openai", settings, proposal_connection("openai", settings)) is OPENAI_RESPONSES_DIRECT_DEFAULTS:
+            return "openai-responses"
+    return kinds[0] if kinds else ("local" if _string(settings.get("LOCAL_MODEL_SOURCE")) else "openrouter")
 
 
 def derive_local_routing_mode(settings: dict) -> str:
@@ -424,11 +444,12 @@ def model_defaults_for_profile(profile: str) -> dict:
 def build_setup_contract(host_mode: str = "desktop") -> dict:
     """The choices Settings and the wizard offer: under a deployment policy only the Access levels it allows,
     and a Supervisor slot its checker fixes is ``managed`` (shown, never edited or written)."""
-    from ouroboros.deployment_policy import CHECKER_KEY, checker, choice_refusal
+    from ouroboros.deployment_policy import CHECKER_KEY, checker, choice_refusal, current
 
     managed_checker = checker() is not None
     return {
         "scopedModelCatalogs": True,
+        "nativeSessionAccountScope": "work" if getattr(current(), "execution", None) is not None else "owned",
         "version": 1,
         "hostMode": "web" if host_mode == "web" else "desktop",
         "steps": [dict(item) for item in _STEPS],
@@ -479,6 +500,13 @@ def completion_facts(data: dict, attempt_id: str, *, first_state_pending: bool) 
     return {ONBOARDING_COMPLETED_KEY: utc_now_iso(), ONBOARDING_ATTEMPT_KEY: attempt_id,
             **({ONBOARDING_CONSCIOUSNESS_KEY: "on" if choice else ""}
                if first_state_pending and isinstance(choice, bool) else {})}
+
+
+def setup_tier_read_token(settings: Mapping[str, Any], document: Mapping[str, Any],
+                          *, retained: Optional[dict] = None) -> str:
+    """Bind setup's tier source and effective map from the same read, without binding unrelated settings."""
+    return sha256(json.dumps(tier_edit_facts(document, settings, retained=retained), sort_keys=True,
+                             ensure_ascii=False, separators=(",", ":")).encode("utf-8")).hexdigest()[:24]
 
 
 def build_initial_setup_state(settings: dict, host_mode: str = "desktop", document: Optional[dict] = None) -> dict:
@@ -546,8 +574,11 @@ def build_initial_setup_state(settings: dict, host_mode: str = "desktop", docume
     state.update(budget_state)
     state["modelAccounts"] = normalize_model_role_options(MODEL_ACCOUNTS_KEY, settings.get(MODEL_ACCOUNTS_KEY))[0]
     state["modelContextWindows"] = normalize_model_role_options(MODEL_CONTEXT_WINDOWS_KEY, settings.get(MODEL_CONTEXT_WINDOWS_KEY))[0]
-    state["processingPreference"] = normalize_processing_preference(settings.get(PROCESSING_PREFERENCE_KEY))
     state["modelProcessingPreferences"] = normalize_model_role_options(MODEL_PROCESSING_PREFERENCES_KEY, settings.get(MODEL_PROCESSING_PREFERENCES_KEY))[0]
+    if retained := retained_tier_fact(document):  # the map above holds its fill; the wizard redraws it on new routes
+        state["retainedTier"] = retained
+    if document is not None:
+        state[TIERS_READ_FIELD] = setup_tier_read_token(settings, document, retained=retained)
     # A loaded settings document carries every slot (defaults-merged), so a blank one
     # is a saved "inherit Main" and shows as saved; only a slot the document lacks
     # takes the profile default. A fresh install's wizard proposes its defaults itself.
@@ -564,6 +595,13 @@ def build_initial_setup_state(settings: dict, host_mode: str = "desktop", docume
     from ouroboros.server_runtime import local_fallback_only
 
     state["localFallbackOnly"] = bool(local_fallback_only(settings if document is None else document, settings))
+    # The shown named keys the operator's launch supplies (``provider_connections.launch_connection_ids``): Turn off,
+    # never Remove. Ids only, and only of rows ``connections`` already shows.
+    from ouroboros.provider_connections import launch_connection_ids
+    from ouroboros.provider_models import connection_id
+
+    shown = {connection_id(_string(row.get("kind")), _string(row.get("name"))) for row in state["connections"]}
+    state["launchBackedConnections"] = sorted(launch_connection_ids() & shown)
     return state
 
 
@@ -617,23 +655,6 @@ def build_setup_bootstrap(settings: dict, host_mode: str = "desktop", *, fresh_i
     }
 
 
-def wizard_authors_safety_light() -> bool:
-    """Whether a DESKTOP first-run wizard save may author the ``light`` safety
-    default. True only for a genuinely FRESH install — no settings file on disk yet.
-
-    Key absence alone is deliberately NOT the test: an older install re-entering the
-    wizard (or one whose file is unreadable) would then be silently moved off the
-    fail-closed ``full``. This predicate is HOST-AGNOSTIC by design and its one
-    caller is the onboarding gateway (`gateway/onboarding.py`) — the shared
-    validator must not author it, because web/Docker onboarding posts the same
-    payload through generic `/api/settings`, which is a non-owner path. The persist
-    seam re-proves freshness under the settings lock, so this is the caller-side
-    eligibility check, not the authority."""
-    from ouroboros.config import SETTINGS_PATH
-
-    return not SETTINGS_PATH.exists()
-
-
 def draft_access(data: dict, current_settings: dict) -> Tuple[Any, Dict[str, str], set, str | None]:
     """A setup draft's access as it would be saved: its connection rows and its provider fields, every kept
     secret restored from ``current_settings`` (an untouched field posts back its marker; a row keeps its secret by
@@ -680,10 +701,15 @@ def draft_access(data: dict, current_settings: dict) -> Tuple[Any, Dict[str, str
 
 
 def validate_setup_payload(data: dict, current_settings: dict) -> Tuple[dict, str | None]:
-    """Structural validation shared by the desktop and web wizard.
+    """The validated wizard draft as an effective view, not a document to persist."""
+    choices, error = validate_setup_choices(data, current_settings)
+    return ({**current_settings, **choices}, None) if error is None else ({}, error)
 
-    Returns ``(prepared_settings, None)`` or ``({}, error)``. Requires a remote key
-    or URL, a local model source, or an agent subscription (a pending connection or
+
+def validate_setup_choices(data: dict, current_settings: dict) -> Tuple[dict, str | None]:
+    """The fields the wizard authors (the full form of flat providers/roles), apart from the read it builds on.
+
+    Requires a remote key or URL, a local model source, or an agent subscription (a pending connection or
     a selected Claudexor model); a local-only setup must route at least one active
     lane locally. Main is required unless a subscription is pending; Light, Vision,
     Consciousness and Fallback are not validated, so empty keeps its inheritance
@@ -795,27 +821,32 @@ def validate_setup_payload(data: dict, current_settings: dict) -> Tuple[dict, st
     if has_local and not has_remote and not any(use_local.values()):
         return {}, "Local-only setups must route at least one model to the local runtime."
 
-    prepared = dict(current_settings)
+    prepared = dict(keys)
     if "OUROBOROS_CONNECTIONS" in data:
         prepared["OUROBOROS_CONNECTIONS"] = connections
+    if not isinstance(data.get(TIERS_READ_FIELD, ""), str):
+        return {}, "Reload setup: its processing tiers were read without a token."
     for key in (MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, MODEL_PROCESSING_PREFERENCES_KEY):
         if key in data:
             try:
                 prepared[key] = normalize_model_role_options(key, data[key])[1]
             except ValueError as exc:
                 return {}, str(exc)
-    if PROCESSING_PREFERENCE_KEY in data:
-        try:
-            prepared[PROCESSING_PREFERENCE_KEY] = normalize_processing_preference(data[PROCESSING_PREFERENCE_KEY])
-        except ValueError as exc:
-            return {}, str(exc)
     prepared.update(models)
-    prepared.update(keys)
+    effective = {**current_settings, **prepared}
     if _COMPATIBLE_CONSENT in data:
-        canonical_builtin_consent(prepared, data)  # a consent the body names is saved as the id of its endpoint
+        canonical_builtin_consent(effective, data)  # a consent the body names is saved as the id of its endpoint
+        prepared[_COMPATIBLE_CONSENT] = effective[_COMPATIBLE_CONSENT]
+    else:
+        prepared.pop(_COMPATIBLE_CONSENT, None)
+    if _string(current_settings.get("OPENAI_COMPATIBLE_BASE_URL")) and not _string(prepared.get("OPENAI_COMPATIBLE_BASE_URL")):
+        prepared["OPENAI_COMPATIBLE_OLLAMA_KEEP_ALIVE"] = ""  # goes with the address it was chosen for, as Settings' Remove
     from ouroboros.provider_connections import seed_new_api_surfaces
 
-    seed_new_api_surfaces(prepared, current_settings)  # a key new to this install starts on Responses
+    seed_new_api_surfaces(effective, current_settings)  # a key new to this install starts on Responses
+    prepared["OPENAI_API_SURFACE"] = effective["OPENAI_API_SURFACE"]
+    if "OUROBOROS_CONNECTIONS" in prepared:
+        prepared["OUROBOROS_CONNECTIONS"] = effective["OUROBOROS_CONNECTIONS"]
     prepared.update(parsed_budget)
     prepared.update({
         "OUROBOROS_RUNTIME_MODE": runtime_mode,

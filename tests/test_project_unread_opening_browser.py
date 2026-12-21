@@ -75,17 +75,18 @@ def _cursor_kind(url):
 
 
 class _Room:
-    """One client opening the unread room; older page requests are recorded, and one may be held or failed.
+    """One client opening the unread room; selected older requests may be held, or one failed.
     Every other history read with a cursor (an ``after`` read of new arrivals) is recorded in ``reads``."""
 
     def __init__(self, browser, url, project_id, hold=None, fail=None, init=()):
         self.acks, self.older, self.held, self.reads = [], [], [], []
         self.page, self.row = _client(browser, url, project_id, self.acks, init)
         self.project_id = project_id
+        holds = hold if isinstance(hold, tuple) else (hold,)
 
         def route(route):
             self.older.append(route.request.url)
-            if len(self.older) == hold:
+            if len(self.older) in holds:
                 self.held.append(route)
             elif len(self.older) == fail:
                 route.fulfill(status=503, content_type="application/json", body='{"error": "unavailable"}')
@@ -442,10 +443,18 @@ def test_a_reply_arriving_while_the_opening_proves_a_quiet_start_is_reached_afte
             url = direct_server_with_data["url"]
             room = _Room(browser, url, "late-room", hold=3, init=(_read_receipts(REPLY),))
             # How far the walk had asked when a refresh's read of what arrived brought the reply (#1954).
-            brought = []
-            room.page.on("response", lambda response: brought.append(len(room.older))
-                         if _cursor_kind(response.url) == "after" and _OLDER in response.url
-                         and REPLY in _texts(response) else None)
+            brought, returned = [], []
+
+            def arrival(response):
+                if _OLDER not in response.url:
+                    return
+                token = _cursor(response.url)
+                if token and token["kind"] == "after" and REPLY in _texts(response):
+                    brought.append(len(room.older))
+                elif token and token["kind"] == "older" and not token["quiet"] and REPLY in _texts(response):
+                    returned.append(response.url)
+
+            room.page.on("response", arrival)
             room.open()
             assert _wait_for(room.page, lambda: len(room.held) == 1, attempts=200), room.older
             _chat_id, newer = _buried_room(data, monkeypatch, "late-room", 160, chat_id=chat_id)
@@ -460,15 +469,23 @@ def test_a_reply_arriving_while_the_opening_proves_a_quiet_start_is_reached_afte
             cursor = room.page.request.get(f"{url}/api/ui/preferences").json()["project_seen_revision"]
             name = f"unread-opening-{engine}-reply-after-return"
             evidence = _evidence(data, name, landed=landed, older=room.older, reads=room.reads, acks=room.acks,
-                                 receipts=receipts, cursor=cursor, revisions=[revision, newer])
+                                 receipts=receipts, cursor=cursor, revisions=[revision, newer],
+                                 brought=brought, returned=returned)
             room.page.screenshot(path=str(evidence / f"{name}.png"))
             assert read and _on_screen(landed), ("the opening reaches the reply the return named", landed, room.acks)
-            # The walk reaches the start, eight pages down, then reads the page holding the reply; unless a state
-            # refresh's read of what arrived brings the reply first: the opening lands on it with no return and asks
-            # for no page past the one it had asked for.
-            assert len(room.older) == 9 or (brought and len(room.older) <= brought[0] + 1), \
-                ("eight pages to the start, then the page holding the reply, or a refresh brought it first",
-                 room.older, brought)
+            # A byte cut can split one logical page into several requests. Only the first starts a new batch.
+            if returned or not brought:
+                walk = [_cursor(url) for url in room.older[:-1]]
+                assert sum("pending" not in c for c in walk) == 8, walk
+                assert all(c["quiet"] and c["upper"]["chat"] == walk[0]["upper"]["chat"] and
+                           ("pending" not in c or "chat" in c["pending"]) for c in walk), walk
+                assert all(a["before"]["chat"] > b["before"]["chat"] for a, b in zip(walk, walk[1:])), walk
+                tail = _cursor(room.older[-1])
+                assert tail["upper"]["chat"] > walk[0]["upper"]["chat"] and not tail["quiet"] and "pending" not in tail
+                assert returned == room.older[-1:], ("stop on the page holding the reply", room.older, returned)
+            else:
+                # A refresh brought the reply first: no return, and no walk beyond the outstanding read.
+                assert len(room.older) <= brought[0] + 1, (room.older, brought)
             assert receipts and all(_in_band(box) for _seen, box in receipts), ("read only while shown", receipts)
             assert newest and room.seen() == sorted(room.seen()) and set(room.seen()) <= {revision, newer}, \
                 ("the newer revision is read where the reader already is", room.acks)
@@ -512,6 +529,20 @@ def test_a_failed_page_ends_the_reach_and_its_repair_moves_no_one(direct_server_
 # page (a desk's sidebar, a phone's ☰ drawer) or a Project closed over it. Before, it went to its bottom and read the
 # reply there unseen. Real server, real producer seam, real history endpoint and read cursor.
 MAIN_REPLY = "MAIN REPLY: show this when Main opens"
+# Freeze only Main's arriving cover, leaving the drawer transform and its inert release to finish naturally.
+_HOLD_MAIN_COVER = """() => {
+    const animate = Element.prototype.animate;
+    Element.prototype.animate = function (...args) {
+        const a = animate.apply(this, args);
+        if (this.matches('#page-chat > .shell-cover') && args[0]?.[0]?.opacity === 1) {
+            Element.prototype.animate = animate;
+            a.pause();
+            a.currentTime = 0;
+            window.__heldMainCover = a;
+        }
+        return a;
+    };
+}"""
 _MAIN_SHOWN = """(messages, text) => {
     const header = document.querySelector('#page-chat .chat-page-header');
     const composer = document.getElementById('chat-input-area');
@@ -546,7 +577,89 @@ def _bury_main(bus, children=160, cards=40):
             "delegation_role": "subagent", "subagent_task_id": child, "parent_task_id": "root-1", "root_task_id": "root-1"})
 
 
+@pytest.mark.parametrize("engine", ["chromium", "webkit"])
+def test_docked_project_credits_a_shared_notice_only_after_arrival(direct_server_with_data, monkeypatch, engine):
+    """The newest message is on a laid-out feed, but off the right edge until the docked touch panel arrives.
+
+    Keep the real CSS transition at its first frame so the browser cannot accidentally make the assertion after
+    the transition. Neither the Project cursor nor the shared row (which clears Main) may be posted then.
+    """
+    from playwright.sync_api import sync_playwright
+
+    from ouroboros.projects_registry import bind_task_to_project, create_project, get_project
+    from tests.ui_chat_viewport_smoke import _CAPTURE_TEST_SOCKET
+
+    data, url = direct_server_with_data["data_dir"], direct_server_with_data["url"]
+    pid, notice = "joining-room", "One notice shared by Main and the joining Project."
+    chat_id = create_project(data, pid, name="Joining room")["chat_id"]
+    # A Main notice shows in the Project of the work that sent it (room_membership): its lineage, not a forced key.
+    bind_task_to_project(data, "joining-root", pid, chat_id, origin={"absent": "system"})
+    bus = _main_bus(data, monkeypatch)
+    bus.send_with_budget(1, "Initial message in Main")
+    writes, reads = [], []
+    with sync_playwright() as pw:
+        browser = getattr(pw, engine).launch()
+        try:
+            page = browser.new_page(viewport={"width": 1187, "height": 734}, has_touch=True)
+            page.emulate_media(reduced_motion="no-preference")
+            page.add_init_script(f"({_CAPTURE_TEST_SOCKET})()")
+            page.on("request", lambda r: writes.append(r.post_data_json)
+                    if r.method == "POST" and r.url.endswith("/api/ui/preferences") else None)
+            page.on("request", lambda r: reads.append(r.url) if _OLDER in r.url
+                    and parse_qs(urlparse(r.url).query).get("chat_id") == [str(chat_id)] else None)
+            page.goto(url, wait_until="domcontentloaded")
+            page.wait_for_function("() => window.__testSockets?.some(s => s.readyState === 1)")
+            assert _wait_for(page, lambda: any("main_seen_revision" in r for r in writes))
+            page.locator('#primary-sidebar [data-nav-page="files"]').evaluate("el => el.click()")
+            page.locator("#page-files.active").wait_for(state="attached")
+            page.add_style_tag(content='html[data-layout="docked"] .project-panel.open { transition-duration: 30s; }')
+            bus.send_with_budget(1, notice, task_id="joining-root", system_type="main_notice")
+            revision = get_project(data, pid)["visible_revision"]
+            _emit_ws_frame(page, {"type": "projects_changed"})
+            row = page.locator(f'.nav-project-row[data-project-id="{pid}"]')
+            _unread(row).wait_for(state="attached")
+            assert page.evaluate("() => document.documentElement.dataset.layout === 'docked' && matchMedia('(pointer: coarse)').matches")
+            row.evaluate("el => el.click()")
+            message = page.locator(f"{PANEL} [data-room-revisions][data-row-address]", has_text=notice)
+            message.wait_for(state="attached")
+            address = message.get_attribute("data-row-address")
+            revisions = json.loads(message.get_attribute("data-room-revisions"))
+            assert address and revisions[str(chat_id)] == revision and revisions["1"] > 0
+            page.wait_for_function("""() => {
+                const panel = document.getElementById('project-panel');
+                const slide = panel.getAnimations().find(a => a.transitionProperty === 'transform');
+                if (!panel.classList.contains('open') || !slide) return false;
+                slide.pause(); slide.currentTime = 0; window.__heldProjectSlide = slide;
+                return true;
+            }""")
+            page.evaluate(_SETTLE_RESTORE_FRAMES)
+            box = page.locator(PANEL).evaluate(_SHOWN, notice)
+            assert _on_screen(box), ("the vertical reading band has the message", box)
+            assert page.locator("#project-panel").evaluate("el => el.getBoundingClientRect().left >= innerWidth - 1")
+
+            def credits():
+                return (any(pid in (r.get("project_seen_revision") or {}) for r in writes),
+                        any(address in r.get("shared_read", []) for r in writes))
+
+            assert credits() == (False, False), ("still out of view", writes)
+            before = list(reads)
+            assert before, "the Project has its covering history read"
+            page.evaluate("() => window.__heldProjectSlide.finish()")
+            assert _wait_for(page, lambda: credits() == (True, True)), ("arrival reoffers both credits", writes)
+
+            def saved():
+                prefs = page.request.get(f"{url}/api/ui/preferences").json()
+                return (prefs["project_seen_revision"].get(pid) == revision and prefs["main_seen_revision"] < revisions["1"]
+                        and prefs["read_ahead_revisions"].get("1") == [[revisions["1"], revisions["1"]]])
+
+            assert _wait_for(page, saved), "the shared credit is durable without advancing Main's cursor"
+            assert reads == before, ("neither credit repeats the already-covered history read", reads)
+        finally:
+            browser.close()
+
+
 @pytest.mark.parametrize("opening, engine", [("start", "chromium"), ("files", "chromium"), ("files-phone", "webkit"),
+                                             ("late-cursor", "chromium"),
                                              ("project-closed", "webkit"), ("pressed-again", "chromium")])
 def test_an_unread_main_opens_on_the_reply_its_cards_buried(direct_server_with_data, monkeypatch, opening, engine):
     from ouroboros.projects_registry import create_project
@@ -591,7 +704,30 @@ def test_an_unread_main_opens_on_the_reply_its_cards_buried(direct_server_with_d
             load(lambda: page.goto(url, wait_until="domcontentloaded"))
             news = revision()
             assert _wait_for(page, lambda: news in writes, attempts=200), "Main opened read"
-            if opening == "start":
+            if opening == "late-cursor":
+                # The first preferences read outlasts a round-trip through Files. Returning while the
+                # cursor is unknown must not count as a jump to a place the reader chose in the feed.
+                _bury_main(bus, cards=160)
+                news = revision()
+                held = []
+                holding = True
+
+                def hold_cursor(route):
+                    if holding and route.request.method == "GET":
+                        held.append(route)
+                    else:
+                        route.continue_()
+
+                page.route("**/api/ui/preferences", hold_cursor)
+                load(lambda: page.reload(wait_until="domcontentloaded"), '#chat-messages[data-history-hydrated="true"]')
+                go("files")
+                go("chat")
+                assert held and news not in writes
+                holding = False
+                for route in held:
+                    route.continue_()
+                page.unroute("**/api/ui/preferences", hold_cursor)
+            elif opening == "start":
                 _bury_main(bus, cards=160)  # came while the app was closed: drawn folded, so a card per word
                 news = revision()
                 load(lambda: page.reload(wait_until="domcontentloaded"), "#chat-messages > *")  # its cards, at least
@@ -616,7 +752,21 @@ def test_an_unread_main_opens_on_the_reply_its_cards_buried(direct_server_with_d
                 if opening == "project-closed":
                     page.locator("#project-panel-close").evaluate("el => el.click()")
                 else:
+                    if phone:
+                        page.evaluate(_HOLD_MAIN_COVER)
                     go("chat")
+                    if phone:
+                        page.wait_for_function("""text => {
+                            const room = document.querySelector('#page-chat.active');
+                            const cover = room?.querySelector(':scope > .shell-cover');
+                            const feed = room?.querySelector('#chat-messages');
+                            return cover && getComputedStyle(cover).opacity === '1' && !feed.closest('[inert]')
+                                && document.hasFocus() && feed.textContent.includes(text);
+                        }""", arg=MAIN_REPLY)
+                        page.evaluate(_SETTLE_RESTORE_FRAMES)
+                        assert page.locator("#chat-messages").evaluate(_MAIN_SHOWN, MAIN_REPLY)["onScreen"]
+                        assert news not in writes, ("the feed is still behind an opaque cover", writes)
+                        page.evaluate("() => window.__heldMainCover.cancel()")
             facts["read"] = _wait_for(page, lambda: news in writes, attempts=200)
             page.evaluate(_SETTLE_RESTORE_FRAMES)
             facts["shown"] = page.locator("#chat-messages").evaluate(_MAIN_SHOWN, MAIN_REPLY)
@@ -720,3 +870,170 @@ def test_a_main_left_reading_older_history_returns_there_unread_until_its_reply_
     assert not facts["shown"]["onScreen"] and facts["arrow"] and facts["dot"], facts
     assert not facts["read_on_return"], ("the reply was not shown: Main stays unread", facts)
     assert facts["read_after_arrow"] and facts["shown_after_arrow"]["onScreen"], facts
+
+
+# What covers a room withholds its read until it has gone, then the room reads once, from the history read made under it
+# (DESIGN "Unread"; ARCH 03: read credit requires focused paint clear of the shell cover). Real server, producer seam,
+# history endpoint and read cursor, as above.
+PROJECT_REPLY = "PROJECT REPLY: read once the cover has gone"
+_COVER = """() => {
+    const panel = document.getElementById('project-panel');
+    return {dragging: document.getElementById('primary-sidebar').classList.contains('dragging'),
+            drawer: document.body.classList.contains('nav-drawer-open'),
+            modal: Boolean(document.querySelector('dialog.test-modal')?.matches(':modal')),
+            leaving: !panel.hidden && !panel.classList.contains('open')
+                && panel.getBoundingClientRect().left < innerWidth - 1};
+}"""
+# A modal dialog that does not call itself aria-modal, as the chat's file dialog (chat_media.js); it closes in place.
+_OPEN_MODAL = """() => {
+    const dialog = Object.assign(document.createElement('dialog'), {className: 'test-modal', textContent: 'Over Main'});
+    document.body.append(dialog);
+    dialog.showModal();
+    return dialog.matches(':modal') && !dialog.hasAttribute('aria-modal');
+}"""
+# A desk Project's exit held at its first frame: the panel still lies where it stood, over Main.
+_HOLD_EXIT = """() => {
+    const panel = document.getElementById('project-panel');
+    const slide = panel.getAnimations().find(a => a.transitionProperty === 'transform');
+    if (panel.classList.contains('open') || panel.hidden || !slide) return false;
+    slide.pause(); slide.currentTime = 0; window.__heldProjectExit = slide;
+    return true;
+}"""
+
+
+def _receipts(acks, room, revision):
+    """How many read receipts named ``revision`` for ``room``: "main", or a Project's id."""
+    return sum(1 for ack in acks if (ack.get("main_seen_revision") if room == "main"
+                                     else (ack.get("project_seen_revision") or {}).get(room)) == revision)
+
+
+def _covered_room_page(browser, viewport, acks, chat_id, **options):
+    """A client whose read receipts go to ``acks``; returns it and room ``chat_id``'s history requests as they go."""
+    from tests.ui_chat_viewport_smoke import _CAPTURE_TEST_SOCKET
+
+    page = browser.new_page(viewport=viewport, **options)
+    page.emulate_media(reduced_motion="no-preference")
+    page.add_init_script(f"({_CAPTURE_TEST_SOCKET})()")
+    page.on("request", lambda r: acks.append(json.loads(r.post_data or "{}"))
+            if r.method == "POST" and r.url.endswith("/api/ui/preferences") else None)
+    reads = []
+    page.on("request", lambda r: reads.append(r.url) if _OLDER in r.url
+            and parse_qs(urlparse(r.url).query).get("chat_id", ["1"]) == [str(chat_id)] else None)
+    return page, reads
+
+
+def _open_main(page, url, acks):
+    """The app opened on Main, read; returns Main's revision reader."""
+    revision = lambda: page.request.get(f"{url}/api/state").json().get("main_visible_revision")  # noqa: E731
+    page.goto(url, wait_until="domcontentloaded")
+    page.wait_for_function("() => window.__testSockets?.some(s => s.readyState === 1)")
+    page.locator("#chat-messages [data-history-id]").first.wait_for(state="attached", timeout=30_000)
+    opened = revision()
+    assert _wait_for(page, lambda: _receipts(acks, "main", opened) > 0, attempts=200), ("Main opened read", acks)
+    return revision
+
+
+@pytest.mark.parametrize("cover, room, engine, ending", [
+    ("finger", "main", "chromium", "touchEnd"), ("finger", "main", "chromium", "touchCancel"),
+    ("finger", "project", "chromium", "touchEnd"), ("dialog", "main", "chromium", None),
+    ("dialog", "main", "webkit", None), ("exit", "main", "chromium", None), ("exit", "main", "webkit", None)])
+def test_a_reply_under_a_cover_is_read_once_the_cover_has_gone(
+        direct_server_with_data, monkeypatch, cover, room, engine, ending):
+    """A reply that comes while something lies over the room is drawn there by a history read, not read; once the cover
+    has gone the room reads it once, from that read. Before, each cover left the room counted as on screen: a sideways
+    finger pushing the phone's room aside as a card before the drawer commits (drawer_drag.js; Chromium's CDP touch
+    input, a real finger through the page's touch events), let go where it started or taken by the system; a modal
+    dialog, inert without an `inert` attribute (ui_helpers `modalSurfaces`); a desk Project sliding out over Main."""
+    from playwright.sync_api import sync_playwright
+
+    from ouroboros.projects_registry import create_project, get_project
+
+    data, url = direct_server_with_data["data_dir"], direct_server_with_data["url"]
+    bus = _main_bus(data, monkeypatch)
+    bus.send_with_budget(1, "An earlier reply, read when Main opened")
+    phone, pid = cover == "finger", "other-room"
+    key, chat_id, feed, reply = "main", 1, "#chat-messages", MAIN_REPLY
+    if room == "project" or cover == "exit":
+        project_chat = create_project(data, pid, name="Other Room")["chat_id"]
+    if room == "project":
+        key, chat_id, feed, reply = pid, project_chat, PANEL, PROJECT_REPLY
+        bus.send_with_budget(chat_id, "An earlier Project reply, read when it opened")
+    acks, facts, cdp = [], {}, None
+    name = f"covered-{cover}-{room}-{ending or engine}"
+    with sync_playwright() as pw:
+        browser = getattr(pw, engine).launch()
+        try:
+            viewport = {"width": 390, "height": 844} if phone else {"width": 1187, "height": 734}
+            page, reads = _covered_room_page(browser, viewport, acks, chat_id, has_touch=phone)
+            revision = _open_main(page, url, acks)
+            layout = page.evaluate("() => [document.documentElement.dataset.layout,"
+                                   " matchMedia('(pointer: coarse)').matches]")
+            assert layout == (["stack", True] if phone else ["docked", False]), layout
+            if room == "project" or cover == "exit":  # a phone opens it from its drawer
+                if phone:
+                    page.locator("[data-mobile-nav-toggle]:visible").first.click()
+                    page.wait_for_function("() => document.body.classList.contains('nav-drawer-open')")
+                    page.evaluate(_SETTLE_RESTORE_FRAMES)
+                row = page.locator(f'.nav-project-row[data-project-id="{pid}"]')
+                row.click() if phone else row.evaluate("el => el.click()")
+                page.wait_for_function("() => document.getElementById('project-panel')?.classList.contains('open')")
+            if room == "project":
+                revision = lambda: get_project(data, pid)["visible_revision"]  # noqa: E731
+                opened = revision()
+                assert _wait_for(page, lambda: _receipts(acks, pid, opened) > 0, attempts=200), ("opened read", acks)
+            page.evaluate(_SETTLE_RESTORE_FRAMES)
+            page.wait_for_timeout(500)
+
+            def send():
+                bus.send_with_budget(chat_id, reply)
+                _emit_ws_frame(page, {"type": "projects_changed"})
+
+            if cover == "finger":
+                box = page.locator(feed).bounding_box()
+                x, y = 3, box["y"] + box["height"] / 2
+                cdp = page.context.new_cdp_session(page)
+                cdp.send("Input.dispatchTouchEvent", {"type": "touchStart", "touchPoints": [{"x": x, "y": y, "id": 1}]})
+                for step in range(1, 6):  # a third of the drawer's width, every move past the slop; then it rests
+                    cdp.send("Input.dispatchTouchEvent", {"type": "touchMove",
+                                                          "touchPoints": [{"x": x + 24 * step, "y": y, "id": 1}]})
+                    page.wait_for_timeout(16)
+            elif cover == "dialog":
+                assert page.evaluate(_OPEN_MODAL), "a native modal dialog, without aria-modal"
+            else:
+                send()
+                page.locator('[data-nav-page="chat"] .unread-badge').wait_for(state="attached", timeout=15_000)
+                # Long enough to hold; short enough that motion.js's own fallback would still end the exit in the wait.
+                page.add_style_tag(content='html[data-layout="docked"] .project-panel:not(.open) '
+                                           '{ transition-duration: 12s; }')
+            asked = len(reads)
+            if cover == "exit":
+                page.locator("#project-panel-close").evaluate("el => el.click()")
+                page.wait_for_function(_HOLD_EXIT)
+            else:
+                send()
+            news = revision()
+            page.locator(f"{feed} [data-history-id]", has_text=reply).wait_for(state="attached", timeout=15_000)
+            page.wait_for_timeout(1000)
+            facts.update(read_under_cover=_receipts(acks, key, news), covered=page.evaluate(_COVER),
+                         covering_reads=reads[asked:])
+            page.screenshot(path=str(_evidence(data, name, **facts) / f"{name}.png"))
+            before = len(reads)
+            if cdp:
+                cdp.send("Input.dispatchTouchEvent", {"type": ending, "touchPoints": []})
+                cdp.detach()
+            else:  # the dialog closes in place; the held exit runs to its end
+                page.evaluate("dialog => dialog ? document.querySelector('dialog.test-modal').close()"
+                              " : window.__heldProjectExit.finish()", cover == "dialog")
+            facts["read"] = _wait_for(page, lambda: _receipts(acks, key, news) > 0, attempts=200)
+            page.wait_for_timeout(800)  # room for a second receipt or another read
+            facts.update(receipts=_receipts(acks, key, news), reads_after=reads[before:], after=page.evaluate(_COVER))
+            _evidence(data, name, **facts)
+        finally:
+            browser.close()
+    held = {"dragging": phone, "drawer": False, "modal": cover == "dialog", "leaving": cover == "exit"}
+    assert facts["covered"] == held, ("the cover lay over the room, the drawer uncommitted", facts)
+    assert facts["covering_reads"], ("the reply came by a history read under the cover", facts)
+    assert facts["read_under_cover"] == 0, ("a room under a cover is not on screen", facts)
+    assert facts["read"] and facts["receipts"] == 1, ("once it has gone, the room reads the reply once", facts)
+    assert facts["reads_after"] == [], ("from the read made under the cover", facts)
+    assert facts["after"] == dict.fromkeys(held, False), ("the cover has gone; the drawer sprang back", facts)

@@ -30,6 +30,7 @@ from starlette.responses import Response
 
 from ouroboros.contracts.chat_id_policy import is_a2a_chat_id
 from ouroboros.server_auth import RECALL_CLOSED, RECALL_PEER
+from ouroboros.utils import machine_json
 
 PAGE_DEFAULT, PAGE_MAX = 20, 100  # rows per page: the physical bound of one answer, said in the request's terms
 CHAT_ID_LIMIT = 2**63  # a room address the store can hold: SQLite's signed 64-bit integer
@@ -45,8 +46,9 @@ _NOT_FOUND = "no dialogue row the door reads has this address"
 UNSTABLE_READ = "The conversation changed during this read. Start again without snapshot or offset."
 IMPORT_INCOMPLETE = "History import is incomplete. Start again without snapshot or offset after it completes."
 IMPORT_FAILED = "A history segment could not be imported. Retry without snapshot or offset after the import is repaired."
-_UNSTABLE_SAID = {"edit": UNSTABLE_READ, "unstable": UNSTABLE_READ, "import": IMPORT_INCOMPLETE,
-                  "importing": IMPORT_INCOMPLETE, "import_failed": IMPORT_FAILED}
+ROOMS_INCOMPLETE = "Room membership could not be checked in full. Start again without snapshot or offset."
+_UNSTABLE_SAID = {"unstable": UNSTABLE_READ, "import": IMPORT_INCOMPLETE, "importing": IMPORT_INCOMPLETE,
+                 "import_failed": IMPORT_FAILED, "rooms_unreadable": ROOMS_INCOMPLETE}
 INVALID_SNAPSHOT = "Invalid snapshot. Use the snapshot from a search response or start again without it."
 
 
@@ -113,8 +115,7 @@ def row_view(hit: Mapping[str, Any], *, labels: Any, query: Any = None) -> Dict[
 
 
 def _showing(root: pathlib.Path, row: Mapping[str, Any]) -> Tuple[List[int], str]:
-    """The rooms that show ``row`` now, as the words reader resolves its hits (``dialogue_recall.Showing``: the
-    store's own projection); with the registry unreadable, the chat it was written in, said."""
+    """The rooms proved by the words reader's own projection, with any membership gap kept separate."""
     from ouroboros.dialogue_recall import Showing
 
     showing = Showing(root, [row])
@@ -152,7 +153,7 @@ def search(root: pathlib.Path, words: List[str], values: Mapping[str, str]) -> D
                                    visible_only=True)
     if found["refused_kind"] == "malformed":
         raise Refusal(400, "recall_bad_snapshot", INVALID_SNAPSHOT)
-    if found["refused_kind"] in ("unstable", "importing", "import_failed"):
+    if found["refused_kind"] in _UNSTABLE_SAID:
         raise Refusal(409, "recall_snapshot_changed", _UNSTABLE_SAID[found["refused_kind"]])
     if found["refused"]:
         raise Refusal(409, "recall_snapshot_changed", "the conversation or the query changed since this snapshot; "
@@ -253,14 +254,14 @@ def answer(root: pathlib.Path, items: Sequence[Tuple[str, str]]) -> Tuple[int, D
         return 503, {"error": "the conversation store could not be read", "code": "recall_source_unavailable"}, mode
 
 
-def _count(root: pathlib.Path, mode: str, status: int, body: Mapping[str, Any]) -> None:
+def _count(root: pathlib.Path, mode: str, outcome: str) -> None:
     """One content-free event per admitted call: no words, address, room or sender, only mode and outcome."""
     try:
         from ouroboros.utils import append_jsonl, utc_now_iso
 
         append_jsonl(root / "logs" / "supervisor.jsonl", {
             "ts": utc_now_iso(), "type": "dialogue_recall", "mode": mode,
-            "outcome": "ok" if status == 200 else str(body.get("code") or status)})
+            "outcome": outcome})
     except Exception:
         pass
 
@@ -275,8 +276,13 @@ def make_recall_endpoint(data_dir: pathlib.Path):
 
         def run() -> Tuple[int, bytes]:
             status, body, mode = answer(root, request.query_params.multi_items())
-            _count(root, mode, status, body)
-            return status, json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            outcome = "serialization_failed"
+            try:
+                content = machine_json(body).encode("utf-8")
+                outcome = "ok" if status == 200 else str(body.get("code") or status)
+            finally:
+                _count(root, mode, outcome)
+            return status, content
 
         status, content = await asyncio.to_thread(run)
         return Response(content, status_code=status, media_type="application/json", headers=_HEADERS)

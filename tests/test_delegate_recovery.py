@@ -6,7 +6,7 @@ import pytest
 
 from tests.test_configured_session_restore import InputReached
 from tests.test_delegate_pending_recovery import _pending_handoff
-from tests.test_planned_delegate_assignment import prepared as prepared, restore  # noqa: F401
+from tests.test_planned_delegate_assignment import composed as composed, prepared as prepared, restore  # noqa: F401
 from tests.test_swarm_host_admission import host  # noqa: F401
 from tests._stub_delegate_engines import stub_delegate_engines as stub_delegate_engines
 from tests._run_wait_shared import wake_now
@@ -35,7 +35,10 @@ def _drive_door(tmp_path, monkeypatch, door, *, killed):
         monkeypatch.setattr(server, "_begin_task_teardown", lambda **_k: ("cancelled", "fixture restart"))
         monkeypatch.setattr(server, "_planned_delegate_restart_transaction_id", "")
         monkeypatch.setattr(server, "_request_restart_exit", lambda: pytest.fail("no real restart"))
-        monkeypatch.setattr(queue, "name_queue_returns", lambda pending, _reason: pending)
+        def cut(pending, _reason, *, update_return_id):
+            assert not update_return_id  # a self-restart has no Apply admissions to extend
+            return pending
+        monkeypatch.setattr(queue, "name_queue_returns", cut)
         ctx = SimpleNamespace(DRIVE_ROOT=tmp_path, RUNNING=running, PENDING=[],
                               load_state=lambda: {}, safe_restart=lambda **_k: (True, "ok"), kill_workers=killed)
         with pytest.raises(InputReached):
@@ -232,7 +235,7 @@ def test_startup_pre_adoption_retains_local_checks_without_engine_observation(
     elif fault == "panic":
         # Startup restores the queue before pre-adoption; the work's stop,
         # not the consumed installation input, owns the decision here.
-        from supervisor.restart_retention import hold_stopped_queue
+        from supervisor.restart_returns import hold_stopped_queue
 
         hold_stopped_queue(task, tmp_path, "panic")
     elif fault == "attempt":
@@ -323,6 +326,7 @@ def test_planned_saved_task_crosses_startup_admission_bootstrap_and_real_loop(
         pytest.fail("startup cannot admit the leaf before restoring its owner")
     monkeypatch.setattr(claudexor_daemon, "ensure_owned_gateway", no_engine)
     if adopt_before_restore:
+        recovery.receive_restart_return(root)
         assert recovery.pre_adopt_planned_handoffs(root, case.host.pending) == {"child1"}
         assert queue.persist_queue_snapshot()
     restore(case)
@@ -751,3 +755,133 @@ def test_authority_fingerprint_reads_metadata_executor_ref_fallback(tmp_path):
                           task_metadata={"executor_ref": ref}, executor_ref={})
     assert fp_top == fp_meta == recovery.authority_fingerprint_from_context(ctx)
     assert fp_top != fp_empty
+
+
+@pytest.mark.parametrize("door", ["restart", "source-launcher", "quit", "child-fails-before-receipt", "legacy-target"])
+def test_launcher_exit_42_returns_work_only_to_the_start_it_lends_to(composed, monkeypatch, door):
+    """Real lifecycle, receipt, queue restore, holder adoption and worker PUT; no native processes are started."""
+    import os
+    from pathlib import Path
+
+    import launcher
+    from ouroboros import delegate_recovery as recovery, launcher_bootstrap, platform_layer, server_boot
+    from supervisor import queue, queue_snapshot, worker_pool_lifecycle, workers
+    from supervisor.events_budget import HOLD_SAVED_WORK, budget_hold_fact
+    from tests.test_launcher_generation_custody import _Generation, _lifecycle
+    from tests.test_planned_delegate_assignment import _free_workers
+    from tests.worker_pool_support import fixed_pool
+
+    case, root = composed, composed.host.root
+    key = recovery.PLANNED_RESTART_TRANSACTION_ENV
+    monkeypatch.delenv(key, raising=False)  # composed normally uses a direct server successor
+    monkeypatch.setenv(recovery._RECEIVER_ENV, "")
+    monkeypatch.setattr(recovery, "_pid_alive", lambda pid: pid != case.parent_pid)
+    monkeypatch.setattr(recovery, "_PROCESS_GENERATION", "launcher-successor")
+    monkeypatch.setattr(queue_snapshot, "_RESTORED", set())
+    monkeypatch.setattr(queue_snapshot, "_RESTORING", {})
+    monkeypatch.setattr(queue_snapshot, "_RESTORE_FAILED", {})
+
+    start = launcher.start_agent
+    _lifecycle(launcher, monkeypatch, [], [])  # inert OS waits, cleanup and readiness; retain the real spawn call below
+    repo = root / "older-source" if door == "legacy-target" else Path(__file__).resolve().parents[1]
+    for name, value in (
+        ("DATA_DIR", root), ("REPO_DIR", repo), ("IS_WINDOWS", False), ("IS_MACOS", False), ("IS_LINUX", False),
+        ("_external_ui", True), ("_external_host_update", None), ("_launch_argv", []), ("start_agent", start),
+        ("launch_settings", lambda *_a, **_k: ({}, "")), ("_shell_facts", lambda: {"bundle_version": ""}),
+        ("_write_server_process_record", lambda *_a, **_k: None),
+        ("threading", SimpleNamespace(Thread=lambda **_kw: SimpleNamespace(start=lambda: None))),
+        ("sync_existing_repo_from_bundle", lambda _: None), ("install_deps", lambda _: True),
+        ("launcher_sources_changed", lambda *_a, **_k: door == "source-launcher"),
+    ):
+        monkeypatch.setattr(launcher, name, value)
+    boot_context = launcher_bootstrap.BootstrapContext(
+        repo, repo, root, root / "settings.json", "inert python", "fixture", None, None, launcher.log)
+    monkeypatch.setattr(launcher, "_bootstrap_context", lambda: boot_context)
+
+    starts = []
+
+    def popen(_argv, *, env, **_kwargs):
+        starts.append(env.get(key))  # independent physical process boundary; first failing child never calls receive
+        first = len(starts) == 1
+        failed_before_receipt = door == "child-fails-before-receipt" and len(starts) == 2
+        proc = _Generation(42 if first else 1, launcher._shutdown_event.set
+                           if not (first or failed_before_receipt) else lambda: None)
+        proc.pid, proc.stdout = (case.parent_pid if first else os.getpid()), None
+        return proc
+
+    monkeypatch.setattr(launcher, "_hidden_popen", popen)
+    if door == "quit":
+        def between_generations(seconds):
+            assert seconds == 2 and len(starts) == 1
+            launcher._headless_signal_handler(None, None)  # use the latch without delivering a real signal
+
+        monkeypatch.setattr(launcher.time, "sleep", between_generations)
+        monkeypatch.setattr(launcher._quit, "requested", type(launcher._shutdown_event)())
+        launcher.agent_lifecycle_loop(1)
+        assert starts == [None]
+        monkeypatch.delenv(key, raising=False)  # Quit ended the original shell; next open has its own environment.
+        launcher._shutdown_event.clear()
+        launcher.start_agent(1)
+    elif door == "source-launcher":
+        handoff = {}
+        exec_source_launcher = launcher.exec_source_launcher
+
+        def exec_source_as_posix(*args, **kwargs):
+            # Emulate just the launcher image replacement, not the receipt's file locks.
+            with monkeypatch.context() as source_exec:
+                source_exec.setattr(platform_layer, "IS_WINDOWS", False)
+                return exec_source_launcher(*args, **kwargs)
+
+        def replace(_binary, _argv, env):
+            handoff.update(env)
+            raise SystemExit("source launcher inherited the environment")
+
+        monkeypatch.setattr(launcher_bootstrap, "source_launcher_importable", lambda *_a, **_k: True)
+        monkeypatch.setattr(launcher, "exec_source_launcher", exec_source_as_posix)
+        monkeypatch.setattr(launcher, "release_pid_lock", lambda: None)
+        monkeypatch.setattr(os, "execve", replace)
+        with pytest.raises(SystemExit, match="source launcher inherited"):
+            launcher.agent_lifecycle_loop(1)
+        assert starts == [None] and handoff["OUROBOROS_LAUNCHER_HANDOFF"] == "1"
+        monkeypatch.delenv(key, raising=False)
+        if key in handoff:
+            monkeypatch.setenv(key, handoff[key])
+        launcher.start_agent(1)
+    else:
+        launcher.agent_lifecycle_loop(1)
+
+    # Simulate only what the final Popen's environment carried, never the fixture process's launcher environment.
+    launcher_retained = os.environ.get(key)
+    monkeypatch.delenv(key, raising=False)
+    if starts[-1] is not None:
+        monkeypatch.setenv(key, starts[-1])
+    assert server_boot.restart_proof_refusal(root) == ""
+    case.host.pending.clear()
+    case.host.running.clear()
+    queue.RETURNS_NAMED.clear()
+    queue.init(root, restore_owed=True)
+    assert queue.restore_pending_from_snapshot() == 4
+    pre_adopted = recovery.pre_adopt_planned_handoffs(root, case.host.pending)
+    fixed_pool(monkeypatch)
+    monkeypatch.setattr(worker_pool_lifecycle, "reconcile_worker_capacity", lambda *_args: None)
+    sent = _free_workers(case.host, monkeypatch)
+    for _ in range(3):
+        workers.assign_tasks()
+    issued = {row["id"]: row for row in sent}
+    good = door in {"restart", "source-launcher", "legacy-target"}
+    assert sorted(issued) == (["asker", "child1", "queued", "saved-root"] if good else [])
+    assert len(sent) == len(issued)
+    assert launcher_retained is None and key not in os.environ
+    assert pre_adopted == ({"child1"} if good else set())
+    if good:
+        assert issued["asker"]["_owner_wait_resume"]["wait_id"] == case.wait["wait_id"]
+        assert recovery.planned_handoff_resume_allowed(root, issued["child1"])
+        assert bool(starts[-1]) is (door != "legacy-target")
+    else:
+        pending = {row["id"]: row for row in case.host.pending}
+        assert budget_hold_fact(pending["asker"])["reason"] == HOLD_SAVED_WORK
+        assert pending["asker"]["_working_recovery"]["source_ref"] == case.wait["source_ref"]
+        assert not recovery.planned_handoff_resume_allowed(root, pending["child1"])
+        assert starts == ([None, None] if door == "quit" else [None, starts[1], None])
+        if door != "quit":
+            assert starts[1], "the failed first attempt, not its retry, received the transaction name"

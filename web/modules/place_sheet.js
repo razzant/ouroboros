@@ -15,7 +15,7 @@ import { tr, fmt } from './i18n.js';
 import { fetchJson } from './api_client.js';
 import { catalogPrograms } from './model_program.js';
 import { bindModelChoosers, modelChooserHtml, updateModelChooser } from './model_chooser.js';
-import { modelPriceWords } from './route_editor_primitives.js';
+import { catalogEntryIdentity, connectionParts, modelPriceWords } from './route_editor_primitives.js';
 import { modelCatalog } from './model_catalog_store.js';
 import { disconnectPlace, failureText, normalizePlace, normalizePlaceStatus, PLACES_CHANGED_EVENT, isOwnerBotPair, readPlaceConnector, readPlaceRooms, readPlaces, updatePlace } from './consciousness_api.js';
 import { mountPlaceHistory, placeRoomsHtml } from './place_history.js';
@@ -255,13 +255,13 @@ function accountsHtml(place, ui) {
 
 function notesHtml(place, ui) {
     const safety = {
-        full: () => tr('places.notes.safety.full_coverage', 'Ouroboros reads your words every time; the Safety Supervisor reads them when it checks outgoing actions or selected commands.'),
+        full: () => tr('places.notes.safety.full_coverage', 'Ouroboros reads your words every time; the Safety Supervisor reads them when it checks outgoing actions, selected commands or selected edits.'),
         light: () => tr('places.notes.safety.light_coverage', 'Ouroboros reads your words every time; the Safety Supervisor reads them when it checks outgoing actions.'),
         off: () => tr('places.notes.safety.off', 'Ouroboros reads your words every time; the Safety Supervisor is off.'),
     };
     const honesty = Object.hasOwn(safety, place.safetyMode)
         ? `${safety[place.safetyMode]()} ${tr('places.notes.locks', 'Silent and Paused are locks; words are not.')}` : '';
-    const placeholder = tr('places.notes.questions', 'Who am I here? What may I do? What calls me at once? What matters here? What must I never do? What do you want to see afterwards?');
+    const questions = tr('places.notes.questions', 'Who am I here? What may I do? What calls me at once? What matters here? What must I never do? What do you want to see afterwards?');
     const items = place.notes.map((note) => `<li class="place-note${OWNER_VOICE.has(note.author) ? ' is-owner' : ''}">
             <p data-i18n-authored>${escapeHtml(note.text)}</p>
             <div class="place-note-foot">${chipHtml(authorWord(note.author), 'neutral')}${note.id
@@ -269,7 +269,8 @@ function notesHtml(place, ui) {
         </li>`).join('');
     return `${honesty ? '' : '<p class="place-sheet-note">Ouroboros reads these notes at every wake here. Your notes are instructions for it.</p>'}
         ${items ? `<ul class="place-note-list">${items}</ul>` : ''}
-        <label class="ui-field">${tr('places.note.new', 'New note')}<textarea class="ui-control consciousness-owner-words" rows="${place.notes.length ? 2 : 6}" data-place-draft="note" data-i18n-authored spellcheck="false" placeholder="${escapeHtml(placeholder)}">${escapeHtml(ui.drafts.note || '')}</textarea></label>
+        <label class="ui-field">${tr('places.note.new', 'New note')}<textarea class="ui-control consciousness-owner-words" rows="${place.notes.length ? 2 : 6}" data-place-draft="note" data-i18n-authored spellcheck="false" aria-describedby="place-note-help">${escapeHtml(ui.drafts.note || '')}</textarea></label>
+        <div class="ui-field-help" id="place-note-help">${escapeHtml(questions)}</div>
         <div class="place-sheet-actions"><button type="button" class="btn btn-default btn-sm" data-place-act="add-note">Add note</button></div>
         ${honesty ? `<p class="place-sheet-note">${escapeHtml(honesty)}</p>` : ''}`;
 }
@@ -413,11 +414,15 @@ export function showSheet(dialog, { returnFocus, onClose, onBack, layers = shell
 /** What one `/api/model-catalog` answer suggests for a place's or a circle's Model field. Both store a route string,
  *  and the local model has none (its row says `use_local`), so that row is left out. Throws for an unread catalog.
  *  Each model's catalog price stands beside its name (`meta`, never part of the route) unless `tierPriced`
- *  (model_catalog_store.js): the model runs as a lead, and on a Fast or Economy tier that price is not the one paid. */
+ *  (model_catalog_store.js): the model runs as a lead, and on a Fast or Economy tier that price is not the one paid.
+ *  Off those tiers a kind whose replies price its calls (AI/ML API) says so: the catalog lists only keys that send. */
 export function modelSuggestions(data, { tierPriced = true } = {}) {
     if (!Array.isArray(data?.items) || data.read_state === 'failed') throw new Error('The model catalog could not be read.');
-    return data.items.filter((item) => !item?.use_local)
-        .map((item) => { const meta = tierPriced ? '' : modelPriceWords(item); return meta ? { ...item, meta } : item; });
+    return data.items.filter((item) => !item?.use_local).map((item) => {
+        const meta = tierPriced ? ''
+            : modelPriceWords(item, { kind: connectionParts(catalogEntryIdentity(item).source).kind });
+        return meta ? { ...item, meta } : item;
+    });
 }
 
 /** The one write a press on the sheet asks for, as the contract's change; null when it needs no write. */

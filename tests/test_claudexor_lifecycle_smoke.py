@@ -240,3 +240,53 @@ def test_every_runtime_name_the_witness_imports_inside_a_step_exists():
 
     missing = [f'{module}.{name}' for module, name in late if not found(module, name)]
     assert late and missing == []
+
+
+@pytest.mark.parametrize('version,lower', [('6.6.4', '6.6.3'), ('6.7.0', '6.6.999'), ('7.0.0', '6.999.999')])
+def test_the_going_back_pin_is_a_strictly_lower_plain_release(version, lower):
+    from ouroboros.claudexor_runtime import release_below
+
+    assert smoke.lower_release(version) == lower and release_below(lower, version)
+    with pytest.raises(smoke.SmokeFailure):
+        smoke.lower_release('0.0.0')
+
+
+def test_the_kept_build_witness_runs_last_and_watches_its_module():
+    """The cold-start fallback's real-binary step closes the lifecycle on all three runners, and the gate runs when the
+    module or its wording changes."""
+    import inspect
+
+    source = inspect.getsource(smoke.lifecycle)
+    assert source.index("check_finished_registration(") < source.index("kept_build_witness(")
+    workflow = yaml.safe_load((Path(__file__).resolve().parents[1] / ".github" / "workflows"
+                               / "claudexor-platform-gate.yml").read_text(encoding="utf-8"))
+    triggers = workflow.get("on") or workflow.get(True)
+    for event in ("push", "pull_request"):
+        for path in ("ouroboros/claudexor_served_runtime.py", "ouroboros/engine_pin_policy.py"):
+            assert path in triggers[event]["paths"], (event, path)
+
+
+def test_no_check_passes_a_fact_under_a_parameter_name_of_its_helper():
+    """A fact passed by keyword under a parameter name of ``require`` or ``SmokeFailure`` raises ``TypeError`` before
+    the check can say anything, and only the platform gate runs these steps: ``code=exc.code`` in the kept-build
+    witness's last check failed its lifecycle job on all three systems while every check before it held. Every script
+    that calls the two shared helpers is read, with the names taken from the helpers' own signatures."""
+    import ast
+    import inspect
+
+    helpers = {helper.__name__: {name for name, parameter in inspect.signature(helper).parameters.items()
+                                 if parameter.kind is inspect.Parameter.POSITIONAL_OR_KEYWORD}
+               for helper in (smoke.require, smoke.SmokeFailure)}  # (condition, code) and (code, message), then facts
+
+    def callee(node):
+        return getattr(node.func, 'id', None) or getattr(node.func, 'attr', None)
+
+    scripts, seen, collisions = Path(smoke.__file__).resolve().parent, {}, []
+    for script in ('claudexor_lifecycle_smoke.py', 'claudexor_platform_smoke.py', 'claudexor_quit_witness.py'):
+        tree = ast.parse((scripts / script).read_text(encoding='utf-8'))
+        calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call) and callee(node) in helpers]
+        seen[script] = len(calls)
+        collisions += [(script, node.lineno, callee(node), word.arg) for node in calls for word in node.keywords
+                       if word.arg in helpers[callee(node)]]
+    assert all(helpers.values()) and all(seen.values()), (helpers, seen)
+    assert collisions == []

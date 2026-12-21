@@ -9,6 +9,7 @@ import subprocess
 import threading
 import time
 import uuid
+from contextlib import ExitStack
 from subprocess import Popen
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -34,6 +35,7 @@ from ouroboros.execution_domain import build_dir, current as current_execution_d
 from ouroboros.work_skill_payloads import launch as work_launch  # managed: the reviewed payload's verified work copy
 from ouroboros.skill_readiness import grant_gap_sentence
 from ouroboros.skill_grant_follow import pending_fact
+from ouroboros.skill_review import publish_skill_review_refusal as _skill_review_refusal
 from ouroboros.skill_review import review_skill as _review_skill_impl
 from ouroboros.review_continuation import CONTINUE_SEATS_SCHEMA
 from ouroboros.skill_review_status import executable_review_requirement, normalize_skill_review_status
@@ -45,9 +47,15 @@ from ouroboros.tool_access import (
 )
 from ouroboros.tools.process_facts import publish_process_facts as _publish_process_facts
 from ouroboros.tools.registry import ToolContext, ToolEntry
+from ouroboros.tools.skill_owner_actions import (
+    _handle_skill_owner_action, _handle_toggle_skill, _OWNER_ACTION_SCHEMA, _TOGGLE_SCHEMA,
+)
 from ouroboros.tools.shell import _kill_process_group
 from ouroboros.tools.shell_process import contained_popen, retire_tracked, tracked_start
-from ouroboros.tools.tool_result import TOOL_CODE_SPECS, ToolResult, _publish_tool_result, completed_local_read
+from ouroboros.skill_candidate import CANDIDATE_SCHEMA, is_candidate_review
+from ouroboros.skill_review import SKILL_REVIEW_REFERENCE_SCHEMA, skill_review_reference_only
+from ouroboros.tools.tool_resolution import BindingRefused
+from ouroboros.tools.tool_result import ToolResult, _publish_tool_result, completed_local_read
 from ouroboros.usage_accounting import current_usage_scope, record_unmetered_external_dispatch
 from ouroboros.utils import append_jsonl, utc_now_iso
 
@@ -205,16 +213,18 @@ def _attached(cmd: List[str], cwd: str, env: Dict[str, str]) -> Any:
     return launch
 
 
-def _stop_failed_skill_start(proc, launch, confirmed):
-    """After spawn, failing bookkeeping must stop the work group too; a Docker CLI's exit is not settlement."""
-    try:
-        _kill_process_group(proc)
-        proc.wait(timeout=2)
-    except Exception:
-        pass
+def _stop_failed_skill_start(proc, launch, confirmed, *, stop_by=None):
+    """Stop a spawned child, or settle the interruption whose original kill and wait already ran."""
+    if stop_by is None:
+        try:
+            stop_by = time.monotonic() + 2
+            _kill_process_group(proc, deadline=stop_by)
+            proc.wait(timeout=max(0.0, stop_by - time.monotonic()))
+        except Exception:
+            pass
     if proc.poll() is not None:
         confirmed()
-    retire_tracked(proc)
+    retire_tracked(proc, deadline=stop_by)
     for pipe in (proc.stdout, proc.stderr):
         try:
             if pipe:
@@ -227,6 +237,30 @@ def _stop_failed_skill_start(proc, launch, confirmed):
                                   "is retained. Do not repeat blindly.", (proc.returncode, b"", b"", False))
 
 
+class _ScriptPayloadLease:
+    """One shared lock, owned by the handler and each published local child until its whole tree retires."""
+
+    def __init__(self, stack: ExitStack) -> None:
+        self._stack = stack
+        self._lock = threading.Lock()
+        self._owners = 1
+
+    def retain(self) -> Callable[[], None]:
+        with self._lock:
+            self._owners += 1
+        return self.release
+
+    def release(self) -> None:
+        with self._lock:
+            self._owners -= 1
+            last = self._owners == 0
+        if last:
+            try:
+                self._stack.close()  # release the kernel lease, never wait for a process here
+            except OSError:
+                log.warning("Could not cleanly release a retired script payload lease", exc_info=True)
+
+
 def _run_skill_subprocess(
     cmd: List[str],
     *,
@@ -236,6 +270,7 @@ def _run_skill_subprocess(
     stdout_cap: int,
     stderr_cap: int,
     on_spawn: Optional[Callable[[], None]] = None,
+    payload_lease: _ScriptPayloadLease | None = None,
 ) -> Tuple[int, bytes, bytes, bool]:
     from ouroboros.process_scope import record_task_group, scoped_child_env, task_launch_target
     from ouroboros.tool_custody import invocation_binding
@@ -261,6 +296,8 @@ def _run_skill_subprocess(
     try:
         with tracked_start() as publish, operation_start():
             proc = contained_popen(Popen, cmd, **popen_kwargs)  # noqa: S603 — cmd is a vetted list, not shell
+            if payload_lease is not None and launch is None:  # managed launches use the reviewed work copy
+                proc._ouroboros_release_payload = payload_lease.retain()
             publish(proc)
     except BaseException as exc:
         if proc is None:
@@ -298,35 +335,39 @@ def _run_skill_subprocess(
     deadline = time.monotonic() + max(0.0, float(timeout_sec))
     overflowed = False
     timed_out = False
+    stop_by, requested = None, None
+    from ouroboros.process_containment import seconds_left
+
     try:
         stdout_thread.start()
         stderr_thread.start()
         while True:
-            if overflow_flag["stdout"] or overflow_flag["stderr"]:
-                overflowed = True
-                _kill_process_group(proc)
+            overflowed = overflow_flag["stdout"] or overflow_flag["stderr"]
+            if proc.poll() is not None and not overflowed:
                 break
-            if proc.poll() is not None:
-                break
-            if time.monotonic() >= deadline:
-                timed_out = True
-                _kill_process_group(proc)
+            timed_out = not overflowed and time.monotonic() >= deadline
+            if overflowed or timed_out:
+                stop_by = time.monotonic() + 5
+                requested = _kill_process_group(proc, deadline=stop_by)
                 break
             time.sleep(0.05)
         try:
-            proc.wait(timeout=5)
+            proc.wait(timeout=5 if stop_by is None else seconds_left(stop_by))
         except subprocess.TimeoutExpired:
-            _kill_process_group(proc)
-            proc.wait(timeout=2)
-        stdout_thread.join(timeout=2)
-        stderr_thread.join(timeout=2)
+            if stop_by is not None:
+                raise  # its kill and wait used this command's allowance; do not start it again
+            stop_by = time.monotonic() + 2
+            requested = _kill_process_group(proc, deadline=stop_by)
+            proc.wait(timeout=seconds_left(stop_by))
+        for reader in (stdout_thread, stderr_thread):
+            reader.join(timeout=2 if stop_by is None else min(2, seconds_left(stop_by)))
     except BaseException:
-        _stop_failed_skill_start(proc, launch, confirmed)
+        _stop_failed_skill_start(proc, launch, confirmed, stop_by=stop_by)
         raise
-    finally:
+    else:
         if proc.poll() is not None:
             confirmed()
-        retire_tracked(proc)  # a running root, or a dead root's live or unknown tree, stays named
+        retire_tracked(proc, deadline=stop_by)  # a live or unknown tree stays named
         backend_settled = launch is None or launch.settle()  # CLI exit does not prove its container group ended
         try:
             if proc.stdout:
@@ -341,7 +382,7 @@ def _run_skill_subprocess(
         returncode=proc.returncode if not (timed_out or overflowed) else None,
         started_ts=_child_started_ts,
         timed_out=timed_out,
-        killed_by_host=timed_out or overflowed,
+        killed_by_host=requested is True and (timed_out or overflowed),
     )
     if not backend_settled:
         from ouroboros.work_domain import WorkDomainUnsettled
@@ -636,10 +677,6 @@ def _handle_list_skills(ctx: ToolContext, *, name: str = "", offset: int = 0,
     return text
 
 
-def _skill_review_refusal(ctx: ToolContext, code: str, text: str) -> str:
-    return _publish_tool_result(ctx, ToolResult(status=TOOL_CODE_SPECS[code].status, code=code, text=text))
-
-
 def _record_rules_out_unavailability(drive_root: pathlib.Path, record_id: str) -> bool:
     from ouroboros import review_ledger as ledger
 
@@ -734,17 +771,20 @@ def _author_finish_existing_skill_review(
     binds the newly accepted bytes.
     """
     from ouroboros.review_records import RECORDED_REVIEW_AUTHORITY, build_author_disposition
+    from ouroboros.skill_install_record import ACTIVATION_UNSETTLED, activation_blocks_setup
     from ouroboros.skill_loader import load_review_state, save_review_state
     from ouroboros.skill_review import _run_deterministic_preflight
     from ouroboros.skill_review_output import saved_skill_review_display
     from ouroboros.tools.review_helpers import cyber_review_authority
 
+    drive_root = binding.state_drive_root
+    if activation_blocks_setup(drive_root, skill_name):
+        return {"ok": False, "error": _skill_review_refusal(ctx, "LEGACY_BLOCKED", ACTIVATION_UNSETTLED)}
     cyber = cyber_review_authority()
     loaded = load_bound_skill(binding)
     if loaded is None:
         return {"error": _skill_review_refusal(ctx, "LEGACY_UNAVAILABLE", "SKILL_REVIEW_ERROR: selected skill is unavailable for author finish.")}
     current_hash = _payload_hash(loaded)
-    drive_root = binding.state_drive_root
     review_state = load_review_state(drive_root, skill_name, skill_type=loaded.manifest.type, skill_dir=loaded.skill_dir)
     feedback, basis, refusal = _earlier_feedback(drive_root, skill_name, review_state, current_hash, review_reference)
     if not feedback and not cyber:
@@ -830,23 +870,35 @@ def _review_attempt_index(drive_root: pathlib.Path, skill_name: str, content_has
 def _handle_review_skill(
     ctx: ToolContext,
     skill: str = "",
-    review_rebuttal: str = "",
+    review_rebuttal: str | None = None,
     author_disposition: str = "",
     author_rationale: str = "",
     review_reference: Optional[Dict[str, Any]] = None,
-    reviewers: Optional[List[str]] = None, reason: str = "",
+    reviewers: Optional[List[str]] = None, reason: str | None = None,
     _resolved_binding: ResolvedResourceBinding | None = None,
     continue_seats: Optional[List[Dict[str, Any]]] = None,
+    candidate: Optional[Dict[str, Any]] = None,
     **_kwargs: Any,
 ) -> str:
     skill_name = str(skill or "").strip()
     if not skill_name:
         return _skill_review_refusal(ctx, "TOOL_ARG_ERROR", "⚠️ SKILL_REVIEW_ERROR: 'skill' argument is required.")
     try:
+        read_only = skill_review_reference_only(
+            review_reference=review_reference, continue_seats=continue_seats, author_disposition=author_disposition,
+            author_rationale=author_rationale, review_rebuttal=review_rebuttal, reviewers=reviewers, reason=reason,
+            candidate=candidate)
+        if candidate is not None:
+            from ouroboros.skill_review import review_candidate_tool
+
+            return review_candidate_tool(ctx, skill_name, candidate, source_binding=_resolved_binding, reviewers=reviewers,
+                                         reason=reason, review_rebuttal=review_rebuttal or "")
         binding = _resolved_binding or build_resolved_resource_binding(
             ctx, root="skill_payload", operation="review", path=".",
-            skill_name=skill_name,
+            skill_name=skill_name, review_reference_only=read_only,
         )
+    except BindingRefused as exc:
+        return _publish_tool_result(ctx, exc.result)
     except Exception as exc:
         return f"⚠️ SKILL_REVIEW_ERROR: {exc}"
     err = _skill_tool_preflight(ctx, binding)
@@ -855,6 +907,16 @@ def _handle_review_skill(
     from ouroboros.skill_review import render_skill_review_block
     author_value = str(author_disposition or "").strip().lower()
     author_reason = " ".join(str(author_rationale or "").split()).strip()
+    ref_id = (review_reference.get("record_id") or review_reference.get("job_id")) if isinstance(review_reference, dict) else None
+    if isinstance(ref_id, str) and ref_id and not read_only:
+        from ouroboros.review_ledger import ledger_root, load_record
+
+        try:
+            detached = is_candidate_review(load_record(ledger_root(ctx), ref_id))
+        except (ValueError, OSError) as exc:
+            return _skill_review_refusal(ctx, "TOOL_ARG_ERROR", f"The supplied review reference cannot be resolved: {exc}")
+        if detached:
+            return _skill_review_refusal(ctx, "TOOL_ARG_ERROR", "A candidate reference only supports free readback or separate activation.")
     if author_value or author_reason:
         if author_value not in {"accepted", "rejected", "partial", "deferred"} or not author_reason:
             return _skill_review_refusal(ctx, "TOOL_ARG_ERROR", "⚠️ SKILL_REVIEW_ERROR: explicit author finish requires a valid disposition and rationale.")
@@ -874,6 +936,10 @@ def _handle_review_skill(
             "\nAuthor finish recorded for the current hash; raw reviewer findings and "
             "the prior reviewer signal remain unchanged. No reviewer PASS was fabricated."
         )
+    if read_only:
+        from ouroboros.skill_review import read_skill_review
+
+        return read_skill_review(ctx, skill_name, review_reference, binding=binding)
     from ouroboros import review_pause
     from ouroboros.skill_review_runner import run_skill_review_lifecycle_blocking
 
@@ -887,33 +953,54 @@ def _handle_review_skill(
     # The tool's interactive author may leave the wave on an addressed message (owner, 13.10: it waits but
     # hears): the reviewers continue, the lifecycle settles later, and the same call collects at $0.
     ctx._left_review_wait = None
-    with review_pause.receptive_author(review_pause.receptive_binding(ctx)):
+    requested_record = review_reference if isinstance(review_reference, dict) else {}
+    with review_pause.receptive_author(review_pause.receptive_binding(ctx, report_running=True)):
         payload = run_skill_review_lifecycle_blocking(
             ctx,
             skill_name,
-            source="tool", reviewers=reviewers, reason=reason,
+            source="tool", reviewers=reviewers, reason=reason or "",
             review_impl=_review_with_optional_rebuttal,
+            requested_reference=requested_record if continue_seats is not None else None,
             _resolved_binding=binding,
         )
     drive_root = binding.state_drive_root
     content_hash = str(payload.get("content_hash") or "")
+    if payload.get("rejoin_record") and not review_rebuttal and continue_seats is None:
+        from ouroboros.skill_review import read_skill_review
+
+        ref = {key: payload[key] for key in ("record_id", "job_id", "content_hash")}
+        return read_skill_review(ctx, skill_name, ref, binding=binding, rejoin=True)
     markdown = render_skill_review_block(payload, attempt_idx=_review_attempt_index(drive_root, skill_name, content_hash))
     # The rendered block above already contains every finding (items x reviewers, full reasons, fix
     # suggestions) — that is what the agent needs; forensic records stay on disk in review.json and the
     # review ledger (Skills page + on-demand reads).
     if payload.get("pending"):
-        from ouroboros.tools.review_change import left_wave_terms
-        markdown += ("\n\nThe review is still running: an addressed message reached you, or a seat is still answering. "
-                     "Read what reached you; the same skill_review call collects this review at $0 (no second dispatch); "
-                     "if a message left it, " + left_wave_terms())
+        from ouroboros.skill_review_runner import _iso_age_sec
+
+        progress = payload.get("progress") or {}
+        rounds = progress.get("rounds")
+        elapsed = f", started {int(_iso_age_sec(payload['started_at']))}s ago" if payload.get("started_at") else ""
+        rounds_text = f"{rounds} round{'s' if rounds != 1 else ''}" if rounds is not None else "round count unavailable"
+        markdown += f"\n\nThe review is still running ({rounds_text}{elapsed}). "
+        if payload.get("other_author"):
+            return markdown + "The task that started it can collect its result for free."
+        markdown += ("To read this version at $0, pass its Review reference to skill_review as review_reference. "
+                     "Setup resumes automatically for the reviewed files. Repeating the original call can buy a new review if the files changed or the last review had no verdict. "
+                     "A settlement notice follows while this task runs. After it ends, the outcome stays in its record.")
+    if payload.get("awaiting_checkpoint"):
+        return markdown + "\n\nCheck again after the review starts for its reference."
     if payload.get("job_id") and payload.get("content_hash"):
-        reference = {"job_id": payload["job_id"], "content_hash": payload["content_hash"]}
-        if payload.get("record_id"):
-            reference["record_id"] = payload["record_id"]
+        # A continuation job collects the original author's record. Its new job ID
+        # identifies this lifecycle invocation, while the exact record remains readable.
+        keys = ("content_hash", "record_id") if continue_seats is not None and payload.get("record_id") else (
+            "job_id", "content_hash", "record_id")
+        reference = {key: payload[key] for key in keys if payload.get(key)}
         markdown += "\n\nReview reference: " + json.dumps(reference, sort_keys=True)
         if payload.get("record_id") and payload.get("continuable_seats"):  # a stopped seat continues only by this choice
             markdown += ("\n\nContinuable stopped seats (skill_review(skill, review_reference=that reference, continue_seats="
                          "[{seat_id, operation_id}])): " + json.dumps(payload["continuable_seats"], sort_keys=True))
+    if gaps := payload.get("continuation_unavailable"):
+        markdown += "\n\nUnavailable stopped seats: " + json.dumps(gaps, sort_keys=True)
     if refusal_code := payload.get("dispatch_refusal_code"):
         return _skill_review_refusal(ctx, refusal_code, markdown)
     return markdown
@@ -1031,11 +1118,34 @@ def _handle_skill_exec(
     script_rel = str(script or "").strip()
     if not skill_name or not script_rel:
         return "⚠️ SKILL_EXEC_ERROR: both 'skill' and 'script' are required."
+    from ouroboros.extension_registry_state import skill_use_lease
+
+    drive_root = canonical_data_root(ctx)
+    with ExitStack() as stack:
+        refusal = stack.enter_context(skill_use_lease(drive_root, skill_name))
+        if refusal:
+            detail = ("Replacement is in progress; retry after it finishes."
+                      if refusal == "skill_replacement_in_progress" else "Could not coordinate access to its payload.")
+            return _publish_tool_result(ctx, ToolResult(status="blocked", code="LEGACY_BLOCKED",
+                text=f"⚠️ SKILL_EXEC_BLOCKED: skill {skill_name!r}: {detail} ({refusal})",
+                meta={"reason_code": refusal, "operation_outcome": "completed_no_effect"}))
+        lease = _ScriptPayloadLease(stack.pop_all())
+        try:
+            return _execute_skill_script(ctx, drive_root, skill_name, script_rel, args, lease)
+        finally:
+            lease.release()
+
+
+def _execute_skill_script(ctx: ToolContext, drive_root: pathlib.Path, skill_name: str, script_rel: str,
+                          args: Optional[List[str]], payload_lease: _ScriptPayloadLease) -> str:
     err = _skill_tool_preflight(ctx)
     if err:
         return err
 
-    drive_root = canonical_data_root(ctx)
+    from ouroboros.skill_install_record import ACTIVATION_UNSETTLED, activation_blocks_setup
+
+    if activation_blocks_setup(drive_root, skill_name):
+        return f"⚠️ SKILL_EXEC_BLOCKED: {ACTIVATION_UNSETTLED}"
     loaded = find_skill(drive_root, skill_name)
     if loaded is None:
         return (
@@ -1061,7 +1171,7 @@ def _handle_skill_exec(
             "Enable it after review in Extensions → Skills or via "
             "the dedicated enable tool."
         )
-    conflict = skill_conflict_status(loaded, discover_skills(drive_root))
+    conflict = skill_conflict_status(loaded, discover_skills(drive_root), drive_root=drive_root)
     if conflict:
         names = list(conflict.get("skills") or [])
         return (
@@ -1239,11 +1349,14 @@ def _handle_skill_exec(
 
     dispatch_id = f"skill_exec:{uuid.uuid4().hex}"
     model_capable = any(str(env.get(key) or "").strip() for key in MODEL_PROVIDER_CREDENTIAL_KEYS)
+    if activation_blocks_setup(drive_root, loaded.name):
+        return f"⚠️ SKILL_EXEC_BLOCKED: {ACTIVATION_UNSETTLED}"
     try:
         cmd, launch_dir, env = work_launch(drive_root, loaded, spawn_hash, cmd, env, runtime)
         process_options = dict(
             cwd=launch_dir, env=env, timeout_sec=timeout,
             stdout_cap=_MAX_STDOUT_BYTES, stderr_cap=_MAX_STDERR_BYTES,
+            payload_lease=payload_lease,
             on_spawn=((
                 lambda: _record_skill_exec_dispatch(
                     ctx,
@@ -1300,102 +1413,25 @@ def _skill_execution_failure(ctx, skill_name, script_rel, runtime_binary, timeou
     return answer
 
 
-_TRUE_LITERALS = {"true", "yes", "on", "1"}
-_FALSE_LITERALS = {"false", "no", "off", "0"}
-
-
-def _coerce_bool_arg(value: Any) -> Optional[bool]:
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, int) and value in (0, 1):
-        return bool(value)
-    if isinstance(value, str):
-        lowered = value.strip().lower()
-        if lowered in _TRUE_LITERALS:
-            return True
-        if lowered in _FALSE_LITERALS:
-            return False
-    return None
-
-
-def _handle_toggle_skill(
-    ctx: ToolContext, skill: str = "", enabled: Any = None,
-    expected_content_hash: str = "", owner_source: dict | None = None,
-    **_kwargs: Any,
-) -> str:
-    skill_name = str(skill or "").strip()
-    if not skill_name:
-        return "⚠️ SKILL_TOGGLE_ERROR: 'skill' argument is required."
-    if enabled is None:
-        return "⚠️ SKILL_TOGGLE_ERROR: 'enabled' (true|false) is required."
-    coerced = _coerce_bool_arg(enabled)
-    if coerced is None:
-        return (
-            "⚠️ SKILL_TOGGLE_ERROR: 'enabled' must be a boolean or one of "
-            f"{sorted(_TRUE_LITERALS | _FALSE_LITERALS)}. "
-            f"Got {enabled!r} ({type(enabled).__name__})."
-        )
-    from ouroboros.skill_lifecycle_actions import run_skill_action
-
-    payload = run_skill_action(
-        ctx, skill_name, "enable" if coerced else "disable",
-        expected_content_hash=expected_content_hash, owner_source=owner_source,
-    )
-    if payload.get("error"):
-        return "⚠️ SKILL_TOGGLE_ERROR: " + json.dumps(payload, ensure_ascii=False)
-    payload["message"] = f"Skill {skill_name!r} enabled={payload.get('enabled', False)}"
-    return json.dumps(payload, ensure_ascii=False, indent=2)
-
-
-def _handle_skill_owner_action(
-    ctx: ToolContext, skill: str, action: str, expected_content_hash: str,
-    owner_source: dict, items: list[str] | None = None, preview: bool = False,
-    settings_digest: str = "", confirm_other_servers: bool = False,
-) -> str:
-    """Carry expressed owner intent to its real effect without an HTTP self-call."""
-    from ouroboros.skill_lifecycle_actions import preview_connect_mcp, run_skill_action
-
-    if action not in {"grant", "attest", "delete", "connect_mcp"}:
-        return "⚠️ SKILL_ACTION_BLOCKED: use toggle_skill for enable/disable."
-    payload = preview_connect_mcp(ctx, skill, owner_source) if action == "connect_mcp" and preview is True else run_skill_action(
-        ctx, skill, action, expected_content_hash=expected_content_hash, owner_source=owner_source, items=items,
-        settings_digest=settings_digest, confirm_other_servers=confirm_other_servers is True,
-    )
-    rendered = json.dumps(payload, ensure_ascii=False, indent=2)
-    return "⚠️ SKILL_ACTION_BLOCKED: " + rendered if payload.get("error") else rendered
-
 _REVIEW_SCHEMA = {
     "name": "skill_review",
     "description": (
-        "Run skill review by the review panel (paid; an unchanged snapshot's verdict replays free) on one "
-        "external skill package using the review pool configuration and scored against the "
-        "Skill Review Checklist section in docs/CHECKLISTS.md. Persists the "
-        "verdict to data/state/skills/<name>/review.json with a content "
-        "hash so a later edit invalidates the review automatically. "
-        "Max Review Cycles semantics: an identical request never buys a new "
-        "panel over a verdict — the settled verdict of the same subject REPLAYS free, "
-        "keyed by the shared reuse identity (the subject's bytes and rules, the "
-        "assigned seats, the answer contract and the round: "
-        "rebuttal, goal, scope), so only changed content, a changed panel or "
-        "contract, or a NEW rebuttal dispatches reviewers again. After a settled "
-        "wave formed no verdict, the identical request is a new paid wave; a "
-        "running or unknown one is collected, never sent again. The shared "
-        "OUROBOROS_REVIEW_MAX_CYCLES ceiling "
-        "bounds PAID panel dispatches per ceiling key (root task for "
-        "task-driven reviews; the current content snapshot for the manual "
-        "lane); on exhaustion the review is refused free with a typed "
-        "review_cycles_exhausted event and stays honestly PENDING — no verdict "
-        "is fabricated. Whether the payload may run is the skill's review_gate; "
-        "Cyber Pro leaves it to Ouroboros's "
-        "judgment, with the review as evidence, not a PASS."
+        "Run skill review by the review panel using the review pool configuration and Skill Review Checklist. "
+        "By default, save the verdict for the installed hash. With candidate, check a local replacement without "
+        "changing the installation; activate separately. The same subject, panel, contract and round replay "
+        "a verdict at $0. A settled "
+        "wave without a verdict may be bought again; running or unknown waves are collected. Paid reviews "
+        "share OUROBOROS_REVIEW_MAX_CYCLES per root task (per content version for manual reviews). "
+        "The skill's review_gate states execution admission; in Cyber Pro judgment is separate from the verdict."
     ),
     "parameters": {
         "type": "object",
         "properties": {
             "skill": {
                 "type": "string",
-                "description": "Skill name (directory name in OUROBOROS_SKILLS_REPO_PATH).",
+                "description": "Installed skill slug (directory name).",
             },
+            "candidate": CANDIDATE_SCHEMA,
             "reviewers": {"type": "array", "items": {"type": "string"}, "description": "Enabled row ids/handles; omitted means the whole pool. Outside Cyber Pro name at least one ticked reviewer, with a reason when you name fewer than all. Unticked advisers are heard, not counted. Cyber Pro composes freely."},
             "reason": {"type": "string", "description": "Why these reviewers; required for a narrowed panel outside Cyber Pro, including a re-review after blockers."},
             "review_rebuttal": {
@@ -1417,9 +1453,8 @@ _REVIEW_SCHEMA = {
                 "description": "Optional author finish for the current content hash. Keeps original critic evidence; changed or unavailable-review cases require current deterministic preflight. For terminal partial-feedback or unavailable outcomes, pass the returned review_reference.",
             },
             "review_reference": {
-                "type": "object", "properties": {"job_id": {"type": "string"}, "record_id": {"type": "string"}, "content_hash": {"type": "string"}},
-                "required": ["content_hash"],
-                "description": "For a review that formed no verdict (quorum failed, nothing dispatched): the exact reference returned by that skill review (its job_id or record_id with the content_hash). A review still running is not unavailable. With continue_seats (record_id and content_hash) it continues that review's stopped seats on its recorded bytes instead.",
+                **SKILL_REVIEW_REFERENCE_SCHEMA,
+                "description": "Copy the returned reference (record_id or job_id and content_hash) to read it alone at $0. Keep any job_id that came with it to read a reused wave. With author_disposition or continue_seats it selects an installed review for that action. Omit it to request a new review.",
             },
             "continue_seats": {**CONTINUE_SEATS_SCHEMA, "description": "With review_reference naming its record_id and content_hash: "
                                + CONTINUE_SEATS_SCHEMA["description"] + " The record's own bytes are collected; changed bytes gain nothing."},
@@ -1482,78 +1517,6 @@ _EXEC_SCHEMA = {
         "required": ["skill", "script"],
     },
 }
-
-_TOGGLE_SCHEMA = {
-    "name": "toggle_skill",
-    "description": (
-        "Enable or disable a skill. Disabled skills are excluded from "
-        "skill_exec regardless of review status. Enabling requires the "
-        "skill's review_gate to permit the current bytes (outside Cyber Pro: "
-        "a current executable reviewer verdict or a qualified author "
-        "acceptance of these exact bytes) and all blocking grants: host permissions, protected core keys "
-        "and keys covered by the last grant decision. Pending custom keys are not supplied but do not block. "
-        "Enabling installs or refreshes the declared isolated dependencies "
-        "itself (a review is never needed for packages) and repairs an enabled skill whose packages broke. "
-        "For selected-skill development, interpret the real owner request: "
-        "Repair and run authorizes enabling and leaving the repaired skill running. "
-        "The host resolves that task's original owner message when owner_source is omitted; "
-        "automatic repair-and-review alone grants no enable authority."
-    ),
-    "parameters": {
-        "type": "object",
-        "properties": {
-            "skill": {
-                "type": "string",
-                "description": "Skill name.",
-            },
-            "enabled": {
-                "type": "boolean",
-                "description": "True to enable, False to disable.",
-            },
-            "expected_content_hash": {"type": "string", "description": "Optional exact selected payload revision."},
-            "owner_source": {"type": "object", "description": "Existing owner source when enabling a selected skill; omitted uses the task's actual owner origin. Use a newer message/quiz/mailbox reply after an intentional disable. Same shape as skill_owner_action."},
-        },
-        "required": ["skill", "enabled"],
-    },
-}
-
-
-_OWNER_ACTION_SCHEMA = {
-    "name": "skill_owner_action",
-    "description": (
-        "Carry an already expressed owner instruction to one exact skill revision: "
-        "grant manifest-requested permissions/settings keys, perform eligible owner attestation, "
-        "delete a local external skill, or connect_mcp: write the skill's declared MCP servers as Settings rows and "
-        "turn MCP on, once the owner saw its preview (what will run, every other server it starts; usually a quiz) "
-        "and answered: that answer is the confirm's owner_source. Ordinary Repair does not imply these actions. "
-        "Interpret the referenced owner's actual words; do not invent a source or treat an ID "
-        "as approval. Host validates source membership, caller and revision. Attestation still "
-        "runs deterministic preflight and is unavailable for ClawHub/native payloads. "
-        "Use toggle_skill for ordinary enable/disable."
-    ),
-    "parameters": {
-        "type": "object",
-        "properties": {
-            "skill": {"type": "string"},
-            "action": {"type": "string", "enum": ["grant", "attest", "delete", "connect_mcp"]},
-            "expected_content_hash": {"type": "string", "description": "Current selected content hash from list_skills."},
-            "items": {"type": "array", "items": {"type": "string"}, "description": "For grant only: exact manifest-requested key/permission names, never secret values."},
-            "preview": {"type": "boolean", "description": "connect_mcp only: return the exact change and its disclosure; write nothing."},
-            "settings_digest": {"type": "string", "description": "connect_mcp confirm: the settings_digest its preview returned."},
-            "confirm_other_servers": {"type": "boolean", "description": "connect_mcp confirm: the owner accepted that the preview's other_servers start too."},
-            "owner_source": {
-                "type": "object",
-                "description": (
-                    "Existing source: {kind:'chat',ref:{chat_id,client_message_id,ts,text_sha256}}; "
-                    "{kind:'quiz',task_id,quiz_id}; or {kind:'mailbox',task_id,msg_id}. "
-                    "Quiz/mailbox must belong to this task; a quiz must already be answered."
-                ),
-            },
-        },
-        "required": ["skill", "action", "expected_content_hash", "owner_source"],
-    },
-}
-
 
 def get_tools() -> List[ToolEntry]:
     return [

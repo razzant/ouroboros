@@ -1,7 +1,9 @@
 """memory_mark: batch release has one reason and accounts for every id, including partial failures; the tool's
 own text names who sees a mark."""
+import errno
 import inspect
 import json
+import os
 
 import pytest
 
@@ -66,6 +68,86 @@ def test_io_failure_does_not_hide_the_other_results(tmp_path, monkeypatch):
     assert result["refused"] == [{"id": ids[1], "reason": "unavailable", "detail": "temporarily unavailable"}]
 
 
+def _fail_next_append_after_close(monkeypatch, journal):
+    from ouroboros import utils
+
+    open_append, close = utils._open_jsonl_append, os.close
+    pending = []
+
+    def remember(path):
+        if path == journal and not pending:
+            fd = os.open(path, os.O_WRONLY | os.O_APPEND | getattr(os, "O_BINARY", 0))
+            pending.append(fd)
+            return fd
+        return open_append(path)
+
+    def close_once(fd):
+        close(fd)
+        if pending and fd == pending[0]:
+            pending[0] = None  # descriptor numbers can be reused
+            raise OSError(errno.EIO, "late chronicle close")
+
+    monkeypatch.setattr(utils, "_open_jsonl_append", remember)
+    monkeypatch.setattr(os, "close", close_once)
+
+
+def test_batch_release_separates_unconfirmed_late_close_from_saved_and_refused(tmp_path, monkeypatch):
+    ctx, ids = marks(tmp_path)
+    store = ChronicleStore(tmp_path)
+    _fail_next_append_after_close(monkeypatch, store.log_path)
+
+    result = json.loads(_memory_mark(ctx, release_ids=[ids[0], "missing", ids[1]], reason="done"))
+
+    assert not result["ok"] and result["reason"] == "partial"
+    assert result["released_ids"] == [ids[1]]
+    assert [row["id"] for row in result["refused"]] == ["missing"]
+    [unknown] = result["unconfirmed"]
+    assert unknown["id"] == ids[0]
+    [record_id] = unknown["record_ids"]
+    assert record_id != ids[0] and "memory_read" in unknown["detail"]
+    assert store.get(record_id)["target_id"] == ids[0]
+    assert [row["id"] for row in store.active_marks("1")] == ids[2:]
+
+
+@pytest.mark.parametrize("operation", ["mark", "mark_view", "note"])
+def test_single_chronicle_write_reports_unconfirmed_record_after_late_close(tmp_path, monkeypatch, operation):
+    ctx, ids = marks(tmp_path)
+    store = ChronicleStore(tmp_path)
+    _fail_next_append_after_close(monkeypatch, store.log_path)
+    if operation == "note":
+        response = _chronicle_write(ctx, kind="note", text="possibly saved")
+    elif operation == "mark_view":
+        response = _memory_mark(ctx, mark_id=ids[0], visibility="meaning", reason="enough")
+    else:
+        response = _memory_mark(ctx, task_id="task0001", text="possibly saved")
+    result = json.loads(response)
+    assert not result["ok"] and result["reason"] == "write_unconfirmed" and result["operation"] == operation
+    [record_id] = result["record_ids"]
+    observed = store.get(record_id)  # recovery establishes visibility independently of the write receipt
+    assert observed["kind"] == operation
+    if operation == "mark_view":
+        assert result["mark_id"] == observed["target_id"] == ids[0] != record_id
+    else:
+        assert observed["text"] == "possibly saved"
+
+
+def test_fsync_failure_does_not_confirm_a_visible_chronicle_record(tmp_path, monkeypatch):
+    ctx, _ids = marks(tmp_path)
+    store = ChronicleStore(tmp_path)
+    fsync, journal = os.fsync, store.log_path.stat()
+
+    def fail_on_journal(fd):
+        if os.path.samestat(os.fstat(fd), journal):
+            raise OSError(errno.EIO, "chronicle sync")
+        fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", fail_on_journal)
+    result = json.loads(_chronicle_write(ctx, kind="note", text="visible after failed sync"))
+    assert not result["ok"] and result["reason"] == "write_unconfirmed"
+    [record_id] = result["record_ids"]
+    assert store.get(record_id)["text"] == "visible after failed sync"
+
+
 def test_the_mark_tool_text_says_who_sees_a_mark_on_every_route():
     """memory_mark's own text names the readers the view really gives a mark (memory_view.ROLE_DEFAULTS) and that the
     owner's chat shows nothing of it; the fact lives in the description, which direct OpenAI routes carry whole
@@ -85,7 +167,7 @@ def test_the_mark_tool_text_says_who_sees_a_mark_on_every_route():
     helpers = {role for role, spec in ROLE_DEFAULTS.items() if spec.marks == "room_and_global"}
     assert integrating == {"integrator", "consciousness", "presence"} and helpers == {"child", "nanny"}
     anchor = schema["parameters"]["properties"]["anchor"]["description"]
-    assert anchor.startswith("Optional action whose first result in a task also carries this mark's words:")
+    assert anchor.startswith("Optional action this mark is tied to:")
     assert "meets me at" not in anchor
     # The reach differs by scope, so the description names the scope a mark gets when none is given (`reach`
     # above), and that scope is the handler's own default.

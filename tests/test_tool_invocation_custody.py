@@ -71,7 +71,7 @@ def test_backend_receipt_owns_custody_after_local_handler_unwinds(tmp_path, monk
     _docker(monkeypatch, backend=backend, timeout=timeout)
     monkeypatch.setattr(executor, 'kill_process_tree', lambda proc: proc.kill())
     result = registry.execute_result('run_command', {'cmd': ['backend-writer']})
-    assert result.code != 'TOOL_ERROR', result
+    assert (result.code == 'TOOL_TIMEOUT') if timeout else (result.code != 'TOOL_ERROR'), result  # the command's own deadline
     assert not load_task_result(tmp_path, 'root').get('launch_handoffs')
     _assert_consumers(tmp_path, registry, queue, workers, backend != 'completed')
     records = executor._owned_process_records(tmp_path, 'foreground')
@@ -82,12 +82,14 @@ def test_backend_receipt_owns_custody_after_local_handler_unwinds(tmp_path, monk
         assert not list((registry._ctx.drive_root / 'state' / 'workspace_executor_processes').glob('*.json'))
 
 
-@pytest.mark.parametrize(("split_drive", "executor_kind", "command_probe"), [
-    (False, None, 'measured'),
-    (False, None, 'changed'),
-    (True, 'local', 'missing'),
+@pytest.mark.parametrize(("split_drive", "executor_kind", "command_probe", "refuse_stop"), [
+    pytest.param(False, None, 'measured', True, id='False-None-measured'),
+    pytest.param(False, None, 'changed', True, id='False-None-changed'),
+    pytest.param(True, 'local', 'missing', False, id='True-local-missing'),
+    pytest.param(False, None, 'measured', False, id='tracked-exit-observed'),
 ])
-def test_exception_after_spawn_keeps_live_process_then_releases_after_join(tmp_path, monkeypatch, executor_kind, split_drive, command_probe):
+def test_exception_after_spawn_keeps_live_process_then_releases_after_join(
+        tmp_path, monkeypatch, executor_kind, split_drive, command_probe, refuse_stop):
     from ouroboros.tools import shell_process
     from ouroboros.task_results import load_task_result
     from ouroboros.model_sleep import cold_blockers
@@ -101,7 +103,18 @@ def test_exception_after_spawn_keeps_live_process_then_releases_after_join(tmp_p
     if command_probe != 'measured':
         monkeypatch.setattr(executor, '_process_command_sha256', lambda _pid: 'recorded-command')
     original = subprocess.Popen
-    owned = []
+    owned, attempts = [], []
+    stop_group = shell_process._kill_process_group
+
+    def stop(proc, **kwargs):
+        if any(proc is child for child in owned):
+            attempts.append(proc)
+            if refuse_stop:
+                return False
+        return stop_group(proc, **kwargs)
+
+    monkeypatch.setattr(shell_process, '_kill_process_group', stop)
+
     def popen(cmd, **kw):
         proc = (shell_process.contained_popen(original, cmd, **kw)
                 if executor_kind is None and (kw.get("start_new_session") or os.name == "nt")
@@ -109,6 +122,9 @@ def test_exception_after_spawn_keeps_live_process_then_releases_after_join(tmp_p
         if cmd == [sys.executable, '-c', 'import time; time.sleep(30)']:
             owned.append(proc)
             def fail(**_kwargs):
+                if refuse_stop and attempts:
+                    # The drain also fails to settle the live child. Keep its real poll and join.
+                    raise subprocess.TimeoutExpired(cmd, _kwargs['timeout'])
                 raise RuntimeError('host pipe read failed after spawn')
             proc.communicate = fail
         return proc
@@ -116,14 +132,21 @@ def test_exception_after_spawn_keeps_live_process_then_releases_after_join(tmp_p
     try:
         result = registry.execute_result('run_command', {'cmd': [sys.executable, '-c', 'import time; time.sleep(30)']})
         assert result.status == 'error'
-        assert owned and owned[0].poll() is None
+        assert len(owned) == 1
         assert not load_task_result(tmp_path, 'root').get('launch_handoffs')
-        if command_probe != 'measured':
-            monkeypatch.setattr(executor, '_process_command_sha256',
-                                lambda _pid: '' if command_probe == 'missing' else 'changed-command')
-        assert any(b['kind'] == 'workspace_executor' for b in cold_blockers(registry._ctx))
-        owned[0].kill()
-        owned[0].wait(timeout=5)
+        if executor_kind is None:
+            assert attempts == owned
+        if executor_kind is None and not refuse_stop:
+            assert owned[0].poll() is not None
+            assert owned[0] not in shell_process._active_subprocesses
+        else:
+            assert owned[0].poll() is None
+            if command_probe != 'measured':
+                monkeypatch.setattr(executor, '_process_command_sha256',
+                                    lambda _pid: '' if command_probe == 'missing' else 'changed-command')
+            assert any(b['kind'] == 'workspace_executor' for b in cold_blockers(registry._ctx))
+            owned[0].kill()
+            owned[0].wait(timeout=5)
         assert not cold_blockers(registry._ctx)
         _assert_consumers(tmp_path, registry, queue, workers, False)
     finally:

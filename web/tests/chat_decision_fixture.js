@@ -41,6 +41,11 @@ export class NodeStub {
     // Like the DOM, inserting a node moves it: it leaves its old parent first.
     append(...nodes) { nodes.forEach((node) => { detach(node); node.parentNode = this; this.children.push(node); }); }
     appendChild(node) { this.append(node); return node; }
+    // The stub has no text nodes: a string given to prepend (a separating space) is left out.
+    prepend(...nodes) {
+        nodes.filter((node) => typeof node !== 'string').reverse()
+            .forEach((node) => { detach(node); node.parentNode = this; this.children.unshift(node); });
+    }
     // A parentless node stands in for a mounted root until it is removed.
     get isConnected() { return this.parentNode ? this.parentNode.isConnected : !this.detached; }
     remove() {
@@ -111,7 +116,7 @@ export class NodeStub {
 }
 
 // Match chat_media.bubbleFrameNode: sender/optional Project reference, card, then time alone.
-export function frameBubble(_msg, card, { voice = [] } = {}) {
+export function frameBubble(msg, card, { voice = [] } = {}) {
     const node = (className, text = '') => { const el = new NodeStub(); el.className = className; el.textContent = text; return el; };
     const line = (className, anchor, parts) => {
         if (!parts.length) return anchor;
@@ -119,6 +124,8 @@ export function frameBubble(_msg, card, { voice = [] } = {}) {
     };
     const bubble = new NodeStub();
     bubble.append(line('chat-bubble-voice', node('sender', 'Ouroboros'), voice), card, node('msg-time', '10:00'));
+    // As the real frame (chat_media.bubbleFrame): the message's own row address is on the bubble from the first draw.
+    if (msg?.row_address) bubble.dataset.rowAddress = String(msg.row_address);
     return bubble;
 }
 
@@ -143,7 +150,8 @@ export function countPropertyWrites(target, key) {
 
 export function fixture({ fetchImpl, renderMarkdown, enhanceMarkdown, onDomWrite, fetchDetail, isMain = false,
     frameNode = (_msg, node) => node, insertMessageNode = null, removeMessageNode = null, focusAfterRemoval = null,
-    onQuestionsChanged, rawDetail = false, storage = null, events = null, projectId = '', chatId = 1, reading } = {}) {
+    onQuestionsChanged, rawDetail = false, storage = null, events = null, projectId = '', chatId = 1, reading, stampReply = null,
+    mountMarkdown = null } = {}) {
     const prior = { document: globalThis.document, crypto: globalThis.crypto, window: globalThis.window, localStorage: globalThis.localStorage };
     const saved = new Map();
     globalThis.localStorage = storage || { getItem: key => saved.get(key) || null,
@@ -166,7 +174,7 @@ export function fixture({ fetchImpl, renderMarkdown, enhanceMarkdown, onDomWrite
                 ...(sent.comment ? { comment: sent.comment } : {}) }) };
         },
         frameNode,
-        mountMarkdown: renderMarkdown ? (host, text) => { host.innerHTML = renderMarkdown(text); } : null,
+        mountMarkdown: mountMarkdown || (renderMarkdown ? (host, text) => { host.innerHTML = renderMarkdown(text); } : null),
         enhanceMarkdown: enhanceMarkdown || (renderMarkdown ? () => {} : null),
         showToast: (text, tone) => toasts.push({ text, tone }),
         onDomWrite, reading,
@@ -185,6 +193,7 @@ export function fixture({ fetchImpl, renderMarkdown, enhanceMarkdown, onDomWrite
         removeMessageNode,
         focusAfterRemoval,
         onQuestionsChanged,
+        stampReply,
     });
     return { decision, toasts, calls, opened, restore: () => {
         decision.destroy();

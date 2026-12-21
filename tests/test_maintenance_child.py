@@ -132,11 +132,13 @@ def test_reconcile_and_room_reads_open_no_archive_after_dialogue_import(data, op
 def _promotion_member(parent, task):
     """A settled child whose call inventory misses one blob: a deterministic refusal to remember."""
     from ouroboros import headless, observability
+    from tests._legacy_packs import as_an_earlier_body_wrote_it
     from ouroboros.task_results import write_task_result
 
     child = headless.prepare_task_drive(parent, task, "empty")
     call = observability.persist_call(child, task_id=task, call_id="broken", call_type="tool_call",
                                       payload={"tool": "read_file", "result": f"original of {task}"})
+    as_an_earlier_body_wrote_it(child)
     manifest = json.loads(pathlib.Path(call["manifest_ref"]["path"]).read_text(encoding="utf-8"))
     pathlib.Path(manifest["full_payload_ref"]["path"]).unlink()
     write_task_result(child, task, "completed", result="answer", artifact_status="ready")
@@ -149,8 +151,9 @@ def test_child_ref_promotion_rests_on_its_second_run(tmp_path, opened, monkeypat
     from the store, never from module memory) reads no evidence and no body and commits nothing."""
     parent = tmp_path / "canonical"
     child = _promotion_member(parent, "member")
-    assert "child_ref_promotion" in maintenance.due(parent)
-    assert maintenance.run_job(parent, "child_ref_promotion")["state"] == "done"
+    assert maintenance.due(parent, lane="promotion") == ["child_ref_promotion"]  # its own lane, never the ordinary one
+    assert "child_ref_promotion" not in maintenance.due(parent, lane="ordinary")
+    assert maintenance.run(parent, lane="promotion")["jobs"]["child_ref_promotion"]["state"] == "done"
     assert "child_ref_promotion" not in maintenance.due(parent)
     before, decodes = _revision(parent), _decodes(monkeypatch)
     opened.clear()
@@ -160,12 +163,12 @@ def test_child_ref_promotion_rests_on_its_second_run(tmp_path, opened, monkeypat
 
 
 def test_child_ref_promotion_killed_after_k_members_resumes_at_k(tmp_path, monkeypatch):
-    from ouroboros import observability
+    from ouroboros import child_promotion_retry
 
     parent = tmp_path / "canonical"
     for task in ("t1", "t2", "t3"):
         _promotion_member(parent, task)
-    walk, walked = observability._retry_pending_child_ref_promotion, []
+    walk, walked = child_promotion_retry._retry_pending_child_ref_promotion, []
 
     def killed_on_the_third(parent_root, child, task_id, result, **kwargs):
         if len(walked) == 2:
@@ -173,11 +176,11 @@ def test_child_ref_promotion_killed_after_k_members_resumes_at_k(tmp_path, monke
         walked.append(task_id)
         return walk(parent_root, child, task_id, result, **kwargs)
 
-    monkeypatch.setattr(observability, "_retry_pending_child_ref_promotion", killed_on_the_third)
+    monkeypatch.setattr(child_promotion_retry, "_retry_pending_child_ref_promotion", killed_on_the_third)
     with pytest.raises(_Killed):
         maintenance.run_job(parent, "child_ref_promotion")
     assert sorted(maintenance_jobs.job(parent, "child_ref_promotion")["observed"]) == walked
-    monkeypatch.setattr(observability, "_retry_pending_child_ref_promotion",
+    monkeypatch.setattr(child_promotion_retry, "_retry_pending_child_ref_promotion",
                         lambda parent_root, child, task_id, result, **kw: walked.append(task_id) or walk(
                             parent_root, child, task_id, result, **kw))
     assert maintenance.run_job(parent, "child_ref_promotion")["state"] == "done"
@@ -368,16 +371,16 @@ def _setup_job(name, data, monkeypatch):
         moved.mkdir(parents=True)
         (moved / "result.json").write_text("{}", encoding="utf-8")
     elif name == "temp_sweep":
-        orphan = data / "state" / ".state.json.tmp.1.2.abc"
+        orphan = data / "state" / ".state.json.tmp.1.2.abcdef12"
         orphan.parent.mkdir(parents=True, exist_ok=True)
         orphan.write_text("x", encoding="utf-8")
         os.utime(orphan, (time.time() - 7200,) * 2)
     elif name == "sqlite_analyze":
         write_task_result(data, "task", "completed", result="answer")
-    elif name == "evidence_packing":
-        from tests.test_evidence_packs import _task
+    elif name == "evidence_index":
+        from tests import _legacy_packs as legacy
 
-        _task(data, "settled", blobs=1)
+        legacy.write_pack(data, "settled", 1, [legacy.member(b'"packed"')])  # a frozen archive whose index is owed
     elif name == "record_compression":
         write_task_result(data, "settled", "completed", result="answer")
         evidence = data / "task_results" / "artifacts" / "settled" / "delegated_runs" / "run" / "evidence" / "out.log"
@@ -437,7 +440,7 @@ def test_every_job_rests_on_unchanged_inputs(name, data, opened, monkeypatch):
     inputs reads only its facts (no history file opened, no task body decoded, nothing
     committed), and a fresh server process's dispatcher finds nothing due."""
     _setup_job(name, data, monkeypatch)
-    outcomes = [maintenance.run_job(data, name) for _ in range(3)]  # a packing pass that unlinked owes one look
+    outcomes = [maintenance.run_job(data, name) for _ in range(3)]
     assert outcomes[0] is not None and outcomes[-1] is None, outcomes
     before, decodes = _revision(data), _decodes(monkeypatch)
     opened.clear()
@@ -454,7 +457,7 @@ def test_no_history_sized_duty_runs_in_the_server_and_the_child_spawns_under_cus
     maintenance child through the custodied spawn (own module, session custody, own group)."""
     import threading
 
-    from ouroboros import evidence_packer, observability, process_custody, server_maintenance as sm, task_custody, temp_sweep
+    from ouroboros import evidence_packs, observability, process_custody, server_maintenance as sm, task_custody, temp_sweep
     from tests.test_evidence_packs import REPO, _FakeChild
 
     ran = []
@@ -465,15 +468,14 @@ def test_no_history_sized_duty_runs_in_the_server_and_the_child_spawns_under_cus
             raise AssertionError(f"{name} ran in the server process")
         return run
 
-    monkeypatch.setattr(evidence_packer, "packing_pending", refuse("evidence discovery"))
-    monkeypatch.setattr(evidence_packer, "run_pass", refuse("evidence packing"))
+    monkeypatch.setattr(evidence_packs, "ensure_index", refuse("evidence index rebuild"))
     monkeypatch.setattr(observability, "retry_pending_child_ref_promotions", refuse("child-ref promotion"))
     monkeypatch.setattr(task_custody, "remove_custody_trash", refuse("trash removal"))
     sweep = temp_sweep.sweep_stale_temp_files
     monkeypatch.setattr(temp_sweep, "sweep_stale_temp_files", lambda root, **kw: (
         refuse("atomic temp walk")() if kw.get("atomic_temps", True) else sweep(root, **kw)))
     started, start = [], threading.Thread.start
-    monkeypatch.setattr(threading.Thread, "start", lambda thread: started.append(thread) or start(thread))
+    monkeypatch.setattr(threading.Thread, "start", lambda thread: start(thread) or started.append(thread))
     spawned = []
     report = json.dumps({"status": "completed", "jobs": {}}).encode()
     monkeypatch.setattr(process_custody, "spawn_supervised", lambda cmd, **kw: spawned.append((cmd, kw)) or _FakeChild(report))
@@ -488,7 +490,22 @@ def test_no_history_sized_duty_runs_in_the_server_and_the_child_spawns_under_cus
     _archive(data, 2)
     (data / "state" / "custody_trash" / "moved-0123456789ab").mkdir(parents=True)
 
-    sm._periodic_supervisor_maintenance([0.0], [0.0])  # the 600 s and 300 s cadences are due too
+    # A zero-wait look may defer while the two sweeps commit to a rollback journal.
+    # Let them finish before the actual dispatch thread reads its due jobs.
+    settled, dispatch = threading.Event(), unit._run
+
+    def after_sweeps(*args):
+        assert settled.wait(20)
+        dispatch(*args)
+
+    monkeypatch.setattr(unit, "_run", after_sweeps)
+    try:
+        sm._periodic_supervisor_maintenance([0.0], [0.0])  # the 600 s and 300 s cadences are due too
+        for thread in started:
+            if thread is not unit._thread:
+                thread.join(20)
+    finally:
+        settled.set()
     while any(thread.is_alive() for thread in started):  # every pass and the dispatch it ends with
         for thread in list(started):
             thread.join(20)
@@ -496,8 +513,7 @@ def test_no_history_sized_duty_runs_in_the_server_and_the_child_spawns_under_cus
     assert ran == []
     names = {thread.name for thread in started}
     assert "maintenance-child" in names and "evidence-packer" not in names
-    # The process's first look and the reconcile pass's look each spawn while the scheduled job
-    # stays due (this stub child does no work); every spawn is the custodied one.
+    # Overlapping looks share a slot. Every actual spawn must be the custodied one.
     assert 1 <= len(spawned) <= 2
     for cmd, kwargs in spawned:
         assert cmd[1:3] == ["-m", "ouroboros.maintenance"] and cmd[cmd.index("--data-root") + 1] == str(data)
@@ -547,7 +563,7 @@ def test_the_dispatchers_look_costs_the_same_whatever_the_server_and_the_ledger_
     """``maintenance.due`` decodes only its own jobs' rows and probes the import ledger by index: the
     verdict map the server keeps for its retained drives and a ledger of imported segments, both sized
     by history, add nothing to the look (JSON decoded, statements, VM steps equal at 1 and 30 units)."""
-    from ouroboros import dialogue_store as ds, server_maintenance as sm
+    from ouroboros import dialogue_store as ds, dialogue_word_index, server_maintenance as sm
     from ouroboros.startup_migrations import prepare_startup_state
     from tests._cost_meter import BOUNDARY, CostMeter
 
@@ -566,7 +582,9 @@ def test_the_dispatchers_look_costs_the_same_whatever_the_server_and_the_ledger_
             conn.executemany("INSERT INTO import_ledger (stream, name, base, size, state) VALUES ('chat', ?, ?, 1, 'done')",
                              [(f"chat_{index:06d}.jsonl", index) for index in range(20 * scale)])
         store.close_connections()
-        with CostMeter(root) as meter:
+        # Include SQLite's once-per-process FTS5 probe in both first looks and match MaintenanceChild._run's zero wait.
+        monkeypatch.setattr(dialogue_word_index, "_FTS5", None)
+        with CostMeter(root) as meter, store.acquisition_budget(0):
             token = BOUNDARY.set("look")
             try:
                 due = maintenance.due(root)
@@ -585,7 +603,7 @@ def test_a_layout_whose_inputs_stand_is_not_listed_and_each_input_wakes_it(data,
     listing. A drive added without a publication, a changed retention setting, a new server generation
     and a young drive reaching its retention instant each make the next pass walk again; a pass stopped
     by the generation token records no rest."""
-    from ouroboros import headless, maintenance_retirement, server_maintenance as sm, task_custody
+    from ouroboros import drive_pruning, headless, maintenance_retirement, server_maintenance as sm, task_custody
     from ouroboros.startup_migrations import prepare_startup_state
     from ouroboros.task_results import write_task_result
 
@@ -597,8 +615,8 @@ def test_a_layout_whose_inputs_stand_is_not_listed_and_each_input_wakes_it(data,
     monkeypatch.setattr("ouroboros.retention.time.time", lambda: clock[0])
     monkeypatch.setattr("supervisor.queue.task_settlement_liveness", lambda _task: False)
     listings, compared = [], []
-    names = headless._drive_names
-    monkeypatch.setattr(headless, "_drive_names", lambda base: listings.append(base.name) or names(base))
+    names = drive_pruning._drive_names
+    monkeypatch.setattr(drive_pruning, "_drive_names", lambda base: listings.append(base.name) or names(base))
     verdict = task_custody.rested_verdict
     monkeypatch.setattr(task_custody, "rested_verdict", lambda rested, parent, task_id, *a: compared.append(task_id) or verdict(rested, parent, task_id, *a))
     old = "2026-01-01T00:00:00+00:00"  # ten days before the clock: past retention
@@ -673,14 +691,14 @@ def test_a_layout_whose_inputs_stand_is_not_listed_and_each_input_wakes_it(data,
 
 
 def test_a_published_drive_arrival_is_looked_at_alone_consumed_once_and_best_effort(data, monkeypatch):
-    """The drive creator publishes the new drive (``task_custody.record_drive_arrival`` at the end of
+    """The drive creator publishes the new drive (``drive_pruning.record_drive_arrival`` at the end of
     ``headless.prepare_task_drive``): the next pass looks at that drive alone, with no listing and no
     other verdict compared, leaves the rest standing under the moved inputs, and forgets the publication
     in the transaction that records the pass; a publication landing during a walking pass survives it
     and is looked at by the next. The publication is best-effort: a root nothing imported gets no store
     built for it, and a store that cannot take the write loses nothing (the creator still returns the
     drive; the layout directory's moved mtime makes the next pass walk whole, as every pass did before)."""
-    from ouroboros import headless, server_maintenance as sm, task_custody
+    from ouroboros import drive_pruning, headless, server_maintenance as sm, task_custody
     from ouroboros.startup_migrations import prepare_startup_state
     from ouroboros.task_results import write_task_result
 
@@ -688,8 +706,8 @@ def test_a_published_drive_arrival_is_looked_at_alone_consumed_once_and_best_eff
     monkeypatch.setattr(sm, "DATA_DIR", data)
     monkeypatch.setattr("supervisor.queue.task_settlement_liveness", lambda _task: False)
     listings, compared = [], []
-    names = headless._drive_names
-    monkeypatch.setattr(headless, "_drive_names", lambda base: listings.append(base.name) or names(base))
+    names = drive_pruning._drive_names
+    monkeypatch.setattr(drive_pruning, "_drive_names", lambda base: listings.append(base.name) or names(base))
     verdict = task_custody.rested_verdict
     monkeypatch.setattr(task_custody, "rested_verdict",
                         lambda rested, parent, task_id, *a: compared.append(task_id) or verdict(rested, parent, task_id, *a))
@@ -700,7 +718,7 @@ def test_a_published_drive_arrival_is_looked_at_alone_consumed_once_and_best_eff
 
     def arrivals():
         with store.open_store(data, write=False) as txn:
-            return sorted(txn.set_rows(task_custody.DRIVE_ARRIVALS))
+            return sorted(txn.set_rows(drive_pruning.DRIVE_ARRIVALS))
 
     def at_work(task_id):
         drive = headless.prepare_task_drive(data, task_id, "empty")
@@ -727,10 +745,10 @@ def test_a_published_drive_arrival_is_looked_at_alone_consumed_once_and_best_eff
         if not published:
             published.append(at_work("late"))
         return names(base)
-    monkeypatch.setattr(headless, "_drive_names", listing_with_an_arrival)
+    monkeypatch.setattr(drive_pruning, "_drive_names", listing_with_an_arrival)
     sm._run_drive_custody_pass()
     assert published and arrivals() == ["headless_tasks/late"] and rest(), "a publication during the walk survives it"
-    monkeypatch.setattr(headless, "_drive_names", lambda base: listings.append(base.name) or names(base))
+    monkeypatch.setattr(drive_pruning, "_drive_names", lambda base: listings.append(base.name) or names(base))
     listings.clear(), compared.clear()
     sm._run_drive_custody_pass()
     assert listings == [] and set(compared) <= {"late"} and arrivals() == [] and rest(), "the next pass looks at it alone"
@@ -746,7 +764,7 @@ def test_a_published_drive_arrival_is_looked_at_alone_consumed_once_and_best_eff
         return opening(root, write=write, **kwargs)
     with monkeypatch.context() as patch:
         patch.setattr(store, "open_store", refusing)
-        assert task_custody.record_drive_arrival(data, layout, "unpublished") is False
+        assert drive_pruning.record_drive_arrival(data, layout, "unpublished") is False
         drive = headless.prepare_task_drive(data, "unpublished", "empty")
     assert drive.is_dir() and arrivals() == []
     write_task_result(data, "unpublished", "running", child_drive_root=str(drive))
@@ -765,7 +783,7 @@ def test_the_arrival_publication_never_waits_for_a_busy_store_and_lands_on_a_fre
     import sqlite3
     import time
 
-    from ouroboros import headless, server_maintenance as sm, task_custody
+    from ouroboros import drive_pruning, headless, server_maintenance as sm
     from ouroboros.startup_migrations import prepare_startup_state
     from ouroboros.task_results import write_task_result
 
@@ -773,13 +791,13 @@ def test_the_arrival_publication_never_waits_for_a_busy_store_and_lands_on_a_fre
     monkeypatch.setattr(sm, "DATA_DIR", data)
     monkeypatch.setattr("supervisor.queue.task_settlement_liveness", lambda _task: False)
     listings = []
-    names = headless._drive_names
-    monkeypatch.setattr(headless, "_drive_names", lambda base: listings.append(base.name) or names(base))
+    names = drive_pruning._drive_names
+    monkeypatch.setattr(drive_pruning, "_drive_names", lambda base: listings.append(base.name) or names(base))
     (data / "state" / "headless_tasks").mkdir(parents=True)
 
     def arrivals():
         with store.open_store(data, write=False) as txn:
-            return sorted(txn.set_rows(task_custody.DRIVE_ARRIVALS))
+            return sorted(txn.set_rows(drive_pruning.DRIVE_ARRIVALS))
 
     sm._run_drive_custody_pass()  # the lap rests on the empty layout
     with contextlib.closing(sqlite3.connect(store.store_path(data), isolation_level=None)) as holder:
@@ -806,9 +824,12 @@ def test_the_arrival_publication_never_waits_for_a_busy_store_and_lands_on_a_fre
 
 
 def test_the_lanes_partition_the_jobs_and_a_lane_child_runs_only_its_own(data, monkeypatch):
-    assert maintenance.OWN_LANES == {"trash": ("custody_trash",), "checkpoint": ("wal_checkpoint",)}
+    assert maintenance.OWN_LANES == {"trash": ("custody_trash",), "checkpoint": ("wal_checkpoint",),
+                                     "promotion": ("child_ref_promotion",)}
+    assert maintenance.LANES == ("ordinary", "trash", "checkpoint", "promotion")
     assert [maintenance.lane_jobs(lane) for lane in maintenance.OWN_LANES] == list(maintenance.OWN_LANES.values())
-    assert not {"custody_trash", "wal_checkpoint"} & set(maintenance.lane_jobs("ordinary"))
+    assert not {"custody_trash", "wal_checkpoint", "child_ref_promotion"} & set(maintenance.lane_jobs("ordinary"))
+    assert "evidence_index" in maintenance.lane_jobs("ordinary")
     assert sorted(job for lane in maintenance.LANES for job in maintenance.lane_jobs(lane)) == sorted(maintenance.JOB_NAMES)
     assert maintenance.lane_jobs() == maintenance.JOB_NAMES
     with pytest.raises(ValueError):
@@ -826,18 +847,22 @@ def test_the_lanes_partition_the_jobs_and_a_lane_child_runs_only_its_own(data, m
     monkeypatch.setattr(maintenance, "_store_facts", lambda root: facts_reads.append(root) or real_facts(root))
     for lane, (job,) in maintenance.OWN_LANES.items():
         ran.clear()
+        facts_reads.clear()
         assert set(maintenance.run(data, lane=lane)["jobs"]) == {job} and ran == [job]
-        assert facts_reads == [], f"a {lane}-only pass read the store facts and would replay ordinary producers"
+        if lane == "promotion":  # the promotion inventory is a store fact its own look reads
+            assert facts_reads, "the promotion lane's look read no promotion inventory"
+        else:
+            assert facts_reads == [], f"a {lane}-only pass read the store facts and would replay ordinary producers"
     ran.clear()
-    assert not {"custody_trash", "wal_checkpoint"} & {*maintenance.run(data, lane="ordinary")["jobs"], *ran}
+    assert not {"custody_trash", "wal_checkpoint", "child_ref_promotion"} & {
+        *maintenance.run(data, lane="ordinary")["jobs"], *ran}
     ran.clear()
     maintenance.run(data)
     assert ran == list(maintenance.JOB_NAMES)
 
 
 def test_a_busy_ordinary_lane_never_holds_a_lane_of_its_own_and_each_lane_is_one_child(data, monkeypatch):
-    """Packing or an import keeps the ordinary child busy for many minutes on a large install: a moved drive's
-    deletion and the WAL checkpoint (a log backlog stands in for its due fact) spawn meanwhile, one child per lane."""
+    """A blocked ordinary child cannot prevent the three existing independent duties from being dispatched."""
     import threading
 
     from tests.test_evidence_packs import REPO, _FakeChild
@@ -858,16 +883,18 @@ def test_a_busy_ordinary_lane_never_holds_a_lane_of_its_own_and_each_lane_is_one
             assert release.wait(10)
         return _FakeChild(quiet)
 
+    promote = maintenance.JOBS["child_ref_promotion"][1]
+    monkeypatch.setitem(maintenance.JOBS, "child_ref_promotion", (lambda *_: True, promote))
     monkeypatch.setattr(maintenance, "spawn_maintenance_job", spawn)
     unit = maintenance.MaintenanceChildren()
     assert unit.tick(data, REPO) and entered.wait(10)
-    for lane in (unit.trash, unit.checkpoint):
+    for lane in (unit.trash, unit.checkpoint, unit.promotion):
         lane._thread.join(10)
         assert not lane._thread.is_alive() and lane._lane in spawns, f"the busy ordinary lane held the {lane._lane} lane"
     assert not unit.ordinary.tick(data, REPO), "one child per lane"
     release.set()
     unit.ordinary._thread.join(10)
-    assert sorted(spawns) == ["checkpoint", "ordinary", "trash"] and unit.live_children() == []
+    assert sorted(spawns) == ["checkpoint", "ordinary", "promotion", "trash"] and unit.live_children() == []
 
 
 @pytest.mark.parametrize("report,looks,spawned,rows", [
@@ -930,6 +957,213 @@ def test_a_spawn_that_fails_after_a_clean_pass_names_no_earlier_child(data, monk
     written = [json.loads(line) for line in journal.read_text(encoding="utf-8").splitlines()]
     assert [(row["phase"], row["lane"], row.get("pid"), row["exception_class"]) for row in written] == [
         ("failed", "checkpoint", None, "OSError")], written
+    assert not unit.unsettled(), "a launch whose spawn raised is no longer in flight: an update door must not wait for it"
+
+
+def _child_main(monkeypatch, *argv):
+    """The child's ``main`` in this process, its session, lifeline and priority left alone: the bytes it prints."""
+    import sys
+
+    from ouroboros import process_custody
+
+    monkeypatch.setattr(process_custody, "adopt_session_id", lambda *a, **k: None)
+    monkeypatch.setattr(process_custody, "start_parent_lifeline", lambda *a, **k: None)
+    monkeypatch.setattr(maintenance, "_lower_priority", lambda: None)
+    out = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", out)
+    assert maintenance.main(list(argv)) == 0
+    return out.getvalue().encode()
+
+
+def test_a_job_refused_by_a_held_name_lock_names_it_from_the_child_to_the_supervisor_row(data, monkeypatch):
+    """#3829: a job that met one of the body's own name locks held reports ``pending`` with that lock's short name and
+    the platform's outcome word as ``store.name_lock`` knew them, through the child's printed report into the
+    supervisor's ``maintenance`` row; once the lock is free the job runs and names none."""
+    from tests.test_evidence_packs import REPO, _FakeChild
+
+    (data / "logs").mkdir(exist_ok=True)
+    maintenance_jobs.record(data, "legacy_reconcile", state="done")  # the store exists
+    (data / "state" / "custody_trash" / "moved-0123456789ab").mkdir(parents=True)
+    held = {"state": "pending", "items": 0, "lock": "custody_trash.lock", "reason": "contention"}
+    with store.name_lock(data, "custody_trash.lock", timeout_sec=0):  # its other holder, the manual trash command
+        assert maintenance.run(data, lane="trash") == {"status": "completed", "jobs": {"custody_trash": held}}
+        raw = _child_main(monkeypatch, "--data-root", str(data), "--lane", "trash")
+    assert raw.endswith(b"\n") and len(raw) <= 4096
+    assert maintenance._report_fields(raw) == {"status": "completed", "jobs": {"custody_trash": held}}
+    monkeypatch.setattr(maintenance, "spawn_maintenance_job", lambda *_a, **_kw: _FakeChild(raw))
+    unit = maintenance.MaintenanceChild("trash")
+    assert unit.tick(data, REPO)
+    unit._thread.join(10)
+    assert not unit._thread.is_alive()
+    rows = [json.loads(line) for line in (data / "logs" / "supervisor.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert [(row["phase"], row["lane"], row.get("jobs")) for row in rows if row.get("type") == "maintenance"] == [
+        ("started", "trash", None), ("completed", "trash", {"custody_trash": held})], rows
+    assert maintenance.run(data, lane="trash")["jobs"] == {"custody_trash": {"state": "done", "items": 1}}
+
+
+@pytest.mark.parametrize('boot', [False, True], ids=['ordinary', 'providerless'])
+@pytest.mark.parametrize('lock', [store.LOCK_NAME, 'dialog.lock'])
+def test_dispatcher_reports_a_held_state_lock_once_until_a_clean_look(tmp_path, monkeypatch, boot, lock):
+    from contextlib import ExitStack
+
+    from ouroboros import dialogue_store, store_import
+
+    data = tmp_path / 'named-lock-store'
+    monkeypatch.setattr(store_import, '_lock_tier', lambda *_a: {'tier': store.TIER_NAME, 'basis': 'test'})
+    monkeypatch.setattr(dialogue_store, 'probed_tier', lambda _root: store.TIER_NAME)
+    store_import.ensure_current_store(data, with_children=False)
+    dialogue_store.ensure(data)
+    monkeypatch.setattr(maintenance, 'JOBS', {'dialogue_import': maintenance.JOBS['dialogue_import']})
+    assert maintenance.due(data, lane='ordinary') == []
+    notices, started, reconciled = [], [], []
+    monkeypatch.setattr(maintenance, '_record', lambda _root, phase, **facts: notices.append((phase, facts)))
+    monkeypatch.setattr(maintenance, 'spawn_maintenance_job', lambda *_a, **_kw: started.append(True))
+
+    unit = maintenance.MaintenanceChild('ordinary')
+    for episode in (1, 2):  # a clean look resets the deduplication
+        with ExitStack() as held:
+            held.enter_context(store.name_lock(data, lock, timeout_sec=0))
+            if boot:
+                polls = []
+
+                def wait(_delay):
+                    polls.append(True)
+                    assert len(polls) <= 2, 'providerless recovery must stop retrying once the actual lock is free'
+                    if len(polls) == 2:
+                        held.close()
+                    return False
+
+                monkeypatch.setattr(unit._stopped, 'wait', wait)
+                unit._recover_dialogue(data, data, lambda: reconciled.append(True))
+                assert len(polls) == 2 and len(reconciled) == episode
+            else:
+                unit._run(data, data)
+                unit._run(data, data)
+        if not boot:
+            unit._run(data, data)
+        assert notices == [('deferred', {'lock': lock, 'reason': 'contention'})] * episode and not started
+
+
+def test_a_failed_dialogue_child_does_not_hide_the_next_ordinary_look_refusal(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from ouroboros import dialogue_store
+
+    unit = maintenance.MaintenanceChild("ordinary")
+    notices = []
+    refusal = {"lock_name": "dialog.lock", "reason": "contention"}
+    boot_looks = iter([False, False, True])
+
+    def read_job(*_args):
+        if not next(boot_looks):
+            raise store.StoreBusy("held", **refusal)
+        return {}
+
+    def busy_ordinary(*_args, **_kwargs):
+        raise store.StoreBusy("held", **refusal)
+
+    def spawn(_root, _repo, _purpose, *, args, **_kw):
+        assert args == ("--dialogue-only",)
+        raw = b'{"status":"failed","jobs":{"dialogue_import":{"state":"failed","items":0}}}'
+        return SimpleNamespace(pid=123, returncode=1, stdout=io.BytesIO(raw), wait=lambda: 1, poll=lambda: 1)
+
+    monkeypatch.setattr(dialogue_store, "present", lambda _root: True)
+    monkeypatch.setattr(maintenance_jobs, "job", read_job)
+    monkeypatch.setattr(maintenance, "_dialogue_due", lambda *_args: True)
+    monkeypatch.setattr(maintenance, "spawn_maintenance_job", spawn)
+    monkeypatch.setattr(maintenance, "due", busy_ordinary)
+    monkeypatch.setattr(maintenance, "_record", lambda _root, phase, **facts: notices.append((phase, facts)))
+    monkeypatch.setattr(unit._stopped, "wait", lambda _delay: False)
+
+    unit._recover_dialogue(tmp_path, tmp_path, lambda: pytest.fail("failed child must not reconcile"))
+    unit._run(tmp_path, tmp_path)
+    unit._run(tmp_path, tmp_path)
+
+    assert [phase for phase, _ in notices] == ["deferred", "started", "failed", "deferred"]
+    assert notices[0] == notices[-1] == ("deferred", {"lock": "dialog.lock", "reason": "contention"})
+
+
+def test_dialogue_reconcile_contention_is_deduplicated_across_clean_looks(tmp_path, monkeypatch):
+    from ouroboros import dialogue_store
+
+    unit = maintenance.MaintenanceChild("ordinary")
+    attempts = iter([False, False, True])
+    notices = []
+
+    def reconcile():
+        if not next(attempts):
+            raise store.StoreBusy("held", lock_name="dialog.lock", reason="contention")
+
+    monkeypatch.setattr(dialogue_store, "present", lambda _root: True)
+    monkeypatch.setattr(maintenance_jobs, "job", lambda *_args: {})
+    monkeypatch.setattr(maintenance, "_dialogue_due", lambda *_args: False)
+    monkeypatch.setattr(maintenance, "_record", lambda _root, phase, **facts: notices.append((phase, facts)))
+    monkeypatch.setattr(unit._stopped, "wait", lambda _delay: False)
+
+    unit._recover_dialogue(tmp_path, tmp_path, reconcile)
+
+    assert list(attempts) == []
+    assert notices == [("deferred", {"lock": "dialog.lock", "reason": "contention"})]
+
+
+def test_a_refusal_naming_no_lock_of_the_bodys_own_is_reported_as_before(data, monkeypatch):
+    """#3829: the store's own wait (no name lock), a contended refusal that is no ``StoreBusy``, a name that is no short
+    name of the body's own lock under ``state/``, an outcome that is no word and a fault stay the plain report."""
+    maintenance_jobs.record(data, "legacy_reconcile", state="done")  # the store exists
+    raised = []
+
+    def refusal(error, **facts):
+        for key, value in facts.items():
+            setattr(error, key, value)
+        return error
+
+    def refuse(*_args):
+        raise raised[0]
+
+    monkeypatch.setitem(maintenance.JOBS, "custody_trash", (lambda *_a: True, refuse))
+    pending = {"state": "pending", "items": 0}
+    for error, outcome in (
+            (store.StoreBusy("the store's own wait", reason="contention"), pending),
+            (refusal(OSError("refused"), reason="contention", lock_name="custody_trash.lock"), pending),
+            (store.StoreBusy("held", reason="contention", lock_name="mcp/calls/server-1.lock"), pending),
+            (store.StoreBusy("held", reason="credential", lock_name="custody_trash.lock"), pending),
+            (refusal(RuntimeError("broken"), lock_name="custody_trash.lock"), {"state": "failed", "items": 0})):
+        raised[:] = [error]
+        assert maintenance.run(data, lane="trash")["jobs"] == {"custody_trash": outcome}, error
+
+
+def test_a_report_names_a_lock_only_within_its_closed_schema_and_its_line_fits_the_parents_read(data, monkeypatch):
+    """#3829: the parent keeps a lock's facts only on a ``pending`` job, both a short name of the body's own lock and an
+    outcome word, and no other key of a job. With every job named at the longest the schema admits the line and its
+    newline fit the 4096-byte read; a longer line the child prints without lock facts."""
+    pending = {"state": "pending", "items": 0}
+
+    def parsed(job):
+        raw = json.dumps({"status": "completed", "jobs": {"custody_trash": job}}).encode()
+        return maintenance._report_fields(raw)["jobs"]["custody_trash"]
+
+    assert parsed(pending) == pending, "a report without lock facts reads as before"
+    longest = {**pending, "lock": "a" * 48 + ".lock", "reason": "identity_unreadable"}
+    assert parsed(longest) == longest
+    for lock, reason in (("a" * 49 + ".lock", "contention"), ("b" * 48 + ".lock", "credential"),
+                         ("mcp/calls/server-1.lock", "contention"), ("../custody_trash.lock", "contention"),
+                         ("Custody.lock", "contention"), ("server_1.lock", "contention"),
+                         ("custody_trash", "contention"), ("custody_trash.lock", "Contention"),
+                         ("custody_trash.lock", "pid=4242"), ("custody_trash.lock", ""), ("custody_trash.lock", None),
+                         (None, "contention"), (7, "contention"), (["custody_trash.lock"], "contention")):
+        assert parsed({**pending, "lock": lock, "reason": reason}) == pending, (lock, reason)
+    assert parsed({**pending, "lock": "custody_trash.lock"}) == pending, "a name without its outcome word"
+    done = {"state": "done", "items": 1}
+    assert parsed({**done, "lock": "custody_trash.lock", "reason": "contention"}) == done, "only when pending"
+    assert parsed({**pending, "path": "/state/custody_trash.lock", "pid": 4242}) == pending, "no other key survives"
+    widest = {**longest, "items": 2 ** 31}
+    for lock, named in (("a" * 48 + ".lock", True), ("a" * 5000 + ".lock", False)):
+        report = {"status": "completed", "jobs": {name: {**widest, "lock": lock} for name in maintenance.JOB_NAMES}}
+        monkeypatch.setattr(maintenance, "run", lambda *_a, **_kw: report)
+        raw = _child_main(monkeypatch, "--data-root", str(data))
+        assert raw.endswith(b"\n") and len(raw) <= 4096, len(raw)
+        expected = widest if named else {"state": "pending", "items": 2 ** 31}
+        assert maintenance._report_fields(raw)["jobs"] == dict.fromkeys(maintenance.JOB_NAMES, expected)
 
 
 def test_an_unchanged_hold_is_retried_only_on_the_reconcile_cadence_then_removed(data, monkeypatch):
@@ -1017,7 +1251,7 @@ def test_a_lost_retirement_wake_stays_owed_beside_an_unchanged_hold_and_is_sched
 
 
 def test_stop_mid_listing_records_removals_but_keeps_the_recorded_holds(data, monkeypatch):
-    from ouroboros import maintenance_retirement, session_scratch, task_custody
+    from ouroboros import maintenance_retirement, session_scratch
 
     base = data / "state" / "custody_trash"
     (base / "held-0123456789ab").mkdir(parents=True)
@@ -1042,16 +1276,16 @@ def test_stop_mid_listing_records_removals_but_keeps_the_recorded_holds(data, mo
     # A previously stuck entry confirmed gone must wake retirement once even if Stop interrupts.
     entry = base / "stuck-0123456789ab"
     entry.mkdir()
-    real_remove = task_custody._remove_entry
+    real_remove = maintenance_retirement._remove_entry
 
     def held_open(path):
         raise PermissionError(13, "a file in it is held open", str(path))
 
-    monkeypatch.setattr(task_custody, "_remove_entry", held_open)
+    monkeypatch.setattr(maintenance_retirement, "_remove_entry", held_open)
     assert maintenance.run_job(data, "custody_trash") == {"state": "failed", "items": 0}
     failed = maintenance_jobs.job(data, "custody_trash")
     assert set(failed["stuck"]) == {entry.name}
-    monkeypatch.setattr(task_custody, "_remove_entry", real_remove)
+    monkeypatch.setattr(maintenance_retirement, "_remove_entry", real_remove)
     before = maintenance_jobs.job(data, maintenance_retirement.JOB)
     with monkeypatch.context() as ordered:
         paths = type(base).iterdir
@@ -1065,3 +1299,310 @@ def test_stop_mid_listing_records_removals_but_keeps_the_recorded_holds(data, mo
     assert wake["arrival"] != before["arrival"]
     maintenance.run_job(data, "custody_trash")
     assert maintenance_jobs.job(data, maintenance_retirement.JOB) == wake
+
+
+# ---- the update door's hold and handoff (each dispatch binds the writer gate; razzant/ouroboros#5681) ----
+
+def _checkpoint_due(monkeypatch, due=lambda *_a: True):
+    monkeypatch.setitem(maintenance.FACT_FIRST, "wal_checkpoint", lambda root: True)
+    monkeypatch.setitem(maintenance.JOBS, "wal_checkpoint", (due, maintenance.JOBS["wal_checkpoint"][1]))
+
+
+def test_the_update_hold_reserves_no_look_keeps_it_owed_and_the_release_dispatches_it_once(data, monkeypatch):
+    """While the update door holds launches a lane reserves no ordinary look and the look stays owed, so the first
+    tick after the release dispatches it, once. The terminal Stop stays one-way under an open door."""
+    from tests.test_evidence_packs import REPO, _FakeChild
+
+    (data / "logs").mkdir(exist_ok=True)
+    spawns, held = [], [True]
+    report = json.dumps({"status": "completed", "jobs": {"wal_checkpoint": {"state": "pending", "items": 1}}}).encode()
+    _checkpoint_due(monkeypatch)
+    monkeypatch.setattr(maintenance, "spawn_maintenance_job",
+                        lambda root, repo, purpose, **kw: spawns.append(kw["args"]) or _FakeChild(report))
+    unit = maintenance.MaintenanceChild("checkpoint")
+    unit._held = lambda: held[0]
+    assert not unit.tick(data, REPO, owed_only=True) and unit.owed() and unit._thread is None and spawns == []
+    held[0] = False
+    assert unit.tick(data, REPO, owed_only=True)
+    unit._thread.join(10)
+    assert spawns == [("--lane", "checkpoint")] and not unit.owed()
+    assert not unit.tick(data, REPO, owed_only=True), "nothing is owed after the one dispatched look"
+    unit.request()
+    unit.stop()
+    assert not unit.tick(data, REPO) and spawns == [("--lane", "checkpoint")], "Stop is not a hold: nothing reopens it"
+
+
+def test_a_lane_reading_job_facts_when_the_door_closes_starts_no_child_and_is_not_waited_for(data, monkeypatch):
+    """The door closes its gate first and reads the slots afterwards: a lane already in its look meets the closed
+    gate before it can spawn, so the handoff does not wait for that thread, and the refused look is owed again."""
+    import threading
+
+    from tests.test_evidence_packs import REPO
+
+    looking, release, held, spawns = threading.Event(), threading.Event(), [False], []
+
+    def due(*_a):
+        looking.set()
+        assert release.wait(10)
+        return True
+
+    _checkpoint_due(monkeypatch, due)
+    monkeypatch.setattr(maintenance, "spawn_maintenance_job", lambda *_a, **_kw: spawns.append(1))
+    unit = maintenance.MaintenanceChildren()
+    unit.bind_hold(lambda: held[0])
+    assert unit.checkpoint.tick(data, REPO) and looking.wait(10)
+    held[0] = True
+    assert unit.settle(0) == [] and unit.checkpoint._thread.is_alive(), "a lane thread in its look is not waited for"
+    release.set()
+    unit.checkpoint._thread.join(10)
+    assert spawns == [] and unit.checkpoint.owed()
+
+
+def test_a_launch_admitted_before_the_door_closed_is_named_until_it_publishes_then_ends_its_own_child(data, monkeypatch):
+    """A launch that passed its check before the closure is in flight: the handoff names its lane, and the child it
+    publishes meanwhile is ended by its own lane in the publication hook and recorded as yielded, not unknown."""
+    import threading
+
+    from tests.test_evidence_packs import REPO, _FakeChild
+
+    (data / "logs").mkdir(exist_ok=True)
+    spawning, publish, held, child = threading.Event(), threading.Event(), [False], _FakeChild(b"")
+
+    def spawn(root, repo, purpose, **kw):
+        spawning.set()
+        assert publish.wait(10)
+        kw["on_spawn"](child)  # what spawn_supervised does right after Popen, before any custody I/O
+        return child
+
+    _checkpoint_due(monkeypatch)
+    monkeypatch.setattr(maintenance, "spawn_maintenance_job", spawn)
+    unit = maintenance.MaintenanceChildren()
+    unit.bind_hold(lambda: held[0])
+    assert unit.checkpoint.tick(data, REPO) and spawning.wait(10)
+    held[0] = True
+    assert unit.settle(0) == ["checkpoint"], "a launch in flight is named although no child is published yet"
+    publish.set()
+    unit.checkpoint._thread.join(10)
+    assert child.killed.is_set() and unit.settle(0) == [] and unit.checkpoint.owed()
+    rows = [json.loads(line) for line in (data / "logs" / "supervisor.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert [(row["phase"], row["exit_code"]) for row in rows] == [("yielded", -9)], rows
+
+
+def test_a_child_that_exited_by_itself_before_its_late_publication_is_not_taken_for_one_the_door_ended(data, monkeypatch):
+    """The door may close while a launch is between its start and its publication. A child that is still alive at
+    publication is ended by its lane (the test above); one that already exited by itself was not interrupted by
+    anybody: it is not signalled, keeps its own journal phase and owes no second look."""
+    from tests.test_evidence_packs import REPO, _FakeChild
+
+    (data / "logs").mkdir(exist_ok=True)
+    held = [False]
+    child = _FakeChild(json.dumps({"status": "completed", "jobs": {"wal_checkpoint": {"state": "pending", "items": 1}}}).encode())
+    child.waited = True  # like Popen after the child's own exit: the handle reports it at once
+
+    def spawn(root, repo, purpose, **kw):
+        held[0] = True  # the door closes its gate after the launch was admitted and before it is published
+        kw["on_spawn"](child)
+        return child
+
+    _checkpoint_due(monkeypatch)
+    monkeypatch.setattr(maintenance, "spawn_maintenance_job", spawn)
+    unit = maintenance.MaintenanceChild("checkpoint")
+    unit.bind_hold(lambda: held[0])
+    assert unit.tick(data, REPO)
+    unit._thread.join(10)
+    assert not child.killed.is_set() and not unit.owed()
+    assert not (data / "logs" / "supervisor.jsonl").exists(), "a clean checkpoint pass writes no row; a yielded one does"
+
+
+def test_the_handoff_asks_every_lane_before_waiting_and_names_the_child_that_does_not_end(monkeypatch):
+    """Every published child is asked to end before the first wait, one window serves all lanes, and a child whose
+    handle reports no exit leaves its lane named. Lane threads are not part of the question."""
+    from ouroboros import platform_layer
+
+    class Child:
+        def __init__(self, ends):
+            self.ends, self.asked = ends, False
+
+        def poll(self):
+            return -9 if self.asked and self.ends else None
+
+    asked, looks = [], []
+
+    def ask(process):  # a double: no signal may reach a made-up pid
+        asked.append(process)
+        process.asked = True
+
+    monkeypatch.setattr(platform_layer, "kill_process_tree", ask)
+    unit = maintenance.MaintenanceChildren()
+    quick, stubborn = Child(True), Child(False)
+    unit.ordinary._process, unit.promotion._process = quick, stubborn
+    unsettled = maintenance.MaintenanceChild.unsettled
+    monkeypatch.setattr(maintenance.MaintenanceChild, "unsettled", lambda lane: looks.append(len(asked)) or unsettled(lane))
+    assert unit.settle(0.2) == ["promotion"]
+    assert asked == [quick, stubborn] and set(looks) == {2}, "both children were asked before the first look at either"
+    stubborn.ends = True
+    assert unit.settle(0) == [] and asked == [quick, stubborn], "a child that ended is not asked again"
+
+
+def test_the_boot_only_dialogue_call_waits_out_the_update_hold_without_reading(data, monkeypatch):
+    """A providerless boot has no supervisor tick to re-offer a look: its one dialogue call is reserved even while the
+    update door holds, waits in its own loop without touching a store, and runs after the release."""
+    import threading
+
+    from ouroboros import dialogue_store
+    from tests.test_evidence_packs import REPO
+
+    held, reads, done = [True], [], threading.Event()
+    monkeypatch.setattr(dialogue_store, "present", lambda _root: reads.append(1) or True)
+    monkeypatch.setattr(maintenance_jobs, "job", lambda *_a, **_kw: {})
+    monkeypatch.setattr(maintenance, "_dialogue_due", lambda *_a: False)
+    unit = maintenance.MaintenanceChild("ordinary")
+    unit._held = lambda: held[0]
+    assert unit.tick(data, REPO, after_dialogue=done.set)
+    assert not done.wait(0.4) and reads == []
+    held[0] = False
+    assert done.wait(10) and reads == [1]
+    unit._thread.join(10)
+
+
+def _door_ends_the_child(monkeypatch, unit, children, held, *, reopens=True):
+    """A spawn double for a launch the door meets after its publication: the gate closes, the door asks the
+    published child to end and, if REOPENS, declines and reopens before the lane reads on. Launches after the
+    first run undisturbed."""
+    from ouroboros import platform_layer
+
+    monkeypatch.setattr(platform_layer, "kill_process_tree", lambda process: process.kill())  # no signal to a made-up pid
+    spawned = []
+
+    def spawn(root, repo, purpose, **kw):
+        assert kw["direct_interpreter"] is True, "the handle's exit must be the helper's, never a venv redirector's"
+        child = children[len(spawned)]
+        spawned.append(kw["args"])
+        kw["on_spawn"](child)
+        if len(spawned) == 1:
+            held[0] = True
+            unit.end_for_update()
+            held[0] = not reopens
+        return child
+
+    monkeypatch.setattr(maintenance, "spawn_maintenance_job", spawn)
+    return spawned
+
+
+def _phases(data):
+    rows = (data / "logs" / "supervisor.jsonl").read_text(encoding="utf-8").splitlines()
+    return [json.loads(row)["phase"] for row in rows]
+
+
+@pytest.mark.parametrize("door", ["reopens", "stays_closed", None])
+def test_a_pass_the_update_door_ended_sends_no_receipt_and_is_owed_again_whatever_the_gate_says_later(
+        data, monkeypatch, door):
+    """The door ends a published child: that pass is over. It is journaled ``yielded`` (not ``unknown``), sends no
+    receipt into the owner's chat during the handoff, and its look is owed again, also when the door has reopened
+    before the lane reads why its child ended. A child nobody asked to end keeps the ordinary tail."""
+    from tests.test_evidence_packs import REPO, _FakeChild
+
+    (data / "logs").mkdir(exist_ok=True)
+    receipts, held = [], [False]
+    report = json.dumps({"status": "completed", "jobs": {"evidence_index": {"state": "done", "items": 1}}}).encode()
+    monkeypatch.setattr(maintenance, "due", lambda _root, **_select: ["evidence_index"])
+    monkeypatch.setattr(maintenance.delegate_result_taken, "deliver_receipt", lambda _root: receipts.append("taken"))
+    monkeypatch.setattr(maintenance.historical_retirement, "deliver_receipt", lambda _root: receipts.append("history"))
+    unit = maintenance.MaintenanceChild("ordinary")
+    unit.bind_hold(lambda: held[0])
+    if door:
+        _door_ends_the_child(monkeypatch, unit, [_FakeChild(report)], held, reopens=door == "reopens")
+    else:
+        monkeypatch.setattr(maintenance, "spawn_maintenance_job", lambda *_a, **_kw: _FakeChild(report))
+    assert unit.tick(data, REPO, owed_only=True)
+    unit._thread.join(10)
+    assert _phases(data) == ["started", "yielded" if door else "completed"]
+    assert receipts == ([] if door else ["taken", "history"])
+    assert unit.owed() is bool(door) and unit._yield is False, "the fact ends with its pass"
+
+
+def test_a_checkpoint_pass_the_door_ended_does_not_look_again_and_a_trash_pass_keeps_its_window_and_sibling(
+        data, monkeypatch):
+    """A checkpoint child can report its job done and still be ended by the door: no second look follows under the
+    hold. A trash child the door ended may already have removed a tree: its sibling is still asked to look, and
+    the retry window of the interrupted look comes back with it."""
+    from tests.test_evidence_packs import REPO, _FakeChild
+
+    (data / "logs").mkdir(exist_ok=True)
+    looks, held = [], [False]
+    _checkpoint_due(monkeypatch, lambda *_a: looks.append(held[0]) or True)
+    done = json.dumps({"status": "completed", "jobs": {"wal_checkpoint": {"state": "done", "items": 1}}}).encode()
+    lanes = maintenance.MaintenanceChildren()
+    lanes.bind_hold(lambda: held[0])
+    _door_ends_the_child(monkeypatch, lanes.checkpoint, [_FakeChild(done)], held, reopens=False)
+    assert lanes.checkpoint.tick(data, REPO)
+    lanes.checkpoint._thread.join(10)
+    assert looks == [False] and lanes.checkpoint.owed(), "one look; the next waits for the release"
+
+    held[0] = False
+    monkeypatch.setattr(maintenance, "due", lambda _root, **_select: ["custody_trash"])
+    _door_ends_the_child(monkeypatch, lanes.trash, [_FakeChild(b"")], held)
+    lanes.trash.request(retry=True)
+    lanes.ordinary._owed = False
+    assert lanes.trash.tick(data, REPO, owed_only=True)
+    lanes.trash._thread.join(10)
+    assert lanes.ordinary.owed() and lanes.trash.owed() and lanes.trash._retry
+
+
+def test_the_boot_only_dialogue_call_survives_a_door_that_ended_its_child_and_reopened(data, monkeypatch):
+    """A providerless boot has one dialogue call and no tick to offer another: when the door ends its child and
+    reopens before the lane reads on, the call looks again, runs the import and still reaches its callback."""
+    import threading
+
+    from ouroboros import dialogue_store
+    from tests.test_evidence_packs import REPO, _FakeChild
+
+    (data / "logs").mkdir(exist_ok=True)
+    held, done = [False], threading.Event()
+    imported = json.dumps({"status": "completed", "jobs": {"dialogue_import": {"state": "done", "items": 1}}}).encode()
+    monkeypatch.setattr(dialogue_store, "present", lambda _root: True)
+    monkeypatch.setattr(maintenance_jobs, "job", lambda *_a, **_kw: {})
+    monkeypatch.setattr(maintenance, "_dialogue_due", lambda *_a: True)
+    unit = maintenance.MaintenanceChild("ordinary")
+    unit.bind_hold(lambda: held[0])
+    ended, ran = _FakeChild(b""), _FakeChild(imported)
+    ran.returncode = 0  # the exit the dialogue loop reads off a child that finished
+    spawned = _door_ends_the_child(monkeypatch, unit, [ended, ran], held)
+    assert unit.tick(data, REPO, after_dialogue=done.set)
+    assert done.wait(10), "the one call was lost with the child the door ended"
+    unit._thread.join(10)
+    assert spawned == [("--dialogue-only",)] * 2 and _phases(data) == ["started", "yielded", "started", "completed"]
+
+
+def test_each_dispatch_of_a_look_binds_the_lanes_to_this_servers_writer_gate(data, monkeypatch):
+    """The supervisor's tick and the providerless boot's dialogue call both hand out lanes that read this server's
+    writer gate, with no call on the boot path: lanes nobody dispatched never hold (the child interpreter, a manual
+    run), and a dispatched lane follows the gate both ways. The read imports nothing: a look is dispatched although
+    the pool module is not loaded (a providerless boot; a module an interrupted merge left unimportable), holds
+    nothing then, and follows the gate as soon as its owner is loaded."""
+    import sys
+
+    import supervisor.workers as workers
+    from ouroboros import server_boot, server_maintenance
+    from tests.test_evidence_packs import REPO
+
+    monkeypatch.setattr(server_maintenance, "DATA_DIR", data)
+    monkeypatch.setattr("ouroboros.config.REPO_DIR", REPO)
+    for dispatch in (server_maintenance._tick_maintenance_child, lambda: server_boot.recover_dialogue(data, REPO)):
+        lanes = maintenance.MaintenanceChildren()
+        monkeypatch.setattr(maintenance, "child", lanes)
+        ticks = []
+        monkeypatch.setattr(lanes, "tick", lambda *_a, **_kw: ticks.append(1))
+        workers.close_repo_writer_admission("managed_update:smart", "return-id")
+        try:
+            assert not any(lane._held() for lane in lanes._lanes), "unbound lanes never hold"
+            monkeypatch.delitem(sys.modules, "supervisor.workers")
+            dispatch()
+            assert ticks == [1] and "supervisor.workers" not in sys.modules, "the look went out and imported no pool"
+            assert not any(lane._held() for lane in lanes._lanes), "a pool that is not loaded closed no gate"
+            monkeypatch.setitem(sys.modules, "supervisor.workers", workers)
+            assert all(lane._held() for lane in lanes._lanes), "asked at every check: the loaded owner's gate holds"
+        finally:
+            monkeypatch.setitem(sys.modules, "supervisor.workers", workers)
+            workers.open_repo_writer_admission()
+        assert not any(lane._held() for lane in lanes._lanes)

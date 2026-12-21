@@ -333,8 +333,9 @@ def test_a_root_detail_names_no_helper_selection_and_root_admission_strips_one(t
 
 
 @pytest.mark.parametrize("producer", ["invalid_depth", "project_state", "preflight_unreadable", "preparation_unknown",
-                                     "preparation_live", "preparation_recovered", "preparation_write_failed",
-                                     "preparation_recovered_write_failed", "preparation_unmarked_write_failed"])
+                                     "preparation_fixed", "preparation_live", "preparation_recovered", "preparation_write_failed",
+                                     "preparation_recovered_write_failed", "preparation_unmarked_write_failed",
+                                     "preparation_fixed_write_failed"])
 def test_every_rejection_producer_names_the_refused_childs_selection_live_and_on_replay(tmp_path, monkeypatch, producer):
     """Admission and preparation refusals retain the request even when the result cannot answer."""
     from ouroboros.gateway.history import make_chat_history_endpoint
@@ -370,8 +371,9 @@ def test_every_rejection_producer_names_the_refused_childs_selection_live_and_on
     def inaccessible(*_args, **_kwargs):
         raise OSError("task authority unavailable")
 
-    unrecorded = producer in {"preflight_unreadable", "preparation_unknown", "preparation_write_failed",
-                              "preparation_recovered_write_failed", "preparation_unmarked_write_failed"}
+    lost_receipt = producer == "preparation_fixed_write_failed"
+    unrecorded = lost_receipt or producer in {"preflight_unreadable", "preparation_unknown", "preparation_write_failed",
+                                             "preparation_recovered_write_failed", "preparation_unmarked_write_failed"}
     if producer == "invalid_depth":
         events._handle_schedule_task({**event, "depth": "not-a-depth"}, ctx)
     elif producer == "project_state":
@@ -398,11 +400,14 @@ def test_every_rejection_producer_names_the_refused_childs_selection_live_and_on
         else:  # after a restart: only the durable row and its marker, no event
             row = load_task_result(tmp_path, tid, strict=True)
             claim = prep.PreparationClaim.recovered(tmp_path, row, row[prep.MARKER])
+        if unrecorded and producer != "preparation_unknown":
+            monkeypatch.setattr(task_admission, "persist_never_admitted_refusal", inaccessible)
         if producer == "preparation_unknown":
             claim.disclose_unknown()
+        elif producer == "preparation_fixed" or lost_receipt:
+            reason = prep.INTERRUPTED_BY_RESTART
+            assert claim.refuse(prep._DETAILS[reason], reason) is (not lost_receipt)
         else:
-            if unrecorded:
-                monkeypatch.setattr(task_admission, "persist_never_admitted_refusal", inaccessible)
             assert claim.refuse("Subagent not scheduled: its workspace preparation failed: boom",
                                 "admission_preparation_failed") is (not unrecorded)
     stored = load_task_result(tmp_path, tid, strict=True)
@@ -413,6 +418,13 @@ def test_every_rejection_producer_names_the_refused_childs_selection_live_and_on
     assert notices[0]["requested_executor_route"] == SELECTED
     assert notices[0]["parent_cognitive_route"] == COGNITION
     assert "work-account" not in json.dumps(notices[0]), "the row's account pin never travels with the selection"
+    fixed_rejection = lost_receipt or producer in {"preflight_unreadable", "preparation_unknown", "preparation_fixed",
+                                                  "preparation_unmarked_write_failed"}
+    if fixed_rejection:
+        assert notices[0]["notice"]["template"] == notices[0]["error"]
+        assert notices[0]["notice"]["code"] == "task_schedule_refused"
+    if producer == "preparation_live":
+        assert "boom" in notices[0]["error"] and "notice" not in notices[0], "raw diagnostics are not templates"
     if unrecorded:  # The refusal's own progress row must suffice even while its exact authority is unreadable.
         from ouroboros.task_reads import TaskReads
 
@@ -421,6 +433,9 @@ def test_every_rejection_producer_names_the_refused_childs_selection_live_and_on
             inaccessible() if task_id == tid else effective(reads, task_id)))
         if producer == "preparation_unmarked_write_failed":
             assert notices[0]["error"] == prep._DETAILS[prep.REQUEST_ORPHANED]
+        elif lost_receipt:
+            assert "scheduled_result_authority_unknown" not in notices[0]["error"]
+            assert notices[0]["notice"]["details"] == "scheduled_result_authority_unknown"
         else:
             assert ("unreadable" in notices[0]["error"] or "scheduled_result_authority_unknown" in notices[0]["error"])
     response = asyncio.run(make_chat_history_endpoint(tmp_path)(SimpleNamespace(query_params={"limit": "20"})))
@@ -428,6 +443,9 @@ def test_every_rejection_producer_names_the_refused_childs_selection_live_and_on
                and row.get("subagent_event") == "rejected"]
     assert [row.get("requested_executor_route") for row in replays] == [SELECTED]
     assert replays[0]["parent_cognitive_route"] == COGNITION
+    if fixed_rejection:
+        assert replays[0]["notice"]["template"] == notices[0]["notice"]["template"]
+        assert replays[0]["notice"].get("details") == notices[0]["notice"].get("details")
 
 
 @pytest.mark.parametrize(("model", "local", "cost", "billing", "price"), [

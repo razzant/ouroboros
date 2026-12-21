@@ -561,9 +561,11 @@ def test_main_copy_survives_census_before_ack_and_shows_recorded_answer(
                             result = wait_durable_result(oracle, task_id, timeout=90)
                         rounds = [body_text(body) for _kind, body in list(stub.calls)
                                   if body.get("tools") and f"and wrote: {COMMENT}" in body_text(body)]
-                        assert rounds and f"The owner pressed option 2 («{WINNER}», your text) and wrote: {COMMENT}" in rounds[0], (
-                            stub.kinds())
+                        assert rounds, stub.kinds()
                         record["answer_round"] = rounds[0][rounds[0].index("[Owner quiz answer]"):][:600]
+                        chosen = (f"The owner pressed option 2 («{WINNER}», your text, as is its detail "
+                                  f"«Include the independent replication too.») and wrote: {COMMENT}")
+                        assert chosen in rounds[0], record["answer_round"]
 
                         # Only the Main copy went: the exact question still opens in its Project, with the record.
                         final_phase = {"completed": "done", "failed": "error", "cancelled": "cancelled"}[result["status"]]

@@ -661,6 +661,9 @@ def test_cancellation_wins_and_late_scratch_result_is_deleted(tmp_path):
         trace_summary="late trace",
     )
 
+    assert not remove_subagent_task_drive(tmp_path, child_id, live=lambda _task: False)
+    assert scratch.is_dir()  # no durable end of the parent yet
+    write_task_result(tmp_path, "parent1", "completed")
     assert remove_subagent_task_drive(tmp_path, child_id, live=lambda _task: False) is True
     assert not scratch.parent.exists()
     raw = load_task_result(tmp_path, child_id) or {}
@@ -980,10 +983,10 @@ def test_the_disposition_enum_and_its_cost_come_from_one_place():
     single = payload["disposition"]
     batch = payload["children"]["items"]["properties"]["disposition"]
 
-    assert single is batch or single == batch
-    for schema in (single, batch):
-        assert schema["enum"] == sorted(CHILD_RESULT_DISPOSITIONS)
-        assert schema["enum"] == ["deferred", "integrated", "irrelevant"]
-        for value in CHILD_RESULT_DISPOSITIONS:
-            assert value in schema["description"], value
-        assert "degraded/best_effort" in schema["description"]
+    assert single["enum"] == batch["enum"] == sorted(CHILD_RESULT_DISPOSITIONS)
+    assert single["enum"] == ["deferred", "integrated", "irrelevant"]
+    for value in CHILD_RESULT_DISPOSITIONS:
+        assert value in single["description"], value
+    assert "degraded/best_effort" in single["description"]
+    assert "payload.disposition" in batch["description"]
+    assert len(batch["description"]) < len(single["description"])

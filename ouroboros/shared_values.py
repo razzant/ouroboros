@@ -199,11 +199,22 @@ def token_digests(skeleton: bytes) -> List[str]:
     return list(dict.fromkeys(match.group(1).decode("ascii") for match in TOKEN_PATTERN.finditer(skeleton)))
 
 
+def expand_order(document: Any) -> Iterator[str]:
+    """The digests ``expand`` asks ``resolve`` for, in its order, one per position (a repeated part repeats)."""
+    if isinstance(document, dict):
+        for item in document.values():
+            if isinstance(item, dict):
+                yield from expand_order(item)
+            elif isinstance(item, list):
+                yield from filter(None, map(token_digest, item))
+
+
 def expand(document: Any, resolve: Callable[[str], Any]) -> Any:
     """The parsed whole of a parsed skeleton: tokens at the rule's positions replaced by ``resolve(digest)``.
 
     Only the rule's positions are read: an element kept inline is placed as it is, never searched,
-    so a token-shaped dict inside it stays data. ``resolve`` returns the part's parsed value or raises.
+    so a token-shaped dict inside it stays data. ``resolve`` returns the part's parsed value or raises;
+    ``expand_order`` names the same positions in the same order, so a reader can fetch ahead of it.
     """
     if isinstance(document, dict):
         out: Dict[str, Any] = {}

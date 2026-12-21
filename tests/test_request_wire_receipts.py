@@ -137,6 +137,95 @@ def _canonical_call(call_id="call-1", name="probe", arguments='{"marker":"ok"}')
     }
 
 
+@pytest.mark.parametrize("mind_layer, learned, require_parameters, owner_learned, expected", [
+    pytest.param(False, False, False, False, 393_216, id="owner-pool-original"),
+    pytest.param(False, True, False, False, 65_536, id="owner-pool-prepared"),
+    pytest.param(True, False, False, False, 393_216, id="mind-pool-original"),
+    pytest.param(True, True, False, False, 65_536, id="switch-restores-temperature"),
+    pytest.param(True, True, True, True, 65_536, id="switch-applies-owner-profile-action"),
+    pytest.param(True, True, True, False, 131_072, id="switch-cannot-borrow-mind-action"),
+])
+def test_openrouter_reply_sizes_the_learned_cache_projection(
+    monkeypatch, mind_layer, learned, require_parameters, owner_learned, expected,
+):
+    from ouroboros import request_wire_recovery as recovery, usage_accounting as ua
+    from ouroboros.context_window import WindowLimit, WindowRecord
+    from ouroboros.llm_attempt import _finalized_physical_candidate, recipient_scope
+    from ouroboros.pricing import PricingSchedule
+    from ouroboros.response_limits import ResponseLimit
+    from ouroboros.utils import utc_now_iso
+
+    model, asked = "vendor/shape-test", 393_216
+    owner_pool = {"zdr": True, **({"require_parameters": True} if require_parameters else {})}
+    target = {"provider": "openrouter", "base_url": "https://openrouter.ai/api/v1", "model": model,
+              "usage_model": model, "resolved_model": model, "supports_openrouter_extensions": True, "api_key": "fixture",
+              "provider_routing": owner_pool, "work_route_options": {"only": ["standard"]} if mind_layer else None,
+              "_raised_openrouter_parameters": frozenset({"max_tokens", "reasoning", "temperature"})}
+    scope, stamped = recipient_scope(target), utc_now_iso()
+    assert scope  # the owner maximum and the total must be bound to this recipient
+    window = WindowLimit(1_048_576, "total", "provider_metadata", stamped)
+    context = ua.PhysicalAttemptContext("owner_max", "max", "fresh_route_usage", scope, "exec:round:1", None,
+        window.tokens, False, False, measurement_density=1.0, window_observation_fp=scope,
+        window_record=WindowRecord(scope, total=window, reserve=65_536))
+    monkeypatch.setattr("ouroboros.response_limits.response_limit_for_target",
+                        lambda _target: ResponseLimit(asked, "asserted", "owner_ack", stamped))
+    payload = {"model": model, "max_tokens": asked, "service_tier": "flex", "temperature": 0.25,
+               "extra_body": {"reasoning": {"effort": "high"}}, "messages": [{"role": "user", "content": [
+                   {"type": "text", "text": "preserved", "cache_control": {"type": "ephemeral"}}]}]}
+    original_messages = copy.deepcopy(payload["messages"])
+    initial_pool = {**owner_pool, **({"only": ["standard"]} if mind_layer else {})}
+    initial = {**payload, "extra_body": {**payload["extra_body"], "provider": initial_pool}}
+    profile = wire.build_request_wire_profile(target, initial, api_surface="chat.completions")
+    owner_profile = wire.build_request_wire_profile(
+        target, {**payload, "extra_body": {**payload["extra_body"], "provider": owner_pool}}, api_surface="chat.completions",
+    )
+    records = tuple(wire.StoredWireAction({"kind": "drop_field", "fields": [field],
+                    "reason_code": "provider_recovery_succeeded"}, stamped) for field in ("cache_control", "temperature"))
+    action_store = {profile: records} if learned else {}
+    if owner_learned:
+        assert owner_profile != profile
+        action_store[owner_profile] = (records[1],)
+    monkeypatch.setattr(recovery, "read_wire_action_records", lambda key: action_store.get(key, ()))
+    estimates = []
+
+    def measure(request, _fallback):
+        estimates.append(200_000 + isinstance(request["messages"][-1]["content"], list))
+        return estimates[-1]
+
+    monkeypatch.setattr("ouroboros.context_fit.bounded_prompt_tokens_for_payload", measure)
+    catalog = {tier: PricingSchedule((base, None, None, base), ((200_000, (upper, None, None, upper)),),
+        source={"endpoint_tag": tier, "processing": tier, "context_length": window.tokens, "max_completion_tokens": cap,
+                "is_zdr": True, "supported_parameters": ["max_tokens", "reasoning"] + (
+                    ["temperature"] if tier == "standard" else [])})
+        for tier, base, upper, cap in [("economy", 1.5, 3.0, 65_536), ("standard", 3.0, 2.0, asked)]}
+
+    pool_changed = mind_layer and learned and (not require_parameters or owner_learned)
+    with ua.bind_physical_attempt_context(context), recovery.request_wire_call_scope():
+        physical = _finalized_physical_candidate(target, payload, "chat.completions", openrouter_catalog=catalog)
+        manifest = recovery.current_wire_candidate()
+        source = recovery.registered_source_payload(physical)
+        assert manifest.candidate_sha256 == wire.physical_candidate_sha256(physical)
+        assert manifest.accepted_profile == wire.build_request_wire_profile(target, physical, api_surface="chat.completions")
+        assert manifest.source_payload_sha256 == wire.physical_candidate_sha256(source)
+        assert manifest.source_profile == (owner_profile if pool_changed else profile)
+        assert source["temperature"] == 0.25 and source["max_tokens"] == expected
+        assert isinstance(source["messages"][-1]["content"], str) is pool_changed
+    assert physical["extra_body"]["provider"] == (owner_pool if pool_changed else initial_pool)
+    assert target["_routing_provenance"].get("_drop_code") == ("empty_provider_pool" if pool_changed else None)
+    assert target.get("_mind_routing_layer_active") == ("mind_work" if mind_layer and not pool_changed else None)
+    assert ("temperature" not in physical) is (owner_learned or learned and not pool_changed)
+    actions = {(step.profile, tuple(step.action["fields"]), step.source) for step in manifest.applied_actions}
+    expected_actions = {(owner_profile, ("temperature",), "durable")} if owner_learned else (
+        {(profile, (field,), "durable") for field in ("cache_control", "temperature")} if learned and not pool_changed else set())
+    assert actions == expected_actions
+    assert not manifest.pending
+    assert estimates == ([200_001, 200_000] if learned and mind_layer else [200_000 if learned else 200_001])
+    assert physical["service_tier"] == "flex" and physical["max_tokens"] == expected
+    assert physical["messages"] == ([{"role": "user", "content": "preserved"}] if learned else original_messages)
+    assert payload["messages"] == original_messages  # durable repair did not rewrite the transcript
+    assert payload["temperature"] == 0.25 and payload["max_tokens"] == asked
+
+
 def test_value_profile_retains_paths_presence_and_exact_pre_step_binding():
     source = _payload()
     profile = _profile(source, value_fields=("temperature", "reasoning_effort"))
@@ -978,10 +1067,90 @@ def test_processing_rebind_keeps_the_bound_projection_after_catalog_changes():
     assert send_target == _target()
 
 
+def test_openrouter_processing_rebind_and_reroute_reseal_session_id():
+    from ouroboros.llm import LLMClient
+    from ouroboros.openrouter_attribution import openrouter_session_key
+    from ouroboros.request_wire_receipts import physical_candidate_sha256, rebind_processing_candidate
+    from ouroboros.request_wire_recovery import _processing_retry, _safe_target, request_wire_call_scope
+    from ouroboros.transport_custody import ProcessingNotStarted
+    from ouroboros.usage_accounting import PhysicalAttemptCapture
+
+    base = "ouroboros-session-0123456789abcdef0123456789abcdef"
+    target = {
+        "provider": "openrouter",
+        "resolved_model": "google/gemini-4-neon",
+        "usage_model": "openrouter@personal-neon::google/gemini-4-neon",
+        "base_url": "https://openrouter.ai/api/v1",
+        "supports_openrouter_extensions": True,
+        "processing_preference": "economy",
+        "processing_native_origin": "preference",
+        "openrouter_session_base": base,
+    }
+    assert _safe_target(target)["openrouter_session_base"] == base
+    flex_sid = openrouter_session_key(base, connection="personal-neon", service_tier="flex")
+    std_sid = openrouter_session_key(base, connection="personal-neon", service_tier="default")
+    source = {
+        "model": "google/gemini-4-neon",
+        "messages": [{"role": "user", "content": "hi"}],
+        "service_tier": "flex",
+        "extra_body": {"reasoning": {"effort": "high"}, "session_id": flex_sid},
+    }
+    # 1) Registered rebind_processing_candidate reseals both source and physical session_id to default.
+    with request_wire_call_scope():
+        candidate = bind_wire_candidate(
+            target=target, api_surface="chat.completions", source_payload=source,
+            candidate_spec=WireCandidateSpec("none", "high", "requested_wire_form"),
+            requested_effort="high", ladder_ordinal=1,
+        )
+        rebuilt, new_source, _ = rebind_processing_candidate(
+            candidate, target=target, source_payload=source, field_name="service_tier", standard_value="default",
+        )
+    assert new_source["extra_body"]["session_id"] == std_sid
+    assert rebuilt.physical_payload()["extra_body"]["session_id"] == std_sid
+
+    # 2) Unregistered _processing_retry branch also reseals session_id to default.
+    err = ProcessingNotStarted(RuntimeError("flex capacity"), reason="tier_unavailable")
+    err.physical_attempt_capture = PhysicalAttemptCapture(
+        attempt_id="a1", model=target["usage_model"], provider="openrouter",
+        candidate_measurement_kind="chat_completions",
+        state="settled", candidate_raw_sha256=physical_candidate_sha256(source),
+    )
+    with request_wire_call_scope():
+        unreg = _processing_retry(source, err, target)
+    assert unreg is not None and unreg["service_tier"] == "default"
+    assert unreg["extra_body"]["session_id"] == std_sid
+
+    # 3) Deliberate reroute rotates openrouter_session_base so a later processing rebind never reverts to base.
+    reroute_target = dict(target)
+    reroute_payload = copy.deepcopy(source)
+    LLMClient._rotate_openrouter_session_affinity(reroute_payload, reroute_target)
+    rotated_base = reroute_target["openrouter_session_base"]
+    assert rotated_base != base
+    assert reroute_payload["extra_body"]["session_id"] == openrouter_session_key(
+        rotated_base, connection="personal-neon", service_tier="flex",
+    )
+    with request_wire_call_scope():
+        cand2 = bind_wire_candidate(
+            target=reroute_target, api_surface="chat.completions", source_payload=reroute_payload,
+            candidate_spec=WireCandidateSpec("none", "high", "requested_wire_form"),
+            requested_effort="high", ladder_ordinal=1,
+        )
+        rebuilt2, new_src2, _ = rebind_processing_candidate(
+            cand2, target=reroute_target, source_payload=reroute_payload,
+            field_name="service_tier", standard_value="default",
+        )
+    expected_rot_std = openrouter_session_key(rotated_base, connection="personal-neon", service_tier="default")
+    assert new_src2["extra_body"]["session_id"] == expected_rot_std
+    assert rebuilt2.physical_payload()["extra_body"]["session_id"] == expected_rot_std
+    assert expected_rot_std != std_sid
+
+
 @pytest.mark.parametrize("initially_visible", [False, True])
-def test_field_retry_uses_the_bound_projection_not_current_visibility(initially_visible):
+@pytest.mark.parametrize("lower_reply", [False, True])
+def test_field_retry_uses_the_bound_projection_not_current_visibility(initially_visible, lower_reply):
     from ouroboros.request_wire_recovery import (
-        current_wire_candidate, plan_wire_retry_from_body_error, register_wire_candidate, request_wire_call_scope,
+        current_wire_candidate, plan_wire_retry_from_body_error, rebind_registered_source,
+        register_wire_candidate, request_wire_call_scope,
     )
     from tests.test_openai_chat_dispatch_review import _long_tool
 
@@ -1001,6 +1170,14 @@ def test_field_retry_uses_the_bound_projection_not_current_visibility(initially_
         register_wire_candidate(candidate, target=_target(), source_payload=source)
         available.clear()
         available.add("other")
+        if lower_reply:
+            def lower(payload):
+                return {**payload, "max_completion_tokens": 131_072}
+
+            assert rebind_registered_source(original, lower, keep_projection=True) == lower(original)
+            assert current_wire_candidate().custom_catalog_sha256 == candidate.custom_catalog_sha256
+            assert current_wire_candidate().pending == candidate.pending
+            original = lower(original)
         outcome = plan_wire_retry_from_body_error({
             "status": 400, "param": "temperature", "message": "Unsupported parameter: temperature",
         })

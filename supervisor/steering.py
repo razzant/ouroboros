@@ -147,8 +147,7 @@ def _refusal_row(ctx: Any, evt: Dict[str, Any], target: str, target_label: str, 
 
     It replies to the act's own owner message, never to the target task's origin.
     """
-    from ouroboros.project_dialogue import routing_refusal_cause
-    from supervisor.events_project_routing import _routing_notice_reply
+    from supervisor.events_project_routing import _routing_notice_reply, routing_refusal_notice
     from supervisor.message_bus import notification_chat_route
 
     chat = notification_chat_route(evt.get("chat_id"))
@@ -162,10 +161,11 @@ def _refusal_row(ctx: Any, evt: Dict[str, Any], target: str, target_label: str, 
                 reply = {}
         else:
             reply = _routing_notice_reply(ctx, evt, chat)
+        text, said = routing_refusal_notice("steer_task", status, reason, target_label or "Task")
         ctx.send_with_budget(
-            chat, f"{target_label or 'Task'} · {routing_refusal_cause('steer_task', status, reason, None)}",
+            chat, text,
             role="system", system_type="steer_not_delivered", task_id=target,
-            progress_meta={"routing_notice_carrier": "system", "reply_to": reply},
+            progress_meta={"routing_notice_carrier": "system", "reply_to": reply, "notice": said["notice"]},
         )
     except Exception:
         log.warning("steer refusal row failed for %s", target, exc_info=True)
@@ -221,14 +221,16 @@ def _steer_receipt(
         # (7A). The receiving task's own timeline gets ``task_message_injected``
         # when it drains the row; this row lands in the SENDER's timeline (keyed
         # on its id), so a refusal a target never saw is still visible somewhere.
+        read = receipt.get("status") == "read"
         try:
             ctx.append_jsonl(ctx.DRIVE_ROOT / "logs" / "events.jsonl", {
                 "ts": utc_now_iso(),
                 "type": "task_message_routed",
                 "task_id": str(_issuer(evt).get("task_id") or ""),
                 "target_task_id": target,
-                "status": "written" if status == "delivered" else "refused",
-                "reason": reason,
+                "status": "read" if read else {"delivered": "written", "unconfirmed": "unconfirmed"}.get(status, "refused"),
+                "reason": "" if read else reason,
+                **({"mailbox_write_status": "unconfirmed"} if read and status == "unconfirmed" else {}),
                 "routing_token": str(evt.get("routing_token") or ""),
             })
         except Exception:
@@ -395,7 +397,7 @@ def _handle_steer_task(evt: Dict[str, Any], ctx: Any) -> None:
     direct_lock_held = False
     queue_lock_held = False
     fence_generation_changed = False
-    delivered = False
+    status, reason = "delivered", ""
     # A refusal found inside the admission transaction: (status, reason, the carrier its
     # receipt selected). Nothing was written or staged. No refusal returns early (GR2-9):
     # each falls through so its owner notice runs AFTER the locks are released (a chat
@@ -458,26 +460,31 @@ def _handle_steer_task(evt: Dict[str, Any], ctx: Any) -> None:
         if cancelling is not None:
             refused = ("rejected", "cancel_pending", cancelling)
         elif refused is None:
-            from ouroboros.owner_relay import write_relay
-            relay_entry, newly_written = write_relay(
-                drive, target, relay_id=str(evt.get("relay_id") or routing_token or msg_id),
-                note=message, quotes=list(evt.get("quotes") or []), chat_id=chat_id, summary=str(evt.get("summary") or ""),
-                teller_task_id=issuer_task_id, canonical_root=ctx.DRIVE_ROOT, sender_origin=evt.get("sender_origin"),
-                client_surface=evt.get("client_surface"))
-            delivered = True
-            if not newly_written or not evt.get("quotes"):
-                active_fence = None  # context alone supersedes no reviewed owner answer
-            if direct_active and newly_written and evt.get("quotes"):
-                direct_agent._owner_message_generation = int(
-                    getattr(direct_agent, "_owner_message_generation", 0) or 0
-                ) + 1
-            else:
-                if isinstance(active_fence, dict) and str(active_fence.get("status") or "") == "active":
+            from ouroboros.owner_relay import RelayWriteUnconfirmed, write_relay
+
+            try:
+                relay_entry, may_hold_new_mail = write_relay(
+                    drive, target, relay_id=str(evt.get("relay_id") or routing_token or msg_id),
+                    note=message, quotes=list(evt.get("quotes") or []), chat_id=chat_id, summary=str(evt.get("summary") or ""),
+                    teller_task_id=issuer_task_id, canonical_root=ctx.DRIVE_ROOT, sender_origin=evt.get("sender_origin"),
+                    client_surface=evt.get("client_surface"))
+            except RelayWriteUnconfirmed as exc:
+                log.warning("steer_task mailbox delivery unconfirmed for task %s", target, exc_info=True)
+                may_hold_new_mail = exc.row_visible is not False  # a read gap can still hide a deliverable quote
+                if may_hold_new_mail:
+                    status, reason = "unconfirmed", "mailbox_write_unconfirmed"
+                else:
+                    # Read back under the mail lock: no whole row, the only form a drain delivers. The torn bytes
+                    # stay their own skipped line, so the same choice can be made again.
+                    refused = refuse("mailbox_write_failed")
+            if may_hold_new_mail and evt.get("quotes"):
+                if direct_active:
+                    direct_agent._owner_message_generation = int(getattr(direct_agent, "_owner_message_generation", 0) or 0) + 1
+                elif isinstance(active_fence, dict) and str(active_fence.get("status") or "") == "active":
                     active_fence["owner_message_generation"] = int(
                         active_fence.get("owner_message_generation") or 0
                     ) + 1
                     fence_generation_changed = True
-            delivered = True
     except Exception:
         log.warning("steer_task delivery failed for task %s", target, exc_info=True)
         refused = refuse("mailbox_write_failed")
@@ -492,13 +499,14 @@ def _handle_steer_task(evt: Dict[str, Any], ctx: Any) -> None:
         status, reason, carrier = refused
         if _notice_row_owed(evt, carrier):
             _refusal_row(ctx, evt, target, target_label, status, reason)
-    if delivered:
-        if fence_generation_changed:
-            ctx.persist_queue_snapshot(reason="acceptance_fence_owner_message")
+        return
+    if fence_generation_changed:
+        ctx.persist_queue_snapshot(reason="acceptance_fence_owner_message")
+    if status == "delivered":
         log.info("steer_task: delivered to task %s (chat %s) on drive %s", target, chat_id, drive)
         # The one visible forward is separate from the silent source receipt.
         from ouroboros.owner_relay import publish_relay
         publish_relay(ctx.DRIVE_ROOT, target, relay_entry, getattr(ctx, "bridge", None), task)
-        _steer_receipt(
-            ctx, evt, target, target_label=target_label, status="delivered",
-        )
+    receipt = _steer_receipt(ctx, evt, target, target_label=target_label, status=status, reason=reason)
+    if status == "unconfirmed" and _notice_row_owed(evt, receipt.get("routing_notice_carrier")):
+        _refusal_row(ctx, evt, target, target_label, status, reason)

@@ -91,6 +91,176 @@ def test_keyed_terminal_api_error_is_replayed_while_sibling_is_late(tmp_path, mo
         assert late_finished.wait(60), "late sibling did not finish"
 
 
+def test_a_call_notes_only_what_its_own_workers_may_still_pay(tmp_path, monkeypatch):
+    """#3418: as a call returns or fails, custody notes in that call's own ledger (``review_price.note_send``) each
+    worker it started that could still hand off, send or read. Neither strict JSON nor an unparsed verdict proves a
+    new Light call; a first handoff stays first. A relay to the live worker and a replay of settled answers are
+    joins and add nothing to the observing call's ledger."""
+    import threading
+    from types import SimpleNamespace
+
+    from ouroboros.review_custody import run_custodied_review_slots
+    from ouroboros.review_execution import ReviewRouteKind
+    from ouroboros.review_price import note_send
+    from ouroboros.review_substrate import ReviewActorRecord, ReviewRequest, ReviewSlot
+    from ouroboros.review_wave import ReviewWave
+    from ouroboros.usage_accounting import UsageScope
+
+    methods = {"strict": "strict", "unparsed": "unparsed", "handed": "unparsed"}
+    release, started = threading.Event(), threading.Condition()
+    started_left = set()
+    threads = []
+    caller, real_start = threading.current_thread(), threading.Thread.start
+
+    def track_start(thread):
+        real_start(thread)
+        if threading.current_thread() is caller and thread.name.startswith("ouroboros-review-"):
+            threads.append(thread)
+
+    monkeypatch.setattr(threading.Thread, "start", track_start)
+    ctx = SimpleNamespace(_review_continuation_sends={})
+    _freeze_slot_clock(monkeypatch)
+    request = ReviewRequest(surface="plan_review", goal="review", task_id="own-ledger",
+                            retry_key="plan_review:own-ledger:1")
+    slots = [ReviewSlot(slot_id=slot_id, model="test/model", route=ReviewRouteKind.API_CHAT,
+                        timeout_sec=0.2 if slot_id in methods else 0.01) for slot_id in (*methods, "left")]
+
+    def run_slot(slot, operation_id, _retry_state, _deadline, _checkpoint):
+        if slot.slot_id == "handed":  # as ``continuation_send_admitted`` notes a start it handed off first
+            note_send(ctx._review_continuation_sends, operation_id, True)
+        if slot.slot_id == "left":
+            with started:
+                started_left.add(operation_id)
+                started.notify_all()
+            assert release.wait(60), "a left worker was never released"
+        return ReviewActorRecord(slot_id=slot.slot_id, model=slot.model, status="ok", raw_text="[]",
+                                 operation_id=operation_id, usage={"verdict_method": methods.get(slot.slot_id, "")})
+
+    def error_actor(slot, error, operation_id="", operation_state="settled"):
+        return ReviewActorRecord(slot_id=slot.slot_id, model=slot.model, status="error", error=error,
+                                 operation_id=operation_id, operation_state=operation_state)
+
+    failing = ReviewRequest(surface="plan_review", goal="review", task_id="own-ledger",
+                            retry_key="plan_review:own-ledger:2")
+    failure = OSError("the call failed after it started its worker")
+    failed_operation_id = None
+    real_collect = ReviewWave.collect
+
+    def collect(wave, request, slot_entries, slot_deadlines, *args, clock, **kwargs):
+        nonlocal failed_operation_id
+        entry = slot_entries["left"]
+        assert not entry.returned.is_set(), "the left worker returned before it could block"
+        with started:
+            assert started.wait_for(lambda: entry.operation_id in started_left, timeout=10), (
+                f"left worker {entry.operation_id} did not enter run_slot"
+            )
+        if request.retry_key == failing.retry_key:
+            failed_operation_id = entry.operation_id
+            raise failure
+        # Expire only the blocked seat, and only after it has entered run_slot.
+        return real_collect(
+            wave, request, slot_entries, slot_deadlines, *args,
+            clock=lambda slot_id: slot_deadlines[slot_id] if slot_id == "left" else clock(slot_id),
+            **kwargs,
+        )
+
+    monkeypatch.setattr(ReviewWave, "collect", collect)
+    args = dict(request=request, slots=slots, usage_ctx=ctx, task_id=request.task_id, usage_meta={},
+                review_usage_scope=UsageScope(drive_root=tmp_path, task_id=request.task_id),
+                run_slot=run_slot, error_actor=error_actor)
+    try:
+        first = run_custodied_review_slots(**args)
+        ops = {actor.slot_id: actor.operation_id for actor in first}
+        assert [actor.operation_state for actor in first if actor.slot_id == "left"] == ["in_flight"]
+        assert ctx._review_continuation_sends == {ops["handed"]: True, ops["left"]: False}
+        ctx._review_continuation_sends = {}
+        second = run_custodied_review_slots(**args)
+        assert {actor.slot_id: actor.operation_id for actor in second} == ops
+        assert ctx._review_continuation_sends == {}, "a relay and a replay are joins this call did not pay"
+        with pytest.raises(OSError, match="after it started") as raised:
+            run_custodied_review_slots(**{**args, "request": failing, "slots": slots[-1:]})
+        assert raised.value is failure
+        assert failed_operation_id and failed_operation_id != ops["left"]
+        assert ctx._review_continuation_sends == {failed_operation_id: False}, (
+            "only the failed call's own blocked worker may still pay"
+        )
+    finally:
+        release.set()
+        for thread in threads:
+            thread.join(timeout=10)
+    assert not [thread.name for thread in threads if thread.is_alive()], "review threads did not finish"
+
+
+def test_a_change_purchase_sends_its_own_reservation_where_another_purchase_settled_the_seat(tmp_path, monkeypatch):
+    """#3418: a change review's retry key omits its question, so a later purchase under that key (a changed question, or
+    a repeat whose earlier row was compacted) finds the first purchase's settled answers cached. A seat cached under
+    another operation than this purchase reserved sends its reservation; one reserved under the cached operation still
+    replays free, a live seat is joined and an unknown one never re-sent; a commit keeps its own replay policy; and the
+    dispatch plan read before any send says the same."""
+    import threading
+    import time
+    from types import SimpleNamespace
+
+    from ouroboros.review_custody import _ACTIVE, _ACTIVE_LOCK, _attempt_key, review_dispatch_plan, run_custodied_review_slots
+    from ouroboros.review_execution import ReviewRouteKind
+    from ouroboros.review_substrate import ReviewActorRecord, ReviewRequest, ReviewSlot
+    from ouroboros.usage_accounting import UsageScope
+
+    sent, started, release, finished = [], threading.Event(), threading.Event(), threading.Event()
+    _freeze_slot_clock(monkeypatch, "asked", "same", "unknown")  # "live" keeps the real clock: its window ends
+    request = ReviewRequest(surface="multi_model_review", goal="review", task_id="purchase-compare",
+                            retry_key="review:purchase-compare")
+    slots = [ReviewSlot(slot_id=slot_id, model="test/model", route=ReviewRouteKind.API_CHAT,
+                        timeout_sec=0.01 if slot_id == "live" else 0.2) for slot_id in ("asked", "same", "unknown", "live")]
+
+    def run_slot(slot, operation_id, _retry_state, _deadline, _checkpoint):
+        sent.append(operation_id)
+        if slot.slot_id == "live":
+            started.set()
+            assert release.wait(60), "the live seat was never released"
+            finished.set()
+        if slot.slot_id == "unknown":  # its outcome is unknown: never sent again
+            return ReviewActorRecord(slot_id=slot.slot_id, model=slot.model, status="error", error="socket outcome "
+                                     "unknown", operation_id=operation_id, usage={"physical_attempt_state": "unresolved"})
+        return ReviewActorRecord(slot_id=slot.slot_id, model=slot.model, status="ok", raw_text="[]", operation_id=operation_id)
+
+    def error_actor(slot, error, operation_id="", operation_state="settled"):
+        return ReviewActorRecord(slot_id=slot.slot_id, model=slot.model, status="error", error=error,
+                                 operation_id=operation_id, operation_state=operation_state)
+
+    ctx = SimpleNamespace()
+
+    def purchase(tool, **reserved):
+        ctx._current_review_tool_name, ctx._review_reserved_operations = tool, {"multi_model_review": reserved}
+        plan = {slot_id: kind for slot_id, (kind, _operation) in review_dispatch_plan(request, slots, ctx).items()}
+        actors = run_custodied_review_slots(
+            request=request, slots=slots, usage_ctx=ctx, task_id=request.task_id, usage_meta={}, run_slot=run_slot,
+            review_usage_scope=UsageScope(drive_root=tmp_path, task_id=request.task_id), error_actor=error_actor)
+        keys, deadline = {_attempt_key(request, slot) for slot in slots[:3]}, time.monotonic() + 60
+        while time.monotonic() < deadline:  # a settled worker leaves the live registry as its publication ends
+            with _ACTIVE_LOCK:
+                if not keys & set(_ACTIVE):
+                    break
+            time.sleep(0.01)
+        return plan, {actor.slot_id: actor for actor in actors}
+
+    try:
+        purchase("review_change", asked="op-1", same="op-same", unknown="op-unknown", live="op-live")
+        assert started.wait(60) and sorted(sent) == ["op-1", "op-live", "op-same", "op-unknown"]
+        plan, second = purchase("review_change", asked="op-2", same="op-same", unknown="op-2u", live="op-2l")
+        assert plan == {"asked": "send", "same": "settled", "unknown": "settled", "live": "relay"}, plan
+        assert sorted(sent) == ["op-1", "op-2", "op-live", "op-same", "op-unknown"], "only the asked seat sends again"
+        assert (second["asked"].operation_id, second["asked"].status) == ("op-2", "ok")
+        assert second["same"].operation_id == "op-same" and second["live"].operation_state == "in_flight"
+        assert (second["unknown"].operation_id, second["unknown"].failure_code) == ("op-unknown", "provider_outcome_unknown")
+        plan, commit = purchase("commit_reviewed", asked="op-3", same="op-3s", unknown="op-3u", live="op-3l")
+        assert (plan["asked"], commit["asked"].operation_id) == ("settled", "op-2"), "the commit gate's own replays"
+        assert len(sent) == 5
+    finally:
+        release.set()
+        assert finished.wait(60), "the live seat did not finish"
+
+
 def test_unresolved_terminal_http_capture_is_replayed_without_second_dispatch(tmp_path, monkeypatch):
     """A typed provider response makes an unresolved ledger row known-terminal."""
     from types import SimpleNamespace

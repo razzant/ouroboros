@@ -31,11 +31,9 @@ def parse_schedule_time(value: Any, tz: datetime.tzinfo) -> Optional[datetime.da
         return None
     try:
         parsed = datetime.datetime.fromisoformat(text.replace("Z", "+00:00"))
-    except ValueError:
+        return (parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=tz)).astimezone(tz)
+    except (ValueError, OverflowError):
         return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=tz)
-    return parsed.astimezone(tz)
 
 
 def next_cron_time(expr: str, base: datetime.datetime) -> datetime.datetime:
@@ -53,7 +51,7 @@ def once_due(trigger: Dict[str, Any], tz: datetime.tzinfo, now: datetime.datetim
     run_at = parse_schedule_time((trigger or {}).get("run_at"), tz)
     if run_at is None:
         return False, "invalid or missing run_at for one-shot schedule"
-    return now >= run_at, ""
+    return now.timestamp() >= run_at.timestamp(), ""
 
 
 def record_last_error(record: Dict[str, Any], message: str) -> bool:
@@ -62,20 +60,75 @@ def record_last_error(record: Dict[str, Any], message: str) -> bool:
     Write-churn guard: a permanently invalid record produces the identical error
     text on every scheduler tick — that is not a new fact and must not rewrite the
     whole table each tick."""
+    edits = _last_error_edit(record, message)
+    record.update(edits)
+    return bool(edits)
+
+
+def _last_error_edit(record, message):
     text = str(message)
-    if str(record.get("last_error") or "") == text:
-        return False
-    record["last_error"] = text
-    return True
+    return {"last_error": text} if str(record.get("last_error") or "") != text else {}
+
+
+def firing_point(record: Dict[str, Any], now_utc: datetime.datetime):
+    """The current firing instant and timing edits, or None when there is nothing to do.
+
+    Shared by the sweep's off-lock selection and the decision after in-pass row transitions.
+    This reads no admission authority; a candidate still needs the live queue and controls.
+    """
+    from supervisor.schedule_occurrence import holding
+
+    if record.get("delete_requested_at") or not record.get("enabled", True) or holding(record, now_utc):
+        return None
+    trigger = record.get("trigger") if isinstance(record.get("trigger"), dict) else {}
+    kind = str(trigger.get("type") or "cron").strip().lower()
+    tz = timezone_for_schedule(record)
+    now = now_utc.astimezone(tz)
+    due_at, error, edits = "", "", {}
+    if kind == "once":
+        if not record.get("completed_at"):  # Never re-fire a consumed receipt.
+            due, error = once_due(trigger, tz, now)
+            if due:
+                due_at = str(trigger.get("run_at") or "")
+    elif kind == "watch":  # an observed change not yet carried by an admitted run (supervisor.schedule_watch)
+        from supervisor.schedule_watch import due_at as watch_due
+
+        due_at = watch_due(record, now_utc)
+    elif kind != "cron":
+        error = f"unsupported trigger type: {kind}"
+    elif not (expr := str(trigger.get("expr") or record.get("cron") or "").strip()):
+        error = "missing cron expression"
+    else:
+        next_run = parse_schedule_time(record.get("next_run_at"), tz)
+        if next_run is None:
+            try:
+                next_run = next_cron_time(expr, now - datetime.timedelta(minutes=1))
+                edits["next_run_at"] = next_run.isoformat()
+            except Exception as exc:
+                next_run = None
+                error = f"{type(exc).__name__}: {exc}"
+        if next_run is not None and next_run.timestamp() <= now_utc.timestamp():
+            due_at = next_run.isoformat()
+    if error:
+        edits.update(_last_error_edit(record, error))
+    if edits or due_at or not str(record.get("id") or "").strip():
+        return due_at, now, edits
+    return None
+
+
+def retention_time(record: Dict[str, Any]) -> Any:
+    from supervisor.schedule_view import _is_consumed_once
+
+    return record.get("delete_requested_at") or (record.get("completed_at") if _is_consumed_once(record) else "")
 
 
 def prune_consumed_once_records(tasks: list, cutoff_epoch: float, *, work_settled=None) -> tuple[list, int]:
-    """``(kept, pruned_count)`` — drop CONSUMED one-shot records (``trigger.type ==
-    "once"`` + ``enabled=False`` + ``completed_at``) whose completion is older than
+    """``(kept, pruned_count)`` — drop CONSUMED one-shot and watch records (``trigger.type``
+    + ``enabled=False`` + ``completed_at``) whose completion is older than
     the unified GC retention cutoff (epoch seconds; ``retention.age_cutoff``). The
     caller's ``work_settled`` predicate keeps a consumed continuation as its
     task's binding/Restore row until that task settles (consumption alone is not
-    settlement); an independent one-shot is a durable receipt that ages out. ONLY one-shots are pruned: a
+    settlement); an independent one is a durable receipt that ages out. ONLY these are pruned: a
     disabled CRON row is a standing schedule the owner may re-enable, and is kept
     even if it carries a stray ``completed_at``. ENABLED records are never pruned,
     nor one whose occurrence has not settled (#1315); an unparseable ``completed_at``
@@ -86,7 +139,7 @@ def prune_consumed_once_records(tasks: list, cutoff_epoch: float, *, work_settle
                 and not record.get("delete_requested_at")
                 and record.get("completed_at") and not isinstance(record.get("occurrence"), dict)):
             trigger = record.get("trigger") if isinstance(record.get("trigger"), dict) else {}
-            if str(trigger.get("type") or "") == "once":
+            if str(trigger.get("type") or "") in ("once", "watch"):  # a consumed watch is history too
                 done = parse_schedule_time(record.get("completed_at"), datetime.timezone.utc)
                 if done is not None and done.timestamp() < float(cutoff_epoch):
                     if work_settled is not None and not work_settled(record):
@@ -142,7 +195,7 @@ def table_identity(path: Any) -> Any:
         return None
     except OSError:
         return object()  # unreadable: never equal, so the pass runs and reports it
-    return (stat.st_ino, stat.st_size, stat.st_mtime_ns)
+    return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
 
 
 def pass_due(root: Any, now: float) -> bool:
@@ -158,24 +211,27 @@ def pass_due(root: Any, now: float) -> bool:
     return wake["observe"] and now >= wake["at"] + BODY_MAINTENANCE_INTERVAL_SEC
 
 
-def note_pass(root: Any, data: Dict[str, Any], identity: Any, cutoff: float, now_utc: datetime.datetime) -> None:
+def note_pass(root: Any, data: Dict[str, Any], identity: Any, retention_sec: float,
+              now_utc: datetime.datetime, *, observe_legacy: bool = False) -> None:
     """Record, from the table a completed pass decided on, when the next one is due.
 
     Only FUTURE instants wake by time: a row already due that the pass could not start (its
     previous run still open, unknown queue state, a hold, a contended read) waits on other
-    facts, which the observation cadence re-reads. ``cutoff`` is the pass's retention cutoff
-    (epoch). Conservative by construction: a row whose timing cannot be read is observed."""
+    facts, which the observation cadence re-reads. Legacy unrun bindings (including a
+    failed inventory of them) need the same cadence even on otherwise quiet disabled rows."""
     from supervisor.followup_policy import relation_kind
-    from supervisor.schedule_view import _is_consumed_once
+    from supervisor.queue_schedules import _needs_outcome_scan
+    from supervisor.schedule_lifecycle import needs_skill_adoption
+    from supervisor.schedule_watch import due_at as watch_due, note as note_watch
 
     utc, instants = datetime.timezone.utc, []
-    retention = datetime.timedelta(seconds=max(0.0, now_utc.timestamp() - cutoff))
-    observe = bool(data.get("followup_restart"))
+    retention = datetime.timedelta(seconds=retention_sec)
+    observe = observe_legacy or bool(data.get("followup_restart"))
     for row in data.get("tasks") or []:
         if not isinstance(row, dict):
             continue
         hold = row.get("hold") if isinstance(row.get("hold"), dict) else {}
-        withdrawn = row.get("delete_requested_at") or (row.get("completed_at") if _is_consumed_once(row) else "")
+        withdrawn = retention_time(row)
         instants.append(parse_schedule_time(hold.get("retry_after"), utc) if hold else None)
         if withdrawn:
             at = parse_schedule_time(withdrawn, utc)
@@ -183,7 +239,7 @@ def note_pass(root: Any, data: Dict[str, Any], identity: Any, cutoff: float, now
         observe = observe or bool(
             isinstance(row.get("occurrence"), dict) or row.get("previous_run_open") or hold
             or row.get("followup_hold") or row.get("followup_wait")
-            or (row.get("last_task_id") and (row.get("last_outcome") or {}).get("task_id") != row.get("last_task_id"))
+            or _needs_outcome_scan(row) or needs_skill_adoption(row)
             or (row.get("enabled", True) and not withdrawn and relation_kind(row) != "independent"))
         if withdrawn or not row.get("enabled", True) or isinstance(row.get("occurrence"), dict):
             continue
@@ -193,7 +249,11 @@ def note_pass(root: Any, data: Dict[str, Any], identity: Any, cutoff: float, now
             instants.append(parse_schedule_time(row.get("next_run_at"), tz) or now_utc)
         elif kind == "once" and not row.get("completed_at"):
             instants.append(parse_schedule_time(trigger.get("run_at"), tz))  # unreadable: its error is recorded
-    future = [at for at in instants if at is not None and at > now_utc]
-    observe = observe or any(at is not None and at <= now_utc for at in instants)
-    _WAKES[str(root)] = {"identity": identity, "at": now_utc.timestamp(), "observe": observe,
-                         "due_at": min(future).timestamp() if future else None}
+        elif kind == "watch" and (observed := watch_due(row, now_utc)):
+            instants.append(parse_schedule_time(observed, utc))  # due now: the observation cadence retries it
+    cutoff = now_utc.timestamp()
+    due_times = [at.timestamp() for at in instants if at is not None]
+    _WAKES[str(root)] = {"identity": identity, "at": cutoff,
+                         "observe": observe or any(at <= cutoff for at in due_times),
+                         "due_at": min((at for at in due_times if at > cutoff), default=None)}
+    note_watch(root, data, identity, now_utc)  # the watch reader's wake from the same table

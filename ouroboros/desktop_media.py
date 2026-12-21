@@ -105,55 +105,57 @@ def handle_permission_request(view, request, *, origin, media_type) -> bool:
     return True
 
 
-def bind_media_view(view, origin, media_type):
-    """Return a disposer for one native view's signal registration."""
-    signal = view.connect("permission-request", lambda widget, request: handle_permission_request(
-        widget, request, origin=origin, media_type=media_type))
-
-    def dispose():
-        if view.handler_is_connected(signal):
-            view.disconnect(signal)
-
-    return dispose
+def gtk_web_views(window):
+    """The GTK backend pywebview selected for ``window`` and its WebKit views, from ``before_show`` on (the native
+    widget exists, no page has loaded); ``(None, [])`` under any other backend. No second GTK initialization."""
+    gui = getattr(window, "gui", None)
+    if not str(getattr(gui, "__name__", "")).endswith(".gtk"):
+        return None, []
+    views, pending = [], [window.native]
+    while pending:
+        widget = pending.pop()
+        if isinstance(widget, gui.webkit.WebView):
+            views.append(widget)
+        else:
+            pending.extend(getattr(widget, "get_children", lambda: [])())
+    return gui, views
 
 
 def attach_media_permissions(window, origin):
     """Attach before show, when GTK's native widget exists but no page has loaded."""
     if sys.platform != "linux" or not loopback_origin(origin):
         return window
-    disposers = []
-
     def before_show():
-        # Import the backend that pywebview selected; no second GTK initialization.
-        gui = getattr(window, "gui", None)
-        if not str(getattr(gui, "__name__", "")).endswith(".gtk"):
-            return
         try:
-            webkit = gui.webkit
-            pending = [window.native]
-            while pending:
-                widget = pending.pop()
-                if isinstance(widget, webkit.WebView):
-                    disposers.append(bind_media_view(widget, origin, webkit.UserMediaPermissionRequest))
-                else:
-                    pending.extend(getattr(widget, "get_children", lambda: [])())
-            if not disposers:
+            gui, views = gtk_web_views(window)
+            if gui is None:
+                return
+            if not views:
                 log.warning("No GTK WebView found for microphone permissions")
+                return
+            native, signals = window.native, []
+
+            def request_permission(view, request):
+                if view.get_toplevel() is not native:  # the renderer's fallback detached the old view
+                    request.deny()
+                    return True
+                return handle_permission_request(view, request, origin=origin,
+                                                 media_type=gui.webkit.UserMediaPermissionRequest)
+
+            def destroy(_native):
+                for view, signal in signals:
+                    if view.handler_is_connected(signal):
+                        view.disconnect(signal)
+                signals.clear()
+                window.events.before_show -= before_show
+
+            native.connect("destroy", destroy)  # before pywebview dispatches its asynchronous closed event
+            for view in views:
+                signals.append((view, view.connect("permission-request", request_permission)))
         except Exception:
             log.warning("GTK microphone permission handler could not be attached", exc_info=True)
 
-    def closed():
-        for dispose in disposers:
-            try:
-                dispose()
-            except Exception:
-                log.debug("GTK view already destroyed", exc_info=True)
-        disposers.clear()
-        window.events.before_show -= before_show
-        window.events.closed -= closed
-
     window.events.before_show += before_show
-    window.events.closed += closed
     return window
 
 

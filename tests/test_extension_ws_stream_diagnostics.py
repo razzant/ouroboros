@@ -9,14 +9,13 @@ from ouroboros import extension_process_runner as runner
 from ouroboros import extension_loader
 from ouroboros.extension_route_stream import RouteStreamResponse
 from ouroboros.tools.process_facts import consume_last_process_facts
-from tests._extension_loader_shared import _prepare_extension
-from tests.test_extension_ws_diagnostics import child_env, relay_endpoint, relay_state  # noqa: F401
+from tests.test_extension_ws_diagnostics import prepare_relay_interaction, relay_endpoint, relay_state  # noqa: F401
 
 
 @pytest.mark.parametrize(("status", "reason"), [
     (202, None), (429, "rate_limited"), (500, "http_server_error"),
 ])
-def test_real_route_completion_discloses_background_relay_failures(tmp_path, status, reason, caplog):
+def test_real_route_completion_discloses_background_relay_failures(tmp_path, status, reason, caplog, monkeypatch):
     from ouroboros.tools import shell_process
 
     # Ended children an earlier test left tracked (an idle or stop probe retires them) are not this route's.
@@ -33,24 +32,17 @@ def register(api):
         return Response(b'already delivered', background=BackgroundTask(after))
     api.register_route('stream', stream)
 '''
-    skill, skills_repo, drive = _prepare_extension(tmp_path, "ws_stream_diagnostic", plugin,
-                                                  permissions=["route", "ws_handler"])
-    repo = Path(__file__).resolve().parents[1]
-    env = child_env(tmp_path, drive, repo)
-    assert extension_loader.load_extension(skill, lambda: {}, drive_root=drive,
-                                           repo_path=str(skills_repo)) is None
+    access = {}
+    monkeypatch.setattr(runner, "_host_service_access", lambda *_: access)
+    skill, drive = prepare_relay_interaction(tmp_path, "ws_stream_diagnostic", plugin, ["route", "ws_handler"])
     spec = extension_loader.list_routes()[f"/api/extensions/{skill.name}/stream"]
+    assert spec["out_of_process"] is True
     with relay_endpoint(status) as (bridge, requests):
-        env.update(bridge)
-
-        def child_factory():
-            return runner._child_process(
-                {"mode": "route", "skill_name": skill.name, "surface": spec["path"],
-                 "request": {"method": "GET", "path": spec["path"]},
-                 "drive_root": str(drive), "repo_dir": str(repo), "skills_repo_path": str(skills_repo)},
-                skill_dir=skill.skill_dir, drive_root=drive, repo_dir=repo, env=env, stream=True)
-
-        response = RouteStreamResponse(spec, child_factory)
+        access.update(bridge)
+        response = runner.dispatch_extension_route_subprocess(
+            spec, {"method": "GET", "path": spec["path"]}, drive_root=drive,
+            repo_dir=Path(__file__).resolve().parents[1],
+        )
         events = []
 
         async def run():

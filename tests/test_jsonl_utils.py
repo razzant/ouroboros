@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import errno
 import json
 import os
+from pathlib import Path
+
+import pytest
 
 from ouroboros import utils
 
@@ -176,3 +180,259 @@ def test_append_jsonl_reports_a_write_that_dies_mid_record_and_never_replays_it(
         assert utils.append_jsonl(target, {"type": "task_done"}) is False
     assert calls["n"] == 2  # one short write, one failure: no whole-record replay
     assert target.read_bytes() == b'{"ty'
+
+
+@pytest.mark.parametrize("fault", [None, "close", "release"])
+def test_append_jsonl_confirms_only_after_close_and_own_lock_release(tmp_path, monkeypatch, caplog, fault):
+    from ouroboros import platform_layer
+
+    target = tmp_path / "logs" / "events.jsonl"
+    lock_path = utils.jsonl_append_lock_path(target)
+    row = {"event": "probe"}
+    open_fds, closes, live = set(), [], []
+    real_open, real_close = os.open, os.close
+
+    def opened(path, flags, *args, **kwargs):
+        fd = real_open(path, flags, *args, **kwargs)
+        if path == str(target):
+            open_fds.add(fd)
+        return fd
+
+    def closed(fd):
+        target_close = fd in open_fds
+        open_fds.discard(fd)
+        real_close(fd)
+        if target_close:
+            closes.append(lock_path.exists())
+            if fault == "close":
+                raise OSError(errno.EIO, "close confirmation lost")
+
+    release = platform_layer.release_exclusive_file_lock
+
+    def released(path, fd):
+        release(path, fd)
+        if path == lock_path and fault == "release":
+            raise OSError(errno.EIO, "release confirmation lost")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(platform_layer, "release_exclusive_file_lock", released)
+        patch.setattr(os, "open", opened)
+        patch.setattr(os, "close", closed)
+        patch.setattr(utils, "_log_sink", lambda value: live.append((value, closes.copy(), lock_path.exists())))
+        assert utils.append_jsonl(target, row, require_lock=True, ensure_record_boundary=True) is (fault is None)
+    assert not open_fds and closes == [True] and not lock_path.exists()
+    assert target.read_bytes() == b'{"event":"probe"}\n'
+    assert live == ([] if fault else [(row, [True], False)])
+    assert len([r for r in caplog.records if r.name == utils.__name__ and str(target) in r.getMessage()]) == int(bool(fault))
+
+
+@pytest.mark.parametrize("fault", ["short", "partial_error", "zero", "would_block", "open", "boundary", "close_error"])
+def test_append_jsonl_fallback_retries_only_opens_and_finishes_short_writes(tmp_path, monkeypatch, caplog, fault):
+    target = tmp_path / "logs" / "events.jsonl"
+    target.parent.mkdir()
+    before, data = b'{"event":"older"}\n', b'{"event":"probe"}\n'
+    target.write_bytes(before)
+    opens, writes, closes, live = [], [], [], []
+    os_open, path_open = os.open, Path.open
+    outcome = {"write_attempted": True}  # a reused output must reset on a pre-write refusal
+
+    def refuse_descriptor(path, flags, *args, **kwargs):
+        if path == str(target) and flags & os.O_APPEND:
+            assert outcome["write_attempted"] is False
+            opens.append("fd")
+            raise OSError(errno.EMFILE, "descriptor path refused")
+        return os_open(path, flags, *args, **kwargs)
+
+    def open_stream(path, mode="r", *args, **kwargs):
+        if path == target:
+            assert outcome["write_attempted"] is False
+        if path == target and fault == "boundary" and mode == "rb":
+            raise OSError(errno.EIO, "boundary unreadable")
+        if path != target or mode != "ab":
+            return path_open(path, mode, *args, **kwargs)
+        opens.append("stream")
+        if fault != "close_error" and (opens.count("stream") < 3 or fault == "open"):
+            raise OSError(errno.EMFILE, "stream path refused")
+        assert kwargs.get("buffering") == 0
+        actual = path_open(path, mode, *args, **kwargs)
+
+        class Stream:
+            def write(self, chunk):
+                assert outcome["write_attempted"] is True
+                writes.append(bytes(chunk))
+                if len(writes) > 1 and fault in {"zero", "would_block"}:
+                    return 0 if fault == "zero" else None
+                count = actual.write(chunk[:5])
+                if fault == "partial_error":
+                    raise OSError(errno.ENOSPC, "write failed after its prefix landed")
+                return count
+
+            def close(self):
+                actual.close()
+                closes.append(True)
+                if fault == "close_error":
+                    raise OSError(errno.EIO, "stream close confirmation lost")
+
+        return Stream()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "open", refuse_descriptor)
+        patch.setattr(Path, "open", open_stream)
+        patch.setattr(utils, "_log_sink", live.append)
+        patch.setattr(utils.time, "sleep", lambda _seconds: None)
+        row = {"event": "probe"}
+        assert utils.append_jsonl(target, row, require_lock=True, ensure_record_boundary=True,
+                                  outcome=outcome) is (fault == "short")
+    started = fault not in {"open", "boundary"}
+    assert outcome == {"write_attempted": started}
+    assert opens == ([] if fault == "boundary" else ["fd"] * 3 + ["stream"] * (1 if fault == "close_error" else 3))
+    stops = {"short": len(data), "partial_error": 5, "zero": 10, "would_block": 10,
+             "open": 0, "boundary": 0, "close_error": len(data)}
+    assert writes == [data[offset:] for offset in range(0, stops[fault], 5)]
+    assert closes == ([True] if started else [])
+    assert live == ([row] if fault == "short" else [])
+    warnings = [r for r in caplog.records if r.name == utils.__name__ and str(target) in r.getMessage()]
+    assert len(warnings) == (fault != "short")
+
+    complete_line = fault in {"short", "close_error"}
+    landed = data if complete_line else (data[:5] if started else b"")
+    assert target.read_bytes() == before + landed
+    with monkeypatch.context() as patch:
+        patch.setattr(utils, "_log_sink", None)
+        assert utils.append_jsonl(target, {"event": "next"}, require_lock=True, ensure_record_boundary=True)
+    tail = b"\n" if started and not complete_line else b""
+    assert target.read_bytes() == before + landed + tail + b'{"event":"next"}\n'
+    assert list(utils.iter_jsonl_objects(target)) == [
+        {"event": "older"}, *([row] if complete_line else []), {"event": "next"}]
+
+
+_REAL_OPEN = os.open
+_OLDER = b'{"event":"older"}\n'
+_FOREIGN_PART = b'{"event":"foreign"'
+_FOREIGN_ROW = b'{"event":"foreign"}\n'
+_RECEIPT = b'{"event":"receipt"}\n'
+
+
+def _foreign_append(target, payload: bytes) -> None:
+    """Append a foreign writer's bytes verbatim through its own descriptor."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_BINARY", 0)
+    fd = _REAL_OPEN(str(target), flags, 0o644)
+    try:
+        os.write(fd, payload)
+    finally:
+        os.close(fd)
+
+
+@pytest.mark.parametrize("lane", ["fd", "fallback"])
+@pytest.mark.parametrize("guard", [False, True])
+def test_record_integrity_reports_a_row_another_writer_interleaved(tmp_path, monkeypatch, lane, guard):
+    """Holding the sidecar lock does not lock the journal's bytes: an unlocked writer can land a partial
+    row between the boundary read and the append. The guarded lane reports that; the ordinary lane does not."""
+    target = tmp_path / "logs" / "events.jsonl"
+    target.parent.mkdir()
+    _foreign_append(target, _OLDER)
+    real_open, path_open, os_open = utils._open_jsonl_append, Path.open, os.open
+
+    def opened(path):  # the fd lane: the foreign writer lands right after our append handle opens
+        handle = real_open(path)
+        _foreign_append(path, _FOREIGN_PART)
+        return handle
+
+    def opened_stream(path, mode="r", *args, **kwargs):  # the fallback lane, at the same point
+        stream = path_open(path, mode, *args, **kwargs)
+        if path == target and mode == "ab":
+            _foreign_append(target, _FOREIGN_PART)
+        return stream
+
+    def refuse_descriptor(path, flags, *args, **kwargs):
+        if path == str(target) and flags & os.O_APPEND:
+            raise OSError(errno.EMFILE, "descriptor path refused")
+        return os_open(path, flags, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        if lane == "fd":
+            patch.setattr(utils, "_open_jsonl_append", opened)
+        else:
+            patch.setattr(os, "open", refuse_descriptor)
+            patch.setattr(Path, "open", opened_stream)
+            patch.setattr(utils.time, "sleep", lambda _seconds: None)
+        assert utils.append_jsonl(target, {"event": "receipt"}, require_lock=True,
+                                  ensure_record_boundary=True, record_integrity=guard) is (not guard)
+    if guard:
+        assert target.read_bytes() == _OLDER + _FOREIGN_PART
+    else:
+        # The ordinary lane confirmed a receipt row that no reader can parse: gluing its bytes onto
+        # another writer's partial row made both unreadable.
+        assert target.read_bytes() == _OLDER + _FOREIGN_PART + _RECEIPT
+        assert list(utils.iter_jsonl_objects(target)) == [{"event": "older"}]
+
+
+@pytest.mark.parametrize("guard", [False, True])
+def test_record_integrity_reports_bytes_that_landed_during_its_own_write(tmp_path, monkeypatch, guard):
+    """Bytes can also arrive between the chunks of this row's own write. Nothing can un-write them: what the
+    guarded lane refuses is the promise that the receipt it left behind can be read back."""
+    target = tmp_path / "logs" / "events.jsonl"
+    target.parent.mkdir()
+    _foreign_append(target, _OLDER)
+    real_write = utils._write_fd_fully
+
+    def split_then_interleave(fd, data, path):
+        real_write(fd, data[:5], path)
+        _foreign_append(path, _FOREIGN_ROW)
+        real_write(fd, data[5:], path)
+
+    monkeypatch.setattr(utils, "_write_fd_fully", split_then_interleave)
+    assert utils.append_jsonl(target, {"event": "receipt"}, require_lock=True,
+                              ensure_record_boundary=True, record_integrity=guard) is (not guard)
+    # Both lanes left the same three lines: ours split around the stranger's row, so neither the receipt
+    # nor that row parses. Only the ordinary lane still called this a confirmed receipt.
+    assert target.read_bytes() == _OLDER + b'{"eve' + _FOREIGN_ROW + b'nt":"receipt"}\n'
+    assert list(utils.iter_jsonl_objects(target)) == [{"event": "older"}]
+
+
+def test_record_integrity_confirms_a_boundary_it_can_account_for(tmp_path):
+    """A torn tail from an earlier partial receipt is repaired, not refused: the row still lands whole."""
+    target = tmp_path / "logs" / "events.jsonl"
+    target.parent.mkdir()
+    target.write_bytes(b'{"ts')
+    assert utils.append_jsonl(target, {"event": "receipt"}, require_lock=True, ensure_record_boundary=True,
+                              record_integrity=True) is True
+    assert target.read_bytes() == b'{"ts\n' + _RECEIPT
+    gaps: set[str] = set()
+    assert list(utils.iter_jsonl_objects(target, gap_reasons=gaps)) == [{"event": "receipt"}]
+    assert gaps == {"malformed_jsonl"}
+
+
+def test_record_integrity_closes_its_handle_when_the_first_size_read_fails(tmp_path, monkeypatch):
+    """The size read that arms the guard runs before the first byte: a failure there must neither leak the
+    descriptor nor count as an attempted write."""
+    target = tmp_path / "logs" / "events.jsonl"
+    target.parent.mkdir()
+    real_open, real_fstat = utils._open_jsonl_append, os.fstat
+    opened, fds = [], []
+
+    def spy_open(path):
+        handle = real_open(path)
+        opened.append(handle)
+        fds.append(handle if isinstance(handle, int) else handle.fileno())
+        return handle
+
+    def failing_fstat(fd):
+        if fd in fds:
+            raise OSError(errno.EIO, "size read failed")
+        return real_fstat(fd)
+
+    monkeypatch.setattr(utils, "_open_jsonl_append", spy_open)
+    monkeypatch.setattr(os, "fstat", failing_fstat)
+    outcome: dict = {}
+    assert utils.append_jsonl(target, {"event": "receipt"}, require_lock=True, ensure_record_boundary=True,
+                              record_integrity=True, outcome=outcome) is False
+    monkeypatch.setattr(os, "fstat", real_fstat)
+    (handle,) = opened
+    if isinstance(handle, int):
+        with pytest.raises(OSError):
+            os.fstat(handle)
+    else:
+        assert handle.closed
+    assert not outcome.get("write_attempted")
+    assert target.read_bytes() == b""

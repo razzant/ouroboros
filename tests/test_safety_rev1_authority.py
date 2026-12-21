@@ -20,7 +20,7 @@ def test_continue_inherits_owner_or_consciousness_origin_by_value(q, level):
             origin.update(initiator="consciousness", consciousness_autonomy=level, consciousness_cause="started")
         before = deepcopy(origin)
         result = {"task_id": "previous", "status": "failed", "objective": "The work", "metadata": origin}
-        task = _successor_task(None, "previous", result, {"successor_task_id": f"next-{kind}", "chat_id": 1},
+        task = _successor_task(q.queue, "previous", result, {"successor_task_id": f"next-{kind}", "chat_id": 1},
                                {"cause": "budget"}, {"original": {"content": "The work"}}, {})
         assert task["metadata"]["work_kind"] == kind
         task["metadata"]["focus"]["place_id"] = "changed"
@@ -36,11 +36,13 @@ def test_continue_inherits_owner_or_consciousness_origin_by_value(q, level):
 
 
 @pytest.mark.parametrize("metadata", [{}, {"work_kind": "owner"}, {"initiator": "consciousness", "consciousness_autonomy": "act"}])
-def test_continue_legacy_owner_source_does_not_override_consciousness(metadata):
+def test_continue_legacy_owner_source_does_not_override_consciousness(tmp_path, metadata):
     from supervisor.continuation_admission import _successor_task
     from ouroboros.consciousness_authority import work_kind
+
+    queue = SimpleNamespace(DRIVE_ROOT=tmp_path)
     for ref in (None, {"chat_id": 1, "client_message_id": "owner-request"}):
-        task = _successor_task(None, "previous", {"metadata": metadata, "objective": "The work"},
+        task = _successor_task(queue, "previous", {"metadata": metadata, "objective": "The work"},
                                {"successor_task_id": "next", "chat_id": 1}, {"cause": "budget"},
                                {"original": {"content": "The work", "origin_message_ref": ref}}, {})
         expected = "owner" if not metadata and ref else work_kind(metadata)

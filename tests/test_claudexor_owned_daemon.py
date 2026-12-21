@@ -1198,6 +1198,104 @@ def test_login_create_passes_only_marked_daemon_create_verdicts_through(monkeypa
     assert b"http_400" in answer.body
 
 
+def test_untyped_create_conflict_names_the_one_current_login_of_that_harness(monkeypatch):
+    """#5499: an untyped setup-create 409 reads the harness's active logins once
+    from the same daemon and adds ``context.active_login`` only for exactly one
+    job inside the wire contract. Status, code and sentence stay as received;
+    the sentence is never parsed (its own id below is not the job reported)."""
+    import asyncio
+
+    from starlette.requests import Request
+
+    from ouroboros.gateway.claudexor_accounts import api_claudexor_login
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+
+    said = ('another codex login job is active (setup-other-1, default store); '
+            'finish or cancel it before starting another')
+    live = {"jobId": "setup-mfk2a-1a2b3c4d", "harness": "codex", "action": "login",
+            "transport": "daemon", "profileId": None, "state": "waiting_for_input",
+            "phase": "awaiting_user"}
+    state = {"exc": None, "profile_exc": None, "jobs": [live], "reads": []}
+
+    class _Gateway:
+        def agent_capabilities(self):
+            return {"harnesses": [{"id": "codex", "setupLogin": {"mode": "in_app"}}]}
+
+        def create_credential_profile(self, harness, profile_id):
+            if state["profile_exc"]:
+                raise state["profile_exc"]
+            return {}
+
+        def credential_profiles(self):
+            return {"profiles": []}
+
+        def setup_job_create(self, request_body):
+            raise state["exc"]
+
+        def active_login_jobs(self, harness, *, limit):
+            state["reads"].append((harness, limit))
+            if isinstance(state["jobs"], Exception):
+                raise state["jobs"]
+            return {"jobs": state["jobs"]}
+
+    class _GatewayCtx:
+        def __enter__(self):
+            return _Gateway()
+
+        def __exit__(self, *exc_info):
+            return False
+
+    monkeypatch.setattr("ouroboros.claudexor_daemon.ensure_owned_gateway", lambda: _GatewayCtx())
+    monkeypatch.setattr("ouroboros.gateway.claudexor_accounts._account_changed", lambda *_a, **_k: None)
+
+    def call(code="internal_error", status=409):
+        state["exc"] = ClaudexorUnavailable(code, said, status_code=status)
+        state["reads"].clear()
+        payload = json.dumps({"harness": "codex", "profile_id": "codex-default"}).encode()
+
+        async def receive():
+            return {"type": "http.request", "body": payload, "more_body": False}
+
+        async def run():
+            return await api_claudexor_login(Request({
+                "type": "http", "method": "POST", "path": "/api/claudexor/login",
+                "headers": [(b"content-type", b"application/json")], "query_string": b""}, receive))
+
+        answer = asyncio.run(run())
+        return answer.status_code, json.loads(answer.body), list(state["reads"])
+
+    for code in ("internal_error", "http_409"):
+        assert call(code) == (409, {"error": said, "code": code, "context": {"active_login": {
+            "job_id": "setup-mfk2a-1a2b3c4d", "profile_id": None,
+            "transport": "daemon", "state": "waiting_for_input"}}}, [("codex", 2)])
+    # A bound profile is the registry's own id, verbatim: a hand-written row need not be a new-account slug.
+    state["jobs"] = [dict(live, profileId="Work.1", transport="client_pty", state="queued")]
+    assert call()[1]["context"]["active_login"] == {
+        "job_id": "setup-mfk2a-1a2b3c4d", "profile_id": "Work.1", "transport": "client_pty", "state": "queued"}
+    state["jobs"] = [{key: value for key, value in live.items() if key != "transport"}]
+    assert call()[1]["context"]["active_login"]["transport"] == "daemon", "omitted is the engine default"
+
+    # Nothing is offered unless exactly one job reads back inside the wire contract;
+    # an unanswered optional read leaves the refusal exactly as received.
+    plain = (409, {"error": said, "code": "internal_error"})
+    for jobs in ([], [live, dict(live, jobId="setup-second")], None, ["setup-x"],
+                 ClaudexorUnavailable("http_404", "no such route", status_code=404),
+                 ClaudexorUnavailable("daemon_unreachable", "connect refused"),
+                 [dict(live, harness="claude")], [dict(live, action="install")],
+                 [dict(live, state="succeeded")], [dict(live, transport="terminal")],
+                 [dict(live, jobId="../setup")], [dict(live, jobId="")], [dict(live, jobId=7)],
+                 [dict(live, profileId="")], [dict(live, profileId=5)], [dict(live, profileId="a\nb")]):
+        state["jobs"] = jobs
+        assert call()[:2] == plain, jobs
+
+    # A typed conflict, a 400 and a profile-registration conflict never read the list.
+    state["jobs"] = [live]
+    assert call("terminal_transport_unavailable")[2] == []
+    assert call("http_400", status=400)[2] == []
+    state["profile_exc"] = ClaudexorUnavailable("internal_error", "conflict", status_code=409)
+    assert call() == (409, {"error": "conflict", "code": "internal_error"}, [])
+
+
 def test_profile_create_problem_surfaces_typed_and_starts_no_setup(monkeypatch):
     """A non-duplicate profile-registration verdict keeps status, code and
     action at the browser boundary; it never falls through to setup create."""
@@ -2076,6 +2174,52 @@ def test_login_job_success_envelopes_are_single_and_operation_specific(monkeypat
     ]
 
 
+@pytest.mark.parametrize("op", ["snapshot", "cancel", "input", "reconcile"])
+def test_a_sign_in_seen_settled_dates_every_later_account_read(monkeypatch, tmp_path, op):
+    """Claudexor #793: a settled sign-in can change the engine's verdict on its account (Google refusing it where it
+    runs), so its answer moves the account revision once; a running job's does not, and no held roster is edited."""
+    from ouroboros import claudexor_daemon as owned
+    from ouroboros.gateway import claudexor_accounts as accounts
+    from ouroboros.gateways import claudexor as gw
+
+    states = iter(["running", "failed"])
+    held = {("cfg", "accounts", False): {"value": {"profiles": {"profiles": []}}, "observed_at": 1.0}}
+
+    class FakeGateway:
+        def __init__(self, endpoint):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def handshake(self, **_kw):
+            return {}
+
+        def setup_job_call(self, job_id, actual_op, *, value=""):
+            job = {"id": job_id, "state": next(states)}
+            return {"job": job, "cursor": "cur"} if actual_op == "snapshot" else job
+
+    monkeypatch.setattr(owned, "owned_config_dir", lambda: tmp_path / "cfg")
+    monkeypatch.setattr(gw, "discover_daemon_at", lambda _path: object())
+    monkeypatch.setattr(gw, "ClaudexorGateway", FakeGateway)
+    monkeypatch.setattr(accounts, "_ACCOUNTS_REVISION", 0)
+    monkeypatch.setattr(accounts, "_FACET_MEMORY", held)
+
+    value = " code " if op == "input" else ""
+    assert accounts._login_job_call("j1", op, value=value)["job"]["state"] == "running"
+    assert accounts.account_read_revision() == 0
+    assert accounts._login_job_call("j1", op, value=value)["job"]["state"] == "failed"
+    assert accounts.account_read_revision() == 1
+    assert accounts._FACET_MEMORY is held and held == {
+        ("cfg", "accounts", False): {"value": {"profiles": {"profiles": []}}, "observed_at": 1.0}}
+    for unsettled in ({"job": {"state": "queued"}}, {"job": None}, {"ok": True}, None):
+        assert accounts._login_seen(unsettled) is unsettled
+    assert accounts.account_read_revision() == 1
+
+
 def test_control_problem_required_actions_are_top_level_and_bounded():
     """The typed continuation follows the daemon's exact ControlProblem field."""
     import httpx
@@ -2126,12 +2270,16 @@ def test_gateway_setup_job_operations_use_the_exact_daemon_routes():
     assert gateway.setup_job_call("j1", "cancel")["id"] == "j1"
     assert gateway.setup_job_call("j1", "input", value=" code ")["id"] == "j1"
     assert gateway.setup_job_call("j1", "reconcile")["id"] == "j1"
+    assert gateway.active_login_jobs("codex")["id"] == "j1"
     assert calls == [
         ("GET", "/v2/setup/jobs/j1/snapshot", None),
         ("POST", "/v2/setup/jobs/j1/cancel", None),
         ("POST", "/v2/setup/jobs/j1/input", {"value": " code "}),
         ("POST", "/v2/setup/jobs/j1/reconcile", None),
+        ("GET", "/v2/setup/jobs?harness=codex&action=login&active=true&limit=2", None),
     ]
+    with pytest.raises(ValueError):
+        gateway.setup_job_call("j1", "delete")
 
 
 @pytest.mark.parametrize(("status", "op"), [(404, "snapshot"), (404, "reconcile"), (410, "cancel")])
@@ -2563,6 +2711,87 @@ class _UnpublishedChild:
 
     def terminate(self):
         self.terminated += 1
+
+
+def test_extra_ca_status_belongs_to_the_child_we_spawn_not_the_engine_we_attach_to(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    from ouroboros import claudexor_ca as ca, claudexor_runtime as runtime, config, process_custody
+    from tests._throwaway_ca import throwaway_ca
+
+    data_dir = tmp_path / "data"
+    _point_owned_home(monkeypatch, data_dir / "claudexor", data_dir)
+    monkeypatch.setattr(config, "SETTINGS_PATH", tmp_path / "settings.json")
+    certificate = str(throwaway_ca(tmp_path)[0])
+    config.SETTINGS_PATH.write_text(config.serialize_settings({ca.KEY: certificate}), encoding="utf-8")
+    monkeypatch.setenv(ca.NODE, "")
+    monkeypatch.delenv(ca.CODEX, raising=False)
+    monkeypatch.delenv(ca.SSL_FILE, raising=False)
+    monkeypatch.setattr(runtime, "get_runtime_manager", lambda: SimpleNamespace(status=lambda **_: {}))
+    monkeypatch.setattr(owned.OwnedClaudexorDaemon, "_classify_liveness", lambda self: (None, "running", ""))
+    child = _UnpublishedChild(424244)
+    spawned = []
+
+    def spawn(_command, *, env, on_spawn, **_kwargs):
+        spawned.append(env)
+        on_spawn(child)
+        return child
+
+    monkeypatch.setattr(process_custody, "spawn_supervised", spawn)
+    manager = owned.OwnedClaudexorDaemon()
+    selected = SimpleNamespace(command=["fixture-node"], version="6.7.0", build_sha="fixture", source="download")
+    manager._spawn(selected, manager._generation)
+    assert len(spawned) == 1 and spawned[0][ca.NODE] == "" and spawned[0][ca.CODEX] == certificate
+    status = manager.status_dict()
+    assert status["self_started"] and status["extra_ca"] == {"given": [ca.CODEX], "kept": [ca.NODE]}
+    attached = owned.OwnedClaudexorDaemon().status_dict()
+    assert attached["state"] == "running" and not attached["self_started"] and attached["extra_ca"] is None
+    child.terminate()
+    assert manager.status_dict()["extra_ca"] is None and len(spawned) == 1
+
+
+def test_extra_ca_status_observes_the_published_child_once_before_custody(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    from ouroboros import claudexor_ca, claudexor_exit_facts, claudexor_runtime, process_custody
+
+    class SpawnLock:
+        held = False
+
+        def __enter__(self):
+            assert not self.held, "status cannot wait for the ongoing start"
+            self.held = True
+
+        def __exit__(self, *_exc):
+            self.held = False
+
+    manager = owned.OwnedClaudexorDaemon()
+    manager._lock = SpawnLock()
+    ca = {"given": [claudexor_ca.NODE], "kept": []}
+    monkeypatch.setattr(claudexor_ca, "engine_trust", lambda _env: ca)
+    monkeypatch.setattr(owned, "owned_config_dir", lambda: tmp_path)
+    monkeypatch.setattr(owned, "_daemon_env", lambda *_a, **_kw: {})
+    monkeypatch.setattr(owned, "_write_ownership_marker", lambda: None)
+    monkeypatch.setattr(owned, "_descriptor_identity", lambda: None)
+    monkeypatch.setattr(manager, "_classify_liveness", lambda: (None, "not_provisioned", ""))
+    monkeypatch.setattr(claudexor_runtime, "get_runtime_manager", lambda: SimpleNamespace(status=lambda **_: {}))
+    monkeypatch.setattr(owned.served_runtime, "accounts_view", lambda runtime, **_: (runtime, {}))
+    monkeypatch.setattr(claudexor_exit_facts, "engine_status_facts", lambda *_: {})
+    polls = iter((None, 0))  # live at the first observation, exited at the next
+    child = SimpleNamespace(pid=424244, poll=lambda: next(polls))
+
+    def spawn(_command, *, on_spawn, **_kwargs):
+        on_spawn(child)
+        assert manager._lock.held  # still inside spawn, before the custody record can finish
+        status = manager.status_dict()
+        assert (status["self_started"], status["extra_ca"]) == (True, ca)
+        return child
+
+    monkeypatch.setattr(process_custody, "spawn_supervised", spawn)
+    selected = SimpleNamespace(command=["fixture-node"], version="fixture", build_sha="fixture", source="download")
+    manager._spawn(selected, manager._generation)
+    status = manager.status_dict()
+    assert (status["self_started"], status["extra_ca"]) == (False, None)
 
 
 def test_a_live_startup_survives_its_callers_wait_until_explicit_stop(

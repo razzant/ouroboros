@@ -78,11 +78,9 @@ def _seed_accounting(root):
 
 def test_cost_breakdown_uses_ledger_not_later_compatibility_events(tmp_path, monkeypatch):
     from ouroboros.gateway.history import make_cost_breakdown_endpoint
-    from supervisor import state as supervisor_state
 
     root = _data_root(tmp_path, monkeypatch)
     _seed_accounting(root)
-    monkeypatch.setattr(supervisor_state, "TOTAL_BUDGET_LIMIT", 7.5)
     with (root / "logs" / "events.jsonl").open("a", encoding="utf-8") as handle:
         handle.write(json.dumps({
             "type": "llm_usage",
@@ -138,14 +136,12 @@ def test_cost_breakdown_uses_resolved_default_for_absent_or_invalid_budget(
 ):
     from ouroboros.config import SETTINGS_DEFAULTS
     from ouroboros.gateway.history import make_cost_breakdown_endpoint
-    from supervisor import state as supervisor_state
 
     root = _data_root(tmp_path, monkeypatch)
     if raw is None:
         monkeypatch.delenv("TOTAL_BUDGET", raising=False)
     else:
         monkeypatch.setenv("TOTAL_BUDGET", raw)
-    monkeypatch.setattr(supervisor_state, "TOTAL_BUDGET_LIMIT", 0.0)
 
     response = asyncio.run(make_cost_breakdown_endpoint(root)(None))
     payload = json.loads(response.body)
@@ -166,7 +162,6 @@ def test_api_state_money_and_call_count_are_ledger_projections(tmp_path, monkeyp
         json.dumps({"spent_usd": 99.0, "spent_calls": 999, "current_branch": "ouroboros"}),
         encoding="utf-8",
     )
-    monkeypatch.setattr(state, "TOTAL_BUDGET_LIMIT", 7.5)
     monkeypatch.setattr(state, "load_state", lambda: {
         "spent_usd": 99.0,
         "spent_calls": 999,
@@ -211,7 +206,7 @@ def test_api_state_unbounded_budget_does_not_expose_private_breakdown_keys(tmp_p
     from supervisor import queue, state, workers
 
     root = _data_root(tmp_path, monkeypatch)
-    monkeypatch.setattr(state, "TOTAL_BUDGET_LIMIT", 0.0)
+    monkeypatch.setenv("TOTAL_BUDGET", "0")  # no global limit
     monkeypatch.setattr(state, "load_state", lambda: {"current_branch": "ouroboros"})
     monkeypatch.setattr(workers, "WORKERS", {})
     monkeypatch.setattr(workers, "PENDING", [])
@@ -294,25 +289,34 @@ def test_cost_breakdown_fails_loudly_when_authoritative_history_is_corrupt(tmp_p
 def test_api_state_passes_projection_only_when_roots_match_and_computation_succeeded(
     tmp_path, monkeypatch,
 ):
-    """De-triplication seam pin: the snapshot receives this request's projection
-    exactly when the request root IS the supervisor root and accounting
-    computed; a foreign root or a failed computation passes NOTHING, so the
-    snapshot's own strict attempt keeps owning the paused-evolution disclosure."""
+    """Only a matching projection replaces Evolution's own bounded, published-only read."""
     from ouroboros.gateway.state import api_state
+    from ouroboros.runtime_limits import USAGE_DISPLAY_LOCK_TIMEOUT_SEC
+    from ouroboros.store_access import bounded_wait, published_usage_reads
     from supervisor import queue, state, workers
 
     root = _data_root(tmp_path, monkeypatch)
     _seed_accounting(root)
-    monkeypatch.setattr(state, "TOTAL_BUDGET_LIMIT", 7.5)
-    monkeypatch.setattr(state, "load_state", lambda: {"current_branch": "ouroboros"})
+    foreign = tmp_path / "other-root"
+    usage_store.migrate_from_journal(foreign)
+    for module in (state, queue):
+        monkeypatch.setattr(module, "load_state", lambda: {
+            "current_branch": "ouroboros", "evolution_mode_enabled": True, "owner_chat_id": 1})
+    monkeypatch.setattr(queue, "_read_evolution_campaign", lambda: {})
+    monkeypatch.setattr(queue, "PENDING", [])
+    monkeypatch.setattr(queue, "RUNNING", {})
     monkeypatch.setattr(workers, "WORKERS", {})
     monkeypatch.setattr(workers, "PENDING", [])
     monkeypatch.setattr(workers, "RUNNING", {})
     captured: list = []
-    monkeypatch.setattr(
-        queue, "get_evolution_status_snapshot",
-        lambda **kwargs: captured.append(kwargs) or {},
-    )
+    snapshot = queue.get_evolution_status_snapshot
+
+    def observe(**kwargs):
+        assert published_usage_reads() and 0 <= bounded_wait(10) <= USAGE_DISPLAY_LOCK_TIMEOUT_SEC
+        captured.append(kwargs)
+        return snapshot(**kwargs)
+
+    monkeypatch.setattr(queue, "get_evolution_status_snapshot", observe)
 
     def _request():
         return Request({
@@ -324,19 +328,29 @@ def test_api_state_passes_projection_only_when_roots_match_and_computation_succe
             ),
         })
 
-    monkeypatch.setattr(state, "DRIVE_ROOT", str(root))
-    assert asyncio.run(api_state(_request())).status_code == 200
+    def read(supervisor_root):
+        monkeypatch.setattr(state, "DRIVE_ROOT", supervisor_root)
+        monkeypatch.setattr(queue, "DRIVE_ROOT", supervisor_root)
+        response = asyncio.run(api_state(_request()))
+        assert response.status_code == 200, response.body
+        return json.loads(response.body)
+
+    local = read(root)
     assert list(captured[-1]) == ["budget_projection"]
     assert captured[-1]["budget_projection"]["limit_usd"] == 7.5
+    assert local["evolution_state"]["budget_remaining_usd"] == 7.25
 
-    monkeypatch.setattr(state, "DRIVE_ROOT", str(tmp_path / "other-root"))
-    assert asyncio.run(api_state(_request())).status_code == 200
+    other = read(foreign)
     assert captured[-1] == {}
+    assert other["spent_usd"] == 0.25 and other["evolution_state"]["budget_remaining_usd"] == 7.5
+    assert other["evolution_state"]["status"] == "idle_ready"
 
-    monkeypatch.setattr(state, "DRIVE_ROOT", str(root))
     _corrupt_store(root)
-    assert asyncio.run(api_state(_request())).status_code == 200
+    unavailable = read(root)
     assert captured[-1] == {}
+    assert unavailable["spent_usd"] is None
+    assert unavailable["evolution_state"]["budget_remaining_usd"] is None
+    assert unavailable["evolution_state"]["status"] == "accounting_unavailable"
 
 
 def test_api_state_marks_accounting_unavailable_without_legacy_zero(tmp_path, monkeypatch):
@@ -345,7 +359,6 @@ def test_api_state_marks_accounting_unavailable_without_legacy_zero(tmp_path, mo
 
     root = _data_root(tmp_path, monkeypatch)
     _corrupt_store(root)
-    monkeypatch.setattr(state, "TOTAL_BUDGET_LIMIT", 7.5)
     monkeypatch.setattr(state, "load_state", lambda: {
         "spent_usd": 99.0, "spent_calls": 999, "current_branch": "ouroboros",
     })
@@ -563,7 +576,7 @@ def test_api_state_reads_the_slim_writer_snapshot_never_the_full_breakdown(tmp_p
 
     root = _data_root(tmp_path, monkeypatch)
     _seed_accounting(root)
-    monkeypatch.setattr(state, "TOTAL_BUDGET_LIMIT", limit)
+    monkeypatch.setenv("TOTAL_BUDGET", str(limit))  # 0.0: no global limit
     monkeypatch.setattr(state, "load_state", lambda: {"current_branch": "ouroboros"})
     monkeypatch.setattr(workers, "WORKERS", {})
     monkeypatch.setattr(workers, "PENDING", [])
@@ -592,10 +605,8 @@ def test_cost_breakdown_keeps_a_disclosed_zero_session_and_invents_no_row(tmp_pa
     """#861: a subscription session that disclosed exactly $0 is a priced row with no physical call; every
     Costs table keeps it as $0.00. A value the ledger never recorded stays absent, never a manufactured zero."""
     from ouroboros.gateway.history import make_cost_breakdown_endpoint
-    from supervisor import state as supervisor_state
 
     root = _data_root(tmp_path, monkeypatch)
-    monkeypatch.setattr(supervisor_state, "TOTAL_BUDGET_LIMIT", 7.5)
     tables = ("by_model", "by_api_key", "by_model_category", "by_task_category")
     empty = json.loads(asyncio.run(make_cost_breakdown_endpoint(root)(None)).body)
     assert [empty[name] for name in tables] == [{}, {}, {}, {}]  # no rows: no row, not $0.00

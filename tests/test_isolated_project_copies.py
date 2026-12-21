@@ -1,4 +1,5 @@
 """Task-owned current-tree copies across source identity and both apply levels."""
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -44,6 +45,70 @@ def test_current_staged_unstaged_new_and_binary_inputs_return_only_child_delta(c
     assert (source / "new.txt").read_bytes() == b"new parent input\n"
     assert git(source, "rev-parse", "HEAD") == head
     assert git(source, "diff", "--cached", "--name-only").splitlines() == [b"a.txt", b"picture.bin"]
+
+
+@pytest.mark.parametrize("drift", [False, True])
+def test_a_result_still_returns_after_its_copy_went_and_git_collected_the_dirty_base(case, monkeypatch, drift):
+    """A copy of a dirty source starts from a commit only its own branch holds. Once the copy is retired Git may collect
+    it: the capture's own record of that base then proves drift, for the patch and for file results, a new file's
+    absence included."""
+    _, source, data, _ = case
+    monkeypatch.setattr("ouroboros.workspace_patch_capture._PATCH_FILE_REFERENCE_BYTES", 64)
+    (source / "data.bin").write_bytes(b"a\x00" * 64)
+    git(source, "add", "data.bin")
+    git(source, "commit", "-qm", "large file")
+    (source / "a.txt").write_bytes(b"base\nparent unstaged\n")
+    folder, task = admit(case, "child", "parent")
+    (folder / "a.txt").write_bytes(b"base\nparent unstaged\nchild\n")
+    (folder / "data.bin").write_bytes(b"b\x00" * 64)
+    (folder / "new.bin").write_bytes(b"child\x00image")
+    _, manifest = publish_capture(data, task)
+    assert {row["path"]: row["before"] is None for row in manifest["file_output_changes"]} == {"data.bin": False, "new.bin": True}
+    base = task["workspace_copy"]["baseline_sha"]
+    assert trees.prune_orphans(retention_days=0, data_dir=data, live=lambda _task: False)["removed"] == 1 and not folder.exists()
+    git(source, "reflog", "expire", "--expire=now", "--all")
+    git(source, "gc", "-q", "--prune=now")
+    assert subprocess.run(["git", "cat-file", "-e", base], cwd=source, capture_output=True).returncode != 0
+    if drift:
+        (source / "a.txt").write_bytes(b"base\nparent moved on\n")
+    out = _integrate_subagent_patch(parent_context(case), task_id="child")
+    assert ("source files changed since copy: a.txt" in out) if drift else ("✅ Integrated" in out), out
+    assert "The copy" not in out and ("The patch is retained." in out) is drift, "the copy has gone"
+    assert (source / "a.txt").read_bytes() == (b"base\nparent moved on\n" if drift else b"base\nparent unstaged\nchild\n")
+    assert (source / "data.bin").read_bytes() == (b"a\x00" if drift else b"b\x00") * 64
+    assert (source / "new.bin").exists() is not drift and (drift or (source / "new.bin").read_bytes() == b"child\x00image")
+
+
+def test_the_recorded_base_of_a_file_result_answers_only_once_git_cannot(case, monkeypatch):
+    """While Git can read the base commit, its own answer checks the recorded side; a base it collected is answered by
+    the capture's record, which must name the path as the result does."""
+    from ouroboros.workspace_file_outputs import file_output_changes, prepare_file_outputs
+
+    _, source, data, _ = case
+    monkeypatch.setattr("ouroboros.workspace_patch_capture._PATCH_FILE_REFERENCE_BYTES", 64)
+    (source / "data.bin").write_bytes(b"other\x00" * 64)
+    git(source, "add", "data.bin")
+    git(source, "commit", "-qm", "another base")
+    other = git(source, "rev-parse", "HEAD").decode().strip()
+    (source / "data.bin").write_bytes(b"a\x00" * 64)
+    git(source, "commit", "-qam", "the base")
+    folder, task = admit(case, "child", "parent")
+    (folder / "data.bin").write_bytes(b"b\x00" * 64)
+    published, manifest = publish_capture(data, task)
+    rows, recorded = file_output_changes(manifest, published), manifest["baseline_entries"]
+    base, gone = task["workspace_copy"]["baseline_sha"], "1" * len(other)
+    assert [row["path"] for row in rows] == ["data.bin"] == list(recorded)
+
+    def prepared(baseline, entries):
+        with prepare_file_outputs(rows, source, baseline_sha=baseline, baseline_entries=entries) as outputs:
+            return outputs.paths
+
+    assert prepared(base, recorded) == prepared(gone, recorded) == ["data.bin"]
+    with pytest.raises(ValueError, match="baseline mismatch"):
+        prepared(other, recorded)
+    for entries in (None, {}):
+        with pytest.raises(subprocess.CalledProcessError):
+            prepared(gone, entries)
 
 
 def test_nested_copy_sees_parent_work_and_bubbles_child_delta(case):
@@ -290,12 +355,158 @@ def test_source_drift_and_wrong_parent_keep_captured_copy(case):
     (folder / "a.txt").write_bytes(b"child\n")
     artifacts, _ = publish_capture(case[2], task)
     (source / "a.txt").write_bytes(b"concurrent parent\n")
+    staged = git(source, "ls-files", "--stage", "--", "a.txt")
     out = _integrate_subagent_patch(parent_context(case), task_id="child")
-    assert "INTEGRATE_CONFLICT" in out and "changed since copy" in out
+    assert "INTEGRATE_CONFLICT" in out and "changed since copy: a.txt" in out, out
+    assert "No file or patch apply was attempted" in out and "The copy and patch are retained" in out, out
+    assert "staged=true" in out and "vcs_restore" not in out, out
+    assert git(source, "ls-files", "--stage", "--", "a.txt") == staged
     assert (source / "a.txt").read_bytes() == b"concurrent parent\n"
     assert folder.exists() and (artifacts / "workspace.patch").exists()
     wrong = parent_context(case, source=case[0])
     assert "INTEGRATE_TARGET_FORBIDDEN" in _integrate_subagent_patch(wrong, task_id="child", target_root=str(case[0]))
+
+
+@pytest.mark.parametrize("split", ["staged-and-edited", "staged-and-missing", "file-result", "unmerged"])
+def test_a_clean_copy_refuses_a_later_index_split_before_any_write(case, monkeypatch, split):
+    if split == "file-result":
+        from ouroboros import workspace_patch_capture
+        monkeypatch.setattr(workspace_patch_capture, "_PATCH_FILE_REFERENCE_BYTES", 80)
+    _, source, _, _ = case
+    name = "a.txt"
+    if split == "file-result":
+        (source / name).write_bytes(b"binary\0" * 16)
+        git(source, "add", "--", name); git(source, "commit", "-qm", "file result base")
+    before = (source / name).read_bytes()
+    child, task = admit(case, "child", "parent")
+    assert task["workspace_copy"]["source_index_clean"]
+    (child / name).write_bytes(before + b"child edit\n")
+    (child / "neighbor.txt").write_bytes(b"child's independent edit\n")
+    artifacts, manifest = publish_capture(case[2], task)
+    assert bool(manifest.get("file_output_changes")) is (split == "file-result")
+    result = artifacts / "workspace.patch"
+    saved = result.read_bytes()
+    if split == "unmerged":
+        _conflict_at(source, name)
+    else:
+        (source / name).write_bytes(b"owner staged selection\n"); git(source, "add", "--", name)
+        if split == "staged-and-missing":
+            (source / name).unlink()
+        else:
+            (source / name).write_bytes(before if split == "file-result" else b"owner working edit\n")
+    indexed = (source / ".git/index").read_bytes()
+    live = (source / name).read_bytes() if (source / name).exists() else None
+    out = _integrate_subagent_patch(parent_context(case), task_id="child")
+    assert "INTEGRATE_CONFLICT" in out and name in out and "No file or patch apply was attempted" in out, out
+    assert "vcs_restore" not in out and (source / ".git/index").read_bytes() == indexed
+    assert not (source / "neighbor.txt").exists()
+    assert ((source / name).read_bytes() if (source / name).exists() else None) == live
+    assert child.exists() and result.read_bytes() == saved
+
+
+def _conflict_at(source, path):
+    import subprocess
+
+    oid = git(source, "rev-parse", f"HEAD:{path}").strip().decode("ascii")
+    rows = f"0 {'0' * len(oid)}\t{path}\n" + "".join(f"100644 {oid} {stage}\t{path}\n" for stage in (1, 2, 3))
+    subprocess.run(["git", "update-index", "--index-info"], cwd=source, input=rows.encode("ascii"),
+                   check=True, capture_output=True)
+    assert len(git(source, "ls-files", "--unmerged", "--", path).splitlines()) == 3
+
+
+@pytest.mark.parametrize("selection", ["unmerged", "assume-unchanged", "skip-worktree", "intent-to-add"])
+def test_plain_copy_preserves_conflict_stages_refuses_hidden_choices_and_stages_intent(case, selection):
+    _, source, _, _ = case
+    path = "a.txt"
+    (source / path).write_bytes(b"work already on disk\n")
+    if selection == "unmerged":
+        _conflict_at(source, path)
+    elif selection == "intent-to-add":
+        path = "draft.txt"
+        (source / path).write_bytes(b"draft work\n"); git(source, "add", "-N", "--", path)
+    else:
+        (source / path).write_bytes(b"different index choice\n"); git(source, "add", "--", path)
+        git(source, "update-index", "--" + selection, "--", path)
+        (source / path).write_bytes(b"work already on disk\n")
+    original = (source / path).read_bytes()
+    before = git(source, "ls-files", "--stage", "-v", "-z", "--", path)
+    child, task = admit(case, "child", "parent")
+    assert (child / path).read_bytes() == original
+    (child / path).write_bytes(b"child edit\n"); (child / "neighbor.txt").write_bytes(b"neighbor\n")
+    publish_capture(case[2], task)
+    out = _integrate_subagent_patch(parent_context(case), task_id="child")
+    if selection in ("assume-unchanged", "skip-worktree"):
+        assert "No file or patch apply was attempted" in out and selection in out and path in out, out
+        assert (source / path).read_bytes() == original and not (source / "neighbor.txt").exists()
+    else:
+        assert "✅ Integrated" in out and (source / path).read_bytes() == b"child edit\n", out
+        assert git(source, "show", ":neighbor.txt") == b"neighbor\n"
+        if selection == "intent-to-add":
+            assert git(source, "show", f":{path}") == b"child edit\n"
+            return
+        assert f"{path} (unmerged)" in out, out
+    assert git(source, "ls-files", "--stage", "-v", "-z", "--", path) == before
+
+
+@pytest.mark.parametrize("real_edit", [False, True])
+def test_copy_only_refuses_a_file_directory_collision_with_a_separate_index_choice(case, real_edit):
+    _, source, _, _ = case
+    (source / "folder").mkdir()
+    name = "folder/old.txt"
+    (source / name).write_bytes(b"old\n"); git(source, "add", "--", name); git(source, "commit", "-qm", "old shape")
+    if real_edit:
+        (source / name).write_bytes(b"prepared version\n"); git(source, "add", "--", name)
+    (source / name).unlink(); (source / "folder").rmdir(); (source / "folder").write_bytes(b"new shape\n")
+    child, task = admit(case, "child", "parent")
+    assert (child / "folder").read_bytes() == b"new shape\n"
+    (child / "folder").write_bytes(b"edit to new shape\n"); (child / "neighbor.txt").write_bytes(b"neighbor\n")
+    publish_capture(case[2], task)
+    before = (source / ".git/index").read_bytes()
+    out = _integrate_subagent_patch(parent_context(case), task_id="child")
+    if real_edit:
+        assert "No file or patch apply was attempted" in out and name in out, out
+        assert (source / ".git/index").read_bytes() == before and not (source / "neighbor.txt").exists()
+        assert (source / "folder").read_bytes() == b"new shape\n"
+    else:
+        assert "✅ Integrated" in out and git(source, "show", ":folder") == b"edit to new shape\n", out
+
+
+@pytest.mark.parametrize("case_kind", ["untouched", "edited", "edited-with-real-drift"])
+def test_clean_copy_uses_the_plain_door_only_when_raw_crlf_is_the_only_difference(case, case_kind):
+    import os
+
+    _, source, _, _ = case
+    raw = b"legacy raw\r\nsecond\r\n"
+    a, neighbor = source / "a.txt", source / "neighbor.txt"
+    git(source, "config", "core.autocrlf", "false")
+    a.write_bytes(raw); neighbor.write_bytes(b"one\n" + b"unchanged\n" * 25 + b"last\n")
+    git(source, "add", "--", "a.txt", "neighbor.txt"); git(source, "commit", "-qm", "raw legacy file")
+    (source / ".gitattributes").write_bytes(b"/a.txt text eol=lf\n")
+    git(source, "add", "--", ".gitattributes"); git(source, "commit", "-qm", "attributes alone")
+    seen = a.stat()
+    os.utime(a, ns=(seen.st_atime_ns, seen.st_mtime_ns + 10**10))
+    assert git(source, "--no-optional-locks", "diff", "--name-only", "HEAD").splitlines() == [b"a.txt"]
+    child, task = admit(case, "child", "parent")
+    binding = task["workspace_copy"]
+    assert binding["source_index_clean"] and binding["target_head"] == binding["baseline_sha"]
+    assert (child / "a.txt").read_bytes() == raw
+    if case_kind != "untouched":
+        (child / "a.txt").write_bytes(b"child\nsecond\n")
+    (child / neighbor.name).write_bytes(neighbor.read_bytes().replace(b"last\n", b"child\n"))
+    artifacts, _ = publish_capture(case[2], task)
+    assert (b"b/a.txt" in (artifacts / "workspace.patch").read_bytes()) == (case_kind != "untouched")
+    if case_kind == "edited-with-real-drift":
+        neighbor.write_bytes(neighbor.read_bytes().replace(b"one\n", b"owner\n")); git(source, "add", "--", neighbor.name)
+    before = (source / ".git/index").read_bytes(), neighbor.read_bytes()
+    out = _integrate_subagent_patch(parent_context(case), task_id="child")
+    if case_kind == "edited-with-real-drift":
+        assert "No file or patch apply was attempted" in out and "a.txt" in out and neighbor.name in out, out
+        assert a.read_bytes() == raw and ((source / ".git/index").read_bytes(), neighbor.read_bytes()) == before
+    else:
+        assert "✅ Integrated" in out, out
+        assert git(source, "show", ":neighbor.txt").endswith(b"child\n")
+        expected = raw if case_kind == "untouched" else b"child\nsecond\n"
+        assert git(source, "show", ":a.txt") == a.read_bytes() == expected
 
 
 def test_sibling_leaf_snapshot_and_actual_recursion_check(case):
@@ -389,6 +600,139 @@ def test_apply_exception_is_unknown_and_keeps_copy(case, monkeypatch):
     out = integration._integrate_subagent_patch(parent_context(case), task_id="child")
     assert "INTEGRATE_APPLY_UNKNOWN" in out
     assert folder.exists() and (artifacts / "workspace.patch").exists()
+
+
+def test_three_way_apply_conflict_with_written_files_is_not_a_clean_refusal(case, monkeypatch):
+    from ouroboros.loop_tool_execution import _typed_result_metadata
+    from ouroboros.outcomes import reviewable_effect_projection
+    from ouroboros.task_finalization import _prior_tool_allows_quota_continue
+    from ouroboros.tools import commit_gate
+    from ouroboros.tools.registry import ToolRegistry
+
+    system, source, data, _ = case
+    folder, task = admit(case, "child", "parent")
+    (folder / "a.txt").write_bytes(b"child\n")
+    artifacts, _ = publish_capture(data, task)
+    (source / "a.txt").write_bytes(b"parent\n")
+    (source / "unrelated.txt").write_bytes(b"keep me\n")
+    git(source, "add", "a.txt", "unrelated.txt")
+    unrelated = git(source, "ls-files", "--stage", "--", "unrelated.txt")
+
+    monkeypatch.setattr("ouroboros.safety.check_safety", lambda *a, **k: (True, ""))
+    stale = []
+    monkeypatch.setattr(commit_gate, "_invalidate_advisory", lambda _ctx, **facts: stale.append(facts))
+    registry = ToolRegistry(repo_dir=system, drive_root=data)
+    registry.set_context(parent_context(case))
+    name = "integrate_subagent_patch"
+    result = registry.execute_result(name, {"task_id": "child"})
+    assert "INTEGRATE_APPLY_UNKNOWN" in result.text and "Do NOT apply it again" in result.text
+    assert "outstanding process" not in result.text
+    assert stale == [{"mutation_root": source.resolve(), "changed_paths": ["a.txt"], "source_tool": name}]
+    assert (result.status, result.code) == ("blocked", "INTEGRATION_BLOCKED")
+    assert result.meta["target_files_changed"] is True and result.meta["files_changed"] is None
+    assert result.meta["files_attempted"] == 1
+    call = {"tool": name, "is_error": True, **_typed_result_metadata(name, result.text, True, result)}
+    assert reviewable_effect_projection({"tool_calls": [call]}, observed_only=True)
+    assert not _prior_tool_allows_quota_continue(call)
+    assert b"<<<<<<<" in (source / "a.txt").read_bytes() and git(source, "ls-files", "--unmerged", "--", "a.txt")
+    assert git(source, "ls-files", "--stage", "--", "unrelated.txt") == unrelated
+    assert folder.exists() and (artifacts / "workspace.patch").is_file()
+
+
+def test_three_way_prewrite_rejection_stays_retryable(case):
+    _, source, data, _ = case
+    child, task = admit(case, "child", "parent")
+    (child / "a.txt").write_bytes(b"child edit\n")
+    artifacts, _ = publish_capture(data, task)
+    git(source, "rm", "--", "a.txt")
+    before = git(source, "ls-files", "--stage", "-z")
+    ctx = parent_context(case)
+    out = _integrate_subagent_patch(ctx, task_id="child")
+    assert "INTEGRATE_CONFLICT" in out and "retry" in out and "Do NOT apply it again" not in out, out
+    assert not (source / "a.txt").exists() and git(source, "ls-files", "--stage", "-z") == before
+    assert child.is_dir() and (artifacts / "workspace.patch").is_file()
+    git(source, "restore", "--source=HEAD", "--staged", "--worktree", "--", "a.txt")
+    assert "✅ Integrated" in _integrate_subagent_patch(ctx, task_id="child")
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_three_way_staging_failure_preserves_identical_parent_edit(case, monkeypatch, legacy):
+    """The inverse applies cleanly but would undo the parent's identical staged hunk."""
+    from ouroboros.tools import patch_staging as staging, subagent_integration as native
+
+    _, source, data, _ = case
+    child, task = admit(case, "child", "parent")
+    assert task["workspace_copy"]["source_index_clean"]
+    contents = b"same change\n"
+    (child / "a.txt").write_bytes(contents)
+    (child / "new.txt").write_bytes(b"sibling change\n")
+    artifacts, manifest = publish_capture(data, task)
+    # Git already stages the patch. Fail the REAL later index write: delivering
+    # this new path under the target's ignore rules must remove its Git entry.
+    exclude = source / ".git" / "info" / "exclude"
+    exclude.parent.mkdir(exist_ok=True)  # the test Git world uses an empty template
+    with exclude.open("ab") as rules:
+        rules.write(b"\nnew.txt\n")
+    (source / "a.txt").write_bytes(contents)
+    git(source, "add", "a.txt")
+    real = staging._git_paths
+
+    def locked(root, args, paths, prefix=b""):
+        if args[1:4] == ["update-index", "-z", "--force-remove"] and "new.txt" in paths:
+            lock = Path(root) / ".git" / "index.lock"
+            lock.write_bytes(b"")
+            try:
+                return real(root, args, paths, prefix)
+            finally:
+                lock.unlink()
+        return real(root, args, paths, prefix)
+
+    monkeypatch.setattr(staging, "_git_paths", locked)
+    ctx = parent_context(case)
+    if legacy:  # no recorded patch base: an existing touched path is not a proven reversible preimage
+        out = native._apply_to_parent_repo(
+            ctx, "child", reason="apply", target_root="", patch_path=artifacts / "workspace.patch",
+            manifest_path=artifacts / "workspace_patch.json", manifest={"sha256": manifest["sha256"]},
+            child_result={}, child_surface="", file_rows=[], has_patch=True, lineage=None)
+    else:
+        out = _integrate_subagent_patch(ctx, task_id="child")
+    assert "INTEGRATE_APPLY_UNKNOWN" in out and "Do NOT apply it again" in out and "index.lock" in out, out
+    assert "patch and index left for inspection" in out and "'a.txt'" in out
+    assert (source / "a.txt").read_bytes() == git(source, "show", ":a.txt") == contents
+    assert (source / "new.txt").read_bytes() == git(source, "show", ":new.txt") == b"sibling change\n"
+    assert child.is_dir() and (artifacts / "workspace.patch").is_file()
+
+
+@pytest.mark.parametrize("returncode", [0, 1])
+def test_patch_exit_does_not_hide_a_working_file_left_behind(case, monkeypatch, returncode):
+    import json
+
+    from ouroboros.tools import patch_staging as staging
+
+    _, source, data, _ = case
+    child, task = admit(case, "child", "parent")
+    (child / "a.txt").unlink()
+    (child / "new.txt").write_bytes(b"delivered\n")
+    artifacts, _ = publish_capture(data, task)
+    real = staging.git_apply
+    attempts = []
+
+    def missed_delete(root, patch, flags, **kwargs):
+        if "--check" in flags or "--numstat" in flags:
+            return real(root, patch, flags, **kwargs)
+        attempts.append(flags)
+        proc = real(root, patch, [*flags, "--exclude=a.txt"], **kwargs)
+        assert proc.returncode == 0 and (root / "a.txt").exists()  # other paths really were written
+        proc.returncode = returncode
+        return proc
+
+    monkeypatch.setattr(staging, "git_apply", missed_delete)
+    out = _integrate_subagent_patch(parent_context(case), task_id="child")
+    verdict = json.loads((task_artifact_dir_path(data, "parent") / "subagent_patch_verdict_child.json").read_text())
+    assert len(attempts) == 1 and verdict["outcome"] == "apply_unknown" and verdict["applied"] is False, (out, verdict)
+    assert "Do NOT apply it again" in out and "✅ Integrated" not in out, out
+    assert (source / "a.txt").read_bytes() == b"base\n" and (source / "new.txt").read_bytes() == b"delivered\n"
+    assert child.is_dir() and (artifacts / "workspace.patch").is_file()
 
 
 def test_a_busy_target_is_not_started_and_the_same_result_integrates_later(case, monkeypatch):
@@ -494,6 +838,13 @@ def test_a_genuine_index_failure_reverses_the_tree_and_restores_only_its_own_ent
 
     _, source, data, _ = case
     ignore_fixture(source, dirty=dirty)
+    if not dirty:
+        # The indexed apply already stages new.txt. Its remaining index write removes that
+        # entry to respect ignore policy, and a real lock here must still undo the whole apply.
+        with (source / ".gitignore").open("ab") as file:
+            file.write(b"\nnew.txt\n")
+        git(source, "add", "--", ".gitignore")
+        git(source, "commit", "-qm", "ignore new output")
     held = "ita.txt" if flag == "intent_to_add" else "BIBLE.md" if flag else ""
     if flag == "intent_to_add":
         (source / held).write_bytes(b"intended\n")
@@ -505,6 +856,8 @@ def test_a_genuine_index_failure_reverses_the_tree_and_restores_only_its_own_ent
     child, task = admit(case, "child", "parent")
     (child / "a.txt").write_bytes((child / "a.txt").read_bytes() + b"child\n")
     (child / "new.txt").write_bytes(b"child's new file\n")
+    if not dirty:
+        git(child, "add", "-f", "--", "new.txt")
     if held:
         (child / held).write_bytes(b"edited by the child\n")
     _, manifest = publish_capture(case[2], task)
@@ -516,7 +869,7 @@ def test_a_genuine_index_failure_reverses_the_tree_and_restores_only_its_own_ent
     real = staging._git_paths
 
     def locked(target, args, paths, prefix=b""):
-        if args[1:2] == ["add"] and not {"-u", "-N", "--refresh"} & set(args):  # the new-file add meets a held lock
+        if paths == ["new.txt"] and ("--force-remove" in args or (args[1:2] == ["add"] and "-u" not in args)):
             lock = Path(target) / ".git" / "index.lock"
             lock.write_bytes(b"")
             try:
@@ -534,7 +887,8 @@ def test_a_genuine_index_failure_reverses_the_tree_and_restores_only_its_own_ent
     assert (verdict["outcome"], verdict["applied"]) == ("conflict", False)
     monkeypatch.setattr(staging, "_git_paths", real)  # the lock is gone: the same captured result now lands
     assert "✅ Integrated" in _integrate_subagent_patch(parent_context(case), task_id="child")
-    assert git(source, "show", ":new.txt") == b"child's new file\n"
+    assert (source / "new.txt").read_bytes() == b"child's new file\n"
+    assert git(source, "ls-files", "--", "new.txt") == (b"new.txt\n" if dirty else b"")
 
 
 @pytest.mark.parametrize("dirty, flag, absent, lands", [

@@ -110,6 +110,8 @@ NEXT_WAITS = "The next own wake waits until it ends."
      f"It goes on by itself once that record can be read. {NEXT_WAITS}"),
     ("technical_resume", None, "Its own wake-up is paused: a record it needs could not be read; its card shows which.",
      f"Resume continues it once that record can be read. {FREES}"),
+    ("safety_record_unwritable", None, "Its own wake-up could not save a Safety objection.",
+     f"Use Resume to check again. {FREES}"),
     ("restart", None, "Its own wake-up is held since Ouroboros stopped or restarted.", f"Resume continues it. {FREES}"),
     ("panic", None, "Its own wake-up was stopped by Panic.", f"Resume continues it. {FREES}"),
     ("queued", None, "Its own wake-up waits in the queue for a worker and starts by itself.", None),
@@ -139,6 +141,8 @@ def test_the_held_wake_sentence_names_every_proven_cause_and_its_next_step(cause
     (_pause("owner_pause", reason="owner", basis=None), "owner", None),
     (_pause("model_sleep", reason="sleep", scope="task", basis=None), "sleep", None),
     (_pause("billing_authority_unreadable", reason="authority", basis=None), "technical_resume", None),
+    ({**_pause("control_authority_unreadable", reason="authority", basis=None),
+      "cause": "safety_record_unwritable", "auto_resume": False}, "safety_record_unwritable", None),
     (_pause(), "allowance", 2.99),  # a money stop falls back to the launch stamp, which a never-renewed wake still proves
 ])
 def test_an_unreadable_task_record_loses_only_what_it_would_have_proven(tmp_path, monkeypatch, pause, cause, ceiling):

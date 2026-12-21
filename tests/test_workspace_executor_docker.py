@@ -13,6 +13,7 @@ test's own drive root and the per-worker registries are restored by
 
 from __future__ import annotations
 
+import re
 import subprocess
 from types import SimpleNamespace
 
@@ -249,28 +250,15 @@ def test_docker_executor_enforces_network_none_before_exec(tmp_path, monkeypatch
     assert calls[1][:4] == ["docker", "exec", "--workdir", "/workspace"]
 
 
-def test_docker_executor_timeout_cleans_backend_process(tmp_path, monkeypatch):
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
-    ctx = ToolContext(
-        repo_dir=tmp_path / "repo",
-        drive_root=tmp_path / "data",
-        workspace_root=workspace,
-        workspace_mode="external",
-        executor_ref={
-            "type": "docker_exec",
-            "id": "pb-container",
-            "container_name": "pb-container",
-            "network": "none",
-            "workspace_host_path": str(workspace),
-            "workspace_backend_path": "/workspace",
-        },
-    )
+def _timeout_docker_cli(monkeypatch, *, inspect_answers=True):
+    """Observe each launch and stop; an empty cleanup answer leaves backend exit unconfirmed."""
     calls: list[list[str]] = []
 
     def fake_run(cmd, **kwargs):
         calls.append([str(part) for part in cmd])
         if cmd[:3] == ["docker", "inspect", "-f"]:
+            if not inspect_answers:
+                raise subprocess.TimeoutExpired(cmd, kwargs.get("timeout"))
             return subprocess.CompletedProcess(cmd, 0, stdout="none\n", stderr="")
         if cmd[:2] == ["docker", "exec"] and "kill -TERM -$pid" in str(cmd[-1]):
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
@@ -291,13 +279,37 @@ def test_docker_executor_timeout_cleans_backend_process(tmp_path, monkeypatch):
             self.returncode = -9
             return self.returncode
 
+        def poll(self):
+            return self.returncode
+
     stopped = []
     fake_docker_cli(monkeypatch, fake_run, docker_popen=FakePopen, on_docker_stop=stopped.append)
+    return calls, stopped, FakePopen
+
+
+def test_docker_executor_timeout_cleans_backend_process(tmp_path, monkeypatch):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    ctx = ToolContext(
+        repo_dir=tmp_path / "repo",
+        drive_root=tmp_path / "data",
+        workspace_root=workspace,
+        workspace_mode="external",
+        executor_ref={
+            "type": "docker_exec",
+            "id": "pb-container",
+            "container_name": "pb-container",
+            "network": "none",
+            "workspace_host_path": str(workspace),
+            "workspace_backend_path": "/workspace",
+        },
+    )
+    calls, stopped, fake_process = _timeout_docker_cli(monkeypatch)
     with pytest.raises(subprocess.TimeoutExpired):
         execute(ctx, ["sleep", "30"], workspace, 1)
 
     proc, = stopped
-    assert isinstance(proc, FakePopen)
+    assert isinstance(proc, fake_process)
     assert any("cat /tmp/ouroboros-exec-" in call[-1] for call in calls if call[:2] == ["docker", "exec"])
     assert any("kill -TERM -$pid" in call[-1] for call in calls if call[:2] == ["docker", "exec"])
 
@@ -337,8 +349,48 @@ def test_docker_executor_rejects_network_none_when_container_has_network(tmp_pat
         execute(ctx, ["echo", "ok"], workspace, 30)
     except RuntimeError as exc:
         assert "NetworkMode=none" in str(exc)
+        assert exc.process_not_started is True  # the attached starts' own refusal: nothing was started
     else:  # pragma: no cover - kept explicit for failure readability
         raise AssertionError("docker network mismatch was not rejected")
+
+
+@pytest.mark.parametrize("started", [False, True], ids=["network-check-unanswered", "started-check-timed-out"])
+def test_verify_through_docker_records_a_timeout_only_for_a_check_that_started(tmp_path, monkeypatch, started):
+    """``network: none`` is checked before the check starts. An unanswered ``docker inspect`` starts nothing: the
+    verification is refused with no receipt, no process facts and nothing to stop. A check that started and outran its
+    time is a FAIL receipt marked ``timed_out``, and its process facts carry no exit code. At the deadline the executor
+    asks the backend to stop the group named by the check's own pidfile (one more ``docker exec``) and stops the docker
+    CLI through its callback. The fake answers that request with an empty stdout, so the backend's exit stays
+    unconfirmed."""
+    from ouroboros.outcomes import read_verification_receipts
+    from ouroboros.tools.process_facts import consume_last_process_facts
+    from ouroboros.tools.verify import _verify_and_record
+
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "advanced")
+    workspace, data, repo = tmp_path / "workspace", tmp_path / "data", tmp_path / "repo"
+    for folder in (workspace, data, repo):
+        folder.mkdir()
+    ctx = ToolContext(repo_dir=repo, drive_root=data, workspace_root=workspace, workspace_mode="external",
+                      task_id="docker-verify", executor_ref={
+                          "type": "docker_exec", "id": "pb-container", "container_name": "pb-container",
+                          "network": "none", "workspace_host_path": str(workspace), "workspace_backend_path": "/workspace"})
+    calls, stopped, fake_process = _timeout_docker_cli(monkeypatch, inspect_answers=started)
+    consume_last_process_facts()  # whatever an earlier call left on this thread
+    text = str(_verify_and_record(ctx, contract_kind="explicit_command", check=["sleep", "30"], cwd=str(workspace)))
+    facts = consume_last_process_facts()
+    assert calls[0] == ["docker", "inspect", "-f", "{{.HostConfig.NetworkMode}}", "pb-container"]
+    if not started:
+        assert "could not be checked (TimeoutExpired)" in text and "The check was not run and no receipt was recorded" in text
+        assert calls == calls[:1] and stopped == [] and facts is None and not list(data.rglob("verification_receipts.jsonl"))
+        return
+    row, = read_verification_receipts(data, "docker-verify")
+    assert (row["status"], row["returncode"], row["matched"], row["timed_out"]) == ("fail", None, None, True)
+    assert facts["timed_out"] is True and "exit_code" not in facts and "signal" not in facts
+    assert "FAIL" in text and calls[1][:2] == ["docker", "exec"] and calls[1][calls[1].index("--workdir") + 1] == "/workspace"
+    pidfile, = set(re.findall(r"/tmp/ouroboros-exec-[0-9a-f]{32}\.pid", calls[1][-1]))  # the started check's own group
+    assert len(calls) == 3 and calls[2][:5] == ["docker", "exec", "pb-container", "sh", "-lc"]  # the one cleanup request
+    assert "kill -TERM -$pid" in calls[2][-1] and pidfile in calls[2][-1]  # answered with "": the exit is unconfirmed
+    assert [type(proc) for proc in stopped] == [fake_process]  # the docker CLI, stopped through the callback
 
 
 def test_docker_executor_stop_success_without_terminal_kill_preserves_handle(tmp_path, monkeypatch):

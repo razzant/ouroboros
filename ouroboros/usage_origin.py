@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import pathlib
 from dataclasses import dataclass
-from typing import Optional
+from typing import Any, Dict, Mapping, Optional, Sequence
 
 
 @dataclass(frozen=True)
@@ -41,6 +41,16 @@ class UsageScope:
     consciousness_cause: str = ""
 
 
+def payer_root(task: Mapping[str, Any], default: Any = None) -> Any:
+    """The data root whose ledger decides and pays a task's money: its row's ``budget_drive_root``, else its
+    metadata's, else the caller's ``default`` (the queue's: its pool root; a worker's: its own budget root, then its
+    drive). The one reading of the worker's start, context and loop, the queue's at-limit pass, the Resume, its exact
+    grant and the grant's revocation (#5062)."""
+    metadata = task.get("metadata")
+    named = metadata.get("budget_drive_root") if isinstance(metadata, Mapping) else None
+    return task.get("budget_drive_root") or named or default
+
+
 def task_usage_scope(task: dict, *, drive_root, root_task_id: str, parent_task_id: str,
                      billing: dict) -> UsageScope:
     """Bind the host task envelope where agent execution enters accounting."""
@@ -73,6 +83,14 @@ def cause_label(cause: str, places=()) -> str:
 
 
 _CATEGORY_CAUSES = {"consciousness": "own", "consciousness_task": "started"}
+# Prefer the root task itself: import inserts current rows by last sequence,
+# so the first physical row in its tree can be a child that finished earlier.
+_FIRST_OWN_ROW = ("FROM attempts INDEXED BY attempts_task WHERE task_id = {root} AND root_task_id = {root} "
+                  "ORDER BY rowid LIMIT 1")
+_FIRST_TREE_ROW = "FROM attempts WHERE root_task_id = {root} ORDER BY rowid LIMIT 1"
+_CAUSE_FIELDS = "category, json_extract(extra, '$.consciousness_cause')"
+_FIRST_OWN_CAUSE = f"SELECT {_CAUSE_FIELDS} {_FIRST_OWN_ROW.format(root='?')}"
+_FIRST_TREE_CAUSE = f"SELECT {_CAUSE_FIELDS} {_FIRST_TREE_ROW.format(root='?')}"
 
 
 def root_cause(txn, root_id: str) -> str:
@@ -80,16 +98,48 @@ def root_cause(txn, root_id: str) -> str:
     binding = txn.binding("consciousness", root_id)
     if binding:
         return str(binding.get("cause") or "")
-    # Prefer the root task itself: import inserts current rows by last sequence,
-    # so the first physical row in its tree can be a child that finished earlier.
-    first = txn.conn.execute(
-        "SELECT category, json_extract(extra, '$.consciousness_cause') FROM attempts INDEXED BY attempts_task "
-        "WHERE task_id = ? AND root_task_id = ? ORDER BY rowid LIMIT 1", (root_id, root_id)).fetchone()
+    first = txn.conn.execute(_FIRST_OWN_CAUSE, (root_id, root_id)).fetchone()
     if first is None:
-        first = txn.conn.execute(
-            "SELECT category, json_extract(extra, '$.consciousness_cause') FROM attempts "
-            "WHERE root_task_id = ? ORDER BY rowid LIMIT 1", (root_id,)).fetchone()
-    return str(first[1] or _CATEGORY_CAUSES.get(first[0], "")) if first else ""
+        first = txn.conn.execute(_FIRST_TREE_CAUSE, (root_id,)).fetchone()
+    return _row_cause(first[0], first[1]) if first else ""
+
+
+def _row_cause(category: Any, cause: Any) -> str:
+    """The cause a ledger row names: its own explicit cause, else its category's pre-focus default."""
+    return str(cause or _CATEGORY_CAUSES.get(category, ""))
+
+
+_JOIN_UNSTAMPED_CAUSES = (
+    f"SELECT n.root_id, {_CAUSE_FIELDS} FROM names AS n CROSS JOIN attempts AS a ON a.rowid = COALESCE("
+    f"(SELECT rowid {_FIRST_OWN_ROW.format(root='n.root_id')}), "
+    f"(SELECT rowid {_FIRST_TREE_ROW.format(root='n.root_id')}))")
+
+
+def root_causes(txn, roots: Sequence[str]) -> Dict[str, str]:
+    """``{root: cause}`` for one bounded page of roots in at most two
+    addressed statements, their ``consciousness`` bindings by key and one historical lookup for the unstamped
+    among them. A root with neither is ``""``. The ledger's writer keeps ``root_cause``, one root per write."""
+    from ouroboros._usage_money import LiteralFloat
+
+    causes: Dict[str, str] = {}
+    if not roots:
+        return causes
+    keys = ",".join("?" for _ in roots)
+    bound = {record["key"]: json.loads(record["binding"], parse_float=LiteralFloat) for record in txn.conn.execute(
+        f"SELECT key, binding FROM bindings WHERE scope = ? AND key IN ({keys})", ("consciousness", *roots))}
+    unstamped = []
+    for name in roots:
+        binding = bound.get(name)
+        if binding:
+            causes[name] = str(binding.get("cause") or "")
+        else:
+            unstamped.append(name)
+    if unstamped:
+        values = ",".join("(?)" for _ in unstamped)
+        for name, category, cause in txn.conn.execute(
+                f"WITH names(root_id) AS (VALUES {values}) {_JOIN_UNSTAMPED_CAUSES}", unstamped):
+            causes[name] = _row_cause(category, cause)
+    return {name: causes.get(name, "") for name in roots}
 
 
 def stamp_root_cause(txn, row: dict) -> None:

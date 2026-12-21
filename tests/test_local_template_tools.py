@@ -354,6 +354,27 @@ def test_ollama_states_no_tools_only_for_a_chat_model_that_runs_here(shown, mode
     assert tools_from_show(shown, model) is expected
 
 
+@pytest.mark.parametrize("shown,model,local", [
+    ({"model_info": ARCH, "capabilities": ["completion", "tools"]}, "m:4b", True),
+    ({"model_info": ARCH, "capabilities": ["completion"]}, "m", True),
+    ({"capabilities": ["completion"]}, "m", False),  # no file of its own stated
+    ({"model_info": ARCH, "capabilities": ["embedding"]}, "m", False),
+    ({"model_info": ARCH, "capabilities": ["completion"], "remote_host": "https://ollama.com:443"}, "m", False),
+    ({"model_info": ARCH, "capabilities": ["completion"], "remote_model": "m"}, "m", False),
+    ({"model_info": ARCH, "capabilities": ["completion"]}, "m:cloud", False),
+    ({"model_info": ARCH, "capabilities": ["completion"]}, "m:120b-cloud", False),
+], ids=["chat with tools", "chat only", "no file", "embeddings", "cloud proxy host", "cloud proxy model", "explicit cloud",
+        "explicit cloud tag"])
+def test_the_native_record_says_whether_its_model_runs_on_this_server(shown, model, local):
+    """``llm_ollama._model_record``'s ``local_model``, by the same reading as the tools statement
+    (``llm_ollama_policy.local_chat_model``): what makes a native route a local engine whether its model is loaded or
+    not (``model_concurrency.stated_local_engine``). A record kept without ``/api/show`` (a model Ollama lacks) names none."""
+    from ouroboros import llm_ollama
+
+    assert llm_ollama._model_record(shown, "sha256:d", "0.40.16", model)["local_model"] is local
+    assert "local_model" not in llm_ollama._model_record(None, "sha256:d", "0.40.16", model)
+
+
 def test_the_statement_names_the_manifest_show_selected_never_the_loaded_runner():
     from ouroboros.llm_ollama_policy import shown_manifest
 
@@ -425,6 +446,85 @@ def test_a_tag_pulled_again_is_read_before_anything_is_withheld(install_http, mo
     assert len(server.shows) == reads + 2 and ce._read(root)["native_protocols"][identity]["tools"] is True
 
 
+def test_a_tag_that_now_selects_a_cloud_model_is_no_local_engine_for_the_send_that_read_it(
+        install_http, monkeypatch, data_root):  # noqa: F811
+    """The tag of a loaded local model now selects a cloud manifest (``remote_host``, ``remote_model``) while
+    ``/api/ps`` still names the old runner. The send's own ``/api/show`` says so, and its record stops naming the route
+    a local engine at once (``model_concurrency.stated_local_engine``): that very send takes no default queue and
+    arms no cut (``model_concurrency``), and the saved record says the same to the next one."""
+    from ouroboros import model_concurrency as mc
+    from ouroboros.model_concurrency import stated_local_engine
+
+    engines, local_engine = [], mc._local_engine
+    monkeypatch.setattr(mc, "_local_engine", lambda use_local, route: engines.append(local_engine(use_local, route))
+                        or engines[-1])
+    server = install_http(_Ollama(["completion"]))
+    target = _compatible_target(monkeypatch, OLLAMA)
+    _send(tools_optional=True)
+    assert engines and all(engines) and stated_local_engine(dict(target))  # read at its queue and at its send
+    server.shown.update(remote_host="https://ollama.com:443", remote_model="mock-model",
+                        manifests=[{"digest": "sha256:cloud", "selected": True}])
+    reads, engines[:] = len(server.shows), []
+    _send(tools_optional=True)
+    record = next(iter(ce._read(ce.canonical_evidence_root())["native_protocols"].values()))
+    assert len(server.shows) == reads + 1 and (record["digest"], record["selected"], record["local_model"]) == (
+        "sha256:test-model", "sha256:cloud", False)  # this send's own read; /api/ps names the old runner still
+    assert record["cloud_proxy"] is True and "remote_host" not in record and "remote_model" not in record
+    assert engines and not any(engines) and not stated_local_engine(dict(target))
+
+
+def test_a_send_whose_own_read_finds_a_cloud_model_is_no_local_engine_even_when_its_record_is_not_saved(
+        install_http, monkeypatch, data_root):  # noqa: F811
+    """Review r6 (Astra): the send's own ``/api/show`` now finds a cloud model, but saving the record loses (another
+    writer, a busy store), so the stored row still names a local model. This send is no local engine's all the same:
+    its own answer, not the saved row, decides its queue and its cut (``model_concurrency.stated_local_engine``)."""
+    from ouroboros import model_concurrency as mc
+
+    engines, local_engine = [], mc._local_engine
+    monkeypatch.setattr(mc, "_local_engine", lambda use_local, route: engines.append(local_engine(use_local, route))
+                        or engines[-1])
+    server = install_http(_Ollama(["completion"]))
+    _compatible_target(monkeypatch, OLLAMA)
+    _send(tools_optional=True)
+    assert engines and all(engines)
+    server.shown.update(remote_host="https://ollama.com:443", remote_model="mock-model",
+                        manifests=[{"digest": "sha256:cloud", "selected": True}])
+    store = ce._store_evidence
+    monkeypatch.setattr(ce, "_store_evidence", lambda root, kind, *args, **kwargs: (
+        False if kind == "native_protocols" else store(root, kind, *args, **kwargs)))
+    engines[:] = []
+    _send(tools_optional=True)
+    record = next(iter(ce._read(ce.canonical_evidence_root())["native_protocols"].values()))
+    assert record["local_model"] is True  # the save lost: the stored row still names the local model
+    assert engines and not any(engines)
+
+
+def test_a_record_kept_before_it_said_where_its_model_runs_is_read_again_by_the_next_send(
+        install_http, monkeypatch, data_root):  # noqa: F811
+    """Review r6 (Opus F2): a native record saved before ``local_model`` existed names no local engine
+    (``model_concurrency.stated_local_engine``). While its model stays loaded (the same runner and version, the record
+    younger than a day) no send would read ``/api/show`` again, so the route would keep neither its queue nor its
+    yield: such a record is not current, and the next send reads the tag once and the record learns it."""
+    from ouroboros import model_concurrency as mc
+
+    server = install_http(_Ollama(["completion"]))
+    target = _compatible_target(monkeypatch, OLLAMA)
+    _send()
+    root = ce.canonical_evidence_root()
+    with ce._store_transaction(root):
+        data = ce._load(root)
+        [identity] = data["native_protocols"]
+        data["native_protocols"][identity].pop("local_model")  # a record from before this change
+        ce._save(root, data)
+    assert not mc.stated_local_engine(dict(target))
+    reads = len(server.shows)
+    _send()
+    assert len(server.shows) == reads + 1 and ce._read(root)["native_protocols"][identity]["local_model"] is True
+    assert mc.stated_local_engine(dict(target))
+    _send()
+    assert len(server.shows) == reads + 1, "a current record is read as today"
+
+
 def test_a_sleep_keeps_no_start_on_a_server_whose_send_decides_its_catalogue(install_http, monkeypatch,
                                                                            data_root):  # noqa: F811
     """Review r7 (Astra): the work's model took tools and its answered request carried the catalogue. While the work
@@ -492,20 +592,12 @@ def test_a_failed_extra_read_sends_the_catalogue_and_a_required_read_still_holds
 
 def test_a_statement_that_changes_during_the_queue_wait_holds_the_prepared_request(install_http,
                                                                                    monkeypatch):  # noqa: F811
-    from ouroboros import model_concurrency
     from ouroboros.llm_ollama_wire import OllamaRouteUnsettledError
+    from ouroboros.transport_custody import single_physical_send
 
     server = install_http(_Ollama(["completion"]))
-
-    def after_a_wait(route, send, *, after_wait=None):
-        def dispatch():
-            server.shown["capabilities"] = ["completion", "tools"]  # pulled again while the request waited
-            after_wait()
-            return send()
-        return dispatch
-
-    monkeypatch.setattr(model_concurrency, "limit_physical_send", after_a_wait)
-    with pytest.raises(OllamaRouteUnsettledError, match="changed while waiting"):
+    _queued(monkeypatch, lambda: server.shown.update(capabilities=["completion", "tools"]))
+    with single_physical_send(lambda _reservation: None), pytest.raises(OllamaRouteUnsettledError, match="tool support changed"):
         chat(tools=TOOLS, tools_optional=True)
     assert server.posts == []
 
@@ -522,6 +614,123 @@ def _queued(monkeypatch, during):
         return dispatch
 
     monkeypatch.setattr(model_concurrency, "limit_physical_send", after_a_wait)
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("replacement", ["chat-only", "tools", "unknown", "changed-twice"])
+def test_rebuilding_a_withheld_copy_after_a_tag_change(install_http, monkeypatch, data_root,  # noqa: F811
+                                                        asynchronous, replacement):
+    """The old runner remains in /ps; only the tag selected by /show can decide the replacement copy."""
+    from ouroboros.llm_ollama_wire import OllamaRouteUnsettledError
+    from tests._usage_store_testing import attempt_rows_in_start_order
+
+    def reply(body):
+        if server.shown["capabilities"] == ["completion"] and body.get("tools"):
+            return httpx.Response(400, json={"error": "mock-model does not support tools"})
+        return completed()
+
+    server = install_http(_Ollama(["completion"], reply=reply, template_source="go_template"))
+    target = _native_route(monkeypatch)
+    waited = []
+
+    def repull():
+        waited.append(True)
+        if len(waited) == 1 or replacement == "changed-twice":
+            server.shown["manifests"][0]["digest"] = f"sha256:replacement-{len(waited)}"
+            if replacement != "changed-twice":
+                server.shown["capabilities"] = {"chat-only": ["completion"], "tools": ["completion", "tools"],
+                                                "unknown": []}[replacement]
+
+    _queued(monkeypatch, repull)
+    args = dict(target=target, tools=TOOLS, tools_optional=True, asynchronous=asynchronous)
+    with ua.usage_scope(_scope(data_root)):
+        if replacement == "changed-twice":
+            with pytest.raises(OllamaRouteUnsettledError, match="tool support changed"):
+                chat(**args)
+            assert not server.posts
+        else:
+            message, usage = chat(**args)
+            [post] = server.posts
+            assert message["content"] == "391"
+            assert bool(post.get("tools")) is (replacement != "chat-only")
+            withheld = usage.get("wire_layout", {}).get("tools_withheld")
+            assert (withheld or {}).get("digest") == ("sha256:replacement-1" if replacement == "chat-only" else None)
+    assert len(waited) == 2
+    assert [row["state"] for row in attempt_rows_in_start_order(data_root)] == [
+        "released", "released" if replacement == "changed-twice" else "settled"]
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("tag", ["healthy", "same-tag", "supports-tools", "still-unavailable", "strict", "leave-revoked",
+                                 "recovers-to-tools", "recovers-to-chat"])
+def test_final_ollama_show_recovers_once_before_any_chat_post(install_http, monkeypatch, data_root,  # noqa: F811
+                                                            asynchronous, tag):
+    """After a lost confirmation and reread, the rebuild must use its own fresh evidence in either direction."""
+    from contextlib import nullcontext
+
+    from ouroboros.llm_ollama_wire import OllamaRouteUnsettledError
+    from ouroboros.transport_custody import single_physical_send
+    from tests._usage_store_testing import attempt_rows_in_start_order
+
+    def reply(body):
+        if server.shown["capabilities"] == ["completion"] and body.get("tools"):
+            return httpx.Response(400, json={"error": "registry.ollama.ai/library/mock-model:latest does not support tools"})
+        return completed()
+
+    server = _Ollama(["completion"], reply=reply, template_source="go_template")
+    first_show, leave, failures = None, True, []
+
+    def serve(request):
+        nonlocal leave
+        if request.url.path == "/api/show" and first_show is not None:
+            ordinal = len(server.shows) - first_show + 1
+            if tag != "healthy" and (ordinal == 2 or tag == "still-unavailable" and ordinal > 2
+                                     or tag in ("recovers-to-tools", "recovers-to-chat") and ordinal == 3):
+                # Read one prepares the copy, read two is the confirmation. Fault this response, not the function.
+                server.shows.append(json.loads(request.content))
+                failures.append(ordinal)
+                assert not server.posts
+                if tag == "supports-tools" or tag == "recovers-to-tools" and ordinal == 3:
+                    server.shown.update(capabilities=["completion", "tools"],
+                                        manifests=[{"selected": True, "digest": "sha256:new"}])
+                elif tag == "leave-revoked":
+                    leave = False
+                return httpx.Response(503, json={"error": "busy"})
+        return server(request)
+
+    install_http(serve)
+    target = _native_route(monkeypatch)
+    first_show = len(server.shows)
+    args = dict(target=target, tools=TOOLS, tools_optional=lambda: leave, asynchronous=asynchronous)
+    scope = single_physical_send(lambda _reservation: None) if tag == "strict" else nullcontext()
+    with ua.usage_scope(_scope(data_root)), scope:
+        if tag in ("strict", "leave-revoked"):
+            with pytest.raises(OllamaRouteUnsettledError, match="tool support changed|A route changed"):
+                chat(**args)
+            assert not server.posts and len(server.shows) - first_show == 2
+        elif tag == "still-unavailable":
+            with pytest.raises(httpx.HTTPStatusError) as refused:
+                chat(**args)
+            assert refused.value.response.status_code == 400
+            [post] = server.posts
+            assert post["tools"] and failures == [2, 3, 4]  # the last read prepares the one full copy
+        else:
+            message, usage = chat(**args)
+            [post] = server.posts
+            supports_tools = tag in ("supports-tools", "recovers-to-tools")
+            assert message["content"] == "391" and bool(post.get("tools")) is supports_tools
+            assert bool(usage.get("wire_layout", {}).get("tools_withheld")) is not supports_tools
+            assert len(server.shows) - first_show == {"healthy": 2, "same-tag": 3, "supports-tools": 4,
+                                                       "recovers-to-tools": 4, "recovers-to-chat": 5}[tag]
+            if tag in ("recovers-to-tools", "recovers-to-chat"):
+                assert failures == [2, 3]
+    states = [row["state"] for row in attempt_rows_in_start_order(data_root)]
+    if tag == "still-unavailable":
+        assert len(states) == 2 and states[0] == "released"  # don't infer the billed outcome of the 400
+    else:
+        assert states == {"healthy": ["settled"], "same-tag": ["settled"], "supports-tools": ["released", "settled"],
+                          "strict": ["released"], "leave-revoked": ["released"],
+                          "recovers-to-tools": ["released", "settled"], "recovers-to-chat": ["released", "settled"]}[tag]
 
 
 def test_a_call_without_a_leave_makes_no_extra_read_and_sends_as_today(install_http, monkeypatch,
@@ -550,7 +759,7 @@ def test_a_call_without_a_leave_makes_no_extra_read_and_sends_as_today(install_h
     _send(tools=None)
     _queued(monkeypatch, lambda: setattr(server, "show_status", 503))
     _send(tools=None)
-    assert len(server.posts) == 4 and len(server.shows) == reads
+    assert len(server.posts) == 4 and len(server.shows) == reads + 1  # queue-only locality refresh, not a tools read
 
 
 @pytest.mark.parametrize("form", ["no catalogue", "tool_choice none", "auto"])
@@ -598,16 +807,460 @@ def test_the_extra_read_adds_no_think_to_a_call_without_a_catalogue(install_http
     assert len(server.posts) == 2 and len(server.shows) == reads and "think" not in server.posts[-1]
 
 
-def test_a_failed_re_read_after_the_queue_wait_counts_as_unchanged(install_http, monkeypatch,
-                                                                   data_root):  # noqa: F811
-    """With the leave, the prepared request without its catalogue goes when the wait's re-read fails: no answer of now
-    says otherwise, and holding it would cost a send."""
-    server = install_http(_Ollama(["completion"]))
-    _compatible_target(monkeypatch, OLLAMA)
-    _send(tools_optional=True)
-    _queued(monkeypatch, lambda: setattr(server, "show_status", 503))
-    _send(tools_optional=True)
-    assert len(server.posts) == 2 and "tools" not in server.posts[-1]
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("named", [False, True], ids=["no digest", "selected digest"])
+def test_the_optional_read_uses_the_replacement_tag_policy(install_http, monkeypatch, asynchronous, named):
+    """A complete /show of the tag sets wire policy, even if /ps names the old load and /show names no digest."""
+    server = install_http(_Ollama(["completion"], template_source="gguf_chat_template"))
+    target = _native_route(monkeypatch)
+    assert target["ollama_record"]["digest"] != target["ollama_record"]["selected"]
+    original_digest = target["ollama_record"]["digest"]
+    server.shown.update(model_info={**ARCH, "fixture.context_length": 98_304},
+                        capabilities=["completion", "tools", "thinking"], template_source="go_template")
+    selected = "sha256:replacement" if named else ""
+    if named:
+        server.shown["manifests"] = [{"digest": selected, "selected": True}]
+    else:
+        del server.shown["manifests"]
+    reads = len(server.shows)
+    message, usage = chat(target=target, tools=TOOLS, tools_optional=True, window=200_000, asynchronous=asynchronous)
+    [post] = server.posts
+    assert message["content"] == "391" and len(server.shows) == reads + 1
+    assert post["tools"] and post["think"] == "high" and post["options"]["num_ctx"] == 98_304
+    assert usage["ollama_context"]["loaded"] == 98_304
+    record = _native_route(monkeypatch)["ollama_record"]
+    assert record["digest"] == original_digest and record["selected"] == selected
+    assert (record["maximum"], record["thinking_mode"], record["template_source"]) == (98_304, "legacy", "go_template")
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("cloud_show", [
+    {"remote_host": "https://example.invalid", "capabilities": ["completion", "tools"]},
+    {"remote_model": "mock-cloud"},
+], ids=["host with capabilities", "model alone"])
+def test_an_optional_read_of_a_cloud_tag_cannot_borrow_the_old_manual_window(
+        install_http, monkeypatch, asynchronous, cloud_show):
+    from ouroboros.llm_ollama_wire import OllamaRouteUnsettledError
+
+    server = install_http(_Ollama(["completion", "thinking"], template_source="gguf_chat_template"))
+    target = _native_route(monkeypatch)
+    old = target["ollama_record"]
+    assert server.loaded and old["local_model"] is True and old["maximum"] == 131_072
+    server.shown = cloud_show
+    reads = len(server.shows)
+    with pytest.raises(OllamaRouteUnsettledError, match="did not state .* context maximum") as caught:
+        chat(target=target, tools=TOOLS, tools_optional=True, window=4096, asynchronous=asynchronous)
+    assert caught.value.code == "ollama_window_unavailable"
+    assert not server.posts and len(server.shows) == reads + 1
+    record = _native_route(monkeypatch)["ollama_record"]
+    assert record["digest"] == old["digest"] and record["local_model"] is False
+    assert (record["maximum"], record["selected"], record["thinking_mode"]) == (0, "", None)
+    assert "template_source" not in record
+
+
+def _native_route(monkeypatch):
+    """The saved route as a send's admission leaves it, the record kept for it loaded (``is_ollama``)."""
+    from ouroboros import llm_ollama
+
+    target = _compatible_target(monkeypatch, OLLAMA)
+    assert llm_ollama.is_ollama(target, no_proxy=True, before_send=True)
+    return target
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("model", ["pulled again with tools", "still without tools"])
+def test_removing_the_last_fallback_during_ps_requires_its_own_tag_read(install_http, monkeypatch, data_root,
+                                                                       model, asynchronous):  # noqa: F811
+    """Read the live leave after /ps, through both LLMClient entry points, never the now-stale loaded runner."""
+    import asyncio
+
+    without = model == "still without tools"
+    server = _Ollama(["completion"], reply=lambda body: httpx.Response(400, json={
+        "error": "registry.ollama.ai/library/mock-model:latest does not support tools"})
+        if without and body.get("tools") else completed())
+    armed, leave = False, False
+
+    def handle(request):
+        nonlocal leave
+        if armed and request.url.path == "/api/ps":
+            leave = True
+            if not without:
+                server.shown["capabilities"] = ["completion", "tools"]
+        return server(request)
+
+    install_http(handle)
+    _native_route(monkeypatch)
+    reads = len(server.shows)
+    armed = True
+    client = LLMClient()
+    args = dict(model=SETTINGS["OUROBOROS_MODEL"], messages=copy.deepcopy(ROWS), tools=TOOLS,
+                tools_optional=lambda: leave, no_proxy=True)
+    message, _ = asyncio.run(client.chat_async(**args)) if asynchronous else client.chat(**args)
+    [post] = server.posts
+    assert message["content"] == "391" and bool(post.get("tools")) is not without
+    assert len(server.shows) == reads + (2 if without else 1)  # an actually withheld copy also checks immediately before POST
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("had_fallback", [False, True], ids=["unchanged-leave", "late-leave"])
+@pytest.mark.parametrize("repulled", [False, True])
+def test_the_alternating_copy_after_a_500_reads_its_own_tag(install_http, monkeypatch, data_root,
+                                                          asynchronous, had_fallback, repulled):  # noqa: F811
+    """The first /api/chat actually refuses before output; each new wire copy must earn its own omission."""
+    history, leave, reads_at_refusal = [*ROWS, *EXCHANGE, {"role": "user", "content": "And now?"}], not had_fallback, []
+
+    def reply(body):
+        nonlocal leave
+        if len(server.posts) == 1:
+            reads_at_refusal.append(len(server.shows))
+            leave = True
+            if repulled:
+                server.shown.update(capabilities=["completion", "tools"], manifests=[{"selected": True, "digest": "new"}])
+            return httpx.Response(500, json={"error": "read manifest: input/output error"})
+        if not repulled and body.get("tools"):
+            return httpx.Response(400, json={"error": "mock-model does not support tools"})
+        return completed()
+
+    server = install_http(_Ollama(["completion"], reply=reply, template_source="gguf_chat_template"))
+    message, _ = chat(target=_native_route(monkeypatch), messages=copy.deepcopy(history), tools=TOOLS,
+                      tools_optional=lambda: leave, asynchronous=asynchronous)
+    first, second = server.posts
+    assert message["content"] == "391" and first["messages"] != second["messages"]
+    assert [bool(post.get("tools")) for post in (first, second)] == [had_fallback, repulled]
+    assert len(server.shows) - reads_at_refusal[0] == (1 if repulled else 2)
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("moment", ["while its statement waits for the store", "before its statement"])
+def test_a_leave_withdrawn_before_the_post_holds_a_request_without_its_catalogue(install_http, monkeypatch, data_root,
+                                                                                moment, asynchronous):  # noqa: F811
+    """No Fallback was set and this send's own /api/show said no tools, so the request was built without its
+    catalogue; the owner saves a Fallback while the send's load statement waits for the evidence store, or before it
+    is written. The leave is read again after that statement, last before the POST: nothing goes, and a request held
+    before its statement writes none."""
+    from ouroboros import llm_attempt, llm_ollama
+    from ouroboros.llm_ollama_wire import OllamaRouteUnsettledError
+
+    server, leave, written = install_http(_Ollama(["completion"])), [True], []
+    record_window, waiting = llm_ollama.record_window, moment.startswith("while")
+
+    def statement(target, window, **kwargs):
+        written.append(window)
+        if waiting:
+            leave[0] = False  # the owner saves a Fallback while another writer holds the store
+        return record_window(target, window, **kwargs)
+
+    def saved_first(execute):
+        def dispatched(request, send, before_dispatch):
+            if not waiting:
+                leave[0] = False  # the owner saves a Fallback before the send's dispatch
+            return execute(request, send, before_dispatch)
+        return dispatched
+    monkeypatch.setattr(llm_ollama, "record_window", statement)
+    for name in ("_execute_candidate", "_execute_candidate_async"):
+        monkeypatch.setattr(llm_attempt, name, saved_first(getattr(llm_attempt, name)))
+    with pytest.raises(OllamaRouteUnsettledError, match="route changed while waiting"):
+        chat(tools=TOOLS, tools_optional=lambda: leave[0], asynchronous=asynchronous)
+    assert server.posts == [] and len(written) == (1 if waiting else 0)
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+def test_a_successful_rollback_journal_reservation_commit_can_outlive_a_tag(install_http, monkeypatch, data_root,
+                                                                         asynchronous):  # noqa: F811
+    """A real SQLite reader pins COMMIT without surfacing a retry. PENDING (blocking a new reader) orders the pull."""
+    import sqlite3
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import closing
+    from pathlib import Path
+
+    from ouroboros import _usage_wait, platform_layer, store, usage_store
+    from ouroboros.request_wire_contract import physical_candidate_bytes
+    from tests._store_journal_shared import use_journal
+    from tests._usage_store_testing import attempt_rows_in_start_order
+
+    use_journal(monkeypatch, "PERSIST")
+    monkeypatch.setattr(platform_layer, "kernel_file_locks_enforced", lambda _path, **_kwargs: True)
+    usage_store.migrate_from_journal(data_root)
+    assert usage_store.store_tier(data_root, wait_sec=0, migrate=False) == store.TIER_ENFORCED
+    path = data_root / usage_store.STORE_REL
+    at_post = []
+
+    def reply(_body):
+        at_post.append([(row["attempt_id"], row["state"]) for row in attempt_rows_in_start_order(data_root)])
+        return completed()
+
+    server = install_http(_Ollama(["completion"], reply=reply))
+    target = _native_route(monkeypatch)
+    reserve, reservations = ua.reserve_attempt, []
+
+    def reserved(request):
+        before = _usage_wait.presend_wait_generation()
+        receipt = reserve(request)
+        reservations.append((_usage_wait.presend_wait_generation() - before, receipt.attempt_id))
+        return receipt
+
+    monkeypatch.setattr(ua, "reserve_attempt", reserved)
+
+    def send():
+        with ua.usage_scope(_scope(data_root)):
+            return chat(target=target, tools=TOOLS, tools_optional=True, asynchronous=asynchronous)
+
+    with closing(sqlite3.connect(path, isolation_level=None)) as reader, \
+            closing(sqlite3.connect(path, timeout=0, isolation_level=None)) as observer, ThreadPoolExecutor(1) as pool:
+        assert reader.execute("PRAGMA journal_mode").fetchone()[0] != "wal"
+        reader.execute("BEGIN")
+        reader.execute("SELECT count(*) FROM attempts").fetchone()  # real SQLite SHARED lock
+        response = pool.submit(send)
+        try:
+            until = time.monotonic() + 8
+            while True:
+                try:
+                    observer.execute("SELECT count(*) FROM attempts").fetchone()
+                except sqlite3.OperationalError as error:
+                    assert store.busy(error) and not reservations and not server.posts and not response.done()
+                    server.shown.update(capabilities=["completion", "tools"])
+                    break
+                assert time.monotonic() < until and not response.done(), "reservation COMMIT never took the PENDING lock"
+                time.sleep(0.01)
+        finally:
+            reader.rollback()
+        message, _ = response.result(timeout=10)
+
+    blocked, answered = attempt_rows_in_start_order(data_root)
+    assert reservations == [(0, blocked["attempt_id"]), (0, answered["attempt_id"])]
+    assert (blocked["state"], answered["state"]) == ("released", "settled")
+    assert at_post == [[(blocked["attempt_id"], "released"), (answered["attempt_id"], "dispatched")]]
+    for row in (blocked, answered):
+        ref = row["candidate_manifest_ref"]
+        raw = Path(ref["path"]).read_bytes()
+        assert hashlib.sha256(raw).hexdigest() == ref["sha256"]
+        manifest = json.loads(raw)
+        assert (manifest["call_id"], manifest["candidate_raw_sha256"]) == (row["attempt_id"], row["candidate_raw_sha256"])
+    assert blocked["candidate_raw_sha256"] != answered["candidate_raw_sha256"]
+    assert message["content"] == "391" and len(server.posts) == 1 and server.posts[0]["tools"]
+    assert answered["candidate_raw_sha256"] == hashlib.sha256(physical_candidate_bytes(server.posts[0])).hexdigest()
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("stage", ["load-thread", "load-sidecar", "manifest-thread", "extra-read-busy"])
+def test_a_withheld_catalogue_is_rechecked_if_an_evidence_write_waited(install_http, monkeypatch, data_root,
+                                                                     stage, asynchronous):  # noqa: F811
+    """Keep /api/ps on the old runner. Change the tag only once the real capability lock is contended."""
+    import time
+    from threading import Event, Thread
+    from ouroboros import llm_ollama, net_transport, platform_layer
+    from ouroboros.utils import json_update_lock
+
+    server, cuts = _Ollama(["completion"]), []
+    monkeypatch.setenv("OUROBOROS_MODEL_MAX_CONCURRENCY", "1")
+
+    def serve(request):
+        if request.url.path == "/api/chat":
+            cuts.append(net_transport._SEND_CUT.get())
+        elif request.url.path == "/api/show":
+            assert net_transport._SEND_CUT.get() is None
+        return server(request)
+
+    install_http(serve)
+    target = _native_route(monkeypatch)
+    reads = len(server.shows)
+    chat(target=target, tools=TOOLS, tools_optional=True, asynchronous=asynchronous)
+    assert len(server.shows) == reads + 2 and "tools" not in server.posts[-1] and cuts[-1] is not None
+    server.posts.clear()
+
+    lock, root = ce._STORE_LOCK, ce.canonical_evidence_root()
+    holding, seeking, changed = Event(), Event(), Event()
+    sidecar = stage == "load-sidecar"
+
+    class ObservedLock:
+        def acquire(self, blocking=True):
+            if lock.acquire(False):
+                return True
+            seeking.set()
+            return blocking and lock.acquire()
+
+        def __enter__(self):
+            self.acquire()
+
+        def __exit__(self, *_exc):
+            self.release()
+
+        release = staticmethod(lock.release)
+
+    def witnessed_sleep(delay):
+        seeking.set()
+        assert changed.wait(4)
+        time.sleep(delay)
+
+    if sidecar:
+        monkeypatch.setattr(platform_layer, "time", SimpleNamespace(**{**vars(time), "sleep": witnessed_sleep}))
+    else:
+        monkeypatch.setattr(ce, "_STORE_LOCK", ObservedLock())
+
+    def holder():
+        with json_update_lock(ce._store_path(root)) if sidecar else lock:
+            holding.set()
+            if seeking.wait(3):
+                if stage == "extra-read-busy":
+                    server.show_status = 503
+                elif sidecar:  # a cloud proxy still serving the old runner in /api/ps
+                    server.shown.update(remote_host="https://ollama.com:443", remote_model="mock-model")
+                else:
+                    server.shown["capabilities"] = ["completion", "tools"]
+                server.shown["manifests"][0]["digest"] = "sha256:replacement"
+                changed.set()
+
+    thread = Thread(target=holder)
+    boundary = "_remember" if stage == "manifest-thread" else "_send_load_sequence"
+    original = getattr(llm_ollama, boundary)
+
+    def during(*args, **kwargs):
+        if thread.ident is None:
+            thread.start()
+            assert holding.wait(4)
+        return original(*args, **kwargs)
+
+    def send():
+        return chat(target=_native_route(monkeypatch), tools=TOOLS, tools_optional=True, asynchronous=asynchronous)
+
+    if stage == "manifest-thread":  # a first negative /api/show which actually needs to publish
+        server.shown["manifests"][0]["digest"] = "sha256:before-wait"
+    with monkeypatch.context() as armed:
+        armed.setattr(llm_ollama, boundary, during)
+        try:
+            assert send()[0]["content"] == "391"
+        finally:
+            if thread.ident is not None:
+                thread.join(5)
+    assert changed.is_set() and not thread.is_alive()
+    # Two reads for the warm-up, then preparation, final confirmation and one rebuild read.
+    # Only extra-read-busy gets one additional confirmation read after HTTP 503.
+    assert len(server.shows) == reads + (6 if stage == "extra-read-busy" else 5)
+    assert len(server.posts) == 1 and server.posts[0]["tools"]
+    if sidecar or stage == "extra-read-busy":
+        assert cuts[-1] is None
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("ending", ["revoked", "answered", "already loaded", "no closing read", "lost wire",
+                                    "rival", "same size rival", "400 loaded", "400 not loaded"])
+def test_an_explicit_new_window_is_not_a_load_until_observed(install_http, monkeypatch, data_root,
+                                                           ending, asynchronous):  # noqa: F811
+    from ouroboros import llm_attempt, llm_ollama
+    from ouroboros.llm_ollama_wire import OllamaRouteUnsettledError
+
+    wanted, requested, rival = 32_768, 90_000, 65_536
+    old = wanted if ending == "already loaded" else 16_384
+    server = _Ollama(["completion"], model_info={"general.architecture": "sample", "sample.context_length": wanted})
+    leave = [True]
+    server.window = old
+    install_http(server)
+    root = ce.canonical_evidence_root()
+    key = llm_ollama._identity(_compatible_target(monkeypatch, OLLAMA))
+    scope = key.removeprefix("ollama:")
+    assert llm_ollama.record_window(_native_route(monkeypatch), old) == 1
+
+    def snapshot():
+        data = ce._read(root)
+        return data["main_windows"][scope], data["probes"][key]
+
+    before = copy.deepcopy(snapshot())
+    other_write = []
+
+    def reply(body):
+        assert body["options"]["num_ctx"] == wanted and "tools" not in body
+        if ending == "already loaded":
+            assert snapshot()[1]["detail"] == f"Ollama /api/ps (requested {requested})"
+        else:
+            assert snapshot() == before, "selecting num_ctx has not published it"
+        if ending == "rival":
+            assert llm_ollama.record_window(_native_route(monkeypatch), rival) == 2
+        if ending == "same size rival":
+            # Unlike a changed total, a refreshed receipt with a different intent shares the original sequence.
+            assert llm_ollama.record_window(_native_route(monkeypatch), old, requested=old) == 1
+            other_write.append(copy.deepcopy(snapshot()))
+        if ending == "lost wire":
+            raise httpx.ReadError("reply lost after POST")
+        if ending.startswith("400"):
+            if ending == "400 not loaded":
+                server.window = old
+            return httpx.Response(400, json={"error": "request (90068 tokens) exceeds the available context size (32768 tokens)"})
+        return completed()
+
+    server.reply = reply
+    install_http(lambda request: httpx.Response(503) if ending == "no closing read" and server.posts
+                 and request.url.path == "/api/ps" else server(request))
+
+    def revoked(execute):
+        def dispatch(request, send, before_dispatch):
+            leave[0] = False
+            return execute(request, send, before_dispatch)
+        return dispatch
+
+    def send():
+        return chat(target=_native_route(monkeypatch), tools=TOOLS, tools_optional=lambda: leave[0], window=requested,
+                    asynchronous=asynchronous)
+
+    order = None
+    if ending == "revoked":
+        for name in ("_execute_candidate", "_execute_candidate_async"):
+            monkeypatch.setattr(llm_attempt, name, revoked(getattr(llm_attempt, name)))
+        with pytest.raises(OllamaRouteUnsettledError, match="route changed while waiting"):
+            send()
+        assert server.posts == []
+    elif ending.startswith("400"):
+        with pytest.raises(httpx.HTTPStatusError) as refused:
+            send()
+        order = refused.value.ollama_load_statement[1]
+        assert refused.value.nominal_context_window == (wanted if ending == "400 loaded" else old)
+    elif ending == "lost wire":
+        from ouroboros.loop_llm_call import classify_llm_exception
+        from tests._usage_store_testing import attempt_rows_in_start_order
+
+        with ua.usage_scope(_scope(data_root)), pytest.raises(httpx.ReadError) as interrupted:
+            send()
+        assert len(server.posts) == 1 and classify_llm_exception(interrupted.value).kind == "provider_outcome_unknown"
+        [attempt] = attempt_rows_in_start_order(data_root)
+        assert attempt["state"] == "unresolved"
+    else:
+        message, usage = send()
+        assert message["content"] == "391" and len(server.posts) == 1
+        order = usage["ollama_load_statement"][1]
+        assert usage["ollama_context"]["loaded"] == (None if ending == "no closing read" else wanted)
+    loaded = ending in {"answered", "400 loaded"}
+    assert order == (1 if ending == "already loaded" else 2 if loaded else None)
+    frontier, probe = snapshot()
+    if loaded or ending == "rival":
+        [read] = frontier["reads"]
+        assert read["tokens"] == probe["window_tokens"] == (rival if ending == "rival" else wanted)
+        assert read["sequence"] == probe["window_sequence"] == 2
+        assert probe["detail"] == ("Ollama /api/ps" if ending == "rival" else f"Ollama /api/ps (requested {requested})")
+    elif ending == "already loaded":
+        assert probe["window_tokens"] == wanted and probe["detail"] == f"Ollama /api/ps (requested {requested})"
+    elif ending == "same size rival":
+        assert [(frontier, probe)] == other_write
+    else:
+        assert (frontier, probe) == before
+
+
+def test_a_slot_wait_keeps_one_final_negative_read(install_http, monkeypatch, data_root):  # noqa: F811
+    """On an admitted, loaded runner, only the prepared copy and the final boundary read the unchanged tag."""
+    server, paths = _Ollama(["completion"]), []
+
+    def handle(request):
+        paths.append(request.url.path)
+        return server(request)
+
+    install_http(handle)
+    _native_route(monkeypatch)
+    assert paths == ["/api/version", "/api/ps", "/api/show"]  # cold discovery is its own read
+    paths.clear()
+    _queued(monkeypatch, lambda: paths.append("slot released"))
+    message, _ = LLMClient().chat(ROWS, SETTINGS["OUROBOROS_MODEL"], tools=TOOLS, tools_optional=True, no_proxy=True)
+    assert paths == ["/api/version", "/api/ps", "/api/show", "slot released", "/api/version", "/api/ps",
+                     "/api/show", "/api/chat", "/api/ps"]  # final /show after waiting and rechecking the runner
+    assert message["content"] == "391" and len(server.posts) == 1 and "tools" not in server.posts[0]
 
 
 @pytest.mark.parametrize("entry", ["chat", "chat_async"])
@@ -623,8 +1276,11 @@ def test_a_positional_caller_of_the_client_never_gives_the_leave(monkeypatch, in
     method = getattr(LLMClient(), entry)
     given = {"messages": copy.deepcopy(ROWS), "model": "openai-compatible::mock-model", "tools": TOOLS,
              "no_proxy": True, "max_tokens": 32, "work_role": "main"}
-    positional = [given.get(name, parameter.default) for name, parameter in inspect.signature(method).parameters.items()
-                  if name != "tools_optional"]  # the entry as it stood on the development branch
+    parameters = inspect.signature(method).parameters
+    assert parameters["tools_optional"].kind is inspect.Parameter.KEYWORD_ONLY
+    slots = [p for p in parameters.values() if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)]
+    assert slots[-1].name == "work_role"
+    positional = [given.get(p.name, p.default) for p in slots]
     reply = asyncio.run(method(*positional)) if entry == "chat_async" else method(*positional)
     assert reply[0]["content"] and server.posts[-1]["tools"]
 

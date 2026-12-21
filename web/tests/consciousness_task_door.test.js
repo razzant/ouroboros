@@ -21,9 +21,10 @@ function harness() {
             return { state: 'found' };
         },
         drawn: new Set(),
-        mainChat: { drawsSource: address => context.drawn.has(address), revealSource: async (address, current, page) => {
+        // `claim`: one on Main's reading, none: the reveal claims the navigation it begins in (chat_reply.js `reveal`).
+        mainChat: { drawsSource: address => context.drawn.has(address), revealSource: async (address, claim, page) => {
             assert.equal(page, context.page, 'reuse the pre-read page');
-            calls.push(['reveal', address, current()]); return { state: 'found' };
+            calls.push(['reveal', address, claim]); return { state: 'found' };
         } },
         closeProjectPanel: () => calls.push('main'),
         showToast: text => notices.push(text), tr: (_, english) => english,
@@ -35,7 +36,7 @@ function harness() {
 test('the Dashboard door lands through the real task anchor and keeps the pre-read page', async () => {
     const { context, calls, notices, press } = harness();
     await press();
-    assert.deepEqual(calls, ['chat', ['read', 1, 'task:214a31b6'], 'chat', ['reveal', 'task:214a31b6', true]]);
+    assert.deepEqual(calls, ['chat', ['read', 1, 'task:214a31b6'], 'chat', ['reveal', 'task:214a31b6', undefined]]);
     assert.deepEqual(notices, []);
     calls.length = 0;
     await press('focus', 0);
@@ -63,11 +64,11 @@ test('a known Project receives the exact task anchor; the request never falls ba
 test('a card Main already draws is the destination without a read; Main lands on it itself', async () => {
     const { context, calls, notices, press } = harness();
     context.drawn.add('task:214a31b6');
-    context.mainChat.revealSource = async (address, current, page) => {
-        calls.push(['reveal', address, current(), page]); return { state: 'found' };
+    context.mainChat.revealSource = async (address, claim, page) => {
+        calls.push(['reveal', address, claim, page]); return { state: 'found' };
     };
     await press();
-    assert.deepEqual(calls, ['chat', 'chat', ['reveal', 'task:214a31b6', true, null]]);
+    assert.deepEqual(calls, ['chat', 'chat', ['reveal', 'task:214a31b6', undefined, null]]);
     assert.deepEqual(notices, []);
 });
 
@@ -100,6 +101,21 @@ test('row quotes still require both the exact row address and chat identity', as
         assert.equal(result.state, matches ? 'found' : 'unknown');
         assert.equal(calls.some(call => call[0] === 'reveal'), matches);
     }
+});
+
+test('a jump is the navigation it was pressed in: one after the press drops it before any read or switch', async () => {
+    const { context, calls } = harness();
+    context.page = { anchor: { state: 'found', row_address: 'row:chat:42', chat_id: 1 } };
+    const claim = context.revealQuotedSource.claim(true);  // begun at the press (chat_reply.js `jump`)
+    assert.deepEqual([claim.navigation, claim.layer, context.projectNavigationGeneration], [1, null, 1]);
+    assert.equal(context.revealQuotedSource.current(claim), true);
+    context.projectNavigationGeneration += 1;  // a press in the sidebar while the room read the row's address
+    for (const chatId of [1, 4132]) assert.equal(await context.revealQuotedSource('row:chat:42', chatId, () => true, null, claim), null);
+    assert.deepEqual([calls, context.revealQuotedSource.current(claim)], [[], false]);
+    // A claim still current (its own navigation's, or a door's it continues) lands as before.
+    const result = await context.revealQuotedSource('row:chat:42', 1, () => true, null, context.revealQuotedSource.claim());
+    assert.equal(result.state, 'found');
+    assert.deepEqual(calls, [['read', 1, 'row:chat:42'], 'chat', ['reveal', 'row:chat:42', undefined]]);
 });
 
 test('navigation that changes during the pre-read cancels landing', async () => {

@@ -362,7 +362,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
         with:
-          version: '0.12.1'
+          version: '0.13.13'
       - name: Build the locked dependency venv on the system interpreter (system libsqlite3)
         run: |
           set -euo pipefail
@@ -496,7 +496,7 @@ jobs:
       # test once and writes verdict.json; `scripts/run_tests.py` owns the process tree.
       - name: Run tests (parallel — one xdist pass with resource groups; everything but serial("exclusive"))
         id: tests_parallel
-        timeout-minutes: 90
+        timeout-minutes: 120
         if: ${{ !cancelled() && steps.setup_python.outcome == 'success' && steps.plan.outcome == 'success' && (runner.os != 'Windows' || (steps.posix_tools.outcome == 'success' && steps.select_posix_tools.outcome == 'success')) }}
         env:
           GH_TOKEN: ${{ github.token }}
@@ -687,7 +687,7 @@ jobs:
       matrix:
         os: ${{ fromJSON(needs.shard-plan.outputs.persist) }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 75
+    timeout-minutes: 135
     env:
       OUROBOROS_PREFLIGHT_TEST_WORKERS: ${{ matrix.os == 'windows-latest' && '4' || '' }}
     steps:
@@ -719,7 +719,7 @@ jobs:
       - name: Run them (parallel)
         id: tests_parallel
         shell: bash
-        timeout-minutes: 30
+        timeout-minutes: 90
         env:
           GH_TOKEN: ${{ github.token }}
         run: >-

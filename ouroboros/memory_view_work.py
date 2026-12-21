@@ -2,6 +2,7 @@
 
 The sending task, not a relay's recipient, owns its speech. A work's last reply
 stays whole after its intermediate replies have yielded to its recorded gist.
+A reply's recorded attempt changes no telling: it only marks what that telling proves.
 A relay that quotes my human's words belongs to no work: no gist stands for them.
 """
 from __future__ import annotations
@@ -9,13 +10,61 @@ from __future__ import annotations
 from ouroboros.text_sentences import first_sentence as first_sentence
 
 
-def stored_bounds(entries):
-    """Inclusive reader endpoints for display-ordered room entries."""
+def entry_reader_rank(entry):
+    """The row's order for address bounds. A resumed import can invert ordinals in the physical stream."""
+    _address, meta, pos = entry
+    return meta.get("_reader_rank", pos)
+
+
+def stored_row_fields(entries):
+    """Inclusive reader endpoints; keep their rank and time when display endpoints are not sufficient."""
     from ouroboros.chat_chain import format_address
 
-    first = min(entries, key=lambda entry: entry[2])
-    last = max(entries, key=lambda entry: entry[2])
-    return [format_address(first[0]), format_address(last[0])]
+    ends = (min(entries, key=entry_reader_rank), max(entries, key=entry_reader_rank))
+    fields = {"stored_bounds": [format_address(entry[0]) for entry in ends]}
+    if ends[0] is not entries[0] or ends[1] is not entries[-1] or any(
+            "_reader_rank" in meta for _address, meta, _pos in entries):
+        fields.update(stored_rank=[entry_reader_rank(entry) for entry in ends],
+                      stored_times=[entry[1].get("ts") for entry in ends])
+    return fields
+
+
+def word_reader_rank(word):
+    """Order a projected word for a reader; older captures have only its ordinal."""
+    return word.get("reader_rank", word["pos"])
+
+
+def stored_row_extents(items):
+    """Time and address of the lowest and highest stored row in projected words or task facts.
+
+    Exceptional reader ranks are in the same room-local order as the unchanged ordinals around them.
+    """
+
+    def rank(item, last):
+        if "stored_rank" in item:
+            return item["stored_rank"][last]
+        if "reader_rank" in item:
+            return word_reader_rank(item)
+        bounds = item.get("stored_bounds")
+        # Older snapshots may keep addresses without ranks. Match only endpoints known to this capture.
+        if bounds and item.get("task"):
+            if bounds[last] == item.get("first"):
+                return item["pos"]
+            if bounds[last] == item.get("last") and "last_pos" in item:
+                return item["last_pos"]
+        key, choose = ("last_pos", max) if last else ("first_pos", min)
+        return item[key] if key in item else choose(item.get("positions") or (item["pos"],))
+
+    def edge(last):
+        item = (max if last else min)(items, key=lambda item: rank(item, last))
+        bound = item.get("stored_bounds")
+        address = bound[last] if bound else item.get("last" if last else "first") or item["address"]
+        times = item.get("stored_times")
+        at_last = address == item.get("last") if bound else last
+        ts = times[last] if times else item.get("last_ts" if at_last else "first_ts") or item.get("ts")
+        return str(ts or ""), address
+
+    return edge(0), edge(1)
 
 
 def row_range(first, last):
@@ -64,7 +113,11 @@ def speech_facts(row, author):
         task = ""
     source = program_source(row)
     words = agent_note_text(row) if source == "agent_note" and "text" in row else str(row.get("text") or "")
+    # The attempt of that task that wrote these words, as the row read by address recorded it (row metadata never
+    # carries it: without the words, no author); a relay's row is its receiver's and has none.
+    said = row.get("reply_attempt") if task and row.get("type") != "relay_entry" and "text" in row else None
     return {"task_id": str(task or ""), "via": author.get("via", ""),
+            **({"reply_attempt": said} if type(said) is int and said >= 0 else {}),
             "speaker": [str(transport.get(k) or "") for k in ("provider", "account_id")] + [dialogue_speaker(row)],
             "text": words, "reply_to": (row.get("reply_to") or {}).get("address", ""),
             "author": author.get("label", ""), "relay_summary": str(relay.get("summary") or ""),
@@ -89,11 +142,12 @@ def has_program_history(snapshot):
                for word in room.get("lane1", room.get("words", ())))
 
 
-def model_room(snapshot, level, *, floor_note="", opening_address="", observe=None, witness=None):
+def model_room(snapshot, level, *, floor_note="", opening_address="", observe=None, witness=None, pages=None):
     """Draw the selected room forms, carrying declared program bodies beside the system view as data.
 
     The form renderer still decides what is whole, reduced or only addressed. The current incoming note already
     has its own data row. Neither changing modes nor re-reading an ordinary later chat changes the source.
+    ``pages``: where the system part's closed pages of the record end (``memory_view.render_room``).
     """
     from ouroboros.memory_view import render_room
 
@@ -107,6 +161,7 @@ def model_room(snapshot, level, *, floor_note="", opening_address="", observe=No
                 address = word["address"]
                 if word.get("program_source") == "late_result":
                     out = [f"[{address}] Late program message retained; read by address."]
+                    form = "address"
                 elif form == "delivered_again":
                     earlier = word["again"]
                     out = [f"[{address}] Same program row as {earlier}; read by address."]
@@ -120,25 +175,47 @@ def model_room(snapshot, level, *, floor_note="", opening_address="", observe=No
                     out = []
         return witness(out, kind, sources, form, room_id) if witness is not None else out
 
-    system = render_room(snapshot, level, floor_note=floor_note, observe=observe, part=part)
+    system = render_room(snapshot, level, floor_note=floor_note, observe=observe, part=part, pages=pages)
     return system, "\n".join((PROGRAM_HISTORY_HEAD, *data.values())) if data else ""
 
 
 def gists(by_room, format_address, *other_sources):
-    """A terminal's own gist, keyed by its work, across the rows this capture already read."""
-    found = {}
+    """A terminal's own gist, keyed by its work, across the rows this capture already read; and apart from them the
+    proofs ``bind`` marks ``established`` by: ``("told", work)``, the attempt whose finish its newest gist row records
+    (``finish_attempt``); ``("written", work, attempt)``, the position of that attempt's own terminal row whose
+    gist its finishing attempt staged (``wake_summary_own``), never a Main mirror's (a later copy proves nothing)."""
+    from ouroboros.memory_view import TERMINAL_SUMMARY_KINDS
+
+    found, proofs = {}, {}
     for room, entries in (pair for source in (by_room, *other_sources) for pair in source.items()):
         for address, meta, pos in entries:
-            task = str(meta.get("task_id") or "")
-            if task and meta.get("wake_summary") and pos >= found.get(task, {}).get("pos", -1):
+            task, attempt = str(meta.get("task_id") or ""), meta.get("finish_attempt")
+            if not (task and meta.get("wake_summary")):
+                continue
+            if (meta.get("wake_summary_own") is True and type(attempt) is int and meta.get("type") == "task_summary"
+                    and meta.get("summary_kind") in TERMINAL_SUMMARY_KINDS):
+                proofs["written", task, attempt] = min(pos, proofs.get(("written", task, attempt), pos))
+            if pos >= found.get(task, {}).get("pos", -1):
                 found[task] = {"summary": str(meta["wake_summary"]), "ts": meta.get("ts") or "",
                                "room_id": room, "address": format_address(address), "pos": pos}
-    return found
+                proofs["told", task] = attempt
+    return found, proofs
 
 
-def bind(room, groups, summaries):
-    """Copy the capture's author facts onto its projections, never onto cached store metadata."""
-    rooms = ([room] if room else []) + [r for g in groups for r in g["rooms"]]
+def _established(word, proofs):
+    """Whether the gist a reply of mine took provably tells it: the reply's words recorded attempt ``k``, its work's
+    newest gist is the finish of ``k``, and that finish's own terminal row, read here, proves the gist ``k``'s own
+    and was written after the reply. Anything unproven is simply not established (never a negative fact)."""
+    task, said = word.get("task_id"), word.get("reply_attempt")
+    return (type(said) is int and not word.get("relay_summary") and proofs.get(("told", task)) == said
+            and proofs.get(("written", task, said), -1) > word["pos"])
+
+
+def bind(room, groups, summaries, proofs=None):
+    """Copy the capture's author facts onto its projections, never onto cached store metadata. Every reply takes its
+    work's newest gist, a relay its own line; a word's copy also says whether that gist is ``established`` for it
+    (``proofs``: ``gists``; without them nothing is)."""
+    proofs, rooms = proofs or {}, ([room] if room else []) + [r for g in groups for r in g["rooms"]]
     for item in rooms:
         for word in item.get("lane1", item.get("words", ())):
             if word.get("kind") != "ouroboros":
@@ -154,7 +231,7 @@ def bind(room, groups, summaries):
             else:
                 word["work_id"] = word.get("task_id", "")
             if gist:
-                word["gist"] = dict(gist)
+                word["gist"] = {**gist, "established": True} if _established(word, proofs) else dict(gist)
         for task in item.get("lane2", item.get("tasks", ())):
             if gist := summaries.get(task.get("task")):
                 task["gist"] = dict(gist)
@@ -209,8 +286,12 @@ def works(room):
 
 
 def work_line(rows):
-    first, last = rows[0], rows[-1]
-    return (f"[{row_range(first['address'], last['address'])}; work {last.get('task_id') or 'relay'}] "
+    first, last = rows[0]["address"], rows[-1]
+    end = last["address"]
+    # A time-sorted room can reverse display endpoints even without a rank override.
+    if all(type(row.get("pos")) is int for row in rows):
+        (_, first), (_, end) = stored_row_extents(rows)
+    return (f"[{row_range(first, end)}; work {last.get('task_id') or 'relay'}] "
             f"«{last['gist']['summary']}»; {len(rows)} replies, {sum(r['chars'] for r in rows)} chars")
 
 

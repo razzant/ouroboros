@@ -13,12 +13,21 @@ from typing import Any
 
 from starlette.routing import BaseRoute, Route, WebSocketRoute
 
+from ouroboros.gateway.claudexor_credits import account_credits_routes
+
 
 def _kept_service_routes() -> list[BaseRoute]:
     """Activity › Background: the services tasks kept running and the owner's Stop of one launch."""
     from ouroboros.gateway.kept_services import kept_service_routes
 
     return kept_service_routes()
+
+
+def _windows_hosting_routes() -> list[BaseRoute]:
+    """Settings › Host computer on Windows: hosting readiness, the switch, Setup/Undo (``/api/windows-hosting/*``)."""
+    from ouroboros.gateway.win_hosting import win_hosting_routes
+
+    return win_hosting_routes()
 
 
 def _ui_client_routes() -> list[BaseRoute]:
@@ -65,10 +74,12 @@ def _owner_answer_routes() -> list[BaseRoute]:
 
 def _room_reading_routes(data_dir: pathlib.Path) -> list[BaseRoute]:
     """A room's saved messages as the owner's UI reads them from the dialogue store: its history pages
-    (``/api/chat/history``), the search of their words (``/api/chat/search``), the neighbour door, the
-    words reader over every room for a program on this computer (``/api/recall``), and, while Main's history
-    refuses for the Project registry, the read-only archive of what evidence places (``/api/chat/archive``)."""
+    (``/api/chat/history``), the search of their words (``/api/chat/search``), the saved rows of frames shown
+    before their write (``/api/chat/receipts``), the neighbour door, the words reader over every room for a program
+    on this computer (``/api/recall``), and, while Main's history refuses for the Project registry, the read-only
+    archive of what evidence places (``/api/chat/archive``)."""
     from ouroboros.gateway.chat_archive import make_chat_archive_endpoint
+    from ouroboros.gateway.chat_receipts import make_chat_receipts_endpoint
     from ouroboros.gateway.chat_search import make_chat_search_endpoint
     from ouroboros.gateway.history import make_chat_history_endpoint
     from ouroboros.gateway.history_attribution import recorded
@@ -77,6 +88,7 @@ def _room_reading_routes(data_dir: pathlib.Path) -> list[BaseRoute]:
     # Each history GET is counted with why its client made it (history_attribution: in memory, telemetry only).
     return [Route("/api/chat/history", endpoint=recorded(make_chat_history_endpoint(data_dir))),
             Route("/api/chat/search", endpoint=make_chat_search_endpoint(data_dir)),
+            Route("/api/chat/receipts", endpoint=make_chat_receipts_endpoint(data_dir), methods=["GET"]),
             Route("/api/recall", endpoint=make_recall_endpoint(data_dir), methods=["GET"]),
             Route("/api/chat/archive", endpoint=make_chat_archive_endpoint(data_dir))]
 
@@ -138,6 +150,7 @@ def collect_routes(
         file_browser_routes,
     )
     from ouroboros.gateway.history import make_cost_breakdown_endpoint
+    from ouroboros.gateway.route_preferences_api import route_preferences_routes
     from ouroboros.gateway.logs import api_logs_raw, api_logs_tail
     from ouroboros.gateway.storage import storage_routes
     from ouroboros.gateway.marketplace import (
@@ -297,7 +310,7 @@ def collect_routes(
         Route("/api/settings", endpoint=settings_post, methods=["POST"]),
         Route("/api/settings/secret", endpoint=api_settings_secret, methods=["POST"]),
         Route("/api/settings/github-origin", endpoint=api_github_origin, methods=["GET", "HEAD", "POST"]),
-        *_ui_client_routes(),
+        *_ui_client_routes(), *_windows_hosting_routes(),
         Route("/api/desktop/autostart", endpoint=desktop_host.api_desktop_autostart_get, methods=["GET"]),
         Route("/api/desktop/autostart", endpoint=desktop_host.api_desktop_autostart_post, methods=["POST"]),
         Route("/api/desktop/background", endpoint=desktop_host.api_desktop_background_get, methods=["GET"]),
@@ -345,6 +358,7 @@ def collect_routes(
         Route("/api/update/description", endpoint=api_update_description, methods=["POST"]),
         Route("/api/update/apply", endpoint=api_update_apply, methods=["POST"]),
         Route("/api/cost-breakdown", endpoint=make_cost_breakdown_endpoint(data_dir)),
+        *route_preferences_routes(data_dir),
         *storage_routes(data_dir), *_kept_service_routes(),
         Route("/api/evolution-data", endpoint=api_evolution_data),
         *_room_reading_routes(data_dir),
@@ -371,7 +385,7 @@ def collect_routes(
         Route("/api/claudexor/status", endpoint=api_claudexor_status, methods=["GET"]),
         Route("/api/claudexor/account-resets", endpoint=api_claudexor_account_reset, methods=["POST"]),
         Route("/api/claudexor/account-resets/{operation_id}", endpoint=api_claudexor_account_reset, methods=["GET"]),
-        *harness_maintenance_routes(), *engine_connection_routes(),
+        *harness_maintenance_routes(), *engine_connection_routes(), *account_credits_routes(),
         Route("/api/claudexor/quota/refresh", endpoint=api_claudexor_quota_refresh, methods=["POST"]),
         Route("/api/claudexor/wake", endpoint=api_claudexor_wake, methods=["POST"]),
         Route("/api/claudexor/restart", endpoint=api_claudexor_restart, methods=["GET", "POST"]),

@@ -4,9 +4,9 @@ One owner-editable settings key, ``OUROBOROS_SKILL_SOURCES`` (a JSON list), name
 trust choice: ``trusted`` installs without review, ``review`` reviews each skill. While the key is absent
 the list is DERIVED from the older settings and never written: the built-in skills, the public hub as two
 rows over one repository (its maintainer's Official endorsements and the community entries), ClawHub and
-the optional local folder. The first change materializes the list; My folder always follows
-``OUROBOROS_SKILLS_REPO_PATH``, and removing it clears that setting. Changing a row's trust never rewrites
-an existing install: the basis an install was made under lives in its install record. Adding a source is
+the optional local folder. List edits materialize it. My folder follows ``OUROBOROS_SKILLS_REPO_PATH``;
+its name is saved separately. Trust stays with the folder, not the id. Removal clears both settings.
+Trust changes leave existing install records intact. Adding a source is
 an owner act (the UI, or Ouroboros on the owner's instruction, or Cyber Pro); this module only validates
 and persists the list. An enterprise build ships its own list as settings data; a row it marks
 ``managed: true`` keeps the mark through edits, so the Sources page can say who set it. The mark locks
@@ -28,13 +28,14 @@ import pathlib
 import re
 import stat
 import urllib.parse
-from typing import Any, Dict, List, Optional
+from typing import Any, Collection, Dict, List, Optional
 
 log = logging.getLogger(__name__)
 
 SOURCES_SETTING = "OUROBOROS_SKILL_SOURCES"
 SUGGESTIONS_SETTING = "OUROBOROS_SKILL_SOURCE_SUGGESTIONS"
 FOLDER_SETTING = "OUROBOROS_SKILLS_REPO_PATH"
+FOLDER_NAME_SETTING = "OUROBOROS_SKILLS_REPO_NAME"
 # Where a repository keeps skills by a shared convention, beside the folders the ordinary walk finds.
 STANDARD_SKILL_FOLDERS = (".agents/skills",)
 KINDS = ("builtin", "hub", "git", "local", "registry")
@@ -119,16 +120,22 @@ def _flag(settings: Dict[str, Any], key: str, default: str) -> bool:
 
 
 def _with_settings_folder(rows: List[Dict[str, Any]], settings: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """My folder is a view of the Settings path; other local sources are independent."""
+    """Project the configured path and name; only the same origin keeps its stored trust."""
     folder = str(settings.get(FOLDER_SETTING) or "").strip()
     linked = source_by_id(rows, LOCAL_ID)
     if not folder:
         return [row for row in rows if row["id"] != LOCAL_ID]
-    path = str(pathlib.Path(folder).expanduser())
-    if linked is not None:
-        return [{**row, "path": path} if row["id"] == LOCAL_ID else row for row in rows]
-    return [*rows, {"id": LOCAL_ID, "name": "My folder", "kind": "local", "path": path,
-                   "trust": "review", "confirmed": True}]
+    name = str(settings.get(FOLDER_NAME_SETTING) or "").strip()[:80] or (linked or {}).get("name", "My folder")
+    projected = {"id": LOCAL_ID, "name": name, "kind": "local", "path": str(pathlib.Path(folder).expanduser()),
+                 "trust": "review", "confirmed": True}
+    if linked is None:
+        return [*rows, projected]
+    # The saved path is the origin at selection, not another address to resolve today.
+    if linked["kind"] == "local" and linked["path"] == _current_folder_origin(projected["path"]):
+        projected.update(trust=linked["trust"], confirmed=linked["confirmed"])
+    if linked.get("managed") is True:
+        projected["managed"] = True
+    return [projected if row["id"] == LOCAL_ID else row for row in rows]
 
 
 def derived_sources(settings: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -187,13 +194,22 @@ def source_view(fields: Dict[str, Any]) -> tuple[str, str]:
 
 def resolved_folder(path: Any) -> str:
     """One absolute spelling of a folder on this computer (``''`` for none); never a key by itself."""
-    text = str(path or "").strip()
-    if not text:
+    text = str(path or "")
+    if not text.strip():
         return ""
     try:
         return str(pathlib.Path(text).expanduser().resolve())
     except OSError:
         return str(pathlib.Path(text).expanduser())
+
+
+def _current_folder_origin(path: str) -> str | None:
+    """Resolve the current My folder address to an existing directory for a trust decision."""
+    try:
+        resolved = pathlib.Path(path).resolve(strict=True)
+        return str(resolved) if stat.S_ISDIR(resolved.stat().st_mode) else None
+    except (OSError, RuntimeError, ValueError):
+        return None
 
 
 def effective_registry_url(override: Any) -> str:
@@ -290,7 +306,8 @@ def normalize_source(row: Any) -> Dict[str, Any]:
                 raise SkillSourceError(f"Source {source_id!r}: part is 'official' or 'community' on a hub.")
             out["part"] = part
     elif kind == "local":
-        path = str(row.get("path") or "").strip()
+        # A saved origin is a filesystem address, not form text; whitespace can name a different folder.
+        path = str(row.get("path") or "")
         if not path or not pathlib.Path(path).expanduser().is_absolute():
             raise SkillSourceError(f"Source {source_id!r} needs an absolute folder path.")
         out["path"] = str(pathlib.Path(path).expanduser())
@@ -386,21 +403,72 @@ def source_by_id(rows: List[Dict[str, Any]], source_id: str) -> Optional[Dict[st
     return next((row for row in rows if row["id"] == str(source_id or "")), None)
 
 
-def save_sources(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Persist the list and its Settings folder together under the settings lock."""
+def source_token(row: Optional[Dict[str, Any]]) -> str:
+    """A starter item's ``source_view`` as the onboarding page holds it: its source's opaque ``source_key`` and
+    part (never an address), ``""`` when no source has the item's id. One source changed or replaced under the
+    same id changes it."""
+    return f"{source_key(row) or '?'}|{row.get('part') or ''}" if row else ""
+
+
+def moved_source_tokens(ids: Optional[List[str]], shown: Optional[Dict[str, str]],
+                        settings: Dict[str, Any]) -> List[str]:
+    """The ticked items whose source is no longer the token the page showed (``starter_sources``), read from the
+    settings a completion commits: one missing from ``shown`` too, since the page then did not say. ``[]`` when
+    the page sent no tokens (an older page; see ``skill_starter.reset_selection_for_completion``)."""
+    if shown is None or not ids:
+        return []
+    rows = load_sources(settings)
+    return [item for item in dict.fromkeys(ids)
+            if shown.get(item) != source_token(source_by_id(rows, item.partition("/")[0]))]
+
+
+def save_sources(rows: List[Dict[str, Any]], *, folder_edits: Collection[str] = (),
+                 remove_folder: bool = False) -> List[Dict[str, Any]]:
+    """Write the My folder name independently; only a trust edit records its origin, only removal writes the path."""
+    from ouroboros.config import apply_settings_to_env
     from ouroboros.gateway.owner_settings import (
+        _owner_settings_document,
         _owner_update_settings,
         fields_on_saved_document,
+        settings_document_digest,
         settings_document_mutation,
     )
 
     valid = parse_sources(rows)
-    value = json.dumps(valid, ensure_ascii=False, separators=(",", ":"))
-    folder = source_by_id(valid, LOCAL_ID)
-    fields = {SOURCES_SETTING: value, FOLDER_SETTING: str((folder or {}).get("path") or "")}
     with settings_document_mutation():
-        _owner_update_settings(fields_on_saved_document(fields))
-        os.environ.update(fields)  # projected under the same lock as the commit
+        digest = settings_document_digest()
+        selected = source_by_id(valid, LOCAL_ID)
+        folder_trust = selected is not None and any(key in folder_edits for key in ("trust", "confirmed"))
+        fields: Dict[str, Any] = {}
+        if remove_folder:
+            fields.update({FOLDER_SETTING: "", FOLDER_NAME_SETTING: ""})
+        if selected is not None and "name" in folder_edits:
+            fields[FOLDER_NAME_SETTING] = selected["name"]
+        if remove_folder or not folder_edits or folder_trust:
+            raw = _owner_settings_document(strict=True).get(SOURCES_SETTING)
+            try:
+                folder = source_by_id(parse_sources(raw), LOCAL_ID) if raw else None
+            except SkillSourceError:
+                folder = None  # like load_sources, an invalid list contributes no saved source choices
+            if remove_folder:
+                folder = None
+            elif folder_trust and selected is not None:
+                origin = _current_folder_origin(selected["path"])
+                if origin is not None:
+                    folder = {**selected, "path": origin, "name": (folder or {}).get("name", "My folder")}
+                elif "trust" in folder_edits and selected["trust"] == "review":
+                    # Withdrawal does not need a new origin and must survive the old folder coming back.
+                    if folder is not None:
+                        folder = {**folder, "trust": "review"}
+                else:
+                    raise SkillSourceError("My folder could not be resolved to an existing directory. "
+                                           "Check its location and try again.")
+            stored = [folder if row["id"] == LOCAL_ID else row for row in valid if row["id"] != LOCAL_ID or folder]
+            if folder and source_by_id(stored, LOCAL_ID) is None:
+                stored.append(folder)  # an authored row can be hidden while the Settings path is absent
+            fields[SOURCES_SETTING] = json.dumps(stored, ensure_ascii=False, separators=(",", ":"))
+        _owner_update_settings(fields_on_saved_document(fields), expected_digest=digest)
+        apply_settings_to_env(fields, keys=fields)
     return valid
 
 
@@ -476,7 +544,8 @@ __all__ = [
     "BUILTIN_ID", "CLAWHUB_ID", "HUB_COMMUNITY_ID", "HUB_OFFICIAL_ID", "KINDS", "LOCAL_ID", "SOURCES_SETTING",
     "STANDARD_SKILL_FOLDERS", "SUGGESTIONS_SETTING", "SkillSourceError", "TRUSTS", "derived_sources", "load_sources",
     "normalize_source", "parse_sources", "repo_from_catalog_url", "repository_owner", "resolved_folder",
-    "save_sources", "source_by_id", "source_key", "source_suggestions", "source_view", "sources_problem",
+    "moved_source_tokens", "save_sources", "source_by_id", "source_key", "source_suggestions", "source_token",
+    "source_view", "sources_problem",
     "standard_skill_dirs", "effective_registry_url",
     "validate_git_url", "view_fields", "with_added_source", "with_changed_source", "without_source",
 ]

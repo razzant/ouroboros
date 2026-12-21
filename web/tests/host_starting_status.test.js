@@ -5,14 +5,9 @@
 // is still Reconnecting..., and the error text is never the header's.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {
-    bootPhase,
-    createStateSnapshotSequencer,
-    startingStatus,
-    supervisorReady,
-} from '../modules/chat_activity.js';
+import { createStateSnapshotSequencer } from '../modules/chat_activity.js';
 import { createChatInstance } from '../modules/chat.js';
-import { startFailureCause } from '../modules/host_starting_status.js';
+import { bootPhase, startFailureCause, startingStatus, supervisorReady } from '../modules/host_starting_status.js';
 import { createRoomRetirement, roomSocket } from '../modules/room_retire.js';
 import { emptyWorkState, roomStatusView } from '../modules/work_status.js';
 import { installDom, restoreDom } from './chat_dom_fixture.js';
@@ -270,7 +265,9 @@ test('the Starting… header follows the phase: starting, chat ready, failed', (
     assert.deepEqual(startingStatus(SERVING), { kind: 'starting', text: 'Starting…', step: '', title: '',
         detail: 'The chat opens once the data store is ready; a message sent before that is not saved.' });
     assert.deepEqual(startingStatus(CHAT_READY), { kind: 'starting', text: 'Chat ready', step: 'loading extensions',
-        title: 'loading extensions', detail: 'Messages are saved and answered once the start finishes. Now: loading extensions.' },
+        stepSource: 'loading extensions',
+        title: 'loading extensions', titleSource: 'loading extensions',
+        detail: 'Messages are saved and answered once the start finishes. Now: loading extensions.' },
         'the step is said beside the word, so a short bar drops it first and keeps Chat ready');
     assert.deepEqual(startingStatus(FAILED),  // the word stays whole; the cause is the step a short bar drops first
         { kind: 'failed', text: 'Start failed', tone: 'failed', step: 'current-facts store not published: failed',
@@ -279,7 +276,7 @@ test('the Starting… header follows the phase: starting, chat ready, failed', (
     assert.deepEqual(startingStatus({ ...SERVING, phase: 'failed' }),
         { kind: 'failed', text: 'Start failed', tone: 'failed', step: '', title: '', detail: '' });
     assert.deepEqual(startingStatus(SOFT_FAILED),
-        { kind: 'starting', text: 'Chat ready', step: 'finishing startup', title: 'extensions: ValueError: bad manifest',
+        { kind: 'starting', text: 'Chat ready', step: 'finishing startup', stepSource: 'finishing startup', title: 'extensions: ValueError: bad manifest',
           detail: 'Messages are saved and answered once the start finishes. A start step failed and the start goes on: extensions: ValueError: bad manifest' },
         'a fail-soft step shows its error while the start goes on');
     const idle = emptyWorkState();
@@ -510,6 +507,72 @@ test('Project panel: seeds the phase from the page snapshot', () => {
     } finally { panel.close(); }
 });
 
+
+test('a queue restore waiting for the saved queue is the step said first and the list says why (#5136)', () => {
+    const waiting = (code) => ({ ...CHAT_READY, steps: [
+        { name: 'extensions', state: 'running' },
+        { name: 'startup:queue_restore', state: 'running', wait: { code } },
+    ] });
+    const reading = startingStatus(waiting('unreadable'));
+    assert.deepEqual([reading.kind, reading.text, reading.step], ['starting', 'Chat ready', 'waiting for the saved queue']);
+    assert.match(reading.detail, /unchanged.*retries/);
+    assert.match(reading.detail, /saved and answered.*restarts first, send them again/);
+    assert.match(reading.detail, /loading extensions/, 'the list still names the concurrent step');
+    for (const [code, meaning] of [
+        ['damaged', /damaged.*Emergency Stop could not be confirmed/],
+        ['ambiguous', /unresolved reference/],
+        ['unreported', /exact copy.*kept.*warning/],
+        ['unpreserved', /copy could not be kept.*retries/],
+        ['newer', /newer version.*until Ouroboros is updated/],
+        ['a-later-cause', /waits for the saved task queue/],
+    ]) {
+        const view = startingStatus(waiting(code));
+        assert.match(view.detail, meaning, code);
+        assert.equal(view.title, 'waiting for the saved queue · loading extensions', code);
+        assert.doesNotMatch(view.detail, /pending|pressed|moved|remove|turn off/i, `${code}: no unconfirmed press or destructive advice`);
+        if (['damaged', 'ambiguous'].includes(code)) {
+            assert.match(view.detail, /stopped, restore the queue from a working backup and keep the current file/);
+            assert.match(view.detail, /Some work may not return/);
+            assert.doesNotMatch(view.detail, /retries/);
+        }
+    }
+    const updating = { ...CHAT_READY, steps: [
+        { name: 'startup:queue_restore', state: 'running', wait: { code: 'newer', step: 'restore_saved_queue' } }] };
+    const instruction = startingStatus(updating).detail;
+    assert.match(instruction, /newer version.*update now finishing.*stopped.*working backup.*keep the current file/);
+    assert.doesNotMatch(instruction, /until Ouroboros is updated/, 'the in-progress update precludes another Apply');
+    const restoring = { ...CHAT_READY, steps: [{ name: 'startup:queue_restore', state: 'running' }] };
+    assert.equal(startingStatus(restoring).step, 'restoring the queue');
+    assert.match(startingStatus(restoring).detail, /saved and answered/);
+    assert.doesNotMatch(startingStatus(restoring).detail, /send them again|retries/);
+    const ended = { ...CHAT_READY, steps: [{ name: 'startup:queue_restore', state: 'done', wait: { code: 'unreadable' } }] };
+    assert.equal(startingStatus(ended).step, 'finishing startup', 'only a running step waits');
+    const view = roomStatusView(emptyWorkState(), { ready: false, boot: waiting('unreadable') });
+    assert.deepEqual([view.text, view.step], ['Chat ready', 'waiting for the saved queue']);
+});
+
+// R4-07/R4-21: the restart's records wait in the step that reads them, under their own words (the queue was read: nothing
+// says it cannot be), and a newer queue on a deployment its administrator replaces asks that administrator, never Update.
+test('a wait for the restart records or a managed newer queue says its own cause, on the step that waits (#5136)', () => {
+    for (const name of ['startup:queue_restore', 'startup:delegate_pre_adopt']) {
+        const view = startingStatus({ ...CHAT_READY, steps: [
+            { name: 'extensions', state: 'running' }, { name, state: 'running', wait: { code: 'restart_record' } }] });
+        assert.equal(view.step, 'waiting for the restart records', name);
+        assert.equal(view.title, 'waiting for the restart records · loading extensions', name);
+        assert.match(view.detail, /restart's records cannot be read or saved yet; tasks wait and Ouroboros retries/, name);
+        assert.doesNotMatch(view.detail, /saved task queue/, `${name}: the queue was read`);
+        assert.match(view.detail, /restarts first, send them again/, name);
+    }
+    const managed = startingStatus({ ...CHAT_READY, steps: [
+        { name: 'startup:queue_restore', state: 'running', wait: { code: 'newer', step: 'deploy_newer_ouroboros' } }] });
+    assert.equal(managed.step, 'waiting for the saved queue');
+    assert.match(managed.detail, /newer version.*Ask the administrator of this deployment for a newer version/);
+    assert.doesNotMatch(managed.detail, /until Ouroboros is updated|working backup/);
+    const ended = startingStatus({ ...CHAT_READY, steps: [
+        { name: 'startup:delegate_pre_adopt', state: 'done', wait: { code: 'restart_record' } },
+        { name: 'startup:custody', state: 'running' }] });
+    assert.equal(ended.step, 'checking saved processes', 'a step that ended waits no more');
+});
 
 test('actual startup substeps replace generic restoration and concurrent work remains in the title', () => {
     const active = (names) => ({ ...CHAT_READY, steps: names.map((name) => ({ name, state: 'running' })) });

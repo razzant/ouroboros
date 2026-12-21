@@ -638,10 +638,15 @@ def test_ui_smoke_widget_retain_keeps_running_across_pages(direct_server_with_da
     starts on the first visit like `auto` and says "Keeps running"; leaving the
     page stops the `auto` frame but keeps the retained frame mounted — same
     iframe node, same child window, its `setInterval` counter advancing while
-    hidden (the `requestAnimationFrame` counter is asserted advanced on webkit
-    only: Chromium pauses animation frames of a hidden frame, no rate is
-    promised) and its bridged ticks still reaching the host while the
-    declarative poll issues nothing. A keyboard reorder changes the visible
+    hidden (its `requestAnimationFrame` counter is recorded, not asserted: an
+    engine may pause animation frames in a frame nobody sees, no rate is promised)
+    and its bridged ticks still reaching the host while the declarative poll
+    issues nothing. Where the engine has content-visibility the hidden page
+    keeps that frame's box, the size and window it had on the board, neither
+    drawn, nor under the pointer, nor reached by the keyboard; elsewhere, and
+    once no frame is left to keep, it has no box, as any hidden page. A window
+    changed meanwhile has the board laid out by the task that shows it again,
+    so no card is painted at its old width, wider than the board. A keyboard reorder changes the visible
     position without moving the node or reloading the frame. The page carries
     no Refresh control: the window reload is the only hard reset and ends the kept frame with its window.
     Owner Stop frees the frame and its timers and survives the reload on this device until Start.
@@ -714,6 +719,20 @@ def test_ui_smoke_widget_retain_keeps_running_across_pages(direct_server_with_da
             [skill, enabled],
         )
 
+    def kept_box(page) -> list:
+        return page.locator(f"{card('kept')} iframe").evaluate(
+            "frame => { const box = frame.getBoundingClientRect(); return [box.width, box.height]; }")
+
+    # The board's width and where its cards reach, as masonry placed them (read where Widgets shows: out of sight, a
+    # read would lay out what its hidden page skips).
+    board_geometry = """() => {
+        const list = document.getElementById('widgets-list');
+        const px = (node, name) => parseFloat(node.style.getPropertyValue(name)) || 0;
+        const cards = [...list.querySelectorAll('.widgets-card')];
+        return { width: list.clientWidth, widths: cards.map((node) => px(node, '--masonry-w')),
+            extent: Math.max(0, ...cards.map((node) => px(node, '--masonry-x') + px(node, '--masonry-w'))) };
+    }"""
+
     try:
         with sync_playwright() as pw:
             browser = getattr(pw, browser_name).launch(headless=True)
@@ -736,11 +755,42 @@ def test_ui_smoke_widget_retain_keeps_running_across_pages(direct_server_with_da
                 kept_frame(page).evaluate("() => { window.__keptMark = 'same-window'; }")
                 page.evaluate("(selector) => { document.querySelector(`${selector} iframe`).__ouroKeptFrame = true; }", card("kept"))
                 page.screenshot(path=str(evidence_dir / f"widget-retain-{browser_name}.png"), full_page=True)
+                page.evaluate("() => { window.__boardGeometry = " + board_geometry + "; }")
+                on_board = {"box": kept_box(page), "window": kept_frame(page).evaluate("() => [innerWidth, innerHeight]"),
+                            "board": page.evaluate("() => window.__boardGeometry()")}
 
                 # Leave: the auto frame goes, the kept frame stays and keeps working.
                 _click_nav(page, "dashboard")
                 wait_active(page, False)
                 wait_frame(page, "auto", False, timeout=5_000)
+                # Hidden, the page keeps the kept frame's box where the engine has content-visibility: the frame's
+                # window stays the one it had on the board (WebKit draws a frame whose zoom changed while it had no
+                # box at the square of that zoom). The box is neither drawn, nor under the pointer, nor reached by the
+                # keyboard. Elsewhere the hidden page has no box.
+                away = page.evaluate("""(selector) => {
+                    const card = document.querySelector(selector);
+                    const frame = card.querySelector('iframe');
+                    const handle = card.querySelector('[data-widget-reorder-handle]');
+                    const before = document.activeElement;
+                    handle?.focus();
+                    const reached = Boolean(handle) && document.activeElement === handle;
+                    if (reached) before?.focus?.();
+                    const box = frame.getBoundingClientRect();
+                    const [x, y] = [box.left + box.width / 2, box.top + box.height / 2];
+                    const inView = box.width > 0 && x >= 0 && y >= 0 && x < innerWidth && y < innerHeight;
+                    return {
+                        keeps: CSS.supports('content-visibility', 'hidden'),
+                        boxed: frame.getClientRects().length > 0, inView, handle: Boolean(handle), reached,
+                        seen: card.checkVisibility({ visibilityProperty: true }),
+                        hit: inView && Boolean(document.elementFromPoint(x, y)?.closest('#page-widgets')),
+                    };
+                }""", card("kept"))
+                assert away["handle"] and away["boxed"] == away["keeps"], away
+                assert not away["seen"] and not away["hit"] and not away["reached"], away
+                if away["boxed"]:
+                    assert away["inView"], away
+                    assert all(abs(a - b) <= 1 for a, b in zip(kept_box(page), on_board["box"])), (on_board, away)
+                    assert kept_frame(page).evaluate("() => [innerWidth, innerHeight]") == on_board["window"], on_board
                 # Start the hidden interval after navigation settles; a tick
                 # before the click still legitimately belongs to the visible page.
                 before = counters(page)
@@ -751,14 +801,14 @@ def test_ui_smoke_widget_retain_keeps_running_across_pages(direct_server_with_da
                 hidden = counters(page)
                 assert hidden["ticks"] > before["ticks"], (browser_name, before, hidden)
                 hidden_frames = hidden["frames"] - before["frames"]
-                # Chromium pauses requestAnimationFrame in a hidden frame; the
-                # observation is recorded as evidence per engine, asserted on webkit only.
+                # Animation frames in a frame nobody sees are the engine's to pace: with the kept box Chromium paused
+                # them, Playwright's WebKit ran them and the macOS WebKit view nearly stopped them. Recorded per engine
+                # as evidence, not asserted.
                 (evidence_dir / f"widget-retain-{browser_name}.json").write_text(
-                    json.dumps({"engine": browser_name, "before": before, "hidden": hidden, "hidden_frames": hidden_frames}),
+                    json.dumps({"engine": browser_name, "before": before, "hidden": hidden, "hidden_frames": hidden_frames,
+                                "away": away}),
                     encoding="utf-8",
                 )
-                if browser_name == "webkit":
-                    assert hidden_frames > 0, (browser_name, before, hidden)
                 fetch_log = page.evaluate("window.__hostFetchLog")
                 kept_ticks = [row for row in fetch_log if f"/api/extensions/{skill}/ping?tick=" in row["url"]]
                 hidden_polls = [
@@ -769,11 +819,28 @@ def test_ui_smoke_widget_retain_keeps_running_across_pages(direct_server_with_da
                 assert all(row["widgetsActive"] is False and row["frames"] >= 1 for row in kept_ticks), fetch_log
                 assert hidden_polls == [], "a hidden declarative poll must issue nothing"
 
+                # The window narrows while Widgets is hidden (a zoom change does the same to the board): what the board
+                # shows as the page becomes active, before any frame, is already laid out at the new width.
+                page.set_viewport_size({"width": 1100, "height": 1000})
+                page.evaluate("""() => {
+                    const shown = document.getElementById('page-widgets');
+                    const watch = new MutationObserver(() => {
+                        if (!shown.classList.contains('active')) return;
+                        watch.disconnect();
+                        window.__boardEntered = window.__boardGeometry();
+                    });
+                    watch.observe(shown, { attributes: true, attributeFilter: ['class'] });
+                }""")
+
                 # Return: same node, same window, badge still honest; auto remounts.
                 _click_nav(page, "widgets")
                 wait_active(page, True)
                 wait_frame(page, "auto", True)
                 page.wait_for_timeout(300)
+                entered = page.evaluate("() => window.__boardEntered")
+                assert entered and entered["widths"] != on_board["board"]["widths"], (on_board, entered)
+                assert entered["extent"] <= entered["width"] + 1, (on_board, entered)
+                page.set_viewport_size({"width": 1440, "height": 1000})
                 assert frame_count(page, "kept") == 1
                 assert same_frame(page)
                 assert kept_frame(page).evaluate("() => window.__keptMark") == "same-window"
@@ -869,9 +936,19 @@ def test_ui_smoke_widget_retain_keeps_running_across_pages(direct_server_with_da
                 _click_nav(page, "skills")
                 page.wait_for_timeout(300)
                 assert frame_count(page, "kept") == 1, "the read is still held; nothing may stop yet"
+                shown_page = """() => {
+                    const box = document.querySelector('#content > .page.active').getBoundingClientRect();
+                    return [box.left, box.top, box.width, box.height];
+                }"""
+                beside_kept = page.evaluate(shown_page)
                 [route.continue_() for route in held]; page.unroute("**/api/widgets")
                 wait_frame(page, "kept", False, timeout=15_000)
                 wait_active(page, False)
+                # No frame left to keep: the hidden page has no box again. The box it kept took nothing from the page
+                # shown beside it.
+                page.wait_for_function("() => document.getElementById('page-widgets').getClientRects().length === 0",
+                                       timeout=5_000)
+                assert all(abs(a - b) <= 1 for a, b in zip(page.evaluate(shown_page), beside_kept)), beside_kept
                 _click_nav(page, "widgets")
                 page.wait_for_function(
                     "(prefix) => document.querySelectorAll(`[data-widget-key^=\"${prefix}\"]`).length === 0",

@@ -239,9 +239,11 @@ test('Restart and the budget are the same nodes, placed by layout: the row on a 
     const panic = node('panic', actions); panic.sel = '[data-chat-command="panic"]';
     const budget = node('budget', toolbar);
     const status = node('status', toolbar);
-    // The room status control (room_work.js): its Shade's end slot, repainted after each move.
+    // The room status control (room_work.js): its Shade's end slot, repainted after each move, and its status, fitted
+    // on a return beside whatever the row then holds (the parent of Restart at each fit).
     let repaints = 0;
-    const shade = { extras: node('extras'), update: () => { repaints += 1; } };
+    const fits = [];
+    const shade = { extras: node('extras'), update: () => { repaints += 1; }, fit: () => fits.push(restart.parentElement.name) };
     const listeners = new Map();
     globalThis.window = { ouroLayout: { layout: 'stack' }, addEventListener: (t, fn) => listeners.set(t, fn), removeEventListener: (t) => listeners.delete(t) };
     globalThis.document = { documentElement: { dataset: {} } };
@@ -255,7 +257,16 @@ test('Restart and the budget are the same nodes, placed by layout: the row on a 
     assert.deepEqual(toolbar.children.map((c) => c.name), ['actions', 'budget', 'status'], 'the budget back after the actions');
     assert.deepEqual(shade.extras.children, [], 'the Shade keeps nothing of the row');
     // A docked bar too narrow for the full row (a narrow content column) moves them too; a wide one keeps the row.
-    const bar = { clientWidth: 500 };
+    const observed = {};
+    const recorder = (kind) => class {
+        constructor(callback) { this.callback = callback; observed[kind] = this; }
+        observe(target) { this.target = target; }
+        disconnect() { this.disconnected = true; }
+    };
+    const ownerDocument = { defaultView: { ResizeObserver: recorder('size'), MutationObserver: recorder('activation') } };
+    const page = { classList: new ClassList({}), ownerDocument };
+    page.classList.add('page', 'active');
+    const bar = { clientWidth: 500, ownerDocument, closest: (selector) => selector === '.page' ? page : null };
     const narrow = bindHeaderControlPlacement({ headerActions: actions, budgetPill: budget, shade, bar });
     assert.deepEqual(shade.extras.children.map((c) => c.name), ['restart', 'budget'], 'a 500px bar: in the Shade');
     for (const width of [0, 500]) {
@@ -269,7 +280,32 @@ test('Restart and the budget are the same nodes, placed by layout: the row on a 
     bar.clientWidth = 0;
     listeners.get('ouro:layout-changed')({ detail: { layout: 'docked' } });
     assert.deepEqual(toolbar.children.map((c) => c.name), ['actions', 'budget', 'status'], 'a hidden wide bar keeps its row too');
+    assert.deepEqual(fits, [], 'binding, a layout switch and a bar out of sight only place');
+    // Main returns at a different width, without a layout switch. Place before the first size delivery, since
+    // moving these controls inside that delivery can resize the very bar it reports; then fit the status beside them,
+    // moved or not, since it was last fitted against no width or the width it left.
+    const { activation, size } = observed;
+    assert.equal(activation.target, page);
+    assert.equal(size.target, bar);
+    for (const [width, moves] of [[340, true], [340, false], [900, true]]) {
+        page.classList.remove('active');
+        activation.callback();
+        const before = repaints;
+        fits.length = 0;
+        bar.clientWidth = width;
+        page.classList.add('active');
+        activation.callback();
+        assert.equal(repaints, before + (moves ? 1 : 0));
+        assert.equal(panic.parentElement, actions);
+        assert.equal(restart.parentElement, width === 340 ? shade.extras : actions);
+        assert.equal(budget.parentElement, width === 340 ? shade.extras : toolbar);
+        assert.deepEqual(fits, [width === 340 ? 'extras' : 'actions'], 'one fit, after the placement');
+        size.callback([{ target: bar }]);
+        assert.equal(repaints, before + (moves ? 1 : 0), 'the initial resize moves nothing');
+        assert.equal(fits.length, 1, 'and fits nothing inside its delivery');
+    }
     narrow();
+    assert.ok(activation.disconnected && size.disconnected);
     const wideToolbar = node('toolbar');
     const wideActions = node('actions', wideToolbar);
     node('restart', wideActions).sel = '[data-chat-command="restart"]';

@@ -24,17 +24,72 @@ def _measured(path):
     return {"size": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
 
 
+@pytest.mark.parametrize("interference", ["replacement", "linked"])
+def test_windows_temp_cleanup_does_not_unlock_a_replacement_or_hardlink(tmp_path, monkeypatch, interference):
+    temporary, other = tmp_path / "temp.txt", tmp_path / "other.txt"
+    temporary.write_bytes(b"copy")
+    temporary.chmod(stat.S_IREAD)
+    owned = temporary.lstat()
+    refusal = PermissionError("cannot unlink the read-only entry")
+
+    def unlink(path, *args, **kwargs):
+        assert path == temporary
+        if interference == "replacement":
+            temporary.rename(other)  # remove our original name but hold its inode
+            temporary.write_bytes(b"replacement")
+            temporary.chmod(stat.S_IREAD)
+        raise refusal
+
+    with monkeypatch.context() as m:
+        if interference == "linked":
+            os.link(temporary, other)
+        m.setattr(artifact_storage, "sys", SimpleNamespace(platform="win32"))
+        m.setattr(pathlib.Path, "unlink", unlink)
+        try:
+            if interference == "linked":
+                with pytest.raises(PermissionError) as caught:
+                    artifact_storage.unlink_owned_temp(temporary, owned, failed=False)
+                assert caught.value is refusal
+            else:
+                artifact_storage.unlink_owned_temp(temporary, owned, failed=False)
+            assert temporary.read_bytes() == (b"replacement" if interference == "replacement" else b"copy")
+            assert other.read_bytes() == b"copy" and not (temporary.stat().st_mode | other.stat().st_mode) & stat.S_IWRITE
+        finally:
+            for path in (temporary, other):
+                if path.exists():
+                    path.chmod(stat.S_IREAD | stat.S_IWRITE)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="native Windows read-only attribute and no-replace rename")
+def test_windows_exclusive_readonly_copy_keeps_mode_and_existing_destination(tmp_path):
+    source, destination = tmp_path / "source.txt", tmp_path / "destination.txt"
+    source.write_bytes(b"copy")
+    try:
+        assert artifacts.copy_artifact_file(source, destination, mode=stat.S_IREAD, exclusive=True) == _measured(source)
+        published = destination.stat()
+        assert not published.st_mode & stat.S_IWRITE and published.st_nlink == 1
+        source.write_bytes(b"must not replace")
+        with pytest.raises(FileExistsError):
+            artifacts.copy_artifact_file(source, destination, mode=stat.S_IREAD, exclusive=True)
+        assert os.path.samestat(published, destination.stat()) and not destination.stat().st_mode & stat.S_IWRITE
+        assert destination.read_bytes() == b"copy"
+        assert set(tmp_path.iterdir()) == {source, destination}
+    finally:
+        if destination.exists():
+            destination.chmod(stat.S_IREAD | stat.S_IWRITE)
+
+
 def test_copy_clones_on_this_filesystem_and_the_copy_is_its_own_inode(tmp_path, monkeypatch):
     source, destination = tmp_path / "result.bin", tmp_path / "artifacts" / "result.bin"
     source.write_bytes(os.urandom(1 << 20) * 24)  # 24 MiB of incompressible bytes
-    seen, original = [], artifacts.clone_file
+    seen, original = [], artifact_storage.clone_file
 
     def observed(src, dst):
         outcome = original(src, dst)
         seen.append(outcome)
         return outcome
 
-    monkeypatch.setattr(artifacts, "clone_file", observed)  # the name the copy seam binds
+    monkeypatch.setattr(artifact_storage, "clone_file", observed)  # the name the copy seam binds
     free_before = shutil.disk_usage(tmp_path).free
     measured = artifacts.copy_artifact_file(source, destination, expected=_measured(source))
     free_after = shutil.disk_usage(tmp_path).free
@@ -66,11 +121,11 @@ def test_a_later_write_to_the_source_never_changes_the_copy(tmp_path):
 def test_an_unavailable_clone_falls_back_to_the_streamed_copy_with_the_same_identity(tmp_path, monkeypatch, refusal):
     source, destination = tmp_path / "result.bin", tmp_path / "out" / "result.bin"
     source.write_bytes(os.urandom(300_000))
-    streamed, original = [], artifacts.stream_artifact_file
+    streamed, original = [], artifact_storage.stream_artifact_file
 
-    def observed(path, sink=None, **kwargs):
+    def observed(path, sink=None, *, expected=None):
         streamed.append(sink is not None)
-        return original(path, sink, **kwargs)
+        return original(path, sink, expected=expected)
 
     def refused(src, dst):
         if refusal == "oserror":
@@ -79,7 +134,7 @@ def test_an_unavailable_clone_falls_back_to_the_streamed_copy_with_the_same_iden
 
     monkeypatch.setattr(artifact_storage, "sys", SimpleNamespace(platform="darwin"))
     monkeypatch.setattr(artifact_storage, "_clonefile", refused)
-    monkeypatch.setattr(artifacts, "stream_artifact_file", observed)
+    monkeypatch.setattr(artifact_storage, "stream_artifact_file", observed)
     measured = artifacts.copy_artifact_file(source, destination, expected=_measured(source))
     assert streamed == [True] and measured == _measured(destination) == _measured(source)
     assert list(destination.parent.iterdir()) == [destination]
@@ -118,7 +173,7 @@ def test_a_cloned_temporary_of_an_old_source_is_in_flight_for_the_temp_sweep(tmp
     orphan = atomic_temp_path(destination.parent / "earlier.bin")  # a hard kill's leftover, genuinely old
     orphan.write_bytes(b"half a copy")
     os.utime(orphan, (aged, aged))
-    swept, original = {}, artifacts.stream_artifact_file
+    swept, original = {}, artifact_storage.stream_artifact_file
 
     def sweep_while_the_temporary_is_in_flight(path, sink=None, **kwargs):
         temporary = pathlib.Path(sink.name if sink is not None else path)  # streamed into, or cloned then verified
@@ -128,7 +183,7 @@ def test_a_cloned_temporary_of_an_old_source_is_in_flight_for_the_temp_sweep(tmp
             swept["kept"] = temporary.exists()
         return original(path, sink, **kwargs)
 
-    monkeypatch.setattr(artifacts, "stream_artifact_file", sweep_while_the_temporary_is_in_flight)
+    monkeypatch.setattr(artifact_storage, "stream_artifact_file", sweep_while_the_temporary_is_in_flight)
     measured = artifacts.copy_artifact_file(source, destination, expected=_measured(source))
     assert swept["temporary"].startswith(".result.bin.tmp.") and (swept["removed"], swept["kept"]) == (1, True)
     assert not orphan.exists() and list(destination.parent.iterdir()) == [destination]
@@ -137,6 +192,37 @@ def test_a_cloned_temporary_of_an_old_source_is_in_flight_for_the_temp_sweep(tmp
     direct = atomic_temp_path(destination.parent / "direct.bin")
     if artifact_storage.clone_file(source, direct):  # the clone seam itself, where the platform copies the times
         assert time.time() - direct.stat().st_mtime < 600
+
+
+@pytest.mark.parametrize("measure", [True, False], ids=["measured", "unmeasured"])
+def test_a_tasks_listing_never_offers_or_opens_an_atomic_writers_temporary(tmp_path, monkeypatch, measure):
+    """A copy or capture in flight, or a hard kill's leftover until the sweep reaps it, is no deliverable: a name with
+    the atomic signature (``temp_sweep.is_atomic_temp``) stays out of the listing unopened, at the top and inside a
+    capture folder, while a published file and ordinary dotfiles, those merely looking temporary included (a name
+    ``save_as`` accepts, such as ``.report.tmp.2026``), are listed."""
+    from ouroboros import confined_files
+    from ouroboros.temp_sweep import atomic_temp_path
+
+    drive, task = tmp_path / "drive", "task0123456789ab"
+    store = artifacts.task_artifact_dir_path(drive, task, create=True)
+    capture = store / artifacts.DELEGATED_CAPTURE_PREFIX / "run-1"
+    capture.mkdir(parents=True)
+    kept = [store / "report.txt", store / ".notes", store / ".config.tmp.backup", store / ".report.tmp.2026",
+            capture / "before-0"]
+    temporaries = [atomic_temp_path(store / "report.txt"), atomic_temp_path(capture / "before-0")]
+    for path in kept + temporaries:
+        path.write_bytes(path.name.encode())
+    opened, original = [], confined_files.ConfinedDirectory.open_for_read
+
+    def recording(self, name, *args, **kwargs):
+        opened.append(name)
+        return original(self, name, *args, **kwargs)
+
+    monkeypatch.setattr(confined_files.ConfinedDirectory, "open_for_read", recording)
+    rows = artifacts.collect_task_artifact_records(drive, task, measure=measure)
+    assert sorted(row.get("relpath") or row["name"] for row in rows) == sorted(
+        path.relative_to(store).as_posix() for path in kept)
+    assert not {path.name for path in temporaries} & set(opened)
 
 
 @pytest.mark.parametrize("damaged", ["source", "clone"])
@@ -152,7 +238,7 @@ def test_clone_identity_failure_keeps_source_provenance_and_previous_destination
         dst.write_bytes(b"damaged clone" if damaged == "clone" else src.read_bytes())
         return True
 
-    monkeypatch.setattr(artifacts, "clone_file", cloned)
+    monkeypatch.setattr(artifact_storage, "clone_file", cloned)
     with pytest.raises(artifacts.ArtifactIdentityError) as failure:
         artifacts.copy_artifact_file(source, destination, expected=expected)
     if damaged == "source":
@@ -175,6 +261,90 @@ def test_identity_verification_is_unchanged_on_the_clone_path(tmp_path):
     assert not destination.parent.exists() or not [p for p in destination.parent.iterdir() if p.name.startswith(".")]
     measured = artifacts.copy_artifact_file(source, destination, expected=_measured(source))
     assert measured == _measured(destination)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX sparse fallback")
+@pytest.mark.parametrize("interior", [False, True], ids=["trailing-hole", "long-interior-hole"])
+def test_sparse_stream_skips_zeros_without_a_dense_intermediate(tmp_path, interior):
+    from tests._sparse_files import assert_sparse_like_native
+
+    step = 1 << 20
+    zeros = bytes(step)
+    chunks = [b"head" + zeros[4:], *([zeros] * (31 if interior else 1))]
+    extents = [(0, b"head")]
+    if interior:
+        chunks.append(b"tail" + zeros[4:])
+        extents.append((32 * step, b"tail"))
+    else:
+        chunks.append(bytes(17))
+    path = tmp_path / "sparse"
+    sizes, digest = [], hashlib.sha256()
+
+    class CountWrites:
+        def __init__(self, handle):
+            self.handle, self.name = handle, handle.name
+
+        def write(self, data):
+            sizes.append(len(data))
+            return self.handle.write(data)
+
+        def seek(self, *args):
+            return self.handle.seek(*args)
+
+        def truncate(self):
+            return self.handle.truncate()
+
+    with path.open("xb") as handle, artifact_storage.sparse_file_sink(CountWrites(handle)) as output:
+        for chunk in chunks:
+            assert output.write(chunk) == len(chunk)
+            digest.update(chunk)
+    assert sizes == [len(data) for _, data in extents], "no padding or dense intermediate is sent to the writer"
+    size = sum(map(len, chunks))
+    assert artifacts.stream_artifact_file(path) == {"size": size, "sha256": digest.hexdigest()}
+    assert_sparse_like_native(path, size, extents)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX sparse fallback")
+def test_sparse_stream_refuses_a_source_changed_during_copy(tmp_path, monkeypatch):
+    source, destination = tmp_path / "source", tmp_path / "destination"
+    with source.open("wb") as handle:
+        handle.truncate(2 << 20)
+    expected = _measured(source)
+    destination.write_bytes(b"previous result")
+    write_chunk = artifact_storage._write_sparse_chunk
+
+    def changed(sink, chunk):
+        trailing = write_chunk(sink, chunk)
+        with source.open("r+b") as handle:
+            handle.truncate(1 << 20)
+        return trailing
+
+    monkeypatch.setattr(artifact_storage, "_write_sparse_chunk", changed)
+    with pytest.raises(OSError, match="source changed"):
+        artifacts.copy_artifact_file(source, destination, expected=expected, clone=False)
+    assert destination.read_bytes() == b"previous result"
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["destination", "source"]
+
+
+def test_verified_stream_can_write_hole_bytes_to_a_sink_without_seek(tmp_path):
+    source = tmp_path / "source"
+    with source.open("wb") as handle:
+        handle.write(b"first")
+        handle.truncate(8192)
+    chunks = []
+    sink = SimpleNamespace(write=chunks.append)
+    assert artifacts.stream_artifact_file(source, sink) == _measured(source)
+    assert b"".join(chunks) == source.read_bytes()
+
+
+def test_copy_leaves_an_occupied_temporary_name_untouched(tmp_path, monkeypatch):
+    source, destination, temp = (tmp_path / name for name in ("source", "destination", "occupied"))
+    source.write_bytes(b"input")
+    temp.write_bytes(b"other writer")
+    monkeypatch.setattr(artifact_storage, "temporary_sibling", lambda _: temp)
+    with pytest.raises(FileExistsError):
+        artifacts.copy_artifact_file(source, destination)
+    assert temp.read_bytes() == b"other writer" and not destination.exists()
 
 
 @pytest.mark.parametrize("kind", ["directory", "fifo"])
@@ -221,7 +391,7 @@ def test_the_copy_temporary_carries_the_signature_the_temp_sweep_reaps(tmp_path,
     source, destination = tmp_path / "source.bin", tmp_path / "out" / "source.bin"
     source.write_bytes(b"x" * 4096)
     names = []
-    monkeypatch.setattr(artifacts, "clone_file", lambda src, dst: names.append(dst.name) or False)
+    monkeypatch.setattr(artifact_storage, "clone_file", lambda src, dst: names.append(dst.name) or False)
     artifacts.copy_artifact_file(source, destination, expected=_measured(source))
     [name] = names
     assert name.startswith(".source.bin.tmp.") and not set(name.rsplit(".tmp.", 1)[1]) - set("0123456789abcdef.")
@@ -236,6 +406,38 @@ def test_a_refused_linux_clone_leaves_no_empty_destination(tmp_path, monkeypatch
     source.write_bytes(b"bytes")
     monkeypatch.setattr(fcntl, "ioctl", lambda *a: (_ for _ in ()).throw(OSError(95, "not supported")))
     assert artifact_storage.clone_file(source, destination) is False and not destination.exists()
+
+
+def test_linux_clone_cleanup_failure_stops_fallback_before_publication(tmp_path, monkeypatch):
+    if not sys.platform.startswith("linux"):
+        pytest.skip("FICLONE is a Linux ioctl")
+    import fcntl
+
+    source, destination, staging = (tmp_path / name for name in ("source", "destination", "staging"))
+    source.write_bytes(b"new bytes")
+    destination.write_bytes(b"previous result")
+    cleanup_error = PermissionError("failed to remove the incomplete clone")
+    unlink = pathlib.Path.unlink
+
+    def reject_clone(*_):
+        assert staging.is_file()
+        raise OSError(95, "not supported")
+
+    def fail_unlink(path, *args, **kwargs):
+        if path == staging:
+            raise cleanup_error
+        return unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(fcntl, "ioctl", reject_clone)
+    monkeypatch.setattr(artifact_storage, "temporary_sibling", lambda _: staging)
+    monkeypatch.setattr(pathlib.Path, "unlink", fail_unlink)
+    try:
+        raise ValueError("unrelated caller error")
+    except ValueError:
+        with pytest.raises(PermissionError) as caught:
+            artifacts.copy_artifact_file(source, destination)
+    assert caught.value is cleanup_error
+    assert staging.read_bytes() == b"" and destination.read_bytes() == b"previous result"
 
 
 # ---- clone_or_copy2: the reviewer folders' copytree function ---------------------------------------------------
@@ -427,8 +629,9 @@ def test_a_byte_only_copy_takes_the_given_mode_and_its_own_times_and_a_read_only
     source.chmod(0o444)
     aged = os.lstat(source).st_mtime_ns  # as stored: NTFS keeps the requested ns time in 100-ns ticks
     assert aged // 100 == _AGED[1] // 100, "the source holds its aged time"
-    outcomes, real = [], artifacts.clone_file
-    monkeypatch.setattr(artifacts, "clone_file", lambda src, dst: outcomes.append(real(src, dst)) or outcomes[-1])
+    outcomes, real = [], artifact_storage.clone_file
+    monkeypatch.setattr(artifact_storage, "clone_file",
+                        lambda src, dst: outcomes.append(real(src, dst)) or outcomes[-1])
     copied, started = tmp_path / "copy" / "pack-1.pack", time.time()
     measured = artifacts.copy_artifact_file(source, copied, clone=clone, mode=0o640)
     assert measured == _measured(source) == _measured(copied) and copied.read_bytes() == _BYTES

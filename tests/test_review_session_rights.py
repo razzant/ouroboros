@@ -22,6 +22,7 @@ from ouroboros.review_execution import (
     review_session_route,
     run_delegated_review_session,
 )
+from tests._private_scratch import use_synthetic_temp_parent
 from tests._review_session_route_shared import (  # noqa: F401 - imported pytest fixtures
     FakeGateway,
     _owned_gateway_uses_each_test_transport,
@@ -49,8 +50,9 @@ def repo(tmp_path):
 
 
 @pytest.fixture
-def writable_engine(fake_route):  # noqa: F811
-    FakeGateway.catalog_entry["accessProfilesSupported"] = ["readonly", "workspace_write", "full"]
+def writable_engine(fake_route, tmp_path, monkeypatch):  # noqa: F811
+    use_synthetic_temp_parent(tmp_path, monkeypatch)
+    monkeypatch.setitem(FakeGateway.catalog_entry, "accessProfilesSupported", ["readonly", "workspace_write", "full"])
     original = FakeGateway.__init__
 
     def init(self, *args, **kwargs):
@@ -59,9 +61,7 @@ def writable_engine(fake_route):  # noqa: F811
         self.trust = []
         self.ensure_full_access = lambda root: self.trust.append(root) or {"allowFullAccess": True}
 
-    FakeGateway.__init__ = init
-    yield
-    FakeGateway.__init__ = original
+    monkeypatch.setattr(FakeGateway, "__init__", init)
 
 
 def _invocation(**overrides):
@@ -71,6 +71,9 @@ def _invocation(**overrides):
 
 
 def test_a_writable_seat_runs_in_its_own_copy_and_leaves_evidence(repo, tmp_path, writable_engine):
+    from ouroboros import test_environment
+
+    assert test_environment.session_scratch_parent() == tmp_path / "temp"
     drive = tmp_path / "drive"
     source = review_checking.freeze_checking_source(repo, data_root=drive, subject=review_checking.SUBJECT_INDEX)
     facts = run_delegated_review_session(prompt="review", root=str(repo), custody_drive=drive,
@@ -79,6 +82,8 @@ def test_a_writable_seat_runs_in_its_own_copy_and_leaves_evidence(repo, tmp_path
     area = review_checking.seat_dir(drive, "task-1", "op-1") / "area.noindex"
     assert body["mode"] == "agent" and body["access"] == "full" and body["scope"]["root"] == str(repo)
     assert body["execution"] == {"isolation": "live", "delegated": True, "workspaceRoot": str(area)}
+    [scratch] = (tmp_path / "temp").resolve().iterdir()
+    assert str(scratch / "w") in body["instructions"]
     assert "CHECKING COPY" in body["instructions"] and source["tree"] in body["instructions"]
     assert FakeGateway.instances[-1].trust == [str(repo)]
     row = custody.invocation_record(drive, FakeGateway.instances[-1].start_keys[0])
@@ -87,6 +92,93 @@ def test_a_writable_seat_runs_in_its_own_copy_and_leaves_evidence(repo, tmp_path
     assert not area.exists()  # the copy goes once its receipt is written
     assert pathlib.Path(facts["checking_evidence"]["evidence_dir"], "summary.json").is_file()
     assert (repo / "f.txt").read_text() == "A staged\nB unstaged\n" and _git(repo, "write-tree") == source["tree"]
+
+
+@pytest.fixture
+def source_naming_engine(fake_route, monkeypatch):  # noqa: F811
+    """A writable engine whose scoped trust answer names its source (claudexor#772); each trust call is recorded."""
+    monkeypatch.setitem(FakeGateway.catalog_entry, "accessProfilesSupported", ["readonly", "workspace_write", "full"])
+    original = FakeGateway.__init__
+
+    def init(self, *args, **kwargs):
+        original(self, *args, **kwargs)
+        self.engine_version, self.trust_source_named, self.trust = "5.1.0", True, []  # the floor that names it
+        self.ensure_full_access = lambda root, temporary=False: self.trust.append((root, temporary)) or {
+            "allowFullAccess": True}
+
+    monkeypatch.setattr(FakeGateway, "__init__", init)
+
+
+@pytest.mark.parametrize("temporary", [True, False])
+def test_a_writable_seat_only_reads_the_trust_of_its_temporary_scope(repo, tmp_path, source_naming_engine, temporary):
+    """Its run is delegated in its own checking copy, so a scope this installation made (a folder in a task's own
+    drive) is read, never granted; the owner's own folder keeps its trust contract."""
+    drive = tmp_path / "drive"
+    if temporary:
+        (drive / "task_drives" / "task-1").mkdir(parents=True)
+        repo = repo.rename(drive / "task_drives" / "task-1" / "repo")
+    source = review_checking.freeze_checking_source(repo, data_root=drive, subject=review_checking.SUBJECT_INDEX)
+    run_delegated_review_session(prompt="review", root=str(repo), custody_drive=drive,
+                                 invocation=_invocation(access="full", checking_source=source))
+    gateway = FakeGateway.instances[-1]
+    assert gateway.trust == [(str(repo), temporary)] and gateway.start_requests[0]["execution"]["delegated"] is True
+
+
+@pytest.mark.parametrize("case", ["allowed", "denied", "accepted"])
+def test_a_first_start_replayed_under_its_key_reads_its_temporary_scope_first(repo, tmp_path, source_naming_engine,
+                                                                               monkeypatch, case):
+    """An engine naming no store lets a seat's pending first START replay under its key, as an old row does. On its
+    full delegated seat's temporary scope that replay first reads, read only, a denial written since the seat began:
+    allowed, the same body is sent once more under the same key; denied, nothing is sent and the start, its outcome
+    still unknown, is from then on only looked up. Work the engine accepted under that key is joined without it."""
+    from ouroboros.review_session_custody import REVIEW_START_LOOKUP_ONLY
+
+    drive = tmp_path / "drive"
+    (drive / "task_drives" / "task-1").mkdir(parents=True)
+    repo = repo.rename(drive / "task_drives" / "task-1" / "repo")
+    source = review_checking.freeze_checking_source(repo, data_root=drive, subject=review_checking.SUBJECT_INDEX)
+    FakeGateway.start_error = TimeoutError("accepted response lost")  # the first POST's outcome is unknown
+    state = {}
+    with pytest.raises(TimeoutError):
+        run_delegated_review_session(prompt="review", root=str(repo), custody_drive=drive, invocation=_invocation(
+            access="full", checking_source=source, retry_state=state))
+    token, first = state["pending_invocation_id"], FakeGateway.instances[-1]
+    assert first.trust == [(str(repo), True)] and first.start_keys == [token]  # read when the seat began
+    if case == "accepted":
+        monkeypatch.setattr(FakeGateway, "store_identity", "store-a", raising=False)  # the store its lookup answer names
+        _engine_reads(monkeypatch, {"status": "found", "storeId": "store-a", "handle": {
+            "jobId": "job-7", "runId": "run-7", "state": "succeeded", "runDir": None, "taskId": None}})
+    if case != "allowed":  # the owner's denial, written since the seat began
+        seated = FakeGateway.__init__
+
+        def denying(self, *args, **kwargs):
+            seated(self, *args, **kwargs)
+            self.ensure_full_access = lambda root, temporary=False: self.trust.append((root, temporary)) or _raise(
+                ClaudexorUnavailable("trust_full_access_required", "denied since the seat began", status_code=403))()
+        monkeypatch.setattr(FakeGateway, "__init__", denying)
+    seen = len(FakeGateway.instances)
+
+    def replay():
+        run_delegated_review_session(prompt="review", root=str(repo), custody_drive=drive, invocation=_invocation(
+            access="full", checking_source=source, retry_state=state))
+        return ([(key, body) for gateway in FakeGateway.instances[seen:]
+                 for key, body in zip(gateway.start_keys, gateway.start_requests)],
+                [read for gateway in FakeGateway.instances[seen:] for read in gateway.trust])
+
+    if case == "denied":
+        with pytest.raises(ReviewRouteUnavailable) as refused:
+            replay()
+        assert (refused.value.code, refused.value.held_before_send) == (REVIEW_START_LOOKUP_ONLY, False)
+        assert not [body for gateway in FakeGateway.instances[seen:] for body in gateway.start_requests]
+        assert [read for gateway in FakeGateway.instances[seen:] for read in gateway.trust] == [(str(repo), True)]
+        record = custody.invocation_record(drive, token)
+        assert (record["state"], record.get("run_id") or "", state["pending_invocation_id"]) == ("pending", "", token)
+        return
+    posts, reads = replay()
+    if case == "accepted":
+        assert (posts, reads) == ([], []) and custody.invocation_record(drive, token)["run_id"] == "run-7"
+    else:
+        assert posts == [(token, first.start_requests[0])] and reads == [(str(repo), True)]
 
 
 def test_a_read_only_seat_keeps_the_exact_ask_request(repo, tmp_path, fake_route):  # noqa: F811
@@ -136,6 +228,120 @@ def test_recovery_replays_the_recorded_rights_not_todays_configuration(repo, tmp
     replay = FakeGateway.instances[-1]
     assert replay.start_keys == [token] and replay.start_requests[0] == first
     assert replay.start_requests[0]["access"] == "workspace_write"
+
+
+@pytest.mark.parametrize("access, made, code", [
+    ("full", False, "scratch_unavailable"),
+    ("workspace_write", False, "service_directories_unavailable"),
+    ("full", True, ""),
+])
+def test_every_receipt_of_a_seat_carries_the_failed_preparation_its_start_recorded(
+        repo, tmp_path, writable_engine, monkeypatch, access, made, code):
+    """The seat hears the typed reason beside the rule for a place that is not its own. Its receipt as it starts, its
+    shared custody cell once the start's answer is lost, a cold collection before and after any run is bound (one
+    that leaves the seat open too: an unknown controller, a run not terminal yet) and the replay carry the bare code
+    that start recorded, whatever the host could prepare by then; a seat whose folders were made carries none."""
+    from ouroboros import claudexor_daemon, review_operation, test_environment, workspace_preflight
+    from ouroboros import usage_accounting as ua
+    from ouroboros.delegate_start_instructions import UNOWNED_SCRATCH
+    from ouroboros.review_execution import ReviewRouteKind
+    from ouroboros.review_operation import COLLECTED, DEFERRED, START_UNBOUND, UNAVAILABLE, _observe_delegated_review
+    from ouroboros.review_records import ReviewRequest, ReviewSlot
+    from ouroboros.review_session_usage import pending_custody_facts
+
+    def seat(**receipt):
+        with ua.usage_scope(ua.UsageScope(drive_root=drive, task_id="task-1", root_task_id="task-1")):
+            return run_delegated_review_session(prompt="review", root=str(repo), custody_drive=drive, invocation=(
+                _invocation(access=access, checking_source=source, retry_state=state, **receipt)))
+
+    drive, state, live = tmp_path / "drive", {}, {}
+    monkeypatch.setattr(test_environment, "session_scratch_parent", lambda: tmp_path)  # none in the shared parent
+    source = review_checking.freeze_checking_source(repo, data_root=drive, subject=review_checking.SUBJECT_INDEX)
+    FakeGateway.catalog_entry["accessControl"] = {"auxiliaryWritableRoots": True}
+    FakeGateway.start_error = TimeoutError("accepted response lost")
+    with monkeypatch.context() as full_disk, pytest.raises(TimeoutError):
+        if not made:
+            full_disk.setattr(workspace_preflight, "_session_scratch", _raise(OSError(28, "No space left", str(drive))))
+        seat(source_delivery=live)
+    body, token = FakeGateway.instances[-1].start_requests[0], state["pending_invocation_id"]
+    assert "service_gap" not in json.dumps(body) and (UNOWNED_SCRATCH in body["instructions"]) is not made
+    assert (f"{code or 'scratch_unavailable'}: OSError: " in body["instructions"]) is not made
+    cell = pending_custody_facts(state)  # what a waiter's timeout or a detach repeats with no run reported
+    request = ReviewRequest(surface="multi_model_review", task_id="task-1", goal="review")
+    slot = ReviewSlot(slot_id="t1", model="fake-review=fake-small", route=ReviewRouteKind.AGENT_SESSION)
+    row = {"operation_id": "op-1", "slot_id": "t1", "pending_invocation_id": token}
+    unbound, fact = _observe_delegated_review(drive, request, slot, row, "op-1")  # no run bound yet
+    assert (fact, unbound.usage["custody_state"]) == (UNAVAILABLE, START_UNBOUND)
+    open_row = {**row, "operation_state": "in_flight", "late_result_pending": True}
+    held, held_fact = _observe_delegated_review(drive, request, slot, open_row, "op-1", controller_known=False)
+    with monkeypatch.context() as refused:  # a start the daemon definitively refused says nothing
+        start = custody.invocation_record(drive, token)
+        refused.setattr(review_operation, "_invocation_for_operation", lambda *_a: {**start, "state": "failed_definite"})
+        dropped, _fact = _observe_delegated_review(drive, request, slot, open_row, "op-1", controller_known=False)
+    assert "review_source_delivery" not in dropped.usage
+    replayed = seat()
+    assert (FakeGateway.instances[-1].start_keys, FakeGateway.instances[-1].start_requests) == ([token], [body])
+    assert state == {}  # its terminal took the token, run id and gap back together: no fact-only cell
+    with monkeypatch.context() as running:  # bound, its run not terminal yet: the read leaves the seat open
+        running.setattr(review_operation, "_attach_only_run", lambda *_a, **_kw: None)
+        bound, bound_fact = _observe_delegated_review(drive, request, slot, open_row, "op-1")
+    assert (held_fact, bound_fact) == (DEFERRED, DEFERRED)
+    assert [(seen.operation_state, seen.operation_id, seen.late_result_pending) for seen in (held, bound)] == [
+        ("in_flight", "op-1", True)] * 2  # what is said changes nothing the seat's custody reads
+    monkeypatch.setattr(claudexor_daemon, "read_owned_gateway", lambda **_kw: FakeGateway())
+    actor, fact = _observe_delegated_review(drive, request, slot, row, "op-1")
+    assert fact == COLLECTED and not FakeGateway.instances[-1].start_requests
+    receipts = [live, cell.get("review_source_delivery") or {}, unbound.usage.get("review_source_delivery") or {},
+                held.usage.get("review_source_delivery") or {}, bound.usage.get("review_source_delivery") or {},
+                replayed["review_source_delivery"], actor.usage.get("review_source_delivery") or {}]
+    assert [receipt.get("service_gap", "") for receipt in receipts] == [code] * 7, receipts
+    assert cell["pending_invocation_id"] == token
+    assert actor.outcome.get("service_gap", "") == code  # the recovered seat's returned outcome says it too
+    assert "No space left" not in json.dumps(receipts)
+
+
+@pytest.mark.parametrize("made", [False, True])
+def test_a_lost_start_answer_still_tells_the_caller_the_scratch_its_seat_lacks(
+        repo, tmp_path, writable_engine, monkeypatch, made):
+    """The production executor hands its session no delivery dict: when every answer to the start is lost (the
+    original POST and the substrate's one same-key replay alike) and no run is bound, the caller's row for a full
+    seat still carries the bare code its original start recorded, in its usage and its outcome, read from the shared
+    custody cell; a seat whose scratch was made carries none."""
+    from ouroboros import test_environment
+    from ouroboros.review_operation import recorded_source_delivery
+    from ouroboros.review_substrate import run_review_request
+    from tests._private_scratch import scratch_allocations
+    from tests._review_session_route_shared import FakeLLM, _agent_request, _agent_slot
+
+    def lost(self, request, *, idempotency_key=""):  # the engine may hold it; its answer never comes back
+        self.start_requests.append(request)
+        self.start_keys.append(idempotency_key)
+        raise TimeoutError("accepted response lost")
+
+    drive = tmp_path / "drive"
+    monkeypatch.setattr(test_environment, "session_scratch_parent", lambda: tmp_path)  # none in the shared parent
+    source = review_checking.freeze_checking_source(repo, data_root=drive, subject=review_checking.SUBJECT_INDEX)
+    allocations = scratch_allocations(monkeypatch, made)
+    monkeypatch.setattr(FakeGateway, "start_run", lost)
+    result = run_review_request(
+        _agent_request(surface="multi_model_review", call_type="multi_model_review", task_id="task-1",
+                       session_root=str(repo), checking_source=source),
+        slots=[_agent_slot(slot_id="session", session_access="full")], drive_root=drive, llm=FakeLLM())
+    actor, code = result.actors[0], "" if made else "scratch_unavailable"
+    usage, said = actor["usage"], actor["usage"].get("review_source_delivery") or {}
+    token = usage["pending_invocation_id"]
+    posts = [(key, body) for gateway in FakeGateway.instances
+             for key, body in zip(gateway.start_keys, gateway.start_requests)]
+    assert [key for key, _body in posts] == [token, token] and posts[0][1] == posts[1][1]  # one request, replayed
+    assert "service_gap" not in json.dumps(posts[0][1]) and len(allocations) == 1  # the replay prepared nothing
+    assert not any(gateway.run_gets or gateway.artifact_gets or gateway.cancels for gateway in FakeGateway.instances)
+    record = custody.invocation_record(drive, token)
+    assert record["state"] == "pending" and not record.get("run_id")  # no run read or bound
+    recorded = recorded_source_delivery(record).get("service_gap", "")  # what the original start recorded
+    assert not usage.get("delegated_run_started") and not usage.get("delegated_run_id")
+    assert (recorded, said.get("service_gap", ""), actor["outcome"].get("service_gap", "")) == (code, code, code)
+    assert "No space left" not in json.dumps([said, actor["outcome"]])
+    assert not allocations or allocations[0] not in json.dumps([said, actor["outcome"]])
 
 
 def _raise(error):

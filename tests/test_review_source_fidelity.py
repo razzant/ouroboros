@@ -12,6 +12,8 @@ import json
 import re
 from types import SimpleNamespace
 
+import pytest
+
 from ouroboros.tools import review_helpers
 from ouroboros.tools.plan_dialogue import _source_view
 
@@ -115,6 +117,113 @@ def test_result_review_cuts_long_receipt_fields_and_keeps_short_ones_whole(monke
     assert summary["latest_check"].startswith(LONG_CHECK[:400]) and "truncated at 400 chars" in summary["latest_check"]
     assert second["check"].startswith(LONG_CHECK[:200]) and "truncated at 200 chars" in second["check"]
     assert first["check"] == "pytest tests/test_a.py" and first["status"] == "pass"
+
+
+# Result review shows the timeout on the indexed receipt (#3447), explaining why the check did not pass.
+# Reconciliation is unchanged: a pass of another check leaves the red outstanding; a pass
+# of the same check clears it, while the earlier receipt keeps its marker.
+def _check_receipt(status, check, **more):
+    return {"tool": "verify_and_record", "contract_kind": "explicit_command", "expected": "",
+            "expected_match": "substring", "criterion_source": "agent_defined", "status": status, "check": check,
+            "check_rendering": "shlex_join", "duration_ms": 1000, **more}
+
+
+def test_result_review_marks_only_the_check_that_timed_out(monkeypatch):
+    from ouroboros import outcomes
+    from ouroboros.tools import review_result
+
+    def shown(*receipts):
+        monkeypatch.setattr(outcomes, "read_context_verification_receipts", lambda _ctx, task_id: list(receipts))
+        text = review_result._verification(SimpleNamespace(task_id="t3447"))
+        return text, json.loads(text)
+
+    timed_out = _check_receipt("fail", "sleep 9", returncode=None, matched=None, timed_out=True)
+    exited = _check_receipt("fail", "sleep 9", returncode=1, matched=None)
+    other = _check_receipt("pass", "pytest tests/b.py", returncode=0, matched=None)
+    same = _check_receipt("pass", "sleep 9", returncode=0, matched=None)
+
+    text, marked = shown(timed_out, other)
+    _, plain = shown(exited, other)
+    red = plain["summary"]
+    assert marked["summary"] == red and text.count('"timed_out": true') == 1
+    assert (red["unreconciled_red_count"], red["unreconciled_red_identity"]["check"]) == (1, "sleep 9")
+    assert marked["receipts"] == [{**plain["receipts"][0], "timed_out": True}, plain["receipts"][1]]
+    stopped = {key: value for key, value in timed_out.items() if key != "timed_out"}  # a Stop now is not marked
+    malformed = ({**timed_out, "timed_out": value} for value in ("true", 1, False, None, {"v": True}))
+    for unmarked in (stopped, *malformed):
+        assert shown(unmarked, other)[1] == plain
+    older = {"status": "fail", "check": "sleep 9", "returncode": None}  # a timeout before receipts kept the key
+    assert '"timed_out"' not in shown(older, other)[0]
+
+    _, latest = shown(other, timed_out)
+    assert latest["summary"]["latest_timed_out"] is True and latest["summary"]["latest_returncode"] is None
+    _, cleared = shown(timed_out, same)
+    assert (cleared["summary"]["unreconciled_red"], cleared["summary"]["unreconciled_red_count"]) == (False, 0)
+    first, again = cleared["receipts"]
+    assert "latest_timed_out" not in cleared["summary"] and first["timed_out"] is True and "timed_out" not in again
+    assert all(first[key] == again[key] for key in ("check", "check_rendering", "reconciliation_identity"))
+
+
+@pytest.mark.parametrize("cause", ["timeout", "not_started", "unconfirmed"])
+def test_result_review_keeps_the_unconfirmed_comparisons_own_facts_after_a_later_pass(tmp_path, cause):
+    from ouroboros._outcome_receipts import red_check_fact, verification_receipt_ledger_row
+    from ouroboros.outcomes import append_verification_receipt, read_verification_receipts
+    from ouroboros.tools import review_result
+
+    ctx = SimpleNamespace(task_id="compare", drive_root=tmp_path, task_metadata={})
+    # Legacy free text cannot be promoted to a typed cause, even when it names one.
+    legacy = {**_check_receipt("fail", "check-gold", returncode=0, matched=None), "expected_match": "bytes_equal",
+              "comparison_detail": "cmp did not start: /private/operand"}
+    red = {**legacy, "comparison_cause": cause}
+    other = _check_receipt("pass", "check-other", returncode=0, matched=None)
+    assert append_verification_receipt(tmp_path, ctx.task_id, red)
+    initial = json.loads(review_result._verification(ctx))["summary"]
+    assert initial["latest_comparison_cause"] == cause and initial["latest_returncode"] == 0
+    assert append_verification_receipt(tmp_path, ctx.task_id, other)
+
+    text = review_result._verification(ctx)
+    shown = json.loads(text)
+    expected = {"comparison_cause": cause, "returncode": 0, "expected_match": "bytes_equal"}
+    first, last = shown["receipts"]
+    assert first["ref"] == "verification_receipts[0]" and first["status"] == "fail" and first["matched"] is None
+    assert {key: first[key] for key in expected} == expected and "timed_out" not in first
+    assert last["status"] == "pass" and "comparison_cause" not in last
+    summary = shown["summary"]
+    assert summary["latest_status"] == "pass" and "latest_comparison_cause" not in summary
+    assert summary["unreconciled_red_comparison"] == expected and summary["unreconciled_red_count"] == 1
+    fact = red_check_fact(read_verification_receipts(tmp_path, ctx.task_id))
+    assert (fact["comparison_cause"], fact["exit_code"], fact["passed_after"]) == (cause, 0, 1)
+    assert "timed_out" not in fact and "comparison_cause" not in red_check_fact([legacy, other])
+    ledger = verification_receipt_ledger_row(red)
+    assert ledger == {**verification_receipt_ledger_row(legacy), "comparison_cause": cause}
+    assert "/private/operand" not in text and "comparison_detail" not in ledger
+
+
+def test_result_review_distinguishes_an_unconfirmed_primary_from_a_missing_exit(monkeypatch):
+    from ouroboros._outcome_receipts import red_check_fact
+    from ouroboros.tool_error_words import check_cause
+    from ouroboros.tools import review_result
+
+    legacy = _check_receipt("fail", "check-gold", returncode=None, matched=None,
+                            summary="The executor did not confirm that the check finished")
+    primary = {**legacy, "check_unconfirmed": True}
+    other = _check_receipt("pass", "check-other", returncode=0, matched=None)
+
+    def shown(*receipts):
+        monkeypatch.setattr("ouroboros.outcomes.read_context_verification_receipts", lambda *_a, **_k: list(receipts))
+        return json.loads(review_result._verification(SimpleNamespace(task_id="check")))
+
+    assert shown(primary)["summary"]["latest_check_unconfirmed"] is True
+    result, old = shown(primary, other), shown(legacy, other)
+    assert result["summary"] == {**old["summary"], "unreconciled_red_check_unconfirmed": True}
+    first, later = old["receipts"]
+    assert result["receipts"] == [{**first, "check_unconfirmed": True}, later]
+    fact = red_check_fact([primary, other])
+    assert fact["passed_after"] == 1 and check_cause(fact) == "check completion not confirmed"
+    for value in ("true", 1, False, None):
+        malformed = {**legacy, "check_unconfirmed": value}
+        assert shown(malformed, other) == old
+        assert check_cause(red_check_fact([malformed, other])) == "no exit code"
 
 
 def test_plan_objective_keeps_the_contract_context():
@@ -305,10 +414,12 @@ def test_a_legacy_wave_snapshot_keeps_the_mask_its_wave_recorded(tmp_path):
     from ouroboros.tools.plan_review_artifacts import compact_wave
     from tests._legacy_plan_shared import seed_plan_review_state, v2_state
 
+    from tests._source_store_helpers import delete_retained_source
+
     masked_text, masked, first = _recorded_legacy_wave(tmp_path, 1, "OPENAI_API_KEY=***REDACTED***", True)
     clean_text, clean, second = _recorded_legacy_wave(tmp_path, 2, "Use the agreed outline", False)
     lost_text, lost, third = _recorded_legacy_wave(tmp_path, 3, "GITHUB_TOKEN=***REDACTED***", True)
-    _stored(tmp_path, third["wave_artifact"]).unlink()
+    delete_retained_source(tmp_path, TASK_LEGACY, third["wave_artifact"])
     seed_plan_review_state(tmp_path, TASK_LEGACY, v2_state(compact_wave(first), second, third))
     read = plan_chat_reader(tmp_path, TASK_LEGACY)
 
@@ -343,14 +454,18 @@ def test_only_the_wave_record_may_fail_beside_a_legacy_snapshot_the_snapshot_its
     from ouroboros.tools.plan_review_artifacts import compact_wave
     from tests._legacy_plan_shared import seed_plan_review_state, v2_state
 
+    from tests._source_store_helpers import corrupt_retained_source, delete_retained_source, read_retained_source_bytes
+
     altered_text, altered_record, first = _recorded_legacy_wave(tmp_path, 1, "Use the agreed outline", False)
-    _same_size_other_bytes(_stored(tmp_path, first["wave_artifact"]))  # the wave record fails its sha256
+    w_raw = read_retained_source_bytes(tmp_path, TASK_LEGACY, first["wave_artifact"])
+    corrupt_retained_source(tmp_path, TASK_LEGACY, first["wave_artifact"], w_raw[:-2] + (b"0" if w_raw[-2:-1] != b"0" else b"1") + w_raw[-1:])  # fails sha256
     _gone_text, gone, second = _recorded_legacy_wave(tmp_path, 2, "Option A is faster", False)
-    _stored(tmp_path, gone).unlink()
-    _stored(tmp_path, second["wave_artifact"]).unlink()
+    delete_retained_source(tmp_path, TASK_LEGACY, gone)
+    delete_retained_source(tmp_path, TASK_LEGACY, second["wave_artifact"])
     _tampered_text, tampered, third = _recorded_legacy_wave(tmp_path, 3, "Ship on Friday", False)
-    _same_size_other_bytes(_stored(tmp_path, tampered))
-    _stored(tmp_path, third["wave_artifact"]).unlink()
+    t_raw = read_retained_source_bytes(tmp_path, TASK_LEGACY, tampered)
+    corrupt_retained_source(tmp_path, TASK_LEGACY, tampered, t_raw[:-2] + (b"0" if t_raw[-2:-1] != b"0" else b"1") + t_raw[-1:])
+    delete_retained_source(tmp_path, TASK_LEGACY, third["wave_artifact"])
     outside = {**tampered, "path": "outside/snapshot.jsonl", "sha256": "d" * 64}
     fourth = {**compact_wave(third), "cycle_index": 4, "request_fingerprint": "4" * 64, "dialogue_source_ref": outside}
     seed_plan_review_state(tmp_path, TASK_LEGACY, v2_state(compact_wave(first), compact_wave(second), third, fourth))
@@ -380,9 +495,11 @@ def test_an_ask_attaching_a_legacy_snapshot_whose_wave_record_is_lost_delivers_i
     from tests._legacy_plan_shared import seed_plan_review_state, v2_state
     from tests.test_plan_task_tool import _record, _user_text, _write
 
+    from tests._source_store_helpers import delete_retained_source
+
     h = plan_harness
     text, ref, recorded = _recorded_legacy_wave(h.drive, 1, "GITHUB_TOKEN=***REDACTED***", True)
-    _stored(h.drive, recorded["wave_artifact"]).unlink()
+    delete_retained_source(h.drive, TASK_LEGACY, recorded["wave_artifact"])
     seed_plan_review_state(h.drive, TASK_LEGACY, v2_state(compact_wave(recorded)))
     sub = h.install({})
     locator = f"chat:1@{ref['sha256']}"

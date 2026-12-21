@@ -81,7 +81,9 @@ def test_both_writers_record_old_and_new_and_an_undeclared_save_tells_main_once(
     assert record["changes"] == {key: {"old": old, "new": new}}
     assert (record["surface"], record["actor"]) == ("api", "not declared") and "actor_task_id" not in record
     [((chat, text), kwargs)] = rows
+    notice = kwargs.pop("progress_meta")["notice"]
     assert (chat, kwargs) == (77, {"role": "system", "system_type": "settings_changed"})
+    assert notice["code"] == "settings_changed" and len(notice["parts"]) == 2
     assert text == settings_change_text(record["changes"], record) and "\n" not in text  # one line of the record
     assert all(value in text for value in shown), text  # what changed, before and after
 
@@ -225,7 +227,9 @@ def test_the_mind_is_told_how_its_own_settings_write_declares_itself(tmp_path, m
     its change read as Ouroboros's, with its task (CLIENT_CONTRACT "Declared settings origin"); the file is kept."""
     from ouroboros import config as cfg
     from ouroboros.tools.registry import ToolRegistry
+    from tests._safety_fixtures import disable_safety
 
+    disable_safety(monkeypatch)
     drive, repo = tmp_path / "drive", tmp_path / "repo"
     drive.mkdir()
     repo.mkdir()
@@ -308,11 +312,18 @@ def test_context_mode_receipt_names_the_change_and_declared_actor_in_its_room(cl
     assert test_client.post(endpoint, json={"mode": "low", "project_id": "missing-room"}).status_code == 404
     typed = {"role": "system", "system_type": "context_mode_changed", "ts": commit_time}
     reach = "New work in this room uses the updated context mode"
+    notices = [fields.pop("progress_meta")["notice"] for _args, fields in rows]
     assert rows == [
         ((1, f"{reach} (Max → Low)."), typed),
         ((77, f"{reach} (Low → Max, changed by Ouroboros)."), typed),
         ((room["chat_id"], f"{reach} (Max → Nano, changed by the owner)."), typed),
     ]
+    assert [row["values"] for row in notices] == [{"old": "Max", "new": "Low"}, {"old": "Low", "new": "Max"},
+                                                  {"old": "Max", "new": "Nano"}]
+    assert all(row["code"] == "context_mode_changed" and row["terms"] == {
+        slot: {"text": word, "scope": ".chat-context-strip"} for slot, word in row["values"].items()
+    } for row in notices)
+    assert len({row["template"] for row in notices}) == 3
     audits = [json.loads(line) for line in (install.parent / "logs" / "events.jsonl").read_text().splitlines()]
     assert [row["previous_context_mode"] for row in audits if row.get("action") == "context_mode"] == [
         "max", "low", "low", "max", "nano"]

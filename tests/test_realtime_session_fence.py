@@ -10,7 +10,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from ouroboros.contracts.realtime import canonical_json
+from ouroboros.context_budget import HOST_TEXT_SHA_KEY
+from ouroboros.contracts.realtime import RealtimeSetupError, canonical_json
 from ouroboros.realtime_session import JsonSession
 from skills.live_conversation.uplink import Uplink
 from tests._live_wire import Wire
@@ -507,4 +508,239 @@ def test_compresses_follows_the_negotiated_extensions(extensions, compresses):
     async def scenario():
         session = await connected(Socket(extensions=extensions), line=Line())
         assert session.compresses is compresses
+    run(scenario)
+
+
+# -- 9. a write the host reads its marked rows for ------------------------------------------------------
+MARKED = {"role": "user", "content": "A fictional neighbour said the kettle is blue.", HOST_TEXT_SHA_KEY: "0" * 64}
+PLAIN = {"role": "user", "content": "A fictional owner asks about the kettle."}
+
+
+def test_the_hosts_read_of_a_marked_row_runs_after_every_wait_for_the_send_lock():
+    async def scenario():
+        socket = Socket()
+        session = await connected(socket)
+        order = []
+
+        async def check(rows):
+            order.append("read")
+            return rows
+
+        session._before_context_write = check
+        await session._send_lock.acquire()  # another write holds the socket
+        writing = asyncio.create_task(session.write_rows((MARKED,), lambda kept: AUDIO if kept else None))
+        await settle()
+        assert order == [] and socket.log == [], "nothing is read while the write still waits for the socket"
+        order.append("free")
+        session._send_lock.release()
+        assert await asyncio.wait_for(writing, 1) == (MARKED,)
+        assert order == ["free", "read"] and socket.log == [AUDIO]
+    run(scenario)
+
+
+def test_a_fenced_write_reads_the_host_after_its_first_ping_and_the_read_is_not_the_lines_hold():
+    now = [100.0]
+
+    async def scenario():
+        log = []
+        socket = Socket(log=log)
+        session = await connected(socket, line=Line(log=log))
+
+        async def check(rows):
+            log.append("read")
+            now[0] += 5.0  # the host's read took five seconds inside the fence
+            return rows
+
+        async def slow(_raw):
+            now[0] += 0.3
+
+        session._before_context_write, socket.during_send = check, slow
+        assert await session.write_rows((MARKED,), lambda kept: PICTURE if kept else None, picture=True) == (MARKED,)
+        assert log == ["ping", ("launched",), "ping", "read", PICTURE, "ping"], "no ping between the read and the message"
+        socket.pongs[-2].set_result(0.15)
+        socket.pongs[-1].set_result(0.25)
+        await settle()
+        name, wire, hold, trip = log[-1]
+        assert name == "sampled" and wire == len(frame_of(PICTURE)) == session.wrote
+        assert hold == pytest.approx(0.4)  # (105.3 + 0.25) - (100.0 + 0.15) - 5.0
+        assert trip == pytest.approx(0.15)
+    run(scenario, now)
+
+
+def test_rows_the_host_withdraws_at_the_write_are_not_written_and_a_fenced_write_of_none_is_lost():
+    async def scenario():
+        socket, line = Socket(), Line()
+        session = await connected(socket, line=line)
+        built = []
+
+        async def check(rows):
+            return tuple(row for row in rows if row is not MARKED)
+
+        def build(kept):
+            built.append(kept)
+            return {"rows": [row["content"] for row in kept]} if kept else None
+
+        session._before_context_write = check
+        assert await session.write_rows((MARKED, PLAIN), build) == (PLAIN,)
+        assert socket.log == ["ping", {"rows": [PLAIN["content"]]}], "the write carries what the read left"
+        assert await session.write_rows((MARKED,), build, picture=True) == ()
+        assert built == [(PLAIN,), ()] and socket.log[2:] == ["ping", "ping"], "a fence with no message between its pings"
+        assert not session._send_lock.locked()
+        socket.pongs[-2].set_result(0.1)
+        socket.pongs[-1].set_result(0.1)
+        await settle()
+        assert line.calls == [("launched",), ("lost",)] and line.flying == 0, "no measurement, and nothing left in flight"
+        assert line.allowance == float("inf") and not line.paused
+    run(scenario)
+
+
+def test_rows_the_host_still_allows_wait_once_the_adapters_own_condition_ended_during_the_read():
+    async def scenario():
+        socket = Socket()
+        session = await connected(socket)
+        answer, allowed, built = [], [True], []
+
+        async def check(rows):
+            answer.append("began")  # an answer begins while the host reads
+            return rows if allowed[0] else ()
+
+        def build(kept):
+            built.append(kept)
+            return AUDIO if kept else None
+
+        session._before_context_write = check
+        assert await session.write_rows((MARKED,), build, still=lambda: not answer) is None
+        assert socket.log == [] and built == [], "nothing is built or written: the row waits where the adapter keeps it"
+        allowed[0] = False
+        assert await session.write_rows((MARKED,), build, still=lambda: not answer) == ()
+        assert socket.log == [] and built == [()], "a row the host took back does not wait"
+        assert not session._send_lock.locked()
+    run(scenario)
+
+
+def test_a_write_with_no_marked_row_and_a_session_no_host_bound_ask_nothing():
+    async def scenario():
+        socket = Socket()
+        session = await connected(socket)
+        asked = []
+
+        async def check(rows):
+            asked.append(rows)
+            return rows
+
+        def never():
+            asked.append("still")
+            return False
+
+        session._before_context_write = check
+        assert await session.write_rows((PLAIN,), lambda kept: AUDIO, still=never) == (PLAIN,)
+        session._before_context_write = None
+        assert await session.write_rows((MARKED,), lambda kept: PICTURE, still=never) == (MARKED,)
+        assert asked == [] and socket.log == [AUDIO, PICTURE], "each is today's write of what it was handed"
+    run(scenario)
+
+
+def test_an_opening_write_the_host_finds_stale_is_not_written_claims_nothing_and_reports_no_opening():
+    async def scenario():
+        socket, line = Socket(), Line()
+        session = await connected(socket, line=line)
+        claimed, asked = [], []
+
+        async def stale():
+            asked.append(True)
+            raise RealtimeSetupError("prepared_stale", "a sealed source row is no longer heard")
+
+        session._before_opening_write, session._opening_unproved = stale, frozenset({1})
+        await session.write_opening_rows(AUDIO, (0,), ready=lambda: claimed.append("unguarded"))
+        assert asked == [] and claimed == ["unguarded"] and socket.log == ["ping", AUDIO], "its rows are not guarded"
+        with pytest.raises(RealtimeSetupError) as refused:
+            await session.write_opening_rows(PICTURE, (1,), measured=True, ready=lambda: claimed.append("guarded"))
+        assert refused.value.code == "prepared_stale" and asked == [True] and claimed == ["unguarded"]
+        assert socket.log == ["ping", AUDIO, "ping", "ping"], "the measured opening's fence closed around no message"
+        assert not session._send_lock.locked()
+        with pytest.raises(RealtimeSetupError):  # None: a setup that restates every selected row
+            await session.write_opening_rows(PICTURE, ready=lambda: claimed.append("whole"))
+        assert socket.log == ["ping", AUDIO, "ping", "ping"] and claimed == ["unguarded"]
+        socket.pongs[-2].set_result(0.1)
+        socket.pongs[-1].set_result(0.1)
+        await settle()
+        assert line.calls == [], "nothing opened"
+    run(scenario)
+
+
+@pytest.mark.parametrize("read", ["a-marked-row-the-host-reads", "no-row-the-host-reads"])
+def test_a_measured_row_write_the_socket_took_is_recorded_though_its_second_ping_failed(read):
+    """The record of a write is the socket taking its message. A measured write pings once more after that: when
+    that ping cannot be written the caller still gets its error and the line is told the measurement is lost, and
+    the rows that went are recorded all the same, once."""
+    async def scenario():
+        socket, line = Socket(), Line()
+        sink = socket.transport  # where the socket's bytes land, under the session's counter
+        session = await connected(socket, line=line)
+        recorded, rows = [], (MARKED, PLAIN)
+
+        async def closed():
+            raise ConnectionError("the socket closed")
+
+        async def then_closed(_raw):
+            socket.ping = closed
+
+        async def check(kept):
+            return kept
+
+        session._before_context_write = check if read == "a-marked-row-the-host-reads" else None
+        socket.during_send = then_closed
+        with pytest.raises(ConnectionError, match="the socket closed"):
+            await session.write_rows(rows, lambda kept: PICTURE if kept else None, picture=True, sent=recorded.append)
+        assert socket.log[-1] == PICTURE and sink.chunks[-1] == frame_of(PICTURE), "the message went whole"
+        assert recorded == [rows], "recorded where the socket took it, before the ping that failed"
+        socket.pongs[-1].set_result(0.1)
+        await settle()
+        assert line.calls == [("launched",), ("lost",)] and not session._send_lock.locked()
+    run(scenario)
+
+
+@pytest.mark.parametrize("measured", [True, False])
+def test_a_row_write_the_socket_refused_records_nothing(measured):
+    """A socket write that fails carried nothing: its error reaches the caller and no row is recorded, whether or
+    not the pings around a measured write still went."""
+    async def scenario():
+        socket = Socket()
+        session = await connected(socket, line=Line() if measured else None)
+        recorded = []
+
+        async def refused(_raw):
+            raise ConnectionError("the socket closed")
+
+        async def check(kept):
+            return kept
+
+        session._before_context_write, socket.during_send = check, refused
+        for rows in ((MARKED, PLAIN), (PLAIN,)):  # one the host reads, one it does not
+            with pytest.raises(ConnectionError):
+                await session.write_rows(rows, lambda kept: PICTURE if kept else None, picture=measured,
+                                         sent=recorded.append)
+        assert recorded == [] and session.fences is measured and not session._send_lock.locked()
+    run(scenario)
+
+
+def test_a_row_write_records_the_rows_that_went_once_and_nothing_where_nothing_went():
+    async def scenario():
+        socket = Socket()
+        session = await connected(socket)
+        recorded, withdrawn = [], []
+
+        def build(kept):
+            return AUDIO if kept else None
+
+        async def check(rows):
+            return tuple(row for row in rows if row not in withdrawn)
+
+        assert await session.write_rows((PLAIN,), build, sent=recorded.append) == (PLAIN,)  # no check is bound
+        session._before_context_write = check
+        assert await session.write_rows((MARKED, PLAIN), build, still=lambda: False, sent=recorded.append) is None
+        withdrawn.append(MARKED)
+        assert await session.write_rows((MARKED, PLAIN), build, sent=recorded.append) == (PLAIN,)
+        assert await session.write_rows((MARKED,), build, sent=recorded.append) == ()
+        assert recorded == [(PLAIN,), (PLAIN,)] and socket.log == [AUDIO, AUDIO]
     run(scenario)

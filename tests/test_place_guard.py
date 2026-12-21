@@ -1,4 +1,5 @@
 """Every dispatch guard refuses its target case and permits its working neighbor."""
+import json
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -27,8 +28,8 @@ def places(monkeypatch, tmp_path):
             Place("active", "connector", "service", "account", "C2", "Active")]
     monkeypatch.setattr(guard.places, "places_of_connector", lambda root, connector: rows if connector == "connector" else [])
     monkeypatch.setattr(guard.places, "load_places", lambda root: rows)
-    monkeypatch.setattr(guard.places, "place_records", lambda root: guard.places.PlaceRecords(
-        0, {row.place_id: row for row in rows}, (), {}))
+    monkeypatch.setattr(guard.places, "place_records", lambda root, *, persist_import=True: guard.places.PlaceRecords(
+        0, {row.place_id: row for row in rows}, (), {}))  # the real signature: readers pass persist_import=False
 
     def resolve(root, *, connector, targets, conversation="", thread=""):
         values = [v for values in targets.values() for v in values]
@@ -50,11 +51,18 @@ def test_advises_extension_and_mcp_both_directions(published_tool, places, monke
         assert "Advises" in guard.dispatch_refusal(ctx, name, {}, ext_tool=tool)
     name, tool = published_tool("read")
     assert guard.dispatch_refusal(ctx, name, {}, ext_tool=tool) == ""
-    assert "Advises" in guard.dispatch_refusal(ctx, "mcp_demo__read", {}, is_mcp=True)
-    # The server's own readOnlyHint is a declared read, so Advises may call it (disclosed widening).
     monkeypatch.setattr(tool_effects, "_MCP_ANNOTATIONS", {})
-    tool_effects.record_mcp_annotations("demo", [{"name": "read", "annotations": {"readOnlyHint": True}}])
-    assert guard.dispatch_refusal(ctx, "mcp_demo__read", {}, is_mcp=True) == ""
+    tool_effects.record_mcp_annotations("demo", [{"name": "read", "annotations": {}}])
+    fact = tool_effects.effect_of("mcp_demo__read", is_mcp=True)
+    assert fact.annotations == {} and not fact.declared
+    assert "Advises" in guard.dispatch_refusal(ctx, "mcp_demo__read", {}, is_mcp=True)
+    # B8: readOnlyHint=true declares a read; a contradictory destructiveHint never undoes it
+    # (MCP 2025-11-25: destructiveHint is meaningful only when readOnlyHint is false).
+    for hints in ({"readOnlyHint": True}, {"readOnlyHint": True, "destructiveHint": True}):
+        tool_effects.record_mcp_annotations("demo", [{"name": "read", "annotations": hints}])
+        fact = tool_effects.effect_of("mcp_demo__read", is_mcp=True)
+        assert fact.annotations == hints and fact.declared and fact.effect == "read"
+        assert guard.dispatch_refusal(ctx, "mcp_demo__read", {}, is_mcp=True) == ""
     ctx.task_metadata["consciousness_autonomy"] = "act"
     assert guard.dispatch_refusal(ctx, "mcp_demo__read", {}, is_mcp=True) == ""
     assert guard.dispatch_refusal(ctx, "read_file", {}) == ""
@@ -103,7 +111,11 @@ def test_one_author_names_task_and_allows_current_or_idle(published_tool, places
     name, tool = published_tool("message", target="room", conversation="room", thread="thread")
     authors = {"service:account:C2:T": "other"}
     monkeypatch.setattr(guard.conversation_lease, "live_author", lambda key, **kw: authors.get(key, ""))
-    assert "tell_task(task_id='other'" in guard.dispatch_refusal(ctx, name, {"room": "C2", "thread": "T"}, ext_tool=tool)
+    refusal = guard.dispatch_refusal(ctx, name, {"room": "C2", "thread": "T"}, ext_tool=tool)
+    assert "Task other is authoring this conversation" in refusal
+    assert "This call sent nothing" in refusal
+    assert "releases the conversation" in refusal and "reread" in refusal and "latest messages" in refusal
+    assert "tell_task" not in refusal and not getattr(ctx, "_place_message_calls", ())
     assert guard.dispatch_refusal(ctx, name, {"room": "C2", "thread": "else"}, ext_tool=tool) == ""
     ctx.task_id = "other"
     assert guard.dispatch_refusal(ctx, name, {"room": "C2", "thread": "T"}, ext_tool=tool) == ""
@@ -120,7 +132,7 @@ def test_a_declared_generic_send_meets_the_place_guards_as_a_message(published_t
     assert "Quiet is Silent" in guard.dispatch_refusal(ctx, name, send("C1"), ext_tool=tool)
     authors = {"service:account:C2:0": "other"}
     monkeypatch.setattr(guard.conversation_lease, "live_author", lambda key, **kw: authors.get(key, ""))
-    assert "tell_task(task_id='other'" in guard.dispatch_refusal(ctx, name, send("C2"), ext_tool=tool)
+    assert "Task other is authoring this conversation" in guard.dispatch_refusal(ctx, name, send("C2"), ext_tool=tool)
     rows[0] = replace(rows[0], state="active")
     assert guard.dispatch_refusal(ctx, name, {"path": "pins.add", "body": {"channel": "C2"}}, ext_tool=tool) == ""
     authors.clear()  # the send now passes and the turn's record keeps the declared words
@@ -166,7 +178,7 @@ def test_broad_place_uses_resolved_account_for_author_lease(published_tool, tmp_
     lease = PresenceTurnGate(state_root=tmp_path / "state").acquire("service:resolved-account:C2:T")
     lease.bind_author("author")
     try:
-        assert "tell_task(task_id='author'" in guard.dispatch_refusal(ctx, name, args, ext_tool=tool)
+        assert "Task author is authoring this conversation" in guard.dispatch_refusal(ctx, name, args, ext_tool=tool)
         assert _only(guard.call_place_facts(ctx, name, args, ext_tool=tool))["conversation_key"] == (
             "service:resolved-account:C2:T")
         ctx.task_id = "author"
@@ -246,6 +258,43 @@ def test_a_started_send_refused_a_further_step_carries_its_destination_facts(pub
     assert guard.with_destination_facts(ctx, name, args, ordinary, ext_tool=tool) is ordinary
     ctx.task_metadata = {"focus": {"place_id": "quiet"}}  # the turn's own place: its notes are already in its frame
     assert guard.with_destination_facts(ctx, name, args, started, ext_tool=tool) is started
+
+
+def test_a_schema_block_composes_like_every_host_note(published_tool, places, tmp_path):
+    """#4830: the schema block after a failed call that left out a required key is a host note of the same rule as
+    the destination line: the producer's text stays whole, the block is added once even under a later note, a
+    shortened delivery still ends with both notes and the producer's source, and a result whose text was never the
+    producer's own (a refused step's failure) keeps no producer text."""
+    from ouroboros.tool_result_delivery import prepare_producer_sources, with_producer_source
+    from ouroboros.tools.tool_discovery import with_gateway_schema
+    from ouroboros.tools.tool_result import ToolResult
+
+    _, ctx = places
+    name, tool = published_tool("message", target="room", conversation="room")
+    args = {"room": "C1", "text": "hi"}
+    schema = {"type": "function", "function": {"name": name, "description": "fixture", "parameters": {
+        "type": "object", "required": ["room", "text", "thread"],
+        "properties": {key: {"type": "string"} for key in ("room", "text", "thread")}}}}
+    registry = SimpleNamespace(_ctx=None, get_schema_by_name=lambda _name: schema)
+    failure = ToolResult(status="error", code="TOOL_REPORTED_FAILURE", text='{"ok": false, "error": "no thread"}')
+    schemed = with_gateway_schema(registry, name, failure, via="call_tool", args=args)
+    [block] = schemed.host_annotations
+    assert schemed.producer_text == failure.text and schemed.text == f"{failure.text}\n\n{block}" and name in block
+    noted = guard.with_destination_facts(ctx, name, args, schemed, ext_tool=tool)
+    destination = noted.host_annotations[-1]
+    assert noted.host_annotations == (block, destination) and destination.startswith("[DESTINATION] Quiet")
+    assert noted.producer_text == failure.text
+    assert with_gateway_schema(registry, name, noted, via="call_tool", args=args) is noted, "added once"
+    [row] = prepare_producer_sources([{"tool_call_id": "c1", "fn_name": name, "result": noted.text,
+                                       "tool_result": noted}], tmp_path, "caller")
+    assert with_producer_source(row, noted.text[:20]).startswith(
+        f"{noted.text[:20]}\n\n{block}\n\n{destination}\nPRODUCER_RESULT_SOURCE_JSON=")
+    refusal = "⚠️ OWNER_OPERATION_REFUSED: the host refused this call a further action: stop (cancelled)."
+    no_report = ToolResult(status="error", code="EXTENSION_ERROR", text=f"handler error\n\n{refusal}",
+                           host_annotations=(refusal,))
+    kept = with_gateway_schema(registry, name, no_report, via="call_tool", args=args)
+    assert kept.producer_text is None and kept.host_annotations == (refusal, block)
+    assert kept.text == f"{no_report.text}\n\n{block}"
 
 
 def test_actual_registry_callsite_blocks_and_allows(published_tool, places):
@@ -521,12 +570,39 @@ def test_a_group_address_meets_its_place_and_only_words_take_an_author(published
             refusal = guard.dispatch_refusal(ctx, name, call, ext_tool=tool)
         finally:
             lease.release()
-        assert (f"tell_task(task_id={author!r}" in refusal) is refused and (refusal == "") is not refused, refusal
+        assert (f"Task {author} is authoring this conversation" in refusal) is refused and bool(refusal) is refused, refusal
     facts = guard.call_place_facts(ctx, name, {**args, "emitted": "E1"}, ext_tool=tool)
     rows = {row["place_id"]: row for row in facts["places"]}
     assert (rows[made["Peer"].place_id]["effects"], rows[made["Peer"].place_id]["conversation_keys"]) == (["write"], [])
     assert rows[made["Emitted"].place_id]["conversation_keys"] == [conversation_key("service", "A", "E1", "E1")]
     assert ctx._place_message_calls[-1]["conversation_keys"] == [conversation_key("service", "A", "C1")]
+
+
+@pytest.mark.parametrize("places_by_thread", [("t1", "t2"), ("t1",), ("",)],
+                         ids=["two-places", "absent-second-place", "whole-room"])
+def test_safety_attribution_pairs_threads_to_their_places(published_tool, tmp_path, places_by_thread):
+    from ouroboros import safety
+
+    made, ctx = _store(tmp_path, *(("C1", f"Place {t}", "active", t) for t in places_by_thread))
+    name, tool = published_tool("message", target="room", conversation="room", thread="topic")
+    args = {"room": "C1", "topic": ["t1", "t2"], "text": "Fixture words"}
+    facts = guard.call_place_facts(ctx, name, args, ext_tool=tool, routes=True)
+    assert facts["attributable"] is (places_by_thread != ("t1",))
+    expected = {place.place_id: [
+        {"provider": "service", "account_id": "A", "conversation_id": "C1", "thread_id": t}
+        for t in args["topic"] if place.thread_id in ("", t)] for place in made.values()}
+    assert {row["place_id"]: row["routes"] for row in facts["places"]} == expected
+
+    effect = _tool_effects.effect_of(name, ext_tool=tool, args=args)
+    words, lines, exact, _ = safety._exit_subject(ctx, name, args, effect, tool)
+    assert words == args["text"] and not exact
+    audience = [{**route, "place_id": place_id} for place_id, routes in expected.items() for route in routes]
+    if places_by_thread == ("t1",):
+        audience.append({"recipient": "C1", "thread_id": "t2", "connector": "connector"})
+    assert len(lines) == len(audience)
+    assert all(line.startswith("Audience: ") for line in lines)
+    assert {tuple(sorted(json.loads(line.removeprefix("Audience: ")).items())) for line in lines} == {
+        tuple(sorted(row.items())) for row in audience}
 
 
 def test_the_declared_targets_threads_pair_without_a_product(published_tool, tmp_path):
@@ -556,6 +632,21 @@ def test_one_argument_naming_conversation_and_thread_pairs_each_id_with_itself(p
     assert "Cross is Paused" in guard.dispatch_refusal(ctx, name, {"room": "C1", "topic": "C2"}, ext_tool=tool)
 
 
+@pytest.mark.parametrize("target", ["room", "account_id"])
+def test_shared_conversation_and_thread_resolves_without_account(published_tool, tmp_path, target):
+    made, ctx = _store(tmp_path, ("C1", "Room", "active", "C1"), ("C2", "Other", "paused", "C2"))
+    name, tool = published_tool("message", target=target, conversation="room", thread="room")
+    args = {"room": "C1"}
+    facts = guard.call_place_facts(ctx, name, args, ext_tool=tool, routes=True)
+    assert facts["attributable"] and facts["targets"] == {"room": ["C1"]}
+    row = _only(facts)
+    assert row["place_id"] == made["Room"].place_id
+    assert row["routes"] == [{"provider": "service", "account_id": "A", "conversation_id": "C1", "thread_id": "C1"}]
+    assert guard.dispatch_refusal(ctx, name, args, ext_tool=tool) == ""
+    assert "Other is Paused" in guard.dispatch_refusal(ctx, name, {"room": "C2"}, ext_tool=tool)
+    assert "cannot be attributed" in guard.dispatch_refusal(ctx, name, {"room": "C9"}, ext_tool=tool)
+
+
 @pytest.mark.parametrize("rooms,threads,pairs,thread_selector", [
     ("C1", ["t1", "t2"], [("C1", "t1"), ("C1", "t2")], "topic"),
     (["C1", "C2"], "t1", [("C1", "t1"), ("C2", "t1")], "topic"),
@@ -568,14 +659,15 @@ def test_optional_groups_preserve_each_primary_pair_and_its_keys(
     made, ctx = _store(tmp_path, *((room, str(i), "active", thread) for i, (room, thread) in enumerate(pairs)))
     args = {"account_id": "A", "room": rooms, "topic": threads}
     declaration = dict(target=["account_id", "room", "topic"], conversation="room", thread=thread_selector)
-    name, tool = published_tool("message", **declaration)
-    assert {row["place_id"] for row in guard.call_place_facts(ctx, name, args, ext_tool=tool)["places"]} == {
-        place.place_id for place in made.values()}
-    name, tool = _grouped(published_tool, **declaration, touches=[{"conversation": "copies", "effect": "read"}])
-    facts = guard.call_place_facts(ctx, name, args, ext_tool=tool)
-    assert {row["place_id"]: row["conversation_keys"] for row in facts["places"]} == {
+    expected = {
         made[str(i)].place_id: [conversation_key("service", "A", room, thread)]
         for i, (room, thread) in enumerate(pairs)}
+    name, tool = published_tool("message", **declaration)
+    assert {row["place_id"]: row["conversation_keys"] for row in
+            guard.call_place_facts(ctx, name, args, ext_tool=tool)["places"]} == expected
+    name, tool = _grouped(published_tool, **declaration, touches=[{"conversation": "copies", "effect": "read"}])
+    assert {row["place_id"]: row["conversation_keys"] for row in
+            guard.call_place_facts(ctx, name, args, ext_tool=tool)["places"]} == expected
 
 
 _ADDRESS_GROUPS = [{"conversation": "to", "effect": "write"}, {"conversation": "folder", "effect": "write"},
@@ -765,7 +857,8 @@ def test_the_automatic_replys_addresses_meet_their_places_now(tmp_path, monkeypa
     exact = [{"conversation": "peer@x", "effect": "write", "match": "exact_casefold"},
              {"conversation": "other@x", "effect": "write", "match": "exact"}]
     hold = place_reply.reply_hold(tmp_path, _reply_metadata(made, {"reply_targets": exact}), "t1", "Answer")
-    assert hold == "Reply held: Peer is Paused" and notices[-1]["held_text"] == "Answer"
+    assert hold == "Reply held: Peer is Paused" and notices[-1]["text"] == "Reply held."
+    assert "held_text" not in notices[-1]
     assert place_reply.reply_hold(tmp_path, _reply_metadata(made, {}), "t1", "Answer") == ""  # legacy: no field
     guard.places.edit_place(tmp_path, made["Peer"].place_id, "set_state", author="owner", state="active")
     assert place_reply.reply_hold(tmp_path, _reply_metadata(made, {"reply_targets": exact}), "t1", "Answer") == ""
@@ -990,3 +1083,50 @@ def test_reply_without_a_route_keeps_legacy_scope_but_an_empty_route_infers_noth
     empty = _only(guard.call_place_facts(ctx, "place_reply", {**legacy, "destination": {}}))
     assert empty["conversation_keys"] == [] and empty["conversation_key"] == ""
     assert "account_id" not in empty and "sends_as" not in empty
+
+
+@pytest.mark.parametrize("account", ["", "S"])
+@pytest.mark.parametrize("anchor_room", ["SRC", "ELSE"])
+def test_reply_anchor_is_read_on_its_source_when_the_reply_lands_in_another_conversation(
+        tmp_path, monkeypatch, account, anchor_room):
+    """An automatic reply can land in OUT while it answers a message in SRC. The place facts then name OUT, a route
+    separate from the source: the latest covered request is read on the source route alone, and an anchor recorded on
+    any other route stays not established."""
+    from ouroboros import place_arrivals, place_guard, place_reply
+    from ouroboros.presence_bindings import conversation_key
+    from ouroboros.presence_continuation import EARLY_CONTINUATION_VERSION
+    from ouroboros.presence_message_facts import place_call_message
+    from ouroboros.presence_runner import PresenceTurnEvent, presence_event_identity
+
+    place_guard.places.connect_place(tmp_path, connector="connector", provider="service", account_id="S",
+                                     conversation_id="SRC", label="Source", place_id="source")
+    monkeypatch.setattr(place_arrivals, "recent_identity", lambda *args: None)
+    route = {"transport": "service", "account_id": account, "conversation_id": "OUT", "thread_id": ""}
+    place_guard.places._write(tmp_path, "source", lambda old: replace(old, destination=dict(route)))
+    wake = PresenceTurnEvent("e1", "service", "S", "SRC", "", conversation_key("service", "S", "SRC"),
+                             {"id": "u1"}, {}, {}, "Any news?")
+    # Keep the empty-account legacy reply destination by value; the identity is for the incoming event, not OUT.
+    event = {key: getattr(wake, key) for key in (
+        "source_event_id", "provider", "account_id", "conversation_id", "thread_id", "conversation_key",
+        "actor", "conversation", "message")}
+    event["destination"] = dict(route)
+    later = {"source_event_id": "e2", "provider": "service", "account_id": "S", "conversation_id": anchor_room,
+             "thread_id": "", "message": {"message_id": 77, "text": "Still waiting?"},
+             "text": "Still waiting?", "actor": {"id": "u1"}}
+    metadata = {"presence_continuation_version": EARLY_CONTINUATION_VERSION, "focus": {"place_id": "source"},
+                "presence_event_identity": presence_event_identity("source", wake),
+                "presence": {"binding_id": "source", "place_id": "source", "transport_skill": "connector",
+                             "event": event, "observed_text": wake.text}}
+    ctx = SimpleNamespace(drive_root=tmp_path, task_id="caller", task_metadata=metadata,
+                          _presence_delivered=[later], _presence_covered=1)
+    subject = place_reply._reply_subject(place_reply.reply_carrier(metadata), "Answer")
+    facts = place_guard.call_place_facts(ctx, "place_reply", subject, routes=True)
+    assert facts["attributable"] is True and facts["places"]
+    shown = place_call_message(ctx, metadata, "place_reply", subject, facts, None)["reply_anchor"]
+    if anchor_room == "SRC":
+        assert (shown["source_event_id"], shown["text"]) == ("e2", "Still waiting?")
+    else:
+        assert shown == {"source_event_id": "e2", "text_status": "not established for this route"}
+    # Same route and covered arrival, but an inherited copy with no native identity or retained proof.
+    unproved = {key: value for key, value in metadata.items() if key != "presence_event_identity"}
+    assert place_call_message(ctx, unproved, "place_reply", subject, facts, None) == {}

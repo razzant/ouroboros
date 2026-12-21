@@ -15,7 +15,6 @@ import os
 import pathlib
 import subprocess
 import sys
-import time
 from types import SimpleNamespace
 
 import pytest
@@ -198,23 +197,14 @@ def test_on_a_remote_engine_only_the_in_place_choice_is_refused(tmp_path, monkey
     ref = {"kind": "remote", "connection": "vps", "ssh_host": "u@h", "engine_home": "/e", "store": "s",
            "remote_root": "/r", "workspace": "/srv/project", "principal": "SHA256:test-host-key/1000"}
     real = execution_domain.start_engine
-    before = time.time()
 
     def remote(drive, retry_token="", continuation_token="", route=None):
         _facts, gateway = real(drive, retry_token, continuation_token, route)  # the module's stub engine
         gateway.stages_workspace, gateway.engine_ref, gateway.engine_version = True, dict(ref), "9.0.0"
-        local_start = gateway.start_run
-
-        def staged_start(request, *, idempotency_key, allow_silent_finish, bound_at):
-            assert allow_silent_finish is True  # an ordinary fresh delegate, not its continuation or a reviewer
-            assert before < bound_at <= time.time() + 90
-            return local_start(request, idempotency_key=idempotency_key)
-
-        gateway.start_run = staged_start
         return {"engine_ref": dict(ref)}, gateway
 
     monkeypatch.setattr(execution_domain, "start_engine", remote)
-    options = {"max_seconds": 90, **({"workspace": workspace} if workspace else {})}
+    options = {} if workspace is None else {"workspace": workspace}
     request, payload, ctx, calls = _start(tmp_path, monkeypatch, acting=True, run_id="run-remote", start_kwargs=options)
     if workspace == "in_place":
         assert request is None and calls == [], payload
@@ -430,8 +420,9 @@ def test_a_refused_in_place_start_prepares_no_scratch(tmp_path):
 
     (tmp_path / "repo" / ".git").mkdir(parents=True)
     for adopted, root in ((object(), tmp_path / "repo"), (None, tmp_path)):  # an undisposed copy; no Git tree
-        snapshot, refusal, _ref, binding = in_place_start(adopted, str(root), prepared)
-        assert snapshot is None and json.loads(refusal.text)["reason"] == REFUSED and binding == ""
+        snapshot, refusal, _ref, binding, service = in_place_start(adopted, str(root), prepared)
+        assert snapshot is None and json.loads(refusal.text)["reason"] == REFUSED
+        assert (binding, service) == ("", None)
 
 
 # --------------------------------------------------------------------------- the terminal side

@@ -619,7 +619,11 @@ class TestDesktopChatFullSetStaging:
         # model's block, its paths and reason codes never reach the chat.
         [(refused_task, refusal)] = refusals
         assert refusal.code == "attachment_admission_rejected"
-        assert refusal.owner_text == "Not started: the attachments could not be staged (1 file)"
+        from ouroboros.project_dialogue import routing_refusal_cause
+        cause = routing_refusal_cause("promote_chat_to_task", "rejected", refusal.code)
+        assert refusal.owner_text == f"{cause} (1 file)" == "Not started: the attachments could not be staged (1 file)"
+        assert refusal.usage["host_notice_row"]["notice"] == {
+            "code": refusal.code, "template": f"{cause} ({{n}} file)", "values": {"n": "1"}}
         assert refused_task["project_id"] == "project-one" and "_project_admission" not in refused_task
         assert notices == []
         assert not (drive / "task_results" / "artifacts").exists()

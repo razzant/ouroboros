@@ -394,12 +394,21 @@ def test_transfer_hold_with_positive_and_gap_names_addresses_and_unknown_without
     assert kept["task_id"] == "root-held" and kept["owners"] == ["root-held"], "the hold changed nothing"
 
 
+def _legacy_processes(monkeypatch, live):
+    from ouroboros import launch_custody, process_census, process_custody
+
+    monkeypatch.setattr(launch_custody, "_exit_proven", lambda pid: pid not in live)
+    monkeypatch.setattr(process_census, "read_identities", lambda pids: {pid: process_census._Identity(
+        process_census.IDENTITY_ALIVE if pid in live else process_census.IDENTITY_ABSENT) for pid in pids})
+    monkeypatch.setattr(process_custody, "process_fingerprint_matches", lambda row, **_kw: row["pid"] in live)
+
+
 def test_live_lineage_processes_reads_the_ownership_set_and_treats_unreadable_as_live(body, monkeypatch):
     serving, data = body
     records = [{"host_pid": 11, "owner_task": "root-a", "ledger_entry": {"pid": 11}},
                {"host_pid": 12, "owner_task": "root-b", "ledger_entry": {"pid": 12}}]
     monkeypatch.setattr("ouroboros.owned_shutdown.owned_records", lambda root, **_read: records)
-    monkeypatch.setattr("ouroboros.process_custody._fingerprint_matches", lambda entry: entry["pid"] == 11)
+    _legacy_processes(monkeypatch, {11})
     assert body_candidate.live_lineage_processes(data, "root-a") == [11]
     assert body_candidate.live_lineage_processes(data, "root-b") == []
     monkeypatch.setattr("ouroboros.owned_shutdown.owned_records", lambda root, **_read: (_ for _ in ()).throw(OSError("x")))
@@ -432,7 +441,7 @@ def test_candidate_custody_reads_real_owned_records_and_child_lineage(body, monk
     path = owned_shutdown.owned_processes_path(data)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(document))
-    monkeypatch.setattr("ouroboros.process_custody._fingerprint_matches", lambda row: row.get("pid") == 4322)
+    _legacy_processes(monkeypatch, {4322})
     monkeypatch.setattr("ouroboros.workspace_executor._host_pid_matches_record", lambda row: row.get("host_pid") == 4321)
     monkeypatch.setattr("ouroboros.platform_layer.pid_provably_gone", lambda pid: False)
     write_task_result(data, "custody-root", "completed", result="done")
@@ -500,12 +509,13 @@ def test_removal_rechecks_new_custody_after_clean_verdict(body, monkeypatch):
     entry = {"record_id": "pid-8", "kind": "supervised", "host_pid": 8,
              "owner_task": "late-process", "ledger_entry": {"pid": 8}}
     path.write_text(json.dumps({"schema_version": 1, "records": {"pid-8": entry}}))
-    monkeypatch.setattr("ouroboros.process_custody._fingerprint_matches", lambda row: True)
+    live = {8}
+    _legacy_processes(monkeypatch, live)
     assert not body_candidate.verdict_holds(body_candidate.find("late-process"), verdict, data_dir=data)
     monkeypatch.setattr(body_candidate, "retention_verdict", lambda *a, **kw: verdict)
     assert subagent_worktrees.prune_orphans(data_dir=data, retention_days=0)["kept"] == 1
     assert pathlib.Path(bound["path"]).is_dir()
-    monkeypatch.setattr("ouroboros.process_custody._fingerprint_matches", lambda row: False)
+    live.clear()
     assert body_candidate.verdict_holds(body_candidate.find("late-process"), verdict, data_dir=data)
     assert subagent_worktrees.prune_orphans(data_dir=data, retention_days=0)["removed"] == 1
 
@@ -588,13 +598,19 @@ def test_preserve_keeps_the_staged_version_distinct_from_the_file_on_disk(body, 
     assert "env" in work["loose"] and "ouroboros/mod_a.py" in work["tracked"]
     monkeypatch.setattr(body_candidate, "_recorded_terminal", lambda task_id, root: True)
     monkeypatch.setattr(body_candidate, "live_lineage_processes", lambda root, task_id: [])
+    from ouroboros import subagent_worktrees as wt
+
+    tip = git(candidate, "rev-parse", "HEAD")
     verdict = body_candidate.retention_verdict(row, expired=True, data_dir=data)
-    assert verdict["reason"] == "preserved_on_pin"
-    pin = verdict["pin"]
-    assert git(candidate, "show", f"{pin}:ouroboros/mod_a.py") == "GEN = 'ON_DISK'"
-    assert git(candidate, "show", f"{pin}^:ouroboros/mod_a.py") == "GEN = 'STAGED'"
-    assert git(candidate, "show", f"{pin}:env") == "AUTHOR=1"
-    assert git(candidate, "rev-parse", f"{pin}^^") == git(candidate, "rev-parse", "HEAD")
+    pin = body_candidate.PIN_PREFIX + row["candidate_id"]
+    assert verdict["reason"] == "preserved_on_pin" and verdict["commit"] and verdict["pin"] == pin
+    assert git(serving, "for-each-ref", "--format=%(refname)", pin) == ""
+    assert wt.prune_orphans(data_dir=data, retention_days=0, only_rows={str(candidate): row})["removed"] == 1
+    assert not candidate.exists()
+    assert git(serving, "show", f"{pin}:ouroboros/mod_a.py") == "GEN = 'ON_DISK'"
+    assert git(serving, "show", f"{pin}^:ouroboros/mod_a.py") == "GEN = 'STAGED'"
+    assert git(serving, "show", f"{pin}:env") == "AUTHOR=1"
+    assert git(serving, "rev-parse", f"{pin}^^") == tip
 
 
 # --------------------------------------------------------------------------- #
@@ -632,12 +648,13 @@ def test_retry_kept_service_retains_original_candidate(body, monkeypatch):
     entry = {"record_id": "retry-service", "kind": "supervised", "host_pid": 8,
              "owner_task": "retry-owner", "ledger_entry": {"pid": 8}}
     path.write_text(json.dumps({"schema_version": 1, "records": {"retry-service": entry}}), encoding="utf-8")
-    monkeypatch.setattr("ouroboros.process_custody._fingerprint_matches", lambda row: True)
+    live = {8}
+    _legacy_processes(monkeypatch, live)
     monkeypatch.setattr("ouroboros.process_custody._service_group_survives_leader", lambda row: False)
     assert body_candidate.live_lineage_processes(data, "original-owner") == [8]
     assert not body_candidate.retention_verdict(
         body_candidate.find("original-owner"), expired=True, data_dir=data)["remove"]
-    monkeypatch.setattr("ouroboros.process_custody._fingerprint_matches", lambda row: False)
+    live.clear()
     assert body_candidate.live_lineage_processes(data, "original-owner") == []
     assert body_candidate.retention_verdict(
         body_candidate.find("original-owner"), expired=True, data_dir=data)["remove"]

@@ -1,14 +1,19 @@
-// V12 (TZ-1): a task card's one "Files" row. The host's recorded result rows are
-// projected into root files and ONE folder record per nested tree (name, file count,
-// size, member paths as its tooltip), with real download / directory-ZIP links built
-// only from host-written fields (`artifacts`, `artifact_archives`, `wrap_up_document`); no backend is faked.
+// A task card's Files row: one entry per root file or folder, with exact file addresses
+// for earlier captures even when the folder's aggregate ZIP cannot be built.
 import { taskArtifactArchiveUrl, taskArtifactDownloadUrl, taskWrapUpDocumentUrl } from './api_client.js';
 import { isTerminalTaskDetail } from './log_events.js';
+import { fmt, tx } from './i18n.js';
 import { escapeHtmlAttr, escapeHtmlText as escapeHtml } from './utils.js';
 import { formatBytes, number } from './storage_format.js';
 
 const RESULT_FILE_ROWS = 8;
 const FOLDER_TOOLTIP_PATHS = 20;
+const EARLIER_CAPTURE_GAP = 'The earlier capture could not be linked to this run. The shared folder was not captured again. Earlier files may be incomplete.';
+const RETIRED_CAPTURE_GAP = 'The workspace capture is unavailable.';
+const CAPTURE_GAPS = new Set([EARLIER_CAPTURE_GAP, RETIRED_CAPTURE_GAP,
+    'The task\'s execution files are no longer available. The shared folder was not captured again.',
+    'The shared folder was not captured again.']);
+const FILE_NOTES = new Set(['ready', 'missing', 'failed', 'unavailable', 'download unavailable', 'released', 'checked on download', 'unverified']);
 
 // Display the original bytes as \xNN, not the renderer's replacement glyph.
 // Quote literal backslashes so a spelled-out escape can't look like the byte.
@@ -48,11 +53,9 @@ function folderArchive(taskId, name, archives) {
 }
 
 /**
- * V12: a task's result records as its card lists them. A root file stays one row; every
- * nested tree is ONE folder record (name, file count, size, member paths in its tooltip),
- * so a cloned repo or venv never floods the card and a bare name never stands for a
- * nested file. A root file offers its download when its capture still serves bytes
- * (status ready or unstated, no errors); a stat-only listing says `unverified`. A folder
+ * A root file stays one row; every nested tree is one folder record (name, file count,
+ * size, member paths in its tooltip). Files from earlier captures can be opened by exact
+ * recorded address from that folder. A stat-only listing says `unverified`. A folder
  * offers its `.zip` only where the host's `artifact_archives` calls it available, with the
  * host's member count/size and `excluded` rows; a folder the host refuses says `no
  * archive`. Wrap up's saved work (`wrap_up_document`) is its own entry, written when downloaded:
@@ -63,31 +66,41 @@ export function projectResultArtifacts(taskId, records, archives = null, wrapUp 
     const folders = new Map();
     for (const row of Array.isArray(records) ? records : []) {
         if (!row || typeof row !== 'object' || row.kind === 'service_output_version') continue;
-        const parts = String(row.relpath || '').split('/').filter((part) => part && part !== '.');
+        const relpath = String(row.relpath || '');
+        const parts = relpath.split('/').filter((part) => part && part !== '.');
         const size = Number(row.size);
         const bytes = row.size !== null && row.size !== '' && Number.isFinite(size) && size >= 0 ? size : null;
         const status = String(row.status || '').trim().toLowerCase();
+        const historical = row.kind === 'workspace_capture_history';
         const serving = (status === '' || status === 'ready') && !(Array.isArray(row.errors) && row.errors.length)
             && !row.copy_status && !row.released;  // released by the owner in Storage: no download is offered
+        let folder;
         if (parts.length > 1) {
-            const folder = folders.get(parts[0])
+            folder = folders.get(parts[0])
                 || { name: parts[0], fileCount: 0, bytes: 0, unavailableCount: 0, relpaths: [], archive: null };
             folder.fileCount += 1;
             folder.bytes = folder.bytes === null || bytes === null ? null : folder.bytes + bytes;
             if (!serving) folder.unavailableCount += 1;
             folder.relpaths.push(parts.join('/'));
             folders.set(parts[0], folder);
-            continue;
+            if (!historical) continue;
         }
-        const name = String(row.name || parts[0] || '');
+        const name = String(row.name || parts.at(-1) || '');
         if (!name) continue;
-        const url = serving ? taskArtifactDownloadUrl(taskId, name) : '';
-        files.push({
+        const url = serving && !(folder && (row.release_pending || row.release_unavailable))
+            ? taskArtifactDownloadUrl(taskId, name, folder ? relpath : '') : '';
+        const unavailable = row.released ? 'released' : serving ? 'download unavailable' : (status || 'unavailable');
+        const note = !url ? (historical && unavailable === 'ready' ? 'unavailable' : unavailable)
+            : historical ? (row.measured !== false && row.sha256 ? 'checked on download' : 'unverified')
+                : (row.measured === false ? 'unverified' : '');
+        const file = {
             name, bytes,
-            note: url ? (row.measured === false ? 'unverified' : '')
-                : row.released ? 'released' : serving ? 'download unavailable' : (status || 'unavailable'),
+            ...(historical ? { historical } : {}),
+            note,
             url,
-        });
+        };
+        if (folder) (folder.earlierFiles ??= []).push({ ...file, relpath });
+        else files.push(file);
     }
     const dirs = [...folders.values()].sort((a, b) => a.name.localeCompare(b.name));
     for (const folder of dirs) folder.archive = folderArchive(taskId, folder.name, archives);
@@ -98,13 +111,23 @@ export function projectResultArtifacts(taskId, records, archives = null, wrapUp 
 }
 
 /**
- * Keep a card's one Files row in step with a SETTLED detail's record list: a detail without
- * the list (or saved work) leaves the row as it was, an empty one removes it. true when the items changed.
+ * Keep one Files row for settled files, saved work or a recorded capture gap. A detail without
+ * those facts preserves the row; an explicitly empty list without a gap removes it.
  */
 export function syncResultFilesItem(record, detail) {
-    const records = Array.isArray(detail?.artifacts) ? detail.artifacts : detail?.wrap_up_document ? [] : null;
-    if (!record || !isTerminalTaskDetail(detail) || !records) return false;
-    const view = projectResultArtifacts(record.groupId, records, detail.artifact_archives, detail.wrap_up_document);
+    if (!record || !isTerminalTaskDetail(detail)) return false;
+    const records = Array.isArray(detail.artifacts) ? detail.artifacts : null;
+    const captureStatus = detail.workspace_capture?.status || detail.artifact_status;
+    const retired = detail.workspace_capture_gap === 'retired_source';
+    const gap = captureStatus === 'missing' && !detail.workspace_capture?.manifest
+        && (retired || records?.some((row) => row?.kind === 'workspace_capture_history'));
+    if (!records && !detail.wrap_up_document && !gap) return false;
+    let view = projectResultArtifacts(record.groupId, records, detail.artifact_archives, detail.wrap_up_document);
+    if (gap) {
+        view ??= { files: [], folders: [], fileCount: 0 };
+        view.captureGap = (typeof detail.artifact_error === 'string' && detail.artifact_error.trim())
+            || (retired ? RETIRED_CAPTURE_GAP : EARLIER_CAPTURE_GAP);
+    }
     const key = `files|${record.groupId}`;
     const index = record.items.findIndex((item) => item.dedupeKey === key);
     const current = record.items[index];
@@ -113,7 +136,7 @@ export function syncResultFilesItem(record, detail) {
     else if (current) current.resultArtifacts = view;
     else {
         record.items.push({
-            phase: 'result', headline: 'Files', fullHeadline: 'Files', body: '', fullBody: '', fullRef: '',
+            phase: 'result', body: '', fullBody: '', fullRef: '', // resultFilesItemHtml owns its visible label.
             truncated: false, receipt: false, ts: '', sourceTs: String(detail.ts || ''), count: 1,
             dedupeKey: key, lineKey: `files-${String(record.groupId).replace(/[^A-Za-z0-9_-]/g, '-')}`,
             resultArtifacts: view,
@@ -122,47 +145,69 @@ export function syncResultFilesItem(record, detail) {
     return true;
 }
 
-const fileCountText = (count) => `${number(count)} ${count === 1 ? 'file' : 'files'}`;
+function fileCountText(count, more = false) {
+    const words = more ? (count === 1 ? '+{count} more file' : '+{count} more files')
+        : (count === 1 ? '{count} file' : '{count} files');
+    return fmt(words, { count: number(count), n: count });
+}
 const metaTail = (parts) => parts.filter(Boolean).map((part) => ` · ${escapeHtml(part)}`).join('');
 
 function folderTooltip(folder) {
     const shown = folder.relpaths.slice(0, FOLDER_TOOLTIP_PATHS);
     const more = folder.relpaths.length - shown.length;
-    return shown.map(artifactNameText).join('\n') + (more > 0 ? `\n… ${number(more)} more` : '');
+    return shown.map(artifactNameText).join('\n') + (more > 0 ? `\n${fmt('… {count} more', { count: number(more) })}` : '');
 }
 
-// Rows use the markdown list markup (`md-li`, `md-link`) this body already styles. Saved work
-// leads, outside the row limit, so any number of files leaves it reachable.
+function fileHtml(file) {
+    const label = escapeHtml(artifactNameText(file.relpath || file.name));
+    const status = FILE_NOTES.has(file.note) ? tx(file.note) : file.note;
+    const note = file.historical ? fmt('earlier capture, {status}', { status }) : status;
+    return (file.url ? `<a class="md-link" href="${escapeHtmlAttr(file.url)}" download="${escapeHtmlAttr(file.name)}">${label}</a>` : label)
+        + metaTail([artifactBytes(file.bytes), note]);
+}
+
+const fileRow = (html) => `<span class="md-li">• ${html}</span>`;
+
+function earlierFilesHtml(files) {
+    if (!files) return '';
+    return `<details class="ui-disclosure md-li"><summary>${escapeHtml(tx('Files from earlier captures'))}</summary>`
+        + `<div>${files.map((file) => fileRow(fileHtml(file))).join('')}</div></details>`;
+}
+
+// Saved work and earlier captures that explain a gap stay reachable ahead of the ordinary file preview.
 function resultArtifactsHtml(view, limit = RESULT_FILE_ROWS) {
+    const reason = CAPTURE_GAPS.has(view.captureGap) ? tx(view.captureGap) : view.captureGap;
+    const gap = reason ? `<span class="md-li">${escapeHtml(reason)}</span>` : '';
     const saved = view.wrapUp
-        ? `<span class="md-li">• <a class="md-link" href="${escapeHtmlAttr(view.wrapUp.url)}" download="${escapeHtmlAttr(view.wrapUp.name)}">Work saved at Wrap up</a>${metaTail(['every saved text'])}</span>`
+        ? `<span class="md-li">• <a class="md-link" href="${escapeHtmlAttr(view.wrapUp.url)}" download="${escapeHtmlAttr(view.wrapUp.name)}">${escapeHtml(tx('Work saved at Wrap up'))}</a>${metaTail([tx('every saved text')])}</span>`
         : '';
     const rows = [
         ...view.files.map((file) => ({
             files: 1,
-            html: (file.url
-                ? `<a class="md-link" href="${escapeHtmlAttr(file.url)}" download="${escapeHtmlAttr(file.name)}">${escapeHtml(artifactNameText(file.name))}</a>`
-                : escapeHtml(artifactNameText(file.name)))
-                + metaTail([artifactBytes(file.bytes), file.note]),
+            historical: file.historical,
+            html: fileRow(fileHtml(file)),
         })),
         ...view.folders.map((folder) => ({
             files: folder.fileCount,
-            html: `<span title="${escapeHtmlAttr(folderTooltip(folder))}">`
+            historical: Boolean(folder.earlierFiles),
+            html: fileRow(`<span title="${escapeHtmlAttr(folderTooltip(folder))}">`
                 + (folder.archive?.available
                     ? `<a class="md-link" href="${escapeHtmlAttr(folder.archive.url)}" download="${escapeHtmlAttr(folder.archive.name)}">${escapeHtml(artifactNameText(folder.name))}/</a>`
                     : `${escapeHtml(artifactNameText(folder.name))}/`)
                 + metaTail(folder.archive?.available
-                    ? ['folder', fileCountText(folder.archive.fileCount), artifactBytes(folder.archive.bytes),
-                        folder.archive.excluded ? `${number(folder.archive.excluded)} not archived` : '']
-                    : ['folder', fileCountText(folder.fileCount), artifactBytes(folder.bytes),
-                        folder.unavailableCount ? `${number(folder.unavailableCount)} unavailable` : '',
-                        folder.archive ? 'no archive' : ''])
-                + '</span>',
+                    ? [tx('folder'), fileCountText(folder.archive.fileCount), artifactBytes(folder.archive.bytes),
+                        folder.archive.excluded ? fmt('{count} not archived', { count: number(folder.archive.excluded), n: folder.archive.excluded }) : '']
+                    : [tx('folder'), fileCountText(folder.fileCount), artifactBytes(folder.bytes),
+                        folder.unavailableCount ? fmt('{count} unavailable', { count: number(folder.unavailableCount), n: folder.unavailableCount }) : '',
+                        folder.archive ? tx('no archive') : ''])
+                + '</span>') + earlierFilesHtml(folder.earlierFiles),
         })),
     ];
-    const hidden = rows.slice(limit).reduce((sum, row) => sum + row.files, 0);
-    return saved + rows.slice(0, limit).map((row) => `<span class="md-li">• ${row.html}</span>`).join('')
-        + (hidden ? `<span class="md-li">+${fileCountText(hidden).replace(/ (files?)$/, ' more $1')}</span>` : '');
+    const earlier = view.captureGap ? rows.filter((row) => row.historical) : [];
+    const ordinary = view.captureGap ? rows.filter((row) => !row.historical) : rows;
+    const hidden = ordinary.slice(limit).reduce((sum, row) => sum + row.files, 0);
+    return gap + saved + [...earlier, ...ordinary.slice(0, limit)].map((row) => row.html).join('')
+        + (hidden ? `<span class="md-li">${escapeHtml(fileCountText(hidden, true))}</span>` : '');
 }
 
 /** The timeline markup of a Files item (`item.resultArtifacts`, see `syncResultFilesItem`). */
@@ -171,8 +216,8 @@ export function resultFilesItemHtml(item) {
     return `
         <div class="chat-live-line ${item.phase || 'result'}" data-live-line-key="${escapeHtmlAttr(item.lineKey || '')}" data-result-files data-expanded="0">
             <div class="chat-live-line-head">
-                <span class="chat-live-line-title">Files</span>
-                <span class="chat-live-line-time">${count ? fileCountText(count) : ''}</span>
+                <span class="chat-live-line-title">${escapeHtml(tx('Files'))}</span>
+                <span class="chat-live-line-time">${count ? escapeHtml(fileCountText(count)) : ''}</span>
             </div>
             <div class="chat-live-line-body">${resultArtifactsHtml(item.resultArtifacts)}</div>
         </div>

@@ -182,9 +182,33 @@ def test_only_the_launchers_observed_panic_exit_requests_installation_completion
     kwargs = next(kw.value for kw in calls[0].keywords if kw.arg == "kwargs")
     assert any(isinstance(k, ast.Constant) and k.value == "installation"
                and isinstance(v, ast.Constant) and v.value is True for k, v in zip(kwargs.keys, kwargs.values))
-    panic_branch = next(node for node in ast.walk(launcher) if isinstance(node, ast.If)
-                        and ast.unparse(node.test) == "exit_code == PANIC_EXIT_CODE")
-    assert calls[0] in list(ast.walk(panic_branch))
+    # Only the launcher's whole Panic exit asks for it, and only when it sweeps: an observed exit 99, or a saved
+    # input this launcher neither carried in nor saw received; an input it cannot read sweeps nothing (#5015).
+    panic_exit = next(node for node in ast.walk(launcher)
+                      if isinstance(node, ast.FunctionDef) and node.name == "_panic_exit")
+    sweep_branch = next(node for node in ast.walk(panic_exit) if isinstance(node, ast.If)
+                        and ast.unparse(node.test) == "sweep")
+    assert calls[0] in list(ast.walk(sweep_branch))
+    exits = [node for node in ast.walk(launcher) if isinstance(node, ast.Call)
+             and isinstance(node.func, ast.Name) and node.func.id == "_panic_exit"]
+    # One more caller: a stop that reaped an exit 99 with no lifecycle thread left to take it (r5 N1, r5b X1). It
+    # sweeps as the loop would for that observed exit, and only for it; a thread that was still leaving takes the
+    # same exit as its last step (``PanicExit.around``).
+    retire = next(node for node in ast.walk(launcher)
+                  if isinstance(node, ast.FunctionDef) and node.name == "_retire_agent")
+    lone = [node for node in ast.walk(retire) if node in exits]
+    assert [ast.unparse(node) for node in lone] == ["_panic_exit(True)"]
+    assert [ast.unparse(node.test) for node in ast.walk(retire) if isinstance(node, ast.If)][:2] == [
+        "(panic := (panic or getattr(proc, 'returncode', None) == PANIC_EXIT_CODE))",
+        "panic and _panic_exiting.owe()"]
+    assert [ast.unparse(node) for node in ast.walk(launcher) if isinstance(node, ast.Call)
+            and ast.unparse(node.func) == "_panic_exiting.around"] == [
+        "_panic_exiting.around(agent_lifecycle_loop, _panic_exit)"]
+    assert exits and all(not node.keywords and [ast.unparse(arg) for arg in node.args] == ["standing == 'panic'"]
+                         for node in exits if node not in lone), [ast.unparse(node) for node in exits]
+    assert any(ast.unparse(node) == "standing = 'panic' if exit_code == PANIC_EXIT_CODE "
+               "else standing_panic(DATA_DIR, carried, log, stopping)"
+               for node in ast.walk(launcher) if isinstance(node, ast.Assign))
     for path in (REPO / "server.py", REPO / "ouroboros" / "process_scope.py"):
         for node in ast.walk(ast.parse(path.read_text())):
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "complete_pending_panic_sweep":

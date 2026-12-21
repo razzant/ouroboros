@@ -5,6 +5,7 @@ import hashlib
 import hmac
 import importlib.util
 import json
+import re
 import sys
 import time
 from pathlib import Path
@@ -222,6 +223,7 @@ def test_bootstrap_default_deny_auth_cookie_and_raw_http_proxy() -> None:
                     "Connection": "x-remove",
                     "X-Remove": "must-not-pass",
                     sidecar_module.MINIAPP_REQUEST_MARKER_HEADER: "spoofed",
+                    sidecar_module.STATIC_VERSIONS_REQUEST_HEADER: "spoofed",
                     "X-Widget": "preserved",
                     "Content-Type": "application/octet-stream",
                 },
@@ -246,6 +248,8 @@ def test_bootstrap_default_deny_auth_cookie_and_raw_http_proxy() -> None:
             assert forwarded["headers"]["host"] == "127.0.0.1:8765"
             assert forwarded["headers"]["x-widget"] == "preserved"
             assert forwarded["headers"][sidecar_module.MINIAPP_REQUEST_MARKER_HEADER.lower()] == "1"
+            # The bridge's own word that it keeps the core's versioned files, on every proxied request.
+            assert forwarded["headers"][sidecar_module.STATIC_VERSIONS_REQUEST_HEADER.lower()] == "1"
             for blocked in (
                 "authorization",
                 "content-length",
@@ -271,8 +275,10 @@ def test_bootstrap_default_deny_auth_cookie_and_raw_http_proxy() -> None:
 def test_only_an_owner_builtin_static_file_keeps_its_revalidation_and_bodies_pass_raw() -> None:
     import gzip
 
-    mark = "private, no-cache, must-revalidate"
-    files = {"/static/app.js": (b"export const v = 1;\n", '"v1"', mark), "/static/own.js": (b"own", '"o"', "no-cache")}
+    mark, kept_mark = "private, no-cache, must-revalidate", "private, max-age=31536000, immutable"
+    files = {"/static/app.js": (b"export const v = 1;\n", '"v1"', mark), "/static/own.js": (b"own", '"o"', "no-cache"),
+             "/static/kept.js": (b"export const kept = 1;\n", '"k1"', kept_mark),
+             "/api/kept": (b"{}", '"a"', kept_mark)}
     seen: list[httpx.Request] = []
 
     async def upstream_handler(request: httpx.Request) -> httpx.Response:
@@ -310,12 +316,20 @@ def test_only_an_owner_builtin_static_file_keeps_its_revalidation_and_bodies_pas
             files["/static/app.js"] = (b"export const v = 2;\n", '"v2"', mark)
             changed = await browser.get("/static/app.js", headers={"If-None-Match": '"v1"'})
             assert changed.status_code == 200 and changed.content == b"export const v = 2;\n"
+            # The core's second value (an address naming the file's version) is kept exactly too.
+            kept = await browser.get("/static/kept.js?v=1")
+            assert kept.status_code == 200 and kept.headers["cache-control"] == kept_mark
+            assert kept.headers["cdn-cache-control"] == "no-store" and "pragma" not in kept.headers
+            reused = await browser.get("/static/kept.js?v=1", headers={"If-None-Match": '"k1"'})
+            assert reused.status_code == 304 and reused.headers["cache-control"] == kept_mark
 
             no_store = [
                 await browser.get("/static/own.js"),  # a selected directory's file
                 await browser.head("/static/app.js"),  # HEAD describes the uncompressed variant
+                await browser.head("/static/kept.js?v=1"),
                 await browser.get("/static/gone.js"),  # a 404 that copies the mark
                 await browser.post("/static/app.js", headers={"Origin": PUBLIC_ORIGIN}),
+                await browser.get("/api/kept"),  # an answer that copies the second value is still not a builtin file
                 await browser.get("/api/state"),
             ]
             for response in no_store:
@@ -340,8 +354,11 @@ def test_a_phone_revalidates_the_real_cores_gzipped_builtin_files_and_keeps_noth
 
     from ouroboros import server_process, server_web
 
-    # Two copies of one mark: a drift would silently turn every builtin file into no-store on the phone.
+    # Two copies of each mark: a drift would silently turn every builtin file into no-store on the phone, and the
+    # bridge's word must be the one the core reads before it versions a Mini App's index.
     assert sidecar_module._BUILTIN_STATIC_CACHE == server_web.BUILTIN_STATIC_CACHE
+    assert sidecar_module._BUILTIN_VERSIONED_CACHE == server_web.BUILTIN_VERSIONED_CACHE
+    assert sidecar_module.STATIC_VERSIONS_REQUEST_HEADER == server_web.TELEGRAM_STATIC_VERSIONS_HEADER
     monkeypatch.setattr(server_process, "_applied_restart_settings", {})
     repo = Path(__file__).parents[1]
     served = server_web.ServedUI(repo)
@@ -353,6 +370,7 @@ def test_a_phone_revalidates_the_real_cores_gzipped_builtin_files_and_keeps_noth
     (custom / "index.html").write_text("<html><head></head><body>mine</body></html>", encoding="utf-8")
     (custom / "app.js").write_bytes(b"export const mine = 1;\n" * 100)
     css, mark = (repo / "web" / "ui.css").read_bytes(), "private, no-cache, must-revalidate"
+    kept_mark = "private, max-age=31536000, immutable"
 
     async def scenario() -> None:
         now = [1_750_000_000.0]
@@ -372,6 +390,18 @@ def test_a_phone_revalidates_the_real_cores_gzipped_builtin_files_and_keeps_noth
                                                                   "If-None-Match": first.headers["etag"]})
             assert again.status_code == 304 and again.headers["cache-control"] == mark
             home = await browser.get("/")
+            # The bridge says it keeps versioned files, so the index the core serves here names them, and an
+            # address naming the current version is kept without asking; a stale one still revalidates.
+            version = re.search(r'href="/static/ui\.css\?v=([0-9a-f]{12})"', home.text)[1]
+            gz = {"Accept-Encoding": "gzip"}
+            kept = await browser.get(f"/static/ui.css?v={version}", headers=gz)
+            assert kept.status_code == 200 and kept.content == css and kept.headers["cache-control"] == kept_mark
+            assert kept.headers["cdn-cache-control"] == "no-store"
+            reused = await browser.get(f"/static/ui.css?v={version}",
+                                       headers={**gz, "If-None-Match": kept.headers["etag"]})
+            assert reused.status_code == 304 and reused.headers["cache-control"] == kept_mark
+            stale = await browser.get("/static/ui.css?v=000000000000", headers=gz)
+            assert stale.status_code == 200 and stale.content == css and stale.headers["cache-control"] == mark
             served.apply(core, {"OUROBOROS_UI_DIR": str(custom)})
             mine = await browser.get("/static/app.js", headers={"Accept-Encoding": "gzip"})
             for response in (home, mine):

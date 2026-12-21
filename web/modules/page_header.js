@@ -3,7 +3,7 @@ import { revealPastFade, bindScrollFade } from './scroll_fade.js';
 import { SHELL_ICONS } from './page_icons.js';
 import { pageLabel } from './pages.js';
 import { statusMarkHtml } from './status_mark.js';
-import { currentLayout, onLayoutChange } from './layout.js';
+import { currentLayout, onLayoutChange, onPageActivated } from './layout.js';
 import { fmt, translateString } from './i18n.js';
 
 function classAttr(parts) {
@@ -59,13 +59,16 @@ export function placeRoomEdges(bar, area) {
 }
 
 /** The page's layout facts move a bar's capsules without resizing it (the window's band, the layout, Telegram's row):
- * `place` runs again when one changes. Returns the disposer. */
-export function watchRoomEdges(win, place) {
-    if (typeof win?.MutationObserver !== 'function') return () => {};
-    const watch = new win.MutationObserver(place);
-    watch.observe(win.document.documentElement, { attributes: true,
+ * `place` follows those attributes, while `refreshLabels` also hears layout/pointer and host events. New host edges may
+ * change a bar's padding alone, or its row alone at the same height: the room's own `reflow` reads both. Returns the disposer. */
+export function watchRoomEdges(win, place, refreshLabels, reflow) {
+    const offLayout = onLayoutChange(refreshLabels, { w: win });
+    const onHost = () => { reflow(); refreshLabels(); };
+    win.addEventListener('ouro:host-chrome', onHost);
+    const watch = typeof win.MutationObserver === 'function' ? new win.MutationObserver(() => { place(); refreshLabels(); }) : null;
+    watch?.observe(win.document.documentElement, { attributes: true,
         attributeFilter: ['data-window-chrome', 'data-layout', 'data-telegram-fullscreen', 'data-telegram-back', 'dir'] });
-    return () => watch.disconnect();
+    return () => { offLayout(); win.removeEventListener('ouro:host-chrome', onHost); watch?.disconnect(); };
 }
 
 /**
@@ -223,6 +226,12 @@ export function bindPageBack({ layers, currentHeader, doc = document, win = wind
     return () => { off(); win.removeEventListener('ouro:page-shown', paint); win.removeEventListener('ouro:language-changed', paint); };
 }
 
+/** The one fact a section's band layout reads (style.css, settings.css): a control of the open page shows in it
+ * (`[data-dashboard-controls]`, named by its page). Whoever shows or hides such a control says so here. */
+export function markPageControls(header) {
+    header?.toggleAttribute('data-controls', Array.from(header.querySelectorAll('[data-dashboard-controls]')).some((node) => !node.hidden));
+}
+
 /**
  * A page's own navigation in its bar (docs/DESIGN.md "Page header", owner 19.10 A): on a desk the bar of a page the
  * sidebar names starts with the page's tabs or location, where the hidden title stood, and ends with its actions, so
@@ -301,8 +310,9 @@ export const compactBar = (bar, layout = currentLayout()) => layout === 'stack'
  * Main's Restart and budget by the room the bar has (owner 25.10, 4A): a bar wide enough keeps them in its row; a
  * narrow one (compactBar) moves the same two nodes into the room status's list (`shade.extras`, room_work.js), Restart
  * first, under Room commands, so the bar keeps the status, the consciousness chip and Panic. Each control keeps its one
- * handler and its one id. The bar's width is measured (a ResizeObserver), never a viewport breakpoint. Returns the
- * disposer.
+ * handler and its one id. The bar's width is measured (a ResizeObserver), never a viewport breakpoint. A return to its
+ * page places them, then fits the status beside them (`shade.fit`, moved or not), before the first resize delivery to
+ * avoid changing the height it reports. Returns the disposer.
  */
 export function bindHeaderControlPlacement({ headerActions, budgetPill = null, shade = null, bar = headerActions?.closest?.('.app-page-header') } = {}) {
     const restart = headerActions?.querySelector?.('[data-chat-command="restart"]');
@@ -311,7 +321,7 @@ export function bindHeaderControlPlacement({ headerActions, budgetPill = null, s
     const toolbar = budgetPill?.parentElement || null;
     if (!restart || !extras) return () => {};
     let placed = '';
-    // Called with the layout name by the layout switch, with entries by the observer, with nothing at bind.
+    // Called with the layout name by the layout switch, with entries by the observer, with nothing at bind and return.
     const place = (arg) => {
         // A retained room out of sight has no width. Keep its controls where the return captured them.
         if (bar?.clientWidth === 0) return;
@@ -329,10 +339,12 @@ export function bindHeaderControlPlacement({ headerActions, budgetPill = null, s
     };
     place();
     const offLayout = onLayoutChange(place);
+    // One listener orders the return: the status measures the row as placed, not in observer creation order.
+    const offReturn = onPageActivated(bar?.closest?.('.page'), () => { place(); shade.fit?.(); });
     const Observer = bar?.ownerDocument?.defaultView?.ResizeObserver;
     const observer = Observer && bar ? new Observer(place) : null;
     observer?.observe(bar);
-    return () => { offLayout(); observer?.disconnect(); };
+    return () => { offLayout(); offReturn(); observer?.disconnect(); };
 }
 
 // SSOT for a segmented single-select control, the strip (the settings effort/mode

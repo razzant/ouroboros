@@ -260,6 +260,26 @@ def test_a_compatible_server_keeps_unauthored_light_and_fallbacks_on_main_across
     assert save(OPENROUTER_API_KEY="sk-or-present-key") == (main, *SHIPPED[1:])
 
 
+def test_a_provider_save_beside_an_old_global_tier_lets_the_proposed_light_keep_the_checkers_tier(install, monkeypatch):
+    """A document with the retired global tier and no role map: adding OpenRouter proposes Light, which then takes the
+    old tier as its own, so the checker following it moves only by that proposal and the save is no Safety change."""
+    from ouroboros.model_slots import resolve_processing_preference
+
+    legacy, main = "OUROBOROS_PROCESSING_PREFERENCE", "openai-compatible::served-model"
+    monkeypatch.delenv(legacy, raising=False)
+    _write(install, {"OPENAI_COMPATIBLE_BASE_URL": "http://127.0.0.1:9/v1", "OUROBOROS_MODEL": main, legacy: "fast"})
+    client = _settings_client(monkeypatch)
+    tier = lambda: resolve_processing_preference("safety", settings=cfg.load_settings())  # noqa: E731
+    assert tier() == "fast"
+    shown = client.get("/api/settings").json()
+    response = client.post("/api/settings", json={**{slot: shown[slot] for slot in SLOTS},
+                                                  "OPENROUTER_API_KEY": "sk-or-present-key"})
+    assert response.status_code == 200, response.text
+    saved = _saved(install)
+    assert saved[legacy] == "fast" and "OUROBOROS_MODEL_PROCESSING_PREFERENCES" not in saved
+    assert _slots(_task_start()) == (main, *SHIPPED[1:]) and tier() == "fast"
+
+
 @pytest.mark.parametrize("key, value, runs", [
     ("OUROBOROS_MODEL", "anthropic::claude-operator-main", "anthropic::claude-operator-main"),
     ("OUROBOROS_MODEL_LIGHT", "anthropic::claude-operator-light", "anthropic::claude-operator-light"),
@@ -311,8 +331,32 @@ def test_the_fallback_box_moves_a_chain_nobody_chose_and_keeps_a_chosen_one(inst
     assert read["_meta"]["effects"][ONLY] == "next_call", "its Save says it applies from the next model call"
     chosen = client.post("/api/settings", json={ONLY: True, "if_unchanged": {key: read["_meta"]["tokens"][key]}})
     assert chosen.status_code == 200, chosen.text
+    assert "no_changes" not in chosen.json(), "the choice alone moves the chain in force"
     assert (_saved(install).get(key), _saved(install).get(ONLY), _task_start().settings[key]) == ("", True, shown)
     assert save(USE_LOCAL_FALLBACK=False) == ("", "") and ONLY not in _saved(install)
+
+
+def test_a_save_read_before_the_local_only_choice_is_refused_and_keeps_it(install, monkeypatch):
+    """The local-only choice changes the effective chain and its token even though the saved chain stays blank.
+    A save using the earlier token is refused; the same edit using the new token replaces the local-only choice."""
+    main, key = "claudexor::codex=fixture-main", "OUROBOROS_MODEL_FALLBACKS"
+    _write(install, {"OUROBOROS_MODEL": main, "OPENAI_API_KEY": "sk-openai-present-key", key: "", "USE_LOCAL_FALLBACK": True})
+    pin_safety_model()
+    client = _settings_client(monkeypatch)
+    keys = (key, "USE_LOCAL_FALLBACK")
+    stale = {k: v for k, v in client.get("/api/settings").json()["_meta"]["tokens"].items() if k in keys}
+    assert set(stale) == set(keys), stale
+    chosen = client.post("/api/settings", json={ONLY: True, "if_unchanged": {key: stale[key]}})
+    assert chosen.status_code == 200 and "no_changes" not in chosen.json(), chosen.text
+    network = {key: "openai::fixture-reserve", "USE_LOCAL_FALLBACK": False}
+    refused = client.post("/api/settings", json={**network, "if_unchanged": stale})
+    assert refused.status_code == 409 and refused.json()["code"] == "settings_changed_elsewhere", refused.text
+    assert (_saved(install)[key], _saved(install).get(ONLY), _saved(install)["USE_LOCAL_FALLBACK"]) == ("", True, True)
+    fresh = {k: v for k, v in client.get("/api/settings").json()["_meta"]["tokens"].items() if k in keys}
+    assert fresh[key] != stale[key] and fresh["USE_LOCAL_FALLBACK"] == stale["USE_LOCAL_FALLBACK"]
+    landed = client.post("/api/settings", json={**network, "if_unchanged": fresh})
+    assert landed.status_code == 200, landed.text
+    assert (_saved(install)[key], ONLY in _saved(install)) == ("openai::fixture-reserve", False)
 
 
 def test_a_local_only_fallback_cleared_again_keeps_an_operators_chain_off(install, monkeypatch):
@@ -580,9 +624,10 @@ def test_an_incidental_writer_lands_its_key_not_the_reads_proposals(install, mon
     ("tool-timeout", "OUROBOROS_TOOL_TIMEOUT_SEC", 900),
 ])
 def test_an_incidental_writer_creating_the_document_authors_no_other_choice(install, monkeypatch, writer, key, value):
-    """An environment-configured install has no document: the writer creates one with its key and the
-    optional bounds as they resolve now (a document's presence turns their absence into the legacy
-    finite values), never a default over an environment choice — the running Access is not raised."""
+    """An environment-configured install has no document: the writer creates one with its key, the
+    optional bounds and the new install's Safety levels as they resolve now (a document's presence turns
+    their absence into the legacy finite values and ``full``), never a default over an environment
+    choice — the running Access is not raised."""
     _running_in(monkeypatch, "light")
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-env-key")
     _incidental_write(writer, value)
@@ -590,6 +635,8 @@ def test_an_incidental_writer_creating_the_document_authors_no_other_choice(inst
         **{bound: SETTINGS_DEFAULTS[bound] for bound in ("OUROBOROS_MAX_ROUNDS", "OUROBOROS_TASK_ABS_CEILING_SEC")},
         "OUROBOROS_CONTEXT_MODE": "low",
         "OUROBOROS_CONTEXT_MODE_AUTO_LOW": "false",
+        "OUROBOROS_SAFETY_MODE": "light",
+        "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE": "full",
     }
     assert json.loads(install.read_text(encoding="utf-8")) == {**bounds, key: value}
     settings = cfg.load_settings()

@@ -56,12 +56,18 @@ export function bindKeyboardViewport({ shownRoom = () => null } = {}) {
 
     const focusedEditable = () => keyboardEditable(document.activeElement);
 
+    // A retained Main has a box even behind Settings. Neither measure nor reflow it there.
+    function activeRoom() {
+        const room = shownRoom();
+        return room?.page?.matches?.('#page-chat:not(.active)') ? null : room;
+    }
+
     // A room is at least its bar and the first line of its field with what lies over it (the focused field, else the
     // room's message field), as the room on screen lays them out, or the page in the content column. A visible height short of that holds no room (a
     // sideways phone's Safari with several tabs leaves 16px over the keyboard): there a docked page does not follow the
     // keyboard; it stays as tall as the window and the browser pans to the caret line, as before the room followed.
     function holdsARoom(h, focused) {
-        const page = shownRoom()?.page;
+        const page = activeRoom()?.page;
         const shown = Boolean(page?.getClientRects?.().length);
         const place = shown ? (page.closest?.('#page-chat, .project-panel') || page)
             : document.querySelector?.('#content > .page.active');
@@ -132,12 +138,28 @@ export function bindKeyboardViewport({ shownRoom = () => null } = {}) {
         keyboardOpen = next;
     }
 
+    // A scroll is read on its frame, still before paint: laid out inside a scroller's scroll event (any scroller's, heard
+    // here in capture), the page can lose WebKit's scroll anchoring for that scroller (a box that keeps its own).
+    // A scroll is no reader's touch (the feed scrolls itself, and the owner's drag can be what put the keyboard away): it
+    // ends the watch once the room took a restore or the viewport is no keyboard short of the layout one. When both
+    // heights shrink together they agree even halfway through a close. Look for the same rise that ends a quick refocus.
+    let postBlurFrame = 0, pairedBlurHeight = 0;
     const onPostBlurInput = (event) => {
-        if (event?.type !== 'scroll') watchAfterBlur(false);
-        if (updateVvh() && event?.type === 'scroll') watchAfterBlur(false);
+        if (event?.type !== 'scroll') { watchAfterBlur(false); updateVvh(); return; }
+        if (!postBlurFrame) postBlurFrame = requestAnimationFrame(() => {
+            postBlurFrame = 0;
+            if (!watchingAfterBlur) return;
+            const h = viewportHeight();
+            const resized = updateVvh();
+            if (pairedBlurHeight ? keyboardShort(h, pairedBlurHeight) : resized || !keyboardShort(window.innerHeight || h, h)) watchAfterBlur(false);
+        });
     };
 
     function watchAfterBlur(on) {
+        if (!on && postBlurFrame) {
+            if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(postBlurFrame);
+            postBlurFrame = 0;
+        }
         if (on === watchingAfterBlur) return;
         watchingAfterBlur = on;
         const method = on ? 'addEventListener' : 'removeEventListener';
@@ -157,7 +179,7 @@ export function bindKeyboardViewport({ shownRoom = () => null } = {}) {
     }
 
     function commitRoomChange(write) {
-        const room = shownRoom();
+        const room = activeRoom();
         if (room) {
             room.composer.remeasureInput(() => {
                 write();
@@ -170,26 +192,9 @@ export function bindKeyboardViewport({ shownRoom = () => null } = {}) {
     }
 
     // A keyboard that closes while the room keeps its height (a pinch) leaves the feed's box as it was while the
-    // composer's typing air and the feed's end let go, and WebKit's native scroll anchoring can answer that with a move
-    // of its own after the reading owner's correction (chat_reading_position.js), which then takes it for the reader's
-    // scroll. For the two frames that relayout takes the shown feed's place is the app's alone; an inline value it had
-    // comes back after.
-    let releaseFeedAnchor = null;
+    // composer's typing air and the feed's end let go: one room change, whose place the reading owner keeps (the feed
+    // has no engine anchoring of its own, style.css).
     function closeKeyboardInPlace() {
-        releaseFeedAnchor?.();
-        const style = shownRoom()?.page?.querySelector?.('#chat-messages, .chat-messages')?.style;
-        if (style) {
-            const value = style.getPropertyValue('overflow-anchor'), priority = style.getPropertyPriority('overflow-anchor');
-            let frame = 0;
-            const release = releaseFeedAnchor = () => {
-                cancelAnimationFrame(frame);
-                releaseFeedAnchor = null;
-                if (value) style.setProperty('overflow-anchor', value, priority);
-                else style.removeProperty('overflow-anchor');
-            };
-            style.setProperty('overflow-anchor', 'none');
-            frame = requestAnimationFrame(() => { frame = requestAnimationFrame(release); });
-        }
         commitRoomChange(() => applyKeyboardState(false));
     }
 
@@ -311,8 +316,10 @@ export function bindKeyboardViewport({ shownRoom = () => null } = {}) {
 
     function onFocusOut(event) {
         if (!keyboardEditable(event.target) || keyboardEditable(event.relatedTarget)) return;
+        pairedBlurHeight = 0;
         if (keyboardOpen && followsKeyboard() && currentPointer() !== 'fine') {
             const h = viewportHeight();
+            if (isStackLayout() && !keyboardShort(window.innerHeight || h, h)) pairedBlurHeight = h;
             if (h > 0) recentOpen = { h, width: window.innerWidth, mode: hostMode(), at: nowMs() };
         }
         // Defer clearing keyboard-open to frame 1 so tapping Send or "+" lands its click before padding shifts.
@@ -353,9 +360,8 @@ export function bindKeyboardViewport({ shownRoom = () => null } = {}) {
 
     function dispose() {
         cancelChecks();
-        releaseFeedAnchor?.();
         applyKeyboardState(false);
-        syncShortRoom(shownRoom()?.page);
+        syncShortRoom(activeRoom()?.page);
         document.removeEventListener('focusin', onFocusIn);
         document.removeEventListener('focusout', onFocusOut);
         window.removeEventListener('pagehide', cancelChecks);

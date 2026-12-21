@@ -53,10 +53,16 @@ def test_fallback_options_preserve_order_and_explicit_auto():
 
 
 def test_manual_context_above_catalog_is_an_assertion_not_an_adapter_cap():
-    settings = {MODEL_CONTEXT_WINDOWS_KEY: {"main": 1_000_000, "light": 872_000, "fallback": [0]}}
+    settings = {
+        "OUROBOROS_MODEL_VISION": "openai::gpt-vision",
+        MODEL_CONTEXT_WINDOWS_KEY: {"main": 1_000_000, "light": 872_000, "fallback": [0]},
+    }
     assert model_role_option(MODEL_CONTEXT_WINDOWS_KEY, "main", settings=settings) == 1_000_000
     assert model_role_option(MODEL_CONTEXT_WINDOWS_KEY, "vision", settings=settings) == 0
     assert model_role_option(MODEL_CONTEXT_WINDOWS_KEY, "fallback:0", settings=settings) == 0
+    # An empty Vision role follows Main's manual context window on the same lane (3A).
+    empty_vision = {MODEL_CONTEXT_WINDOWS_KEY: {"main": 1_000_000, "light": 872_000, "fallback": [0]}}
+    assert model_role_option(MODEL_CONTEXT_WINDOWS_KEY, "vision", settings=empty_vision) == 1_000_000
 
 
 @pytest.mark.parametrize("key, raw", [

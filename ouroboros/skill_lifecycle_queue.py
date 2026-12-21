@@ -76,9 +76,20 @@ class LifecycleJob:
     started_at: str = ""
     finished_at: str = ""
 
+    drive_root: pathlib.Path | None = field(default=None, repr=False, compare=False)
+    # Worker-bus ordering only. The job's public provenance and synthetic card stay independent.
+    progress_order: dict[str, Any] | None = field(default=None, repr=False, compare=False)
+
     def to_dict(self) -> Dict[str, Any]:
         age_seconds = _iso_age_seconds(self.started_at or self.queued_at)
         stale = bool(self.status == "running" and age_seconds >= _STALE_RUNNING_JOB_SEC)
+        reason = "running_too_long" if stale else ""
+        if self.kind == "review" and self.status == "running":
+            from ouroboros.skill_review_runner import read_review_job, _running_job_interrupt_reason, _REVIEW_PROGRESS_STALE_SEC
+
+            current = read_review_job(self.drive_root, self.target) if self.drive_root else {}
+            reason = (_running_job_interrupt_reason(current, stale_after_sec=_REVIEW_PROGRESS_STALE_SEC) or "") if current.get("job_id") == self.id else ""
+            stale = bool(reason)
         return {
             "id": self.id,
             "kind": self.kind,
@@ -100,8 +111,9 @@ class LifecycleJob:
             "finished_at": self.finished_at,
             "age_seconds": age_seconds,
             "stale": stale,
-            "stale_reason": "running_too_long" if stale else "",
+            "stale_reason": reason,
             "recovery_hint": (
+                "Review progress stopped. Check the Skills page before retrying." if stale and self.kind == "review" else
                 "Lifecycle work is still running in-process. Restart Ouroboros to clear "
                 "a stuck worker after preserving logs."
                 if stale else ""
@@ -122,6 +134,7 @@ class LifecycleJobOptions:
     presentation: Dict[str, Any] | None = None
     # A worker's supervisor event queue: the settled job reports MCP-relevant changes to the server there.
     event_queue: Any = None
+    progress_order: dict[str, Any] | None = None
 
 
 _lock: Optional[threading.Lock] = None
@@ -129,6 +142,35 @@ _state_lock = threading.Lock()
 _dedupe_jobs: Dict[str, LifecycleJob] = {}
 _events: Deque[LifecycleJob] = deque(maxlen=_MAX_EVENTS)
 _active: Optional[LifecycleJob] = None
+
+
+_review_deliveries: set[threading.Thread] = set()
+
+
+def local_skill_reviews_settled() -> bool:
+    with _state_lock:
+        return not _review_deliveries
+
+
+def start_review_delivery(thread_name: str, deliver: Callable[[], None]) -> threading.Thread:
+    """A tool may return early; keep the worker until its lifecycle writes finish."""
+    def run():
+        try:
+            deliver()
+        finally:
+            with _state_lock:
+                _review_deliveries.discard(thread)
+
+    thread = threading.Thread(target=contextvars.copy_context().run, args=(run,),
+                              name=thread_name, daemon=True)
+    with _state_lock:
+        _review_deliveries.add(thread)
+        try:
+            thread.start()
+        except BaseException:
+            _review_deliveries.discard(thread)
+            raise
+    return thread
 
 
 @dataclass
@@ -234,23 +276,44 @@ def _effective_chat_id(job: LifecycleJob) -> int:
     return int(route if route is not None else 0)
 
 
+def _send_progress(chat_id: int, text: str, *, progress_order: dict[str, Any] | None = None, **fields: Any) -> None:
+    from supervisor.worker_chat_lane import forward_worker_event
+    from supervisor.message_bus import send_with_budget
+
+    event = {"type": "send_message", "chat_id": chat_id, "text": text, **fields}
+    if progress_order:
+        event["metadata"] = progress_order
+    if not forward_worker_event(event):
+        send_with_budget(chat_id, text, **fields)
+
+
+def lifecycle_progress_notice(snapshot: Dict[str, Any], phase: str) -> tuple[str, Dict[str, Any]]:
+    """Project a job snapshot into the same notice for live delivery and passive history."""
+    from ouroboros.host_notice import HISTORY_TEMPLATES, composed, phrase, skill_lifecycle_kind_terms
+
+    phase = "stale" if phase == "running" and snapshot.get("stale") else phase
+    kind = str(snapshot.get("kind") or "operation")
+    template = HISTORY_TEMPLATES[f"skill_{phase}"]
+    terms = skill_lifecycle_kind_terms(kind)
+    values = {"kind": kind, "target": snapshot.get("target") or "skill"}
+    if error := snapshot.get("error"):
+        text, said = phrase("skill_operation_error", template, details=error, terms=terms, **values)
+    else:
+        parts = [{"template": template, "terms": terms, "values": values}]
+        if message := snapshot.get("message"):
+            parts.append({"template": "— {message}", "values": {"message": message}})
+        text, said = composed("skill_lifecycle", parts)
+    return text, {"lifecycle": {**snapshot, "phase": phase}, **said}
+
+
 def _notify_chat_progress(job: LifecycleJob, phase: str) -> None:
     try:
-        from supervisor.message_bus import send_with_budget
-
-        from ouroboros.host_notice import phrase
-
-        lifecycle = job.to_dict()
-        lifecycle["phase"] = str(phase or "")
-        said = {"message": job.message} if job.message and not job.error else {}
-        # A failed job's raw error is the notice's detail; the skill's name and its message are never translated.
-        text, notice = phrase(f"skill_{job.kind}_{phase}", f"Skill {job.kind}: `{{target}}` — {phase}"
-                              + (" — {message}" if said else ""), details=job.error, target=job.target, **said)
-        send_with_budget(_effective_chat_id(job), text, is_progress=True, task_id=_chat_task_id(job),
-                         progress_meta={"lifecycle": lifecycle, "notice": notice["notice"]}, role="system",
-                         system_type="skill_lifecycle")
+        text, meta = lifecycle_progress_notice(job.to_dict(), phase)
+        _send_progress(_effective_chat_id(job), text, is_progress=True, task_id=_chat_task_id(job),
+                       progress_order=job.progress_order,
+                       progress_meta=meta, role="system", system_type="skill_lifecycle")
     except Exception:
-        return
+        log.warning("Could not deliver lifecycle progress for %s", job.id, exc_info=True)
 
 
 def _notify_duplicate_pointer(requested: LifecycleJob, existing: LifecycleJob) -> None:
@@ -265,14 +328,12 @@ def _notify_duplicate_pointer(requested: LifecycleJob, existing: LifecycleJob) -
     if requested_chat == _effective_chat_id(existing):
         return
     try:
-        from supervisor.message_bus import send_with_budget
-
         from ouroboros.host_notice import phrase
 
         text, notice = phrase(f"skill_{existing.kind}_duplicate", f"Skill {existing.kind}: `{{target}}` — already "
                               f"{existing.status}; progress reports in its original chat.", details=f"job {existing.id}",
                               target=existing.target)  # the original job's id: its notice's detail and the pointer's field
-        send_with_budget(
+        _send_progress(
             requested_chat, text,
             is_progress=True,
             # A pointer is an acknowledgement to the duplicate caller, not a
@@ -295,7 +356,7 @@ def _notify_duplicate_pointer(requested: LifecycleJob, existing: LifecycleJob) -
             }, "notice": notice["notice"]},
             role="system", system_type="skill_lifecycle_pointer")
     except Exception:
-        return
+        log.warning("Could not deliver duplicate lifecycle pointer for %s", existing.id, exc_info=True)
 
 
 def _lifecycle_deadline_sec() -> float:
@@ -349,6 +410,12 @@ def _register_dedupe(job: LifecycleJob) -> None:
             raise DuplicateLifecycleJobError(existing)
         _dedupe_jobs[job.dedupe_key] = job
         _store(job)
+
+
+def lifecycle_job_reserved(job_id: str) -> bool:
+    """Whether this process still owns a job that may be waiting to write its checkpoint."""
+    with _state_lock:
+        return any(job.id == job_id for job in _dedupe_jobs.values())
 
 
 def _release_dedupe(job: LifecycleJob) -> None:
@@ -429,6 +496,8 @@ async def run_lifecycle_job(
     except (TypeError, ValueError):
         _chat = 0
     job = LifecycleJob(
+        drive_root=pathlib.Path(opts.drive_root) if opts.drive_root is not None else None,
+        progress_order=opts.progress_order,
         id=f"skill-job-{uuid.uuid4().hex}",
         kind=str(kind or "operation"),
         target=str(target or "skill"),
@@ -596,10 +665,21 @@ def run_lifecycle_job_blocking(
         )
 
     from ouroboros.model_wait import current_model_wait
+    from supervisor.event_observation import PROGRESS_ANCESTORS_FIELD, progress_ancestors
 
-    owner = current_model_wait()  # the job's thread starts in a clean context: carry the task loop's queue
-    if owner is not None and owner.event_queue is not None and (options is None or options.event_queue is None):
-        options = dataclasses.replace(options or LifecycleJobOptions(), event_queue=owner.event_queue)
+    # The job may enter a clean thread. Carry only the task's existing queue and
+    # live lineage, never a Skills-panel or review-presentation identity.
+    if (owner := current_model_wait()) is not None:
+        opts = options or LifecycleJobOptions()
+        order = None
+        if owner.task_id:
+            order = {"order_task_id": owner.task_id, "root_task_id": str(owner.task.get("root_task_id") or owner.task_id)}
+            if parent := owner.task.get("parent_task_id"):
+                order["parent_task_id"] = str(parent)
+            if ancestors := progress_ancestors(owner.task):
+                order[PROGRESS_ANCESTORS_FIELD] = ancestors
+        options = dataclasses.replace(opts, progress_order=order,
+                                      event_queue=opts.event_queue if opts.event_queue is not None else owner.event_queue)
 
     async def _main() -> Any:
         return await run_lifecycle_job(

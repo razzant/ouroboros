@@ -60,6 +60,11 @@ test('postCompletion sends the attempt and reads a reply that never arrived, or 
     const refused = await postCompletion('/x', {}, async () => reply(409, { error: 'changed', code: 'onboarding_state_changed', saved: false }));
     assert.equal(refused.failure.saved, false);
     assert.equal(readCompletionAnswer({ status: 500, ok: false, parsed: true, data: { saved: true } }).failure.saved, true);
+    // A tick whose shown source changed names exactly those items, so the page asks again for them alone.
+    const moved = readCompletionAnswer({ status: 409, ok: false, parsed: true, data: {
+        error: 'changed', code: 'starter_source_changed', saved: false, items: ['hub/a', 7, 'hub/b'] } }).failure;
+    assert.deepEqual([moved.code, moved.saved, moved.items], ['starter_source_changed', false, ['hub/a', 'hub/b']]);
+    assert.equal('items' in readCompletionAnswer({ status: 409, ok: false, parsed: true, data: { saved: false } }).failure, false);
 });
 
 test('only the attempt\'s own receipt completes; stored, refused and unconfirmed each keep the draft', () => {

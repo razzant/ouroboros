@@ -173,7 +173,11 @@ def test_system_prompt_lists_installed_skills(tmp_path):
     assert "Installed Skills" in section
     assert "anime_studio" in section
     assert "User wants to generate anime" in section
-    assert "1 registered tool (listed in Connections)" in section
+    # #4831: the section is configuration only. Which of a skill's tools a focus has, and where, is that focus's own
+    # Connections map and tool list: the same bytes whether or not this process registered the skill's tools.
+    unregistered = _build_installed_skills_section(Env())
+    assert (section.full_text, section.operative_view) == (unregistered.full_text, unregistered.operative_view)
+    assert all(word not in section for word in ("registered tool", "Connections", "call_tool", tool_name))
 
 
 def test_system_prompt_treats_skill_metadata_as_bounded_untrusted_data(tmp_path):

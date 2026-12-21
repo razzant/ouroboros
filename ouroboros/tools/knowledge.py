@@ -456,8 +456,8 @@ def _claim_lines(result: knowledge_store.KnowledgeWriteResult, situation: Situat
         nowhere = ("unverified" if unverified.intersection(active) or doubtful else "none") + carried
         lines.append("Present situations holding this note: " + ("; ".join(parts) or nowhere))
     if claims is not None and claims.report and claims.removed:
-        lines.append("A removed name stops holding this head in works that start from now on; a work already running "
-                     "keeps the heads it started with.")
+        lines.append("A removed name stops holding this head: a running native work that no longer holds it is told so once "
+                     "at its next step, and the head it was shown stays.")
     return lines, frozenset(name in own for name in heads)  # only where a present situation holds the head
 
 
@@ -473,6 +473,52 @@ def _head_line(note: knowledge_store.KnowledgeNote) -> str:
     if len(head.encode("utf-8")) < body.end_byte - body.start_byte:
         return f"Held head: {size}, the body above the first `## ` line."
     return f"Held head: {size}: this note has no `## ` line outside a fence, so its whole body is the head."
+
+
+def _source_lines(result: knowledge_store.KnowledgeWriteResult, evidence: SituationReceipt | None) -> list[str]:
+    """Render the accepted revision's links and positions, not a fresh read of another writer's publication."""
+    claims, note = result.claims, result.current
+    if claims is None or note is None:
+        return []
+    lines = [("Ignored sources entries (expected {source: a conversation: or thread: name, to: the room:, "
+              "conversation: or thread: name a work runs in}; use exact canonical names): "
+              + ", ".join(claims.ignored_sources))
+             ] if claims.ignored_sources else []
+    written = knowledge_versions.source_entries(note.metadata.get("sources"))
+    if note.address.scope != "global":
+        return lines + (["Sources on a project-shelf note link nowhere."] if written else [])
+    recorded = result.source_links
+    if claims.report_sources:
+        names = list(dict.fromkeys(entry[key] for entry in recorded for key in ("source", "to")))
+        matched, unverified = evidence.matching(names) if names and evidence is not None else (set(), set(names))
+
+        def status(entry: dict) -> str:
+            return "".join(f"; {label} {'unverified' if entry[key] in unverified else 'not found'}"
+                           for key, label in (("source", "source"), ("to", "destination")) if entry[key] not in matched)
+
+        unpositioned = set(claims.unpositioned)  # the last publication could not read these links' positions
+
+        def position(entry: dict) -> str:
+            if (pos := entry["from_seq"]) is None:
+                return ("(chat position not readable now: nothing of it reaches a work until a later write of this note "
+                        "records one)")
+            if (entry["source"], entry["to"]) in unpositioned:
+                return (f"from chat position #{pos}, recorded by this write: its earlier one could not read a position, "
+                        "so rows said before it are named as before the link, not carried")
+            return f"from chat position #{pos}"
+
+        links = [f"{entry['source']} → {entry['to']} {position(entry)}" + status(entry) for entry in recorded]
+        heading = "Recorded sources (note archived): " if note.state == "archived" else "Linked sources: "
+        lines.append(heading + ("; ".join(links) or "none"))
+        if links and note.state == "active":
+            lines.append("A surviving link keeps its position. To start later, remove it in one write and add it back "
+                         "in another. Delivery still requires the recipient's selection and read access.")
+    pairs = {(entry["source"], entry["to"]) for entry in recorded}
+    if unrecorded := [f"{entry['source']} → {entry['to']}" for entry in written
+                      if (entry["source"], entry["to"]) not in pairs]:
+        lines.append("Sources entries not recorded (a create, an overwrite or a YAML-only edit sets them): "
+                     + ", ".join(unrecorded))
+    return lines
 
 
 def _link_lines(result: knowledge_store.KnowledgeWriteResult, holding: dict[str, dict[str, list[str]]],
@@ -606,7 +652,7 @@ def _knowledge_write(
         text = f"✅ Knowledge '{sanitized}' {result.reason} ({mode}).\n" + json.dumps(meta, ensure_ascii=False, sort_keys=True)
         from ouroboros.held_notes import standing
 
-        claim_lines, link_lines, held, head = [], [], frozenset(), []
+        claim_lines, link_lines, held, head, evidence = [], [], frozenset(), [], situation
         note = result.current  # links hold only once some claim was recorded on this shelf
         linked = (note is not None and note.address.scope == "global"
                   and knowledge_versions.claim_record_path(note.address.shelf, note.address.topic).parent.is_dir())
@@ -621,7 +667,7 @@ def _knowledge_write(
                 link_lines = _link_lines(result, holding, evidence)
         if held:  # a size and where it yields are said only where a present situation holds the head
             head = [_head_line(note), _YIELDS[held]]
-        text = _with_lines(text, situation_line, *claim_lines, *link_lines, *head)
+        text = _with_lines(text, situation_line, *claim_lines, *_source_lines(result, evidence), *link_lines, *head)
         if isinstance(outline, str) and not isinstance(meta["knowledge_outline"], str):
             # The bare appender's only look at the note: an outline the meta cannot hold follows
             # the JSON line whole; the meta keeps its pointer (size, sha256, the read).
@@ -699,15 +745,15 @@ def get_tools() -> List[ToolEntry]:
             "name": "knowledge_write",
             "description": (
                 "Create, revise, append, revert or reversibly archive durable Markdown understanding. YAML carries type, "
-                "an authored summary and optional title, keys and claims; unknown metadata survives. keys are exact outside "
+                "an authored summary and optional title, keys, claims and sources; unknown metadata survives. keys are exact outside "
                 "names of the note's subject (an account, an email), each {provider, namespace, id}: a place turn states its "
                 "speaker's key and the global notes holding it; equality alone joins them and grants no authority. claims "
                 "lists exact situation names as knowledge_read and knowledge_write state them (room:<id>, place:<id>, "
                 "conversation:…, thread:…; not the label in parentheses): where one is present, every integrating focus "
-                "holds this active global note's head, the body above its first `## ` line. No selected mode shortens a "
-                "held head; only the window can, to my summary and an exact reader I can open, or in an emergency to "
-                "the reader alone. A name holds once a create, an overwrite or a YAML-only edit sets it. Each active "
-                "summary stays resident in "
+                "holds this active global note's head, the body above its first `## ` line. No mode shortens a held head; "
+                "only the window can, to my summary and an exact reader, or in an emergency the reader alone. A name "
+                "or link holds once a create, an overwrite or a YAML-only edit sets it. Each active summary stays "
+                "resident in "
                 "the index's whole view (a global note's in every room and place I work in, a project note's in that "
                 "project), never in a Safety check; body text never replaces it. A write does not refresh a built context: a "
                 "running work keeps the index it started with. Under physical window pressure, the outline names every active "
@@ -736,16 +782,16 @@ def get_tools() -> List[ToolEntry]:
                 "overview always stays active. Legacy index prose stays until an authored global overview retires it."),
             "parameters": {"type": "object", "properties": {
                 "topic": topic, "scope": scope,
-                "content": {"type": "string", "description": "Markdown, optionally with YAML frontmatter; supplied fields merge with retained ones. The text of overwrite and append, or the replacement of one old_str (empty deletes it). Omit for archive, restore, revert, an edits edit and a summary-only edit. No summary is generated from the body."},
+                "content": {"type": "string", "description": "Markdown with optional YAML; supplied fields merge. Body for overwrite/append or replacement of one old_str (empty deletes it); omit for archive, restore, revert, edits and summary-only edit. No generated summary. For YAML-only changes use mode=edit. Global sources lists {source, to}: exact conversation: or thread: → room:, conversation: or thread: (not place:); [] clears links. A surviving link keeps its start; remove then re-add in separate writes for a new position. Eligible native work holding this note gets whole rows at its next step, with a reader for any window cut. Each fresh shared session start or Continue can carry those whole rows from the recorded position again, growing the input. Links neither grant access nor wake work."},
                 "mode": {"type": "string", "enum": list(_MODES), "description": "Required, with no default: overwrite, append, edit, revert, archive or restore, as this tool's description explains. Missing notes are created by overwrite/append only. The overview always stays active."},
-                "reason": {"type": "string", "description": "Why this write: optional on every mode and required for archive, which also records it in the archive field. Kept in the note's history, never written into its body; no automatic classification or summarization occurs."},
+                "reason": {"type": "string", "description": 'Optional except for archive, which also stores it in the archive field. Kept in history, outside body text. No automatic classification or summarization.'},
                 "old_str": {"type": "string", "description": "mode=edit, one pair: non-empty exact body text that occurs once; content (or new_str) replaces it (empty text deletes it). Omit both to change only the summary; edits replaces several places at once."},
                 "new_str": {"type": "string", "description": "mode=edit with old_str: its replacement, the same as content (empty text deletes it). Pass one of the two."},
-                "edits": {"type": "array", "minItems": 1, "description": "mode=edit: several exact replacements in one revision-checked write, all or nothing. Each item is {old_str, new_str}: old_str is exact body text found once in the revision you read; new_str replaces it, empty deletes. Spans may touch, not overlap.",
+                "edits": {"type": "array", "minItems": 1, "description": 'mode=edit: atomic {old_str, new_str} replacements against the read revision. Each old_str matches its body exactly once. Spans may touch without overlap. Empty new_str deletes.',
                           "items": {"type": "object", "additionalProperties": False, "required": ["old_str", "new_str"],
                                     "properties": {"old_str": {"type": "string"}, "new_str": {"type": "string"}}}},
-                "summary": {"type": "string", "description": "A summary names the note's enduring scope and says when to open this note, not a dated log of its latest edit: it is shown in the resident knowledge index and can stand for a held head that the window reduces; the whole note remains readable on demand. Passed with overwrite, append or edit, it replaces the current summary in the same revision-checked write (mode=edit may pass it alone); omit it to keep the current one."},
-                "expected_revision": {"type": "string", "description": "The note's current revision, as knowledge_read, a receipt or a refusal returns it. Required to replace an existing note: overwrite, edit, revert, archive, restore and an append with summary. Omit it for a bare append or to create a note; pass empty only to create a missing note (on an existing note an empty value is a stale revision). A stale revision writes nothing."},
+                "summary": {"type": "string", "description": 'In the resident index, name enduring scope and when to open this note rather than the latest edit. Under window pressure this summary can represent a held head. The whole note remains readable. With overwrite, append or edit, replace the summary in the same revision-checked write. edit may set it alone. Omit to retain it.'},
+                "expected_revision": {"type": "string", "description": 'Current revision from knowledge_read, receipt or refusal. Required for existing-note overwrite, edit, revert, archive, restore or append with summary. Omit it for a bare append or to create a note; pass empty only to create a missing note. Stale writes change nothing.'},
                 "version": {"type": "string", "description": "mode=revert: the revision of an earlier version of this note (knowledge_read(view='history') lists them); its exact stored bytes become the current note."},
             }, "required": ["topic", "mode"]},
         }, _knowledge_write),

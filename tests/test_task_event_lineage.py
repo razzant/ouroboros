@@ -1,6 +1,6 @@
 """Telemetry is self-contained: lineage and chat ride the frame, stamped by the producer.
 
-With the bus serving its control lane first, a task's ``task_done`` can be
+With control and telemetry served independently, a task's ``task_done`` can be
 handled before that task's earlier ``llm_usage`` and ``log_event`` frames, so
 the supervisor's RUNNING row is gone when they arrive. The pooled worker now
 creates one endpoint per task at task start (``log_addressing.task_event_queue``,
@@ -40,9 +40,10 @@ def _capture():
     return captured, SimpleNamespace(put=captured.append, put_nowait=captured.append)
 
 
-def test_the_pooled_endpoint_stamps_lineage_and_chat_on_the_telemetry_lane_only():
+def test_the_pooled_endpoint_stamps_lineage_and_chat_only_on_usage_and_log_frames(monkeypatch):
     captured, inner = _capture()
-    endpoint = task_event_queue(inner, _task())
+    monkeypatch.setattr("ouroboros.utils.utc_now_iso", lambda: "2026-12-17T00:00:00Z")
+    endpoint = task_event_queue(inner, _task(_attempt=2))
     assert endpoint.task_id == "child-1" and task_lineage(_task()) == LINEAGE
 
     endpoint.put_nowait({"type": "llm_usage", "task_id": "child-1", "usage": {"prompt_tokens": 1}})
@@ -59,19 +60,27 @@ def test_the_pooled_endpoint_stamps_lineage_and_chat_on_the_telemetry_lane_only(
     assert captured[-1]["chat_id"] == 0 and captured[-1]["effective_model_lane"] == "opus"
     assert captured[-1]["root_task_id"] == "root-1"
 
-    # Control events keep their producer shape (they are handled while RUNNING exists).
+    # Terminal and ordinary delivery events keep their producer shape. A beat needs its own time and attempt.
     done = {"type": "task_done", "task_id": "child-1", "status": "completed"}
     assert endpoint.stamp(done) == {"type": "task_done", "task_id": "child-1", "status": "completed"}
     heartbeat = endpoint.stamp({"type": "task_heartbeat", "task_id": "child-1", "phase": "running"})
     assert "_carrier_rss" in heartbeat, "the worker's own size rides every task's beat (memory admission)"
     heartbeat.pop("_carrier_rss")
-    assert heartbeat == {"type": "task_heartbeat", "task_id": "child-1", "phase": "running"}
+    assert heartbeat == {"type": "task_heartbeat", "task_id": "child-1", "phase": "running",
+                         "ts": "2026-12-17T00:00:00Z", "task_attempt": 2}
     send = {"type": "send_message", "task_id": "child-1", "text": "answer"}
     assert "root_task_id" not in endpoint.stamp(send) and "chat_id" not in send
 
     # Another task's frame passes through untouched.
     other = {"type": "llm_usage", "task_id": "other", "usage": {}}
     assert endpoint.stamp(other) == {"type": "llm_usage", "task_id": "other", "usage": {}}
+
+    # For a nested log, the inner task owns the inner attempt even if the envelope names another work.
+    endpoint.put({"type": "log_event", "task_id": "other", "task_attempt": 3,
+                  "data": {"task_id": "child-1", "type": "tool_call_finished"}})
+    assert captured[-1]["task_attempt"] == 3 and captured[-1]["data"]["task_attempt"] == 2
+    endpoint.put({"type": "log_event", "task_id": "child-1", "data": {"task_id": "other", "type": "tool_call_finished"}})
+    assert captured[-1]["data"] == {"task_id": "other", "type": "tool_call_finished"}
 
 
 def test_absent_chat_stamps_nothing_while_the_hidden_partition_is_kept():
@@ -160,7 +169,81 @@ def test_the_conversation_carrier_endpoint_keeps_its_turn_stamps(monkeypatch, tm
     assert "root_task_id" not in captured[-1]["data"], "a turn without lineage stamps none"
 
 
-def test_a_pooled_task_publishes_its_start_phases_until_its_first_call(tmp_path):
+def test_a_turn_binds_its_context_on_its_own_catalog_and_the_worker_keeps_nothing_of_it(tmp_path):
+    """A turn's tool context holds its plan and its memory view. The worker's catalog is never bound to it: a producer
+    that outlives the turn keeps the turn's own catalog and context while the next turn binds another, and once that
+    producer is gone, so is the context."""
+    import gc
+    import weakref
+
+    from ouroboros.tools.registry import ToolContext, ToolRegistry
+    from supervisor.worker_process import run_worker_task
+
+    (tmp_path / "logs").mkdir()
+    _captured, inner = _capture()
+    agent = SimpleNamespace(tools=ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path))
+    catalog, idle, late, contexts = agent.tools, agent.tools._ctx, {}, []
+
+    def handle_task(task):
+        ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path)
+        ctx.task_id = task["id"]
+        agent.tools.set_context(ctx)
+        late[task["id"]] = agent.tools  # what a tool thread outliving the turn holds
+        contexts.append(weakref.ref(ctx))
+        return []
+
+    agent.handle_task = handle_task
+    for task_id in ("first", "second"):
+        run_worker_task(agent, {"id": task_id, "chat_id": 42, "text": "Work",
+                                "_execution_owner": {"kind": "pooled", "lane": "project"}},
+                        wid=0, out_q=inner, repo_dir=str(tmp_path), drive_root=str(tmp_path))
+        assert agent.tools is catalog and catalog._ctx is idle
+    assert [late[task_id]._ctx.task_id for task_id in ("first", "second")] == ["first", "second"]
+    late.clear()
+    gc.collect()
+    assert [held() for held in contexts] == [None, None]
+
+
+def test_a_pool_worker_frees_the_cycles_of_an_ended_turn_before_it_waits_again(tmp_path, monkeypatch):
+    """A turn's context and its catalog copy refer to each other (the context keeps its schema registry, handlers close
+    over the catalog), so dropping the worker's reference leaves them to the cyclic collector, which a context build
+    rests. A pool worker collects at the turn's end: nothing of the turn waits for some later allocation. The server's
+    inline executor runs the same body and does not pay a collection of its whole heap."""
+    import gc
+    import time
+    import weakref
+
+    from ouroboros import memory_view_job
+    from ouroboros.tools.registry import ToolContext, ToolRegistry
+    from supervisor.worker_process import run_worker_task
+
+    (tmp_path / "logs").mkdir()
+    _captured, inner = _capture()
+    agent = SimpleNamespace(tools=ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path))
+    contexts = []
+
+    def handle_task(task):
+        ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path)
+        agent.tools.set_context(ctx)
+        ctx._schema_reference_registry = agent.tools  # the cycle a real turn makes
+        contexts.append(weakref.ref(ctx))
+        return []
+
+    agent.handle_task = handle_task
+    task = {"id": "turn", "chat_id": 42, "text": "Work", "_execution_owner": {"kind": "pooled", "lane": "project"}}
+    gc.disable()
+    try:
+        run_worker_task(agent, dict(task), wid=0, out_q=inner, repo_dir=str(tmp_path), drive_root=str(tmp_path))
+        assert contexts[-1]() is not None, "no worker: the cycle waits for the collector"
+        monkeypatch.setattr(memory_view_job, "JOBS_SINCE", time.time())
+        run_worker_task(agent, dict(task), wid=0, out_q=inner, repo_dir=str(tmp_path), drive_root=str(tmp_path))
+        assert [held() for held in contexts] == [None, None]
+    finally:
+        gc.enable()
+
+
+@pytest.mark.parametrize("dispatch_evidence", [None, "started"])
+def test_a_pooled_task_publishes_its_start_phases_until_its_first_call(tmp_path, dispatch_evidence):
     """#2862: a pooled root's endpoint feeds the same start-phase producer as a carried turn (``TurnPhaseFrames``):
     one execution, its attempt, forward only, nothing after its body ended and no direct-turn receipt."""
     from supervisor.worker_process import run_worker_task
@@ -177,7 +260,8 @@ def test_a_pooled_task_publishes_its_start_phases_until_its_first_call(tmp_path)
         turn.put({"type": "log_event", "data": {"type": "context_building_finished", "task_id": tid}})
         turn.put({"type": "main_llm_call_state", "task_id": tid, "llm_call_id": "c1", "phase": "started"})
         turn.put({"type": "main_llm_call_state", "task_id": tid, "llm_call_id": "c1", "phase": "observed",
-                  "model_activity": {"phase": "awaiting_response"}})
+                  "model_activity": {"phase": "awaiting_response"},
+                  **({"dispatch_evidence": dispatch_evidence} if dispatch_evidence else {})})
         turn.put({"type": "log_event", "data": {"type": "context_building_started", "task_id": tid}})  # a later round
         return []
 
@@ -188,8 +272,8 @@ def test_a_pooled_task_publishes_its_start_phases_until_its_first_call(tmp_path)
     held["endpoint"].put({"type": "log_event", "data": {"type": "context_building_started", "task_id": "pooled-root"}})
     phases = [frame for frame in captured if frame.get("type") == "direct_turn_phase"]
     # Its first frame leaves at the start (the slot's row says Preparing and is bound to this execution at once).
-    assert [frame["phase"] for frame in phases] == ["started", "context_building", "context_built", "requested",
-                                                    "dispatched"]
+    expected = ["started", "context_building", "context_built", "requested"]
+    assert [frame["phase"] for frame in phases] == expected + (["dispatched"] if dispatch_evidence else [])
     assert {(frame["task_id"], frame["task_attempt"], frame["worker_id"]) for frame in phases} == {("pooled-root", 2, 3)}
     assert len({frame["execution_id"] for frame in phases}) == 1
     assert not any("direct_turn" in frame for frame in captured), "a pooled execution leaves no direct-turn receipt"

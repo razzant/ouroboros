@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 from concurrent.futures import Future
 from copy import deepcopy
-import gzip
 import hashlib
 import json
 import threading
@@ -124,14 +123,11 @@ def retained(root, suffix="response", *, raw=False):
     assert files
     manifest = json.loads(files[-1].read_text())
     assert manifest["full_payload_redacted"] is False
-    ref = manifest["full_payload_ref"]
-    if suffix == "response":
-        with gzip.open(ref["path"], "rt", encoding="utf-8") as handle:
-            payload = json.load(handle)
-    else:  # a request view is stored once (skeleton placement plus parts): the verified reader splices it
-        from ouroboros.observability import read_blob_ref
+    # The response and the request view are call bodies in the task's private call container: the verified
+    # reader finds them there (a request view's skeleton is spliced with its parts).
+    from ouroboros.observability import read_blob_ref
 
-        payload = read_blob_ref(root, ref)
+    payload = read_blob_ref(root, manifest["full_payload_ref"])
     if suffix != "response":
         return payload
     return payload["result_json_utf8"].encode("utf-8") if raw else json.loads(payload["result_json_utf8"])
@@ -1053,7 +1049,9 @@ def test_operation_observer_has_recovery_identity_without_provider_content(setup
     assert events[1]["request_ref"] == REF
     assert events[1]["request_manifest_ref"]["path"]
     assert events[1]["request_manifest_ref"]["sha256"]
-    assert set(events[1]) == {"operation_id", "invocation_id", "request_ref", "request_manifest_ref", "model_activity"}
+    assert set(events[1]) == {"operation_id", "invocation_id", "request_ref", "request_manifest_ref", "model_activity",
+                              "dispatch_evidence"}
+    assert [value.get("dispatch_evidence") for value in events] == [None, "response_received", "response_received"]
     assert set(events[1]["model_activity"]) == {"operation_id", "invocation_id", "phase"}
     assert "model_operation_observer" not in gateway.uploads[0][0]
     assert retained(root, "request") == gateway.uploads[0][0]
@@ -1393,7 +1391,7 @@ def test_daemon_read_timeout_repeats_only_before_create(setup, monkeypatch, phas
     rows = ledger(root)
     if phase == "upload":
         assert len(sends) == len(set(sends)) == len(rows) == 3
-        assert slept == [4.0, 8.0]
+        assert len(slept) == 2 and all(0.75 * b <= s <= 1.25 * b for s, b in zip(slept, (4.0, 8.0)))
         assert {row["state"] for row in rows} == {"released"}
         assert usage["_last_llm_failure"]["operation_id"] == ""
         assert usage["_last_llm_error_kind"] == "transport_unavailable"

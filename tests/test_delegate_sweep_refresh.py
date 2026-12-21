@@ -59,6 +59,37 @@ def test_sweep_refresh_clears_stale_unreconciled_after_settlement(tmp_path):
     assert result["status"] == STATUS_FAILED
 
 
+@pytest.mark.parametrize("matching_store", [False, True], ids=["foreign", "admitting"])
+def test_detached_wait_sweep_observes_a_recovered_binding_only_on_its_store(tmp_path, monkeypatch, matching_store):
+    from unittest.mock import Mock
+
+    from ouroboros import delegate_custody_current
+    from ouroboros.task_results import STATUS_CANCELLED
+
+    task, run_id = "detached-wait", "run-recovered"
+    row = custody.RunCustody(task_id=task, run_id=run_id, daemon_store_id="store-a",
+                             window_started_at="2026-10-01T00:00:00+00:00")
+    monkeypatch.setattr(delegate_custody_current, "open_held_runs", lambda _: {run_id: row})
+    write_task_result(tmp_path, task, STATUS_CANCELLED)
+    gateway = Mock(spec_set=["store_identity", "handshake", "get_run", "close"])
+    gateway.store_identity = "store-a" if matching_store else "store-b"
+    gateway.get_run.return_value = {"summary": {"runId": run_id, "state": "running"}}
+    cancel = Mock(side_effect=AssertionError("detached wait is not a Stop verdict"))
+    monkeypatch.setattr(custody, "cancel_and_verify", cancel)
+
+    [outcome] = custody.reconcile_orphaned_runs(
+        tmp_path, running_task_ids=lambda: {task}, owner_wait_custody=lambda: (set(), {task}),
+        gateway_factory=lambda: gateway,
+    )
+    if matching_store:
+        gateway.get_run.assert_called_once_with(run_id)
+        assert outcome["action"] == "left_live" and outcome["state"] == "running"
+    else:
+        gateway.get_run.assert_not_called()
+        assert (outcome["action"], outcome["reason"]) == ("unreadable", "run_store_mismatch")
+    cancel.assert_not_called()
+
+
 def test_sweep_refresh_skips_running_and_clean_tasks(tmp_path):
     write_task_result(
         tmp_path, "t-running", STATUS_RUNNING,
@@ -351,32 +382,84 @@ def test_backfill_lock_timeout_is_fail_soft_and_heals_on_the_next_boot(tmp_path,
     assert load_task_result(tmp_path, "t-locked")["delegated_runs_unreconciled"] == []
 
 
-def test_same_boot_sweep_settlement_is_cleared_in_the_same_generation(tmp_path, monkeypatch):
-    """Server ordering (fable #9): the backfill runs AFTER the startup orphan
-    reconcile, so a settlement performed by THIS boot's sweep — even one whose
-    outcome shape the sweep-side refresh filter never sees — is already visible
-    to the backfill audit and the stored row heals in the same generation."""
+def test_the_boot_sweep_reconciles_nothing_and_still_heals_an_earlier_generations_settlement(tmp_path, monkeypatch):
+    """A boot never waits on an engine: its custody sweep calls no orphan reconcile. Its backfill
+    stays at boot and heals a row whose run an EARLIER generation settled (no current pass's
+    outcomes ever name it), before task recovery publishes cards."""
     # Campaign owner: the startup sweep lives in ouroboros.server_maintenance
     # (server.py delegates); DATA_DIR is its module-level binding.
     from ouroboros import delegate_custody as custody_mod
     from ouroboros import server_maintenance as server_mod
 
     _emit_started(tmp_path, "run-5", "t-late")
+    _emit_settled(tmp_path, "run-5", "t-late")  # an earlier generation's settlement
     _stale_terminal_result(tmp_path, "t-late", delegated_runs_unreconciled=["run-5"])
     monkeypatch.setattr(server_mod, "DATA_DIR", tmp_path)
-
-    def fake_reconcile(drive_root, *, running_task_ids, gateway_factory,
-                       recoverable_handles, replay_pending, observe_pending, remote_engines, attach_remote):
-        assert remote_engines is False  # the boot pass never waits on SSH; the periodic sweep reaches them
-        _emit_settled(tmp_path, "run-5", "t-late")
-        return []
-
-    monkeypatch.setattr(custody_mod, "reconcile_orphaned_runs", fake_reconcile)
+    monkeypatch.setattr(custody_mod, "reconcile_orphaned_runs",
+                        lambda *a, **kw: pytest.fail("a boot runs no delegated reconcile"))
     server_mod._startup_custody_sweep()
 
     result = load_task_result(tmp_path, "t-late")
     assert result["delegated_runs_unreconciled"] == []
     assert result["delegate_terminal_reconciliation"]["trigger"] == "boot_backfill"
+
+
+def test_a_periodic_pass_settlement_is_cleared_in_that_same_pass_and_only_once(tmp_path, monkeypatch):
+    """This generation's settlements are healed by the pass that makes them: the reconcile parks the
+    closing receipt and the cursor refresh, the next step of the same pass, clears the stored
+    disclosure — even for an outcome shape the sweep-side refresh filter never sees (``[]``). A
+    second pass adds no settlement and no second notice."""
+    import threading
+
+    from ouroboros import claudexor_daemon, process_custody, process_scope, terminal_projection
+    from ouroboros import claudexor_exit_facts
+    from ouroboros import delegate_custody as custody_mod
+    from ouroboros import server_maintenance as server_mod
+
+    _emit_started(tmp_path, "run-5", "t-late")
+    _stale_terminal_result(tmp_path, "t-late", delegated_runs_unreconciled=["run-5"])
+    monkeypatch.setattr(server_mod, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(server_mod, "_installed_skill_names", lambda: None)
+    monkeypatch.setattr(terminal_projection, "reconcile_terminal_projections", lambda *_a: None)
+    monkeypatch.setattr(claudexor_daemon, "get_owned_daemon", lambda: types.SimpleNamespace(
+        clear_start_failure_latch=lambda *, cleared_by: False))
+    monkeypatch.setattr(process_custody, "reap_orphaned_processes", lambda *a, **k: [])
+    monkeypatch.setattr(process_scope, "settle_task_scopes", lambda *a, **k: None)
+    monkeypatch.setattr(claudexor_exit_facts, "refresh_route_health", lambda: None)
+    for name in ("_prune_worktrees", "_prune_delegated_snapshots", "_prune_engine_runtimes",
+                 "_release_finished_scratch", "_record_engine_pass"):
+        monkeypatch.setattr(server_mod, name, lambda: None)
+    monkeypatch.setattr(server_mod, "_prune_review_checkouts", lambda stop_event=None: None)
+    passes = []
+
+    def fake_reconcile(drive_root, *, running_task_ids, gateway_factory,
+                       owner_wait_custody, replay_pending, observe_pending, attach_remote, pause_claim_guard):
+        if not passes:
+            _emit_settled(tmp_path, "run-5", "t-late")
+        passes.append(drive_root)
+        return []
+
+    monkeypatch.setattr(custody_mod, "reconcile_orphaned_runs", fake_reconcile)
+
+    def one_pass():
+        latch = threading.Lock()
+        latch.acquire()
+        server_mod._run_periodic_custody_sweep(threading.Event(), latch)
+        assert not latch.locked()
+
+    def settlements():
+        return [row for row in custody.custody_rows(tmp_path) if row.get("type") == custody.SETTLED]
+
+    one_pass()
+    result = load_task_result(tmp_path, "t-late")
+    assert len(passes) == 1 and result["delegated_runs_unreconciled"] == []
+    assert result["delegate_terminal_reconciliation"]["trigger"] == "sweep_refresh"
+    signature, settled = result_signature(tmp_path, "t-late"), settlements()
+    assert len(settled) == 1
+
+    one_pass()
+    assert len(passes) == 2 and settlements() == settled
+    assert result_signature(tmp_path, "t-late") == signature, "a second pass rewrites nothing"
 
 
 # ---------------------------------------------------------------------------
@@ -654,6 +737,79 @@ def _receipts(root):
     from ouroboros import obligations as o
 
     return sorted(tid for tid, facts in o.members(root, "delegated_runs").items() if facts.get("closed_runs"))
+
+
+@pytest.mark.parametrize("already_current", [False, True], ids=["rewrite", "no_op"])
+def test_direct_refresh_acknowledges_receipt_from_its_own_snapshot(tmp_path, monkeypatch, already_current):
+    from unittest.mock import Mock
+
+    tid, run_id = "t-once", "run-once"
+    _emit_started(tmp_path, run_id, tid)
+    _stale_terminal_result(tmp_path, tid, delegated_runs_unreconciled=[run_id])
+    _emit_settled(tmp_path, run_id, tid)
+    if already_current:
+        # The disclosure landed before ACK: the next refresh owes only ACK.
+        audit = delegate_terminal.terminal_custody_disclosure(
+            tmp_path, tid, snapshot=delegate_terminal.custody_audit_snapshot(tmp_path))
+        assert delegate_terminal.record_terminal_reconciliation(tmp_path, tid, audit, addressed=True)
+    assert _receipts(tmp_path) == [tid]
+
+    snapshot = Mock(wraps=delegate_terminal.custody_audit_snapshot)
+    monkeypatch.setattr(delegate_terminal, "custody_audit_snapshot", snapshot)
+    unchanged = []
+    assert delegate_terminal.refresh_terminal_reconciliation(tmp_path, tid, unchanged=unchanged) is (not already_current)
+    assert unchanged == ([tid] if already_current else [])
+    result = load_task_result(tmp_path, tid)
+    assert result["delegated_runs_unreconciled"] == []
+    assert [row["run_id"] for row in result["delegate_terminal_reconciliation"]["terminal_runs"]] == [run_id]
+    assert _receipts(tmp_path) == []
+    assert snapshot.call_count == 1
+
+
+@pytest.mark.parametrize("error", ["store", "other"])
+@pytest.mark.parametrize("stage", ["initial_read", "evidence", "ack"])
+def test_cursor_reports_row_store_failure_after_healing_other_receipts(tmp_path, monkeypatch, caplog, error, stage):
+    """A row's store failure is raised once the other rows healed; any other row failure stays that row's
+    (fail-soft, as before). Either way the failed row's receipt waits for the next pass."""
+    from ouroboros import store, task_results
+
+    for tid in ("t-first", "t-later"):
+        run_id = f"run-{tid}"
+        _emit_started(tmp_path, run_id, tid)
+        _stale_terminal_result(tmp_path, tid, delegated_runs_unreconciled=[run_id],
+                               delegated_runs_started=1, actual_substrate="harness_attempted")
+        _emit_settled(tmp_path, run_id, tid)
+    assert _receipts(tmp_path) == ["t-first", "t-later"]
+    owner, name = {"initial_read": (task_results, "read_document"),
+                   "evidence": (delegate_terminal, "_rewrite_execution_evidence"),
+                   "ack": (delegate_terminal, "_ack_current_receipts")}[stage]
+    real = getattr(owner, name)
+
+    def first_fails(root, tid, *args, **kwargs):
+        if tid == "t-first":
+            raise (store.StoreBusy("fixture: first row unavailable", reason="contention") if error == "store"
+                   else ValueError("fixture: first row malformed"))
+        return real(root, tid, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(owner, name, first_fails)
+        if error == "store":
+            with pytest.raises(store.StoreBusy, match="first row unavailable"):
+                delegate_terminal.refresh_recently_settled_terminals(tmp_path, propagate_handoff=True)
+        else:
+            delegate_terminal.refresh_recently_settled_terminals(tmp_path, propagate_handoff=True)
+            if stage != "initial_read":
+                assert any(row.levelname == "WARNING" and row.exc_info and
+                           isinstance(row.exc_info[1], ValueError) and "first row malformed" in str(row.exc_info[1])
+                           for row in caplog.records)
+        assert load_task_result(tmp_path, "t-later")["delegated_runs_unreconciled"] == []
+        assert _receipts(tmp_path) == ["t-first"]
+        if stage == "evidence":
+            assert load_task_result(tmp_path, "t-first")["actual_substrate"] == "harness_attempted"
+
+    delegate_terminal.refresh_recently_settled_terminals(tmp_path)
+    assert _receipts(tmp_path) == []
+    assert load_task_result(tmp_path, "t-first")["actual_substrate"] == "harness_used"
 
 
 def test_cursor_defers_running_task_without_starving_later_settlements(tmp_path):

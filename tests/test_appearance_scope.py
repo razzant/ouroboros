@@ -116,7 +116,7 @@ def gate(tmp_path, monkeypatch):
 def test_the_builtin_entry_pages_name_the_scope_before_theme_js(gate, tmp_path):
     client = gate()
     scope = appearance_scope(tmp_path / "data")
-    pages = {"index": (client.get("/", headers=OWNER).text, '<script src="/static/theme.js">'),
+    pages = {"index": (client.get("/", headers=OWNER).text, '<script src="/static/theme.js?v='),  # its version named
              "onboarding": (client.get("/onboarding", headers=OWNER).text, '<script src="/onboarding/static/theme.js">'),
              "login": (client.get("/", headers={"Accept": "text/html"}).text, "<script>")}
     for name, (page, script) in pages.items():
@@ -149,7 +149,7 @@ def test_the_builtin_index_names_the_data_profile_its_saved_preview_belongs_to(g
     page = client.get("/", headers=OWNER).text
     scope = chat_preview_scope(root)
     assert PREVIEW.findall(page) == [scope]
-    assert 0 < PREVIEW.search(page).start() < page.index('<script src="/static/theme.js">')
+    assert 0 < PREVIEW.search(page).start() < page.index('<script src="/static/theme.js?v=')
     assert re.fullmatch(r"[0-9a-f]{16}", scope) and scope != appearance_scope(root)
     assert identity not in page, "a digest: the initialization identity itself never reaches a browser"
     # Only the chat document runs a saved preview; the onboarding wizard and the login form keep the theme fact alone.
@@ -193,7 +193,8 @@ def test_chat_preview_reads_exactly_the_profile_scope_the_core_names():
 
 
 def test_the_browser_harness_proves_the_index_by_exactly_the_scope_its_data_root_names(tmp_path, monkeypatch):
-    """The harness proves the index bytes, the installation's appearance scope and one preview scope slot.
+    """The harness proves the index bytes, the installation's appearance scope, one preview scope slot and the
+    program versions the index names (each the digest of the checkout's own file).
 
     ServedUI owns the preview value: it freezes one scope per generation, while the harness checks
     its place and shape. An unrelated byte change or missing or extra fact still fails the proof.
@@ -210,15 +211,17 @@ def test_the_browser_harness_proves_the_index_by_exactly_the_scope_its_data_root
     url, sentinel, version = "http://127.0.0.1:4343", b"candidate sentinel", "9.9.9+candidate.proof"
     replies = {"/api/state": json.dumps({"supervisor_ready": True, "workers_total": 1,
                                          "served_ui": {"source": "builtin"}}).encode(),
-               "/onboarding/static/modules/api_client.js": b"api client\n",
+               "/onboarding/static/modules/api_client.js": (REPO / "web" / "modules" / "api_client.js").read_bytes(),
                "/onboarding/static/candidate-sentinel.txt": sentinel,
                "/api/health": json.dumps({"runtime_version": version}).encode()}
     monkeypatch.setattr(candidate_checkout, "_fetch", lambda address, timeout=5: replies[address.removeprefix(url)])
     monkeypatch.setattr(candidate_checkout, "verify_checkout", lambda checkout, state: None)
     monkeypatch.setattr("ouroboros.server_process.read_service_bindings",
                         lambda root: {"main": {"pid": 4242, "port": 4343}})
-    files = {"web/index.html": ((REPO / "web" / "index.html").read_bytes(),),
-             "web/modules/api_client.js": (b"api client\n",)}
+    # The checkout's web/ files: the index names each program file by the digest of these bytes.
+    web = REPO / "web"
+    files = {f"web/{path.relative_to(web).as_posix()}": (path.read_bytes(),) for path in web.rglob("*")
+             if path.is_file() and path.relative_to(web).parts[0] not in ("tests", "node_modules")}
     proof = SimpleNamespace(state=SimpleNamespace(files=files), sentinel_bytes=sentinel, version_text=version)
 
     def qualifies(page: bytes, root: pathlib.Path) -> bool:
@@ -250,6 +253,8 @@ def test_the_browser_harness_proves_the_index_by_exactly_the_scope_its_data_root
                         (page.replace(meta, meta + b'<meta name="ouroboros-extra" content="1">'), data),
                         (page[:-1] + bytes([page[-1] ^ 1]), data)):  # the checkout's own bytes changed
         assert not qualifies(wrong, root)
+    named = page.index(b"/static/theme.js?v=") + len(b"/static/theme.js?v=")  # a version these bytes do not have
+    assert not qualifies(page[:named] + (b"1" if page[named:named + 1] == b"0" else b"0") + page[named + 1:], data)
     preview = PREVIEW.search(page.decode()).group(0).encode()
     assert not qualifies(page.replace(preview, b"", 1), data)
     assert not qualifies(page.replace(preview, preview * 2, 1), data)

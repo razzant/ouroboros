@@ -18,6 +18,8 @@ import json
 import pathlib
 from typing import Any, Dict, Optional
 
+from ouroboros.review_history import note_read_gap
+
 
 class PlanReviewSourceUnavailable(ValueError):
     """A recorded plan names full authority that this reader cannot resolve."""
@@ -291,6 +293,7 @@ def plan_review_dispute_history(drive_root: Any, task_id: str, state: dict) -> d
                 retain_once(feedback, "parsed_findings", "late_findings", address(source, "parsed_findings"))
                 view["historical_feedback"].append(feedback)
             except (OSError, ValueError, KeyError, TypeError) as exc:
+                note_read_gap(exc)
                 gap(f"historical feedback: {exc}", source, wave)
         if not ref and wave.get("actors") and not wave.get("reviewer_outputs"):
             gap("legacy wave has no exact raw reviewer answers", ref, wave)
@@ -327,6 +330,7 @@ def plan_review_dispute_history(drive_root: Any, task_id: str, state: dict) -> d
                 except (OSError, ValueError, KeyError, TypeError) as exc:
                     # A missing secondary spec/room source does not erase the
                     # decisions still present in the verified wave artifact.
+                    note_read_gap(exc)
                     gap(str(exc), ref, exact)
                     wave = {**exact, "wave_artifact": ref}
                 for name in ("paid", "custody_pending", "historical_supplements"):
@@ -337,6 +341,7 @@ def plan_review_dispute_history(drive_root: Any, task_id: str, state: dict) -> d
             if wave is None:
                 raise ValueError("wave has no authority")
         except (OSError, ValueError, KeyError, TypeError) as exc:
+            note_read_gap(exc)
             gap(str(exc), ref, hot)
             done.add(key)
             continue
@@ -365,6 +370,7 @@ def plan_review_dispute_history(drive_root: Any, task_id: str, state: dict) -> d
     try:
         author_plan = current_author_plan(drive_root, task_id, state)
     except PlanReviewSourceUnavailable as exc:
+        note_read_gap(exc)
         gap(str(exc), ((state.get("current_attempt") or {}).get("author_subject") or {}).get("source_ref") or {}, {})
     for missing in source_gaps:
         gap(missing["reason"], missing["source_ref"], {})

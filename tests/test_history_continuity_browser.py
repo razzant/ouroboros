@@ -7,10 +7,14 @@ import re
 
 import pytest
 
+from tests._feed_sessions import READING_LINE
+from tests._task_map_shared import pick_on_map
 from tests.test_chat_history_paging_browser import (
     MAIN, _append, _assert_at_newest, _evidence_dir, _open, _open_project, _step, _idle, _result, _screenshot, _FRAMES,
 )
 from tests.test_chat_history_recovery_browser import _click_project
+from tests.test_shell_interactions_browser import chromium_ui as chromium_ui, shell_ui as shell_ui
+from tests.test_shell_interactions_browser import subscription_ui as subscription_ui
 from tests.test_ui_smoke_playwright import direct_server_with_data as direct_server_with_data
 
 pytestmark = [pytest.mark.ui_browser]
@@ -156,26 +160,12 @@ def test_deep_reopen_delay_retry_and_live_arrival(direct_server_with_data, brows
             assert page.locator(feed).get_by_text('LIVE_REPLY_AT_PRESENT', exact=True).count() == 1
             assert abs(target.evaluate(offset) - placed) <= 8
             reads = page.evaluate("() => window.__historyReads.length")
-            # Read the first row that reaches the visible passage, not a row under the floating bar.
-            # The feed itself can move on resize; the reader's row should keep its screen position.
-            resize_anchor = page.locator(feed).evaluate("""root => {
-                const feedBox = root.getBoundingClientRect();
-                const bar = root.closest('.project-panel').querySelector('.project-panel-bar');
-                const tint = bar.querySelector(':scope > .room-edge[data-edge="tint"]'), edge = tint ? tint.getBoundingClientRect().bottom - bar.getBoundingClientRect().bottom : 0;
-                const top = Math.max(feedBox.top, bar.getBoundingClientRect().bottom + (Math.max(0, edge) || 0));
-                const node = [...root.querySelectorAll('.chat-bubble[data-history-id]')].find(n => {
-                    const box = n.getBoundingClientRect();
-                    return box.height > 0 && box.bottom > top && box.top < feedBox.bottom;
-                });
-                return node && {id: node.dataset.historyId, top: node.getBoundingClientRect().top};
-            }""")
-            assert resize_anchor, "an older row is visible below the project bar before resize"
+            line = page.locator(feed).evaluate_handle(READING_LINE)
             page.set_viewport_size({"width": 760, "height": 850})
             page.evaluate(_FRAMES)
             assert page.evaluate("() => window.__historyReads.length") == reads, "layout starts no archive read"
-            narrow = page.locator(f'{feed} [data-history-id="{resize_anchor["id"]}"]').evaluate(
-                "node => node.getBoundingClientRect().top")
-            assert abs(narrow - resize_anchor["top"]) <= 8, (resize_anchor, narrow)
+            moved = line.evaluate("measure => measure()")
+            assert abs(moved) <= 8, moved
             _screenshot(page, tmp_path, f"continuity-live-narrow-{browser_engine}")
             (tmp_path / f"continuity-reads-{browser_engine}.json").write_text(json.dumps(
                 page.evaluate("() => window.__historyReads"), indent=2), encoding="utf-8")
@@ -518,6 +508,155 @@ _FIRST_VISIBLE = """root => {
     const node = [...root.querySelectorAll('.chat-bubble[data-history-id]')].find(n => n.getBoundingClientRect().bottom > top + 1);
     return node && {id:node.dataset.historyId, offset:node.getBoundingClientRect().top - top, scrollTop:root.scrollTop};
 }"""
+
+
+def test_reply_keeps_the_reading_place_after_viewport_clamps(shell_ui):
+    _reply_after_clamp(shell_ui, 'wheel')
+
+
+def test_key_reply_keeps_the_reading_place_after_viewport_clamps(chromium_ui):
+    # A real ArrowUp scrolls Main in headless Chromium; native wheel covers WebKit separately.
+    _reply_after_clamp(chromium_ui, 'key')
+
+
+@pytest.mark.parametrize('gesture', ['wheel', 'key'])
+def test_reply_keeps_the_reading_place_in_a_narrow_desktop_window(chromium_ui, gesture):
+    _reply_after_clamp(chromium_ui, gesture, width=620)
+
+
+def test_reply_after_width_only_clamp_uses_the_visible_place(chromium_ui):
+    _width_only_clamp(chromium_ui)
+
+
+def _width_only_clamp(ui):
+    # Both windows are docked: the extra width goes to the transcript, not a newly opened sidebar.
+    _reply_after_clamp(ui, 'wheel', width=740, wider=1440)
+
+
+def _reply_after_clamp(shell_ui, gesture, *, width=1280, wider=None):
+    """#4033: a reply keeps the passage visible after the desktop window changed."""
+    from tests._phone_room_shared import facts, history, shot
+
+    viewport = {'width': width, 'height': 730}
+    page = shell_ui['new_page'](viewport=viewport, has_touch=False)
+    page.set_default_timeout(7_000)
+    rows = [f'Saved message {i:02d}. Look at the position of this line.' for i in range(50)]
+    if wider is not None:
+        # Rewrap the tail, leaving the positions of the short messages above it unchanged.
+        rows = [f'Notebook page {i:02d}.' for i in range(49)]
+        rows.append('\n'.join(f'Entry {i}: I marked the blue path from the old railway station to the fountain.'
+                              for i in range(1, 10)))
+    saved = history(rows)
+    replayed = saved['messages'][-1]
+    replayed['row_address'] = f'row:1@{replayed["ts"]}#000000000049'
+    page.route('**/api/chat/history**', lambda route: route.fulfill(json=saved))
+    sockets = []
+
+    def attach(socket):
+        sockets.append(socket)
+        socket.send(json.dumps({'type': 'connection_profile', 'profile_scope': saved['profile_scope']}))
+
+    page.route_web_socket('**/ws', attach)
+    _open(page, shell_ui['url'])
+    if width == 620:
+        assert page.locator('html').get_attribute('data-layout') == 'stack'
+        assert page.locator('html').get_attribute('data-pointer') == 'fine'
+    feed = page.locator(MAIN)
+    feed.locator('[data-history-id="chat:49"]').wait_for(state='attached')
+    # A stable position must come from the app, not Chromium's scroll anchoring.
+    feed.evaluate("n => n.style.setProperty('overflow-anchor', 'none')")
+    end_gap = 'n => n.scrollHeight - n.clientHeight - n.scrollTop'
+
+    def reading():
+        return feed.evaluate("""root => {
+            const top = root.getBoundingClientRect().top;
+            const node = [...root.querySelectorAll('.chat-bubble[data-history-id]')]
+                .find(n => n.getBoundingClientRect().top >= top + 120);
+            const text = node?.querySelector('.message'), box = text?.getBoundingClientRect();
+            return {id: node?.dataset.historyId, offset: node && node.getBoundingClientRect().top - top,
+                    readable: !!box && text.contains(root.ownerDocument.elementFromPoint(box.left + 4, box.top + 8)),
+                    layout: root.ownerDocument.documentElement.dataset.layout, width: root.clientWidth,
+                    tailHeight: root.querySelector('[data-history-id="chat:49"]').getBoundingClientRect().height,
+                    resizing: root.hasAttribute('data-resizing'),
+                    top: root.scrollTop, height: root.clientHeight, scrollHeight: root.scrollHeight};
+        }""")
+
+    def place(ref):
+        return feed.evaluate("""(root, id) => root.querySelector(`[data-history-id="${id}"]`)
+            .getBoundingClientRect().top - root.getBoundingClientRect().top""", ref['id'])
+
+    page.evaluate(_FRAMES)
+    if gesture == 'key':
+        feed.focus()
+        for _ in range(3):
+            page.keyboard.press('ArrowUp')
+    else:
+        bound = feed.bounding_box()
+        page.mouse.move(bound['x'] + bound['width'] / 2, bound['y'] + 200)
+        page.mouse.wheel(0, -110)
+    page.wait_for_function("selector => { const n = document.querySelector(selector);"
+                           " return n.scrollHeight - n.clientHeight - n.scrollTop > 48; }", arg=MAIN)
+    # The reader has come to rest; this transition tests resize+append, not in-flight wheel/keypress animation.
+    page.wait_for_timeout(350)
+    page.evaluate(_FRAMES)
+    before = reading()
+    gap = feed.evaluate(end_gap)
+    assert 48 < gap < 260, ('the gesture leaves the reader close enough to clamp', gap, before)
+    resized = ({**viewport, 'width': wider} if wider is not None
+               else {**viewport, 'height': viewport['height'] + round(gap) + 65})
+    page.set_viewport_size(resized)
+    page.evaluate(_FRAMES)
+    expected = reading()
+    if wider is not None:
+        facts(f'width-resize-{shell_ui["engine"]}', {'before': before, 'after': expected, 'gapBefore': gap,
+              'gapAfter': feed.evaluate(end_gap), 'oldRowNow': place(before) if before.get('id') else None})
+        assert before['layout'] == expected['layout'] == 'docked', (before, expected)
+        assert before['width'] < expected['width'] and before['height'] == expected['height'], (before, expected)
+        assert before['readable'] and expected['readable'], (before, expected)
+    assert feed.evaluate(end_gap) <= 1, ('the geometry clamps to the end', gap, before, expected)
+    clamped_by = place(before) - before['offset']
+    assert clamped_by > 20, (before, expected)
+    if wider is not None:
+        assert page.evaluate('innerHeight') == viewport['height']
+        assert before['scrollHeight'] > expected['scrollHeight'], (before, expected)
+        # A repeat of the last saved row is not a new reply. It neither mounts a duplicate nor spends the held place.
+        sockets[-1].send(json.dumps({'type': 'chat', 'role': 'assistant', 'chat_id': 1, 'content': replayed['text'],
+                                     'ts': replayed['ts'], 'row_address': replayed['row_address']}))
+        page.evaluate(_FRAMES)
+        assert feed.locator(f'[data-row-address="{replayed["row_address"]}"]').count() == 1
+        assert abs(place(expected) - expected['offset']) <= 2, 'a replay does not move the clamped passage'
+        page.set_viewport_size(viewport)
+        page.evaluate(_FRAMES)
+        assert abs(place(before) - before['offset']) <= 2, (before, reading())
+        page.set_viewport_size(resized)
+        page.evaluate(_FRAMES)
+        assert feed.evaluate(end_gap) <= 1, reading()
+        expected = reading()
+        assert expected['readable'], expected
+        clamped_by = place(before) - before['offset']
+        assert clamped_by > 20, (before, expected)
+    else:
+        assert expected['height'] > before['height'], (before, expected)
+
+    name = (f'reading-after-clamp-{shell_ui["engine"]}-{gesture}'
+            + ('-width' if wider is not None else '-narrow' if width == 620 else ''))
+    shot(page, f'{name}-clamped')
+    facts(f'{name}-geometry', {'before': before, 'gap': gap, 'clamped': expected, 'before_row_after_clamp': place(before)})
+    content = 'Incoming assistant message. ' + 'This reply should appear below the older passage. ' * 42
+    assert sockets, 'the SPA opened a socket'
+    scroll_height = feed.evaluate('n => n.scrollHeight')
+    sockets[-1].send(json.dumps({'type': 'chat', 'role': 'assistant', 'chat_id': 1, 'content': content,
+                                 'ts': '2026-11-03T18:00:00Z'}))
+    feed.get_by_text('Incoming assistant message.', exact=False).wait_for(state='attached')
+    page.evaluate(_FRAMES)
+    assert feed.evaluate('n => n.scrollHeight') - scroll_height > clamped_by
+    kept, away = place(expected), feed.evaluate(end_gap)
+    facts(name, {'before': before, 'gap': gap, 'clamped': expected, 'append': reading(),
+                 'tracked': expected['id'], 'offset_after_append': kept, 'gap_after_append': away})
+    shot(page, f'{name}-append')
+    assert abs(kept - expected['offset']) <= 2 and away > 20, (expected, kept, away)
+
+
 # A Project feed's presses, scrolls, scrollends and the app's own scrollTop writes, in order: what tells
 # a missed thumb, a release without its scrollend and a competing write apart when a drag fails (#2266).
 _FEED_EVENTS = """feedId => {
@@ -621,6 +760,8 @@ def _open_nested_full_output(page, url, project):
     child = page.locator(f'{feed} .chat-live-card[data-task-id="nested-child"]')
     for card in (parent, child):
         card.wait_for(state='attached')
+        if card is child:  # a helper is read under its root's map once picked there
+            pick_on_map(page, 'nested-child', within=feed)
         if card.get_attribute('data-expanded') != '1':
             card.locator(':scope > [data-live-summary-button] [data-live-disclosure]').click()
     line = child.locator(':scope > [data-live-timeline] > .chat-live-line.expandable')
@@ -629,6 +770,15 @@ def _open_nested_full_output(page, url, project):
     body.get_by_text('UNIQUE_NESTED_TAIL', exact=False).wait_for(state='attached')
     page.evaluate(_FRAMES)
     return feed, child, line, body
+
+
+# Where a reader's pointer is over `node`: the middle of the part of it that shows in its feed, above the composer that
+# floats over the feed's foot; `room` is that part's height and `over` whether the pointer there reaches `node` itself.
+_SEEN_POINT = """node => { const feed = node.closest('.chat-messages'), r = node.getBoundingClientRect(), f = feed.getBoundingClientRect();
+    const composer = feed.closest('#page-chat, .chat-instance-panel')?.querySelector(':is(#chat-input-area, .chat-input-area)');
+    const top = Math.max(r.top, f.top), bottom = Math.min(r.bottom, f.bottom, composer?.getBoundingClientRect().top ?? f.bottom);
+    const x = r.left + r.width / 2, y = (top + bottom) / 2;
+    return {x, y, room: bottom - top, over: node.contains(document.elementFromPoint(x, y))}; }"""
 
 
 @pytest.mark.parametrize('browser_engine', ['chromium', 'webkit'])
@@ -640,7 +790,9 @@ def test_wheel_inside_full_output_neither_pages_nor_follows_until_its_edge(direc
     with sync_playwright() as pw:
         browser = getattr(pw, browser_engine).launch(headless=True)
         try:
-            page = browser.new_page(viewport={'width': 1280, 'height': 850})
+            # The helper's card stands under its root's map: a room this tall shows its output above the composer that
+            # floats over the feed's foot while the feed stands at its top.
+            page = browser.new_page(viewport={'width': 1280, 'height': 1000})
             feed, _child, _line, body = _open_nested_full_output(page, direct_server_with_data['url'], project)
             root = page.locator(feed)
             # Clicking the disclosures scrolled the card into view; settle at the
@@ -649,13 +801,12 @@ def test_wheel_inside_full_output_neither_pages_nor_follows_until_its_edge(direc
             page.evaluate(_FRAMES)
             body.evaluate('n => { n.scrollTop = Math.round((n.scrollHeight - n.clientHeight) / 2); }')
             page.evaluate(_FRAMES)
-            rect = body.bounding_box()
-            frame = root.bounding_box()
-            assert rect['y'] + 40 < frame['y'] + frame['height'], (rect, frame)
+            aim = body.evaluate(_SEEN_POINT)
+            assert aim['room'] > 40 and aim['over'], aim   # the wheel turns over the output itself
             assert root.evaluate('n => n.scrollTop') < 80
             before = {'reads': page.evaluate('() => window.__historyReads.length'),
                       'feed': root.evaluate('n => n.scrollTop'), 'body': body.evaluate('n => n.scrollTop')}
-            page.mouse.move(rect['x'] + rect['width'] / 2, max(rect['y'], frame['y']) + 40)
+            page.mouse.move(aim['x'], aim['y'])
             page.mouse.wheel(0, -240)
             page.wait_for_timeout(400)
             page.evaluate(_FRAMES)
@@ -675,10 +826,9 @@ def test_wheel_inside_full_output_neither_pages_nor_follows_until_its_edge(direc
             page.evaluate(_FRAMES)
             chained = {'timeline': timeline.evaluate('n => n.scrollTop'), 'feed': root.evaluate('n => n.scrollTop')}
             assert chained['timeline'] > 0, chained
-            inner = body.bounding_box()
-            top, bottom = max(inner['y'], frame['y']), min(inner['y'] + inner['height'], frame['y'] + frame['height'])
-            assert bottom - top > 20, (inner, frame)
-            page.mouse.move(inner['x'] + inner['width'] / 2, (top + bottom) / 2)
+            inner = body.evaluate(_SEEN_POINT)
+            assert inner['room'] > 20 and inner['over'], inner
+            page.mouse.move(inner['x'], inner['y'])
             page.mouse.wheel(0, -240)
             page.wait_for_timeout(400)
             page.evaluate(_FRAMES)
@@ -859,6 +1009,8 @@ def test_wheel_aimed_at_a_card_moves_the_feed_unless_a_scroller_there_consumes_i
             # child's full output, a box inside the child card inside its parent.
             for task in ('nested-parent', 'nested-child'):
                 _toggle_card(page, card(task), True)
+                if task == 'nested-parent':  # the closed root put its team away: its helper is picked on the map again
+                    pick_on_map(page, 'nested-child', within=feed)
             line = card('nested-child').locator(':scope > [data-live-timeline] > .chat-live-line.expandable')
             output = line.locator(':scope > .chat-live-line-body-full')
             if not output.is_visible():
@@ -878,13 +1030,20 @@ def test_wheel_aimed_at_a_card_moves_the_feed_unless_a_scroller_there_consumes_i
                 box.dataset.wheelControl = '';
                 box.style.cssText = 'height:140px;overflow:auto;flex:none;align-self:stretch';
                 box.innerHTML = '<div style="height:600px">control</div>';
-                box.addEventListener('wheel', event => event.preventDefault(), {passive: false});
+                box.addEventListener('wheel', event => {
+                    event.preventDefault();
+                    box.dataset.cancelled = String(event.defaultPrevented);
+                }, {passive: false});
                 const first = document.querySelector(feedSelector + ' .chat-live-card');
                 first.parentElement.insertBefore(box, first);
                 box.scrollTop = 200;
             }""", feed)
-            check('swallowing control', _wheel_over(page, feed, page.locator(f'{feed} [data-wheel-control]'), dy,
-                                                    scroller=True), 0)
+            # Insertion can still move the feed by the height of the new row. Aim only after the reader's
+            # place has settled, then prove that this one wheel actually reached the control.
+            control = page.locator(f'{feed} [data-wheel-control]')
+            page.evaluate(_SETTLED_TOPS, [feed, False, None])
+            check('swallowing control', _wheel_over(page, feed, control, dy, scroller=True), 0)
+            assert control.get_attribute('data-cancelled') == 'true'
 
             # Main's live card: its heading and its actions row (a run that can be stopped).
             page = browser.new_page(viewport={'width': 1280, 'height': 850})

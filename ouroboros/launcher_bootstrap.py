@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 from ouroboros.desktop_media import host_environment
-from ouroboros.git_selection import selected_git
+from ouroboros.git_selection import BOOT_CHECKOUT_TIMEOUT_SEC, BootCheckoutUnverified, checkout_for_boot, selected_git
 from ouroboros.unindexed import bytecode_prefix
 
 
@@ -43,22 +43,38 @@ class _SourceHandoff:
     The lock covers only publication and the terminal decision, never Popen, exec or
     stopping a child. Panic never waits for spawn: a compatible successor observes
     the inherited parent handle before startup, even before Popen returns here.
+    A POSIX exec is decided once (``commit``), one step with Panic's claim: a claim before it keeps this process for
+    Panic's owner; a claim after it is refused, never accepted, until a failed exec returns the decision (#5015).
     """
 
     def __init__(self):
         self.lock = threading.Lock()
         self.stopped = False
+        self.committed = False  # a POSIX exec is decided: no stop claim is accepted until it fails
         self.successor = None
 
-    def claim_stop(self):
+    def claim_stop(self) -> bool:
+        """Panic's claim, under its acceptance lock; False: a decided exec won, so no Panic is accepted here, even
+        after a close's own ``stop`` (which never takes the decision back)."""
         with self.lock:
-            self.stopped = True
+            self.stopped = self.stopped or not self.committed
+            return not self.committed
 
     def begin(self, cancelled):
         with self.lock:
             if self.stopped or cancelled():
                 return False
             return True
+
+    def commit(self, cancelled) -> bool:
+        """The exec's terminal decision: True hands this process over, and a later claim is refused."""
+        with self.lock:
+            self.committed = not (self.stopped or cancelled())
+            return self.committed
+
+    def uncommit(self) -> None:  # the exec failed: this process stays, so a Panic is accepted again
+        with self.lock:
+            self.committed = False
 
     def stop(self):
         from ouroboros.platform_layer import request_process_tree_kill
@@ -180,13 +196,29 @@ def checkout_sha(repo_dir: pathlib.Path) -> str:
     """HEAD of the checkout, or "" when Git or the repository is unavailable (never a guess)."""
     from ouroboros.platform_layer import merge_hidden_kwargs
 
+    env = _checkout_observation_env()
+    kwargs = {"cwd": str(repo_dir), "check": False, "env": env, "timeout": BOOT_CHECKOUT_TIMEOUT_SEC}
+
+    def capture(args):
+        result = subprocess.run([selected_git(env), *args], capture_output=True, **merge_hidden_kwargs(kwargs))
+        return result.returncode, result.stdout, result.stderr
+
     try:
-        shown = subprocess.run([selected_git(), "rev-parse", "HEAD"], **merge_hidden_kwargs(
-            {"cwd": str(repo_dir), "capture_output": True, "text": True, "encoding": "utf-8", "check": False,
-             **({"env": host_environment()} if sys.platform == "linux" else {})}))
-    except OSError:
+        if not checkout_for_boot(repo_dir, capture, env=env):
+            return ""
+        shown = _capture_git(
+            subprocess.run, [selected_git(env), "rev-parse", "HEAD"], machine_stdout=True, **merge_hidden_kwargs(kwargs),
+        )
+    except InterruptedError:
+        raise
+    except (BootCheckoutUnverified, OSError, subprocess.SubprocessError):
         return ""
     return shown.stdout.strip() if shown.returncode == 0 else ""
+
+
+def _checkout_observation_env() -> dict[str, str]:
+    return {**(host_environment() if sys.platform == "linux" else os.environ),
+            "GIT_ALLOW_PROTOCOL": "", "GIT_NO_LAZY_FETCH": "1"}
 
 
 _LOADED_CHECKOUT_SHA = ""  # the commit whose modules this launcher process imported (remember_loaded_checkout)
@@ -253,7 +285,7 @@ def launcher_sources_changed(repo_dir: pathlib.Path, loaded_sha: str | None = No
             loaded.add((relative.with_suffix(".py") if relative.suffix == ".pyc" else relative).as_posix())
     probe = subprocess.run([selected_git(), "diff", "--quiet", loaded_sha, head, "--", *sorted(loaded)],
                            **merge_hidden_kwargs({"cwd": str(repo_dir), "capture_output": True, "check": False,
-                               **({"env": host_environment()} if sys.platform == "linux" else {})}))
+                                                  "env": _checkout_observation_env()}))
     return probe.returncode == 1
 
 
@@ -422,19 +454,44 @@ def _repo_manifest_matches(repo_dir: pathlib.Path, bundle_manifest: dict[str, An
     return all(str(installed.get(key) or "") == str(bundle_manifest.get(key) or "") for key in tracked_keys)
 
 
-def _run_git(context: BootstrapContext, args: list[str], *, cwd: pathlib.Path, check: bool = True) -> Any:
-    return context.hidden_run(
+def _git_text(stream: bytes | str | None, *, errors: str = "backslashreplace") -> str | None:
+    if isinstance(stream, bytes):
+        return stream.decode("utf-8", errors).replace("\r\n", "\n").replace("\r", "\n")
+    return stream
+
+
+def _capture_git(run: Callable[..., Any], command: list[str], *, machine_stdout: bool = False, **kwargs: Any) -> Any:
+    """Capture bytes before Windows' pipe readers can lose them to a locale decode (#5396).
+
+    Only successful machine stdout is strict; diagnostics must not mask a Git failure.
+    Keep the runner's check behavior and the former text-mode newline normalization.
+    """
+    try:
+        result = run(command, capture_output=True, **kwargs)
+    except subprocess.CalledProcessError as exc:
+        exc.stdout, exc.stderr = _git_text(exc.stdout), _git_text(exc.stderr)
+        raise
+    if isinstance(getattr(result, "stdout", None), bytes):
+        result.stdout = _git_text(result.stdout, errors="strict" if machine_stdout and not result.returncode
+                                  else "backslashreplace")
+    if isinstance(getattr(result, "stderr", None), bytes):
+        result.stderr = _git_text(result.stderr)
+    return result
+
+
+def _run_git(context: BootstrapContext, args: list[str], *, cwd: pathlib.Path, check: bool = True,
+             machine_stdout: bool = False) -> Any:
+    return _capture_git(context.hidden_run,
         [selected_git(), *args[1:]] if args[:1] == ["git"] else args,  # the chosen executable, never a cwd's git.exe
         cwd=str(cwd),
         check=check,
-        capture_output=True,
-        text=True,
+        machine_stdout=machine_stdout,
     )
 
 
-def _remote_url(context: BootstrapContext, repo_dir: pathlib.Path, remote_name: str) -> str:
-    result = _run_git(context, ["git", "remote", "get-url", remote_name], cwd=repo_dir, check=False)
-    return str(getattr(result, "stdout", "") or "").strip()
+def _remote_names(context: BootstrapContext, repo_dir: pathlib.Path) -> set[str]:
+    result = _run_git(context, ["git", "remote"], cwd=repo_dir, machine_stdout=True)
+    return {name.strip() for name in result.stdout.splitlines() if name.strip()}
 
 
 def _sha256_file(path: pathlib.Path) -> str:
@@ -499,7 +556,7 @@ def _configure_managed_clone(context: BootstrapContext, repo_dir: pathlib.Path, 
             f"Embedded managed repo bundle does not contain manifest source_sha {source_sha}."
         )
     _run_git(context, ["git", "checkout", "-B", local_branch, source_sha], cwd=repo_dir)
-    head = _run_git(context, ["git", "rev-parse", "HEAD"], cwd=repo_dir)
+    head = _run_git(context, ["git", "rev-parse", "HEAD"], cwd=repo_dir, machine_stdout=True)
     head_sha = str(getattr(head, "stdout", "") or "").strip()
     if head_sha != source_sha:
         raise RuntimeError(
@@ -510,10 +567,7 @@ def _configure_managed_clone(context: BootstrapContext, repo_dir: pathlib.Path, 
         if head_sha:
             _run_git(context, ["git", "branch", "-f", local_stable_branch, head_sha], cwd=repo_dir)
 
-    origin = _run_git(context, ["git", "remote"], cwd=repo_dir, check=False)
-    existing_remotes = {
-        line.strip() for line in str(getattr(origin, "stdout", "") or "").splitlines() if line.strip()
-    }
+    existing_remotes = _remote_names(context, repo_dir)
     if "origin" in existing_remotes:
         _run_git(context, ["git", "remote", "remove", "origin"], cwd=repo_dir, check=False)
     if remote_name in existing_remotes:
@@ -531,10 +585,7 @@ def _ensure_managed_remote(context: BootstrapContext, repo_dir: pathlib.Path, ma
     remote_name = manifest["managed_remote_name"]
     remote_url = manifest["managed_remote_url"]
 
-    remotes = _run_git(context, ["git", "remote"], cwd=repo_dir, check=False)
-    existing_remotes = {
-        line.strip() for line in str(getattr(remotes, "stdout", "") or "").splitlines() if line.strip()
-    }
+    existing_remotes = _remote_names(context, repo_dir)
     if remote_url:
         if remote_name in existing_remotes:
             _run_git(context, ["git", "remote", "set-url", remote_name, remote_url], cwd=repo_dir)
@@ -566,15 +617,14 @@ def _clone_repo_from_bundle(context: BootstrapContext, manifest: dict[str, Any])
 
 
 def _install_managed_repo(context: BootstrapContext, manifest: dict[str, Any], *, reason: str) -> str:
-    preserved_origin_url = _remote_url(context, context.repo_dir, "origin") if (context.repo_dir / ".git").exists() else ""
     archived_repo = _archive_existing_repo(context, reason)
-    temp_repo = _clone_repo_from_bundle(context, manifest)
+    temp_repo = None
     try:
+        temp_repo = _clone_repo_from_bundle(context, manifest)
         shutil.move(str(temp_repo), str(context.repo_dir))
-        if preserved_origin_url:
-            _run_git(context, ["git", "remote", "add", "origin", preserved_origin_url], cwd=context.repo_dir, check=False)
     except Exception:
-        _remove_if_exists(temp_repo)
+        if temp_repo is not None:
+            _remove_if_exists(temp_repo)
         if archived_repo is not None and not context.repo_dir.exists():
             shutil.move(str(archived_repo), str(context.repo_dir))
         raise
@@ -591,9 +641,26 @@ def ensure_managed_repo(context: BootstrapContext) -> str:
     if not (context.repo_dir.is_absolute() and context.data_dir.is_absolute()):
         raise RuntimeError("OUROBOROS_REPO_DIR and OUROBOROS_DATA_DIR must be absolute paths; nothing was moved.")
     manifest = load_bundle_manifest(context)
+
+    env = _checkout_observation_env()
+
+    def capture(args):
+        # Git pathnames are byte records; newline normalization belongs only to the text readers.
+        result = context.hidden_run([selected_git(env), *args], cwd=str(context.repo_dir), env=env,
+                                    capture_output=True, check=False, timeout=BOOT_CHECKOUT_TIMEOUT_SEC)
+        return result.returncode, result.stdout, result.stderr
+
+    try:
+        local_checkout = checkout_for_boot(context.repo_dir, capture, env=env)
+    except BootCheckoutUnverified as exc:
+        if not (context.repo_dir / "server.py").is_file():
+            raise
+        context.log.warning("Skipped managed Git bootstrap at %s: %s. Inspect Git and reopen the app to retry.",
+                            context.repo_dir, exc)
+        return "git-unverified"
     if not context.repo_dir.exists():
         return _install_managed_repo(context, manifest, reason="missing")
-    if not (context.repo_dir / ".git").exists():
+    if not local_checkout:
         from ouroboros.platform_layer import is_mount_point
 
         try:
@@ -724,7 +791,7 @@ def bootstrap_repo(context: BootstrapContext) -> bool:
         context.log.warning("World profile generation failed: %s", exc)
 
     deps_ok = True
-    if outcome != "unchanged":
+    if outcome not in {"unchanged", "git-unverified"}:
         deps_ok = install_deps(context)
         if not deps_ok:
             context.log.warning(
@@ -892,12 +959,14 @@ def shell_runtime_facts(repo_dir: pathlib.Path, seed: pathlib.Path | None, shell
 
 # Consumed by launcher.py's stdlib prologue before any package import.
 LAUNCHER_HANDOFF_ENV = "OUROBOROS_LAUNCHER_HANDOFF"
+PANIC_CARRIED_ENV = "OUROBOROS_PANIC_CARRIED"  # a lifecycle's carried Panic mark, handed to its successor (#5015)
+HANDOFF_PANIC_LOOK_SEC = 1.0  # the last look before an exec or a spawn; on macOS the main thread waits this long at most
 
 
 def exec_source_launcher(context: BootstrapContext, argv: list[str], *, release_lock: Callable[[], None],
                          acquire_lock: Callable[[], bool], before_release: Callable[[], None],
                          on_failure: Callable[[], None], desktop: bool, macos: bool, cancelled=lambda: False,
-                         windowed: Callable[..., bool] | None = None) -> None:
+                         windowed: Callable[..., bool] | None = None, carried: dict | None = None) -> str:
     """Hand off to compatible managed source; keep the shell on probe or spawn refusal.
 
     macOS selects its signed entry and probes imports/protocol with plain Python before
@@ -908,6 +977,15 @@ def exec_source_launcher(context: BootstrapContext, argv: list[str], *, release_
     Windows spawns a quoted argv, preserving an attached CLI console and hiding only when there is none. Remove the old icon while holding the lock; a definite
     refusal reacquires it before restoring the shell, or exits if another launcher took it.
     A successor that starts and then fails is not a spawn refusal; no retry state is kept.
+    ``carried``: a running lifecycle's Panic mark (``carried_panic_input``), handed on so the successor's starts
+    stay automatic: its owner's own input is not a new Panic, and no other is bypassed (``handed_panic_input``).
+    That mark is read again (``standing_panic``) after the import probe, on the calling thread, never the AppKit main
+    thread: a Panic standing returns its verdict with the shell untouched, for the caller's Panic exit. After the
+    teardown, right before the exec or the spawn, one last look within ``HANDOFF_PANIC_LOOK_SEC`` (``final``): a Panic
+    then is returned too, under the retaken lock; a look that does not finish in time hands nothing over. Admission is
+    asked after that look, the last step before the exec or the spawn: a Quit or Panic accepted during it wins (#5015).
+    On POSIX that admission and the exec are one decision with Panic's claim (``_SourceHandoff.commit``): a press
+    after it is not accepted, so an accepted Panic always keeps this process for its owner.
     """
     from ouroboros.platform_layer import IS_WINDOWS, inherited_console_kwargs
 
@@ -917,7 +995,7 @@ def exec_source_launcher(context: BootstrapContext, argv: list[str], *, release_
             context, desktop=desktop, python=(find_embedded_python(context.bundle_dir, macos=macos)
                 if entry is not None or frozen else context.embedded_python),
             require_macos_entry=entry is not None):
-        return  # old/rollback source or a missing dependency must not lose the working shell
+        return ""  # old/rollback source or a missing dependency must not lose the working shell
     handoff = source_handoff_argv(argv, keep_runtime_venv=entry is not None)
     if frozen:
         handoff += ["--seed-bundle", str(context.bundle_dir)]
@@ -929,9 +1007,23 @@ def exec_source_launcher(context: BootstrapContext, argv: list[str], *, release_
     context.log.info("Loading managed source launcher through %s", command[0])
     # The source shell needs the dependencies bootstrap installed in the userbase,
     # too. Do not export PYTHONHOME or change any child's process/bundle identity.
-    env = embedded_python_env(context.data_dir, {**os.environ, LAUNCHER_HANDOFF_ENV: "1"})
+    from ouroboros.settings_integrity import successor_settings_environ
+
+    env = embedded_python_env(context.data_dir, {**successor_settings_environ(), LAUNCHER_HANDOFF_ENV: "1", **(
+        {} if carried is None else {PANIC_CARRIED_ENV: json.dumps(carried)})})
     if cancelled():
-        return
+        return ""
+    standing = ""
+
+    def check() -> str:  # without a mark, the successor takes its own at its first start
+        return "" if carried is None else standing_panic(context.data_dir, carried, context.log, cancelled)
+
+    def final() -> str:  # bounded: on macOS the main thread runs it, and no window waits on a disk
+        looked = []
+        look = threading.Thread(target=lambda: looked.append(check()), name="panic-handoff-look", daemon=True)
+        look.start()
+        look.join(HANDOFF_PANIC_LOOK_SEC)
+        return looked[0] if looked else "unknown"
 
     def recover() -> None:  # a definite refusal after unlock
         if acquire_lock():
@@ -943,15 +1035,20 @@ def exec_source_launcher(context: BootstrapContext, argv: list[str], *, release_
     if not IS_WINDOWS:
         released = False
 
-        def replace() -> None:  # Stop is checked again after unlock, Panic's claim included
-            nonlocal released
+        def replace() -> None:  # Stop is checked again after unlock and the last look, Panic's claim included
+            nonlocal released, standing
             if source_handoff.begin(cancelled):
                 before_release()
                 release_lock()
                 released = True
-                if source_handoff.begin(cancelled):
-                    os.execve(command[0], command, env)  # returns only by raising
+                if not (standing := final()) and source_handoff.commit(cancelled):  # one decision with Panic's claim
+                    try:
+                        os.execve(command[0], command, env)  # returns only by raising
+                    finally:
+                        source_handoff.uncommit()
 
+        if standing := check():
+            return standing
         try:
             if windowed is not None and macos and desktop:
                 windowed(replace, cancelled)  # on the main thread once no window is in full screen, or never
@@ -961,14 +1058,19 @@ def exec_source_launcher(context: BootstrapContext, argv: list[str], *, release_
             context.log.error("The checkout's launcher did not start", exc_info=True)
         if released:  # a refusal before teardown leaves this shell as it was
             recover()
-        return
+        return "" if standing == "unknown" else standing
+    if standing := check():
+        return standing
     before_release()
     release_lock()
     try:
         if cancelled():
             if acquire_lock():
                 on_failure()
-            return  # the Panic owner must finish even if another launcher took the lock
+            return ""  # the Panic owner must finish even if another launcher took the lock
+        if standing := final():  # the last look, after the teardown and right before the spawn
+            recover()
+            return "" if standing == "unknown" else standing
         from ouroboros.server_control import _windows_restart_handoff
 
         # Use the direct-restart parent handle/stdio contract. A current source
@@ -976,7 +1078,7 @@ def exec_source_launcher(context: BootstrapContext, argv: list[str], *, release_
         # imports/runs, but cannot guarantee this pre-Popen-return stop boundary.
         with _windows_restart_handoff(env, context.log) as (_, inheritance):
             if not source_handoff.begin(cancelled):
-                return
+                return ""
             successor = None
             try:
                 successor = subprocess.Popen(command, env=env, **inherited_console_kwargs(),
@@ -986,8 +1088,9 @@ def exec_source_launcher(context: BootstrapContext, argv: list[str], *, release_
     except Exception:
         context.log.error("The checkout's launcher did not start", exc_info=True)
         recover()
-        return
+        return ""
     source_handoff.leave(0, cancelled)  # no atexit release over the successor's PID lock
+    return ""
 
 
 def source_launcher_importable(context: BootstrapContext, *, desktop: bool, python: str | None = None,
@@ -1003,10 +1106,12 @@ def source_launcher_importable(context: BootstrapContext, *, desktop: bool, pyth
     if require_macos_entry:
         code += ("\nif getattr(launcher, 'MACOS_SOURCE_ENTRY_PROTOCOL', None) != 1:\n"
                  "    raise SystemExit('Source launcher does not support macOS source entry protocol 1')\n")
-    env = embedded_python_env(context.data_dir, {**os.environ, "PYTHONPATH": str(context.repo_dir)})
+    env = embedded_python_env(context.data_dir, {**os.environ, "PYTHONPATH": str(context.repo_dir),
+                                                 "PYTHONIOENCODING": "utf-8:backslashreplace"})
     try:
         result = context.hidden_run([python or context.embedded_python, "-c", code], cwd=str(context.repo_dir),
-                                    env=env, capture_output=True, text=True, timeout=30)
+                                    env=env, capture_output=True, text=True, encoding="utf-8",
+                                    errors="backslashreplace", timeout=30)
         if result.returncode == 0:
             return True
         reason = _pip_output_tail(result)
@@ -1034,16 +1139,75 @@ def source_handoff_argv(argv, *, keep_runtime_venv: bool = False) -> list[str]:
     return handoff
 
 
-def automatic_launch_allowed(intent: str, data_dir: pathlib.Path, log: Any) -> bool:
-    if intent == "automatic":
-        from ouroboros.installation_stop import installation_panic
-
-        stopped = installation_panic(data_dir)
-        if stopped:
-            log.info("Automatic start skipped: Ouroboros was stopped with Panic.")
-            print("Ouroboros is stopped. Use Start to resume.", flush=True)
-            return False
+def automatic_launch_allowed(intent: str, data_dir: pathlib.Path, log: Any, carried=None) -> bool:
+    """An owner's start goes ahead; an automatic one stops at a standing Panic (``standing_panic``): an
+    unreceived input other than ``carried``, the one the owner's own start already took to its first generation,
+    or an input it cannot read (#5015)."""
+    if intent == "automatic" and standing_panic(data_dir, carried or {}, log):
+        log.info("Automatic start skipped: Ouroboros was stopped with Panic.")
+        print("Ouroboros is stopped. Use Start to resume.", flush=True)
+        return False
     return True
+
+
+def standing_panic(data_dir: pathlib.Path, carried: dict, log: Any,
+                   stopping: Callable[[], bool] = lambda: False) -> str:
+    """What stops a lifecycle's automatic start: ``"panic"`` for an unreceived Panic input other than ``carried``
+    (an accepted Panic whose server died before its exit code 99 included); ``"unreadable"`` when the input or the
+    receipt that would name it (``receipt_names``, strict) stays unreadable after one short re-read: unknown, so
+    fail closed, as for Panic, though no installation sweep follows it; else ``""`` (none, received or carried).
+    ``""`` too while ``stopping()``, checked before each read and after them: a Quit or this launcher's own Panic
+    owns the exit, and no read or re-read delays it. One rule for every gate: ``installation_stop.panic_input``. The
+    reads carry no deadline: local files, as every gate reads them (#5015)."""
+    from ouroboros.installation_stop import panic_input, receipt_names
+
+    for retry in (False, True):
+        if stopping():
+            return ""
+        try:
+            identity = panic_input(data_dir)
+            standing = bool(identity) and identity != carried and not receipt_names(data_dir, identity)
+            break
+        except (OSError, UnicodeError, ValueError):
+            if retry:
+                log.error("Panic input or receipt unreadable after a re-read: no automatic start (fail closed).",
+                          exc_info=True)
+                return "" if stopping() else "unreadable"
+            time.sleep(0.25)  # a passing error (an antivirus scan, a network share, a replaced state file) is no Panic
+    return "panic" if standing and not stopping() else ""
+
+
+def carried_panic_input(intent: str, data_dir: pathlib.Path) -> dict:
+    """The Panic input an owner's start takes to its first generation ({} for an automatic start or none):
+    the lifecycle's later starts are automatic and stop at any other (``standing_panic``). One short re-read, as
+    there; an input still unreadable is carried as none, so a later start stops at it once it reads (fail closed)."""
+    if intent == "automatic":
+        return {}
+    from ouroboros.installation_stop import panic_input
+
+    for retry in (False, True):
+        try:
+            return panic_input(data_dir)
+        except (OSError, UnicodeError):
+            if retry:
+                return {}
+            time.sleep(0.25)
+    return {}
+
+
+def handed_panic_input(text: str | None = None, handed_off: bool = True) -> dict | None:
+    """The carried Panic mark a source handoff's predecessor handed on (``exec_source_launcher``), its every start
+    then automatic; ``None`` when none was handed: the first start takes its own (``carried_panic_input``). ``text``:
+    the mark launcher.py's prologue already took off the environment, before its first child; it counts only with the
+    handoff marker its predecessor sets beside it (``handed_off``), never as one an unrelated process inherited."""
+    text = os.environ.pop(PANIC_CARRIED_ENV, text)
+    if text is None or not handed_off:
+        return None
+    try:
+        carried = json.loads(text)
+    except ValueError:
+        return {}
+    return carried if isinstance(carried, dict) else {}
 
 
 def launch_settings(data_dir: pathlib.Path, document: pathlib.Path, load: Callable[[], dict],

@@ -3,9 +3,11 @@
 // it says neither who speaks, nor whether the row stands alone, nor whether it ends that task.
 import { cardRowSummary as summarizeCardRow, isNonTerminalMediaHistoryRow, positiveTaskTerminalFact } from './chat_activity.js';
 import { normalizeLogTs, taskDoneIsTerminal } from './log_events.js';
-import { clearAnchoredCardRows, detachAnchoredCardRow, exactRowAnchor, historyNodeIsProtected, historyStamps, itemMatchesExactAnchor,
-    mergeHistoricalTimelineItem, mountedLineAnchor, sortBySource } from './chat_history_replay.js';
-import { updateLiveTimelineItem } from './chat_render_batch.js';
+import { blocksLiveCardRowReplacement, clearAnchoredCardRows, conflictsStoredIdentity, detachAnchoredCardRow, exactRowAnchor,
+    historyNodeIsProtected, historyStamps, itemMatchesExactAnchor, mergeHistoricalTimelineItem, mountedLineAnchor, pendingRowKey,
+    rowAddressStem, sortBySource } from './chat_history_replay.js';
+import { captureLiveCardProjection, liveCardProjectionChanged, updateLiveTimelineItem } from './chat_render_batch.js';
+import { serviceStopCardRow } from './task_checkpoints.js';
 import { compareTimelineOrder, timelineTime } from './chat_timeline_order.js';
 export { anchorCard } from './chat_timeline_order.js';
 
@@ -14,34 +16,47 @@ const taskKey = value => String(value || '').trim();
 const CARD_ROW_PHASES = new Map([['timeline', 'warn'], ['reviews', 'result']]);
 
 export function placedCardRow(msg) {
-    const placement = taskKey(msg?.card_row);
-    const phase = CARD_ROW_PHASES.get(placement);
     const taskId = taskKey(msg?.task_id);
-    return phase && taskId ? { placement, phase, taskId } : null;
+    if (!taskId) return null;
+    const system = msg.role === 'system' && msg.narration !== true && !msg.lifecycle && !msg.lifecycle_virtual
+        && !msg.origin_projected && !msg.delegated_activity;
+    if (system && msg.system_type === 'task_checkpoint') {
+        const service = serviceStopCardRow(msg);
+        return service ? { taskId, placement: 'timeline', opensCard: true, service } : null;
+    }
+    const placement = taskKey(msg.card_row), phase = CARD_ROW_PHASES.get(placement);
+    return phase ? { placement, phase, taskId, opensCard: system && placement === 'timeline'
+        && msg.is_progress === true && Boolean(taskKey(msg.card_row_id)) && msg.project_mirror !== true } : null;
 }
 
-// A work's own saved line (a root's or a child's) is quoted by its own address, never its card's.
-export const lineReplyFields = (msg) => (msg?.row_address && !msg.lifecycle
-    && msg.role !== 'system' && msg.system_type !== 'subagent_terminal_notice'
-    ? { replyAddress: msg.row_address, replyRole: 'assistant' } : {});
+// A task's own saved speech and independent System notes quote their own row. Lifecycle, folded evidence and
+// retained projections may be drawn within the same card but carry no independently quotable line.
+export function lineReplyFields(msg) {
+    if (!(msg?.row_address || pendingRowKey(msg)) || msg.lifecycle || msg.lifecycle_virtual || msg.origin_projected
+        || msg.delegated_activity || msg.system_type === 'subagent_terminal_notice' || msg.role === 'user'
+        || (msg.role === 'system' && msg.narration === true)) return {};
+    const system = msg.role === 'system';
+    return { replyAddress: msg.row_address || '', replyRole: system ? 'system' : 'assistant',
+        replyAuthorLabel: msg.reply_author_label || '', replyAuthorDefault: msg.reply_author_default === true,
+        ...(system && { replyWords: String(msg.text ?? msg.content ?? '').trim().slice(0, 200) }),
+        pendingRow: typeof msg.pending_row === 'string' ? msg.pending_row : '', storedHistoryId: msg.stored_history_id || msg.history_id || '' };
+}
 
 export function cardRowSummary(msg, phase, rawTs = '') {
     const system = msg?.role === 'system' && msg?.narration !== true
         && !msg?.lifecycle_virtual && !msg?.origin_projected;
-    return { ...summarizeCardRow(msg, phase, rawTs),
-        replyAddress: system ? msg.row_address || '' : '',
-        replyRole: system ? 'system' : (msg?.role && msg.role !== 'system' ? String(msg.role) : 'unauthored') };
+    return { ...summarizeCardRow(msg, phase, rawTs), replyAddress: '', pendingRow: '',
+        replyRole: system ? 'system' : (msg?.role && msg.role !== 'system' ? String(msg.role) : 'unauthored'),
+        ...(system ? lineReplyFields(msg) : {}) };
 }
 
-export function mergePlacedCardRow(record, msg, { phase }, rawTs, { anchor = null, anchoredRecords = null } = {}) {
-    const summary = cardRowSummary(msg, phase, rawTs);
+export function mergePlacedCardRow(record, msg, { phase, service }, rawTs, { anchor = null, anchoredRecords = null } = {}) {
+    const summary = service ? { ...service, receipt: false, ...lineReplyFields(msg) } : cardRowSummary(msg, phase, rawTs);
     const ts = normalizeLogTs(rawTs);
     // Replay keeps source/order/page identity.
     if (msg.history_id) return mergeHistoricalTimelineItem(record, summary, msg, ts, { anchor, anchoredRecords });
     const existing = anchor ? record.items.find((it) => it.dedupeKey === summary.dedupeKey) : null;
-    const stale = existing && Number.isSafeInteger(existing.cardRowRevision)
-        && (!Number.isSafeInteger(summary.cardRowRevision) || summary.cardRowRevision <= existing.cardRowRevision);
-    const detached = Boolean(existing && !stale
+    const detached = Boolean(existing && !blocksLiveCardRowReplacement(existing, summary, rawTs)
         && (!summary.replyAddress || summary.replyAddress !== existing.replyAddress)
         && itemMatchesExactAnchor(existing, anchor)
         && detachAnchoredCardRow(existing, summary.dedupeKey));
@@ -49,13 +64,14 @@ export function mergePlacedCardRow(record, msg, { phase }, rawTs, { anchor = nul
     const { timelineUpdate } = updateLiveTimelineItem(record, summary, {
         ts, rawTs, syntheticKey: summary.dedupeKey, headline: summary.headline, inPlaceByKey: true,
     });
-    if (detached) sortBySource(record);
+    if (detached || timelineUpdate === 'patch-at') sortBySource(record);
     return !['none', 'duplicate-skip'].includes(timelineUpdate);
 }
 
 // One room's exact work-card line and the temporary revisions it keeps mounted. The room owns
 // page changes and viewport writes; placed-row replay owns which older lines those changes retire.
-export function createPlacedCardAnchors({ repaint, updateCount, withStableViewport }) {
+export function createPlacedCardAnchors({ repaint, updateCount, withStableViewport, get, mint, leaveFallback,
+    show, watchPending, observeCancel, readReviews, syncHistory }) {
     let anchor = null;
     const anchoredRecords = new Set();
 
@@ -73,8 +89,27 @@ export function createPlacedCardAnchors({ repaint, updateCount, withStableViewpo
     }
 
     return {
+        // Own progress can be a card's first line. A receipt that only names a task needs its card already here.
+        attach(msg, rawTs = '', options = {}) {
+            const placed = placedCardRow(msg);
+            if (!placed) return undefined;
+            const { taskId, placement, opensCard } = placed, prior = get(taskId);
+            if (!prior && !opensCard) return undefined;
+            if (leaveFallback(msg) === false) return false;
+            return withStableViewport(() => {
+                const record = prior || mint(msg, taskId), before = captureLiveCardProjection(record);
+                const fresh = mergePlacedCardRow(record, msg, placed, rawTs, { anchor, anchoredRecords });
+                if (msg.pending_row && !msg.row_address) watchPending(record, msg.pending_row);
+                if (opensCard && msg.cancelable === true) observeCancel(taskId, msg);
+                const changed = fresh && repaint(record);
+                updateCount(record);
+                show(record, rawTs, options);
+                if (fresh && placement === 'reviews') readReviews(taskId);
+                if (fresh && !msg.history_id && record.finished && msg.terminal_receipt) syncHistory();
+                return Boolean(changed || liveCardProjectionChanged(before, record));
+            });
+        },
         forget(record) { anchoredRecords.delete(record); },
-        merge(record, msg, placed, rawTs) { return mergePlacedCardRow(record, msg, placed, rawTs, { anchor, anchoredRecords }); },
         beginPage(direction, target) {
             if (!['recent', 'latest', 'around', 'revisit'].includes(direction)) return;
             anchor = direction === 'around' ? exactRowAnchor(target) : null;
@@ -187,8 +222,15 @@ export function createChildBubbles() {
 const answerLine = record => record.items.find(item => item.dedupeKey === `subagent-result:${record.groupId}`);
 const liveFacts = row => JSON.stringify([row.task_id, row.ts, row.role, row.system_type || '', Boolean(row.is_progress),
     String(row.source || ''), String(row.content ?? row.text ?? '')]);
-const sameRow = (a, b) => (a.history_id && b.history_id ? a.history_id === b.history_id
-    : a.row_address && b.row_address ? a.row_address === b.row_address : Boolean(a.ts) && liveFacts(a) === liveFacts(b));
+const rowId = row => row.history_id || row.stored_history_id;
+const sameRow = (a, b) => {
+    if (a.history_id && b.history_id) return a.history_id === b.history_id;
+    const id = rowId(a), other = rowId(b);
+    if (id && other && id !== other) return false;
+    if (a.row_address && b.row_address) return a.row_address === b.row_address
+        || Boolean(id && other && rowAddressStem(a.row_address) && rowAddressStem(a.row_address) === rowAddressStem(b.row_address));
+    return Boolean(a.ts) && liveFacts(a) === liveFacts(b);
+};
 const rowOrder = ({ ts, history_position: at }) => ({ ...timelineTime(ts), historySource: at?.source, historyOffset: at?.offset });
 /** The key a line of a child's own words is known by until it has a saved identity: the facts its live frame and saved row
  * share (`liveFacts`, its time as drawn), so words of another kind, voice or source at that time are another line. */
@@ -197,7 +239,7 @@ export const childLineKey = (childId, row, ts = row.ts) => `subagent-line:${chil
 // What a row says for itself, without the ending its page stamped on it (that ending is the answer's): its words and every
 // fact its identity is read by.
 const ROW_WORDS = ['role', 'system_type', 'is_progress', 'source', 'text', 'content', 'notice', 'narration', 'ts', 'task_id',
-    'row_address', 'history_id', 'history_position'];
+    'row_address', 'history_id', 'history_position', 'stored_history_id', 'pending_row', 'reply_author_label', 'reply_author_default'];
 const ownWords = row => Object.fromEntries(ROW_WORDS.filter(key => row[key] !== undefined).map(key => [key, row[key]]));
 
 // A report with a known attempt keeps that placement on this card. A later page's
@@ -218,7 +260,7 @@ const savedWordLine = (record, id) => id && record.items.find(item => item.histo
 const compatibleAttempt = (a, b) => a == null || b == null || a === b;
 // With no exact saved match, use the address or live occurrence. Neither equates two different saved ids or attempts.
 const lineOf = (record, row, held, attempt) => record.items.filter(item => item !== held
-    && !(item.historyId && row.history_id) && compatibleAttempt(item[reportPlacement], attempt)
+    && !(item.historyId && row.history_id) && !conflictsStoredIdentity(item, rowId(row)) && compatibleAttempt(item[reportPlacement], attempt)
     && (item.replyAddress && row.row_address ? item.replyAddress === row.row_address
         : item.occurrenceKey === childLineKey(record.groupId, row))).pop();
 
@@ -305,18 +347,6 @@ export function takeChildAnswer(record, row, attemptOf, ending = record.replayed
         if (saved && !row.history_id) adopt(record, line, { history_id: saved, history_position: line.historyPosition });
     }
     return words ? { words, own: false, keep } : null;
-}
-
-/** A hidden room can show only what the ordinary timeline would show as its own assistant text. Shared appearances,
- * cards, connector/external attribution and attachment notices wait for the full room projection. */
-export function isWindowText(row, knownChild) {
-    return row?.role === 'assistant' && ['', 'proactive_message'].includes(row.system_type || '')
-        && !row.is_progress && !row.card_row && !row.msg_type && !row.narration && !row.relay && !row.origin_projected
-        && !row.text_placeholder && !row.attachments?.length && !row.presence_contact
-        && !row.parent_task_id && !row.subagent_task_id && row.delegation_role !== 'subagent'
-        // RoomResolver can attest a physical retry as a root of the original logical work.
-        && (!row.task_id || !knownChild(row.task_id) && !!row.root_task_id
-            && (row.task_id === row.root_task_id || row.delegation_role === 'root'));
 }
 
 /**

@@ -11,6 +11,7 @@
 // PER FACET and outranks the aggregate: `daemonAnswered` is the one predicate, and the status line asks the facets
 // before it repeats any runtime claim. Pure helpers up top are node-tested without a DOM.
 
+import { writeText } from './kept_rows.js';
 import { bindAccountAction, paintAccountFamilies } from './harness_account_rows.js';
 import { capabilityMarkup, createAccountResourcesController, resourcePanelId, resourceReadGap,
     resourceSummary, targetFor } from './account_resources.js';
@@ -32,20 +33,30 @@ import {
     capabilityMarksReadFailedAt,
     claudexorPreparationLine,
     claudexorStatus,
+    datedQuotaBlock,
+    extraCertificateDiagnostic,
     facetReadState,
     familyLabel,
+    INCLUDED_USAGE_DENIED, quotaWindowCoversText, quotaWindowIsGeneral, undatedTextQuotaBlock,
     nextUpAccount,
     quotaConstraintFact,
     readsFor,
+    refusalOutdates,
 } from './claudexor_status_store.js';
 import { createRestartController } from './claudexor_restart.js';
 import { openConfirmDialog } from './confirm_dialog.js';
 import { planLabel } from './harness_presentation.js';
 import { createLoginCardController, normalizeProfileName } from './harness_login_cards.js';
+import { fmt } from './i18n.js';
 import { refreshMaintenanceCatalogs } from './settings_catalog.js';
 import { createHarnessMaintenanceController, currentMissing, maintenanceOperationPending } from './harness_maintenance.js';
 import { formatRelativeAge } from './ui_helpers.js';
 import { absoluteTime, escapeHtmlAttr as escapeHtml } from './utils.js';
+
+// The entry point in use for these names: its tests import them from here. Each is
+// defined once, where its rule lives (the store owns the payload projections and the
+// family name, harness_profile_names.js the profile-name alphabet), and re-exported.
+export { accountName, accountRows, familyLabel, normalizeProfileName };
 
 // ---------------------------------------------------------------------------
 // Pure helpers.
@@ -86,6 +97,8 @@ export function verificationBadge(profile, { known = true } = {}) {
                 label: availability === 'unknown' ? 'Login status unknown' : 'Not verified',
             };
         }
+        // Google accepted the sign-in and refuses the account where it runs (#793): no sign-in changes that.
+        if (profile?.location_refusal) return { tone: 'warn', label: 'Signed in · Unavailable in this location' };
         if (verification) {
             return { tone: 'error', label: `Verification ${verification}` };
         }
@@ -115,42 +128,31 @@ export function humanizeResetAt(resetsAt, nowMs = Date.now()) {
 }
 
 export function quotaSummary(snapshots, harnessId, subjectId = '',
-                             { quotaRead = READ_OK, nowMs = Date.now(), absences = [] } = {}) {
-    // The exhausted window is SHOWN with its reset time, never hidden (Q2-б):
-    // hiding it would make the D28 fallback to API money unexplainable. What
-    // CHANGED is only the wording — the owner asked for the limit text to be
-    // compact and understandable, so "window exhausted — resets
-    // 2026-08-09T21:04:00Z" became "Limit reached · resets in 2h".
-    //
+                             { quotaRead = READ_OK, nowMs = Date.now(), absences = [], availabilityScope, account = null } = {}) {
+    // Keep a spent window and its known reset visible: they explain why a request may fall back.
     // `quotaRead` is the QUOTA facet's own provenance. A refused quota read is
     // not a zero and not a full window: it licenses no usage claim at all,
     // while the catalogue and account facets beside it stay authoritative.
     if (quotaRead !== READ_OK) {
         return { label: 'Limits not checked', exhausted: false, resetsAt: '', tone: 'muted' };
     }
-    const freshRowsFor = (wantedSubject) => (snapshots || []).filter((snap) => {
+    const own = (snapshots || []).filter((snap) => {
         const subject = snap?.subject || {};
         if (String(subject.harness || '') !== String(harnessId)) return false;
         // EXACT subject. A wildcard made one row report another subject's
         // exhausted window — red styling and all — as its own, and a null
         // subject (an unprofiled API-key route) belongs to no named row,
         // whatever that row's id.
-        if (String(subject.subject_id || '') !== String(wantedSubject)) return false;
-        // The RUNTIME ignores a stale reading ("an old reading must not block a lane",
-        // subagents.py `_exhausted_window`), so a card that paints one red is
-        // reporting a block that will not happen: the lane still dispatches. Same bar,
-        // same answer, on both sides of the glass.
-        return String(snap?.freshness || '') === 'fresh';
+        return String(subject.subject_id || '') === String(subjectId);
     });
-    const rows = freshRowsFor(subjectId);
+    // Only current windows provide the measured share. A separate engine verdict can carry a still-live dated block.
+    const rows = own.filter(snap => snap.freshness === 'fresh');
+    const undated = rows.map(snap => undatedTextQuotaBlock(snap, availabilityScope, nowMs)).filter(Boolean);
+    const denied = undated.some(block => block.denied);
+    const undatedBlock = denied || (!availabilityScope?.model && undated.length > 0);
     let worst = null;
-    // A fully used ratio without a valid future reset is non-blocking and shown as
-    // "availability not proven", unless an explicit active cooldown is in effect.
-    // The runtime's own bar, per snapshot: spent when a constraint is cooling down OR
-    // its window is fully used with a future reset — ANY constraint, not just the highest
-    // ratio. Reading exhaustion off `worst` alone hid a cooling constraint whenever
-    // some other window happened to report a larger used_ratio, and dropped it
-    // entirely when the cooling one reported no ratio at all.
+    // A full window with no live date or engine block proves no availability.
+    // Any blocking window counts, not only the one with the highest reported share.
     let exhausted = false;
     let unknown = false;
     let exhaustedResetsAt = '';
@@ -160,17 +162,12 @@ export function quotaSummary(snapshots, harnessId, subjectId = '',
             const used = constraint.used_ratio;
             const fact = quotaConstraintFact(constraint, nowMs);
             const spent = fact.exhausted;
-            const models = Array.isArray(constraint.applies_to_models)
-                ? constraint.applies_to_models.filter(Boolean) : [];
-            if (models.length) {
-                // A non-null applies_to_models is a PER-MODEL cap — the daemon
-                // schema's own words: "a model-specific cap never cools a
-                // different model on the same subject" (@claudexor/schema
-                // quota.ts). So it must never paint the whole account
-                // exhausted, and its ratio is not the account's bar: a spent
-                // scope becomes a compact note beside the account label.
+            // An image-only counter is no reading of the text share: a full one never paints the account spent.
+            if (!quotaWindowCoversText(constraint)) continue;
+            if (!quotaWindowIsGeneral(constraint)) {
+                // Model and prefix caps never paint the whole account or its bar as spent.
                 if (spent || fact.unknown) {
-                    const label = String(constraint.label || constraint.id || models.join(', '));
+                    const label = constraint.label || constraint.id || 'Model limit';
                     scopedSpent.push(`${label} ${spent ? 'spent' : 'availability not proven'}`);
                 }
                 continue;
@@ -188,12 +185,16 @@ export function quotaSummary(snapshots, harnessId, subjectId = '',
         }
     }
     const note = [...new Set(scopedSpent)].join(', ');
-    const resetsAt = exhausted ? (exhaustedResetsAt || worst?.resetsAt || '') : (worst?.resetsAt || '');
+    exhausted ||= undatedBlock;
+    const resetsAt = undatedBlock ? datedQuotaBlock(own.filter(row => row.subject?.credential_route === 'vendor_native'), nowMs)?.resets_at || ''
+        : (exhaustedResetsAt || worst?.resetsAt || '');
     const resets = humanizeResetAt(resetsAt, nowMs);
+    const percent = worst ? `${Math.min(100, Math.round(worst.used * 100))}% used` : '';
     let base = '';
-    if (exhausted) base = `Limit reached${resets ? ` · resets ${resets}` : ''}`;
+    if (denied && !resetsAt) base = [percent, INCLUDED_USAGE_DENIED].filter(Boolean).join(' · ');
+    else if (exhausted) base = `Limit reached${resets ? ` · resets ${resets}` : ''}`;
     else if (worst) {
-        base = `${Math.min(100, Math.round(worst.used * 100))}% used${resets ? ` · resets ${resets}` : ''}`;
+        base = `${percent}${resets ? ` · resets ${resets}` : ''}`;
         if (unknown) base += ' · availability not proven';
     }
     // Match typed gaps by the exact current subject only, as the windows are.
@@ -222,7 +223,13 @@ export function quotaSummary(snapshots, harnessId, subjectId = '',
     // it as text only; it never chooses reason, tone, login action, or routing.
     const absenceDetail = reason && typeof absence?.detail === 'string'
         ? absence.detail.trim() : '';
-    const gap = [absenceLabel, absenceDetail].filter(Boolean).join(' · ');
+    // Beside Google's refusal of the `account` the line is for (#793), a failed refresh quoting the sentence its row
+    // already states keeps its label alone, and a sign-in rejection asked before that refusal (`refusalOutdates`)
+    // is no sign-in claim now: the gap alone, its words dated under the account's resources.
+    const said = String(account?.location_refusal || '');
+    const repeated = reason === 'refresh_failed' && Boolean(said) && absenceDetail === said;
+    const gap = refusalOutdates(account, absence) ? 'Usage unavailable'
+        : [absenceLabel, repeated ? '' : absenceDetail].filter(Boolean).join(' · ');
     if (!base && !note) {
         return {
             label: gap || 'Usage unavailable',
@@ -239,11 +246,6 @@ export function quotaSummary(snapshots, harnessId, subjectId = '',
     };
 }
 
-// The profile-id alphabet lives with the login card now (its own "name the
-// account" face applies the same validation the Add-account dialog does);
-// re-exported so this module keeps its established import path.
-export { normalizeProfileName };
-
 export async function promptProfileName({ dialogImpl = openConfirmDialog, family = '' } = {}) {
     // pywebview's WKWebView implements no window.prompt — it answers null
     // silently, so the old prompt()-based Add-account flow was a dead button on
@@ -254,10 +256,11 @@ export async function promptProfileName({ dialogImpl = openConfirmDialog, family
     // slug-legal survives of ("Работа") re-asks with the engine's contract
     // spelled out instead of offering an illegal all-separator id.
     let initialValue = '';
-    let body = `Name for the additional ${family || 'agent'} account (e.g. work, backup).`
+    let bodyParams = { family: family || fmt('agent') };
+    let body = 'Name for the additional {family} account (e.g. work, backup).'
         + ' Lowercase letters, digits, "-" and "_" — anything else becomes "-".';
     for (;;) {
-        const answer = await dialogImpl({ title: 'Add account', body, input: true, initialValue });
+        const answer = await dialogImpl({ title: 'Add account', body, bodyParams, input: true, initialValue });
         if (!answer?.confirmed) return '';
         const raw = String(answer.value || '').trim();
         const normalized = normalizeProfileName(raw);
@@ -268,14 +271,16 @@ export async function promptProfileName({ dialogImpl = openConfirmDialog, family
             // all): re-ask with the contract spelled out instead of
             // abandoning the add or submitting a name the engine refuses.
             initialValue = '';
-            body = `"${raw}" cannot become an account name. `
+            bodyParams = { raw };
+            body = '"{raw}" cannot become an account name. '
                 + 'Enter a name that starts with a lowercase letter or digit — '
                 + 'letters, digits, "-" and "_", at most 64 characters.';
             continue;
         }
         if (normalized === raw) return normalized;
         initialValue = normalized;
-        body = `"${raw}" will be saved as "${normalized}" — edit the name or continue.`;
+        bodyParams = { raw, normalized };
+        body = '"{raw}" will be saved as "{normalized}" — edit the name or continue.';
     }
 }
 
@@ -286,13 +291,6 @@ export function runtimeActionLabel(payload) {
     if (state === 'update_available') return 'Update & connect';
     return 'Connect';
 }
-
-// The facets the status contract declares, restated here for this module's
-// own iteration order. The AUTHORITY is the store's `STATUS_FACETS` — that is
-// the literal tests/test_gateway_parity.py greps and compares with
-// `ClaudexorStatusReads` — and a node pin welds this spelling to the store's,
-// so the two cannot drift and this list inherits the contract transitively.
-export const READ_FACETS = ['catalog', 'accounts', 'quota'];
 
 export function unreadFacets(payload) {
     // Which facets did NOT answer, in contract order. Empty means everything
@@ -353,15 +351,18 @@ export function daemonStatusLine(payload, { checking = false, reads = null } = {
 // owner can do stays on the line (recovery admits no product work, its import
 // progress, explicit store failures, a stop while not serving); measurements (home, heap,
 // loop, store, jobs, caps) are the banner's Diagnostics, opened on demand.
-function withEngineFacts(line, payload) {
+function withEngineFacts(line, payload, note) {
     if (!line) return line;
-    const { visible, diagnostics, healthWarning } = engineFacts(payload);
-    const shown = visible.filter((fact) => !line.text.includes(fact));
-    const known = new Set((line.facts || []).map(([label]) => label));
-    const text = healthWarning && line.text === 'Claudexor ready' ? 'Claudexor running' : line.text;
-    return { ...line, tone: healthWarning && TONE_RANK[line.tone] < TONE_RANK.warn ? 'warn' : line.tone,
+    const { visible, diagnostics, storeWarning, caRefused } = engineFacts(payload);
+    // A startup CA warning supplements the chosen status; it does not decide which read to report.
+    const chosen = note ? faultOutranksReassurance(line, note) : line;
+    const healthWarning = storeWarning || caRefused;
+    const shown = visible.filter((fact) => !chosen.text.includes(fact));
+    const known = new Set((chosen.facts || []).map(([label]) => label));
+    const text = healthWarning && chosen.text === 'Claudexor ready' ? 'Claudexor running' : chosen.text;
+    return { ...chosen, tone: healthWarning && TONE_RANK[chosen.tone] < TONE_RANK.warn ? 'warn' : chosen.tone,
         text: [text, ...shown].join(' · '),
-        facts: [...(line.facts || []), ...diagnostics.filter(([label]) => !known.has(label))] };
+        facts: [...(chosen.facts || []), ...diagnostics.filter(([label]) => !known.has(label))] };
 }
 
 function engineFacts(payload) {
@@ -372,6 +373,11 @@ function engineFacts(payload) {
     const diagnostics = [];
     if (daemon.ownership_problem) return { visible, diagnostics };
     if (payload?.config_dir) diagnostics.push(['Home', String(payload.config_dir)]);
+    // The same line serves the Accounts list, which has neither Diagnostics nor the Restart button: it names where both are.
+    const caRefused = Boolean(daemon.extra_ca?.refused);
+    if (caRefused) visible.push('Extra certificate bundle not used at startup. Diagnostics and Restart Claudexor are on provider pages under Subscriptions.');
+    const certificates = extraCertificateDiagnostic(daemon.extra_ca);
+    if (certificates) diagnostics.push(['Extra certificates', certificates]);
     const exit = daemon.last_exit;
     if (exit) {
         const cause = String(exit.classification || 'unclassified').replaceAll('_', ' ');
@@ -403,7 +409,7 @@ function engineFacts(payload) {
         diagnostics.push(['Loop', `p99 ${value(loop.delay?.p99Ms, ' ms')}, max ${value(loop.delay?.maxMs, ' ms')}, busy ${busy} (${value(loop.windowMs, ' ms')} window)`]);
     }
     const store = daemon.store;
-    const healthWarning = store?.integrity === 'failed' || store?.flusher?.state === 'down';
+    const storeWarning = store?.integrity === 'failed' || store?.flusher?.state === 'down';
     if (store) {
         // Only explicit engine verdicts, not thresholds or absent measurements, are exceptions to folding.
         if (store.integrity === 'failed') visible.push('Store integrity failed');
@@ -429,7 +435,7 @@ function engineFacts(payload) {
         };
         diagnostics.push(['Effective caps', `total ${cap('maxConcurrent', 'max_concurrent')}, model ${cap('maxConcurrentModelOperations', 'max_concurrent_model_operations')}, other ${cap('maxConcurrentNonModelJobs', 'max_concurrent_non_model_jobs')}`]);
     }
-    return { visible, diagnostics, healthWarning };
+    return { visible, diagnostics, storeWarning, caRefused };
 }
 
 function daemonBaseStatusLine(payload, { checking = false, reads = null } = {}) {
@@ -447,18 +453,17 @@ function daemonBaseStatusLine(payload, { checking = false, reads = null } = {}) 
     if (daemon.ownership_problem) {
         return { tone: 'error', text: `This daemon home is not managed from here: ${daemon.ownership_problem}` };
     }
-    // A facet can fail WITHOUT the aggregate hearing about it: an envelope that
-    // arrived in the wrong shape is a failed read, not an exception, so the
-    // daemon still reports `running`. The panel then said "Claudexor ready" in
-    // green while the row underneath said the accounts were not checked — one
-    // screen, two contradictory claims, the reassuring one on top. The status
-    // line asks the FACETS, not the aggregate, and it does so BEFORE the
-    // runtime branches, which used to return above the facet logic and hide the
-    // gaps entirely.
+    // Check the facets before any runtime branch can return and hide a gap.
+    // A malformed envelope fails one read without throwing, so the daemon can
+    // still report `running`. Trusting that aggregate put "Claudexor ready"
+    // in green above a row saying the accounts had not been checked.
     const facetReads = reads || readsFor(payload);
     const unread = STATUS_FACETS.filter((facet) => facetReads[facet] !== READ_OK);
     const gapNames = facetGapNames(facetReads);
     const unreadTail = gapNames ? ` ${capitalize(gapNames)} were not read.` : '';
+    // Below the release that served this data, the server's one sentence of where the engine stands (`engine_standing`)
+    // replaces each local guess below of what a start does; a payload without it keeps those words.
+    const standing = daemon.engine_standing || '';
     if (runtimeState === 'installing') {
         // The branch condition IS the phase: say "installing", not a hedge
         // that makes a minutes-long download read like a sub-second probe.
@@ -466,7 +471,7 @@ function daemonBaseStatusLine(payload, { checking = false, reads = null } = {}) 
     }
     if (runtimeState === 'error') {
         const detail = runtime.last_error ? `: ${runtime.last_error}.` : '.';
-        return { tone: 'error', text: `Claudexor needs repair${detail} Connect retries automatically.${unreadTail}` };
+        return { tone: 'error', text: `Claudexor needs repair${detail} ${standing || 'Connect retries automatically.'}${unreadTail}` };
     }
     // The staged-update line asserts the current engine is still SERVING. Only
     // say that when this reading actually saw it serve; otherwise the facets
@@ -482,17 +487,17 @@ function daemonBaseStatusLine(payload, { checking = false, reads = null } = {}) 
         const gap = gapNames ? `${capitalize(gapNames)} were not read` : 'The status answer did not complete';
         return { tone: 'warn', text: `${gap}${daemon.last_error ? `: ${daemon.last_error}` : ''}. Claudexor ${target} is staged and activates after the daemon next restarts.` };
     }
-    // A LOWER pin never activates: planned restarts keep the newer engine, and
-    // after it stops the older one may refuse data the newer one served. The
-    // same facet gate decides whether the line may say what is serving.
+    // A LOWER pin never activates: planned restarts keep the newer engine, and after it stops the older one may refuse
+    // the data the newer one served. The server's sentence names both releases, so beside it the line names only the
+    // engine it saw. The same facet gate decides whether the line may say what is serving.
     if (runtimeState === 'newer_serving') {
         const pinned = runtime.target_version || '?';
-        const refusal = `After Quit, Restart Claudexor, Panic or an engine exit, ${pinned} may refuse data a newer engine served.`;
+        const pins = `this Ouroboros version pins older Claudexor ${pinned}. After Quit, Restart Claudexor, Panic or an engine exit, ${pinned} may refuse data a newer engine served.`;
         if (!unread.length) {
-            return { tone: 'warn', text: `Engine ${daemon.engine_version || '?'} keeps serving; this Ouroboros version pins older Claudexor ${pinned}. ${refusal}` };
+            return { tone: 'warn', text: `Engine ${daemon.engine_version || '?'} keeps serving${standing ? `. ${standing}` : `; ${pins}`}` };
         }
         const gap = gapNames ? `${capitalize(gapNames)} were not read` : 'The status answer did not complete';
-        const pinNote = `Last observed engine ${daemon.engine_version || '?'}. This Ouroboros version pins older Claudexor ${pinned}. ${refusal}`;
+        const pinNote = `Last observed engine ${daemon.engine_version || '?'}. ${standing || capitalize(pins)}`;
         return { tone: 'warn', pinNote, text: `${gap}${daemon.last_error ? `: ${daemon.last_error}` : ''}. ${pinNote}` };
     }
     if (status === 'running') {
@@ -516,15 +521,15 @@ function daemonBaseStatusLine(payload, { checking = false, reads = null } = {}) 
     const version = runtime.version ? ` ${runtime.version}` : '';
     if (status === 'not_provisioned') {
         if (runtimeState === 'ready') {
-            return { tone: 'muted', explainsUnread: true, text: `Claudexor${version} is ready. Connect an account to start Ouroboros’s own agent daemon.` };
+            return { tone: 'muted', explainsUnread: true, text: `Claudexor${version} is ready. ${standing || 'Connect an account to start Ouroboros’s own agent daemon.'}` };
         }
-        return { tone: 'muted', explainsUnread: true, text: 'No accounts connected yet. Connect installs Claudexor and starts Ouroboros’s own agent daemon automatically.' };
+        return { tone: 'muted', explainsUnread: true, text: standing || 'No accounts connected yet. Connect installs Claudexor and starts Ouroboros’s own agent daemon automatically.' };
     }
     if (status === 'stale') {
         // An idle owned home and an observed crash share this liveness state.
         // daemonStatusLine appends any saved exit fact without changing tone;
         // the next explicit wake or delegated run still owns restart policy.
-        return { tone: 'muted', explainsUnread: true, text: `Claudexor${version} is installed; the agent daemon is not running. It starts automatically on the next login or delegated run.` };
+        return { tone: 'muted', explainsUnread: true, text: `Claudexor${version} is installed; the agent daemon is not running. ${standing || 'It starts automatically on the next login or delegated run.'}` };
     }
     if (status === 'foreign_daemon') {
         return { tone: 'warn', text: 'Another daemon answered on the stale port (not ours — left untouched). The next login restarts our own daemon on a fresh port.' };
@@ -547,16 +552,6 @@ function daemonBaseStatusLine(payload, { checking = false, reads = null } = {}) 
 // and Connect installs that program first. Antigravity keeps no default account,
 // so Connect asks for a name. Presentation only; the flow stays harness-agnostic.
 export const BOOTSTRAP_HARNESSES = ['codex', 'claude', 'cursor', 'agy'];
-
-// The display name comes from the store, which owns the payload it reads and is
-// imported by BOTH this tab and the onboarding wizard. Re-exported so this
-// module keeps its established import path.
-export { familyLabel };
-
-// Re-exported so the accounts surface keeps ONE import path for the payload
-// projection it renders (the definition lives with the store that owns the
-// payload).
-export { accountRows };
 
 export function bareRowStatusText(accountsRead, { accountsUnsupported = false } = {}) {
     // The verdict for a family with NO row. "no account connected" is a claim
@@ -611,7 +606,11 @@ export function familyStatus(rows, { accountsRead = READ_OK, accountsUnsupported
     // unknown verification must not hide the stronger fact that every account
     // has been excluded from rotation.
     const allDisabled = rows.every((row) => row.enabled === false);
-    const live = rows.filter((row) => String(row?.status?.verification || '') === 'passed').length;
+    // Google refuses an account where it runs (#793) only after accepting its
+    // sign-in: it counts as signed in, and in rotation it warns.
+    const live = rows.filter((row) => row.location_refusal
+        || String(row?.status?.verification || '') === 'passed').length;
+    const away = rows.filter((row) => row.location_refusal && row.enabled !== false).length;
     if (allDisabled && !live) {
         return verdict('muted', `${rows.length} account${rows.length === 1 ? '' : 's'} · all disabled`);
     }
@@ -622,7 +621,9 @@ export function familyStatus(rows, { accountsRead = READ_OK, accountsUnsupported
     }
     const label = live < rows.length ? `${live} of ${rows.length} signed in`
         : live === 1 ? 'Signed in' : `${live} accounts signed in`;
-    return verdict(allDisabled ? 'muted' : 'ok', `${label}${allDisabled ? ' · all disabled' : ''}`);
+    const where = away ? ` · ${away} unavailable in this location` : '';
+    const tone = allDisabled ? 'muted' : away ? 'warn' : 'ok';
+    return verdict(tone, `${label}${where}${allDisabled ? ' · all disabled' : ''}`);
 }
 
 export function nextUpBadge(payload, harness, { accountsRead = READ_OK } = {}) {
@@ -645,20 +646,16 @@ export function nextUpBadge(payload, harness, { accountsRead = READ_OK } = {}) {
     return 'Next up: unknown';
 }
 
-// Re-exported on the same rule as `accountRows`: one import path for the row
-// projection this surface renders, one definition in the store that owns the
-// payload — the account pin selects name their options through it too.
-export { accountName };
-
 /** Line 2 as facts, each whole on its line: the window (in the warning's hue when it is spent), the plan in the
- *  owner's words, who it is, when it was last checked. Order is the owner's. */
+ *  owner's words, who it is, when it was last checked. Order is the owner's. Google's refusal of the account where
+ *  it runs (#793) leads, in its own words, as a statement that may take lines of its own. */
 export function accountMetaParts(row, payload, { quotaRead = READ_OK, nowMs = Date.now(), action = {} } = {}) {
-    const parts = [];
+    const parts = [{ text: row.location_refusal, statement: true }];
     // The one user-settable routing fact, stated where the rotation claim lives.
     if (row.enabled === false) parts.push({ text: 'Out of rotation' });
     const resources = resourceSummary(row, payload, { known: quotaRead === READ_OK, action });
     const quota = quotaSummary(payload?.quota || [], row.harness, row.profile_id,
-        { quotaRead, nowMs, absences: payload?.quota_absences || [] });
+        { quotaRead, nowMs, absences: payload?.quota_absences, availabilityScope: payload?.availability_scope, account: row });
     if (resourceReadGap(action)) parts.push({ text: resources });
     else parts.push({ text: quota.label, tone: quota.exhausted ? 'warn' : '' }, { text: resources });
     const identity = row.identity || {};
@@ -737,7 +734,8 @@ export function rowActionLabel(row, payload) {
     // that work happens first whatever the row wants. Otherwise the row says
     // what it is really offering: an account that HAS a session signs in again,
     // one that does not simply signs in. ("Connect" belongs to a family with no
-    // account yet, where it is the first step rather than a repeat.)
+    // account yet, where it is the first step rather than a repeat.) Naming the
+    // offer is not making it: `rowHtml` withholds sign-in where it changes nothing.
     return rowLoginAction(row, payload).label;
 }
 
@@ -780,14 +778,9 @@ function joinSubjects(names) {
 
 const TONE_RANK = { ok: 0, muted: 0, warn: 1, error: 2 };
 
-// A note whose only content is "we did not check" yields to a service line that
-// EXPLAINS why nothing was read. A warn/error note reports a real read failure
-// and keeps its place, because the service line cannot know which read died.
-const GENERIC_FACET_NOTE_YIELDS = new Set(['muted']);
-
 function faultOutranksReassurance(service, note) {
-    // A MUTED note is a reassurance: "nothing below is missing or wrong". It
-    // may not be the last word while the service line has a FAULT to report.
+    // A muted gap does not replace a specific lifecycle fault. Store and CA
+    // warnings are independent facts already appended by withEngineFacts.
     // Every settled non-running state — runtime `error`, `foreign_daemon`, an
     // ownership problem, a recorded daemon `last_error` — leaves all three
     // facets unread, so the benign note used to be the ONLY sentence the owner
@@ -802,11 +795,7 @@ function faultOutranksReassurance(service, note) {
     // leaves all three facets unread, so the generic note always spoke instead.
     // The generic note explains nothing the service line does not; it is the
     // FALLBACK for when the service line has nothing concrete to say.
-    if (!note) return service;
-    const serviceSpeaksFirst = Boolean(service) && (
-        service.tone === 'error' || service.tone === 'warn' || service.explainsUnread === true
-    );
-    if (GENERIC_FACET_NOTE_YIELDS.has(note.tone) && serviceSpeaksFirst) {
+    if (note.tone === 'muted' && (service.tone === 'error' || service.tone === 'warn' || service.explainsUnread)) {
         return { tone: service.tone, text: service.text, ...(service.version ? { version: service.version } : {}) };
     }
     // A failed facet owns its diagnosis, not the separate lower-pin warning.
@@ -895,7 +884,8 @@ function serviceReadLine(store, { wakeError = '', wakeBusy = false } = {}) {
     // aggregate and the runtime branches), so when it wins below it already
     // names the unread facets and gates its own positive claims ("keeps
     // running", "ready") on a reading that actually saw them.
-    const service = daemonStatusLine(store.snapshot || {}, { reads });
+    const payload = store.snapshot || {};
+    const service = daemonBaseStatusLine(payload, { reads });
     // All three unread in the same way: ONE sentence about the service, from
     // the shared vocabulary, with the subject widened to the whole tab —
     // naming just the accounts would under-report a gap that also swallowed
@@ -909,8 +899,8 @@ function serviceReadLine(store, { wakeError = '', wakeBusy = false } = {}) {
     // directly printed "could not be read" and dropped it.
     const states = new Set(bad.map((facet) => reads[facet]));
     if (bad.length === 3 && states.size === 1) {
-        return withEngineFacts(faultOutranksReassurance(service,
-            store.unavailableNote(bad[0], { subject: 'agents, accounts and limits' })), store.snapshot);
+        return withEngineFacts(service, payload,
+            store.unavailableNote(bad[0], { subject: 'agents, accounts and limits' }));
     }
     const unsupportedNote = unsupported ? store.unavailableNote(FACET_ACCOUNTS) : null;
     // A PARTIAL gap: name EVERY facet that could not be read — one sentence per
@@ -931,7 +921,7 @@ function serviceReadLine(store, { wakeError = '', wakeBusy = false } = {}) {
         sentences.push(note.text);
         if (TONE_RANK[note.tone] > TONE_RANK[tone]) tone = note.tone;
     }
-    if (!sentences.length) return service;
+    if (!sentences.length) return withEngineFacts(service, payload);
     const readOk = facets
         .filter((facet) => reads[facet] === READ_OK)
         .map((facet) => FACET_SUBJECT[facet] || facet);
@@ -941,8 +931,7 @@ function serviceReadLine(store, { wakeError = '', wakeBusy = false } = {}) {
     // backend stamps `reads` per facet on every answer, so a mixed verdict is
     // an ordinary state — and a muted "some facets were never asked · the rest
     // read normally" must not swallow a runtime that needs repair.
-    return withEngineFacts(faultOutranksReassurance(service,
-        { tone, text: `${sentences.join(' ')}${tail}` }), store.snapshot);
+    return withEngineFacts(service, payload, { tone, text: `${sentences.join(' ')}${tail}` });
 }
 
 export function removeAccountConfirmBody(name, family) {
@@ -1018,9 +1007,8 @@ export function renderAgentsServiceBanner() {
 function paintServiceDiagnostics(line) {
     const version = document.getElementById('agents-service-version');
     if (version) {
-        const text = line.version || '';
-        if (version.textContent !== text) version.textContent = text;
-        version.hidden = !text;
+        writeText(version, line.version || '');
+        version.hidden = !line.version;
     }
     const toggle = document.getElementById('agents-service-diagnostics-toggle');
     const list = document.getElementById('agents-service-diagnostics');
@@ -1038,8 +1026,7 @@ function paintServiceDiagnostics(line) {
             term.textContent = label;
             row.append(term, document.createElement('dd'));
         }
-        const dd = row.lastElementChild;
-        if (dd.textContent !== value) dd.textContent = value;
+        writeText(row.lastElementChild, value);
         if (list.children[index] !== row) list.insertBefore(row, list.children[index] || null);
     });
     list.hidden = !facts.length || toggle.getAttribute('aria-expanded') !== 'true';
@@ -1072,7 +1059,7 @@ export function accountRowFacts(row, payload,
         badge: verificationBadge(row, { known: accountsRead === READ_OK }),
         quota: quotaSummary(payload?.quota || [], row.harness, row.profile_id,
             { quotaRead: resourceReadGap(action) ? READ_FAILED : quotaRead,
-              nowMs, absences: payload?.quota_absences || [] }),
+              nowMs, absences: payload?.quota_absences, availabilityScope: payload?.availability_scope, account: row }),
         name: accountName(row), meta: metaParts.map((part) => part.text).join(' · '), metaParts,
     };
 }
@@ -1095,7 +1082,9 @@ function rowHtml(row, payload, facets = {}) {
     const rare = String(row?.status?.verification || '') === 'passed';
     // The engine cannot install a program a current read finds absent: the family promises no new
     // sign-in (§7); Check status, the toggle, Remove and a job already running keep their controls.
-    const withheld = Boolean(facets.missing) && !facets.missing.installable && !loginAction.refresh;
+    // Nor does a sign-in change Google's refusal of an account where it runs (#793), even last known.
+    const withheld = (Boolean(facets.missing) && !facets.missing.installable && !loginAction.refresh)
+        || Boolean(row.location_refusal);
     const login = withheld ? '' : `<button type="button" class="btn btn-default btn-sm" data-login-command="${loginAction.refresh ? 'refresh' : 'login'}" data-harness-login${rare ? ' data-rare' : ''}>${escapeHtml(loginAction.label)}</button>`;
     return `
         <div class="ui-row harness-account-row${quota.exhausted ? ' harness-exhausted' : ''}" data-harness="${escapeHtml(row.harness)}" data-profile="${escapeHtml(row.profile_id)}" data-kind="${escapeHtml(row.kind)}"${on && badge.tone === 'error' ? ' data-tone="warn"' : ''}>
@@ -1104,7 +1093,7 @@ function rowHtml(row, payload, facets = {}) {
                 <strong>${escapeHtml(name)}</strong>
                 ${badge.tone === 'ok' ? '' : `<span class="ui-status" data-tone="${badge.tone}">${escapeHtml(badge.label)}</span>`}
             </div>
-            <div class="harness-account-meta muted">${metaParts.map((part) => `<span class="meta-fact"${part.tone ? ` data-tone="${part.tone}"` : ''}>${escapeHtml(part.text)}</span>`).join('')}${capabilityMarkup(row, payload)}</div>
+            <div class="harness-account-meta muted">${metaParts.map((part) => `<span class="meta-fact"${part.tone ? ` data-tone="${part.tone}"` : ''}${part.statement ? ' data-statement' : ''}>${escapeHtml(part.text)}</span>`).join('')}${capabilityMarkup(row, payload)}</div>
             <div class="harness-account-actions">
                 <label class="ui-switch"><input type="checkbox" role="switch" data-harness-toggle data-enabled="${on ? '1' : '0'}" aria-checked="${on}" aria-label="${escapeHtml(`Use ${name} in rotation`)}"${on ? ' checked' : ''}${pending?.busy ? ' disabled aria-busy="true"' : ''}><span class="ui-switch-track" aria-hidden="true"><span class="ui-switch-thumb"></span></span></label>
                 <button type="button" class="settings-disclosure ui-hit-area" data-resources aria-expanded="false" aria-controls="${escapeHtml(resourcePanelId(row))}">More${DISCLOSURE_CARET}</button>
@@ -1154,7 +1143,7 @@ function paintServiceBanner() {
         wakeBusy: state.wakeBusy,
         programProblem: state.maintenance?.inspectionProblem,
     });
-    banner.textContent = line.text;
+    writeText(banner, line.text);
     banner.dataset.tone = line.tone;
     paintServiceDiagnostics(line);
 }
@@ -1195,9 +1184,9 @@ function paintRows(host, control) {
     const refreshEl = document.getElementById('btn-harness-refresh');
     if (refreshEl) {
         const resourceBusy = state.store.resourceAction?.(null).busy;
-        refreshEl.textContent = state.wakeBusy
+        writeText(refreshEl, state.wakeBusy
             ? 'Starting the agent daemon…'
-            : resourceBusy ? 'Refreshing…' : refreshActionLabel(state.store.snapshot);
+            : resourceBusy ? 'Refreshing…' : refreshActionLabel(state.store.snapshot));
         refreshEl.disabled = Boolean(state.wakeBusy || resourceBusy);
     }
     state.restart?.paint(document.getElementById('btn-claudexor-restart'), state.store.snapshot, state.wakeBusy);
@@ -1206,7 +1195,7 @@ function paintRows(host, control) {
     if (errorBox) {
         const text = state.removeError || state.removeNotice || state.restart?.note?.text || '';
         errorBox.hidden = !text;
-        errorBox.textContent = text;
+        writeText(errorBox, text);
         errorBox.dataset.tone = state.removeError ? 'error' : state.removeNotice ? 'warn' : state.restart?.note?.tone || 'warn';
     }
     const payload = state.store.snapshot || {};
@@ -1214,8 +1203,8 @@ function paintRows(host, control) {
     if (marksNote) {
         const failedAt = capabilityMarksReadFailedAt(payload);
         marksNote.hidden = !failedAt;
-        marksNote.textContent = failedAt
-            ? `Temporary model marks could not be read \u00b7 checked ${formatRelativeAge(Date.parse(failedAt), 'just now')}` : '';
+        writeText(marksNote, failedAt
+            ? `Temporary model marks could not be read \u00b7 checked ${formatRelativeAge(Date.parse(failedAt), 'just now')}` : '');
     }
     const accountsRead = state.store.facet(FACET_ACCOUNTS);
     const quotaRead = state.store.facet(FACET_QUOTA);
@@ -1235,7 +1224,7 @@ function paintRows(host, control) {
     paintAccountFamilies(host, groups.filter((group) => !state.family || group.harness === state.family)
         .map((group) => harnessFamilyMarkup(group, payload, { accountsRead, quotaRead, store: state.store,
             accountsUnsupported, mark: state.mark, missing: programMissing(group.harness) })).join(''), control);
-    state.resources?.mount(host, accountsUnsupported ? [] : accountRows(payload), payload, quotaRead);
+    state.resources?.mount(host, accountsUnsupported ? [] : accountRows(payload), payload, quotaRead, state.restart?.busy);
     host.querySelectorAll('[data-harness-login]').forEach((button) => {
         const command = button.dataset.loginCommand;
         bindAccountAction(button, command, () => {
@@ -1400,10 +1389,10 @@ function ensureLoginCard() {
             return (paintedHost = host);
         },
         store: state.store,
-        // The Settings face is the FULL card: paste-code entry, engine detail,
-        // the collapsed Advanced terminal fallback, Close.
+        // The Settings face is the FULL card: paste-code entry, engine detail, the collapsed Advanced terminal fallback, Close.
         mode: 'full',
         preservePlace: preservePage,
+        reveal: () => state.resources?.command(),
         // The sign-in installs a program read as absent first, and each answer reads that program again;
         // the open sign-in stays as it is. A program the engine cannot install withholds the sign-in
         // outright — the rows' own decision, asked at every start and submit, a name face included.
@@ -1412,8 +1401,8 @@ function ensureLoginCard() {
             const missing = programMissing(harness);
             const name = providerName(harness);
             // An unresolved install is followed through ITS receipt, not a new sign-in that installs again: the sentence names that state, never an installer this page cannot currently see.
-            if (missing?.pending) return `An installation for ${name} is unresolved. Check its result in the program row above.`;
-            return missing && !missing.installable ? `${name} is not installed where Claudexor runs and cannot be installed here.` : '';
+            if (missing?.pending) return fmt('An installation for {family} is unresolved. Check its result in the program row above.', { family: name });
+            return missing && !missing.installable ? fmt('{family} is not installed where Claudexor runs and cannot be installed here.', { family: name }) : '';
         },
         onAnswer: (harness) => {
             const view = state.maintenance?.view(harness);  // not read installed now: the sign-in may have installed it
@@ -1431,15 +1420,9 @@ function ensureLoginCard() {
  */
 export async function startLogin(harness, profile, { add = false } = {}) {
     if (!harness || !state.initialized) return;
-    // The command shows its card, or the open sign-in that would not yield, where the owner can act on it — or the
-    // card's refusal (§7), decided by the card at every start. The create's answer and every poll after it are
-    // ordinary repaints (DESIGN §10).
-    const show = state.resources?.command();
+    // One press-time reveal for the opening card or the first later answer if the opening could not be shown.
     const card = ensureLoginCard();
-    await (add ? card.addAccount : card.start)(harness, profile, '', paint => {
-        paint();
-        show?.(loginHost(card.active?.harness));
-    });
+    await (add ? card.addAccount : card.start)(harness, profile, '', state.resources?.command());
 }
 
 /** A list head's press (settings_accounts.js) on this family's page: `install` is the program row's Install (it stays an
@@ -1465,6 +1448,7 @@ export function refreshHarnessStatus() {
  * foreign ownership and repair remain behind Connect.
  */
 async function refreshHarnessStatusOnActivation() {
+    state.resources?.activate();
     // The showing inspects the programs at once: their rows never wait for slow discovery.
     const inspected = state.maintenance?.refresh({ fresh: true, checkLatest: true });
     const lifecycle = state.store.snapshot?.daemon?.state;
@@ -1492,15 +1476,15 @@ async function refreshHarnessStatusOnActivation() {
  * Mount the section. The exported destroy seam is an honest local detach, so
  * remount never waits on or invents daemon release proof.
  */
-export function initHarnessAccounts({ store = claudexorStatus, restartDeps = {}, family = '', path = '', mark = null, paintOverview = null } = {}) {
-    return _init(store, restartDeps, { family, path, mark, paintOverview });
+export function initHarnessAccounts({ store = claudexorStatus, restartDeps = {}, family = '', path = '', mark = null, paintOverview = null, onScreen } = {}) {
+    return _init(store, restartDeps, { family, path, mark, paintOverview, onScreen });
 }
 
 async function _init(store, restartDeps, page) {
     _destroy();
     Object.assign(state, { store, family: String(page.family || ''), mark: page.mark, paintOverview: page.paintOverview,
         path: String(page.path || `accounts/${page.family || ''}`) });
-    state.resources = createAccountResourcesController({ store });
+    state.resources = createAccountResourcesController({ store, onScreen: page.onScreen });
     clearNotices();
     state.wakeError = '';
     state.wakeBusy = false;
@@ -1511,6 +1495,9 @@ async function _init(store, restartDeps, page) {
     state.maintenance = createHarnessMaintenanceController({
         host: () => document.getElementById('harness-accounts-groups'),
         onInventory: renderRows,
+        // A local request or receipt can change retry eligibility without a new inventory. Paint only the card:
+        // renderRows calls maintenance.render(), which itself notifies onChange.
+        onChange: () => { if (state.loginCard?.active) state.loginCard.render(); },
         preservePlace: preservePage,
         onInspectionProblem: () => preservePage(paintServiceBanner),
         onSettled: refreshMaintenanceCatalogs,
@@ -1546,6 +1533,11 @@ async function _init(store, restartDeps, page) {
     const onShown = (event) => (event?.detail?.path === state.path ? refreshHarnessStatusOnActivation() : undefined);
     globalThis.window?.addEventListener?.('ouro:settings-page-shown', onShown);
     state.disposers.push(() => globalThis.window?.removeEventListener?.('ouro:settings-page-shown', onShown));
+    // A window that stayed visible while another client changed its consent reports no visibility change. Its
+    // return to focus asks an open Codex panel to read consent again (a passive GET; no provider refresh).
+    const onFocus = () => { if (!document.hidden) state.resources?.activate(); };
+    globalThis.window?.addEventListener?.('focus', onFocus);
+    state.disposers.push(() => globalThis.window?.removeEventListener?.('focus', onFocus));
     state.initialized = true;
     // The first read must not wait for the poll interval: init runs while the
     // page may not be visible yet, and the panel would sit on "Checking

@@ -10,6 +10,7 @@
  * `detail.place`) and whether a page is the one on screen (`onScreen(path)`, what a mounted page asks before a late
  * read repaints it). Each section keeps its own list, band words, landing, search, attention and doors. */
 
+import { patchChromeAttribute } from './i18n.js';
 import { bindScrollFade } from './scroll_fade.js';
 import { settingsPageFor } from './settings_pages.js';
 import { resetSecretReveals } from './settings_secrets.js';
@@ -76,13 +77,22 @@ export function createSectionLevels({ place, pane, layers = null, shown = () => 
             setResult(line, { text: `This page could not be shown: ${err?.message || err}`, tone: 'danger' });
         };
         if (!found) { failed(new Error('no page serves this address')); return; }
+        const retitle = () => {
+            if (level.literalTitle === undefined) level.el.setAttribute('aria-label', title(level.path));
+            else patchChromeAttribute(level.el, 'aria-label', null, level.literalTitle);
+            if (level === top()) onTitled(level);
+        };
+        const setLiteralTitle = (label) => {
+            if (level.closed || level.literalTitle === label) return;
+            level.literalTitle = label;
+            retitle();
+        };
         try {
-            Promise.resolve(found.mount(body, { path: level.path, row, view: level.view || '', ctx })).then((handle) => {
+            Promise.resolve(found.mount(body, { path: level.path, row, view: level.view || '', ctx: { ...ctx, setLiteralTitle } })).then((handle) => {
                 if (level.closed) { handle?.unmount?.(); return; }
                 level.handle = handle;
                 // A page that learns its name while it draws (a skill's form) is named again.
-                level.el.setAttribute('aria-label', title(level.path));
-                if (level === top()) onTitled(level);
+                retitle();
             }, failed);
         } catch (err) { failed(err); }
     }
@@ -94,13 +104,14 @@ export function createSectionLevels({ place, pane, layers = null, shown = () => 
         level.disposeFade?.();
         try { level.handle?.unmount?.(); } catch (err) { console.error(`${place}: a page failed to let go`, level.path, err); }
     }
-    function releaseAside() {
-        for (const [path, level] of aside) {
-            if (level.handle?.unsaved?.() || heldByJump(level)) continue;
-            aside.delete(path);
-            disposeLevel(level);
-        }
+    // Back may park a page for a Save that finishes later. Release only when both reasons for keeping it are gone.
+    function releasePage(path) {
+        const level = aside.get(path);
+        if (!level || level.handle?.unsaved?.() || heldByJump(level)) return;
+        aside.delete(path);
+        disposeLevel(level);
     }
+    const releaseAside = () => { for (const path of aside.keys()) releasePage(path); };
 
     // Closing a clean page releases its bindings. Unsaved words or an actual jump keep the same nodes; the skill
     // views stay mounted under their own owner. Return custody is read from the shell, never another history here.
@@ -143,6 +154,7 @@ export function createSectionLevels({ place, pane, layers = null, shown = () => 
     function showTop() {
         const level = top();
         for (const each of levels) {
+            if (each !== level) each.watch?.disconnect();
             if (each !== level && !each.el.hidden) resetSecretReveals(each.el);
             each.el.hidden = each !== level;
         }
@@ -184,8 +196,11 @@ export function createSectionLevels({ place, pane, layers = null, shown = () => 
     // The row a page was opened for: its fold opens, it scrolls into view, its control takes focus. A page drawn after
     // a read gets it when the row appears.
     function revealRow(level, id) {
+        level.watch?.disconnect();
+        if (!id || !onScreen(level.path)) return;
         const find = () => level.el.querySelector(`[data-setting-row="${quoted(id)}"]`);
         const reveal = (node) => {
+            if (settingsPageFor(level.path)?.revealRow?.(node)) return;
             for (let fold = node.closest('details'); fold; fold = fold.parentElement?.closest('details')) fold.open = true;
             node.scrollIntoView?.({ block: 'center' });
             const control = node.querySelector('[data-setting-control], [data-setting-value], button, input, select, textarea');
@@ -194,6 +209,7 @@ export function createSectionLevels({ place, pane, layers = null, shown = () => 
         const node = find();
         if (node || typeof MutationObserver !== 'function') { if (node) reveal(node); return; }
         level.watch = new MutationObserver(() => {
+            if (level !== top() || !onScreen(level.path)) { level.watch.disconnect(); return; }
             const hit = find();
             if (!hit) return;
             level.watch.disconnect();
@@ -211,6 +227,7 @@ export function createSectionLevels({ place, pane, layers = null, shown = () => 
 
     /** The page the owner is looking at: this section is shown, `path` is its top level and the window is not hidden. */
     const onScreen = (path) => shown() && !globalThis.document?.hidden && top()?.path === String(path || '');
+    const cancelReveal = () => top()?.watch?.disconnect();
 
     // The page-navigation owner holds this snapshot. Restoring the levels neither makes a jump nor captures a new
     // return. Its reading owner restores the actual opener after the section has painted.
@@ -240,6 +257,7 @@ export function createSectionLevels({ place, pane, layers = null, shown = () => 
         aside.clear();
     }
 
-    return { levels, top, open, closeLevels, arrive, showTop, layer, revealRow, announce, onScreen, capture, destroy,
+    return { levels, top, open, closeLevels, arrive, showTop, layer, revealRow, cancelReveal, announce, onScreen, capture, destroy, releasePage,
+        handleFor: (path) => (levels.find((level) => level.path === path) ?? aside.get(path))?.handle,
         indexOf: (path) => levels.findIndex((level) => level.path === path) };
 }

@@ -483,18 +483,20 @@ def test_supervisor_sweep_wiring_passes_a_zero_wait_factory(monkeypatch):
     from ouroboros import delegate_custody as custody_mod
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
 
+    from threading import Event
+
     captured: dict = {}
 
     def fake_reconcile(
-        drive_root, *, running_task_ids, gateway_factory, recoverable_handles, replay_pending, observe_pending,
-        remote_engines, attach_remote,
-    ):
+        drive_root, *, running_task_ids, gateway_factory, owner_wait_custody, replay_pending, observe_pending,
+        attach_remote, pause_claim_guard,
+    ):  # no boot-only variant is left: the one pass reaches every engine, remote ones included
         captured["factory"] = gateway_factory
-        captured["remote_engines"] = remote_engines
         captured["attach_remote"] = attach_remote
-        captured["recoverable_handles"] = set(recoverable_handles)
+        captured["owner_wait_custody"] = owner_wait_custody
         captured["replay_pending"] = replay_pending
         captured["observe_pending"] = observe_pending
+        captured["pause_claim_guard"] = pause_claim_guard
         return []
 
     ensure_calls: list = []
@@ -505,14 +507,21 @@ def test_supervisor_sweep_wiring_passes_a_zero_wait_factory(monkeypatch):
 
     monkeypatch.setattr(custody_mod, "reconcile_orphaned_runs", fake_reconcile)
     monkeypatch.setattr(daemon_mod, "ensure_owned_gateway", fake_ensure)
-    server_mod._reconcile_delegated_runs(set())
+    attached = object()
+    monkeypatch.setattr(daemon_mod, "read_owned_gateway", lambda: attached)
+    stopping = Event()
+    server_mod._reconcile_delegated_runs(set(), stop_event=stopping)
     assert "factory" in captured, "the sweep never reached the reconciler"
-    assert captured["remote_engines"] is True, "the periodic sweep, off the loop, is the one that reaches remote engines"
-    assert captured["recoverable_handles"] == set()
+    assert callable(captured["owner_wait_custody"])
     with pytest.raises(ClaudexorUnavailable):
         captured["factory"]()
     assert ensure_calls == [0]  # the sweep's posture: skip until the next tick
     assert captured["replay_pending"]() is True  # an admitted sweep may replay an ended task's pending start
+    assert callable(captured["pause_claim_guard"])
     # #3138: the same one not-stopping predicate admits the noncreating read of accepted starts,
     # and opening a remote engine's connection: a stop in flight attaches to nothing new.
     assert captured["observe_pending"] is captured["replay_pending"] is captured["attach_remote"]
+
+    stopping.set()
+    assert captured["replay_pending"]() is False
+    assert captured["factory"]() is attached and ensure_calls == [0]

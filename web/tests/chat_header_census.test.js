@@ -7,7 +7,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createChatInstance } from '../modules/chat.js';
-import { ElementStub, PREVIEW_SCOPE, installDom, restoreDom, toastMessages, walkCard } from './chat_dom_fixture.js';
+import { applyPayload, pendingMisses, SCOPE_SEPARATOR } from '../modules/i18n.js';
+import { createRoomRetirement, roomSocket } from '../modules/room_retire.js';
+import { ElementStub, PREVIEW_SCOPE, installDom, modelChromeOverlay, nextFrame, restoreDom, toastMessages, walkCard } from './chat_dom_fixture.js';
 import { projection, room, SERVER_CASES, work } from './work_fixture.js';
 import { resumeAttemptWords, workLine } from '../modules/work_status.js';
 
@@ -26,7 +28,8 @@ const markOf = (chip) => {
     return mark && !mark.hidden ? `${mark.dataset.shape}/${mark.dataset.hue}` : 'none';
 };
 
-function makeInstance({ details = {}, calls = [], state = { census: null }, chatId = 1, asPanel = false, hook = null } = {}) {
+function makeInstance({ details = {}, calls = [], state = { census: null }, chatId = 1, asPanel = false, hook = null,
+    latest = () => null, readState = true, windowEvents = false, initiallyConnected = true, retained = false } = {}) {
     const env = installDom(async (url) => {
         calls.push(String(url));
         // A test's own answer for one address (held, refused), else the fixture's.
@@ -52,22 +55,28 @@ function makeInstance({ details = {}, calls = [], state = { census: null }, chat
             return { ok: true, json: async () => ({ profile_scope: PREVIEW_SCOPE, messages: state.history, window: { complete: true } }) };
         }
         return { ok: true, json: async () => state.census || { active_direct_turns: [] } };
-    });
+    }, { windowEvents });
     const handlers = new Map();
     let generation = 0;
-    let connected = true;
+    let statusReads = 0;
+    let connected = initiallyConnected;
     let inst = null;
+    const socket = {
+        on(type, fn) { handlers.set(type, fn); return () => handlers.delete(type); },
+        isConnected: () => connected,
+        // On an open socket only the header status derivation reads this input.
+        serverAnswersWhileDown: () => { statusReads += 1; return state.serverAnswers === true; },
+        send: () => ({ status: 'sent', clientMessageId: state.messageId || 'cm-send' }),
+    };
     const instance = createChatInstance({
-        ws: {
-            on(type, fn) { handlers.set(type, fn); return () => handlers.delete(type); },
-            isConnected: () => connected,
-            send: () => ({ status: 'sent', clientMessageId: state.messageId || 'cm-send' }),
-        },
+        ws: retained ? roomSocket(socket) : socket,
         state: { activePage: 'chat', projectChatIds: new Set(), unreadCount: 0 },
         updateUnreadBadge() {},
         stateSnapshots: {
-            begin: () => ({ generation: ++generation, requestedAt: Date.now() }), gate() { return Promise.resolve(this.begin()); },
+            begin: () => ({ generation: ++generation, requestedAt: Date.now() }),
+            gate() { return Promise.resolve(readState ? this.begin() : null); },
             isCurrent: () => true,
+            latest,
             // The page-wide sequencer fans a fetched census into the instance.
             apply: (request, data) => { inst?.hydrateStateSnapshot(data, request.requestedAt); },
         },
@@ -89,7 +98,7 @@ function makeInstance({ details = {}, calls = [], state = { census: null }, chat
     };
     const settle = async () => { for (let i = 0; i < 6; i += 1) await new Promise((resolve) => setTimeout(resolve, 0)); };
     return {
-        ...env, handlers, instance, calls, state, status, watchStatus, settle,
+        ...env, handlers, instance, calls, state, status, watchStatus, settle, statusReads: () => statusReads,
         close() { connected = false; handlers.get('close')(); },
         open() { connected = true; handlers.get('open')({ previouslyConnected: true }); },
         // The indicator is created with createElement, so it never lands in the
@@ -117,7 +126,470 @@ function makeInstance({ details = {}, calls = [], state = { census: null }, chat
     }
 }
 
+test('status disclosure keeps polling and honors a valid scope beside a malformed import', () => {
+    const fx = makeInstance({ windowEvents: true, readState: false });
+    const poll = () => {
+        fx.instance.hydrateStateSnapshot({ supervisor_ready: true, ...structuredClone(SERVER_CASES.direct_preparing) }, Infinity);
+        nextFrame();
+    };
+    try {
+        poll();
+        const trigger = fx.mount.querySelector('.rw-trigger');
+        const badge = fx.mount.querySelector('.status-badge');
+        modelChromeOverlay(document, [trigger, badge], [badge]);
+        const whole = 'Preparing · Building context';
+        const scope = '.rw-trigger[data-open="1"]';
+        const irrelevant = '[data-theme-control]';
+        const checked = [];
+        const invalid = () => { throw new DOMException('Invalid selector', 'SyntaxError'); };
+        document.documentElement.matches = selector => {
+            checked.push(selector);
+            return selector === '[' ? invalid() : false;
+        };
+        const matched = [];
+        const closest = trigger.closest.bind(trigger);
+        trigger.closest = selector => {
+            if (selector === '[') invalid();
+            if (selector === irrelevant || selector === scope) matched.push(selector);
+            return selector === scope && trigger.dataset.open === '1' ? trigger : closest(selector);
+        };
+        // The shared DOM double does not match i18n exclusion attributes on arbitrary elements.
+        const badgeClosest = badge.closest.bind(badge);
+        badge.closest = selector => selector.includes('[data-i18n-skip]') && badge.hasAttribute('data-i18n-skip')
+            ? badge : badgeClosest(selector);
+        const label = { text: 'Préparation' }, step = { text: 'Construction du contexte' };
+        const partial = { language: 'fr', entries: { Preparing: label, 'code:work.because.turn_context_building': step } };
+        applyPayload({ ...partial, entries: { ...partial.entries,
+            'code:task.chip.preparing': { text: 'En préparation' },
+            [`${whole}${SCOPE_SEPARATOR}[`]: { text: 'Invalide', provenance: 'imported' },
+            [`Light${SCOPE_SEPARATOR}[`]: { text: 'Invalide aussi', provenance: 'imported' },
+            [`Light${SCOPE_SEPARATOR}${irrelevant}`]: { text: 'Clair', provenance: 'imported' },
+            [whole]: { text: 'Préparation · Construction du contexte' },
+            [`${whole}${SCOPE_SEPARATOR}${scope}`]: { text: 'Construction du contexte en cours', provenance: 'imported' },
+        } });
+        nextFrame();
+        assert.deepEqual(checked, ['[', irrelevant, scope], 'each selector is parsed once at payload application');
+        assert.equal(badge.textContent, 'En préparation');
+        assert.equal(badge.dataset.step, step.text);
+        assert.equal(trigger.title, 'Préparation · Construction du contexte');
+
+        const writes = [];
+        const set = trigger.setAttribute.bind(trigger);
+        trigger.setAttribute = (attr, value) => { writes.push(attr); set(attr, value); };
+        poll();
+        assert.equal(trigger.title, 'Préparation · Construction du contexte', 'an equal census cannot promote the translated badge to source');
+        assert.deepEqual(writes, [], 'an equal census does not rewrite title or aria-expanded');
+        trigger.click();
+        assert.equal(trigger.title, 'Construction du contexte en cours', 'opening changes the scope without changing the English title');
+        trigger.click();
+        assert.equal(trigger.title, 'Préparation · Construction du contexte');
+        assert.ok(matched.length > 0 && matched.every(selector => selector === scope), 'only candidate scopes match');
+        fx.census([], true);
+        nextFrame();
+        assert.equal(trigger.title, 'Online', 'a fresh census still replaces the old status');
+        assert.deepEqual(checked, ['[', irrelevant, scope], 'paint never reparses the dictionary');
+
+        poll();
+        applyPayload(partial);
+        nextFrame();
+        assert.equal(badge.textContent, label.text);
+        assert.equal(trigger.title, `${label.text} · ${step.text}`, 'use the translated parts when there is no whole title');
+        assert.ok(!pendingMisses().some(key => key.includes(step.text) || key === 'En préparation'),
+            'localized compounds and the old code translation never become generator keys');
+        applyPayload({ language: 'fr', entries: { Preparing: label } });
+        nextFrame();
+        assert.equal(badge.dataset.step, 'Building context');
+        assert.equal(trigger.title, `${label.text} · Building context`, 'a missing part still reads in English');
+        applyPayload({ language: 'en' });
+        nextFrame();
+        assert.equal(badge.textContent, 'Preparing');
+        assert.equal(trigger.title, whole);
+    } finally { applyPayload({ language: 'en' }); fx.instance.destroy(); restoreDom(fx.prior); }
+});
+
+test('word-only status and wait note refresh child scopes without repaints on equal polls', () => {
+    const fx = makeInstance({ windowEvents: true, readState: false });
+    const poll = (owner = true, activity = 'idle') => { fx.census([], true, Infinity, room(activity, {
+        turn: owner ? [{ kind: 'open_question', task_id: 'finished', quiz_id: 'q' }] : [],
+    })); nextFrame(); };
+    try {
+        poll();
+        const trigger = fx.mount.querySelector('.rw-trigger'), badge = fx.mount.querySelector('.status-badge');
+        const note = trigger.querySelector('.rw-sr');
+        modelChromeOverlay(document, [trigger, badge, note], [badge, note]);
+        const statusScope = '.rw-trigger[data-open="1"] .status-badge';
+        const noteScope = '.rw-trigger[data-open="1"] .rw-sr';
+        const ownerScope = '.status-badge[data-owner="1"]';
+        const liveScope = '.rw-trigger[data-tone="live"] .rw-sr';
+        for (const [node, scope] of [[badge, statusScope], [note, noteScope]]) {
+            const closest = node.closest.bind(node);
+            node.closest = selector => selector === scope && trigger.dataset.open === '1' ? node : closest(selector);
+        }
+        const badgeClosest = badge.closest.bind(badge), noteClosest = note.closest.bind(note);
+        badge.closest = selector => selector === ownerScope && badge.dataset.owner === '1' ? badge : badgeClosest(selector);
+        note.closest = selector => selector === liveScope && trigger.dataset.tone === 'live' ? note : noteClosest(selector);
+        const waiting = 'An unanswered question is here';
+        applyPayload({ language: 'fr', entries: {
+            Online: { text: 'En ligne' },
+            [`Online${SCOPE_SEPARATOR}${statusScope}`]: { text: 'Disponible', provenance: 'imported' },
+            [`Online${SCOPE_SEPARATOR}${ownerScope}`]: { text: 'Une question', provenance: 'imported' },
+            [waiting]: { text: 'Question ouverte' },
+            [`${waiting}${SCOPE_SEPARATOR}${noteScope}`]: { text: 'Question dans la liste', provenance: 'imported' },
+            [`${waiting}${SCOPE_SEPARATOR}${liveScope}`]: { text: 'Question pendant le travail', provenance: 'imported' },
+        } });
+        nextFrame();
+        const labels = () => [badge.textContent, note.textContent, trigger.title];
+        assert.equal(note.hidden, false);
+        assert.deepEqual(labels(), ['Une question', 'Question ouverte', 'En ligne']);
+        trigger.click();
+        assert.deepEqual(labels(), ['Disponible', 'Question dans la liste', 'En ligne']);
+        const nodes = [badge.firstChild, note.firstChild];
+        poll();
+        assert.deepEqual(labels(), ['Disponible', 'Question dans la liste', 'En ligne']);
+        assert.equal(badge.firstChild, nodes[0]);
+        assert.equal(note.firstChild, nodes[1]);
+        trigger.click();
+        assert.deepEqual(labels(), ['Une question', 'Question ouverte', 'En ligne']);
+        poll(false);
+        assert.deepEqual(labels(), ['En ligne', '', 'En ligne'], 'a census alone leaves the old owner scope');
+        assert.equal(note.hidden, true);
+        poll(true);
+        assert.deepEqual(labels(), ['Une question', 'Question ouverte', 'En ligne']);
+        poll(true, 'working');
+        assert.equal(note.textContent, 'Question pendant le travail', 'same note source under a new live tone');
+        poll(true);
+        assert.deepEqual(labels(), ['Une question', 'Question ouverte', 'En ligne']);
+    } finally { applyPayload({ language: 'en' }); fx.instance.destroy(); restoreDom(fx.prior); }
+});
+
+test('a catalog status and wait note do not leak to the next dictionary, but a word-only title keeps its scope', () => {
+    const fx = makeInstance({ windowEvents: true, readState: false });
+    try {
+        fx.census([], true, Infinity, room('working', { turn: [{ kind: 'open_question', task_id: 'finished', quiz_id: 'q' }] }));
+        nextFrame();
+        const trigger = fx.mount.querySelector('.rw-trigger'), badge = fx.mount.querySelector('.status-badge');
+        const note = trigger.querySelector('.rw-sr');
+        modelChromeOverlay(document, [trigger, badge, note], [badge, note]);
+        for (const node of [badge, note]) {
+            const closest = node.closest.bind(node);
+            node.closest = selector => selector.includes('[data-i18n-skip]') && node.hasAttribute('data-i18n-skip')
+                ? node : closest(selector);
+        }
+        const scope = '.rw-trigger[data-open="1"]';
+        const closest = trigger.closest.bind(trigger);
+        trigger.closest = selector => selector === scope && trigger.dataset.open === '1' ? trigger : closest(selector);
+        const fr = { language: 'fr', entries: {
+            'code:task.chip.working': { text: 'En cours', provenance: 'imported' },
+            Working: { text: 'Activité', provenance: 'imported' },
+            'code:work.amber.unanswered': { text: 'Une nouvelle question' },
+            [`Working${SCOPE_SEPARATOR}${scope}`]: { text: 'Travail dans la liste', provenance: 'imported' },
+        } };
+        const labels = () => [badge.textContent, note.textContent, trigger.title];
+        applyPayload(fr); nextFrame();
+        assert.deepEqual(labels(), ['En cours', 'Une nouvelle question', 'En cours']);
+        trigger.click();
+        // closest(scope) includes ancestors: the open trigger scopes its own title and the badge inside it.
+        assert.equal(badge.closest(scope), trigger);
+        assert.deepEqual(labels(), ['Travail dans la liste', 'Une nouvelle question', 'Travail dans la liste']);
+        trigger.click();
+        assert.deepEqual(labels(), ['En cours', 'Une nouvelle question', 'En cours']);
+
+        const imported = { Working: { text: 'Arbeitet' }, 'An unanswered question is here': { text: 'Offene Frage' } };
+        applyPayload({ language: 'de', entries: imported }); nextFrame();
+        assert.deepEqual(labels(), ['Arbeitet', 'Offene Frage', 'Arbeitet'], 'missing codes still allow text imports');
+        assert.ok(!pendingMisses().some(key => /En cours|Une nouvelle question|Travail dans la liste/.test(key)));
+        applyPayload({ language: 'de', entries: { ...imported, 'code:task.chip.working': { text: 'Working' } } }); nextFrame();
+        assert.deepEqual(labels(), ['Working', 'Offene Frage', 'Working'], 'the code wins on a tie even when its pin equals English');
+        assert.equal(badge.hasAttribute('data-i18n-skip'), true);
+        applyPayload({ language: 'de', entries: { ...imported, Working: { text: 'In Arbeit', provenance: 'owner' },
+            'code:task.chip.working': { text: 'Working', provenance: 'imported' } } }); nextFrame();
+        assert.deepEqual(labels(), ['In Arbeit', 'Offene Frage', 'In Arbeit'], 'a stronger literal correction applies to both');
+        assert.ok(!pendingMisses().includes('In Arbeit'));
+    } finally { applyPayload({ language: 'en' }); fx.instance.destroy(); restoreDom(fx.prior); }
+});
+
+test('a dictionary change repaints boot and reconnect without a new census, and never translates a boot error', () => {
+    const fx = makeInstance({ windowEvents: true, readState: false, state: { serverAnswers: true } });
+    const error = 'Boot token error: unique local diagnostic';
+    const fr = { language: 'fr', entries: {
+        'Starting…': { text: 'Démarrage…' }, 'Start failed': { text: 'Échec du démarrage' },
+        [error]: { text: 'Not the original error' },
+        'code:host_start.step.skills': { text: 'préparation des compétences', provenance: 'imported' },
+        'preparing skills': { text: 'Prépare les compétences', provenance: 'imported' },
+        'code:host_start.unsaved': { text: 'Le chat attend les données.' },
+        'code:room_work.failed.lead': { text: 'Ouroboros n’a pas démarré.' },
+        'code:room_work.failed.details': { text: 'Détails' },
+        'Reconnecting…': { text: 'Reconnexion…' },
+        'code:work.server_answers.step': { text: 'le serveur répond' },
+        'code:work.server_answers': { text: 'Le serveur répond mais le direct est indisponible.' },
+    } };
+    const en = { language: 'en' };
+    const set = payload => { applyPayload(payload); nextFrame(); };
+    const boot = facts => {
+        fx.instance.hydrateStateSnapshot({ supervisor_ready: false, ...projection(1), boot: facts }, Infinity);
+        nextFrame();
+    };
+    try {
+        boot({ phase: 'serving', steps: [{ name: 'skills', state: 'running' }] });
+        const trigger = fx.mount.querySelector('.rw-trigger'), badge = fx.mount.querySelector('.status-badge');
+        const note = fx.mount.querySelector('.rw-note');
+        modelChromeOverlay(document, [trigger, badge], [badge]);
+        set(fr);
+        assert.equal(badge.dataset.step, 'préparation des compétences');
+        assert.equal(badge.title, 'préparation des compétences');
+        assert.equal(trigger.title, 'Démarrage… · préparation des compétences');
+        assert.match(note.textContent, /^Le chat attend les données\./);
+        assert.ok(!pendingMisses().some(key => key.includes('préparation des compétences')));
+        set({ language: 'fr', entries: { 'preparing skills': { text: 'Prépare les compétences' } } });
+        assert.equal(badge.title, 'Prépare les compétences', 'a diagnostic-free title accepts a text-key import');
+        set({ language: 'fr', entries: { ...fr.entries, 'preparing skills': { text: 'Prépare les compétences', provenance: 'owner' } } });
+        assert.equal(badge.title, 'Prépare les compétences', 'a stronger literal beats the code for a single boot label');
+        boot({ phase: 'serving', steps: [{ name: 'skills', state: 'running' }, { name: 'extensions', state: 'running' }] });
+        set({ language: 'fr', entries: { ...fr.entries, 'preparing skills · loading extensions': { text: 'Préparation générale' } } });
+        assert.equal(badge.title, 'Préparation générale', 'a known whole boot title can replace the composition');
+        boot({ phase: 'serving', steps: [{ name: 'skills', state: 'running' }] });
+        set(en);
+        assert.equal(trigger.title, 'Starting… · preparing skills');
+        assert.match(note.textContent, /^The chat opens/);
+
+        boot({ phase: 'failed', error });
+        set(fr);
+        const failure = fx.mount.querySelector('.rw-failure');
+        assert.equal(trigger.title, `Échec du démarrage · ${error}`);
+        assert.equal(badge.title, error);
+        assert.equal(failure.querySelector('.rw-failure-lead').textContent, 'Ouroboros n’a pas démarré.');
+        assert.equal(failure.querySelector('summary').textContent, 'Détails');
+        assert.equal(failure.querySelector('.ui-result-details').textContent, error);
+        assert.ok(!pendingMisses().some(key => key.includes(error)));
+
+        set(en);
+        fx.close();
+        nextFrame();
+        set(fr);
+        assert.equal(trigger.title, 'Reconnexion… · le serveur répond');
+        assert.equal(badge.title, 'Le serveur répond mais le direct est indisponible.');
+        assert.ok(!pendingMisses().some(key => key.includes('le serveur répond')));
+        const title = 'The server answers, but live updates cannot connect.';
+        const unscoped = { text: 'Le serveur est disponible sans direct' };
+        const badgeClosest = badge.closest.bind(badge);
+        badge.closest = selector => selector === '#chat-status' && badge.id === 'chat-status' ? badge : badgeClosest(selector);
+        set({ language: 'fr', entries: { ...fr.entries, [title]: unscoped } });
+        assert.equal(badge.title, fr.entries['code:work.server_answers'].text, 'an equally ranked text key does not replace this code');
+        set({ language: 'fr', entries: { [title]: unscoped } });
+        assert.equal(badge.title, unscoped.text, 'an English text key works without the reconnect code');
+        set({ language: 'fr', entries: { [title]: unscoped,
+            'code:work.server_answers': { text: 'Le direct est indisponible', provenance: 'owner' },
+            [`${title}${SCOPE_SEPARATOR}#chat-status`]: { text: 'Direct indisponible', provenance: 'imported' },
+        } });
+        assert.equal(badge.title, 'Direct indisponible');
+        assert.ok(!pendingMisses().some(key => key.includes(unscoped.text)));
+        set(en);
+        assert.equal(badge.dataset.step, 'server answers');
+        assert.equal(trigger.title, 'Reconnecting… · server answers');
+        assert.equal(badge.title, 'The server answers, but live updates cannot connect.');
+    } finally { applyPayload(en); fx.instance.destroy(); restoreDom(fx.prior); }
+});
+
+test('the initial language change keeps Connecting until the chat observes an outage', () => {
+    const fx = makeInstance({ windowEvents: true, readState: false, initiallyConnected: false, retained: true });
+    try {
+        const badge = fx.mount.querySelector('.status-badge');
+        const trigger = fx.mount.querySelector('.rw-trigger');
+        modelChromeOverlay(document, [trigger, badge], [badge]);
+        badge.textContent = 'Connecting…';  // the fixture does not parse the markup's text
+        applyPayload({ language: 'fr', entries: { 'Connecting…': { text: 'Connexion…' }, 'Reconnecting…': { text: 'Reconnexion…' } } });
+        nextFrame();
+        assert.equal(badge.textContent, 'Connexion…');
+        assert.equal(trigger.title, 'Connexion…');
+        const rooms = createRoomRetirement({ instances: new Map() });
+        rooms.suspend(fx.instance);
+        applyPayload({ language: 'en' }); nextFrame();
+        rooms.restore(fx.instance); nextFrame();
+        assert.equal(trigger.title, 'Connecting…', 'return before the first connection still says Connecting');
+        applyPayload({ language: 'fr', entries: { 'Reconnecting…': { text: 'Reconnexion…' } } });
+        fx.close(); nextFrame();
+        assert.equal(badge.dataset.tone, 'offline', 'an observed close still paints an actual reconnect');
+        assert.equal(trigger.title, 'Reconnexion…');
+    } finally { applyPayload({ language: 'en' }); fx.instance.destroy(); restoreDom(fx.prior); }
+});
+
+test('a room returned from Settings during an outage repaints reconnect chrome without an open or census', async () => {
+    const fx = makeInstance({ windowEvents: true, readState: false, retained: true, state: { serverAnswers: true, history: [] } });
+    const rooms = createRoomRetirement({ instances: new Map() });
+    const en = { language: 'en' };
+    const fr = { language: 'fr', entries: {
+        'Reconnecting…': { text: 'Reconnexion…' },
+        'code:work.server_answers.step': { text: 'le serveur répond' },
+        'code:work.server_answers': { text: 'Le serveur répond mais le direct est indisponible.', provenance: 'owner' },
+    } };
+    try {
+        const badge = fx.mount.querySelector('.status-badge'), trigger = fx.mount.querySelector('.rw-trigger');
+        modelChromeOverlay(document, [trigger, badge], [badge]);
+        fx.close(); nextFrame();
+        const labels = () => [badge.dataset.step, badge.title, trigger.title];
+        const english = ['server answers', 'The server answers, but live updates cannot connect.', 'Reconnecting… · server answers'];
+        const french = ['le serveur répond', 'Le serveur répond mais le direct est indisponible.', 'Reconnexion… · le serveur répond'];
+        assert.deepEqual(labels(), english);
+        // Main defers its opening history read. Count requests only after that page has actually painted.
+        const hydrationDeadline = Date.now() + 1000;
+        while (!fx.instance.hasPaintedHistory() && Date.now() < hydrationDeadline) await fx.settle();
+        assert.ok(fx.instance.hasPaintedHistory(), 'Main painted its opening history page');
+        const calls = fx.calls.slice();
+        for (const [payload, before, after] of [[fr, english, french], [en, french, english]]) {
+            rooms.suspend(fx.instance); // Same leave-then-pause as Main behind Settings.
+            assert.equal(fx.instance.ws.paused, true);
+            assert.equal(fx.instance.ws.serverAnswersWhileDown(), false, 'the paused view masks the page socket fact');
+            applyPayload(payload); nextFrame();
+            assert.equal(badge.dataset.step, before[0], 'the away room has not derived a new status');
+            rooms.restore(fx.instance); // stay() precedes resume(), which emits no open while the socket is down.
+            nextFrame();
+            assert.equal(fx.instance.ws.paused, false);
+            assert.deepEqual(labels(), after);
+        }
+        await fx.settle();
+        assert.deepEqual(fx.calls, calls, 'retranslating a retained status starts no reads');
+    } finally { applyPayload(en); fx.instance.destroy(); restoreDom(fx.prior); }
+});
+
+function replayWait(revision, state = 'resolved', waitId = 'earlier') {
+    return { chat_id: 7, task_id: 'replay-model-access', role: 'main', system_type: 'task_model_wait',
+        wait_id: waitId, revision, task_attempt: 1, state, reason: 'quota', model: 'test', auto_continue: true,
+        ts: new Date(Date.UTC(2026, 9, 11, 0, 0, revision)).toISOString(), history_id: `wait:${waitId}:${revision}` };
+}
+
+const waitPage = (messages, cursor = 'page:recent', next = null) => ({
+    messages, page_cursor: cursor, has_more: next !== null, next_cursor: next, window: { complete: true },
+});
+
+for (const mode of ['shown', 'pending', 'hidden']) {
+    test(`history in a ${mode} room paints the final status and visits remote sessions a bounded number of times`, async t => {
+        let scans = 0;
+        const snapshot = { get computers() { scans++; return null; } };
+        const rows = [replayWait(1, 'waiting'),
+            ...Array.from({ length: 48 }, (_, index) => replayWait(index + 2)),
+            replayWait(50, 'waiting', 'current')];
+        const pages = new Map([['recent', waitPage(rows)]]);
+        const fx = makeInstance({ chatId: 7, asPanel: true, state: { pages }, latest: () => snapshot, readState: false,
+            hook(url) { if (mode === 'hidden' && url.startsWith('/api/chat/history')) document.hidden = true; } });
+        t.after(() => { fx.instance.destroy(); restoreDom(fx.prior); });
+        fx.census([], true, Infinity, room('idle'));
+        if (mode !== 'shown') fx.instance.closeTransient(false);
+        const feed = document.byId.get('chat-messages');
+        const statusWrites = fx.watchStatus();
+        const beforeReplay = fx.statusReads();
+        scans = 0;
+        await fx.instance.refreshHistory({ revision: 1 });
+        assert.equal(fx.statusReads() - beforeReplay, 1, 'the nested newest-page draw and the newest read share one status derivation');
+        assert.equal(fx.status(), 'Online');
+        assert.deepEqual(statusWrites, [], 'the equal derived word stays mounted');
+        // The surrounding load and read-receipt writes can still refresh the work list.
+        assert.ok(scans > 0 && scans < 12, `remote sessions were scanned ${scans} times for ${rows.length} rows`);
+        const card = fx.card('replay-model-access');
+        const waits = card.querySelector('.model-waits');
+        assert.equal(waits.querySelector('[data-wait-id="earlier"]'), null);
+        const editor = waits.querySelector('[data-wait-id="current"]');
+        assert.ok(editor?.isConnected, 'the final wait has a mounted editor');
+        assert.equal(card.dataset.modelWaiting, '1');
+        if (mode === 'hidden') {
+            assert.equal(feed.scrollTop, 0, 'hidden replay does not move the feed');
+            document.hidden = false;
+        }
+        const beforeLive = fx.statusReads();
+        fx.handlers.get('log')({ chat_id: 7, data: { ...replayWait(51, 'resolved', 'current'), type: 'task_model_wait' } });
+        assert.equal(editor.isConnected, false);
+        assert.equal(card.dataset.modelWaiting, '0');
+        assert.ok(fx.statusReads() > beforeLive, 'a live resolution derives immediately after replay');
+    });
+}
+
+test('a failed history draw reports the original error and leaves live status and retry available', async t => {
+    const fault = new Error('Interrupted history draw');
+    const pages = new Map([['recent', waitPage([replayWait(1, 'waiting'), {
+        role: 'assistant', text: 'Row whose paint fails', history_id: 'chat:broken', ts: '2026-10-11T00:01:00Z',
+    }])]]);
+    const fx = makeInstance({ chatId: 7, asPanel: true, state: { pages }, readState: false });
+    t.after(() => { fx.instance.destroy(); restoreDom(fx.prior); });
+    let attempts = 0;
+    const html = Object.getOwnPropertyDescriptor(ElementStub.prototype, 'innerHTML');
+    t.mock.setter(ElementStub.prototype, 'innerHTML', function (value) {
+        if (String(value).includes('Row whose paint fails')) { attempts++; throw fault; }
+        html.set.call(this, value);
+    });
+    const errors = t.mock.method(console, 'error', () => {});
+    const beforeFault = fx.statusReads();
+    assert.equal((await fx.instance.refreshHistory({ revision: 1 })).painted, false);
+    assert.equal(attempts, 1, 'a failed draw of an admitted page is not drawn again by the fallback');
+    assert.ok(errors.mock.calls.some(({ arguments: args }) => args.includes(fault)));
+    assert.equal(fx.card('replay-model-access').dataset.modelWaiting, '1');
+    assert.ok(fx.statusReads() > beforeFault, 'settle the retained card change even when a later row fails');
+    const beforeLive = fx.statusReads();
+    fx.handlers.get('log')({ chat_id: 7, data: { ...replayWait(2), type: 'task_model_wait' } });
+    assert.ok(fx.statusReads() > beforeLive, 'failure releases the status deferral before the next live frame');
+    pages.set('recent', waitPage([replayWait(1, 'waiting'), replayWait(2), replayWait(3, 'waiting', 'retry')], 'page:retry', 'before:retry'));
+    pages.set('before:retry', waitPage([{ role: 'user', text: 'Older words', history_id: 'chat:older' }], 'page:older'));
+    const older = document.byId.get('chat-messages').querySelector('.chat-load-older-btn');
+    assert.equal(older.textContent, 'Retry loading messages');
+    const press = async () => { for (const handler of older.listeners.get('click')) await handler({ target: older }); };
+    const beforeRetry = fx.statusReads();
+    await press();
+    assert.equal(fx.instance.hasPaintedHistory(), true);
+    assert.equal(fx.statusReads() - beforeRetry, 1, 'Retry also derives the header only once');
+    assert.ok(fx.card('replay-model-access').querySelector('[data-wait-id="retry"]')?.isConnected);
+    await press();
+    assert.ok(fx.calls.some(url => url.includes('cursor=before%3Aretry')), 'Retry registered its real continuation');
+    assert.ok(document.byId.get('chat-messages').querySelector('[data-history-id="chat:older"]'));
+});
+
 for (const chatId of [1, 7]) {
+    test(`equal polls don't rewrite the status badge, and changed work still reaches the open list (chat ${chatId})`, () => {
+        const fx = makeInstance({ chatId, asPanel: chatId !== 1 });
+        const active = room('working', { call: 'working' });
+        const row = { activity_id: 'quiet-poll', chat_id: chatId, kind: 'direct_chat' };
+        const poll = (name, state = active) => fx.instance.hydrateStateSnapshot({
+            supervisor_ready: true, ...projection(chatId, [work(row, { name })], state),
+        });
+        try {
+            poll('Initial work');
+            nextFrame();
+            fx.mount.querySelector('.rw-trigger').click();
+            nextFrame();
+            const workName = () => fx.mount.querySelector('.rw-name')?.textContent;
+            assert.equal(workName(), 'Initial work');
+            const seen = fx.watchStatus();
+            const badge = fx.mount.querySelector('.status-badge');
+            const writes = [];
+            badge.dataset = new Proxy(badge.dataset, {
+                set(target, key, value) { writes.push(key); return Reflect.set(target, key, value); },
+            });
+            const css = Object.getOwnPropertyDescriptor(ElementStub.prototype, 'className');
+            Object.defineProperty(badge, 'className', {
+                get() { return css.get.call(this); }, set(value) { writes.push('className'); css.set.call(this, value); },
+            });
+            let title = badge.title;
+            Object.defineProperty(badge, 'title', {
+                get: () => title, set: value => { writes.push('title'); title = value; },
+            });
+            const set = badge.setAttribute.bind(badge);
+            badge.setAttribute = (name, value) => { writes.push(name); set(name, value); };
+            poll('Initial work');
+            poll('Renamed work');
+            nextFrame();
+            assert.deepEqual(seen, [], 'neither poll rewrites the identical status word');
+            assert.deepEqual(writes, [], 'neither poll rewrites identical status attributes');
+            assert.equal(workName(), 'Renamed work');
+            poll('Renamed work', room('working', { transition: 'pausing' }));
+            assert.equal(fx.status(), 'Pausing…');
+            assert.deepEqual(writes, ['tone'], 'the changed tone is not guarded by the unchanged mark');
+            writes.length = 0;
+            fx.instance.hydrateStateSnapshot({ ...projection(chatId, [], room('idle')), supervisor_ready: false,
+                boot: { phase: 'failed', error: 'The saved facts could not be read' } });
+            assert.equal(fx.status(), 'Start failed');
+            assert.equal(badge.className, 'status-badge failed');
+            assert.equal(badge.title, 'The saved facts could not be read');
+            assert.ok(writes.includes('className') && writes.includes('title'), 'the spies see changed class and title');
+        } finally { fx.instance.destroy(); restoreDom(fx.prior); }
+    });
+
     test(`plain direct work stays neutral and explicit legacy thinking survives (chat ${chatId})`, () => {
         const fx = makeInstance({ chatId });
         const row = { activity_id: 'neutral-call', chat_id: chatId, kind: 'direct_chat', phase: 'working' };
@@ -151,6 +623,7 @@ for (const chatId of [1, 7]) {
             fx.state.census = { active_chat_activities: [], active_chat_activities_complete: true, supervisor_ready: true,
                 ...served, works: served.works.map((item) => ({ ...item, room: chatId })), rooms: { [chatId]: served.rooms[1] } };
             fx.instance.hydrateStateSnapshot(fx.state.census, Infinity);
+            nextFrame();  // the room's control takes the badge's words on its frame
             const badge = fx.mount.querySelector('.status-badge');
             return [badge.textContent, badge.dataset.step, fx.mount.querySelector('.rw-trigger')?.title];
         };

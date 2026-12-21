@@ -2,7 +2,7 @@
 // their callers; each binding has an explicit, synchronous lifetime.
 
 import { leaveAsPicture, motionMs } from './motion.js';
-import { bindScrollFade } from './scroll_fade.js';
+import { bindScrollFade, restoreFocusWithoutReveal } from './scroll_fade.js';
 
 // A closed menu's picture shrinks a little toward where it grew from as it fades (ui.css ui-popup-in, reversed).
 const POPUP_LEAVES = [{ opacity: 1, transform: 'none' }, { opacity: 0, transform: 'scale(0.96)' }];
@@ -25,7 +25,9 @@ function focusable(root) {
  * onEscape belongs to the caller's result contract (confirm/input/Project).
  * `preventScroll` returns focus without scrolling its container, for an opener
  * in a scrolled feed whose place must not move. `returnFocus` may be a function
- * read at close, for an opener a repaint may replace while the dialog is open.
+ * read at close, for an opener a repaint may replace while the dialog is open;
+ * it is asked only when focus goes back, so what it does to show the opener
+ * happens for a real return alone.
  */
 export function bindDialogFocus(dialog, {
     initialFocus,
@@ -77,8 +79,8 @@ export function bindDialogFocus(dialog, {
         disposeBodyFade();
         const ownedFocus = dialog.contains(doc.activeElement) || doc.activeElement === doc.body;
         if (originalTabIndex === null) dialog.removeAttribute('tabindex');
-        const target = typeof returnFocus === 'function' ? returnFocus() : returnFocus;
-        if (restoreFocus && ownedFocus && target && available(target)) target.focus({ preventScroll });
+        const target = !restoreFocus || !ownedFocus ? null : typeof returnFocus === 'function' ? returnFocus() : returnFocus;
+        if (target && available(target)) target.focus({ preventScroll });
     };
 }
 
@@ -114,9 +116,11 @@ export function bindEnterSubmit(field, button, submit = () => { if (!button.disa
  * point uses client coordinates; otherwise align to the anchor (start/end).
  * Scroll follows the anchor unless its owner supplies onAnchorScroll to close.
  * `field` protects the whole labelled field, bounds the popup to its scrollers, and scrolls it into room if needed.
+ * `keepClear()` may name one more element the popup stands clear of above or below its anchor, read at each placing;
+ * it neither bounds nor scrolls anything.
  * No focus, keyboard, ARIA, DOM reparenting or action dispatch is installed.
  */
-export function bindPopoverPosition(popup, { anchor, field, point, align = 'start', onAnchorScroll } = {}) {
+export function bindPopoverPosition(popup, { anchor, field, keepClear, point, align = 'start', onAnchorScroll } = {}) {
     const doc = popup.ownerDocument;
     const win = doc.defaultView;
     let disposed = false;
@@ -143,8 +147,14 @@ export function bindPopoverPosition(popup, { anchor, field, point, align = 'star
         }
         const width = Math.max(0, rightEdge - leftEdge);
         const height = Math.max(0, bottomEdge - topEdge);
+        const guarded = (box) => {
+            const also = keepClear?.()?.getBoundingClientRect();
+            if (!box || !also?.height) return box;
+            const top = Math.min(box.top, also.top), bottom = Math.max(box.bottom, also.bottom);
+            return { top, bottom, height: bottom - top };
+        };
         let target = anchor?.getBoundingClientRect();
-        let protectedBox = field?.getBoundingClientRect() || target;
+        let protectedBox = guarded(field?.getBoundingClientRect() || target);
         popup.style.setProperty('--ui-popup-max-width', `${width}px`);
         popup.style.setProperty('--ui-popup-max-height', `${height}px`);
         popup.style.setProperty('--ui-popup-anchor-width', `${target?.width || 0}px`);
@@ -169,7 +179,7 @@ export function bindPopoverPosition(popup, { anchor, field, point, align = 'star
                     || !canAbove && spaceBelow + down >= spaceAbove + up;
                 scroller.scrollTop += useBelow ? Math.max(0, down) : -Math.max(0, up);
                 target = anchor.getBoundingClientRect();
-                protectedBox = field.getBoundingClientRect();
+                protectedBox = guarded(field.getBoundingClientRect());
                 [spaceBelow, spaceAbove] = spaces();
             }
             below = rect.height <= spaceBelow || spaceBelow >= spaceAbove;
@@ -188,10 +198,17 @@ export function bindPopoverPosition(popup, { anchor, field, point, align = 'star
         const oy = point ? point.y - top : (below ? 0 : rect.height);
         popup.style.setProperty('--ui-popup-origin', `${clamp(ox, rect.width)}px ${clamp(oy, rect.height)}px`);
     }
+    // A scroll is answered on its frame, once, still before paint: measured inside a scroller's scroll event, the page is
+    // laid out there, which can turn WebKit's scroll anchoring off for that scroller.
+    let scrollFrame = 0;
     const onScroll = (event) => {
         if (event.target?.nodeType && popup.contains(event.target)) return;
-        if (onAnchorScroll) onAnchorScroll(event);
-        else reposition();
+        scrollFrame ||= win.requestAnimationFrame(() => {
+            scrollFrame = 0;
+            if (disposed) return;
+            if (onAnchorScroll) onAnchorScroll(event);
+            else reposition();
+        });
     };
     win.addEventListener('scroll', onScroll, true);
     win.addEventListener('resize', reposition);
@@ -202,6 +219,7 @@ export function bindPopoverPosition(popup, { anchor, field, point, align = 'star
         reposition,
         destroy() {
             disposed = true;
+            if (scrollFrame) win.cancelAnimationFrame(scrollFrame);
             win.removeEventListener('scroll', onScroll, true);
             win.removeEventListener('resize', reposition);
             win.visualViewport?.removeEventListener('resize', reposition);
@@ -232,7 +250,7 @@ export function bindOptionPress(list, selector, choose) {
         return stationary || atStart || press.row.contains(list.ownerDocument.elementFromPoint(x, y)) ? press.row : null;
     }
     function pick(row) {
-        if (row && list.contains(row) && row.getAttribute('aria-disabled') !== 'true') choose(row);
+        if (row && list.contains(row) && row.getAttribute('aria-disabled') !== 'true') return choose(row);
     }
     const listeners = [
         ['pointerdown', event => {
@@ -244,17 +262,19 @@ export function bindOptionPress(list, selector, choose) {
             if (press) press.row = releasedRow(event.clientX, event.clientY);
         }],
         ['pointercancel', () => { press = { row: null }; }],
+        // The drawer cancels the move at the touch's target once it owns the gesture.
+        ['touchmove', event => { if (event.defaultPrevented && press) press.row = null; }, { passive: true }],
         ['touchend', event => {
             if (event.touches.length || !press?.row) return;
             const touch = event.changedTouches[0], row = releasedRow(touch.clientX, touch.clientY);
             // The browser's compatibility click can target the row or control now under the finger.
             event.preventDefault(); press = null;
-            pick(row);
+            return pick(row);
         }, { passive: false }],
         ['click', event => {
             const row = event.detail && press ? press.row : event.target.closest(selector);
             press = null;
-            pick(row);
+            return pick(row);
         }],
     ];
     for (const [type, listener, options] of listeners) list.addEventListener(type, listener, options);
@@ -264,11 +284,15 @@ export function bindOptionPress(list, selector, choose) {
 /**
  * Bind an already mounted menu using the popup geometry above. Adapted from
  * Project row actions; close() notifies once, destroy() only cleans up.
- * `align` is the anchor edge the menu lines up with (default end).
+ * `align` is the anchor edge the menu lines up with (default end); `keepClear` is the popup geometry's.
  * `initialFocus: false` leaves focus where it is: a menu a pointer opened from
  * beside a field must not take the field's focus (a phone keeps its keyboard).
+ * Focus handed back to the opener (or the caller's `focusTarget`) leaves every
+ * scroller where the reader put it, the feed's and a faded list's (DESIGN
+ * "Document reading": at the same place); only Tab on to another control
+ * brings that control into view.
  */
-export function bindMenu(menu, { anchor, point, onClose, align = 'end', initialFocus = true } = {}) {
+export function bindMenu(menu, { anchor, point, onClose, align = 'end', initialFocus = true, keepClear } = {}) {
     const doc = menu.ownerDocument;
     const disposeFade = bindScrollFade(popupScrollBody(menu));
     let disposed = false;
@@ -289,7 +313,10 @@ export function bindMenu(menu, { anchor, point, onClose, align = 'end', initialF
         cleanup();
         // Restore before the callback: an action may open a dialog of its own.
         if (restoreFocus && (menu.contains(doc.activeElement) || doc.activeElement === doc.body)
-            && focusTarget && available(focusTarget)) focusTarget.focus();
+            && focusTarget && available(focusTarget)) {
+            if (reason === 'tab' && focusTarget !== anchor) focusTarget.focus();
+            else restoreFocusWithoutReveal(focusTarget);
+        }
         onClose?.({ reason });
     }
     const onOutside = (event) => {
@@ -327,9 +354,9 @@ export function bindMenu(menu, { anchor, point, onClose, align = 'end', initialF
     doc.defaultView.addEventListener('blur', onBlur);
     // The anchor's middle: a row that lifts under its long-press menu (style.css, a scale about its middle) keeps it.
     const middle = (box) => box && { x: box.left + (box.width || 0) / 2, y: box.top + (box.height || 0) / 2 };
-    const openedAt = middle(anchor?.getBoundingClientRect());
+    let openedAt = middle(anchor?.getBoundingClientRect());
     const position = bindPopoverPosition(menu, {
-        anchor, point, align, onAnchorScroll: () => {
+        anchor, point, align, keepClear, onAnchorScroll: () => {
             const now = middle(anchor?.getBoundingClientRect());
             // A queued scroll event can arrive after opening without moving the trigger, and the feed's own reflow
             // under a lifted row scrolls without moving it. Only an actual anchor move invalidates this menu.
@@ -339,5 +366,7 @@ export function bindMenu(menu, { anchor, point, onClose, align = 'end', initialF
         },
     });
     if (initialFocus) items()[0]?.focus();
-    return { close, reposition: position.reposition, destroy: cleanup };
+    // An owner that changed its own anchor places the menu again, from where the anchor stands now.
+    const reposition = () => { position.reposition(); openedAt = middle(anchor?.getBoundingClientRect()); };
+    return { close, reposition, destroy: cleanup };
 }

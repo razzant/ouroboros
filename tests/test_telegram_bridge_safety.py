@@ -757,7 +757,7 @@ def test_panel_edit_failure_logs_and_sends_fresh_panel(tmp_path):
     client.edit_result = False
     keyboard = [[{"text": "Back", "callback_data": "nav:menu"}]]
 
-    asyncio.run(plugin._edit_panel(api, client, 42, 5, "Panel", keyboard))
+    asyncio.run(plugin.telegram_mind.PanelSession().replace(api, client, 42, 5, "Panel", keyboard))
 
     assert client.edited == [(42, 5, "Panel", keyboard)]
     assert client.panels == [(42, "Panel", keyboard)]

@@ -82,7 +82,8 @@ def _problem(kind):
 # -- support ------------------------------------------------------------------------------
 
 def test_support_is_the_catalog_and_the_contract_probe_remembered_per_engine_identity():
-    unlisted = FakeGateway(sha="sha-unlisted", routes=())
+    # An older engine: a readable catalog that lists its routes, not this one (an empty answer is unread, below).
+    unlisted = FakeGateway(sha="sha-unlisted", routes=({"method": "POST", "path": "/v2/runs"},))
     assert obs.wait_many_supported(unlisted, timeout_sec=1) is False
     assert unlisted.probes == [], "an engine that lists no route is not probed"
     repaired = FakeGateway()
@@ -92,6 +93,81 @@ def test_support_is_the_catalog_and_the_contract_probe_remembered_per_engine_ide
         "one catalog read and one zero-wait probe per engine identity"
     same_identity = FakeGateway(probe=REJECTED)
     assert obs.wait_many_supported(same_identity, timeout_sec=1) is True and same_identity.probes == []
+
+
+def _wired(tmp_path, monkeypatch, catalogs):
+    """The real gateway on one descriptor generation and one engine identity, over a scripted wire: each
+    ``GET /v2/operations`` answers the next of ``catalogs`` (then the last one again), the probe is accepted."""
+    import httpx
+
+    from ouroboros.gateways import claudexor as wire
+    from ouroboros.gateways import claudexor_metadata as metadata
+
+    monkeypatch.setattr(run_events, "_SUPPORT", {})
+    descriptor = tmp_path / "control-api.json"
+    descriptor.write_text("{}")
+    endpoint = wire.DaemonEndpoint("127.0.0.1", 1, "fixture-token", str(descriptor), metadata.descriptor_stamp(descriptor))
+    asked, answers = [], list(catalogs)
+
+    def respond(request):
+        asked.append((request.method, request.url.path))
+        if request.url.path == "/v2/operations":
+            return httpx.Response(200, json={"operations": answers.pop(0) if len(answers) > 1 else answers[0]})
+        if request.url.path == "/v2/runs/wait-many":
+            return httpx.Response(200, json=ACCEPTED)
+        raise AssertionError(f"unexpected engine call {request.method} {request.url.path}")
+
+    gateway = wire.ClaudexorGateway(endpoint)
+    gateway._client.close()
+    gateway._client = httpx.Client(base_url="http://127.0.0.1:1", transport=httpx.MockTransport(respond))
+    gateway._engine_version, gateway._engine_build_sha = "4.8.1", "sha-unread-catalog"
+    return gateway, asked
+
+
+EVENTS_ROW = {"method": "GET", "path": "/v2/runs/:id/events"}
+
+
+def test_an_unread_catalog_answer_remembers_nothing_and_the_next_beat_reaches_the_probe(tmp_path, monkeypatch):
+    """Astra r3: the same engine first lists both routes beside a non-object row, then the same routes alone. The
+    first answer is a typed unread read for both route questions (never the empty list of an engine without them);
+    the next read asks the same descriptor again, passes the contract probe and is remembered as usual."""
+    gateway, asked = _wired(tmp_path, monkeypatch, [[WAIT_MANY_ROW, EVENTS_ROW, None], [WAIT_MANY_ROW, EVENTS_ROW]])
+    with pytest.raises(ClaudexorUnavailable) as caught:
+        obs.wait_many_supported(gateway, timeout_sec=1)
+    assert caught.value.code == "malformed_response" and caught.value.status_code == 200, "bytes arrived: no outage"
+    assert not obs.is_observation_hole(caught.value)
+    assert obs._SUPPORT == {} and run_events._SUPPORT == {}, "nothing remembered of an answer that was not read"
+    assert run_events.route_known(gateway, run_events.RUN_EVENTS_OPERATION) is None
+    assert obs.wait_many_supported(gateway, timeout_sec=1) is True
+    assert run_events.run_events_supported(gateway, timeout_sec=1) is True
+    assert obs.wait_many_supported(gateway, timeout_sec=1) is True
+    assert asked.count(("GET", "/v2/operations")) == 2, "asked again once, then the readable catalog is kept"
+    assert asked.count(("POST", "/v2/runs/wait-many")) == 1, "one contract probe, remembered as usual"
+
+
+@pytest.mark.parametrize("empty", [[], [{"id": "get:quota"}]], ids=["no-rows", "no-route-row"])
+def test_an_answer_listing_no_route_is_unread_and_the_same_engine_recovers(tmp_path, monkeypatch, empty):
+    """W4: an operations answer naming no route at all (every engine lists its routes) is not an older engine's
+    silence. Both route questions read it typed and remember nothing; the same engine generation's next healthy
+    answer lists the routes. The older-catalog control is the remembered absence below."""
+    gateway, asked = _wired(tmp_path, monkeypatch, [empty, [WAIT_MANY_ROW, EVENTS_ROW]])
+    with pytest.raises(ClaudexorUnavailable) as caught:
+        run_events.run_events_supported(gateway, timeout_sec=1)
+    assert caught.value.code == "malformed_response"
+    assert run_events._SUPPORT == {} and run_events.route_known(gateway, run_events.RUN_EVENTS_OPERATION) is None
+    assert run_events.run_events_supported(gateway, timeout_sec=1) is True
+    assert obs.wait_many_supported(gateway, timeout_sec=1) is True
+    assert asked.count(("GET", "/v2/operations")) == 2, "asked again once, then the readable catalog is kept"
+
+
+def test_a_readable_catalog_without_the_routes_stays_a_remembered_absence(tmp_path, monkeypatch):
+    plain = [{"method": "POST", "path": "/v2/runs"}, {"id": "get:quota", "method": "GET", "path": "/v2/quota"}]
+    gateway, asked = _wired(tmp_path, monkeypatch, [plain])
+    assert obs.wait_many_supported(gateway, timeout_sec=1) is False
+    assert run_events.run_events_supported(gateway, timeout_sec=1) is False
+    assert obs.wait_many_supported(gateway, timeout_sec=1) is False
+    assert gateway.operations() == plain, "its other operations stay readable to their own readers"
+    assert asked == [("GET", "/v2/operations")], "one read, no probe: an older engine's absence is kept"
 
 
 @pytest.mark.parametrize("answer", [

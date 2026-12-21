@@ -11,6 +11,7 @@ from ouroboros import usage_accounting as ua
 from ouroboros.loop_llm_call import classify_llm_exception
 from ouroboros.observability import read_call_payload
 from ouroboros.transport_custody import is_pre_dispatch_transport_failure
+from tests._native_model_testing import receipt, refusal
 from tests.test_llm_claudexor import MODEL, ROUTE, ledger, result, setup as setup_fixture
 
 setup = setup_fixture
@@ -23,26 +24,6 @@ def source_view(monkeypatch):
     monkeypatch.setenv("OUROBOROS_MODEL_PROCESSING_PREFERENCES", "{}")
     monkeypatch.setattr(cx, "model_sources", lambda **kwargs: {
         "sources": [{"id": "codex", "processingPreferences": ["standard", "fast", "economy"]}]})
-
-
-def receipt(preference="standard", native="default", observed="standard"):
-    return {"requested": preference, "submitted": preference, "submittedNative": native,
-            "observed": observed, "observedNative": [native], "reason": None,
-            "source": "codex.service_tier"}
-
-
-def refusal(preference="economy", reason="capacity"):
-    # Claudexor 6.2.0's emptyModelResult + processingAdmissionProblem after a non-OK POST.
-    refused = result(outcome="failed", route={**ROUTE, "model": None})
-    native = {"economy": "flex", "fast": "priority", "ultrafast": "ultrafast"}[preference]
-    return {**refused, "message": None, "appliedOptions": {}, "usage": dict.fromkeys(refused["usage"]),
-            "cost": {**refused["cost"], "valuationUsd": None, "valuationKnowledge": "unknown"},
-            "processing": {**receipt(preference, native, "unknown"), "observedNative": []},
-            "problem": {"code": "processing_unavailable", "message": "Engine refused processing",
-                "context": {"httpStatus": 429 if reason == "capacity" else 400,
-                    "vendorCode": "resource_unavailable" if reason == "capacity" else "unsupported_parameter",
-                    "parameter": "service_tier", "generationStarted": False,
-                    "processingFallback": "standard", "processingRefusal": reason}}}
 
 
 @pytest.mark.parametrize(("preference", "asynchronous"), [("standard", False), ("fast", True), ("economy", False)])
@@ -328,3 +309,26 @@ def test_old_facade_does_not_send_new_query_parameter(monkeypatch):
     monkeypatch.delattr(facade, "account_catalog_supported", raising=False)
     _MODEL_SOURCES(processing_view=True)
     assert calls == ["legacy", "close"]
+
+
+def test_an_unread_operation_catalog_keeps_the_legacy_processing_list(tmp_path, monkeypatch):
+    """The accounts view is optional for the processing list: an operation catalog the real gateway types
+    ``malformed_response`` declares none, so the legacy listing still carries the source's preferences; a refusal
+    still fails, leaving the preference unknown rather than none."""
+    import httpx
+
+    from tests._native_model_testing import real_engine
+
+    listed = {"sources": [{"id": "codex", "processingPreferences": ["standard", "economy"]}]}
+    connect, asked, closed = real_engine(tmp_path, monkeypatch, {
+        "operations": [{"operations": [None]}, 503],
+        "/v2/model-sources": lambda _request: httpx.Response(200, json=listed)})
+    monkeypatch.setattr(cx, "read_owned_gateway", connect)
+    monkeypatch.setattr(cx, "model_sources", _MODEL_SOURCES)
+    monkeypatch.setattr(cx, "_PROCESSING_PREFERENCES", {})
+    monkeypatch.setattr(cx, "serving_build", lambda _connection: None)  # nothing is kept for a later call
+    target = {"source": "codex", "processing_preference": "economy"}
+    assert cx.prepare_processing_target(target)["processing_preferences"] == ["standard", "economy"]
+    assert asked == ["/v2/operations", "/v2/model-sources"] and closed == [1]
+    assert cx.prepare_processing_target(target)["processing_preferences"] == []
+    assert asked[2:] == ["/v2/operations"] and closed == [1, 1], "a refused negotiation reads no list"

@@ -9,7 +9,8 @@ import {
 } from './route_editor_primitives.js';
 import { fmt } from './i18n.js';
 import { API_PROVIDER_LABELS, sourcePresentation } from './harness_presentation.js';
-import { sourceMark } from './model_source_mark.js';
+import { ownSourceMark, sourceMark } from './model_source_mark.js';
+import { KIMI_CODE_PAY, kimiCodeSource } from './kimi_code_preset.js';
 
 export const MAIN_CHOICE = Object.freeze({ kind: 'main' });
 export const LOCAL_SOURCE = 'local';
@@ -85,7 +86,13 @@ export function modelContextNote(preview) {
     const usable = Number.isFinite(window.usable) ? window.usable : window.tokens - (window.reserve || 0);
     const other = window.contradiction;
     const retired = Number(window.retired_ack?.window_tokens) || 0;
-    return `Window ${tokenWords(window.tokens)} tokens (${sourceWords(window)}) · ${tokenWords(usable)} usable for input`
+    const inheritance = preview.window_inheritance;
+    const role = inheritance?.role === 'main' ? 'Main' : inheritance?.role === 'light' ? 'Light' : '';
+    const source = role && window.source === 'user_setting' ? fmt('inherited from {role}', { role }) : sourceWords(window);
+    return `Window ${tokenWords(window.tokens)} tokens (${source}) · ${tokenWords(usable)} usable for input`
+        + (role && inheritance.limited_by_account ? ` · ${fmt(window.source === 'provider_metadata'
+            ? '{role} is set to {window}; this account has a smaller confirmed window'
+            : '{role} is set to {window}; this account uses a smaller window', { role, window: tokenWords(inheritance.tokens) })}` : '')
         + (other ? ` · ${WINDOW_SOURCES[other.source]?.[1] || `${other.source} says`} ${tokenWords(other.tokens)}` : '')
         + (retired ? ` · old confirmation ${tokenWords(retired)} not used` : '');
 }
@@ -130,7 +137,7 @@ const shortModel = (model) => String(model || '').slice(String(model || '').last
  *  name — and `label` is that name alone, so a caller can mark it authored (`data-i18n-authored`) while the
  *  interface words around it stay translatable. A route on a named engine names that engine by its saved label
  *  (`engines`: the OUROBOROS_ENGINE_CONNECTIONS rows). No read starts here. */
-export function routeWords(value, { local = false, account = '', follows = 'Main', modelSources = [], engines = [] } = {}) {
+export function routeWords(value, { local = false, account = '', follows = 'Main', modelSources = [], engines = [], connections = [] } = {}) {
     if (local) return { name: 'Local model', source: 'On this computer', mark: '', label: '' };
     const { source, model } = parseModelSource(value);
     if (!String(value || '').trim()) return { name: `${follows} model`, source: '', mark: '', label: '', follows: true };
@@ -143,7 +150,8 @@ export function routeWords(value, { local = false, account = '', follows = 'Main
     const harness = source.startsWith('subscription:') ? source.slice(13) : '';
     const kind = source.split('@')[0];
     if (!harness) return { name: shortModel(model), mark: '', label: '',
-        source: `${API_PROVIDER_LABELS[kind] || kind}${source.includes('@') ? ` (${source.split('@')[1]})` : ''} · by API key` };
+        source: kimiCodeSource(source, connections) ? `${apiProviderLabel(source, {}, connections)} · ${KIMI_CODE_PAY}`
+            : `${API_PROVIDER_LABELS[kind] || kind}${source.includes('@') ? ` (${source.split('@')[1]})` : ''} · by API key` };
     // The one visual answer of the source's name (harness_presentation.sourcePresentation); the id's spelling
     // alone never picks a brand.
     const label = sourcePresentation(harness, modelSources).label;
@@ -242,8 +250,10 @@ export function buildModelIndex({ catalog = {}, connections = null, cacheTier = 
                 : lane === 'remote' ? sourcePresentation(sub, [remote.get(id)?.entry].filter(Boolean)) : null;
             const { kind, name } = connectionParts(id);
             const branded = lane === 'subscription' || lane === 'remote';
+            const membership = kimiCodeSource(id, connections);
             sources.set(id, {
-                id, lane, pay: PAY_WORDS[lane], leads: false, count: 0, problems: [],
+                id, lane, payKind: membership ? 'membership' : lane, pay: membership ? KIMI_CODE_PAY : PAY_WORDS[lane],
+                leads: false, count: 0, problems: [],
                 label: lane === 'local' ? 'Local' : presented ? presented.label : apiProviderLabel(id, {}, connections || []),
                 // The program whose mark presents it: never the id's spelling.
                 harness: presented ? presented.harnessId : '',
@@ -468,8 +478,9 @@ export function describeRoute(index, raw, { tier } = {}) {
     const id = routeSource(route);
     const lane = laneOf(id);
     // This is a published route: its flag, not the spelling of the model ID, says which transport runs it.
-    const pay = PAY_WORDS[lane];
     const own = index?.source(id);
+    const payKind = own?.payKind || (kimiCodeSource(id, index?.connections) ? 'membership' : lane);
+    const pay = payKind === 'membership' ? KIMI_CODE_PAY : PAY_WORDS[lane];
     const listed = index?.row(route) || null;
     // The one visual answer of a subscription source's name and mark (harness_presentation.sourcePresentation),
     // read from whatever the index holds; an API source keeps its connection's own label.
@@ -489,13 +500,17 @@ export function describeRoute(index, raw, { tier } = {}) {
     // published entry prices it under, nor its cache write.
     const tierPriced = tier === 'fast' || tier === 'economy' || tier === 'ultrafast';
     const showCatalogRate = lane !== 'local' && !tierPriced;
-    const listedPrice = showCatalogRate ? modelPriceWords(listed) : '';
+    // On Standard a kind whose replies price its calls says so, listed or not, for a key known to send: the settings'
+    // connections once read, else the current catalog's own source; a saved route's name alone promises nothing.
+    const sends = Array.isArray(index?.connections) ? !cannotSend : Boolean(own?.leads);
+    const priceKind = lane === 'api' && showCatalogRate && sends ? connectionParts(id).kind : '';
+    const listedPrice = showCatalogRate ? modelPriceWords(listed, { kind: priceKind }) : '';
     const omitted = tier === '' && connectionParts(id).kind === 'openrouter';
     const price = omitted && listedPrice ? fmt('Catalog rate · {price}', { price: listedPrice }) : listedPrice;
     return {
         route, key: routeKey(route), id: modelPart(route), short: shortName(route), source: id, lane,
         // Said only while the settings name the cache tier the figure is of (`cacheTier`, model_catalog_store.js).
-        sourceLabel, pay, price,
+        sourceLabel, cannotSend, pay, payKind, price,
         cacheWrite: !showCatalogRate || omitted ? '' : cacheWriteWords(listed?.price, index?.cacheTier),
         window, listed: Boolean(listed),
         available: listed?.available ?? null,
@@ -507,6 +522,53 @@ export function describeRoute(index, raw, { tier } = {}) {
         facts: [sourceLabel, price || pay, window ? `${window} window` : '', own?.computerLabel || remote?.engine || '']
             .filter(Boolean).join(' · '),
     };
+}
+
+/** Concise connection or source label used when disambiguating two routes with the same short model name. */
+export function shortSourceLabel(said, index = null) {
+    if (!said) return '';
+    if (said.lane === 'remote') {
+        const where = said.computerLabel || said.computer;
+        return where ? `${said.sourceLabel} (${where})` : said.sourceLabel || '';
+    }
+    if (said.lane === 'api') {
+        const parts = connectionParts(said.source);
+        if (parts.name) {
+            const conn = Array.isArray(index?.connections) ? index.connections.find((entry) => entry?.id === said.source) : null;
+            return String(conn?.label || parts.name).trim() || said.sourceLabel;
+        }
+    }
+    return said.sourceLabel || '';
+}
+
+const laneGroup = (lane) => (lane === 'remote' ? 'subscription' : lane);
+function markCollidesAcrossLanes(said, index, own) {
+    if (!own || !index) return false;
+    const myGroup = laneGroup(said.lane);
+    const entries = Array.isArray(index.sources) ? index.sources : [];
+    if (entries.some((entry) => laneGroup(entry.lane) !== myGroup && ownSourceMark(entry)?.body === own.body)) return true;
+    if (myGroup !== 'api' && Array.isArray(index.connections)) {
+        return index.connections.some((entry) => entry?.enabled && entry?.configured
+            && ownSourceMark({ lane: 'api', kind: entry.kind || connectionParts(entry.id).kind })?.body === own.body);
+    }
+    return false;
+}
+
+/**
+ * Source words for a collapsed work card's model face: empty when the brand mark alone uniquely identifies
+ * the provider and access lane; explicit words when there is no unique brand mark (Local, custom
+ * openai-compatible gateways, icon-less built-in providers, unknown harnesses), when two different access
+ * lanes share a brand mark (e.g., OpenAI API and Codex subscription), when the connection cannot send, or
+ * when two routes on the same line share the same short model name (`forceDisambiguate`).
+ */
+export function cardFaceSourcePrefix(said, index = null, { forceDisambiguate = false } = {}) {
+    if (!said) return '';
+    if (said.cannotSend || said.lane === 'local' || said.kind === 'openai-compatible') return said.sourceLabel;
+    const own = ownSourceMark(said);
+    if (!own || markCollidesAcrossLanes(said, index, own)) return said.sourceLabel;
+    if (!forceDisambiguate) return '';
+    // Remote cards render the computer glyph beside the model name, so avoid repeating the computer in the prefix.
+    return said.lane === 'remote' ? said.sourceLabel : shortSourceLabel(said, index);
 }
 
 /** Whether the route's API source is none this catalog read listed: the settings read then says why. */

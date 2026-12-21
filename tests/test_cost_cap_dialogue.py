@@ -91,7 +91,7 @@ def test_bound_main_addresses_headless_work(data_root, supervisor, monkeypatch, 
     assert json.loads(result.text)["ok"], result.text
     prompt = supervisor.calls[0]["user_prompt"]
     assert _bundle(prompt)["subject"]["physical_target"]["chat_id"] == 0
-    # No retained directives here: the cited row still reaches the checker beside the quoted input, readable, once.
+    # No retained directives here: the explicit citation still reaches the checker once, without the transcript.
     [cited] = _cited(prompt)
     assert cited["content"] == WORDS and "carried" not in cited and prompt.count(WORDS) == 1
     assert _stored(root)["basis"]["source"] == ctx.task_metadata["origin_message_ref"]
@@ -382,6 +382,70 @@ def test_checked_binding_observes_real_recipient_mail_and_rechecks_it(
     [work] = _bundle(call["user_prompt"])["subject"]["physical_target"]["target_work_owner_instructions"]
     assert work["task_id"] == "work-a" and {row["text"] for row in work["rows"]} == {first, second}
     assert _stored(root) is None
+
+
+@pytest.mark.parametrize("observed", [False, True, None], ids=["unobserved-window", "captured-window", "captured-empty-window"])
+def test_cost_cap_reads_the_other_works_waiting_answer_restrictions_before_check_and_write(
+        data_root, listed_rooms, supervisor, monkeypatch, observed):
+    from ouroboros.answer_facts import (AFTER_ANSWER, ANSWER_INTERVAL, WAITING_ANSWER_SEQ, late_quiz_input,
+                                         waiting_answer_binding)
+    from ouroboros.task_store import patch_document
+
+    root = data_root
+    room = listed_rooms["work-a"]["chat_id"]
+    _recipient(root, room)
+    ctx = _decision_context(root, root, monkeypatch)
+    origin = {"chat_id": room, "client_message_id": "quiz_late_answer:asker:q1"}
+    card = {"quiz_id": "q1", "state": "answered", "answered_after_terminal": True,
+            "question": "Use the research allowance?", "answered_index": 0, "options": ["Yes"]}
+    late = {"task_id": "asker", "quiz_id": "q1", "answer_snapshot": {"task_id": "asker", "quiz": card}}
+    answer = {**late_quiz_input(late, card, "owner_quiz_answer"), "msg_id": "answer"}
+    metadata = {"late_answer": late, WAITING_ANSWER_SEQ: 12, "owner_corpus": [answer], "origin_message_ref": origin}
+    binding = waiting_answer_binding("work-a", metadata, origin)
+    first = {"text": "Use at most the original allowance.", "ts": "2026-12-16T10:02:00Z", "chat_id": room,
+             "row_sha256": "a" * 64}
+    carried = {"source": AFTER_ANSWER, "content": "Exclude the optional appendices.", "ts": "2026-12-16T10:01:00Z",
+               "row_sha256": "c" * 64, "msg_id": "row:1@2026-12-16T10:01:00Z#cccccccccccc",
+               "source_task_id": "earlier-asker", "after_quiz": "q-old"}
+    older = late_quiz_input({"task_id": "earlier-asker", "quiz_id": "q-old"}, {**card, "quiz_id": "q-old"}, "owner_quiz_answer")
+    assert older["reply_to"]["address"] == "quiz q-old of task earlier-asker"
+    metadata["owner_corpus"].append({**older, "msg_id": "older-answer", AFTER_ANSWER: [
+        carried, {**carried, "after_quiz": "q-other", "content": "Not for this answer."}]})
+    patch_document(root, "work-a", lambda current: {**current, "metadata": metadata, "origin_message_ref": origin,
+                   **({ANSWER_INTERVAL: {"binding": binding, "rows": [first] if observed else []}}
+                      if observed is not False else {})})
+    if observed is False:
+        assert json.loads(_tool(ctx).text)["error"] == "cost_cap_authority_unreadable"
+        assert not supervisor.calls and _stored(root) is None
+        return
+
+    seen, [work] = _instruction_read(_tool(ctx))
+    before = work["post_answer_restrictions"]
+    expected = [first["text"], carried["content"]] if observed else [carried["content"]]
+    assert [row["content"] for row in before] == expected
+    from ouroboros.memory_fallback import _Row, _owner_words
+
+    _, verbatim, _ = _owner_words(root, [_Row(({}, {}, 1), "work-a", "", "")])["work-a"]
+    assert all(text in verbatim for text in expected) and "Not for this answer." not in verbatim
+    assert (first["text"] in verbatim) is bool(observed)
+    assert "not a new permission" in verbatim
+    assert not supervisor.calls and _stored(root) is None
+    check = supervisor.module._safety_model_call
+
+    def new_restriction(**kwargs):
+        # A carried correction can arrive while Safety is reading. Comparing only the answer's words would miss it.
+        updated_metadata = {**metadata, "owner_corpus": [*metadata["owner_corpus"][:-1], {
+            **metadata["owner_corpus"][-1], AFTER_ANSWER: [carried, {**carried, "row_sha256": "d" * 64,
+                                                                 "content": "Leave the comparison in draft."}]}]}
+        patch_document(root, "work-a", lambda current: {**current, "metadata": updated_metadata})
+        return check(**kwargs)
+
+    monkeypatch.setattr(supervisor.module, "_safety_model_call", new_restriction)
+    new_digest, [updated] = _instruction_read(_tool(ctx, instructions_sha256=seen), "cost_cap_target_instructions_changed")
+    [call] = supervisor.calls
+    [checked] = _bundle(call["user_prompt"])["subject"]["physical_target"]["target_work_owner_instructions"]
+    assert checked["post_answer_restrictions"] == before and checked["task_id"] == "work-a"
+    assert len(updated["post_answer_restrictions"]) == len(before) + 1 and new_digest != seen and _stored(root) is None
 
 
 @pytest.mark.parametrize("already_delivered", [True, False], ids=["one-call", "read-before-writing"])
@@ -747,3 +811,51 @@ def test_a_cap_reading_is_kept_by_its_bound_decision_and_other_calls_by_their_ar
     letter = {"peer_letter": {"letter_id": "letter-1", "operation": "assigns work"}}
     assert call_subject("delegate_to_ouroboros", args, letter) is args
     assert call_subject("write_file", args, None) is args
+
+
+@pytest.mark.parametrize(("mode", "args", "error", "missing"), [
+    ("low", {}, "invalid_task_id", True),
+    ("max", {}, "invalid_task_id", True),
+    ("nano", {}, "invalid_task_id", True),
+    ("low", {"task_id": "work-a"}, "invalid_basis", True),
+    ("low", {"task_id": "work-a", "reason": "Owner's choice"}, "invalid_limit", True),
+    ("low", {"task_id": "work-a", "limit_usd": None, "reason": "Owner's choice"}, "invalid_limit", False),
+    ("low", {"task_id": "work-a", "limit_usd": 0, "reason": "Owner's choice"}, "invalid_limit", False),
+])
+def test_a_cap_call_that_left_out_a_required_key_gets_the_schema_on_every_entry(
+        data_root, listed_rooms, supervisor, monkeypatch, mode, args, error, missing):
+    """#4830: the binding answers a left-out required key with its own typed failure (TOOL_REPORTED_FAILURE, never an
+    argument code). Through ``call_tool``, the loop's unwrapped gateway call and the loop's direct call of the cold
+    tool, that failure then carries the schema after its unchanged JSON; the tool's own direct result stays its JSON.
+    An explicit null and a complete call's business failure are no left-out key."""
+    from ouroboros.loop import _setup_dynamic_tools
+    from ouroboros.loop_tool_execution import _execute_single_tool
+    from ouroboros.tool_policy import initial_tool_schemas
+    from ouroboros.tools.tool_discovery import resolve_gateway_call
+
+    _work(data_root, "work-a", chat_id=listed_rooms["work-a"]["chat_id"])
+    ctx = _decision_context(data_root, data_root, monkeypatch)
+    registry = ToolRegistry(repo_dir=ctx.repo_dir, drive_root=ctx.drive_root)
+    registry.set_context(ctx)
+    _setup_dynamic_tools(registry, initial_tool_schemas(registry, context_mode=mode), [], context_mode=mode, gateway=True)
+    name, logs = "set_task_cost_cap", data_root / "logs"
+    logs.mkdir(exist_ok=True)
+    with invocation_scope({"tool_call_id": "choose-cap"}):  # the loop's worker runs each call in its own scope
+        raw = registry.execute_result(name, dict(args))
+        results = [registry.execute_result("call_tool", {"name": name, "arguments": dict(args)})]
+        for call_name, call_args in (("call_tool", {"name": name, "arguments": args}), (name, args)):
+            call = {"id": "choose-cap", "type": "function",
+                    "function": {"name": call_name, "arguments": json.dumps(call_args)}}
+            results.append(_execute_single_tool(registry, resolve_gateway_call(call, tools=registry), logs,
+                                                ctx.task_id)["tool_result"])
+    assert (raw.status, raw.code, raw.meta["reason_code"]) == ("error", "TOOL_REPORTED_FAILURE", error)
+    assert json.loads(raw.text)["error"] == error, raw.text
+    lead = f"\n\n✅ Call schemas for call_tool(name, arguments): {name}."
+    for result in results:
+        assert (result.status, result.code, result.meta) == (raw.status, raw.code, raw.meta)
+        if missing:
+            assert result.text.startswith(raw.text + lead) and result.text.count(f"\n## {name}\n") == 1, result.text
+            assert '"required": ["task_id", "limit_usd", "reason"]' in result.text
+        else:
+            assert result.text == raw.text
+    assert supervisor.calls == [], "the binding refused before Safety read anything"

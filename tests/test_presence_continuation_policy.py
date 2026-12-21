@@ -455,6 +455,10 @@ def test_full_agent_explicit_calendar_deadline_survives_review_park(tmp_path, mo
 
 def test_proactive_full_agent_preserves_child_and_parent_tail(tmp_path, monkeypatch):
     """Real initiation/admission/bootstrap; promoted work is a retained scheduled fixture."""
+    from tests._usage_store_testing import fresh_tariff_reads
+
+    fresh_tariff_reads(monkeypatch)  # #5062: a door at the spent limit reads this test's own empty catalog
+
     import functools
 
     from ouroboros.presence_runner import PROACTIVE_TURNS

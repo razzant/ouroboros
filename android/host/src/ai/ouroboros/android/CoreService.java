@@ -111,7 +111,16 @@ public final class CoreService extends Service {
                 if ("panic".equals(action)) {
                     try {
                         RuntimeClient.control("port", "owner");
-                        RuntimeClient.request("/api/command", "POST", new org.json.JSONObject().put("cmd", "/panic"));
+                        RuntimeClient.panic();
+                    } catch (RuntimeClient.Unconfirmed unconfirmed) {
+                        // The stop runs; only its saved mark is unconfirmed. Not an ongoing "Action failed" (#5015).
+                        android.util.Log.e("OuroborosHost", "Panic requested; not confirmed", unconfirmed);
+                        getSystemService(NotificationManager.class).notify(2, new Notification.Builder(this, CHANNEL)
+                                .setSmallIcon(android.R.drawable.ic_menu_manage).setContentTitle("Ouroboros")
+                                .setContentText("Stop requested. The core has not confirmed it; open status to check.")
+                                .setContentIntent(PendingIntent.getActivity(this, 0,
+                                        new Intent(this, MainActivity.class),
+                                        PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE)).build());
                     } finally { stopForeground(STOP_FOREGROUND_REMOVE); stopSelf(startId); }
                     return;
                 }

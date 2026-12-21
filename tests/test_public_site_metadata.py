@@ -70,6 +70,7 @@ INDEXABLE = {
     "/community/": SITE / "community" / "index.html",
     "/install/": SITE / "install" / "index.html",
     "/benchmarks/": SITE / "benchmarks" / "index.html",
+    "/benchmarks/frontierharness/": SITE / "public" / "benchmarks" / "frontierharness" / "index.html",
     "/history/first-48-hours/": SITE / "history" / "first-48-hours" / "index.html",
     "/llm-rating/": SITE / "public" / "llm-rating" / "index.html",
     "/llm-rating/editions.html": SITE / "public" / "llm-rating" / "editions.html",
@@ -218,6 +219,34 @@ def test_install_page_has_version_bound_direct_downloads_before_advanced_setup()
 def test_generated_public_files_match_source():
     for name in ("CNAME", "robots.txt", "sitemap.xml", "llms.txt", "install.json"):
         assert (SITE / "public" / name).read_bytes() == (DOCS / name).read_bytes()
+
+
+def test_mcp_client_metadata_document_is_the_desktop_cimd_contract():
+    """The desktop OAuth client's published identity: a Client ID Metadata Document (MCP 2026-07-28 client
+    registration) whose own address is its ``client_id``, naming one public native client with the loopback
+    return address on every host form at the default port, plus portless IP loopback entries for providers
+    that match variable loopback ports only against registrations without a port."""
+    from ouroboros.config import AGENT_SERVER_PORT
+    from ouroboros.oauth_engine import RETURN_PATH
+
+    source = (SITE / "public" / "mcp-client.json").read_bytes()
+    assert source == (DOCS / "mcp-client.json").read_bytes()
+    doc = json.loads(source)
+    assert doc == {
+        "client_id": f"{ORIGIN}/mcp-client.json",
+        "client_name": "Ouroboros",
+        "client_uri": f"{ORIGIN}/",
+        "redirect_uris": [
+            *(f"http://{host}:{AGENT_SERVER_PORT}{RETURN_PATH}" for host in ("127.0.0.1", "[::1]", "localhost")),
+            f"http://127.0.0.1{RETURN_PATH}",
+            f"http://[::1]{RETURN_PATH}",
+        ],
+        "token_endpoint_auth_method": "none",
+        "token_endpoint_auth_methods_supported": ["none"],
+        "grant_types": ["authorization_code", "refresh_token"],
+        "response_types": ["code"],
+        "application_type": "native",
+    }
 
 
 def test_readme_install_page_and_deployment_guide_name_the_factory_values():
@@ -1074,6 +1103,66 @@ def test_home_page_references_only_shipped_captures_and_a_hashed_social_card():
             assert [meta.get("content") for meta in metas if meta.get("name") == "twitter:image"] == [expected], page
 
 
+def _image_links(page, src):
+    """Find the anchor wrapping each use of the poster, not a nearby text link."""
+    links = []
+
+    class Collector(HTMLParser):
+        href = None
+
+        def handle_starttag(self, tag, attrs):
+            if tag == "a":
+                self.href = dict(attrs).get("href")
+            elif tag == "img" and dict(attrs).get("src") == src:
+                links.append(self.href)
+
+        def handle_endtag(self, tag):
+            if tag == "a":
+                self.href = None
+
+    Collector().feed(page)
+    return links
+
+
+def test_showreel_links_assets_and_initial_player_state():
+    """The README opens the player. Until a press the MP4s are links, not media sources."""
+    from PIL import Image
+
+    media = "https://raw.githubusercontent.com/razzant/ouroboros/c1d2e5189bdd707dee528afd91e865dfd1841871"
+    original, web = f"{media}/Ouroboros-1080p.mp4", f"{media}/Ouroboros-720p.mp4"
+    for root in (SITE, DOCS):
+        page = (root / "index.html").read_text(encoding="utf-8")
+        links = _tags(page, "a")
+        assert any(link.get("href") == "#film" and "data-film-play" in link for link in links)
+        assert any(section.get("id") == "film" for section in _tags(page, "section"))
+        assert [a["href"] for a in links if "data-film-cover" in a] == [web]
+        assert original in {a.get("href") for a in links}
+        assert _image_links(page, "/media/showreel.jpg") == [web]
+        video, = [v for v in _tags(page, "video") if "data-film" in v]
+        assert "hidden" in video and video.get("tabindex") == "0"
+        assert not {"src", "autoplay", "muted", "loop"} & video.keys()
+        assert {"controls", "playsinline"} <= video.keys() and video["preload"] == "none"
+        assert not any(s.get("src", "").endswith(".mp4") for s in _tags(page, "source"))
+        track, = [t for t in _tags(page, "track") if t.get("src") == "/media/showreel.en.vtt"]
+        assert track["kind"] == "captions" and track["srclang"] == "en" and "default" in track
+        status, = [s for s in _tags(page, "span") if "data-film-status" in s]
+        assert status["role"] == "status" and "hidden" not in status and "aria-hidden" not in status
+    source, built = SITE / "public/media", DOCS / "media"
+    for folder in (source, built):
+        assert {p.name for p in folder.iterdir()} == {"showreel.jpg", "showreel.en.vtt"}
+    for path in source.iterdir():
+        assert path.read_bytes() == (built / path.name).read_bytes(), path
+    with Image.open(DOCS / "media/showreel.jpg") as poster:
+        assert poster.size == (1280, 720)
+    cues = (DOCS / "media/showreel.en.vtt").read_text(encoding="utf-8")
+    assert cues.startswith("WEBVTT") and cues.count(" --> ") == 2
+    # the README's picture is a real link into the same player and the same poster file
+    readme = (REPO / "README.md").read_text(encoding="utf-8")
+    intro = readme.split("## Download Ouroboros")[0]
+    assert _image_links(intro, "docs/media/showreel.jpg") == [f"{ORIGIN}/#film"]
+    assert original in {a.get("href") for a in _tags(intro, "a")}
+
+
 def test_readme_and_benchmark_page_keep_claim_values_in_sync():
     readme = (REPO / "README.md").read_text(encoding="utf-8")
     page = (SITE / "benchmarks" / "index.html").read_text(encoding="utf-8")
@@ -1091,6 +1180,60 @@ def test_readme_and_benchmark_page_keep_claim_values_in_sync():
     for claim in claims:
         assert claim in readme
         assert claim in page
+
+
+def test_frontierharness_page_ships_whole_and_states_its_own_data():
+    """The FrontierHarness page is published whole (each of its files byte-identical in docs/), and every place that
+    states the result reads as the page's data file does, where Ouroboros stands first of 23 harnesses by pass rate:
+    the page's headline numbers, lead and saving, its method note's counts and costs, the README's paragraph, chart
+    description and table row, and the benchmark page's row."""
+    source = SITE / "public" / "benchmarks" / "frontierharness"
+    files = sorted(path.relative_to(source) for path in source.rglob("*") if path.is_file())
+    assert {Path("index.html"), Path("data.js"), Path("og.png")} <= set(files)
+    for rel in files:
+        assert (source / rel).read_bytes() == (DOCS / "benchmarks" / "frontierharness" / rel).read_bytes(), rel
+    text = (source / "data.js").read_text(encoding="utf-8")
+    data = json.loads(text.removeprefix("window.FH = ").rstrip().removesuffix(";"))
+    rows = sorted(data["harnesses"], key=lambda row: -row["all"]["p"])
+    assert len(rows) == 23 and rows[0]["id"] == "ouroboros" and rows[0]["all"]["p"] > rows[1]["all"]["p"]
+    stats = {row["id"]: row["all"] for row in rows}
+
+    def rate(harness: str) -> str:
+        return f'{stats[harness]["p"]:.2f}%'
+
+    def cost(harness: str) -> str:
+        return f'${stats[harness]["cost"]:.2f}'
+
+    page = (source / "index.html").read_text(encoding="utf-8")
+    headline = page.split('<ul class="numbers">', 1)[1].split("</ul>", 1)[0]
+    assert re.findall(r"<li><b>([^<]+)</b>", headline) == [
+        rate("ouroboros"), cost("ouroboros"), f'{stats["ouroboros"]["cache"]:.1f}%']
+    assert f'+{rows[0]["all"]["p"] - rows[1]["all"]["p"]:.2f} pp' in headline
+    saving = round(100 * (1 - stats["ouroboros"]["cost"] / stats["claude-code"]["cost"]))
+    assert f"{saving}% less than Claude Code" in headline
+    meta = data["meta"]
+    method = page.split('<details class="method">', 1)[1].split("</details>", 1)[0]
+    for value in (cost("ouroboros"), cost("claude-code"),
+                  *(f"{meta[key + 'Passes']:,}" for key in ("clean", "raw", "audited")),
+                  *(f"{meta[key + 'Pct']:.2f}%" for key in ("clean", "raw", "audited"))):
+        assert value in method, ("method note", value)
+    assert f'content="{ORIGIN}/benchmarks/frontierharness/og.png"' in page
+    readme = (REPO / "README.md").read_text(encoding="utf-8").splitlines()
+    bench = (SITE / "benchmarks" / "index.html").read_text(encoding="utf-8").splitlines()
+    places = {
+        "README paragraph": next(line for line in readme if line.startswith("On [FrontierHarness Eval v1.1]")),
+        "README chart": next(line for line in readme if "assets/bench-frontierharness.png" in line),
+        "README row": next(line for line in readme if line.startswith("| FrontierHarness Eval v1.1 |")),
+        "benchmark page row": next(line for line in bench if "<td>FrontierHarness Eval v1.1</td>" in line),
+    }
+    for name, place in places.items():
+        stated = [rate("ouroboros"), cost("ouroboros"), rate("claude-code"), cost("claude-code")]
+        if name != "README paragraph":
+            stated += [rate("zcode"), rate("codex")]
+        if name.endswith("row"):
+            stated.append(f'{meta["rawPct"]:.2f}%')
+        for value in stated:
+            assert value in place, (name, value)
 
 
 def test_terminal_bench_claim_applies_disclosed_reward_hack_correction():

@@ -355,7 +355,8 @@ def test_runtime_uses_explicit_child_path_not_host_path(process_context, monkeyp
         "env_from_settings": {"PATH": "OPENAI_BASE_URL"}})
     assert result.status == "ok" and "chosen-runtime" in result.text, result.text
     if runtime == "python":
-        assert str(binary) in result.text and '"source": "PATH"' in result.text
+        assert f"Runtime selection: {binary} (PATH" in result.text
+        assert result.text.index("Runtime selection:") < result.text.index("STDOUT:")
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX executable shims; native Windows execution is not exercised")
@@ -392,12 +393,16 @@ def test_relative_selected_path_reaches_workspace_node(process_context, monkeypa
 
 
 def test_unknown_wrapper_provenance_never_invents_a_python_path(process_context):
+    from ouroboros.tools.process_facts import consume_last_process_facts
+
     registry, _ctx, workspace, _data = process_context
     if os.name == "nt":
         pytest.skip("POSIX shell fixture")
+    consume_last_process_facts()
     result = registry.execute_result("run_command", {"cmd": ["sh", "-c", "printf ready"], "cwd": str(workspace)})
-    assert result.status == "ok" and "runtime inside wrapper not inspected" in result.text
-    assert '"selected_path": null' in result.text
+    assert result.status == "ok" and "Runtime selection:" not in result.text and '"selected_path"' not in result.text
+    provenance = consume_last_process_facts().get("runtime_provenance") or {}
+    assert provenance.get("selected_path") is None and "runtime inside wrapper not inspected" in str(provenance.get("unknown_reason") or "")
 
 
 @pytest.mark.parametrize("receipt", ["completed", ""])

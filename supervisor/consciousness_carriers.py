@@ -1,8 +1,8 @@
 """Own-clock custody and the wider autonomous census across turn carriers."""
 
-from ouroboros.consciousness_authority import (
-    WORK_KIND_CONSCIOUSNESS, is_consciousness_origin, is_own_clock_wake, work_kind,
-)
+import os
+
+from ouroboros.consciousness_authority import is_own_clock_wake, is_own_work, work_kind
 
 
 def queued_wakes(*, held_only: bool = False) -> list[str]:
@@ -21,7 +21,7 @@ def is_autonomous_work(metadata) -> bool:
     Unmarked work is checked at the consciousness Safety level, but it is not
     autonomous: Off must never stop system, owner or historical work.
     """
-    return is_consciousness_origin(metadata) and work_kind(metadata) == WORK_KIND_CONSCIOUSNESS
+    return is_own_work(metadata)
 
 
 def autonomous_tasks() -> list[str]:
@@ -93,26 +93,83 @@ def cited_owner_schedules(drive_root) -> list[tuple[str, str]]:
     """Enabled schedules and follow-ups the switch leaves firing because they run on my human's cited words:
     ``(schedule_id, quote)`` for every owner-kind record whose next occurrence carries such a row."""
     from ouroboros.consciousness_authority import schedule_owner_corpus
+    from ouroboros.schedule_contract import words_came_with_text
     from supervisor.queue import list_scheduled_tasks
 
     found = []
     for record in list_scheduled_tasks(drive_root).get("tasks") or []:
         if not isinstance(record, dict) or not record.get("id") or record.get("enabled") is False or record.get("writer_kind") != "owner":
             continue
-        quote = _cited_quote(schedule_owner_corpus(record))
+        quote = _cited_quote(schedule_owner_corpus(record)) if words_came_with_text(record) else ""
         if quote:
             found.append((str(record["id"]), quote))
     return found
 
 
+def _local_clock():
+    if os.environ.get("OUROBOROS_IN_WORKER") == "1":
+        return None  # even a copied binding in a forked worker does not observe the live clock
+    from supervisor.panic_choice import bound_clock
+
+    return bound_clock()
+
+
+def observed_stop_here(drive_root) -> bool | None:
+    """The bound clock's local veto; None if this process cannot observe the clock."""
+    clock = _local_clock()
+    return clock.stopped_here(drive_root) if clock is not None else None
+
+
+def _stopped_here(drive_root) -> bool:
+    return observed_stop_here(drive_root) is True
+
+
+def own_time_observation(drive_root, *, projection=None) -> tuple[str, bool]:
+    """(Passive clock state, confirmed saved On without a Stop in a non-worker).
+
+    The saved control lets the SSH holder reconcile before the supervisor binds its clock. It is not live On.
+    """
+    from ouroboros.consciousness import panic_blocks_wake
+    from supervisor.state import control_value, load_state_for
+
+    try:
+        if panic_blocks_wake(drive_root, strict=True):
+            return "panic", False
+        clock = _local_clock()
+        if clock is not None and clock.stopped_here(drive_root):
+            return "off", False
+        snapshot = load_state_for(drive_root) if projection is None else projection
+        known, value = control_value(snapshot, "bg_consciousness_enabled")
+        if not known or not isinstance(value, bool):
+            return "unknown", False
+        if not value:
+            return "off", False
+        if os.environ.get("OUROBOROS_IN_WORKER") == "1":
+            return "saved_on", False  # the worker cannot observe a Stop held only in the server
+        return ("on" if clock is not None and clock.running_here(drive_root) else "unknown"), True
+    except Exception:
+        return "unknown", False  # a read failure is not a proven switch or a release from Panic
+
+
+def observe_own_time(drive_root, *, projection=None) -> str:
+    """Passive clock state for the schedule views and receipts; ``saved_on`` means only that the worker read On."""
+    return own_time_observation(drive_root, projection=projection)[0]
+
+
+def own_time_enabled(drive_root) -> bool:
+    """Dispatch rechecks the installation's saved controls and any Stop local to this process."""
+    from ouroboros.consciousness import panic_blocks_wake
+    from supervisor.state import control_value, load_state_for
+
+    if panic_blocks_wake(drive_root):
+        return False
+    known, value = control_value(load_state_for(drive_root), "bg_consciousness_enabled")
+    return known and value is True and not _stopped_here(drive_root)
+
+
 def autonomous_work_enabled(task: dict, drive_root) -> bool:
     """Recheck Off/Panic at selection and launch, including restored autonomous work."""
-    if not is_autonomous_work(task.get("metadata") or {}):
-        return True
-    from ouroboros.consciousness import panic_blocks_wake
-    from supervisor.state import control_is, load_state
-
-    return not panic_blocks_wake(drive_root) and control_is(load_state(), "bg_consciousness_enabled", True)
+    return not is_autonomous_work(task.get("metadata") or {}) or own_time_enabled(drive_root)
 
 
 def stop_pooled_wake(task_id: str) -> None:

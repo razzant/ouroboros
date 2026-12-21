@@ -3,6 +3,7 @@ re-judged at the effect, and unreachable from the pool, the saved groups and eve
 
 from __future__ import annotations
 
+import os
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,18 +13,16 @@ from starlette.applications import Starlette
 from starlette.testclient import TestClient
 
 from ouroboros import body_candidate as body
-from ouroboros import owner_keep, owner_pause, task_custody, test_environment as environment
+from ouroboros import owner_keep, owner_pause, storage, task_custody, test_environment as environment
 from ouroboros import subagent_worktrees as sw
 from ouroboros.gateway.storage import storage_routes
 from ouroboros.headless import task_artifacts_dir
-from ouroboros.storage_free import FreeSpace
 from ouroboros.task_results import load_task_result
 from tests._shared import retire_synthetic_retention
 from tests._store_shared import seed_result
 from tests._workspace_git import git_repository
-from tests.test_body_candidate_retention import candidate  # noqa: F401 -- the body fixture
 from tests.test_storage_free import _fake_sizer, _join, _owner, _preview, _run
-from tests.test_storage_free_safety import _capture, _copy, _git, _prune, copies  # noqa: F401 -- the plain copies fixture
+from tests.test_storage_free_safety import _capture, _copy, _git, _prune, _released_ignored, copies  # noqa: F401 -- the plain copies fixture
 from tests.test_session_service_directories import _synthetic_temp_parent  # noqa: F401 -- keep scratch below the isolated root
 from tests.test_store import document
 
@@ -31,12 +30,12 @@ KEEP = {"basis": "test"}
 REASON = "evidence a failed teardown kept"
 
 
-def _held(env, task_id="finished", rel=".venv/bin/python"):
-    """A finished copy whose saved capture holds one note and no capture holds ``rel``."""
+def _held(env, task_id="finished", rel="work.bin"):
+    """A finished copy whose task's own capture is recorded as failed, so no capture holds the file ``rel`` it made."""
     handle = _copy(env, task_id)
     path = Path(handle.path)
-    (path / "note.txt").write_text("saved\n", encoding="utf-8")
     _capture(env, handle, task_id)
+    seed_result(env[0], task_id, {**document(task_id, "completed"), "artifact_status": "failed"})
     target = path / rel
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_bytes(b"only here")
@@ -54,9 +53,10 @@ def _page(owner, env, view="manual"):
 
 
 def _discard(owner, env, ids=None, accept=True):
+    """The owner's discard as the page sends it: the ids, the acceptance and the version the loss was read at."""
     view = owner.projection(env[0])
     ids = [row["id"] for row in _page(owner, env)["items"]] if ids is None else ids
-    answer = owner.start(env[0], env[1], view["plan"], None, None, manual=ids, accept_loss=accept)
+    answer = owner.start(env[0], env[1], view["plan"], None, None, manual=ids, accept_loss=accept, version=view["version"])
     _join(owner)
     return answer
 
@@ -83,8 +83,8 @@ def test_an_unproven_copy_is_listed_with_its_exact_loss_and_counted_apart_from_t
     assert pool["excluded"] == [{"reason": "capture_unproven", "count": 1, "manual_count": 1}]
     [row] = _page(owner, copies)["items"]
     assert row["path"] == str(path) and row["reason"] == "capture_unproven"
-    assert row["manual"] == {"not_proven_saved_count": 1, "not_proven_saved_bytes": 9, "not_proven_saved": [{"path": ".venv/bin/python", "bytes": 9}],
-                             "omitted_count": 0, "keeps_commits": False}, "the saved note is no loss"
+    assert row["manual"] == {"not_proven_saved_count": 1, "not_proven_saved_bytes": 9, "not_proven_saved": [{"path": "work.bin", "bytes": 9}],
+                             "omitted_count": 0, "keeps_commits": False}
     [excluded] = _page(owner, copies, "excluded")["items"]
     assert excluded["availability"] == row["availability"] == "manual_discard" and "manual" not in excluded
 
@@ -107,14 +107,47 @@ def test_availability_says_how_each_listed_object_can_go(copies):  # noqa: F811
     assert {Path(row["path"]).name: row["reason"] for row in _page(owner, copies, "excluded")["items"]}["kept"] == "owner_keep"
 
 
-def test_a_path_a_verified_file_result_holds_is_no_loss(copies):  # noqa: F811
+@pytest.mark.skipif(os.name == "nt" or getattr(os, "geteuid", lambda: 1)() == 0,
+                    reason="a POSIX mode-000 file is unreadable only to a non-root user")
+def test_the_loss_list_of_a_held_copy_names_its_whole_work_a_saved_file_result_included(copies):  # noqa: F811
+    """The owner's loss list is the copy's own inventory: a path the task's file result already holds is listed too
+    (an over-statement, never an under-statement)."""
     handle = _copy(copies)
     path = Path(handle.path)
     (path / "blob.bin").write_bytes(bytes(range(256)) * 8)
     _capture(copies, handle)
-    (path / "scratch.tmp").write_bytes(b"x")
-    [row] = _page(_ready(copies), copies)["items"]
-    assert [entry["path"] for entry in row["manual"]["not_proven_saved"]] == ["scratch.tmp"]
+    (path / "scratch.txt").write_bytes(b"x")
+    locked = path / "locked.bin"
+    locked.write_bytes(b"xy")
+    locked.chmod(0)  # a file the capture cannot read among the paths to capture holds the copy
+    try:
+        [row] = _page(_ready(copies), copies)["items"]
+    finally:
+        locked.chmod(0o600)
+    assert row["reason"] == "capture_unproven"
+    assert [entry["path"] for entry in row["manual"]["not_proven_saved"]] == ["blob.bin", "locked.bin", "scratch.txt"]
+
+
+@pytest.mark.skipif(os.name == "nt" or getattr(os, "geteuid", lambda: 1)() == 0,
+                    reason="a POSIX mode-000 file is unreadable only to a non-root user")
+def test_an_unreadable_regular_file_is_offered_by_name_and_goes_at_the_owners_discard(copies):  # noqa: F811
+    handle = _copy(copies)
+    path = Path(handle.path)
+    locked = path / "unreadable.bin"
+    locked.write_bytes(b"secret")
+    locked.chmod(0)
+    try:
+        assert _prune(copies)["removed"] == 0 and locked.exists()
+        owner = _ready(copies)
+        assert owner.projection(copies[0])["pool"]["count"] == 0
+        [row] = _page(owner, copies)["items"]
+        assert row["path"] == str(path) and row["reason"] == "capture_unproven"
+        assert row["manual"]["not_proven_saved"] == [{"path": "unreadable.bin", "bytes": len(b"secret")}]
+        assert _discard(owner, copies) == {"started": True, "reason": ""}
+        assert not path.exists()
+    finally:
+        if locked.exists():
+            locked.chmod(0o600)
 
 
 def test_only_the_largest_paths_are_named_and_the_count_stays_whole(copies):  # noqa: F811
@@ -129,6 +162,7 @@ def test_only_the_largest_paths_are_named_and_the_count_stays_whole(copies):  # 
 
 def test_a_copy_with_no_capture_at_all_is_offered_and_all_its_work_is_named(copies):  # noqa: F811
     handle = _copy(copies)
+    seed_result(copies[0], "finished", {**document("finished", "completed"), "artifact_status": "failed"})
     (Path(handle.path) / "work.txt").write_text("only here\n", encoding="utf-8")
     [row] = _page(_ready(copies), copies)["items"]
     assert [entry["path"] for entry in row["manual"]["not_proven_saved"]] == ["work.txt"]
@@ -184,7 +218,7 @@ def test_a_producer_retained_handoff_is_manual_loss_acceptance_and_not_the_ordin
     assert maintenance.run_job(data, "custody_trash") == {"state": "done", "items": 1} and not other.exists()
     (other / "work").mkdir(parents=True)
     assert maintenance.due(data) == ["custody_trash"]  # the unrelated new entry; the held one alone rests
-    monkeypatch.setattr(maintenance.child, "request", lambda: requests.append(1))
+    monkeypatch.setattr(maintenance.child, "request", lambda **_asked: requests.append(1))
 
     _fake_sizer(monkeypatch)
     owner = _owner({}, offered=("service_folders",))
@@ -213,11 +247,115 @@ def test_a_producer_retained_handoff_is_manual_loss_acceptance_and_not_the_ordin
     assert (run["deleting"], run["removed"], run["stuck"]) == (0, 1, 0)
 
 
+@pytest.mark.parametrize("handoff", ["original", "busy", "split"])
+def test_a_marked_record_still_in_its_moved_drive_is_freed_as_that_exact_entry(tmp_path, monkeypatch, handoff):
+    """Before the custody-trash pass splits a settled drive, a marked scratch's record still sits in the moved drive's
+    own entry (``<task>-<token>``, named by its task): the discard tracks that exact entry, deleting while it exists,
+    never removed early by the task's name. Once a split since the preview has moved the record to an entry of its
+    own, the stale discard removes no marker and says the item changed; a concurrent split keeps the marker too."""
+    from ouroboros import maintenance, store
+    from tests.test_session_scratch_release import OVER, _started
+
+    data, held = _started(tmp_path)
+    assert environment.retain_tree(held, REASON)
+    try:
+        assert task_custody.settle_child_drive(data, "task-1", data / "task_drives" / "task-1", live=OVER,
+                                               admission_rollback=True)["status"] == "removed"
+        [entry] = (data / "state" / "custody_trash").iterdir()
+        assert not entry.name.startswith("task-1+scratch-"), "still the moved drive's entry"
+        monkeypatch.setattr(maintenance.child, "request", lambda **_asked: None)
+        _fake_sizer(monkeypatch)
+        owner = _owner({}, offered=("service_folders",))
+        _preview(owner, data, data.parent)
+        [row] = _page(owner, (data, data.parent))["items"]
+        assert (row["id"], row["name"]) == (f"producer_retained:{entry.name}", "task-1")
+        if handoff == "busy":
+            with store.name_lock(data, "custody_trash.lock", timeout_sec=0):
+                assert _discard(owner, (data, data.parent), [row["id"]])["started"]
+                assert [item["reason"] for item in owner.projection(data)["run"]["kept"]] == ["busy"]
+            assert (held / environment.RETENTION_MARKER).is_file()
+            return
+        if handoff == "split":
+            assert task_custody.remove_custody_trash(data)["holds"][0]["class"] == "producer_retained"
+            assert not entry.exists(), "the record moved to an entry of its own"
+        assert _discard(owner, (data, data.parent), [row["id"]]) == {"started": True, "reason": ""}
+        run = owner.projection(data)["run"]
+        if handoff == "split":
+            assert (held / environment.RETENTION_MARKER).is_file() and [kept["reason"] for kept in run["kept"]] == ["changed"]
+            return
+        assert not (held / environment.RETENTION_MARKER).exists() and entry.is_dir()
+        assert (run["deleting"], run["removed"]) == (1, 0), "its own entry is still there"
+        assert task_custody.remove_custody_trash(data)["removed"] == 1 and not entry.exists() and not held.exists()
+        run = owner.projection(data)["run"]
+        assert (run["deleting"], run["removed"]) == (0, 1)
+    finally:
+        if (held / environment.RETENTION_MARKER).exists():
+            assert retire_synthetic_retention(held, REASON)
+
+
+@pytest.mark.parametrize("after", ["keep", "pending", "unread", "gone"])
+def test_a_discarded_child_scratch_handed_on_held_is_never_reported_removed(tmp_path, monkeypatch, after):
+    """A child's marked scratch discarded from its moved drive's entry: when a late Keep or its parent's pending
+    decision holds it, the remover hands its record to an entry of its own and the original entry vanishes while
+    the files stay. That is stuck, its size never credited; a scratch it cannot read now stays deleting; only
+    a scratch really gone counts as removed, with its size."""
+    from ouroboros import maintenance, work_domain
+    from ouroboros.workspace_preflight import SESSION_SCRATCH_DIRNAME
+    from tests.test_child_scratch_custody import CHILD, _child, _decide, _queue, _record
+
+    data, scratch = _child(tmp_path)
+    nested, container = scratch / "held" / "run.noindex", scratch.parent
+    nested.mkdir(parents=True)
+    assert environment.retain_tree(nested, REASON)
+    try:
+        source, entry = _record(data, CHILD).parent, data / "state" / "custody_trash" / f"{CHILD}-0123456789ab"
+        (entry / SESSION_SCRATCH_DIRNAME).mkdir(parents=True)
+        source.rename(entry / SESSION_SCRATCH_DIRNAME / source.name)
+        _queue(data)
+        monkeypatch.setattr(maintenance.child, "request", lambda **_asked: None)
+        _fake_sizer(monkeypatch)
+        owner = _owner({}, offered=("service_folders",))
+        _preview(owner, data, data.parent)
+        [row] = _page(owner, (data, data.parent))["items"]
+        assert row["id"] == f"producer_retained:{entry.name}" and row["bytes"] > 0
+        assert _discard(owner, (data, data.parent), [row["id"]]) == {"started": True, "reason": ""}
+        assert not (nested / environment.RETENTION_MARKER).exists() and _outcome(owner, (data, data.parent))[0] == "deleting"
+        if after in ("keep", "unread"):
+            owner_keep.set_owner_keep(data, CHILD, keep=True, source=KEEP)
+        if after != "pending":
+            _decide(data, "integrated")
+        report = task_custody.remove_custody_trash(data)
+        assert not entry.exists(), "the original entry is gone in every case"
+        if after == "gone":
+            assert report["removed"] == 1 and not container.exists()
+        else:
+            [handoff] = (data / "state" / "custody_trash").iterdir()
+            assert handoff.name.startswith(f"{CHILD}+scratch-") and scratch.is_dir(), "its record handed on, files held"
+        if after == "unread":
+            real = work_domain.lstat
+
+            def unreadable(path):
+                if Path(path) == container:
+                    raise PermissionError(path)  # unknown, never taken for absence
+                return real(path)
+
+            monkeypatch.setattr(work_domain, "lstat", unreadable)
+        expected = {"keep": "stuck", "pending": "stuck", "unread": "deleting", "gone": "removed"}[after]
+        assert _outcome(owner, (data, data.parent))[0] == expected
+        run = owner.projection(data)["run"]
+        counts = {"removed": (1, 0, 0), "stuck": (0, 1, 0), "deleting": (0, 0, 1)}[expected]
+        assert (run["removed"], run["stuck"], run["deleting"]) == counts
+        assert run["removed_bytes"] == (row["bytes"] if expected == "removed" else 0), "held bytes are never credited"
+    finally:
+        if (nested / environment.RETENTION_MARKER).exists():
+            assert retire_synthetic_retention(nested, REASON)
+
+
 def test_a_producer_retained_handoff_is_sized_by_the_scratch_it_holds(tmp_path, monkeypatch):
     """The handoff entry is a few KB of record; the owner frees the scratch it holds, so that is its size and the
     by-hand fact's, and the row names the scratch, while a work folder beside it keeps its own folder's size. The
     preview reads only the trash's records for it, judging no running task's scratch hold."""
-    from ouroboros import session_scratch, storage
+    from ouroboros import session_scratch
     from tests.test_session_scratch_release import _started
     from tests.test_storage_free import _group
 
@@ -277,15 +415,6 @@ def test_a_producer_retained_handoff_beside_a_result_pin_leaves_the_pin_offered(
         assert retire_synthetic_retention(scratch / "held" / "run.noindex", REASON)
 
 
-def test_the_background_verdict_is_unchanged_by_a_discard_answer(candidate):  # noqa: F811
-    ctx, data, _env_root = candidate
-    (Path(ctx.repo_dir) / "__pycache__").mkdir()
-    (Path(ctx.repo_dir) / "__pycache__" / "a.pyc").write_bytes(b"x")
-    row = next(row for row in sw.list_worktrees(data) if row.get("kind") == "body_candidate")
-    assert body.retention_verdict(row, expired=True, data_dir=data)["reason"] == "unproven_excluded_inputs"
-    assert sw.prune_orphans(retention_days=0, data_dir=data, live=lambda _t: False)["removed"] == 0
-
-
 @pytest.mark.parametrize("ids,accept,reason", [
     ([], True, "nothing_selected"), ([1], True, "unknown_item"), (["nope"], True, "unknown_item")])
 def test_a_refused_request_touches_nothing(copies, ids, accept, reason):  # noqa: F811
@@ -327,6 +456,69 @@ def test_the_discard_removes_exactly_that_copy_and_keeps_every_saved_fact(copies
     assert load_task_result(copies[0], "finished")["status"] == "completed"
     run = owner.projection(copies[0])["run"]
     assert (run["removed"], run["selected"], run["groups"]) == (1, 1, [])
+    assert run["includes_payloads"] is False, "copies alone: the counted size is theirs"
+
+
+@pytest.mark.parametrize("stage", ["proof", "unregister", "last_unregister", "returned"])
+def test_discard_stop_keeps_the_addressed_result_at_the_deletion_boundary(copies, monkeypatch, stage):  # noqa: F811
+    from ouroboros import workspace_residual
+    from ouroboros.storage_free_view import request_sentence
+    from ouroboros.tools.shell_process import CommandStopped
+
+    monkeypatch.setattr(body, "live_lineage_processes", lambda *_args: [])
+    _, path, unique = _held(copies)
+    _, other, other_unique = _held(copies, "second")
+    owner = _ready(copies, {"second": False})
+    group = next(group for group in owner._plan["groups"] if group["id"] == "working_copies")
+    group["excluded"].sort(key=lambda item: item.path != path)
+    chosen = [row["id"] for row in _page(owner, copies)["items"]
+              if stage in ("proof", "unregister") or row["path"] == str(path)]
+    operations, real = [], owner._read_git
+
+    def read(root, cmd, **kwargs):
+        boundary = "status" in cmd if stage == "proof" else cmd[:3] == ["git", "worktree", "remove"]
+        if not boundary:
+            return real(root, cmd, **kwargs)
+        operation = owner.projection(root)["operation"]
+        operations.append(operation)
+        if stage != "proof":
+            assert owner.cancel(operation)
+        with owner._watch_command():
+            assert stage == "proof" and owner.cancel(operation)
+            raise CommandStopped(cmd, "", "", exit_observed=True)
+
+    monkeypatch.setattr(owner, "_read_git", read)
+    if stage == "returned":
+        discard = workspace_residual.discard_unsaved_copy
+
+        def partial(target):
+            assert Path(target) == path
+            unique.unlink()
+
+        def then_stop(*args, **kwargs):
+            result = discard(*args, **kwargs)
+            assert result is False and sw._record_at(path, copies[0])["removal_failed"]
+            operation = owner.projection(copies[0])["operation"]
+            assert owner.cancel(operation)
+            operations.append(operation)
+            return result
+
+        monkeypatch.setattr(sw, "_force_rmtree", partial)
+        monkeypatch.setattr(workspace_residual, "discard_unsaved_copy", then_stop)
+    assert _discard(owner, copies, chosen)["started"]
+    view = owner.projection(copies[0])
+    assert view["stop"] == {"operation": operations[0], "phase": "running", "state": "stopped"}
+    run = view["run"]
+    assert (run["removed"], run["not_started"], run["failed"]) == {
+        "proof": (0, 2, 0), "unregister": (1, 1, 0), "last_unregister": (1, 0, 0), "returned": (0, 0, 1),
+    }[stage]
+    assert view["state"] == ("stopped" if stage in ("proof", "unregister") else "done")
+    assert unique.is_file() is (stage == "proof")
+    assert other.is_dir() and other_unique.read_bytes() == b"only here"
+    if stage == "returned":
+        assert path.is_dir() and run["stopped"] is False and _outcome(owner, copies)[0] == "failed"
+        sentence = request_sentence({"outcome": run, "stop": view["stop"]})
+        assert "some files may have been deleted; 1 failed" in sentence and "Stop interrupted" not in sentence
 
 
 def test_the_discard_leaves_a_record_of_what_was_lost(copies, monkeypatch):  # noqa: F811
@@ -339,11 +531,12 @@ def test_the_discard_leaves_a_record_of_what_was_lost(copies, monkeypatch):  # n
     monkeypatch.setattr(server_maintenance, "_prune_event", lambda *args, **kwargs: events.append(kwargs["report"]))
     _discard(owner, copies)
     assert events[0]["manual_discards"] == {row["id"]: {"unsaved_count": 1, "unsaved_bytes": 9}}
-    assert row["id"] in events[0]["removed_ids"]
+    assert row["id"] in events[0]["removed_ids"] and "includes_payloads" not in events[0]
 
 
 def test_commits_on_its_branch_stay_with_the_branch(copies):  # noqa: F811
     handle = _copy(copies)
+    seed_result(copies[0], "finished", {**document("finished", "completed"), "artifact_status": "failed"})
     path = Path(handle.path)
     (path / "work.txt").write_text("committed\n", encoding="utf-8")
     _git(path, "add", "work.txt")
@@ -359,6 +552,7 @@ def test_commits_on_its_branch_stay_with_the_branch(copies):  # noqa: F811
 
 def test_commits_alone_lose_nothing_and_the_branch_stays(copies):  # noqa: F811
     handle = _copy(copies)
+    seed_result(copies[0], "finished", {**document("finished", "completed"), "artifact_status": "failed"})
     path = Path(handle.path)
     (path / "work.txt").write_text("committed\n", encoding="utf-8")
     _git(path, "add", "work.txt")
@@ -389,13 +583,263 @@ def test_a_detached_head_with_its_own_commits_is_not_offered(copies):  # noqa: F
     assert _page(_ready(copies), copies)["total"] == 0
 
 
-def test_a_nested_repository_is_not_offered(copies):  # noqa: F811
-    handle = _copy(copies)
-    nested = git_repository(Path(handle.path) / "vendor", unborn=True)
+def test_a_nested_repository_is_offered_by_name_and_size_and_goes_only_at_the_owners_discard(copies):  # noqa: F811
+    """No capture saves a repository inside a copy: the automatic pass keeps holding it, and the owner's discard names
+    it, untracked or under an ignored folder, with the bytes it holds."""
+    beside = Path(_copy(copies).path)
+    nested = git_repository(beside / "vendor", unborn=True)
     (nested / "f").write_text("x", encoding="utf-8")
     subprocess.run(["git", "add", "f"], cwd=nested, check=True)
     subprocess.run(["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "own history"], cwd=nested, check=True)
-    assert _page(_ready(copies), copies)["total"] == 0
+    under_ignored = Path(_copy(copies, "ignored-nested").path)
+    (under_ignored / ".gitignore").write_text("build/\n", encoding="utf-8")
+    inner = git_repository(under_ignored / "build" / "dep", unborn=True)
+    (inner / "f").write_text("x", encoding="utf-8")
+    subprocess.run(["git", "add", "f"], cwd=inner, check=True)
+    subprocess.run(["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "own history"], cwd=inner, check=True)
+    assert _prune(copies)["removed"] == 0
+    owner = _ready(copies, {"ignored-nested": False})
+    named = {row["path"]: {entry["path"].rstrip("/"): entry["bytes"] for entry in row["manual"]["not_proven_saved"]}
+             for row in _page(owner, copies)["items"]}
+    assert set(named) == {str(beside), str(under_ignored)}, named
+    assert "vendor" in named[str(beside)] and "build/dep" in named[str(under_ignored)], named
+    assert named[str(beside)]["vendor"] > 0 and named[str(under_ignored)]["build/dep"] > 0, named
+    assert _discard(owner, copies)["started"] and not beside.exists() and not under_ignored.exists()
+
+
+def _written(target: Path, data: bytes, mode: str = "wb") -> None:
+    """Bytes on disk before anything counts them: the count and the discard then read the same allocation."""
+    with target.open(mode) as handle:
+        handle.write(data)
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
+def _vendored(path: Path, name: str = "vendor") -> Path:
+    """A repository of its own inside the copy, with one committed file: no capture saves it."""
+    vendor = git_repository(path / name, unborn=True)
+    _written(vendor / "lib.bin", b"v" * 4096)
+    subprocess.run(["git", "add", "lib.bin"], cwd=vendor, check=True)
+    subprocess.run(["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "own history"], cwd=vendor, check=True)
+    return vendor
+
+
+def _loss(owner, env):
+    [row] = _page(owner, env)["items"]
+    return row, {entry["path"].rstrip("/"): entry["bytes"] for entry in row["manual"]["not_proven_saved"]}
+
+
+def test_a_repository_inside_a_copy_is_named_at_once_and_only_its_counted_bytes_can_be_discarded(copies, monkeypatch):  # noqa: F811
+    """The listing names a repository inside a copy without walking it: no size, the copy not offered yet
+    (``not_offered``), the pool owing a count (``needs_count``). Count sizes it whole; discarding those bytes needs the
+    version they were read at, and bytes that changed since keep the copy although the copy's own signature (which
+    reads the folder's entry, not what is inside it) did not move."""
+    from ouroboros import workspace_residual as wr
+
+    path = Path(_copy(copies).path)
+    vendor = _vendored(path)
+    (path / "work.bin").write_bytes(b"only here")
+    walked, walk = [], storage.size_paths
+
+    def recorded(paths, **kwargs):
+        walked.extend(paths)
+        return walk(paths, **kwargs)
+
+    monkeypatch.setattr(storage, "size_paths", recorded)
+    owner = _owner({"finished": False})
+    listed = _preview(owner, copies[0], copies[0].parent, measure=False)
+    assert not any(str(vendor) in walked_path for walked_path in walked), "the listing never walks it"
+    row, loss = _loss(owner, copies)
+    assert loss == {"vendor": None, "work.bin": 9} and row["manual"]["not_proven_saved_bytes"] is None
+    folders = {entry["path"].rstrip("/"): entry.get("folder") for entry in row["manual"]["not_proven_saved"]}
+    assert folders == {"vendor": True, "work.bin": None} and row["manual"]["folder_count"] == 1, \
+        "the folder says so on its own row, a file says nothing (a copy without one sends no folder_count, as above)"
+    assert row["manual"]["needs_count"] is True and listed["pool"]["manual"]["needs_count"] == 1
+    assert _discard(owner, copies) == {"started": False, "reason": "not_offered"} and path.is_dir()
+
+    assert owner.measure(copies[0], copies[0].parent, listed["plan"])["started"] is True
+    _join(owner)
+    counted = owner.projection(copies[0])
+    row, loss = _loss(owner, copies)
+    assert loss["vendor"] >= 4096 and row["manual"]["not_proven_saved_bytes"] == loss["vendor"] + 9
+    assert "needs_count" not in row["manual"] and "needs_count" not in counted["pool"]["manual"]
+    for version in (None, listed["version"]):  # a page that sends none, and the page read before the count
+        assert owner.start(copies[0], copies[1], counted["plan"], None, None, manual=[row["id"]], accept_loss=True,
+                           version=version) == {"started": False, "reason": "view_changed"}
+
+    def signature():
+        record = sw._record_at(str(path), copies[0])
+        return wr.discard_offer(record, copies[0], lambda _task: False, sw._resolve_root(copies[2]))["signature"]
+
+    before = signature()
+    _written(vendor / "lib.bin", b"w" * 300_000, "ab")
+    assert signature() == before, "the copy's own signature does not see inside the folder"
+    _kept_for(owner, copies, path, "changed")
+    assert (vendor / "lib.bin").stat().st_size == 304_096
+
+    _preview(owner, copies[0], copies[0].parent)  # a new list, counted: the bytes it names are what a discard accepts
+    assert _discard(owner, copies) == {"started": True, "reason": ""} and not path.exists()
+
+
+@pytest.mark.parametrize("case", ("files", "empty-dirs", "skipped-entries", "short-folders"))
+def test_discard_stop_interrupts_the_nested_size_walk_before_removal(copies, monkeypatch, case):  # noqa: F811
+    """Stop interrupts the real recheck even when the progress clock never advances."""
+    from stat import S_IFLNK
+
+    from ouroboros import work_domain
+
+    path = Path(_copy(copies).path)
+    vendors = [_vendored(path, f"vendor-{i}") for i in range(3 if case == "short-folders" else 1)]
+    entries = set()
+    if case != "short-folders":
+        tail = vendors[0] / "stop-test-tail"
+        tail.mkdir()
+        for i in range(3):
+            entry = tail / f"stop-test-entry-{i}"
+            if case == "empty-dirs":
+                entry.mkdir()
+            else:
+                entry.touch()
+            entries.add(entry.name)
+
+    _fake_sizer(monkeypatch)
+    owner = _ready(copies)
+    row, loss = _loss(owner, copies)
+    assert all(loss[vendor.name] > 0 for vendor in vendors) and not row["manual"].get("needs_count")
+    record = sw._record_at(path, copies[0])
+    assert record
+    named_roots = {str(vendor) for vendor in vendors}
+    real_roots = {os.path.realpath(vendor) for vendor in vendors}
+    walk, listing_stat, open_root = storage.size_paths, storage._listing_stat, storage._open_root
+    seen, opened, completed, stops = [], [], [], []
+
+    def press_stop():
+        stops.append(owner.cancel(owner.projection(copies[0])["operation"]))
+
+    def observe_entry(entry, directory_fd):
+        info = listing_stat(entry, directory_fd)
+        if entry.name in entries:
+            seen.append(entry.name)
+            if len(seen) == 1:
+                press_stop()
+            if case == "skipped-entries":
+                return SimpleNamespace(st_mode=S_IFLNK)  # real skip branch without Windows symlink privileges
+        return info
+
+    def observe_root(base, parts):
+        if not parts and base in real_roots:
+            opened.append(base)
+        return open_root(base, parts)
+
+    def observe_walk(paths, **kwargs):
+        if len(paths) != 1 or paths[0] not in named_roots:
+            return walk(paths, **kwargs)
+
+        def after_size(_row):
+            if case == "short-folders" and not completed:
+                press_stop()  # first short walk is done; discard's recheck still owes the next two
+
+        result = walk(paths, **{**kwargs, "clock": lambda: 0.0, "sleep": lambda _: None, "each": after_size})
+        completed.append(paths[0])
+        return result
+
+    remove_tree = work_domain.remove_tree
+
+    def remove(target, **options):
+        assert target != path, "no checkout removal may start after Stop inside its proof"
+        return remove_tree(target, **options)
+
+    monkeypatch.setattr(storage, "_listing_stat", observe_entry)
+    monkeypatch.setattr(storage, "_open_root", observe_root)
+    monkeypatch.setattr(storage, "size_paths", observe_walk)
+    monkeypatch.setattr(work_domain, "remove_tree", remove)
+    assert _discard(owner, copies)["started"]
+    assert stops == [True]
+    assert opened == [os.path.realpath(vendors[0])]
+    if case == "short-folders":
+        assert completed == [str(vendors[0])]
+    else:
+        assert len(seen) == 1 and not completed
+    assert _outcome(owner, copies) == ("not_started", None)
+    view = owner.projection(copies[0])
+    assert (view["state"], view["stop"]["state"], view["run"]["failed"]) == ("stopped", "stopped", 0)
+    assert all((vendor / "lib.bin").read_bytes() == b"v" * 4096 for vendor in vendors)
+    assert sw._record_at(path, copies[0]) == record
+
+
+@pytest.mark.skipif(os.name == "nt" or getattr(os, "geteuid", lambda: 1)() == 0,
+                    reason="POSIX directory modes; root lists every directory")
+def test_a_count_that_could_not_read_all_of_the_folder_keeps_it_waiting_for_the_next_count(copies):  # noqa: F811
+    """A count that could not read all of a repository inside the copy names no bytes for it (a partial number would
+    understate the loss): the copy stays not offered, and the next Count on the same list, reading it whole, offers it."""
+    path = Path(_copy(copies).path)
+    locked = _vendored(path) / "locked"
+    locked.mkdir()
+    _written(locked / "secret.bin", b"s" * 4096)
+    owner = _owner({"finished": False})
+    listed = _preview(owner, copies[0], copies[0].parent, measure=False)
+    locked.chmod(0o300)
+    try:
+        assert owner.measure(copies[0], copies[0].parent, listed["plan"])["started"] is True
+        _join(owner)
+    finally:
+        locked.chmod(0o700)
+    counted = owner.projection(copies[0])
+    row, loss = _loss(owner, copies)
+    assert counted["revision"] == 1 and counted["pool"]["manual"]["needs_count"] == 1 and loss["vendor"] is None
+    assert row["manual"]["needs_count"] is True and row["manual"]["not_proven_saved_bytes"] is None
+    assert _discard(owner, copies) == {"started": False, "reason": "not_offered"} and path.is_dir()
+    assert owner.measure(copies[0], copies[0].parent, listed["plan"])["started"] is True, "Count again, the same list"
+    _join(owner)
+    row, loss = _loss(owner, copies)
+    assert owner.projection(copies[0])["revision"] == 2 and "needs_count" not in row["manual"] and loss["vendor"] >= 8192
+    assert _discard(owner, copies) == {"started": True, "reason": ""} and not path.exists()
+
+
+@pytest.mark.skipif(os.name == "nt" or getattr(os, "geteuid", lambda: 1)() == 0,
+                    reason="POSIX directory modes; root lists every directory")
+def test_a_folder_git_cannot_list_is_named_as_what_holds_the_copy(copies):  # noqa: F811
+    path = Path(_copy(copies).path)
+    inbox = path / "outputs" / "inbox"
+    inbox.mkdir(parents=True)
+    (inbox / "report.txt").write_bytes(b"the only report\n")
+    inbox.chmod(0o300)
+    try:
+        owner = _ready(copies)
+        [row] = [row for row in _page(owner, copies, "excluded")["items"] if row["path"] == str(path)]
+    finally:
+        inbox.chmod(0o700)
+    assert (row["reason"], row["cause"], row["cause_path"].rstrip("/")) == (
+        "capture_unproven", "unlistable_directory", "outputs/inbox"), row
+    assert row["availability"] == "none"
+
+
+def test_a_bare_repository_under_an_ignored_folder_is_held_and_a_lone_head_file_is_released(copies):  # noqa: F811
+    """Git lists a bare repository file by file; its own layout (HEAD beside objects/ and refs/) still holds the copy."""
+    bare_copy = Path(_copy(copies, "bare-nested").path)
+    (bare_copy / ".gitignore").write_text("build/\n", encoding="utf-8")
+    source = git_repository(copies[2].parent / "bare-source", unborn=True)
+    (source / "result.txt").write_text("only in the bare repository\n", encoding="utf-8")
+    subprocess.run(["git", "add", "result.txt"], cwd=source, check=True)
+    subprocess.run(["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "own history"], cwd=source, check=True)
+    subprocess.run(["git", "clone", "-q", "--bare", str(source), str(bare_copy / "build" / "up.git")], check=True)
+    head_only = Path(_copy(copies, "head-file").path)
+    (head_only / ".gitignore").write_text("build/\n", encoding="utf-8")
+    (head_only / "build").mkdir()
+    head = b"ref: refs/heads/main\n"
+    (head_only / "build" / "HEAD").write_bytes(head)
+    owner = _owner({"bare-nested": False, "head-file": False})
+    view = _preview(owner, copies[0], copies[0].parent, measure=False)
+    for revision in (0, 1):
+        if revision:
+            assert owner.measure(copies[0], copies[0].parent, view["plan"])["started"]
+            _join(owner)
+        assert owner.projection(copies[0])["revision"] == revision
+        assert _page(owner, copies)["total"] == 0 and any(
+            row["reason"] == "capture_unproven" and row["path"] == str(bare_copy) for row in _page(owner, copies, "excluded")["items"])
+    assert _prune(copies)["removed"] == 1
+    assert (bare_copy / "build" / "up.git" / "HEAD").is_file() and not head_only.exists()
+    assert _released_ignored(copies, "head-file") == {"build/HEAD": len(head)}
 
 
 def test_a_delegated_snapshot_is_never_offered(copies):  # noqa: F811
@@ -404,6 +848,86 @@ def test_a_delegated_snapshot_is_never_offered(copies):  # noqa: F811
     seed_result(root, "finished", document("finished", "completed"))
     (Path(handle.path) / "scratch.tmp").write_bytes(b"x")
     assert _page(_ready(copies), copies)["total"] == 0
+
+
+def test_a_folder_standing_where_a_tracked_file_was_is_one_loss_counted_once(copies):  # noqa: F811
+    """Git names the file that is gone and each file now under its name. The loss names that folder once, with all it
+    holds, and waits for Count like any folder; what is inside is neither listed nor counted beside it, a neighbour
+    whose name merely begins the same is. The discard still checks every path: an edit inside, of the same size,
+    keeps the copy."""
+    path = Path(_copy(copies).path)
+    inside = path / "a.txt"
+    inside.unlink()
+    inside.mkdir()
+    for name in ("one.bin", "two.bin"):
+        _written(inside / name, b"1" * 4096)
+    _written(path / "a.txt-beside", b"beside")  # sorts between the folder and its files
+    owner = _owner({"finished": False})
+    listed = _preview(owner, copies[0], copies[0].parent, measure=False)
+    row, loss = _loss(owner, copies)
+    assert loss == {"a.txt": None, "a.txt-beside": 6} and row["manual"]["not_proven_saved_count"] == 2
+    assert row["manual"]["not_proven_saved"][0] == {"path": "a.txt", "bytes": None, "folder": True}
+    assert (row["manual"]["folder_count"], row["manual"]["needs_count"]) == (1, True)
+    assert _discard(owner, copies) == {"started": False, "reason": "not_offered"} and inside.is_dir()
+
+    assert owner.measure(copies[0], copies[0].parent, listed["plan"])["started"] is True
+    _join(owner)
+    row, loss = _loss(owner, copies)
+    assert loss["a.txt"] == storage.size_paths([str(inside)])[0]["bytes"] >= 8192
+    assert row["manual"]["not_proven_saved_bytes"] == loss["a.txt"] + 6 and "needs_count" not in row["manual"]
+    _written(inside / "one.bin", b"2" * 4096)
+    _kept_for(owner, copies, path, "changed")
+
+    _preview(owner, copies[0], copies[0].parent)
+    assert _discard(owner, copies) == {"started": True, "reason": ""} and not path.exists()
+
+
+def test_a_repository_standing_where_a_tracked_file_was_deleted_is_one_loss_not_two(copies):  # noqa: F811
+    """Git spells it twice, ``a.txt`` (the staged deletion, its name on disk again) and ``a.txt/`` (the repository).
+    The row is read as sent: ``_loss`` drops the slash and would fold two entries into one."""
+    from ouroboros import workspace_residual as wr
+
+    path = Path(_copy(copies).path)
+    _git(path, "rm", "-q", "a.txt")
+    repository = _vendored(path, "a.txt")
+    work = wr.safe_checkout_work(path)
+    assert (work["tracked"], work["untracked"]) == (["a.txt"], ["a.txt/"]), "both spellings reach the offer"
+    [row] = _page(_ready(copies), copies)["items"]
+    held = storage.size_paths([str(repository)])[0]["bytes"]
+    assert row["manual"]["not_proven_saved"] == [{"path": "a.txt", "bytes": held, "folder": True}]
+    keys = ("not_proven_saved_count", "folder_count", "not_proven_saved_bytes")
+    assert [row["manual"][key] for key in keys] == [1, 1, held]
+
+
+def test_two_spellings_of_one_folder_are_one_loss_on_any_filesystem(copies, monkeypatch):  # noqa: F811
+    """Injected Git spellings ``vendored/`` and ``VENDORED/`` (nothing is staged or cloned here): one folder on a
+    case-insensitive volume, two on a case-sensitive one. The offer follows what the disk says, walks each distinct
+    folder once and lists nothing inside either spelling."""
+    from ouroboros import workspace_residual as wr
+
+    handle = _copy(copies)
+    path = Path(handle.path)
+    lower, upper = path / "vendored", path / "VENDORED"
+    lower.mkdir()
+    upper.mkdir(exist_ok=True)
+    same = upper.samefile(lower)
+    _written(lower / "lib.bin", b"v" * 4096)
+    _written(upper / ("lib.bin" if same else "other.bin"), b"u" * 4096 if same else b"o" * 100)  # an uppercase child exists either way
+    work = wr.safe_checkout_work(path)
+    work = {**work, "tracked": [*work["tracked"], "vendored"], "untracked": [
+        *work["untracked"], "VENDORED/", "vendored/lib.bin", "VENDORED/lib.bin", "VENDORED/other.bin"]}
+    walked = []
+    real_size = storage.size_paths
+    monkeypatch.setattr(storage, "size_paths", lambda paths, *a, **k: (walked.extend(paths), real_size(paths, *a, **k))[1])
+    monkeypatch.setattr(wr, "_discard_refusal", lambda *_: "")
+    offer = wr.discard_offer(sw._record_at(handle.path, copies[0]), copies[0], lambda _: False, copies[2], work=work)
+    assert offer["refusal"] == ""
+    names = sorted(name for name, _size in offer["unsaved"] if name.lower().startswith("vendored"))
+    assert names == (["VENDORED"] if same else ["VENDORED", "vendored"])  # the first spelling in sort order stands for the folder
+    assert set(offer["nested"]) == set(names) and sorted(walked) == sorted(str(path / name) for name in names), "each folder walked once"
+    held = {name: real_size([str(path / name)])[0]["bytes"] for name in names}
+    assert {name: size for name, size in offer["unsaved"] if name in held} == held
+    assert offer["unsaved_bytes"] == sum(size for _name, size in offer["unsaved"])
 
 
 # ---- the preview no longer stands -----------------------------------------------------------------
@@ -529,7 +1053,7 @@ def test_a_task_running_again_or_with_a_live_process_stays(copies, monkeypatch):
 @pytest.mark.parametrize("state", ["requested", "paused"])
 def test_a_paused_tree_is_not_offered_and_a_pause_after_the_preview_holds(copies, monkeypatch, state):  # noqa: F811
     _handle, path, _target = _held(copies)
-    seed_result(copies[0], "finished", {**document("finished", "completed"), "root_task_id": "the-root"})
+    seed_result(copies[0], "finished", {**document("finished", "completed"), "root_task_id": "the-root", "artifact_status": "failed"})
     owner = _ready(copies)
     assert _page(owner, copies)["total"] == 1
     monkeypatch.setattr(owner_pause, "read_fence", lambda _root, task: {"state": state} if task == "the-root" else {})
@@ -544,7 +1068,8 @@ def test_a_released_pause_does_not_refuse(copies, monkeypatch):  # noqa: F811
 
 
 def _held_run(**facts):
-    return {"run": SimpleNamespace(**{"task_id": "other", "snapshot_task_id": "", "execution_root": "", "target_root": "", **facts})}
+    return {"run": SimpleNamespace(**{"task_id": "other", "snapshot_task_id": "", "execution_root": "", "target_root": "",
+                                       "settled": True, **facts})}
 
 
 @pytest.mark.parametrize("facts", [{"task_id": "finished"}, {"execution_root": "HERE"}, {"target_root": "HERE/sub"}])
@@ -555,7 +1080,7 @@ def test_a_held_delegated_run_on_the_task_or_inside_the_copy_stays(copies, monke
     owner = _ready(copies)
     assert _page(owner, copies)["total"] == 1
     bound = {key: value.replace("HERE", str(path)) for key, value in facts.items()}
-    monkeypatch.setattr(current, "held_runs", lambda _root: _held_run(**bound))
+    monkeypatch.setattr(current, "held_runs", lambda _root, *_narrowed: _held_run(**bound))
     _kept_for(owner, copies, path, "in_use")
 
 
@@ -563,7 +1088,7 @@ def test_a_held_run_of_another_task_elsewhere_does_not_refuse(copies, monkeypatc
     from ouroboros import delegate_custody_current as current
 
     _held(copies)
-    monkeypatch.setattr(current, "held_runs", lambda _root: _held_run(execution_root="/elsewhere/copy"))
+    monkeypatch.setattr(current, "held_runs", lambda _root, *_narrowed: _held_run(execution_root="/elsewhere/copy"))
     assert _page(_ready(copies), copies)["total"] == 1
 
 
@@ -606,104 +1131,11 @@ def test_evidence_retained_after_the_preview_stays_with_its_reason(copies):  # n
     assert (held / environment.RETENTION_MARKER).is_file() and retire_synthetic_retention(held, REASON)
 
 
-# ---- an own-body candidate: its work goes on its pin first -------------------------------------------
-
-
-def _body_row(data):
-    return next(row for row in sw.list_worktrees(data) if row.get("kind") == "body_candidate")
-
-
-def test_a_candidates_work_is_pinned_and_only_the_named_files_are_lost(candidate, monkeypatch):  # noqa: F811
-    ctx, data, env_root = candidate
-    _fake_sizer(monkeypatch)
-    repo = Path(ctx.repo_dir)
-    (repo / "work.txt").write_text("unique\n", encoding="utf-8")
-    (repo / "__pycache__").mkdir()
-    (repo / "__pycache__" / "a.pyc").write_bytes(b"x")
-    (repo / ".cache").mkdir()
-    (repo / ".cache" / "big.bin").write_bytes(b"c" * 4096)  # excluded by name, and no .gitignore line covers it
-    row = _body_row(data)
-    env = (data, data.parent)
-    owner = FreeSpace(live=lambda _task: False, offered=("working_copies",))
-    _preview(owner, data, data.parent)
-    [entry] = _page(owner, env)["items"]
-    assert entry["reason"] == "unproven_excluded_inputs" and entry["manual"]["keeps_commits"] is True
-    assert [item["path"] for item in entry["manual"]["not_proven_saved"]] == [".cache/big.bin", "__pycache__/a.pyc"]
-    assert _discard(owner, env)["started"]
-    assert not repo.exists() and _outcome(owner, env) == ("removed", None)
-    serving = Path(row["repo_dir"])
-    pin = f"{body.PIN_PREFIX}{row['candidate_id']}"
-    assert _git(serving, "show", f"{pin}:work.txt") == "unique\n"
-    for lost in ("__pycache__/a.pyc", ".cache/big.bin"):  # the accepted loss goes; it is not moved into Git
-        assert subprocess.run(["git", "cat-file", "-e", f"{pin}:{lost}"], cwd=serving, capture_output=True).returncode != 0, lost
-    assert _git(serving, "rev-parse", "--verify", f"refs/heads/{row['branch']}"), "its branch stays, as the row said"
-
-
-def test_a_candidate_holding_only_excluded_files_says_its_branch_goes_and_it_does(candidate, monkeypatch):  # noqa: F811
-    ctx, data, env_root = candidate
-    _fake_sizer(monkeypatch)
-    repo = Path(ctx.repo_dir)
-    (repo / ".cache").mkdir()
-    (repo / ".cache" / "big.bin").write_bytes(b"c" * 4096)
-    row = _body_row(data)
-    env = (data, data.parent)
-    owner = FreeSpace(live=lambda _task: False, offered=("working_copies",))
-    _preview(owner, data, data.parent)
-    [entry] = _page(owner, env)["items"]
-    assert entry["manual"]["keeps_commits"] is False, "no other work: no pin, and its adopted branch goes"
-    assert _discard(owner, env)["started"] and not repo.exists()
-    serving = Path(row["repo_dir"])
-    assert subprocess.run(["git", "rev-parse", "--verify", "--quiet", f"refs/heads/{row['branch']}"], cwd=serving,
-                          capture_output=True).returncode != 0
-    assert subprocess.run(["git", "rev-parse", "--verify", "--quiet", f"{body.PIN_PREFIX}{row['candidate_id']}"], cwd=serving,
-                          capture_output=True).returncode != 0
-
-
-def test_a_discard_never_writes_the_excluded_cache_into_git_and_pins_every_tracked_and_staged_change(candidate, monkeypatch):  # noqa: F811
-    """The accepted loss never becomes a Git object, not even for a moment; a tracked edit, a deletion, a staged new
-    file, a staged version edited again and the loose work all reach the pin."""
-    import uuid
-
-    ctx, data, env_root = candidate
-    _fake_sizer(monkeypatch)
-    repo, row, env = Path(ctx.repo_dir), _body_row(data), (data, data.parent)
-    serving = Path(row["repo_dir"])
-    (repo / "ouroboros" / "mod_a.py").write_text("GEN = 'EDITED'\n", encoding="utf-8")
-    (repo / "ouroboros" / "gone.py").unlink()
-    (repo / "added.txt").write_text("staged new\n", encoding="utf-8")
-    (repo / "ouroboros" / "mod_b.py").write_text("GEN = 'STAGED'\n", encoding="utf-8")
-    _git(repo, "add", "added.txt", "ouroboros/mod_b.py")
-    (repo / "ouroboros" / "mod_b.py").write_text("GEN = 'ON_DISK'\n", encoding="utf-8")
-    (repo / "work.txt").write_text("unique\n", encoding="utf-8")
-    cache = repo / ".cache" / "unique.bin"
-    cache.parent.mkdir()
-    cache.write_bytes(f"excluded and only here {uuid.uuid4()}\n".encode())
-    oid = subprocess.run(["git", "hash-object", "--stdin"], cwd=serving, input=cache.read_bytes(),  # no -w: computed only
-                         capture_output=True, check=True).stdout.decode().strip()
-
-    def written() -> bool:
-        return subprocess.run(["git", "cat-file", "-e", oid], cwd=serving, capture_output=True).returncode == 0
-
-    assert not written()
-    owner = FreeSpace(live=lambda _task: False, offered=("working_copies",))
-    _preview(owner, data, data.parent)
-    [entry] = _page(owner, env)["items"]
-    assert [item["path"] for item in entry["manual"]["not_proven_saved"]] == [".cache/unique.bin"]
-    assert _discard(owner, env)["started"] and not repo.exists() and _outcome(owner, env) == ("removed", None)
-    assert not written(), "the accepted loss was never written into the shared object store"
-    pin = f"{body.PIN_PREFIX}{row['candidate_id']}"
-    assert _git(serving, "show", f"{pin}:ouroboros/mod_a.py") == "GEN = 'EDITED'\n"
-    assert _git(serving, "show", f"{pin}:ouroboros/mod_b.py") == "GEN = 'ON_DISK'\n"
-    assert _git(serving, "show", f"{pin}^:ouroboros/mod_b.py") == "GEN = 'STAGED'\n", "the staged version is its own commit"
-    assert _git(serving, "show", f"{pin}:added.txt") == "staged new\n" and _git(serving, "show", f"{pin}:work.txt") == "unique\n"
-    tree = _git(serving, "ls-tree", "-r", "--name-only", pin).split()
-    assert "ouroboros/gone.py" not in tree and ".cache/unique.bin" not in tree
-
-
 def test_the_plan_holds_only_the_listed_paths_with_the_whole_count_and_bytes(copies):  # noqa: F811
     from ouroboros.storage_free_view import UNSAVED_LISTED
 
     path, total = Path(_copy(copies).path), UNSAVED_LISTED + 10
+    seed_result(copies[0], "finished", {**document("finished", "completed"), "artifact_status": "failed"})
     for number in range(total):
         (path / f"scratch-{number:03}.tmp").write_bytes(b"x" * (number + 1))
     owner = _ready(copies)
@@ -714,28 +1146,6 @@ def test_the_plan_holds_only_the_listed_paths_with_the_whole_count_and_bytes(cop
     assert [entry["bytes"] for entry in manual["not_proven_saved"]] == list(range(total, 10, -1))
     [held] = [item for group in owner._plan["groups"] for item in group["excluded"] if item.manual]
     assert len(held.manual["unsaved"]) == UNSAVED_LISTED, "the plan keeps no path it will never show"
-
-
-def test_a_candidate_edited_after_its_preview_stays_and_its_retained_evidence_is_not_offered(candidate, monkeypatch):  # noqa: F811
-    ctx, data, env_root = candidate
-    _fake_sizer(monkeypatch)
-    repo = Path(ctx.repo_dir)
-    (repo / "__pycache__").mkdir()
-    pyc = repo / "__pycache__" / "a.pyc"
-    pyc.write_bytes(b"x")
-    env = (data, data.parent)
-    owner = FreeSpace(live=lambda _task: False, offered=("working_copies",))
-    _preview(owner, data, data.parent)
-    assert _page(owner, env)["total"] == 1
-    pyc.write_bytes(b"y")
-    assert _discard(owner, env)["started"] and repo.is_dir()
-    assert _outcome(owner, env) == ("kept", "changed") and pyc.read_bytes() == b"y"
-    (env_root / "tmp").mkdir(parents=True, exist_ok=True)
-    assert environment.retain_tree(env_root / "tmp", REASON)
-    owner = FreeSpace(live=lambda _task: False, offered=("working_copies",))
-    _preview(owner, data, data.parent)
-    assert _page(owner, env)["total"] == 0
-    assert retire_synthetic_retention(env_root / "tmp", REASON)
 
 
 # ---- the wire --------------------------------------------------------------------------------------
@@ -751,6 +1161,9 @@ def test_the_routes_page_the_list_and_require_the_acceptance(copies):  # noqa: F
     ids = [row["id"] for row in page["items"]]
     refused = client.post("/api/storage/free", json={"plan": plan, "manual": ids})
     assert refused.json()["started"] is False and refused.json()["reason"] == "loss_not_accepted" and path.is_dir()
+    stale = client.post("/api/storage/free", json={"plan": plan, "manual": ids, "accept_loss": True, "version": f"{plan}.9"})
+    assert stale.json()["started"] is False and stale.json()["reason"] == "view_changed" and path.is_dir()
+    # A page that sends no version still discards a copy with no folder inside it: its loss never waited for a count.
     accepted = client.post("/api/storage/free", json={"plan": plan, "manual": ids, "accept_loss": True})
     assert accepted.status_code == 202 and accepted.json()["started"] is True
     _join(owner)

@@ -35,6 +35,7 @@ from ouroboros.tools.registry import ToolContext, ToolRegistry
 from ouroboros.contracts.task_constraint import TaskConstraint
 
 
+from tests._safety_fixtures import offline_safety_model_reply  # noqa: F401 - pytest fixture
 from tests._shared import clean_extension_runtime_state
 
 
@@ -1258,7 +1259,7 @@ def test_skill_development_keeps_normal_capabilities(tool_name, args, tmp_path, 
     assert calls and "controlled backend reached" in result, result
 
 
-def test_selected_skill_writes_its_payload(tmp_path):
+def test_selected_skill_writes_its_payload(tmp_path, safety_model_reply):
     ctx = _make_ctx(tmp_path)
     _set_skill_repair(ctx, "alpha", "skills/external/alpha")
     _build_skill(ctx.drive_root / "skills" / "external", "alpha")
@@ -1278,10 +1279,11 @@ def test_selected_skill_writes_its_payload(tmp_path):
     )
 
     assert "OK:" in result, result
+    safety_model_reply.assert_called_once()
     assert (ctx.drive_root / "skills/external/alpha/notes.txt").read_text() == "x"
 
 
-def test_selected_hub_skill_writes_its_payload(tmp_path):
+def test_selected_hub_skill_writes_its_payload(tmp_path, safety_model_reply):
     ctx = _make_ctx(tmp_path)
     _set_skill_repair(ctx, "nanobanana", "skills/ouroboroshub/nanobanana")
     _build_skill(ctx.drive_root / "skills" / "ouroboroshub", "nanobanana")
@@ -1305,7 +1307,7 @@ def test_selected_hub_skill_writes_its_payload(tmp_path):
 
 
 @pytest.mark.parametrize("sidecar", [".ouroboroshub.json", ".clawhub.json"])
-def test_selected_skill_blocks_marketplace_sidecar_writes(sidecar, tmp_path):
+def test_selected_skill_blocks_marketplace_sidecar_writes(sidecar, tmp_path, safety_model_reply):
     ctx = _make_ctx(tmp_path)
     payload = _build_skill(ctx.drive_root / "skills" / "ouroboroshub", "nanobanana")
     _set_skill_repair(ctx, "nanobanana", "skills/ouroboroshub/nanobanana")
@@ -1457,7 +1459,7 @@ def test_selected_skill_rejects_traversal_payload_root_marker(tmp_path):
     assert "READ_FILE_ERROR: ValueError: Path traversal is not allowed." in result, result
 
 
-def test_selected_skill_blocks_self_authored_marker_write(tmp_path):
+def test_selected_skill_blocks_self_authored_marker_write(tmp_path, safety_model_reply):
     ctx = _make_ctx(tmp_path)
     payload = _build_skill(ctx.drive_root / "skills" / "external", "alpha")
     _set_skill_repair(ctx, "alpha", "skills/external/alpha")
@@ -1755,7 +1757,7 @@ def test_toggle_skill_rejects_stale_pass_review(tmp_path, monkeypatch):
     resp = skill_exec_mod._handle_toggle_skill(ctx, skill="alpha", enabled=True)
     assert "SKILL_TOGGLE_ERROR" in resp
     # The stale verdict no longer counts; the typed refusal's detail names both authorities.
-    assert '"error": "It turns on after a review passes."' in resp and ('"detail": "a current executable reviewer '
+    assert 'Its files changed since the last review' in resp and ('"detail": "a current executable reviewer '
             'verdict or a qualified author acceptance of these exact bytes"') in resp
     assert '"blocking_reason": "review_stale"' in resp
 

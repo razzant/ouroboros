@@ -99,8 +99,8 @@ test('the limits card is the data module\'s Costs rows, each with its name, its 
     assert.deepEqual([page.mount.querySelector('#setting-TOTAL_BUDGET-meta').textContent, page.field('TOTAL_BUDGET').disabled], ['Reading…', true]);
     await page.refresh();
     const ids = page.card.querySelectorAll('[data-setting-row]').map((row) => row.dataset.settingRow);
-    assert.deepEqual(ids, rowsOf('dashboard:costs').map((row) => row.id));
-    assert.deepEqual(rowsOf('dashboard:costs', { fold: true }).map((row) => row.id), ['OUROBOROS_MAX_ROUNDS', 'OUROBOROS_TASK_ABS_CEILING_SEC']);
+    assert.deepEqual(ids, rowsOf('costs').map((row) => row.id));
+    assert.deepEqual(rowsOf('costs', { fold: true }).map((row) => row.id), ['OUROBOROS_MAX_ROUNDS', 'OUROBOROS_TASK_ABS_CEILING_SEC']);
     const fold = page.card.querySelectorAll('details').find((details) => details.querySelector('summary').textContent === 'More limits');
     assert.deepEqual(fold.querySelectorAll('[data-setting-row]').map((row) => row.dataset.settingRow), ['OUROBOROS_MAX_ROUNDS', 'OUROBOROS_TASK_ABS_CEILING_SEC']);
     for (const [key, label, meta, notes] of [
@@ -232,6 +232,29 @@ test('under the limits one line names what they cannot count, in the page langua
     const only = conditional.card.querySelector('#costs-gaps');
     assert.equal(only.hidden, false);
     assert.equal(only.textContent, 'Partly counted: all model roles (text only, off-peak, USD only).');
+    // AI/ML API: a call counts only when its reply states its price; the line says so, never "Not counted".
+    const reported = costsPage(t, {}, { known_spend_gaps: [], partly_counted_spend: [{ name: 'Main', condition: 'reported' }] });
+    await reported.refresh();
+    assert.equal(reported.card.querySelector('#costs-gaps').textContent, 'Partly counted: Main (when AI/ML API reports a price).');
+    // A name under two conditions is named once for each; roles that share the same conditions are one group.
+    const mixed = costsPage(t, {}, { known_spend_gaps: ['Light'], partly_counted_spend: [
+        { name: 'Fallback', condition: 'off_peak_usd' }, { name: 'Fallback', condition: 'reported' },
+        { name: 'Agents', condition: 'off_peak_usd' }, { name: 'Agents', condition: 'reported' }, { name: 'Main', condition: 'reported' }] });
+    await mixed.refresh();
+    assert.equal(mixed.card.querySelector('#costs-gaps').textContent, 'Not counted: Light (price unknown). '
+        + 'Partly counted: Fallback, Agents (text only, off-peak, USD only · when AI/ML API reports a price); Main (when AI/ML API reports a price).');
+    // A group with unpriced members beside AI/ML API ones (and perhaps listed-price ones) is in both lists: one partly
+    // counted entry names its gap, never claiming every other route is unpriced.
+    const both = costsPage(t, {}, { known_spend_gaps: ['Light', 'Agents'], partly_counted_spend: [{ name: 'Agents', condition: 'reported' }] });
+    await both.refresh();
+    assert.equal(both.card.querySelector('#costs-gaps').textContent, 'Not counted: Light (price unknown). '
+        + 'Partly counted: Agents (when AI/ML API reports a price · not counted where the price is unknown).');
+    // Unpriced, off-peak and reply-priced members of one group: its gap and both conditions in one entry.
+    const three = costsPage(t, {}, { known_spend_gaps: ['Agents'], partly_counted_spend: [
+        { name: 'Agents', condition: 'off_peak_usd' }, { name: 'Agents', condition: 'reported' }] });
+    await three.refresh();
+    assert.equal(three.card.querySelector('#costs-gaps').textContent, 'Partly counted: Agents (text only, off-peak, USD only'
+        + ' · when AI/ML API reports a price · not counted where the price is unknown).');
 });
 
 test('the limits line and a conditional price register their closed words as misses in another language', async () => {
@@ -242,11 +265,14 @@ test('the limits line and a conditional price register their closed words as mis
     const language = (payload) => { const kept = globalThis.document; globalThis.document = undefined; try { applyPayload(payload); } finally { globalThis.document = kept; } };
     language({ language: 'ru', english: false, revision: 71, entries: {} });
     try {
-        spendGapsWords(['all model roles'], [{ name: 'Agents', condition: 'off_peak_usd' }, { name: 'Web search', condition: 'usd' }]);
+        spendGapsWords(['all model roles', 'Fallback'], [{ name: 'Agents', condition: 'off_peak_usd' }, { name: 'Web search', condition: 'usd' },
+            { name: 'Main', condition: 'reported' }, { name: 'Fallback', condition: 'reported' }]);
         modelPriceWords({ price_condition: 'off_peak_usd' });
+        modelPriceWords(undefined, { kind: 'aimlapi' });
         const asked = pendingMisses();
         for (const words of ['all model roles', 'Agents', 'Web search', 'text only, off-peak, USD only', 'USD only',
-            'Estimated for text, off-peak · USD only']) assert.ok(asked.includes(words), words);
+            'when AI/ML API reports a price', 'not counted where the price is unknown', 'Estimated for text, off-peak · USD only',
+            'Counted when AI/ML API reports a price']) assert.ok(asked.includes(words), words);
     } finally {
         language({ language: '', english: true, revision: 72, entries: {} });
     }

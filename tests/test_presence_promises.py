@@ -24,6 +24,20 @@ from ouroboros.tools.registry import ToolContext, ToolRegistry
 RUN_AT = "2030-01-01T09:00:00+00:00"
 
 
+def _own_time_on(monkeypatch):
+    """The switch the scheduler's own-time gate reads: a promise a place made is the mind's own work.
+
+    These presence drives carry no state of their own (the fixtures only queue rows and a pointer),
+    so the confirmed On input is given to the two state readers the gate uses. Panic still reads
+    its own installation flag, and the allowance keeps the window the test itself sets.
+    """
+    from supervisor import queue, state
+
+    reader = lambda: {"bg_consciousness_enabled": True, "owner_chat_id": 1}  # noqa: E731
+    monkeypatch.setattr(state, "load_state", reader)
+    monkeypatch.setattr(queue, "load_state", reader)
+
+
 @pytest.fixture
 def table(tmp_path, monkeypatch):
     from supervisor import queue
@@ -142,7 +156,8 @@ def test_the_place_sees_its_pending_promises_in_its_focus_and_digest(table):
     assert withdrawn not in work_here and foreign not in work_here
     assert "manage_schedules" in work_here and "cancel_task" in work_here
     # SYSTEM's in-place update is the owner's; here a change is a withdrawal plus a new promise.
-    assert "withdraw it and schedule it anew" in work_here and "action=\"update\" is refused" in work_here
+    assert "action=\"update\"" in work_here and "refused" in work_here
+    assert "withdraw" in work_here and "anew" in work_here and "private root work" in work_here  # a watch is the owner's
     from ouroboros.presence_context import frame_focus_content
     assert asked in frame_focus_content(task, "hello")
 
@@ -203,6 +218,7 @@ def scheduler(table, monkeypatch):
     """The supervisor's scheduler pass over the same table, with consciousness work enabled."""
     from supervisor import queue
 
+    _own_time_on(monkeypatch)
     monkeypatch.setattr("supervisor.consciousness_carriers.autonomous_work_enabled", lambda *_a, **_kw: True,
                         raising=False)
     return table, queue.check_scheduled_tasks
@@ -243,6 +259,7 @@ def fired_context(tmp_path, monkeypatch):
     from tests.test_cache_optimization import _make_env_and_memory
 
     monkeypatch.setattr("ouroboros.safety.check_safety", lambda *_a, **_kw: (True, ""))
+    _own_time_on(monkeypatch)
     monkeypatch.setattr("supervisor.consciousness_carriers.autonomous_work_enabled", lambda *_a, **_kw: True,
                         raising=False)
     env, memory = _make_env_and_memory(tmp_path)
@@ -288,8 +305,8 @@ def test_a_fired_promise_sees_its_conversation_as_it_is_now(fired_context, later
     text = first_request(fired)
     current = "B: Ann withdrew the question" if later_turn else "A: I will check back tomorrow."
     assert current in text and "Z: Ann asked for the backup report." not in text
-    assert "This run started from a schedule, not from a new message" in text
-    assert "People receive only what a connector tool sends" in text
+    assert "started from a schedule" in text and "not from a new message" in text
+    assert "only what a connector tool sends" in text  # nothing this run finishes with is delivered by itself
     if later_turn:
         assert "A: I will check back tomorrow." not in text
 

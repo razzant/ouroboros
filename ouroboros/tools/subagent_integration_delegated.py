@@ -26,9 +26,12 @@ from ouroboros.delegate_named_evidence import (
 from ouroboros.runtime_mode_policy import protected_paths_in
 from ouroboros.workspace_copies import protected_apply_refusal, protected_write_admitted
 from ouroboros.tool_capabilities import ACTING_SUBAGENT_MODE
-from ouroboros.workspace_patch_rules import declared_capture_paths, format_patch_exclusions
+from ouroboros.workspace_patch_rules import (
+    declared_capture_paths, format_patch_exclusions, recovery_path_apply_refusal, unapplied_file_rows,
+)
 from ouroboros.tools.patch_staging import (
-    index_entries, sparse_absent, stage_applied, staged_postimage, staging_receipt, undo_applied,
+    apply_and_stage, apply_failure_detail, apply_failure_receipt, apply_index_choices, index_entries,
+    index_neighbours, sparse_absent, staged_postimage, staging_receipt, target_root_facts,
 )
 from ouroboros.tools.registry import ToolContext
 from ouroboros.tools.tool_result import ToolResult, _publish_tool_result, append_published_text
@@ -88,8 +91,9 @@ def _drifted_no_change(manifest: Dict[str, Any]) -> bool:
 
 def _capture_failed_refusal(rid: str, cap_status: str, note: str, step: str = "") -> str:
     """The ONE typed refusal for disposing over a non-usable capture (C1-R3).
-    Shared by the capture-at-disposition seam and the reject branch's own guard
-    so they cannot drift; no caller records a disposition over this message. Its
+    Shared by the capture-at-disposition seam, the reject branch's own guard and a
+    folder run's remote projection (``integrate_directory_result``) so they cannot
+    drift; no caller records a disposition over this message. Its
     next step follows the cause (#1651): a blind repeat heals only a transient one."""
     return (
         f"⚠️ INTEGRATE_DELEGATED_CAPTURE_FAILED: run {rid} has no confirmed usable capture "
@@ -100,11 +104,12 @@ def _capture_failed_refusal(rid: str, cap_status: str, note: str, step: str = ""
 
 
 def _apply_acts_on(manifest: Dict[str, Any], baseline_sha: str) -> bool:
-    """A capture an apply would act on: changed files, or an empty result over a moved HEAD whose
-    commits the apply's release of the copy and its pins would discard (the projection's head_moved)."""
+    """A capture an apply would act on: applicable changes, or a copy with commits or separately saved files that
+    must be shown before the call disposes of it."""
     status, head = manifest.get("status"), str(manifest.get("current_head") or "")
     return status == ARTIFACT_STATUS_READY_WITH_CHANGES or (
-        status == ARTIFACT_STATUS_READY_NO_CHANGES and bool(head and baseline_sha) and head != baseline_sha)
+        status == ARTIFACT_STATUS_READY_NO_CHANGES
+        and (any(unapplied_file_rows(manifest)) or bool(head and baseline_sha and head != baseline_sha)))
 
 
 def prepared_capture_inspection(rid: str, decision: str, applies_changes: bool,
@@ -311,33 +316,31 @@ def _unwritten_disposition_text(rid: str, target_root: str, disposition: str,
 # ToolResult meta holds 8192 bytes of ASCII-escaped JSON; a transfer's typed view stays near 6 KiB of it. A root
 # over its share is marked instead (the text names it whole); the unindexed names are the receipt's first 20
 # within theirs, their count stays whole and the verdict keeps every name.
-_ROOT_META_BYTES, _UNINDEXED_SHOWN, _UNINDEXED_META_BYTES = 2048, 20, 4096
+_UNINDEXED_SHOWN, _UNINDEXED_META_BYTES = 20, 4096
 
 
-def _transfer_facts(target: Any, touched: List[str], unindexed: List[str]) -> Dict[str, Any]:
+def _transfer_facts(target: Any, touched: List[str], unindexed: List[str], kept=None) -> Dict[str, Any]:
     """The whole file effect of a Git transfer that reached TARGET, whatever was or was not recorded after it.
     TOUCHED is the operation's own path set. Text reads these whole; typed meta takes ``_typed_transfer``."""
     return {"target_files_changed": True, "target_root": str(target), "files_changed": len(touched),
-            "unindexed": list(unindexed)}
+            "unindexed": list(unindexed), "index_preserved": kept or {}}
 
 
 def _typed_transfer(facts: Dict[str, Any], *, settled: bool = True) -> Dict[str, Any]:
     """FACTS as ToolResult meta, bounded for any supported root and output. An unsettled transfer (its undo did not
     complete, or a resent folder-copy key's writes, which either send may have made) claims only its attempt:
     ``files_attempted``, with ``files_changed`` null as what remains, or what this call wrote, is unknown."""
-    root = str(facts["target_root"])
-    typed: Dict[str, Any] = {"target_files_changed": True, **(
-        {"target_root": root} if len(json.dumps(root, ensure_ascii=True)) <= _ROOT_META_BYTES
-        else {"target_root_omitted": True})}
+    typed: Dict[str, Any] = {"target_files_changed": True, **target_root_facts(facts["target_root"])}
     if not settled:
-        return {**typed, "files_attempted": facts["files_changed"], "files_changed": None}
+        return {**typed, "files_attempted": facts["files_changed"], "files_changed": None, "operation_outcome": "unknown"}
     unindexed, shown, room = list(facts["unindexed"]), [], _UNINDEXED_META_BYTES
     for path in unindexed[:_UNINDEXED_SHOWN]:
         room -= len(json.dumps(str(path), ensure_ascii=True)) + 1
         if room < 0:
             break
         shown.append(str(path))
-    return {**typed, "files_changed": facts["files_changed"], "unindexed": shown, "unindexed_count": len(unindexed)}
+    return {**typed, "files_changed": facts["files_changed"], "unindexed": shown, "unindexed_count": len(unindexed),
+            **({"index_preserved_count": len(kept)} if (kept := facts.get("index_preserved")) else {})}
 
 
 def _native_gap_note(native_gap: str) -> str:
@@ -356,7 +359,8 @@ def _git_unwritten_disposition(ctx, entry, disposition: str, *, staging_proof: b
         text = _unwritten_disposition_text(entry.run_id, str(entry.target_root), disposition, applied=False)
     else:
         facts = transfer or {}
-        staged, delivered, _closing = staging_receipt(int(facts.get("files_changed") or 0), facts.get("unindexed") or [])
+        staged, delivered, _closing = staging_receipt(
+            int(facts.get("files_changed") or 0), facts.get("unindexed") or [], facts.get("index_preserved"))
         next_step = (
             f"Once {'the custody store and the native copy accept' if native_gap else 'the custody store accepts'} "
             "writes, integrate_delegated_patch for this run from this task or its host-confirmed retry successor "
@@ -469,6 +473,7 @@ def _settle_writer_capture(drive: Any, entry: Any, block: Dict[str, Any], named:
     if not record or "file_baseline" in record or "untracked_baseline" in record:
         return block  # a copy made before this update keeps its checkout until disposition, as before
     if (block.get("status") == ARTIFACT_STATUS_READY_NO_CHANGES and not block.get("head_moved")
+            and not block.get("has_unapplied_file_outputs")
             and not block.get("file_outputs") and not block.get("returned_outputs") and not (named or {}).get("files")):
         recorded, note = _dispose_delegated(drive, entry, entry.snapshot_id, "the run changed nothing",
                                             custody.NO_CHANGES, True, disposed_by=entry.task_id, defer_cleanup=defer_cleanup)
@@ -489,8 +494,13 @@ def _settle_writer_capture(drive: Any, entry: Any, block: Dict[str, Any], named:
 def retain_investigation_evidence(drive: Any, entry: Any, block: Dict[str, Any], gateway: Any = None, *, recapture=False, named=None) -> Dict[str, Any]:
     """A ready investigation's capture IS its disposition (#1609), never applied.
     Patch/file outputs stay in the capture directory; Git named evidence is retained first.
-    Gaps keep the copy undisposed. The one dispose writer records evidence_retained before
-    releasing the snapshot; an engine directory copy is discarded first, its receipt on the row.
+    A gap without its outcome keeps the copy undisposed (``settled_gaps``). The one dispose writer records
+    evidence_retained before releasing the snapshot; an engine directory copy is discarded first under its attempt's
+    key (``delegate_directory._discard``), its receipt on the row (the engine's
+    definite answer that it holds nothing of the run, ``_nothing_held``, is that receipt too), and before that
+    discard a folderless copy's results become its task's files, whichever capture (inline, or the background job's
+    ``publish=False``) saved them; a file of a remote copy's that waits on its host keeps the discard until the
+    owner lets it go (``delegate_folder_results.before_discard``).
     Non-ready or apply-capable runs stay unchanged for inspection, never invented rejections.
     Rereads keep the retained investigation's evidence-only presentation."""
     import hashlib
@@ -514,15 +524,35 @@ def retain_investigation_evidence(drive: Any, entry: Any, block: Dict[str, Any],
         return {**shown, "note": "Investigation evidence: files under .review-evidence/ could not all be retained "
                                  f"({named['status']}), so the private copy {entry.execution_root} is kept and nothing "
                                  "named is lost. Nothing was applied."}
+    if block.get("has_unapplied_file_outputs"):
+        from ouroboros.workspace_file_outputs import verify_unapplied_file_artifacts
+
+        path = pathlib.Path(block["manifest_artifact"])
+        try:
+            verify_unapplied_file_artifacts(json.loads(path.read_bytes()), path.parent)
+        except (OSError, TypeError, ValueError, KeyError) as exc:
+            return {**shown, "note": f"Investigation recovery artifacts did not verify: {exc}. The private copy is kept."}
     receipt: Dict[str, Any] = {}
     if directory:
+        from ouroboros.delegate_folder_results import before_discard
+        from ouroboros.execution_domain import run_store_refusal
+
+        published, waiting = before_discard(drive, entry)  # its results as task files, before the discard
+        shown = {**shown, **({"published": published} if published else {})}
+        if waiting:  # no retry asks again: the owner's Let them go frees it for the reconcile sweep
+            return {**shown, "note": waiting}
         unconfirmed = "Investigation evidence retained; the engine copy's discard is unconfirmed."
-        if gateway is None:
+        if gateway is None or run_store_refusal(gateway, entry):
             return {**shown, "retry": "transient", "note": unconfirmed}
-        key = hashlib.sha256(f"discard:{entry.run_id}:investigation".encode()).hexdigest()
-        receipt = gateway.decide_run(entry.run_id, {"action": "discard"}, idempotency_key=key) or {}
-        if not isinstance(receipt, dict) or receipt.get("accepted") is not True or receipt.get("status") != "discarded":
+        from ouroboros.delegate_directory import _discard
+
+        # The key of this discard's attempt: a lost reply asks again under it, an answer proven final takes the next
+        receipt, refusal = _discard(gateway, drive, entry, hashlib.sha256(
+            f"discard:{entry.run_id}:investigation".encode()).hexdigest())
+        if refusal and receipt.get("nothing_held") is not True:
             return {**shown, "retry": "transient", "note": unconfirmed}
+        if refusal:
+            receipt = {"nothing_held": True}  # the engine's definite answer: no copy of it is left
     recorded, note = _dispose_delegated(
         drive, entry, entry.snapshot_id, "evidence-only investigation: retained, never applied",
         custody.EVIDENCE_RETAINED, bool(entry.snapshot_id), disposed_by=entry.task_id,
@@ -547,8 +577,9 @@ def _resolve_acknowledged_intent(drive: Any, entry: Any) -> None:
 # Both conflicts (proven drift, a refused git apply) leave the same material with the same owner.
 _CONFLICT_OWNED = (
     "YOU own this conflict: the captured patch (and its pinned commits, unless the owner "
-    "released them in Storage) is kept until you resolve it. Reconcile your tree with the "
-    "run's changes (read the patch artifact, or vcs_read diff from the capture's baseline_id "
+    "released them in Storage) is kept until you resolve it. Inspect working and staged diffs "
+    "(vcs_read diff; staged=true for the index) and any unmerged index versions. Save needed versions, "
+    "then reconcile your tree with the run's changes (read the patch artifact, or vcs_read diff from the capture's baseline_id "
     "to its result_commit while they are pinned), then retry the apply, or "
     "integrate_delegated_patch(decision='reject') to discard. ")
 
@@ -556,14 +587,14 @@ _CONFLICT_OWNED = (
 def _drift_refusal(
     ctx: ToolContext, *, rid: str, reason: str, touched: List[str],
     manifest: Dict[str, Any], protected: List[Any], target: pathlib.Path,
-    drifted: List[str], drift_error: str,
+    drifted: List[str], drift_error: str, index_refusal: str = "",
 ) -> str:
     """The typed, nanny-owned refusal for a target that moved (or could not be
     compared) since the run's snapshot. Nothing was applied; material persists."""
     verdict_path = _si()._write_verdict(
-        ctx, f"run_{rid}", outcome="baseline_drift" if drifted else "baseline_unverifiable",
+        ctx, f"run_{rid}", outcome="conflict" if index_refusal else "baseline_drift" if drifted else "baseline_unverifiable",
         reason=reason, files=touched, manifest=manifest, applied=False,
-        conflicts=(drifted[:50] if drifted else [drift_error]),
+        conflicts=drifted[:50] if drifted else [index_refusal or drift_error],
         protected=[p.path for p in protected], target=str(target),
     )
     if drift_error:
@@ -573,6 +604,9 @@ def _drift_refusal(
             f"baseline ({drift_error}). Nothing was changed; the saved patch is kept. "
             f"Verdict: {verdict_path or '(unwritten)'}."
         )
+    if index_refusal:
+        return (f"⚠️ INTEGRATE_CONFLICT: run {rid} into {target}: {index_refusal}. Nothing was applied.\n"
+                f"{_CONFLICT_OWNED}Verdict: {verdict_path or '(unwritten)'}.")
     return (
         f"⚠️ INTEGRATE_CONFLICT: {len(drifted)} path(s) in {target} CHANGED since run "
         f"{rid}'s snapshot was taken, so its patch was NOT applied (a plain apply "
@@ -584,100 +618,78 @@ def _drift_refusal(
 
 def _locked_apply(
     ctx: ToolContext, target: pathlib.Path, patch_path: pathlib.Path,
-    ordered_touched: List[str], baseline_sha: str, *, file_changes=None, file_baseline=None,
-    admission_check=None, three_way: bool = False, baseline_entries=None, observe_completion=False,
+    ordered_touched: List[str], baseline_sha: str, *, file_changes=None, file_baseline=None, source_preimages=None,
+    admission_check=None, three_way: bool = False, clean_dispatch: bool = False, baseline_entries=None, observe_completion=False,
+    locked_preflight: Callable[[], str] | None = None,
 ) -> Dict[str, Any]:
-    """Apply one captured patch under the repo git lock — mechanics only.
+    """Admit one source-bound patch under the Git lock, then give the write to patch_staging.
 
-    Returns the FACTS the caller turns into a verdict: ``proc`` (None when
-    nothing was attempted), ``drifted``/``drift_error`` from the pre-apply
-    baseline comparison, ``unindexed`` (delivered new paths the target's ignore
-    rules keep out of the index, `patch_staging`), and ``staging_failure``/``reverted``
-    for an apply whose staging failed: ``reverted`` holds only when the tree, the
-    file results and the index entries the attempt changed are all back. No
-    verdicts, no dispositions, no messages — those belong to the one caller so
-    every exit stays visible in one place.
+    Native clean copies may synthesize with a synchronized index; delegated apply stays plain. Raw-only
+    equality may select plain apply, never in place of a needed merge. A later index split is a refusal.
+    A locked preflight can refuse before preparation or apply; its caller owns any apply intent.
     """
     from ouroboros.tools.git import _acquire_git_lock, _release_git_lock
+    from ouroboros.utils import path_for_prose
+    from ouroboros.work_domain import WorkDomainRefused
     from ouroboros.workspace_file_outputs import prepare_file_outputs
 
-    result: Dict[str, Any] = {
-        "proc": None, "drifted": [], "drift_error": "", "unindexed": [],
-        "staging_failure": "", "reverted": False, "lock_error": "",
-    }
-    prepared = None
-    temporary = ExitStack()
+    result = dict(proc=None, drifted=[], drift_error="", unindexed=[], staging_failure="", reverted=False)
+    exact = {row["path"] for row in file_changes or ()}
+    patch_names = [p for p in ordered_touched if p not in exact]
     try:
-        _git_lock = _acquire_git_lock(ctx, repo_dir=target)
+        lock = _acquire_git_lock(ctx, repo_dir=target)
     except Exception as exc:
-        result["lock_error"] = f"{type(exc).__name__}: {exc}"
-        return result
+        return {**result, "lock_error": f"{type(exc).__name__}: {exc}"}
     try:
-        # DRIFT IS PROVEN, NOT INFERRED. `git apply` relocates hunks by offset, so a
-        # target that moved since the snapshot can still take the patch — at a
-        # shifted position, silently. Under the same lock that serializes the
-        # mutation, every touched path is compared against the run's baseline commit
-        # first. Dirty-source copies refuse drift; proven clean task copies
-        # retain Git three-way synthesis and its explicit conflicts.
-        try:
-            result["drifted"], result["drift_error"] = _si()._baseline_drifted_paths(
-                target, baseline_sha, [path for path in ordered_touched if path not in (file_baseline or {})],
-                baseline_entries)
-        except Exception as exc:
-            result["drifted"], result["drift_error"] = [], f"{type(exc).__name__}: {exc}"
-        if result["drift_error"] or (result["drifted"] and not three_way):
-            return result
-        if three_way:
-            result["drifted"] = []  # Git's 3-way merge reconciles clean-base contributions.
-        if file_changes:
+        if locked_preflight and (refusal := locked_preflight()):
+            return {**result, "preflight_refusal": refusal}
+        with ExitStack() as temporary:
             try:
-                prepared = temporary.enter_context(prepare_file_outputs(
-                    file_changes, target, baseline_sha=baseline_sha, file_baseline=file_baseline))
+                base, disk, raw = _si()._baseline_drifted_paths(
+                    target, baseline_sha, ordered_touched, baseline_entries, exact_paths=exact)
             except Exception as exc:
-                result["drift_error"] = f"file results could not be prepared: {type(exc).__name__}: {exc}"
-                return result
-        if admission_check and (refusal := admission_check()):
-            result["admission_refusal"] = refusal
-            return result
-        try:  # membership before the apply decides staging and what a rollback restores
-            indexed = index_entries(target, ordered_touched)
-        except (OSError, subprocess.SubprocessError) as exc:
-            result["drift_error"] = f"the target's index could not be read: {exc}"
-            return result
-        sparse = sparse_absent(target, ordered_touched, indexed)
-        # Dirty-source snapshots use working-tree apply: --3way implies index
-        # binding and would reject the source's pre-existing unstaged changes.
-        # A task copy recorded from clean HEAD/index instead keeps three-way
-        # synthesis. Both paths stage touched results and never commit.
-        has_patch = patch_path.is_file() and patch_path.stat().st_size > 0
-        from ouroboros.tools.patch_staging import git_apply  # a work target applies it as the work domain
-        proc = git_apply(target, patch_path, ["--3way", "--index"] if three_way else [],
-                         text=True) if has_patch else subprocess.CompletedProcess([], 0, "", "")
-        result["proc"] = proc
-        if proc.returncode != 0:
-            return result
-        if prepared:
+                detail = getattr(exc, "stderr", b"") or b""
+                names = ", ".join(map(path_for_prose, getattr(exc, "paths", ())))
+                return {**result, "drift_error": (f"{names}: " if names else "") + (
+                    detail.decode("utf-8", "replace").strip()[:300] or f"{type(exc).__name__}: {exc}")}
+            drifted = [p for p in patch_names if disk.get(p) != base.get(p)]
+            if drifted and not three_way:  # plain apply can relocate hunks on changed content
+                return {**result, "drifted": drifted}
+            if raw and drifted:  # Git --index cannot take the raw phantom; plain cannot merge drift
+                return {**result, "index_refusal": "an unchanged raw file needs plain apply, but other paths changed "
+                        "since copy: " + ", ".join(map(path_for_prose, sorted(raw | set(drifted))))}
+            prepared = None
+            if file_changes:
+                try:
+                    prepared = temporary.enter_context(prepare_file_outputs(
+                        file_changes, target, baseline_sha=baseline_sha, file_baseline=file_baseline,
+                        source_preimages=source_preimages, baseline_entries=baseline_entries))
+                except Exception as exc:
+                    return {**result, "drift_error": f"file results could not be prepared: {type(exc).__name__}: {exc}"}
             try:
-                prepared.apply()
-            except Exception as exc:
-                result["staging_failure"] = f"file result apply failed: {type(exc).__name__}: {exc}"
-        if not result["staging_failure"]:
-            result["staging_failure"], result["unindexed"] = stage_applied(target, ordered_touched, indexed)
-            if not result["staging_failure"]:
-                if observe_completion:
-                    result["postimage_sha256"] = staged_postimage(target, ordered_touched)
-                return result
-        # The APPLY SUCCEEDED — the tree is already mutated. Reporting this as a
-        # conflict ("the tree moved") invited a retry over changed content and let a
-        # later reject record "not applied" over real changes. Undo the whole attempt;
-        # the caller says exactly what is true.
-        result["reverted"], problems = undo_applied(
-            target, patch_path if has_patch else None, prepared, ordered_touched, indexed, sparse)
-        result["staging_failure"] += f"; {problems}" if problems else ""
-        return result
+                neighbours = index_neighbours(target, ordered_touched, include_touched=True)
+                indexed = index_entries(target, sorted(set(ordered_touched) | neighbours))
+                # Sparse omission is not an edit when the index still holds the copy's base.
+                sparse = [p for p in sparse_absent(target, patch_names, indexed)
+                          if p not in disk and p in base and indexed[p][0] == f"{base[p]} 0"]
+                kept = apply_index_choices(target, ordered_touched, indexed, base, disk,
+                                           require_index_match=three_way or clean_dispatch, file_rows=file_changes,
+                                           file_baseline=file_baseline, sparse=sparse, neighbours=neighbours)
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+                if getattr(exc, "process_not_started", None) is True:
+                    return {**result, "not_started": f"target index or sparse preimage check did not start: {exc}"}
+                if isinstance(exc, ValueError) and not isinstance(exc, WorkDomainRefused):
+                    return {**result, "index_refusal": str(exc)}
+                if isinstance(exc, (OSError, subprocess.SubprocessError)):
+                    return {**result, "drift_error": f"the target's index or sparse preimages could not be read: {exc}"}
+                raise
+            patch = patch_path if patch_path.is_file() and patch_path.stat().st_size else None
+            return {**result, **apply_and_stage(
+                target, patch, prepared, ordered_touched, indexed, sparse, three_way=three_way and not raw,
+                patch_names=patch_names, drifted=drifted, index_preserved=kept, observe_completion=observe_completion,
+                admission_check=admission_check)}
     finally:
-        temporary.close()
-        _release_git_lock(_git_lock)
+        _release_git_lock(lock)
 
 
 def _integrate_delegated_patch(
@@ -951,12 +963,14 @@ def _admit_git_apply(
         recorded = not native_gap and dispose("applied", cleanup=False, apply_idempotency_key=entry.patch_apply_key)[0]
     finally:
         _release_git_lock(lock)
-    transfer = _transfer_facts(target, ordered_touched, witness["unindexed"])
+    kept = witness.get("index_preserved") or {}
+    transfer = _transfer_facts(target, ordered_touched, witness["unindexed"], kept)
     if not recorded:
         return _git_unwritten_disposition(ctx, entry, "applied", staging_proof=True, transfer=transfer, changed=False,
                                           native_gap=native_gap)
     return _git_disposition_result(ctx, f"OK: delegated run {rid}'s earlier Git apply is recorded with its "
-                                   "original reason. This call changed no target file; cleanup stays with custody GC.",
+                                   "original reason. This call changed no target file; cleanup stays with custody GC."
+                                   + (staging_receipt(len(ordered_touched), witness["unindexed"], kept)[1] if kept else ""),
                                    facts={"disposition_recorded": True})
 
 
@@ -976,9 +990,10 @@ def _integrate_git_capture(ctx, entry, decision, reason, manifest, cap_dir, orph
     snapshot_key = entry.snapshot_id or rid
     patch_path = cap_dir / "workspace.patch"
     orphan_note = f"(orphan of terminal task {orphan_of}) " if orphan_of else ""
-    from ouroboros.workspace_file_outputs import file_output_changes
+    from ouroboros.workspace_file_outputs import file_output_changes, verify_unapplied_file_artifacts
     try:
         file_changes = file_output_changes(manifest, cap_dir)
+        verify_unapplied_file_artifacts(manifest, cap_dir)
     except Exception as exc:
         return _capture_failed_refusal(rid, str(manifest.get("status") or ""), str(exc))
     touched = declared_capture_paths(manifest)
@@ -1071,13 +1086,13 @@ def _integrate_git_capture(ctx, entry, decision, reason, manifest, cap_dir, orph
 
     patch_touched, parse_error = (_si()._patch_touched_paths(patch_path, target)
                                   if patch_path.exists() else (set(), ""))
-    patch_touched.update(row["path"] for row in file_changes)
     if parse_error:
         return (
             f"⚠️ INTEGRATE_PATCH_UNREADABLE: cannot parse run {rid}'s captured patch "
             f"(git apply --numstat failed): {parse_error[:300]}"
         )
-    ordered_touched = sorted(patch_touched)
+    apply_paths = patch_touched | {row["path"] for row in file_changes}
+    ordered_touched = sorted(apply_paths)
     runtime_mode = _si()._integration_runtime_mode(ctx)
     target_is_body = (source_is_system_repo(target, system_repo_dir_for(ctx))
                       if orphan_of else _si()._target_is_system_repo(ctx))
@@ -1106,28 +1121,34 @@ def _integrate_git_capture(ctx, entry, decision, reason, manifest, cap_dir, orph
                                        admission_refusal, _dispose)
     if admission_result is not None:
         return admission_result
-    # CR1-3, owed-before-sent: the durable apply-intent row lands BEFORE the tree
-    # can be mutated. Without it, a crash between `git apply` and the disposition
-    # row replays as "never applied", and a later reject records a false rejection
-    # over a modified, staged tree. An unlanded intent row refuses the mutation
-    # outright (same doctrine as record_start_requested).
-    from uuid import uuid4
-    # The intent names its author, the one task whose verdict row a receipt-only retry may read.
-    if not custody.record_patch_apply_started(drive, entry, target_root=str(target), apply_idempotency_key=uuid4().hex,
-                                              applied_by_task_id=task_id_for_artifacts(ctx)):
-        return (
-            f"⚠️ INTEGRATE_INTENT_UNWRITTEN: the durable apply-intent row for run "
-            f"{rid} could not be written, so a crash mid-apply would leave the "
-            "tree state unaccountable. Refusing to mutate; fix the drive/event "
-            "log and retry. Nothing was changed."
-        )
-    from ouroboros.headless import begin_native_capture_update
-    try:
-        begin_native_capture_update(drive, entry)
-    except Exception as exc:
-        custody.record_patch_apply_resolved(drive, entry, reason="native_capture_unavailable")
-        _native_effect(drive, entry, {"proc": None})
-        return f"⚠️ INTEGRATE_NATIVE_CAPTURE_UNAVAILABLE: {exc}. No target files changed."
+    has_recovery = any(unapplied_file_rows(manifest))
+
+    def begin_apply():
+        if has_recovery and (refusal := recovery_path_apply_refusal(target, manifest, apply_paths)):
+            return refusal
+        # The intent precedes any effect so a crash cannot authorize a false rejection.
+        # Its author names the verdict a receipt-only retry may read.
+        from uuid import uuid4
+
+        if not custody.record_patch_apply_started(drive, entry, target_root=str(target), apply_idempotency_key=uuid4().hex,
+                                                  applied_by_task_id=task_id_for_artifacts(ctx)):
+            return (
+                f"⚠️ INTEGRATE_INTENT_UNWRITTEN: the durable apply-intent row for run "
+                f"{rid} could not be written, so a crash mid-apply would leave the "
+                "tree state unaccountable. Refusing to mutate; fix the drive/event "
+                "log and retry. Nothing was changed."
+            )
+        from ouroboros.headless import begin_native_capture_update
+        try:
+            begin_native_capture_update(drive, entry)
+        except Exception as exc:
+            custody.record_patch_apply_resolved(drive, entry, reason="native_capture_unavailable")
+            _native_effect(drive, entry, {"proc": None})
+            return f"⚠️ INTEGRATE_NATIVE_CAPTURE_UNAVAILABLE: {exc}. No target files changed."
+        return ""
+
+    if not has_recovery and (refusal := begin_apply()):
+        return refusal
     file_options = {}
     if file_changes:
         from ouroboros.subagent_worktrees import find_execution_snapshot
@@ -1135,120 +1156,132 @@ def _integrate_git_capture(ctx, entry, decision, reason, manifest, cap_dir, orph
         file_options = {"file_changes": file_changes, "file_baseline": snapshot.get("file_baseline") or {}}
     outcome = _si()._locked_apply(
         ctx, target, patch_path, ordered_touched, entry.baseline_sha, baseline_entries=manifest.get("baseline_entries"),
-        admission_check=admission_refusal, observe_completion=True, **file_options)
-    native_gap = _native_effect(drive, entry, outcome)  # its failure keeps the native debt, never the effect
-    if outcome.get("admission_refusal"):
-        custody.record_patch_apply_resolved(drive, entry, reason="authority_changed")
-        return outcome["admission_refusal"]
+        admission_check=admission_refusal, clean_dispatch=manifest.get("clean_dispatch") is True,
+        observe_completion=True, locked_preflight=begin_apply if has_recovery else None, **file_options)
+    if refusal := outcome.get("preflight_refusal"):
+        return refusal
     if outcome.get("lock_error"):
-        custody.record_patch_apply_resolved(drive, entry, reason="lock_error")
+        if not has_recovery:  # only that path recorded an intent before acquiring the lock
+            _native_effect(drive, entry, outcome)
+            custody.record_patch_apply_resolved(drive, entry, reason="lock_error")
         return (
             f"⚠️ INTEGRATE_NOT_STARTED: run {rid} into {target}: the target is busy "
             f"({outcome['lock_error']}). Retry later."
         )
-    proc = outcome["proc"]
-    drifted = outcome["drifted"]
-    drift_error = outcome["drift_error"]
-    staging_failure = outcome["staging_failure"]
-    reverted = outcome["reverted"]
-    unindexed = outcome.get("unindexed") or []
+    return _finish_git_apply(ctx, drive, entry, reason, manifest, target, ordered_touched, outcome, raw_manifest,
+                             orphan_note, file_changes, protected, _dispose, runtime_mode)
 
-    if proc is None:
-        # Nothing was attempted (proven drift / unverifiable baseline): the tree
-        # is unmutated, so the intent resolves and the retry lane stays open.
-        custody.record_patch_apply_resolved(drive, entry, reason="baseline_drift")
-        return _drift_refusal(
-            ctx, rid=rid, reason=reason, touched=touched, manifest=manifest,
-            protected=protected, target=target, drifted=drifted, drift_error=drift_error,
-        )
 
-    if staging_failure:
-        if reverted:
-            # Cleanly reversed: the tree is PROVABLY back to pre-apply, so the
-            # intent resolves BEFORE the verdict write — `_write_verdict` can
-            # raise (artifact-dir mkdir), and a stranded pending intent over a
-            # non-mutated tree would wedge the run into AMBIGUOUS (CR2-3).
-            custody.record_patch_apply_resolved(drive, entry, reason="apply_reverted")
-        outcome = "applied_unstaged_reverted" if reverted else "applied_unstaged"
+def _finish_git_apply(ctx, drive, entry, reason, manifest, target, paths, outcome, raw_manifest,
+                      orphan_note, file_changes, protected, dispose, runtime_mode):
+    """Publish observed Git effects and settle custody without retrying a possibly written patch."""
+    from ouroboros import delegate_custody as custody
+
+    rid = entry.run_id
+    failure, reverted = apply_failure_detail(outcome), outcome.get("reverted", False)
+    recovery = outcome.get("file_recovery", "")
+    reached = outcome.get("transfer_reached") is True
+    if failure and reached and not reverted:
+        from ouroboros.tools.commit_gate import _invalidate_advisory
+        _invalidate_advisory(ctx, mutation_root=target, changed_paths=paths, source_tool="integrate_delegated_patch")
+    if outcome.get("uncertain"):
+        # Neither a clean rollback nor a finished transfer is known. Leave the intent and native capture debt open.
         verdict_path = _si()._write_verdict(
-            ctx, f"run_{rid}", outcome=outcome, reason=reason, files=touched,
-            manifest=manifest, applied=not reverted, conflicts=[staging_failure[:500]],
-            protected=[p.path for p in protected], target=str(target),
-        )
+            ctx, f"run_{rid}", outcome="apply_unknown", reason=reason, files=paths, manifest=manifest,
+            applied=False, conflicts=[failure] + ([recovery.strip()] if recovery else []),
+            protected=[p.path for p in protected], target=str(target), observation={"observed_outcome": "unknown"})
+        settle = "Confirm the outstanding process has ended, then " if outcome.get("process_unconfirmed") else ""
+        text = (f"⚠️ INTEGRATE_APPLY_UNKNOWN: run {rid} into {target}. Do NOT apply it again. {settle}"
+                "Inspect working and staged diffs against the saved capture; the apply intent stays open. "
+                f"Verdict: {verdict_path or '(unwritten)'}.{recovery}"
+                f"{format_patch_exclusions(manifest, file_changes, 'incomplete')}\nDetails: {failure}")
+        return apply_failure_receipt(ctx, text, target, paths, reached=reached, disposition_recorded=False)
+    native_gap = _native_effect(drive, entry, outcome)
+    if outcome.get("admission_refusal"):
+        custody.record_patch_apply_resolved(drive, entry, reason="authority_changed")
+        return outcome["admission_refusal"]
+    if refusal := outcome.get("not_started"):
+        custody.record_patch_apply_resolved(drive, entry, reason="apply_not_started")
+        text = (f"⚠️ INTEGRATE_NOT_STARTED: run {rid} into {target}: {refusal}. "
+                "No file or patch apply was attempted; the capture is kept.")
+        return apply_failure_receipt(ctx, text, target, paths, no_effect=True, process_not_started=True)
+    proc = outcome["proc"]
+    if proc is None:
+        custody.record_patch_apply_resolved(drive, entry, reason="baseline_drift")
+        return _drift_refusal(ctx, rid=rid, reason=reason, touched=paths, manifest=manifest, protected=protected,
+                              target=target, drifted=outcome["drifted"], drift_error=outcome["drift_error"],
+                              index_refusal=outcome.get("index_refusal", ""))
+    if failure:
+        transferred = outcome.get("transfer_complete") is True
+        if reverted:  # this attempt is retryable even if writing its verdict fails
+            custody.record_patch_apply_resolved(drive, entry, reason="apply_reverted")
+        verdict_path = _si()._write_verdict(
+            ctx, f"run_{rid}", outcome="applied_unstaged_reverted" if reverted else "applied_unstaged",
+            reason=reason, files=paths, manifest=manifest, applied=transferred and not reverted,
+            conflicts=[failure] + ([recovery.strip()] if recovery else []), protected=[p.path for p in protected],
+            target=str(target))
         if reverted:
-            return (
-                f"⚠️ INTEGRATE_APPLIED_UNSTAGED: applying or staging run {rid}'s results in "
-                f"{target} failed ({staging_failure[:300]}), so the apply "
-                "was reversed — your tree is back to its pre-apply state and NOTHING is "
-                "left half-applied. The snapshot and the patch are preserved; fix the "
-                f"index problem, then call this tool again. Verdict: {verdict_path or '(unwritten)'}."
-                f"{format_patch_exclusions(manifest, file_changes, 'reverted')}"
-            )
-        recorded, _ = _dispose("applied", cleanup=False)
-        record = ("The run is recorded as applied, so a later call does not apply it again" if recorded else
-                  "⚠️ Its disposition could NOT be recorded either: a later call refuses as ambiguous instead of "
-                  "applying again; record this outcome yourself before any further integration attempt")
-        return _publish_tool_result(ctx, ToolResult("blocked", "INTEGRATION_BLOCKED", (
-            f"⚠️ INTEGRATE_APPLIED_UNSTAGED: run {rid}'s result reached {target} over "
-            f"{len(ordered_touched)} path(s), but staging failed and the apply could not be cleanly reversed "
-            f"({staging_failure[:300]}); which of those paths still carry the run's changes is not known. "
-            "Do NOT apply it again: a second apply could double changes still in the working tree. "
-            f"Inspect with vcs_read diff and stage what you accept yourself. {record}. Its captured patch is "
-            f"kept for comparison. Verdict: {verdict_path or '(unwritten)'}."
-            f"{format_patch_exclusions(manifest, file_changes, 'incomplete')}{_native_gap_note(native_gap)}"
-        ), {**_typed_transfer(_transfer_facts(target, ordered_touched, unindexed), settled=False),
-            "disposition_recorded": recorded}))
-
-    if proc.returncode != 0:
-        # `git apply` is atomic (all-or-nothing without --reject): a non-zero exit
-        # means the tree is unmutated, so the intent resolves and retry stays open.
+            text = (f"⚠️ INTEGRATE_APPLIED_UNSTAGED: applying or staging run {rid}'s results in {target} "
+                    "failed, so the apply was reversed — your tree is back to its pre-apply state and NOTHING is "
+                    "left half-applied. The snapshot and patch are preserved; fix the reported cause and retry. "
+                    f"Verdict: {verdict_path or '(unwritten)'}."
+                    f"{format_patch_exclusions(manifest, file_changes, 'reverted')}\nDetails: {failure}")
+            return apply_failure_receipt(ctx, text, target, paths, no_effect=True)
+        recorded = transferred and dispose("applied", cleanup=False)[0]
+        record = ("The run is recorded as applied for custody only, to prevent another apply" if recorded else
+                  "The transfer did not complete; the apply intent stays open for inspection" if not transferred else
+                  "Its disposition could NOT be recorded; a later call refuses as ambiguous instead of applying again")
+        text = (f"⚠️ INTEGRATE_APPLIED_UNSTAGED: run {rid}'s result {'reached' if reached else 'may have changed'} "
+                f"{target} over {len(paths)} path(s) in the selection, but complete rollback was not verified. "
+                "Do NOT apply it again: which paths still carry the run's changes is not known. "
+                f"Inspect working and staged diffs before deciding. {record}. Its captured patch is kept for comparison. "
+                f"Verdict: {verdict_path or '(unwritten)'}.{recovery}"
+                f"{format_patch_exclusions(manifest, file_changes, 'incomplete')}{_native_gap_note(native_gap)}\nDetails: {failure}")
+        return apply_failure_receipt(ctx, text, target, paths, reached=reached, disposition_recorded=recorded)
+    if proc.returncode:
         custody.record_patch_apply_resolved(drive, entry, reason="apply_failed")
         stderr = (proc.stderr or proc.stdout or "").strip()
-        conflicts = [ln.strip() for ln in stderr.splitlines()
-                     if "conflict" in ln.lower() or "patch failed" in ln.lower()]
         verdict_path = _si()._write_verdict(
-            ctx, f"run_{rid}", outcome="conflict", reason=reason, files=touched,
-            manifest=manifest, applied=False, conflicts=conflicts or [stderr[:500]],
-            protected=[p.path for p in protected], target=str(target),
-        )
-        return (
-            f"⚠️ INTEGRATE_CONFLICT: applying run {rid}'s patch into {target} did not "
-            f"apply cleanly. git said: {stderr[:600]}\n{_CONFLICT_OWNED}"
-            f"Verdict: {verdict_path or '(unwritten)'}."
-        )
+            ctx, f"run_{rid}", outcome="conflict", reason=reason, files=paths, manifest=manifest,
+            applied=False, conflicts=[stderr], protected=[p.path for p in protected], target=str(target))
+        text = (f"⚠️ INTEGRATE_CONFLICT: applying run {rid}'s patch into {target} did not apply cleanly. "
+                f"{_CONFLICT_OWNED}Verdict: {verdict_path or '(unwritten)'}.\nGit said: {stderr}")
+        return apply_failure_receipt(ctx, text, target, paths, no_effect=True, disposition_recorded=False)
+    unindexed, kept = outcome.get("unindexed") or [], outcome.get("index_preserved") or {}
 
     from ouroboros.tools.commit_gate import _invalidate_advisory
 
-    _invalidate_advisory(ctx, mutation_root=target, changed_paths=touched, source_tool="integrate_delegated_patch")
+    _invalidate_advisory(ctx, mutation_root=target, changed_paths=paths, source_tool="integrate_delegated_patch")
     # A receipt-only retry's proof rides the verdict's custody row, apart from the optional verdict file.
     witness = {"apply_key": entry.patch_apply_key, "invocation_id": entry.invocation_id,
                "manifest_sha256": hashlib.sha256(raw_manifest).hexdigest(),
                "postimage_sha256": outcome.get("postimage_sha256", ""), "reason": str(reason or ""),
-               "unindexed": list(unindexed)}
+               "unindexed": list(unindexed), **({"index_preserved": kept} if kept else {})}
     failures: List[str] = []
     verdict_path = _si()._write_verdict(
-        ctx, f"run_{rid}", outcome="applied", reason=reason, files=touched,
+        ctx, f"run_{rid}", outcome="applied", reason=reason, files=paths,
         manifest=manifest, applied=True, conflicts=[],
         protected=[p.path for p in protected], target=str(target), failures=failures,
         observation={**({"unindexed": unindexed} if unindexed else {}),
+                     **({"index_preserved": kept} if kept else {}),
                      **({"git_apply_completion": witness} if witness["postimage_sha256"] else {})},
     )
     staging_proof = bool(witness["postimage_sha256"]) and "custody_row_write_failed" not in failures
     # A proven apply waits for its native receipt (the receipt-only lane appends it); an unproven one is disposed.
-    recorded, note = (False, "") if native_gap and staging_proof else _dispose("applied", cleanup=True)
+    recorded, note = (False, "") if native_gap and staging_proof else dispose("applied", cleanup=True)
     if not recorded:
-        return _git_unwritten_disposition(ctx, entry, "applied", staging_proof=staging_proof, orphan=bool(orphan_of),
-                                          transfer=_transfer_facts(target, ordered_touched, unindexed), native_gap=native_gap)
+        return _git_unwritten_disposition(ctx, entry, "applied", staging_proof=staging_proof, orphan=bool(orphan_note),
+                                          transfer=_transfer_facts(target, paths, unindexed, kept), native_gap=native_gap)
     diffstat = str(manifest.get("diffstat") or "").strip()
     prot_note = (f" Includes {len(protected)} protected path(s) (allowed: runtime_mode={runtime_mode})."
                  if protected else "")
-    staged, delivered, closing = staging_receipt(len(ordered_touched), unindexed)
+    staged, delivered, closing = staging_receipt(len(paths), unindexed, kept, has_verdict=bool(verdict_path))
     return _git_disposition_result(ctx,
         f"{orphan_note}✅ Integrated delegated run {rid}'s patch into {target} ({staged}).{prot_note}{delivered}\n"
-        f"{diffstat}{format_patch_exclusions(manifest, file_changes, 'applied', unindexed)}\n"
+        f"{diffstat}{format_patch_exclusions(manifest, file_changes, 'applied', set(unindexed) | kept.keys())}\n"
         f"Verdict: {verdict_path or '(unwritten)'}. "
         f"{'Disposition recorded.' if note else 'Its private copy and pins are released.'}\n"
         f"{closing} — review them yourself; you are the sole committer.{note}{_native_gap_note(native_gap)}",
-        changed=True, facts={**_typed_transfer(_transfer_facts(target, ordered_touched, unindexed)), "disposition_recorded": True,
+        changed=True, facts={**_typed_transfer(_transfer_facts(target, paths, unindexed, kept)), "disposition_recorded": True,
                              **({"native_capture_effect": "unknown"} if native_gap else {}), "verdict_file_recorded": bool(verdict_path)},
     )

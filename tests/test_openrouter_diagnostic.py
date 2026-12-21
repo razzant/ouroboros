@@ -18,7 +18,7 @@ from supervisor import state
 def sample(tmp_path, monkeypatch):
     import ouroboros.usage_accounting as accounting
 
-    prior_root, prior_budget = state.DRIVE_ROOT, state.TOTAL_BUDGET_LIMIT
+    prior_root = state.DRIVE_ROOT
     monkeypatch.setenv("OPENROUTER_API_KEY", "test-key-A")
     state.init(tmp_path)
     state.save_state({})
@@ -39,7 +39,7 @@ def sample(tmp_path, monkeypatch):
     # Even a missing test double cannot reach a real provider.
     monkeypatch.setattr(httpx, "get", lambda *_a, **_k: pytest.fail("unexpected HTTP"))
     yield ledger
-    state.init(prior_root, prior_budget)
+    state.init(prior_root)
 
 
 def _settled(diagnostic):

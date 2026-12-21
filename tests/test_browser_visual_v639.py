@@ -9,6 +9,7 @@ import types
 
 from ouroboros.tools import browser
 from tests._browser_fakes import TimeoutError as FakeTimer, close_generations, install_async_api, track_sessions
+from tests._safety_fixtures import disable_safety
 
 
 @pytest.fixture(autouse=True)
@@ -17,6 +18,7 @@ def _sessions_close(monkeypatch):
     async api also stands in for the optional Playwright module in every unit test here (a base install
     has none), so the click branch's own import resolves before the fake page is clicked; the real 0/1
     smoke keeps the installed pinned Chromium."""
+    disable_safety(monkeypatch)  # the handler itself, outside a call Safety reads
     seen = track_sessions(monkeypatch)
     install_async_api(monkeypatch, types.SimpleNamespace(stop=lambda: None))
     yield
@@ -60,9 +62,12 @@ def test_browser_disconnect_after_click_never_replays_action(monkeypatch):
     monkeypatch.setattr(browser, "_ensure_browser", lambda ctx, *a, **k: (page, ctx.browser_state))
     monkeypatch.setattr(browser, "_readonly_subagent", lambda ctx: False)
     monkeypatch.setattr(browser, "_is_infrastructure_error", lambda ctx: True)
-    result = browser._browser_action(_action_ctx(), "click", selector="#submit")
+    ctx = _action_ctx()
+    ctx._active_builtin_tool_result = None
+    result = browser._browser_action(ctx, "click", selector="#submit")
     assert seen == ["click"]
     assert "BROWSER_ACTION_OUTCOME_UNKNOWN" in result
+    assert ctx._active_builtin_tool_result.meta["operation_outcome"] == "unknown"
 
 
 def _clicking(monkeypatch, *, click_error=None, settle_error=None, fill_error=None):

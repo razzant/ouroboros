@@ -5,8 +5,12 @@ import json
 from types import SimpleNamespace
 
 import pytest
+from starlette.applications import Starlette
+from starlette.routing import Route
+from starlette.testclient import TestClient
 
-from ouroboros import dialogue_store, place_arrivals, places, presence_runner as runner
+from ouroboros import dialogue_store, place_arrivals, places, presence_runner as runner, terminal_projection
+from ouroboros.gateway.history import make_chat_history_endpoint
 from ouroboros.place_intake import settle_heard
 from ouroboros.task_results import load_task_result, write_task_result
 from tests.test_place_focus import focus as focus
@@ -76,6 +80,38 @@ def test_certified_retry_can_settle_original_arrival_or_start_focus(focus, refus
     monkeypatch.setattr('ouroboros.presence_admission.focus_enabled', lambda _: True)
     assert run() == result  # later On cannot reopen the final attention decision
     assert calls == ([successor] if attention == 'focus' else [])
+
+
+def test_the_owner_reads_a_successors_standard_retry_once_on_the_arrival(focus, refused):
+    """The successor that answers the event has its own task id, the one arrival keeps the first turn's: the owner's
+    Place history reads the retry there through the certified link, while that work runs and after it ended."""
+    root = focus[0]
+    original, now = refused
+    now[0] += timedelta(minutes=10)
+    successor = runner._retry_target(root, original['id'], original['metadata']['presence_event_identity'], claim=True)
+
+    def write(status, **fields):
+        write_task_result(root, successor, status, **{'metadata': original['metadata'], **fields})
+
+    def marked():
+        with TestClient(Starlette(routes=[Route('/api/chat/history', make_chat_history_endpoint(root))])) as client:
+            page = client.get('/api/chat/history', params={'chat_id': original['chat_id']}).json()['messages']
+        return [(row['role'], row['text']) for row in page if 'standard_retry' in json.dumps(row)]
+
+    write('running', chat_id=original['chat_id'], task_attempt=0)
+    assert marked() == []
+    write('running', model_execution={'standard_retry': True})
+    assert marked() == []  # without the stored mark only a settled ending says it
+    terminal_projection.mark_standard_retry(root, successor, 0, repaint=False)
+    assert marked() == [('user', 'hello')]
+    write('running', task_attempt=1)
+    assert marked() == []  # the mark names the attempt before this one
+    write('completed', result='Answer', model_execution={'standard_retry': True})
+    assert marked() == []  # and an ending does not overrule it
+    terminal_projection.mark_standard_retry(root, successor, 1, repaint=False)
+    assert marked() == [('user', 'hello')]
+    write('completed', metadata={**original['metadata'], 'presence_event_identity': 'another event'})
+    assert marked() == []  # a row that no longer proves this event
 
 
 @pytest.mark.parametrize('admitted', [False, True])

@@ -276,12 +276,59 @@ def test_the_emitted_conversation_has_its_own_author_and_one_call_is_one_send(tm
         result = _run(registry, root, "send", args)
     finally:
         lease.release()
-    assert result["is_error"] is True and "tell_task(task_id='other-author'" in result["result"], result
+    assert result["is_error"] is True and "Task other-author is authoring this conversation" in result["result"], result
+    assert "This call sent nothing" in result["result"] and "tell_task" not in result["result"], result
     assert "Mail · Emitted" in result["result"] and prompts == []
+    assert not getattr(registry._ctx, "_place_message_calls", ())
     result = _run(registry, root, "send", args, "c2")
-    assert result["is_error"] is False, result
+    assert result["is_error"] is False and result["result"].startswith("send ran"), result
     noted = [row for row in registry._ctx._place_message_calls if row["text"] == "Answer"]
     assert len(noted) == 1 and noted[0]["conversation_keys"] == [source_key, emitted_key], noted
+
+
+def test_a_dm_author_cannot_send_into_its_busy_reply_thread(tmp_path, monkeypatch):
+    """#5266: the DM and the follow-up thread have different authors. Only the latter blocks the reply."""
+    from copy import deepcopy
+    from unittest.mock import Mock
+
+    from ouroboros.tools import extension_dispatch
+
+    prompts = supervisor(monkeypatch)
+    _loaded, registry, root, _payload = _mailer(tmp_path, monkeypatch)
+    place = _place(root, DM, "Mail · DM")
+    dm_key = conversation_key("mail", ACCOUNT, DM)
+    thread_key = conversation_key("mail", ACCOUNT, DM, SOURCE)
+    registry._ctx.task_id = "mail-task"
+    registry._ctx.task_metadata = {"presence": {"transport_skill": "mailer", "place_id": place.place_id,
+                                               "event": {"conversation_key": dm_key}}}
+    dm = {"account_id": ACCOUNT, "conversation_id": DM, "body": "First message"}
+    reply = {**dm, "thread_id": SOURCE, "body": "Answer"}
+    dispatch = Mock(wraps=extension_dispatch._dispatch_extension_tool_result)
+    monkeypatch.setattr(extension_dispatch, "_dispatch_extension_tool_result", dispatch)
+    original = _authoring(root, dm_key, "mail-task")
+    try:
+        thread = _authoring(root, thread_key, "follow-up")
+        try:
+            first = _run(registry, root, "send", dm)
+            assert not first["is_error"] and first["result"].startswith("send ran"), first
+            dispatch.assert_called_once()
+            speech = deepcopy(registry._ctx._place_message_calls)
+            assert [row["conversation_keys"] for row in speech] == [[dm_key]] and len(prompts) == 1
+            blocked = _run(registry, root, "send", reply, "c2")
+            assert blocked["is_error"] and blocked["result_meta"]["tool_result_status"] == "blocked", blocked
+            assert blocked["result_meta"]["tool_result_code"] == "RESOURCE_CONSTRAINT_BLOCKED"
+            assert "Task follow-up is authoring this conversation in Mail · DM" in blocked["result"]
+            assert "This call sent nothing" in blocked["result"] and "tell_task" not in blocked["result"]
+            dispatch.assert_called_once()
+            assert len(prompts) == 1 and registry._ctx._place_message_calls == speech
+        finally:
+            thread.release()
+        latest = _run(registry, root, "send", {**reply, "body": "Updated answer"}, "c3")
+        assert not latest["is_error"] and latest["result"].startswith("send ran"), latest
+        assert dispatch.call_count == len(prompts) == 2
+        assert registry._ctx._place_message_calls[-1]["conversation_keys"] == [thread_key]
+    finally:
+        original.release()
 
 
 def test_an_older_host_refuses_a_2_5_connector_before_import_read_tools_included(tmp_path, monkeypatch):

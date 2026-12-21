@@ -44,7 +44,7 @@ from __future__ import annotations
 import logging
 import pathlib
 from functools import partial
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from ouroboros.owner_continue import WORK_CHAIN_MAX_HOPS as _WORK_CHAIN_MAX_HOPS
 from ouroboros.project_naming import CONTINUE_TITLE_PREFIX
@@ -59,7 +59,7 @@ from supervisor.tree_census import (  # noqa: E402, F401 -- the census's public 
     trees_model_handoffs, writer_facts, writers_unsettled_refusal,
 )
 from ouroboros.work_stop import writer_wait
-from ouroboros.store import StoreError
+from ouroboros.store import StoreBusy, StoreError
 
 
 def _recorded_admission(result: Dict[str, Any], predecessor: str, nonce: str) -> Optional[Dict[str, Any]]:
@@ -76,12 +76,42 @@ def _recorded_admission(result: Dict[str, Any], predecessor: str, nonce: str) ->
     return admission
 
 
+def _admission_with_closure(admission: dict, prepared: Any) -> dict:
+    """Carry the enqueue observation in the exact receipt before releasing the queue marker."""
+    if isinstance(prepared, dict) and prepared.get("binding_sha256") == admission["binding_sha256"]:
+        closure = prepared.get("closure")
+        if (isinstance(closure, (list, tuple)) and len(closure) == 2
+                and closure[0] == admission["binding"].get("project_id") and isinstance(closure[1], (list, tuple))):
+            return {**admission, "project_closure": [closure[0], list(closure[1])]}
+    return admission
+
+
+def _publish_prepared(q: Any, row: dict, prepared: Any, stored: dict, admission: dict, *, reason: str) -> bool:
+    """Finish the first queue publication off Q. A failed barrier keeps its marker (and original closure)."""
+    if q.publish_queue_snapshot(reason=reason) is not True:
+        with q._queue_lock:
+            row.setdefault("_continuation_prepared", prepared)
+        return False
+    if stored.get("status") == "scheduled" and stored.get("continuation_admission") == admission:
+        from ouroboros.task_results import reopen_admitted_project
+
+        # A saved marker may predate receipt carriage; a digest alone supplies no closure.
+        binding = admission["binding"]
+        closure = _admission_with_closure(admission, prepared).get("project_closure")
+        if (isinstance(closure, (list, tuple)) and len(closure) == 2
+                and closure[0] == binding.get("project_id") == stored.get("project_id")
+                and isinstance(closure[1], (list, tuple))):
+            reopen_admitted_project(q.DRIVE_ROOT, closure[0], binding["successor_task_id"],
+                                    ((closure[0], tuple(closure[1])),))
+    return True
+
+
 def _replay(q: Any, predecessor: str, nonce: str, successor: str) -> Optional[Dict[str, Any]]:
     """The recorded admission of the same nonce, at any status (module docstring, step 1); None when there is none.
 
-    The reads and the decision run under Q; a row still carrying ``_continuation_prepared`` (its result row was
-    written but its final publication never confirmed) is published outside Q, and the marker returns to the row
-    when that barrier fails.
+    The reads and decision run under Q, the final publication outside it. An uncertified snapshot may already
+    omit the marker. The still-bound claim and its exact successor receipt recover the enqueue closure only
+    once the successor is present in this process's queue.
     """
     from ouroboros.work_stop import hold_fact as budget_hold_fact
     from ouroboros.owner_continue import binding_sha, carried_execution_fields, mark_claim_admitted
@@ -109,19 +139,28 @@ def _replay(q: Any, predecessor: str, nonce: str, successor: str) -> Optional[Di
                     or claim.get("binding_sha256") != binding_sha(binding)
                     or binding.get("successor_task_id") != successor):
                 return {"ok": False, "error": "continuation_identity_conflict", "successor_task_id": successor}
+            closure_to_publish = admission.get("project_closure") if (
+                claim.get("state") == "bound" and stored.get("status") == "scheduled") else None
+            if closure_to_publish and row is None:
+                # The result write preceded the dispatch-release barrier. Even an owned queue
+                # proves nothing about that barrier if it does not yet contain this successor.
+                return {"ok": False, "error": "continuation_unconfirmed",
+                        "successor_task_id": successor, "unconfirmed": True}
             if recovered:
-                write_task_result(q.DRIVE_ROOT, successor, stored.get("status") or "scheduled",
-                                  continuation_admission=admission, metadata=(row or stored).get("metadata"),
-                                  root_task_id=successor, chat_id=binding.get("chat_id"),
-                                  project_id=binding.get("project_id") or "",
-                                  **{k: v for k, v in (row or {}).items() if k in _SUCCESSOR_ROW_KEYS and v},
-                                  **carried_execution_fields(binding))
-            if row is not None and row.get("_continuation_prepared"):
-                prepared = row.pop("_continuation_prepared")
-        if prepared is not None and q.publish_queue_snapshot(reason="owner_continue_binding_recovered") is not True:
-            with q._queue_lock:  # outside Q the barrier failed: the marker returns to the row it still names
-                if row is not None and not row.get("_continuation_prepared"):
-                    row["_continuation_prepared"] = prepared
+                admission = _admission_with_closure(admission, (row or {}).get("_continuation_prepared"))
+                stored = write_task_result(q.DRIVE_ROOT, successor, stored.get("status") or "scheduled",
+                                           _admitted_closure=(), continuation_admission=admission,
+                                           metadata=(row or stored).get("metadata"),
+                                           root_task_id=successor, chat_id=binding.get("chat_id"),
+                                           project_id=binding.get("project_id") or "",
+                                           **{k: v for k, v in (row or {}).items() if k in _SUCCESSOR_ROW_KEYS and v},
+                                           **carried_execution_fields(binding))
+            if row is not None:
+                prepared = row.pop("_continuation_prepared", None)
+                if prepared is None and closure_to_publish:
+                    prepared = {"binding_sha256": admission["binding_sha256"], "closure": closure_to_publish}
+        if prepared is not None and not _publish_prepared(q, row, prepared, stored, admission,
+                                                          reason="owner_continue_binding_recovered"):
             return {"ok": False, "error": "queue_snapshot_persist_failed",
                     "successor_task_id": successor, "unconfirmed": True}
         mark_claim_admitted(q.DRIVE_ROOT, predecessor, nonce)
@@ -195,11 +234,17 @@ def accept_local_choice(q, root, tree, members, ids, decision):
 
 
 class ContinueRefusal(ValueError):
-    """A typed reason a Continue family cannot name or join a room now; ``project_placement.NAMING_REFUSALS`` words it."""
+    """A Continue family cannot name or join a room; a public reason is optional.
 
-    def __init__(self, reason: str):
-        super().__init__(reason)
-        self.reason = reason
+    ``revision_covered`` is True for a decision from task records, False for a readable pending queue publication
+    (its disk certificate can move without an in-memory queue revision), and None when the snapshot read failed.
+    """
+
+    def __init__(self, reason: str = "", *, detail: str = "", revision_covered: bool | None = True):
+        super().__init__(detail or reason)
+        if reason:
+            self.reason = reason
+        self.revision_covered = revision_covered
 
 
 def _live_predecessor_hint(task_id: str) -> str:
@@ -217,30 +262,60 @@ def _live_predecessor_hint(task_id: str) -> str:
     return ""
 
 
-def _publication_unconfirmed(drive_root: Any, members: Any) -> bool:
-    """Whether the published queue snapshot (one read, no lock) still holds a member's row under ``_continuation_prepared``.
-
-    Q's memory runs ahead of the document between the marker's removal and the publication that confirms it, and a
-    failed barrier leaves the marker in the document, so only the published bytes tell a durable admission from a local
-    publication still pending, at first admission and at the same nonce's replay alike. An unreadable document is
-    unknown, never confirmed; a missing one holds no marker."""
-    from ouroboros.queue_observation import load_queue_document
+def _publication_unconfirmed(drive_root: Any, members: dict) -> bool | None:
+    """One snapshot read off Q; None means the read failed, not that a readable publication is pending."""
+    from ouroboros.queue_observation import load_queue_document, queue_stamp
 
     document = load_queue_document(drive_root)
-    return bool(document.get("_snapshot_invalid")) or any(
-        isinstance(row, dict) and isinstance(row.get("task"), dict) and row["task"].get("_continuation_prepared")
-        and str(row["task"].get("id") or row.get("id") or "") in members
-        for lane in ("pending", "running") for row in document.get(lane) or ())
+    if document.get("_snapshot_invalid"):
+        return None
+    for lane in ("pending", "running"):
+        for member in document.get(lane) or ():
+            if not isinstance(member, dict) or not isinstance(task := member.get("task"), dict):
+                continue
+            tid = str(task.get("id") or member.get("id") or "")
+            if tid not in members:
+                continue
+            if task.get("_continuation_prepared"):
+                return True
+            admission = members[tid].get("continuation_admission") or {}
+            if admission.get("project_closure") and not queue_stamp(document):
+                predecessor = admission["binding"]["predecessor_task_id"]
+                if (members[predecessor].get("continued_by") or {}).get("state") == "bound":
+                    return True
+    return False
 
 
-def _root_result(drive_root: Any, task_id: str) -> Dict[str, Any]:
-    """A root episode's stored result, ``{}`` when it has none; a row of another task or of a child proves no lineage."""
+def _stored_result(drive_root: Any, task_id: str) -> Dict[str, Any]:
     from ouroboros.task_results import load_task_result
 
-    row = load_task_result(drive_root, task_id, strict=True) or {}
+    return load_task_result(drive_root, task_id, strict=True) or {}
+
+
+def _checked_root(row: Dict[str, Any], task_id: str) -> Dict[str, Any]:
+    """A root episode's stored result, ``{}`` when it has none; a row of another task or of a child proves no lineage."""
     if row and (row.get("task_id") != task_id or row.get("parent_task_id")):
-        raise ValueError("unverified Continue root")
+        raise ContinueRefusal(detail="unverified Continue root")
     return row
+
+
+def _root_result(drive_root: Any, task_id: str, *, classify_invalid_id: bool = False) -> Dict[str, Any]:
+    if classify_invalid_id:
+        from ouroboros.task_results import validate_task_id
+
+        try:
+            validate_task_id(task_id)
+        except ValueError as exc:  # Syntax alone is a settled refusal, independent of the store's readiness.
+            raise ContinueRefusal(detail="unsupported Continue task id") from exc
+    return _checked_root(_stored_result(drive_root, task_id), task_id)
+
+
+def _delegated_child_episode(row: Dict[str, Any], task_id: str) -> bool:
+    """This task's own row is a delegated child's: it continues no root, so its account is itself alone. A child row
+    that names a continuation is not this case and still has to prove itself as a root."""
+    metadata = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
+    return (bool(row.get("parent_task_id")) and row.get("task_id") == task_id
+            and not row.get("continuation_admission") and not metadata.get("continuation"))
 
 
 def _durable_admission(parent: Dict[str, Any], child: Dict[str, Any], predecessor: str) -> Optional[Dict[str, Any]]:
@@ -252,11 +327,11 @@ def _durable_admission(parent: Dict[str, Any], child: Dict[str, Any], predecesso
     if admission is None:
         return None
     if not claim or admission.get("binding") != claim:
-        raise ValueError("unverified Continue admission")
+        raise ContinueRefusal(detail="unverified Continue admission")
     return admission
 
 
-def continuation_ancestry(drive_root: Any, task_id: str, gaps: Optional[list] = None) -> tuple[str, ...]:
+def continuation_ancestry(drive_root: Any, task_id: str, gaps: Optional[list] = None, *, on_read_error=None) -> tuple[str, ...]:
     """``task_id`` and the roots it continues, nearest first: what an account that follows a Continue chain reads.
 
     Backward only, to the origin: one stored result an episode, never a look at any other root, no family bound
@@ -266,13 +341,17 @@ def continuation_ancestry(drive_root: Any, task_id: str, gaps: Optional[list] = 
     names it and is marked admitted, never by one merely prepared. A hop that cannot be proved (an unreadable
     result, a claim naming another task, a mismatched receipt) ends the walk at the last proved episode; ``gaps``,
     when given, receives that episode when a read or check failed there (the lineage behind it is then unproven,
-    not absent). The walk's answer is the same either way.
+    not absent). The walk's answer is the same either way. A delegated child's own row ends the walk at the child
+    with no gap: it continues nothing, which is the true answer, not an unread lineage.
     """
     from ouroboros.owner_continue import continued_by_binding
 
     chain = [str(task_id or "")]
     try:
-        row = _root_result(drive_root, chain[0])
+        row = _stored_result(drive_root, chain[0])
+        if _delegated_child_episode(row, chain[0]):
+            return tuple(chain)
+        row = _checked_root(row, chain[0])
         while True:
             hint = (row.get("metadata") or {}).get("continuation") if isinstance(row.get("metadata"), dict) else None
             hint = hint if isinstance(hint, dict) else {}
@@ -290,41 +369,57 @@ def continuation_ancestry(drive_root: Any, task_id: str, gaps: Optional[list] = 
                 break
             chain.append(predecessor)
             row = parent
-    except Exception:
+    except Exception as exc:
+        if on_read_error is not None:
+            on_read_error(exc)
         log.debug("Continue ancestry of %s ends at %s", task_id, chain[-1], exc_info=True)
         if gaps is not None:
             gaps.append(chain[-1])
     return tuple(chain)
 
 
-def verified_work_episodes(drive_root: Any, task_id: str) -> tuple[str, ...]:
+def verified_work_episodes(
+    drive_root: Any, task_id: str, *, strict: bool = False, observed_origin: str = "",
+    recover_tapped: Optional[Callable[[str], Optional[Dict[str, Any]]]] = None,
+) -> tuple[str, ...]:
     """This episode and its verified Continue family, first root first, for placement (not a display guess).
 
     A member is proved by its own durable ``continuation_admission`` matching its predecessor's hash-bound claim,
-    confirmed by the published queue snapshot (``_publication_unconfirmed``); the claim's best-effort ``state`` mark
-    (``mark_claim_admitted``) may lag and proves nothing either way. Raises ``ContinueRefusal`` while a member's
-    publication is unconfirmed or a successor's claim is recorded but its admission is not (``continuation_pending``),
-    and for a family past the integrity bound; any other unproven lineage is a plain ``ValueError``. A caller's
+    confirmed by the published queue snapshot (``_publication_unconfirmed``); a bound claim alone may lag the
+    publication. ``ContinueRefusal`` distinguishes unproven lineage, a family past the integrity bound and
+    pending admission from failed reads. Strict display reads propagate failures at valid addresses (even hints);
+    the conversion command keeps its existing treatment of that hint. A caller's
     ``metadata`` only says where to look; the claim decides: an API root names a predecessor only by its caller's words,
     so it stays an origin unless that predecessor's own claim names it. Still unproven, and left an origin: an API
     Continue whose receipt and whose predecessor's claim are both unreadable.
+
+    On a duplicate read's I/O failure, strict display may recover the tapped root's already observed canonical
+    document at its snapshot revision. The other records, publication and the claimed origin still need proof.
     """
     from ouroboros.owner_continue import continued_by_binding
 
-    read, durable = partial(_root_result, drive_root), _durable_admission
-    rows = {task_id: read(task_id)}
+    read, durable = partial(_root_result, drive_root, classify_invalid_id=strict), _durable_admission
+    recovered = False
+    try:
+        tapped = read(task_id)
+    except (OSError, StoreBusy):
+        if not (strict and observed_origin and recover_tapped and (tapped := recover_tapped(task_id))):
+            raise
+        tapped = _checked_root(tapped, task_id)
+        recovered = True
+    rows = {task_id: tapped}
     first, last = task_id, task_id
     while "continuation_admission" in rows[first]:
         admission = rows[first]["continuation_admission"]
         binding = admission.get("binding") if isinstance(admission, dict) else None
         predecessor = binding.get("predecessor_task_id") if isinstance(binding, dict) else None
         if not isinstance(predecessor, str) or not predecessor or predecessor in rows:
-            raise ValueError("unverified Continue ancestry")
+            raise ContinueRefusal(detail="unverified Continue ancestry")
         if len(rows) >= _WORK_CHAIN_MAX_HOPS:
             raise ContinueRefusal("continuation_family_too_long")
         rows[predecessor] = read(predecessor)
         if durable(rows[predecessor], rows[first], predecessor) is None:
-            raise ValueError("unverified Continue admission")
+            raise ContinueRefusal(detail="unverified Continue admission")
         first = predecessor
     metadata = rows[first].get("metadata") if isinstance(rows[first].get("metadata"), dict) else {}
     annotation = metadata.get("continuation")
@@ -333,25 +428,29 @@ def verified_work_episodes(drive_root: Any, task_id: str) -> tuple[str, ...]:
     if hint and hint != first and hint not in rows:
         try:
             named = continued_by_binding(read(hint)).get("successor_task_id") == first
-        except (ValueError, OSError, StoreError):
+        except (ValueError, OSError, StoreError) as exc:
+            if strict and not isinstance(exc, ContinueRefusal):
+                raise
             named = False  # an unreadable record names nothing
         if named:  # its trusted claim names this episode, whose own receipt is not recorded (yet)
             raise ContinueRefusal("continuation_pending")
     if (annotation and not rows[first].get("api_admission")) or (hint and not rows[first]):
-        raise ValueError("legacy Continue ancestry has no admission proof")
+        raise ContinueRefusal(detail="legacy Continue ancestry has no admission proof")
+    if recovered and first != observed_origin:
+        raise ContinueRefusal(detail="the observed work origin does not match the proven family", revision_covered=None)
     while successor := continued_by_binding(rows[last]).get("successor_task_id"):
         if successor in rows:
-            raise ValueError("unverified Continue successor")
+            raise ContinueRefusal(detail="unverified Continue successor")
         child = read(successor)
         if durable(rows[last], child, last) is None:
             if (rows[last].get("continued_by") or {}).get("state") == "admitted":
-                raise ValueError("unverified Continue admission")
+                raise ContinueRefusal(detail="unverified Continue admission")
             break  # claimed, not yet admitted: no member of this work
         if len(rows) >= _WORK_CHAIN_MAX_HOPS:  # only a durable member counts toward the bound
             raise ContinueRefusal("continuation_family_too_long")
         rows[successor], last = child, successor
-    if len(rows) > 1 and _publication_unconfirmed(drive_root, rows):
-        raise ContinueRefusal("continuation_pending")
+    if len(rows) > 1 and (unconfirmed := _publication_unconfirmed(drive_root, rows)) is not False:
+        raise ContinueRefusal("continuation_pending", revision_covered=False if unconfirmed is True else None)
     # Dict insertion is [clicked, nearest predecessor, ..., first, nearest successor, ...].
     return (first, *(tid for tid in rows if tid != first))
 
@@ -607,13 +706,41 @@ def _tree_note(q: Any, predecessor: str) -> str:
             "include_work_order_source=True its work order.") if named else ""
 
 
+def _schedule_sources_for_successor(sources: dict, binding: dict, *, drive_root=None) -> dict:
+    """Keep the accepted occurrence's scoped projection; a move earns no new audience for its sources."""
+    from ouroboros.owner_words import PRIOR_ASSIGNMENT_SOURCE, SCHEDULE_TEXT
+    from ouroboros.schedule_contract import SCOPED_EXCERPT_REFS, schedule_recipient, scoped_excerpt_refs
+
+    if not (sources.get("schedule_text") or sources.get(SCOPED_EXCERPT_REFS)):
+        return sources
+    if (destination := schedule_recipient(binding, drive_root=drive_root)) and destination == sources.get("schedule_place"):
+        return sources
+    items = sources.get("schedule_text") or []
+    if refs := set(sources.get(SCOPED_EXCERPT_REFS) or []):
+        sources = {key: value for key, value in sources.items() if key != SCOPED_EXCERPT_REFS}
+        for field in ("later", "confirmed_place"):
+            sources[field] = [row for row in sources.get(field) or [] if not refs & scoped_excerpt_refs(row)]
+        sources["held_owner_messages"] = {key: row for key, row in (sources.get("held_owner_messages") or {}).items()
+            if not refs & (scoped_excerpt_refs(row) | scoped_excerpt_refs({"msg_id": key}))}
+        items = [row for row in items if not refs & scoped_excerpt_refs(row)]
+        if not any(row.get("supplier") == PRIOR_ASSIGNMENT_SOURCE for row in items):  # it was carried from another schedule
+            items.append({"source": SCHEDULE_TEXT, "schedule_id": (sources.get("schedule") or {}).get("schedule_id"),
+                          "field": f"{PRIOR_ASSIGNMENT_SOURCE}:carried", "supplier": PRIOR_ASSIGNMENT_SOURCE})
+    retained = "An earlier schedule source is outside this view. Its applicable limits still stand; do not assume permission."
+    items = [{**{key: row[key] for key in ("source", "schedule_id", "field", "supplier") if key in row},
+              "content": retained} if row.get("supplier") == PRIOR_ASSIGNMENT_SOURCE else row for row in items]
+    return {**sources, "schedule_text": items}
+
+
 def _successor_task(q: Any, predecessor: str, result: Dict[str, Any], binding: Dict[str, Any],
                     verdict: Dict[str, Any], sources: Dict[str, Any], admission: Dict[str, Any]) -> Dict[str, Any]:
     from ouroboros.consciousness_authority import consciousness_origin_metadata
     from ouroboros.dialogue_provenance import presence_binding_authority_metadata, presence_relation_metadata
     from ouroboros.delegated_owner_projection import span_fact
     from ouroboros.owner_continue import AUTHOR_STOP_CAUSE, owner_corpus_rows, recorded_system_checkout, work_order_text
+    from ouroboros.owner_held_state import transferred_reply_rows
     from ouroboros.project_naming import work_name_open
+    from ouroboros.schedule_contract import SCOPED_EXCERPT_REFS
     from ouroboros.task_pacing import recorded_producer_ceiling
 
     authority_source: Dict[str, Any] = {}
@@ -626,6 +753,7 @@ def _successor_task(q: Any, predecessor: str, result: Dict[str, Any], binding: D
             authority_source = dict(source)
     except Exception:
         log.debug("Predecessor authority pointer unavailable for %s", predecessor, exc_info=True)
+    sources = _schedule_sources_for_successor(sources, binding, drive_root=q.DRIVE_ROOT)
     deadline_at = str(binding.get("deadline_at") or "")
     drive = _successor_drive_fields(q, binding)
     # Every episode carries its work: the first root's id and name. The title is
@@ -682,6 +810,8 @@ def _successor_task(q: Any, predecessor: str, result: Dict[str, Any], binding: D
     # The recorded resource choice rides with the folder (#1315), so placement keeps an explicit
     # folder or opt-out instead of the destination room's default (``project_placement``).
     intent = metadata.get("resource_intent")
+    held = sources.get("held_owner_messages") or {}
+    held = {**held, **transferred_reply_rows(held, predecessor, binding["successor_task_id"], q.DRIVE_ROOT)}
     task: Dict[str, Any] = {
         **({"reasoning_effort": effort} if effort in EFFORT_SCALE else {}),
         **({"context_requires_self_body_docs": self_body_docs} if isinstance(self_body_docs, bool) else {}),
@@ -729,13 +859,14 @@ def _successor_task(q: Any, predecessor: str, result: Dict[str, Any], binding: D
                 "predecessor_task_id": predecessor, "work_id": work_id, "work_name": work_name,
                 "cause": verdict["cause"],
                 "owner_sources": {"original": sources.get("original"), "schedule": sources.get("schedule"),
+                                  **{key: sources[key] for key in ("schedule_place", SCOPED_EXCERPT_REFS) if sources.get(key)},
                                   **({"start": sources["start"]} if sources.get("start") else {}),
                                   **({"wake": sources["wake"]} if sources.get("wake") else {}),
                                   **({"api": sources["api"]} if sources.get("api") else {}),
                                   **({"note": sources["note"]} if sources.get("note") else {}),
                                   "later": sources.get("later") or [],
                                   **({"confirmed_place": sources["confirmed_place"]} if sources.get("confirmed_place") else {}),
-                                  "held_owner_messages": sources.get("held_owner_messages") or {},
+                                  "held_owner_messages": held,
                                   "open_relays": sources.get("open_relays") or {}},
                 "peer_context": sources.get("peer_context") or [],
                 **{key: binding.get(key) for key in _GROUP_FIELDS},
@@ -829,7 +960,8 @@ def _prepare_project_room(q: Any, predecessor: str, task: Dict[str, Any]) -> Dic
     retry uses, so late frames, helpers and history resolve the room by lineage,
     with the original owner message as its origin. The successor id belongs to
     this claim alone: the bind is idempotent, fenced by the basis and made before
-    the row exists. Refusals raise; the queue lock is not held here.
+    the row exists. It cannot reopen the room before admission. Refusals raise;
+    the queue lock is not held here.
     """
     from ouroboros.projects_registry import bind_task_to_project, project_admission_view, project_binding_for_task
 
@@ -845,7 +977,7 @@ def _prepare_project_room(q: Any, predecessor: str, task: Dict[str, Any]) -> Dic
                                   "attachments": bound.get("source_attachments"), "source": bound.get("source_channel"),
                                   "placeholder_text": bound.get("source_text") if bound.get("source_text_placeholder") else ""}
         bind_task_to_project(q.DRIVE_ROOT, task["id"], task["project_id"], task["chat_id"],
-                             origin=origin, admission_basis=basis)
+                             origin=origin, admission_basis=basis, reopen_closed="after_admission")
     return basis
 
 
@@ -856,7 +988,10 @@ def admit_continuation(predecessor_task_id: str, *, action_nonce: str, declared_
         AUTHOR_STOP_CAUSE, VERB, BINDING_VERSION, binding_sha, carried_execution_fields, claim_on_predecessor, continuation_eligibility,
         continuation_room, declared_inputs, execution_carry, owner_sources, recorded_task_type, successor_id, valid_nonce,
     )
-    from ouroboros.task_results import STATUS_SCHEDULED, load_task_result, validate_task_id, write_task_result
+    from ouroboros.task_results import (
+        STATUS_SCHEDULED, load_task_result, validate_task_id, write_task_result,
+    )
+    from ouroboros.task_finalization import moved_presence_quota_project, promoted_project_work_id
     from ouroboros.extension_late_result import restricted_return
 
     from supervisor import queue as q
@@ -896,7 +1031,7 @@ def admit_continuation(predecessor_task_id: str, *, action_nonce: str, declared_
         return {"ok": False, "error": str(exc)}
     try:
         billing = {} if claim else _billing_group(q, predecessor, result)
-        if billing and verdict["cause"] == AUTHOR_STOP_CAUSE and _group_money_spent(q, billing):
+        if billing and verdict["cause"] in {AUTHOR_STOP_CAUSE, "subscription_window_exhausted"} and _group_money_spent(q, billing):
             return {"ok": False, "error": "hard_limit_reached", "cause": "budget_exhausted"}
     except Exception:
         return {"ok": False, "error": "billing_authority_unavailable"}
@@ -915,6 +1050,9 @@ def admit_continuation(predecessor_task_id: str, *, action_nonce: str, declared_
         # Eligibility refused an unknown or spent budget: this is the known total and closed execution.
         **(execution_carry(result) or {}),
         **({"memory_mode": drive_mode} if drive_mode else {}),  # its own drive's mode; none on the canonical drive
+        **({"promoted_project_work_id": origin} if (room.get("project_id") == result.get("project_id")
+                                                   or (room and room == moved_presence_quota_project(result)))
+           and (origin := promoted_project_work_id(result)) else {}),
     }
     binding["admission_token"] = f"continue:{binding_sha({k: v for k, v in binding.items() if k != 'admission_token'})[:40]}"
     if not claim:
@@ -976,11 +1114,14 @@ def admit_continuation(predecessor_task_id: str, *, action_nonce: str, declared_
     # Q spans memory only: the row is enqueued under Q, published outside it, its result row written under Q again
     # with the row revalidated still queued (a ``_continuation_prepared`` row is never dispatched; only a Stop can
     # take it meanwhile), and its final publication runs outside Q once more.
-    with q.prepared_root_billing(task), q._queue_lock:  # the ledger read happens before the lock
-        admitted = q.enqueue_task(task, project_admission=project_basis, continuation=True)  # no consciousness slot
+    with q.capture_admitted_closure(task) as admitted_closure, q.prepared_root_billing(task), q._queue_lock:
+        admitted = q.enqueue_task(task, project_admission=project_basis, continuation=True, defer_barrier=True)
         blocked = isinstance(admitted, dict) and admitted.get("_admission_blocked")
         if blocked:
             q.release_task_admission(successor, token)
+        elif admitted_closure:
+            admitted["_continuation_prepared"] = {"binding_sha256": admission["binding_sha256"],
+                                                   "closure": admitted_closure[0]}
     if blocked:
         refused, unadmitted = {"ok": False, "error": str(admitted["_admission_blocked"]),
                                "successor_task_id": successor}, True
@@ -1000,8 +1141,9 @@ def admit_continuation(predecessor_task_id: str, *, action_nonce: str, declared_
                 return {"ok": False, "error": "continuation_unconfirmed", "successor_task_id": successor,
                         "unconfirmed": True, "detail": "the admitted row left the queue before its record was written"}
             try:
-                write_task_result(
-                    q.DRIVE_ROOT, successor, STATUS_SCHEDULED, continuation_admission=admission,
+                admission = _admission_with_closure(admission, admitted.get("_continuation_prepared"))
+                stored = write_task_result(
+                    q.DRIVE_ROOT, successor, STATUS_SCHEDULED, _admitted_closure=(), continuation_admission=admission,
                     chat_id=task.get("chat_id"), project_id=task.get("project_id") or "", title=task["title"],
                     suggested_name=task["suggested_name"], root_task_id=successor, metadata=task["metadata"],
                     # The binding a successor that never starts must still hand on to its own Continue.
@@ -1016,9 +1158,7 @@ def admit_continuation(predecessor_task_id: str, *, action_nonce: str, declared_
                 return {"ok": False, "error": "continuation_publication_unconfirmed",
                         "successor_task_id": successor, "unconfirmed": True, "detail": str(exc)[:200]}
             prepared = admitted.pop("_continuation_prepared")
-        if q.publish_queue_snapshot(reason="owner_continue_committed") is not True:
-            with q._queue_lock:
-                admitted["_continuation_prepared"] = prepared
+        if not _publish_prepared(q, admitted, prepared, stored, admission, reason="owner_continue_committed"):
             return {"ok": False, "error": "queue_snapshot_persist_failed",
                     "successor_task_id": successor, "unconfirmed": True}
         q.release_task_admission(successor, token)

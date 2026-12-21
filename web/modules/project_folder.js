@@ -8,68 +8,156 @@
  * attaches an existing folder; nothing is created, copied or deleted here. Before saving, the dialog says what the
  * change means for the project's work: work already running or waiting keeps its folder, and only work moved into
  * the project that has not restarted since takes the new default at its next start. A change sends the read's
- * `expected` back, so a choice that moved meanwhile is read again, never overwritten.
+ * `expected` back, so a choice that moved meanwhile is read again, never overwritten. The folder browser renders its
+ * own navigation result (a failed open) in its own line (`data-np-browse-error`), apart from the dialog's save result,
+ * so a lost Save's warning survives viewing and staging another folder.
  */
-import { fmt } from './i18n.js';
+import { fmt, fmtInto } from './i18n.js';
 import { errorWords, setInlineStatus, setResult } from './ui_primitives.js';
 import { bindDialogFocus } from './ui_interactions.js';
+import { bindScrollFade, revealPastFade } from './scroll_fade.js';
 import { showToast } from './toast.js';
 
 // What one look found, as a status sentence (ui.css .ui-status): its tone and its words.
 const STATES = {
     usable: ['ok', 'This folder is in place. New tasks in this project start there.'],
-    missing: ['danger', 'This folder is no longer on this computer.'],
+    missing: ['danger', 'This folder is no longer on the Ouroboros server.'],
     unusable: ['danger', 'This folder cannot be used as a working folder.'],
     unset: ['muted', 'No folder chosen yet. The first task started in this project would create one.'],
     none: ['muted', 'No folder. Tasks in this project work in their own temporary area.'],
 };
 // The two changes, named as the New Project dialog names the same two sources, each with the line said under it.
+export const EXISTING_FOLDER_HELP = 'A folder on the Ouroboros server. Git is optional.';
 const CHOICES = {
     clear: ['No folder', 'Tasks work in their own temporary area. Nothing creates a folder for this project until you choose one.'],
-    choose: ['Existing folder…', 'A folder on this computer; Git is optional.'],
+    choose: ['Existing folder…', EXISTING_FOLDER_HELP],
 };
+let addressFields = 0;  // gives each mounted address field its own id
 
-/** The server-side folder browser (it works in web and Docker, where no native picker exists), in `host`: the open
- *  folder with Select this folder, its subfolders, and under them the line that says what is selected. `onSelect`
- *  hears a selection and `onError` a failed read; `open(path)` reads a folder ('' is home), `current()` answers the
- *  folder last read ('' before one was, so a failed first read can be asked again), `selected()` the selection ('' for
- *  none), and `dispose()` drops answers still under way. */
-export function mountFolderBrowser(host, { apiClient, onSelect, onError }) {
+/** The folder check stopped before the registry write; another 503 cannot establish this. */
+export const isProjectFolderUnsettled = (error) => error?.status === 503 && error.body?.error_code === 'project_folder_unsettled';
+
+// A server path reads left to right whatever direction the words around it run: its own isolated run, so its slashes
+// and any right-to-left names in it keep their order. The element's text stays exactly as written.
+function isolatePath(element, path) {
+    const text = element.textContent;
+    const at = path ? text.indexOf(path) : -1;
+    if (at < 0) return;
+    const run = document.createElement('bdi');
+    run.dir = 'ltr';
+    run.textContent = path;
+    element.replaceChildren(document.createTextNode(text.slice(0, at)), run,
+        document.createTextNode(text.slice(at + path.length)));
+}
+
+/** Open navigates, Select stages. Both dialogs show the staged path next to the grant they will save; an open that
+ * fails says so in the browser's own result line, while the staging keeps what the last good listing showed. */
+export function mountFolderBrowser(host, { apiClient, onSelect, grant }) {
+    const addressId = `new-project-address-${++addressFields}`;
     host.innerHTML = `
-        <div class="new-project-browser">
-            <div class="new-project-browser-path" data-np-path></div>
-            <div class="new-project-browser-list" data-np-dirs></div>
+        <div class="new-project-browser-address ui-field">
+            <div class="new-project-browser-caption">
+                <label for="${addressId}">Folder path</label>
+                <span class="new-project-browser-pending ui-field-help" data-np-pending role="status"></span>
+            </div>
+            <div class="new-project-browser-entry">
+                <input type="text" id="${addressId}" class="files-modal-input ui-control" data-np-address dir="ltr" spellcheck="false" autocapitalize="off" autocomplete="off">
+                <button type="button" class="btn btn-default" data-np-open>Open folder</button>
+            </div>
         </div>
-        <p class="new-project-selected-target ui-field-help" data-np-selected role="status" aria-live="polite">No folder selected.</p>`;
+        <div class="new-project-browser" data-np-listing>
+            <div class="new-project-browser-path" data-np-path></div>
+            <div class="new-project-browser-list scroll-fade-y" data-np-dirs></div>
+        </div>
+        <div class="new-project-error ui-result" data-np-browse-error role="alert"></div>
+        <p class="new-project-selected-target ui-field-help scroll-fade-y" data-np-selected role="status" aria-live="polite">No folder selected.</p>`;
     const [pathEl, listEl, selectedEl] = ['[data-np-path]', '[data-np-dirs]', '[data-np-selected]'].map((sel) => host.querySelector(sel));
+    if (grant) {
+        selectedEl.hidden = true;  // the dialog opens before a folder source is chosen
+        grant.before(selectedEl);
+    }
+    const releaseFade = bindScrollFade(listEl);
+    // The staged choice's one line scrolls only when a path outgrows it: the shared binder lends the keyboard its stop
+    // exactly while it does (ui.css .scroll-fade-y; scroll_fade.js `stop`) and takes the stop back once the line fits.
+    const releaseSelectedFade = bindScrollFade(selectedEl, { stop: true });
+    const browseError = host.querySelector('[data-np-browse-error]');
+    const address = host.querySelector('[data-np-address]');
+    const openButton = host.querySelector('[data-np-open]');
+    const listing = host.querySelector('[data-np-listing]');
+    const pending = host.querySelector('[data-np-pending]');
+    let driveTitle = null;
     let selectedDir = '';
-    let currentDir = '';
+    let loaded = false;
+    let loading = false;
     let request = 0;
     let disposed = false;
+    const gitRows = new Map();
+    const labelGitRow = (row, name) => row.setAttribute('aria-label', fmt('{name} (Git repository)', { name }));
+    const renderSelection = () => {
+        fmtInto(selectedEl, 'Selected folder: {path}', { path: selectedDir });
+        isolatePath(selectedEl, selectedDir);
+    };
+    const resay = () => {
+        if (driveTitle) fmtInto(driveTitle, 'Drives');
+        if (loaded && loading) fmtInto(pending, 'Opening folder…');
+        if (selectedDir) renderSelection();
+        gitRows.forEach((name, row) => labelGitRow(row, name));
+    };
+    const languageEvents = window;
+    languageEvents.addEventListener('ouro:language-changed', resay);
+    function selectFolder(path) {
+        if (selectedDir === path) return;
+        selectedDir = path;
+        renderSelection();
+        // The path's end names the folder it chooses: the one line rests on it, without a second line of the choice.
+        selectedEl.scrollTop = selectedEl.scrollHeight;
+        setResult(browseError, {});  // a new selection supersedes the navigation result it is read beside
+        onSelect?.(path);
+    }
+    const openAddress = () => { if (address.value) open(address.value); };
+    openButton.disabled = true;
+    openButton.addEventListener('click', openAddress);
+    address.addEventListener('input', () => { openButton.disabled = !address.value; });
+    address.addEventListener('keydown', (event) => {
+        if (event.key !== 'Enter' || event.isComposing || event.keyCode === 229) return;
+        event.preventDefault();
+        openAddress();
+    });
     async function open(path) {
         const mine = ++request;
-        listEl.textContent = 'Loading…';
+        loading = true;
+        listing.setAttribute('aria-busy', 'true');
+        setResult(browseError, {});
+        if (loaded) fmtInto(pending, 'Opening folder…');
+        else listEl.textContent = 'Loading…';
         try {
             const data = await apiClient.fsDirs(path);
             if (disposed || mine !== request) return;
-            currentDir = data.path;
+            loaded = true;
+            const restoreFocus = listing.contains(document.activeElement);
             pathEl.textContent = '';
             const cur = document.createElement('strong');
-            cur.textContent = data.path;
+            driveTitle = data.path ? null : cur;
+            if (data.path) {
+                cur.setAttribute('data-i18n-authored', '');
+                cur.textContent = data.path;
+                isolatePath(cur, data.path);
+            } else fmtInto(cur, 'Drives');
             pathEl.appendChild(cur);
-            const select = document.createElement('button');
-            select.type = 'button';
-            select.className = 'btn btn-sm ' + (selectedDir === data.path ? 'btn-primary' : 'btn-default');
-            select.textContent = selectedDir === data.path ? 'Selected ✓' : 'Select this folder';
-            select.addEventListener('click', () => {
-                selectedDir = data.path;
-                selectedEl.textContent = `Selected folder: ${selectedDir}`;
-                select.classList.replace('btn-default', 'btn-primary');
-                select.textContent = 'Selected ✓';
-                onSelect?.(selectedDir);
-            });
-            pathEl.appendChild(select);
+            if (data.path && data.selectable !== false) {
+                const select = document.createElement('button');
+                select.type = 'button';
+                select.className = 'btn btn-sm ' + (selectedDir === data.path ? 'btn-primary' : 'btn-default');
+                select.textContent = selectedDir === data.path ? 'Selected ✓' : 'Select this folder';
+                select.addEventListener('click', () => {
+                    select.classList.replace('btn-default', 'btn-primary');
+                    select.textContent = 'Selected ✓';
+                    selectFolder(data.path);
+                });
+                pathEl.appendChild(select);
+            }
             listEl.textContent = '';
+            gitRows.clear();
             if (data.parent) {
                 const up = document.createElement('button');
                 up.type = 'button';
@@ -82,8 +170,16 @@ export function mountFolderBrowser(host, { apiClient, onSelect, onError }) {
                 const row = document.createElement('button');
                 row.type = 'button';
                 row.className = 'new-project-dir-row';
-                row.textContent = `${dir.name}${dir.is_git ? '  ⎇' : ''}`;
-                row.title = dir.path + (dir.is_git ? ' (git repository)' : '');
+                row.setAttribute('data-i18n-authored', '');
+                const name = document.createElement('bdi');  // a folder's name keeps its own direction
+                name.textContent = dir.name;
+                row.append(name);
+                if (dir.is_git) row.append(document.createTextNode('  ⎇'));
+                row.title = dir.path;
+                if (dir.is_git) {
+                    gitRows.set(row, dir.name);
+                    labelGitRow(row, dir.name);
+                }
                 row.addEventListener('click', () => open(dir.path));
                 listEl.appendChild(row);
             }
@@ -99,13 +195,32 @@ export function mountFolderBrowser(host, { apiClient, onSelect, onError }) {
                 more.textContent = '(more folders exist — showing the first 500)';
                 listEl.appendChild(more);
             }
+            if (restoreFocus) (pathEl.querySelector('button') || listEl.querySelector('button') || address).focus();
+            listEl.scrollTop = 0;
         } catch (e) {
             if (disposed || mine !== request) return;
-            listEl.textContent = '';
-            onError?.(e);
+            if (!loaded) listEl.textContent = '';
+            setResult(browseError, errorWords(e, { authored: true }));
+        } finally {
+            if (!disposed && mine === request) {
+                loading = false;
+                listing.removeAttribute('aria-busy');
+                pending.textContent = '';
+            }
         }
     }
-    return { open, current: () => currentDir, selected: () => selectedDir, dispose() { disposed = true; } };
+    return {
+        show() {
+            if (!loaded && !loading) open('');
+        },
+        selected: () => selectedDir,
+        dispose() {
+            disposed = true;
+            languageEvents.removeEventListener('ouro:language-changed', resay);
+            releaseFade();
+            releaseSelectedFade();
+        },
+    };
 }
 
 /** What saving `action` means for the project's work, one sentence a line: what is kept, what moves and where. */
@@ -160,8 +275,8 @@ export function openProjectFolderDialog({ apiClient, project }) {
                 </div>
                 <div class="ui-modal-body">
                     <div class="new-project-field">
-                        <div class="ui-field-help" data-pf-name data-i18n-skip></div>
-                        <div class="project-folder-path" data-pf-path data-i18n-skip hidden></div>
+                        <div class="ui-field-help" data-pf-name data-i18n-authored></div>
+                        <div class="project-folder-path" data-pf-path data-i18n-authored hidden></div>
                         <div class="ui-status" data-pf-state role="status">Reading the folder…</div>
                         <div class="ui-field-help" data-pf-chosen data-i18n-skip hidden></div>
                         <details class="ui-disclosure" data-pf-reason hidden>
@@ -175,13 +290,13 @@ export function openProjectFolderDialog({ apiClient, project }) {
                         <div class="ui-field-help" data-pf-help hidden></div>
                     </fieldset>
                     <div data-pf-browser hidden></div>
-                    <p class="new-project-trust-note" data-pf-trust hidden>
-                        The agent gets <strong>read, write and shell</strong> in this folder when working on this project's tasks.
-                    </p>
                     <div class="new-project-field project-folder-effects" data-pf-effects data-i18n-skip hidden></div>
                     <div class="new-project-error ui-result" data-pf-error role="alert"></div>
                 </div>
                 <div class="ui-modal-actions">
+                    <p class="new-project-trust-note" data-pf-trust hidden>
+                        The agent gets <strong>read, write and shell</strong> in this folder when working on this project's tasks.
+                    </p>
                     <button type="button" class="btn btn-default" data-pf-cancel>Close</button>
                     <button type="button" class="btn" data-primary data-pf-save hidden disabled>Save</button>
                 </div>
@@ -194,27 +309,30 @@ export function openProjectFolderDialog({ apiClient, project }) {
         let settled = false;
         let saving = false;
         let disposeFocus = () => {};
-        const setError = (result) => setResult(q('[data-pf-error]'), result || {});
+        const resultNode = q('[data-pf-error]');
+        const setError = (result) => setResult(resultNode, result || {});
         const browser = mountFolderBrowser(q('[data-pf-browser]'), {
             apiClient,
-            onSelect: () => { setError(null); sync(); },
-            onError: (e) => setError(errorWords(e)),
+            grant: q('[data-pf-trust]'),
+            onSelect: sync,
         });
 
         function sync() {
             const choosing = action === 'choose';
+            q('[data-np-selected]').hidden = !choosing;
             const help = q('[data-pf-help]');
             help.textContent = CHOICES[action]?.[1] || '';
             help.hidden = !help.textContent;
             q('[data-pf-browser]').hidden = !choosing;
             q('[data-pf-trust]').hidden = !(choosing && browser.selected());
-            if (choosing && !browser.current()) browser.open('');  // home, the first time Existing folder… shows
+            if (choosing) browser.show();
             const lines = action && view ? folderEffects(view, action, choosing ? browser.selected() : '') : [];
             const effects = q('[data-pf-effects]');
             effects.replaceChildren(...lines.map((line) => {
                 const row = document.createElement('div');
                 row.className = 'ui-field-help';
                 row.textContent = line;
+                isolatePath(row, browser.selected());
                 return row;
             }));
             effects.hidden = !lines.length;
@@ -233,8 +351,12 @@ export function openProjectFolderDialog({ apiClient, project }) {
             const [tone, words] = STATES[view.state] || ['muted', ''];
             const path = q('[data-pf-path]');
             path.textContent = view.folder;
+            isolatePath(path, view.folder);
             path.hidden = !view.folder;
-            setInlineStatus(q('[data-pf-state]'), words, tone);
+            const status = view.protected_overlap
+                ? 'This folder overlaps Ouroboros files. Keep it in place. In this project’s chat, ask for a separate copy of just the project, including Git history and local edits. Select it under Existing folder…'
+                : words;
+            setInlineStatus(q('[data-pf-state]'), status, tone);
             const chosen = q('[data-pf-chosen]');
             const at = view.no_folder?.at ? new Date(view.no_folder.at) : null;
             chosen.hidden = !at || Number.isNaN(at.getTime());
@@ -279,7 +401,7 @@ export function openProjectFolderDialog({ apiClient, project }) {
             } catch (e) {
                 if (settled) return;
                 setInlineStatus(q('[data-pf-state]'), '', 'muted');
-                setError(errorWords(e));
+                setError(errorWords(e, { authored: true }));
             }
         }
 
@@ -305,12 +427,14 @@ export function openProjectFolderDialog({ apiClient, project }) {
             setError({ text: 'Saving… You can close this dialog; closing does not cancel the change.', tone: 'info' });
             try {
                 await apiClient.projectFolderChange(project.id, {
-                    action, expected: view.expected, ...(action === 'choose' ? { path: browser.selected() } : {}),
+                    action, expected: view.expected,
+                    ...(action === 'choose' ? { path: browser.selected(), from_picker: true } : {}),
                 });
                 finish(true);
             } catch (e) {
                 if (settled) return;  // A late failure cannot paint or refocus a dialog the owner left.
                 const status = Number(e?.status);
+                const unsettled = isProjectFolderUnsettled(e);
                 if (status >= 400 && status < 500) saving = false;  // A refusal is known, even while its fresh read waits.
                 if (status === 409) {
                     // The choice moved since it was read (another window, Ouroboros): show it as it is now.
@@ -319,7 +443,7 @@ export function openProjectFolderDialog({ apiClient, project }) {
                         ? 'The folder changed meanwhile. This is how it is now.'
                         : 'The folder changed meanwhile, but could not be read. Close and reopen to check it.',
                     tone: 'warn', details: errorWords(e).details });
-                } else if (!(status >= 400 && status < 500)) {
+                } else if (!unsettled && !(status >= 400 && status < 500)) {
                     // A lost reply says nothing about the write. Read before offering another explicit Save;
                     // no automatic resend, even if this read still shows the previous choice.
                     await load();
@@ -328,7 +452,8 @@ export function openProjectFolderDialog({ apiClient, project }) {
                         : 'Save was not confirmed and the folder could not be read. Close and reopen to check it.',
                     tone: 'warn', details: errorWords(e).details });
                 } else {
-                    setError(errorWords(e));
+                    setError(errorWords(e, { authored: true }));
+                    if (unsettled) revealPastFade(q('.ui-modal-body'), resultNode);
                 }
             } finally {
                 saving = false;

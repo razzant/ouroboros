@@ -55,13 +55,13 @@ def test_a_moved_turn_pauses_from_its_project_keeps_its_saved_work_and_resumes_i
             stage["1-unmoved-pause"] = {"status": refused["status"], "body": refused["body"]}
             problems.check((refused["status"], refused["body"].get("reason_code")) == (409, "presence_pause_unsupported"),
                            f"1: the unmoved turn's Pause was not refused as unsupported: {refused}")
-            problems.check(_actions(_work(c.state(), tid)) == ["stop"], "1: a refused Pause changed the unmoved turn's controls")
+            problems.check(_actions(_work(c.state(), tid)) == ["model", "stop"], "1: a refused Pause changed the unmoved turn's controls")
 
             # --- 2. Moved: Pause is offered beside Stop, and Restart does not say it is lost.
             moved = _http(c.server.port, "POST", "/api/projects/from-task", {"task_id": tid, "id": PROJECT, "name": "Activity room"})
             problems.check(moved["status"] == 200, f"2: the move answered {moved}")
             c.states["2-moved"] = state = c.state()
-            problems.check(_actions(_work(state, tid)) == ["pause", "stop"], f"2: the moved turn's controls are {_actions(_work(state, tid))}")
+            problems.check(_actions(_work(state, tid)) == ["model", "pause", "stop"], f"2: the moved turn's controls are {_actions(_work(state, tid))}")
             warning = c.restart_dialog("2-restart-moved")
             stage["2-restart"] = warning
             problems.check(bool(warning) and RESTART_INLINE not in warning["body"],

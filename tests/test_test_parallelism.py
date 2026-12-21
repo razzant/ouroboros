@@ -18,6 +18,7 @@ from ouroboros import config, host_memory, preflight_runner, test_parallelism as
 from ouroboros.process_containment import ProcessContainer
 from ouroboros import platform_layer as pl
 from tests import conftest
+from tests._shared import suite_python
 from ouroboros.process_containment import pid_is_zombie
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -513,7 +514,7 @@ def _run_pytest(tmp_path, files, *, workers, extra=(), owned=True):
         return code, evidence, log.read_text(encoding="utf-8"), time.monotonic() - started
     container = ProcessContainer(lifeline=True, overload=True)
     command = [sys.executable, "-I", "-S", str(ROOT / "scripts/safe_test.py"), "--temp-parent", str(tmp_path),
-               "--", sys.executable, str(entry)]
+               "--", suite_python(), str(entry)]
     with log.open("w", encoding="utf-8") as output:
         proc = container.spawn(command, cwd=ROOT, env={**os.environ, budget.NESTED_WORKERS_ENV: str(workers)},
                                stdout=output, stderr=subprocess.STDOUT)

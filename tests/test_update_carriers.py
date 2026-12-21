@@ -421,6 +421,35 @@ def test_resolver_crash_degrades_the_plan_never_the_live_tree(tmp_path, monkeypa
     assert len(worktrees) == 1  # no leaked temp worktree
 
 
+def test_a_resolver_git_add_timeout_keeps_the_planners_scratch(tmp_path, monkeypatch):
+    """Carrier staging's unconfirmed writer stops the plan, keeps its scratch and does not degrade to an ordinary conflict."""
+    repo, head = _init_carrier_repo(tmp_path)
+    _official_bump(repo, head, "7.0.1")
+    _local_bump(repo, "7.1.0")
+    _point_at(monkeypatch, tmp_path, repo, head)
+    real, calls = update_candidate._git_run, []
+
+    def timed_out(cmd, **kwargs):
+        if cmd[1:2] == ["add"]:
+            calls.append(cmd)
+            assert kwargs.get("require_settled") is True
+            raise subprocess.SubprocessError("git timed out after 300s")
+        return real(cmd, **kwargs)
+    monkeypatch.setattr(update_candidate, "_git_run", timed_out)
+    try:
+        plan = update_merge.plan_managed_update_merge(fetch=False)
+        assert len(calls) == 1 and plan["kind"] == "unknown" and "timed out" in plan["error"], plan
+        worktrees = _git(repo, "worktree", "list").stdout.strip().splitlines()
+        assert len(worktrees) == 2, worktrees  # the planner's scratch stays registered
+    finally:
+        import shutil
+        for line in _git(repo, "worktree", "list", "--porcelain").stdout.splitlines():
+            scratch = pathlib.Path(line[len("worktree "):])
+            if line.startswith("worktree ") and scratch != repo:
+                _git(repo, "worktree", "remove", "--force", str(scratch))
+                shutil.rmtree(scratch.parent, ignore_errors=True)
+
+
 # --- SSOT + wiring pins ------------------------------------------------------
 
 

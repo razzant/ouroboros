@@ -22,8 +22,9 @@ except ImportError:  # pragma: no cover - CI supports Python 3.10.
 class CardSubmissionSummary(TypedDict):
     """One recorded owner press: which control, its label as drawn, when, and its delivery
     (``delivered`` into the authoring task's mailbox, ``forwarded`` as the owner's message
-    after that task ended, ``owed`` while neither has happened). ``request_id`` retries an
-    owed press, after a reload too. ``reason_code`` ``awaiting_recipient_read``: delivered
+    after that task ended, ``owed`` until placement is confirmed). ``request_id`` rejoins a
+    saved press; ``mailbox_write_unconfirmed`` checks the original recipient on recovery.
+    ``reason_code`` ``awaiting_recipient_read``: delivered
     to a paused, held or queued author that has not read it yet."""
 
     action_id: str

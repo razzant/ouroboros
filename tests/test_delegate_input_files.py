@@ -1,13 +1,14 @@
 """Explicit ``input_files`` for read-only delegated research (#2593), at the real start seams.
 
-Every start goes through the registered ``delegate_start`` handler (``exact_start`` and
-``_delegate_start``); only the engine is a recording double. Scheduling goes through
+Start scenarios use the registered ``delegate_start`` handler (``exact_start`` and
+``_delegate_start``), except when checking exceptions at the preparation boundary. Scheduling goes through
 ``_schedule_task``. The real schedule -> admission -> snapshot -> worker chain, and what a
 child actually receives, is ``tests/test_delegate_input_files_admission.py``.
 """
 from __future__ import annotations
 
 import copy
+import errno
 import hashlib
 import json
 import os
@@ -93,6 +94,44 @@ def _sources(ctx):
 def _expected(ctx):
     drive = _drive(ctx)
     return [drive / "a" / "same.txt", drive / "отчёт.bin", ctx.repo_dir / "src" / "same.txt"]
+
+
+@pytest.mark.parametrize("has_data", [True, False], ids=["mixed-extents", "all-hole"])
+def test_folderless_selected_input_keeps_holes_when_clone_is_unavailable(tmp_path, monkeypatch, has_data):
+    from ouroboros import artifact_storage
+
+    ctx, engine = _ctx(tmp_path, monkeypatch, folderless=True)
+    source = _drive(ctx) / "sparse.bin"
+    source.parent.mkdir(parents=True)
+    chunk = artifact_storage._COPY_CHUNK
+    size = 4 * chunk + 37
+    with source.open("wb") as handle:
+        if has_data:
+            for offset in (1 << 16, chunk - 7, 3 * chunk + 11):
+                handle.seek(offset)
+                handle.write(b"fictional input")
+        handle.truncate(size)
+    sparse_volume = os.name == "posix" and source.stat().st_blocks * 512 < size // 8
+    expected = hashlib.sha256(source.read_bytes()).hexdigest()
+    clone_attempts = []
+    monkeypatch.setattr(artifact_storage, "clone_file", lambda src, dst: clone_attempts.append(src) or False)
+
+    result = _start(ctx, input_files=[{"root": "task_drive", "path": source.name}])
+    assert result["status"] == "started", result
+    [row] = result["input_files"]
+    retained, local = (pathlib.Path(row[key]) for key in ("retained", "local"))
+    assert clone_attempts == [source, retained]
+    assert local.is_relative_to(engine.requests[0]["scope"]["root"])
+    assert (row["size"], row["sha256"]) == (size, expected)
+    for copied in (retained, local):
+        assert copied.stat().st_size == size
+        if sparse_volume:
+            assert copied.stat().st_blocks * 512 < size // 8
+        assert artifact_storage.stream_artifact_file(copied, expected=row) == {"size": size, "sha256": expected}
+    assert not source.samefile(retained) and not retained.samefile(local)
+    with source.open("r+b") as handle:
+        handle.write(b"changed")
+    assert hashlib.sha256(local.read_bytes()).hexdigest() == expected
 
 
 def test_repository_start_keeps_its_root_and_names_verified_copies_outside_it(tmp_path, monkeypatch):
@@ -217,15 +256,135 @@ def test_an_unrelated_nonregular_lineage_file_refuses_only_the_automatic_inputs(
     drive.mkdir(parents=True)
     (drive / "chosen.md").write_bytes(b"chosen\n")
     os.mkfifo(drive / "stream.fifo")
-    for options in ({}, {"input_files": []}):
+    for options in ({}, {"input_files": None}, {"input_files": []}):
         refused = _start(ctx, **options)
         assert (refused["reason"], refused["definitely_unrun"]) == ("readonly_inputs_unavailable", True), refused
+        assert "not a regular file" in refused["detail"], refused
+        assert "input_files" in refused["detail"], "the way out is named"
     assert engine.requests == []
     selected = _start(ctx, input_files=[{"root": "task_drive", "path": "chosen.md"}])
     assert selected["status"] == "started", selected
     [request] = engine.requests
     manifest = json.loads((pathlib.Path(request["scope"]["root"]) / "inputs.json").read_text(encoding="utf-8"))
     assert [row.get("selected_path") for row in manifest] == ["chosen.md"]
+
+
+def _listening_socket(path):
+    """A live AF_UNIX listener bound at the absolute PATH (short enough for the platform's socket address)."""
+    import socket
+
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        server.bind(str(path))
+        server.listen(1)
+        server.setblocking(False)
+    except BaseException:
+        server.close()
+        raise
+    return server
+
+
+def test_a_live_socket_in_a_drive_is_left_out_of_the_automatic_inputs_and_refused_when_selected(monkeypatch):
+    """#4701, real files: a live listener in the parent's task drive holds no bytes, so the read-only child's
+    automatic copy leaves it out (input_files omitted, null or []) and copies the neighbour byte for byte without
+    connecting to it; an explicit selection of it still refuses (``not_a_file``) with nothing sent. In the artifact
+    store the same listener still refuses the automatic copy, naming the selection as the way out."""
+    import socket
+    import stat
+    import sys
+    import tempfile
+
+    from ouroboros.artifacts import task_artifact_dir_path
+    from ouroboros.contracts.task_constraint import TaskConstraint
+    from ouroboros.headless import task_state_dir
+    from ouroboros.task_results import write_task_result
+    from ouroboros.tools.registry import ToolContext
+
+    if sys.platform == "win32" or not hasattr(socket, "AF_UNIX"):
+        pytest.skip("POSIX socket-file scenario; it is not run on Windows")
+    # A short root, not tmp_path: macOS caps an absolute socket address near 104 bytes.
+    with tempfile.TemporaryDirectory(prefix="sock-", dir="/tmp") as short:
+        root, engine = _ctx(pathlib.Path(short).resolve(), monkeypatch, folderless=True)
+        data, root_id = root.drive_root, root.task_id
+        parent_id, child_id = "t-p", "t-child"
+        parent_data = task_state_dir(data, parent_id) / "data"
+        child_data = task_state_dir(data, child_id) / "data"
+        child_data.mkdir(parents=True)
+        # Real start admission reads the root's billing binding in the canonical store.
+        write_task_result(data, root_id, "running", root_task_id=root_id, billing_group={
+            "billing_group_id": root_id, "billing_group_limit_usd": 10.0,
+            "billing_group_limit_source": "initial_task_admission", "billing_group_limit_revision": "rev-1"})
+        write_task_result(data, parent_id, "running", root_task_id=root_id, parent_task_id=root_id,
+                          delegation_role="subagent", drive_root=str(parent_data), budget_drive_root=str(data))
+        ctx = ToolContext(repo_dir=root.repo_dir, drive_root=child_data, task_id=child_id,
+                          task_constraint=TaskConstraint(mode="local_readonly_subagent"), task_metadata={
+                              "root_task_id": root_id, "parent_task_id": parent_id, "budget_drive_root": str(data),
+                              "delegation_role": "subagent", "resource_intent": {"kind": "explicit_none"}})
+        drive = parent_data / "task_drives" / parent_id
+        source, text = drive / "notes.md", b"notes beside a listener\n"
+        listener = drive / "sockets" / "tool.sock"
+        listener.parent.mkdir(parents=True)
+        source.write_bytes(text)
+        with _listening_socket(listener) as server:
+            assert stat.S_ISSOCK(os.lstat(listener).st_mode)
+            notes = []
+            for options in ({}, {"input_files": None}, {"input_files": []}):
+                started = _start(ctx, **options)
+                assert started["status"] == "started", (options, started)
+                notes.append(started["note"])
+                scope = pathlib.Path(engine.requests[-1]["scope"]["root"])
+                rows = json.loads((scope / "inputs.json").read_text(encoding="utf-8"))
+                [row] = rows  # only the parent's regular file, no extra source or socket
+                assert (row["root"], row["source"]) == ("task_drive", str(source)), rows
+                assert (scope / row["local"]).read_bytes() == text
+                assert row["sha256"] == row["source_sha256"] == hashlib.sha256(text).hexdigest()
+                assert row["size"] == row["source_size"] == len(text)
+                assert "selected_path" not in row
+            assert f"automatic lineage, 1 file, {len(text)} bytes" in notes[0], "the listener is not counted"
+            refused = _start(ctx, input_files=[{"root": "task_drive", "path": str(listener)}])
+            assert (refused["reason"], refused["definitely_unrun"]) == ("input_files_unavailable", True), refused
+            assert [(row["status"], row["source"]) for row in refused["input_files"]] == [
+                ("not_a_file", str(listener))], refused
+            assert len(engine.requests) == 3 and stat.S_ISSOCK(os.lstat(listener).st_mode)
+            with pytest.raises(BlockingIOError):
+                server.accept()  # no start connected to the listener
+        store = task_artifact_dir_path(parent_data, parent_id)
+        store.mkdir(parents=True, exist_ok=True)
+        artifact_listener = store / "tool.sock"
+        with _listening_socket(artifact_listener):
+            refused = _start(ctx)
+        assert (refused["reason"], refused["definitely_unrun"]) == ("readonly_inputs_unavailable", True), refused
+        assert f"{artifact_listener} is not a regular file" in refused["detail"], refused
+        assert "input_files" in refused["detail"], refused
+        assert len(engine.requests) == 3
+
+
+def test_automatic_inputs_refuse_an_own_drive_entry_with_an_ambiguous_spelling(monkeypatch):
+    """A literal POSIX name is a separate file, even when its dispatch spelling names a socket."""
+    import socket
+    import tempfile
+
+    if os.name != "posix" or not hasattr(socket, "AF_UNIX"):
+        pytest.skip("requires POSIX literal backslashes and AF_UNIX sockets")
+    with tempfile.TemporaryDirectory(prefix="sock-", dir="/tmp") as short:
+        ctx, engine = _ctx(pathlib.Path(short).resolve(), monkeypatch, folderless=True)
+        drive = _drive(ctx)
+        listener = drive / "db" / "tool.sock"
+        listener.parent.mkdir(parents=True)
+        literal_file = drive / r"db\tool.sock"
+        literal_file.write_bytes(b"distinct file bytes\n")
+        (drive / "notes.md").write_bytes(b"safe selected input\n")
+        with _listening_socket(listener) as server:
+            refused = _start(ctx)
+            assert (refused["reason"], refused["definitely_unrun"]) == ("readonly_inputs_unavailable", True), refused
+            assert "addressed exactly" in refused["detail"] and "input_files" in refused["detail"], refused
+            assert engine.requests == []
+            selected = _start(ctx, input_files=[{"root": "task_drive", "path": "notes.md"}])
+            assert selected["status"] == "started" and len(engine.requests) == 1, selected
+            [row] = selected["input_files"]
+            assert pathlib.Path(row["local"]).read_bytes() == b"safe selected input\n"
+            with pytest.raises(BlockingIOError):
+                server.accept()
 
 
 def test_unpreparable_selection_refuses_typed_with_every_entry_before_any_send(tmp_path, monkeypatch):
@@ -275,23 +434,115 @@ def test_a_copy_failure_is_never_prepared(tmp_path, monkeypatch, failure):
 
     ctx, engine = _ctx(tmp_path, monkeypatch)
     selection = _sources(ctx)
+    older = _retained_home(ctx) / "older" / "kept.txt"
+    older.parent.mkdir(parents=True)
+    older.write_bytes(b"prior selection")
     real = artifacts.copy_artifact_file
     calls = []
 
-    def flaky(source, destination, *, expected=None):
+    def flaky(source, destination, **kwargs):
         calls.append(source)
         if len(calls) == 2:
             raise failure
-        return real(source, destination, expected=expected)
+        return real(source, destination, **kwargs)
 
     monkeypatch.setattr(artifacts, "copy_artifact_file", flaky)
     result = _start(ctx, input_files=selection)
     assert result["reason"] == "input_files_unavailable" and result["definitely_unrun"] is True, result
-    assert [row["status"] for row in result["input_files"]] == ["prepared", "copy_failed", "not_attempted"]
+    assert [row["status"] for row in result["input_files"]] == ["not_delivered", "copy_failed", "not_attempted"]
+    assert all("local" not in row and "retained" not in row for row in result["input_files"])
     assert result["input_files"][1]["detail"] == str(failure)
     assert result["host_code"] == "TOOL_REPORTED_FAILURE", result
     assert "receipt" not in result and "receipt:" not in json.dumps(result), "a refusal is its own answer"
     assert engine.requests == [] and not custody.pending_invocations(ctx.drive_root)
+    assert list(_retained_home(ctx).iterdir()) == [older.parent]
+    assert older.read_bytes() == b"prior selection"
+
+
+@pytest.mark.parametrize("fault", ["first-file", "second-file", "scope-manifest"])
+def test_folderless_disk_full_after_retention_reports_the_kept_selection(tmp_path, monkeypatch, fault):
+    from ouroboros import artifact_storage
+    from ouroboros.tools.registry import ToolRegistry
+
+    ctx, engine = _ctx(tmp_path, monkeypatch, folderless=True)
+    sources = [(_drive(ctx) / name) for name in ("a/same.txt", "отчёт.bin", "b/same.txt")]
+    for source, body in zip(sources, (b"prior selection\r\n", b"\xff\x00\x10binary\n", b"another selected file\n")):
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_bytes(body)
+    # With no workspace, active_workspace is not the fixture repository.
+    selection = [{"root": "task_drive", "path": source.relative_to(_drive(ctx)).as_posix()} for source in sources]
+    prior = _start(ctx, input_files=selection)
+    assert prior["status"] == "started", json.dumps(prior, ensure_ascii=False)
+    [prior_request] = engine.requests
+    prior_scope = pathlib.Path(prior_request["scope"]["root"])
+    home = _retained_home(ctx)
+    prior_retained = home / prior["invocation_id"]
+    before = _tree(prior_scope), _tree(prior_retained)
+    prior_record = custody.invocation_record(ctx.drive_root, prior["invocation_id"])
+    invocation = "f" * 32
+    scope, retained = prior_scope.with_name(invocation), home / invocation
+    manifest = retained / "inputs.json"
+    sources[0].write_bytes(b"new selection, not the earlier invocation\n")
+    expected = [path.read_bytes() for path in sources]
+    copy_count, fault_at = 0, []
+    stream_file, write_bytes = artifact_storage.stream_artifact_file, pathlib.Path.write_bytes
+
+    def stream(path, sink=None, **kwargs):
+        nonlocal copy_count
+        if sink is not None and scope in pathlib.Path(sink.name).parents:
+            assert pathlib.Path(path).is_relative_to(retained) and manifest.is_file()
+            copy_count += 1
+            if (fault, copy_count) in {("first-file", 1), ("second-file", 2)}:
+                assert len(list((scope / "inputs" / "selected").glob("*/*"))) == copy_count - 1
+                sink.write(b"partial temporary")
+                fault_at.append(fault)
+                raise OSError(errno.ENOSPC, "test disk full during scope copy")
+        return stream_file(path, sink, **kwargs)
+
+    def write_manifest_bytes(path, body):
+        if fault == "scope-manifest" and path.parent == scope and path.name.startswith(".inputs.json.tmp."):
+            assert copy_count == len(selection) and manifest.is_file()
+            assert [row for row in json.loads(body) if "selected_path" in row]
+            write_bytes(path, body[:10])
+            fault_at.append(fault)
+            raise OSError(errno.ENOSPC, "test disk full writing scope manifest")
+        return write_bytes(path, body)
+
+    monkeypatch.setattr(custody, "new_invocation_id", lambda: invocation)
+    monkeypatch.setattr(artifact_storage, "clone_file", lambda *_: False)
+    monkeypatch.setattr(artifact_storage, "stream_artifact_file", stream)
+    monkeypatch.setattr(pathlib.Path, "write_bytes", write_manifest_bytes)
+    refusal = _start(ctx, input_files=selection)
+
+    assert fault_at == [fault]
+    assert (refusal["status"], refusal["definitely_unrun"], refusal["inputs_unprepared"]) == ("refused", True, True)
+    assert f"read_file(path={json.dumps(str(manifest))})" in refusal["detail"], refusal
+    assert "receipt" not in refusal and "workspace_unprepared" not in refusal
+    if fault == "scope-manifest":
+        assert refusal["reason"] == "readonly_inputs_unavailable" and "input_files" not in refusal
+        assert "test disk full writing scope manifest" in refusal["detail"]
+    else:
+        assert refusal["reason"] == "input_files_unavailable"
+        statuses = (["copy_failed", "not_attempted", "not_attempted"] if fault == "first-file" else
+                    ["not_delivered", "copy_failed", "not_attempted"])
+        assert [row["status"] for row in refusal["input_files"]] == statuses
+        assert "test disk full during scope copy" in refusal["input_files"][copy_count - 1]["detail"]
+        assert all("local" not in row and "retained" not in row for row in refusal["input_files"])
+    assert engine.requests == [prior_request] and custody.invocation_record(ctx.drive_root, invocation) is None
+    assert not custody.pending_invocations(ctx.drive_root)
+    assert list(scope.parent.iterdir()) == [prior_scope] and set(home.iterdir()) == {prior_retained, retained}
+    assert (_tree(prior_scope), _tree(prior_retained)) == before
+    assert custody.invocation_record(ctx.drive_root, prior["invocation_id"]) == prior_record
+
+    rows = json.loads(manifest.read_bytes())
+    assert [row["selected_path"] for row in rows] == [entry["path"] for entry in selection]
+    registry = ToolRegistry(repo_dir=ctx.repo_dir, drive_root=ctx.drive_root)
+    registry.set_context(ctx)
+    readable = registry.execute("read_file", {"path": str(manifest)})
+    for row, body in zip(rows, expected):
+        digest = hashlib.sha256(body).hexdigest()
+        assert (row["sha256"], row["size"]) == (digest, len(body))
+        assert digest in readable and (retained / row["local"]).read_bytes() == body
 
 
 @pytest.mark.parametrize("reason", ["attachment_path_unknown", "attachment_manifest_unavailable"])
@@ -454,7 +705,10 @@ def test_schedule_copies_the_selection_before_queueing_and_the_work_order_names_
     assert "prepared: inputs: 1 file, 13 bytes, retained before queueing (prepared is not read)" in result
     assert row["local"] not in result
     order = compile_external_work_order(saved)
-    assert "SELECTED INPUT FILES" in order and "- task_drive:brief.md" in order
+    # A task drive is each task's own: the child is shown the parent's file by its exact path, which its own
+    # task_drive (lineage included) resolves to the very file, not ``task_drive:brief.md`` in its own drive.
+    assert row["read_as"] == "task_drive" and row["root"] == "task_drive"
+    assert "SELECTED INPUT FILES" in order and f"- task_drive:{row['source']} (selected as task_drive:brief.md)" in order
     (drive / "brief.md").write_bytes(b"edited after queueing\n")
     assert pathlib.Path(row["local"]).read_bytes() == b"parent brief\n", "the queued copy is immutable"
 
@@ -480,8 +734,11 @@ def test_schedule_refuses_unpreparable_and_writing_selections_without_queueing(t
     assert not list((ctx.drive_root / "state" / "headless_tasks").glob("*")), "no child state was left behind"
 
 
-@pytest.mark.parametrize("stage", ["copy", "retained-root"])
+@pytest.mark.parametrize("stage", ["copy", "retained-root", "floor", "malformed-floor"])
 def test_schedule_reports_failed_storage_without_blaming_the_arguments(tmp_path, monkeypatch, stage):
+    """Retaining a scheduled child's selection fails as its inputs' storage, never as the caller's arguments: a full
+    disk, the operator's free-space floor (``OUROBOROS_HELPER_INPUT_RESERVE_BYTES``) the copy would cross, or that
+    floor malformed. Nothing is queued and no copy is left."""
     from ouroboros import artifacts, delegate_readonly_inputs
     from ouroboros.tools import control
     from ouroboros.tools.tool_result import (
@@ -493,9 +750,17 @@ def test_schedule_reports_failed_storage_without_blaming_the_arguments(tmp_path,
     def full_disk(*_args, **_kwargs):
         raise OSError("No space left on device")
 
-    target, name = ((artifacts, "copy_artifact_file") if stage == "copy" else
-                    (delegate_readonly_inputs, "_retained_root"))
-    monkeypatch.setattr(target, name, full_disk)
+    real_usage = shutil.disk_usage
+    if stage == "floor":  # the child's retained folder has 1 MiB free under a 1 GiB floor
+        monkeypatch.setenv("OUROBOROS_HELPER_INPUT_RESERVE_BYTES", str(1 << 30))
+        monkeypatch.setattr(shutil, "disk_usage", lambda path: SimpleNamespace(free=1 << 20) if (
+            pathlib.Path(path).parent.name == delegate_readonly_inputs.CONTAINER) else real_usage(path))
+    elif stage == "malformed-floor":
+        monkeypatch.setenv("OUROBOROS_HELPER_INPUT_RESERVE_BYTES", "12MB")
+    else:
+        target, name = ((artifacts, "copy_artifact_file") if stage == "copy" else
+                        (delegate_readonly_inputs, "_retained_root"))
+        monkeypatch.setattr(target, name, full_disk)
     sentinel = object()
     token = _install_tool_result_sidecar(ctx, sentinel)
     try:
@@ -504,9 +769,14 @@ def test_schedule_reports_failed_storage_without_blaming_the_arguments(tmp_path,
         result = _published_tool_result(ctx, sentinel)
     finally:
         _restore_tool_result_sidecar(token)
-    assert "No space left on device" in text and result.text == text
+    cause = {"floor": "bytes short of its 1073741824-byte floor (OUROBOROS_HELPER_INPUT_RESERVE_BYTES)",
+             "malformed-floor": "OUROBOROS_HELPER_INPUT_RESERVE_BYTES"}
+    assert cause.get(stage, "No space left on device") in text and result.text == text, text
+    if stage == "malformed-floor":
+        assert "12MB" not in text
     assert result.code == "TOOL_REPORTED_FAILURE" and result.meta["reason"] == "input_files_unavailable"
     assert not [row for row in ctx.pending_events if row["type"] == "schedule_subagent"]
+    assert not [path for path in tmp_path.rglob("*") if delegate_readonly_inputs.CONTAINER in path.parts and path.is_file()]
 
 
 def test_bootstrap_hands_the_schedule_receipt_to_the_first_start_only(plan_setup, monkeypatch):
@@ -575,17 +845,21 @@ def test_the_receiving_childs_policy_limits_what_the_caller_may_select(tmp_path,
 @pytest.mark.parametrize("call,bootstrap_state,carried", [
     ({"attachment_paths": ["attachments/brief.md"]}, {}, True),  # its own documents keep the parent's input copies
     ({"input_files": [{"path": "own.md"}]}, {}, False),  # its own selection replaces them
-    ({}, {"physical_started": True}, False),  # only the work order's first physical start carries them
+    ({"input_files": []}, {"physical_started": True}, False),  # explicitly select none even after independent work
+    ({}, {"physical_started": True}, True),  # independent work did not start the work order
+    ({}, {"physical_started": True, "assignment_started": True}, False),
     ({}, {"initial_invocation_id": "inv-1"}, False),
+    ({"continue_from": " run-independent "}, {"physical_started": True}, False),  # its own selection, never the assignment's
+    ({"subagent_id": "independent"}, {}, False),
 ])
-def test_a_model_issued_first_start_carries_the_schedule_receipt_unless_it_selects(monkeypatch, call, bootstrap_state,
-                                                                                   carried):
+def test_a_model_issued_first_start_carries_the_schedule_receipt_unless_it_selects(tmp_path, monkeypatch, call,
+                                                                                 bootstrap_state, carried):
     from ouroboros import subagent_runtime
     from ouroboros.delegate_shared import delegate_result
 
     rows = [{"root": "task_drive", "path": "brief.md", "source": "/x/brief.md", "status": "prepared",
              "local": "/x/copy/brief.md", "sha256": "0" * 64, "size": 1}]
-    ctx = SimpleNamespace(task_id="child", _configured_actor_bootstrap={
+    ctx = SimpleNamespace(task_id="child", drive_root=tmp_path, budget_drive_root=tmp_path, _configured_actor_bootstrap={
         "canonical_work_order": "WORK ORDER", "work_order_fingerprint": "f", "snapshot": {},
         "prepared_input_files": rows, **bootstrap_state})
     seen = []
@@ -1112,6 +1386,45 @@ def test_the_childs_policy_binds_even_beside_a_metadata_contract(tmp_path, monke
     assert not _retained_home(ctx).exists()
 
 
+def test_a_scheduled_selection_refuses_typed_only_on_the_work_domains_not_started_proof(tmp_path, monkeypatch):
+    """A work-domain copy of a scheduled ``input_files`` entry that meets the executor's marked
+    ``process_not_started`` ``RuntimeError`` (``execution_domain._network_none``) refuses the selection typed, with
+    the schedule-time staging removed; the same error without that proof reaches the caller as it is."""
+    from ouroboros import work_domain
+    from ouroboros.delegate_readonly_inputs import InputSelectionError, schedule_selected_inputs, start_inputs
+
+    ctx, _selected, drive = _scheduler(tmp_path, monkeypatch)
+    error = RuntimeError("requires Docker NetworkMode=none; nothing was started")
+    calls = []
+
+    def measure(origin, sink):
+        calls.append(str(origin))
+        raise error
+
+    monkeypatch.setattr(work_domain, "is_work", lambda path: path == str(drive / "brief.md"))
+    monkeypatch.setattr(work_domain, "measure", measure)
+    entry = [{"root": "task_drive", "path": "brief.md"}]
+
+    error.process_not_started = True
+    with pytest.raises(InputSelectionError) as refused:
+        schedule_selected_inputs(ctx, entry, "c1")
+    assert refused.value.code == "input_files_unavailable"
+    assert [(row["path"], row["status"]) for row in refused.value.results] == [("brief.md", "copy_failed")]
+    assert "nothing was started" in refused.value.results[0]["detail"]
+    assert not (_retained_home(ctx) / "scheduled-c1").exists()
+
+    _, refusal = start_inputs(ctx, SimpleNamespace(access="readonly", investigation=False), "d" * 32, entry, None)
+    direct = json.loads(refusal.text)
+    assert direct["cause"] == "work_domain_not_started" and direct["definitely_unrun"]
+    assert not (_retained_home(ctx) / ("d" * 32)).exists()
+
+    error = RuntimeError("The work domain did not confirm the copy; it may have run there")
+    with pytest.raises(RuntimeError) as raised:
+        schedule_selected_inputs(ctx, entry, "c2")
+    assert raised.value is error and calls == [str(drive / "brief.md")] * 3
+    assert not (_retained_home(ctx) / "scheduled-c2").exists()
+
+
 def test_an_empty_plan_continuation_restates_its_new_selection_outside_the_threads_folder(plan_setup):
     p = plan_setup
     p.snapshot["access"] = "readonly"
@@ -1223,6 +1536,144 @@ def test_a_folderless_turn_whose_thread_record_names_no_folder_is_refused_before
                 if row.get("type") == custody.START_REQUESTED]) == requested and not custody.pending_invocations(p.root)
 
 
+@pytest.mark.parametrize(("kind", "fault"), [
+    ("folderless", "scan"), ("folderless", "timeout"), ("folderless", "unsettled"),
+    ("folderless", "not-started"), ("folderless", "not-started-mkdir"),
+    ("bound", "timeout"), ("bound", "unsettled"), ("bound", "not-started"), ("bound", "not-started-mkdir"),
+    ("plan", "timeout"), ("plan", "unsettled"), ("plan", "not-started"),
+])
+def test_managed_input_delivery_refusal_retains_readable_selection(tmp_path, monkeypatch, request, kind, fault):
+    import subprocess
+    import tarfile
+
+    from ouroboros import delegate_readonly_inputs as inputs, work_domain, workspace_preflight
+    from ouroboros.tools.registry import ToolRegistry
+
+    if kind == "plan":
+        p = request.getfixturevalue("plan_setup")
+        prior, _, container, _, _ = _readonly_plan_thread(p, monkeypatch)
+        ctx, calls = p.ctx, p.engine.calls
+        def start(**kwargs):
+            return p.start("", continue_from=prior.run_id, mode="plan", **kwargs)
+    else:
+        ctx, engine = _ctx(tmp_path, monkeypatch, folderless=kind == "folderless")
+        calls, container = engine.requests, _drive(ctx) / inputs.CONTAINER
+        def start(**kwargs):
+            return _start(ctx, **kwargs)
+
+    body = b"retained bytes\r\n"
+    (_drive(ctx) / "brief.txt").parent.mkdir(parents=True, exist_ok=True)
+    (_drive(ctx) / "brief.txt").write_bytes(body)
+    invocation = "c" * 32
+    manifest = _retained_home(ctx) / invocation / "inputs.json"
+    before = list(calls)
+    scope = container / invocation
+    delivery, walk = inputs._work_delivery, os.walk
+    seen = []
+
+    def refuse_before_spawn():
+        # Model the marked RuntimeError from execution_domain._network_none.
+        refused = RuntimeError("requires Docker NetworkMode=none; nothing was started")
+        refused.process_not_started = True
+        raise refused
+
+    def allocate_work_copy(*_args):
+        if fault == "not-started-mkdir":
+            seen.append("mkdir")
+            assert manifest.is_file()
+            refuse_before_spawn()
+        return tmp_path / "work-copy"
+
+    def broken_walk(path, *args, onerror=None, **kwargs):
+        if pathlib.Path(path).resolve() != scope.resolve():
+            yield from walk(path, *args, onerror=onerror, **kwargs)
+            return
+        seen.append("scan")
+        assert manifest.is_file() and (scope / "inputs.json").is_file()
+        yield str(scope), ["inputs"], ["inputs.json"]
+        # Model os.walk's default of silently omitting an unreadable directory.
+        if onerror is not None:
+            onerror(PermissionError("failed to scan staged inputs"))
+
+    def broken_transfer(argv, *, stdin, **_kwargs):
+        seen.append("transfer")
+        if fault in {"scan", "not-started-mkdir"}:
+            pytest.fail("an incomplete scope must not reach transfer")
+        assert manifest.is_file()
+        if fault == "not-started":
+            refuse_before_spawn()
+        with tarfile.open(fileobj=stdin) as archive:
+            [row] = json.load(archive.extractfile("inputs.json"))
+            assert archive.extractfile(row["local"]).read() == body
+        if fault == "timeout":
+            exc = subprocess.TimeoutExpired(argv, 12)
+            exc.tree_ended = True
+            raise exc
+        result = subprocess.CompletedProcess(argv, 1, b"", b"incomplete work-domain write")
+        result.backend_settled = False
+        return result
+
+    def managed_delivery(*args):
+        # Exercise the real staging and tar transfer caller, not the platform launcher or scratch allocator.
+        with monkeypatch.context() as m:
+            m.setattr(work_domain, "managed", lambda: True)
+            m.setattr(work_domain, "container_path", str)
+            m.setattr(work_domain, "run_in_work", broken_transfer)
+            m.setattr(workspace_preflight, "_owned_directory", lambda *_: tmp_path / "scratch-owner")
+            m.setattr(workspace_preflight, "_session_scratch", allocate_work_copy)
+            m.setattr(workspace_preflight, "_note_open_scratch", lambda *_: None)
+            if fault == "scan":
+                m.setattr(os, "walk", broken_walk)
+            return delivery(*args)
+
+    monkeypatch.setattr(custody, "new_invocation_id", lambda: invocation)
+    monkeypatch.setattr(inputs, "_work_delivery", managed_delivery)
+    result = start(input_files=[{"root": "task_drive", "path": "brief.txt"}])
+
+    assert (result["status"], result["reason"], result["definitely_unrun"]) == (
+        "refused", "readonly_inputs_unavailable", True), result
+    assert f"read_file(path={json.dumps(str(manifest))})" in result["detail"]
+    failed_folder = kind == "folderless" and fault == "not-started-mkdir"
+    flag, other = ("workspace_unprepared", "inputs_unprepared") if failed_folder else (
+        "inputs_unprepared", "workspace_unprepared")
+    assert result[flag] is True and other not in result and "input_files" not in result
+    assert result.get("cause") == {"unsettled": "work_domain_unsettled", "not-started": "work_domain_not_started",
+                                   "not-started-mkdir": "work_domain_not_started"}.get(fault)
+    assert seen == [{"scan": "scan", "not-started-mkdir": "mkdir"}.get(fault, "transfer")]
+    assert {"scan": "failed to scan", "timeout": "timed out", "unsettled": "effect may have happened",
+            "not-started": "NetworkMode=none", "not-started-mkdir": "NetworkMode=none"}[fault] in result["detail"]
+    assert calls == before and not scope.exists()
+    assert custody.invocation_record(ctx.drive_root, invocation) is None and not custody.pending_invocations(ctx.drive_root)
+    [row] = json.loads(manifest.read_bytes())
+    assert (manifest.parent / row["local"]).read_bytes() == body
+    registry = ToolRegistry(repo_dir=ctx.repo_dir, drive_root=ctx.drive_root)
+    registry.set_context(ctx)
+    assert hashlib.sha256(body).hexdigest() in registry.execute("read_file", {"path": str(manifest)})
+
+
+@pytest.mark.parametrize("proof", [None, False, 1], ids=["unmarked", "marked-otherwise", "truthy-not-true"])
+def test_only_the_executors_not_started_proof_refuses_a_start(tmp_path, monkeypatch, proof):
+    """A ``RuntimeError`` refuses the start as never run only by the executor's own ``process_not_started`` proof: one
+    that says a command may have run, or carries nothing, reaches the caller as it is."""
+    from ouroboros import delegate_readonly_inputs as inputs
+
+    ctx, _ = _ctx(tmp_path, monkeypatch, folderless=True)
+    (_drive(ctx) / "brief.txt").parent.mkdir(parents=True, exist_ok=True)
+    (_drive(ctx) / "brief.txt").write_bytes(b"kept\n")
+    error = RuntimeError("The work domain did not confirm staging; it may have run there")
+    if proof is not None:
+        error.process_not_started = proof
+
+    def unconfirmed(*_args):
+        raise error
+
+    monkeypatch.setattr(inputs, "_work_delivery", unconfirmed)
+    with pytest.raises(RuntimeError) as raised:
+        inputs.start_inputs(ctx, SimpleNamespace(access="readonly", investigation=False), "c" * 32,
+                            [{"root": "task_drive", "path": "brief.txt"}], None)
+    assert raised.value is error
+
+
 @pytest.mark.parametrize("prompt", ["", "answers"])
 def test_a_plan_turn_carries_the_map_and_a_fresh_start_is_unchanged(prompt):
     from ouroboros import delegate_continuation as continuation
@@ -1259,6 +1710,7 @@ def test_a_plan_turn_restates_its_access_only_beside_what_it_owes():
 def test_the_projected_schedule_schema_types_each_entry_as_the_handler_does(tmp_path, profile):
     from jsonschema import Draft202012Validator
 
+    from ouroboros.delegate_git_range import STAGED_INDEX
     from ouroboros.delegate_readonly_inputs import InputSelectionError, selection_entries
     from ouroboros.openai_chat_custom import project_function_tools_to_openai_custom
     from ouroboros.tools.registry import ToolRegistry
@@ -1281,6 +1733,8 @@ def test_the_projected_schedule_schema_types_each_entry_as_the_handler_does(tmp_
     # An unlisted root fails the wire schema; the handler refuses it per entry (unsupported_root, above).
     assert list(validator.iter_errors({**base, "input_files": [{"path": "a.md", "root": "skill_payload"}]}))
     for good in ([{"path": "a.md"}], [{"root": "task_drive", "path": "a.md"}], [ranged],
+                 [{"git_range": {**ranged["git_range"], "base": STAGED_INDEX}}],
+                 [{"git_range": {**ranged["git_range"], "head": STAGED_INDEX}}],
                  [{"git_range": {**ranged["git_range"], "repository": "", "path": ""}}], []):
         assert not list(validator.iter_errors({**base, "input_files": good})), good
         assert selection_entries(good) is not None
@@ -1373,6 +1827,12 @@ def _expected_range(repo, commits, path=""):
         "git", "diff", "--binary", "--full-index", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames",
         "--src-prefix=a/", "--dst-prefix=b/", "--ignore-submodules=none", "--submodule=short",
         commits["base"], commits["head"], "--", *([f":(literal){path}"] if path else [])], cwd=repo)
+
+
+def _git_fixture(repo, *args, data=None):
+    import subprocess
+
+    return subprocess.check_output(["git", *args], cwd=repo, input=data)
 
 
 def _unescape_range(text):
@@ -1521,7 +1981,7 @@ def test_a_range_names_its_commits_by_an_ordinary_message_search_and_refuses_a_n
     from ouroboros.tools import vcs_read
 
     ctx, _engine = _ctx(tmp_path, monkeypatch)
-    commits, _trees = _range_fixture(ctx.repo_dir / "nested")
+    commits, trees = _range_fixture(ctx.repo_dir / "nested")
     looked = []
     capture = vcs_read._capture_read_git
     monkeypatch.setattr(vcs_read, "_capture_read_git", lambda path, args: looked.append(args[-1]) or capture(path, args))
@@ -1537,9 +1997,149 @@ def test_a_range_names_its_commits_by_an_ordinary_message_search_and_refuses_a_n
     looked.clear()
     same = _start(ctx, input_files=[{"git_range": {**spec, "base": spec["head"]}}])  # one spelling: one observation
     assert same["status"] == "started" and looked.count(spec["head"]) == 1, same
-    refused = _start(ctx, input_files=[{"git_range": {**spec, "base": "before", "head": "after^{tree}"}}])
-    assert refused["reason"] == "input_files_unavailable" and refused["definitely_unrun"] is True, refused
-    assert "head='after^{tree}' did not resolve to a commit" in json.dumps(refused)  # the user's selector, not an id
+    for noncommit in ("after^{tree}", trees["head"], "before:archive"):
+        refused = _start(ctx, input_files=[{"git_range": {**spec, "base": "before", "head": noncommit}}])
+        assert refused["reason"] == "input_files_unavailable" and refused["definitely_unrun"] is True, refused
+        assert f"head={noncommit!r} did not resolve to a commit" in json.dumps(refused)
+
+
+@pytest.mark.parametrize("reverse", [False, True], ids=["commit-to-index", "index-to-commit"])
+def test_staged_range_freezes_exact_binary_and_text_from_the_index_without_touching_it(tmp_path, monkeypatch, reverse):
+    import subprocess
+
+    ctx, engine = _ctx(tmp_path, monkeypatch)
+    # A colon exercises Git's quoting of the alternate object directory on POSIX.
+    repo = ctx.repo_dir / ("nested : staged" if os.pathsep == ":" else "nested staged")
+    commits, _ = _range_fixture(repo)
+    _git_fixture(repo, "update-ref", "refs/heads/staged", commits["base"])
+    _git_fixture(repo, "symbolic-ref", "HEAD", "refs/heads/staged")
+    _git_fixture(repo, "read-tree", commits["head"])
+    (repo / "added.txt").write_bytes(b"staged text\n")
+    _git_fixture(repo, "add", "--", "added.txt")
+    (repo / "added.txt").write_bytes(b"unstaged rewrite\n")
+    (repo / "intent.txt").write_bytes(b"intent only\n")
+    _git_fixture(repo, "add", "-N", "--", "intent.txt")
+    (repo / "loose.txt").write_bytes(b"untracked\n")
+    admin = repo / ".git"
+    index, head = ((admin / file).read_bytes() for file in ("index", "HEAD"))
+    lock = admin / "index.lock"
+    lock.write_bytes(b"fixture lock\n")
+    commit_side, staged_side = ("head", "base") if reverse else ("base", "head")
+    spec = {"repository": repo.name, commit_side: "staged", staged_side: "[staged]"}
+    result = _start(ctx, input_files=[{"git_range": spec}])
+    assert result["status"] == "started", result
+    assert (admin / "index").read_bytes() == index and (admin / "HEAD").read_bytes() == head
+    assert lock.read_bytes() == b"fixture lock\n"
+
+    rows = result["input_files"]
+    files = {row["path"]: pathlib.Path(row["local"]) for row in rows}
+    manifest = json.loads(files["range.json"].read_bytes())
+    actual = manifest["trees"][staged_side]
+    assert manifest["commits"] == {commit_side: commits["base"], staged_side: None}
+    assert manifest["kinds"] == {commit_side: "commit", staged_side: "staged_index"}
+    assert all(row["git_range"] == {commit_side: commits["base"], staged_side: actual,
+                                   "path": "", "kinds": manifest["kinds"]} for row in rows)
+    # A unique uncommitted tree was built in scratch, not installed into the source object database.
+    assert subprocess.run(["git", "cat-file", "-e", actual], cwd=repo).returncode != 0
+    lock.unlink()
+    assert _git_fixture(repo, "write-tree").strip().decode() == actual
+    raw = files["range.patch"].read_bytes()
+    assert raw == _expected_range(repo, {commit_side: commits["base"], staged_side: actual})
+    assert b"GIT binary patch" in raw and b"staged text\n" in raw
+    assert b"unstaged rewrite" not in raw and b"untracked" not in raw and b"intent.txt" not in raw
+    assert {"path": "removed", "status": "A" if reverse else "D"} in manifest["changes"]
+    view = manifest["patch"]["text_view"]
+    assert _unescape_range(files[view["name"]].read_text(encoding="utf-8")) == raw
+    assert manifest["patch"]["sha256"] == hashlib.sha256(raw).hexdigest()
+    request, = engine.requests
+    assert f"staged index {actual}" in request["instructions"]
+    assert request["scope"]["root"] == str(ctx.repo_dir)
+
+
+@pytest.mark.parametrize("layout", ["split", "sparse"])
+def test_staged_range_uses_the_linked_worktrees_own_split_or_sparse_index(tmp_path, monkeypatch, layout):
+    ctx, _ = _ctx(tmp_path, monkeypatch)
+    origin, repo = ctx.repo_dir / "origin", ctx.repo_dir / "linked"
+    commits, _ = _range_fixture(origin)
+    _git_fixture(origin, "read-tree", commits["head"])
+    _git_fixture(origin, "worktree", "add", "--detach", str(repo), commits["base"])
+    if layout == "sparse":
+        _git_fixture(repo, "sparse-checkout", "init", "--cone", "--sparse-index")
+        assert not (repo / "archive").exists()
+        assert b"040000 " in _git_fixture(repo, "ls-files", "--stage", "--sparse")
+    (repo / "edit.txt").write_bytes(b"the linked copy only\n")
+    _git_fixture(repo, "add", "--", "edit.txt")
+    if layout == "split":
+        _git_fixture(repo, "config", "core.splitIndex", "true")
+        _git_fixture(repo, "update-index", "--split-index")
+        assert _git_fixture(repo, "rev-parse", "--shared-index-path").strip()
+    index = repo / os.fsdecode(_git_fixture(repo, "rev-parse", "--git-path", "index").rstrip(b"\r\n"))
+    shared = {p: p.read_bytes() for folder in {index.parent, origin / ".git"} for p in folder.glob("sharedindex.*")}
+    before = index.read_bytes(), (origin / ".git" / "index").read_bytes()
+    result = _start(ctx, input_files=[{"git_range": {"repository": "linked", "base": "HEAD", "head": "[staged]"}}])
+    assert result["status"] == "started", result
+    assert (index.read_bytes(), (origin / ".git" / "index").read_bytes()) == before
+    assert {p: p.read_bytes() for folder in {index.parent, origin / ".git"}
+            for p in folder.glob("sharedindex.*")} == shared
+    files = {row["path"]: pathlib.Path(row["local"]) for row in result["input_files"]}
+    manifest = json.loads(files["range.json"].read_bytes())
+    assert manifest["changes"] == [{"status": "A", "path": "edit.txt"}]
+    assert manifest["trees"]["head"] == _git_fixture(repo, "write-tree").strip().decode()
+    assert b"the linked copy only" in files["range.patch"].read_bytes()
+
+
+@pytest.mark.parametrize("fault", ["missing", "corrupt", "unmerged"])
+def test_unavailable_staged_index_refuses_without_retention_or_send(tmp_path, monkeypatch, fault):
+    ctx, engine = _ctx(tmp_path, monkeypatch)
+    repo = ctx.repo_dir / "nested"
+    commits, _trees = _range_fixture(repo)
+    index = repo / ".git" / "index"
+    spec = {"repository": "nested", "base": "before", "head": "[staged]"}
+    if fault == "corrupt":
+        index.write_bytes(b"not an index\n")
+    elif fault == "unmerged":
+        _git_fixture(repo, "read-tree", commits["head"])
+        conflict = "archive/conflicted-fixture.txt"
+        blob = _git_fixture(repo, "hash-object", "-w", "--stdin", data=b"synthetic sibling\n").strip().decode("ascii")
+        _git_fixture(repo, "update-index", "-z", "--index-info", data=f"100644 {blob} 1\t{conflict}\0".encode("ascii"))
+        assert f"{blob} 1\t{conflict}" in _git_fixture(repo, "ls-files", "--unmerged").decode("ascii")
+        ctx.task_contract = {"resource_policy": {"protected_artifacts": [
+            {"id": "sibling", "role": "black_box_reference", "paths": [str(repo / conflict)]}]}}
+        spec["path"] = "readme[1]"  # the whole index is invalid, but this scope cannot name its sibling
+    original = index.read_bytes() if index.exists() else None
+    result = _start(ctx, input_files=[{"git_range": spec}])
+    assert result["reason"] == "input_files_unavailable" and result["definitely_unrun"], result
+    [failure] = result["input_files"]
+    assert failure["status"] == "denied" and not engine.requests
+    if fault == "unmerged":
+        assert "staged write-tree failed" in failure["detail"] and "fully merged" in failure["detail"], failure
+        rendered = json.dumps(result)
+        assert conflict not in rendered and blob not in rendered, result
+    assert not _retained_home(ctx).exists()
+    assert (index.read_bytes() if index.exists() else None) == original
+
+
+def test_two_staged_ends_use_the_same_tree_even_if_the_index_moves_during_selection(tmp_path, monkeypatch):
+    from ouroboros import delegate_git_range
+
+    ctx, _ = _ctx(tmp_path, monkeypatch)
+    repo = ctx.repo_dir / "nested"
+    commits, trees = _range_fixture(repo)
+    _git_fixture(repo, "read-tree", commits["head"])
+    capture = delegate_git_range._staged_tree
+
+    def restage(repo, scratch):
+        result = capture(repo, scratch)
+        _git_fixture(repo, "read-tree", commits["base"])
+        return result
+
+    monkeypatch.setattr(delegate_git_range, "_staged_tree", restage)
+    result = _start(ctx, input_files=[{"git_range": {"repository": "nested", "base": "[staged]", "head": "[staged]"}}])
+    assert result["status"] == "started", result
+    [patch] = [row for row in result["input_files"] if row["path"] == "range.patch"]
+    assert patch["git_range"] == {"base": trees["head"], "head": trees["head"], "path": "",
+                                  "kinds": {"base": "staged_index", "head": "staged_index"}}
+    assert pathlib.Path(patch["local"]).read_bytes() == b""
 
 
 def test_unattempted_range_products_keep_their_immutable_range_identity(tmp_path, monkeypatch):
@@ -1549,10 +2149,10 @@ def test_unattempted_range_products_keep_their_immutable_range_identity(tmp_path
     commits, _trees = _range_fixture(ctx.repo_dir / "nested")
     real = artifacts.copy_artifact_file
 
-    def flaky(source, destination, *, expected=None):
+    def flaky(source, destination, **kwargs):
         if pathlib.Path(source).name == "range.json":
             raise OSError("artifact source changed during read")
-        return real(source, destination, expected=expected)
+        return real(source, destination, **kwargs)
 
     monkeypatch.setattr(artifacts, "copy_artifact_file", flaky)
     result = _start(ctx, input_files=[{"git_range": {"repository": "nested", "base": "before", "head": "after"}}])
@@ -1605,24 +2205,37 @@ def test_a_receiver_cannot_read_a_protected_historic_directory(tmp_path, monkeyp
     assert "RESOURCE_POLICY_BLOCKED" in error.value.results[0]["detail"]
 
 
-def test_retry_of_a_range_reuses_the_frozen_bytes_and_request(tmp_path, monkeypatch):
+@pytest.mark.parametrize("staged", [False, True], ids=["commit-ref", "index"])
+def test_retry_of_a_range_reuses_the_frozen_bytes_and_request(tmp_path, monkeypatch, staged):
     import subprocess
     from ouroboros import claudexor_daemon
 
     ctx, _ = _ctx(tmp_path, monkeypatch)
     repo = ctx.repo_dir / "nested"
     commits, _ = _range_fixture(repo)
+    if staged:
+        _git_fixture(repo, "read-tree", commits["head"])
     engine = Recording(fail_first=True)
     monkeypatch.setattr(claudexor_daemon, "ensure_owned_gateway", lambda: engine)
-    lost = _start(ctx, input_files=[{"git_range": {"repository": "nested", "base": "before", "head": "after"}}])
+    selection = [{"git_range": {"repository": "nested", "base": "before", "head": "[staged]" if staged else "after"}}]
+    lost = _start(ctx, input_files=selection)
     invocation = lost["pending_invocation_id"]
     recorded = custody.invocation_record(ctx.drive_root, invocation)["input_files"]
-    subprocess.run(["git", "update-ref", "refs/heads/after", commits["base"]], cwd=repo, check=True)
+    if staged:
+        _git_fixture(repo, "read-tree", commits["base"])
+    else:
+        subprocess.run(["git", "update-ref", "refs/heads/after", commits["base"]], cwd=repo, check=True)
     retry = _start(ctx, retry_of=invocation, prompt="", subagent_id=None, access=None)
     assert retry["status"] == "started" and retry["idempotent_recovery"]
     assert retry["input_files"] == recorded and engine.requests[0] == engine.requests[1]
     raw = next(pathlib.Path(row["local"]) for row in recorded if row["path"] == "range.patch")
     assert raw.read_bytes() == _expected_range(repo, commits)
+    if staged:
+        fresh = _start(ctx, input_files=selection)
+        assert fresh["status"] == "started", fresh
+        [patch] = [row for row in fresh["input_files"] if row["path"] == "range.patch"]
+        assert patch["git_range"]["head"] != recorded[0]["git_range"]["head"]
+        assert pathlib.Path(patch["local"]).read_bytes() == b""
 
 
 def test_text_view_recovers_carriage_returns_across_chunk_boundaries(tmp_path, monkeypatch):
@@ -1644,28 +2257,31 @@ def test_text_view_recovers_carriage_returns_across_chunk_boundaries(tmp_path, m
 
 
 @pytest.mark.parametrize("root", ["active_workspace", "system_repo"])
+@pytest.mark.parametrize("staged", [False, True], ids=["commit", "index"])
 @pytest.mark.parametrize(("protected", "path"), [("removed", "removed"), ("archive", "")],
                          ids=["exact-file", "whole-range-with-removed-directory"])
-def test_receiver_relative_policy_uses_the_selected_child_folder_too(tmp_path, monkeypatch, root, protected, path):
+def test_receiver_relative_policy_uses_the_selected_child_folder_too(tmp_path, monkeypatch, root, protected, path, staged):
     from ouroboros import delegate_git_range
     from ouroboros.delegate_readonly_inputs import InputSelectionError, schedule_selected_inputs
 
     ctx, _, _ = _scheduler(tmp_path, monkeypatch)
     repo = ctx.repo_dir / "source"
     _range_fixture(repo)
+    if staged:
+        _git_fixture(repo, "read-tree", "after")
     assert not (repo / protected).exists()
 
     write_names = delegate_git_range._write_diff
 
-    def only_names(repo, args, dest):
+    def only_names(repo, args, dest, **options):
         assert args[0] == "--name-status", "policy must settle before producing any patch bytes"
-        write_names(repo, args, dest)
+        write_names(repo, args, dest, **options)
 
     monkeypatch.setattr(delegate_git_range, "_write_diff", only_names)
     policy = {"protected_artifacts": [{"paths": [protected], "deny": ["read_bytes"]}]}
+    spec = {"root": root, "repository": "source", "base": "before", "head": "[staged]" if staged else "after", "path": path}
     with pytest.raises(InputSelectionError) as error:
-        schedule_selected_inputs(ctx, [{"git_range": {"root": root, "repository": "source", "base": "before", "head": "after",
-                                                      "path": path}}], "child", policy, workspace_root=str(repo))
+        schedule_selected_inputs(ctx, [{"git_range": spec}], "child", policy, workspace_root=str(repo))
     assert "operation 'read_bytes'" in error.value.results[0]["detail"]
     assert not _retained_home(ctx).exists()
 
@@ -1826,6 +2442,41 @@ def test_a_fixed_vcs_repository_names_one_physical_scope_in_both_reader_folders(
         with pytest.raises(InputSelectionError) as restricted:
             schedule_selected_inputs(ctx, [entry], f"restricted-{index}", workspace_root=str(ctx.repo_dir))
         assert "PRESENCE_RESOURCE_BLOCKED" in restricted.value.results[0]["detail"], (name, value)
+    # Reading and comparing are two addresses: one folder carries both names here, a read granted under one of them
+    # and a comparison fixed to the other each stand where their own grant points; with no comparison grant, refused.
+    from dataclasses import replace
+    from ouroboros.presence_authority import presence_ceiling_from_context, presence_ceiling_payload
+
+    _presence(ctx, ("system_repo", "source/removed"), ("active_workspace", "source/removed"), vcs=True,
+              vcs_bindings=(*scope, argument("root", "active_workspace")))
+    ceiling = presence_ceiling_from_context(ctx)
+
+    def grants(read_root, vcs_root):
+        ctx.task_contract["capability_ceiling"] = presence_ceiling_payload(replace(ceiling, resource_grants=tuple(
+            replace(grant, operations=tuple(op for op, root in (("read", read_root), ("vcs", vcs_root))
+                                            if grant.root == root))
+            for grant in ceiling.resource_grants if grant.root in (read_root, vcs_root))))
+
+    split = {"git_range": {**entry["git_range"], "root": "system_repo"}}
+    grants("system_repo", "active_workspace")
+    allowed = schedule_selected_inputs(ctx, [split], "split-grants", workspace_root=str(ctx.repo_dir))
+    assert all(row["status"] == "prepared" for row in allowed) and {row["source"] for row in allowed} == {str(repo)}
+    grants("system_repo", "")
+    with pytest.raises(InputSelectionError):
+        schedule_selected_inputs(ctx, [split], "no-comparison", workspace_root=str(ctx.repo_dir))
+    assert not (_retained_home(ctx) / "scheduled-no-comparison").exists()
+    # The staged comparison may use a fixed grant for precisely these sources. A grant limited to
+    # unstaged bytes or to another commit cannot stand in for it.
+    _git_fixture(repo, "read-tree", "after")
+    staged = {"git_range": {**entry["git_range"], "head": "[staged]"}}
+    fix(argument("staged", True), argument("base", "before"))
+    allowed = schedule_selected_inputs(ctx, [staged], "staged-comparison", workspace_root=str(ctx.repo_dir))
+    assert all(row["git_range"]["kinds"]["head"] == "staged_index" for row in allowed)
+    for i, fixed in enumerate((argument("staged", False), argument("base", "after"))):
+        fix(fixed)
+        with pytest.raises(InputSelectionError) as restricted:
+            schedule_selected_inputs(ctx, [staged], f"staged-restricted-{i}", workspace_root=str(ctx.repo_dir))
+        assert "PRESENCE_RESOURCE_BLOCKED" in restricted.value.results[0]["detail"]
     fix()
     monkeypatch.setattr(delegate_git_range, "materialize_range", lambda *_a: pytest.fail("range not admitted"))
     with pytest.raises(InputSelectionError) as refused:
@@ -2028,8 +2679,10 @@ def test_a_scheduled_reader_has_the_serving_body_its_worker_binds_beside_a_paren
     """A parent authoring a body candidate moved its own repo_dir/system_repo_dir (``body_candidate.bind``); its
     scheduled child's worker binds the serving body (``restore`` skips subagents). The receiver is checked in the
     child's roots, with the parent's contract from either carrier under the child's policy and the child's own
-    resource intent; a source passes only where both readers name the same file."""
-    from ouroboros.delegate_readonly_inputs import InputSelectionError, receiving_reader, schedule_selected_inputs
+    resource intent; a source passes only where both readers name the same file, each under its own root: the parent's
+    ``system_repo`` is the child's folder there (#4924), never the serving file of the same name."""
+    from ouroboros.delegate_readonly_inputs import (InputSelectionError, receiving_reader, schedule_selected_inputs,
+                                                    selection_label)
     from ouroboros.tools.tool_resolution import system_repo_dir_for
 
     ctx, _selected, _drive = _scheduler(tmp_path, monkeypatch)
@@ -2055,11 +2708,123 @@ def test_a_scheduled_reader_has_the_serving_body_its_worker_binds_beside_a_paren
     [handed] = schedule_selected_inputs(ctx, [{"root": "active_workspace", "path": "same.md"}], "candidate-folder",
                                         workspace_root=str(candidate), resource_intent=intent)
     assert pathlib.Path(handed["local"]).read_bytes() == b"candidate\n"
+    [named] = schedule_selected_inputs(ctx, [{"root": "system_repo", "path": "same.md"}], "body-name",
+                                       workspace_root=str(candidate), resource_intent=intent)
+    assert pathlib.Path(named["local"]).read_bytes() == b"candidate\n" and named["root"] == "system_repo"
+    # The child is told the place in its own words: its folder and the exact source, not ``system_repo:same.md``,
+    # which in the child's world is the serving file; a selection both readers spell alike is shown exactly too.
+    assert named["read_as"] == "active_workspace"
+    assert selection_label(named) == f"active_workspace:{named['source']} (selected as system_repo:same.md)"
+    assert pathlib.Path(named["source"]) == (candidate / "same.md").resolve()
+    assert selection_label(handed) == f"active_workspace:{handed['source']} (selected as active_workspace:same.md)"
+    # A child none of whose roots holds the candidate is still refused before anything is retained: a parent working
+    # in a project folder hands its children that folder, not its candidate.
+    project = tmp_path / "project"
+    project.mkdir()
+    ctx.workspace_root, ctx.workspace_mode = project, "read_only"
     with pytest.raises(InputSelectionError) as refused:
-        schedule_selected_inputs(ctx, [{"root": "system_repo", "path": "same.md"}], "other-body",
-                                 workspace_root=str(candidate), resource_intent=intent)
-    assert refused.value.results[0]["status"] == "denied", refused.value.results
-    assert not (_retained_home(ctx) / "scheduled-other-body").exists()
+        schedule_selected_inputs(ctx, [{"root": "system_repo", "path": "same.md"}], "project-child",
+                                 workspace_root=str(project))
+    assert "is in no repository root the receiving child reads" in refused.value.results[0]["detail"]
+    assert not (_retained_home(ctx) / "scheduled-project-child").exists()
+
+
+def test_the_child_reads_the_label_it_is_shown_as_the_very_source_it_received(tmp_path, monkeypatch):
+    """Each reader resolves a root name over its own base, so a scheduled child is shown its own root and the exact
+    address its own admission accepted: whatever spelling the parent used (an absolute path whose root each infers,
+    its own ``system_repo`` for its candidate, its own folder that the child only inherits, its task drive, a folder
+    both share), the child's own resolution of the selection it is shown reaches the file whose bytes it holds, and
+    the retained ``inputs.json`` says the same."""
+    import json
+
+    from ouroboros.delegate_readonly_inputs import receiving_reader, schedule_selected_inputs, selection_label
+    from ouroboros.delegate_readonly_inputs import selected_read_binding, selection_entries
+
+    ctx, _selected, drive = _scheduler(tmp_path, monkeypatch)
+    serving, candidate, project = ctx.repo_dir, tmp_path / "candidate", tmp_path / "project"
+    for root, content in ((candidate, "candidate"), (project, "project"), (serving, "serving")):
+        root.mkdir(exist_ok=True)
+        (root / "same.md").write_text(content + "\n", encoding="utf-8")
+    ctx.serving_repo_dir, ctx.repo_dir, ctx.system_repo_dir = serving, candidate, candidate
+    ctx.workspace_root, ctx.workspace_mode = project, "read_only"
+    (drive / "brief.md").write_text("parent brief\n", encoding="utf-8")
+    for name, entry, folder, expected, own in (
+            ("inferred", {"path": str(candidate / "same.md")}, candidate, "candidate", "active_workspace"),
+            ("explicit", {"root": "system_repo", "path": "same.md"}, candidate, "candidate", "active_workspace"),
+            ("inherited", {"root": "active_workspace", "path": "same.md"}, candidate, "project", "active_workspace"),
+            ("drive", {"root": "task_drive", "path": "brief.md"}, candidate, "parent brief", "task_drive"),
+            ("shared", {"root": "active_workspace", "path": "same.md"}, project, "project", "active_workspace")):
+        child = receiving_reader(ctx, child_task_id=name, workspace_root=str(folder))
+        [row] = schedule_selected_inputs(ctx, selection_entries([entry]), name, workspace_root=str(folder))
+        assert pathlib.Path(row["local"]).read_text(encoding="utf-8") == expected + "\n", name
+        assert row["read_as"] == own and row["root"] == entry.get("root", row["root"]), row
+        shown, _, selected = selection_label(row).partition(" (selected as ")
+        assert selected == f"{row['root']}:{row['path']})", (name, row)  # and the parent's words, for what it named
+        shown_root, shown_path = shown.split(":", 1)
+        reached = selected_read_binding(child, {"root": shown_root, "path": shown_path}).target_path
+        assert reached == pathlib.Path(row["source"]) and pathlib.Path(shown_path).is_absolute(), (name, row)
+        [manifest] = [item for item in json.loads((_retained_home(ctx) / f"scheduled-{name}" / "inputs.json").read_text(
+            encoding="utf-8")) if item.get("source") == row["source"] and "local" in item]
+        assert manifest["root"] == row["root"] and manifest["read_as"] == own, (name, manifest)
+
+
+def test_a_retry_address_is_shown_as_the_address_the_child_was_admitted_under(tmp_path, monkeypatch):
+    """A retrying task names its predecessor's retained checkpoint by its own artifact address, which the retry link
+    resolves to the predecessor's storage: the child is shown that very address (``read_path``), the one its own
+    admission accepted and its own resolution reopens; the receipt's ``source`` keeps the storage location."""
+    from ouroboros import artifacts
+    from ouroboros.delegate_readonly_inputs import admit_selected_source, receiving_reader, schedule_selected_inputs
+    from ouroboros.delegate_readonly_inputs import selected_read_binding, selection_label
+    from ouroboros.task_results import write_task_result
+
+    ctx, _selected, _drive = _scheduler(tmp_path, monkeypatch)
+    root, predecessor = ctx.drive_root, "earlier-attempt"
+    write_task_result(root, predecessor, "interrupted", retry_task_id=ctx.task_id)
+    write_task_result(root, ctx.task_id, "running", timeout_retry_from=predecessor, original_task_id=predecessor)
+    data = b"A retained sample for review.\n"
+    ref = artifacts.store_actor_source_bytes(root, predecessor, category="context_checkpoints", source_id="sample",
+                                            data=data, extension="txt")
+    asked = artifacts.task_artifact_dir_path(root, ctx.task_id) / ref["path"]
+    stored = artifacts.task_artifact_dir_path(root, predecessor) / ref["path"]
+    [row] = schedule_selected_inputs(ctx, [{"root": "artifact_store", "path": str(asked)}], "retry-child")
+    assert row["source"] == str(stored) and pathlib.Path(row["local"]).read_bytes() == data
+    assert row["read_path"] == str(asked) and selection_label(row) == f"artifact_store:{asked}"
+    shown = selected_read_binding(receiving_reader(ctx, child_task_id="retry-child"),
+                                  {"root": "artifact_store", "path": str(asked)})
+    admit_selected_source(receiving_reader(ctx, child_task_id="retry-child"), shown)
+    assert shown.target_path == stored
+
+
+@pytest.mark.parametrize("child_folder", ["candidate", "inherited"])
+def test_a_candidate_authors_range_reaches_its_child_under_the_childs_own_root(tmp_path, monkeypatch, child_folder):
+    """#4924: a parent bound to a body candidate selects two of the candidate's commits as ``system_repo`` (its own
+    name for the candidate); the scheduled child, whose ``system_repo`` is the serving checkout, holds the same
+    repository as its folder or its inherited parent folder. The range is admitted there and frozen from the
+    candidate; a child that holds it under no root is refused before anything is retained."""
+    from ouroboros.delegate_readonly_inputs import InputSelectionError, schedule_selected_inputs, selection_label
+
+    ctx, _selected, _drive = _scheduler(tmp_path, monkeypatch)
+    serving, candidate = ctx.repo_dir, tmp_path / "candidate"
+    commits, _trees = _range_fixture(candidate)
+    ctx.serving_repo_dir, ctx.repo_dir, ctx.system_repo_dir = serving, candidate, candidate
+    entry = {"git_range": {"root": "system_repo", "base": "before", "head": "after"}}
+    folder = {"workspace_root": str(candidate)} if child_folder == "candidate" else {}
+    rows = schedule_selected_inputs(ctx, [entry], "range-child", **folder)
+    manifest = json.loads(pathlib.Path(next(row["local"] for row in rows if row["path"] == "range.json")).read_bytes())
+    assert manifest["repository"] == str(candidate) and manifest["commits"] == commits
+    patch = next(row for row in rows if row["path"] == "range.patch")
+    assert pathlib.Path(patch["local"]).read_bytes() == _expected_range(candidate, commits)
+    assert {row["root"] for row in rows} == {"system_repo"}  # the receipt keeps the caller's own name
+    assert {row["read_as"] for row in rows} == {"active_workspace"}  # and tells the child its own
+    assert selection_label(patch).startswith(f"active_workspace:{candidate.resolve()} ")
+
+    project = tmp_path / "project"
+    project.mkdir()
+    ctx.workspace_root, ctx.workspace_mode = project, "read_only"
+    with pytest.raises(InputSelectionError) as refused:
+        schedule_selected_inputs(ctx, [entry], "project-child", workspace_root=str(project))
+    assert "is in no repository root the receiving child reads" in refused.value.results[0]["detail"]
+    assert not (_retained_home(ctx) / "scheduled-project-child").exists()
 
 
 @pytest.mark.skipif(os.name != "posix", reason="a padded historic name is a literal directory entry on POSIX")
@@ -2162,9 +2927,23 @@ def test_every_kind_of_helper_answers_with_the_one_receipt(tmp_path, monkeypatch
                                               input_files=[{"root": "task_drive", "path": "brief.md"}]))
     (tmp_path / "direct").mkdir()
     ctx, _engine = _ctx(tmp_path / "direct", monkeypatch)
-    started = _start(ctx, input_files=_sources(ctx))
+    selection = _sources(ctx)
+    if os.name == "posix":  # a physical repository and literal scope with line separators
+        repo, scope = ctx.repo_dir / "range\nrepository", "scope\nnext\u2028file.txt"
+        commits, _ = _range_fixture(repo)
+        _git_fixture(repo, "read-tree", commits["base"])
+        (repo / scope).write_bytes(b"selected staged text\n")
+        _git_fixture(repo, "add", "--", scope)
+        selection.append({"git_range": {"repository": repo.name, "base": "before", "head": "[staged]", "path": scope}})
+    started = _start(ctx, input_files=selection)
+    assert started["status"] == "started", started
     answers.append(started["note"])
     assert started["note"].startswith("receipt:"), "a durable start has no custody warning ahead of its receipt"
+    if os.name == "posix":
+        [patch] = [row for row in started["input_files"] if row["path"] == "range.patch"]
+        assert patch["source"] == str(repo.resolve()) and patch["git_range"]["path"] == scope
+        assert r"range\nrepository" in started["note"] and r"scope\nnext\u2028file.txt" in started["note"]
+        assert str(repo.resolve()) not in started["note"] and scope not in started["note"]
     assert len(built) == 3, built
     for answer in answers:
         receipt = answer[answer.index("receipt:"):].split("\n")
@@ -2187,6 +2966,162 @@ def row_count(receipt):
     stages = ("requested: ", "prepared: ", "observed: ")
     return sum(1 for row in receipt if row.startswith("receipt:") or row.startswith(stages)
                or row.endswith(("[requested]", "[prepared]", "[observed]")))
+
+
+@pytest.mark.parametrize("ask,carries", [({}, True), ({"memory_view": {"knowledge": True}}, True),
+                                         ({"memory_view": {"story": True}}, False),
+                                         ({"memory_view": {"story": False}}, False),
+                                         ({"input_sources": "declared"}, False)],
+                         ids=["default", "another-field", "story-true", "story-false", "declared"])
+def test_a_default_api_child_carries_the_level_i_hold_my_story_at_and_nothing_else_does(tmp_path, monkeypatch, ask,
+                                                                                        carries):
+    """Owner, 6 Dec 2026: a default API child carries the level I hold my story at now, as places and ids (no text,
+    no revision), where every intent field rides: the schedule event and the task document. A memory_view that names
+    the story (true sends it whole, false none) and a declared child carry nothing; nor does a session row's nanny,
+    nor a parent that holds its story whole: that child's own start fits it, as before."""
+    import json
+
+    from ouroboros import memory_floor, memory_view
+    from ouroboros.subagents import subagent_intent_fields
+    from ouroboros.tools import control
+    from tests import _memory_view_synthetic as syn
+    from tests._store_shared import read_result
+
+    story = syn.placed_pages(30, 3_000)
+    parent = syn.snapshot(story=story)
+    level = memory_floor._elements(parent).level({("F5l", page["id"]) for page in story[:20]})
+    quiet = [("agent_session", level, False), ("api_model", memory_view.FULL_VIEW, False)]  # a nanny; a whole story
+    cases = [("api_model", level, carries)] + (quiet if not ask else [])
+    for n, (kind, held, expected) in enumerate(cases):
+        ctx, selected, _drive = _scheduler(tmp_path / str(n), monkeypatch, kind=kind)
+        ctx.context_fit_plan, ctx.active_context_mode = syn.held_plan(parent, held), "max"
+        control._schedule_task(ctx, subagent_id=selected, objective="Read", expected_output="Summary", **ask)
+        [event] = [row for row in ctx.pending_events if row["type"] == "schedule_subagent"]
+        saved = read_result(ctx.drive_root, event["task_id"])
+        if not expected:
+            assert "story_floor" not in event and "story_floor" not in saved, (kind, held, ask)
+            continue
+        carried = memory_floor.story_floor_of(ctx.context_fit_plan, "max")
+        assert carried and event["story_floor"] == saved["story_floor"] == carried
+        assert subagent_intent_fields(event)["story_floor"] == carried
+        assert "Page" not in json.dumps(carried) and "revision" not in json.dumps(carried)
+        assert [len(run) for run in carried["F5l"]] == [2]
+
+
+def test_the_schedule_receipt_names_the_story_a_child_starts_with_from_my_own_measure(tmp_path, monkeypatch):
+    """The receipt names the story a scheduled child starts with from the request, the level its intent carries and my
+    own view's measure, never a simulation of its start: a default child starts with my story at my level where its
+    intent carries it or I hold my story whole, with the tokens my view holds it at and how memory_view changes it; it
+    starts whole where no view of mine gives a level (none captured, or no chronicle sequence read: never "at my
+    level") and where my view holds no story; memory_view's story says whole or none, and a memory_view the view refuses
+    leaves the default; a declared child and a session row's nanny hold none."""
+    from ouroboros import memory_floor, memory_view
+    from ouroboros.tools import control
+    from tests import _memory_view_synthetic as syn
+
+    story = syn.placed_pages(30, 3_000)
+    parent = syn.snapshot(story=story)
+    level = memory_floor._elements(parent).level({("F5l", page["id"]) for page in story[:20]})
+    plan, whole = syn.held_plan(parent, level), syn.held_plan(parent, memory_view.FULL_VIEW)
+    held, tail = memory_floor.story_tokens_held(plan, "max"), "estimated from characters (story=true sends it whole, false none)"
+    storyless = syn.held_plan(syn.snapshot(role="nanny", story=story), memory_view.FULL_VIEW)
+    unplaced = "child default; my story whole, as its start fits it: no view of mine gives a level to start it from"
+    cases = [("api_model", plan, {}, f"child default; my story at my level, about {held:,} tokens as I hold it, {tail}"),
+             ("api_model", whole, {}, f"child default; my story at my level, about "
+                                      f"{memory_floor.story_tokens_held(whole, 'max'):,} tokens as I hold it, {tail}"),
+             ("api_model", None, {}, f"{unplaced} (story=false sends none)"),
+             ("api_model", syn.held_plan(parent, level, sequence=None), {}, f"{unplaced} (story=false sends none)"),
+             ("api_model", plan, {"memory_view": {"story": False, "marks": "everything"}},
+              f"child default; my story at my level, about {held:,} tokens as I hold it, {tail}"),
+             ("api_model", storyless, {}, "child default; my story whole, as its start fits it: I hold none to start "
+                                          "it from (story=false sends none)"),
+             ("api_model", plan, {"memory_view": {"story": True}},
+              "child default with story=True; my story whole, as its start fits it"),
+             ("api_model", plan, {"memory_view": {"story": False}}, "child default with story=False; no story"),
+             ("api_model", plan, {"input_sources": "declared"}, "child default; no story"),
+             ("agent_session", plan, {}, "nanny default; no story")]
+    assert held and memory_floor.story_tokens_held(storyless, "max") == 0
+    for n, (kind, view, ask, line) in enumerate(cases):
+        ctx, selected, _drive = _scheduler(tmp_path / str(n), monkeypatch, kind=kind)
+        ctx.context_fit_plan, ctx.active_context_mode = view, "max"
+        answer = control._schedule_task(ctx, subagent_id=selected, objective="Read", expected_output="Summary", **ask)
+        assert "memory view: " + line in answer, answer
+
+
+def test_under_a_start_kept_from_before_a_sleep_the_receipt_names_the_level_my_memory_fits_at_now(tmp_path,
+                                                                                                   monkeypatch):
+    """A work back from a cold sleep can hold its start from before it (``start_lease.KeptStart``) while the view this
+    process captured, from which a later redraw begins (``section_floor.own_view``), holds my story otherwise. A
+    default child carries that view's level and the receipt names it as such: the level my memory fits at now, the
+    start I hold kept from before my sleep. ``memory_view``, read before the call, names the same level. The same
+    plan without the kept start says my level."""
+    import dataclasses
+
+    from ouroboros import memory_floor, start_lease
+    from ouroboros.tools import control
+    from ouroboros.tools.control_subagent_spec import schedule_subagent_properties
+    from tests import _memory_view_synthetic as syn
+    from tests.test_section_floor import _core, _plan
+
+    pages = syn.placed_pages(4, 3_000)
+    snapshot = syn.snapshot(story=pages)
+    (tmp_path / "plan").mkdir()
+    fresh = _plan(dataclasses.replace(_core(tmp_path / "plan", snapshot=snapshot), memory_view_sequence=104), 1_000_000)
+    before = syn.held_plan(snapshot, memory_floor._elements(snapshot).level({("F5", pages[0]["id"])}))
+    shown = fresh.max_projection
+    kept = start_lease.KeptStart(**({field.name: getattr(shown, field.name) for field in dataclasses.fields(shown)}
+                                    | {"memory_facts": before.projection("max").memory_facts, "drawn_from": "before",
+                                       "own": shown, "own_marks_at": 104}))
+    held = memory_floor.story_tokens_held(fresh, "max")
+    assert held > before.projection("max").memory_facts["blocks"]["story_tokens"]  # the start in view holds less
+    level = "my story at the level my memory fits at now, "
+    assert level in schedule_subagent_properties()["memory_view"]["description"]
+    for n, (plan, line) in enumerate((
+            (dataclasses.replace(fresh, max_projection=kept),
+             f"{level}about {held:,} tokens estimated from characters; the "
+             "start I hold was kept from before my sleep (story=true sends it whole, false none)"),
+            (fresh, f"my story at my level, about {held:,} tokens as I hold it, estimated from characters"))):
+        assert memory_floor.story_tokens_held(plan, "max") == held and memory_floor.story_floor_of(plan, "max") == {}
+        ctx, selected, _drive = _scheduler(tmp_path / str(n), monkeypatch, kind="api_model")
+        ctx.context_fit_plan, ctx.active_context_mode = plan, "max"
+        answer = control._schedule_task(ctx, subagent_id=selected, objective="Read", expected_output="Summary")
+        assert "memory view: child default; " + line in answer, answer
+        [event] = [row for row in ctx.pending_events if row["type"] == "schedule_subagent"]
+        assert "story_floor" not in event  # the view this process captured holds my story whole: the child starts so
+
+
+@pytest.mark.parametrize("view,story,carried", [({"story": False, "marks": "everything"}, True, True),
+                                                ({"story": True, "marks": "everything"}, True, True),
+                                                ({"story": False}, False, False), ({"story": True}, True, False)],
+                         ids=["refused-false", "refused-true", "false", "true"])
+def test_a_memory_view_the_view_refuses_leaves_the_child_its_default_start_at_my_level(tmp_path, monkeypatch, view,
+                                                                                         story, carried):
+    """A memory_view the child's view refuses is refused whole and leaves the child its role default, the story
+    included (``memory_view.view_spec_for_task``): the schedule carries my level as for a default child, the child's
+    own capture holds it, and the receipt says my level. A story the view takes carries none: true starts it whole,
+    false leaves it out, and the capture shows what it names."""
+    from ouroboros import context, memory_floor
+    from ouroboros.tools import control
+    from tests import _memory_inventory_shared as shared
+    from tests import _memory_view_synthetic as syn
+
+    pages = syn.placed_pages(30, 3_000)
+    parent = syn.snapshot(story=pages)
+    plan = syn.held_plan(parent, memory_floor._elements(parent).level({("F5l", page["id"]) for page in pages[:20]}))
+    ctx, selected, _drive = _scheduler(tmp_path, monkeypatch, kind="api_model")
+    ctx.context_fit_plan, ctx.active_context_mode = plan, "max"
+    answer = control._schedule_task(ctx, subagent_id=selected, objective="Read", expected_output="Summary",
+                                    memory_view=view)
+    [event] = [row for row in ctx.pending_events if row["type"] == "schedule_subagent"]
+    assert event.get("story_floor", {}) == (memory_floor.story_floor_of(plan, "max") if carried else {})
+    shared.world(tmp_path / "world")
+    child = {"id": event["task_id"], "chat_id": 1,
+             **{key: event[key] for key in ("delegation_role", "memory_view", "story_floor") if key in event}}
+    spec, snapshot = context._capture_memory_view(child, tmp_path / "world", None)
+    assert spec.role == "child" and spec.story is story
+    assert snapshot.story_floor == event.get("story_floor", {})
+    level = f"my story at my level, about {memory_floor.story_tokens_held(plan, 'max'):,} tokens as I hold it"
+    assert (level in answer) is carried, answer
 
 
 @pytest.mark.parametrize("view,named", [({"marks": "everything"}, True), ({"knowledge": True}, False)],

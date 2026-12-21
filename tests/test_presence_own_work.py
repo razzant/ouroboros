@@ -13,12 +13,11 @@ import types
 import pytest
 
 from ouroboros.presence_authority import PresenceAuthorityError, presence_ceiling_from_payload, presence_ceiling_payload
-from tests.frozen_presence_authority import build_presence_capability_ceiling
+from tests._presence_authority_fixtures import _ceiling
 from tests.frozen_presence_capabilities import PresenceToolTarget
 from ouroboros.task_results import load_task_result, write_task_result
 from ouroboros.tools.registry import ToolContext, ToolRegistry
 from ouroboros.utils import append_jsonl, atomic_write_json
-from tests.test_presence_authority import _resolution
 from tests._store_shared import unavailable_store
 
 BINDING = "a" * 32
@@ -41,13 +40,6 @@ def _work(root, task_id, status, *, binding=BINDING, key=HERE, **fields):
     metadata = {"presence": _presence(binding, key)} if binding else {}
     fields.setdefault("delegation_role", "root")
     write_task_result(root, task_id, status, metadata=metadata, description=f"goal of {task_id}", **fields)
-
-
-def _ceiling(*targets):
-    return build_presence_capability_ceiling(
-        skill_name="community-helper", skill_content_hash="c" * 64,
-        state_fingerprint="d" * 64, resolution=_resolution(*targets),
-    )
 
 
 def _registry(root, ceiling=None, *, binding=BINDING, key=HERE, task_id="presence-turn-1"):
@@ -693,6 +685,27 @@ def test_a_presence_child_inherits_only_the_binding_through_real_admission(tmp_p
                                                                        ceiling=False))
     assert "presence_binding_authority" not in plain_evt
     assert not {"presence", "presence_binding_authority"} & set(plain["metadata"])
+
+
+@pytest.mark.parametrize("hint", [None, {"kind": "room_default", "project_id": "room-x"}], ids=["none", "stale-room"])
+def test_a_folderless_places_helper_writes_no_folder_intent_while_mains_keeps_the_repository(tmp_path, monkeypatch,
+                                                                                               hint):
+    """A place's turn with no folder and no room schedules an ordinary helper through real admission: the helper
+    writes no intent of its own, so it keeps its place's binding and default; it is never handed the system
+    repository its parent works in by default, a room default its parent still carries from older work, or a
+    folderless scratch its receipt would promise staging for. Its grandchild stays so. The owner's ordinary parent
+    in the same position keeps the repository by name (``system_repo``)."""
+    metadata = {"presence": _presence(), "source": "presence", **({"resource_intent": hint} if hint else {})}
+    evt, child = _admitted_child(tmp_path, monkeypatch, _parent(tmp_path, metadata))
+    assert not evt["resource_intent"] and not child["metadata"].get("resource_intent")
+    assert not evt.get("project_id") and not child.get("project_id")
+    grand_evt, grandchild = _admitted_child(tmp_path, monkeypatch, _parent(
+        tmp_path, _worker_metadata(child), task_id=child["id"]))
+    assert not grand_evt["resource_intent"] and not grandchild["metadata"].get("resource_intent")
+
+    plain_evt, plain = _admitted_child(tmp_path, monkeypatch, _parent(tmp_path, {}, task_id="owner-root",
+                                                                       ceiling=False))
+    assert plain_evt["resource_intent"] == plain["metadata"]["resource_intent"] == {"kind": "system_repo"}
 
 
 def test_a_lost_or_null_carrier_cannot_widen_an_inherited_ceiling(tmp_path, monkeypatch):

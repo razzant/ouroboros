@@ -5,33 +5,30 @@ new artifacts; startup and explicit repair discover legacy ones. Directory times
 and unrelated completions never wake a sweep. Age grants no deletion authority.
 Source removers (a retired copy, snapshot or drive) schedule the ``bytecode`` step
 at once; a step that stops at its unlink budget owes the rest through ``next_due``.
-The ``review_threads`` step lets the engine retire a finished reviewer thread only
-after its export is retained here (``review_thread_retention``), and over the same tasks releases the
-managed document imports a finished work can no longer name (``delegate_documents``); an import that
-opens its obligation before the step's first pass sets where that pass starts reading
-(``release_opened``). A managed import owner's terminal write schedules this step even without local files.
-Otherwise waiting tasks, and the one-time walks while open (``delegate_result_taken``, ``historical_retirement``), run it
-only in a child running for another job; it yields between operations
-to a delegate capture that child's capture pass never had, the rest waiting for the next run.
-What the step newly saved of the engine's answers (``observed``) reaches ``logs/events.jsonl`` once.
-Task trees and service logs retire only behind the recovery gate. A pass that finds it closed (no
-startup recorded, a startup gap, unreadable recovery links) says so on its job row as the typed hold
-``source_recovery_pending``, its example naming the gap's first error or the first link that could not be
-followed, which Storage and the mind's ``storage`` fact read; an open gate leaves no hold.
+``review_threads`` retains an export before releasing an engine thread, handles managed imports, and
+publishes new observations once (``review_thread_retention``). ``release_opened`` sets an import's first
+cursor; its owner's terminal write schedules release even without local bytes. Waiting threads, unfinished
+one-time walks and addressed wire waits take only an already running child, yielding to new captures.
+Task trees and service logs require a readable, gap-free recovery gate. Its closed hold and cause reach Storage.
 """
 from __future__ import annotations
 
+import contextlib
 import errno
+import json
 import logging
+import math
 import os
 import pathlib
+import re
 import stat
 import sys
 import uuid
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ouroboros import maintenance_jobs, store
 from ouroboros.record_compression import WIRE_JOURNAL
-from ouroboros.retention import get_gc_retention_days, time
+from ouroboros.retention import age_cutoff, get_gc_retention_days, time
 from ouroboros.unindexed import BYTECODE, LEGACY_BYTECODE
 
 log = logging.getLogger(__name__)
@@ -39,6 +36,17 @@ JOB = "runtime_retirement"
 STARTUP = "startup_recovery"
 RECOVERY_HOLD = "source_recovery_pending"  # the class ``headless.prune_task_trees`` gives a tree kept for recovery
 BYTECODE_UNLINKS_PER_RUN = 20_000  # removals of one run; the rest is owed to the next (FSEvents pacing)
+WIRE_WAITING = "call_wire_waiting"  # the job row's task ids whose aged call wire journal waits for the task's end
+_WIRE_ERRORS = "call_wire_errors"  # named hard errors, with "" reserved for incomplete family discovery
+_CPYTHON_VERSION = r"[1-9](?:0|[1-9][0-9]*)"  # major then unpadded minor
+_CPYTHON_TAG = re.compile(rf"cpython-({_CPYTHON_VERSION})")  # excludes pytest rewrite and free-threaded tags
+_TAGGED = re.compile(rf".+\.cpython-({_CPYTHON_VERSION})(?:\.opt-[12])?\.pyc")
+_NS = 1_000_000_000
+_ARTIFACTS = pathlib.Path("task_results") / "artifacts"
+_WIRE_HEADER = re.compile(rb'\{"at":\d+(?:\.\d+)?,"connection":\d+,"direction":"[a-z_]+","raw":"')
+_WIRE_FIRST_RECORD_BYTES = 4 * 1024 * 1024  # including LF; not a journal size limit
+_STAGING_DIR = pathlib.Path("state") / "custody_staging"
+_TRASH_DIR = pathlib.Path("state") / "custody_trash"
 
 
 def record_startup(root, *, gaps, report=None):
@@ -141,8 +149,7 @@ def task_written(txn, task_id, columns, *, current=None, document=None):
         # write still owes this pass, including one racing the first activation's cursor read.
         schedule_in(txn, time.time())
     names = (f"task_trees/{task_id}", f"services/{task_id}",
-             f"state/delegate_recovery/{task_id}.json", f"state/delegate_supervision/{task_id}.json",
-             f"task_results/artifacts/{task_id}/{WIRE_JOURNAL}")
+             f"state/delegate_recovery/{task_id}.json", f"state/delegate_supervision/{task_id}.json")
     deadlines = []
     for name in names:
         try:
@@ -151,7 +158,20 @@ def task_written(txn, task_id, columns, *, current=None, document=None):
                 stamp = float(columns["drive_retention_at"])
         except (OSError, TypeError, ValueError):
             continue
-        deadlines.append(stamp + get_gc_retention_days() * 86400)
+        deadlines.append(stamp - age_cutoff(get_gc_retention_days(), 0))
+    # The first terminal write can race a pass that still saw the task running. Only a repeat may defer
+    # to its aged journal's waiting entry; younger journals and the other sources keep their deadlines.
+    if _call_task(document):
+        try:
+            wire = (txn.root / _ARTIFACTS / task_id / WIRE_JOURNAL).lstat()
+        except OSError:
+            pass  # producer notification is best effort; startup/repair discovers missed inputs
+        else:
+            if _plain_kind(wire, stat.S_ISREG):
+                deadline = _wire_deadline(wire, get_gc_retention_days())
+                if ((current or {}).get("status") not in SETTLED_STATUSES or deadline > time.time()
+                        or task_id not in _wire_waiting(txn.meta(maintenance_jobs.PREFIX + JOB) or {})):
+                    deadlines.append(deadline)
     if deadlines:
         schedule_in(txn, min(deadlines))
 
@@ -167,16 +187,31 @@ def _owed(row, inputs):
 def due(root, row, facts, child):
     """The history-sized steps are owed; or, in a child already running for another job, the ``review_threads``
     step left tasks waiting (``review_thread_retention.owed``), its one-time ``taken`` walk is open
-    (``delegate_result_taken.walk_open``) or its historical walk is open or waits (``historical_retirement.owed``),
-    never by itself a reason to spawn one."""
+    (``delegate_result_taken.walk_open``), its historical walk is open or waits (``historical_retirement.owed``)
+    or a call wire journal waits (``WIRE_WAITING``), never by itself a reason to spawn one."""
     history_sized = _owed(row, lambda: _inputs(root))
     if history_sized or not child:
         return history_sized
+    return bool(_wire_waiting(row)) or _review_owed(row)
+
+
+def _review_owed(row):
     from ouroboros import historical_retirement
     from ouroboros.delegate_result_taken import walk_open
     from ouroboros.review_thread_retention import owed
 
     return owed(row) or walk_open(row) or historical_retirement.owed(row)
+
+
+def _consume_reached(root):
+    """An owed pass first takes the reached deadline it answers, in one write: the row says ``pending`` until the pass
+    ends, so a pass that dies stays owed, and a producer scheduling meanwhile changes ``arrival`` with a deadline of its
+    own, never this one again. A deadline still ahead stays; the steps report what they keep."""
+    with store.open_store(root, write=True) as txn:
+        row = txn.meta(maintenance_jobs.PREFIX + JOB) or {}
+        if row.get("next_due") is not None and time.time() >= row["next_due"]:
+            row = maintenance_jobs.record_in(txn, JOB, state="pending", next_due=None)
+    return row
 
 
 def _capture_arrived(root):
@@ -189,7 +224,8 @@ def _capture_arrived(root):
     def arrived():
         try:
             return bool(ready_requests(root) - had)
-        except Exception:
+        except Exception as exc:
+            maintenance_jobs.observe_refusal(exc)
             return False
 
     return arrived
@@ -207,22 +243,30 @@ def run(root, should_stop):
     from ouroboros.tools.services import prune_service_logs
     from ouroboros.utils import append_jsonl, utc_now_iso
 
-    inputs, reports, errors = _inputs(root), {}, []
+    inputs, reports = _inputs(root), {}
     before = maintenance_jobs.job(root, JOB) or {}
     owed = _owed(before, lambda: inputs)
+    if owed:
+        # Claim the fresh deadline, even if the initial read owed the pass for a different input.
+        before = _consume_reached(root)
     arrived = _capture_arrived(root)  # the child's capture pass ran first: only a request it never had yields
     judged, hold = False, None  # the recovery gate as this pass read it: its hold while closed, None once open
     # Finished reviewer threads: exported and verified here first, then released by the engine. Between operations a
     # capture that arrived ends the step, its rest waiting for the child's next run. Alone when only its own work is
-    # owed (``due``): the history-sized steps neither run nor change their facts.
-    steps = [("review_threads", lambda root: retire_finished_review_threads(
-        root, should_stop=lambda: should_stop() or arrived()))]
+    # owed (``due``), with the call wire journals left waiting retried by name: the history-sized steps neither run
+    # nor change their facts.
+    review = ("review_threads", lambda root: retire_finished_review_threads(
+        root, should_stop=lambda: should_stop() or arrived()))
+    wire_notes = {}
+    wire_waiting = _wire_waiting(before)
     if owed:
         steps = [("delegate_state", sweep_settled_delegate_state),
                  ("skill_state", sweep_uninstalled_skill_state), ("code_intel", prune_stale_code_intel_roots),
                  ("failed_reconcile", prune_failed_reconcile_markers), ("agent_media", prune_agent_media_uploads),
-                 ("call_wire", prune_call_wire_journals), ("worked_copies", prune_worked_copies), *steps,
-                 ("bytecode", prune_stale_bytecode)]
+                 ("call_wire", lambda root: prune_call_wire_journals(
+                     root, should_stop=should_stop, notes=wire_notes, previous=wire_waiting)),
+                 ("worked_copies", lambda root: prune_worked_copies(root, should_stop=should_stop)),
+                 review, ("bytecode", prune_stale_bytecode)]
         # Read the durable gate again immediately before source retirement. A fresh child
         # must never substitute its empty memory for the server's recovery result.
         with store.open_store(root, write=False) as txn:
@@ -236,36 +280,90 @@ def run(root, should_stop):
             elif hold is None:
                 hold = {"class": RECOVERY_HOLD, "count": None,
                         "example": f"recovery links unreadable: {link}"[:maintenance_jobs.HOLD_EXAMPLE_CHARS]}
-    for name, retire in steps:
-        if should_stop():
-            break
-        try:
-            report = retire(root) or {}
-            reports[name] = report
-            if report.get("errors"):
-                errors.append(name)
-        except Exception:
-            errors.append(name)
-            log.warning("%s retirement failed; sources stay owed", name, exc_info=True)
-    state = "pending" if should_stop() else "failed" if errors else "done"
-    if owed:
-        deadlines = [report["next_due"] for report in reports.values() if report.get("next_due") is not None]
-        with store.open_store(root, write=True) as txn:
-            current = txn.meta(maintenance_jobs.PREFIX + JOB) or {}
-            if current.get("arrival") != before.get("arrival") and current.get("next_due") is not None:
-                deadlines.append(current["next_due"])
-            held = {"holds": maintenance_jobs._with_since([hold], current.get("holds"), utc_now_iso())} if hold else {}
-            maintenance_jobs.record_in(txn, JOB, state=state, inputs=inputs, errors=errors,
-                                       next_due=min(deadlines) if deadlines else None, **held)
-            if judged and not hold and "holds" in current:
-                # An open gate holds nothing. The field goes: Storage reads any ``holds``, an empty
-                # list too, as a retirer pass's report.
-                maintenance_jobs.forget_in(txn, JOB, "holds")
-    if errors or any(report.get(key) for report in reports.values() for key in (
-            "removed", "pruned", "unlinked", "swept", "restored", "deleted_dirs", "deleted_files", "observed")):
-        append_jsonl(pathlib.Path(root) / "logs/events.jsonl",
-                     {"ts": utc_now_iso(), "type": "runtime_retirement", "reports": reports, "errors": errors})
-    return {"state": state, "items": len(reports)}
+    else:
+        steps = [review] if not wire_waiting or _review_owed(before) else []
+        if wire_waiting:
+            steps.insert(0, ("call_wire", lambda root: _retry_wire(root, before, wire_notes, lambda: should_stop() or arrived())))
+    errors, changed_errors = before.get("errors") or [], False
+    try:
+        for name, retire in steps:
+            if should_stop():
+                break
+            try:
+                reports[name] = retire(root) or {}
+            except Exception as exc:
+                if maintenance_jobs.contention(exc):
+                    raise  # leave the pass owed and report the actual refusal to maintenance.run
+                reports[name] = {"exception_class": type(exc).__name__}
+        stopped = should_stop()
+        if owed or _new_facts(before, changes := _retirement_facts(before, reports, wire_notes, stopped=stopped)):
+            with store.open_store(root, write=True) as txn:
+                current = txn.meta(maintenance_jobs.PREFIX + JOB) or {}
+                changes = _retirement_facts(current, reports, wire_notes, owed=owed, stopped=stopped)
+                if owed:
+                    changes["inputs"] = inputs
+                if hold:
+                    changes["holds"] = maintenance_jobs._with_since([hold], current.get("holds"), utc_now_iso())
+                _save_facts(txn, current, changes, drop_hold=judged and not hold)
+            errors = changes["errors"]
+            changed_errors = errors != (current.get("errors") or []) or changes[_WIRE_ERRORS] != (current.get(_WIRE_ERRORS) or {})
+        return {"state": "pending" if stopped else changes["state"], "items": len(reports)}
+    finally:
+        # A later refusal, including the facts write, cannot put back an earlier unlink.
+        if changed_errors or any(report.get(key) for report in reports.values() for key in (
+                "removed", "pruned", "unlinked", "swept", "restored", "deleted_dirs", "deleted_files", "observed")):
+            try:
+                append_jsonl(pathlib.Path(root) / "logs/events.jsonl",
+                             {"ts": utc_now_iso(), "type": "runtime_retirement", "reports": reports, "errors": errors})
+            except OSError:
+                log.warning("Runtime retirement event could not be recorded", exc_info=True)
+
+
+def _retirement_facts(row, reports, notes, *, owed=False, stopped=False):
+    """Only judged work clears an error. A still-held name or incomplete discovery cannot clear a hard fault."""
+    failed = {name for name, result in reports.items()
+              if result.get("exception_class") or (name != "call_wire" and result.get("errors"))}
+    judged = {name for name, result in reports.items() if not (result.get("stopped") or result.get("incomplete"))}
+    complete = owed and "call_wire" in judged and "call_wire" not in failed
+    waiting = set() if complete else set(_wire_waiting(row))
+    old_faults = row.get(_WIRE_ERRORS) or {}
+    faults = {} if complete else dict(old_faults)
+    for name, verdict in notes.items():
+        if name and verdict is not False:
+            waiting.add(name)
+        else:
+            waiting.discard(name)
+        if isinstance(verdict, str):
+            faults[name] = verdict
+        elif verdict is False and name:
+            faults.pop(name, None)
+        elif name in old_faults:
+            faults[name] = old_faults[name]  # transient/liveness hold is no new verdict on its prior failure
+    errors = (set(row.get("errors") or ()) - (judged - {"call_wire"})) | failed
+    if faults:
+        errors.add("call_wire")
+    elif "call_wire" not in failed and (complete or old_faults):
+        errors.discard("call_wire")
+    deadlines = [stamp for stamp in (row.get("next_due"), *(r.get("next_due") for r in reports.values()))
+                 if stamp is not None]
+    pending = stopped if owed else row.get("state") == "pending"
+    state = "pending" if pending else "failed" if errors else "done"
+    return {"state": state, "errors": sorted(errors), "next_due": min(deadlines, default=None),
+            WIRE_WAITING: sorted(waiting), _WIRE_ERRORS: faults}
+
+
+def _save_facts(txn, current, facts, *, drop_hold=False):
+    empty = {key for key in (WIRE_WAITING, _WIRE_ERRORS) if not facts.get(key)}
+    changed = {key: value for key, value in facts.items() if key not in empty and current.get(key) != value}
+    drop = (empty | ({"holds"} if drop_hold else set())) & current.keys()
+    if changed:
+        maintenance_jobs.record_in(txn, JOB, **changed)
+    if drop:
+        maintenance_jobs.forget_in(txn, JOB, *drop)
+
+
+def _new_facts(row, facts):
+    return any(row.get(key, value if not value else None) != value for key, value in facts.items())
 
 
 def prune_agent_media_uploads(
@@ -289,9 +387,7 @@ def prune_agent_media_uploads(
     made an age sweep of the drive unlink old files anywhere on the host. Both
     shapes are now skipped by ``lstat`` and counted, never followed.
     """
-    import stat as stat_module
-
-    from ouroboros.retention import age_cutoff, get_gc_retention_days, keep_until
+    from ouroboros.retention import keep_until
 
     if retention_days is None:
         retention_days = get_gc_retention_days()
@@ -309,7 +405,7 @@ def prune_agent_media_uploads(
         for path in entries:
             try:
                 info = path.lstat()
-                if not stat_module.S_ISREG(info.st_mode):
+                if not stat.S_ISREG(info.st_mode):
                     report["skipped"] += 1  # symlink, directory or special file
                     continue
                 if info.st_mtime >= cutoff:
@@ -323,68 +419,236 @@ def prune_agent_media_uploads(
     return report
 
 
-def prune_call_wire_journals(root, retention_days=None, *, now=None) -> dict:
-    """Keep a call's whole wire until shared GC age AND proof that its task has no live owner.
-
-    Terminal writes schedule the journal's mtime deadline; startup/repair discover older files.
-    Compression preserves that mtime. An aged terminal task with uncertain ownership stays owed;
-    running/unrecorded tasks await their terminal write. No other task artifact is removed here.
-    """
-    from ouroboros.retention import age_cutoff, keep_until
-    from ouroboros.subagent_worktrees import _task_proven_over
-    from ouroboros.task_status import SETTLED_STATUSES, task_has_live_queue_ownership
-
+def prune_call_wire_journals(root, retention_days=None, *, now=None, notes=None, previous=(), should_stop=lambda: False) -> dict:
+    """Discover exact journals on a whole pass; an incomplete listing cannot discharge earlier names."""
     root = pathlib.Path(root)
     days = get_gc_retention_days() if retention_days is None else retention_days
-    cutoff = age_cutoff(days, now)
+    clock = time.time() if now is None else float(now)
     report = {"removed": 0, "kept": 0, "skipped": 0, "errors": 0}
-    base = root / "task_results" / "artifacts"
+    notes = {} if notes is None else notes
+    proofs, reconsider, base = _wire_probes(root), set(previous), root / _ARTIFACTS
     try:
-        if any(not stat.S_ISDIR(path.lstat().st_mode) for path in (base.parent, base)):
-            return report  # never follow a linked artifact family
+        if not all(_plain_kind(folder.lstat(), stat.S_ISDIR) for folder in (base.parent, base)):
+            raise OSError("artifact family is not a plain directory")
         with os.scandir(base) as listing:
-            folders = sorted((entry for entry in listing if _plain_directory(entry)), key=lambda entry: entry.name)
-    except FileNotFoundError:
-        return report
-    except OSError:
-        report["errors"] += 1
-        return report
-    for folder in folders:
-        path = pathlib.Path(folder.path) / WIRE_JOURNAL
-        try:
-            info = path.lstat()
-            if not stat.S_ISREG(info.st_mode):
-                report["skipped"] += 1
-                continue
-            with store.open_store(root, write=False) as txn:
-                settled = txn.row(folder.name, "status") in SETTLED_STATUSES
-            if not settled or info.st_mtime >= cutoff or not _task_proven_over(
-                    folder.name, root, lambda task: task_has_live_queue_ownership(root, task)):
-                report["kept"] += 1
-                if settled:
-                    keep_until(report, info.st_mtime, days)
-                continue
-            # A write/replacement while ownership was read invalidates this candidate.
-            if path.lstat() != info:
-                report["kept"] += 1
-                keep_until(report, path.lstat().st_mtime, days)
-                continue
-            from ouroboros.owner_keep import gate
-
-            with gate(root, folder.name, timeout_sec=0) as why:
-                if why:
-                    report["kept"] += 1
-                    continue
-                path.unlink()
-            report["removed"] += 1
-        except FileNotFoundError:
-            continue
-        except OSError:
-            report["errors"] += 1
+            for entry in listing:
+                if should_stop():
+                    report["incomplete"] = True
+                    break
+                _check_wire(root, entry.name, days, clock, report, notes, proofs,
+                            family_checked=True, remember_clear=entry.name in reconsider)
+    except (FileNotFoundError, NotADirectoryError):
+        pass
+    except OSError as exc:
+        _wire_error(report, "artifacts", type(exc).__name__)
+        notes[""] = type(exc).__name__
+        report["incomplete"] = True
     return report
 
 
-def prune_stale_bytecode(root, *, budget=None, sources=None) -> dict:
+def _wire_deadline(info, days):
+    """First representable clock instant at or after the file's nanosecond deadline."""
+    stamp = info.st_mtime_ns - int(age_cutoff(days, 0)) * _NS
+    due = stamp / _NS
+    num, den = due.as_integer_ratio()
+    return math.nextafter(due, math.inf) if num * _NS < stamp * den else due
+
+
+def _wire_info(path, *, family_checked=False):
+    """Check the family and task directory without following redirections below the supplied data root."""
+    task, family, top = path.parents[:3]
+    if (family_checked or (_real_folder(top) and _real_folder(family))) and _real_folder(task):
+        try:
+            info = path.lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        return info if _plain_kind(info, stat.S_ISREG) else None
+    return None
+
+
+def _wire_identity(info):
+    return info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _wire_error(report, task_id, reason):
+    report["errors"] += 1
+    report.setdefault("error_example", f"{task_id}: {reason}"[:maintenance_jobs.HOLD_EXAMPLE_CHARS])
+
+
+def _check_wire(root, task_id, days, now, report, notes, proofs, *, family_checked=False, remember_clear=True):
+    """Keep unfinished names for a running child; only a real failure earns a durable error."""
+    from ouroboros.task_results import TaskResultSetAside, validate_task_id
+
+    try:
+        exact = validate_task_id(task_id) == task_id
+    except ValueError:
+        exact = False
+    try:
+        with store.observe_name_lock_refusals(maintenance_jobs.observe_refusal):
+            verdict = (_retire_wire(root, task_id, days, now, report, proofs, family_checked=family_checked)
+                       if exact else "skipped")
+    except TaskResultSetAside:
+        verdict = "kept"  # only a later admissible import can change this; no age or retry
+    except store.StoreBusy as exc:
+        maintenance_jobs.observe_refusal(exc)
+        verdict = "waiting"
+    except (OSError, store.StoreError, ValueError) as exc:
+        notes[task_id] = reason = type(exc).__name__
+        _wire_error(report, task_id, reason)
+        return
+    verdict = "skipped" if verdict is None and not family_checked else verdict  # count absent addressed names
+    if verdict is not None:
+        report["kept" if verdict == "waiting" else verdict] += 1
+    if verdict == "waiting" or remember_clear:
+        notes[task_id] = None if verdict == "waiting" else False
+
+
+def _call_task(document):
+    metadata = document.get("metadata") if isinstance(document, dict) else None
+    transport = metadata.get("execution_transport") if isinstance(metadata, dict) else None
+    return (isinstance(transport, dict) and transport.get("kind") == "live_conversation"
+            and isinstance(transport.get("call_id"), str) and bool(transport["call_id"].strip()))
+
+
+def _wire_header_matches(root, path, info):
+    """Check the writer's first record and final LF without reading the whole journal."""
+    from ouroboros.confined_files import confined_directory
+
+    try:
+        with confined_directory(root, path.parent.relative_to(root).parts) as directory, \
+                directory.open_for_read(path.name)[0] as handle:
+            # Compare handle to name with one primitive on both platforms (not Windows CRT fstat).
+            if directory.identity(name=path.name) != directory.identity(held=handle):
+                return False
+            limit = min(info.st_size, _WIRE_FIRST_RECORD_BYTES)
+            head = handle.read(min(128, limit))
+            if not _WIRE_HEADER.match(head):
+                return False
+            handle.seek(info.st_size - 1)
+            if handle.read(1) != b"\n":
+                return False
+            first, newline, _ = head.partition(b"\n")
+            if not newline:
+                handle.seek(len(head))
+                first = bytearray(first)
+                remaining = limit - len(head)  # never chase a growing file or read past the record budget
+                while remaining > 0 and (chunk := handle.read(min(64 * 1024, remaining))):
+                    part, newline, _ = chunk.partition(b"\n")
+                    first.extend(part)
+                    if newline:
+                        break
+                    remaining -= len(chunk)
+        if newline:
+            record = json.loads(first.decode("utf-8"))
+            return record.keys() == {"at", "connection", "direction", "raw"} and isinstance(record["raw"], str)
+    except (FileNotFoundError, ValueError, RecursionError):
+        return False
+    return False
+
+
+def _retire_wire(root, task_id, days, now, report, proofs, *, family_checked=False):
+    """Keep complete wire evidence until age and ownership allow unlinking the same file under the publication lock."""
+    from ouroboros.artifacts import registered_task_artifact
+    from ouroboros.owner_keep import OWNER_KEEP, gate
+    from ouroboros.subagent_worktrees import _task_proven_over
+    from ouroboros.task_results import load_task_result
+    from ouroboros.task_status import SETTLED_STATUSES, task_has_live_queue_ownership
+
+    lineage_hold, capture_owed = proofs
+    path = root / _ARTIFACTS / task_id / WIRE_JOURNAL
+    info = _wire_info(path, family_checked=family_checked)
+    if info is None:
+        return None
+    row, stamp = load_task_result(root, task_id, strict=True, signed=True)
+    if (row or {}).get("status") not in SETTLED_STATUSES or not _call_task(row):
+        return "kept"
+    deadline = _wire_deadline(info, days)
+    if deadline > now:
+        report["next_due"] = min(report.get("next_due", deadline), deadline)
+        return "kept"
+    # The lineage probe can consult process backends. Keep it outside the file lock; inside, recheck the
+    # same recorded owner and a fresh worker-side queue snapshot (not the supervisor's queue lock).
+    if not _task_proven_over(task_id, root, lambda task: task_has_live_queue_ownership(root, task), lineage_hold=lineage_hold):
+        return "waiting"
+    owed = capture_owed(path)  # read outside the gate, before the manifest that succeeds the declaration
+    with store.acquisition_budget(0), gate(root, task_id, timeout_sec=0) as why:
+        if why == "busy":
+            return "waiting"
+        row, current_stamp = load_task_result(root, task_id, strict=True, signed=True)
+        if why == OWNER_KEEP:  # Keep's release schedules a pass; never override an earlier unavailable read
+            return "kept" if isinstance((row or {}).get(OWNER_KEEP), dict) else "waiting"
+        if not _call_task(row) or registered_task_artifact(root, task_id, WIRE_JOURNAL, strict=True) is not None:
+            return "kept"
+        owner_unchanged = (not why and current_stamp == stamp and (row or {}).get("status") in SETTLED_STATUSES
+                           and not task_has_live_queue_ownership(root, task_id))
+        again = _wire_info(path)
+        if again is None:
+            return "skipped"
+        deadline = _wire_deadline(again, days)
+        if deadline > now:
+            report["next_due"] = min(report.get("next_due", deadline), deadline)
+            return "kept"
+        if owed or not owner_unchanged or _wire_identity(again) != _wire_identity(info):
+            return "waiting"
+        wire_header = _wire_header_matches(root, path, again)
+        # The bounded header read is not the final identity check.
+        final = _wire_info(path)
+        if final is None or _wire_identity(final) != _wire_identity(again):
+            return "waiting"
+        if not wire_header:
+            return "kept"
+        try:
+            path.unlink()
+        except (FileNotFoundError, NotADirectoryError):
+            return "skipped"
+    return "removed"
+
+
+def _retry_wire(root, row, notes, should_stop) -> dict:
+    """In a child already running, judge again only the journals a whole pass left waiting, each by its exact name;
+    the artifact family is never listed. Young replacements schedule their age; unreadable names stay waiting.
+    An unchanged wait writes nothing."""
+    root = pathlib.Path(root)
+    report = {"removed": 0, "kept": 0, "skipped": 0, "errors": 0}
+    days, now, proofs = get_gc_retention_days(), time.time(), _wire_probes(root)
+    with store.acquisition_budget(0):  # both the capture look and each addressed read, not just the unlink gate
+        for name in _wire_waiting(row):
+            if should_stop():
+                break
+            _check_wire(root, name, days, now, report, notes, proofs)
+    return report
+
+
+def _wire_probes(root):
+    from ouroboros.body_candidate import lineage_hold_probe
+    from ouroboros.tools.kept_service_outputs import owed_file_probe
+
+    return lineage_hold_probe(root), owed_file_probe(root)
+
+
+def _wire_waiting(row) -> list:
+    """Exact names left waiting for custody, capture or a readable source."""
+    names = row.get(WIRE_WAITING)
+    return [name for name in names if isinstance(name, str)] if isinstance(names, list) else []
+
+
+def _real_folder(path) -> bool:
+    """An actual directory; absence and refusal to inspect it are different facts."""
+    try:
+        return _plain_kind(os.lstat(path), stat.S_ISDIR)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+
+
+def _reparse(info) -> bool:
+    return bool(getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def _plain_kind(info, kind) -> bool:
+    return kind(info.st_mode) and not _reparse(info)
+
+
+def prune_stale_bytecode(root, retention_days=None, *, budget=None, sources=None) -> dict:
     """Retire bytecode mirrors whose source directory is gone (``state/pycache.noindex``, the
     ``PYTHONPYCACHEPREFIX`` pool workers write; ``state/python-userbase`` holds real installs and
     is never read here). Under a prefix CPython writes ``<prefix>/<source directory without its
@@ -392,28 +656,45 @@ def prune_stale_bytecode(root, *, budget=None, sources=None) -> dict:
     source: ``"/" + relative`` on POSIX; on Windows the drive is stripped, so a mirror is stale only
     when that path is missing on every drive present now (``_source_roots``). Top-down: a stale
     mirror goes whole and is never descended; an unreadable source (access denied, a drive not
-    answering) keeps its mirror; links are neither followed nor removed. The legacy ``state/pycache``
-    an older body or host writes again goes whole first, unless it is this process's own prefix.
-    At most ``budget`` unlinks a run, the rest owed through ``next_due``. A pure cache: a wrong
-    removal costs a recompile."""
-    prefix, legacy = pathlib.Path(root) / "state" / BYTECODE, pathlib.Path(root) / "state" / LEGACY_BYTECODE
+    answering) keeps its mirror; links are neither followed nor removed. Inside a present mirror a
+    regular ``<name>.cpython-<N>[.opt-1|.opt-2].pyc`` of an earlier CPython goes once older
+    than the retention term (another interpreter may share the prefix, a rollback may return): its
+    name is read first, only such a name is stat'ed, and a young one waits for a later pass, no
+    deadline of its own. The legacy ``state/pycache`` an older body or host writes again goes whole
+    first, unless it is this process's own prefix.
+    At most ``budget`` unlinks a run; spending it leaves the rest ``incomplete`` and owed through ``next_due``.
+    A read refusal or unknown source means ``incomplete`` without a deadline. A wrong removal only costs a recompile."""
+    state = pathlib.Path(root) / "state"
+    prefix, legacy = state / BYTECODE, state / LEGACY_BYTECODE
     report = {"removed": 0, "unlinked": 0, "unknown": 0, "errors": 0}
     left = [BYTECODE_UNLINKS_PER_RUN if budget is None else int(budget)]
     own = getattr(sys, "pycache_prefix", None) or ""
     own = os.path.normcase(os.path.abspath(own)) if own else ""
-    if _plain_tree(legacy) and os.path.normcase(os.path.abspath(legacy)) != own:
+    try:
+        state_is_plain = _plain_kind(os.lstat(state), stat.S_ISDIR)
+    except (FileNotFoundError, NotADirectoryError):
+        return report
+    except OSError:
+        return {**report, "unknown": 1, "incomplete": True}
+    if not state_is_plain:
+        report["unknown"] += 1
+        return report
+    if os.path.normcase(os.path.abspath(legacy)) != own and _cache_folder(legacy, report):
         removed = _remove_mirror(legacy, left, report)
         if removed is None:
-            report["next_due"] = time.time()
-            return report
+            return {**report, "next_due": time.time(), "incomplete": True}
         report["removed"] += removed
-    if not _plain_tree(prefix):
+    if not _cache_folder(prefix, report):
         return report
     roots = _source_roots() if sources is None else [os.fspath(path) for path in sources]
+    tag = getattr(getattr(sys, "implementation", None), "cache_tag", None)
+    live = _CPYTHON_TAG.fullmatch(tag) if isinstance(tag, str) else None
+    version = _cache_version(live[1]) if live else None
+    cutoff = age_cutoff(get_gc_retention_days() if retention_days is None else retention_days, time.time())
 
     def source(parts) -> str:
         """``present``, ``gone`` or ``unknown`` over every root; any root that has it keeps it."""
-        unknown = not roots
+        unknown = False
         for base in roots:
             try:
                 if stat.S_ISDIR(os.stat(os.path.join(base, *parts)).st_mode):
@@ -422,54 +703,90 @@ def prune_stale_bytecode(root, *, budget=None, sources=None) -> dict:
                 continue
             except OSError:
                 unknown = True
-        return "unknown" if unknown else "gone"
+        return "unknown" if unknown or not roots else "gone"
 
     def walk(directory, parts) -> bool:
         """False once the budget is spent."""
         try:
             with os.scandir(directory) as listing:
-                entries = sorted((entry for entry in listing if _plain_directory(entry)), key=lambda entry: entry.name)
+                for entry in listing:
+                    if not _plain_directory(entry, report):
+                        if parts and version and not _retire_old_tag(entry, version, cutoff, left, report):
+                            return False
+                        continue
+                    here = (*parts, entry.name)
+                    verdict = source(here)
+                    if verdict == "present":
+                        if not walk(entry.path, here):
+                            return False
+                    elif verdict == "unknown":
+                        report["unknown"] += 1
+                        report["incomplete"] = True
+                    else:
+                        removed = _remove_mirror(entry.path, left, report)
+                        if removed is None:
+                            return False
+                        report["removed"] += removed
+        except (FileNotFoundError, NotADirectoryError):
+            pass  # a mirror replaced or removed while we were walking it
         except OSError:
             report["unknown"] += 1
-            return True
-        for entry in entries:
-            here = (*parts, entry.name)
-            verdict = source(here)
-            if verdict == "present":
-                if not walk(entry.path, here):
-                    return False
-            elif verdict == "unknown":
-                report["unknown"] += 1
-            else:
-                removed = _remove_mirror(entry.path, left, report)
-                if removed is None:
-                    return False
-                report["removed"] += removed
+            report["incomplete"] = True
         return True
 
-    if not walk(prefix, ()):
-        report["next_due"] = time.time()  # owed: the next run of the job continues the walk
-    return report
+    return report if walk(prefix, ()) else {**report, "next_due": time.time(), "incomplete": True}
 
 
-def _plain_tree(path) -> bool:
-    """A real directory: a link is not our prefix."""
+def _cache_folder(path, report) -> bool:
     try:
-        return stat.S_ISDIR(os.lstat(path).st_mode)
+        return _real_folder(path)
     except OSError:
+        report["errors"] += 1
         return False
 
 
 def _link(entry) -> bool:
     """A symlink or a Windows junction (a reparse point): never followed, never removed."""
-    return entry.is_symlink() or (os.name == "nt" and bool(entry.stat(follow_symlinks=False).st_file_attributes & 0x400))
+    return entry.is_symlink() or (os.name == "nt" and _reparse(entry.stat(follow_symlinks=False)))
 
 
-def _plain_directory(entry) -> bool:
+def _plain_directory(entry, report) -> bool:
     try:
         return entry.is_dir(follow_symlinks=False) and not _link(entry)
-    except OSError:
+    except (FileNotFoundError, NotADirectoryError):
         return False
+    except OSError:
+        report["unknown"] += 1
+        report["incomplete"] = True
+        return False
+
+
+def _cache_version(digits):
+    return int(digits[0]), int(digits[1:])
+
+
+def _retire_old_tag(entry, live: tuple, cutoff: float, left: list, report: dict) -> bool:
+    """Unlink ENTRY when its name carries an earlier CPython's numeric cache tag (``.opt-1``/``.opt-2``
+    included) and it is a regular file older than CUTOFF; any other name is never stat'ed. False once the
+    budget LEFT is spent: the walk stops, its rest owed."""
+    tagged = _TAGGED.fullmatch(entry.name)
+    if tagged is None or _cache_version(tagged[1]) >= live:
+        return True
+    try:
+        info = entry.stat(follow_symlinks=False)
+        if not _plain_kind(info, stat.S_ISREG) or info.st_mtime >= cutoff:
+            return True
+        if left[0] <= 0:
+            return False
+        os.unlink(entry.path)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        report["errors"] += 1
+        return True
+    left[0] -= 1
+    report["unlinked"] += 1
+    return True
 
 
 def _remove_mirror(path, left: list, report: dict):
@@ -487,7 +804,7 @@ def _remove_mirror(path, left: list, report: dict):
     for entry in entries:
         if left[0] <= 0:
             return None
-        if _plain_directory(entry):
+        if _plain_directory(entry, report):
             outcome = _remove_mirror(entry.path, left, report)
             if outcome is None:
                 return None
@@ -525,23 +842,16 @@ def _remove_mirror(path, left: list, report: dict):
 def _source_roots() -> list:
     """Where a mirror's source can be: ``/`` on POSIX; on Windows every drive present now
     (``os.listdrives`` on 3.12+, else the ``GetLogicalDrives`` bitmask, never a probe of each
-    letter), each root asked once a run so a drive without media or a lost network share is no
-    place a source can be."""
+    letter). An absent root is dropped; a refusal does not prove it absent."""
     if sys.platform != "win32":
         return [os.sep]
-    if hasattr(os, "listdrives"):
-        listed = list(os.listdrives())
-    else:
-        import ctypes
+    from ouroboros.platform_drives import windows_drive_roots
 
-        mask = int(ctypes.windll.kernel32.GetLogicalDrives())  # type: ignore[attr-defined]
-        listed = [f"{chr(ord('A') + bit)}:\\" for bit in range(26) if mask >> bit & 1]
-    return [drive for drive in listed if _answers(drive)]
+    return [drive for drive in windows_drive_roots() if _answers(drive)]
 
 
 def _answers(path) -> bool:
-    """A listed drive is a place a source can be unless its root is absent (no media, a lost share);
-    one that refuses access is there, and the per-mirror access rule then keeps what it might hold."""
+    """A root without media or a lost share is dropped; denial keeps it in the per-mirror lookup."""
     try:
         os.stat(path)
     except PermissionError:
@@ -551,3 +861,135 @@ def _answers(path) -> bool:
     return True
 
 
+def _remove_entry(entry: pathlib.Path) -> None:
+    """A moved drive or a crashed settlement's staging goes whole: the removal grants owner write and
+    list bits inside the tree (never through a link), so read-only folders do not strand it."""
+    if entry.is_dir() and not entry.is_symlink():
+        from ouroboros.force_remove import force_rmtree as _force_rmtree
+
+        _force_rmtree(entry)
+    else:
+        entry.unlink(missing_ok=True)
+
+
+def sweep_custody_leftovers(canonical_root: Any, *, min_age_sec: float = 3600.0) -> None:
+    """Remove the staging a crashed settlement left behind (older than ``min_age_sec``, so a
+    running settlement keeps its own); staging is a private copy, unserved and unreferenced. A release's
+    entry ('+' in its name: a scratch record, the only one, or files the owner released, the only originals)
+    is never swept: the next release pass publishes it (``payload_release.recover``) instead."""
+    root = pathlib.Path(canonical_root) / _STAGING_DIR
+    if not root.is_dir() or root.is_symlink():
+        return
+    for entry in root.iterdir():
+        try:
+            if "+" not in entry.name and time.time() - entry.lstat().st_mtime >= min_age_sec:
+                _remove_entry(entry)
+        except OSError:
+            continue
+
+
+def custody_trash_scan(canonical_root: Any) -> Tuple[List[Tuple[str, Optional[List[int]]]], bool]:
+    """``(entries, complete)``: each listed name with its identity, and whether enumeration proved the
+    names whole. An unreadable identity is ``None``: its name is still present. Only complete
+    enumeration proves that a name not in the listing is gone."""
+    root = pathlib.Path(canonical_root) / _TRASH_DIR
+    entries: List[Tuple[str, Optional[List[int]]]] = []
+    if root.is_symlink():
+        return entries, False  # a denied listing is not a proved-empty one
+    try:
+        listing = os.scandir(root)
+    except FileNotFoundError:
+        return entries, True
+    except NotADirectoryError:
+        return entries, False
+    with listing:
+        for entry in listing:
+            try:
+                stat = os.lstat(entry.path)  # preserve the remover's identity, including on Windows
+            except OSError:
+                entries.append((entry.name, None))
+            else:
+                entries.append((entry.name, [stat.st_ino, stat.st_mtime_ns]))
+    return entries, True
+
+
+def custody_trash_entries(canonical_root: Any) -> List[Tuple[str, List[int]]]:
+    """Readable ``(name, identity)`` pairs; callers that need absence evidence use the scan."""
+    return [(name, identity) for name, identity in custody_trash_scan(canonical_root)[0] if identity is not None]
+
+
+def remove_custody_trash(canonical_root: Any, *, stop: Optional[Callable[[], bool]] = None,
+                         before_unlink: Optional[Callable[[pathlib.Path], None]] = None,
+                         notify_retirement: bool = True,
+                         listing: Optional[Dict[str, List[str]]] = None) -> Dict[str, Any]:
+    """Delete the drives settlements moved aside: each was fully custodied before its move, and
+    nothing serves or references it, so no age or liveness applies. The maintenance child runs this,
+    off the serving process. Returns the count removed, stuck and held entries that survived
+    (``name -> identity``; the child retries it at its next run, a changed identity makes the job due)
+    and ``holds``. An entry goes only once its scratch is released and each record a producer's retention
+    marker keeps (#2708) has moved into its own ``<id>+scratch-<token>/`` entry, held, re-read every run,
+    as ``producer_retained`` (the marker's words, since it was written) until the marker is gone
+    (``session_scratch.release_trash_entry``). A failed release or handoff, or a removal it survived, keeps
+    the entry whole, its records included, as the hold ``removal_failed`` (its name and the failure).
+    BEFORE_UNLINK(entry) is the caller's debt record: it runs before each unlink attempt, and a failure of it
+    unlinks nothing more. NOTIFY_RETIREMENT (the default) schedules the removed sources' retirement here; the
+    trash lane passes False because it books that same fact in the transaction that writes its row — one owner
+    for one fact, while a direct caller keeps its own notification. LISTING, when given, is filled by this
+    pass with ``initial`` (the whole enumeration before processing) and ``gone`` (the names already counted
+    removed by this pass). A Stop ends processing, not the earlier enumeration. The report is unchanged."""
+    from ouroboros.session_scratch import _trash_read_view, aggregate_holds, release_trash_entry
+    from ouroboros.tools.kept_service_outputs import owed_declarations
+
+    report: Dict[str, Any] = {"removed": 0, "stuck": {}, "holds": []}
+    held: List[Any] = []
+    root = pathlib.Path(canonical_root) / _TRASH_DIR
+    owed = owed_declarations(canonical_root)  # one selection for the whole pass: every entry reads the same debts
+    reads, members, live = _trash_read_view(canonical_root)
+    try:
+        if root.is_symlink():
+            raise OSError(f"custody trash listing denied: {root} is a symlink")
+        entries = list(root.iterdir())
+    except FileNotFoundError:
+        entries = []
+    except NotADirectoryError:
+        return report if notify_retirement else {**report, "incomplete": True}
+    except OSError:
+        if notify_retirement:
+            raise
+        log.warning("Custody trash listing incomplete", exc_info=True)
+        return {**report, "incomplete": True}
+    if listing is not None:
+        listing.update(initial=[entry.name for entry in entries], gone=[])
+    for entry in entries:
+        if stop is not None and stop():
+            break
+        holding, failed = False, ""
+        try:  # the scratch release and every retained record's handoff are the conditions of the removal
+            holding, retained = release_trash_entry(canonical_root, entry, owed=owed, reads=reads, live=live, members=members)
+        except Exception as exc:  # whatever failed, the entry and every record still in it wait
+            failed = f"{entry.name}: {type(exc).__name__}"
+            held += [(row["class"], row["example"], row["since"]) for row in getattr(exc, "retained", ())]
+            log.warning("Custody trash entry %s kept: its scratch release did not complete", entry.name, exc_info=True)
+        else:
+            held += [(row["class"], row["example"], row["since"]) for row in retained]
+            if not holding:
+                if before_unlink is not None:
+                    before_unlink(entry)  # outside the suppress: a failed debt record unlinks nothing
+                with contextlib.suppress(OSError):
+                    _remove_entry(entry)
+        try:
+            stat = entry.lstat()
+            report.setdefault("held" if holding else "stuck", {})[entry.name] = [stat.st_ino, stat.st_mtime_ns]
+            if not holding:
+                held.append(("removal_failed", failed or f"{entry.name}: survived its removal", stat.st_mtime))
+        except FileNotFoundError:
+            report["removed"] += 1
+            if listing is not None:
+                listing["gone"].append(entry.name)
+        except OSError as exc:
+            report["stuck"][entry.name] = [type(exc).__name__]
+            held.append(("removal_failed", f"{entry.name}: {type(exc).__name__}", None))
+    report["holds"] = aggregate_holds(held)
+    if report["removed"] and notify_retirement:  # the bytecode the removed sources left is owed to retirement now
+        artifact_changed(canonical_root, immediate=True)
+    return report

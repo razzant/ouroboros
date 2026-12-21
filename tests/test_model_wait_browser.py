@@ -58,7 +58,9 @@ def waiting_ui(subscription_ui):
         route.fulfill(status=code, content_type="application/json", body=json.dumps(body))
 
     page.route("**/api/state", lambda route: reply(route, {
-        "sha": "browser-fixture", "supervisor_ready": True, "projects": [], "active_chat_activities": [] if status["terminal"] else [{
+        "sha": "browser-fixture", "supervisor_ready": True, "projects": [],
+        "main_attention": [], "main_attention_complete": True,
+        "active_chat_activities": [] if status["terminal"] else [{
             "activity_id": TASK, "kind": "managed_task", "chat_id": 1, "phase": "working",
             "model_waits": rows,
         }],
@@ -142,6 +144,8 @@ def waiting_ui(subscription_ui):
         else:
             row["state"] = "resolved"
             row["resolution"] = "model_switched" if command["action"] == "switch" else "retry_requested"
+        if row.get("review_operation"):
+            row["requires_owner_action"] = row["state"] == "waiting" and not row["auto_continue"]
         emit(row)
 
     ui.update(rows=rows, controls=controls, logins=logins, emit=emit, apply=apply, wait_status=status,
@@ -507,6 +511,72 @@ def test_proven_authentication_opens_the_exact_profiles_sign_in(waiting_ui):
     capture(page, 'waiting-access-auth-accounts')
 
 
+def _named_wait_engine(ui):
+    page = ui['page']
+    engine, store = 'build-box', 'fixture-remote-store'
+    connection = {'name': engine, 'ssh_host': 'build-box.example', 'trusted': True}
+    ui['settings'].update(OUROBOROS_ENGINE_CONNECTIONS=[connection],
+                          OUROBOROS_ENGINE_TRUST={engine: {'store': store, 'principal': 'fixture-principal'}})
+    page.route('**/api/engine-connections', lambda route: route.fulfill(json={
+        'connections': [{**connection, 'observation': {'state': 'connected', 'store': store},
+                         'owed_stops': {'runs': 0, 'starts': 0}}], 'stop_ledger_read': True,
+    }))
+    page.route(f'**/api/engine-connections/{engine}/catalog', lambda route: route.fulfill(json={
+        'name': engine, 'state': 'connected', 'store_id': store, 'sources': [], 'harnesses': ['codex'],
+        'accounts_state': 'ok', 'accounts': [{'harness_id': 'codex', 'profile_id': 'work',
+                                            'enabled': True, 'verification': 'failed'}],
+    }))
+    return engine
+
+
+def test_remote_authentication_opens_the_named_engine_without_local_login(waiting_ui):
+    ui, page = waiting_ui, waiting_ui['page']
+    engine = _named_wait_engine(ui)
+    # The local subscription fixture already lists Codex gpt-test and the same work profile.
+    row = ui['rows']['light-wait']
+    row.update(revision=2, reason='auth', access_reason='auth', worker_slot_held=False,
+               requires_owner_action=True, model=f'claudexor@{engine}::codex=gpt-test')
+    ui['emit'](row)
+    auth = page.locator('[data-wait-id="light-wait"]')
+    auth.get_by_text('Sign-in required', exact=True).wait_for()
+    button = auth.locator('[data-wait-login]')
+    button.scroll_into_view_if_needed()
+    label = button.inner_text()
+    capture(page, 'waiting-access-remote-auth')
+    button.click()
+
+    destination = settings_page(page, f'engines/{engine}')
+    destination.locator('[data-computer-harness="codex"]').filter(has_text='work').wait_for(timeout=10_000)
+    assert top_path(page) == f'engines/{engine}'
+    capture(page, 'waiting-access-remote-auth-engine')
+    assert label == 'Remote sign-in'
+    assert ui['logins'] == []
+    assert page.locator('[data-login-card]').count() == 0
+
+
+def test_remote_mixed_access_wait_opens_the_named_engine_settings(waiting_ui):
+    ui, page = waiting_ui, waiting_ui['page']
+    engine = _named_wait_engine(ui)
+    row = ui['rows']['light-wait']
+    row.update(revision=2, reason='auth_quota', access_reason='auth_quota',
+               credential_harness='', credential_profile_id='', worker_slot_held=False,
+               model=f'claudexor@{engine}::codex=gpt-test')
+    ui['emit'](row)
+    card = page.locator('[data-wait-id="light-wait"]')
+    card.get_by_text('Waiting for access', exact=True).wait_for()
+    assert card.locator('[data-wait-login]').is_hidden()
+    control = card.locator('[data-wait-settings]')
+    assert control.inner_text() == 'Accounts'
+    control.click()
+
+    path = f'engines/{engine}'  # Neither local Accounts nor its Resources row.
+    destination = settings_page(page, path)
+    destination.locator('[data-computer-harness="codex"]').filter(has_text='work').wait_for(timeout=10_000)
+    assert top_path(page) == path
+    assert ui['logins'] == []
+    assert page.locator('[data-login-card]').count() == 0
+
+
 def test_direct_api_wait_never_offers_subscription_login_or_auto_rotation(waiting_ui):
     ui, page = waiting_ui, waiting_ui['page']
     ui['rows']['light-wait'].update(revision=2, reason='auth', model='openai::primary-test', source='',
@@ -526,6 +596,39 @@ def test_direct_api_wait_never_offers_subscription_login_or_auto_rotation(waitin
     page.wait_for_selector('[data-wait-id="light-wait"]')
     assert card.locator('[data-wait-login]').is_hidden()
     assert ui['logins'] == []
+
+
+def test_a_spent_membership_window_shows_a_usage_limit_with_a_manual_retry(waiting_ui):
+    ui, page = waiting_ui, waiting_ui['page']
+    ui['rows']['main-wait'].update(
+        revision=2, reason='quota', model='openai-compatible@member::k3.1-pro', source='',
+        connection='openai-compatible@member', connection_profile='kimi-code',
+        refusal_code='subscription_window_exhausted', credential_profile_id='', credential_harness='',
+        auto_continue=False, availability_observation='unavailable', requires_owner_action=True)
+    ui['emit'](ui['rows']['main-wait'])
+    card = page.locator('[data-wait-id="main-wait"]')
+    card.get_by_text('Membership usage limit reached', exact=True).wait_for()
+    assert card.locator('[data-wait-model]').inner_text() == 'k3.1-pro · Kimi Code membership key'
+    assert card.locator('[data-wait-reset]').inner_text() == (
+        'Reset time not reported; check it in Kimi Code Console. '
+        'Try again after the reset, choose another model, or stop.')
+    assert card.locator('[data-wait-auto]').is_hidden() and card.locator('[data-wait-login]').is_hidden()
+    assert card.locator('[data-wait-change]').is_visible() and card.locator('[data-wait-retry]').is_visible()
+    # A desktop and a phone, both themes; the ordinary quota wait beside it keeps its own words.
+    size = page.viewport_size
+    for label, viewport in (('desktop', {'width': 1189, 'height': 789}), ('narrow', {'width': 390, 'height': 844})):
+        page.set_viewport_size(viewport)
+        for theme in ('light', 'dark'):
+            page.evaluate('theme => document.documentElement.dataset.theme = theme', theme)
+            card.scroll_into_view_if_needed()
+            capture(page, f'waiting-membership-window-{label}-{theme}')
+            assert page.evaluate('document.documentElement.scrollWidth <= window.innerWidth')
+    page.set_viewport_size(size)
+    assert page.locator('[data-wait-id="light-wait"] [data-wait-reason]').inner_text() != 'Membership usage limit reached'
+    card.locator('[data-wait-retry]').click()
+    page.wait_for_function("""() => document.querySelector('[data-wait-id=main-wait] [data-wait-notice]')
+        .textContent.includes('Request accepted')""")
+    assert ui['controls'][-1]['action'] == 'retry'
 
 
 def test_wait_reconnect_preserves_unsubmitted_form_without_context_or_animation(waiting_ui):
@@ -617,14 +720,26 @@ def test_paid_review_controls_survive_author_terminal_and_reload(waiting_ui, tmp
     ui, page = waiting_ui, waiting_ui['page']
     monkeypatch.setenv('OUROBOROS_UI_EVIDENCE_DIR', str(tmp_path))
     print(f'PAID_REVIEW_UI_EVIDENCE {tmp_path}')
-    row = ui['rows']['light-wait']
-    row.update(revision=2, role='reviewer:one', worker_slot_held=False,
+    # A paid operation owns a new wait. It cannot take over Light's existing wait ID.
+    row = {**ui['rows']['light-wait'], 'wait_id': 'review-wait'}
+    row.update(role='reviewer:one', worker_slot_held=False, requires_owner_action=False,
                model_wait_owner_id='review-operation-one',
                review_operation={'owner_id': 'review-operation-one', 'surface': 'task_acceptance',
                                  'retry_key': 'paid-panel', 'slot_id': 'one'})
+    ui['rows'][row['wait_id']] = row
+    # History can name an editor. Only the live review can confirm its current revision.
+    proofs = []
+
+    def confirm_review(route):
+        proofs.append(row['revision'])
+        proof = {'task_id': TASK, 'chat_id': 1, 'project_id': '', 'wait': row}
+        route.fulfill(json={'review_wait': proof if row['state'] == 'waiting' else None})
+
+    page.route(f'**/api/tasks/{TASK}?review_wait=review-wait', confirm_review)
     ui['emit'](row)
-    waiter = page.locator('[data-wait-id="light-wait"]')
+    waiter = page.locator('[data-wait-id="review-wait"]')
     waiter.locator('[data-wait-role]').filter(has_text='Reviewer').wait_for()
+    assert page.locator('[data-wait-id="light-wait"] [data-wait-role]').inner_text() == 'Light'
     capture(page, 'paid-review-before-author-terminal')
     terminal = {'type': 'task_done', 'task_id': TASK, 'status': 'completed',
                 'artifact_status': 'ready', 'ts': '2026-09-06T22:02:00Z'}
@@ -634,12 +749,13 @@ def test_paid_review_controls_survive_author_terminal_and_reload(waiting_ui, tmp
     card = page.locator(f'.chat-live-card[data-task-id="{TASK}"][data-finished="1"]')
     card.wait_for()
     assert waiter.is_visible(), 'paid review outlives the terminal author'
-    assert page.locator('[data-wait-id="main-wait"]').count() == 0
+    assert page.locator('[data-wait-id="main-wait"], [data-wait-id="light-wait"]').count() == 0
     assert _chip_look(card) == {'tone': 'ok', 'shape': 'dot', 'hue': 'ok', 'animation': 'none'}
     waiter.locator('[data-wait-auto]').uncheck()
     waiter.locator('[data-wait-notice]').filter(has_text='Request accepted').wait_for()
-    assert ui['controls'][-1]['decision_id'] == f'model_wait:{TASK}:light-wait'
-    ui['apply']('light-wait')
+    assert ui['controls'][-1]['decision_id'] == f'model_wait:{TASK}:review-wait'
+    assert proofs[-1] == ui['controls'][-1]['revision'] == row['revision']
+    ui['apply']('review-wait')
     ui['errors'].watch(page)  # the reload may cut off the page's own reads (tests/ui_console_errors.py)
     page.reload()
     card.wait_for()
@@ -656,10 +772,11 @@ def test_paid_review_controls_survive_author_terminal_and_reload(waiting_ui, tmp
         waiter.locator('[data-wait-retry]').click()
     waiter.locator('[data-wait-notice]').filter(has_text='Request accepted').wait_for()
     assert ui['controls'][-1]['action'] == action
-    assert ui['controls'][-1]['decision_id'] == f'model_wait:{TASK}:light-wait'
+    assert ui['controls'][-1]['decision_id'] == f'model_wait:{TASK}:review-wait'
+    assert proofs[-1] == ui['controls'][-1]['revision'] == row['revision']
     if action == 'switch':
         assert ui['controls'][-1]['model'] == 'openai::replacement-reviewer'
-    ui['apply']('light-wait')
+    ui['apply']('review-wait')
     waiter.wait_for(state='detached')
     ui['emit']({**row, 'revision': 99, 'state': 'waiting'})
     assert waiter.count() == 0, 'resolved operation cannot be revived by a stale waiting row'
@@ -670,7 +787,8 @@ def test_a_checked_role_save_that_did_not_land_is_told_once_its_wait_settles(wai
     """"Also save this role in Settings" is a separate fact from the task change. While the row
     waits, the card says it inline; once the row leaves because it resolved, one toast tells a
     save that did not land (a failure carrying the applied receipt, an unknown save whose row
-    already resolved, a same-request duplicate). A card closed without resolution says nothing."""
+    already resolved, a same-request duplicate). Finishing while waiting also tells it; merely
+    disposing the view is silent."""
     ui, page = waiting_ui, waiting_ui['page']
     page.evaluate("""() => { window.__toasts = [];
         new MutationObserver((records) => { for (const record of records) for (const node of record.addedNodes)
@@ -770,7 +888,7 @@ def test_a_checked_role_save_that_did_not_land_is_told_once_its_wait_settles(wai
     page.wait_for_timeout(300)
     assert len(toasts()) == 3, 'told once'
 
-    # A card closed without resolution: the change was never applied, so nothing is told.
+    # The task finishes with no resolved row: there is still news about this request's save.
     task = 'closing-task'
 
     def frame(data):
@@ -787,15 +905,44 @@ def test_a_checked_role_save_that_did_not_land_is_told_once_its_wait_settles(wai
     # This wait is closing-task's own: the census (which the frame below reads again) lists it under no other task.
     frame({'type': 'log', 'chat_id': 1, 'data': {'type': 'task_model_wait', 'task_id': task, 'chat_id': 1,
                                                  'ts': '2026-09-06T22:03:01Z', **closing}})
-    answers['closing-wait'] = [lambda body: (202, {
-        'ok': True, 'decision_id': body['decision_id'], 'request_id': body['request_id'], 'state': 'waiting',
-        'duplicate': False, 'applied': False, 'saved': False,
+    answers['closing-wait'] = [lambda body: (503, {
+        'ok': False, 'reason_code': 'model_wait_decision_failed', 'error': 'The Settings write was refused.',
+        'applied': False, 'saved': False,
         'wait': {**copy.deepcopy(closing), 'pending_action': {k: v for k, v in body.items() if k != 'decision_id'}}})]
     closing_view = choose('closing-wait', 'closing-model')
     closing_view.locator('[data-wait-notice]').filter(has_text='Settings were not saved.').wait_for()
     frame({'type': 'log', 'chat_id': 1, 'data': {'type': 'task_done', 'task_id': task, 'status': 'completed',
                                                  'ts': '2026-09-06T22:03:02Z'}})
     closing_view.wait_for(state='detached')
-    page.wait_for_timeout(300)
-    assert len(toasts()) == 3, 'a card closed without resolution tells no Settings outcome'
+    page.wait_for_function('() => window.__toasts.length === 4')
+    assert toasts()[3] == 'Light: model wait ended; it was not saved in Settings.'
+    capture(page, 'role-save-task-ended-before-resolution')
+
+    # Exercise the real model-wait disposer independently of chat's task_done handling.
+    command = {k: v for k, v in ui['controls'][-1].items() if k != 'decision_id'}
+    disposable = {**closing, 'wait_id': 'disposable-wait', 'pending_action': command}
+    answers['disposable-wait'] = [lambda _body: (503, {
+        'ok': False, 'reason_code': 'model_wait_decision_failed', 'error': 'The Settings write was refused.',
+        'applied': False, 'saved': False, 'wait': disposable})]
+    page.evaluate("""async (row) => {
+        const { createModelWaitController } = await import('/static/modules/model_wait.js');
+        const { showToast } = await import('/static/modules/toast.js');
+        const root = document.createElement('section');
+        const timelineEl = document.createElement('div');
+        root.append(timelineEl);
+        document.body.append(root);
+        const controller = createModelWaitController({ getRecord: () => ({root, timelineEl}), notify: showToast });
+        controller.observe('disposable-task', {type: 'task_model_wait', ...row});
+        root.querySelector('[data-wait-repeat]').click();
+        window.disposeWaitingView = () => {
+            controller.destroy();
+            const cleared = !root.querySelector('.model-wait-row');
+            root.remove();
+            return cleared;
+        };
+    }""", disposable)
+    page.locator('[data-wait-id="disposable-wait"] [data-wait-notice]').filter(
+        has_text='Settings were not saved.').wait_for(state='attached')
+    assert page.evaluate('() => window.disposeWaitingView()'), 'the controller actually removed its wait'
+    assert len(toasts()) == 4, 'disposing a still-waiting view does not announce an ending'
     capture(page, 'role-save-closed-without-resolution')

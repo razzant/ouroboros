@@ -169,21 +169,24 @@ def test_an_unidentified_external_sender_is_not_my_human_where_no_external_owner
     assert _intake(monkeypatch, ctx, _message("Asia/Tokyo", name="w1"))["zone"] == "Asia/Tokyo", "the web owner's own"
 
 
-def test_a_retry_takes_the_zone_and_its_time_from_the_row_it_repeats(monkeypatch):
+def test_a_retry_takes_the_zone_and_its_time_from_the_row_it_repeats(monkeypatch, tmp_path):
     """A same-id web retry dispatches the first acceptance's row (``accepted_source_row``) beside its own metadata:
     a retry that sends no client_surface (Send again after reload) records the original's zone at the original's
     time, and one from another zone never moves it; a fresh message, and a non-web one without an accepted row, keep
     reading their own metadata."""
-    from ouroboros.project_dialogue import build_owner_message_ref
+    from ouroboros.owner_relay import owner_row_source
+    from supervisor import message_bus
+    from supervisor.message_ingress import AcceptedIngressRow
 
+    monkeypatch.setattr(message_bus, "DATA_DIR", tmp_path)
     ts = "2026-11-21T08:00:00+00:00"
 
     def retry(metadata):
-        ref = build_owner_message_ref(chat_id=1, client_message_id="r1", ts=ts, text="hello")
-        row = {"direction": "in", "source": "web", "chat_id": 1, "client_message_id": "r1", "ts": ts, "text": "hello",
-               "client_surface": {"timezone": "Europe/Moscow"}}
+        row = {"direction": "in", "user_id": 1, "source": "web", "chat_id": 1, "client_message_id": "r1",
+               "ts": ts, "text": "hello", "client_surface": {"timezone": "Europe/Moscow"}}
+        ref, _ = owner_row_source(row)  # the dispatch lends the accepted row and its full identity
         return {**_message(None, name="r1"), "task_metadata": metadata, "accepted_source_ref": ref,
-                "accepted_source_row": row}
+                "accepted_source_row": AcceptedIngressRow(tmp_path, row)}
 
     fact = _intake(monkeypatch, _Ctx(BOUND), retry({}))
     assert fact["zone"] == "Europe/Moscow" and fact["at"] == fact["message"]["ts"] == ts
@@ -232,18 +235,22 @@ def test_a_message_without_a_zone_keeps_the_earlier_dated_fact(monkeypatch):
     assert ctx.state["last_owner_message_at"], "the stamp it rides in still ran"
 
 
-def test_the_zone_is_dated_by_its_own_message_and_an_older_one_never_replaces_a_newer_report(monkeypatch):
+def test_the_zone_is_dated_by_its_own_message_and_an_older_one_never_replaces_a_newer_report(monkeypatch, tmp_path):
     """A message accepted earlier and processed later keeps the time it came in its reference (``accepted_source_ref``):
     that time dates the fact, so it never replaces a report dated later, and a newer one replaces it; a message whose
     reference carries no time is dated at ingress, as before."""
-    from ouroboros.project_dialogue import build_owner_message_ref
+    from ouroboros.owner_relay import owner_row_source
+    from supervisor import message_bus
+    from supervisor.message_ingress import AcceptedIngressRow
+
+    monkeypatch.setattr(message_bus, "DATA_DIR", tmp_path)
 
     def accepted(zone, ts, name):
-        ref = build_owner_message_ref(chat_id=1, client_message_id=name, ts=ts, text="hello")
         message = _message(zone, name=name)  # the row keeps the surface its acceptance reported (``accept_chat``)
-        row = {"direction": "in", "source": "web", "chat_id": 1, "client_message_id": name, "ts": ts, "text": "hello",
-               **message["task_metadata"]}
-        return {**message, "accepted_source_ref": ref, "accepted_source_row": row}
+        row = {"direction": "in", "user_id": 1, "source": "web", "chat_id": 1, "client_message_id": name,
+               "ts": ts, "text": "hello", **message["task_metadata"]}
+        ref, _ = owner_row_source(row)  # the dispatch lends the accepted row and its full identity
+        return {**message, "accepted_source_ref": ref, "accepted_source_row": AcceptedIngressRow(tmp_path, row)}
 
     newer = {"zone": "Asia/Dubai", "at": "2026-11-21T09:00:00+00:00"}
     ctx = _Ctx({**BOUND, clock.OWNER_ZONE_STATE_KEY: newer})
@@ -251,7 +258,9 @@ def test_the_zone_is_dated_by_its_own_message_and_an_older_one_never_replaces_a_
     fact = _intake(monkeypatch, ctx, accepted("Europe/Berlin", "2026-11-21T09:30:00+00:00", "a930"))
     assert fact["zone"] == "Europe/Berlin" and fact["at"] == fact["message"]["ts"] == "2026-11-21T09:30:00+00:00"
     live = {clock.OWNER_ZONE_STATE_KEY: newer}
-    clock.note_owner_zone(live, {"client_surface": {"timezone": "Asia/Tokyo"}}, own=True,
-                          message={"chat_id": 1, "client_message_id": "c2"}, at="2026-11-21T10:00:00+00:00")
+    report, sent = clock.owner_zone_report("Asia/Tokyo", {"chat_id": 1, "client_message_id": "c2"},
+                                           "2026-11-21T10:00:00+00:00")
+    assert report is not None and sent is None
+    clock.note_owner_zone(live, report, sent)
     assert live[clock.OWNER_ZONE_STATE_KEY] == {"zone": "Asia/Tokyo", "at": "2026-11-21T10:00:00+00:00",
                                                 "message": {"chat_id": 1, "client_message_id": "c2"}}

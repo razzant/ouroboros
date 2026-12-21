@@ -91,6 +91,99 @@ def test_same_producer_cannot_change_its_execution_identity(tmp_path):
     assert facts["rows"][0]["row_identity"] == event()["row_identity"]
 
 
+def test_model_rounds_write_no_rows_and_an_older_call_line_keeps_the_stored_attempts(tmp_path):
+    """The fold keeps nothing per model call: a suffix of rounds and errors changes no row, and a replayed line of
+    a call measured before its reference named its attempts takes them from the stored producer."""
+    from ouroboros import store
+
+    usage_ref = {"ledger_attempt_ids": ["first", "second"], "observed_attempt_id": "second"}
+    call = event("call:c", purpose="execution", task_id="task",
+                 actor={"id": "call:c", "task_id": "task", "kind": "api_call", "usage_ref": usage_ref})
+    metrics.publish(tmp_path, call)
+
+    def rows():
+        with store.open_store(tmp_path, write=False) as txn:
+            return txn.conn.execute("SELECT set_name, id, facts FROM obligations ORDER BY set_name, id").fetchall()
+
+    before = [tuple(found) for found in rows()]
+    assert json.loads(dict(((name, key), facts) for name, key, facts in before)[
+        (metrics.PRODUCERS, "call:c")])["actor"]["usage_ref"] == usage_ref
+    older = {**call, "type": metrics.EVENT, "actor": {key: value for key, value in call["actor"].items() if key != "usage_ref"}}
+    for line in ({"type": "llm_round", "llm_call_id": "c", "task_id": "task", "ledger_attempt_ids": ["second"],
+                  "physical_attempt_id": "second"},
+                 {"type": "llm_api_error", "llm_call_id": "c", "task_id": "task", "ledger_attempt_ids": ["first"]}, older):
+        append_jsonl(tmp_path / "logs/events.jsonl", line)
+    assert metrics.catch_up(tmp_path)
+    assert [tuple(found) for found in rows()] == before
+
+
+def test_retired_rows_go_one_batch_per_child_run_never_wait_and_nothing_else_goes(tmp_path, monkeypatch):
+    """The per-call join rows and the per-task copies leave one short batch per run of the job, only in the child:
+    the server's look never reads or spawns for them, a held store removes nothing and the fold still runs, rows an
+    older body writes again are removed again, a boot removes nothing, and the neighbours stay."""
+    import contextlib
+    import sqlite3
+    from ouroboros import maintenance, maintenance_jobs, store
+    from ouroboros.store_import import ensure_current_store
+
+    metrics.publish(tmp_path, event())
+    retired = [("subagent_metric_call_sources", f"c{n}") for n in range(3)] + [
+        (metrics.set_name("swarm_actors", task), f"p{n}") for task in ("a", "b") for n in range(2)]
+    with store.open_store(tmp_path, write=True) as txn:
+        for name, key in retired + [("swarm_actorsX", "x"), ("swarm_actors.", "dot"), ("swarm_actors,", "comma"),
+                                    (metrics.set_name("swarm_waits", "a"), "w")]:
+            txn.put_row(name, key, {"key": key})
+
+    def rows():
+        with store.open_store(tmp_path, write=False) as txn:
+            return {tuple(found) for found in txn.conn.execute("SELECT set_name, id FROM obligations")}
+
+    def due(child):
+        return metrics.job_due(tmp_path, maintenance_jobs.job(tmp_path, metrics.JOB) or {}, {}, child)
+
+    ensure_current_store(tmp_path, with_children=False)
+    metrics.publish(tmp_path, event("another"))
+    assert maintenance_jobs.job(tmp_path, metrics.JOB)["state"] == "done"
+    assert set(retired) <= rows() and due(True) and not due(False), "a boot removes nothing; the child's question only"
+    monkeypatch.setattr(metrics, "RETIRE_BATCH", 2)
+    append_jsonl(tmp_path / "logs/events.jsonl", {"type": metrics.EVENT, **event("held")})
+
+    @contextlib.contextmanager
+    def busy():
+        with contextlib.closing(sqlite3.connect(store.store_path(tmp_path), isolation_level=None)) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield
+            finally:
+                conn.execute("ROLLBACK")
+
+    remover = metrics.retire_rows
+
+    def held(root):
+        with busy():
+            return remover(root)
+
+    monkeypatch.setattr(metrics, "retire_rows", held)
+    assert metrics.run_job(tmp_path, lambda: False)["items"] == 0 and set(retired) <= rows()
+    assert row(tmp_path)["observations"] == 3, "a held store removes nothing, raises nothing, and the fold runs"
+    kept = rows() - set(retired)
+    monkeypatch.setattr(metrics, "retire_rows", remover)
+    assert metrics.run_job(tmp_path, lambda: False) == {"state": "done", "items": 2}
+    assert len(set(retired) & rows()) == len(retired) - 2 and due(True) and not due(False), "one batch per run"
+    with store.open_store(tmp_path, write=True) as txn:
+        maintenance_jobs.record_in(txn, metrics.JOB, state="failed", source=metrics._source_stamp(tmp_path))
+    assert due(True) and not due(False), "a failed row with rows left is due for the child only"
+    for _ in range(3):
+        maintenance.run_job(tmp_path, metrics.JOB)
+    assert rows() == kept and not due(True) and not due(False)
+    assert maintenance.run_job(tmp_path, metrics.JOB) is None
+    with store.open_store(tmp_path, write=True) as txn:
+        txn.put_row(metrics.set_name("swarm_actors", "a"), "again", {})
+    assert due(True)
+    maintenance.run_job(tmp_path, metrics.JOB)
+    assert rows() == kept
+
+
 def test_cursor_recovers_missed_publication_rotation_and_passive_reads(tmp_path, monkeypatch):
     from ouroboros import swarm_rollup
     metrics.publish(tmp_path, event())

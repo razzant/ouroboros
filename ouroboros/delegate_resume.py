@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from functools import partial
@@ -35,9 +36,9 @@ _READ_ONLY_EXECUTION = ({}, {"isolation": "envelope", "delegated": False},
                         {"isolation": "envelope", "delegated": False, "auxiliaryWritableRoots": []})
 # Every other wire key (a thread or plan turn, a project, workspace, environment or resource input) proves nothing.
 _READ_ONLY_BODY_KEYS = frozenset({"prompt", "instructions", "authPreference", "mode", "scope", "harnesses",
-                                  "primaryHarness", "access", "execution", "model", "effort", "credentialProfileId",
+                                  "primaryHarness", "access", "execution", "model", "models", "effort", "credentialProfileId",
                                   "maxSeconds", "continueFrom", "continueCarrier", "processingPreference",
-                                  "promptCacheTtl"})
+                                  "promptCacheTtl", "reasoningMode", "strictModel", "creditApproval"})
 _WRITE_BINDINGS = ("execution_root", "snapshot_id", "execution_binding_fingerprint", "capture_id", "snapshot_task_id",
                    "thread_id", "resource_ref", "promotion", "authority_ceiling")
 
@@ -248,24 +249,30 @@ class StartHeld(OwnerPauseRefused):
 
 
 @contextmanager
-def _admit_start(root, task_id, iid):
+def _admit_start(root, task_id, iid, *, wait=True):
     """Hold the actor's decision lock across the handoff, after re-reading this request.
 
     It is taken before the root's launch admission, the order a START_REQUESTED claim
     already uses, so a sibling's claim delays this start and never refuses it. Contention
     past the lock's bound or a busy store is ``custody_busy``; any other failure is
     ``custody_unreadable``. Both leave the request pending and send nothing.
+    A final paid admission passes ``wait=False`` and retries contention off both locks.
     """
     from ouroboros import delegate_custody as custody
     from ouroboros import store
     from ouroboros.delegate_invocation import _read
+    from ouroboros.owner_pause import LaunchBusy
 
     with ExitStack() as admission:
         try:
-            admission.enter_context(custody.actor_decision_lock(root, task_id))
+            admission.enter_context(custody.actor_decision_lock(root, task_id, wait=wait))
             with store.open_store(root, write=False) as txn:
                 record = _read(txn, iid) or {}
         except (custody.ActorDecisionLockUnavailable, store.StoreBusy) as exc:
+            if not wait and exc.reason == "contention":
+                if isinstance(exc, store.StoreBusy):
+                    raise
+                raise LaunchBusy("contention") from exc
             busy = getattr(exc, "reason", "") == "contention" or isinstance(exc, store.StoreBusy)
             raise StartHeld(BUSY if busy else UNREADABLE) from exc
         except Exception as exc:
@@ -277,10 +284,15 @@ def _admit_start(root, task_id, iid):
         yield
 
 
-def checked_start(root, task_id, iid, submit):
+def checked_start(root, task_id, iid, submit, *, first=False, claimed=False, history=None,
+                  defer_review_arm=False, ordinary=None):
+    """``first`` (the caller's own new start, ``False`` for a replay) routes a claim-mode start's create through its
+    start claim (``delegate_engine_claims.armed``, ``history`` riding its closure)."""
     from ouroboros.owner_pause import CheckedSubmission
+    from ouroboros.delegate_engine_claims import armed
 
-    return CheckedSubmission(submit, partial(_admit_start, root, task_id, iid))
+    submit = armed(root, iid, task_id, submit, first=first, required=claimed, history=history, ordinary=ordinary)
+    return CheckedSubmission(submit, partial(_admit_start, root, task_id, iid), defer_review_arm=defer_review_arm)
 
 
 def close_unsent_start(root, member, iid, reason):
@@ -306,15 +318,24 @@ def _close_start(root, member, iid, kind, facts):
         return False
 
 
-def risk_words(decision):
+def risk_notice(decision):
+    from ouroboros.host_notice import phrase
+
     by = decision["by"]
-    who = "The owner" if by["actor"] == "owner" else f"Ouroboros (task {by['task_id']})"
+    owner = by["actor"] == "owner"
+    who = "The owner" if owner else "Ouroboros (task {actor_task_id})"
     effect = ("The earlier request was read-only, without permission to change files; its work may still be running "
               "or spending money." if decision.get("successor_of") else
               "The work may still be running, changing files or spending money.")
-    return (f"{who} accepted the unknown outcome of start {decision['invocation_id']} from task "
-            f"{decision['task_id']} in tree {decision['root_task_id']} for Resume of {decision['resuming_task_id']}. "
-            f"{effect} Retries can only look up this start. Reason: {decision['reason']}")
+    return phrase("delegate_start_risk_accepted", f"{who} accepted the unknown outcome of start {{invocation_id}} "
+                  "from task {task_id} in tree {root_task_id} for Resume of {resuming_task_id}. "
+                  f"{effect} Retries can only look up this start. Reason: {{reason}}",
+                  **{k: decision[k] for k in ("invocation_id", "task_id", "root_task_id", "resuming_task_id", "reason")},
+                  **({} if owner else {"actor_task_id": by["task_id"]}))
+
+
+def risk_words(decision):
+    return risk_notice(decision)[0]
 
 
 def _update_task(txn, task_id, change):
@@ -398,6 +419,25 @@ def _owner_ended(row):
         source in TECHNICAL_CANCEL_SOURCES or origin.get("reason") == "server_shutdown")
 
 
+def _read_only_credit_field(record, body):
+    """Recognize the frozen V1 payment field; never consult or refresh consent during Resume."""
+    if "creditApproval" not in body:
+        return True
+    if (record.get("engine_ref") or body.get("authPreference") != "subscription"
+            or body.get("primaryHarness") != "codex" or body.get("harnesses") != ["codex"]):
+        return False
+    from ouroboros.claudexor_credits import wire_identifier
+
+    approval = body["creditApproval"]
+    if not isinstance(approval, dict) or set(approval) != {"client", "revisions"}:
+        return False
+    client, revisions = approval["client"], approval["revisions"]
+    return (isinstance(client, str) and bool(re.fullmatch(r"ouroboros-[0-9a-f]{32}", client))
+            and isinstance(revisions, list) and bool(revisions)
+            and all(wire_identifier(value, revision=True) for value in revisions)
+            and len(revisions) == len(set(revisions)))
+
+
 def _read_only_link(record, body, granted):
     """The exact request and its custody both say ask/readonly with no writable resource."""
     scope = body.get("scope") if isinstance(body, dict) else None
@@ -405,6 +445,9 @@ def _read_only_link(record, body, granted):
         isinstance(body, dict)
         and (body.get("access"), body.get("mode")) == ("readonly", "ask")
         and set(body) <= _READ_ONLY_BODY_KEYS
+        and body.get("models", {}) == {}  # only the explicit engine-default override
+        and type(body.get("strictModel", False)) is bool
+        and _read_only_credit_field(record, body)
         and body.get("execution", {}) in _READ_ONLY_EXECUTION
         and isinstance(scope, dict) and scope.get("kind") == "project"
         and set(scope) <= {"kind", "root", "ephemeral"}
@@ -584,6 +627,32 @@ def carried_start_writers(root, carried, *, unbound):
                          "review_owned": review_owned_source(run.get("source")), "source": run.get("source") or "",
                          "state": state, "stop_outcome": outcome})
     return rows
+
+
+def without_answer_projection(state: dict) -> dict:
+    """A pending answer keeps its bytes and binding through a cold hold, but the next exit states its own notice.
+
+    Apply on save and restore (including older snapshots). Leave live and retained source objects untouched;
+    only the provisional usage and suffix-owned marks on the candidate and its trace need changing (#5749/#5754).
+    """
+    candidate = state.get("delivery_candidate")
+    if not isinstance(candidate, dict) or not candidate:
+        return state
+    from ouroboros.loop_delivery import _SUFFIX_MARKS
+
+    def unstamped(row):
+        if isinstance(row, dict) and isinstance(reason := row.get("degraded_reason"), str) and reason in _SUFFIX_MARKS:
+            return {**row, "degraded": False, "degraded_reason": ""}
+        return row
+
+    usage, trace = state["usage"], state["trace"]
+    keys = ("terminal_plan_review_open", "terminal_host_notice")
+    published = trace.get("delivery_candidate")
+    saved, traced = unstamped(candidate), unstamped(published)
+    if saved is candidate and traced is published and not any(key in usage for key in keys):
+        return state
+    return {**state, "usage": {k: v for k, v in usage.items() if k not in keys}, "delivery_candidate": saved,
+            "trace": trace if traced is published else {**trace, "delivery_candidate": traced}}
 
 
 class AnswerHeld(Exception):
@@ -992,13 +1061,12 @@ def stop_read_run(gateway, run_id):
 
 
 def recovered_cancel_store(gateway, entry, *, for_stop=False):
-    from ouroboros.execution_domain import is_peer_ref, recorded_ref, same_engine
+    from ouroboros.execution_domain import is_peer_ref, recorded_ref, run_store_matches
 
     ref = recorded_ref(entry)
     if is_peer_ref(ref):
         return _recovered_peer_binding(gateway, entry, ref, for_stop=for_stop)
-    return (same_engine(gateway, entry) and bool(entry.daemon_store_id)
-            and entry.daemon_store_id == getattr(gateway, "store_identity", ""))
+    return run_store_matches(gateway, entry)
 
 
 def recovered_cancel_detail(gateway, entry, detail, *, for_stop=False):

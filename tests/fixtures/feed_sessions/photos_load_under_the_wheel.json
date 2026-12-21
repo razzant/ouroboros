@@ -1,0 +1,37 @@
+{
+  "about": "In the phone layout the owner lands on a passage with a photo still loading above it and turns the wheel at a frame's pace; the photo arrives while the wheel still moves, toward older history and toward the newest message, twice each way. The text read travels by the wheel's own way, exactly as far as it went, in every engine (the feed opts out of scroll anchoring and the page holds the place itself): a picture growing above it adds nothing to the gesture and takes nothing from it.",
+  "viewport": [390, 844],
+  "phone": true,
+  "rooms": {
+    "a": {"name": "Photos under the wheel", "rows": [
+      {"count": 8, "words": [18, 40]},
+      {"photo": "u1", "height": 400},
+      {"count": 5, "words": [18, 40]},
+      {"count": 1, "role": "owner", "words": [10, 20]},
+      {"count": 4, "words": [18, 40]},
+      {"photo": "d1", "height": 420},
+      {"count": 6, "words": [18, 40]},
+      {"photo": "u2", "height": 440},
+      {"count": 5, "words": [18, 40]},
+      {"count": 1, "role": "owner", "words": [10, 20]},
+      {"count": 4, "words": [18, 40]},
+      {"photo": "d2", "height": 460},
+      {"count": 8, "words": [18, 40]},
+      {"reply": "below-u1", "to": 15, "words": [30, 30]},
+      {"reply": "below-d1", "to": 23, "words": [30, 30]},
+      {"reply": "below-u2", "to": 33, "words": [30, 30]},
+      {"reply": "below-d2", "to": 41, "words": [30, 30]}
+    ]}
+  },
+  "events": [
+    {"open": "a"},
+    {"quote": "below-u1"},
+    {"wheel": -320, "steps": 16, "every": 16, "image": "u1", "at": 3},
+    {"quote": "below-d1"},
+    {"wheel": 320, "steps": 16, "every": 16, "image": "d1", "at": 3},
+    {"quote": "below-u2"},
+    {"wheel": -320, "steps": 16, "every": 16, "image": "u2", "at": 3},
+    {"quote": "below-d2"},
+    {"wheel": 320, "steps": 16, "every": 16, "image": "d2", "at": 3}
+  ]
+}

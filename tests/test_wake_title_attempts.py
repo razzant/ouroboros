@@ -21,7 +21,7 @@ def _drain(bus):
     return frames
 
 
-@pytest.mark.parametrize("summary", ["Проверил состояние системы.", ""])
+@pytest.mark.parametrize("summary", ["Проверил состояние системы.", "Own time", ""])
 def test_wake_cause_title_is_the_carriers_first_frame_and_finish_replaces_only_with_summary(clock, monkeypatch, summary):
     """The door publishes the start receipt and no title; the carrier coins the cause title as its first
     frame, before any work; the pooled terminal lets the clock replace it only with this attempt's summary."""
@@ -52,10 +52,12 @@ def test_wake_cause_title_is_the_carriers_first_frame_and_finish_replaces_only_w
         task_id = task["id"]
         row = load_task_result(clock.root, task_id)
         assert row["suggested_name"] == "Own time" and not row.get("title")  # the title precedes the body
+        assert row["own_time_title"] is True
         actor._event_queue.put({"type": "log_event", "data": {
             "type": "tool_call_started", "task_id": task_id, "tool": "read_file"}})
         seed_wake(clock.root, task_id=task_id, status="running", metadata=task["metadata"],
-                  suggested_name=row["suggested_name"], title="", execution_owner=task["_execution_owner"])
+                  suggested_name=row["suggested_name"], own_time_title=True, title="",
+                  execution_owner=task["_execution_owner"])
         write_task_result(clock.root, task_id, "completed", result="Whole note.",
                           **terminal_result_fields({"wake_summary": summary} if summary else {}, metadata=task["metadata"]))
         return []
@@ -82,13 +84,14 @@ def test_wake_cause_title_is_the_carriers_first_frame_and_finish_replaces_only_w
     # The end is the pooled terminal: the clock replaces the cause title only with this attempt's accepted summary.
     finish_pooled_wake(SimpleNamespace(consciousness=clock.clock), task_id, load_task_result(clock.root, task_id),
                        workers.RUNNING[task_id]["task"])
-    expected = [{"type": "task_named", "task_id": task_id, "suggested_name": "Own time"}]
+    expected = [{"type": "task_named", "task_id": task_id, "suggested_name": "Own time", "own_time_title": True}]
     if summary:
-        expected.append({**expected[0], "suggested_name": summary})
+        expected.append({"type": "task_named", "task_id": task_id, "suggested_name": summary})
     assert [frame for frame in frames if frame["type"] == "task_named"] == expected
     assert namers == []
     row = load_task_result(clock.root, task_id)
     assert row["suggested_name"] == (summary or "Own time") and not row.get("title")
+    assert (row.get("own_time_title") is True) is (not summary)
     assert "summary" not in row
 
 
@@ -160,15 +163,40 @@ def test_admission_titles_use_only_typed_wake_causes_and_place_labels(metadata, 
     assert wake_cause_title(metadata) == expected
 
 
-@pytest.mark.parametrize("metadata,fields,expected", [({"initiator": "owner"}, {}, "Old coined title"),
-    ({"initiator": "consciousness", "wake_cause": "own_clock"}, {}, "Own time"),
+@pytest.mark.parametrize("field,text", [("title", "Own time"), ("suggested_name", "Own time"),
+                                       ("suggested_name", "  Мой заголовок  ")])
+def test_clock_does_not_infer_title_origin_on_readmission(tmp_path, field, text):
+    task = {"id": "214a31b6", "metadata": {"initiator": "consciousness", "wake_cause": "own_clock"}}
+    seed_wake(tmp_path, status="running", metadata=task["metadata"], **{field: text})
+    frames = []
+    lane.name_wake_on_admission(tmp_path, task, frames.append)
+    assert frames == [{"type": "task_named", "task_id": task["id"], "suggested_name": text}]
+    stored = load_task_result(tmp_path, task["id"])
+    assert stored[field] == text and "own_time_title" not in stored
+
+
+@pytest.mark.parametrize("metadata,fields,expected,clock_title", [({"initiator": "owner"}, {}, "Old coined title", False),
+    ({"initiator": "consciousness", "wake_cause": "own_clock"}, {}, "Own time", True),
     # A schedule-born root's sentence goes with its attempt; the schedule's authored name comes back.
     ({"schedule_occurrence": {"schedule_id": "daily-check", "token": "t1"}},
-     {"title": "Daily check", "wake_summary": "Checked the disk: 30 GiB free."}, "Daily check")])
-def test_new_attempt_resets_a_wakes_legacy_name_but_preserves_owner_naming(tmp_path, metadata, fields, expected):
+     {"title": "Daily check", "wake_summary": "Checked the disk: 30 GiB free."}, "Daily check", False)])
+def test_new_attempt_resets_a_wakes_legacy_name_but_preserves_owner_naming(tmp_path, metadata, fields,
+                                                                            expected, clock_title):
     seed_wake(tmp_path, status="running", metadata=metadata, task_attempt=1, suggested_name="Old coined title", **fields)
     row = write_task_result(tmp_path, "214a31b6", "running", task_attempt=2)
     assert row["suggested_name"] == expected and not row.get("wake_summary")
+    assert (row.get("own_time_title") is True) is clock_title
+
+
+@pytest.mark.parametrize("author_writes,old_stamp", [(False, False), (True, False), (True, True)])
+def test_new_attempt_does_not_stamp_a_same_name_legacy_or_authored_title(tmp_path, author_writes, old_stamp):
+    meta = {"initiator": "consciousness", "wake_cause": "own_clock"}
+    seed_wake(tmp_path, status="running", metadata=meta, task_attempt=1,
+              suggested_name="Own time", **({"own_time_title": True} if old_stamp else {}))
+    authored = {"suggested_name": "Own time"} if author_writes else {}
+    row = write_task_result(tmp_path, "214a31b6", "running", task_attempt=2, **authored)
+    assert row["suggested_name"] == "Own time"
+    assert row.get("own_time_title") is not True
 
 
 @pytest.mark.parametrize("summary", ["Прочитал обсуждение: всё спокойно.", ""])

@@ -29,8 +29,8 @@ def env(tmp_path, monkeypatch):
     original_lock = usage._locked
 
     @contextmanager
-    def locked(root):
-        with original_lock(root) as heartbeat:
+    def locked(root, **kwargs):
+        with original_lock(root, **kwargs) as heartbeat:
             depth[0] += 1
             try:
                 yield heartbeat
@@ -205,7 +205,7 @@ def test_late_remote_receipt_after_ended_custody_is_not_searched_but_settles_onc
         def get_model_operation(self, operation_id, **kwargs):
             assert env.lock_depth[0] == 0
             calls.append(operation_id)
-            return {"state": "cancelled", "dispatch": {"state": "unknown"}}
+            return {"id": "operation", "state": "cancelled", "dispatch": {"state": "unknown"}}
 
         def close(self):
             calls.append("closed")
@@ -302,7 +302,7 @@ def test_daemon_failure_stops_remote_reads_for_one_pass_but_native_work_continue
             calls.append(operation_id)
             if fail[0]:
                 raise ClaudexorUnavailable("daemon_unreachable", "offline")
-            return {"state": "running", "dispatch": {"state": "started"}}
+            return {"id": operation_id, "state": "running", "dispatch": {"state": "started"}}
 
         def close(self):
             calls.append("closed")
@@ -326,7 +326,8 @@ def test_reserved_and_remote_never_started_release_while_unknown_price_stays_unk
     remote = _attempt(env, provider="claudexor")
     _remote_request(env, remote, "not-started")
     gateway = SimpleNamespace(
-        get_model_operation=lambda *_a, **_kw: {"state": "failed", "dispatch": {"state": "not_started"}},
+        get_model_operation=lambda *_a, **_kw: {
+            "id": "not-started", "state": "failed", "dispatch": {"state": "not_started"}},
         close=lambda: None,
     )
     monkeypatch.setattr(claudexor_daemon, "read_owned_gateway", lambda: gateway)

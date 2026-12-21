@@ -9,11 +9,12 @@ handlers check their fields by hand.
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Union
 
 from ouroboros.delegate_custody_usage import CostCustody
 from ouroboros.cost_projection import CostPresentation
 from ouroboros.gateway.peer_contracts import PeerLinkView
+from ouroboros.gateway.reference_contracts import HostNotice
 from ouroboros.gateway.work_contracts import (  # the owner's model and tier choices live with the routes they name
     ChatModelChoice, ChatModelRoute, MainBindingConditions, MainChatChoice, OwnerChatModelRequest, OwnerChatModelResponse,
     OwnerChatProcessingRequest, OwnerChatProcessingResponse,
@@ -133,6 +134,7 @@ class SetupSubscriptionField(TypedDict):
 
 class SetupContract(TypedDict):
     scopedModelCatalogs: NotRequired[bool]
+    nativeSessionAccountScope: NotRequired[Literal["work", "owned"]]
     version: int
     hostMode: Literal["web", "desktop"]
     steps: List[SetupStep]
@@ -151,6 +153,24 @@ class SetupLocalPreset(TypedDict):
     filename: str
     contextLength: int
     chatFormat: str
+
+
+class RetainedTier(TypedDict):
+    """A retired global tier the saved settings still keep (``config.retained_tier_fact``): a role without a tier of its
+    own takes ``tier`` where it serves itself, after the ``launch`` role map; Main always."""
+
+    tier: str
+    launch: Dict[str, Any]
+    chosen: NotRequired[list[str]]  # entries edited individually, including a saved Default
+
+
+class SettingsNetworkMeta(TypedDict):
+    bind_host: str
+    bind_port: int
+    lan_ip: str
+    reachability: Literal["loopback_only", "lan_reachable", "host_ip_unknown"]
+    recommended_url: str
+    warning: str
 
 
 class SetupInitialState(TypedDict):
@@ -174,10 +194,12 @@ class SetupInitialState(TypedDict):
     localRoutingMode: str
     modelAccounts: Dict[str, Any]
     modelContextWindows: Dict[str, Any]
-    processingPreference: str
     modelProcessingPreferences: Dict[str, Any]  # Role tiers; only `.main` may also be `ultrafast`.
+    retainedTier: NotRequired[RetainedTier]  # the old tier the map above holds as filled on the saved routes
+    role_tiers_if_unchanged: NotRequired[str]  # the web bootstrap's token of that map: sent back with the draft
     automaticModels: List[str]  # model-slot stateKeys neither the document nor an operator's variable sets
     localFallbackOnly: bool  # fallbackModel is the local-only choice's label: name it in propose_models while unedited
+    launchBackedConnections: List[str]  # ids of shown named keys the launch OUROBOROS_CONNECTIONS supplies: Turn off only
 
 
 class SetupConsciousnessOffer(TypedDict):
@@ -218,28 +240,35 @@ class OnboardingBootstrapResponse(TypedDict):
 
 
 class SettingsSaveRequest(TypedDict, total=False):
-    """Open partial settings; control fields, including the owner's consent to send to an engine, are never stored."""
+    """Open partial settings; control fields, including the owner's consent to send to an engine, are never stored.
+    ``undo`` presents a change receipt's proof when Undo restores a stored value no new save may write."""
     if_unchanged: Dict[str, str]
     unset: List[str]
     recipient_confirmation: RecipientConfirmation
+    undo: Dict[str, str]
+    role_options: Literal["fallback"]  # positional map entries only, with the chain's read tokens
 
 
 class SettingsChange(TypedDict, total=False):
-    """Sanitized commit facts. A secret has no token; a withheld value has no inverse."""
+    """Sanitized commit facts. A secret has no token; a withheld value has no inverse; ``undo``, the proof of
+    this change's inverse where its old value is one no new save may write."""
     old: Any
     new: Any
     old_absent: bool
+    undo_unset: bool  # when present, Undo uses this instead of old_absent to decide whether to remove the key
     token: str
+    undo: str
     withheld: Literal["secret", "structure"]
 
 
 class SettingsReceipt(TypedDict, total=False):
     changes: Dict[str, SettingsChange]
     receipt: Literal["unavailable"]
+    connection_edit: str  # the installed revision, only for a write conditioned on that connection's edit revision
 
 
 class SettingsTiming(TypedDict):
-    effects: Dict[str, Literal["now", "next_call", "next_wake", "next_task", "restart", "local_model"]]
+    effects: Dict[str, Literal["now", "next_call", "next_wake", "next_task", "next_task_engine", "restart", "local_model"]]
     tokens: Dict[str, str]
 
 
@@ -259,6 +288,37 @@ class SettingsReadResponse(TypedDict, total=False):
     ``...``) and ``_meta``. Sending a masked value back means "unchanged"; ``""`` clears."""
 
     _meta: _contracts.SettingsMeta
+
+
+class _MainMemoryBudgetCounts(TypedDict, total=False):
+    status: Literal["measured", "unavailable"]
+    reason: str
+    window_tokens: int
+    frame_tokens: int
+    installation_tokens: int
+    work_reserve_tokens: int
+    reply_reserve_tokens: int
+    used_tokens: int
+    available_tokens: int
+    excess_tokens: int
+    too_small: bool
+    low_headroom: bool
+
+
+class MainMemoryBudgetResponse(_MainMemoryBudgetCounts, total=False):
+    """``GET /api/settings?main_memory_budget=1`` (§6.6): the read-only compact Main Nano budget.
+
+    ``reference`` names the verified template/vocabulary family on success. The internal measurement of a
+    pending edit adds ``pending`` only on exact in-process measurement; the Settings GET accepts no edits.
+    If unavailable, ``reason`` names why (e.g. ``count_busy`` or ``settings_changed``). The page shows a figure
+    only beside the same read's ``settings_tokens`` (its ``_meta.tokens``)."""
+
+    model: str
+    write_limited: bool
+    scope: str
+    settings_tokens: Dict[str, str]
+    reference: str
+    pending: _MainMemoryBudgetCounts
 
 
 class SettingsPolicyAxis(TypedDict, total=False):
@@ -347,6 +407,7 @@ class SettingsWriteRefusal(TypedDict):
     error: str
     saved: Optional[bool]
     code: NotRequired[str]
+    reason_code: NotRequired[str]
     post_commit_failed: NotRequired[str]
     recipients: NotRequired[RecipientsPreview]  # 409 remote_recipient_unconfirmed / remote_recipient_preview
 
@@ -455,11 +516,24 @@ class OwnerSafetyRulesResponse(SettingsReceipt):
 
 
 class OwnerSafetyModelRequest(TypedDict):
-    """An Agents form may include its computer map with the roster; both keys need read tokens."""
+    """An Agents form may include its computer map with the roster; both keys need read tokens.
+
+    A Vision or Consciousness form may combine its route/local choice with role maps under their read tokens.
+    An independent route without maps uses the generic Settings writer.
+
+    ``role_options`` scopes posted maps to one role. Each map must contain just its entry, with matching read tokens.
+
+    ``project_retained_main_tier: true`` requires a Main model/local edit, the Main binding's read tokens,
+    and only ``main`` (empty means Default) in the tier map. Under the write lock, the loader fills the
+    other roles from launch and the kept old tier on their resulting routes. Without the flag, a map is
+    a complete choice as sent. Missing retained source or stale conditions refuse the whole write.
+    """
 
     settings: Dict[str, Any]
     if_unchanged: NotRequired[Dict[str, str]]
     recipient_confirmation: NotRequired[RecipientConfirmation]
+    project_retained_main_tier: NotRequired[bool]
+    role_options: NotRequired[str]
 
 
 class OwnerSafetyModelResponse(SettingsReceipt):
@@ -525,6 +599,7 @@ class RecentWakesView(TypedDict):
 
     recent_wakes: Optional[List[RecentWake]]
     recent_wakes_coverage: NotRequired[str]  # names the cap or the typed read failure; absent without a clock
+    recent_wakes_coverage_notice: NotRequired[HostNotice]  # stable template and inert values beside the English fallback
 
 
 class PlaceConnectRequest(TypedDict):
@@ -776,7 +851,9 @@ class ProjectCreateResponse(TypedDict):
 
     project: ProjectEntry
     init_git_warnings: NotRequired[List[Any]]
-    init_git_skipped: NotRequired[List[str]]
+    init_git_skipped: NotRequired[List[str]]  # first 50 exclusions
+    init_git_skipped_total: NotRequired[int]
+    init_git_skipped_truncated: NotRequired[bool]
 
 
 class ProjectUpdateRequest(TypedDict, total=False):
@@ -939,9 +1016,20 @@ class FileChangeResponse(TypedDict, total=False):
 
 
 class ScheduleTriggerRequest(TypedDict):
-    type: Literal["cron", "once"]
+    """A watch request edits an existing watch: a new label, longer interval or fewer runs.
+
+    Start from the listed public trigger; the bound read stays on the server.
+    """
+
+    type: Literal["cron", "once", "watch"]
     expr: NotRequired[str]  # cron: five fields
     run_at: NotRequired[str]  # once: an ISO 8601 instant
+    tool: NotRequired[str]
+    mode: NotRequired[Literal["change", "equals", "key", "windows"]]
+    interval_minutes: NotRequired[int]
+    max_runs: NotRequired[int]
+    label: NotRequired[str]
+    path: NotRequired[List[Union[str, int]]]
 
 
 class ScheduleTaskTemplate(TypedDict, total=False):
@@ -949,9 +1037,12 @@ class ScheduleTaskTemplate(TypedDict, total=False):
 
     type: Literal["task"]
     text: str
+    description: str
+    context: Optional[str]
     priority: int
     metadata: Dict[str, Any]
-    project_id: str
+    project_id: Optional[str]
+    chat_id: Optional[int]
     reasoning_effort: str
 
 
@@ -973,10 +1064,11 @@ class ScheduleActionRequest(TypedDict):
     """``POST /api/schedules/{schedule_id}/action``: a lifecycle action governs future runs and
     never stops a run already admitted."""
 
-    action: Literal["disable", "delete", "restore"]
+    action: Literal["disable", "delete", "restore", "make_owner"]
     reason: str
     expected_hold_id: NotRequired[str]
     relation: NotRequired[str]
+    expected_assignment_revision: NotRequired[str]  # required for make_owner; echo the listed definition's revision
 
 
 # `accept_unknown` returns the opaque IDs of the refusal's `acceptable_unknown`, never reconstructed ones;
@@ -984,7 +1076,9 @@ class ScheduleActionRequest(TypedDict):
 # `expected_panic_hold_id` comes from `panic_recovery[].panic_hold_id`; a changed or used stop answers 409
 # `panic_selection_changed`.
 class TaskResumeRequest(TypedDict, total=False):
-    """Resume one saved task. A Panic group selection sends only the observed hold ID."""
+    """Resume one saved task. A Panic group selection sends only the observed hold ID.
+    Every field must have its declared type; a malformed body (e.g. a non-string ``reason``) answers 400
+    naming the field before any attempt."""
 
     accept_unknown: List[str]
     reason: str
@@ -996,7 +1090,9 @@ class TaskResumeResponse(TypedDict, total=False):
     resume path ran (``same_generation``, ``owner_pause_released``, ``never_started``, ``warm``,
     ``grant_id``, ``held_siblings``, ``snapshot_persisted``, ``exact_continuation``,
     ``grant_generation``, ``paused_duration_sec``, ``eligible_descendants``, ``late_phase``).
-    Not idempotent: a repeat is refused (409 or 404); read the task to learn what happened."""
+    Not idempotent; read the task after an unclear answer. Refusals use ``ErrorResponse``:
+    proven exhaustion is 409, while ``root_accounting_unavailable`` is 503 marked
+    ``resume_refused: true``. An unmarked 503 is unconfirmed."""
 
     ok: Required[bool]
     task_id: Required[str]
@@ -1022,6 +1118,9 @@ class TaskResumeResponse(TypedDict, total=False):
     # The still-closed Pause's census settled without these unreadable rows nothing ties to the task:
     # {"rows": [{"task_id", "reason"}] (at most 20), "count"}; ``message`` words them.
     membership_gaps: Dict[str, Any]
+    # The Project hold it left or that keeps it queued (``project_hold_fact``) with ``explanation``, its whole
+    # sentence; ``message`` says it (``work_stop.resume_outcome``).
+    project_admission_hold: Dict[str, Any]
     message: str
 
 
@@ -1033,9 +1132,9 @@ __all__ = [
     "ServedUiState",
     "SetupStep", "SetupProviderField", "SetupProviderProfile", "SetupModelSlot", "SetupModeChoice",
     "SetupLocalRoutingMode", "SetupBudgetField", "SetupSubscriptionField", "SetupContract",
-    "SetupLocalPreset", "SetupInitialState", "SetupConsciousnessOffer", "SetupBootstrap", "OnboardingBootstrapResponse",
+    "SetupLocalPreset", "RetainedTier", "SetupInitialState", "SetupConsciousnessOffer", "SetupBootstrap", "OnboardingBootstrapResponse",
     "SettingsSaveRequest", "SettingsChange", "SettingsReceipt", "SettingsTiming", "SettingsRestartState",
-    "SettingsReadResponse", "SettingsPolicyAxis", "SettingsPolicyState", "SettingsDeploymentChecker", "SettingsDeploymentRequirement", "SettingsDeploymentExtensions",
+    "SettingsReadResponse", "MainMemoryBudgetResponse", "SettingsPolicyAxis", "SettingsPolicyState", "SettingsDeploymentChecker", "SettingsDeploymentRequirement", "SettingsDeploymentExtensions",
     "SettingsDeploymentPolicy", "SettingsWriteRefusal",
     "AuthLoginRequest", "AuthLoginResponse",
     "ContractBody", "ContractHttpEntry", "ContractWsEntry", "ContractWs", "GatewayContractResponse",

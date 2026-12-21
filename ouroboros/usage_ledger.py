@@ -31,6 +31,7 @@ ARCHIVE_SEGMENT_DIR_REL = pathlib.Path("archive/usage_ledger")
 _ARCHIVE_SEGMENT_PREFIX = ARCHIVE_SEGMENT_DIR_REL.as_posix() + "/"
 _TERMINAL = frozenset({"settled", "unresolved", "released"})
 ONE_SHOT_KINDS = frozenset({"external_unmetered", "subscription_session"})
+HTTP_REFUSED = "http_refused"  # an observed failure, not an amount or a receiver's retirement
 
 __all__ = (
     "LEDGER_REL", "LOCK_REL", "QUARANTINE_REL", "BillingAuthorityUnavailable", "ControlAuthorityUnavailable",
@@ -254,8 +255,10 @@ def _named_lock(
         refuse_name_tier_errnos=frozenset({errno.ENOLCK}), outcome=outcome,
     )
     if fd is None:
-        raise UsageLockUnavailable(f"usage accounting lock unavailable: {path}",
-                                   reason=outcome.get("reason", "unknown"), error_number=outcome.get("errno"))
+        error = UsageLockUnavailable(f"usage accounting lock unavailable: {path}",
+                                     reason=outcome.get("reason", "unknown"), error_number=outcome.get("errno"))
+        error.rollback_confirmed = True  # The lock did not yield; a caller's post-COMMIT handoff can override this.
+        raise error
     try:
         yield lambda: refresh_exclusive_file_lock(path, fd)
     finally:

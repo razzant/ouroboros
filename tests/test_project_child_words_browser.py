@@ -8,25 +8,32 @@ from pathlib import Path
 import pytest
 
 from ouroboros import dialogue_store
+from tests._task_map_shared import pick_on_map
 from tests.test_ui_smoke_playwright import direct_server_with_data as direct_server_with_data
 from tests.ui_chat_viewport_smoke import _SETTLE_RESTORE_FRAMES, _emit_ws_frame
 from tests.test_project_unread_read_band_browser import PANEL, _open_room, _seed_room, _wait_for
 
 pytestmark = [pytest.mark.ui_browser]
 
-# The words a child's card shows, one entry per line it draws, opened down to that card.
+# The words a child's card shows, one entry per line it draws; None while the reader does not have that card open.
+# Reading presses nothing: a lost pick or closed Details fails here instead of being reopened.
 _CHILD_WORDS = """(messages, taskId) => {
     const card = messages.querySelector(`.chat-live-card[data-task-id="${taskId}"]`);
-    if (!card) return null;
-    for (let node = card; node; node = node.parentElement?.closest('.chat-live-card')) {
-        if (node.dataset.expanded !== '1') node.querySelector('[data-live-disclosure]').click();
-    }
+    if (!card || !card.getClientRects().length || card.dataset.expanded !== '1') return null;
     card.scrollIntoView({block: 'center'});
     return [...card.querySelectorAll('.chat-live-line')].filter(line => line.closest('.chat-live-card') === card)
         .map(line => ({text: line.querySelector('.chat-live-line-body')?.innerText.trim() || '',
                        repeat: line.querySelector('.chat-live-line-repeat:not([hidden])')?.innerText.trim() || ''}))
         .filter(line => line.text.startsWith('CHILD_WORDS'));
 }"""
+
+
+def _open_helper(page, task_id):
+    """The reader's way in: the helper picked on its team's map, then its own Details opened."""
+    pick_on_map(page, task_id, within=PANEL)
+    card = page.locator(f'{PANEL} .chat-live-card[data-task-id="{task_id}"]')
+    if card.get_attribute("data-expanded") != "1":
+        card.locator(":scope > [data-live-summary-button] [data-live-disclosure]").click()
 
 
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
@@ -78,6 +85,7 @@ def test_a_childs_words_said_again_are_another_line_of_its_card_live_and_after_a
                 return frame
 
             words = lambda: messages.evaluate(_CHILD_WORDS, "kid-words")  # noqa: E731
+            _open_helper(page, "kid-words")
             frames = [speak(index, text, type="proactive_message") for index, text in enumerate(said)]
             assert _wait_for(page, lambda: len(words() or []) >= len(said)), ("each time it spoke is a line", words())
             page.evaluate(_SETTLE_RESTORE_FRAMES)
@@ -113,6 +121,7 @@ def test_a_childs_words_said_again_are_another_line_of_its_card_live_and_after_a
             messages.locator('.chat-live-card[data-task-id="kid-words"]').wait_for(state="attached")
             messages.locator(".chat-bubble").filter(has_text="Reply after the child").wait_for(state="attached")
             page.evaluate(_SETTLE_RESTORE_FRAMES)
+            _open_helper(page, "kid-words")  # a reloaded page opens with no helper picked
             reloaded = words()
             page.evaluate(_SETTLE_RESTORE_FRAMES)
             concluded = card.evaluate("n => n.dataset.finished")
@@ -173,6 +182,7 @@ def test_running_child_occurrences_survive_history_live_ordering(direct_server_w
             card.wait_for(state="attached")
             page.evaluate(_SETTLE_RESTORE_FRAMES)
             words = lambda: messages.evaluate(_CHILD_WORDS, "kid-occurrence")  # noqa: E731
+            _open_helper(page, "kid-occurrence")  # its parent's saved reply is the root card's own evidence (A5)
 
             def snapshot(label):
                 observed["checkpoints"][label] = {

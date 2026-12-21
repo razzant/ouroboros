@@ -470,8 +470,8 @@ _MINE_NOTE = (" Started as your own work (consciousness kind, {level} autonomy):
 # What a declaration refused by own time, the cap or the allowance may do instead (one sentence for every caller).
 MINE_WAY_FORWARD = ("Do it inside this work; if your human asked for it, it is theirs: cite their words with owner_words "
                     "(in their own turn, omitting mine is enough).")
-OWN_TIME_WAIT_NOTE = (" It is your own work and own time is off: it is kept and fires only once the consciousness switch "
-                      "is on. If your human asked for it, an update citing their words (owner_words) makes it theirs.")
+OWN_TIME_WAIT_NOTE = (" Consciousness is off; this schedule is kept and fires only once the consciousness switch is on, "
+                      "if otherwise eligible.")
 
 
 def _declare_own_start(ctx: ToolContext, evt: Dict[str, Any], metadata: Dict[str, Any]) -> None:
@@ -513,6 +513,15 @@ def _focus_start_note(metadata, private, owner_basis) -> str:
                      " Started as your own work (consciousness kind): it draws on the consciousness allowance, and "
                      "the Off switch stops it.")
     return ""
+
+
+def _result_path_note(metadata: Any, tid: str) -> str:
+    """How the starting turn reaches the result: a live call reads it without parking (its turn is the speech)."""
+    from ouroboros.task_carrier import is_live_call
+
+    if is_live_call({"metadata": metadata if isinstance(metadata, dict) else {}}):
+        return f"Use get_task_result(task_id={tid!r}) to check its state or read its answer without pausing this call."
+    return "Use wait_task/get_task_result if its result is needed in this conversation."
 
 
 def _start_rooms(ctx: ToolContext, project_id: Any, display_name: str, source: Any, *,
@@ -776,9 +785,7 @@ def _start_task(
         response = (
             f"OK: task {tid}{scope_note} accepted and durably scheduled ({mode}){repo_root_note}."
             f"{source_confirmation}{kind_note}{_files_note(ctx, evt, confirmation, files)} "
-            "The task now runs independently, and follow-up chat can steer it. "
-            "Use wait_task/get_task_result if its result "
-            "is needed in this conversation."
+            "The task now runs independently, and follow-up chat can steer it. " + _result_path_note(metadata, tid)
             + (" It is the owner's private work: nothing it does reaches this conversation by itself, "
                "and it is not this turn's deferred work." if private else "")
             + (f"\n{effort_note}" if effort_note else "")
@@ -928,9 +935,16 @@ def _close_project(ctx: ToolContext, project_id: str, note: str, reopen: bool = 
 def _closing_page(ctx: ToolContext, root: Any, project: Dict[str, Any], note: str, notice: str) -> str:
     """S2: closing a project writes its room's last page from the closing note, over the room's open rows, as
     ``chronicle_write(kind='page', covers={'to': …})`` writes one (``tools.chronicle.publish_covered_page``), naming
-    the delivery of the closure's System notice (``notice``, posted after it). Nothing open writes none; a page the
-    store refuses, or memory not yet active, leaves the closure standing and says why."""
+    the delivery of the closure's System notice (``notice``, posted after it). The page meets the read floor every
+    page meets: it seals the open rows the closing focus was shown whole or read and names the rest with their exact
+    reader; a focus that read none of them writes no page and is told how many rows stay open and how to read them.
+    Nothing open writes none; a page the store refuses, or memory not yet active, says why. The closure stands in
+    every case: it is saved before this runs."""
     from ouroboros import chat_chain, memory_inventory
+    from ouroboros.chronicle_store import ChronicleWriteUnconfirmed
+    from ouroboros.memory_coverage import NotShown
+    from ouroboros.memory_view_work import entry_reader_rank  # D08->D03 is lazy-only
+    from ouroboros.tool_call_log import chronicle_lead_metadata
     from ouroboros.tools.chronicle import _activated, _NotActivated, _signed_author, publish_covered_page
 
     room = str(project["chat_id"])
@@ -941,17 +955,32 @@ def _closing_page(ctx: ToolContext, root: Any, project: Dict[str, Any], note: st
         author, role = _signed_author(ctx, "page")
         if author is None:
             return f" No page: a {role} drafts no project's last page."
-        newest = chat_chain.format_address(max(entries, key=lambda entry: entry[2])[0])
-        result, covers, _facts, _stamp, _rows = publish_covered_page(
-            root, _activated(root), author, room, note, {"to": newest}, closes_project=str(project["id"]), closure_delivery=notice)
+        newest = chat_chain.format_address(max(entries, key=entry_reader_rank)[0])
+        result, covers, facts, _stamp, _rows = publish_covered_page(
+            root, _activated(root), author, room, note, {"to": newest}, closes_project=str(project["id"]), closure_delivery=notice,
+            reader=ctx, **chronicle_lead_metadata())
+    except NotShown as exc:  # the closing focus read nothing open there: no page by status alone
+        return f" No page: nothing open in its room was shown to me whole or read.{_left_open(exc.left)}"
     except _NotActivated:
         return " No page: my memory is not active yet; the closure stands."
+    except ChronicleWriteUnconfirmed as exc:
+        return f" The closure stands. {exc} Record ids: {', '.join(exc.record_ids)}."
     except Exception as exc:  # a store refusal path or an unreadable room never undoes the closure
         log.warning("Project closure page not written", exc_info=True)
         return f" Its page was not written ({type(exc).__name__}: {exc}); the closure stands."
     if not result.ok:
         return f" Its page was not written ({result.reason}); the closure stands."
-    return f" The closing note is its room's page {result.record['id']}, sealing {covers['count']} open rows."
+    return (f" The closing note is its room's page {result.record['id']}, sealing {covers['count']} open rows."
+            + _left_open(facts.get("left_open") or {}))
+
+
+def _left_open(left: Dict[str, Any]) -> str:
+    """What a closing page left open in its room, as the page's own coverage names it (``memory_coverage.bound``):
+    by reason, the count, the first and last address and the exact readers; '' when nothing was left."""
+    said = [f" {item['count']} rows stay open there ({reason}), {item['from']} to {item['to']}: {'; '.join(item['readers'])}."
+            for reason, item in left.items() if isinstance(item, dict) and item.get("count")]
+    notes = [ids for ids in left.values() if isinstance(ids, list) and ids]
+    return "".join(said) + "".join(f" Notes left unsealed: {', '.join(ids)}." for ids in notes)
 
 
 def _manage_project_folder(ctx: ToolContext, project_id: str, action: str = "view", path: str = "",

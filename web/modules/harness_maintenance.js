@@ -328,27 +328,41 @@ export function createHarnessMaintenanceController({
         for (const changed of listeners) changed();
     }
 
+    // A needless rebuild above the accounts can cut off a WebKit wheel near the end of the list.
+    const painted = new WeakMap();
     function paintPrograms() {
         const problem = inspectionProblem();
         host()?.querySelectorAll('[data-family-maintenance]').forEach((element) => {
             const harness = element.dataset.familyMaintenance;
             const state = record(harness);
+            // Details opens in place. Compare the content independently of that local toggle.
+            const markup = harnessMaintenanceMarkup(state.entry, {
+                ...state, expanded: false, harness, inspectionProblem: problem, retryBlocked: installRetryBlocked(harness),
+                inspectionError: state.inspectionError || inventoryError(harness) || problem?.message || '',
+                inspectionPending: inspectionPending(harness),
+            });
+            // Never carry a held press to a different request or operation with the same words.
+            const command = state.request ?? state.operation?.id ?? state.entry?.operation?.id;
+            const prior = painted.get(element);
+            if (prior?.markup === markup && prior.command === command) return;
             // A rebuild keeps the focused control without scrolling to it: the same action or Details toggle takes it back.
             const active = element.ownerDocument?.activeElement;
             const focused = active && element.contains?.(active)
                 ? (active.dataset?.maintenanceAction ? `[data-maintenance-action="${active.dataset.maintenanceAction}"]`
                     : active.hasAttribute?.('data-maintenance-details') ? '[data-maintenance-details]' : '') : '';
-            element.innerHTML = harnessMaintenanceMarkup(record(harness).entry, {
-                ...state, harness, inspectionProblem: problem, retryBlocked: installRetryBlocked(harness),
-                inspectionError: state.inspectionError || inventoryError(harness) || problem?.message || '',
-                inspectionPending: inspectionPending(harness),
-            });
-            if (focused) restoreFocusWithoutReveal(element.querySelector(focused));
-            element.querySelector('[data-maintenance-details]')?.addEventListener('click', (event) => {
-                state.expanded = !state.expanded;
-                event.currentTarget.setAttribute('aria-expanded', String(state.expanded));
+            element.innerHTML = markup;
+            painted.set(element, { markup, command });
+            const toggle = element.querySelector('[data-maintenance-details]');
+            const showDetails = () => {
+                toggle?.setAttribute('aria-expanded', String(state.expanded));
                 const panel = element.querySelector('.harness-maintenance-details');
                 if (panel) panel.hidden = !state.expanded;
+            };
+            if (state.expanded) showDetails();
+            if (focused) restoreFocusWithoutReveal(element.querySelector(focused));
+            toggle?.addEventListener('click', () => {
+                state.expanded = !state.expanded;
+                showDetails();
             });
             element.querySelectorAll('[data-maintenance-action]').forEach((control) => {
                 control.addEventListener('click', () => act(harness, control.dataset.maintenanceAction));

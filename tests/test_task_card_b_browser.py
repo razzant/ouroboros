@@ -24,6 +24,8 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
+from ouroboros.project_dialogue import build_owner_message_ref
+from tests._task_map_shared import pick_on_map
 from tests._work_projection_shared import with_work_fields
 from tests.ui_console_errors import PageErrors
 
@@ -31,15 +33,19 @@ pytestmark = pytest.mark.ui_browser
 WEB = Path(__file__).resolve().parents[1] / "web"
 BOOT = """<script type="module">
 import {createChatInstance} from '/static/modules/chat.js';
+import {roomSocket} from '/static/modules/room_retire.js';
+import {createStateSnapshotSequencer} from '/static/modules/state_snapshots.js';
 const handlers=new Map();
-const ws={ws:{readyState:1},on(type,fn){const rows=handlers.get(type)||[];rows.push(fn);handlers.set(type,rows);return()=>{};},
-    isConnected:()=>true,send(frame){return {status:'sent',clientMessageId:frame.client_message_id||'cm'};}};
-window.emit=(type,row)=>(handlers.get(type)||[]).forEach(fn=>fn(row));
-window.chat=createChatInstance({ws,state:{activePage:'chat',projectChatIds:new Set([7]),unreadCount:0},
+const ws={ws:{readyState:1},on(type,fn){const rows=handlers.get(type)||new Set();rows.add(fn);handlers.set(type,rows);return()=>rows.delete(fn);},
+    isConnected:()=>true,servingProfileScope:()=> 'card-fixture',send(frame){return {status:'sent',clientMessageId:frame.client_message_id||'cm'};}};
+window.emit=(type,row)=>[...handlers.get(type)||[]].forEach(fn=>fn(row));
+// The fixture fixes the display clock. Order replies by generation and keep the default
+// snapshot barrier so a later census can still retire a card that spoke at the same clock time.
+const stateSnapshots=createStateSnapshotSequencer(data=>window.chat.hydrateStateSnapshot(data));
+window.giveState=data=>stateSnapshots.apply(stateSnapshots.begin(),data);
+window.chat=createChatInstance({ws:ws,state:{activePage:'chat',projectChatIds:new Set([7]),unreadCount:0},
     updateUnreadBadge(){},openSettings(){},openDashboardTab(){},chatId:1,
-    mountEl:document.getElementById('content'),stateSnapshots:{begin:()=>({generation:1,requestedAt:Date.now()}),
-    gate(){return Promise.resolve(this.begin());},isCurrent:()=>true,
-    apply(request,data){window.chat?.hydrateStateSnapshot(data);}}});
+    mountEl:document.getElementById('content'),stateSnapshots});
 </script>"""
 
 # The feed's timestamps and the page's clock must not drift a day apart when collection and execution span midnight.
@@ -135,11 +141,28 @@ CENSUS = [
     {"activity_id": "w-root", "chat_id": 1, "kind": "managed_task", "phase": "working", "started_at": _epoch("22:46"),
      "cancelable": True},
 ]
+# What the host's queue holds of those works beside their census rows: the owner's saved message each answers, which a
+# Project is named from, so the server's own rule offers Turn into project (project_placement.convertible_to_project).
+ASKED = {task_id: {"origin_message_ref": build_owner_message_ref(
+    chat_id=1, client_message_id=f"ask-{task_id}", ts=_at("22:41"), text="Посмотри, пожалуйста, эти записи.")}
+    for task_id in ("q1", "w-root")}
+
+
+def _stored_running(asked):
+    """`card_room`'s `reads` for these running roots: each one's stored record (task_results), with the owner's message it
+    answers. A live root with its record is one whose model its owner may change, so the server's own rule offers its
+    `model` control (work_projection; CLIENT_CONTRACT §5) on every `/api/state` and every pushed state alike."""
+    return {"results": {task_id: {"task_id": task_id, "status": "running", **fact} for task_id, fact in asked.items()}}
+
+
+# The work root's Team door (task_map.js teamDoor): the first of its commands, named by its accessible name.
+TEAM_2 = "Team, 2 subagents"
 
 ROOT_FACTS = """id => {
     const card = document.querySelector(`.chat-live-card[data-task-id="${id}"]:not(.subagent)`);
     if (!card) return null;
-    const own = (sel) => card.querySelector(`:scope > .chat-live-summary-button ${sel}`);
+    const head = card.querySelector(':scope > .chat-live-summary-button'), headBox = head.getBoundingClientRect();
+    const own = (sel) => head.querySelector(sel);
     const box = (el) => { if (!el || !el.getClientRects().length) return null;
         const r = el.getBoundingClientRect(); return {l: r.left, t: r.top, r: r.right, b: r.bottom, h: r.height, w: r.width}; };
     const title = own('[data-live-title]'), line = own('[data-live-activity]'), when = own('[data-live-when]');
@@ -150,9 +173,16 @@ ROOT_FACTS = """id => {
     const receipt = card.querySelector(':scope > .chat-live-foot > .chat-live-swarm-receipt');
     const buttons = [...card.querySelectorAll(':scope > .chat-live-foot > .chat-live-foot-end > .chat-live-actions > *')];
     const style = (el, key) => el ? getComputedStyle(el)[key] : null;
-    const inner = card.getBoundingClientRect(), pad = parseFloat(getComputedStyle(card).borderRightWidth) || 0;
+    const inner = card.getBoundingClientRect();
     const kids = [...card.querySelectorAll(':scope > .chat-subagents > .chat-live-card.subagent')];
     const parts = [...card.children].map((el) => el.className.split(' ')[0] || el.getAttribute('data-live-reviews-host') !== null && 'reviews-host');
+    // The root's subagent map (task_map.js): on a wide card its open fork stands in the head beside the status row, the
+    // words flowing around it, else under the foot; its Team door is the first of the root's commands. Its band stands
+    // beside the fork as the words' column (`footBeside`) where the fork overhangs the head by more than that door.
+    const map = card.querySelector(':scope > .task-map, :scope > .chat-live-summary-button > .task-map');
+    const door = card.querySelector(`[data-team="${id}"]`), row = head.querySelector(':scope > .chat-live-summary').getBoundingClientRect();
+    const beside = card.dataset.taskMap === 'fork' && Boolean(map?.getClientRects().length) && map.parentElement === head
+        && map.getBoundingClientRect().left >= row.right - 1;
     return {
         chip: own('[data-live-phase]').textContent.trim(), chipBox: box(own('[data-live-phase]')),
         when: when && !when.hidden ? when.textContent : '', whenBox: box(when),
@@ -173,10 +203,18 @@ ROOT_FACTS = """id => {
         receipt: box(receipt), receiptText: receipt ? receipt.textContent : '', receiptFirst: Boolean(receipt) && foot.firstElementChild === receipt,
         footWidth: foot ? foot.clientWidth - parseFloat(getComputedStyle(foot).paddingLeft) - parseFloat(getComputedStyle(foot).paddingRight) : 0,
         meta: meta ? meta.textContent.replace(/\u00a0/g, ' ') : '', metaBox: box(meta), metaParts: [...(meta?.querySelectorAll('.chat-live-meta-part') || [])].map(box),
-        buttons: buttons.map((el) => ({name: el.textContent.trim(), cls: el.className, ...box(el)})),
-        card: box(card), contentRight: inner.right - pad - 20, contentLeft: inner.left + pad + 20,
+        modelBox: box(card.querySelector(':scope > .chat-live-foot > .chat-live-model')),
+        // A door drawn as a glyph (the Team door's count aside) is named by its accessible name, also its tooltip.
+        buttons: buttons.map((el) => ({name: el.dataset.team || el.classList.contains('btn-glyph') ? el.getAttribute('aria-label')
+            : el.textContent.trim(), tip: el.title, cls: el.className, ...box(el)})),
+        card: box(card), beside, rowRight: row.right, mapBox: box(map), headBox: box(head), doorBox: box(door),
+        footBeside: card.dataset.band === 'beside',
+        contentRight: headBox.right - parseFloat(getComputedStyle(head).paddingRight), contentLeft: headBox.left + parseFloat(getComputedStyle(head).paddingLeft),
         hscroll: card.scrollWidth > card.clientWidth + 1, order: parts,
-        kids: kids.map((kid) => ({id: kid.dataset.taskId, role: kid.querySelector('[data-live-title]').textContent,
+        map: map ? {state: card.dataset.taskMap || '', open: Boolean(map.querySelector(':scope > .task-map-page:not([hidden])')?.getClientRects().length),
+            team: door?.getAttribute('aria-label') || '', door: Boolean(door?.getClientRects().length),
+            nodes: [...map.querySelectorAll('.task-map-hub, .task-map-rows > .task-map-row')].map((node) => node.dataset.member || node.dataset.hub)} : null,
+        kids: kids.map((kid) => ({id: kid.dataset.taskId, role: kid.querySelector('[data-live-title]').textContent, place: kid.dataset.mapPlace || '',
             box: box(kid), finished: kid.dataset.finished === '1', titleBox: box(kid.querySelector(':scope > .chat-live-summary-button [data-live-title]')),
             chipBox: box(kid.querySelector(':scope > .chat-live-summary-button [data-live-phase]')),
             sideBox: box(kid.querySelector(':scope > .chat-live-summary-button .chat-live-summary-side')),
@@ -198,7 +236,7 @@ def _respond(chat):
                         "v": 1, "view": "cards-b", "upper": {"chat": len(rows), "progress": 0}, "spans": {
                             "chat": {"from": 0, "to": len(rows), "chain": "cards-b", "gaps": []}, "progress": None}}}
         elif path == "/api/state":
-            data = with_work_fields(chat["state"])
+            data = with_work_fields(chat["state"], chat["raw"], **chat["reads"])
         elif path.startswith("/api/tasks/"):
             task_id = path.split("/")[3]
             data = chat["details"].get(task_id, {"task_id": task_id, "status": "running"})
@@ -210,15 +248,20 @@ def _respond(chat):
 
 
 @contextmanager
-def card_room(pw, engine, theme, width, height, *, coarse=False, web=WEB, rows=None, state=None, details=None,
-              now=NOW, timezone="Europe/Moscow", chat_id=1):
+def card_room(pw, engine, theme, width, height, *, coarse=False, web=WEB, rows=None, state=None, raw=None, details=None,
+              now=NOW, timezone="Europe/Moscow", chat_id=1, held_socket=False, reads=None):
     """A real chat instance in the real shell (`web`'s index.html and stylesheets), Main or the Project room `chat_id`:
-    `rows` is the history it reads, `state` the census its `/api/state` answers, `details` its task reads; all three
+    `rows` is the history it reads, `state` the census its `/api/state` answers, `raw` the queue facts the server projects
+    that census with (`reads` its stored reads, `_work_projection_shared.work_fields`), `details` its task reads; all
     stay mutable. A read of a task in `hold` waits in `held` until the test answers it. The page's clock is pinned to
-    `now` for dated feeds; pass None for a producer emitting real timestamps."""
-    chat = {"rows": list(rows or []), "details": dict(details or {}), "hold": set(), "held": [],
+    `now` for dated feeds; pass None for a producer emitting real timestamps. Use `held_socket=True` to exercise the
+    room's real hold and release over the synthetic socket."""
+    chat = {"rows": list(rows or []), "details": dict(details or {}), "hold": set(), "held": [], "raw": dict(raw or {}),
+            "reads": dict(reads or {}),
             "state": state or {"supervisor_ready": True, "active_chat_activities_complete": True, "active_chat_activities": []}}
     boot = BOOT.replace("chatId:1,", f"chatId:{chat_id},asPanel:{str(chat_id != 1).lower()},")
+    if held_socket:
+        boot = boot.replace("ws:ws,state:", "ws:roomSocket(ws),state:")
     html = (Path(web) / "index.html").read_text(encoding="utf-8").replace(
         '<script type="module" src="/static/app.js"></script>', boot)
 
@@ -256,7 +299,7 @@ def card_room(pw, engine, theme, width, height, *, coarse=False, web=WEB, rows=N
         def load():
             page.goto(f"http://127.0.0.1:{server.server_port}/")
             page.wait_for_function("() => window.chat?.hasPaintedHistory()")
-            page.evaluate("s => chat.hydrateStateSnapshot(s)", with_work_fields(chat["state"]))
+            page.evaluate("giveState", with_work_fields(chat["state"], chat["raw"], **chat["reads"]))
 
         load()
         yield {**chat, "page": page, "emit": emit, "load": load, "errors": errors, "engine": engine, "theme": theme,
@@ -273,8 +316,15 @@ def _settle(page):
     page.evaluate("() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)))")
 
 
-def _evidence(name):
+def _pick(page, task_id):
+    pick_on_map(page, task_id)
+    _settle(page)
+
+
+def _evidence(name, *, selected=False):
     root = os.environ.get("OUROBOROS_BROWSER_EVIDENCE_OUT", "").strip()
+    if not root and selected:
+        root = os.environ.get("OUROBOROS_UI_EVIDENCE_DIR", "").strip()
     if not root:
         return None
     path = Path(root) / name
@@ -282,14 +332,23 @@ def _evidence(name):
     return str(path)
 
 
+ONE_ROW = 29 * 16   # style.css: from 29rem the band over an open map stands on one row, under it on the A2's two
+
+
+def _band_form(facts):
+    """How a root's foot stands while its map is open, by its card's own width (never the window's): `beside` the wide
+    fork's words' column, `band` one row (the facts a column at its start, the commands at its end), `rows` the A2's two."""
+    return "beside" if facts["footBeside"] else "band" if facts["card"]["w"] >= ONE_ROW else "rows"
+
+
 def _assert_b_root(facts, *, clock=None, reviews="", buttons=()):
     """The B composition of one ordinary root card, as measured on its own render."""
     chip, title, line = facts["chipBox"], facts["titleBox"], facts["lineBox"]
     details = facts["detailsBox"]
     # Head: the chip, its clock and the doors share one row; the doors stand at its right end, the last door's
-    # chevron on the card's content edge (each door pays its padding back).
+    # chevron on the card's content edge (each door pays its padding back), beside an open fork the status row's.
     assert details and abs((details["t"] + details["b"]) / 2 - (chip["t"] + chip["b"]) / 2) <= 2, facts
-    assert abs(facts["chevronBox"]["r"] - facts["contentRight"]) <= 2, facts
+    assert abs(facts["chevronBox"]["r"] - (facts["rowRight"] if facts["beside"] else facts["contentRight"])) <= 2, facts
     if clock is not None:
         assert facts["when"] == clock, facts
         if clock:
@@ -298,6 +357,8 @@ def _assert_b_root(facts, *, clock=None, reviews="", buttons=()):
             beside = abs((when["t"] + when["b"]) / 2 - (chip["t"] + chip["b"]) / 2) <= 2
             under = when["t"] >= chip["b"] - 1 and abs(when["l"] - chip["l"]) <= 1 and bool(reviews)
             assert beside or under, facts
+            if reviews:
+                assert when["r"] <= facts["reviewsBox"]["l"] + 1, ("clock overlaps a disclosure", facts)
     assert not any(word in facts["meta"] for word in ("updated", "started", "since")), facts  # the clock moved once, whole
     assert facts["reviews"] == reviews, facts
     if reviews:
@@ -306,24 +367,70 @@ def _assert_b_root(facts, *, clock=None, reviews="", buttons=()):
         assert facts["reviewsColor"] == facts["detailsColor"] and facts["reviewsFont"] == facts["detailsFont"], facts
     # The name and the line wrap whole: no clamp and no cut, at 16px and 14px, the line close under the name.
     head = max(box["b"] for box in (chip, facts["whenBox"], details) if box)
-    assert title is None or (title["t"] >= head + 4 and facts["titleFont"] == "16px" and facts["titleWeight"] == "500"), facts
+    assert title is None or (title["t"] >= head + 4 and facts["titleFont"] == "16px" and facts["titleWeight"] == "600"), facts
     assert facts["titleClamp"] in ("none", None, "") and not facts["titleCut"], facts
     if facts["line"]:
         assert facts["lineFont"] == "14px" and facts["lineClamp"] in ("none", None, "") and not facts["lineCut"], facts
         assert not facts["line"].endswith("…") and 2 <= line["t"] - title["b"] <= 6, facts
-    # The foot: one band, facts left and the host's commands right, never a fact under a button.
+    # The foot: one band, facts left and the host's commands right, never a fact under a button; beside an open fork
+    # (DESIGN §5 "The subagent map") it closes the card under the words and the fork, whichever ends lower, unless the
+    # fork overhangs the head by more than the Team door: then it is the words' column beside the fork, which closes the
+    # card on its own inset, no hole under either. A column stands while the fork overhangs the head at all.
     names = [button["name"] for button in facts["buttons"]]
     assert names == list(buttons), facts
+    if facts["beside"] and facts["doorBox"]:
+        overhang = facts["mapBox"]["b"] - facts["headBox"]["b"] - facts["doorBox"]["h"]
+        assert overhang > -facts["doorBox"]["h"] - 1 if facts["footBeside"] else overhang < 1, \
+            ("the band's form by the overhang", facts)
+    else:
+        assert not facts["footBeside"], facts
     if facts["footShown"]:
-        last = facts["lineBox"] or facts["titleBox"] or chip
-        assert 10 <= facts["footBox"]["t"] - last["b"] <= 14, facts
-        if not facts["kids"] and not facts["expanded"]:
-            assert abs(facts["cardInnerBottom"] - facts["footInnerBottom"] - 16) <= 1.5, facts
-    for button in facts["buttons"]:
-        assert button["r"] <= facts["contentRight"] + 1 and "btn-sm" in button["cls"] and "ui-hit-area" in button["cls"], facts
+        words = (facts["lineBox"] or facts["titleBox"] or chip)["b"]
+        last = words if facts["footBeside"] else max(words, facts["mapBox"]["b"] if facts["beside"] else 0)
+        assert 10 <= facts["footBox"]["t"] - last <= 14, facts
+        if facts["footBeside"]:
+            assert facts["footBox"]["r"] <= facts["mapBox"]["l"] + 0.5, ("the column beside the fork", facts)
+        alone = not facts["expanded"] and not any(kid["place"] == "plate" for kid in facts["kids"])
+        if alone and (facts["footBeside"] or not facts["kids"]):
+            closes = max(facts["footInnerBottom"], facts["mapBox"]["b"] if facts["footBeside"] else 0) + 16
+            assert abs(facts["cardInnerBottom"] - closes) <= 1.5, ("the card closes on its lower side's inset", facts)
+    # Over an open map, its model shown, the band stands on one row from 29rem (the facts a column at its start, the model
+    # over its telemetry line, the commands at its end) and under it on the A2's two rows: `Team N` ends the model's row,
+    # the other commands the telemetry line's under it. No fact stands under a command either way.
+    over = bool(facts["map"] and facts["map"]["state"] in ("fork", "team") and not facts["footBeside"] and facts["modelBox"]
+                and facts["buttons"] and facts["buttons"][0]["name"].startswith("Team"))
+    a2, band = over and _band_form(facts) == "rows", over and _band_form(facts) == "band"
+    # In a shared band a wrapping fact can be taller than a button. Check the two columns directly below.
+    for button in [] if over else facts["buttons"]:
         for part in facts["metaParts"]:
             assert part["b"] <= button["t"] + button["h"], ("a fact under a button", facts)
-    if facts["buttons"]:
+    for button in facts["buttons"]:
+        assert button["r"] <= facts["contentRight"] + 1 and "btn-sm" in button["cls"] and "ui-hit-area" in button["cls"], facts
+    if a2:
+        team, model, rest = facts["buttons"][0], facts["modelBox"], facts["buttons"][1:]
+        assert abs((team["t"] + team["b"]) / 2 - (model["t"] + model["b"]) / 2) <= 2, ("Team off the model's row", facts)
+        assert team["r"] >= facts["contentRight"] - 1 and team["l"] >= model["r"], facts
+        meta, parts = facts["metaBox"], facts["metaParts"]
+        assert meta and meta["t"] >= model["b"] - 1, ("telemetry off its own row", facts)
+        assert all(part["t"] >= meta["t"] and part["b"] <= meta["b"]
+                   and part["l"] >= meta["l"] and part["r"] <= meta["r"] for part in parts), ("telemetry overflow", facts)
+        assert all(abs(button["t"] - rest[0]["t"]) <= 1 and button["t"] >= team["b"] - 1 for button in rest), facts
+        if rest:
+            assert rest[-1]["r"] >= facts["contentRight"] - 1 and meta["r"] <= rest[0]["l"], ("a fact under a button", facts)
+            assert abs((rest[0]["t"] + rest[0]["b"] - meta["t"] - meta["b"]) / 2) <= 1, ("commands off the telemetry row", facts)
+    elif band:
+        model, row, parts = facts["modelBox"], facts["buttons"], facts["metaParts"]
+        assert all(abs(button["t"] - row[0]["t"]) <= 1 for button in row) and row[-1]["r"] >= facts["contentRight"] - 1, \
+            ("the commands on one row at the end", facts)
+        assert model["r"] <= row[0]["l"] and all(part["t"] >= model["b"] - 1 and part["r"] <= row[0]["l"] for part in parts), \
+            ("a fact beside them", facts)
+        column = (model["t"], max([model["b"], *(part["b"] for part in parts)]))
+        assert abs((row[0]["t"] + row[0]["b"]) / 2 - sum(column) / 2) <= 2, ("the commands centred on the facts", facts)
+    elif facts["buttons"] and facts["footBeside"]:
+        assert abs(facts["buttons"][0]["l"] - facts["contentLeft"]) <= 1, ("the commands from the column's start", facts)
+        assert all(button["t"] >= part["b"] - 1 for button in facts["buttons"]
+                   for part in [facts["modelBox"], *facts["metaParts"]] if part), ("a command beside a fact", facts)
+    elif facts["buttons"]:
         assert facts["buttons"][-1]["r"] >= facts["contentRight"] - 1, facts
     assert not facts["hscroll"], facts
 
@@ -351,16 +458,18 @@ def test_root_cards_compose_head_whole_text_and_one_foot_band(engine, theme, wid
     scene = f"{engine}-{theme}-{width}" + ("-next-day" if day == NEXT_DAY else "")
     state = {"supervisor_ready": True, "active_chat_activities_complete": True, "active_chat_activities": CENSUS}
     with playwright.sync_playwright() as pw, card_room(pw, engine, theme, width, height, coarse=coarse, state=state,
-                                                      now=now, timezone=timezone) as room:
+                                                      raw=ASKED, now=now, timezone=timezone) as room:
         page = room["page"]
         room["emit"](QUIET)
-        page.evaluate("s => chat.hydrateStateSnapshot(s)", with_work_fields(state))
+        page.evaluate("giveState", with_work_fields(state, ASKED))
         _settle(page)
         shot = _evidence(f"quiet-{scene}.png")
         if shot:
             page.screenshot(path=shot)
         q1, q2, q3 = (room["facts"](task_id) for task_id in ("q1", "q2", "q3"))
         _assert_b_root(q1, clock=q1_clock, buttons=("Turn into project", "Stop…"))
+        # With no map beside its words, Turn into project says its words (work_portal.js paintConvertDoor).
+        assert "btn-glyph" not in q1["buttons"][0]["cls"] and not q1["buttons"][0]["tip"], q1["buttons"]
         _assert_b_root(q2, clock="", buttons=("Turn into project",))
         _assert_b_root(q3, clock=q3_clock, buttons=("Turn into project",))
         # The words stand whole as the card's text; the facts keep their meta line.
@@ -373,14 +482,25 @@ def test_root_cards_compose_head_whole_text_and_one_foot_band(engine, theme, wid
         page.locator('#chat-messages > .chat-live-card[data-task-id="w-root"]').scroll_into_view_if_needed()
         _settle(page)
         work = room["facts"]("w-root")
-        _assert_b_root(work, clock=work_clock, reviews="Reviews 2", buttons=("Turn into project", "Stop…"))
+        _assert_b_root(work, clock=work_clock, reviews="Reviews 2", buttons=(TEAM_2, "Turn into project", "Stop…"))
+        # Beside its standing map it is the shared Projects glyph, named and titled by those words, so the commands keep
+        # one row (DESIGN §5 "The subagent map").
+        convert = work["buttons"][1]
+        assert "btn-glyph" in convert["cls"] and convert["tip"] == "Turn into project", work["buttons"]
+        assert all(abs(button["t"] - work["buttons"][0]["t"]) <= 1 for button in work["buttons"]), work["buttons"]
         assert work["title"] == WORK_TITLE and work["line"] == WORK_LINE, work
-        assert work["meta"] == "model-bravo-5.5 · 12m 0s · 18 tool calls · Tracked: $0.42", work
-        # Children keep their identity row and carry no root control and no clock of a root.
+        # Beside its open map the root's line keeps the work's facts; its money stands in its Details (below).
+        assert work["meta"] == "model-bravo-5.5 · 12m 0s · 18 tool calls" and work["beside"] == (width > 600), work
+        # Children stand on the root's map and carry no root control and no clock of a root. Picked, a child is read
+        # under the map in its own card, which keeps a child's identity row, never past the card's edge (DESIGN §5).
         assert [kid["role"] for kid in work["kids"]] == [LONG_ROLE, "Независимая проверка расчётов"], work
+        assert work["map"]["open"] and set(work["map"]["nodes"]) >= {kid["id"] for kid in work["kids"]}, work["map"]
         for kid in work["kids"]:
             assert not kid["when"] and "Turn into project" not in kid["controls"] and "Stop…" not in kid["controls"], kid
-            assert abs(kid["titleBox"]["t"] - kid["chipBox"]["t"]) <= 4 and kid["sideBox"]["r"] <= kid["box"]["r"], kid
+            _pick(page, kid["id"])
+            read = {each["id"]: each for each in room["facts"]("w-root")["kids"]}[kid["id"]]
+            assert read["place"] == "plate" and read["sideBox"]["r"] <= read["box"]["r"] + 0.5, read
+            assert abs(read["titleBox"]["t"] - read["chipBox"]["t"]) <= 4 and read["titleBox"]["r"] <= read["box"]["r"], read
         if coarse:  # before any screenshot: Chromium's element capture resets the touch emulation
             hits = page.evaluate(FINGER_TARGETS, "w-root")
             assert hits["coarse"] and hits["overlaps"] == [], hits
@@ -400,10 +520,13 @@ def test_root_cards_compose_head_whole_text_and_one_foot_band(engine, theme, wid
             return {foot: r(':scope > .chat-live-foot').bottom, reviews: r(':scope > [data-live-reviews-host] [data-review-section]')?.top,
                 details: r(':scope > .chat-live-details')?.top, kids: r(':scope > .chat-subagents')?.top,
                 reviewsBottom: r(':scope > [data-live-reviews-host]')?.bottom, notesBottom: r(':scope > .chat-live-timeline')?.bottom,
+                cost: [...card.querySelectorAll(':scope > .chat-live-details [data-live-facts] > .chat-live-fact')]
+                    .find((fact) => fact.querySelector('dt')?.textContent === 'Cost')?.querySelector('dd')?.textContent || '',
+                // A fork standing in the head paints its own rows and curves.
                 kept: [...card.querySelectorAll(':scope > .chat-live-summary-button *, :scope > .chat-live-foot *')]
-                    .every((node) => node.__b !== undefined)}; }""")
+                    .every((node) => node.__b !== undefined || node.closest('.task-map'))}; }""")
         assert opened["reviews"] >= opened["foot"] - 1 and opened["details"] >= opened["reviewsBottom"] - 1, opened
-        assert opened["kids"] >= opened["notesBottom"] - 1 and opened["kept"], opened
+        assert opened["kids"] >= opened["notesBottom"] - 1 and opened["kept"] and opened["cost"] == "Tracked: $0.42", opened
         assert card.locator(":scope > .chat-live-summary-button [data-live-review-summary]").get_attribute("aria-expanded") == "true"
         assert card.get_attribute("data-expanded") == "1"
         shot = _evidence(f"work-open-{scene}.png")
@@ -411,11 +534,143 @@ def test_root_cards_compose_head_whole_text_and_one_foot_band(engine, theme, wid
             card.screenshot(path=shot)
 
 
-# Every finger target of one card's head and foot (ui.css .ui-hit-area: centred, at least the touch minimum each way).
+def test_a_narrow_root_over_its_map_keeps_its_two_rows_before_any_telemetry():
+    """Under 29rem over an open map `Team N` ends the model's row and the other commands stand under it on the
+    telemetry's row, also while that row says nothing yet (no duration, tool call or run): its empty line still parts
+    the two rows (DESIGN §5 "Conversation activity block"). The root's model is its published lead, in its own slot."""
+    playwright = _skip_without_smoke()
+    root = {**CENSUS[-1], "lead": {"model": "claudexor::codex=model-bravo-5.5", "use_local": False, "basis": "main"}}
+    state = {"supervisor_ready": True, "active_chat_activities_complete": True, "active_chat_activities": [root]}
+    with playwright.sync_playwright() as pw, card_room(pw, "webkit", "dark", 390, 844, coarse=True, state=state,
+                                                      raw=ASKED) as room:
+        page = room["page"]
+        room["emit"]([WORK[0], *WORK[2:]])
+        page.evaluate("giveState", with_work_fields(state, ASKED))
+        _settle(page)
+        page.locator('#chat-messages > .chat-live-card[data-task-id="w-root"]').scroll_into_view_if_needed()
+        _settle(page)
+        facts = room["facts"]("w-root")
+        assert _band_form(facts) == "rows" and facts["modelBox"] and facts["meta"] == "" and facts["map"]["open"], facts
+        _assert_b_root(facts, reviews="Reviews 1", buttons=(TEAM_2, "Turn into project", "Stop…"))
+        if shot := _evidence("work-no-telemetry-webkit-dark-390.png"):
+            page.locator('#chat-messages > .chat-live-card[data-task-id="w-root"]').screenshot(path=shot)
+
+
+@pytest.mark.parametrize("engine,theme", [("webkit", "dark"), ("chromium", "light")])
+def test_a_wide_root_beside_its_fork_keeps_its_commands_in_reach_before_any_telemetry(engine, theme):
+    """On a wide card whose fork overhangs its few words, the band stands beside the fork as their column: the model the
+    owner may change (a real control on every state the page reads) over the commands, with no telemetry line between
+    them. The column stays beside the fork, and under a finger the model's reach and Team's never overlap: the model
+    alone on its row, then with the owner's long choice waiting for the next step on its own line under it, each at the
+    window's width, at the card's 620px (the feed's measure over a range of windows) and at 564px (its inside just over
+    the 561px from which the column stands beside the fork). Both engines: the column sizes the model to its own width,
+    never to its one-line width past the fork."""
+    playwright = _skip_without_smoke()
+    bravo = {"model": "claudexor::codex=model-bravo-5.5", "use_local": False}
+    leads = ({**bravo, "basis": "main"},
+             {**bravo, "basis": "owner", "pending": {"model": "moonshotai/kimi-k3-thinking-preview", "use_local": False}})
+    state = {"supervisor_ready": True, "active_chat_activities_complete": True,
+             "active_chat_activities": [{**CENSUS[-1], "lead": leads[0]}]}
+    asked = {"w-root": ASKED["w-root"]}
+    frames = [_say("w-root", "Сверяю остатки.", _at("22:47"), suggested_name="Остатки", model="model-bravo-5.5", cancelable=True),
+              *WORK[3:], *(_child(f"w-kid-{i}", f"Проверка склада {i}", "running", "Сверяю один склад.", _at(f"22:47:5{i}"),
+                                  model="model-delta") for i in range(2))]
+    with playwright.sync_playwright() as pw, card_room(pw, engine, theme, 1100, 844, coarse=True, state=state,
+                                                      raw=asked, reads=_stored_running(asked)) as room:
+        page = room["page"]
+        card = page.locator('#chat-messages > .chat-live-card[data-task-id="w-root"]')
+        room["emit"](frames)
+        for lead in leads:
+            # The census row publishes the lead, so the page's own reads of /api/state carry it too.
+            state["active_chat_activities"][0]["lead"] = lead
+            page.evaluate("giveState", with_work_fields(state, asked, **room["reads"]))
+            for width in (None, 620, 564):
+                if width is None:
+                    page.set_viewport_size({"width": 1100, "height": 844})
+                    _settle(page)
+                else:
+                    assert abs(_size_card(page, "w-root", width) - width) <= 1, (width, page.viewport_size)
+                card.scroll_into_view_if_needed()
+                _settle(page)
+                facts, where = room["facts"]("w-root"), (lead["basis"], width)
+                model, fork, pending = facts["modelBox"], facts["mapBox"], page.evaluate(PENDING, "w-root")
+                assert _band_form(facts) == "beside" and model and facts["meta"] == "" and facts["map"]["open"], (where, facts)
+                assert card.locator(":scope > .chat-live-foot .card-model-fact.btn").count() == 1, where
+                assert ("kimi-k3-thinking-preview" in pending["text"]) == ("pending" in lead), (where, pending)
+                assert model["r"] <= fork["l"] + 0.5 and model["t"] < fork["b"] and not facts["hscroll"], (where, model, fork)
+                assert pending["r"] is None or pending["r"] <= fork["l"] + 0.5, (where, pending, fork)
+                hits = page.evaluate(FINGER_TARGETS, "w-root")
+                assert hits["coarse"] and hits["overlaps"] == [] and len(hits["names"]) >= 3, (where, hits)
+                # Chromium's element capture resets the touch emulation: there only the last state is shot.
+                last = lead is leads[-1] and width == 564
+                if (engine == "webkit" or last) and (shot := _evidence(
+                        f"work-no-telemetry-{engine}-{theme}-{width or 1100}-{lead['basis']}-coarse.png")):
+                    card.screenshot(path=shot)
+
+
+@pytest.mark.parametrize("engine,theme", [("webkit", "light"), ("chromium", "dark")])
+def test_a_remote_sessions_check_keeps_its_reach_from_the_commands_under_it_over_an_open_map(engine, theme):
+    """A wide card whose words outgrow its fork keeps its band under both, the facts and the commands side by side, as it
+    does over the Team's list. A helper session on another computer that stopped answering says so on its own line right
+    above them: under a finger its Check status and the commands never share a point, over the fork or the list."""
+    playwright = _skip_without_smoke()
+    root = {**CENSUS[-1], "lead": {"model": "claudexor::codex=model-bravo-5.5", "use_local": False, "basis": "main"}}
+    state = {"supervisor_ready": True, "active_chat_activities_complete": True, "active_chat_activities": [root]}
+    listing = {"stop_ledger_read": True, "this_computer": "This Mac", "connections": [], "panic": [], "places": [],
+               "sessions": [{"run_id": "run-1", "invocation_id": "inv-1", "computer": "vps", "policy": "stop",
+                             "confirmed": False, "unreachable_since": _epoch("22:50"), "files_waiting": []}]}
+    run = {"run_id": "run-1", "after_seq": 0, "through_seq": 2, "source": {"kind": "run_events", "read_through": 2},
+           "parts": [], "technical": {"count": 2, "labels": [["Read", 2]], "seqs": [[1, 2]]}, "gaps": []}
+    with playwright.sync_playwright() as pw, card_room(pw, engine, theme, 1100, 844, coarse=True, state=state,
+                                                      raw=ASKED) as room:
+        page = room["page"]
+        card = page.locator('#chat-messages > .chat-live-card[data-task-id="w-root"]')
+        page.route("**/api/engine-connections*",
+                   lambda route: route.fulfill(content_type="application/json", body=json.dumps(listing)))
+        room["load"]()  # the page asks for its sessions as its first room opens
+        room["emit"]([_say("w-root", Q2, _at("22:47"), suggested_name=WORK_TITLE, model="model-bravo-5.5", cancelable=True),
+                      *WORK[3:], _say("w-root", "Read 2 files.", _at("22:48"), narration=False, delegated_activity=run)])
+        page.evaluate("giveState", with_work_fields(state, ASKED))
+        card.locator("[data-remote-check]").wait_for()
+        for form in ("fork", "team"):
+            if form == "team":
+                card.locator('[data-team="w-root"]').click()
+            card.scroll_into_view_if_needed()
+            _settle(page)
+            facts, hits = room["facts"]("w-root"), page.evaluate(FINGER_TARGETS, "w-root")
+            assert facts["map"]["state"] == form and _band_form(facts) == "band" and facts["modelBox"], (form, facts)
+            assert hits["coarse"] and "Check status" in hits["names"] and hits["overlaps"] == [], (form, hits)
+            # Chromium's element capture resets the touch emulation: there only the last form is shot.
+            if (engine == "webkit" or form == "team") and (shot := _evidence(f"work-check-status-{engine}-{form}-coarse.png")):
+                card.screenshot(path=shot)
+
+
+# A root card's border box width (style.css --feed-measure sizes it), and its model's waiting choice: its words, its end.
+CARD_WIDTH = """id => document.querySelector(`#chat-messages > .chat-live-card[data-task-id="${id}"]`).getBoundingClientRect().width"""
+PENDING = """id => { const p = document.querySelector(`#chat-messages > .chat-live-card[data-task-id="${id}"] > .chat-live-foot .card-model-pending`);
+    const shown = Boolean(p && !p.hidden && p.getClientRects().length);
+    return {text: shown ? p.textContent : '', r: shown ? p.getBoundingClientRect().right : null}; }"""
+
+
+def _size_card(page, task_id, width):
+    """Sizes the window until the card stands `width` wide (the measure holds 620px over a range of windows, so a step
+    can take several); returns the width it reached."""
+    for _ in range(12):
+        step = round(width - page.evaluate(CARD_WIDTH, task_id))
+        if not step:
+            break
+        size = page.viewport_size
+        page.set_viewport_size({"width": size["width"] + step, "height": size["height"]})
+        _settle(page)
+    return page.evaluate(CARD_WIDTH, task_id)
+
+
+# Every finger target of one card's head and foot (ui.css Touch reach: .ui-hit-area and .btn, centred, at least the
+# touch minimum each way).
 FINGER_TARGETS = """id => {
     const card = document.querySelector(`#chat-messages > .chat-live-card[data-task-id="${id}"]`);
     const min = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--touch-target-min'));
-    const hits = [...card.querySelectorAll(':scope > .chat-live-summary-button .ui-hit-area, :scope > .chat-live-foot .ui-hit-area')]
+    const hits = [...card.querySelectorAll(':scope > .chat-live-summary-button :is(.ui-hit-area, .btn), :scope > .chat-live-foot :is(.ui-hit-area, .btn)')]
         .filter((el) => el.getClientRects().length).map((el) => { const r = el.getBoundingClientRect();
             const dx = Math.max(0, (min - r.width) / 2), dy = Math.max(0, (min - r.height) / 2);
             return {name: el.textContent.trim(), l: r.left - dx, t: r.top - dy, r: r.right + dx, b: r.bottom + dy}; });
@@ -458,47 +713,54 @@ def test_root_card_live_terminal_and_reload_keep_one_composition(engine):
     state = {"supervisor_ready": True, "active_chat_activities_complete": True, "active_chat_activities": CENSUS[-1:]}
     idle = {"supervisor_ready": True, "active_chat_activities_complete": True, "active_chat_activities": []}
     end = [_done("w-root", _at("22:59"), tool_calls=18, duration_sec=720, **TRACKED)]
-    with playwright.sync_playwright() as pw, card_room(pw, engine, "light", 1100, 750, state=state) as room:
+    with playwright.sync_playwright() as pw, card_room(pw, engine, "light", 1100, 750, state=state, raw=ASKED) as room:
         page = room["page"]
         room["emit"](WORK)
         _settle(page)
         live = room["facts"]("w-root")
-        _assert_b_root(live, clock="updated 22:47", reviews="Reviews 2", buttons=("Turn into project", "Stop…"))
+        _assert_b_root(live, clock="updated 22:47", reviews="Reviews 2", buttons=(TEAM_2, "Turn into project", "Stop…"))
         room["state"].update(idle)
-        page.evaluate("s => chat.hydrateStateSnapshot(s)", with_work_fields(idle))
+        page.evaluate("giveState", with_work_fields(idle, ASKED))
         room["emit"](end)
         page.wait_for_function("""() => document.querySelector('#chat-messages > .chat-live-card[data-task-id="w-root"]')
             ?.dataset.finished === '1'""")
         _settle(page)
         ended = room["facts"]("w-root")
-        _assert_b_root(ended, clock="", reviews="Reviews 2", buttons=("Turn into project",))
+        _assert_b_root(ended, clock="", reviews="Reviews 2", buttons=(TEAM_2, "Turn into project"))
         assert ended["chip"] == "Done" and (ended["title"], ended["line"]) == (WORK_TITLE, WORK_LINE), ended
-        # Helpers' outcomes are the finished root's Details: a finished helper folds away, a running one stays in view.
+        # Helpers stand on the root's map (DESIGN §5 "The subagent map"): while one still runs its fork stays open with
+        # every helper on it, and no helper's card is read until the reader picks one.
         assert {kid["finished"] for kid in ended["kids"]} == {True, False}, ended["kids"]
-        assert all((kid["box"] is None) == kid["finished"] for kid in ended["kids"]), ended["kids"]
-        # A finished helper that holds a running helper of its own stays in view while that one runs.
+        assert ended["map"]["open"] and set(ended["map"]["nodes"]) >= {"w-kid-7c2e", "w-kid-9b41"}, ended["map"]
+        assert not any(kid["box"] for kid in ended["kids"]), ended["kids"]
+        # A finished helper's own running helper joins the team under it: the root's door counts it.
         room["emit"]([("chat", {"chat_id": 1, "task_id": "w-grand-3d1f", "subagent_task_id": "w-grand-3d1f",
                                 "parent_task_id": "w-kid-7c2e", "root_task_id": "w-root", "delegation_role": "subagent",
                                 "subagent_event": "running", "subagent_role": "Сверка таблиц", "role": "assistant",
                                 "is_progress": True, "narration": True, "content": "Сверяю таблицы.",
                                 "text": "Сверяю таблицы.", "ts": _at("22:59:30")})])
         _settle(page)
-        held = {kid["id"]: kid for kid in room["facts"]("w-root")["kids"]}
-        assert held["w-kid-7c2e"]["finished"] and held["w-kid-7c2e"]["box"], held
+        held = room["facts"]("w-root")["map"]
+        assert held["open"] and held["team"] == "Team, 3 subagents", held
         room["rows"][:] = _history(WORK + end)
         room["load"]()
         page.locator('#chat-messages > .chat-live-card[data-task-id="w-root"]').wait_for()
         _settle(page)
         replayed = room["facts"]("w-root")
-        _assert_b_root(replayed, clock="", reviews="Reviews 2", buttons=("Turn into project",))
+        _assert_b_root(replayed, clock="", reviews="Reviews 2", buttons=(TEAM_2, "Turn into project"))
         for key in ("chip", "title", "line", "meta"):
             assert replayed[key] == ended[key], (key, ended, replayed)
         assert [kid["role"] for kid in replayed["kids"]] == [kid["role"] for kid in ended["kids"]], replayed
-        assert all((kid["box"] is None) == kid["finished"] for kid in replayed["kids"]), replayed["kids"]
+        assert replayed["map"]["open"] and replayed["map"]["team"] == ended["map"]["team"], replayed["map"]
+        # Once every helper has settled, the closed root's map waits behind its Team door; the root's Details opens it.
+        room["emit"]([_done("w-kid-9b41", _at("23:01"))])
+        page.wait_for_function("() => document.querySelector('#chat-messages > .chat-live-card[data-task-id=\"w-root\"]')?.dataset.taskMap === 'fold'")
+        folded = room["facts"]("w-root")["map"]
+        assert folded["door"] and folded["team"] == ended["map"]["team"] == TEAM_2 and not folded["open"], folded
         page.locator('#chat-messages > .chat-live-card[data-task-id="w-root"] > .chat-live-summary-button [data-live-disclosure]').click()
         _settle(page)
         opened = room["facts"]("w-root")
-        assert opened["expanded"] and all(kid["box"] for kid in opened["kids"]), opened["kids"]  # an open root shows every helper
+        assert opened["expanded"] and opened["map"]["open"], opened["map"]  # an open root shows its whole map
 
 
 FOOT = """id => { const card = document.querySelector(`.chat-live-card[data-task-id="${id}"]:not(.subagent)`);
@@ -671,6 +933,7 @@ def test_each_door_chevron_says_its_own_door_in_every_state(engine):
         page = room["page"]
         room["emit"](WORK)
         _settle(page)
+        _pick(page, "w-kid-7c2e")  # the first child, read under its root's map
         card = page.locator('#chat-messages > .chat-live-card[data-task-id="w-root"]')
         reviews = card.locator(":scope > .chat-live-summary-button [data-live-review-summary]")
         details = card.locator(":scope > .chat-live-summary-button [data-live-disclosure]")
@@ -816,6 +1079,7 @@ def test_a_line_closed_while_its_report_is_read_says_details_once_read(engine):
     with playwright.sync_playwright() as pw, card_room(pw, engine, "light", 900, 650, chat_id=7, rows=REPORT_ROWS,
                                                        details={"child-1": REPORT_DETAIL}) as room:
         page = room["page"]
+        _pick(page, "child-1")
         card = page.locator('.chat-live-card[data-task-id="child-1"]')
         card.locator(":scope > .chat-live-summary-button [data-live-disclosure]").click()
         owed = card.locator(":scope > .chat-live-timeline [data-live-line-toggle]").filter(has_text="Show full").first
@@ -892,6 +1156,7 @@ def test_a_dictionary_that_arrives_later_resays_the_mounted_cards_words(engine):
             assert line.locator(".chat-live-line-expand-label > .chat-live-chevron").count() == 1
         with card_room(pw, engine, "light", 900, 650, chat_id=7, rows=REPORT_ROWS, details={"child-1": REPORT_DETAIL}) as room:
             page = room["page"]
+            _pick(page, "child-1")
             card = page.locator('.chat-live-card[data-task-id="child-1"]')
             card.locator(":scope > .chat-live-summary-button [data-live-disclosure]").click()
             owed = card.locator(":scope > .chat-live-timeline [data-live-line-toggle]").filter(has_text="Show full").first
@@ -914,13 +1179,68 @@ SWARM_LONG = {**SWARM, "swarm_efficiency": {"subagent_count": 12}, "swarm_receip
 SWARM_LONG_TEXT = "Swarm · 12 subagents requested · 3 models · $12.34 known + 3 not final · 2 subscription sessions"
 
 
-def _read_receipt(room, task_id):
-    """Details' first opening reads the root's detail and the line lands; closed again, the card is measured collapsed."""
-    door = room["page"].locator(f'.chat-live-card[data-task-id="{task_id}"] > .chat-live-summary-button [data-live-disclosure]')
-    door.click()
-    room["page"].locator(f'.chat-live-card[data-task-id="{task_id}"] > .chat-live-foot > .chat-live-swarm-receipt').wait_for()
-    door.click()
-    _settle(room["page"])
+# Measure geometry after the door's transform has stopped, then judge its endpoint separately (#4733).
+CHEVRON = ':scope > .chat-live-chevron'
+DOOR = f"""([door, originalChevron, selector]) => {{ const chevron = door.querySelector('{CHEVRON}');
+    const transform = chevron ? getComputedStyle(chevron).transform : null;
+    const matrix = transform && new DOMMatrix(transform === 'none' ? undefined : transform);
+    const card = door.closest('.chat-live-card'), details = card?.querySelector(':scope > .chat-live-details');
+    const rotated = matrix?.is2D && Math.abs(matrix.a + 1) < 0.002 && Math.abs(matrix.d + 1) < 0.002
+        && [matrix.b, matrix.c, matrix.e, matrix.f].every(n => Math.abs(n) < 0.002);
+    return {{open: door.getAttribute('aria-expanded'), connected: door.isConnected, hasCard: Boolean(card),
+        sameDoor: document.querySelector(selector) === door, sameChevron: chevron === originalChevron,
+        rotated, straight: matrix?.isIdentity,
+        expanded: card?.dataset.expanded === '1', detailsShown: Boolean(details?.getClientRects().length),
+        transform, turns: chevron?.getAnimations().filter(a => a.transitionProperty === 'transform'
+            && (a.pending || a.playState === 'running')).length}}; }}"""
+DOOR_RESTS = f"""([door, chevron, selector, open]) => {{ const d = ({DOOR})([door, chevron, selector]);
+    if (!d.connected || !d.sameDoor || !d.sameChevron) return 'replaced';
+    return d.open === open && d.turns === 0 && 'rest'; }}"""
+
+
+@contextmanager
+def _receipt_evidence(label):
+    report = {}
+    try:
+        yield report, _evidence(f"{label}.png", selected=True)
+    finally:
+        if path := _evidence(f"{label}.json", selected=True):
+            Path(path).write_text(json.dumps(report, indent=1), encoding="utf-8")
+
+
+def _read_receipt(room, task_id, report):
+    """Read the foot of the same Details door after it genuinely opened and then turned back."""
+    from playwright.sync_api import Error as PlaywrightError
+    from playwright.sync_api import expect
+
+    page = room["page"]
+    card = f'.chat-live-card[data-task-id="{task_id}"]'
+    sel = f'{card} > .chat-live-summary-button [data-live-disclosure]'
+    door = page.locator(sel).element_handle()
+    chevron = door.query_selector(CHEVRON)
+    seen = report[task_id] = {"hasChevron": chevron is not None}
+    assert chevron is not None, f"{task_id}: Details has no chevron of its own"
+    watched = [door, chevron, sel]
+    for open_, state in ((True, "open"), (False, "closed")):
+        try:
+            door.click(timeout=10_000)
+            rest = page.wait_for_function(DOOR_RESTS, arg=[*watched, str(open_).lower()], timeout=10_000).json_value()
+        except PlaywrightError as error:
+            seen[state] = {"error": str(error)}
+            try:
+                seen[state]["last"] = page.evaluate(DOOR, watched)
+            except PlaywrightError:
+                seen[state]["last"] = None  # the page itself went away; keep the input/wait error
+            raise AssertionError(f"{task_id}: Details never stood {state} with its chevron at rest: {seen[state]}") from error
+        facts = seen[state] = {"wait": rest, **page.evaluate(DOOR, watched)}
+        assert rest == "rest" and facts["connected"] and facts["sameDoor"] and facts["sameChevron"], \
+            f"{task_id}: the Details door or chevron was replaced while going {state}: {facts}"
+        assert facts["rotated" if open_ else "straight"], f"{task_id}: Details {state} at rest, wrong chevron position: {facts}"
+        assert facts["turns"] == 0 and facts["open"] == str(open_).lower(), facts
+        assert facts["expanded"] is open_ and facts["detailsShown"] is open_, \
+            f"{task_id}: Details {state} but the card did not follow: {facts}"
+        if open_:
+            expect(page.locator(f'{card} > .chat-live-foot > .chat-live-swarm-receipt')).to_be_visible()
     return room["facts"](task_id)
 
 
@@ -942,19 +1262,35 @@ def test_a_swarm_receipt_stands_on_its_own_line_above_the_foot_band(engine, them
     that line, and the facts and commands keep their one band under it."""
     playwright = _skip_without_smoke()
     state = {"supervisor_ready": True, "active_chat_activities_complete": True, "active_chat_activities": CENSUS[-1:]}
+    # The host's queue facts for this managed work. Its shown name alone names no Project: the server's rule offers Turn
+    # into project once they hold the owner's saved message it answers (project_placement.convertible_to_project).
+    named = {"suggested_name": WORK_TITLE}
     with playwright.sync_playwright() as pw, card_room(pw, engine, theme, width, height, coarse=coarse, state=state,
+                                                        raw={"w-root": named},
                                                         details={"w-root": {"task_id": "w-root", **detail}}) as room:
         room["emit"](WORK)
         _settle(room["page"])
-        facts = _read_receipt(room, "w-root")
-        _assert_b_root(facts, clock="updated 22:47", reviews="Reviews 2", buttons=("Turn into project", "Stop…"))
+        unasked = room["facts"]("w-root")
+        room["raw"]["w-root"] = {**named, **ASKED["w-root"]}
+        room["page"].evaluate("giveState", with_work_fields(room["state"], room["raw"]))
+        _settle(room["page"])
+        label = f"swarm-{engine}-{theme}-{width}-{'long' if detail is SWARM_LONG else 'short'}"
+        with _receipt_evidence(label) as (report, shot):
+            facts = _read_receipt(room, "w-root", report)
+            report["geometry"] = {key: facts[key] for key in (
+                "chevronBox", "detailsBox", "contentRight", "footWidth", "footBox", "buttons", "metaBox", "beside")}
+        _assert_b_root(facts, clock="updated 22:47", reviews="Reviews 2", buttons=(TEAM_2, "Turn into project", "Stop…"))
         _assert_receipt_line(facts, text)
-        if width > 600:  # the facts at the band's left, the commands at its right end
-            button = facts["buttons"][0]
-            assert abs((button["t"] + button["b"]) / 2 - (facts["metaBox"]["t"] + facts["metaBox"]["b"]) / 2) <= 2, facts
-        shot = _evidence(f"swarm-{engine}-{theme}-{width}-{'long' if detail is SWARM_LONG else 'short'}.png")
+        if width > 600:  # its words flow around its open fork; the band, under both or beside it, keeps its parts apart
+            button, meta = facts["buttons"][0], facts["metaBox"]
+            apart = button["t"] >= meta["b"] - 1 if facts["footBeside"] else (
+                button["l"] >= meta["r"] and facts["buttons"][-1]["r"] >= facts["contentRight"] - 1)
+            assert facts["beside"] and apart, facts
         if shot:
             room["page"].locator('#chat-messages > .chat-live-card[data-task-id="w-root"]').screenshot(path=shot)
+        expected_unasked = [button["name"] for button in facts["buttons"]]
+        expected_unasked.remove("Turn into project")
+        assert [button["name"] for button in unasked["buttons"]] == expected_unasked, unasked
 
 
 @pytest.mark.parametrize("engine", ["webkit", "chromium"])
@@ -964,22 +1300,23 @@ def test_a_receipt_alone_keeps_its_foot_and_takes_one_line(engine):
     playwright = _skip_without_smoke()
     rows = [_ended("sw-bare", _at("22:41")), _ended("sw-meta", _at("22:42"), **UNKNOWN)]
     details = {task_id: {"task_id": task_id, **SWARM} for task_id in ("sw-bare", "sw-meta")}
-    with playwright.sync_playwright() as pw, card_room(pw, engine, "light", 1100, 750, rows=rows, details=details, chat_id=7) as room:
+    with playwright.sync_playwright() as pw, card_room(pw, engine, "light", 1100, 750, rows=rows, details=details, chat_id=7) as room, \
+            _receipt_evidence(f"swarm-receipt-alone-{engine}-light-1100") as (report, shot):
         page = room["page"]
         page.wait_for_function("() => document.querySelectorAll('.chat-live-card[data-finished=\"1\"]').length >= 2")
         _settle(page)
-        bare = page.evaluate(FOOT, "sw-bare")
+        bare = report["footBefore"] = page.evaluate(FOOT, "sw-bare")
         assert not bare["shown"] and abs(bare["inset"] - 16) <= 1.5, bare  # nothing to say yet: no foot
-        facts, bare = _read_receipt(room, "sw-bare"), page.evaluate(FOOT, "sw-bare")
+        facts, bare = _read_receipt(room, "sw-bare", report), page.evaluate(FOOT, "sw-bare")
+        report["footAfter"] = bare
         assert bare["shown"] and abs(bare["inset"] - 16) <= 1.5, bare
         _assert_receipt_line(facts, SWARM_SHORT)
         assert facts["metaBox"] is None and not facts["buttons"], facts  # the empty facts take no line of their own
         above = max(box["b"] for box in (facts["chipBox"], facts["titleBox"], facts["lineBox"]) if box)
         assert 10 <= facts["footBox"]["t"] - above <= 14 and facts["footBox"]["h"] <= 28 + 16 + 1, facts
-        with_meta = _read_receipt(room, "sw-meta")
+        with_meta = _read_receipt(room, "sw-meta", report)
         _assert_receipt_line(with_meta, SWARM_SHORT)
         assert with_meta["meta"] == "Cost unknown" and with_meta["metaBox"]["t"] >= with_meta["receipt"]["b"], with_meta
-        shot = _evidence(f"swarm-receipt-alone-{engine}-light-1100.png")
         if shot:
             page.screenshot(path=shot)
 
@@ -1032,6 +1369,7 @@ def test_long_root_title_and_line_are_whole_live_and_after_reload(engine):
         room["emit"](frames)
         _settle(page)
         check(room, "live")
+        _pick(page, "long-kid")
         kid = page.evaluate(LONG_TEXT, "long-kid")
         assert kid["lineLines"] == 1 and kid["line"].endswith("…") and "UNIQUE_ROOT_TAIL" not in kid["line"], kid
         shot = _evidence(f"long-text-live-{engine}-light-1100.png")
@@ -1246,6 +1584,11 @@ def test_a_place_born_card_says_the_place_what_called_it_and_who_under_its_name(
         room["emit"]([("chat", _born("live", "Reading your message", suggested_name="Answer the direct message",
                                      place_origin=DIRECT))])
         page.locator('.chat-live-card[data-task-id="live"] .chat-live-origin').wait_for()
+        # Completed background cards in Main share a stack. Open it before measuring the cards behind the front.
+        assert page.locator('.chat-live-card[data-task-id="named"]').get_attribute("data-deck-tucked") == "1"
+        page.locator('.chat-live-card[data-deck="closed"] .chat-relay-act:visible').click()
+        page.locator('.chat-live-card[data-task-id="named"] .chat-live-origin').wait_for(state="visible")
+        page.locator(".chat-deck-pictures").wait_for(state="detached")  # the moving copy still has the front card's id
         seen = {task: page.evaluate(ORIGIN_CARD, task) for task in ("named", "titled", "long", "owner", "live")}
         assert seen["named"]["text"] == ORIGIN_SEP.join(["GitHub · Lanternworks", "new issue", "pike-meadow"]), seen["named"]
         assert seen["titled"]["title"] == "GitHub · Tidepool"
@@ -1291,7 +1634,7 @@ def test_a_place_born_card_says_the_place_what_called_it_and_who_under_its_name(
         assert live.locator(".chat-live-origin").count() == 1
         _shoot_card(page, f"{prefix}-card-details.png", "named")
         # Turned into a Project, the same card is its Main portal and keeps saying where its work came from.
-        page.evaluate("s => chat.hydrateStateSnapshot(s)", with_work_fields({
+        page.evaluate("giveState", with_work_fields({
             "supervisor_ready": True, "active_chat_activities_complete": True,
             "task_bindings": {"live": {"project_id": "alpha", "chat_id": 7}},
             "projects": [{"id": "alpha", "name": "Project Alpha", "chat_id": 7}],

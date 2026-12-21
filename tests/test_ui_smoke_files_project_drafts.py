@@ -1158,6 +1158,40 @@ def test_a_file_dropped_over_the_band_uploads(files_ui):
         page.close()
 
 
+@pytest.mark.parametrize("files_ui", ["chromium"], indirect=True)
+def test_a_real_file_let_go_on_files_uploads_under_the_windows_file_drags(files_ui, tmp_path):
+    """Files keeps its own drop while the window takes file drags for the rooms (window_file_drop.js): the page cancels
+    the drag and names its drop effect before the event reaches the window, which then leaves both alone. A drop effect
+    of "none" written there would make the engine refuse the drop, which a dispatched event cannot show, so Chromium's
+    protocol drags a real file to the list's head (WebKit has no such door): the overlay shows while it is held, no
+    room's field lights, and the drop asks for the upload."""
+    dropped = tmp_path / "upload.txt"
+    dropped.write_text("upload body", encoding="utf-8")
+    page, fixture = _files_at(files_ui, 1280, 800, False)
+    box, before = page.locator("#files-search").bounding_box(), fixture["uploads"]
+    drag = page.context.new_cdp_session(page)
+
+    def send(kind):
+        drag.send("Input.dispatchDragEvent", {"type": kind, "x": box["x"] + box["width"] / 2, "y": box["y"] + box["height"] / 2,
+                                              "data": {"items": [], "files": [str(dropped)], "dragOperationsMask": 1}})
+
+    for kind in ("dragEnter", "dragOver"):
+        send(kind)
+    page.wait_for_selector(".files-layout.drag-active")
+    held = page.evaluate("() => [document.querySelectorAll('.chat-input-area.drag-active, #chat-input-area.drag-active').length,"
+                         " document.documentElement.dataset.fileDrop || null]")
+    send("drop")
+    drag.detach()
+    for _ in range(200):
+        if fixture["uploads"] > before:
+            break
+        page.wait_for_timeout(25)
+    assert held == [0, None], ("no room's field lights over Files", held)
+    assert fixture["uploads"] == before + 1, ("the real drop asks for the upload", fixture["uploads"])
+    assert page.locator(".files-layout.drag-active").count() == 0, "the overlay leaves after the drop"
+    page.close()
+
+
 def test_words_dragged_onto_the_filter_stay_the_browsers_own_drop(files_ui):
     """Only a drag that carries files is Files' to take (C-6 review, Astra A-R2-1): the page leaves any other drag to the
     browser, so words dragged onto the filter edit it as in any field, with no drop overlay and no upload, in the band
@@ -1669,9 +1703,10 @@ def test_project_sources_keep_selected_target(direct_server_with_data, engine): 
                     page.get_by_role("button", name=".. (up)", exact=True).click()
                     page.get_by_role("button", name="Other folder", exact=True).click()
                     expect(page.locator("[data-np-path]")).to_contain_text("/workspace/other")
-                    expect(page.locator("[data-np-selected]")).to_have_text("Selected folder: /workspace/chosen")
+                    chosen_line = page.locator(".new-project-dialog .ui-modal-actions [data-np-selected]")
+                    expect(chosen_line.locator('bdi[dir="ltr"]')).to_have_text("/workspace/chosen")
                     page.locator("[data-np-initgit]").check()
-                    expected.update(path="/workspace/chosen", init_git=True)
+                    expected.update(path="/workspace/chosen", from_picker=True, init_git=True)
                     _capture(page, f"project-{engine}-selected-target")
                 elif source == "clone":
                     page.locator("[data-np-giturl]").fill("https://example.com/repository.git")
@@ -1702,6 +1737,321 @@ def test_project_sources_keep_selected_target(direct_server_with_data, engine): 
             browser.close()
 
 
+@pytest.mark.parametrize("theme", ["dark", "light"])
+def test_project_dialogs_share_server_folder_picker(direct_server_with_data, tmp_path, theme):  # noqa: F811
+    sync_api = pytest.importorskip("playwright.sync_api")
+    server = direct_server_with_data
+    url = server["url"]
+    selected = (tmp_path / "Field notes").resolve()
+    selected.mkdir()
+    alternate = tmp_path / "Second folder"
+    alternate.mkdir()
+    (selected / "Settings").mkdir()
+    (selected / "Settings" / ".git").mkdir()
+    (selected / "Orchard of Leases").mkdir()
+    for index in range(12):
+        (selected / f"Field survey {index + 1:02}").mkdir()
+        (tmp_path / f"Sibling {index + 1:02}").mkdir()
+    frames = producer_evidence_dir(tmp_path / "frames", f"project-picker-{theme}")
+    with sync_api.sync_playwright() as pw:
+        browser = _browser(pw, "chromium")
+        try:
+            viewport = {"width": 1280, "height": 900} if theme == "dark" else {"width": 390, "height": 844}
+            page = browser.new_page(viewport=viewport, color_scheme=theme)
+            page.add_init_script(f"localStorage.setItem('ouroboros.theme', {json.dumps(theme)})")
+            errors, failed = record_console_errors(page), record_failed_loads(page)
+            writes = []
+            page.on("request", lambda req: writes.append(req.post_data_json) if req.method == "POST"
+                    and urlparse(req.url).path in {"/api/projects", "/api/projects/repair/folder"} else None)
+            assert page.request.post(f"{url}/api/projects", data={
+                "id": "repair", "name": "Repair", "no_folder": True,
+            }).ok
+            page.goto(url, wait_until="domcontentloaded")
+            page.wait_for_selector("#nav-projects-add", state="attached")
+            page.evaluate("""async () => {
+                const { apiClient } = await import('/static/modules/api_client.js');
+                const { openNewProjectDialog } = await import('/static/modules/project_create.js');
+                const { openProjectFolderDialog } = await import('/static/modules/project_folder.js');
+                window.openNewProject = () => { openNewProjectDialog({apiClient}); };
+                window.openWorkingFolder = () => {
+                    openProjectFolderDialog({apiClient, project: {id: 'repair', name: 'Repair'}});
+                };
+            }""")
+            expect = sync_api.expect
+            address = page.get_by_role("textbox", name="Folder path")
+            target = page.locator("[data-np-selected]")
+            select = page.get_by_role("button", name="Select this folder", exact=True)
+            at = page.locator("[data-np-path] strong")
+            directory_list = page.locator("[data-np-dirs]")
+
+            def open_path(path):
+                address.fill(str(path))
+                address.press("Enter")
+                expect(at).to_have_text(str(path))
+
+            def stage():
+                address.fill(f'"{selected}"')
+                address.press("Enter")
+                expect(at).to_have_text(str(selected))
+                expect(page.get_by_role("button", name="Field survey 01", exact=True)).to_be_visible()
+                expect(directory_list).to_have_attribute("data-scroll-below", "")
+                expect(directory_list).not_to_have_attribute("data-scroll-above", "")
+                expect(target.locator("bdi")).to_have_count(0)  # opening a folder stages nothing
+                select.click()
+                expect(target).to_contain_text(str(selected))  # the staged folder reads at the confirmation
+                expect(target).to_have_attribute("data-i18n-fmt", "Selected folder: {path}")
+                expect(target.locator('bdi[dir="ltr"]')).to_have_text(str(selected))
+
+            page.evaluate("window.openNewProject()")
+            page.locator("[data-np-name]").fill("Field notes")
+            page.locator('input[name="np-source"][value="attach"]').check()
+            expect(page.locator("[data-np-help]")).to_contain_text("on the Ouroboros server")
+            expect(page.locator("#new-project-init-git-help")).to_be_visible()
+            start = page.request.get(f"{url}/api/fs/dirs").json()
+            expect(at).to_have_text(start["path"])
+            page.get_by_role("button", name=".. (up)", exact=True).click()
+            expect(at).to_have_text(start["parent"])
+            open_path(selected.anchor)
+            expect(select).to_have_count(0)
+            def use_spanish(translate_selection=False, opening="Abriendo carpeta…"):
+                page.evaluate("""async ([translateSelection, opening]) => {
+                    const i18n = await import('/static/modules/i18n.js');
+                    window.folderPickerMisses = [];
+                    i18n.setMissTransport(({items}) => window.folderPickerMisses.push(...items.map(({key}) => key)));
+                    i18n.applyPayload({language: 'es', entries: {
+                        Settings: {text: 'Configuración'}, 'Open folder': {text: 'Abrir carpeta'},
+                        Drives: {text: 'Unidades'}, 'Opening folder…': {text: opening},
+                        'Details': {text: 'Detalles'},
+                        '{name} (Git repository)': {text: 'Repositorio Git: {name}'},
+                        ...(translateSelection ? {'Selected folder: {path}': {text: 'Carpeta elegida: {path}'}} : {}),
+                    }});
+                    i18n.translateNow(document.querySelector('[role="dialog"][aria-modal="true"]'));
+                }""", [translate_selection, opening])
+                expect(page.get_by_role("button", name="Abrir carpeta")).to_be_visible()
+
+            def use_english():
+                page.evaluate("""async () => {
+                    const i18n = await import('/static/modules/i18n.js');
+                    i18n.applyPayload({language: 'en'});
+                }""")
+
+            if os.name == "nt":
+                page.get_by_role("button", name=".. (up)", exact=True).click()
+                expect(at).to_have_text("Drives")
+                expect(page.get_by_role("button", name=selected.anchor, exact=True)).to_be_visible()
+                page.screenshot(path=str(frames / "roots.png"))
+                use_spanish()
+                page.screenshot(path=str(frames / "roots-es.png"))
+                expect(at).to_have_text("Unidades")
+                use_english()
+                expect(at).to_have_text("Drives")
+            else:
+                page.screenshot(path=str(frames / "roots.png"))
+            stage()
+            expect(page.locator(".new-project-dialog .ui-modal-actions [data-np-selected]")).to_be_visible()
+
+            def check_error(result, detail, frame, *, already_revealed=False):
+                expect(result.locator("[data-i18n-authored]")).to_contain_text(detail)
+                expect(result.get_by_text("Detalles", exact=True)).to_be_visible()
+                misses = page.evaluate("""async () => {
+                    const i18n = await import('/static/modules/i18n.js');
+                    i18n.translateNow(document.querySelector('[role="dialog"][aria-modal="true"]'));
+                    return [...window.folderPickerMisses, ...i18n.pendingMisses()];
+                }""")
+                assert not any(detail in key for key in misses)
+                if already_revealed:
+                    clear = result.locator("[data-i18n-authored]").evaluate("""async line => {
+                        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+                        const body = line.closest('.ui-modal-body');
+                        const area = body.getBoundingClientRect(), style = getComputedStyle(body);
+                        const depth = Math.min(parseFloat(style.getPropertyValue('--scroll-fade-edge')) || 0,
+                            area.height * (parseFloat(style.getPropertyValue('--scroll-fade-limit')) || 1));
+                        const top = Math.max(0, area.top + (body.hasAttribute('data-scroll-above') ? depth : 0));
+                        const bottom = Math.min(innerHeight, area.bottom - (body.hasAttribute('data-scroll-below') ? depth : 0));
+                        const range = document.createRange();
+                        range.selectNodeContents(line);
+                        const lines = [...range.getClientRects()].map(rect => [rect.top, rect.bottom]);
+                        return {top, bottom, lines, fits: lines.length > 0 &&
+                            lines.every(([first, last]) => first >= top - 1 && last <= bottom + 1)};
+                    }""")
+                    assert clear["fits"], clear
+                else:
+                    result.scroll_into_view_if_needed()
+                page.screenshot(path=str(frames / f"{frame}.png"))
+
+            def fail_navigation(result, frame):
+                missing = selected / "Missing address"
+                address.fill(str(missing))
+                address.press("Enter")
+                check_error(result, str(missing), frame)
+                expect(at).to_have_text(str(selected))
+                expect(target).to_contain_text(str(selected))
+
+            def fail_save(button, endpoint, result, detail, frame):
+                page.route(f"**{endpoint}", lambda route: route.fulfill(status=400, json={
+                    "error": f"This folder cannot be used: {detail}",
+                }), times=1)
+                button.click()
+                check_error(result, detail, frame)
+                expect(button).to_be_enabled()
+                expect(target).to_contain_text(str(selected))
+
+            def fail_folder_check(button, endpoint, result, frame, *, snapshot=False):
+                # Start at the top with the action in the fixed footer. Nothing scrolls the result into view for the test.
+                _resize(page, 390, 640)
+                body = page.locator(".new-project-dialog .ui-modal-body")
+                body.evaluate("el => { el.scrollTop = 0; }")
+                if snapshot:
+                    expect(page.locator("[data-np-name]")).to_be_in_viewport(ratio=1)
+                    assert result.evaluate("el => el.getBoundingClientRect().top >= el.parentElement.getBoundingClientRect().bottom")
+                expect(button).to_be_in_viewport(ratio=1)
+                detail = "Git inspection has not confirmed exit"
+                words = f"Project folder could not be checked: {detail}."
+                if snapshot:
+                    words = "A local Git snapshot may already exist. Check the folder before trying again. " + words
+                page.route(f"**{endpoint}", lambda route: route.fulfill(status=503, json={
+                    "error": words, "error_code": "project_folder_unsettled",
+                }), times=1)
+                button.click()
+                expect(result.locator("[data-i18n-authored]")).to_have_text(words)
+                check_error(result, detail, frame, already_revealed=True)
+                expect(button).to_be_enabled()
+                expect(target).to_contain_text(str(selected))
+                _resize(page, **viewport)
+
+            use_spanish(translate_selection=True)
+            settings = page.get_by_role("button", name="Repositorio Git: Settings", exact=True)
+            expect(settings).to_contain_text("Settings")
+            expect(settings).to_have_attribute("title", str(selected / "Settings"))
+            expect(target).to_have_text(f"Carpeta elegida: {selected}")
+            expect(target.locator('bdi[dir="ltr"]')).to_have_text(str(selected))
+            expect(at).to_have_attribute("data-i18n-authored", "")
+            assert not page.evaluate("""async (folder) => {
+                const i18n = await import('/static/modules/i18n.js');
+                return [...window.folderPickerMisses, ...i18n.pendingMisses()]
+                    .some((key) => key.includes(folder) || key.includes('Orchard of Leases'));
+            }""", str(selected))
+            use_english()
+            expect(page.get_by_role("button", name="Settings (Git repository)", exact=True)).to_be_visible()
+            expect(target).to_contain_text(str(selected))
+            page.screenshot(path=str(frames / "new-project-dirs.png"))
+            init_git = page.locator("[data-np-initgit]")
+            init_git.check()
+            directory_list.evaluate("el => { el.scrollTop = el.scrollHeight; }")
+            expect(directory_list).to_have_attribute("data-scroll-above", "")
+            expect(directory_list).not_to_have_attribute("data-scroll-below", "")
+            pending = page.locator("[data-np-pending]")
+            waiting = []
+
+            def hold_listing(route):
+                waiting.append(route)
+
+            page.route("**/api/fs/dirs?path=*", hold_listing, times=1)
+            # A translation longer than the caption's line is cut at its end: it covers no word and moves nothing.
+            long_wait = "Abriendo la carpeta elegida en el servidor de Ouroboros, un momento, por favor…"
+            use_spanish(opening=long_wait)
+            address.fill(str(selected.parent))
+            listing = page.locator("[data-np-listing]")
+            before_pending = [target.bounding_box(), listing.bounding_box()]
+            with page.expect_request(lambda req: urlsplit(req.url).path == "/api/fs/dirs"):
+                address.press("Enter")
+            expect(pending).to_have_text(long_wait)
+            expect(at).to_have_text(str(selected))
+            expect(target).to_contain_text(str(selected))
+            assert [target.bounding_box(), listing.bounding_box()] == before_pending
+            waiting_box = pending.bounding_box()
+            caption_box = page.locator(".new-project-browser-caption label").bounding_box()
+            assert waiting_box["x"] >= caption_box["x"] + caption_box["width"], (waiting_box, caption_box)
+            page.screenshot(path=str(frames / "new-project-opening-es.png"))
+            use_english()
+            expect(pending).to_have_text("Opening folder…")
+            page.screenshot(path=str(frames / "new-project-opening.png"))
+            waiting.pop().continue_()
+            expect(at).to_have_text(str(selected.parent))
+            expect(pending).to_be_empty()
+            expect(target).to_contain_text(str(selected))
+            expect(directory_list).not_to_have_attribute("data-scroll-above", "")
+            expect(directory_list).to_have_attribute("data-scroll-below", "")
+            assert directory_list.evaluate("el => el.scrollTop") == 0
+            expect(init_git).to_be_checked()
+            open_path(alternate)
+            select.click()
+            expect(init_git).not_to_be_checked()
+            open_path(selected)
+            select.click()
+            expect(page.locator("[data-np-trust]")).to_be_in_viewport(ratio=1)
+            assert writes == []
+            page.screenshot(path=str(frames / "new-project.png"))
+            # Right-to-left words leave every server path reading left to right.
+            page.evaluate("() => { window.dirBefore = document.documentElement.dir; document.documentElement.dir = 'rtl'; }")
+            paths = page.locator("[data-np-path] strong bdi, [data-np-selected] bdi")
+            assert paths.evaluate_all("els => els.map((el) => getComputedStyle(el).direction)") == ["ltr", "ltr"]
+            assert page.locator(".new-project-dialog .ui-modal-body").evaluate("el => el.scrollWidth - el.clientWidth") <= 1
+            page.screenshot(path=str(frames / "new-project-rtl.png"))
+            page.evaluate("document.documentElement.dir = window.dirBefore")
+            use_spanish()
+            # A failed open reads in the folder browser's own result line, never in the dialog's create/save line.
+            fail_navigation(page.locator("[data-np-browse-error]"), "new-project-open-error")
+            fail_save(page.locator("[data-np-create]"), "/api/projects", page.locator("[data-np-error]"),
+                      str(selected / "New project refusal"), "new-project-save-error")
+            init_git.check()
+            fail_folder_check(page.locator("[data-np-create]"), "/api/projects", page.locator("[data-np-error]"),
+                              "new-project-unsettled-git", snapshot=True)
+            init_git.uncheck()
+            use_english()
+            with page.expect_response(lambda resp: resp.request.method == "POST" and urlparse(resp.url).path == "/api/projects") as sent:
+                page.locator("[data-np-create]").click()
+            assert sent.value.ok, sent.value.text()
+            assert sent.value.json()["project"]["working_dir"] == str(selected)
+            expect(page.locator(".new-project-dialog")).to_have_count(0)
+            create = {"name": "Field notes", "path": str(selected), "from_picker": True, "init_git": False}
+            assert writes == [create, {**create, "init_git": True}, create]
+
+            page.evaluate("window.openWorkingFolder()")
+            save = page.locator("[data-pf-save]")
+            expect(address).to_be_visible()
+            expect(page.locator("[data-pf-help]")).to_contain_text("on the Ouroboros server")
+            expect(save).to_be_disabled()
+            stage()
+            expect(page.locator(".project-folder-dialog .ui-modal-actions [data-np-selected]")).to_be_visible()
+            expect(save).to_be_enabled()
+            expect(page.locator("[data-pf-trust]")).to_be_in_viewport(ratio=1)
+            page.screenshot(path=str(frames / "working-folder.png"))
+            use_spanish()
+            fail_navigation(page.locator("[data-np-browse-error]"), "working-folder-open-error")
+            fail_save(save, "/api/projects/repair/folder", page.locator("[data-pf-error]"),
+                      str(selected / "Working folder refusal"), "working-folder-save-error")
+            fail_folder_check(save, "/api/projects/repair/folder", page.locator("[data-pf-error]"), "working-folder-unsettled-git")
+            use_english()
+            page.locator("[data-pf-cancel]").click()
+            expect(page.locator(".project-folder-dialog")).to_have_count(0)
+            assert len(writes) == 5
+            assert not page.request.get(f"{url}/api/projects/repair/folder").json()["folder"]["folder"]
+
+            page.evaluate("window.openWorkingFolder()")
+            stage()
+            with page.expect_response(lambda resp: resp.request.method == "POST"
+                                      and urlparse(resp.url).path == "/api/projects/repair/folder") as sent:
+                save.click()
+            assert sent.value.ok, sent.value.text()
+            assert sent.value.json()["folder"]["folder"] == str(selected)
+            expect(page.locator(".project-folder-dialog")).to_have_count(0)
+            assert len(writes) == 6 and writes[-1]["path"] == str(selected) and writes[-1]["from_picker"] is True
+            expected_refusals = {("/api/fs/dirs", 404): 2, ("/api/projects", 400): 1, ("/api/projects", 503): 1,
+                                 ("/api/projects/repair/folder", 400): 1, ("/api/projects/repair/folder", 503): 1}
+            for path, status in failed:
+                if expected_refusals.get((path, status), 0):
+                    expected_refusals[path, status] -= 1
+                    line = f"Failed to load resource: the server responded with a status of {status} "
+                    entry = next((error for error in errors if error[1] == path and error[0].startswith(line)), None)
+                    if entry:
+                        errors.remove(entry)
+            assert not any(expected_refusals.values())
+            assert not unexpected_console_errors(errors, failed)
+        finally:
+            browser.close()
+
+
 def _hit_target(page, selector):
     return page.locator(selector).evaluate("""el => {
         const rect = el.getBoundingClientRect();
@@ -1709,6 +2059,30 @@ def _hit_target(page, selector):
         return {visible: rect.x >= 0 && rect.y >= 0 && rect.right <= innerWidth && rect.bottom <= innerHeight,
             hit: !!hit && (hit === el || el.contains(hit)), rect: {x:rect.x, y:rect.y, width:rect.width, height:rect.height}};
     }""")
+
+
+_GIT_FIELD_GEOMETRY = """() => {
+    const body = document.querySelector('.new-project-dialog .ui-modal-body');
+    const style = getComputedStyle(body), area = body.getBoundingClientRect();
+    const depth = Math.min(parseFloat(style.getPropertyValue('--scroll-fade-edge')) || 0,
+        area.height * (parseFloat(style.getPropertyValue('--scroll-fade-limit')) || 0));
+    const rect = (selector) => document.querySelector(selector).getBoundingClientRect();
+    const [box, help] = [rect('[data-np-initgit]'), rect('#new-project-init-git-help')];
+    // The clear part is what the mask leaves: an end fades only while the body scrolls past it.
+    return {top: area.top + (body.hasAttribute('data-scroll-above') ? depth : 0),
+        bottom: area.bottom - (body.hasAttribute('data-scroll-below') ? depth : 0),
+        box: [box.top, box.bottom], help: [help.top, help.bottom]};
+}"""
+
+
+_PARK_GIT_BOX = """() => {
+    const body = document.querySelector('.new-project-dialog .ui-modal-body');
+    const style = getComputedStyle(body), area = body.getBoundingClientRect();
+    const depth = Math.min(parseFloat(style.getPropertyValue('--scroll-fade-edge')) || 0,
+        area.height * (parseFloat(style.getPropertyValue('--scroll-fade-limit')) || 0));
+    const box = document.querySelector('[data-np-initgit]').getBoundingClientRect();
+    body.scrollTop += box.bottom - (area.bottom - depth - 4);  // the box just clear, its help still below
+}"""
 
 
 def _resize(page, width, height):
@@ -1776,6 +2150,227 @@ def test_files_project_actions_fit_available_viewport(direct_server_with_data, e
                 _capture(page, f"project-{engine}-{width}x{height}-actions")
                 page.keyboard.press("Escape")
             assert not failures, json.dumps(failures, indent=2)
+        finally:
+            browser.close()
+
+
+@pytest.mark.parametrize("engine", ["chromium", "webkit"])
+def test_a_phone_keeps_the_chosen_path_and_consent_usable_while_a_listing_waits(direct_server_with_data, engine):  # noqa: F811
+    """Under a finger long paths wrap, the folder rows and the path's button are full targets, and staging a folder
+    asks for the Git consent again. At 320px, longer names for the field and its button and a waiting translation longer
+    than its room keep the field and those words a useful width, cover no word and move nothing below them."""
+    pytest.importorskip("playwright.sync_api")
+    from playwright.sync_api import expect, sync_playwright
+
+    long = "/workspace/" + "long-folder-name-" * 8
+    with sync_playwright() as pw:
+        browser = _browser(pw, engine)
+        try:
+            page = browser.new_page(viewport={"width": 390, "height": 844}, has_touch=True)
+            page.goto(direct_server_with_data["url"], wait_until="domcontentloaded")
+            page.wait_for_selector("#nav-projects-add", state="attached")
+            assert page.evaluate("matchMedia('(pointer: coarse)').matches"), "a touch page reports a coarse pointer"
+            page.evaluate("""async (long) => {
+                const {openNewProjectDialog} = await import('/static/modules/project_create.js');
+                const child = (name, extra) => ({name, path: `${long}/${name}`, ...extra});
+                openNewProjectDialog({apiClient: {fsDirs: async (path) => {
+                    if (path === '/workspace/slow') await new Promise((release) => { window.releaseListing = release; });
+                    return {path: path || long, parent: '/workspace', dirs: [child('Unbroken_folder_name_'.repeat(6)),
+                        child('Field notes', {is_git: true}), child('Second folder')]};
+                }}});
+            }""", long)
+            page.locator('[name="np-source"][value="attach"]').check()
+            at = page.locator("[data-np-path] strong")
+            expect(at).to_have_text(long)
+            rows = page.locator(".new-project-dir-row")
+            expect(rows).to_have_count(4)  # .. (up) and the three folders
+            heights = rows.evaluate_all("els => els.map((el) => el.getBoundingClientRect().height)")
+            assert min(heights) >= 43.5, heights
+            select = page.get_by_role("button", name="Select this folder", exact=True)
+            path_box, select_box = at.bounding_box(), select.bounding_box()
+            assert select_box["height"] >= 43.5, select_box
+            assert select_box["y"] >= path_box["y"] + path_box["height"] - 0.5, (path_box, select_box)  # its own line
+            grant = page.locator("[data-np-initgit]")
+            grant.check()
+            select.tap()
+            target = page.locator("[data-np-selected]")
+            expect(target).to_contain_text(long)
+            expect(grant).not_to_be_checked()  # the staged folder needs its own consent
+            # The Git choice's help comes into the body's clear part, past the real fade (not a fixed margin), when the
+            # keyboard arrives on the box, before anything is decided; a press moves nothing; ticking keeps it in view.
+            _resize(page, 390, 640)  # a window short enough that the body scrolls
+            expect(page.get_by_role("checkbox", name=re.compile("subfolders", re.I))).to_have_count(1)
+            body_scroll = "document.querySelector('.new-project-dialog .ui-modal-body').scrollTop"
+            page.evaluate(f"{body_scroll} = 0")
+            page.evaluate(FRAMES)
+            rows.last.focus()
+            page.evaluate(_PARK_GIT_BOX)  # the box sits just clear, its help still below the fade
+            page.evaluate(FRAMES)
+            unseen = page.evaluate(_GIT_FIELD_GEOMETRY)
+            assert unseen["help"][1] > unseen["bottom"] + 1, unseen  # the help starts out of view
+            tab = "Alt+Tab" if engine == "webkit" else "Tab"
+            page.keyboard.press(tab)
+            expect(grant).to_be_focused()
+            page.evaluate(FRAMES)
+            arrived = page.evaluate(_GIT_FIELD_GEOMETRY)
+            # The help comes fully clear of the fade on arrival, before the choice is made.
+            assert arrived["top"] - 1 <= arrived["box"][0] and arrived["help"][1] <= arrived["bottom"] + 1, arrived
+            expect(grant).not_to_be_checked()  # reading it decided nothing
+            expect(target).to_contain_text(long)
+            page.evaluate(_PARK_GIT_BOX)
+            page.evaluate(FRAMES)
+            before = page.evaluate(_GIT_FIELD_GEOMETRY)
+            assert before["box"][0] >= before["top"] - 1 and before["box"][1] <= before["bottom"] + 1, before
+            assert before["help"][1] > before["bottom"] + 1, before  # the description is still under the fade
+            assert before["help"][1] - before["box"][0] <= before["bottom"] - before["top"], before  # and would fit
+            page.keyboard.press("Space")
+            page.evaluate(FRAMES)
+            expect(grant).to_be_checked()
+            expect(grant).to_be_focused()  # ticking the box takes no focus from it
+            after = page.evaluate(_GIT_FIELD_GEOMETRY)
+            assert after["top"] - 1 <= after["box"][0] and after["help"][1] <= after["bottom"] + 1, after
+            expect(page.locator("#new-project-init-git-help")).to_be_visible()
+            # A real press focuses the box without `:focus-visible`, so it reveals and moves nothing; release on the
+            # box itself still toggles it, like any native checkbox.
+            rows.last.focus()
+            page.evaluate(_PARK_GIT_BOX)
+            page.evaluate(FRAMES)
+            parked, box = page.evaluate(body_scroll), grant.bounding_box()
+            page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+            page.mouse.down()
+            page.evaluate(FRAMES)
+            assert page.evaluate(body_scroll) == parked  # the press alone moved nothing
+            assert grant.bounding_box() == box
+            page.mouse.up()
+            expect(grant).not_to_be_checked()  # release on the box toggled the real control
+            grant.check()  # restore the consent the rest of this test still needs
+            sideways = """() => ['.ui-modal-body', '.new-project-browser-address', '[data-np-path]',
+                '[data-np-dirs]'].filter((part) => {
+                const el = document.querySelector('.new-project-dialog ' + part);
+                return el.scrollWidth > el.clientWidth + 1;
+            })"""
+            assert page.evaluate(sideways) == []
+
+            _resize(page, 320, 700)  # the narrowest phone, with longer words for the field, its button and the wait
+            long_wait = "Abriendo la carpeta elegida en el servidor de Ouroboros, un momento, por favor…"
+            page.evaluate("""async (words) => {
+                const i18n = await import('/static/modules/i18n.js');
+                i18n.setMissTransport(() => {});
+                i18n.applyPayload({language: 'es', entries: {'Opening folder…': {text: words},
+                    'Folder path': {text: 'Ruta de la carpeta en el servidor'},
+                    'Open folder': {text: 'Abrir esta carpeta'}}});
+                i18n.translateNow(document.querySelector('[role="dialog"][aria-modal="true"]'));
+            }""", long_wait)
+            label = page.locator(".new-project-browser-caption label")
+            expect(label).to_have_text("Ruta de la carpeta en el servidor")
+            expect(page.get_by_role("button", name="Abrir esta carpeta")).to_be_visible()
+            assert page.evaluate(sideways) == []
+            address = page.locator("[data-np-address]")
+            address.fill("/workspace/slow")
+            assert address.bounding_box()["width"] >= 191.5  # 12rem, whatever the button says
+            listing = page.locator("[data-np-listing]")
+            held = [page.locator(".new-project-dialog"), listing, target, grant]
+            before = [part.bounding_box() for part in held]
+            address.press("Enter")
+            pending = page.locator("[data-np-pending]")
+            expect(pending).to_have_text(long_wait)
+            assert [part.bounding_box() for part in held] == before  # the long wait widens no dialog and moves nothing
+            label_box, waiting_box = label.bounding_box(), pending.bounding_box()
+            assert waiting_box["width"] >= 127.5, waiting_box  # 8rem, beside the caption or on its own line under it
+            assert (waiting_box["x"] >= label_box["x"] + label_box["width"] - 0.5
+                    or waiting_box["y"] >= label_box["y"] + label_box["height"] - 0.5), (label_box, waiting_box)
+            expect(grant).to_be_checked()  # the path and the choice stay readable and usable while it waits
+            expect(target).to_contain_text(long)
+            assert _hit_target(page, "[data-np-create]")["hit"]
+            _capture(page, f"project-{engine}-phone-waiting")
+            page.evaluate("window.releaseListing()")
+            expect(at).to_have_text("/workspace/slow")
+            expect(pending).to_have_text("")
+            expect(grant).to_be_checked()
+
+            page.evaluate("document.activeElement.blur()")  # a short window, not a soft keyboard over a field
+            _resize(page, 640, 360)  # it keeps two full rows and the footer's actions in view
+            assert page.locator("[data-np-dirs]").bounding_box()["height"] >= 87.5
+            for selector in ["[data-np-create]", ".new-project-dialog .ui-modal-actions [data-np-cancel]"]:
+                result = _hit_target(page, selector)
+                assert result["visible"] and result["hit"], (selector, result)
+
+            page.evaluate("document.documentElement.dir = 'rtl'")
+            paths = page.locator("[data-np-path] strong bdi, [data-np-selected] bdi")
+            assert paths.evaluate_all("els => els.map((el) => getComputedStyle(el).direction)") == ["ltr", "ltr"]
+            assert page.evaluate(sideways) == []
+            if engine == "chromium":  # WebKit's Tab passes buttons by
+                address.focus()
+                for _ in range(3):  # Open folder, Select this folder, the first row
+                    page.keyboard.press("Tab")
+                assert rows.first.evaluate("""(el) => {
+                    const style = getComputedStyle(el);
+                    return [document.activeElement === el, el.matches(':focus-visible'), style.outlineStyle, style.outlineOffset];
+                }""") == [True, True, "solid", "-2px"]
+        finally:
+            browser.close()
+
+
+@pytest.mark.parametrize("engine", ["chromium", "webkit"])
+def test_project_picker_keeps_exact_names_and_the_choice_at_the_confirmation(direct_server_with_data, engine):  # noqa: F811
+    """A folder's consecutive spaces render as the server spells them — in a name, the opened path and the staged
+    choice — and the staged choice reads at the confirmation, in the actions beside what confirms it, while the
+    browser above scrolls: one line, never a second copy."""
+    pytest.importorskip("playwright.sync_api")
+    from playwright.sync_api import expect, sync_playwright
+
+    staged = "/mapped/Field  notes"  # two spaces, as a server can spell a folder
+    with sync_playwright() as pw:
+        browser = _browser(pw, engine)
+        try:
+            page = browser.new_page(viewport={"width": 320, "height": 640})  # the narrowest window: the path wraps
+            page.goto(direct_server_with_data["url"], wait_until="domcontentloaded")
+            page.wait_for_selector("#nav-projects-add", state="attached")
+            page.evaluate("""async ([staged]) => {
+                const { openNewProjectDialog } = await import('/static/modules/project_create.js');
+                openNewProjectDialog({apiClient: {fsDirs: async (path) => path === '/mapped'
+                    ? {path: '/mapped', parent: '', dirs: []}
+                    : {path: staged, parent: '/mapped',
+                        dirs: [{name: 'Two  spaces  inside', path: `${staged}/Two  spaces  inside`, is_git: true}]}}});
+            }""", [staged])
+            page.locator('[name="np-source"][value="attach"]').check()
+            target = page.locator(".new-project-dialog .ui-modal-actions [data-np-selected]")
+            expect(target).to_be_visible()
+            expect(target.locator("bdi")).to_have_count(0)  # opening a folder stages nothing
+            at = page.locator("[data-np-path] strong")
+            # The opened path and a folder's name render the server's spelling exactly: consecutive spaces stay drawn.
+            assert "Field  notes" in at.evaluate("el => el.innerText")
+            assert "Two  spaces  inside" in page.locator(
+                "[data-np-dirs] .new-project-dir-row:not(.new-project-dir-up)").first.evaluate("el => el.innerText")
+            page.get_by_role("button", name="Select this folder", exact=True).click()
+            expect(page.locator("[data-np-selected]")).to_have_count(1)  # one line, never a second copy
+            assert staged in target.evaluate("el => el.innerText")  # rendered, double spaces and all
+            assert target.locator("bdi").evaluate("el => el.textContent") == staged
+            expect(page.locator("[data-np-trust]")).to_be_visible()
+            # Nothing grows sideways for the exact spelling; the confirmation stays reachable in the short window.
+            assert page.locator(".new-project-dialog .ui-modal-body").evaluate(
+                "el => el.scrollWidth - el.clientWidth") <= 1
+            page.locator(".new-project-dialog .ui-modal-body").evaluate("el => { el.scrollTop = 0; }")
+            expect(target).to_be_in_viewport()  # the choice reads while the browser above scrolls
+            assert _hit_target(page, "[data-np-create]")["hit"]
+            # A folder opened afterwards is not the choice: the path bar and the confirmation name different folders.
+            address = page.get_by_role("textbox", name="Folder path")
+            address.fill("/mapped")
+            address.press("Enter")
+            expect(at).to_have_text("/mapped")
+            expect(page.get_by_role("button", name="Select this folder", exact=True)).to_be_visible()
+            assert staged in target.evaluate("el => el.innerText")
+            # The opened folder that is also the staged one is the one place that says so.
+            address.fill(staged)
+            address.press("Enter")
+            expect(page.get_by_role("button", name="Selected ✓", exact=True)).to_be_visible()
+            # Right-to-left words leave the exact spelling reading left to right.
+            page.evaluate("() => { window.dirBefore = document.documentElement.dir; document.documentElement.dir = 'rtl'; }")
+            assert target.locator("bdi").evaluate("el => getComputedStyle(el).direction") == "ltr"
+            assert page.locator(".new-project-dialog .ui-modal-body").evaluate(
+                "el => el.scrollWidth - el.clientWidth") <= 1
+            _capture(page, f"project-{engine}-exact-spaces-confirmation")
+            page.evaluate("document.documentElement.dir = window.dirBefore")
         finally:
             browser.close()
 
@@ -2180,7 +2775,7 @@ def test_a_missing_folder_is_shown_removed_and_replaced_through_the_project_menu
     ui.expect(dialog.locator("[data-pf-name]")).to_have_text(LONG_NAME)
     ui.expect(dialog.locator("[data-pf-path]")).to_have_text(str(gone))
     state = dialog.locator("[data-pf-state]")
-    ui.expect(state).to_have_text("This folder is no longer on this computer.")
+    ui.expect(state).to_have_text(re.compile(r"no longer on the Ouroboros server"))
     assert state.get_attribute("data-tone") == "danger"
     ui.expect(dialog.locator("[data-pf-reason] pre")).to_contain_text("not a directory")
     assert dialog.locator('input[name="pf-action"]').evaluate_all("els => els.map((el) => [el.value, el.checked])") == [
@@ -2230,7 +2825,7 @@ def test_a_missing_folder_is_shown_removed_and_replaced_through_the_project_menu
     browser.get_by_role("button", name="Work", exact=True).click()
     browser.get_by_role("button", name="defaults-review", exact=True).click()
     browser.get_by_role("button", name="Select this folder").click()
-    ui.expect(browser.locator("[data-np-selected]")).to_have_text(f"Selected folder: {replacement.resolve()}")
+    ui.expect(dialog.locator(".ui-modal-actions [data-np-selected] bdi")).to_have_text(str(replacement.resolve()))
     ui.expect(dialog.locator("[data-pf-trust]")).to_be_visible()
     dialog.locator("[data-pf-save]").click()
     ui.expect(dialog.locator("[data-pf-error]")).to_contain_text("The folder changed meanwhile. This is how it is now.")

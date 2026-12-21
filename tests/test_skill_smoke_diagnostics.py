@@ -188,8 +188,10 @@ def test_smoke_export_names_each_seats_saved_text_and_its_source(tmp_path, monke
         record.revision += 1
         ledger.write_record(data, record)
     elif case in {"missing", "corrupt"}:
-        source = _source_path(data, seat["source_refs"][0])
-        source.unlink() if case == "missing" else source.write_bytes(b"tampered")
+        from tests._source_store_helpers import corrupt_retained_source, delete_retained_source
+
+        src = seat["source_refs"][0]
+        delete_retained_source(data, src["task_id"], src["ref"]) if case == "missing" else corrupt_retained_source(data, src["task_id"], src["ref"], b"tampered")
     path = ledger.record_path(data, record.record_id)
     before = path.read_bytes()
 
@@ -215,10 +217,13 @@ def test_smoke_export_names_each_seats_saved_text_and_its_source(tmp_path, monke
 
 
 def test_an_answered_seat_without_its_saved_response_is_evidence_loss(tmp_path):
+    from tests._source_store_helpers import delete_retained_source
+
     data = tmp_path / "data"
     _payload(data)
     record = _wave(data, "complete successful review")
-    _source_path(data, record.rows[0]["source_refs"][0]).unlink()
+    src = record.rows[0]["source_refs"][0]
+    delete_retained_source(data, src["task_id"], src["ref"])
     with pytest.raises(ValueError, match="reviewer response source unavailable: FileNotFoundError"):
         author.load_review_waves(data, NAME)
 

@@ -45,7 +45,7 @@ import pathlib
 import threading
 import time
 import uuid
-from typing import Any, Dict, Iterable, Optional, Tuple
+from typing import Any, Callable, ContextManager, Dict, Iterable, Optional, Tuple
 
 from ouroboros.store import StoreBusy, StoreError, acquisition_budget, admission_acquisition, physical_acquisition
 
@@ -63,6 +63,8 @@ _REVIEW_ADMISSION = ContextVar("owner_pause_review_admission", default=None)
 # ``(source, reader)``: the live call whose ordinary batch started this work, and how to read its End or drained
 # Stop. Set only in that batch's own context (``call_end_reader``); it lives in the contexts copied from there.
 _CALL_END = ContextVar("owner_pause_call_end", default=None)
+# ``(source, function)``: what ``run_operation`` admitted, in its worker's context only (``admitted_again``).
+_ADMITTED = ContextVar("owner_pause_admitted_operation", default=None)
 
 RAIL_OWNER_PAUSE = "owner_pause"
 REASON_OWNER = "owner"
@@ -82,8 +84,8 @@ NOT_STARTED_TEXT = ("⚠️ OWNER_PAUSE_NOT_STARTED: NOT STARTED — a Pause of 
 
 
 class OwnerPauseRefused(Exception):
-    """Pause authority refused fence installation or a new launch. ``held``: the owner's positively read, closed
-    Pause fence held this launch and nothing was submitted; an unreadable fence or another refusal is not held."""
+    """Pause authority refused fence installation or a new launch. ``held``: a recorded Pause fenced this launch
+    and nothing was submitted; an unreadable fence or another refusal is not held."""
 
     def __init__(self, *args: Any, held: bool = False) -> None:
         super().__init__(*args)
@@ -658,15 +660,18 @@ def complete_consumed_member_resume(root_drive: Any, root_task_id: str, task_id:
 
 # --- member side: the gate every launch family shares ----------------------------------
 
-def admit_delegated_start(drive_root: Any, payload: Dict[str, Any]) -> bool:
+def admit_delegated_start(drive_root: Any, payload: Dict[str, Any], *,
+                          request_write_scope: Callable[[], ContextManager[Callable[[], None]]] | None = None) -> bool:
     """Bind billing and register START_REQUESTED before releasing launch admission.
 
     This is custody, not an observation of transport bytes. A crash after the
-    claim must be reconciled using its existing idempotency key.
+    claim must be reconciled using its existing idempotency key. The assignment's write
+    scope yields a callback for proof about publication, not preparation or admission.
     """
     from types import SimpleNamespace
     from ouroboros._usage_wait import retry_presend
     from ouroboros.delegate_custody import emit, START_REQUESTED
+    from ouroboros.delegate_custody_current import defer_outbox
     from ouroboros.delegate_workspace_hold import start_fence
     from ouroboros.model_wait import current_model_wait
     from ouroboros.usage_admission import task_billing_fields
@@ -699,10 +704,15 @@ def admit_delegated_start(drive_root: Any, payload: Dict[str, Any]) -> bool:
                 from ouroboros.llm_attempt import PhysicalDispatchInterrupted
                 raise PhysicalDispatchInterrupted(reason)
         retrying = True
-        with start_fence(drive_root, payload), launch_admission(source, wait=False):  # links and claim: one fence
+        with start_fence(drive_root, payload), launch_admission(source, wait=False), (
+            request_write_scope() if request_write_scope is not None else nullcontext()
+        ) as unwritten:  # links and claim: one fence
+            if unwritten is not None:
+                return emit(drive_root, START_REQUESTED, payload, propagate_contention=True, on_unwritten=unwritten)
             return emit(drive_root, START_REQUESTED, payload, propagate_contention=True)
 
-    return retry_presend(claim_once, check=False)  # The POST remains outside this unsent claim.
+    with defer_outbox():  # Drain outside both fences, and outside the proven-unsent retry.
+        return retry_presend(claim_once, check=False)
 
 
 def _member_coordinates(source: Any) -> Tuple[str, str, str]:
@@ -835,6 +845,25 @@ def episode_armed(marker: Any) -> bool:
     return isinstance(marker, dict) and marker.get("armed_generation") is not None
 
 
+def remember_review_launch_fence(source: Any) -> None:
+    """Fence slow review preparation across Pause/Resume when no author wait pinned a generation.
+
+    Remember the generation of the deciding member only. The short admission reads controls but does not
+    arm the episode or hold any lock while the reader prepares its subject.
+    """
+    marker = _REVIEW_EPISODE.get()
+    if not isinstance(marker, dict) or episode_armed(marker) or marker.get("author_launch_fence"):
+        return
+    with launch_admission(source):
+        _remember_admitted_review_fence(source)
+
+
+def _remember_admitted_review_fence(source: Any) -> None:
+    marker, admission = _REVIEW_EPISODE.get(), _REVIEW_ADMISSION.get()
+    if admission is not None and not marker.get("author_launch_fence"):
+        marker["author_launch_fence"] = (_member_coordinates(source), admission["generation"], False)
+
+
 def _episode_dispatched_before(fence: Dict[str, Any], root_task_id: str) -> bool:
     marker = _REVIEW_EPISODE.get()
     if (not episode_armed(marker) or marker.get("root_task_id") != str(root_task_id or "")
@@ -900,6 +929,8 @@ def _validate_launch(source: Any, root_resume=None):
     root_drive, root_id, task_id = _member_coordinates(source)
     observations = {}
     fence = member_fence(source, _observations=observations)
+    marker = _REVIEW_EPISODE.get()
+    unarmed = isinstance(marker, dict) and marker.get("root_task_id") == root_id and not episode_armed(marker)
     def controls(member_id):
         if member_id not in observations:
             observations[member_id] = _control_projection(root_drive, member_id)
@@ -923,6 +954,9 @@ def _validate_launch(source: Any, root_resume=None):
                 and grant.get("authority") == "explicit_resume"
                 and not grant.get("revoked_at") and not grant.get("consumed_at"))
         if not allowed:  # only a positively read Pause holds; an unreadable fence stays a plain refusal
+            if unarmed and fence_closed(fence):
+                marker["pause_before_launch"] = True
+                raise OwnerPauseRefused("owner_pause_before_review_launch", held=True)
             raise OwnerPauseRefused(str(fence.get("reason") or "owner_pause"), held=fence_closed(fence))
     from ouroboros.budget_pause import STATE_PAUSING, STATE_PAUSED, STATE_RESUME_GRANTED
 
@@ -943,14 +977,27 @@ def _validate_launch(source: Any, root_resume=None):
                          and not grant.get("revoked_at") and not grant.get("consumed_at"))):
             raise OwnerPauseRefused("model_sleep")
 
-    return observations.get(root_id, {})
+    current = observations.get(root_id, {})
+    if unarmed:
+        bound_source, generation, held = marker.get("author_launch_fence") or (None, 0, False)
+        if bound_source == (root_drive, root_id, task_id):
+            current_generation = int((current.get("owner_pause") or {}).get("generation") or 0)
+            # A successful read of generation zero cannot hide an intervening Pause. A released
+            # newer fence cannot tell when it advanced if the original read failed.
+            if generation is None and current_generation:
+                raise OwnerPauseRefused("owner_pause_generation_unreadable")
+            if held or (generation is not None and current_generation > generation):
+                marker["pause_before_launch"] = True
+                raise OwnerPauseRefused("owner_pause_before_review_launch", held=True)
+    return current
 
 
 @contextmanager
 def launch_admission(source: Any, *, root_resume: Optional[Dict[str, Any]] = None, wait: bool = True,
-                     dispatch: bool = False):
+                     dispatch: bool = False, before_lock: Callable[[], None] | None = None):
     """Validate and submit under Pause exclusion; contention waits only BEFORE yielding.
 
+    A read-only ``before_lock`` check runs before each lock attempt, including after contention.
     Money/queue holders pass wait=False and unwind to their existing retry owner.
     The yielded operation is never replayed by this context manager. ``dispatch``: the
     submission starts its own invocation's effect, so the caller's controls are read in
@@ -968,6 +1015,8 @@ def launch_admission(source: Any, *, root_resume: Optional[Dict[str, Any]] = Non
         owner = current_model_wait()
         if owner is not None and owner.task_id == task_id and owner.closed:
             raise OwnerPauseRefused("operation_already_returned")
+        if before_lock is not None:
+            before_lock()
         stack = ExitStack()
         review_admission = None
         try:
@@ -987,18 +1036,22 @@ def launch_admission(source: Any, *, root_resume: Optional[Dict[str, Any]] = Non
             stack.close()
             raise
         return stack, review_admission
-    try:
-        stack, admitted = retry_presend(enter, check=False, controls=caller) if wait else enter()
-    except PhysicalDispatchInterrupted as refused:
-        if dispatch:
-            _start_phase(refused, source)
-        raise
-    with stack, admission_acquisition():
-        token = _REVIEW_ADMISSION.set(admitted)
+    # A successful retry returns the still-held launch lock. Publish the wait's
+    # end only after submission and unlock; diagnostics must not delay that gate.
+    with ExitStack() as wait_reports:
         try:
-            yield
-        finally:
-            _REVIEW_ADMISSION.reset(token)
+            stack, admitted = (retry_presend(enter, check=False, controls=caller,
+                                            defer_wait_close=wait_reports) if wait else enter())
+        except PhysicalDispatchInterrupted as refused:
+            if dispatch:
+                _start_phase(refused, source)
+            raise
+        with stack, admission_acquisition():
+            token = _REVIEW_ADMISSION.set(admitted)
+            try:
+                yield
+            finally:
+                _REVIEW_ADMISSION.reset(token)
 
 
 def tree_member_results(root_drive: Any, root_task_id: str, *, linked: Iterable[str] = (),
@@ -1058,28 +1111,71 @@ def tree_member_results(root_drive: Any, root_task_id: str, *, linked: Iterable[
     return TreeCensus(members, dict(sorted(unresolved.items())))
 
 
-def tree_model_requests(root_drive: Any, root_task_id: str) -> list:
-    """The root's open model attempts (the usage store's open-set index): a census reads them
-    first so their task ids tie damaged rows to this tree. Raises when unreadable: unknown, never none."""
+def tree_model_requests(root_drive: Any, root_task_id: str, *, attempt_ids: Optional[Iterable[str]] = None) -> list:
+    """Full open model rows, including abandoned claims for an addressed owner decision."""
+    from json import dumps
+
     from ouroboros import usage_store
 
-    with usage_store.read(root_drive) as txn:  # captured in one step, decoded after the read closed
-        captured = txn.open_attempt_rows(root_task_id=str(root_task_id))
+    with usage_store.read(root_drive) as txn:
+        root_id = str(root_task_id)
+        captured = (txn.open_attempt_rows(root_task_id=root_id) if attempt_ids is None else
+                    txn.attempt_rows(f"{usage_store._OPEN_PREDICATE} AND root_task_id=? "
+                                     "AND attempt_id IN (SELECT value FROM json_each(?))",
+                                     (root_id, dumps(sorted(attempt_ids)))))
     return usage_store.decode_attempts(captured)
 
 
-def trees_model_requests(root_drive: Any, root_task_ids: Iterable[str]) -> Dict[str, list]:
+def tree_model_custody(root_drive: Any, root_task_id: str, *, include_handoffs: bool = True) -> tuple[set[str], list]:
+    """One money snapshot: all open member links, with full rows only for possible answer handoffs.
+
+    Reserved and abandoned rows can tie damaged task records to the tree even when
+    they are not answer handoffs. Sleep needs only the links, not the send payloads.
+    """
+    from ouroboros import _usage_open_sets, usage_store
+
+    root_id = str(root_task_id)
+    with usage_store.read(root_drive) as txn:
+        links = _usage_open_sets.linked_tasks(txn.conn, root_id)
+        requests = txn.handoff_attempt_rows((root_id,)) if include_handoffs else None
+    members = {_usage_open_sets.task_key(task_id, extra) for task_id, extra in links.tuples()} - {""}
+    return members, usage_store.decode_attempts(requests) if requests is not None else []
+
+
+class ModelHandoffDataError(ValueError):
+    """A selection to split. Only a successful single-root capture whose rows fail to decode covers its revision."""
+
+    def __init__(self, *args, covered: bool = False):
+        super().__init__(*args)
+        self.revision_covered = covered
+
+
+def trees_model_requests(root_drive: Any, root_task_ids: Iterable[str], *, allow_stale: bool = False) -> Dict[str, list]:
     """The model requests still awaiting an answer (dispatched, unresolved) of many roots in ONE read: the
-    handoffs a display names over every paused tree, one transaction, not one per tree. Admission's
-    ``tree_model_requests`` keeps the whole open set, whose reserved rows tie damaged members to their
-    tree. Raises when unreadable: unknown, never none."""
+    handoffs a display names over every paused tree, one transaction, not one per tree. Admission adds
+    the links in ``tree_model_custody``. The roster keeps its ordinary read. A display opts into
+    ``allow_stale``: pending history is unavailable, never imported here. Raises on failure: unknown, never none."""
+    import sqlite3
+
     from ouroboros import usage_store
+    from ouroboros.store_capture import can_split_capture
 
     roots = sorted({str(root) for root in root_task_ids})
-    with usage_store.read(root_drive) as txn:
-        captured = txn.handoff_attempt_rows(roots)
+    with usage_store.read(root_drive, allow_stale=allow_stale) as txn:
+        try:
+            captured = txn.handoff_attempt_rows(roots)
+        except sqlite3.DataError as exc:
+            if not can_split_capture(txn.conn, exc):
+                raise
+            # A connection's size limit can prevent capture without proving anything about the stored rows.
+            raise ModelHandoffDataError(str(exc)) from exc
+    try:
+        attempts = usage_store.decode_attempts(captured)
+    except (ValueError, TypeError, AttributeError, RecursionError) as exc:
+        # Valid JSON can still have the wrong shape, a bad number or excessive nesting.
+        raise ModelHandoffDataError(str(exc), covered=len(roots) == 1) from exc
     grouped: Dict[str, list] = {root: [] for root in roots}
-    for attempt in usage_store.decode_attempts(captured):
+    for attempt in attempts:
         grouped.setdefault(str(attempt.get("root_task_id") or ""), []).append(attempt)
     return grouped
 
@@ -1149,21 +1245,26 @@ def record_mcp_call_returned(name: str) -> None:
 
 
 @contextmanager
-def operation_start(source: Any = None):
+def operation_start(source: Any = None, *, arm_review: bool = True, wait: bool = True,
+                    before_lock: Callable[[], None] | None = None):
     """Final local operation-start point after preparation, serialized with Pause.
 
     Hold only across the local submission (for example Popen), never its wait.
-    Preparation must finish first. A nested start refused here proves no effect
+    Preparation must finish first; ``before_lock`` rechecks a prepared fact
+    before each admission attempt. A nested start refused here proves no effect
     for that submission, not for an earlier start in the same invocation.
     """
     active = _TOOL_OPERATION.get()
     source = source if source is not None else (active[0] if active else None)
     own = bool(active and active[0] is source)
-    with launch_admission(source, dispatch=own):
+    with launch_admission(source, dispatch=own, wait=wait, before_lock=before_lock):
         if own:
             _mark_tool_start(active[2])
         yield
-        arm_review_episode(source)  # the submission inside succeeded under this same lock
+        if arm_review:
+            arm_review_episode(source)  # the submission inside succeeded under this same lock
+        else:
+            _remember_admitted_review_fence(source)  # claim work has not sent the seat's first model request
 
 
 def _mark_tool_start(outcome: dict) -> None:
@@ -1197,6 +1298,7 @@ class CheckedSubmission:
     """
     function: Any
     admission: Any
+    defer_review_arm: bool = False  # a claim issue is preparation, not the seat's launch
 
     def __call__(self, *args, **kwargs):
         return self.function(*args, **kwargs)
@@ -1227,14 +1329,67 @@ def run_operation(source: Any, function: Any, /, *args: Any, **kwargs: Any):
     from concurrent.futures import ThreadPoolExecutor
 
     with ThreadPoolExecutor(max_workers=1, thread_name_prefix="operation") as executor:
-        handoff = function.handoff() if isinstance(function, CheckedSubmission) else nullcontext(function)
-        admission = function.admission() if isinstance(function, CheckedSubmission) else nullcontext()
+        checked = isinstance(function, CheckedSubmission)
+        handoff = function.handoff() if checked else nullcontext(function)
+        admission = function.admission() if checked else nullcontext()
         # A checked submission's actor lock precedes the root's launch lock, as in every START claim.
-        with handoff as submitted, admission, operation_start(source):
+        launch = operation_start(source, arm_review=False) if checked and function.defer_review_arm else operation_start(source)
+        with handoff as submitted, admission, launch:
             with physical_acquisition():
                 context = copy_context()
+                context.run(_ADMITTED.set, (source, function))
                 future = executor.submit(context.run, submitted, *args, **kwargs)
         return future.result()
+
+
+def admitted_again(*, create: bool = False, before_admission: Optional[Callable[[], None]] = None,
+                    before_arm: Optional[Callable[[], None]] = None, wait_observation: Optional[ExitStack] = None) -> None:
+    """Pass again, at a later effect of the operation this worker runs, the admission ``run_operation`` gave its
+    submission: a ``CheckedSubmission``'s custody decision, then the launch admission, both released before that
+    effect. Only the creating egress can arm a claimed review episode. For a paid create,
+    ``before_admission`` rechecks money off locks on every attempt; ``before_arm`` checks current
+    controls and clocks under a try-held wait-owner lock. ``wait_observation`` publishes the end after the caller's
+    handoff. No transport or paid stamp belongs to this retry."""
+    admitted = _ADMITTED.get()
+    if admitted is None:
+        raise OwnerPauseRefused("engine_claim_launch_unproven")
+    source, function = admitted
+    wait = before_admission is None
+    caller = _caller_context(source)
+
+    def attempt():
+        with ExitStack() as admission:
+            if before_admission is not None:
+                from ouroboros.model_wait import current_model_wait
+
+                with physical_acquisition():
+                    before_admission()  # Exact claim/source and money reads use their ordinary off-lock policy.
+                # The registered dispatch check runs in the captured caller context; its owner can differ from
+                # this worker's (e.g. a review operation). Neither clock may stall admission after the money read.
+                caller_owner = caller.copy().run(current_model_wait) if caller is not None else None
+                for owner in dict.fromkeys((current_model_wait(), caller_owner)):
+                    if owner is not None:
+                        if not owner.lock.acquire(blocking=False):
+                            raise LaunchBusy("contention")
+                        admission.callback(owner.lock.release)
+            if isinstance(function, CheckedSubmission):
+                admission.enter_context(function.admission(**({} if wait else {"wait": False})))
+            admission.enter_context(operation_start(source, arm_review=create, wait=wait))
+            if before_arm is not None:
+                before_arm()
+
+    if wait:
+        attempt()
+        return
+
+    from ouroboros._usage_wait import retry_presend
+    from ouroboros.llm_attempt import PhysicalDispatchInterrupted
+
+    try:
+        retry_presend(attempt, check=False, controls=caller, defer_wait_close=wait_observation)
+    except PhysicalDispatchInterrupted as refused:
+        _start_phase(refused, source)
+        raise
 
 
 @contextmanager

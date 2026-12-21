@@ -2,28 +2,33 @@
 
 Real here: WebKit and Chromium; the gate's own login form through ``NetworkAuthGate`` on a live socket,
 seen by a peer beyond loopback (a phone on the network), then its Unlock; the Telegram sidecar's own
-bootstrap response, script and Content-Security-Policy; the launcher's own pre-server window pages (its
-``html=`` arguments, evaluated from launcher.py; the Git window twice, with the heading, message and next
-step ``launcher._git_setup_notice`` gives for no Git and for one that did not answer in time). Stand-ins:
+bootstrap response, script and Content-Security-Policy; the launcher's own pre-server window pages (the
+actual presenters, with pywebview replaced; the Git window for missing and for unverified Git); and the
+terminal document delivered by the crash fuse after a server has served. Stand-ins:
 the device's appearance
 (``prefers-color-scheme`` emulation); storage the browser blocks (a ``localStorage`` getter that throws,
 as with blocked site data); Telegram's SDK (a stub reporting its colour scheme); the network between
-Telegram and the sidecar (routes answer with the sidecar's own responses); and the native window around a
-pre-server page (the page alone at that window's content size, its title bar taken as 28 px). The macOS
+Telegram and the sidecar (routes answer with the sidecar's own responses); a failed start's facts (an exit
+code and a traceback, worded by the launcher's own helper), pywebview's bridge and both clipboard APIs; and the native
+window around a pre-server page (the page alone at that window's content size, its title bar taken as
+28 px). The macOS
 window's first frame is native: tests/test_launcher_window_chrome.py pins its contract, and only a built
 app shows its pixels. ``OUROBOROS_UI_EVIDENCE_DIR`` keeps a screenshot of each screen in each theme.
 """
 from __future__ import annotations
 
-import ast
 import asyncio
 import json
 import os
 import pathlib
 import socket
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
+from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 
@@ -413,44 +418,99 @@ FRAMES = {"Ouroboros": "already-running", GIT_WINDOW: "setup-required",
 PERSONAL_GIT = "/Users/example-owner/Library/Developer/CommandLineTools/usr/bin/git"  # a path only the log may carry
 
 
-def _launcher_pages() -> list:
-    """(frame, title, page, width, height, notice) of each pre-server window, as launcher.py builds it on macOS: its
-    ``html=`` argument, evaluated at the window's own size. The Git window comes twice, with the heading, message and
-    next step (its ``notice``) launcher.py gives for no Git and for one that did not answer in time."""
-    import html as html_module
+LAST_LINE = "ModuleNotFoundError: No module named 'a_dependency_this_install_does_not_have_yet'"
+FAKE_TOKEN = "sk-ant-api03-" + "A" * 90  # a fabricated shape understood by the real diagnostic mask
 
+
+def _failed_start_output(*, with_token=False):
+    from ouroboros.launcher_startup_failure import StartOutput
+
+    # One start's own captured output, with enough lines to scroll and a long last line.
+    trace = ["Traceback (most recent call last):", *(
+        f'  File "/Users/example/Ouroboros/repo/ouroboros/module_{index}.py", line {index * 7}, in load_{index}'
+        for index in range(37))]
+    if with_token:
+        trace.append(f"provider refused token {FAKE_TOKEN}")
+    trace.append(LAST_LINE)
+    return StartOutput(SimpleNamespace(returncode=1), SimpleNamespace(join=lambda timeout: None),
+                       bytearray("\n".join(trace).encode("ascii") + b"\n"))
+
+
+def _launcher_pages(monkeypatch) -> list:
+    """Call the pre-server presenters with only a recording backend; never start a native loop."""
     import launcher
     from ouroboros.git_selection import GitUnverified
+    from ouroboros.launcher_startup_failure import StartupFailure, git_setup_notice, show_git_required
 
-    git = {"missing": launcher._git_setup_notice(None),
-           "timeout": launcher._git_setup_notice(GitUnverified(PERSONAL_GIT))}
-    # The names a window's expression reads besides the launcher's own helpers: the stdlib `html` it escapes with, the
-    # `line` its caller passes (`_already_running_window`: the sentence of launcher.py's own second-launch call) and
-    # the Git window's notice.
-    names = {"_window_page": launcher._window_page, "html": html_module, "line": "Only one instance can run at a time."}
     pages = []
-    for node in ast.walk(ast.parse((REPO / "launcher.py").read_text(encoding="utf-8"))):
-        if isinstance(node, ast.Call) and getattr(node.func, "attr", "") == "create_window":
-            html = next((keyword.value for keyword in node.keywords if keyword.arg == "html"), None)
-            if html is None:
-                continue
-            title = node.args[0].value
-            size = {keyword.arg: keyword.value.value for keyword in node.keywords if keyword.arg in ("width", "height")}
-            source = compile(ast.Expression(html), "launcher.py", "eval")
-            for case, notice in (git if title == GIT_WINDOW else {"": ()}).items():
-                scope = {**names, **dict(zip(("heading", "message", "hint"), notice))}
-                pages.append(("-".join(filter(None, (FRAMES[title], case))), title, eval(source, scope),  # noqa: S307
-                              size["width"], size["height"] - 28, notice))  # the ordinary title bar
+
+    def capture(title, *, html, width, height, **_unused):
+        frame = "-".join(filter(None, (FRAMES[title], case)))
+        pages.append((frame, title, html, width, height - 28, notice))  # the ordinary title bar
+        return object()
+
+    webview = SimpleNamespace(create_window=capture, start=lambda **_unused: None, windows=[])
+    background = SimpleNamespace(pre_main_window=lambda create, windows: nullcontext((create(), None)))
+    with monkeypatch.context() as local:
+        local.setitem(sys.modules, "webview", webview)
+        local.setattr(launcher, "paint_room", lambda _window: None)
+        case, notice = "", ()
+        launcher._already_running_window("Only one instance can run at a time.")
+        for case, unverified in (("missing", None), ("timeout", GitUnverified(PERSONAL_GIT))):
+            notice = git_setup_notice(unverified)
+            show_git_required(unverified, webview=webview, background=background,
+                              attach=lambda _window: None, watch=lambda _window, _face: None)
+
+    case, notice = "", ()
+    failure = StartupFailure.of(_failed_start_output(), True, "5.12.0", pathlib.Path("/Users/example/Ouroboros/data/logs"))
+    failure.show(webview, attach=lambda _window: None)
     assert sorted(page[0] for page in pages) == [
         "already-running", "setup-required-missing", "setup-required-timeout", "startup-failed"]
     return pages
 
 
+def _assert_output_end(page):
+    details = page.get_by_role("textbox", name="Details", exact=True)
+    assert details.input_value().endswith(LAST_LINE)
+    assert details.evaluate("node => node.scrollHeight > node.clientHeight && "
+                            "node.scrollTop + node.clientHeight >= node.scrollHeight - 1")
+
+
+def _assert_copy_details(page):
+    """Always intercept both clipboard paths: no copy reaches the browser's host."""
+    page.evaluate("""() => {
+        window.copyProbe = {allow: true, exec: [], async: []};
+        Object.defineProperty(document, 'execCommand', {value: (...args) => {
+            const field = document.activeElement;
+            copyProbe.exec.push([args, field.value.slice(field.selectionStart, field.selectionEnd)]);
+            return copyProbe.allow;
+        }});
+        Object.defineProperty(navigator, 'clipboard', {value: {writeText(text) {
+            copyProbe.async.push(text);
+            return Promise.reject(new DOMException('fixture refused the copy', 'NotAllowedError'));
+        }}});
+    }""")
+    details = page.locator("#details").input_value()
+    button = page.get_by_role("button", name="Copy details", exact=True)
+    button.click()
+    page.wait_for_function("document.getElementById('status').textContent === 'Details copied.'")
+    assert page.evaluate("copyProbe.exec") == [[["copy"], details]]
+    assert page.evaluate("copyProbe.async") == []
+
+    page.evaluate("copyProbe.allow = false")
+    button.click()
+    page.wait_for_function("document.getElementById('status').textContent.startsWith('Select and copy')")
+    assert page.evaluate("copyProbe.exec") == [[["copy"], details], [["copy"], details]]
+    assert page.evaluate("copyProbe.async") == [details]
+    assert page.locator("#details").evaluate("node => node === document.activeElement && "
+                                             "node.selectionStart === 0 && node.selectionEnd === node.value.length")
+
+
 @pytest.mark.parametrize("engine", ENGINES)
-def test_windows_before_the_server_follow_the_device(engines, engine):
+def test_windows_before_the_server_follow_the_device(engines, engine, monkeypatch):
     from ouroboros.platform_layer import git_install_hint
 
-    pages = _launcher_pages()
+    pages = _launcher_pages(monkeypatch)
     browser = engines(engine)
     for frame, title, html, width, height, notice in pages:
         for device in ("light", "dark"):
@@ -460,6 +520,7 @@ def test_windows_before_the_server_follow_the_device(engines, engine):
             errors = []
             page.on("pageerror", lambda error: errors.append(str(error)))
             page.set_content(html, wait_until="load")
+            assert page.title() == title, (frame, device)
             painted = _painted(page)
             assert (painted["theme"], painted["room"]) == (device, ROOMS[device]), (frame, device)
             assert not painted["wide"] and not painted["tall"], (frame, device)
@@ -479,5 +540,123 @@ def test_windows_before_the_server_follow_the_device(engines, engine):
                     assert "Open Ouroboros again" in text and "launcher.log" in text, (frame, text)
                     assert git_install_hint() not in text, (frame, text)
             _shoot(page, f"window-{frame}-{engine}-{device}.png")
+            if frame == "startup-failed":  # the output scrolls in its own field, its end in view; both commands answer
+                assert page.get_by_role("heading", name="Ouroboros failed to start", exact=True).is_visible()
+                _assert_output_end(page)
+                _assert_copy_details(page)
+                page.click("#open-logs")  # no pywebview bridge here: the page says so instead of failing silently
+                page.wait_for_function("document.getElementById('status').textContent.startsWith('The logs folder did not open')")
             assert errors == [], (frame, device)
+            context.close()
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_the_crash_fuse_page_paints_and_its_actions_answer(engines, engine, tmp_path, monkeypatch):
+    from ouroboros import config
+    from ouroboros.launcher_startup_failure import CrashFuse
+
+    monkeypatch.setattr(config, "load_settings", lambda **_kwargs: {})  # synthetic Settings, real output mask
+    log_dir = tmp_path / "logs"
+    fuse = CrashFuse("5.12.0", log_dir, 120)
+    fuse.trip(_failed_start_output(with_token=True), crashes=5, served=True)
+    html = fuse.document("http://127.0.0.1:1")["html"]
+    assert FAKE_TOKEN not in html
+    browser = engines(engine)
+    for device in ("light", "dark"):
+        # Main's minimum window (800 × 500), less the ordinary title bar as above.
+        context = browser.new_context(viewport={"width": 800, "height": 472}, device_scale_factor=2,
+                                      color_scheme=device)
+        try:
+            page = context.new_page()
+            errors = []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            page.set_content(html, wait_until="load")
+            assert page.title() == "Ouroboros — Stopped"
+            assert page.get_by_role("heading", name="Ouroboros stopped", exact=True).is_visible()
+            assert fuse.failure.what_failed in page.locator(".window").inner_text()
+            details = page.locator("#details").input_value()
+            assert details == fuse.failure.details
+            assert all(str(log_dir / name) in details for name in ("launcher.log", "agent_stdout.log"))
+            assert "REDACTED" in details and FAKE_TOKEN not in details
+            _assert_output_end(page)
+
+            panic = page.locator("#panic")
+            assert panic.count() == 1 and not panic.is_visible()  # the page must not offer an unavailable action
+            logs = page.get_by_role("button", name="Open logs folder", exact=True)
+            logs.click()
+            status = page.get_by_role("status")
+            assert status.inner_text() == "The logs folder did not open. Its path is above."
+
+            page.evaluate("""() => {
+                window.bridgeCalls = [];
+                window.pywebview = {api: {
+                    open_logs_folder: async (...args) => { bridgeCalls.push(['logs', args]); return {ok: true}; },
+                    panic_stop: async (...args) => { bridgeCalls.push(['panic', args]);
+                        return {status: 'stopping', persisted: true}; }
+                }};
+                window.dispatchEvent(new Event('pywebviewready'));
+            }""")
+            assert panic.is_visible()
+            logs.click()
+            page.wait_for_function("document.getElementById('status').textContent === ''")
+            assert page.evaluate("bridgeCalls") == [["logs", []]]
+
+            painted = _painted(page)
+            assert (painted["theme"], painted["room"]) == (device, ROOMS[device])
+            assert not painted["wide"] and not painted["tall"], (engine, device, painted)
+            for selector in ("h2", ".window p", ".window p.muted", "#details", "#open-logs", "#copy-details", "#panic"):
+                assert page.evaluate(CONTRAST, selector) >= 4.5, (engine, device, selector)
+            assert page.locator(".failure-actions").evaluate("node => [...node.children].every(button => {"
+                "const r = button.getBoundingClientRect(); return r.width > 0 && r.height > 0 && r.left >= 0 && "
+                "r.top >= 0 && r.right <= innerWidth && r.bottom <= innerHeight; })"), (engine, device)
+            _shoot(page, f"window-stopped-{engine}-{device}.png")
+
+            _assert_copy_details(page)
+            page.get_by_role("button", name="Panic", exact=True).click()  # JS stand-in only; no native action
+            page.wait_for_function("document.getElementById('status').textContent === 'Panic is stopping Ouroboros.'")
+            assert page.evaluate("bridgeCalls") == [["logs", []], ["panic", []]]
+            for calls, reply in enumerate(({"persisted": True}, {"status": "stopping", "persisted": 1},
+                                           {"status": "stopping"}, None), start=3):
+                page.evaluate("""reply => {
+                    document.getElementById('status').textContent = '';
+                    window.pywebview.api.panic_stop = async (...args) => {
+                        bridgeCalls.push(['panic', args]);
+                        if (reply === null) throw Error('answer lost after submission');
+                        return reply;
+                    };
+                }""", reply)
+                panic.click()
+                page.wait_for_function("document.getElementById('status').textContent.startsWith('Panic was not confirmed.')")
+                assert "Check Ouroboros on the host computer." in status.inner_text()
+                assert page.evaluate("bridgeCalls") == [["logs", []], *([["panic", []]] * (calls - 1))]
+
+            # Main at 200% page zoom: half the CSS viewport in both directions,
+            # not merely more screenshot pixels. Deep install paths must wrap.
+            long_path = log_dir.joinpath(*(["installation-directory-" * 5] * 3))
+            compact = replace(fuse.failure, log_dir=long_path)
+            page.set_viewport_size({"width": 400, "height": 236})
+            page.set_content(compact.document(), wait_until="load")
+            page.evaluate("""() => {
+                window.pywebview = {api: {panic_stop: async () => ({status: 'stopping', persisted: true})}};
+                window.dispatchEvent(new Event('pywebviewready'));
+                window.scrollTo(0, 0);
+            }""")
+            painted = _painted(page)
+            assert not painted["wide"] and painted["tall"], (engine, device, painted)
+            heading = page.get_by_role("heading", name="Ouroboros stopped", exact=True)
+            bounds = heading.bounding_box()
+            assert bounds is not None and 0 <= bounds["y"] < bounds["y"] + bounds["height"] <= 236
+            assert str(long_path / "launcher.log") in page.locator("#details").input_value()
+            _assert_output_end(page)
+            _shoot(page, f"window-stopped-{engine}-{device}-compact.png")
+            for control in ("#open-logs", "#copy-details", "#panic"):
+                button = page.locator(control)
+                button.scroll_into_view_if_needed()
+                assert button.evaluate("node => { const r = node.getBoundingClientRect(); "
+                                       "return r.width > 0 && r.height > 0 && r.left >= 0 && r.right <= innerWidth "
+                                       "&& r.top >= 0 && r.bottom <= innerHeight; }"), (engine, device, control)
+            page.locator("#panic").click()
+            page.wait_for_function("document.getElementById('status').textContent === 'Panic is stopping Ouroboros.'")
+            assert errors == [], (engine, device)
+        finally:
             context.close()

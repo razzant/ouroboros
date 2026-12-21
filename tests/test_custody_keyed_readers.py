@@ -8,16 +8,16 @@ before, every custody row decoded (``delegate_custody.replay``):
   complete/consumed flag pair over nineteen stored values (NaN and ±Infinity, which
   ``machine_json`` writes and Python reads, included), for owner, foreign and
   unattributed readers, snapshot and directory-copy patches and nonfinite unrelated
-  facts; a failed selection reads every row into the SAME state (the own-run line has
-  no read of its own), and a double failure stays a failure that rewrites nothing;
+  facts; another task's run is reduced to the facts the shared owner/run list needs.
+  A failed selection reports a gap without replay or a partial list;
 * ``delegate_start(root="skill_payload")`` by a second top-level task reads payload
   holders and pending requests in ONE transaction: a holder whose REQUESTED becomes
   STARTED right after that transaction still refuses it, while a deliberately
   two-transaction read lets the start through; live, unsettled-disposed,
   closed-undisposed and pending holders refuse, settled-and-disposed and terminal-owner
   holders release, nonfinite facts never hide a holder and a failed read refuses typed;
-* by-id readers (retry, orphan, continuation, hand-over, apply, sleep) answer exactly as
-  over every row, keep ``None`` versus ``KeyError`` and the one existing memo seed;
+* by-id readers (retry, orphan, continuation, hand-over, apply, sleep) preserve their
+  absence outcomes and the one existing memo seed; a continuation binds one addressed row;
 * Python decodes stay equal at 10 and 5,000 unrelated closed rows (SQL still visits them).
 """
 
@@ -42,6 +42,7 @@ from tests.test_delegated_skill_payload import (  # noqa: F401  (autouse fixture
     _StartStub,
 )
 from tests._cases import case_folders
+from tests._health_custody_source import _foreign_source
 
 NAN, INF = float("nan"), float("inf")
 _ABSENT = object()
@@ -114,9 +115,10 @@ def _delegated_lines(root, task_id="", attempt_key="1", active_root=""):
 
 
 def _over_every_row(fn, *args, **kwargs):
-    """The oracle: the same consumer with the selection replaced by every row, decoded."""
+    """The oracle: the same consumer with the selection replaced by every row, decoded at once."""
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(current, "health_runs", lambda root, task_id="": current.runs(root))
+        patch.setattr(current, "visit_health_runs", lambda root, task_id, visit: len([
+            visit(run_id, run) for run_id, run in current.runs(root).items()]))
         return fn(*args, **kwargs)
 
 
@@ -125,8 +127,6 @@ _FOLDED = {"NEVER READ": "unread", "AWAITS DISPOSITION": "patches"}
 
 def _named(lines, marker, root):
     """Run ids from own lines or the exact foreign list the aggregate line names."""
-    from tests.test_health_invariants_ownership import _foreign_source
-
     named = {line.split("— run ")[1].split()[0] for line in lines if marker in line and "— run " in line}
     for line in lines:
         if "OTHER TASKS' DELEGATED WORK" in line and marker in _FOLDED:
@@ -135,7 +135,7 @@ def _named(lines, marker, root):
     return named
 
 
-# --- health: one selected read, equal lines, the shared full-read fallback -------------
+# --- health: one selected read, equal lines, explicit gaps without replay --------------
 
 
 @pytest.mark.parametrize("reader", ["own", "someone-else", ""])
@@ -216,7 +216,7 @@ def test_a_failed_selection_is_said_with_its_reader_and_replays_no_row(tmp_path,
         selections.append(task_id)
         raise store.StoreBusy("the selected read failed")
 
-    monkeypatch.setattr(current, "health_runs", failing_selection)
+    monkeypatch.setattr(current, "_health_rows", failing_selection)
     monkeypatch.setattr(custody, "replay", lambda root, rows=None: replays.append(rows) or {})
     text = build_health_invariants(_env(tmp_path), task_id="own", attempt_key="1")
     assert _delegated_lines(tmp_path, task_id="own") == [] and selections == ["own", "own"] and replays == []
@@ -236,7 +236,7 @@ def test_both_reads_failing_stays_a_failure_and_rewrites_no_fact(tmp_path, monke
     def unreadable(*_args, **_kwargs):
         raise store.StoreBusy("custody unreadable")
 
-    monkeypatch.setattr(current, "health_runs", unreadable)
+    monkeypatch.setattr(current, "_health_rows", unreadable)
     monkeypatch.setattr(custody, "replay", unreadable)
     text = build_health_invariants(_env(tmp_path), task_id="own", attempt_key="1")
     assert text.startswith("## Health Invariants")
@@ -254,6 +254,240 @@ def test_malformed_facts_still_reach_the_original_decode_failure(tmp_path):
         current.health_runs(tmp_path, "own")  # a torn row is selected, never silently skipped
     assert _delegated_lines(tmp_path, task_id="own") == []
     assert _over_every_row(_delegated_lines, tmp_path, task_id="own") == []
+
+
+def _put_raw(root, run_id, task_id, state, facts_text):
+    """A stored row the reducer could not write (a torn body, a null field), read through the legacy arm."""
+    with store.open_store(root, write=True) as txn:
+        txn.conn.execute(
+            "INSERT INTO custody_runs (run_id, task_id, project_id, invocation_id, state, facts, updated_at) "
+            "VALUES (?, ?, '', '', ?, ?, '')", (run_id, task_id, state, facts_text))
+
+
+def _gap_lines(root, task_id):
+    from ouroboros.context_health import build_health_invariants
+
+    text = build_health_invariants(_env(root), task_id=task_id, attempt_key="1")
+    return [line for line in text.splitlines() if "CUSTODY UNAVAILABLE" in line or "DELEGATED" in line]
+
+
+def test_a_build_keeps_one_foreign_run_decoded_at_a_time(tmp_path, monkeypatch):
+    """#4646: another task's decoded run is let go once its predicates answered. The every-row oracle
+    keeps every decoded run alive at once; this build keeps the reader's own runs and the one run in
+    hand, whatever the number of foreign obligations (CPython frees each run as its last name goes)."""
+    import weakref
+
+    foreign = [(f"run-f{index:03d}", {"task_id": f"owner-{index % 7}", **SETTLED, "output_artifact": f"{index}.out",
+                                       "output_complete": True, "engine_locator": {"held_heads": ["é" * 40] * 8}})
+               for index in range(60)]
+    patches = [(f"run-p{index}", {"task_id": "owner-p", **SETTLED, "snapshot_id": f"snap-{index}",
+                                  "target_root": f"/tmp/p{index}"}) for index in range(3)]
+    own = [("run-own", {"task_id": "own", **SETTLED, "engine_locator": {"run_dir": "/engine/own"}}),
+           ("run-own-unread", {"task_id": "own", **SETTLED, "output_artifact": "own.out", "output_complete": True})]
+    _put_many(tmp_path, foreign + patches + own)
+    monkeypatch.setattr(custody, "open_containment_faults", lambda root: [])  # its own read of held runs
+
+    class HeldHeads(list):
+        pass
+
+    def peak_while(fn, *args, **kwargs):
+        live, peak, real = [0], [0], current._decode
+        last_heads, at_next_parse, real_parse = None, [], current.json_loads
+
+        def parsed_once(text):
+            nonlocal last_heads
+            if last_heads is not None:
+                at_next_parse.append(last_heads() is not None)
+                last_heads = None
+            facts = real_parse(text)
+            if "held_heads" in (locator := facts.get("engine_locator") or {}):
+                locator["held_heads"] = heads = HeldHeads(locator["held_heads"])
+                last_heads = weakref.ref(heads)
+            return facts
+
+        def counted_once(raw):
+            entry = real(raw)
+            live[0] += 1
+            peak[0] = max(peak[0], live[0])
+            weakref.finalize(entry, lambda: live.__setitem__(0, live[0] - 1))
+            return entry
+
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(current, "json_loads", parsed_once)
+            patch.setattr(current, "_decode", counted_once)
+            answer = fn(*args, **kwargs)
+        return answer, peak[0], at_next_parse
+
+    keyed, keyed_peak, keyed_heads = peak_while(_delegated_lines, tmp_path, task_id="own")
+    oracle, oracle_peak, oracle_heads = peak_while(_over_every_row, _delegated_lines, tmp_path, task_id="own")
+    assert keyed == oracle
+    assert _named(keyed, "NEVER READ", tmp_path) == {run_id for run_id, _ in foreign} | {"run-own-unread"}
+    assert _named(keyed, "AWAITS DISPOSITION", tmp_path) == {run_id for run_id, _ in patches}
+    assert oracle_peak == len(foreign) + len(patches) + len(own), "the every-row input holds every run"
+    assert keyed_peak == len(own) + 1, keyed_peak  # the reader's own runs, kept whole, and the run in hand
+    assert oracle_heads == [True] * len(foreign), "the every-row parser keeps the earlier payloads"
+    assert keyed_heads == [False] * len(foreign), "each foreign locator payload must drop before the next parse"
+
+
+def test_the_pass_parses_and_decodes_each_row_once_beside_a_stable_health_runs(tmp_path, monkeypatch):
+    """The context's pass reads ``health_runs``' rows and parses and decodes each once, copying no
+    freshly parsed row. ``health_runs`` stays a plain dict holding the same decoded runs on every
+    access, and every other decode still copies (the reducer compares the entry with its record)."""
+    _seed_health(tmp_path)
+    full = current.health_runs(tmp_path, "own")
+    assert type(full) is dict and [id(full[rid]) for rid in full] == [id(run) for run in full.values()]
+    assert list(full) == sorted(full) and "run-own" in full and "run-read" not in full
+    parsed, decoded, copies, visited = [], [], [], []
+    real_parse, real_decode, real_copy = current.json_loads, current._decode, current.deepcopy
+    monkeypatch.setattr(current, "json_loads", lambda text: parsed.append(1) or real_parse(text))
+    monkeypatch.setattr(current, "_decode", lambda raw: decoded.append(raw["run_id"]) or real_decode(raw))
+    monkeypatch.setattr(current, "deepcopy", lambda value, *a: copies.append(1) or real_copy(value, *a))
+    read = current.visit_health_runs(tmp_path, "own", lambda run_id, run: visited.append((run_id, repr(run))))
+    assert read == len(full) == len(parsed) and decoded == list(full) and copies == []
+    assert visited == [(rid, repr(run)) for rid, run in full.items()]  # NaN facts: compared by their text
+    facts = {"run_id": "r", "resource_ref": {"workspace_kind": "directory"}}
+    entry = real_decode(facts)
+    entry.resource_ref["strategy"] = "copy"
+    assert copies and facts["resource_ref"] == {"workspace_kind": "directory"}
+
+
+@pytest.mark.parametrize("torn", [True, False])
+@pytest.mark.parametrize("bad_facts", [
+    '{"run_id": "run-a-null", "task_id": "other", "verified_source_ranges": null}',
+    "null",
+], ids=["null-field", "non-object"])
+def test_a_later_torn_row_outranks_an_earlier_row_that_does_not_decode(tmp_path, torn, bad_facts):
+    """No line before the whole read is decoded: the first malformed JSON of any row is the failure,
+    else the first row that does not decode, exactly as decoding every row at once said it. A valid
+    foreign obligation and an own outcome are visited first, yet no line or blob survives the failure."""
+    from ouroboros import observability
+
+    _put_many(tmp_path, [("run-a-mine", {"task_id": "own", **SETTLED, "engine_locator": {"run_dir": "/engine/mine"}})])
+    assert any("OWN DELEGATED RUN ENDED — run run-a-mine " in line for line in _gap_lines(tmp_path, "own"))
+    _seed_health(tmp_path)
+    _put_many(tmp_path, [("run-a-good", {"task_id": "owner", **SETTLED, "output_artifact": "good.out",
+                                         "output_complete": True})])
+    _put_raw(tmp_path, "run-a-null", "other", "held", bad_facts)
+    if torn:
+        _put_raw(tmp_path, "run-z-torn", "other", "held", '{"run_id": "run-z-torn", "settled": tru')
+    failure = json.JSONDecodeError if torn else TypeError
+    with pytest.raises(failure):
+        current.health_runs(tmp_path, "own")
+    with pytest.raises(failure):
+        current.runs(tmp_path)
+    visited = []
+    with pytest.raises(failure):  # only the valid rows before the first failure are visited
+        current.visit_health_runs(tmp_path, "own", lambda run_id, run: visited.append(run_id))
+    assert visited == ["run-a-good", "run-a-mine"]
+    blobs = []
+    real_write = observability.write_blob
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(observability, "write_blob", lambda *a, **k: blobs.append(a) or real_write(*a, **k))
+        keyed = _gap_lines(tmp_path, "own")
+    assert len(keyed) == 1 and f"{failure.__name__}:" in keyed[0], keyed
+    assert blobs == [] and "run-a-good" not in keyed[0], keyed
+    assert keyed == _over_every_row(_gap_lines, tmp_path, "own")
+
+
+@pytest.mark.parametrize("torn", [True, False])
+def test_a_failed_read_lets_its_rows_go_with_its_error(tmp_path, monkeypatch, caplog, torn):
+    """#4646: a context build rests the cyclic collector (``context_timing.collector_rests``), so only reference
+    counting frees what a failed read held: the rows it selected go with the error it raised, a later torn
+    row's error included. An error kept on the reader's frame would tie that frame, and every row it read,
+    into a cycle with its traceback."""
+    import logging
+    import weakref
+
+    from ouroboros.context_health import log
+    from ouroboros.context_timing import collector_rests
+
+    _seed_health(tmp_path)
+    _put_raw(tmp_path, "run-a-null", "other", "held",
+             json.dumps({"run_id": "run-a-null", "task_id": "other", "verified_source_ranges": None}))
+    if torn:
+        _put_raw(tmp_path, "run-z-torn", "other", "held", '{"run_id": "run-z-torn", "settled": tru')
+    selections, read = [], current._health_rows
+
+    class Selection(dict):  # the rows as read, made weakly referable
+        pass
+
+    def watched(root, task_id=""):
+        rows = Selection(read(root, task_id))
+        selections.append(weakref.ref(rows))
+        return rows
+
+    monkeypatch.setattr(current, "_health_rows", watched)
+    # A captured debug LogRecord would itself own the traceback through exc_info.
+    with caplog.at_level(logging.INFO, logger=log.name), collector_rests():
+        warning, = _gap_lines(tmp_path, "own")
+        freed = [selection() is None for selection in selections]
+    failure = "JSONDecodeError" if torn else "TypeError"
+    assert f"WARNING: CUSTODY UNAVAILABLE — the delegated-run obligations could not be read ({failure}:" in warning
+    assert freed == [True], "the failed read still holds the rows it selected"
+
+
+def test_a_patch_predicate_failing_for_one_run_empties_only_that_block(tmp_path):
+    """``undisposed_patches`` raises on a held run whose ``resource_ref`` is null: no patch line or
+    foreign patch id survives, while the unread and own-outcome lines stay, as over every row."""
+    _seed_health(tmp_path)
+    _put_raw(tmp_path, "run-copy-null", "owner", "held",
+             json.dumps({"run_id": "run-copy-null", "task_id": "owner", **SETTLED, "resource_ref": None}))
+    with pytest.raises(AttributeError):
+        custody.undisposed_patches(tmp_path, {"run-copy-null": current.run(tmp_path, "run-copy-null")})
+    for reader in ("own", "someone-else", ""):
+        keyed = _delegated_lines(tmp_path, task_id=reader, active_root="/tmp/t1")
+        assert keyed == _over_every_row(_delegated_lines, tmp_path, task_id=reader, active_root="/tmp/t1")
+        assert _named(keyed, "AWAITS DISPOSITION", tmp_path) == set(), keyed
+        assert _named(keyed, "NEVER READ", tmp_path) == {"run-nan-complete", "run-text-complete"}, keyed
+        assert _named(keyed, "OWN DELEGATED RUN ENDED", tmp_path) == ({"run-own"} if reader == "own" else set())
+
+
+def test_one_foreign_run_in_both_blocks_keeps_its_id_and_target_in_both(tmp_path):
+    """Reduced once per predicate, another task's run that is both unread and an undisposed patch
+    is named in both lists. With no owner the same facts keep individual warnings."""
+    facts = {**SETTLED, "output_artifact": "both.out", "output_complete": True,
+             "snapshot_id": "snap-both", "target_root": "/tmp/both", "patch_captured": True}
+    _put_many(tmp_path, [("run-both", {**facts, "task_id": "owner"}),
+                        ("run-ownerless", {**facts, "task_id": "", "output_artifact": "ownerless.out"})])
+    keyed = _delegated_lines(tmp_path, task_id="reader", active_root="/tmp/both")
+    assert keyed == _over_every_row(_delegated_lines, tmp_path, task_id="reader", active_root="/tmp/both")
+    line = next(line for line in keyed if "OTHER TASKS' DELEGATED WORK" in line)
+    assert _foreign_source(tmp_path, line) == {"owner": {"unread": ["run-both"], "patches": ["run-both"],
+                                                         "yours": ["run-both"]}}
+
+    assert [row for row in keyed if "run-ownerless" in row] == [
+        "- WARNING: DELEGATED RESULT NEVER READ — run run-ownerless settled "
+        "with its full output staged at ownerless.out and never read to EOF (owner task ?). "
+        "Read it with read_file root='task_drive' until the artifact is "
+        "covered end to end, or say plainly that the result was not collected.",
+        "- WARNING: DELEGATED PATCH AWAITS DISPOSITION — run run-ownerless (owner task ?) "
+        "settled with its changes captured from a private snapshot of /tmp/both and no apply/reject recorded. "
+        "Nothing reaches the shared tree by itself: decide with integrate_delegated_patch(run_id='run-ownerless', "
+        "decision='apply'|'reject'). The saved patch and its pinned commits persist until that disposition.",
+    ]
+
+
+def test_a_line_failing_mid_block_keeps_the_lines_and_ids_before_it(tmp_path, monkeypatch):
+    """The blocks still render in ``run_id`` order: a line that fails ends its block, keeping the
+    own lines and foreign ids before it and naming none after it, as over every row."""
+    import ouroboros.context_health as context_health
+
+    unread = {"task_id": "own", **SETTLED, "output_complete": True}
+    _put_many(tmp_path, [("run-a", {**unread, "task_id": "owner", "output_artifact": "a.out"}),
+                         ("run-b", {**unread, "output_artifact": "b.out"}),
+                         ("run-c", {**unread, "output_artifact": "c.out"}),
+                         ("run-d", {**unread, "task_id": "owner", "output_artifact": "d.out"})])
+    real = context_health._unread_output_line
+
+    def fails_on_c(root, run, task_id):
+        if run.run_id == "run-c":
+            raise RuntimeError("injected line failure")
+        return real(root, run, task_id)
+
+    monkeypatch.setattr(context_health, "_unread_output_line", fails_on_c)
+    keyed = _delegated_lines(tmp_path, task_id="own")
+    assert keyed == _over_every_row(_delegated_lines, tmp_path, task_id="own")
+    assert _named(keyed, "NEVER READ", tmp_path) == {"run-a", "run-b"}, keyed
 
 
 # --- payload busy: one transaction, distinct top-level owners --------------------------
@@ -481,9 +715,9 @@ def test_bind_continuation_hands_its_task_line_the_named_row_as_a_mapping(tmp_pa
 
 
 @pytest.mark.parametrize("access", ["readonly", "workspace_write"])
-def test_start_binding_keeps_the_missing_row_key_error(tmp_path, access):
-    """Only a writing continuation reaches the snapshot read's subscript; both subscripts keep KeyError."""
+def test_start_binding_admits_and_adopts_from_one_addressed_row(tmp_path, monkeypatch, access):
     from ouroboros import delegate_continuation as continuation
+    from ouroboros.delegate_shared import delegate_payload
 
     target = str(tmp_path / "target")
     _own_readonly(tmp_path, access=access, target_root=target)
@@ -492,11 +726,14 @@ def test_start_binding_keeps_the_missing_row_key_error(tmp_path, access):
     common = dict(gateway=gateway, invocation_id="inv-next", text="carry on", source_binding={},
                   **{**_CONTINUE, "authority": SimpleNamespace(access=access), "target_root": target})
     ctx = SimpleNamespace(task_id="own")
-    start, refusal = continuation.start_binding(ctx, tmp_path, "run-c", **common)
+    reads, read = [], current.run
+    monkeypatch.setattr(current, "run", lambda root, token: reads.append(token) or read(root, token))
+    start, refusal = continuation.start_binding(ctx, tmp_path, " run-c ", **common)
     assert refusal is None and start.custody == {"continuation_of": "run-c"}
-    assert start.request["continueFrom"] == "run-c"
-    with pytest.raises(KeyError):  # the floors strip the token; the row subscripts never did
-        continuation.start_binding(ctx, tmp_path, " run-c", **common)
+    assert start.request["continueFrom"] == "run-c" and reads == ["run-c"]
+    start, refusal = continuation.start_binding(ctx, tmp_path, "run-missing", **common)
+    assert not start.request and reads == ["run-c", "run-missing"]
+    assert delegate_payload(refusal)["reason"] == continuation.REFUSAL_SOURCE_UNKNOWN
 
 
 def test_the_snapshot_hand_over_reads_the_one_predecessor_row(tmp_path):

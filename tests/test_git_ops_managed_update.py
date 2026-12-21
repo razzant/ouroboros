@@ -18,7 +18,18 @@ import supervisor.git_ops as git_ops
 from tests._git_ops_recovery_shared import _git, _history_repo
 
 
-def test_compute_managed_update_status_passive_does_not_ensure_remote(monkeypatch):
+def _ignored_check_stubbed(monkeypatch):
+    """Record the target cleared by the precheck: these fake Git targets name no real tree."""
+    checked = []
+    monkeypatch.setattr("supervisor.git_ops_rescue.ignored_transition_refusal",
+                        lambda target: checked.append(target) or "")
+    return checked
+
+
+def test_compute_managed_update_status_passive_does_not_ensure_remote(monkeypatch, tmp_path):
+    from tests._workspace_git import git_repository
+
+    monkeypatch.setattr(git_ops, "REPO_DIR", git_repository(tmp_path / "repo"))
     monkeypatch.setattr(
         git_ops,
         "_read_managed_repo_meta",
@@ -58,7 +69,7 @@ def test_compute_managed_update_status_passive_does_not_ensure_remote(monkeypatc
 
 def test_official_fetch_timeout_kills_the_process_tree(monkeypatch):
     import ouroboros.platform_layer as platform_layer
-    from ouroboros.tools import shell
+    from ouroboros.tools import shell_process
 
     calls = []
 
@@ -73,7 +84,7 @@ def test_official_fetch_timeout_kills_the_process_tree(monkeypatch):
             self.communicates = 0
 
         def communicate(self, input=None, timeout=None):
-            assert self in shell._active_subprocesses
+            assert self in shell_process._active_subprocesses
             self.communicates += 1
             if self.communicates == 1:
                 raise subprocess.TimeoutExpired(["git", "fetch"], timeout)
@@ -95,11 +106,11 @@ def test_official_fetch_timeout_kills_the_process_tree(monkeypatch):
     assert out == ""
     assert "exceeded" in error
     assert calls == [proc]
-    assert proc not in shell._active_subprocesses
+    assert proc not in shell_process._active_subprocesses
 
 def test_dependency_sync_is_panic_tracked_and_killed_on_timeout(monkeypatch, tmp_path):
     import ouroboros.platform_layer as platform_layer
-    from ouroboros.tools import shell
+    from ouroboros.tools import shell_process
 
     # The timeout branch LOGS through git_ops.DRIVE_ROOT; unbound, this test is
     # one process-global drift away from appending to the LIVE supervisor log
@@ -122,7 +133,7 @@ def test_dependency_sync_is_panic_tracked_and_killed_on_timeout(monkeypatch, tmp
             self.waits = 0
 
         def wait(self, timeout=None):
-            assert self in shell._active_subprocesses
+            assert self in shell_process._active_subprocesses
             self.waits += 1
             if self.waits == 1:
                 raise subprocess.TimeoutExpired(["pip", "install"], timeout)
@@ -138,7 +149,8 @@ def test_dependency_sync_is_panic_tracked_and_killed_on_timeout(monkeypatch, tmp
 
     assert ok is False
     assert killed == [proc]
-    assert proc not in shell._active_subprocesses
+    assert proc.waits == 2
+    assert proc not in shell_process._active_subprocesses
 
 def test_managed_update_target_uses_manifest_remote_name(monkeypatch):
     import ouroboros.update_channels as update_channels
@@ -160,6 +172,9 @@ def test_managed_update_target_uses_manifest_remote_name(monkeypatch):
     assert target_ref == "official/main"
 
 def test_prepare_managed_update_preserves_dev_branch_not_current_head(monkeypatch, tmp_path):
+    from tests._workspace_git import git_repository
+
+    monkeypatch.setattr(git_ops, "REPO_DIR", git_repository(tmp_path / "repo"))
     monkeypatch.setattr(git_ops, "DRIVE_ROOT", tmp_path / "data")
     monkeypatch.setattr(git_ops, "_read_managed_repo_meta", lambda: {"managed_remote_name": "managed"})
     monkeypatch.setattr(git_ops, "_managed_update_target", lambda _channel: ("managed", "main", "managed/main"))
@@ -202,11 +217,13 @@ def test_prepare_managed_update_preserves_dev_branch_not_current_head(monkeypatc
         raise AssertionError(cmd)
 
     monkeypatch.setattr(git_ops, "git_capture", fake_git_capture)
+    checked = _ignored_check_stubbed(monkeypatch)  # "remote-sha" is no commit fake Git could resolve
 
     ok, payload = git_ops.prepare_managed_update(
         "replace", expected_base_sha="base-sha", expected_target_sha="remote-sha",
         arm_intent=False,
     )
+    assert checked == ["remote-sha"]
 
     assert ok is True
     assert payload["keep_branch"].startswith("local-keep-")
@@ -215,6 +232,9 @@ def test_prepare_managed_update_preserves_dev_branch_not_current_head(monkeypatc
     assert any(cmd[:2] == ["git", "branch"] and cmd[-1] == "ouroboros" for cmd in capture_calls)
 
 def test_prepare_managed_update_blocks_when_ahead_check_fails(monkeypatch, tmp_path):
+    from tests._workspace_git import git_repository
+
+    monkeypatch.setattr(git_ops, "REPO_DIR", git_repository(tmp_path / "repo"))
     monkeypatch.setattr(git_ops, "DRIVE_ROOT", tmp_path / "data")
     monkeypatch.setattr(git_ops, "_read_managed_repo_meta", lambda: {"managed_remote_name": "managed"})
     monkeypatch.setattr(git_ops, "_managed_update_target", lambda _channel: ("managed", "main", "managed/main"))
@@ -251,10 +271,12 @@ def test_prepare_managed_update_blocks_when_ahead_check_fails(monkeypatch, tmp_p
         raise AssertionError(cmd)
 
     monkeypatch.setattr(git_ops, "git_capture", fake_git_capture)
+    checked = _ignored_check_stubbed(monkeypatch)  # "remote-sha" is no commit fake Git could resolve
 
     ok, payload = git_ops.prepare_managed_update(
         "replace", expected_base_sha="base-sha", expected_target_sha="remote-sha"
     )
+    assert checked == ["remote-sha"]
 
     assert ok is False
     assert "Could not compare local branch with managed update target" in payload["error"]
@@ -571,12 +593,13 @@ def test_checkout_and_reset_keeps_bundled_sha_on_first_managed_bootstrap(monkeyp
     Its own clean tree keeps the room history reader serving; a dirty or unreadable tree is not that tree, so
     the same bootstrap retires the reader before any tree step."""
     from ouroboros.gateway import history_reader
+    from tests._workspace_git import git_repository
 
-    git_dir = tmp_path / ".git"
-    git_dir.mkdir()
+    repo = git_repository(tmp_path / "repo")
+    git_dir = repo / ".git"
     marker = git_dir / git_ops.BOOTSTRAP_PIN_MARKER_NAME
 
-    monkeypatch.setattr(git_ops, "REPO_DIR", tmp_path)
+    monkeypatch.setattr(git_ops, "REPO_DIR", repo)
     monkeypatch.setattr(git_ops, "DRIVE_ROOT", tmp_path / "data")
     monkeypatch.setattr(git_ops, "_has_remote", lambda name=None: name in (None, "managed"))
     monkeypatch.setattr(
@@ -596,8 +619,9 @@ def test_checkout_and_reset_keeps_bundled_sha_on_first_managed_bootstrap(monkeyp
 
     status = {}
 
-    def fake_git_capture(cmd):
-        if cmd in (["git", "rev-parse", "HEAD"], ["git", "rev-parse", "--verify", "ouroboros"]):
+    def fake_git_capture(cmd, **_kwargs):
+        if cmd in (["git", "rev-parse", "HEAD"],
+                   ["git", "rev-parse", "--verify", "--quiet", "refs/heads/ouroboros^{commit}"]):
             return 0, "bundle123", ""  # the branch names the bundled tree this process was started from
         if cmd == ["git", "status", "--porcelain"]:
             return status["rc"], status["out"], ""
@@ -609,10 +633,12 @@ def test_checkout_and_reset_keeps_bundled_sha_on_first_managed_bootstrap(monkeyp
     monkeypatch.setattr(history_reader, "reader",
                         SimpleNamespace(retire_for_checkout=lambda root: calls.append(("retire_reader", root)) or ""))
 
-    def fake_run(cmd, cwd=None, capture_output=False, text=False, check=False, env=None):
+    run = subprocess.run
+
+    def fake_run(cmd, **kwargs):
+        if cmd[:1] != ["git"]:
+            return run(cmd, **kwargs)  # bounded checkout proof may read process custody
         calls.append(cmd)
-        if cmd == ["git", "rev-parse", "--verify", "ouroboros"]:
-            return subprocess.CompletedProcess(cmd, 0, stdout="bundle123\n", stderr="")
         if cmd[:2] == ["git", "checkout"]:
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         if cmd[:2] == ["git", "reset"]:
@@ -641,6 +667,148 @@ def test_checkout_and_reset_keeps_bundled_sha_on_first_managed_bootstrap(monkeyp
         assert [step for step in calls if step[0] == "retire_reader"] == reader_steps, status
         assert calls[:len(reader_steps)] == reader_steps, status  # before any Git subprocess, tree steps included
 
+
+@pytest.mark.parametrize("shape", [
+    "inert", "importable", "different_head", "tag_without_branch", "probe_failure", "restart",
+    "clean_armed", "dirty_armed", "post-checkout", "post-checkout.exe",
+])
+def test_checkout_keeps_reader_only_on_the_proven_bootstrap_paths(monkeypatch, tmp_path, shape):
+    from ouroboros.gateway import history_reader
+    from supervisor import update_merge
+    from tests.test_update_dirty_stash import _git as git, _init_repo, _point_at
+
+    repo, branch = _init_repo(tmp_path)
+    _point_at(monkeypatch, tmp_path, repo, branch)
+    monkeypatch.setattr(git_ops, "_read_managed_repo_meta", lambda: {"managed_local_branch": branch})
+    monkeypatch.setattr(git_ops, "_git_network_bounded", lambda *_a, **_kw: pytest.fail("unexpected fetch"))
+    head = git(repo, "rev-parse", "HEAD").stdout.strip()
+    target = head
+    armed = shape in {"clean_armed", "dirty_armed"}
+    if armed:
+        # This target includes the facts store, so an already-landed Replace
+        # follows the ordinary checkout rather than deferring a store switch.
+        store = repo / "ouroboros" / "store.py"
+        store.parent.mkdir()
+        store.write_bytes(b"# fixture facts store\n")
+        assert git(repo, "add", "--", "ouroboros/store.py").returncode == 0
+        assert git(repo, "commit", "-qm", "landed target").returncode == 0
+        target = git(repo, "rev-parse", "HEAD").stdout.strip()
+        update_merge.write_update_tx({
+            "phase": "pending_boot_smoke", "strategy": "replace", "pre_update_sha": head,
+            "pre_update_branch": branch, "target_sha": target, "merge_commit": target,
+            "pre_restart_smoke": "passed",
+        })
+        git_ops._write_update_intent({"branch": branch, "target_sha": target})
+    elif shape == "different_head":
+        assert git(repo, "checkout", "-qb", "next").returncode == 0
+        (repo / "a.txt").write_bytes(b"new checkout\n")
+        assert git(repo, "commit", "-qam", "next").returncode == 0
+        target = git(repo, "rev-parse", "HEAD").stdout.strip()
+        assert git(repo, "checkout", "-q", branch).returncode == 0
+        branch = "next"
+    elif shape == "tag_without_branch":
+        branch = "tag-only"
+        assert git(repo, "tag", branch).returncode == 0
+        assert git(repo, "show-ref", "--verify", f"refs/heads/{branch}").returncode != 0
+
+    note = repo / ("local.PY" if shape == "importable" else "note.txt")
+    payload = b"owner's rescued bytes\x00\n"
+    if shape != "clean_armed":
+        note.write_bytes(payload)
+
+    hook = None
+    if shape in {"post-checkout", "post-checkout.exe"}:
+        hooks = repo / ".git" / "fixture-hooks"
+        hooks.mkdir()
+        assert git(repo, "config", "core.hooksPath", ".git/fixture-hooks").returncode == 0
+        hook = hooks / shape
+        hook.write_bytes(b"presence only; not a Git hook program\n")
+
+    def rescued_bytes():
+        archive = tmp_path / "data" / "archive" / "rescue"
+        return [copy.read_bytes() for copy in archive.glob(f"*/untracked/{note.name}")]
+
+    expected_rescue = [] if shape == "clean_armed" else [payload]
+    reader = history_reader.HistoryReader()
+    reader.bind(tmp_path / "data")
+    monkeypatch.setattr(history_reader, "reader", reader)
+    expect_retired = shape not in {"inert", "clean_armed"}
+    git_step, observed = git_ops._run_git_resilient, []
+
+    def observe_checkout(cmd, **kwargs):
+        assert reader._stopped is expect_retired  # observe at the write, not just on return
+        if not observed:
+            assert rescued_bytes() == expected_rescue
+            if hook is not None:
+                hook.unlink()  # Presence was enough; do not let Git try to execute it.
+        observed.append(cmd[1])
+        return git_step(cmd, **kwargs)
+
+    monkeypatch.setattr(git_ops, "_run_git_resilient", observe_checkout)
+    failed_probes = []
+    if shape == "probe_failure":
+        from supervisor import update_recovery
+
+        reader_git = update_recovery._reader_git
+
+        def fail_index_census(git, *args, **kwargs):
+            if args == ("ls-files", "--stage", "-v", "-z"):
+                failed_probes.append(True)
+                raise ValueError("Git did not complete the reader's checkout observation")
+            return reader_git(git, *args, **kwargs)
+
+        monkeypatch.setattr(update_recovery, "_reader_git", fail_index_census)
+
+    ok, message = git_ops.checkout_and_reset(
+        branch, reason="restart" if shape == "restart" else "bootstrap", unsynced_policy="rescue_and_reset",
+    )
+
+    assert ok, message
+    assert "clean" in observed and reader._stopped is expect_retired
+    assert bool(failed_probes) == (shape == "probe_failure")
+    assert git(repo, "rev-parse", "HEAD").stdout.strip() == target
+    assert git(repo, "status", "--porcelain").stdout == "" and not note.exists()
+    assert rescued_bytes() == expected_rescue
+    assert (repo / "a.txt").read_text(encoding="utf-8") == ("new checkout\n" if shape == "different_head" else "base\n")
+    if armed:
+        assert not git_ops._read_update_intent()
+        assert update_merge.read_update_tx()["phase"] == "pending_boot_smoke"
+
+
+def test_inert_root_names_keep_newlines_but_require_utf8():
+    from ouroboros.git_observation import nul_git_rows
+    from ouroboros.platform_layer import IS_WINDOWS
+    from supervisor.update_recovery import _inert_root_names
+
+    rows = b"note.txt\0" if IS_WINDOWS else b"note.txt\0line\nbreak.txt\0"
+    assert _inert_root_names(nul_git_rows(rows)) == rows[:-1].decode("utf-8").split("\0")
+    with pytest.raises(UnicodeDecodeError):
+        _inert_root_names(nul_git_rows(b"bad-\xff.txt\0"))
+
+
+def test_inert_boot_stash_rejects_a_fourth_parent_before_reading_its_paths(tmp_path):
+    from supervisor.update_recovery import inert_boot_stash
+
+    stash = "a" * 40
+    tree_rows = [b"b" * 40] * 3  # An unchanged tracked tree alone does not prove a stash.
+    parent_rows = [oid * 40 for oid in (b"c", b"d", b"e", b"f")]
+
+    def observe_git(argv, **_kwargs):
+        assert argv[3] == "rev-parse", "an unexpected stash shape should not reach the path inventory"
+        rows = tree_rows + (parent_rows if f"{stash}^@" in argv else [])
+        return 0, b"\n".join(rows) + b"\n", b""
+
+    assert not inert_boot_stash(observe_git, tmp_path, stash, "1" * 40)
+
+
+@pytest.fixture
+def verified_remote_checkout(monkeypatch, tmp_path):
+    from tests._workspace_git import git_repository
+
+    monkeypatch.setattr(git_ops, "REPO_DIR", git_repository(tmp_path / "repo"))
+
+
+@pytest.mark.usefixtures("verified_remote_checkout")
 def test_ensure_official_update_remote_uses_manifest_remote_name(monkeypatch):
     captured = []
     monkeypatch.setattr(git_ops, "_read_managed_repo_meta", lambda: {"managed_remote_name": "official"})
@@ -651,6 +819,7 @@ def test_ensure_official_update_remote_uses_manifest_remote_name(monkeypatch):
     assert ["git", "remote", "add", "official", git_ops.OFFICIAL_UPDATE_REMOTE_URL] in captured
 
 
+@pytest.mark.usefixtures("verified_remote_checkout")
 def test_ensure_official_update_remote_honors_configured_source_across_cycles(monkeypatch):
     """W2-F2 (owner №4=A): a configured ``managed_remote_url`` is honored on
     EVERY update fetch — N repin cycles never retarget a fork/mirror/air-gap
@@ -670,6 +839,7 @@ def test_ensure_official_update_remote_honors_configured_source_across_cycles(mo
     assert not any(git_ops.OFFICIAL_UPDATE_REMOTE_URL in cmd for cmd in captured)
 
 
+@pytest.mark.usefixtures("verified_remote_checkout")
 def test_ensure_official_update_remote_blank_configured_source_defaults(monkeypatch):
     """No configured source (or a blank one) keeps the former default: the
     hardcoded official repository URL."""
@@ -692,6 +862,7 @@ def test_ensure_official_update_remote_blank_configured_source_defaults(monkeypa
     "git@github.com:joi-lab/ouroboros.git",
     "HTTPS://GitHub.com/Joi-Lab/Ouroboros-Desktop/",
 ])
+@pytest.mark.usefixtures("verified_remote_checkout")
 def test_former_official_home_updates_from_the_official_repository(monkeypatch, legacy):
     """Owner 2026-10-11 №3=A: an archived former official home is the project's
     own retired address, so every repin targets the official repository."""

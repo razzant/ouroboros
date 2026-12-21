@@ -68,7 +68,7 @@ def test_replay_learns_subagent_lineage_before_merging_card_rows():
     fanout = src[src.index("onWs('chat'"):src.index("onWs('message_annotation'")]
     # Live lineage must be known before progress or a final can resolve a
     # child card; ephemeral registration now lives in the early reference seam.
-    assert fanout.index("learnSubagentLineage(msg);") < fanout.index("updateLiveCardFromProgressMessage(msg,")
+    assert fanout.index("learnSubagentLineage(msg);") < fanout.index("updateLiveCardFromProgressMessage(msg, true)")
     assert fanout.index("learnSubagentLineage(msg);") < fanout.index("routeSubagentFinalMessageToCard(explicitTaskId, msg)")
     # A lineage-known child is minted as its parent's nested card by whichever
     # path reaches it first (#636) — no sticky force writer: the parent's anchor
@@ -79,8 +79,17 @@ def test_replay_learns_subagent_lineage_before_merging_card_rows():
     assert "if (rawTs) reanchorTaskCard(record, rawTs);" in minting
     reanchor = src[src.index("function reanchorTaskCard("):src.index("function blockVisible(")]
     assert "const parent = record.isSubagent && liveCardRecords.get(record.parentGroupId);" in reanchor
-    assert "if (parent) return reanchorTaskCard(parent, rawTs, { suppressDomInsert }, seen);" in reanchor
-    assert "const record = getSubagentCardRecord(childId, parentId, role, rawTs);" in src
+    # The child forwards its own time, the caller's placement options and the cycle guard, whatever options it names.
+    assert re.search(r"if \(parent\) return reanchorTaskCard\(parent, rawTs, \{ suppressDomInsert\b[^}]*\}, seen\);", reanchor)
+    # The lifecycle writer (settled_card.js since #5073) mints the child through chat.js's own minting, so the
+    # parent order above still holds; its nesting under the real parent runs as behaviour in
+    # web/tests/child_report_label.test.js. Only the wiring is read here.
+    writer = _read("web/modules/settled_card.js")
+    writer = writer[writer.index("export function childLifecycleWriter("):]
+    writer = writer[:writer.index("\n}\n")]
+    assert "const record = getSubagentCardRecord(childId, parentId, role, rawTs);" in writer
+    wiring = src[src.index("const updateSubagentCardFromEvent = childLifecycleWriter({"):]
+    assert "getSubagentCardRecord," in wiring[:wiring.index("});")]
     assert "if (!record || record.isSubagent) return true;" in src
     # A child is locked terminal from EITHER a terminal subagent event OR a
     # genuinely-settled server task_terminal_status; interrupted stays retryable.

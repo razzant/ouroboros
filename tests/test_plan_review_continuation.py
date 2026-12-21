@@ -64,15 +64,15 @@ def test_a_session_participant_resumes_its_own_recorded_thread_and_nobody_contin
 def test_a_seat_whose_retained_delivery_cannot_be_read_goes_out_fresh_alone(harness):
     """A packet seat continues from the transcript its earlier ask retained. When that source
     cannot be read the seat is sent fresh (no continuation claimed) and its peers still continue."""
-    from ouroboros.artifacts import task_artifact_dir_path
+    from tests._source_store_helpers import delete_retained_source, retained_source_exists
 
     substrate = harness.install({})
     ctx = harness.make_ctx()
     _write(ctx, ask="council")
     seat = next(p for p in _record(harness)["asks"][0]["participants"] if p["seat_id"] == "s2")
-    retained = task_artifact_dir_path(harness.drive, seat["delivery_ref"]["task_id"]) / seat["delivery_ref"]["ref"]["path"]
-    assert retained.is_file()
-    retained.unlink()
+    delivery_task, delivery_ref = seat["delivery_ref"]["task_id"], seat["delivery_ref"]["ref"]
+    assert retained_source_exists(harness.drive, delivery_task, delivery_ref)
+    delete_retained_source(harness.drive, delivery_task, delivery_ref)
     substrate = harness.install({})
     _call(ctx, ask="council", message="again")
     sent = substrate.calls[0]["request"].slot_messages

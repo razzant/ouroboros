@@ -1,7 +1,7 @@
 """#1297: compare the confined HTTP source reader with the existing placement reader.
 
-These fixtures use real pack/sidecar producers and synthetic task stores. The
-benchmark counts work, not just time; timings are observations, never a threshold.
+These fixtures write packs and sidecars as the retired writer did (tests/_legacy_packs.py) over
+synthetic task stores. The benchmark counts work, not just time; timings are observations, never a threshold.
 """
 from __future__ import annotations
 
@@ -15,16 +15,18 @@ import pytest
 
 from ouroboros import artifacts, confined_files, evidence_packs as packs
 from ouroboros.task_results import write_task_result
+from tests import _legacy_packs as legacy
+from tests._source_store_helpers import delete_source
 
 
 def _packed(root, task="wanted"):
+
     raw = b"exact checkpoint bytes"
     ref = artifacts.store_actor_source_bytes(root, task, category="context_checkpoints", source_id="record",
                                              data=raw, extension="json")
     loose = artifacts.task_artifact_dir_path(root, task) / ref["path"]
-    pack, sidecar = packs.write_pack(root, task, 1, [{"sha256": ref["sha256"], "size": len(raw),
-        "kind": packs.CHECKPOINT, "path": ref["path"], "source": loose}])
-    loose.unlink()
+    pack, sidecar = legacy.write_pack(root, task, 1, [legacy.member(raw, path=ref["path"])])
+    delete_source(root, task, ref["path"])
     return ref, raw, loose, pack, sidecar
 
 
@@ -90,8 +92,10 @@ def test_confined_and_existing_source_fallback_outcomes(tmp_path, fault, metadat
             reader(root, "wanted", ref["path"], **kwargs)
             _finish_stream_lease(pack)
         if fault == "loose_good":
+            loose.parent.mkdir(parents=True, exist_ok=True)
             loose.write_bytes(raw)
         if fault in {"loose_bad", "bad_loose_missing_pack"}:
+            loose.parent.mkdir(parents=True, exist_ok=True)
             loose.write_bytes(b"wrong")
         if fault == "pack_bad":
             pack.write_bytes(b"broken stream")
@@ -427,3 +431,141 @@ def test_retained_placement_distinguishes_unreadable_from_confirmed_absence(tmp_
     assert source_retention.retained_child_root(anchor, drive, successor, strict=True) is False
     assert source_retention.retained_task_roots(anchor, successor, strict=True) == []
     assert source_retention.retained_task_roots(anchor, successor, gaps=gaps) == [] and gaps == []
+
+
+@pytest.mark.parametrize("fixed_copy", [False, True])
+def test_exact_source_probes_fixed_layouts_before_one_canonical_lookup(tmp_path, monkeypatch, fixed_copy):
+    from ouroboros import store, task_results, task_store
+
+    anchor, task, raw = tmp_path / "anchor", "task-exact", b'{"checkpoint":1}'
+    fields = dict(category="context_checkpoints", source_id="short", data=raw, extension="json")
+    ref = artifacts.actor_source_reference(**fields)
+    write_task_result(anchor, task, "completed")
+    if fixed_copy:
+        drive = anchor / "task_drives" / task
+        assert artifacts.store_actor_source_bytes(drive, task, loose=True, **fields) == ref
+    refused, calls = store.StoreBusy("synthetic canonical read refusal", reason="contention"), []
+    real = task_store.read_document
+
+    def blocked(root, owner, **kwargs):
+        if Path(root).resolve() == anchor.resolve() and owner == task:
+            calls.append(store.bounded_wait(10))
+            if len(calls) == 1:
+                raise refused  # another read would return and mask the refusal
+        return real(root, owner, **kwargs)
+
+    monkeypatch.setattr(task_store, "read_document", blocked)
+    monkeypatch.setattr(task_results, "read_document", blocked)
+    if fixed_copy:
+        assert artifacts.read_actor_source_bytes(anchor, task, ref, anchor=anchor) == raw
+        assert calls == []
+    else:
+        with pytest.raises(store.StoreBusy) as caught:
+            artifacts.read_actor_source_bytes(anchor, task, ref, anchor=anchor)
+        assert caught.value is refused and calls == [10]
+
+
+@pytest.mark.parametrize("answer", ["absent", "predecessor", "busy", "busy_index", "damaged_index"])
+def test_exact_retry_source_preserves_refused_occupant_after_admitted_copies(tmp_path, monkeypatch, answer):
+    import sqlite3
+
+    from ouroboros import review_history, source_retention, store, task_results, task_source_store, task_store
+
+    anchor, drive, origin, successor = _occupied_origin_drive(tmp_path, "legacy", False)
+    raw = b'{"checkpoint":2}'
+    fields = dict(category="context_checkpoints", source_id="short", data=raw, extension="json")
+    ref = artifacts.store_actor_source_bytes(drive, successor, loose=True, **fields)
+    write_task_result(anchor, successor, "completed", child_drive_root=str(drive),
+                      timeout_retry_from=origin, original_task_id=origin)
+    write_task_result(drive, successor, "completed")
+    busy = answer == "busy"
+    sidecar_fault = answer in {"busy_index", "damaged_index"}
+    if answer == "predecessor":
+        assert artifacts.store_actor_source_bytes(anchor, origin, loose=True, **fields) == ref
+    elif busy:
+        assert artifacts.store_actor_source_bytes(anchor, origin, **fields) == ref
+    elif sidecar_fault:
+        legacy.write_pack(anchor, origin, 1, [legacy.member(raw, path=ref["path"])])
+        (packs.packs_dir(anchor) / packs.sidecar_name(origin, 1)).write_text("{", encoding="utf-8")
+    refused = store.StoreBusy("synthetic occupant unavailable", reason="uninspectable")
+    reads, probes = [], []
+    real = task_store.read_document
+    connect, locate, open_index = task_source_store._connect, packs._locate, packs.open_index
+    container = task_source_store.container_path_for_task(anchor, origin).resolve()
+    pack_failure = OSError("predecessor pack read failed")
+    index_failure = (store.StoreBusy("synthetic index lock contention", reason="contention") if answer == "busy_index"
+                     else packs.EvidenceUnavailable("synthetic damaged index", reason="damaged"))
+
+    def lock_container(path, *args, **kwargs):
+        if Path(path).resolve() == container:
+            probes.append(store.bounded_wait(10))
+            raise sqlite3.OperationalError("database is locked")
+        return connect(path, *args, **kwargs)
+
+    def refuse_pack(root, **identity):
+        if Path(root).resolve() == anchor.resolve() and identity.get("task_id") == origin:
+            raise pack_failure
+        return locate(root, **identity)
+
+    def refuse_index(root, *, write=False, wait_sec=packs.INDEX_WAIT_SEC):
+        if Path(root).resolve() == anchor.resolve():
+            probes.append(store.bounded_wait(wait_sec))
+            raise index_failure
+        return open_index(root, write=write, wait_sec=wait_sec)
+
+    def observe(consumer):
+        def read(root, owner, **kwargs):
+            root = Path(root).resolve()
+            reads.append((consumer, root, owner, store.bounded_wait(10)))
+            if root == drive.resolve() and owner == successor:
+                raise refused
+            return real(root, owner, **kwargs)
+        return read
+
+    exact = (artifacts.task_artifact_dir_path(anchor, origin, create=False) / ref["path"]).resolve()
+    for reader, expected, confined in (
+            (lambda: artifacts.read_actor_source_bytes(anchor, successor, ref, anchor=anchor), raw, True),
+            (lambda: source_retention.retained_actor_source_read_target(anchor, successor, ref["path"], defer_reads={}),
+             exact, False)):
+        reads.clear()
+        probes.clear()
+        with monkeypatch.context() as mp:
+            mp.setattr(task_store, "read_document", observe("store"))
+            mp.setattr(task_results, "read_document", observe("result"))
+            if busy:
+                mp.setattr(task_source_store, "_connect", lock_container)
+                mp.setattr(packs, "_locate", refuse_pack)
+            elif sidecar_fault:
+                # Real sidecar parsing and _placements wrapping; only index acquisition is injected.
+                mp.setattr(packs, "open_index", refuse_index)
+            if answer == "predecessor":
+                assert reader() == expected
+            elif answer == "damaged_index":
+                with pytest.raises(packs.SidecarCorrupt) as caught:
+                    reader()
+                assert caught.value.__cause__ is index_failure
+                assert review_history.read_refusal(caught.value) is None
+            else:
+                with pytest.raises(packs.EvidenceUnavailable) as caught:
+                    reader()
+                assert caught.value.reason == "unreadable" and caught.value.__cause__ is refused
+                assert review_history.read_refusal(caught.value) is refused
+                if busy:
+                    probe_failure = caught.value.__context__
+                    assert isinstance(probe_failure, packs.EvidenceUnavailable) and probe_failure.reason == "busy"
+                    assert probe_failure.__cause__ is pack_failure
+                elif answer == "busy_index":
+                    probe_failure = caught.value.__context__
+                    assert isinstance(probe_failure, packs.SidecarCorrupt)
+                    index_busy = probe_failure.__cause__
+                    assert isinstance(index_busy, packs.EvidenceUnavailable) and index_busy.reason == "busy"
+                    assert index_busy.__cause__ is index_failure
+            assert probes == ([0] if busy or sidecar_fault else [])
+            expected_reads = [("result", anchor.resolve(), successor, 10), ("store", drive.resolve(), successor, 10),
+                              ("result", anchor.resolve(), origin, 0)]
+            if confined and answer == "absent":
+                # The confined pack fallback proves this placement's index authority separately from retry lineage.
+                expected_reads.append(("store", anchor.resolve(), origin, 0))
+            assert reads == expected_reads
+        assert store.bounded_wait(10) == 10  # no wait policy leaked to another operation
+    assert artifacts.read_actor_source_bytes(anchor, successor, ref, anchor=anchor) == raw

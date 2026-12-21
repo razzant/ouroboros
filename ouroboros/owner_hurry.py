@@ -64,6 +64,7 @@ STATE_APPLIED = "applied"
 STATE_NOT_APPLIED_BEFORE_TERMINAL = "not_applied_before_terminal"
 
 _HISTORY_CAP = 16
+_ATTEMPT_CONTROL_PREFIX = "hurry-attempt:"
 
 
 def attempt_key(task_or_attempt: Any) -> int:
@@ -82,6 +83,30 @@ def attempt_key(task_or_attempt: Any) -> int:
     except (TypeError, ValueError):
         value = 1
     return max(1, value)
+
+
+def write_hurry_control(drive_root: pathlib.Path, task_id: str, block: dict, *, duplicate: bool) -> bool:
+    """Place one control for this latch. A live, unrevoked legacy row already satisfies its latch."""
+    from ouroboros.owner_mailbox import KIND_HURRY, drain_owner_entries, write_owner_message
+
+    request_id = block["request_id"]
+    # Separate namespace from legacy ``hurry:<arbitrary request_id>``. Only the
+    # canonical decimal attempt precedes the separator; the client key is opaque.
+    msg_id = f"{_ATTEMPT_CONTROL_PREFIX}{block['attempt_key']}:{request_id}"
+    legacy_visible = False
+
+    def admit() -> bool:
+        nonlocal legacy_visible
+        read_status: dict = {}
+        entries = drain_owner_entries(drive_root, task_id, include_acknowledged=True,
+                                      kinds={KIND_HURRY}, _read_status=read_status)
+        legacy_visible = any(entry["msg_id"] == f"hurry:{request_id}" for entry in entries)
+        return bool(read_status.get("scanned")) and not legacy_visible
+
+    # The mailbox checks the scoped id first and runs the legacy check only on
+    # a duplicate without a scoped row, under the same lock as the append.
+    return write_owner_message(drive_root, "owner_hurry", task_id, msg_id=msg_id, kind=KIND_HURRY,
+                               once=True, admit=admit if duplicate else None) or legacy_visible
 
 
 def _mutate_projection(
@@ -307,11 +332,16 @@ def latch_from_entry(ctx: Any, entry: Dict[str, Any]) -> bool:
     """
     if ctx is None:
         return False
+    msg_id = str(entry.get("msg_id") or "")
+    if msg_id.startswith(_ATTEMPT_CONTROL_PREFIX):
+        attempt = attempt_key(getattr(ctx, "task_attempt", None))
+        if not msg_id.startswith(f"{_ATTEMPT_CONTROL_PREFIX}{attempt}:"):
+            return False  # an old admission may have written after retry_reset's scan
     existing = latched(ctx)
     if existing is not None:
         return False
     ctx._owner_hurry_latch = {
-        "msg_id": str(entry.get("msg_id") or ""),
+        "msg_id": msg_id,
         "requested_at": str(entry.get("ts") or ""),
         "reason": REASON_OWNER_HURRY,
     }
@@ -530,9 +560,9 @@ def emit_event(event_queue: Any, drive_root: Any, task_id: str, **kwargs: Any) -
     row = event_row(task_id, **kwargs)
     try:
         if event_queue is not None:
-            from ouroboros.loop_llm_call import _emit_live_log
+            from ouroboros.llm_observability import emit_main_live_log
 
-            _emit_live_log(event_queue, row)
+            emit_main_live_log(event_queue, row, now=utc_now_iso)
             return
         if drive_root is not None:
             from ouroboros.utils import append_jsonl

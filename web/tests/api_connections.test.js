@@ -16,13 +16,13 @@ import { adoptConnectionLabels, connectionLabel, routeConnectionId } from '../mo
 import { PROVIDER_CARDS, PROVIDER_SECRET_KEYS, connectionRowHtml, providerSettingsCard } from '../modules/settings_provider_cards.js';
 import { otherKeyRows } from '../modules/settings_accounts.js';
 import { rowById } from '../modules/settings_rows.js';
+import { isQwenCloudRow } from '../modules/qwencloud_preset.js';
 
 // Setup retains the shared provider cards, each with its keys and forms.
 const renderSettingsPage = () => PROVIDER_CARDS.map(providerSettingsCard).join('');
 import {
     cacheHintsNote, connectionNameFor, connectionRowFacts, connectionRows, connectionUsage,
 } from '../modules/settings_connections.js';
-import { serverNote } from '../modules/connection_server_check.js';
 import { renderLiveCardMeta } from '../modules/chat_activity.js';
 import { buttonsIn } from './helpers/button_html.js';
 
@@ -267,33 +267,6 @@ test('a row says what is true of its key now: status, use, and who provides it',
     assert.equal(cacheHintsNote({ cache_hints: { refused: false } }), '');
 });
 
-test('a private compatible key says what was read at its address, the risk, and its admission or the consent it needs', () => {
-    const unidentifiedNote = (entry, options) => serverNote(entry, options).text;
-    assert.equal(unidentifiedNote({ id: 'openai-compatible@cloud' }), '', 'a key the check does not concern says nothing');
-    const risk = 'A server that does not show which program it runs may shorten a long conversation without saying so.';
-    const checked = { type: 'unknown', observed_at: '2026-11-19T10:00:00Z' };
-    // Never checked: the risk and what the box below is for.
-    assert.equal(unidentifiedNote({ unidentified: { admission: '' } }), `${risk} A request goes to one only with your consent.`);
-    const needs = unidentifiedNote({ unidentified: { admission: '', checked } });
-    assert.match(needs, /^Server type not confirmed at the last check on \S+ \d+\. A server that does not show/);
-    assert.ok(needs.endsWith('A request goes to one only with your consent.'));
-    assert.ok(unidentifiedNote({ unidentified: { admission: 'prior', checked } }).endsWith(`${risk} This key may send to one: its server is on record answering a request before this check existed.`));
-    assert.ok(unidentifiedNote({ unidentified: { admission: 'consent', checked } }).endsWith(risk), 'the ticked box says the rest');
-    // Identified: no risk to state and no consent to ask.
-    assert.equal(unidentifiedNote({ unidentified: { admission: '', checked: { type: 'llama.cpp' } } }), 'Identified as llama.cpp at the last check.');
-    const ollama = { type: 'ollama', version: '0.40.16', observed_at: '2026-11-18T10:00:00Z' };
-    assert.equal(unidentifiedNote({ unidentified: { admission: 'consent', ollama, checked: { type: 'ollama' } } }), 'Identified as Ollama at the last check.');
-    assert.match(unidentifiedNote({ unidentified: { admission: '', ollama, checked: { type: 'LM Studio' } } }),
-        /^Ollama 0\.40\.16 was seen at this address on \S+ \d+\. Identified as LM Studio at the last check\.$/);
-    // Held: Ollama was seen there and this key's server is not identified. A consent changes nothing, so none is asked.
-    for (const admission of ['', 'consent', 'prior']) {
-        const held = unidentifiedNote({ unidentified: { admission, ollama, checked } });
-        assert.match(held, /^Ollama 0\.40\.16 was seen at this address on \S+ \d+\. Server type not confirmed at the last check on \S+ \d+\. Nothing is sent there until this key's server identifies itself: let its metadata be read \(GET \/api\/version\) or use another key\.$/);
-        assert.doesNotMatch(held, /consent|is Ollama|Ollama server|may shorten/, 'what was seen there, never what this server is');
-    }
-    assert.match(unidentifiedNote({ unidentified: { admission: 'consent', ollama } }), /^Ollama 0\.40\.16 was seen at this address on \S+ \d+\. Nothing is sent there until/);
-});
-
 test('a new key takes a stored name from its label once; the setting reads safely', () => {
     assert.equal(connectionNameFor('Claude credits'), 'claude-credits');
     assert.equal(connectionNameFor('  Crédits — équipe 2 '), 'credits-equipe-2');
@@ -336,8 +309,66 @@ test('the setup profile follows the keys the draft holds', () => {
     assert.equal(setupProviderProfile({}), 'openrouter');
 });
 
+// A QwenCloud key counts as the server's provider_models.exclusive_direct_kind counts it: beside a direct key it leaves
+// that key's profile (and so its recommended Main), alone it is a compatible endpoint as any compatible key alone is.
+test('a QwenCloud key keeps the direct profile beside it and is a compatible profile alone', () => {
+    const qwen = { kind: 'openai-compatible', name: 'qwencloud', base_url: 'https://ap-southeast-1.maas.qwencloudapi.com/compatible-mode/v1',
+        profile: 'qwencloud', api_key: '***set***' };
+    const manual = { kind: 'openai-compatible', name: 'manual', base_url: qwen.base_url, api_key: 'k' };
+    const deepseek = { kind: 'deepseek', name: 'k0', api_key: 'k' }, anthropic = { kind: 'anthropic', name: 'k1', api_key: 'k' };
+    const profile = (rows, flat = {}) => setupProviderProfile({ ...flat, OUROBOROS_CONNECTIONS: rows });
+    assert.equal(profile([deepseek, qwen]), 'deepseek');
+    assert.equal(profile([qwen], { DEEPSEEK_API_KEY: '***set***' }), 'deepseek', 'the flat built-in key too');
+    assert.equal(profile([anthropic, qwen]), 'anthropic');
+    assert.equal(profile([deepseek, anthropic, qwen]), 'direct-multi');
+    assert.equal(profile(JSON.stringify([deepseek, qwen])), 'deepseek', 'the rows as JSON text');
+    assert.equal(profile([qwen]), 'openai-compatible', 'a sole QwenCloud key still proposes on itself');
+    assert.equal(profile([deepseek, manual]), 'openai-compatible', 'a key without the profile counts as before');
+    assert.equal(profile([deepseek, { ...qwen, base_url: 'https://llm.example.com/v1' }]), 'deepseek');
+    const { defaults } = connectionDefaults({ deepseek: { main: 'deepseek::deepseek-pro' }, 'openai-compatible': { main: '' } },
+        profile([deepseek, qwen]), { OUROBOROS_CONNECTIONS: [deepseek, qwen] });
+    assert.equal(defaults.main, 'deepseek@k0::deepseek-pro', 'the recommended Main stays the direct one');
+    assert.equal(isQwenCloudRow({ ...qwen, kind: ' openai-compatible ' }), true, 'the kind is read as the server reads it');
+    // An operator's variable may pad kind or name: the draft reads the key's id as the server's metadata names it.
+    const meta = (...ids) => ({ connections: ids.map((id) => ({ id, kind: id.split('@')[0], name: id.split('@')[1] || '', configured: true })) });
+    const both = (rows, ids) => [{ OUROBOROS_CONNECTIONS: rows }, { OUROBOROS_CONNECTIONS: rows, _meta: meta(...ids) }];
+    const roles = { deepseek: { main: 'deepseek::deepseek-pro' }, 'openai-compatible': { main: '' } };
+    for (const padded of [{ ...qwen, name: 'qwencloud ' }, { ...qwen, kind: ' openai-compatible ', name: ' qwencloud' }]) {
+        for (const doc of both([deepseek, padded], ['deepseek@k0', 'openai-compatible@qwencloud'])) {
+            assert.equal(setupProviderProfile(doc), 'deepseek');
+            assert.equal(connectionDefaults(roles, setupProviderProfile(doc), doc).defaults.main, 'deepseek@k0::deepseek-pro');
+        }
+        for (const doc of both([padded], ['openai-compatible@qwencloud'])) {
+            assert.equal(setupProviderProfile(doc), 'openai-compatible', 'a sole padded QwenCloud key is still found');
+            assert.deepEqual(configuredApiProviders(doc).map(({ id }) => id).filter((id) => id.includes('@')), ['openai-compatible@qwencloud']);
+        }
+    }
+    assert.equal(profile([deepseek, { ...manual, kind: ' openai-compatible ' }]), 'deepseek', 'an old generic draft row reads as before');
+});
+
 // A subscription Main, this computer's or a named engine's, proposes no paid service role (server_runtime.
 // subscription_slot_defaults): Light keeps only a Light on Main's own source, Fallback the local lane's one label.
+test('Kimi Code readiness and subscription defaults require the exact draft connection', () => {
+    const kimi = { kind: 'openai-compatible', name: 'readable-name', profile: 'kimi-code',
+        base_url: 'https://api.kimi.ai/coding/v1', api_key: '***set***' };
+    const settings = (rows) => ({ OUROBOROS_CONNECTIONS: rows });
+    const configured = (row) => configuredApiProviders(settings([row])).length;
+    assert.equal(configured(kimi), 1);
+    assert.equal(configured({ ...kimi, api_key: '' }), 0);
+    assert.equal(configured({ ...kimi, base_url: kimi.base_url + '/' }), 0);
+    assert.equal(configured({ ...kimi, profile: '', api_key: '' }), 1, 'ordinary compatible server can still be keyless');
+    assert.equal(setupProviderProfile(settings([kimi, { kind: 'deepseek', name: 'own', api_key: 'key' }])), 'deepseek');
+    // AI/ML API beside it, named or flat, decides as it does in the setup bootstrap (derive_provider_profile).
+    assert.equal(setupProviderProfile(settings([kimi, { kind: 'aimlapi', name: 'own', api_key: 'key' }])), 'aimlapi');
+    assert.equal(setupProviderProfile({ ...settings([kimi]), AIMLAPI_API_KEY: 'key' }), 'aimlapi');
+    const options = { connections: apiConnections(settings([kimi])) };
+    const main = 'openai-compatible@readable-name::k3.1-pro';
+    assert.deepEqual(subscriptionSlotDefaults(main, 'openrouter::test/light', options), { light: '', fallback: '' });
+    assert.equal(subscriptionSlotDefaults(main, 'openai-compatible@readable-name::light', options).light, 'openai-compatible@readable-name::light', 'a Light on the key itself stays');
+    assert.equal(subscriptionSlotDefaults(main, '', { ...options, localFallback: true }).fallback, `${main} (local)`);
+    assert.equal(subscriptionSlotDefaults(main.replace('readable-name', 'kimi-code'), '', options), null);
+});
+
 test('a subscription Main leaves Light and Fallback off any key', () => {
     assert.deepEqual(subscriptionSlotDefaults('claudexor::claude=opus', 'claudexor::claude=haiku'),
         { light: 'claudexor::claude=haiku', fallback: '' }, 'the preset\'s Light on the same subscription stays');
@@ -393,4 +424,16 @@ test('every direct provider the wizard knows proposes on the key a draft has', (
         assert.equal(connectionDefaults(modelDefaults, kind, two, contract.providerProfiles, `${kind}@home::x`).defaults.main,
             modelDefaults[kind].main.replace(`${kind}::`, `${kind}@home::`));
     }
+});
+
+test('a QwenCloud key without its key is no source to send to; the same address without the profile is as before', () => {
+    const qwen = 'https://eu-central-1.maas.qwencloudapi.com/compatible-mode/v1';
+    const ids = (settings) => configuredApiProviders(settings, {}).map(({ id }) => id).filter((id) => id.startsWith('openai-compatible'));
+    const rows = (key) => [{ kind: 'openai-compatible', name: 'qwencloud', base_url: qwen, profile: 'qwencloud', ...(key ? { api_key: key } : {}) },
+        { kind: 'openai-compatible', name: 'manual', base_url: qwen }, { kind: 'openai-compatible', name: 'lab', base_url: 'http://127.0.0.1:8080/v1' }];
+    assert.deepEqual(ids({ OUROBOROS_CONNECTIONS: rows('') }), ['openai-compatible@manual', 'openai-compatible@lab'], 'keyless keys without the profile serve as before');
+    assert.deepEqual(ids({ OUROBOROS_CONNECTIONS: rows('sk-qwen-synthetic') }), ['openai-compatible@qwencloud', 'openai-compatible@manual', 'openai-compatible@lab']);
+    const elsewhere = [{ kind: 'openai-compatible', name: 'qwencloud', base_url: 'https://llm.example.com/v1', profile: 'qwencloud', api_key: 'sk-qwen-synthetic' }];
+    assert.deepEqual(ids({ OUROBOROS_CONNECTIONS: elsewhere }), [], 'a QwenCloud key saved at another address is no source either (the server refuses its send)');
+    assert.deepEqual(ids({ OPENAI_COMPATIBLE_BASE_URL: qwen }), ['openai-compatible'], 'the built-in pair has no profile');
 });
