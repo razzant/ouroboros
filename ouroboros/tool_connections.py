@@ -421,11 +421,11 @@ def connection_views(registry: Any, *, helper: bool, voice: bool = False,
         nano_loader = _NANO_NATIVE_LOADER if loader else ""
         door_hint = ""
     else:
-        nano_lead = "Every tool I can call, by namespace; my tool list holds my standing schemas"
-        nano_loader = (', and enable_tools shows full schemas in text ("mcp_<server>" a whole server, '
-                       'a skill\'s name all its tools)' if (loader and has_universal)
+        nano_lead = "All callable tools by namespace; standing schemas in my tool list"
+        # The standing enable_tools schema already spells out the MCP and skill selectors.
+        nano_loader = ('; enable_tools shows full schemas in text' if (loader and has_universal)
                        else _NANO_NATIVE_LOADER if loader else "")
-        door_hint = (f" Call any listed tool via {TOOL_GATEWAY_NAME}(name, arguments)." if has_universal
+        door_hint = (f" Use {TOOL_GATEWAY_NAME}(name, arguments) for any tool below." if has_universal
                      else f" Call MCP tools via {MCP_GATEWAY_TOOL_NAME}(name, arguments)." if has_mcp_door else "")
     nano_pointer = _NANO_POINTER if reader else ""
     nano = "\n".join(["## Connections", "", (

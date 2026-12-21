@@ -498,12 +498,20 @@ def model_send(reservation, send, *, settle_late=None):
 def retain_unadopted(request, reservation, **facts):
     """The retention callback for a paid answer its receiver will not adopt (cancelled or abandoned)."""
     from dataclasses import replace
+    from ouroboros._usage_settlement import ProviderJob, video_job_request
     from ouroboros.llm_observability import retain_cancelled_response
     from ouroboros.usage_accounting import UsageScope
 
     target = replace(request, drive_root=reservation.drive_root,
                      task_id=(reservation.scope or UsageScope()).task_id or request.task_id)
-    return lambda response, capture: retain_cancelled_response(target, response, capture, **facts)
+
+    def retain(response, capture):
+        if isinstance(response, (ProviderJob, ProviderJob.Projection)) and video_job_request(request):
+            # Recovery owns a separate submission record. Keep only the job's receipt here, never its inline clip or source body.
+            payload = response.payload if isinstance(response, ProviderJob) else response
+            response = {key: payload[key] for key in ("id", "status", "usage") if key in payload} if isinstance(payload, dict) else {}
+        return retain_cancelled_response(target, response, capture, **facts)
+    return retain
 
 
 def _observe_late_outcome(capture) -> None:

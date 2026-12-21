@@ -159,8 +159,9 @@ def ended_unbound_model_request(attempt: Dict[str, Any]) -> bool:
     answer; a detached I/O thread may only retain evidence. A missing HTTP
     status or a transport cause describes the remote exchange, whose outcome
     and money stay unresolved with their late-receipt right; nothing is
-    retried. Bound or partially bound receivers, still-dispatched rows and
-    rows without the retained fact stay held. No writes.
+    retried. This check excludes bound or partially bound receivers, sends
+    still dispatched and rows without the retained fact. The tree census
+    also checks the ledger's separate ``local_response_ended`` proof. No writes.
     """
     if attempt.get("state") != "unresolved" or not _unbound(attempt):
         return False
