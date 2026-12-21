@@ -271,6 +271,7 @@ export function createChatInstance({
         replies, composer: () => composer,
     });
     const liveCardRecords = new Map();
+    let toolGap;
     // A text row as its bubble and doors (chat_text_bubble.js); addMessage keeps its identity and its place.
     const drawTextBubble = createTextBubbles({ chatMedia, replies, feed: messagesDiv, isMain, ownProjectId: projectId,
         onDomWrite: withStableViewport, enhanceMarkdown: enhanceMountedMarkdown, cards: liveCardRecords, cardShown: blockVisible,
@@ -757,10 +758,10 @@ export function createChatInstance({
             ? line : projectCollapsedActivity({ record, suggestedName: title, headline: line, body: line }));
     }
 
-    // An early lane stamp qualifies a later count; it does not itself make a card.
+    // Keep early lane stamps without creating cards.
     const pendingCardLanes = new Map();
     function noteToolMetrics(taskId, metrics, rawTs, { suppressDomInsert = false, attempt, recorded = false } = {}) {
-        const facts = taskId && cardMetricFacts(metrics, _historyReplayActive && _historyReadOrder);
+        const facts = taskId && cardMetricFacts(metrics, _historyReplayActive ? _historyReadOrder ?? 0 : undefined);
         if (!facts) return false;
         const record = liveCardRecords.get(taskId);
         if (!facts.hasMetrics && !scopeQualifies(record, facts)) {
@@ -1227,7 +1228,7 @@ export function createChatInstance({
             // The proactively-coined LLM name; becomes the card title when set.
             suggestedName: '',
             reviewOwnerDetailObserved: false,
-            // For a writer outside a frame: its meta line (a member state moving a child's chip, work_status.js) and write.
+            // A census or recovery can repaint a card outside a frame.
             paintMeta: () => { renderLiveCardMeta(record); drawTextBubble.follow(record.groupId); },
             paintTimeline: renderLiveCardTimeline,
             paintNotes: () => { updateLiveCardCount(record); if (record.root.isConnected) ensureLiveCardVisible(record); },  // retireToolFoldRow
@@ -1271,6 +1272,7 @@ export function createChatInstance({
             record.suggestedName = record.titleEl.textContent = episodeHead(early);
         }
         clearStickyCardState(record);
+        if (toolGap && catchUp.owed) noteCardGap(record, toolGap);
         const lane = pendingCardLanes.get(normalizedGroupId);
         if (pendingCardLanes.delete(normalizedGroupId)) noteCardLane(record, ...lane);
         setLiveCardPhase(record, 'working');
@@ -3210,7 +3212,10 @@ export function createChatInstance({
 
     onWs('open', (msg) => {
         const { first, reconnect, reopened, flight, current } = roomReturn.open(msg, historyUpdating());
-        if (reconnect) liveCardRecords.forEach(noteCardGap);
+        if (reconnect) {
+            toolGap = nextRevisionOrder();  // also for cards first seen during this recovery
+            liveCardRecords.forEach(card => noteCardGap(card, toolGap));
+        }
         // A body polled during a real outage may predate the restart.
         if (reconnect && reopened) hostStart.forget();
         mainWaiting?.setConnected(true);

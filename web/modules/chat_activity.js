@@ -1295,7 +1295,7 @@ export function renderLiveCardMeta(record, { agentModel = record?.agentModel || 
     const portal = record.root?.dataset?.portal === '1';
     const census = portal ? record.portalActivity?.tool_calls ?? (record.finished ? null : record.portalCalls) : null;
     const metrics = record.attemptMetrics, toolErrors = attemptToolErrors(record);
-    const cardCount = record.toolFold ? record.toolCalls : record.toolsRetried ? null : record.toolCalls ?? metrics?.toolCalls;
+    const cardCount = record.toolFold ? record.toolCalls : record.toolsRetried || record.toolsGap ? null : record.toolCalls ?? metrics?.toolCalls;
     const count = Number.isInteger(census) ? census : portal ? metrics?.toolCalls ?? record.toolCalls : cardCount;
     const toolCalls = Number.isInteger(count) ? toolCallWords(count, !portal && count === record.toolCallsAtLeast) : '';
     const n = record.rounds, rounds = Number.isInteger(n) && n >= 0 ? fmt(n === 1 ? '{n} round' : '{n} rounds', { n }) : '';

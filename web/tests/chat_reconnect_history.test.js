@@ -3016,9 +3016,28 @@ test('a return to a room left unheld keeps a count a minimum in its row until it
     assert.equal(toolRow(r), row);
 });
 
+test('a card first seen during recovery cannot vouch for a call missed while away', async t => {
+    const r = makeReconnectRoom(t, { chatId: 2, timelineText: true });
+    await until(() => r.reads.length === 1);
+    await quiet();
+    r.instance.leave(); r.ws.pause();
+    r.rows.push(evidenceRow(3));
+    const release = r.holdHistory();
+    r.instance.stay(); r.ws.resume();
+    await quiet();
+    r.rawWs.emit('log', { type: 'log', chat_id: 2, data: { type: 'tool_call_started', task_id: 'agg', task_attempt: 1,
+        invocation_id: 'host-a2', tool: 'read_file', ts: ts(4) } });
+    assert.match(rowTitle(toolRow(r)), /≥1 tool call/);
+    assert.match(cardMeta(r), /≥1 tool call/);
+    release();
+    await until(() => /(?<!≥)2 tool calls/.test(rowTitle(toolRow(r))));
+    assert.match(cardMeta(r), /(?<!≥)2 tool calls/);
+});
+
 // An aggregate-only row the owner opened stays the same open, focused row when the Project comes back before its read
 // lands and a retry clears the estimate meanwhile: it says it is loading until the read speaks (R3 item 2).
-for (const historyFirst of [false, true]) test(`an opened aggregate-only row survives a return ${historyFirst ? 'whose read lands first' : 'that a retry outruns'}`, async (t) => {
+for (const order of ['retry first', 'history first', 'return twice']) test(`an opened aggregate-only row survives a return: ${order}`, async (t) => {
+    const historyFirst = order === 'history first';
     const r = makeReconnectRoom(t, { chatId: 2, timelineText: true });
     await until(() => r.reads.length === 1);
     await quiet();
@@ -3045,6 +3064,14 @@ for (const historyFirst of [false, true]) test(`an opened aggregate-only row sur
     assert.deepEqual(kept(), [true, 'true', true], 'the open row and its focus stay while the read is out');
     if (!historyFirst) {
         assert.match(rowTitle(row), /Tool calls/, 'it says the saved history is loading');
+        if (order === 'return twice') {
+            r.instance.leave(); r.ws.pause(); await quiet();
+            release(); await quiet();
+            r.instance.stay(); r.ws.resume();
+            await until(() => /2 tool calls/.test(rowTitle(toolRow(r))));
+            assert.equal(toolRow(r).querySelector('[data-live-line-toggle]').getAttribute('aria-expanded'), 'true');
+            return;
+        }
         release();
         await until(() => /2 tool calls/.test(rowTitle(toolRow(r))));
     }

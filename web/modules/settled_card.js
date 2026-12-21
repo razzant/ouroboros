@@ -431,10 +431,11 @@ export function noteCardLane(record, attempt, order) {
 
 /** The room may have missed this card's frames (tool_evidence.js noteToolGap): a count it shows becomes a known minimum
  *  on both faces until fresh proof, in the same row. A portal says its census's count; a finished card's count stands. */
-export function noteCardGap(record) {
-    if (portalCard(record)) return false;
+export function noteCardGap(record, order) {
+    if (record.finished || portalCard(record)) return false;
     const shown = showsToolCount(record), before = shown && toolEvidenceView(record.toolFold);
-    if (!noteToolGap(record, shown) || !shown || sameToolView(before, toolEvidenceView(record.toolFold))) return false;
+    noteToolGap(record, shown, order);
+    if (!shown || sameToolView(before, toolEvidenceView(record.toolFold))) return false;
     (record.write || (write => write()))(() => { sayToolCount(record); record.paintMeta?.(); });
     return true;
 }

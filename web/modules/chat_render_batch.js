@@ -1122,7 +1122,8 @@ export function updateLiveTimelineItem(record, summary, { ts, rawTs, syntheticKe
         record.items[existingIdx].ts = ts || record.items[existingIdx].ts;
         timelineUpdate = 'duplicate-skip';
     } else {
-        const lineKey = `line-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+        // A card has just one tool disclosure. Keep its key even if a cancelled read removes the row between visits.
+        const lineKey = syntheticKey === toolFoldKey(record) ? syntheticKey : `line-${Date.now()}-${Math.random().toString(16).slice(2)}`;
         record.items.push({
             replyAddress: summary.replyAddress,
             replyRole: summary.replyRole,
@@ -1186,7 +1187,6 @@ export function retireToolFoldRow(record) {
         const doc = el?.ownerDocument, active = doc?.activeElement;
         const focused = node?.contains(active);
         record.items.splice(index, 1);
-        record.expandedLineKeys?.delete(row.lineKey);
         // A writer outside a frame (chat.js `write`).
         (record.write || (write => write()))(() => { record.paintTimeline?.(record); record.paintNotes?.(); });
         if (!focused || doc.hasFocus?.() === false || (doc.activeElement !== active && doc.activeElement !== doc.body)) return;

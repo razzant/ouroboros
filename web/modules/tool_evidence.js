@@ -91,10 +91,11 @@ export function noteToolHostMetrics(record, host) {
     // A gap (noteToolGap) is paid once: by a whole read dispatched since, or within one attempt by a live total (a read
     // replays saved rows, whose totals may predate the gap) that counts every call seen and the total kept. Calls after
     // it arrive live, so no later read or total reopens it.
-    const seen = executionsOf([...fold.calls.values()]).length + (fold.legacy?.calls || 0);
-    if (fold.gap && (adopted && !boundedRead(fold.coverage) && !toolReadFailed(fold.coverage)
-        || !fold.retried && host?.readOrder == null && host?.calls >= Math.max(known.calls ?? 0, seen))) {
-        fold.gap = record.toolsGap = undefined;
+    if (fold.gap) {
+        const seen = executionsOf([...fold.calls.values()]).length + (fold.legacy?.calls || 0);
+        if (adopted && !boundedRead(fold.coverage) && !toolReadFailed(fold.coverage)
+            || !fold.retried && host?.readOrder == null && Number.isInteger(host?.calls) && host.calls >= Math.max(known.calls ?? 0, seen))
+            fold.gap = record.toolsGap = undefined;
     }
     const listed = list => Object.values(list || {}).reduce((sum, n) => sum + (Number(n) || 0), 0);
     const next = host?.counts, size = typeof next === 'object' && listed(next);
@@ -122,8 +123,8 @@ function restToolCalls(fold, attempt, numbered = false) {
 }
 
 /** The work runs again, and `attempt` is the attempt that showed it. Only a read dispatched at or after the boundary
- * (`order`, the read that carried the fact, else now) can prove the count whole; an older partial read can still
- * explain a gap. The boundary moves once per new fact: when the retry is first learned, or for an attempt newer than
+ * (`order`, the read that carried the fact, else now) can prove the count whole; an incomplete read already held can
+ * still explain a gap. The boundary moves once per new fact: when the retry is first learned, or for an attempt newer than
  * any the count was told of (`record.toolsAttempt`). A repeated, older or already known attempt (a late selection of
  * an attempt whose calls came first, a duplicate start, an earlier attempt's fact) moves nothing, so it never fences
  * out a read that already proved the count. That newest attempt is the producer's high-water mark: it rests the calls
@@ -150,13 +151,10 @@ export function noteToolRetry(record, { attempt, order, switched = false } = {})
  * faces until proof pays the gap (noteToolHostMetrics). The room says so as frames resume, before it asks for history, so
  * a read sent during the gap proves nothing. `fold` creates the fold when the card already shows a count, so an earlier
  * zero stops reading as proven. */
-export function noteToolGap(record, fold = false) {
-    if (record.finished) return false;
-    const order = nextRevisionOrder();
+export function noteToolGap(record, fold = false, order = nextRevisionOrder()) {
     record.toolsGap = order;
     record.toolsSince = Math.max(record.toolsSince ?? order, order);
     if (fold || record.toolFold) ensureToolFold(record).gap = order;
-    return true;
 }
 
 /** Every attempt the card's count is told of: a selection, an adoption, a numbered call or a numbered fact, whether or
