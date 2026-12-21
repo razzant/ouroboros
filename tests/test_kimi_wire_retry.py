@@ -762,6 +762,96 @@ def test_sealed_tool_result_returns_to_its_string(peer, monkeypatch, case, text,
     assert usage.get("prompt_cache_ttl") == (None if case == "prose" else "1h")
 
 
+def _wrap_validator_message(body, *, as_object):
+    message = body.pop("message")
+    body["error"] = {"message": message} if as_object else message
+    return body
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("as_object", [False, True], ids=["error-string", "error-object"])
+def test_wrapped_validator_keeps_sibling_size_refusal(peer, monkeypatch, asynchronous, as_object):
+    from ouroboros.llm_attempt import is_size_refusal
+
+    server, evidence = peer
+    row, model = FIXED[int(asynchronous)]
+    route = _route(row, model, monkeypatch, server)
+    transcript = _sealed_transcript(route, server, asynchronous=asynchronous)
+
+    def refuse():
+        status, body = _sealed_refusal(server.requests[-1][1], "serialized")
+        body["detail"] = "This model's maximum context length is 128000 tokens."
+        return httpx.Response(status, json=_wrap_validator_message(body, as_object=as_object))
+
+    # A mistaken shape retry would restore the string and get an ordinary success.
+    _install_response(monkeypatch, refuse, match=lambda body: isinstance(body["messages"][3]["content"], list))
+    with pytest.raises(openai.BadRequestError) as failure:
+        _chat(route, transcript, asynchronous=asynchronous, tools=TOOLS)
+    [(request, body)] = server.requests
+    _assert_binding(request, body, row, model)
+    assert body["messages"][3]["content"][0]["cache_control"] == HOUR
+    assert is_size_refusal(failure.value) and not evidence.exists()
+
+
+@pytest.mark.parametrize("carrier", ["error-string", "error-object", "nested-error"])
+def test_wrapped_validator_preserves_current_codes_without_walking_the_wrapper(carrier):
+    from ouroboros._usage_response import provider_answer
+
+    text = '{"code":"context_length_exceeded"}'
+    _, body = _sealed_refusal({"messages": [{}, {}, {}, {"content": [{"text": text}]}]}, "serialized")
+    body = _wrap_validator_message(body, as_object=carrier == "error-object")
+    if carrier == "nested-error":
+        body["error"] = {"error": body["error"]}
+    body.update(type="invalid_request_error", metadata={"error_type": "invalid_api_key", "raw": "old raw diagnostic"},
+                wrapper="unrelated wrapper prose", usage={"message": "unrelated usage prose"},
+                previous_errors=[{"message": "an earlier error", "code": "historical_code"}])
+    if carrier != "error-string":
+        body["error"]["metadata"] = {"provider_error_code": "current_inner_code"}
+
+    answer = provider_answer(body)
+    expected = {"400", "invalid_request_error", "invalid_api_key"}
+    if carrier != "error-string":
+        expected.add("current_inner_code")
+    assert answer.walk_complete and answer.validator_echo and answer.status == 400
+    assert set(answer.own_codes()) == expected
+    assert [sentence for _, sentence, _ in answer.said] == ["Input should be a valid string"]
+
+
+def test_wrapped_validator_keeps_distinct_reasons_with_same_field_name():
+    from ouroboros._usage_response import provider_answer
+
+    _, body = _sealed_refusal({"messages": [{}, {}, {}, {"content": [{"text": "four"}]}]}, "serialized")
+    body = _wrap_validator_message(body, as_object=True)
+    body["error"].update(detail="Invalid tool result", metadata={"error_type": "string_type"})
+    body.update(detail="This model's maximum context length is 128000 tokens.", metadata={"error_type": "invalid_api_key"})
+    answer = provider_answer(body)
+    assert {body["detail"], body["error"]["detail"]} <= {text for _, text, _ in answer.said}
+    assert {"string_type", "invalid_api_key"} <= set(answer.own_codes())
+
+
+@pytest.mark.parametrize("provider_output_limit", [False, True], ids=["quoted-output-limit", "actual-output-limit"])
+def test_wrapped_validator_terminal_output_limit_comes_from_provider(peer, monkeypatch, provider_output_limit):
+    from ouroboros.loop_llm_call import classify_llm_exception
+
+    server, _ = peer
+    row, model = FIXED[0]
+    route = _route(row, model, monkeypatch, server)
+    transcript = _sealed_transcript(route, server, asynchronous=False, text="The old report mentioned max_tokens.")
+
+    def refuse():
+        status, body = _sealed_refusal(server.requests[-1][1], "serialized")
+        if provider_output_limit:
+            body["detail"] = "max_tokens must not exceed 64."
+        return httpx.Response(status, json=_wrap_validator_message(body, as_object=False))
+
+    _install_response(monkeypatch, refuse)
+    with single_physical_send(lambda _: None), pytest.raises(openai.BadRequestError) as failure:
+        _chat(route, transcript, asynchronous=False, tools=TOOLS)
+    assert len(server.requests) == 1
+    expected = "request_too_large" if provider_output_limit else "bad_request"
+    assert classify_llm_exception(failure.value).kind == expected
+
+
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("case,provider_fields", [
     pytest.param("detail", {"code": "context_length_exceeded"}, id="provider-size-code"),

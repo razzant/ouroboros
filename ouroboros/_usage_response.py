@@ -935,8 +935,7 @@ class AnswerObject:
 
 @dataclass(frozen=True)
 class ProviderAnswer:
-    """What each party in a provider's answer said (``provider_answer``): the current path outermost first, then
-    earlier upstream attempts of the same request (``history``)."""
+    """Provider testimony: current path outermost first, then earlier upstream attempts of this request (``history``)."""
 
     status: Optional[int] = None  # the integer ``error.code`` of a top-level error object: an HTTP 200 body's status
     said: Tuple[Tuple[str, str, bool], ...] = ()  # (speaker, sentence, history)
@@ -950,13 +949,12 @@ class ProviderAnswer:
         return [code for _speaker, code, history in self.codes if not history]
 
     def innermost(self) -> Tuple[str, str]:
-        """``(speaker, sentence)`` of the deepest party on the current path: an upstream's words, not its wrapper's."""
+        """Deepest current speaker and its first sentence, ahead of its wrapper."""
         own = [(speaker, text) for speaker, text, history in self.said if not history]
         return next((row for row in own if row[0] == own[-1][0]), ("", ""))
 
     def recognized_subtree(self, speaker: str, sentence: str, code: str) -> List[int]:
-        """Indices of the quoted current object (the one ``speaker`` said ``sentence`` in, else the one carrying
-        ``code``) and its subtree, excluding sibling diagnostics and earlier attempts."""
+        """Current object speaking the sentence (else carrying the code) and its descendants, excluding siblings/history."""
         root = next((i for i, obj in enumerate(self.objects) if not obj.history and obj.speaker == speaker
                      and (sentence in obj.sentences if sentence else code in obj.codes)), None)
         if root is None:
@@ -984,10 +982,8 @@ class ProviderAnswer:
         return path in ([], [""], ["error", ""], ["raw", "metadata"], ["error", "raw", "metadata"])
 
     def facts(self, quoted: Tuple[str, str] = ("", ""), **recognition: Any) -> Dict[str, Any]:
-        """This answer for the owner line and the mind that continues, sanitized: the quoted ``speaker`` and
-        ``sentence`` (the one that carried a recognition, else the innermost party's own; uncut, the arithmetic
-        reads it), every sentence as ``[speaker, sentence, history]`` (``said``), the current path's typed values
-        as ``[speaker, value]`` (``codes``) and what recognised it (``recognition``); only what it has."""
+        """Sanitized owner/mind facts: recognized or innermost speaker and uncut sentence (for arithmetic),
+        ``said`` triples including history, current ``codes`` pairs, and recognition; omit empty facts."""
         from ouroboros.utils import sanitize_tool_result_for_log
 
         def clean(text: str) -> str:
@@ -1002,14 +998,11 @@ class ProviderAnswer:
 
 def provider_answer(source: Any, *, exclude_attempt_history: bool = False,
                     include_request_echoes: bool = False) -> ProviderAnswer:
-    """Read the body and its explicit causes, or one supplied reply, by structure rather than gateway name.
-
-    Strings with spaces (and any nonempty ``message``) give sentences; bare, SSE and inline JSON give objects.
-    Prose around JSON stays a sentence; citation tails (#3858) and a validator's echoed input give no provider
-    evidence. ``provider_name`` names the speaker; typed error codes include metadata but never ``param``.
-    Lists are history only if their document states prose outside lists; callers can exclude explicit histories
-    even without it. Engine ``problem`` wrappers speak only via ``typed_values``. The raw quote conflict check
-    alone keeps the unfiltered walk for its conservative work/billing proof.
+    """Read one reply or explicit exception causes by structure, independent of gateway name.
+    Read prose (any nonempty ``message``) and objects from bare, SSE or inline JSON. Skip citation tails (#3858)
+    and validator echoes, but keep their sibling diagnostics. ``provider_name`` names the speaker; typed codes
+    include metadata, not ``param``. Lists are history beside prose; callers can always exclude explicit history.
+    Engine ``problem`` wrappers speak via ``typed_values``; only the conservative work/billing check walks echoes.
     """
     objects, left, validator_echo = [], [_ANSWER_WALK_LIMIT], False
 
@@ -1093,14 +1086,24 @@ def provider_answer(source: Any, *, exclude_attempt_history: bool = False,
         for value, rule, embedded, key in inner:  # an opened document applies the history rule to itself
             walk(value, speaker, history, states(value) if rule is None else rule, index, inline or embedded, key)
 
-    raised = isinstance(source, BaseException)
-    status = None
+    raised, status = isinstance(source, BaseException), None
     for item in ((source, source.__cause__, getattr(source.__cause__, "__cause__", None)) if raised else (source,)):
         if raised and (item is None or isinstance(getattr(item, "problem", None), dict)):
             continue
         payload = provider_failure_payload(item) if raised else item
         top = payload["error"] if isinstance(payload, dict) and isinstance(payload.get("error"), (dict, str)) else payload
+        prior_echo, validator_echo = validator_echo, False
         walk(top, "", False, states(top))
+        if validator_echo and top is not payload:
+            # The printed exception repeats the input. Read the envelope's own evidence separately instead.
+            sibling = {k: payload[k] for k in (*_ANSWER_CODE_KEYS, "message", "detail") if k in payload}
+            if isinstance(meta := payload.get("metadata"), dict):
+                sibling["metadata"] = {k: meta[k] for k in _ANSWER_CODE_KEYS if k in meta}
+            if sibling:
+                walk(sibling, "", False, states(sibling))
+            if not isinstance(top, dict) or "code" not in top:
+                top = sibling
+        validator_echo |= prior_echo
         if not raised and isinstance(top, dict) and type(code := top.get("code")) is int and 100 <= code <= 599:
             status = code
     ordered = sorted(objects, key=lambda obj: obj.history)  # the current path first, then earlier attempts
@@ -1111,8 +1114,7 @@ def provider_answer(source: Any, *, exclude_attempt_history: bool = False,
 
 def refusal_failure_payload(error: BaseException) -> Any:
     """Keep the full received provider error for accounting when the SDK exposes only its inner error."""
-    response = getattr(error, "response", None)
-    if response is None:
+    if (response := getattr(error, "response", None)) is None:
         return provider_failure_payload(error)
     body = _plain(getattr(error, "body", None))
     if _unread_native_reply(response):
@@ -1333,8 +1335,7 @@ def _reply_shows_work(body: dict, *, provider: str = "", quoted=None, for_zero=F
 
 def quoted_replies(raw: Any, limit: int = _ANSWER_WALK_LIMIT) -> Optional[list]:
     """The replies a gateway quotes (``metadata.raw``): a JSON document or list, or SSE frames (the gateway can quote
-    only the frame data, omitting its final blank line); [] for plain words. None when the quote is not read whole:
-    malformed, past ``limit`` replies, an SSE frame of another event type, or SSE events with no frame but [DONE]."""
+    frame data without the final blank line); [] for prose, None if malformed, over ``limit``, wrong SSE event, or only [DONE]."""
     try:
         if isinstance(raw, str) and raw.lstrip().startswith(("{", "[")):
             raw = json.loads(raw)
@@ -1478,8 +1479,7 @@ def processing_refusal_reason(provider, mode, status, body: Any) -> str:
 
 
 def typed_values(exc: Any, answer: ProviderAnswer) -> List[str]:
-    """Every typed value on a failure's current path, first seen first: the exception's ``code``/``type``, each
-    party's codes outermost first, then its capture's. An engine-typed problem speaks through the first alone."""
+    """Current codes, first seen first: exception (alone for engine problems), outer-to-inner replies, then capture."""
     capture = getattr(exc, "physical_attempt_capture", None)
     values = (getattr(exc, "code", None), getattr(exc, "type", None), *answer.own_codes(),
               getattr(capture, "provider_code", None), getattr(capture, "provider_error_type", None))

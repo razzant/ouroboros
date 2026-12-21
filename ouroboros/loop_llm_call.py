@@ -638,10 +638,10 @@ def classify_llm_exception(exc: Exception, safe_error: str = "") -> LlmErrorClas
     # A refusal the provider's own code and wording explain is no untyped client refusal, so the secondary
     # cited-number step (``context_anchor.cited_limit_refusal``, untyped only) and raw exception repr take nothing
     # from a previous answer it only cites (#3858).
-    # A rejected output field in the SDK's printed JSON names a parameter, not a stated size limit.
+    # SDK printouts can repeat a rejected parameter or a validator's echoed request, neither is a size limit.
     typed_param = cited_size_refusal(answer) or (status_code in (400, 422) and bool(request_parameter_refusal(exc)[1]))
     untyped = status_code in SIZE_REFUSAL_STATUSES and not typed_param
-    output_texts = (*(row[1] for row in answer.said), *(() if typed_param else (safe,)))
+    output_texts = (*(row[1] for row in answer.said), *(() if typed_param or answer.validator_echo else (safe,)))
     if size_family and any(_output_or_body_size_message(text) for text in output_texts):
         return LlmErrorClassification("request_too_large", False, status_code, provider_code, untyped=untyped)
     # Keep the size/output-limit rules above. Claudexor's accepted-response terminal can name an ordinary
