@@ -1340,8 +1340,8 @@ def _terminalize_failed_attempt(reservation: AttemptReservation, exc: BaseExcept
                     **physical_timing_fields(exc, reservation.attempt_id))
         return "settled"
     interrupted = getattr(exc, "interrupted_tool_batch", False)
-    unpriced = interrupted and (getattr(exc, "response_body_error", False) or (
-        isinstance(receipt, dict) and receipt.get("complete") is True and receipt.get("attempt_id") == reservation.attempt_id))
+    from ouroboros.zai_chat import interrupted_batch_end
+    unpriced = interrupted and interrupted_batch_end(exc, reservation.attempt_id)
     if not tier_conflict and not usage.get("_failure_price_disputed"):
         if not interrupted and isinstance(stream_usage, dict) and stream_usage and not any(
                 isinstance(frame, dict) and frame.get("object") == "response" for frame in getattr(exc, "stream_prior_usage", None) or ()):
@@ -1349,11 +1349,12 @@ def _terminalize_failed_attempt(reservation: AttemptReservation, exc: BaseExcept
             # An accepted AI/ML assembly may keep its counters after a failed close, but never a rejected price.
             unpriced = not billed or provider == "aimlapi" and isinstance(getattr(exc, "_assembled_chat_usage", None), dict)
         if unpriced:  # Estimates use the frame's own facts and its bound send's TTL; an empty TTL means unbound.
-            settle_attempt(reservation, {**named, **usage}, token_source=exc,
+            settle_attempt(reservation, {**named, **usage}, cost_usd=None, cost_final=False, token_source=exc,
                            estimate_cache_ttl=_usage_settlement.frame_estimate_ttl(reservation, request, exc))
             return "settled"
     mark_unresolved(reservation, _usage_settlement.failure_description(exc), token_source=exc, **named,
-                    cost_invalid=(provider == "aimlapi" or interrupted) and bool(usage.get("cost_invalid")), _response_end=end)
+                    cost_invalid=(provider == "aimlapi" or interrupted) and bool(usage.get("cost_invalid")),
+                    _response_end={"local_response_ended": True} if unpriced else end)
     return "unresolved"
 
 

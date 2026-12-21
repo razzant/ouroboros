@@ -7,6 +7,7 @@ round's ``llm_round`` also carries what the host did to prepare it (``round_wind
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import copy
 import hashlib
@@ -40,6 +41,36 @@ def short_error_text(value: Any, limit: int = 220) -> str:
     if len(text) <= limit:
         return text
     return text[: limit - 3] + "..."
+
+
+def retain_stream(raw, partial, facts, error=None):
+    """Keep exact wire and partial assembly private under this attempt."""
+    from ouroboros import config
+    from ouroboros.observability import write_blob
+    from ouroboros.usage_accounting import current_usage_scope, current_physical_attempt_drive_root
+
+    scope = current_usage_scope()
+    attempt_id = facts["attempt_id"]
+    wire = raw if isinstance(raw, (bytes, bytearray)) else b"".join(raw)
+    evidence = {"wire_base64": base64.b64encode(wire).decode("ascii"), "partial_assembly": partial, **facts}
+    try:
+        if not attempt_id:
+            raise RuntimeError("stream has no physical attempt identity")
+        root = current_physical_attempt_drive_root() or (scope.drive_root if scope is not None else config.DATA_DIR)
+        # Only a reference and structural facts, not the raw frames, enter the public projection.
+        raw_ref = write_blob(root, evidence, kind="json", task_id=getattr(scope, "task_id", ""))
+        retained = persist_call(root, task_id=str(getattr(scope, "task_id", "") or "llm"),
+                                call_id=f"physical_{attempt_id}_stream", call_type="physical_stream",
+                                payload={**facts, "private_wire_ref": raw_ref}, manifest=facts)
+        facts["manifest_ref"] = retained["manifest_ref"]
+    except Exception as retention_error:
+        facts["retention_error"] = type(retention_error).__name__
+        if error is not None:
+            error.stream_evidence = evidence
+    if error is not None:
+        error.stream_receipt = facts
+        error.stream_incomplete = True
+    return facts
 
 
 def emit_main_call_state(event_queue: Optional[queue.Queue], identity: Tuple[Any, ...],

@@ -17,7 +17,6 @@ host cut to give a local engine to a turn the owner awaits (``yielded_settlement
 
 from __future__ import annotations
 
-import base64
 import copy
 import json
 import math
@@ -41,6 +40,7 @@ from ouroboros._usage_response import (
 from ouroboros.credit_admission_evidence import HOST_USAGE_FIELDS, OPERATION, raw_fields
 from ouroboros.manual_pricing import pinned, stream_tier
 from ouroboros.provider_models import aimlapi_reply_meta
+from ouroboros.zai_chat import interrupted_usage
 
 
 @dataclass(frozen=True)
@@ -487,36 +487,6 @@ def failure_description(exc):
     return f"{type(exc).__name__}{suffix}: {exc}"
 
 
-def retain_stream(raw, partial, facts, error=None):
-    """Keep exact wire and partial assembly private under this attempt."""
-    from ouroboros import config
-    from ouroboros.observability import persist_call, write_blob
-    from ouroboros.usage_accounting import current_usage_scope, current_physical_attempt_drive_root
-
-    scope = current_usage_scope()
-    attempt_id = facts["attempt_id"]
-    wire = raw if isinstance(raw, (bytes, bytearray)) else b"".join(raw)
-    evidence = {"wire_base64": base64.b64encode(wire).decode("ascii"), "partial_assembly": partial, **facts}
-    try:
-        if not attempt_id:
-            raise RuntimeError("stream has no physical attempt identity")
-        root = current_physical_attempt_drive_root() or (scope.drive_root if scope is not None else config.DATA_DIR)
-        # Only a reference and structural facts, not the raw frames, enter the public projection.
-        raw_ref = write_blob(root, evidence, kind="json", task_id=getattr(scope, "task_id", ""))
-        retained = persist_call(root, task_id=str(getattr(scope, "task_id", "") or "llm"),
-                                call_id=f"physical_{attempt_id}_stream", call_type="physical_stream",
-                                payload={**facts, "private_wire_ref": raw_ref}, manifest=facts)
-        facts["manifest_ref"] = retained["manifest_ref"]
-    except Exception as retention_error:
-        facts["retention_error"] = type(retention_error).__name__
-        if error is not None:
-            error.stream_evidence = evidence
-    if error is not None:
-        error.stream_receipt = facts
-        error.stream_incomplete = True
-    return facts
-
-
 def response_price_snapshot(body: dict) -> dict:
     """Keep numeric billing facts, not the Response snapshot: the stream's CAS owns the original bytes."""
     def money(value):
@@ -550,8 +520,8 @@ def response_price_snapshot(body: dict) -> dict:
     return {"object": "response", **found} if found else {}
 
 
-def _aimlapi_last_work_report(frames, last: int) -> int:
-    """Add counter evidence at its own wire position, not to the projected Chat token receipt."""
+def _last_counter_work_report(frames, last: int, *, nested_error=False) -> int:
+    """Add counter evidence on the wire frame axis. On Z.ai an error can restate the same counters."""
     high_water: dict[tuple, int | float] = {}
     for index, frame in enumerate(frames):
         sources = {("usage",): frame.get("usage")}
@@ -559,7 +529,9 @@ def _aimlapi_last_work_report(frames, last: int) -> int:
             if isinstance(meta := frame.get(name), dict):
                 sources[(name,)] = meta
                 sources[(name, "usage")] = meta.get("usage")
-        for source, usage in sources.items():
+        detail = frame.get("error") if nested_error else None
+        nested = ((("usage",), detail.get("usage")),) if isinstance(detail, dict) else ()
+        for source, usage in chain(sources.items(), nested):
             if not isinstance(usage, dict):
                 continue
             if (tools := usage.get("server_tool_use")) and not isinstance(tools, dict):
@@ -613,10 +585,12 @@ def completed_stream_price(accumulator):
         frame, raw = sole
         total = frame.get("total_cost_usd")
         amount, _, basis = reported_price(raw, total)
-        if amount is not None and amount > 0 and provider_cost_value(total) != 0:
+        if amount is not None and amount > 0 and provider_cost_value(total) != 0 and not (
+                provider == "zai" and frame.get("is_byok") is True and raw.get("is_byok") is not True):
             return amount, False, basis, False
     receipt = accumulator.token_receipt
-    last_work_report = _aimlapi_last_work_report(frames, receipt.last_work_report) if aimlapi else receipt.last_work_report
+    last_work_report = (_last_counter_work_report(frames, receipt.last_work_report, nested_error=provider == "zai")
+                        if provider in {"aimlapi", "zai"} else receipt.last_work_report)
     terminal_count = _terminal_reports_after_work(reports, len(frames) - terminal_start, last_work_report)
     bill = _reconcile_failure_price(reports, terminal_count, provider=provider, prefer_standard=aimlapi)
     if bill.chosen is None:
@@ -626,7 +600,7 @@ def completed_stream_price(accumulator):
         eligible = selected < terminal_count  # Messages' start snapshot cannot supply a zero.
         if not eligible and not aimlapi and isinstance(accumulator, ChatAccumulator):
             # Chat can state the bill alongside its last counted output, before finish_reason arrives.
-            eligible = (0 <= receipt.last_work_report <= len(reports) - 1 - selected
+            eligible = (0 <= last_work_report <= len(reports) - 1 - selected
                         and bool(_reported_token_count(reports[selected][2], "completion_tokens", "output_tokens")))
         if not eligible or (bill.invalid and not bill.confirmed_zero):
             return None, True, "", False  # A provisional report is not an absent price to estimate again.
@@ -671,14 +645,25 @@ def priced_failure_usage(error: BaseException, payload: Any, provider: str, *, f
     reports.extend(_phase_reports(prior) if prior is not None else _billing_reports((
         ({"usage": stream_usage, "meta": getattr(error, "stream_meta", None)}, None),)))
     last_work_report = receipt.last_work_report if receipt is not None else -1
+    after_work_count = None
     if prior is not None:
         if not aimlapi_error:  # An explicit AI/ML error is a new bill report; preceding frames are provisional.
             terminal_count += getattr(error, "stream_prior_terminal_count", 0)
             if provider == "aimlapi":
-                last_work_report = _aimlapi_last_work_report(chain(prior, terminal_frames or ()), last_work_report)
-        if receipt is not None or last_work_report >= 0:
+                last_work_report = _last_counter_work_report(chain(prior, terminal_frames or ()), last_work_report)
+        if provider == "zai" and not isinstance(error, ProviderStreamError):
+            frames = (*prior, *(terminal_frames or ()))
+            last_work_report = _last_counter_work_report(frames, last_work_report, nested_error=True)
+            # One wire frame can hold two billing reports. Flatten only after taking its suffix.
+            after_work_count = end_of_envelopes + len(_phase_reports(frames[max(0, last_work_report):]))
+            terminal_count = min(terminal_count, after_work_count)
+        elif receipt is not None or last_work_report >= 0:
             terminal_count = _terminal_reports_after_work(reports, terminal_count, last_work_report,
                                                           envelopes=end_of_envelopes)
+    direct_counts = interrupted_usage(reports, stated) if interrupted and provider == "zai" else None
+    if direct_counts is not None and facts is not None:
+        facts.clear()
+        facts.update(direct_counts)
     routing = getattr(error, "openrouter_metadata", None)
     bill = _reconcile_failure_price(reports, terminal_count, routing=(routing,) if isinstance(routing, dict) else (),
                                     provider=provider, prefer_standard=aimlapi_finish and not end_of_envelopes)
@@ -693,8 +678,8 @@ def priced_failure_usage(error: BaseException, payload: Any, provider: str, *, f
         if aimlapi_error and selected >= end_of_envelopes:
             return None  # Only the error itself can declare a final zero after a provider rejection.
         # Flat wire reports follow the SDK/error envelopes in newest-first order.
-        stale = (prior is not None and selected >= end_of_envelopes
-                 and len(reports) - 1 - selected < last_work_report)
+        stale = (selected >= after_work_count if after_work_count is not None else
+                 prior is not None and selected >= end_of_envelopes and len(reports) - 1 - selected < last_work_report)
         unfinished_aimlapi_zero = (provider == "aimlapi" and prior is not None and not aimlapi_finish
                                    and selected >= terminal_count and (last_work_report >= 0
                                        or stream_shows_work(stream_attempt_receipt(error))))
@@ -727,7 +712,9 @@ def priced_failure_usage(error: BaseException, payload: Any, provider: str, *, f
         elif not bill.confirmed_zero and not choice_final and refusal_conflicts(
                 error, check_stream_framing=False, retained_payload=payload):
             return None
-    if isinstance(assembled := getattr(error, "_assembled_chat_usage", None), dict):
+    if direct_counts is not None:
+        usage = direct_counts
+    elif isinstance(assembled := getattr(error, "_assembled_chat_usage", None), dict):
         # Cleanup failed after Chat accepted the assembly. Keep the reply's normal accounting counters,
         # not the independent wire receipt or the per-report fallback used when no usable assembly exists.
         usage, _, _ = usage_from_response({"usage": assembled}, provider=provider, provider_reported_cost_only=True)

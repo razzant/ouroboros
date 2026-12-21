@@ -18,12 +18,14 @@ def _freeze_slot_clock(monkeypatch, *slot_ids):
                         lambda slot: start if not slot_ids or slot in slot_ids else real(slot))
 
 
-def test_keyed_terminal_api_error_is_replayed_while_sibling_is_late(tmp_path, monkeypatch):
+@pytest.mark.parametrize('unpriced_rejection', [False, True], ids=['http', 'zai-rejection-with-unresolved-price'])
+def test_keyed_terminal_api_error_is_replayed_while_sibling_is_late(tmp_path, monkeypatch, unpriced_rejection):
     """A settled API slot must not be bought twice while its cycle sibling settles."""
     import threading
     from types import SimpleNamespace
 
-    from ouroboros.review_custody import run_custodied_review_slots
+    from ouroboros.llm_stream import RejectedProviderStream
+    from ouroboros.review_custody import _attach_worker_exception_facts, run_custodied_review_slots
     from ouroboros.review_execution import ReviewRouteKind
     from ouroboros.review_substrate import ReviewActorRecord, ReviewRequest, ReviewSlot
     from ouroboros.usage_accounting import UsageScope
@@ -51,15 +53,19 @@ def test_keyed_terminal_api_error_is_replayed_while_sibling_is_late(tmp_path, mo
             late_started.set()
             assert release_late.wait(60), "late sibling was never released"
             late_finished.set()
-        return ReviewActorRecord(
+        actor = ReviewActorRecord(
             slot_id=slot.slot_id, model=slot.model, status="error",
             error=f"{slot.slot_id} terminal API error", operation_id=operation_id,
-            http_status=500 if slot.slot_id == "fast" else 503,
-            # A terminal actor is sufficient for same-cycle custody.  The
-            # optional PhysicalAttemptCapture is intentionally absent here,
-            # matching adapters that return only the typed actor record.
+            http_status=(None if unpriced_rejection else 500) if slot.slot_id == 'fast' else 503,
             usage={},
         )
+        if slot.slot_id == 'fast' and unpriced_rejection:
+            error = RejectedProviderStream('Interrupted direct reply')
+            error.interrupted_tool_batch = True
+            error.stream_receipt = {'attempt_id': 'zai-wire', 'complete': True}
+            error.physical_attempt_capture = SimpleNamespace(provider='zai', attempt_id='zai-wire', state='unresolved')
+            _attach_worker_exception_facts(actor, error)
+        return actor
 
     def error_actor(slot, error, operation_id="", operation_state="settled"):
         return ReviewActorRecord(
@@ -86,6 +92,11 @@ def test_keyed_terminal_api_error_is_replayed_while_sibling_is_late(tmp_path, mo
         assert {actor.slot_id: actor.operation_state for actor in second} == {
             "fast": "settled", "late": "in_flight",
         }
+        if unpriced_rejection:
+            before, after = (next(actor for actor in wave if actor.slot_id == 'fast') for wave in (first, second))
+            assert before.operation_id == after.operation_id and not after.late_result_pending
+            assert after.usage['physical_attempt_state'] == 'unresolved'
+            assert after.usage['interrupted_batch_end_attempt_id'] == 'zai-wire'
     finally:
         release_late.set()
         assert late_finished.wait(60), "late sibling did not finish"

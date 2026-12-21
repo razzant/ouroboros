@@ -23,8 +23,12 @@ from ouroboros._usage_response import (
     OUTPUT_LIMIT_FINISH_REASONS, TOOL_CALL_FINISH_REASONS, ChatUsageReceipt, merge_usage_reports, provider_answer, provider_cost_value,
     refusal_body_conflicts, reported_price, update_snapshot as _snapshot,
 )
-from ouroboros._usage_settlement import completed_stream_price, held_usage, response_price_snapshot, retain_stream, stated_meta
+from ouroboros._usage_settlement import completed_stream_price, held_usage, response_price_snapshot, stated_meta
+from ouroboros.llm_observability import retain_stream
 from ouroboros.manual_pricing import stream_tier
+from ouroboros.zai_chat import (
+    ZAI_INTERRUPTED_FINISHES, choice_index, has_calls, interrupted_stream_frame, message_has_work,
+)
 
 
 class IncompleteProviderStream(RuntimeError):
@@ -123,10 +127,6 @@ class ProviderStreamError(IncompleteProviderStream):
         return (STREAM_403_WORDS.get(self.stream_403_display_kind, STREAM_403_TIMEOUT_WORDS)
                 if self.numeric_stream_403 else "")
 
-
-# Direct Z.ai Chat, https://docs.z.ai/api-reference/llm/chat-completion (docs, 2026-12-21).
-# Recheck on protocol changes: a missing failure can release partial calls; unrelated labels keep their meaning.
-ZAI_INTERRUPTED_FINISHES = frozenset({"network_error", "sensitive", "model_context_window_exceeded"})
 
 # The usage key under which the Chat adapter states its selected choice's label from the receipt's
 # ``later_output_limits``: a plain string, host-owned like ``response_finish_reason``, which it never replaces.
@@ -327,7 +327,8 @@ class ChatAccumulator(_Accumulator):
         self.body: dict = {"object": "chat.completion"}
         self.merge_usage = held_usage if provider == "aimlapi" else merge_usage_reports
         common = ("usage", "total_cost_usd", "metadata", "openrouter_metadata")
-        self.report_keys = (*common, "meta", "is_byok") if provider == "aimlapi" else common
+        self.report_keys = (*common, "meta", "is_byok") if provider == "aimlapi" else (
+            (*common, "error", "is_byok") if provider == "zai" else common)
         self.choices: dict[int, dict] = {}
         self.expected_choices = expected_choices
         self.interrupted_finishes: dict[int, str] = {}
@@ -356,17 +357,20 @@ class ChatAccumulator(_Accumulator):
         self.token_receipt.observe_frame(chunk, len(self.usage_reports))
         self.token_receipt.tiers.observe(chunk)  # Chat alone states its tier per frame; elsewhere the envelope does
         if isinstance(chunk.get("error"), dict):
-            # The exception carries this frame's total verbatim. Keep the preceding envelope as a fallback.
-            _snapshot(self.body, {key: value for key, value in chunk.items()
-                                  if key not in {"choices", "usage", "object", "total_cost_usd"}})
-            raise ProviderStreamError(chunk, usage=merge_usage_reports(self.body.get("usage"), chunk.get("usage")),
-                                      prior_usage=self.usage_reports)
+            error = ProviderStreamError(chunk, usage=merge_usage_reports(self.body.get("usage"), chunk.get("usage")),
+                                        prior_usage=self.usage_reports)
+            if (error.explicit_timeout or self.token_receipt.tiers.provider != "zai" or not
+                    interrupted_stream_frame(chunk.get("choices"), self.choices, self.expected_choices)):
+                _snapshot(self.body, {key: value for key, value in chunk.items()
+                                      if key not in {"choices", "usage", "object", "total_cost_usd"}})
+                raise error
+            # The mixed frame's error stays on the private wire and in the ordered billing reports.
         report = {key: chunk[key] for key in self.report_keys if chunk.get(key) is not None}
         for key, value in chunk.items():
             if key == "service_tier":
                 self.body[key] = value  # A later explicit null withdraws an earlier tier.
                 continue
-            if key in {"choices", "object", "obfuscation"} or value is None:
+            if key in {"choices", "object", "obfuscation"} or value is None or (key == "error" and isinstance(value, dict)):
                 continue
             if key in {"id", "model"} and self.body.get(key) not in (None, value):
                 self._note(f"{key}: {self.body[key]!r} then {value!r}; kept first")
@@ -396,9 +400,8 @@ class ChatAccumulator(_Accumulator):
         if not isinstance(update, dict):
             self._note(f"choice at position {position} is not an object; skipped")
             return
-        index = update.get("index")
-        if not _valid_index(index) or (self.expected_choices == 1 and index != 0):
-            index = 0 if self.expected_choices == 1 else position
+        index = choice_index(position, update, self.expected_choices)
+        if not _valid_index(update.get("index")) or index != update["index"]:
             self._note(f"choice at position {position}: index {update.get('index')!r}; used {index}")
         delta = update.get("delta")
         if not isinstance(delta, dict):
@@ -408,11 +411,9 @@ class ChatAccumulator(_Accumulator):
             self._note(f"choice {index}: delta is {type(delta).__name__}, not an object; treated as empty")
             delta = {}
         choice = self.choices.setdefault(index, {"index": index, "message": {"role": "assistant", "content": None}})
-        # OpenRouter's final usage frame repeats finish_reason and an empty
-        # delta. It updates accounting without creating a second answer.
         zai = self.token_receipt.tiers.provider == "zai"
-        substantive = any(value not in (None, "", [], {}) for part in (delta, update.get("message") if zai else None)
-                          if isinstance(part, dict) for key, value in part.items() if key != "role")
+        substantive = any(k != "role" and v not in (None, "", [], {}) for k, v in delta.items()) or (
+            zai and message_has_work(update.get("message"), choice["message"]))
         if substantive:
             self.token_receipt.last_work_report = len(self.usage_reports)
         if choice.get("finish_reason") and substantive:
@@ -441,7 +442,7 @@ class ChatAccumulator(_Accumulator):
         _snapshot(choice, {key: value for key, value in update.items()
                            if key not in {"delta", "logprobs", "index", "finish_reason"}})
         if zai:
-            self.requires_done |= label in TOOL_CALL_FINISH_REASONS or any(choice["message"].get(k) for k in ("tool_calls", "function_call"))
+            self.requires_done |= label in TOOL_CALL_FINISH_REASONS or has_calls(choice["message"])
             if label in ZAI_INTERRUPTED_FINISHES:
                 self.interrupted_finishes.setdefault(index, label)  # Drain through usage first.
 

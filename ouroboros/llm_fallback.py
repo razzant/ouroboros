@@ -19,7 +19,7 @@ from functools import partial
 from typing import Any, Dict, Optional
 
 from ouroboros._usage_response import (
-    ChatUsageReceipt, _first_chat_choice, _plain, failed_chat_completion, failed_chat_completion_shows_work, provider_body_error,
+    _plain, failed_chat_completion, failed_chat_completion_shows_work, provider_body_error,
     refusal_body_conflicts, refusal_failure_payload, stamp_physical_timing,
 )
 from ouroboros.llm_ollama import forget_rejection, limit_compatible_send
@@ -49,7 +49,8 @@ from ouroboros.llm_attempt import (
 from ouroboros.deadline_utils import physical_dispatch_timeout
 from ouroboros.pricing import openrouter_has_conditional_media
 from ouroboros.pricing_catalog import pin_tariff
-from ouroboros.llm_stream import ZAI_INTERRUPTED_FINISHES, ProviderStreamError, consume_stream, consume_stream_async
+from ouroboros.llm_stream import ProviderStreamError, consume_stream, consume_stream_async
+from ouroboros.zai_chat import reject_interrupted_json
 from ouroboros.openai_responses import responses_route
 from ouroboros.openai_responses_custody import EXCHANGE_TARGET_KEY, REPLAYED_TARGET_KEY, replay_exposure
 from ouroboros.qwencloud import mark_qwencloud_attempt
@@ -134,17 +135,7 @@ def _check_received_error(client, response, request, target, candidate, *, accou
     zai_json = request.provider == "zai" and not candidate.get("stream")
     body = _plain(response) if tier or zai_json else None
     if zai_json and isinstance(body, dict):
-        choice = _first_chat_choice(body)
-        message, finish = choice.get("message"), str(choice.get("finish_reason") or "").strip().lower()
-        if finish in ZAI_INTERRUPTED_FINISHES and isinstance(message, dict) and (
-                message.get("tool_calls") or message.get("function_call")):
-            error = RuntimeError(f"Interrupted tool batch ({finish})")
-            error.provider_response_received = error.response_body_error = error.adapter_typed_body = True
-            error.status_code, error.response, error.body = 200, response, {"finish_reason": finish}
-            error.interrupted_tool_batch = error.stream_rejected = True
-            error._chat_usage_receipt = ChatUsageReceipt(getattr(last_physical_attempt_capture(), "attempt_id", ""), request.provider)
-            error._chat_usage_receipt.observe_frame(body, 0)
-            raise error  # Only the private evidence and billing reader opens the completion.
+        reject_interrupted_json(body, response, getattr(last_physical_attempt_capture(), "attempt_id", ""))
     if tier and (native := client._provider_body_error(body)):
         error = RuntimeError(str(native.get("message") or "Provider refused the submitted processing tier"))
         error.status_code, error.body = native.get("status_code", native.get("code")), body
