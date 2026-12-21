@@ -725,7 +725,8 @@ function closeNotificationReaders() {
 }
 
 mainChat = initChat({ ...ctx, ws: roomSocket(ws) });
-// The start's opening ends at the reader's own first move in Main's feed or its ↓: a key, wheel, touch or press (DESIGN "Unread").
+// A move in Main's feed, ↓ or an explicit question jump beats a late read cursor (DESIGN "Unread").
+mainChat.page.querySelector('.chat-question-nav')?.addEventListener('click', () => { mainOpening = false; });
 for (const id of ['chat-messages', 'chat-scroll-bottom']) for (const type of ['wheel', 'touchstart', 'pointerdown', 'keydown']) document.getElementById(id)?.addEventListener(type, () => { mainOpening = false; }, { passive: true });
 // Ctrl+F or Cmd+F searches the room in front (chat_search.js): Main while the focus is in it, else the open Project,
 // else Main while it is the page shown. Any other page, the drawer, a dialog or a menu keeps the key.

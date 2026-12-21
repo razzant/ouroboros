@@ -41,7 +41,8 @@ const IS_UNREAD = '(row) => unreadCount(row.visible_revision, state.projectSeenR
 function harness({ revision = null, seen = null, loaded = true, page = 'files', project = null, answer = () => ({}),
     view = readAhead } = {}) {
     const posts = [], badges = [], acks = [], landings = [];
-    const moves = {};  // what Main's feed (#chat-messages) and its ↓ (#chat-scroll-bottom) listen to
+    const moves = {};
+    const control = id => ({ addEventListener(type, move) { moves[`${id} ${type}`] = move; } });
     const context = vm.createContext({
         ...view,  // app.js imports these: a message read in full elsewhere, the observer mode (DESIGN "Unread")
         state: { mainVisibleRevision: revision, mainSeenRevision: seen, mainSeenLoaded: loaded, activePage: page },
@@ -49,15 +50,17 @@ function harness({ revision = null, seen = null, loaded = true, page = 'files', 
         updateUnreadBadge: () => badges.push(context.mainUnreadCount()),
         refreshSharedProjectSeen: () => posts.push(['shared']),
         acknowledgeMainAfterPaint: () => acks.push(context.state.mainVisibleRevision),
-        mainChat: { showLatest: (options) => landings.push(options?.arrive === true), resume: (arrive) => landings.push(['resume', arrive]) },
-        document: { getElementById: (id) => ({ addEventListener(type, move) { moves[`${id} ${type}`] = move; } }) },
+        mainChat: { page: { querySelector: control }, showLatest: (options) => landings.push(options?.arrive === true),
+            resume: (arrive) => landings.push(['resume', arrive]) },
+        document: { getElementById: control },
         fetchJson: async (url, init = {}) => {
             posts.push([url, init.method || 'GET', JSON.parse(init.body || '{}')]);
             return answer(JSON.parse(init.body || '{}'));
         },
     });
     vm.runInContext(liftLine('let mainBaselineRevision') + liftLine('let mainOpening') + ['mainOnScreen', 'mainUnreadCount', 'observeMainRevision', 'enterMain',
-        'mergeMainSeenRevision', 'markMainViewed', 'seedMainCursor'].map(lift).join('\n') + liftLine("for (const id of ['chat-messages'")
+        'mergeMainSeenRevision', 'markMainViewed', 'seedMainCursor'].map(lift).join('\n') + '\n' + liftLine("mainChat.page.querySelector('.chat-question-nav')")
+        + liftLine("for (const id of ['chat-messages'")
         + '\nglobalThis.mainUnreadCount = mainUnreadCount;'
         + ' globalThis.api = { observeMainRevision, mergeMainSeenRevision, markMainViewed, mainUnreadCount };', context);
     return { context, posts, badges, acks, landings, moves, api: context.api };
@@ -211,8 +214,9 @@ test('the app start lands an unread Main once; later arrivals never move it', ()
 
 test("the reader's own first move in Main ends the start's opening; Main is still offered its read", () => {
     const moves = Object.keys(harness().moves);
-    assert.deepEqual(moves.sort(), ['chat-messages', 'chat-scroll-bottom'].flatMap((id) => ['keydown', 'pointerdown',
-        'touchstart', 'wheel'].map((type) => `${id} ${type}`)), "the feed's keys, wheel, touch and press, and its ↓");
+    const gestures = ['chat-messages', 'chat-scroll-bottom'].flatMap((id) => ['keydown', 'pointerdown',
+        'touchstart', 'wheel'].map((type) => `${id} ${type}`));
+    assert.deepEqual(moves.sort(), ['.chat-question-nav click', ...gestures], 'question navigation, feed and ↓');
     for (const move of moves) {
         const moved = harness({ revision: 3, seen: null, loaded: false, page: 'chat' });
         moved.api.observeMainRevision(5);  // a slow cursor read: the opening still waits

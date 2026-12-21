@@ -225,6 +225,7 @@ def test_main_current_optional_question_survives_history_horizon_and_reload(wait
     log_chat("out", 1, 1, pointer["text"], task_id=task_id, message_meta=pointer, drive_root=root, require_write=True)
     for index in range(_DEFAULT_N_HUMAN + 12):
         log_chat("in", 1, 1, f"Later Main history row {index}", drive_root=root)
+    log_chat("out", 1, 1, "The newest standalone reply", drive_root=root, require_write=True)
 
     evidence = producer_evidence_dir(tmp_path / "screenshots", "ui-result",
                                      env="OUROBOROS_BROWSER_EVIDENCE_OUT")
@@ -248,17 +249,43 @@ def test_main_current_optional_question_survives_history_horizon_and_reload(wait
                     card = page.locator(f'#chat-messages .project-question-card[data-quiz-id="{quiz_id}"]')
                     pill = page.locator('#page-chat .chat-toolbar-row > button.chat-question-nav')
                     landings = []
-                    for visit in ("first", "reloaded"):
-                        if visit == "reloaded":
-                            page.reload()
+                    # Keep both ordinary openings. On a third, let the shared read cursor arrive
+                    # after the reader reached the question. It would open Main on the newest reply.
+                    held = []
+
+                    def hold_cursor(route):
+                        if route.request.method == "GET":
+                            held.append(route)
+                        else:
+                            route.continue_()
+
+                    for visit in ("first", "reloaded", "late cursor"):
+                        if visit == "late cursor":
+                            page.route("**/api/ui/preferences", hold_cursor)
+                        if visit != "first":
+                            page.reload(wait_until="domcontentloaded")
                         # The census names the question beyond the loaded history; it mounts no copy.
                         expect(pill).to_be_visible(timeout=30000)
                         expect(pill).to_have_text("1 question")
                         expect(pill).to_have_attribute("aria-label", "1 unanswered: show the next question")
                         assert card.count() == 0, "the census never mounts a copy"
-                        pill.click()
+                        if visit == "late cursor":
+                            page.locator('#chat-messages[data-history-hydrated="true"]').wait_for()
+                            assert held and canonical["main_visible_revision"] > 0 and page.evaluate("document.hasFocus()")
+                            pill.press("Enter")
+                        else:
+                            pill.click()
                         card.get_by_text("Unanswered · task finished", exact=True).wait_for()
-                        landing = pill_landing(page, quiz_id)
+                        if visit == "late cursor":
+                            before = pill_landing(page, quiz_id)
+                            assert before["focused"] and before["below_header"] >= 0, before
+                            prefs = _api(server.base_url, "GET", "/api/ui/preferences")
+                            page.unroute("**/api/ui/preferences", hold_cursor)
+                            for route in held:
+                                with page.expect_event("requestfinished", lambda req, own=route.request: req == own):
+                                    route.fulfill(json={**prefs, "main_seen_revision": 0, "read_ahead_revisions": {}})
+                            page.evaluate(_FRAMES)
+                        landing = {"visit": visit, **pill_landing(page, quiz_id)}
                         landings.append(landing)
                         assert landing["focused"], landing
                         assert landing["below_header"] >= 0 and landing["above_composer"] >= 0, landing
