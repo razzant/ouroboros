@@ -418,7 +418,7 @@ function pageSocket({ connected = true, opened = connected } = {}) {
 // the page's newest body (`latest()`) as app.js offers it: retired at every socket open until a read after it lands.
 function keptRoom(socket, { asPanel = true, seed = null, latest = () => null } = {}) {
     const chat = mountChat({ asPanel, latest: seed, ws: roomSocket(socket) });
-    const rooms = createRoomRetirement({ instances: new Map([['p', chat.instance]]), latestState: latest });
+    const rooms = createRoomRetirement({ instances: new Map([['p', chat.instance]]), latestSnapshot: () => ({ data: latest() }) });
     return {
         ...chat,
         away: () => (asPanel ? rooms.putAway('p') : rooms.suspend(chat.instance)),

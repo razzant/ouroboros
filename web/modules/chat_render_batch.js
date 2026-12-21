@@ -364,7 +364,8 @@ export function resayLiveCard(record, repaint, toolEvidenceView) {
             // Repaint this row's accepted outcome, which can differ from the card's current phase.
             const { terminalQuiet } = item.hostProjection;
             if (typeof terminalQuiet === 'boolean') item.headline = item.fullHeadline = taskPresentation(item.phase, terminalQuiet).headline;
-        } else if (toolEvidenceView && record.toolFold && item.dedupeKey === toolFoldKey(record)) {
+        } else if (placeholders.has(item)) Object.assign(item, placeholderWords());
+        else if (toolEvidenceView && record.toolFold && item.dedupeKey === toolFoldKey(record)) {
             const { headline, fullBody } = toolEvidenceView(record.toolFold);
             Object.assign(item, { headline, fullHeadline: headline, fullBody });
         } else if (item.waitKind) item.headline = item.fullHeadline = waitFoldLine(item.waitKind, record.waitFolds[item.waitKind]);
@@ -1143,46 +1144,51 @@ export function updateLiveTimelineItem(record, summary, { ts, rawTs, syntheticKe
 
 const toolFoldKey = record => `tools|${record.groupId}`;
 
-/** A new attempt retires only the old aggregate, not the invocation history or its disclosure. */
-export function resetToolFoldRow(record, journal) {
-    const index = record.items?.findIndex(item => item.dedupeKey === toolFoldKey(record)) ?? -1;
-    if (index < 0) return;
-    if (journal) {
-        const row = record.items[index];
-        retiringRows.delete(row);
-        Object.assign(row, { headline: journal.headline, fullHeadline: journal.headline,
-            fullBody: journal.fullBody, phase: journal.phase, receipt: journal.receipt });
-    } else {
-        const [row] = record.items.splice(index, 1);
-        record.expandedLineKeys?.delete(row.lineKey);
-    }
+/** A new attempt retires only the old aggregate, not the invocation history or its disclosure: the row says `view`, the
+ *  fold's projection, in place (its key, node and expansion stay). Only retireToolFoldRow takes the row away. */
+export function resetToolFoldRow(record, view) {
+    const row = record.items?.find(item => item.dedupeKey === toolFoldKey(record));
+    if (!row) return;
+    retiringRows.delete(row); placeholders.delete(row); finalRows.delete(row);
+    Object.assign(row, { headline: view.headline, fullHeadline: view.headline,
+        fullBody: view.fullBody, phase: view.phase, receipt: view.receipt });
     record.paintTimeline?.(record);
 }
 
-// A retired estimate's slot survives the selecting pass and any ongoing catch-up read in its room.
-const retiringRows = new WeakSet();
+// A retired estimate's slot survives the selecting pass and any ongoing catch-up read in its room, saying that read
+// (`placeholders`, retranslated with the card) until it settles. A final retirement waits for no read.
+const retiringRows = new WeakSet(), placeholders = new WeakSet(), finalRows = new WeakSet();
+const placeholderWords = () => {
+    const headline = tx('Tool calls');
+    return { headline, fullHeadline: headline, fullBody: tx('Loading saved history…') };
+};
 
 /** The new attempt has no evidence yet. While the room's history catch-up runs (a reconnect's, a return's to a room
  *  left unheld), retire the estimate immediately but let history fill its existing slot, preserving the node, expansion
  *  and focus in either arrival order. The room supplies that read's promise, which settles on paint, failure or
  *  cancellation. An ordinary selection can fill the slot in its synchronous pass. If neither supplies evidence, retire
- *  the row and update Notes in the viewport write. */
-export function retireToolFoldRow(record) {
+ *  the row and update Notes in the viewport write. A proven zero (`view.displayCount` 0) has nothing a read could add:
+ *  it retires at once, saying no read, even when an earlier retirement is still waiting. A card its room has let go
+ *  (`record.alive`) only leaves its model: nothing is painted or focused for it. */
+export function retireToolFoldRow(record, view) {
     const row = record.items?.find(item => item.dedupeKey === toolFoldKey(record));
-    if (!row || retiringRows.has(row)) return;
+    const final = view?.displayCount === 0;
+    if (!row || retiringRows.has(row) && !(final && !finalRows.has(row))) return;
     retiringRows.add(row);
-    if (record.toolHistory?.()) {
-        const headline = tx('Tool calls');
-        Object.assign(row, { headline, fullHeadline: headline, fullBody: tx('Loading saved history…'), phase: 'result' });
+    if (final) { finalRows.add(row); placeholders.delete(row); }
+    else if (record.toolHistory?.()) {
+        placeholders.add(row);
+        Object.assign(row, placeholderWords(), { phase: 'result' });
         record.paintTimeline?.(record);
     }
     const settle = () => {
         if (!retiringRows.has(row)) return;
-        const pending = record.toolHistory?.();
+        const pending = !finalRows.has(row) && record.toolHistory?.();
         if (pending) { void pending.then(settle); return; }
-        retiringRows.delete(row);
+        retiringRows.delete(row); placeholders.delete(row); finalRows.delete(row);
         const index = record.items.indexOf(row), el = record.timelineEl;
         if (index < 0) return;
+        if (record.alive?.() === false) { record.items.splice(index, 1); return; }
         const node = Array.from(el?.children || []).find(child => child.dataset?.liveLineKey === String(row.lineKey || ''));
         const doc = el?.ownerDocument, active = doc?.activeElement;
         const focused = node?.contains(active);
@@ -1204,10 +1210,11 @@ export function retireToolFoldRow(record) {
  *  with nothing to say (toolEvidenceView `visible`) draws no row and retires one, live, on replay and at the ending
  *  alike; a call's own diagnostic is its caller's. */
 export function upsertToolFoldRow(record, view, ts, rawTs) {
-    if (view.visible === false) { retireToolFoldRow(record); return { timelineUpdate: 'none' }; }
+    if (view.visible === false) { retireToolFoldRow(record, view); return { timelineUpdate: 'none' }; }
     const syntheticKey = toolFoldKey(record);
     const held = record.items.find((item) => item.dedupeKey === syntheticKey);
-    if (held) retiringRows.delete(held);  // folded again before its retirement: the row lives on (retireToolFoldRow)
+    // Folded again before its retirement: the row lives on (retireToolFoldRow).
+    if (held) { retiringRows.delete(held); placeholders.delete(held); finalRows.delete(held); }
     return updateLiveTimelineItem(record, view, {
         ts: held ? '' : ts, rawTs, syntheticKey, headline: view.headline, inPlaceByKey: true, whole: true,
     });

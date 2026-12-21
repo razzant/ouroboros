@@ -31,6 +31,7 @@
 
 import { notifyRetainedSelectionReleased, rangeFromEndpoints } from './selection_lifecycle.js';
 import { heldOwnerReceipt, isRoutingAck, routingAckBubble } from './chat_history_replay.js';
+import { nextRevisionOrder } from './chat_timeline_order.js';
 
 function keptRanges(page) {
     const selection = page.ownerDocument?.getSelection?.();
@@ -61,7 +62,7 @@ function giveBackRanges(page, ranges, backward) {
     return selection.rangeCount > 0 && !selection.isCollapsed;
 }
 
-export function createRoomRetirement({ instances, cancelPaint = () => {}, restorePlaces = () => {}, latestState = () => null }) {
+export function createRoomRetirement({ instances, cancelPaint = () => {}, restorePlaces = () => {}, latestSnapshot = () => null }) {
     const retiring = new Map();  // pid → the instance leaving the screen
     const turns = new Map();     // pid → which exit that is
     const forgotten = new Set(); // pids the registry says are going away, until their room is let go
@@ -112,8 +113,8 @@ export function createRoomRetirement({ instances, cancelPaint = () => {}, restor
         inst.ws.resume();
         inst.back?.(showEvent);  // what Main kept is drawn first (chat.js), before the census below reads anything
         inst.page.dispatchEvent?.(new Event('ouro:feed-width-settled', { bubbles: true }));
-        const state = latestState();
-        if (state) inst.hydrateStateSnapshot?.(state, 0);
+        const snapshot = latestSnapshot();
+        if (snapshot?.data) inst.hydrateStateSnapshot?.(snapshot.data, 0, snapshot.dispatchOrder);
     };
     const setLeaving = (inst, leaving) => {
         // WebKit drops a range when its room becomes inert. Keep the place and selection before that write.
@@ -233,6 +234,24 @@ const cutWindow = ({ reason_code: refused, window } = {}) => Boolean(refused)
     || Boolean(window?.truncated_by?.some?.(cause => String(cause).endsWith('_projection_failed')));
 const degradedWindow = (data = {}) => cutWindow(data)
     || Boolean(data.window?.truncated_by?.some?.(cause => String(cause).endsWith('_source_unavailable')));
+
+/** The transport owns the occurrence of a gap; the card owns what that means for its count. */
+export function roomToolGaps(ws, cards, note, write, owed) {
+    let order;
+    const mark = () => {
+        order = nextRevisionOrder();
+        write(() => {
+            let changed = false;
+            for (const card of cards.values()) changed = note(card, order) || changed;
+            return changed;
+        });
+    };
+    const recovering = () => ws.replayingGap || owed();
+    return { mark, recovering,
+        open(deliveryGap) { if (deliveryGap && !ws.replayingGap) mark(); },
+        created(card, terminal) { if (order && !terminal && recovering()) note(card, order); },
+    };
+}
 
 /** Local owner rows in a drawn history window by which the host answers for a pending send: its dispatch entered
  * (`ingress_dispatched`), or, its process having ended, no dispatch fact at all, an outcome unknown that the bubble says
@@ -416,7 +435,8 @@ export function createRoomHistoryReturn({ ws, connected, isHidden, catchUp, prof
             const reconnect = typeof event?.previouslyConnected === 'boolean' ? event.previouslyConnected : !first;
             const reopened = !event?.resumed || closed;
             const reason = reopened || catchUp.reconnectOwed ? 'reconnect' : 'resume';
-            const recover = reconnect || missedBeforeOpen || catchUp.reconnectOwed || replaying && before > 0;
+            const deliveryGap = (event?.deliveryGap ?? reconnect) || missedBeforeOpen || catchUp.reconnectOwed;
+            const recover = deliveryGap || reconnect || replaying && before > 0;
             closed = missedBeforeOpen = false;
             heardOpen = seenSocket = true;
             // Begin the independent preferences read in this turn; only history waits for the frame batch.
@@ -428,7 +448,7 @@ export function createRoomHistoryReturn({ ws, connected, isHidden, catchUp, prof
                 return check(reason, wanted);
             }, current, recover || replaying ? reason : '', true);
             deferredOpen = recover ? flight : null;
-            return { first, reconnect, reopened, flight, current };
+            return { first, reconnect, reopened, deliveryGap, flight, current };
         },
         back() {
             if (!catchUp.newestRequest) return;  // the first snapshot itself will be new enough
@@ -611,7 +631,7 @@ export function createLookAway({ look, back }) {
 export function roomSocket(ws) {
     const subscriptions = new Set();
     // held: { frames: [[event, msg, socket, scope, weight, flood, replaceableInlineField]], chars, gap, full, ... }
-    let paused = false, keeping = false, held = null;
+    let paused = false, keeping = false, held = null, replayingGap = false;
     const proof = () => [ws.ws, ws.servingProfileScope?.() || ''];
     const start = (admits, receipt) => ({ frames: [], chars: 0, gap: false, full: false, admits, receipt, last: null, seen: {} });
     const shedFlood = () => {
@@ -677,6 +697,7 @@ export function roomSocket(ws) {
         get socket() { return ws; },  // the page's own socket, for what outlives the room's view of it (a live call)
         get paused() { return paused; },
         get holding() { return Boolean(held); },
+        get replayingGap() { return replayingGap; },
         send: (...args) => ws.send(...args),
         isConnected: () => !paused && ws.isConnected?.() !== false,
         serverAnswersWhileDown: () => !paused && ws.serverAnswersWhileDown?.() === true,
@@ -705,7 +726,7 @@ export function roomSocket(ws) {
             held = start(admits, receipt);
             reattach();
         },
-        release(owed = false, draw = (replay) => replay()) {
+        release(owed = false, draw = (replay) => replay(), noteGap = () => {}) {
             if (!held) return false;
             const { frames } = held;
             let { gap } = held, opened = false;
@@ -713,6 +734,10 @@ export function roomSocket(ws) {
             reattach();
             if (ws.foreignProfile?.() === true) return false;  // another profile serves now: the page reloads
             const [socket, scope] = proof();
+            // Tell the painter about known losses before a surviving terminal can settle its card.
+            const eligible = frames.filter(([event, , from, as]) => from && from === socket
+                && (event === 'open' || as === scope && (as || LIFECYCLE.has(event))));
+            gap ||= eligible.length < frames.length;
             let failures = 0;
             const dispatch = (event, msg) => {
                 const before = failures;
@@ -725,12 +750,10 @@ export function roomSocket(ws) {
             };
             try {
                 draw(() => {
-                    for (const [event, msg, from, as] of frames) {
-                        // Rows need this socket and its nonempty profile. Lifecycle proofs can arrive before it.
-                        if (!from || from !== socket || event !== 'open' && (as !== scope || !as && !LIFECYCLE.has(event))) {
-                            gap = true; continue;
-                        }
-                        if (dispatch(event, msg) && event === 'open') opened = true;
+                    if (gap) { noteGap(); replayingGap = true; }
+                    for (const [event, msg] of eligible) {
+                        const open = event === 'open';
+                        if (dispatch(event, open && gap ? { ...msg, deliveryGap: true } : msg) && open) opened = true;
                     }
                 });
             } catch {
@@ -740,8 +763,9 @@ export function roomSocket(ws) {
             }
             // A delivered open already asks for history. Otherwise a gap returns through the ordinary catch-up path.
             if ((gap || owed) && !opened && ws.isConnected?.() !== false) {
-                opened = dispatch('open', { previouslyConnected: true, resumed: true });
+                opened = dispatch('open', { previouslyConnected: true, resumed: true, deliveryGap: gap });
             }
+            replayingGap = false;
             // A thrown value can itself contain private frame data; report the failure count only.
             if (failures) console.warn('Room frame replay failed', { failures });
             return opened;

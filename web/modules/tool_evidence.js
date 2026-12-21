@@ -15,21 +15,23 @@ function ensureToolFold(record) {
 
 /** One frame's fact about one invocation: {key, status, receipt, tool, fact, attempt}. Start, wait and settlement are
  * independent facts, so a late or reordered start never reopens a settled call, and a true result replaces only one
- * the host settled itself (host_error, interrupted). `attempt` is the producer's own (a live frame's task_attempt): a
- * journal replay has none and never takes its carrier's, because one carrier holds every attempt. A start of an
- * attempt older than the card's, or than the newest the count was told of (`toolsAttempt`), is history: it is never
- * `calling`. */
-export function noteToolCall(record, observation) {
+ * the host settled itself (host_error, interrupted). A call a live frame told of is `heard`; a read (`order`) that carries
+ * its settlement before then is its `readAt`, and that read's own running aggregate counts it (noteToolHostMetrics
+ * `counted`). `attempt` is the producer's own (a live frame's task_attempt): a journal replay has none and never takes
+ * its carrier's, because one carrier holds every attempt. A start of an attempt older than the card's, or than the
+ * newest the count was told of (`toolsAttempt`), is history: it is never `calling`. */
+export function noteToolCall(record, observation, order) {
     const key = observation?.key;
     if (!record || !key) return record;
     const { calls } = ensureToolFold(record);
     const prev = calls.get(key);
     const fact = observation.fact || (['ok', 'error'].includes(observation.status) ? 'settled' : 'started');
-    const attempt = prev?.attempt ?? observation.attempt;
+    const attempt = prev?.attempt ?? observation.attempt, heard = Boolean(prev?.heard) || order == null;
     const next = { ...prev,
         receipt: prev?.receipt ?? Boolean(observation.receipt),
         tool: observation.tool || prev?.tool || '',
         ...(Number.isSafeInteger(attempt) ? { attempt } : {}),
+        ...(heard ? { heard } : {}),
     };
     if (fact === 'settled') {
         const provisional = (settled) => settled.hostError || settled.status === 'interrupted';  // tool_call_log.HOST_SETTLED_STATUSES
@@ -42,6 +44,10 @@ export function noteToolCall(record, observation) {
         } else if (observation.notStarted === true && observation.status === next.settlement.status
             && Boolean(observation.hostError) === next.settlement.hostError) {
             next.settlement = { ...next.settlement, notStarted: true };
+        }
+        if (!heard) {
+            next.readAt = order;
+            if (record.toolFold.host?.aggRead === order) next.counted = true;
         }
     } else if (fact === 'wait_ended') next.waitEnded = true;
     else next.started = true;
@@ -88,21 +94,41 @@ export function noteToolHostMetrics(record, host) {
         fold.worked = Math.max(fold.worked ?? 0, host.calls - host.routing - host.completion);
     const known = fold.host || {};
     const rise = key => (host?.[key] == null ? (known[key] ?? null) : Math.max(host[key], known[key] ?? 0));
-    // A gap (noteToolGap) is paid once: by a whole read dispatched since, or within one attempt by a live total (a read
-    // replays saved rows, whose totals may predate the gap) that counts every call seen and the total kept. Calls after
-    // it arrive live, so no later read or total reopens it.
+    // A gap (noteToolGap) is paid once: by a whole read dispatched since, or within one attempt by a total that counts
+    // every call seen and the total kept: the attempt's recorded total in a read sent since the gap (a globally bounded
+    // read still carries it whole), or a live measured one (a read replays saved rows, whose totals may predate the
+    // gap). A live total that lands while the room still owes its recovery (`toolRecovery`, else its read out:
+    // `toolHistory`) may be a superseded attempt's: it is held for this gap only, and pays it when a read sent since the
+    // gap, whose own scope did not fail, folds a row numbered with the card's attempt (`host.owned`) without learning a
+    // newer one. Calls after it arrive live, so no later read or total reopens it.
     if (fold.gap) {
         const seen = executionsOf([...fold.calls.values()]).length + (fold.legacy?.calls || 0);
-        if (adopted && !boundedRead(fold.coverage) && !toolReadFailed(fold.coverage)
-            || !fold.retried && host?.readOrder == null && Number.isInteger(host?.calls) && host.calls >= Math.max(known.calls ?? 0, seen))
-            fold.gap = record.toolsGap = undefined;
+        const total = !fold.retried && Number.isInteger(host?.calls) && host.calls >= Math.max(known.calls ?? 0, seen);
+        const since = order >= fold.gap, sound = !toolReadFailed(host?.evidence?.coverage);
+        const live = total && host.readOrder == null;
+        const recovering = live && Boolean(record.toolRecovery?.() || record.toolHistory?.());
+        if (recovering) fold.held = { gap: fold.gap, calls: Math.max(fold.held?.gap === fold.gap ? fold.held.calls : 0, host.calls) };
+        const held = fold.held?.gap === fold.gap && !fold.retried && since && sound && host.owned === true
+            && fold.held.calls >= Math.max(known.calls ?? 0, host.calls ?? 0, seen);
+        if (adopted && !boundedRead(fold.coverage) && !toolReadFailed(fold.coverage) || held || live && !recovering
+            || total && since && sound && host.stated === true)
+            fold.gap = record.toolsGap = fold.held = undefined;
     }
+    // Which calls the total counts. A live total is the attempt's end-of-attempt figure (task_metrics_event, task_eval,
+    // task_done, a terminal answer) and a recorded one (`stated`) its last word: either counts every call of the attempt,
+    // a straggling frame included (`final`). A running read's aggregate counts delivered results only, and the gateway
+    // joins it to the journal separately: it counts just the calls whose settlement its own read carried before any
+    // live frame told of them (`counted`, a bounded read's contract, #2400), never a call heard live, still running,
+    // or read since, whatever the reads' order or a rise of the value.
+    const running = Number.isInteger(host?.calls) && host.readOrder != null && host.stated !== true;
+    if (running) for (const call of fold.calls.values()) if (!call.heard && call.readAt === host.readOrder) call.counted = true;
     const listed = list => Object.values(list || {}).reduce((sum, n) => sum + (Number(n) || 0), 0);
     const next = host?.counts, size = typeof next === 'object' && listed(next);
     const counts = size && size >= listed(known.counts) ? next : known.counts ?? null;
     fold.host = {
         attempt: record.cardAttempt,
         calls: rise('calls'), errors: host?.errors ?? known.errors ?? null, routing: rise('routing'), completion: rise('completion'), counts,
+        final: Boolean(known.final || Number.isInteger(host?.calls) && !running), aggRead: running ? host.readOrder : known.aggRead,
         // A new count names its waits (possibly none); an old one has no such list.
         waits: host?.waits ? new Set(host.waits.map(id => `tool:${record.groupId}:${id}`))
             : host?.errors == null ? known.waits : undefined,
@@ -154,7 +180,7 @@ export function noteToolRetry(record, { attempt, order, switched = false } = {})
 export function noteToolGap(record, fold = false, order = nextRevisionOrder()) {
     record.toolsGap = order;
     record.toolsSince = Math.max(record.toolsSince ?? order, order);
-    if (fold || record.toolFold) ensureToolFold(record).gap = order;
+    if (fold || record.toolFold) Object.assign(ensureToolFold(record), { gap: order, held: undefined });
 }
 
 /** Every attempt the card's count is told of: a selection, an adoption, a numbered call or a numbered fact, whether or
@@ -191,7 +217,7 @@ export function noteToolCount(record, view) {
 function foldObservation(record, observation, order) {
     const key = observation.key;
     const prior = record.toolFold?.calls.get(key)?.settlement;
-    noteToolCall(record, observation);
+    noteToolCall(record, observation, order);
     const call = record.toolFold?.calls.get(key);
     if (observation.direct === true) noteZeroBased(record, call?.attempt, order);
     noteToolAttempt(record, call?.attempt, { order });
@@ -280,13 +306,23 @@ export function toolEvidenceView(fold = null) {
         : complete && named.every(([name, n]) => liveCounts.get(name) === n));
     const partialNames = !complete && (named.length > 0 || liveCounts.size > 0);
     const partial = toolReadFailed(coverage) || (!bounded && observed < calls && (Boolean(coverage) || partialNames));
-    // The selected total vouches for the calls seen only when it counts at least as many: a lagging one does not.
-    const vouched = Number.isInteger(host?.calls) && host.calls >= observed;
+    // The selected total vouches for the calls seen only when it counts at least as many: a lagging one does not. Nor
+    // while it counts calls never identified here (a bounded journal, or a total above every call identified) and some
+    // call identified here is not proven among those it counts (noteToolHostMetrics `final`, `counted`): that call may
+    // or may not be one of them, so the total stays a known minimum, never summed with it, and a running one stays
+    // `calling`, until a terminal or recorded total or a whole read covers them. Within one attempt only: after a retry
+    // the journal spans attempts and a whole read decides (below).
+    const legacyCalls = fold?.legacy?.calls || 0;
+    const fresh = call => Number.isInteger(host?.calls) && !host.final && !fold.retried && !call.counted;
+    const after = executions.filter(fresh).length;
+    const ambiguous = after > 0 && (bounded || host.calls > executions.length + legacyCalls)
+        && host.calls > executions.length - after + legacyCalls;
+    const vouched = Number.isInteger(host?.calls) && host.calls >= observed && !ambiguous;
     // Frames the room may have missed (noteToolGap) leave calls unread until proof pays the gap (noteToolHostMetrics). A
     // retry may inherit some calls, and a lagging total over an incomplete read leaves calls unread: until the full
     // journal is read, the larger count is a minimum, and no call seen is not a proven zero.
     const gap = Boolean(fold?.gap);
-    const unsure = gap || (fold?.retried ? !coverage || partial || bounded : !vouched && (partial || bounded));
+    const unsure = gap || ambiguous || (fold?.retried ? !coverage || partial || bounded : !vouched && (partial || bounded));
     const atLeast = calls > 0 && unsure;
     const displayCount = calls === 0 && (partial || unsure) ? null : calls;
     const headline = displayCount === null ? tr('task.tools.history_incomplete', 'Tool history incomplete') : toolCallWords(displayCount, atLeast);
@@ -304,7 +340,8 @@ export function toolEvidenceView(fold = null) {
     const stated = [host?.calls, host?.errors, host?.routing, host?.completion, host?.counts].some(value => value != null);
     const lagging = Number.isInteger(host?.calls)
         && host.calls < executions.filter(call => call.live || host.attempt == null || !fold.retried).length;
-    const calling = live.some(call => call.status === 'calling' && (!stated || lagging || call.attempt > (host.attempt ?? -1)));
+    const calling = live.some(call => call.status === 'calling'
+        && (!stated || lagging || call.attempt > (host.attempt ?? -1) || ambiguous && fresh(call)));
     const waited = host?.waits?.size || live.some(call => call.waitEnded) || fold?.legacy?.wait_ended;
     return {
         phase: errors > 0 ? 'warn' : calling ? 'calling' : 'result',

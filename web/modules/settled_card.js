@@ -399,12 +399,12 @@ export function attemptOf(row) {
 }
 
 // The known minimum's mark changed: the folded row and the count the card's line reads say it at once, alike. A row
-// left with nothing to say (a proven zero, toolEvidenceView `visible`) retires through the selection's seam.
-function sayToolCount(record) {
+// left with nothing to say (a proven zero, toolEvidenceView `visible`) retires through the selection's seam. `view` is
+// the fold's projection when its caller has just computed it.
+function sayToolCount(record, view = record.toolFold && toolEvidenceView(record.toolFold)) {
     if (!record.toolFold) return;
-    const view = toolEvidenceView(record.toolFold);
     noteToolCount(record, view);
-    if (view.visible) resetToolFoldRow(record, view); else retireToolFoldRow(record);
+    if (view.visible) resetToolFoldRow(record, view); else retireToolFoldRow(record, view);
 }
 
 // What the card shows of its count: the folded row, or without one the line's count, which can be its one attempt's
@@ -424,8 +424,9 @@ export function noteCardLane(record, attempt, order) {
     const before = record.toolFold && toolEvidenceView(record.toolFold);
     const learned = noteZeroBased(record, ordinal, order);
     if (!(noteToolAttempt(record, ordinal, { order }) || learned) || !showsToolCount(record)) return false;
-    if (before && sameToolView(before, toolEvidenceView(record.toolFold))) return false;
-    (record.write || (write => write()))(() => { sayToolCount(record); record.paintMeta?.(); });
+    const view = record.toolFold && toolEvidenceView(record.toolFold);
+    if (before && sameToolView(before, view)) return false;
+    (record.write || (write => write()))(() => { sayToolCount(record, view); record.paintMeta?.(); });
     return true;
 }
 
@@ -435,8 +436,9 @@ export function noteCardGap(record, order) {
     if (record.finished || portalCard(record)) return false;
     const shown = showsToolCount(record), before = shown && toolEvidenceView(record.toolFold);
     noteToolGap(record, shown, order);
-    if (!shown || sameToolView(before, toolEvidenceView(record.toolFold))) return false;
-    (record.write || (write => write()))(() => { sayToolCount(record); record.paintMeta?.(); });
+    const view = shown && toolEvidenceView(record.toolFold);
+    if (!shown || sameToolView(before, view)) return false;
+    (record.write || (write => write()))(() => { sayToolCount(record, view); record.paintMeta?.(); });
     return true;
 }
 
@@ -468,7 +470,10 @@ export function selectCardAttempt(record, attempt, order) {
     const journal = observed || toolEvidenceIncomplete(record.toolFold?.coverage) ? toolEvidenceView(record.toolFold) : null;
     if (prior || (switched && record.toolFold)) {
         // Only an estimate left: the row waits for this reconciliation, which may fold the new attempt's calls into it.
-        if (!journal) { record.toolFold = null; retireToolFoldRow(record); } else resetToolFoldRow(record, journal);
+        // A journal with nothing to say (only calls proven not started) keeps its fold and retires the row; each such
+        // call's own diagnostic stays.
+        if (!journal) { record.toolFold = null; retireToolFoldRow(record); }
+        else if (journal.visible) resetToolFoldRow(record, journal); else retireToolFoldRow(record, journal);
         updateLiveCardCount(record);
     } else if (retrying || told) sayToolCount(record);  // a first selection of a later attempt: the calls seen so far are a minimum
     bindStandardRetry(record, attempt);  // a repeat said before any attempt was known belongs to the first one selected
@@ -668,16 +673,20 @@ export function foldCardMetrics(record, row, facts, selectedAttempt, recorded = 
         if (errors !== null) counts.toolErrors = errors;
     }
     const showRow = facts.journal || owned && (calls > 0 || errors > 0);
-    const summary = showRow || coverageOnly || owned && calls === 0 && record.toolFold?.coverage
-        ? noteToolHostMetrics(record, owned ? facts : { evidence: facts.evidence, readOrder: facts.readOrder }) : null;
+    // An explicit zero of the card's own attempt folds whenever its count is qualified (a read's scope, a gap to pay),
+    // so a gap it pays shows that zero in Details as soon as it is proven, in either arrival order (tool_evidence.js).
+    const summary = showRow || coverageOnly || owned && calls === 0 && (record.toolFold?.coverage || record.toolsGap)
+        ? noteToolHostMetrics(record, owned ? { ...facts, stated, owned: Number.isSafeInteger(attempt) }
+            : { evidence: facts.evidence, readOrder: facts.readOrder }) : null;
     if (summary) {
-        // A zero an accepted read proves is the count Details and Supervision say; the row has nothing left to say.
+        // A zero the fold proves is the count Details and Supervision say; the row has nothing left to say. An unproven
+        // one (displayCount null) leaves the count unsaid.
         if (summary.calls > 0 || record.toolCalls != null || record.toolFold.calls.size
-            || summary.displayCount === 0 && record.toolFold.coverage && record.attemptMetrics?.toolCalls === 0) {
+            || summary.displayCount === 0 && record.attemptMetrics?.toolCalls === 0) {
             noteToolCount(record, summary);
         }
         record.toolErrors = summary.errors;
-        if (!summary.visible) retireToolFoldRow(record);
+        if (!summary.visible) retireToolFoldRow(record, summary);
         else if (!showRow) resetToolFoldRow(record, summary);
     }
     // Journal evidence goes on to its diagnostics even when the aggregate draws no row (an interrupted call never started).

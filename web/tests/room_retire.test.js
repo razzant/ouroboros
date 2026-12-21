@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { durableChatMediaUrl } from '../modules/chat_activity.js';
-import { createCatchUp, createHeldAdmission, createLookAway, createRoomRetirement, roomSocket } from '../modules/room_retire.js';
+import { createCatchUp, createHeldAdmission, createLookAway, createRoomRetirement, roomSocket, roomToolGaps } from '../modules/room_retire.js';
 
 function room({ hidden = false, pending = false } = {}) {
     const page = { hidden, inert: false, dataset: {}, contains: (node) => node?.room === r };
@@ -43,11 +43,11 @@ test('a room on screen leaves whole for its exit, then is kept away: hidden, qui
     assert.deepEqual([r.calls.at(-1), r.ws.paused], ['stay', false], 'back: it stays and hears its frames again');
 });
 
-test('back, a room takes the last census at once, dated before anything it saw live; a new room is not treated as back', () => {
+test('back, a room takes the last census at once with its original dispatch order; a new room is not treated as back', () => {
     const instances = new Map();
     const census = { works: [] };
     const hydrated = [];
-    const rooms = createRoomRetirement({ instances, latestState: () => census });
+    const rooms = createRoomRetirement({ instances, latestSnapshot: () => ({ data: census, dispatchOrder: 37 }) });
     const r = room();
     r.hydrateStateSnapshot = (...args) => hydrated.push(args);
     instances.set('p1', r);
@@ -56,7 +56,24 @@ test('back, a room takes the last census at once, dated before anything it saw l
     rooms.putAway('p1');
     r.page.hidden = false;
     rooms.show('p1');
-    assert.deepEqual(hydrated, [[census, 0]]);
+    assert.deepEqual(hydrated, [[census, 0, 37]]);
+});
+
+test('one gap writes existing cards together and reaches cold active cards only during its recovery', () => {
+    const ws = { replayingGap: false }, cards = new Map([['a', 'a'], ['b', 'b']]);
+    let owed = true, writes = 0;
+    const notes = [];
+    const gaps = roomToolGaps(ws, cards, (card, order) => notes.push([card, order]) > 0,
+        mutate => { writes++; mutate(); }, () => owed);
+    gaps.open(false);
+    gaps.open(true);
+    gaps.created('cold terminal', { stamp: { attempt: 1 } });
+    gaps.created('cold active', null);
+    owed = false;
+    gaps.created('after recovery', null);
+    assert.equal(writes, 1);
+    assert.deepEqual(notes.map(([card]) => card), ['a', 'b', 'cold active']);
+    assert.equal(new Set(notes.map(([, order]) => order)).size, 1);
 });
 
 test('a room merely suspended (Main behind another place, a hidden window) keeps its reader and its playback', () => {
@@ -832,6 +849,24 @@ test('past its bound a held room lets its work\'s flood go first and keeps its d
     assert.deepEqual(heard, ['log:0', 'log:1', 'log:2', 'chat:kept'], 'within its bound the flood is kept like the rest');
 });
 
+for (const overflow of [false, true]) for (const heldOpen of [false, true]) {
+    test(`held replay reports ${overflow ? 'loss' : 'no loss'} before terminal, with ${heldOpen ? 'a kept' : 'a recovery'} open`, () => {
+        const ws = pageWs(), socket = roomSocket(ws), heard = [];
+        socket.on('log', msg => { if (msg.metric) heard.push(['metric', socket.replayingGap]); });
+        socket.on('chat', () => heard.push(['answer', socket.replayingGap]));
+        socket.on('open', msg => heard.push(['open', msg.deliveryGap ?? false]));
+        socket.hold();
+        for (let i = 0; i < (overflow ? 501 : 0); i++) ws.emit('log', { i });
+        ws.emit('log', { metric: true });
+        ws.emit('chat', {});
+        if (heldOpen) ws.emit('open', { previouslyConnected: true, resumed: true });
+        assert.equal(socket.release(true, draw => draw(), () => heard.push(['gap'])), true);
+        assert.deepEqual(heard, overflow ? [['gap'], ['answer', true], ['open', true]]
+            : [['metric', false], ['answer', false], ['open', false]]);
+        assert.equal(socket.replayingGap, false);
+    });
+}
+
 test('a held room\'s dialogue fills its bound at most, and a frame past the whole bound is never kept', () => {
     const ws = pageWs();
     const socket = roomSocket(ws);
@@ -923,7 +958,7 @@ test('byte pressure makes room for dialogue using only server-backed media, in a
 test('Main suspended keeps what it would draw; back, that is drawn before the census reads; a Project keeps nothing', () => {
     const instances = new Map();
     const order = [];
-    const rooms = createRoomRetirement({ instances, latestState: () => ({ works: [] }) });
+    const rooms = createRoomRetirement({ instances, latestSnapshot: () => ({ data: { works: [] } }) });
     const main = room();
     main.keeps = { admits: () => true, receipt: () => false };
     main.ws.pause = function (...args) { this.paused = true; order.push(['pause', ...args]); };

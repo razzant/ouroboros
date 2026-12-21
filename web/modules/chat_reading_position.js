@@ -492,9 +492,10 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
         updateButton();
         return true;
     }
-    const leftEnd = () => {
+    const leftEnd = (continuingGlide = false) => {
         const off = reached() - edge;
-        return (off < -1 || (off > drawnPast + 1 && !holding())) && !state.nearBottom() && feedBox() === settledBox;
+        return (off < -1 || (off > drawnPast + 1 && !continuingGlide && !holding()))
+            && !state.nearBottom() && feedBox() === settledBox;
     };
     // How far the boxes heard could have pulled the feed's end in since they were last reported: what shrank, and what
     // left (readScroll).
@@ -1258,10 +1259,12 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
                 const by = event.type === 'keydown' && (event.key === 'Home' || (event.key === 'ArrowUp' && event.metaKey))
                     ? 'home' : event.type;
                 const stood = direction > 0 && standing === `${generation} ${feedBox()}`;
+                // cancel clears the old glide. Its forward travel before the scroll event still belongs to that gesture.
+                const continuingGlide = direction > 0 && dragging === 'owed' && owedDir > 0 && !spent();
                 state.cancel(by !== 'home');
                 // A gesture toward an end already followed never leaves it. A reply can move that end
                 // before the gesture's frame, even when the feed was too short to scroll at all.
-                state.stick = direction > 0 && follow && sticking && !leftEnd();
+                state.stick = direction > 0 && follow && sticking && !leftEnd(continuingGlide);
                 // One toward newer stands where it begins (`edge`, carried by the owner's own writes): what arrives before
                 // its frame moves the end, not the reader (below). It begins at the live edge when it follows, when it is as
                 // near the end as a gesture's own end is read (nearBottom), or when the one it supersedes began there and it

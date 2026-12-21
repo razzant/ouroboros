@@ -148,7 +148,8 @@ export function createStateSnapshotSequencer(onApply, now = () => Date.now(), on
                 if (!generation || generation <= appliedGeneration) return false;
                 appliedGeneration = generation;
                 const own = withBindings(data);  // the body as it came: the Project rows it carries itself
-                latest = data = carryOpenQuestions(asked, heldFeed(asked, own));
+                data = carryOpenQuestions(asked, heldFeed(asked, own));
+                latest = { data, dispatchOrder };
                 changed = true;
                 if (data?.rooms && Array.isArray(data.works)) {
                     const fed = Array.isArray(data.projects);
@@ -180,7 +181,8 @@ export function createStateSnapshotSequencer(onApply, now = () => Date.now(), on
                 if (changed) tell();
             }
         },
-        latest: () => latest,
+        latest: () => latest?.data ?? null,
+        latestSnapshot: () => latest,
         watch(watcher) {
             watchers.add(watcher);
             return () => { watchers.delete(watcher); };

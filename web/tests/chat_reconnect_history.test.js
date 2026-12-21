@@ -2990,6 +2990,68 @@ const toolRow = (r, task = 'agg') => walkCard(r.messages, task)?.querySelector('
 const rowTitle = row => row?.querySelector('.chat-live-line-title')?.textContent || '';
 const cardMeta = (r, task = 'agg') => walkCard(r.messages, task)?.querySelector('[data-live-meta]')?.innerHTML || '';
 
+for (const gap of [false, true]) test(`first open ${gap ? 'after leaving a painted room marks the gap' : 'with continuous viewing keeps the exact count'}`, async t => {
+    const r = makeReconnectRoom(t, { chatId: 2, firstOpen: true, timelineText: true, initialRows: [evidenceRow(2)] });
+    await until(() => r.instance.hasPaintedHistory());
+    assert.match(rowTitle(toolRow(r)), /(?<!≥)2 tool calls/);
+    if (gap) { r.instance.leave(); r.ws.pause(); r.instance.stay(); r.ws.resume(); }
+    const release = r.hold('newest');
+    t.after(release);
+    if (gap) r.setWindow({ complete: false, truncated_by: ['progress_projection_failed'] });
+    r.firstConnect();
+    await quiet();
+    const expected = gap ? /≥2 tool calls/ : /(?<!≥)2 tool calls/;
+    assert.match(rowTitle(toolRow(r)), expected);
+    assert.match(cardMeta(r), expected);
+    assert.deepEqual(r.reads.map(read => read.reason), gap ? ['open', 'reconnect'] : ['open']);
+    release();
+    await quiet();
+    assert.match(rowTitle(toolRow(r)), expected, 'failed coverage cannot turn a known minimum into an exact count');
+    assert.equal(r.reads.length, gap ? 2 : 1);
+});
+
+for (const screen of ['Settings', 'hidden window']) for (const loss of ['none', 'flood', 'oversized log']) {
+    test(`${screen}: held replay preserves final delivery and its count with ${loss === 'none' ? 'no loss' : loss}`, async t => {
+        const settings = screen === 'Settings', chatId = settings ? 1 : 2;
+        const r = makeReconnectRoom(t, { chatId, timelineText: true, initialRows: [
+            evidenceRow(2, { chat_id: chatId }), evidenceRow(3, { task: 'finished', chat_id: chatId }),
+            { chat_id: chatId, role: 'assistant', task_id: 'finished', task_attempt: 1, task_terminal_status: 'completed',
+                text: 'Earlier end', ts: ts(4), history_id: 'chat:4', history_position: { source: 'chat', offset: 4 } },
+        ] });
+        await until(() => r.instance.hasPaintedHistory());
+        assert.match(rowTitle(toolRow(r)), /(?<!≥)2 tool calls/);
+        const finished = rowTitle(toolRow(r, 'finished'));
+        assert.ok(finished);
+        if (settings) { r.instance.leave(); r.ws.pause(r.instance.keeps.admits, r.instance.keeps.receipt); }
+        else r.setHidden(true);
+        const log = data => r.rawWs.emit('log', { type: 'log', chat_id: chatId,
+            data: { chat_id: chatId, task_id: 'agg', task_attempt: 1, ts: ts(5), ...data } });
+        log({ type: 'task_metrics_event', tool_calls: 2, tool_call_counts: { read_file: 2 } });
+        if (loss === 'flood') {
+            for (let i = 0; i < 501; i++) log({ type: 'tool_call_started', invocation_id: `missed-${i}`, tool: 'read_file' });
+        } else if (loss === 'oversized log') {
+            // This frame is dropped on its own, keeping the stale A1 metric immediately before the terminal.
+            log({ type: 'tool_call_started', task_attempt: 2, invocation_id: 'missed-a2', tool: 'read_file', output: 'x'.repeat(4_000_001) });
+        }
+        r.rawWs.emit('chat', { role: 'assistant', chat_id: chatId, task_id: 'agg', task_attempt: 1, ts: ts(6),
+            text: 'Surviving answer', content: 'Surviving answer', task_terminal_status: 'completed' });
+        const release = r.holdHistory();
+        t.after(release);
+        if (settings) { r.instance.stay(); r.ws.resume(); r.instance.back(); }
+        else r.setHidden(false);
+        const expected = loss === 'none' ? /(?<!≥)2 tool calls/ : /≥2 tool calls/;
+        assert.ok(r.messages.querySelectorAll('.chat-bubble').some(row =>
+            (row.querySelector('.message')?.innerHTML || row.innerHTML).includes('Surviving answer')));
+        assert.match(rowTitle(toolRow(r)), expected);
+        assert.match(cardMeta(r), expected);
+        assert.equal(rowTitle(toolRow(r, 'finished')), finished);
+        await until(() => r.reads.length >= 2);
+        await quiet();
+        assert.equal(r.reads.length, 2, 'one covering history read, no second replay refresh');
+        release();
+    });
+}
+
 // A Project left unheld and shown again may have missed frames (room_retire.js resume): its card's count stays, a known
 // minimum on both faces in the same row, until the return's read sent since proves it (R3 item 1).
 test('a return to a room left unheld keeps a count a minimum in its row until its read proves it', async (t) => {

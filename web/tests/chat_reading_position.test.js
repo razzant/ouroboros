@@ -4416,6 +4416,23 @@ test('focusing a visible control during forward travel does not cancel the remai
     assert.deepEqual([reading.stick, gap()], [true, 0]);
 });
 
+test('a third wheel keeps following through unreported forward travel into a reply, but a reversal leaves the end', t => {
+    for (const [travel, direction] of [[40, 20], [40, -20], [-40, 20]]) {
+        const { feed, reading, frame, wheel, gap, reply, writes } = endRoom(t);
+        wheel(20); reply(300); wheel(20); frame();  // following, with native travel still owed
+        assert.deepEqual([reading.stick, gap(), writes], [true, 300, []]);
+        feed.scrollTop += travel;  // the engine already moved, but has not sent scroll
+        wheel(direction);
+        reading.observe(); frame();
+        const follows = travel > 0 && direction > 0;
+        assert.deepEqual([reading.stick, gap(), writes], [follows, 300 - travel, []], `${travel}, then wheel ${direction}`);
+        if (direction < 0) { feed.scrollTop -= 20; reading.observe(); }
+        for (let i = 0; i < GLIDE_FRAMES + 3; i++) frame();
+        assert.deepEqual([reading.stick, gap(), writes], follows ? [true, 0, [260]]
+            : [false, 300 - travel + (direction < 0 ? 20 : 0), []]);
+    }
+});
+
 test('a focus revealing an earlier control under the glide a downward step still owes ends following there: neither the glide\'s rest nor a reply takes it off screen', t => {
     // The next step toward newer followed a reply landed between two steps begun at the very end; Shift+Tab to a control
     // above meanwhile was read as that glide's own scroll: following stood at the control, and the glide's rest pulled
@@ -4463,26 +4480,30 @@ test('a wheel toward newer gliding on to the very end follows a reply, unless a 
 });
 
 test('a reflow before the backward focus scroll keeps the revealed control and retires a pending wheel or glide', t => {
-    for (const gliding of [false, true]) for (const movedFirst of [false, true]) {
+    for (const motion of ['pending', 'gliding', 'third wheel']) for (const movedFirst of [false, true]) {
         const { feed, reading, frame, wheel, gap, reply, addRow, feedHeard, last } = endRoom(t);
         wheel(20);
-        if (gliding) {
+        if (motion !== 'pending') {
             reply(300); wheel(20); frame();  // following, but the wheel still owes travel
-            feed.scrollTop += 290; reading.observe(); frame();
+            if (motion === 'third wheel') { feed.scrollTop += 40; wheel(20); }
+            else { feed.scrollTop += 290; reading.observe(); frame(); }
             assert.equal(reading.stick, true);
         }
+        const beforeReveal = gap();
         const control = addRow({ historyId: 'chat:control', y: feed.scrollTop - 30, height: 30 });
         feed.children.splice(feed.children.indexOf(last), 0, feed.children.pop());
         if (movedFirst) feed.scrollTop -= 30;
         feedHeard.get('focusin')({ type: 'focusin', target: control });
         if (!movedFirst) feed.scrollTop -= 30;
+        if (motion === 'third wheel') { feed.clientHeight -= 20; feed.offsetHeight -= 20; }
         reading.reflow(() => {});
         assert.equal(control.getBoundingClientRect().top, 0, 'reflow cannot put the old line back over the control');
         frame();  // the focus frame runs before the scroll event is delivered
         reading.observe(); frame();
         for (let i = 0; i <= GLIDE_FRAMES; i++) frame();
         reply(300);
-        assert.deepEqual([reading.stick, gap(), control.getBoundingClientRect().top], [false, gliding ? 340 : 330, 0]);
+        assert.deepEqual([reading.stick, gap(), control.getBoundingClientRect().top],
+            [false, beforeReveal + 330 + (motion === 'third wheel' ? 20 : 0), 0], `${motion}, movedFirst=${movedFirst}`);
     }
 });
 

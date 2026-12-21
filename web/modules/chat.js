@@ -21,7 +21,7 @@ import { createChatMedia, showTaskIncidentToast } from './chat_media.js';
 import { createTextBubbles } from './chat_text_bubble.js';
 import { endLetters, letterRow } from './peer_letter_card.js';
 import { noticeLine } from './host_notice_text.js';
-import { createCatchUp, createHeldAdmission, createLookAway, createRoomHistoryReturn } from './room_retire.js';
+import { createCatchUp, createHeldAdmission, createLookAway, createRoomHistoryReturn, roomToolGaps } from './room_retire.js';
 import { createChatPreview, createRoomProfileLifecycle } from './chat_preview.js';
 import { createUnconfirmedSends } from './chat_attachments.js';
 import { createOwnerSendReceipts } from './chat_send_receipts.js';
@@ -271,7 +271,8 @@ export function createChatInstance({
         replies, composer: () => composer,
     });
     const liveCardRecords = new Map();
-    let toolGap;
+    let historyEndings;
+    const toolGaps = roomToolGaps(ws, liveCardRecords, noteCardGap, withStableViewport, () => catchUp.owed);
     // A text row as its bubble and doors (chat_text_bubble.js); addMessage keeps its identity and its place.
     const drawTextBubble = createTextBubbles({ chatMedia, replies, feed: messagesDiv, isMain, ownProjectId: projectId,
         onDomWrite: withStableViewport, enhanceMarkdown: enhanceMountedMarkdown, cards: liveCardRecords, cardShown: blockVisible,
@@ -330,6 +331,7 @@ export function createChatInstance({
     let historyLoaded = false;
     let historySyncPromise = null;
     let lastHistorySyncSucceeded = false;
+    const coverageCurrent = () => lastHistorySyncSucceeded && !catchUp.owed;
     // One derived physical coverage/status for the mounted reading window.
     let historyWindow = null;
     let _hasNewActivity = false;
@@ -1233,6 +1235,8 @@ export function createChatInstance({
             paintTimeline: renderLiveCardTimeline,
             paintNotes: () => { updateLiveCardCount(record); if (record.root.isConnected) ensureLiveCardVisible(record); },  // retireToolFoldRow
             toolHistory: () => catchUp.wait,
+            toolRecovery: toolGaps.recovering,
+            alive: () => !destroyed && liveCardRecords.get(normalizedGroupId) === record,
             toolFocusRoom: () => historyVisible() && input,
             write: withStableViewport,
         };
@@ -1272,7 +1276,7 @@ export function createChatInstance({
             record.suggestedName = record.titleEl.textContent = episodeHead(early);
         }
         clearStickyCardState(record);
-        if (toolGap && catchUp.owed) noteCardGap(record, toolGap);
+        toolGaps.created(record, historyEndings?.get(normalizedGroupId));
         const lane = pendingCardLanes.get(normalizedGroupId);
         if (pendingCardLanes.delete(normalizedGroupId)) noteCardLane(record, ...lane);
         setLiveCardPhase(record, 'working');
@@ -1468,13 +1472,14 @@ export function createChatInstance({
         roomReturn.back(); historyResyncScheduler.cancel();
     } });
     const offerExposedRead = () => readReceipt.note({ discrete: true });
+    const hasPaintedHistory = () => historyLoaded && lastHistorySyncSucceeded;
     const holdHidden = () => document.hidden && ws.hold?.(held.admits, held.receipt); holdHidden();
     const present = (showEvent) => {
         const back = returned; returned = false;
         looks.wake();
         reading.shown();
         const opened = held.replay(() => withHistoryRoomUpdate(() => chatMedia.replayCards(captureCardVisit(),
-            () => ws.release?.(back && (!lastHistorySyncSucceeded || catchUp.owed), draw => replayTimelines(draw, noteHistoryActivity)),
+            () => ws.release?.(back && !coverageCurrent(), draw => replayTimelines(draw, noteHistoryActivity), toolGaps.mark),
             { refresh: isMain && back })), back, showEvent);
         if (back && !opened && canReadLive()) void roomProfile.refreshPreferences();
         reviewHydrator.resume();
@@ -1608,7 +1613,7 @@ export function createChatInstance({
         if (!closedPhase && (summary.terminal
                 || frameObservesPhase(record, summary, !_historyReplayActive && !_syncPass1Active))) {
             restoreCardActivity(record);
-            if (!summary.terminal && (!record.isSubagent || ws.isConnected?.() !== false)) {
+            if (!summary.terminal && (!record.isSubagent || wsUp())) {
                 if (!record.isSubagent || observeChildPhase(record, summary.phase)) record.livePhaseAt = Date.now();
                 record.lastLiveObservedAt = Date.now();
                 missingManagedTaskIds.delete(nextGroupId);
@@ -2114,7 +2119,7 @@ export function createChatInstance({
                     return !old?.isConnected || leaveBubble(row, old, held.has(row)) || !cardRows.add(row);
                 });
 
-                const endings = replayedTerminalRecords(messages, liveCardRecords, historicalTerminals);
+                const endings = historyEndings = replayedTerminalRecords(messages, liveCardRecords, historicalTerminals);
                 // First pass builds card state without DOM insertion.
                 _syncPass1Active = true;
                 try { for (const msg of messages) {
@@ -2293,6 +2298,7 @@ export function createChatInstance({
             }, () => rowSleep.flush());
         } finally {
             _historyRow = null;
+            historyEndings = null;
             _historyReplayActive = false;
             _historyAppending = false;
             historyInsertions = null;
@@ -2320,7 +2326,7 @@ export function createChatInstance({
             const cardsAtStart = new Set(liveCardRecords.keys());
             // Replay can refill the feed without moving the reader's intent.
             const followingAtStart = reading.stick, generationAtStart = reading.generation;
-            const landedAtStart = historyPager.arrivalsLanded(), recovering = !lastHistorySyncSucceeded || catchUp.owed;
+            const landedAtStart = historyPager.arrivalsLanded(), recovering = !coverageCurrent();
             try {
                 // No welcome until this read lands.
                 emptyWelcome?.historyPending();
@@ -2416,13 +2422,13 @@ export function createChatInstance({
         shown: () => !destroyed && !page.hidden && attended() && readExposed() });
     const RECEIPT = { reason: 'read_receipt' };  // its reads and the pages its opening walks
     const readReceipt = createProjectReadReceipt({ onNote: sharedRead.sample, probe: sharedRead.probe, isConnected: wsUp, isUnopened: unopened,
-        isExposed: readExposed, isAttended: attended, isCoverageCurrent: () => lastHistorySyncSucceeded && !catchUp.owed,
+        isExposed: readExposed, isAttended: attended, isCoverageCurrent: coverageCurrent,
         read: async (fresh, whole, why, current) => {
             const pending = !fresh && (catchUp.wait || !catchUp.owed && roomProfile.initialHydration)
                 || historyPager.read({ whole, ...RECEIPT, ...why, current, decision: 'latest_unknown' });
             if (fresh && isMain) catchUp.noteUnread(pending);
             await pending;
-            return lastHistorySyncSucceeded && !catchUp.owed;
+            return coverageCurrent();
         },
         isVisible: canRefreshRoom, isShown: () => canRefreshRoom() && !archive?.active,
         // A place still being restored is not where the reader is.
@@ -2632,9 +2638,9 @@ export function createChatInstance({
     if (asPanel) {
         // Late panels missed socket open; seed from socket and latest snapshot, its works: a working
         // Project opened from row said Online until first read (owner 20.10).
-        const latest = stateSnapshots.latest?.();
+        const { data: latest, dispatchOrder } = stateSnapshots.latestSnapshot?.() ?? { data: stateSnapshots.latest?.() };
         hostStart.read(latest);
-        workState = reconcileWorkState(workState, latest, chatId, ws.isConnected?.() !== false);
+        workState = reconcileWorkState(workState, latest, chatId, wsUp(), Infinity, dispatchOrder);
         seedStatus();
     }
     // Both Main and late panels hydrate once; each instance filters its chat. The page's poll is app.js's.
@@ -2948,7 +2954,7 @@ export function createChatInstance({
 
     function hydrateDirectActivities(turnsList, snapshotBarrierMs = Infinity, complete = false) {
         if (!Array.isArray(turnsList)) return;
-        const connected = ws.isConnected?.() !== false;
+        const connected = wsUp();
         complete &&= connected;
         const {
             activities: nextMap,
@@ -3211,11 +3217,8 @@ export function createChatInstance({
     });
 
     onWs('open', (msg) => {
-        const { first, reconnect, reopened, flight, current } = roomReturn.open(msg, historyUpdating());
-        if (reconnect) {
-            toolGap = nextRevisionOrder();  // also for cards first seen during this recovery
-            liveCardRecords.forEach(card => noteCardGap(card, toolGap));
-        }
+        const { first, reconnect, reopened, deliveryGap, flight, current } = roomReturn.open(msg, historyUpdating());
+        toolGaps.open(deliveryGap);
         // A body polled during a real outage may predate the restart.
         if (reconnect && reopened) hostStart.forget();
         mainWaiting?.setConnected(true);
@@ -3313,9 +3316,9 @@ export function createChatInstance({
         cancelHistoryPaint: readReceipt.cancel,
         // app.js offers each room its /api/state snapshots (it polls); a room away takes none, catching up on return.
         hydrateStateSnapshot,
-        hasPaintedHistory: () => historyLoaded && lastHistorySyncSucceeded,
+        hasPaintedHistory,
         // A docked panel can open on saved text; only a canonical read earns credit.
-        hasPaintedWords: () => (historyLoaded && lastHistorySyncSucceeded) || preview.shown(),
+        hasPaintedWords: () => hasPaintedHistory() || preview.shown(),
         archiveOpen: () => archive?.active,
         // An unfinished send or draft keeps the room even if its project goes away (room_retire.js).
         hasPendingWork: () => composer.hasPendingWork() || unconfirmed.count > 0,
