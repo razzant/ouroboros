@@ -1147,9 +1147,10 @@ def _take_response_facts(usage: Dict[str, Any], msg: Dict[str, Any], accumulated
 
 def _rejected_return_cut(usage, msg, later_output_limit) -> bool:
     """Stamp this response before persistence, independently of any later model choice."""
-    from ouroboros.loop_output_exhaustion import reply_cut
+    from ouroboros.loop_output_exhaustion import return_cut
 
-    return bool(reply_cut(response_finish_reason(usage, msg)[1], later_output_limit, msg))
+    return (usage_reply_usability(usage, msg) == "unusable"
+            or bool(return_cut(response_finish_reason(usage, msg)[1], later_output_limit, msg)))
 
 
 def _own_capture(capture: Any, prior_attempt_id: Optional[str]) -> Any:

@@ -177,7 +177,8 @@ def checkpoint_projection(state, ctx, call, spare):
         trial = (route.get("route_choice") or {}).get("overload_trial")
         if not spare or not trial:
             return
-        _, rows, schemas, mode, model = spare
+        _, rows, schemas, mode, model, (names, purposes) = spare
+        state.update(route_left_out_tool_names=sorted(names), route_left_out_tool_purposes=purposes)
         state.update(messages=list(rows), tool_schemas=list(schemas), context_model_role=trial["spare_role"])
         route.update(active_model=model, active_use_local=trial["spare"][1], active_context_mode=mode,
                      active_model_override=None, active_use_local_override=None, active_role_override=None,

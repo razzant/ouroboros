@@ -220,6 +220,56 @@ def _cut():
     return row, "response_received"
 
 
+@pytest.mark.parametrize("reason", [None, "other"])
+def test_incomplete_trial_cannot_supply_tools_or_text(main_call, monkeypatch, clock, reason):
+    from ouroboros.observability import latest_llm_response_text
+
+    row, state = _cut()
+    row["problem"]["context"] = {"reason": reason} if reason else {}
+    row["message"]["content"] = "incomplete trial"
+    if reason:
+        row["message"]["tool_calls"] = [{"id": "no", "type": "function", "function": {
+            "name": "switch_model", "arguments": '{"primary":"return"}'}}]
+    run = _scripted_round(main_call, monkeypatch, [SIBLING], {
+        A: [_overload(), (row, state), _says("unexpected")], B: [_step(clock, 400), _says("continued") if reason else _BAD]})
+    assert run.models == [A, B, A, B]
+    assert run.usage["primary_return_results"][0]["status"] == "no_accepted_response"
+    assert "incomplete trial" not in str(run.uploads[-1][0]["messages"])
+    if reason:
+        assert run.text == "continued" and "NOT STARTED" in str(run.uploads[-1][0]["messages"])
+    else:
+        assert latest_llm_response_text(main_call[0].drive_root, "task-one") == "incomplete trial"
+        assert not latest_llm_response_text(main_call[0].drive_root, "task-one", for_answer=True)
+
+
+def test_warm_resume_after_dispatch_honors_the_original_claim(main_call, monkeypatch, clock):
+    from ouroboros import budget_pause, loop_llm_call
+    from ouroboros.model_wait import ModelWaitInterrupted
+
+    resumed = []
+    send = loop_llm_call._send_main_candidate
+
+    def abandon(*args, **kwargs):
+        reply = send(*args, **kwargs)
+        if clock[0] == 401 and not resumed:
+            interruption = ModelWaitInterrupted("owner_pause")
+            interruption.receiver_abandoned = True
+            raise interruption
+        return reply
+
+    monkeypatch.setattr(loop_llm_call, "_send_main_candidate", abandon)
+
+    def warm(limit, **kwargs):
+        if claim := limit.accumulated_usage.get("_return_claim"):
+            resumed.append(claim)
+
+    monkeypatch.setattr(budget_pause, "enter_owner_pause", warm)
+    run = _scripted_round(main_call, monkeypatch, [SIBLING], {
+        A: [_overload(), _step(clock, 401), _says("unexpected")], B: [_step(clock, 400), _says("unexpected")]})
+    assert resumed and run.models == [A, B, A] and run.source == "provider_outcome_unknown_no_resend"
+    assert run.usage["_pending_transport_outcome"]["physical_attempt_id"] == resumed[0]["attempt_id"]
+
+
 def test_trial_cut_informs_the_spare_not_another_primary_request(main_call, monkeypatch, clock):
     run = _scripted_round(main_call, monkeypatch, [SIBLING], {
         A: [_overload(), _cut, _says("unexpected")], B: [_step(clock, 400), _says("continued")]})
@@ -302,6 +352,37 @@ def test_a_rejected_cut_cannot_supply_the_terminal_answer(main_call, monkeypatch
     assert latest_llm_response_text(main_call[0].drive_root, "task-one") == "rejected partial trial"
     assert latest_llm_response_text(main_call[0].drive_root, "task-one", for_answer=True) == ""
     assert "rejected partial trial" not in run.text
+
+
+def test_spare_omissions_travel_with_the_saved_and_restored_schemas(main_call, monkeypatch, clock):
+    from ouroboros import loop, working_checkpoint
+    from ouroboros.tool_policy import adopt_route_omissions, route_omitted_purposes
+
+    due, restore = loop.request_due_return, loop._restore_spare
+    expected = {"held": "spare guidance"}
+    restored = []
+
+    def select(limit, episode):
+        if due(limit, episode):
+            adopt_route_omissions(limit.tools._ctx, expected, purposes=expected)
+            return True
+        return False
+
+    def trial():
+        state = working_checkpoint.read_working(main_call[0].drive_root, "task-one", 1)[1]
+        assert state["route_left_out_tool_names"] == ["held"] and state["route_left_out_tool_purposes"] == expected
+        return _overload()
+
+    def leave(limit, *args, **kwargs):
+        adopt_route_omissions(limit.tools._ctx, ["wrong"])
+        restore(limit, *args, **kwargs)
+        restored.append(route_omitted_purposes(limit.tools._ctx))
+
+    monkeypatch.setattr(loop, "request_due_return", select)
+    monkeypatch.setattr(loop, "_restore_spare", leave)
+    run = _scripted_round(main_call, monkeypatch, [SIBLING], {
+        A: [_overload(), trial], B: [_step(clock, 400), _says("continued")]})
+    assert restored == [expected] and run.text == "continued"
 
 
 def test_placement_is_visible_on_both_projections(main_call, monkeypatch, clock):

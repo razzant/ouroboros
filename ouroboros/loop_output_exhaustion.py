@@ -328,6 +328,8 @@ def _format_ref(ref: dict) -> str:
 
 
 def _unfinished_cause(finish: str) -> str:
+    if finish == "incomplete":
+        return "with an incomplete provider result"
     return (f"at its output limit (finish_reason={finish})" if finish.strip().lower() in OUTPUT_LIMIT_FINISH_REASONS
             else f"with a tool-call finish (finish_reason={finish}) but no typed tool call")
 
@@ -600,9 +602,19 @@ def _invoke(ctx: Any, send: Any, step: str, key: str = KEY) -> Any:
     return result
 
 
+def return_cut(finish, later, msg):
+    """Claudexor maps even a missing reason on an incomplete operation to this typed finish."""
+    return "incomplete" if finish == "incomplete" else reply_cut(finish, later, msg)
+
+
+def _return_cut(owner, msg):
+    facts = getattr(owner, "_round_response_facts", None) or {}
+    return return_cut(_finish(owner), facts.get("later_output_limit"), msg)
+
+
 def fallback_answer(owner, msg, receipt):
     """Ordinary cut handling still owns the intermediate reply; it cannot authorize a return."""
-    return receipt if msg is not None and not _reply_cut(owner, msg) else None
+    return receipt if msg is not None and not _return_cut(owner, msg) else None
 
 
 def returning(ctx):
@@ -617,13 +629,13 @@ def trial_result(ctx, result):
     if not returning(ctx):
         pending = choice.get("overload_return") or {}
         if (pending.get("awaiting_answer") and getattr(ctx, "fallback_is_primary", None) is None
-                and msg and not _reply_cut(ctx.tools._ctx, msg)):
+                and msg and not _return_cut(ctx.tools._ctx, msg)):
             from ouroboros.primary_route_observation import _request_binding
 
             if _request_binding(ctx.accumulated_usage.get("_last_llm_call_meta") or {}) == pending["spare"]:
                 pending.pop("awaiting_answer")
         return result
-    if not msg or not (finish := _reply_cut(ctx.tools._ctx, msg)):
+    if not msg or not (finish := _return_cut(ctx.tools._ctx, msg)):
         return result
     usage = ctx.accumulated_usage
     row = usage.get("_last_llm_call_meta") or {}

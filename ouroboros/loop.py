@@ -939,9 +939,11 @@ def _ordinary_call(limit, plan, mode, preferred, episode):
     ctx = limit.tools._ctx
     if request_due_return(limit, episode):
         from ouroboros.project_placement import append_placement_notice
+        from ouroboros.tool_policy import route_omitted_names, route_omitted_purposes
 
         append_placement_notice(ctx, limit.messages)  # a one-shot placement belongs to both projections
-        limit.return_source = (plan, list(limit.messages), list(limit.tool_schemas), mode, limit.active_model)
+        omissions = (route_omitted_names(ctx), dict(route_omitted_purposes(ctx)))
+        limit.return_source = (plan, list(limit.messages), list(limit.tool_schemas), mode, limit.active_model, omissions)
         # A distinct binding may be the very same model on a different account. No spare replay goes there.
         limit.messages[:] = [{k: v for k, v in row.items() if k != "nativeContinuation"}
                              if "nativeContinuation" in row else row for row in limit.messages]
@@ -965,9 +967,12 @@ def _ordinary_call(limit, plan, mode, preferred, episode):
 def _restore_spare(limit, call, *, spent=False):
     """Restore the same working frame before a Pause, a warm yield or the informed walk can see it."""
     from ouroboros.route_choice import explicit
+    from ouroboros.tool_policy import adopt_route_omissions
 
     ctx = limit.tools._ctx
-    plan, rows, schemas, mode, model = limit.return_source
+    plan, rows, schemas, mode, model, (names, purposes) = limit.return_source
+    adopt_route_omissions(ctx, ())  # discard the trial's guidance even for a name both routes displaced
+    adopt_route_omissions(ctx, names, purposes=purposes)
     trial = ctx.route_choice["overload_trial"]
     limit.messages[:], limit.tool_schemas[:] = rows, schemas
     ctx.messages, ctx.context_fit_plan, ctx.active_context_mode = limit.messages, plan, mode
@@ -1106,7 +1111,7 @@ def run_llm_loop(
                 drive_root=drive_root, llm_trace=llm_trace, emit_progress=emit_progress,
                 incoming_messages=incoming_messages, owner_msg_seen=_owner_msg_seen, tool_schemas=tool_schemas)
             _finalize_limit_ctx(limit_ctx, tools, llm_trace)
-            if interrupted_trial:
+            if interrupted_trial or return_interrupted(accumulated_usage, accumulated_usage):  # also same-stack Resume
                 return _timeout_repeat_handover(limit_ctx, transport_wait, llm_trace)
             limit_ctx.resume_candidate = pending_candidate
             limit_ctx.budget_tail = ((candidate_tail if pending_candidate else None)
