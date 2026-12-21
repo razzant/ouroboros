@@ -472,7 +472,11 @@
           {
             "kind": "error",
             "message": "Reasoning is mandatory for this endpoint and cannot be disabled",
-            "status_code": 400
+            "status_code": 400,
+            "body": {
+              "message": "Reasoning is mandatory for this endpoint and cannot be disabled",
+              "code": 400
+            }
           },
           {
             "kind": "response",
