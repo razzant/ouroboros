@@ -879,18 +879,13 @@ def exception_status_code(exc: Exception) -> Optional[int]:
 
 
 def confirmed_subscription_refusal(error: Exception, *, model: str = "", use_local: bool = False) -> bool:
+    from ouroboros.kimi_code import confirmed_window_refusal
     from ouroboros.llm_claudexor import ClaudexorModelError
 
     capture = getattr(error, "physical_attempt_capture", None)
     if isinstance(error, ClaudexorModelError):
         return getattr(capture, "state", None) in {"released", "settled"}
-    # A received 429 can end a membership request even with an unresolved bill.
-    return bool(model and not use_local and getattr(capture, "state", None) in {"settled", "unresolved"}
-                and capture.attempt_id and capture.provider == "openai-compatible" and capture.model == model
-                and capture.provider_status_code == getattr(getattr(error, "response", None), "status_code", None) == 429
-                and not (getattr(error, "stream_incomplete", False) or getattr(error, "receiver_abandoned", False))
-                and (getattr(error, "kimi_code_refusal", None) or (None,))[0] == "subscription_window_exhausted"
-                and not raised_refusal_conflicts(error, 429, provider=capture.provider))
+    return confirmed_window_refusal(error, capture, model=model, use_local=use_local)
 
 
 PRIMARY_ACCESS_WAIT_REASONS = {"auth_error": "auth", "quota_exhausted": "quota"}

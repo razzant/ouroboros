@@ -204,6 +204,34 @@ def refusal(status: int | None, answer) -> tuple[str, str, str]:
     return "", "", ""
 
 
+def returned_refusal(provider: str, profile: str | None, answer) -> tuple[str, str, str] | None:
+    """Read a completed body's own 429 under its captured plan; the caller checks for contrary work."""
+    if answer.status == 429 and answer.walk_complete and is_kimi_code({"provider": provider, "profile": profile}):
+        verdict = refusal(answer.status, answer)
+        return verdict if verdict[0] else None
+    return None
+
+
+def confirmed_window_refusal(error: Exception, capture, *, model: str, use_local: bool) -> bool:
+    """A received membership 429 can end the request even with an unresolved bill."""
+    from ouroboros.failure_classification import raised_refusal_conflicts
+    from ouroboros.llm_stream import ProviderStreamError
+    from ouroboros.route_health import ApiKeyBodyRefusal
+
+    if not (model and not use_local and getattr(capture, "state", None) in {"settled", "unresolved"}
+            and capture.attempt_id and capture.provider == "openai-compatible" and capture.model == model
+            and capture.connection_profile == PROFILE
+            and (getattr(error, "kimi_code_refusal", None) or (None,))[0] == "subscription_window_exhausted"):
+        return False
+    if isinstance(error, ApiKeyBodyRefusal):  # built from the uncontradicted wire body, not an HTTP 429 envelope
+        return error.status_code == 429
+    if isinstance(error, ProviderStreamError):  # the frame's code, with this attempt's receipt and prior work checked below
+        return capture.provider_status_code == error.status_code == 429 and not raised_refusal_conflicts(error, 429)
+    return (capture.provider_status_code == getattr(getattr(error, "response", None), "status_code", None) == 429
+            and not (getattr(error, "stream_incomplete", False) or getattr(error, "receiver_abandoned", False))
+            and not raised_refusal_conflicts(error, 429, provider=capture.provider))
+
+
 def mark_attempt(exc: Exception, target: dict) -> None:
     if not is_kimi_code(target):
         return

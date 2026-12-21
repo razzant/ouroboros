@@ -1501,13 +1501,13 @@ def model_waitable(function: Callable | None = None, *, client_parameter: str = 
         return quota_ids
 
     def api_key_refusal(values, **outcome):
-        from ouroboros import failure_classification, transport_custody
+        from ouroboros import route_health, transport_custody
 
         binding = (_REPREPARE.get() or {}).get(values.get("model_role"))
         if binding and binding[1] and values.get("wait_for_resources", True) and not values.get("use_local", False):
             read = getattr(transport_custody.physical_attempt_tracker(), "api_key_refusal", None)
             if read and (error := read(**outcome)) is not None:
-                if reason := failure_classification.confirmed_api_key_refusal(error, model=values["model"], use_local=False):
+                if reason := route_health.received_resource_wait_reason(error, model=values["model"]):
                     error.task_resource_wait_reason = reason
                     return error
 
