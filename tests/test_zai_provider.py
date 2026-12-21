@@ -585,7 +585,7 @@ def test_zai_standalone_stream_error_checks_the_freshness_of_zero(isolated, monk
         run_driver(lambda **_: WireResponse(sse(first, *prior, failed)), payload(stream=True), _zai_target())
     row, = rows(isolated)
     assert (row['state'], row.get('cost_usd'), row.get('cost_final'), bool(row.get('cost_invalid'))) == (
-        'unresolved' if expected is None else 'settled', expected, expected is not None, expected is None)
+        'unresolved' if expected is None else 'settled', expected, None if expected is None else True, expected is None)
     assert not estimates
 
 
