@@ -11,7 +11,7 @@ shipped API default panel into catalog rows for the migration and the wizard.
 
 No settings or transport are read here. Exact discovery misses are typed
 refusals with no partial output; a policy's explicit ordered successor (Codex:
-Sol 6.2 → 6.1 → 5.6; Cursor: Grok 4.7 → 4.6; Agy: Hydrogen → Flash 3.8) answers only
+Sol 6.2 → 6.1 → 5.6; Cursor: Grok 4.7 → 4.6; Agy: Hydrogen → Flash 3.8 → Helium) answers only
 from discovery, said in the receipt and diagnostics. Rows are unpinned by default so Claudexor owns
 compatible account rotation; Cursor and Agy keep effort in both their compound
 model slug and the explicit row field.
@@ -92,10 +92,12 @@ _MODEL_ALIASES: Dict[str, Dict[str, Tuple[str, ...]]] = {
         "grok-4.6": ("cursor-grok-4.6-{effort}", "grok-4.6-{effort}"),
     },
     # agy (Antigravity) spells effort inside the id like cursor. Hydrogen High
-    # is preferred; Flash High remains its discovery-confirmed successor.
+    # is preferred, then Flash High, then Helium High (``gemini-helium-high``,
+    # listed by agy 1.6.1, 2026-12-20).
     HARNESS_AGY: {
         "gemini-4-hydrogen": ("gemini-4-hydrogen-{effort}",),
         "gemini-3.8-flash": ("gemini-3.8-flash-{effort}",),
+        "gemini-helium": ("gemini-helium-{effort}",),
         "gemini-3.1-pro": ("gemini-3.1-pro-{effort}",),
     },
 }
@@ -230,7 +232,7 @@ _TASK_POLICIES: Dict[str, SurfacePolicy] = {
     HARNESS_CLAUDE: _surface("opus-5.5", "medium"),
     HARNESS_CODEX: _CODEX_SOL,
     HARNESS_CURSOR: _surface("grok-4.7", "high", _GROK),
-    HARNESS_AGY: _surface("gemini-4-hydrogen", "high", ("gemini-3.8-flash",)),
+    HARNESS_AGY: _surface("gemini-4-hydrogen", "high", ("gemini-3.8-flash", "gemini-helium")),
 }
 
 _POLICY_HARNESSES = (HARNESS_CLAUDE, HARNESS_CODEX, HARNESS_CURSOR)
@@ -844,6 +846,7 @@ def compile_install_preset(
     model_catalog: Sequence[Mapping[str, Any]] = (),
     select_model_settings: Optional[Callable[[Mapping[str, Any]], Dict[str, Any]]] = None,
     project_actor_settings: Optional[Callable[[Dict[str, Any]], None]] = None,
+    add_reviewers: bool = True,
 ) -> SubscriptionInstallPreset:
     """Compile the install-time preset for the connected harnesses.
 
@@ -855,6 +858,8 @@ def compile_install_preset(
     can route.
     ``select_model_settings`` limits the catalog's proposals; ``project_actor_settings``
     resolves options on the resulting routes without adding any saved model proposals.
+    ``add_reviewers=False`` (an owner draft saved as posted, ``gateway.onboarding.keeps_posted``)
+    picks, marks and judges no reviewer seat; the discovery check still runs.
     """
     settings = settings or {}
     model_settings = compile_model_settings(model_catalog, settings)
@@ -901,7 +906,7 @@ def compile_install_preset(
                 ),
             )
 
-    reviewer_connected = tuple(h for h in _POLICY_HARNESSES if h in connected)
+    reviewer_connected = tuple(h for h in _POLICY_HARNESSES if h in connected) if add_reviewers else ()
     resolved: Dict[str, List[Dict[str, Any]]] = {}
     if reviewer_connected:
         seats = _compile_policy_seats(reviewer_connected)
@@ -910,10 +915,10 @@ def compile_install_preset(
             if refusal is not None:
                 return SubscriptionInstallPreset(connected=connected, refusal=refusal)
             resolved[surface] = rows
-        # The review pool IS catalog rows, so an owner draft is extended too
-        # (its marked rows are shown with it before the completion write); the
-        # former inline lane had no catalog to live in. No advisory seat exists:
-        # the preflight reviewer is a row the author names.
+        # The review pool IS catalog rows, so an unmarked owner draft is
+        # extended too (its marked rows are shown with it before the completion
+        # write). No advisory seat exists: the preflight reviewer is a row the
+        # author names.
         available, ref_diagnostics = _mark_review_rows(
             available, resolved[SURFACE_TRIAD], resolved[SURFACE_SCOPE])
         if ref_diagnostics:

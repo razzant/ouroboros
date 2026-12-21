@@ -11,6 +11,8 @@ import { createClaudexorStatusStore, familyLabel } from '../modules/claudexor_st
 import { compatibleEndpoint, configuredApiProviders, MODEL_PROCESSING_PREFERENCES_KEY } from '../modules/route_editor_primitives.js';
 import { setupTiers, tierMapKey } from '../modules/model_role_values.js';
 import { PROVIDER_CARDS } from '../modules/settings_provider_cards.js';
+import { ALLOW_EMPTY_REVIEW_POOL } from '../modules/subagents_settings.js';
+import { accessEditorDom } from './helpers/subagents_editor.js';
 import {
     AGENT_FAMILIES,
     LADDER_FOOTNOTE,
@@ -397,8 +399,10 @@ test('one connected account declares the preset request and promises nothing cer
     assert.match(text, /Signed in to Claude Code/);
     assert.match(text, /can also move commit, plan, skill and result review\./);
     assert.match(text, /Available subagents/);
-    // Conditional by construction: the compiler may still refuse a seat.
-    assert.match(text, /will try to/);
+    // The preview proposes the rows before Start, and Start saves the list as left (an emptied one too): nothing is
+    // promised for after Start.
+    assert.match(text, /Start saves the list you leave there\./);
+    assert.doesNotMatch(text, /When you finish|will try to|will add/);
     // What Main still needs is said once, beside Continue, and only while true: this paragraph cannot know of a key.
     assert.doesNotMatch(text, /Main still needs|still needs a model/);
     assert.doesNotMatch(text, /guarantee|always/i);
@@ -409,7 +413,7 @@ test('an Antigravity-only setup promises task actors but no reviewer migration',
     assert.deepEqual(connectedHarnesses(snapshot), ['agy']);
     const text = agentsOutcomeText(['agy'], { snapshot });
     assert.match(text, /Signed in to Antigravity/);
-    assert.match(text, /subscription-backed choices to Available subagents/);
+    assert.match(text, /Models → Available subagents/);
     assert.match(text, /task-only/);
     assert.match(text, /does not change reviewer routes/);
     assert.doesNotMatch(text, /move commit review|scope pass|advisory pre-review/);
@@ -948,6 +952,153 @@ test('a generated draft whose rows carry no Reviewer mark is refused, never fini
         assert.equal(step.allowEmptyReviewPool, false);
         assert.match(dom.nodes.get('onboarding-available-subagents').innerHTML,
             /No row is marked Reviewer, so the main model reviews alone: one model, no second opinion\./);
+    } finally {
+        step.detach();
+        store.dispose();
+    }
+});
+
+// Start sends "Save without reviewers" beside the roster it confirms; a preview sent that roster carries the same
+// confirmation, so the server judges the list Start saves and picks no reviewer for it (`keeps_posted`).
+test('a preview sent the roster carries its confirmed empty pool, as Start does', async () => {
+    const store = createClaudexorStatusStore({
+        fetchImpl: async () => json(200, snapshotWith([])),
+        doc: { hidden: false, addEventListener() {}, removeEventListener() {} },
+        pollMs: 5000,
+    });
+    const dom = fakeDom();
+    const editor = accessEditorDom();  // the real editor binder, so the owner's tick can be pressed
+    dom.nodes.set('onboarding-available-subagents', editor.doc.getElementById('onboarding-available-subagents'));
+    const previews = [];
+    const step = createAgentsStep({
+        doc: dom.doc,
+        store,
+        previewTransport: async (payload) => {
+            previews.push(payload);
+            return { source: 'onboarding_default', diagnostics: [], available_subagents: { enabled: true, items: [{
+                subagent_id: 'api_scout', recommended_use: 'Research.',
+                route: { kind: 'api_model', target_id: 'openai/gpt-5.6-luna' },
+            }] } };
+        },
+    });
+    const sent = () => ['OUROBOROS_SUBAGENTS', ALLOW_EMPTY_REVIEW_POOL].map((key) => key in previews.at(-1));
+    try {
+        assert.equal(step.subagentsLoaded, false, 'before the first read the list is a placeholder, no zero');
+        step.mount();
+        await flush();
+        await flush();
+        assert.equal(step.subagentsLoaded, true);
+        assert.deepEqual(sent(), [false, false], 'a generated draft is not sent back');
+        editor.row(0).querySelector('[data-subagent-field="recommended_use"]').emit('input', 'Edited research.');
+        await step.refreshSubagentsPreview({ force: true });
+        assert.deepEqual(sent(), [true, false], 'unconfirmed, the roster goes alone');
+        assert.equal(previews.at(-1).OUROBOROS_SUBAGENTS.items[0].recommended_use, 'Edited research.');
+        editor.toolbar.allowEmpty.toggle(true);
+        assert.equal(step.allowEmptyReviewPool, true);
+        await step.refreshSubagentsPreview({ force: true });
+        assert.deepEqual(sent(), [true, true]);
+        assert.equal(previews.at(-1)[ALLOW_EMPTY_REVIEW_POOL], true);
+        editor.toolbar.allowEmpty.toggle(false);
+        await step.refreshSubagentsPreview({ force: true });
+        assert.deepEqual(sent(), [true, false], 'a withdrawn confirmation is not sent');
+    } finally {
+        step.detach();
+        store.dispose();
+    }
+});
+
+// Skip agent defaults after a refused preview sends the team shown and takes the list returned for it (applyOwnerPreview).
+// The owner's "Save without reviewers" stays with that same team; a different team returned asks for it again.
+test('Skip after a refused preview keeps the confirmed empty pool for the same team only', async () => {
+    const scout = { subagent_id: 'api_scout', recommended_use: 'Research.', route: { kind: 'api_model', target_id: 'openai/gpt-5.6-luna' } };
+    const planner = { subagent_id: 'api_planner', recommended_use: 'Plans.', route: { kind: 'api_model', target_id: 'openai/gpt-5.6-sol' } };
+    for (const [returned, kept] of [[[scout], true], [[scout, planner], false]]) {
+        const store = createClaudexorStatusStore({
+            fetchImpl: async () => json(200, snapshotWith([])),
+            doc: { hidden: false, addEventListener() {}, removeEventListener() {} },
+            pollMs: 5000,
+        });
+        const dom = fakeDom();
+        const editor = accessEditorDom();  // the real editor binder, so the owner's tick can be pressed
+        dom.nodes.set('onboarding-available-subagents', editor.doc.getElementById('onboarding-available-subagents'));
+        const previews = [];
+        let items = [scout];  // null: the preview is refused
+        const step = createAgentsStep({
+            doc: dom.doc,
+            store,
+            previewTransport: async (payload) => {
+                previews.push(payload);
+                if (!items) throw new Error('Automatic assignments unavailable.');
+                return { source: 'onboarding_default', diagnostics: [], available_subagents: { enabled: true, items } };
+            },
+        });
+        try {
+            step.mount();
+            await flush();
+            await flush();
+            editor.toolbar.allowEmpty.toggle(true);
+            items = null;
+            await step.refreshSubagentsPreview({ force: true });
+            assert.ok(step.previewError, 'the preview was refused');
+            assert.equal(step.allowEmptyReviewPool, true, 'a refused preview leaves the confirmation as it was');
+            items = returned;
+            assert.equal(await step.setSkipPresets(true, { replaceReviewers: true }), true);
+            assert.equal(previews.at(-1)[ALLOW_EMPTY_REVIEW_POOL], true, 'Skip sends the team shown with its confirmation');
+            assert.equal(step.availableSubagents.items.length, returned.length);
+            assert.equal(step.allowEmptyReviewPool, kept);
+            assert.equal(/data-review-pool-allow-empty checked/.test(editor.html()), kept, 'the tick shows what Start sends');
+            if (kept) assert.deepEqual(step.validateSubagents(), []);
+            else assert.match(step.validateSubagents().join(' '), /Save without reviewers/);
+            await step.refreshSubagentsPreview({ force: true });  // the next request carries it as Start would
+            assert.equal(ALLOW_EMPTY_REVIEW_POOL in previews.at(-1), kept);
+        } finally {
+            step.detach();
+            store.dispose();
+        }
+    }
+});
+
+// Reload saved agents drops the draft with its "Save without reviewers": a team saved meanwhile elsewhere is asked
+// again once its last reviewer is switched off, and the next request does not carry the old confirmation.
+test('Reload saved agents does not carry an old Save without reviewers to the team read back', async () => {
+    const scout = { subagent_id: 'api_scout', recommended_use: 'Research.', route: { kind: 'api_model', target_id: 'openai/gpt-5.6-luna' } };
+    const planner = { subagent_id: 'api_planner', recommended_use: 'Plans.', route: { kind: 'api_model', target_id: 'openai/gpt-5.6-sol' } };
+    const store = createClaudexorStatusStore({
+        fetchImpl: async () => json(200, snapshotWith([])),
+        doc: { hidden: false, addEventListener() {}, removeEventListener() {} },
+        pollMs: 5000,
+    });
+    const dom = fakeDom();
+    const editor = accessEditorDom();
+    dom.nodes.set('onboarding-available-subagents', editor.doc.getElementById('onboarding-available-subagents'));
+    const previews = [];
+    let items = [scout];
+    const step = createAgentsStep({
+        doc: dom.doc,
+        store,
+        previewTransport: async (payload) => {
+            previews.push(payload);
+            return { source: 'onboarding_default', diagnostics: [], available_subagents: { enabled: true, items } };
+        },
+    });
+    try {
+        step.mount();
+        await flush();
+        await flush();
+        editor.toolbar.allowEmpty.toggle(true);
+        assert.equal(step.allowEmptyReviewPool, true);
+        assert.equal(await step.reloadSavedAgents(), true);  // explicit Reload also drops consent for an identical list
+        assert.equal(step.allowEmptyReviewPool, false);
+        editor.toolbar.allowEmpty.toggle(true);
+        assert.equal(step.allowEmptyReviewPool, true);
+        items = [{ ...scout, review_eligible: true }, planner];  // the saved team, changed meanwhile in another window
+        assert.equal(await step.reloadSavedAgents(), true);
+        assert.equal(step.availableSubagents.items.length, 2);
+        editor.row(0).querySelector('[data-subagent-field="enabled"]').toggle(false);  // its last reviewer off
+        assert.equal(step.allowEmptyReviewPool, false);
+        assert.match(step.validateSubagents().join(' '), /Save without reviewers/);
+        await step.refreshSubagentsPreview({ force: true });
+        assert.equal(ALLOW_EMPTY_REVIEW_POOL in previews.at(-1), false);
     } finally {
         step.detach();
         store.dispose();

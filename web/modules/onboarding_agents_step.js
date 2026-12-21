@@ -10,6 +10,7 @@ import { harnessIdentityMarkup } from './harness_presentation.js';
 import { fmt } from './i18n.js';
 import { bindFamilyPrograms } from './model_program.js';
 import {
+    ALLOW_EMPTY_REVIEW_POOL,
     availableSubagentsEditorHost,
     createAvailableSubagentsEditor,
 } from './subagents_settings.js';
@@ -395,8 +396,8 @@ export function agentsOutcomeText(connected = [], {
     skipPresets = false,
     snapshot,
 } = {}) {
-    // What the owner is told BEFORE finishing. Every verb is conditional,
-    // because the compiler can still refuse a seat no live model id satisfies.
+    // What the owner is told BEFORE finishing: the preview proposes the rows before Start, and Start saves the
+    // list as shown, an emptied one included (`keeps_posted`), so no addition is promised for later.
     if (accountsUnsupported) {
         return 'Subscriptions can’t be connected until a newer Claudexor runs. Your draft is kept; '
             + 'configure API access to continue.';
@@ -420,9 +421,7 @@ export function agentsOutcomeText(connected = [], {
         (harness) => !REVIEW_CAPABLE_AGENT_HARNESSES.has(harness),
     );
     const clauses = [
-        `Signed in to ${labels}. When you finish, `
-            + 'Ouroboros will try to add subscription-backed choices to Available subagents '
-            + `through ${connected.length === 1 ? 'it' : 'them'}.`,
+        `Signed in to ${labels}. Check the suggestions under Models → Available subagents. Start saves the list you leave there.`,
     ];
     if (reviewerHarnesses.length) {
         const reviewerLabels = familyLabels(reviewerHarnesses, snapshot, { catalogKnown });
@@ -763,10 +762,12 @@ export function createAgentsStep({
     // A draft goes with the read of the saved agents it descends from: the server refuses once those moved.
     const assignmentGuard = () => (subagents.assignmentsRead ? { assignments_if_unchanged: subagents.assignmentsRead } : {});
 
+    // A roster sent goes with its confirmed empty pool, as Start sends it: the preview then picks no reviewer for it.
     function previewRequest({ includeVisibleRoster = false } = {}) {
         return {
             ...(previewPayload() || {}),
-            ...(subagents.dirty || (includeVisibleRoster && subagents.loaded) ? { OUROBOROS_SUBAGENTS: subagents.setting, ...assignmentGuard() } : {}),
+            ...(subagents.dirty || (includeVisibleRoster && subagents.loaded) ? { OUROBOROS_SUBAGENTS: subagents.setting, ...assignmentGuard(),
+                ...(subagents.allowEmptyReviewPool ? { [ALLOW_EMPTY_REVIEW_POOL]: true } : {}) } : {}),
             ...subscriptionDeclaration({
                 connected: state.connected,
                 skipPresets: state.skipPresets,
@@ -787,6 +788,7 @@ export function createAgentsStep({
         state.previewRetryAfter = null;
         state.previewFailure = null;
         const generation = ++state.previewGeneration;
+        subagents.previewStarted();
         onPreviewStatus();
         try {
             let response = await previewTransport(payload);
@@ -1055,6 +1057,7 @@ export function createAgentsStep({
         adoptCatalog: subagents.adoptCatalog, adoptSources: subagents.adoptSources, refreshCatalogs: subagents.refreshCatalogs,
         resetCatalogs() { subagents.resetCatalogs(); },
         get availableSubagents() { return subagents.setting; },
+        get subagentsLoaded() { return subagents.loaded; },  // before the first read the list above is a placeholder, no zero
         get seats() { return subagents.seats; },  // each reviewer's seat, from the editor's rows and its one preview
         get assignmentGuard() { return assignmentGuard(); },  // Start sends it beside the draft
         reloadSavedAgents() { subagents.discardDraft(); return refreshSubagentsPreview({ force: true }); },

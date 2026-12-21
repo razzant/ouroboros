@@ -297,3 +297,36 @@ test('Kimi Code alone hides the API budget and says the owner tries again; a Fal
     assert.deepEqual(both, [['When quota runs out',
         `Subscriptions: ${CODEX_WAIT.replace('In Auto', 'in Auto')} Kimi Code key: waits for you to try again after the reset`]]);
 });
+
+// Before the first preview answers, or once it was refused, the list is a placeholder: no count and no "reviews alone",
+// as the Access note says. A read list, empty included, is said as before; a late read repaints the rows in place.
+test('a list not read yet is said in words on Summary, never as a zero', () => {
+    const empty = { enabled: true, items: [] };
+    const refused = 'Automatic assignments unavailable.';
+    const assignments = (agents) => Object.fromEntries(rows(summaryOf({}, { catalog: empty,
+        agents: { snapshot: null, catalogKnown: false, ...agents } }).step.html(), 'assignments'));
+    for (const [agents, said] of [[{ loaded: false }, /being prepared/i], [{ loaded: false, previewError: refused }, /could not be prepared/i]]) {
+        const { Agents, Reviewers } = assignments(agents);
+        assert.match(Agents, said);
+        assert.match(Reviewers, said);
+        assert.doesNotMatch(`${Agents} ${Reviewers}`, /\d+ Available subagent|reviews alone/);
+    }
+    for (const agents of [{ loaded: true }, { loaded: true, previewError: refused }, {}]) {  // read; a later preview refused; a caller without it
+        const { Agents, Reviewers } = assignments(agents);
+        assert.match(Agents, /^0 Available subagents /);
+        assert.match(Reviewers, /reviews alone/);
+    }
+    const read = { catalog: empty, agents: { snapshot: null, catalogKnown: false, loaded: false } };
+    const { step } = summaryOf({}, read);
+    step.html();
+    const hosts = Object.fromEntries(['choices', 'limits', 'assignments'].map((part) => [part, { innerHTML: '' }]));
+    const nodes = { '[data-summary-assignments]': { open: false },
+        ...Object.fromEntries(Object.entries(hosts).map(([part, host]) => [`[data-summary-part="${part}"]`, host])) };
+    read.agents = { ...read.agents, previewError: refused };
+    step.refresh({ querySelector: (selector) => nodes[selector] });
+    assert.match(hosts.assignments.innerHTML, /<strong>Reviewers<\/strong><span>Could not be prepared/);
+    read.agents = { ...read.agents, loaded: true, previewError: '' };
+    step.refresh({ querySelector: (selector) => nodes[selector] });
+    assert.match(hosts.assignments.innerHTML, /<strong>Agents<\/strong><span>0 Available subagents /);
+    assert.match(hosts.assignments.innerHTML, /<strong>Reviewers<\/strong><span>[^<]*reviews alone/);
+});

@@ -4,6 +4,8 @@
 // tolerant (unknown extra keys are fine; a missing field stays absent, never a guessed zero); writers
 // send exactly the contract's request keys.
 import { extensionRoutePath, extensionRoutePrefix, fetchJson, jsonPost, readStateJson, withinRequestLifetime } from './api_client.js';
+import { AGENT_COMPUTERS_KEY, LOCAL, isLocal } from './computers.js';
+import { apiRouteParts, routeEngine } from './harness_presentation.js';
 import { tr } from './i18n.js';
 import { errorWords } from './ui_primitives.js';
 import { peerPlaceFacts } from './peer_links_api.js';
@@ -549,9 +551,36 @@ export function markRecheckRow(roster, rowId) {
     return { ...roster, items: roster.items.map((item) => ({ ...item, rechecks_flags: Boolean(rowId) && text(item?.subagent_id) === rowId })) };
 }
 
+// A computer's name is an engine's, read by the one route grammar; `local` is this computer, `this_computer` a name.
+const computerName = (name) => name === LOCAL || (typeof name === 'string' && routeEngine(`claudexor@${name}::m`) === name);
+
+/** The agents' own Engine choices as remote_placement.normalize_subagent_computers reads them: an empty Map when
+ *  unset, null when unreadable (there, too, one bad entry, `default` included, spoils the whole map). */
+function agentComputers(raw) {
+    if (raw === undefined || raw === null || raw === '') return new Map();
+    let value = raw;
+    if (typeof value === 'string') { try { value = JSON.parse(value); } catch { return null; } }
+    if (!object(value) || Object.keys(value).some((agent) => !agent.trim())) return null;
+    const set = Object.entries(value).filter(([, name]) => ![undefined, null, ''].includes(name));
+    return set.every(([, name]) => computerName(name)) ? new Map(set.map(([agent, name]) => [agent.trim(), name])) : null;
+}
+
+/** Why a marked row's check would read on another computer, as remote_placement.second_check_refusal decides: an
+ *  engine its target names (`@default` is this computer's own, as in `claudexor::`), else the agent's own Engine, which
+ *  only a subscription model of this computer's engine reads. A key, a ` (local)` lane and the Settings default never
+ *  move a second check. */
+function secondCheckPlacement(row, settings) {
+    const target = text(row.route?.target_id).trim(), parts = apiRouteParts(target);
+    const owned = parts.kind === 'claudexor' && parts.valid && !target.endsWith(' (local)');
+    if ((owned && parts.named && parts.connection !== 'default') || text(row.route?.engine)) return 'remote_engine';
+    if (!owned) return '';
+    const computers = agentComputers(settings[AGENT_COMPUTERS_KEY]);
+    return !computers ? 'placement_unreadable' : isLocal(computers.get(text(row.subagent_id).trim())) ? '' : 'remote_engine';
+}
+
 /** The second-check facts read from the saved roster: the marked row and why it does not run (`row_disabled`,
- *  `delegation_off`), the rows that may be marked (an enabled API model row with Packet delivery) and whether a
- *  replay measured it (never, yet). */
+ *  `delegation_off`, `remote_engine`, `placement_unreadable`), the rows that may be marked (an enabled API model row
+ *  with Packet delivery) and whether a replay measured it (never, yet). */
 export function recheckFromSettings(settings = {}) {
     const roster = parseRoster(settings.OUROBOROS_SUBAGENTS);
     if (!roster) return { known: false, rowId: '', offReason: '', eligibleRows: [], measured: false };
@@ -559,36 +588,12 @@ export function recheckFromSettings(settings = {}) {
     const eligible = items.filter((item) => text(item.route?.kind).toLowerCase() === 'api_model'
         && text(item.delivery || 'native').toLowerCase() === 'packet' && item.enabled !== false);
     const marked = items.find((item) => item.rechecks_flags === true);
-    let remote = '';
-    if (marked) {
-        const target = text(marked.route?.target_id);
-        const low = target.toLowerCase();
-        const routeEngine = text(marked.route?.engine);
-        if (low.startsWith('claudexor@') || (routeEngine && !['local', 'this_computer', 'default'].includes(routeEngine))) {
-            remote = 'remote_engine';
-        } else if (low.startsWith('claudexor::')) {
-            const rawComp = settings.OUROBOROS_SUBAGENT_COMPUTERS;
-            if (rawComp !== undefined && rawComp !== null && rawComp !== '') {
-                try {
-                    const comp = typeof rawComp === 'string' ? JSON.parse(rawComp) : rawComp;
-                    if (!object(comp)) {
-                        remote = 'placement_unreadable';
-                    } else {
-                        // Stored shape is the flat map `{ subagent_id: computer }` (remote_placement.py:76-99);
-                        // Settings default never moves a second check.
-                        const placed = text(comp[text(marked.subagent_id)]);
-                        if (placed && !['local', 'this_computer', 'default'].includes(placed)) remote = 'remote_engine';
-                    }
-                } catch { remote = 'placement_unreadable'; }
-            }
-        }
-    }
     return {
         known: true,
         rowId: marked ? text(marked.subagent_id) : '',
         // The host consults only an enabled marked row on this computer's engine or an API key, while Delegation is on.
         offReason: !marked ? '' : marked.enabled === false ? 'row_disabled'
-            : roster.enabled === false ? 'delegation_off' : remote,
+            : roster.enabled === false ? 'delegation_off' : secondCheckPlacement(marked, settings),
         eligibleRows: [...new Set(eligible.map((item) => text(item.subagent_id)).filter(Boolean))],
         measured: false,
     };
