@@ -17,14 +17,18 @@ import pytest
 from ouroboros import delegate_custody_current as current
 from ouroboros import review_checking as rc
 from ouroboros import review_checking_prune as rp
+from ouroboros import review_continuation
 from ouroboros import server_maintenance as sm
 from ouroboros.delegate_custody import RunCustody
 from ouroboros.utils import utc_now_iso
+from tests._store_shared import seed_result
 from tests.test_review_checkout_lifecycle import (
     EDIT, LOG, TASK, _boom, _frozen, _seat, _thread, _work, directory_source,
 )
+from tests.test_store import document
 
 LATER = 400 * 86400  # past any retention period
+OVER = lambda _task_id: False  # noqa: E731 -- the supervisor's probe: proven not live
 
 
 def _custody(monkeypatch, *, running=(), settled=(), pending=(), unreadable=False, calls=None, started=None):
@@ -924,3 +928,141 @@ def test_an_io_error_on_the_first_look_at_a_receipted_copy_keeps_the_answer_and_
         assert answer == stored and not control_area.exists() and saved == snapshot(control)
     else:
         assert (answer["released"], answer["errors"]) == (1, []) and saved == evidence_before
+
+
+# ---- Storage -> Free: a seat home whose operation a copy kept in another home still names -------------------------
+
+def _two_homes(root, source, layout):
+    """A finished task's copy that lives apart from its receipt: ``(the home of the operation the copy names, the
+    copy, that operation)``. ``thread``: a sticky thread's copy, its turn captured and kept; ``successor``: a stopped
+    one-shot seat's copy handed to its explicit successor, which captured it and holds it."""
+    seed_result(root, TASK, document(TASK, "completed"))
+    if layout == "thread":
+        area, operation = _thread(root, source, "turn-1"), "turn-1"
+        _work(area)
+        assert rc.capture_seat_evidence(root, TASK, operation)["status"] == "retained"
+    else:
+        area, operation = _seat(root, source, "stopped"), "successor"
+        rc.terminal_seat_evidence(root, TASK, "stopped", {"summary": {"state": "interrupted"}}, hold=True)
+        review_continuation.transfer_checking_copy(root, TASK, "stopped", operation)
+        assert rc.capture_seat_evidence(root, TASK, operation, hold=True)["status"] == "retained"
+    home = rc.seat_dir(root, TASK, operation)
+    assert area.is_dir() and area.parent != home and not (home / area.name).exists()
+    return home, area, operation
+
+
+def _listed(root, **kwargs):
+    """``finished_seat_homes`` as the Storage page asks it: each home's verdict and exact cause, by home name."""
+    causes = {}
+    homes = rp.finished_seat_homes(root, OVER, lambda: False, causes=causes, **kwargs)
+    return {home.name: (verdict, causes.get(home, "")) for home, verdict, _task in homes}
+
+
+@pytest.mark.parametrize("ending", ["released", "renamed"])
+@pytest.mark.parametrize("layout", ["thread", "successor"])
+def test_a_home_whose_operation_a_copy_kept_elsewhere_names_is_neither_offered_nor_removed(
+        tmp_path, monkeypatch, layout, ending):
+    """The receipt of a thread's copy, and of a copy handed to a successor, lives in the home of the operation the
+    copy names, and the retirer releases the copy on it. While the copy is present and names that home, Storage ->
+    Free neither offers nor removes it. Once the copy is ``released``, or ``renamed`` to a later operation (the next
+    turn, the next successor), the same home is offered and goes: an earlier operation pins nothing, and the copy and
+    the home it names now stay."""
+    root, source = _frozen(tmp_path)
+    home, area, operation = _two_homes(root, source, layout)
+    receipt = rc._receipt(root, TASK, operation)
+    assert _listed(root)[home.name] == ("in_use", "seat_checking")
+    assert rp.retire_seat_home(root, home, OVER, {}) == "in_use"
+    assert receipt["status"] == "retained" and rc._receipt(root, TASK, operation) == receipt
+    assert review_continuation.checking_copy_holder(root, TASK, operation) == (True, "")  # and it can still be handed on
+    later = {"thread": "turn-2", "successor": "successor-2"}[layout]
+    if ending == "released":  # by the retirer, on the receipt this home still holds
+        _custody(monkeypatch, settled=[area])
+        assert rp.prune_review_checkouts(root, set())["released"] == 1 and not area.exists()
+    elif layout == "thread":
+        assert _thread(root, source, later) == area
+    else:
+        review_continuation.transfer_checking_copy(root, TASK, operation, later)
+    listed = _listed(root)
+    assert listed[home.name] == ("offer", "")
+    keeper_first = (layout, ending) == ("successor", "released")  # the home that kept the copy may go first
+    assert not keeper_first or rp.retire_seat_home(root, area.parent, OVER, {}) == ""
+    assert rp.retire_seat_home(root, home, OVER, {}) == "" and not home.exists()
+    assert not keeper_first or not area.parent.exists(), "a lock taken on the gone home brought it back empty"
+    if ending == "renamed":
+        now = rc.seat_dir(root, TASK, later)
+        assert listed[now.name] == ("in_use", "seat_checking")
+        assert area.is_dir() and rp.retire_seat_home(root, now, OVER, {}) == "in_use" and now.is_dir()
+
+
+def test_a_copy_that_comes_to_name_a_home_after_the_preview_keeps_it_at_the_removal(tmp_path, monkeypatch):
+    """The owner's list is a preview. The retirer released a thread's copy, so its turn's home was offered; the same
+    turn then rejoins and its copy is made again, naming the home before the click: the removal's own check, under
+    the thread's lock, sees it."""
+    root, source = _frozen(tmp_path)
+    home, area, operation = _two_homes(root, source, "thread")
+    _custody(monkeypatch, settled=[area])
+    assert rp.prune_review_checkouts(root, set())["released"] == 1
+    proven = {}
+    assert (home, "offer", TASK) in rp.finished_seat_homes(root, OVER, lambda: False, proven)  # the preview
+    assert _thread(root, source, operation) == area and area.is_dir()
+    assert rp.retire_seat_home(root, home, OVER, proven) == "in_use"
+    assert home.is_dir() and rc._receipt(root, TASK, operation)["status"] == "retained"
+
+
+@pytest.mark.parametrize("layout", ["thread", "successor"])
+def test_a_removal_is_serialized_with_the_copy_by_the_lock_of_the_home_that_keeps_it(tmp_path, monkeypatch, layout):
+    """A capture, a refresh and a hand-on of the copy take the lock of the home that keeps it. The removal of the
+    home that copy can name gives way to a worker holding that lock, and its move happens under it, so no turn or
+    successor comes to name the home between the check and the move."""
+    root, source = _frozen(tmp_path)
+    home, area, _operation = _two_homes(root, source, layout)
+    _custody(monkeypatch, settled=[area])
+    assert rp.prune_review_checkouts(root, set())["released"] == 1  # nothing names the home any more
+    with rc._seat_locked(area.parent) as held:  # a worker at the home that keeps the copy
+        assert held and rp.retire_seat_home(root, home, OVER, {}) == "busy" and home.is_dir()
+    moved, replace = [], Path.replace
+
+    def observed(path, target):
+        if path == home:
+            with rc._seat_locked(area.parent, wait=False) as free:
+                moved.append(free)
+        return replace(path, target)
+
+    monkeypatch.setattr(Path, "replace", observed)
+    assert rp.retire_seat_home(root, home, OVER, {}) == "" and not home.exists()
+    assert moved == [False], "the lock of the home that keeps the copy was free during the move"
+
+
+@pytest.mark.parametrize("torn", ["{torn", "[]"], ids=["not-json", "not-an-object"])
+def test_an_unreadable_marker_of_the_home_that_keeps_the_copy_keeps_the_home_it_may_name(tmp_path, torn):
+    """Whether the copy names this home is then unknown, and unknown is not "no": the home is shown unreadable, never
+    offered or removed. With the copy gone nothing is left to name it, whatever that marker says."""
+    root, source = _frozen(tmp_path)
+    home, area, _operation = _two_homes(root, source, "thread")
+    (area.parent / "checking.json").write_text(torn, encoding="utf-8")
+    assert _listed(root)[home.name] == ("unreadable", "marker_unreadable")
+    assert rp.retire_seat_home(root, home, OVER, {}) == "marker_unreadable" and home.is_dir()
+    assert "cleanup_error" not in rc._release_area(area, {}) and not area.exists()
+    assert _listed(root)[home.name] == ("offer", "")
+    assert rp.retire_seat_home(root, home, OVER, {}) == "" and not home.exists()
+
+
+def test_the_listing_reads_one_marker_more_only_for_a_home_whose_copy_is_kept_elsewhere(tmp_path, monkeypatch):
+    """The Storage page and the compression job list every seat home of an install. A home that points at no other
+    costs its own marker; one whose copy another home keeps costs that home's marker too; the job, which leaves
+    every home in place, reads none of them twice. Nothing is written: no lock is taken."""
+    root, source = _frozen(tmp_path)
+    home, area, _operation = _two_homes(root, source, "thread")
+    plain = _seat(root, source, "op-done").parent
+    assert rc.capture_seat_evidence(root, TASK, "op-done")["status"] == "retained"
+    entries = sorted(home.parent.rglob("*"))
+    read, real = [], Path.read_text
+    monkeypatch.setattr(Path, "read_text", lambda self, *args, **kwargs: (
+        read.append(self.parent.name) if self.name == "checking.json" else None) or real(self, *args, **kwargs))
+    assert _listed(root) == {plain.name: ("offer", ""), home.name: ("in_use", "seat_checking"),
+                             area.parent.name: ("in_use", "seat_checking")}
+    assert sorted(read) == sorted([plain.name, home.name, area.parent.name, area.parent.name])
+    read.clear()
+    assert _listed(root, in_place=True)[home.name] == ("offer", "")
+    assert sorted(read) == sorted([plain.name, home.name, area.parent.name])
+    assert sorted(home.parent.rglob("*")) == entries

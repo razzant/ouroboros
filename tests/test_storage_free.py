@@ -2467,6 +2467,54 @@ def test_leftover_listing_is_pure_and_a_run_re_checks_each_item(tmp_path, monkey
     assert seats["done"].is_dir() and second.is_dir()
 
 
+def test_a_seat_home_a_living_copy_names_is_kept_while_an_earlier_turn_beside_it_is_freed(tmp_path, monkeypatch):
+    """A finished task's sticky thread still holds its copy, which names its current turn: that turn's home holds the
+    copy's receipt. Storage -> Free lists it as kept, with the reason a home that holds its own copy gets, and frees
+    the earlier turn's home beside it; a home whose thread's copy is made again between the list and the run is kept
+    by the run."""
+    from ouroboros import maintenance
+    from ouroboros import review_checking as rc
+    from tests._store_shared import seed_result
+
+    root = tmp_path / "data"
+    root.mkdir()
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(root))
+    monkeypatch.setattr(maintenance.child, "request", lambda **_asked: None)
+    seed_result(root, "seat-done", document("seat-done", "completed"))
+
+    def marked(home: Path, operation: str, seat: str) -> Path:
+        """HOME with a thread turn's marker: the thread's own home and each of its turns' homes carry the same one."""
+        home.mkdir(parents=True, exist_ok=True)
+        (home / "checking.json").write_text(json.dumps({
+            "schema": 1, "task_id": "seat-done", "operation_id": operation, "thread_seat": seat,
+            "source": {"kind": "workspace", "root": str(root)}}), encoding="utf-8")
+        return home
+
+    def turn(seat: str, operation: str) -> Path:
+        return marked(_seat(root, "seat-done", operation), operation, seat)
+
+    critic = marked(rc.seat_dir(root, "seat-done", "thread:plan_review:critic"), "turn-2", "plan_review:critic")
+    (critic / "area.noindex").mkdir()  # the thread's copy, naming its current turn
+    earlier, current = turn("plan_review:critic", "turn-1"), turn("plan_review:critic", "turn-2")
+    second = marked(rc.seat_dir(root, "seat-done", "thread:plan_review:second"), "turn-9", "plan_review:second")
+    rejoined = turn("plan_review:second", "turn-9")  # its thread's copy was released: nothing names it now
+    _fake_sizer(monkeypatch)
+    owner = _owner({}, offered=("review_evidence",))
+    view = _preview(owner, root, tmp_path)
+    evidence = _group(view, "review_evidence")
+    assert sorted(item["id"] for item in evidence["items"]) == sorted(
+        f"seat:{home.name}" for home in (earlier, second, rejoined))
+    assert (evidence["in_use"], evidence["unreadable"]) == (2, 0)
+    kept = {row["id"]: (row["reason"], row.get("cause"))
+            for row in owner.items(root, view["plan"], "excluded", 0, 20, None)["items"]}
+    assert kept[f"seat:{current.name}"] == kept[f"seat:{critic.name}"] == ("in_use", "seat_checking")
+    (second / "area.noindex").mkdir()  # the same turn rejoins before the click: its copy is made again
+    run = _run(owner, root, tmp_path, groups=("review_evidence",))["run"]
+    assert (run["removed"] + run["deleting"], run["failed"], run["kept"]) == (1, 0, [{"reason": "in_use", "count": 2}])
+    assert not earlier.exists() and all(home.is_dir() for home in (current, critic, second, rejoined))
+    assert rc._receipt(root, "seat-done", "turn-2")["status"] == "retained"
+
+
 @pytest.mark.parametrize("state", ["done", "live", "unknown"])
 def test_pseudo_owner_seat_homes_use_their_own_proof_in_free(tmp_path, monkeypatch, state):
     """Pseudo owners have no task row: a settled seat run is offered and retired, while a live or unknown
