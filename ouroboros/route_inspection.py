@@ -56,9 +56,9 @@ def _response_outcome(root, provider, row, recorded):
             from ouroboros.claudexor_model_recovery import legacy_response_outcome
 
             response = legacy_response_outcome(root, row["task_id"] or "", row["attempt_id"])
-            if not recorded and response == "accepted":
-                # An engine success alone cannot promote a lost result (it may even be a substitution).
-                return "unresolved_calls", None, ""
+            if response == "succeeded":
+                # Even settled, it may have been discarded as a model substitution.
+                return "unresolved_engine_success_calls", None, ""
         if response == "failed":
             return "failed_calls", row.get("model_status"), row.get("model_cause") or "model_operation_failed"
         return ("accepted_calls" if response == "accepted" else "unresolved_calls"), None, ""
@@ -193,6 +193,10 @@ def _empirical_route_stats(
         recorded = billed and (not row.get("price_receipt") or (
             row.get("prior_state") == "settled" and str(row.get("prior_settle_reason") or "") != "abandoned"))
         outcome, status, words = _response_outcome(drive_root, provider, row, recorded)
+        if outcome == "unresolved_engine_success_calls":
+            for counts in (outcomes, up):
+                counts[outcome] = counts.get(outcome, 0) + 1
+            outcome = "unresolved_calls"
         outcomes[outcome] += 1
         up[outcome] += 1
         if outcome == "failed_calls":
@@ -290,6 +294,7 @@ def _empirical_route_stats(
             "accepted_calls": up["accepted_calls"],
             "failed_calls": up["failed_calls"],
             "unresolved_calls": up["unresolved_calls"],
+            **({"unresolved_engine_success_calls": count} if (count := up.get("unresolved_engine_success_calls")) else {}),
             "priced_calls": up["priced_calls"],
             "cost": round(up["cost"], 6) if up["priced_calls"] else None,
             "prompt_tokens": up["prompt_tokens"],

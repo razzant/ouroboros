@@ -94,7 +94,8 @@ def test_substituted_round_is_discarded_and_asked_again(setup, asynchronous, mon
     assert next(r for r in rows if r["attempt_id"] == row["physical_attempt_id"])["model_response"]["outcome"] == "failed"
 
 
-def test_unsettled_substitution_cannot_credit_the_requested_route(setup, monkeypatch):
+@pytest.mark.parametrize("legacy", [False, True])
+def test_substitution_without_receipt_cannot_credit_the_requested_route(setup, monkeypatch, legacy):
     from ouroboros.route_inspection import inspect_route
 
     root, gateway, client = setup
@@ -102,17 +103,20 @@ def test_unsettled_substitution_cannot_credit_the_requested_route(setup, monkeyp
     gateway.dispatch = ["response_received"] * 2
     settle = ua.settle_attempt
 
-    def lose_first(reservation, *args, **kwargs):
+    def lose_first(reservation, usage, **kwargs):
         if reservation.attempt_id == gateway.creates[0]:
-            raise OSError("first settlement unavailable")
-        return settle(reservation, *args, **kwargs)
+            if not legacy:
+                raise OSError("first settlement unavailable")
+            usage = {k: v for k, v in usage.items() if k != "model_response"}
+        return settle(reservation, usage, **kwargs)
 
     monkeypatch.setattr(ua, "settle_attempt", lose_first)
     assert call(client)[1]["claudexor"]["route"]["model"] == "exact-model"
-    assert [row["state"] for row in ledger_rows(root)] == ["unresolved", "settled"]
+    assert [row["state"] for row in ledger_rows(root)] == ["settled" if legacy else "unresolved", "settled"]
     monkeypatch.setattr(transport, "metadata_gateway", lambda *a, **kw: None)
     stats = inspect_route(drive_root=root, route=MODEL)["empirical"]
-    assert (stats["accepted_calls"], stats["unresolved_calls"], stats["settled_calls"]) == (1, 1, 1)
+    assert (stats["accepted_calls"], stats["unresolved_calls"], stats["settled_calls"]) == (1, 1, 2 if legacy else 1)
+    assert stats["unresolved_engine_success_calls"] == 1
 
 
 def test_second_request_drops_the_substituting_account_preference(setup):

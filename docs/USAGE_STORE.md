@@ -312,11 +312,12 @@ response with a problem or no images is rejected even if a sibling image survive
 This receipt can resolve a lost read without erasing its `physical_failure`. Neither tokens
 nor a settled bill prove a reply. Without that projection `inspect_route` checks the
 reservation drive for one `<attempt>_model_response` manifest per selected attempt
-(5,000 rows maximum, off the ledger lock). A received `failed` operation counts even
-if the settlement write failed. A `succeeded` operation counts only alongside the
-original settlement: this legacy evidence establishes engine success, not later
-host acceptance or a specific cause. An interrupted, missing,
-mismatched or unreadable record leaves the response unresolved. No body, event scan,
+(5,000 rows maximum, off the ledger lock). For settled or unresolved rows a received
+`failed` operation counts as a failure. Still-dispatched rows remain open until
+reconciliation. A `succeeded` operation alone cannot rule out a discarded model
+substitution, even on a settled bill. When present, `unresolved_engine_success_calls`
+counts this subset of unresolved responses. An interrupted, missing, mismatched
+or unreadable record leaves the response unresolved too. No body, event scan,
 engine recovery or write-back is needed.
 
 A host refusal before the first credit-enabled create, including failure to save

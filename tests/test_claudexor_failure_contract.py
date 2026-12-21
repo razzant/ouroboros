@@ -158,8 +158,14 @@ def test_inspect_route_recovers_only_matching_legacy_receipts(setup, monkeypatch
     seen = _inspect(root, monkeypatch, route=MODEL)
     assert seen["cost"] is None and seen["calls"] == seen["settled_calls"] == 7
     for stats in (seen, *seen["by_upstream"]):
-        assert (stats["accepted_calls"], stats["failed_calls"], stats["unresolved_calls"]) == (1, 2, 4)
+        assert (stats["accepted_calls"], stats["failed_calls"], stats["unresolved_calls"]) == (0, 2, 5)
+        assert stats["unresolved_engine_success_calls"] == 1
     assert seen["by_upstream"][0]["provider"] == "test"
+    from tests._openrouter_wire import observe_route
+
+    observed = observe_route(root, monkeypatch, MODEL)
+    for key in ("unresolved_engine_success_calls", "accepted_calls", "failed_calls", "unresolved_calls", "by_upstream"):
+        assert observed[key] == seen[key]
     assert before == ledger_rows(root)
 
 

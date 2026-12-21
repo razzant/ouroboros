@@ -166,7 +166,7 @@ def legacy_response_outcome(root, task_id: str, attempt_id: str) -> str:
             or not manifest.get("operation_id") or manifest.get("dispatch_state") != "response_received"):
         return "unknown"
     state = manifest.get("operation_state")
-    return "failed" if state == "failed" else "accepted" if state == "succeeded" else "unknown"
+    return state if state in ("failed", "succeeded") else "unknown"
 
 
 def capture_flags(operations: list) -> dict[str, bool]:
