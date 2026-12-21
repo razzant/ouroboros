@@ -14,7 +14,6 @@ from urllib.parse import unquote
 
 PROFILE = "kimi-code"
 BASE_URL = "https://api.kimi.ai/coding/v1"
-ECHO_OWNER_KEY = "_kimi_echo_owner"
 
 
 def kimi_code_address(value: object) -> str:
@@ -33,41 +32,6 @@ def metadata_cache_key(route_fp: str, target: dict | None, model: str) -> str:
     from ouroboros.context_window import bound_target_scope
 
     return f"{PROFILE}:{bound_target_scope(target, model)}:{route_fp}"
-
-
-def _echo_owner(target: dict) -> list[str]:
-    from ouroboros.context_window import bound_target_scope
-    from ouroboros.llm_routing import target_connection_identity
-
-    # Only a Kimi membership target on the remote lane can produce this witness. The connection identity names no
-    # key: an operator's key replaced under the same name, with no saved revision or document change to show it, is
-    # told apart by the private digest learned limits already use (``bound_target_scope``), never by the key itself.
-    model = str(target["resolved_model"])
-    return [*target_connection_identity(target), model, bound_target_scope(target, model)]
-
-
-def stamp_reasoning_echo(message: dict, target: dict) -> dict:
-    """Stamp only the physical reply, never a replayed or provider-supplied identity."""
-    message.pop(ECHO_OWNER_KEY, None)
-    if is_kimi_code(target) and message.get("reasoning_content"):
-        message[ECHO_OWNER_KEY] = _echo_owner(target)
-    return message
-
-
-def project_reasoning_echo(messages: list[dict], target: dict) -> list[dict]:
-    """One send-copy check, independent of which path rebuilt the history."""
-    owner = _echo_owner(target) if is_kimi_code(target) else None
-    result = []
-    for row in messages:
-        if ECHO_OWNER_KEY in row or (owner is not None and row.get("role") == "assistant"):
-            row = dict(row)
-            source = row.pop(ECHO_OWNER_KEY, None)
-            if owner is None or row.get("role") != "assistant":
-                row.pop("reasoning_content", None)
-            elif source != owner or not isinstance(row.get("reasoning_content"), str):
-                row["reasoning_content"] = ""
-        result.append(row)
-    return result
 
 
 def auth_hint(status: int) -> str:

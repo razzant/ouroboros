@@ -34,7 +34,8 @@ from ouroboros.openai_responses import (
 from ouroboros.usage_accounting import UsageScope, usage_scope
 from ouroboros.opencode_go import go_chat_headers, is_go_chat_route
 from ouroboros.qwencloud import is_qwencloud_target, qwencloud_completion_tokens, qwencloud_effort
-from ouroboros.kimi_code import is_kimi_code, project_reasoning_echo, stamp_reasoning_echo, tool_schemas
+from ouroboros.kimi_code import is_kimi_code, tool_schemas
+from ouroboros.reasoning_artifacts import preserves_zai_thinking, project_reasoning_echo, stamp_reasoning_echo
 from ouroboros.llm_capability_policy import (
     _EFFORT_CLAMP_CVAR,
     _OPTIONAL_DROPPABLE_PARAMS,
@@ -351,7 +352,8 @@ class _OpenAICompatibleLaneMixin:
                     tool_cache_boundary=not local,
                 ),
                 keep_reasoning_content=(
-                    provider in {"minimax", "openai-compatible"} or bool(target.get("requires_reasoning_echo"))
+                    provider in {"minimax", "openai-compatible"} or preserves_zai_thinking(target)
+                    or bool(target.get("requires_reasoning_echo"))
                 ),
                 keep_reasoning_details=bool(target.get("reasoning_split")),
             )
@@ -739,34 +741,20 @@ class _OpenAICompatibleLaneMixin:
         msg.pop("annotations", None)
         if isinstance(usage.get("server_tool_use"), dict):
             usage["server_tool_use"] = dict(usage["server_tool_use"])
-        # Provider-private reasoning text on the direct lanes: Cloud.ru/Z.ai/OpenAI
-        # keep their strip (v6.39 B1: Cloud.ru rejects echoed ``reasoning_content``
-        # with 400). Generic ``openai-compatible`` follows "unknown is not no":
-        # string ``reasoning_content`` (explicit ``""`` included) stays on the
-        # canonical message and replays on the same route, while strict servers
-        # refusing it adapt via ``request_wire_recovery`` (``messages.reasoning_content``).
-        # DeepSeek requires its echo on tool-bearing turns; MiniMax keeps both
-        # continuation carriers verbatim. Non-string extras leave before display
-        # splitting so a malformed extra never masks ``<think>`` separation.
+        # Cloud.ru rejects echoes (400). MiniMax keeps both carriers verbatim;
+        # DeepSeek, generic compatible and preserved Z.ai accept only strings.
+        # Generic strict servers adapt via request_wire_recovery; GLM and Kimi
+        # check the host's producer stamp on the next send (reasoning_artifacts).
         provider = str(target.get("provider") or "")
-        if provider == "openai-compatible":
-            if "reasoning_content" in msg and not isinstance(msg.get("reasoning_content"), str):
-                msg.pop("reasoning_content", None)
-            if not isinstance(msg.get("reasoning_content"), str):
-                # Native Ollama and compatible local servers share the built-in lane's reader.
-                # Explicit string reasoning_content (including "") means the server already separated it.
-                from ouroboros.llm_local import split_message_reasoning
-                split_message_reasoning(msg)
-        # MiniMax's two continuation carriers stay verbatim, including unknown
-        # shapes. Retention does not make an opaque value displayable or portable.
-        if provider not in {"deepseek", "minimax", "openai-compatible"}:
+        echo = provider in {"deepseek", "openai-compatible"} or (
+            preserves_zai_thinking(target) and msg.get("role", "assistant") == "assistant"
+            and resp_dict.get("model", target["resolved_model"]) == target["resolved_model"])
+        if provider != "minimax" and not (echo and isinstance(msg.get("reasoning_content"), str)):
             msg.pop("reasoning_content", None)
-        elif provider == "deepseek" and not isinstance(msg.get("reasoning_content", ""), str):
-            # The SDK surfaces server extras verbatim (same hazard the
-            # refusal/annotations pops above guard): a null here would live on
-            # the canonical assistant turn forever and the direct lane has no
-            # message-level 400 recovery. Only strings enter the transcript.
-            msg.pop("reasoning_content", None)
+        if provider == "openai-compatible" and "reasoning_content" not in msg:
+            # Explicit strings (even "") signal separation; malformed extras must not mask <think> splitting.
+            from ouroboros.llm_local import split_message_reasoning
+            split_message_reasoning(msg)
 
         # The billing-shaped counters hold a reported count or nothing: a malformed one (negative, fractional,
         # not a number) is neither lifted nor left for a later fold or tariff to read as a number.

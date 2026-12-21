@@ -62,6 +62,126 @@ def _build(target, effort, tool_choice="auto", tools=None):
     return kwargs, client._pop_effort_clamp_disclosure()
 
 
+class TestPreservedThinking:
+    @pytest.mark.parametrize("plan", ["coding", "payg"])
+    def test_streamed_tool_reply_returns_only_to_its_producer(self, monkeypatch, tmp_path, plan):
+        """Exercise the SDK and inspect the serialized requests, not just builder kwargs.
+
+        The redacted GLM-5.4 recording supplies the response model independently of the request.
+        """
+        from pathlib import Path
+
+        import httpx
+        from openai import APIStatusError
+        from ouroboros import net_transport
+        from ouroboros.loop_completion_schema import append_ordinary_tool_reply
+        from ouroboros.reasoning_artifacts import ECHO_OWNER_KEY
+        from ouroboros.usage_accounting import UsageScope, usage_scope
+        from tests._socket_seal import block_network_except_socketpair
+
+        stream = (Path(__file__).parent / "fixtures/llm_wire/zai/glm-5.4/tool_stream.sse").read_bytes()
+        tool = {"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}
+        sent = []
+        redirect = False
+
+        def answer(request):
+            body = json.loads(request.content)
+            sent.append((request, body))
+            if redirect:
+                return httpx.Response(307, headers={"location": "https://elsewhere.invalid/v1"})
+            base = {"id": "fixture", "created": 1, "model": body["model"]}
+            usage = {"prompt_tokens": 9, "completion_tokens": 4, "total_tokens": 13}
+            if not body.get("stream"):
+                return httpx.Response(200, json={**base, "object": "chat.completion", "usage": usage, "choices": [
+                    {"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "ok"}}]})
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=stream)
+
+        block_network_except_socketpair(monkeypatch, lambda *_a, **_kw: pytest.fail("unexpected network access"))
+        monkeypatch.setattr(net_transport, "remote_httpx_transport", lambda *_a, **_kw: httpx.MockTransport(answer))
+        monkeypatch.setattr(net_transport, "env_proxies_configured", lambda: False)
+        monkeypatch.setenv("ZAI_PLAN", plan)
+        monkeypatch.setenv("ZAI_API_KEY", "fixture-first")
+        monkeypatch.setenv("OPENAI_CUSTOM_HEADERS", "Authorization: Bearer ambient")
+        monkeypatch.setenv("OUROBOROS_CONNECTIONS", json.dumps([
+            {"kind": "zai", "name": "other", "api_key": "fixture-first", "plan": plan},
+            {"kind": "openai-compatible", "name": "plain", "api_key": "fixture-key", "base_url": "https://plain.invalid/v1"},
+        ]))
+        rows = [{"role": "user", "content": "look up"}]
+        client = LLMClient()
+        route = "zai::glm-5.4"
+
+        def send(model=route, **options):
+            return client.chat(messages=rows, model=model, tools=[tool], max_tokens=128, **options)[0]
+
+        with usage_scope(UsageScope(drive_root=tmp_path, task_id="echo")):
+            reply = send(stream=True)
+            append_ordinary_tool_reply(None, rows, reply)
+            rows.append({"role": "tool", "tool_call_id": "call_a", "content": "four"})
+            saved = json.dumps(rows)
+            rows = json.loads(saved)
+            send()
+            assistant, result = sent[-1][1]["messages"][-2:]
+            assert assistant["reasoning_content"] == "  first\r\n\u03bb\tsecond  "
+            assert assistant["tool_calls"][0]["id"] == result["tool_call_id"] == "call_a"
+            assert result["content"] == "four"
+            assert sent[-1][0].url == resolve_zai_base_url(plan) + "/chat/completions"
+            assert sent[-1][0].headers.get_list("authorization") == ["Bearer fixture-first"]
+            send("zai@default::glm-5.4")
+            assert sent[-1][1]["messages"][1] == assistant
+            negative_start = len(sent)
+            for model in ("zai::glm-5.3", "zai@other::glm-5.4", "openai-compatible@plain::glm-5.4"):
+                send(model)
+            monkeypatch.setenv("ZAI_PLAN", "coding" if plan == "payg" else "payg")
+            send()
+            monkeypatch.setenv("ZAI_PLAN", plan)
+            monkeypatch.setenv("ZAI_API_KEY", "fixture-second")
+            send()
+            for _request, body in sent[negative_start:]:
+                assert "reasoning_content" not in body["messages"][1]
+                assert body["messages"][1]["tool_calls"] == assistant["tool_calls"]
+            monkeypatch.setenv("ZAI_API_KEY", "fixture-first")
+            send(no_proxy=True)
+            assert sent[-1][1]["messages"][1] == assistant and json.dumps(rows) == saved
+            assert client._remote_client_key(_zai_target()) != client._remote_client_key(_zai_target("glm-5.4"))
+            redirect = True
+            previous = len(sent)
+            with pytest.raises(APIStatusError) as error:
+                send()
+            assert error.value.status_code == 307 and len(sent) == previous + 1
+            for request, body in sent:
+                wire = json.dumps(body) + str(request.headers)
+                assert ECHO_OWNER_KEY not in wire and reply[ECHO_OWNER_KEY][-1] not in wire
+
+    def test_only_original_assistant_strings_survive_replay_and_estimation(self):
+        from ouroboros.context_measurement import estimate_context_prompt_tokens
+        from ouroboros.loop_output_exhaustion import kept_assistant_fields
+        from ouroboros.reasoning_artifacts import ECHO_OWNER_KEY
+
+        client = LLMClient()
+        target = _zai_target("glm-5.4")
+        plain = {"role": "assistant", "content": "ok"}
+
+        def receive(value, *, model="glm-5.4", role="assistant"):
+            msg = {**plain, "role": role, "reasoning_content": value, ECHO_OWNER_KEY: ["from-body"]}
+            return client._normalize_remote_response({"model": model, "choices": [{"message": msg}]},
+                                                     target, skip_cost_fetch=True)[0]
+
+        first, last = receive("first"), receive("last")
+        empty = {**plain, **kept_assistant_fields(receive(""))}
+        foreign = {**plain, "reasoning_content": "unbound"}
+        rows = [first, empty, foreign, receive(None), receive(["bad"]), receive("wrong", model="other"),
+                receive("wrong", role="user"), last]
+        assert all(ECHO_OWNER_KEY not in row and "reasoning_content" not in row for row in rows[3:-1])
+        wire = client._build_remote_kwargs(target, rows, "high", 128, "auto", None, None)["messages"]
+        assert [row.get("reasoning_content") for row in wire] == ["first", "", None, None, None, None, None, "last"]
+        assert estimate_context_prompt_tokens(rows, provider="zai", chars=True) == estimate_context_prompt_tokens(wire, chars=True)
+        assert client.extract_display_reasoning(first) == ""
+        for model in ("zai::glm-5.3", "zai@second::glm-5.4", "zai/glm-5.4", "claudexor::codex=fixture"):
+            switched = client.sanitize_reasoning_on_model_switch([first], "zai::glm-5.4", model)
+            assert switched == [plain]
+        assert first["reasoning_content"] == "first" and first[ECHO_OWNER_KEY] != ["from-body"]
+
+
 class TestRegistry:
     def test_prefix_routes_direct(self):
         assert provider_for_model("zai::glm-5.3") == "zai"

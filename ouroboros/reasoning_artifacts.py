@@ -1,4 +1,4 @@
-"""Shape-first classification of replayed reasoning artifacts on OpenRouter.
+"""Bound Chat reasoning echoes and shape-first classification of reasoning artifacts on OpenRouter.
 
 REASON-TO-CHANGE (why this is its own module and not part of ``llm.py``): it owns
 MUTABLE EXTERNAL PROVIDER FACTS — which upstream families' opaque reasoning
@@ -32,6 +32,60 @@ strip-and-retry in ``llm.py`` is the safety net either way.
 import contextvars
 from typing import Any, Dict, Iterable, List, Optional
 
+from ouroboros.kimi_code import is_kimi_code
+
+# Keep the stored spelling: old Kimi checkpoints and their readers share this host-only field.
+ECHO_OWNER_KEY = "_kimi_echo_owner"
+
+
+def preserves_zai_thinking(target: dict) -> bool:
+    """Direct GLM-5.4 defaults to preserved thinking on both plans. Return its original strings in order.
+
+    https://docs.z.ai/guides/capabilities/thinking-mode (2026-12-21, docs; no live echo probe).
+    Recheck both plans before widening: a stale echo can be rejected, omission breaks continuity.
+    """
+    return target.get("provider") == "zai" and target.get("resolved_model") == "glm-5.4"
+
+
+def _echo_owner(target: dict) -> list[str]:
+    from ouroboros.context_window import bound_target_scope
+    from ouroboros.llm_routing import target_connection_identity
+
+    # A launch key can change under one name without a settings revision. Keep only the private scope digest.
+    model = str(target["resolved_model"])
+    if preserves_zai_thinking(target):
+        # Use the dispatch fields, not capability_route.model (the input spelling, e.g. zai@default::...).
+        # Kimi keeps the existing digest format so saved replies still match.
+        target = {**target, "capability_route": {}}
+    return [*target_connection_identity(target), model, bound_target_scope(target, model)]
+
+
+def stamp_reasoning_echo(message: dict, target: dict) -> dict:
+    """Only the host can identify the producing dispatch. Preserve explicit empty GLM strings too."""
+    message.pop(ECHO_OWNER_KEY, None)
+    value = message.get("reasoning_content")
+    if (is_kimi_code(target) and value) or (preserves_zai_thinking(target) and isinstance(value, str)):
+        message[ECHO_OWNER_KEY] = _echo_owner(target)
+    return message
+
+
+def project_reasoning_echo(messages: list[dict], target: dict) -> list[dict]:
+    """Check every send copy, including mixed histories, retries and same-name connection changes."""
+    kimi = is_kimi_code(target)
+    owner = _echo_owner(target) if kimi or preserves_zai_thinking(target) else None
+    result = []
+    for row in messages:
+        assistant = row.get("role") == "assistant"
+        if ECHO_OWNER_KEY in row or (owner is not None and ("reasoning_content" in row or kimi and assistant)):
+            row = dict(row)
+            source = row.pop(ECHO_OWNER_KEY, None)
+            if not (assistant and owner and source == owner and isinstance(row.get("reasoning_content"), str)):
+                row.pop("reasoning_content", None)
+                if kimi and assistant:  # Only the membership contract fills missing or foreign values.
+                    row["reasoning_content"] = ""
+        result.append(row)
+    return result
+
 # Families whose SEALED artifact forms are vouched to survive a same-model
 # cross-provider switch on OpenRouter (live replay probe 2026-06: Anthropic
 # across Anthropic/Bedrock/Vertex/Azure, Gemini across Vertex/AI-Studio).
@@ -54,7 +108,7 @@ _READABLE_DETAIL_TYPES = frozenset({"reasoning.text", "reasoning.summary"})
 
 
 _NON_ECHO_REASONING_CONTENT_PROVIDERS = frozenset({
-    "openrouter", "openai", "anthropic", "gemini", "zai", "cloudru", "aimlapi", "local",
+    "openrouter", "openai", "anthropic", "gemini", "cloudru", "aimlapi", "local",
 })
 _REASONING_CONTENT_BLOCK_TYPES = frozenset({"thinking", "reasoning", "redacted_thinking"})
 
@@ -82,7 +136,8 @@ def project_wire_reasoning(message: Any, *, provider: str = "", api_surface: str
     - generic ``openai-compatible`` keeps ``reasoning_content``, strips ``reasoning`` and (unless
       ``keep_reasoning_details`` is true) ``reasoning_details``;
     - ``minimax`` keeps ``reasoning_content`` and ``reasoning_details``, strips redundant flat ``reasoning``;
-    - non-echo providers (``openai``, ``anthropic``, ``gemini``, ``zai``, ``cloudru``, ``aimlapi``, ``local``) strip
+    - ``zai`` estimates stamped Z.ai echoes conservatively: fit has no credentials; only dispatch verifies the owner;
+    - non-echo providers (``openai``, ``anthropic``, ``gemini``, ``cloudru``, ``aimlapi``, ``local``) strip
       ``reasoning_content`` and redundant flat ``reasoning``.
     """
     if not isinstance(message, dict):
@@ -97,7 +152,10 @@ def project_wire_reasoning(message: Any, *, provider: str = "", api_surface: str
     surface = str(api_surface or "").strip().lower()
     native_ollama = prov == "openai-compatible" and surface in {"ollama/chat", "ollama_native", "ollama"}
     drop_rc = (prov in _NON_ECHO_REASONING_CONTENT_PROVIDERS or native_ollama) and "reasoning_content" in message
-    if prov == "deepseek":
+    if prov == "zai":
+        stamp = message.get(ECHO_OWNER_KEY)
+        drop_rc = "reasoning_content" in message and not (isinstance(stamp, list) and stamp[:1] == [prov])
+    if prov in {"deepseek", "zai"}:
         drop_flat = "reasoning" in message
         drop_details = "reasoning_details" in message
     elif native_ollama:

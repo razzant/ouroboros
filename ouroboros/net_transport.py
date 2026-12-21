@@ -773,9 +773,11 @@ def _keyless(target: Dict[str, Any]) -> bool:
 
 def profiled_client(target: Dict[str, Any]) -> bool:
     """Whether ``target``'s client is the profiled one, which drops the SDK's environment (``_profiled_client_class``):
-    a compatible row's ``profile`` (QwenCloud, Kimi Code) or AI/ML API, the one predicate client construction and
+    a compatible row's ``profile``, AI/ML API or preserved Z.ai Chat, the one predicate client construction and
     ``sdk_environment_identity`` share; a keyless target is never it."""
-    profiled = target.get("provider") == "aimlapi" or (
+    from ouroboros.reasoning_artifacts import preserves_zai_thinking
+
+    profiled = preserves_zai_thinking(target) or target.get("provider") == "aimlapi" or (
         target.get("provider") == "openai-compatible" and bool(target.get("profile")))
     return profiled and not _keyless(target)
 
@@ -815,7 +817,7 @@ def sdk_environment_identity(target: Dict[str, Any]) -> list:
     (``vision_media._unbound_transport``); nothing is stripped. Not listed: the direct OpenAI target's own
     organization and project (``openai_sdk_account``), a header the route passes itself (it wins), the
     ``Authorization`` a keyless endpoint omits from every request, and all of it on a profiled client
-    (``profiled_client``: QwenCloud, Kimi Code, AI/ML API)."""
+    (``profiled_client``)."""
     if profiled_client(target):
         return []  # its client drops the SDK's environment (``_profiled_client_class``)
     direct, routed = target.get("sdk_account") is not None, target.get("default_headers") or {}

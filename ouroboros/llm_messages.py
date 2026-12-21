@@ -20,10 +20,10 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from ouroboros.anthropic_native_custody import custody_private_key, scrub_native_custody
 from ouroboros.context_budget import ROW_ONLY_HOST_KEYS
-from ouroboros.kimi_code import ECHO_OWNER_KEY
 from ouroboros.llm_attempt import _VALID_CACHE_TTLS
 from ouroboros.local_request_pages import paged_rows
-from ouroboros.provider_models import normalize_model_identity
+from ouroboros.provider_models import connection_id, normalize_model_identity, parse_model_route
+from ouroboros.reasoning_artifacts import ECHO_OWNER_KEY
 from ouroboros.review_history_view import REVIEW_CONTEXT_INDEX_KEY, REVIEW_HISTORY_MESSAGE_KEY
 from ouroboros.tool_result_record import TOOL_RESULT_RECORD_KEY
 from ouroboros.usage_accounting import current_physical_attempt_context
@@ -960,7 +960,8 @@ class _MessageShapingMixin:
         ``reasoning_content`` is the OpenAI-compatible direct-provider field name
         (GLM / Z.AI / cloud.ru Foundation Models, llama.cpp, vLLM, SGLang) — distinct
         from the OpenRouter/Anthropic ``reasoning``/``reasoning_details`` shapes.
-        Direct cloudru, Z.ai, OpenAI and built-in local lanes scrub it by default.
+        Direct cloudru, OpenAI and built-in local lanes scrub it. Direct Z.ai
+        keeps only GLM-5.4's own strings (``project_reasoning_echo``).
         Generic ``openai-compatible`` retains string ``reasoning_content`` on same-route
         continuation and lets ``request_wire_recovery`` drop ``messages.reasoning_content``
         if a strict server rejects it with 400/422. DeepSeek REQUIRES its own echo
@@ -1186,7 +1187,12 @@ class _MessageShapingMixin:
         '/' (``z-ai/glm-5.2`` -> ``z-ai``; ``anthropic/claude-…`` -> ``anthropic``).
         This is the boundary that matters for reasoning-signature validity: GLM and
         Claude both transit OpenRouter, so ``provider=='openrouter'`` is too coarse —
-        the FAMILY produces (and alone can validate) a thinking-block signature."""
+        the FAMILY produces (and alone can validate) a thinking-block signature.
+        Direct Z.ai echoes are narrower: keep the connection and native model
+        before normalization folds them into an OpenRouter-style identity."""
+        route = parse_model_route(str(model or ""))
+        if route.kind == "zai":
+            return f"{connection_id(route.kind, route.connection)}::{route.model.strip()}"
         norm = (normalize_model_identity(str(model or "")) or str(model or "")).strip().lower().lstrip("~")
         if "/" in norm:
             prefix = norm.split("/", 1)[0]

@@ -245,13 +245,13 @@ class OriginalNotHeld(ProviderNotDispatched):
 
 def _remote_http_client(target: Dict[str, Any], *, async_client: bool = False) -> Tuple[Any, Dict[str, str]]:
     """The keepalive client and default headers for ``target``'s SDK client. Dedicated OpenRouter, OpenCode Go, a send
-    carrying an attached original and each profiled client (``net_transport.profiled_client``: QwenCloud, Kimi Code,
-    AI/ML API) refuse an SDK fallback; other routes may drop app identity to take the SDK's default. The person's own
+    carrying an attached original and each profiled client (``net_transport.profiled_client``)
+    refuse an SDK fallback; other routes may drop app identity to take the SDK's default. The person's own
     model takes a client whose sends can be cut (``net_transport.sdk_http_client``)."""
-    from ouroboros.net_transport import sdk_http_client
+    from ouroboros.net_transport import profiled_client, sdk_http_client
 
     single_send = single_physical_send_active()
-    refuses = single_send or target.get("follow_redirects") is False
+    refuses = single_send or target.get("follow_redirects") is False or profiled_client(target)
     http_client = sdk_http_client(target, async_client=async_client, follow_redirects=not refuses)
     headers = dict(target.get("default_headers") or {})
     if http_client is None and refuses:
@@ -735,13 +735,13 @@ class _ProviderRoutingMixin:
         A profiled client cannot stand in for a plain one at the same endpoint and key, nor
         can the SDK fallback for a send without an original serve one that carries it.
         """
-        from ouroboros.net_transport import extra_ca_bundle
+        from ouroboros.net_transport import extra_ca_bundle, profiled_client
         from ouroboros.tools.vision_media import INLINE_ORIGINAL_TARGET_KEY
 
         headers = tuple(sorted((str(k), str(v)) for k, v in dict(target.get("default_headers") or {}).items()))
         return (str(target.get("provider") or ""), str(target.get("base_url") or ""), str(target.get("api_key") or ""),
                 headers, extra_ca_bundle(), bool(target.get("keyless")), single_physical_send_active(),
-                tuple(sorted((target.get("sdk_account") or {}).items())), target.get("profile"),
+                tuple(sorted((target.get("sdk_account") or {}).items())), target.get("profile"), profiled_client(target),
                 target.get("follow_redirects") is False, bool(target.get(INLINE_ORIGINAL_TARGET_KEY)))
 
     @staticmethod
