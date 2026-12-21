@@ -512,6 +512,16 @@ def fallback_untried(usage: dict, target: Any) -> bool:
     return not record or list(target) not in record["tried"]
 
 
+def _check_return_choice(call):
+    """The primary and each alternative yield to the same durable work choice, including during fit."""
+    from ouroboros.llm_attempt import PhysicalDispatchInterrupted
+    from ouroboros.owner_model import waiting_wake
+
+    waiter = getattr(call.tools._ctx, "model_wait_context", None)
+    if waiter and waiting_wake(waiter):
+        raise PhysicalDispatchInterrupted("owner_model")
+
+
 class _StepAttempts:
     """One step's physical attempts (``transport_custody.track_physical_attempts``), called before each dispatch.
 
@@ -525,6 +535,8 @@ class _StepAttempts:
     def __call__(self, reservation: Any) -> None:
         from ouroboros.usage_accounting import PhysicalAttemptPreconditionFailed
 
+        if self.record.get("return_walk") and (not self.attempt or self.ended):
+            _check_return_choice(self.ctx)
         if self.attempt:
             if not self.ended:  # no known end: its answer could still come, so nothing may overlap it
                 raise PhysicalAttemptPreconditionFailed("output recovery send already claimed")
@@ -730,14 +742,23 @@ def trial_left(*, adopted: bool = False, answered: bool = False) -> None:
 def trial_call(call: Any, leave: Any) -> tuple:
     """A route's call in the walk. A trial that raises (Stop, Pause, a deadline, any failure) is nobody's route:
     ``leave`` returns the work to its acting view first, and the exception that ended the trial goes on unchanged."""
+    from ouroboros.llm_attempt import PhysicalDispatchInterrupted
+    from ouroboros.model_wait import propagate_model_control
+    from ouroboros.transport_custody import round_provider_outcome_unknown
+
     try:
-        return _loop()._call_round_model(call)
-    except Exception:
+        result = _loop()._call_round_model(call)
+        if result[0] is None and returning(call) and not round_provider_outcome_unknown(call.accumulated_usage):
+            _check_return_choice(call)
+        return result
+    except Exception as exc:
         if getattr(call, "fallback_is_primary", None) is not None:
             try:
                 leave()
             except Exception:
                 logging.getLogger(__name__).warning("A trial's return to the acting view was not saved", exc_info=True)
+        if isinstance(exc, PhysicalDispatchInterrupted) and exc.control_reason == "owner_model":
+            propagate_model_control(exc, role=call.model_role)
         raise
 
 

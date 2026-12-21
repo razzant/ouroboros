@@ -180,6 +180,37 @@ def test_owner_choice_during_refused_trial_gets_the_next_send(main_call, monkeyp
     assert run.models[:len(expected)] == expected and run.text == "selected" and B not in run.models[2:]
 
 
+@pytest.mark.parametrize("when", ["refused", "lost", "reservation"])
+def test_model_choice_in_the_spare_walk_precedes_the_next_send(main_call, monkeypatch, clock, when):
+    from ouroboros import loop_output_exhaustion, owner_model
+    from ouroboros.owner_mailbox import KIND_OWNER_MODEL, write_owner_message
+
+    def switch():
+        monkeypatch.setattr(owner_model, "read_current", lambda _: {"owner_model": {"action": "set", "request_id": "new"},
+            "metadata": {"lead": {"model": "claudexor::codex=chosen", "use_local": False, "source": "owner"}}})
+        assert write_owner_message(main_call[0].drive_root, "owner_model", "task-one", msg_id="owner_model:new", kind=KIND_OWNER_MODEL)
+        return _LOST if when == "lost" else _BAD
+
+    if when == "reservation":
+        original = loop_output_exhaustion._StepAttempts.__call__
+
+        def claim(step, reservation):
+            if step.target[0] == THIRD:
+                switch()
+            return original(step, reservation)
+
+        monkeypatch.setattr(loop_output_exhaustion._StepAttempts, "__call__", claim)
+
+    run = _scripted_round(main_call, monkeypatch, [SIBLING, THIRD], {A: [_overload(), _overload()],
+        B: [_step(clock, 400), _BAD if when == "reservation" else switch], C: [_says("unexpected")],
+        "chosen": [_says("selected")]}, served={"chosen": "account-d"})
+    assert run.models[:4] == [A, B, A, B] and C not in run.models
+    if when == "lost":
+        assert len(run.models) == 4 and run.source == "provider_outcome_unknown_no_resend"
+    else:
+        assert run.models[4] == "chosen" and run.text == "selected"
+
+
 def test_checkpoint_retains_delay_not_permission_to_override_a_control(clock):
     from ouroboros.loop_llm_call import RESTORED_UNKNOWN_ROUND_KEY
 
