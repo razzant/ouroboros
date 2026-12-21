@@ -36,6 +36,9 @@ CLAIM_SENDER = "engine_claim_sender"
 CLAIM_RETURNED = "engine_claim_send_returned"
 RECEIPT = "engine_claim_receipt"
 CLAIM_FAILURE = "engine_claim_failure"  # preceding admission or transport failure, not the engine's settlement
+# An after-end answer whose ``request`` is only the credit gate, or its verified absence, of an unbound start
+# (``_pending_review_wire``).
+PENDING_PROJECTION = "pending_request_projection"
 
 
 def start_is_unsent(record: Mapping[str, Any]) -> bool:
@@ -215,29 +218,44 @@ def snapshot(root, invocation_ids):
         return result
 
 
-def _answer(root, record: Optional[dict], request_facts) -> Optional[dict]:
+def _answer(root, record: Optional[dict], request_facts, *, wait=None, invocation_id="") -> Optional[dict]:
     if record is None:
         return None
     if record["state"] == LEGACY_GAP:
         return {"state": LEGACY_GAP, "run_id": "", "reason": record["reason"]}
     if not record.get("request"):
         return None  # A complete modern fold without REQUESTED has no invocation.
-    return {**request_facts(root, record["request"]), **decision_facts(record), **claim_facts(record), **handoff_facts(record),
+    start = record["request"]
+    if wait is None:
+        facts = request_facts(root, start)
+    else:
+        from ouroboros.delegate_engine_claims import closed_result
+
+        # After the end a bound reviewer answers with its verified wire facts and an unbound start with its original
+        # envelope; a body that cannot be read now stays owed (``_owed_body``) unless a claim already closed.
+        wire, projected = ..., False
+        if (record["state"] == "started" and record["run_id"]
+                and invocation_id and start.get("invocation_id") == invocation_id):
+            wire = _bound_review_wire(root, start, record["run_id"], wait)
+        elif record["state"] == "pending" and not (start.get(MODE) is True and closed_result(record)):
+            wire, projected = _pending_review_wire(root, start, wait, unsent=start_is_unsent(record))
+        facts = {**_request_facts(root, start, wire=wire), **({PENDING_PROJECTION: True} if projected else {})}
+    return {**facts, **decision_facts(record), **claim_facts(record), **handoff_facts(record),
             "state": record["state"], "run_id": record["run_id"], **bound_facts(record)}
 
 
-def read(root, invocation_id: str, request_facts, *, txn=None) -> Optional[dict]:
+def read(root, invocation_id: str, request_facts, *, wait=None, txn=None) -> Optional[dict]:
     """Read one START, optionally in the caller's transaction on this same store."""
     if txn is not None:
-        return _answer(root, _read(txn, invocation_id), request_facts)
+        return _answer(root, _read(txn, invocation_id), request_facts, wait=wait, invocation_id=invocation_id)
     from ouroboros import store
 
     with store.open_store(root, write=False) as txn:
         record = _read(txn, invocation_id)
-    return _answer(root, record, request_facts)
+    return _answer(root, record, request_facts, wait=wait, invocation_id=invocation_id)
 
 
-def operation_record(root, operation_id: str, slot_id: str, *, run_id: str = "") -> Optional[dict]:
+def operation_record(root, operation_id: str, slot_id: str, *, run_id: str = "", wait=None) -> Optional[dict]:
     """The first matching REQUESTED in chain order, addressed by (operation, slot). With ``run_id``, an index that
     has no answer (absent row, or a store older than the index) yields the start that run was bound by instead;
     whose start that is, the caller proves (``review_operation.stopped_review_start``)."""
@@ -251,8 +269,109 @@ def operation_record(root, operation_id: str, slot_id: str, *, run_id: str = "")
         if not complete and not iid:
             return {"state": LEGACY_GAP, "run_id": "", "reason": "request_order_not_backfilled"}
         record = _read(txn, iid) if iid else None
-    answer = _answer(root, record, _request_facts)
+    answer = _answer(root, record, _request_facts, wait=wait, invocation_id=iid)
     return {**answer, "invocation_id": iid} if answer is not None else None
+
+
+def read_review_invocation(root, operation_id, slot_id, token, wait, *, strict=False):
+    """An after-end wait permits a verified bound-run projection, and keeps an unreadable START owed; ``strict`` keeps
+    it owed without a wait too (its whole envelope), never ``request: None`` for a source that is busy now."""
+    if not token:
+        return operation_record(root, operation_id, slot_id, wait=wait)
+    if wait is not None:
+        record = read(root, token, _request_facts, wait=wait)
+    else:
+        record = read(root, token, _owed_facts) if strict else invocation_record(root, token)
+    return {**record, "invocation_id": token} if record is not None else None
+
+
+def invocation_state(drive_root, invocation_id):
+    """``invocation_record``'s answer without the START body: identity, state, run, handoff, decisions and claim facts.
+    A plan reads this; whoever then acts on a start reads its whole record (``invocation_record``) under its own lock."""
+    return read(drive_root, invocation_id, _start_identity) if invocation_id else None
+
+
+def _start_identity(_root, start):
+    return {key: str(start.get(key) or "") for key in ("task_id", "root_task_id", "surface", "slot_id", "operation_id")}
+
+
+def _owed_facts(root, start):
+    return _request_facts(root, start, wire=_owed_body(root, start))
+
+
+def _owed_body(root, start):
+    """After the end a START body that cannot be read now stays owed: typed unavailability, an ordinary I/O failure,
+    or typed contention as a busy ``EvidenceUnavailable`` (each an ``OSError``, which every collector defers), never
+    an unrecorded request. Only an absent or corrupt body answers None."""
+    from ouroboros.delegate_pending import request_body
+    from ouroboros.evidence_packs import EvidenceUnavailable
+
+    try:
+        return request_body(root, start, raise_unavailable=True, raise_retryable=True)
+    except OSError:
+        raise
+    except Exception as exc:  # only typed contention leaves ``request_body`` here
+        raise EvidenceUnavailable("evidence_unavailable: the start body's source is busy", reason="busy") from exc
+
+
+def _source(start):
+    """The exact referenced START source a wait may bind a verified fact to; None for an inline or undigested body."""
+    ref, inline = start.get("request_ref"), start.get("request")
+    if (isinstance(inline, dict) and inline or not isinstance(ref, dict)
+            or not isinstance(ref.get("sha256"), str) or len(ref["sha256"]) != 64):
+        return None
+    identity = {key: start.get(key) for key in ("invocation_id", "task_id", "root_task_id", "surface", "slot_id", "operation_id")}
+    identity.update(source_sha256=ref["sha256"], source_kind=ref.get("kind"), source_size=ref.get("size"),
+                    source_encoding=ref.get("encoding"))
+    return identity
+
+
+def _pending_review_wire(root, start, wait, *, unsent):
+    """An unbound start's whole envelope, ``(body, False)``. Of a referenced credit start a pass read whole, the wait
+    keeps only that this exact source asked for credit (``wait["credit_start"]``, no body): a later pass of the same
+    wait answers the credit gate alone, ``({"creditApproval": None}, True)``. Of a claim-mode start without credit
+    (a subscription reviewer) it keeps that verified absence (``"credit": False``), answered as ``({}, True)``: its
+    claim observation needs no other field. A START still ``unsent`` now (``start_is_unsent``, the current record,
+    never its frozen request row) keeps its whole body for its own reader. Its claim and receipt are read fresh beside
+    it. A legacy lookup reads the envelope only once its engine answers
+    (``review_state_custody.lookup_recorded_continuation_start``); a claim binds only from the store's own START
+    (``delegate_engine_claims.settle_saved``)."""
+    source = _source(start)
+    kept = wait.get("credit_start") or {}
+    if source is not None and kept.get("source") == source:
+        return ({"creditApproval": None} if kept.get("credit", True) else {}), True
+    body = _owed_body(root, start)
+    if source is not None and isinstance(body, dict) and "creditApproval" in body:
+        wait["credit_start"] = {"source": source}
+    elif source is not None and isinstance(body, dict) and body and start.get(MODE) is True and not unsent:
+        wait["credit_start"] = {"source": source, "credit": False}
+    return body, False
+
+
+def _bound_review_wire(root, start, run_id, wait):
+    """Keep the verified schema, route and credit fields of a started reviewer, never its submission body. A body that
+    cannot be read now stays owed (``_owed_body``): an answer is never read without the schema it was asked for."""
+    from ouroboros.delegate_custody_current import run
+    from ouroboros.delegate_engine_claims import opted_in
+
+    identity = _source(start)
+    if identity is None:
+        return _owed_body(root, start)
+    entry = run(root, run_id)
+    if (entry is None or (entry.run_id, entry.task_id, entry.invocation_id) != (run_id, start["task_id"], start["invocation_id"])
+            or (opted_in(start) and not entry.daemon_store_id)):
+        return _owed_body(root, start)  # insufficient local binding: the whole body
+    identity.update(run_id=run_id, daemon_store_id=entry.daemon_store_id)
+    saved = wait.get("wire") or {}
+    if saved.get("source") == identity:
+        return saved["body"]
+    body = _owed_body(root, start)
+    if body:
+        wire = {"outputSchema": body.get("outputSchema", {}), **{key: body[key] for key in
+                ("harnesses", "creditApproval") if key in body}}
+        wait["wire"] = {"source": identity, "body": wire}
+        return wire
+    return body  # unverified input is not cached as a known omission
 
 
 def invocation_record(drive_root: Any, invocation_id: str, *,
@@ -320,16 +439,18 @@ def invocation_record(drive_root: Any, invocation_id: str, *,
     return {**found, **({"handoff": handoff} if handoff else {}), "state": state, "run_id": run_id, **bound}
 
 
-def _request_facts(drive_root: Any, row: Dict[str, Any]) -> Dict[str, Any]:
+def _request_facts(drive_root: Any, row: Dict[str, Any], *, wire=...) -> Dict[str, Any]:
     """The attempt facts of ONE START_REQUESTED row, the shape ``invocation_record`` returns."""
     from ouroboros.delegate_pending import replay_input_evidence, request_body, store_facts
 
+    if wire is ...:
+        wire = request_body(drive_root, row)
     return {
         "task_id": str(row.get("task_id") or ""),
         "surface": str(row.get("surface") or ""),
         "slot_id": str(row.get("slot_id") or ""),
         "operation_id": str(row.get("operation_id") or ""),
-        "request": request_body(drive_root, row),
+        "request": wire,
         **replay_input_evidence(row),
         "route": str(row.get("route") or ""),
         "project_id": str(row.get("project_id") or ""),

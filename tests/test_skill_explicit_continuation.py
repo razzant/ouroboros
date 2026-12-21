@@ -193,7 +193,7 @@ def test_a_detached_job_spaces_expensive_custody_reads_while_the_wave_is_open(tm
     records = iter([{"state": "pending"}, {"state": "settled"}])
     monkeypatch.setattr(review_ledger, "ledger_root", lambda ctx: tmp_path)
     monkeypatch.setattr(review_ledger, "load_record", lambda *_: next(records))
-    monkeypatch.setattr(review_pause, "_left_roster_settled", lambda duty: False)
+    monkeypatch.setattr(review_pause, "_left_roster_settled", lambda duty, *, waits=None, stop=None: False)
     sleeps = []
     monkeypatch.setattr(time, "sleep", sleeps.append)
     event = SimpleNamespace(wait=lambda timeout: True) if notified else None

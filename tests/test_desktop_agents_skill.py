@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import errno
+import hashlib
 import importlib
 import importlib.util
 import io
@@ -27,6 +28,7 @@ from types import SimpleNamespace
 import pytest
 
 from ouroboros.contracts.skill_manifest import parse_skill_manifest_text
+from ouroboros.secret_masking import MaskingFailed
 
 SKILL = pathlib.Path(__file__).resolve().parents[1] / "skills" / "desktop_agents"
 SID = "0a1b2c3d-0000-4000-8000-000000000000"
@@ -326,23 +328,25 @@ def test_a_programs_cli_keeps_this_installations_scope_marker_and_no_other(skill
     assert env["CODEX_HOME"] == "/person/codex" and env["HOME"] == str(home) and "HOST_SERVICE_TOKEN" not in env
 
 
-def test_on_windows_every_program_keeps_its_route_and_cursor_waits_for_the_next_turn(skill, home, tmp_path,
-                                                                                    monkeypatch):
-    """A synthetic Windows branch (``common.windows()``); live native Windows is untested. No platform refusal is
-    left: an unknown chat is simply not found, before any setting changes."""
+def test_on_windows_cursor_requires_explicit_deferral_and_the_peer_adapters_keep_their_routes(
+        skill, home, tmp_path, monkeypatch):
+    """A synthetic Windows branch; no Unix socket or implicit deferral is used for Cursor."""
     cc, c, cu, svc_mod = skill.claude_code, skill.common, skill.cursor, skill.service
     _, ran = _claude(cc, c, monkeypatch, tmp_path)
     monkeypatch.setattr(c, "windows", lambda: True)
     service = svc_mod.Service(tmp_path / "state")
     sent = service.send(_Ctx(), "claude_code", SID, "hello", wait_sec=0)
-    assert sent["status"] == c.DELIVERED_WAITING and len(_carried(ran)) == 1
+    assert sent["status"] == c.MISSED_NOW and len(_carried(ran)) == 1
     carrier = _carried(ran)[0][1]
     assert "hello" in carrier["env"]["OUROBOROS_LETTER_TEXT"]  # the letter rides the environment, never cmd argv
     assert carrier["env"]["USERPROFILE"] == str(home)
     assert cu.gate() == cu.NAMED_PIPE  # no Unix socket is tried, and the reason is not "Cursor not running"
-    for program in ("cursor", "antigravity"):
-        refused = service.send(_Ctx(), program, SID, "hello", wait_sec=0)
-        assert refused["status"] == c.SESSION_NOT_FOUND, refused
+    immediate = service.send(_Ctx(), "cursor", SID, "hello", wait_sec=0)
+    assert immediate["status"] == c.ADAPTER_NOT_CONNECTED and "nothing was queued or sent" in immediate["detail"]
+    deferred = service.send(_Ctx(), "cursor", SID, "hello", wait_sec=0, delivery="next_turn")
+    assert deferred["status"] == c.SESSION_NOT_FOUND, deferred
+    refused = service.send(_Ctx(), "antigravity", SID, "hello", wait_sec=0)
+    assert refused["status"] == c.SESSION_NOT_FOUND, refused
     assert not (home / ".cursor").exists() and not (home / ".gemini").exists()
     listed = service.list("claude_code")["programs"]["claude_code"]["sessions"]
     assert listed and listed[0]["send_capable"] is True
@@ -559,9 +563,8 @@ def test_a_cursor_chat_takes_one_open_letter_and_a_letter_sent_now_passes_only_i
     """An earlier letter to the chat holds the next one at its start, under one write lock: in flight, of unknown
     fate within its watch (or without a time to show it past), or waiting — queued, held back, unconfirmed or
     running (``delivered_waiting``) — whatever a legacy record's ``status`` says or fails to say: a missing key or
-    a null one holds, never skips. A letter sent now (``send_now_for``) is held by every waiting one but exactly an
-    earlier ordinary letter whose ``QUEUE`` receipt named the very turn it is to interrupt, all its facts present
-    and equal: never one sent now or steered, one of unknown mode, or one of another turn."""
+    a null one holds, never skips. For an ordinary socket letter only a ``QUEUE`` receipt naming the exact live
+    target can pass its hold."""
     st, c, cu = skill.store, skill.common, skill.cursor
     assert cu.QUEUE_DELIVERY == c.QUEUE_DELIVERY  # one daemon fact, named on both sides of the seam
     later, earlier, cases = "2999-01-01T00:00:00+00:00", "2000-01-01T00:00:00+00:00", iter(range(100))
@@ -603,6 +606,122 @@ def test_a_cursor_chat_takes_one_open_letter_and_a_letter_sent_now_passes_only_i
                      expires_at=later)["corr_id"] == "dag-c"
     assert box.begin(check_queue=True, corr_id="dag-d", program="cursor", session_id=SID,
                      expires_at=later) == {"corr_id": "dag-c", "return_to": None}  # the holder, by its room's ref
+
+
+@pytest.mark.parametrize("changes, new_target", [
+    ({"state": "pending_send"}, "t-2"), ({"state": "unknown"}, "t-2"),
+    ({"status": "sent_unconfirmed"}, "t-2"), ({"status": "queued_next_turn"}, "t-2"),
+    ({"status": "queued_held"}, "t-2"), ({"turn_effect": "unknown"}, "t-2"),
+    ({"expires_at": "2000-01-01T00:00:00+00:00"}, "t-2"), ({"expires_at": "not a time"}, "t-2"),
+    ({"turn_effect": None}, "t-2"), ({"send_now_for": None}, "t-2"), ({"send_now_for": "t-2"}, "t-2"),
+    ({"pre_send_watermark": {"sent_turn_id": "t-2", "ran": "t-2", "took": 1}}, "t-2"),
+    ({"pre_send_watermark": {"sent_turn_id": "t-2", "took": True}}, "t-2"),
+    ({"pre_send_watermark": {"ran": "t-2", "took": True}}, "t-2"),
+    ({}, "t-1"), ({}, "t-other"), ({}, ""),
+])
+def test_unproved_or_mismatched_successor_does_not_release_an_open_letter(skill, tmp_path, changes, new_target):
+    st, c = skill.store, skill.common
+    box = st.Outbox(tmp_path / "state")
+    prior = box.begin(check_queue=True, program="cursor", session_id=SID, send_now_for="t-1",
+                      expires_at="2999-01-01T00:00:00+00:00")
+    facts = {"state": st.WAITING, "status": c.DELIVERED_WAITING, "turn_effect": "interrupted",
+             "delivered_as": skill.cursor.INTERRUPTED_DELIVERY,
+             "pre_send_watermark": {"sent_turn_id": "t-2", "ran": "t-2", "took": True}}
+    before = box.transition(prior["corr_id"], **{**facts, **changes})
+    held = box.begin(check_queue=True, corr_id="new", program="cursor", session_id=SID, send_now_for=new_target)
+    assert held["corr_id"] == prior["corr_id"]
+    assert box.get("new") is None and box.get(prior["corr_id"]) == before
+
+
+@pytest.mark.parametrize("case", ["matching", "stale", "no_live_id", "other_mode", "unknown_holder", "unrelated",
+                                  "confirmed_no_live_id", "confirmed_unrelated"])
+def test_cursor_places_an_interruption_receipt_only_with_a_fresh_matching_running_id(skill, tmp_path, case):
+    st, c = skill.store, skill.common
+    box = st.Outbox(tmp_path / "state")
+    ends = "2999-01-01T00:00:00+00:00"
+    box.begin(corr_id="prior", program="cursor", session_id=SID, send_now_for="t1", expires_at=ends)
+    confirmed = case.startswith("confirmed_")
+    prior = box.transition("prior", state=st.UNKNOWN if case == "unknown_holder" else st.WAITING,
+                           status=c.DELIVERED_WAITING if confirmed else c.SENT_UNCONFIRMED, turn_effect="interrupted",
+                           delivered_as=skill.cursor.NOW_DELIVERY if case == "other_mode" else skill.cursor.INTERRUPTED_DELIVERY,
+                           pre_send_watermark={"sent_turn_id": "t2", **({"ran": "t2", "took": True} if confirmed else {})})
+    unrelated = case.endswith("unrelated")
+    if unrelated:
+        box.begin(corr_id="other", program="cursor", session_id=SID, expires_at=ends)
+    live = {} if case.endswith("no_live_id") else {"running_turn_id": "other" if case == "stale" else "t2"}
+    got = box.begin(check_queue=True, corr_id="new", program="cursor", session_id=SID, send_now_for="t2",
+                    pre_send_watermark=live, expires_at=ends)
+    if case == "matching":
+        assert got["corr_id"] == "new" and box.get("prior") == {**prior, "cursor_placed_turn": "t2"}
+    elif case == "confirmed_no_live_id":
+        assert got["corr_id"] == "new" and box.get("prior") == prior  # old proof permits, but no new witness
+    else:
+        assert got["corr_id"] == ("other" if unrelated else "prior")
+        assert box.get("new") is None and box.get("prior") == prior
+
+
+@pytest.mark.parametrize("ordinary_start", [True, False])
+def test_cursor_live_witness_outlasts_a_stale_held_observation(skill, tmp_path, monkeypatch, ordinary_start):
+    st, c = skill.store, skill.common
+    svc = skill.service.Service(tmp_path / "state")
+    box, ends = svc.outbox, "2999-01-01T00:00:00+00:00"
+
+    def reserve(ref, target=None):
+        return box.begin(check_queue=True, corr_id=ref, program="cursor", session_id=SID,
+                         send_now_for=target, pre_send_watermark={"running_turn_id": target}, expires_at=ends)
+
+    def placed(ref, turn, *, ordinary=False):
+        return box.transition(ref, state=st.WAITING, carrier="watcher", status=c.DELIVERED_WAITING,
+                              delivered_as=c.QUEUE_DELIVERY if ordinary else c.INTERRUPTED_DELIVERY,
+                              turn_effect="queued" if ordinary else "interrupted",
+                              pre_send_watermark={"sent_turn_id": turn, "ran": turn, "took": True})
+
+    assert reserve("first", None if ordinary_start else "t0")["corr_id"] == "first"
+    first = placed("first", "t1", ordinary=ordinary_start)
+    assert reserve("second", "t1")["corr_id"] == "second"
+    assert box.get("first") == {**first, "cursor_placed_turn": "t1"}  # no rewrite of the old watch
+    placed("second", "t2")
+
+    # A watcher that read first before the reservation writes its stale observation after the interruption.
+    monkeypatch.setattr(svc, "_progress", lambda record: ("queued_held", None, {"sent_turn_id": "t1"}))
+    old = svc._check(first, carrier="watcher")
+    assert old["status"] == c.QUEUED_HELD and not old["pre_send_watermark"].get("took")
+    assert old["cursor_placed_turn"] == "t1"
+    assert reserve("third", "t2")["corr_id"] == "third"
+    assert box.get("first") == old
+    assert box.get("second")["cursor_placed_turn"] == "t2"
+
+
+@pytest.mark.parametrize("gap", ["unrelated", "duplicate", "other_chat", "pending", "unknown", "expired",
+                                 "unconfirmed", "wrong_mode", "reversed_order"])
+def test_cursor_successor_chain_does_not_bypass_a_live_unrelated_or_unproved_hold(skill, tmp_path, gap):
+    st, c = skill.store, skill.common
+    box = st.Outbox(tmp_path / "state")
+    ends = "2999-01-01T00:00:00+00:00"
+
+    def save(corr_id, turn, *, session_id=SID, previous=None):
+        box.begin(corr_id=corr_id, program="cursor", session_id=session_id, send_now_for=previous, expires_at=ends)
+        return box.transition(corr_id, state=st.WAITING, status=c.DELIVERED_WAITING,
+                              delivered_as=c.QUEUE_DELIVERY if previous is None else skill.cursor.INTERRUPTED_DELIVERY,
+                              turn_effect="queued" if previous is None else "interrupted",
+                              pre_send_watermark={"sent_turn_id": turn, "ran": turn, "took": True})
+
+    start = save("start", "t1")
+    if gap == "reversed_order":
+        box.transition("start", created=start["created"] + 3600)
+    if gap in ("unrelated", "duplicate"):
+        save("another", "alien" if gap == "unrelated" else "t1")
+    if gap in ("pending", "unknown", "expired", "unconfirmed", "wrong_mode"):
+        box.transition("start", **{
+            "pending": {"state": st.PENDING_SEND}, "unknown": {"state": st.UNKNOWN},
+            "expired": {"expires_at": "2000-01-01T00:00:00+00:00"},
+            "unconfirmed": {"status": c.SENT_UNCONFIRMED}, "wrong_mode": {"delivered_as": skill.cursor.NOW_DELIVERY},
+        }[gap])
+    save("successor", "t2", previous="t1", session_id="other" if gap == "other_chat" else SID)
+    prior = {key: box.get(key) for key in ("start", "another", "successor")}
+    held = box.begin(check_queue=True, corr_id="new", program="cursor", session_id=SID, send_now_for="t2")
+    assert held == {"corr_id": "another" if gap == "unrelated" else "start", "return_to": None}
+    assert box.get("new") is None and {key: box.get(key) for key in prior} == prior
 
 
 # -- Codex ---------------------------------------------------------------------------------------------------------
@@ -847,14 +966,22 @@ def test_an_unreadable_or_vanished_record_after_our_letter_is_never_read_as_no_n
             state, reply, after = cx.progress(json.loads(json.dumps(after)), "x")
         assert (state, reply, after["took"], after["rolled"]) == (
             ("ambiguous", None, False, True) if how == "replaced" else ("replied", "Green.", True, False)), how
-    # The same rule in Claude's reader; a gap before our letter proves nothing and the letter is still awaited.
+    # A gap is not a take. If the exact peer input follows with no intervening boundary,
+    # we know it was taken but the missing record might be a second input to the same prompt.
     log = tmp_path / "claude.jsonl"
     with open(log, "wb") as handle:
         handle.write(b"{broken\n")
+    start = {"path": str(log), "offset": 0, "letter_sha256": sha}
+    state, reply, gap = cc.progress(start, "x")
+    assert (state, reply) == ("queued", None) and not gap.get("took")
     _rollout(log, _claude_row("user", "x", isMeta=True, origin={"kind": "peer", "plugin": "ouroboros-letter",
                                                                 "body": letter}))
-    state, _, mark = cc.progress({"path": str(log), "offset": 0, "letter_sha256": sha}, "x")
-    assert state == "running"
+    for prior in (start, json.loads(json.dumps(gap))):
+        state, reply, mark = cc.progress(prior, "x")
+        assert (state, reply, mark["took"]) == ("ambiguous", None, True)
+    # If the send starts at a known record boundary, only the later gap prevents attribution.
+    state, _, mark = cc.progress({**start, "offset": len(b"{broken\n")}, "x")
+    assert state == "running" and mark["took"]
     with open(log, "ab") as handle:
         handle.write(b"{broken\n")
     _rollout(log, _claude_row("assistant", "Done."))
@@ -1053,8 +1180,8 @@ def test_codex_timeout_reconciles_only_the_exact_late_text_without_resending(ski
         assert looked["observed_reply"] == final
         assert (done["state"], done["reply_text"], done["delivered_by"]) == (st.REPLIED, final, "late_result")
         assert [(r["call_ref"], r["report_id"], r["text"]) for r in posted] == [(ctx.call_ref, corr, final)]
-        assert done["proof"] == "turn" and service.read(correlation_id=corr, ctx=ctx)["correlation"]["reply_text"] == (
-            final)
+        assert done["proof"] == c.REPLY_PROOFS["codex"]
+        assert service.read(correlation_id=corr, ctx=ctx)["correlation"]["reply_text"] == final
     else:
         assert looked["observed"] == "interrupted" and "observed_reply" not in looked
         assert (done["state"], done["pre_send_watermark"]["closed"]) == (st.FAILED, "no_text")
@@ -1073,9 +1200,12 @@ def test_codex_queues_exactly_once_for_an_open_thread_and_reads_its_receipt(skil
     assert cx.target(SID[:-1] + "1")[1] == c.SESSION_CLOSED  # archived
     assert cx.target(SID[:-1] + "2")[1] == c.SESSION_CLOSED  # a finished `codex exec` run
     row, refusal, _ = cx.target(SID)
-    listed = cx.discover()["sessions"][0]
-    assert refusal == "" and row["id"] == SID and listed["send_capable"] is True
-    assert (listed["transport"], listed["delivery"]) == ("codex_queue", "next_turn")
+    assert refusal == "" and row["id"] == SID
+    listing = cx.discover()
+    shown = listing["sessions"][0]
+    assert shown["send_capable"] is None and shown["next_turn_capable"] is True
+    assert (shown["transport"], shown["delivery"]) == ("codex_queue", "next_turn")
+    assert listing["bridge_status"] == "next_turn_available"
     ran = []
     message_id = "0a1b2c3d-0000-7000-8000-00000000000f"
     receipt = f"Queued message {message_id} for thread {SID}.\n"
@@ -1085,17 +1215,23 @@ def test_codex_queues_exactly_once_for_an_open_thread_and_reads_its_receipt(skil
     assert ran == [(["codex", "queue", "--thread", SID, "--message", "[Message from Ouroboros] hi"], str(home))]
     assert not any(flag in ran[0][0] for flag in ("--resume", "--remote", "exec"))
     for out, code in ((f"Queued message x for thread {SID[:-1]}9.", 0), ("", 0), ("", 2)):
-        got = cx.send(row, "[x]", run=lambda argv, **kw: subprocess.CompletedProcess(argv, code, out, "boom"), delivery="next_turn")
+        got = cx.send(row, "[x]", run=lambda argv, **kw: subprocess.CompletedProcess(argv, code, out, "boom"),
+                      delivery="next_turn")
         assert got[0] == c.SENT_UNCONFIRMED and "uncertain" in got[1]  # it ran: never called refused, never resent
     timeout = lambda argv, **kw: (_ for _ in ()).throw(subprocess.TimeoutExpired(argv, 30))  # noqa: E731
     got = cx.send(row, "[x]", run=timeout, delivery="next_turn")
     assert got[0] == c.SENT_UNCONFIRMED and "may be queued" in got[1] and "not resent" in got[1]
     absent = lambda argv, **kw: (_ for _ in ()).throw(FileNotFoundError("codex"))  # noqa: E731
-    got = cx.send(row, "[x]", run=absent, delivery="next_turn")  # a command that never started queued nothing: a plain failure
+    got = cx.send(row, "[x]", run=absent, delivery="next_turn")  # the command never started
     assert got[0] == c.FAILED and "nothing queued" in got[1]
     assert cx.receipt_id(detail) == message_id and cx.receipt_id("queued") == ""
     calls = []
-    monkeypatch.setattr(cx, "send", lambda r, t, *, delivery: calls.append(t) or (c.QUEUED_NEXT_TURN, detail))
+    def submit(row, text, *, delivery):
+        assert delivery == "next_turn"
+        calls.append(text)
+        return c.QUEUED_NEXT_TURN, detail
+
+    monkeypatch.setattr(cx, "send", submit)
     service = svc_mod.Service(tmp_path / "state")
     archived = service.send(_Ctx(), "codex", SID[:-1] + "1", "hello", wait_sec=0, delivery="next_turn")
     assert archived["status"] == c.SESSION_CLOSED and calls == [] and not service.outbox.db.exists()
@@ -1104,6 +1240,24 @@ def test_codex_queues_exactly_once_for_an_open_thread_and_reads_its_receipt(skil
     # Codex's own id for the queued message stays with the letter; queued is not consumed (no user turn yet).
     kept = service.outbox.get(sent["correlation_id"])
     assert kept["native_message_id"] == message_id and kept["status"] == c.QUEUED_NEXT_TURN
+
+
+def test_codex_adapter_requires_explicit_deferral_before_binary_lookup(skill, monkeypatch):
+    cx, c = skill.codex, skill.common
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("non-deferred Codex adapter call must not resolve or execute the CLI")
+
+    monkeypatch.setattr(cx, "binary", unexpected)
+    for opts in ({}, {"delivery": "now"}):
+        status, detail = cx.send({"id": SID}, "signed", run=unexpected, **opts)
+        assert status == c.CURRENT_TURN_UNAVAILABLE and SID in detail
+        delivered = cx.deliver({"id": SID}, "signed", **opts)
+        assert delivered["status"] == status and SID in delivered["detail"]
+        assert "native_message_id" not in delivered
+    for mode in (None, ["next_turn"], "other"):
+        assert cx.send({"id": SID}, "signed", run=unexpected, delivery=mode)[0] == c.FAILED
+        assert cx.deliver({"id": SID}, "signed", delivery=mode)["status"] == c.FAILED
 
 
 def _codex_queue(cx, home, log, monkeypatch):
@@ -1160,7 +1314,8 @@ def test_codex_rejects_nul_before_recording_or_invoking_queue(skill, home, tmp_p
     failed = service.send(_Ctx(), "codex", SID, "hello\x00world", wait_sec=0, delivery="next_turn")
     assert failed["status"] == skill.common.FAILED and "NUL" in failed["detail"]
     assert queued == [] and not service.outbox.db.exists()
-    assert service.send(_Ctx(), "codex", SID, "hello", wait_sec=0, delivery="next_turn")["status"] == skill.common.QUEUED_NEXT_TURN
+    queued_send = service.send(_Ctx(), "codex", SID, "hello", wait_sec=0, delivery="next_turn")
+    assert queued_send["status"] == skill.common.QUEUED_NEXT_TURN
     assert len(queued) == 1
 
 
@@ -1202,6 +1357,7 @@ def test_codex_says_how_it_found_the_thread_and_never_queues_behind_an_interrupt
         row, refusal, _ = cx.target(SID)
         status, detail = cx.send(row, "[x] hi", delivery="next_turn")
         assert (refusal, row["observed"], status) == ("", found, c.QUEUED_NEXT_TURN)
+        assert "Report the delay now" in detail
         assert cx.receipt_id(detail) == f"m-{len(queued)}"
     service = svc_mod.Service(tmp_path / "state")
     _write(log, [_started("q", "composer"), _event("turn_aborted", turn_id="q")])
@@ -1223,7 +1379,8 @@ def test_codex_says_how_it_found_the_thread_and_never_queues_behind_an_interrupt
     ended = service.outbox.get(corr)
     assert (ended["state"], ended["at_expiry"]) == (st.EXPIRED, "unclaimed")
     _write(log, [_started("u", "composer"), *_given("u", "go on", "u2"), _done("u", "OK.")])
-    again = service.send(_Ctx(), "codex", SID, "again", wait_sec=0, delivery="next_turn")  # the letter may still wait: never stacked
+    # The letter may still wait: never stack behind it.
+    again = service.send(_Ctx(), "codex", SID, "again", wait_sec=0, delivery="next_turn")
     assert again["status"] == c.FAILED and corr in again["detail"] and len(queued) == 4
     _write(log, [_started("v"), *_given("v", queued[-1], "u3"), _done("v", "Late.")])  # Codex ran it at last
     assert service.send(_Ctx(), "codex", SID, "again", wait_sec=0, delivery="next_turn")["status"] == c.QUEUED_NEXT_TURN
@@ -1261,7 +1418,7 @@ def test_a_codex_answer_inside_the_wait_is_its_own_queue_turns_final_and_never_a
     assert answered["letter_taken"] is True
     assert (answered["native_message_id"], answered["initial_thread_state"]) == ("m-1", "idle")
     assert (kept["state"], kept["delivered_by"], kept["pre_send_watermark"]["answered"]) == (st.REPLIED, "inline", "t1")
-    assert kept["proof"] == "turn" and kept["pre_send_watermark"]["took"]
+    assert kept["proof"] == c.REPLY_PROOFS["codex"] and kept["pre_send_watermark"]["took"]
     assert service.read(correlation_id=kept["corr_id"], ctx=_Ctx())["correlation"]["reply_text"] == "Green."
     plugin = importlib.import_module("desktop_agents.plugin")
     steered = service.send(_ReturningCtx(), "codex", SID, "And the docs?", wait_sec=5, delivery="next_turn")
@@ -1277,7 +1434,9 @@ def test_a_codex_answer_inside_the_wait_is_its_own_queue_turns_final_and_never_a
     running = service.send(_ReturningCtx(), "codex", SID, "And the examples?", wait_sec=1, delivery="next_turn")
     assert (running["status"], running["letter_taken"], running["late_answer"]) == (c.DELIVERED_WAITING, True, None)
     assert (running["native_message_id"], running["initial_thread_state"]) == ("m-1", "idle")
-    assert running["detail"] != service.outbox.get(running["correlation_id"])["transport_detail"]
+    receipt_detail = service.outbox.get(running["correlation_id"])["transport_detail"]
+    assert "Report the delay now" in receipt_detail
+    assert receipt_detail not in running["detail"] and "Report the delay now" not in running["detail"]
     assert "watched_until" in running and "reply_text" not in running and not turns
 
 
@@ -1294,14 +1453,16 @@ def test_a_codex_thread_takes_one_letter_at_a_time_from_any_process(skill, home,
     state = tmp_path / "state"
     first, second = svc_mod.Service(state), svc_mod.Service(state)  # two workers, one outbox
     corr = first.send(_Ctx(), "codex", SID, "one", wait_sec=0, delivery="next_turn")["correlation_id"]
-    mine = second.send(_OtherTaskCtx(), "codex", SID, "two", wait_sec=0, delivery="next_turn")  # another work in the same room
+    # Another work in the same room can resolve the earlier letter.
+    mine = second.send(_OtherTaskCtx(), "codex", SID, "two", wait_sec=0, delivery="next_turn")
     theirs = second.send(_MainCtx(), "codex", SID, "two", wait_sec=0, delivery="next_turn")
     assert len(queued) == 1 and mine["status"] == theirs["status"] == c.FAILED and "correlation_id" not in mine
     assert corr in mine["detail"] and corr not in theirs["detail"] and "nothing was queued" in theirs["detail"]
     with sqlite3.connect(first.outbox.db) as conn:
         assert conn.execute("SELECT corr_id FROM corr").fetchall() == [(corr,)]  # nothing written for them
     _codex_threads(home, (SID[:-1] + "1", str(tmp_path / "other.jsonl"), "/w/repo", "Other", "", 0, 2, "", "vscode"))
-    assert second.send(_MainCtx(), "codex", SID[:-1] + "1", "elsewhere", wait_sec=0, delivery="next_turn")["status"] == c.QUEUED_NEXT_TURN
+    elsewhere = second.send(_MainCtx(), "codex", SID[:-1] + "1", "elsewhere", wait_sec=0, delivery="next_turn")
+    assert elsewhere["status"] == c.QUEUED_NEXT_TURN
     assert queued.pop().endswith("elsewhere")  # another thread is not held by this one's letter
     box = first.outbox
     mark = box.get(corr)["pre_send_watermark"]
@@ -1754,50 +1915,55 @@ def test_codex_queue_check_uses_ahead_watch_cursor_without_losing_its_file_witne
         assert restarted._check(box.get(corr), carrier="watcher")["reply_text"] == "Answer to first."
 
 
-def test_a_letter_only_for_the_running_turn_is_refused_before_anything(skill, tmp_path, monkeypatch):
-    """No road puts a letter into a turn already running, and a letter that waits for a later turn was not asked for:
-    a send marked so is refused at once, for every program, before the chat is looked up (an idle rollout would not
-    show that Codex has that thread open), with nothing queued, recorded or sent later in its place, and says the
-    person in that chat is needed. Under the host's reference the refusal still says that no answer came
-    (``late_answer: null``), as every send's result does."""
+def test_a_letter_only_for_the_running_turn_never_substitutes_a_later_turn(skill, tmp_path, monkeypatch):
+    """Only a verified running Codex turn can accept the strict form. The other adapters refuse without a lookup;
+    an unbound Codex target cannot silently defer, including for an ordinary send with omitted or false strictness.
+    Under the host's reference a refusal still carries ``late_answer: null``."""
     from ouroboros.extension_late_result import inline_result_fact
 
     plugin, c, svc_mod = importlib.import_module("desktop_agents.plugin"), skill.common, skill.service
-    service, sends = svc_mod.Service(tmp_path / "state"), []
-    monkeypatch.setattr(svc_mod.Service, "_send", lambda self, *args: sends.append(args) or {
-        "status": c.QUEUED_NEXT_TURN, "correlation_id": "dag-0123456789ab"})  # the chat's lookup and the send
-    for program in ("codex", "cursor", "claude_code", "antigravity"):
-        for asked in (True,):
+    service, lookups = svc_mod.Service(tmp_path / "state"), []
+    with monkeypatch.context() as patch:
+        patch.setattr(service, "_send", lambda *args: pytest.fail("an unsupported strict request reached lookup"))
+        for program in ("cursor", "claude_code", "antigravity"):
             for ctx in (_Ctx(), _ReturningCtx()):
                 payload = plugin._answer(service.send(ctx, program, SID, "Stop: use the other branch.",
-                                                      current_turn_only=asked))
+                                                      current_turn_only=True))
                 body = json.loads(payload)
-                detail = skill.codex.current_turn_refusal(SID)[1] if program == "codex" else c.CURRENT_TURN
                 assert {k: v for k, v in body.items() if k != "late_answer"} == {
-                    "ok": False, "status": c.CURRENT_TURN_UNAVAILABLE, "detail": detail}
+                    "ok": False, "status": c.CURRENT_TURN_UNAVAILABLE, "detail": c.CURRENT_TURN}
                 if ctx.__class__ is _ReturningCtx:
                     assert body["late_answer"] is None
                     assert inline_result_fact(ctx.call_ref, body, payload)["state"] == "none"
                 else:
                     assert "late_answer" not in body
+        # The unsupported form even refuses a follow-up without reading its prior letter.
+        patch.setattr(service.outbox, "get", lambda *args: pytest.fail("unsupported strict request read the outbox"))
+        body = service.send(_ReturningCtx(), "claude_code", SID, "Stop.", reply_to_correlation_id="dag-0000000000c1",
+                            current_turn_only=True)
+        assert (body["status"], body["late_answer"], body["reply_to"]["basis"]) == (
+            c.CURRENT_TURN_UNAVAILABLE, None, "declared")
+
+    target = {"id": SID, "watermark": {}}
+
+    def lookup(sid, *, for_live):
+        assert sid == SID and for_live is True
+        return target, "", ""
+
+    monkeypatch.setattr(skill.codex, "target", lookup)
+    monkeypatch.setattr(skill.codex, "live_target", lambda row: (
+        lookups.append(row) or None, c.CURRENT_TURN_UNAVAILABLE, c.CURRENT_TURN))
+    monkeypatch.setattr(service, "_transport", lambda *a, **kw: pytest.fail("unbound transport tried to send"))
+    for args in ({"current_turn_only": True}, {}, {"current_turn_only": False}, {"current_turn_only": None}):
+        body = service.send(_ReturningCtx(), "codex", SID, "An immediate letter.", **args)
+        assert body == {"status": c.CURRENT_TURN_UNAVAILABLE, "detail": c.CURRENT_TURN, "late_answer": None,
+                        "program": "codex", "session_id": SID}
+    assert lookups == [target] * 4
+    for program in ("codex", "cursor", "claude_code", "antigravity"):
         for malformed in ("false", "", 0, 1):
             body = service.send(_ReturningCtx(), program, SID, "hello", current_turn_only=malformed)
             assert body["status"] == c.FAILED and "current_turn_only" in body["detail"] and body["late_answer"] is None
-    assert sends == [] and not service.outbox.db.exists()
-    # Also as a reply to an earlier letter, and with an outbox that could not be read: no outbox read at all, and the
-    # reply reference is only echoed as declared.
-    monkeypatch.setattr(service.outbox, "get", lambda *args: (_ for _ in ()).throw(sqlite3.DatabaseError("broken")))
-    body = service.send(_ReturningCtx(), "codex", SID, "Stop.", reply_to_correlation_id="dag-0000000000c1",
-                        current_turn_only=True)
-    assert (body["status"], body["late_answer"], body["reply_to"]["basis"]) == (
-        c.CURRENT_TURN_UNAVAILABLE, None, "declared") and not service.outbox.db.exists()
-    monkeypatch.undo()
-    monkeypatch.setattr(svc_mod.Service, "_send", lambda self, *args: sends.append(args) or {
-        "status": c.QUEUED_NEXT_TURN, "correlation_id": "dag-0123456789ab"})
-    for ordinary in (False, None):
-        assert service.send(_Ctx(), "codex", SID, "An ordinary letter.", current_turn_only=ordinary,
-                            delivery="next_turn")["status"] == c.QUEUED_NEXT_TURN
-    assert len(sends) == 2
+    assert len(lookups) == 4 and not service.outbox.db.exists()
     # The tool passes the mark through, and its schema says what it does.
     calls, tools = [], {}
 
@@ -1806,7 +1972,7 @@ def test_a_letter_only_for_the_running_turn_is_refused_before_anything(skill, tm
             pass
 
         def send(self, *args, **kwargs):
-            calls.append((args[-1], kwargs))
+            calls.append(args + tuple(kwargs.items()))
             return {"status": c.CURRENT_TURN_UNAVAILABLE, "detail": c.CURRENT_TURN}
 
     monkeypatch.setattr(plugin, "Service", Service)
@@ -1815,104 +1981,26 @@ def test_a_letter_only_for_the_running_turn_is_refused_before_anything(skill, tm
         get_runtime_info=lambda: {}, get_state_dir=lambda: tmp_path / "state", log=lambda *args, **kwargs: None,
         register_tool=lambda name, handler, **declared: tools.__setitem__(name, (handler, declared))))
     handler, declared = tools["desktop_agent_send"]
+    delivery = declared["schema"]["properties"]["delivery"]
+    assert delivery["enum"] == ["now", "next_turn"] and delivery["default"] == "now"
+    assert "never queues" in delivery["description"] and "prior intent to defer" in delivery["description"]
+    assert "delivery" not in declared["schema"]["required"]
     flag = declared["schema"]["properties"]["current_turn_only"]
     assert flag["type"] == "boolean" and c.CURRENT_TURN_UNAVAILABLE in flag["description"]
     assert "current_turn_only" in declared["description"]
+    assert "local Codex receiver" in declared["description"] and "Do not retry a now send with next_turn" in declared["description"]
     answer = json.loads(handler(_Ctx(), "codex", SID, "Stop: use the other branch.", current_turn_only=True))
-    assert answer["status"] == c.CURRENT_TURN_UNAVAILABLE and calls[-1] == (True, {"delivery": "now"})
+    assert answer["status"] == c.CURRENT_TURN_UNAVAILABLE and calls[-1][-3:] == (True, None, "now")
     json.loads(handler(_Ctx(), "codex", SID, "x"))
-    assert calls[-1] == (False, {"delivery": "now"})
+    assert calls[-1][-3:] == (False, None, "now")
+    json.loads(handler(_Ctx(), "codex", SID, "x", delivery="next_turn"))
+    assert calls[-1][-3:] == (False, None, "next_turn")
     now = declared["schema"]["properties"]["cursor_send_now_for"]  # optional; omitted, the send is an ordinary one
     assert now["type"] == "string" and "never because a letter asks" in now["description"]
+    assert "first send" in now["description"]
     assert "cursor_send_now_for" not in declared["schema"]["required"] and c.SESSION_BUSY in declared["description"]
     json.loads(handler(_Ctx(), "cursor", SID, "x", cursor_send_now_for="t-run"))
-    assert calls[-1] == (False, {"cursor_send_now_for": "t-run", "delivery": "now"})
-
-
-@pytest.fixture
-def registered_send(skill, tmp_path, monkeypatch):
-    plugin = importlib.import_module("desktop_agents.plugin")
-    service = skill.service.Service(tmp_path / "state")
-    tools = {}
-    monkeypatch.setattr(plugin, "Service", lambda *args, **kwargs: service)
-    monkeypatch.setenv("OUROBOROS_EXTENSION_PROCESS_CHILD", "1")
-    plugin.register(SimpleNamespace(
-        get_runtime_info=lambda: {}, get_state_dir=lambda: service.state_dir, log=lambda *args, **kwargs: None,
-        register_tool=lambda name, handler, **declared: tools.__setitem__(name, (handler, declared))))
-    handler, declared = tools["desktop_agent_send"]
-    assert declared["schema"]["properties"]["delivery"]["enum"] == ["now", "next_turn"]
-    assert declared["schema"]["properties"]["delivery"]["default"] == "now"
-    assert "delivery" not in declared["schema"]["required"]
-    return service, lambda *args, **kwargs: json.loads(handler(*args, **kwargs))
-
-
-@pytest.mark.parametrize("state", ["idle", "busy", "unknown"])
-def test_registered_codex_send_requires_explicit_deferral(skill, home, tmp_path, monkeypatch, registered_send, state):
-    cx, c = skill.codex, skill.common
-    service, send = registered_send
-    rollout = tmp_path / "thread.jsonl"
-    _write(rollout, {"idle": [_done("old")], "busy": [_started("old", "composer")], "unknown": []}[state])
-    queued = _codex_queue(cx, home, rollout, monkeypatch)
-    assert cx.target(SID)[0]["observed"] == state
-
-    def no_read(*args, **kwargs):
-        pytest.fail("immediate Codex send should refuse before lookup, outbox read or reservation")
-
-    with monkeypatch.context() as mp:
-        mp.setattr(cx, "target", no_read)
-        mp.setattr(service.outbox, "get", no_read)
-        mp.setattr(service.outbox, "begin", no_read)
-        for opts in ({}, {"delivery": "now"}, {"current_turn_only": False}, {"current_turn_only": None}):
-            answer = send(_ReturningCtx(), "codex", SID, "Use the other branch.", wait_sec=0,
-                          reply_to_correlation_id="dag-0000000000c1", **opts)
-            assert answer["status"] == c.CURRENT_TURN_UNAVAILABLE and answer["ok"] is False
-            assert answer["late_answer"] is None and "correlation_id" not in answer
-            assert answer["reply_to"] == {"correlation_id": "dag-0000000000c1", "basis": "declared"}
-            assert SID in answer["detail"]
-        bad_id = send(_ReturningCtx(), "codex", SID[:8], "Not a whole ID.", wait_sec=0)
-        assert bad_id["status"] == c.SESSION_NOT_FOUND and bad_id["ok"] is False
-    assert queued == [] and not service.outbox.db.exists()
-
-    deferred = send(_ReturningCtx(), "codex", SID, "Review the branch later.", wait_sec=0, delivery="next_turn")
-    assert (deferred["status"], deferred["initial_thread_state"], deferred["native_message_id"]) == (
-        c.QUEUED_NEXT_TURN, state, "m-1")
-    assert deferred["late_answer"] is None and "letter_taken" not in deferred and len(queued) == 1
-    blocked = send(_ReturningCtx(), "codex", SID, "Do not stack a second letter.", wait_sec=0, delivery="next_turn")
-    assert blocked["status"] == c.FAILED and len(queued) == 1
-    if state == "busy":
-        _rollout(rollout, _done("old"))
-    _rollout(rollout, _started("new"), *_given("new", queued[0], "letter"))
-    status = service.read(correlation_id=deferred["correlation_id"], ctx=_ReturningCtx())["correlation"]
-    assert status["letter_taken"] is True and status["status"] == c.DELIVERED_WAITING and len(queued) == 1
-
-
-@pytest.mark.parametrize(("program", "opts"), [
-    *(("codex", {"delivery": v}) for v in (None, "Next_turn")),
-    ("codex", {"delivery": "next_turn", "current_turn_only": True}),
-    ("codex", {"delivery": "next_turn", "cursor_send_now_for": "turn"}),
-    *((p, {"delivery": "next_turn"}) for p in ("claude_code", "cursor", "antigravity")),
-])
-def test_registered_send_rejects_invalid_delivery_before_controls(skill, monkeypatch, registered_send, program, opts):
-    service, send = registered_send
-
-    def no_effect(*args, **kwargs):
-        pytest.fail("invalid mode must refuse at argument validation")
-
-    monkeypatch.setattr(service, "_may_act", no_effect)
-    answer = send(_ReturningCtx(), program, SID, "hello", wait_sec=0, **opts)
-    assert answer["ok"] is False and answer["status"] == skill.common.FAILED and answer["late_answer"] is None
-    assert not service.outbox.db.exists()
-
-
-def test_codex_adapter_requires_explicit_deferral_before_binary_lookup(skill, monkeypatch):
-    cx, c = skill.codex, skill.common
-    monkeypatch.setattr(cx, "binary", lambda: pytest.fail("must not look for a command"))
-    for opts in ({}, {"delivery": "now"}):
-        assert cx.send({"id": SID}, "signed", **opts)[0] == c.CURRENT_TURN_UNAVAILABLE
-        assert cx.deliver({"id": SID}, "signed", **opts)["status"] == c.CURRENT_TURN_UNAVAILABLE
-    for delivery in (None, ["next_turn"], "other"):
-        assert cx.send({"id": SID}, "signed", delivery=delivery)[0] == c.FAILED
-        assert cx.deliver({"id": SID}, "signed", delivery=delivery)["status"] == c.FAILED
+    assert calls[-1][-3:] == (False, "t-run", "now")
 
 
 _DELIVERED = 'ouroboros-letter: {"isDelivered":true}'
@@ -1979,7 +2067,7 @@ def test_claude_sends_one_letter_through_its_own_one_shot_carrier(skill, home, t
     monkeypatch.setenv(task, "1")
     service = svc_mod.Service(tmp_path / "state", installation="/data/Ouro")
     sent = service.send(_Ctx(), "claude_code", SID, "hello", wait_sec=0)
-    assert sent["status"] == c.DELIVERED_WAITING, sent
+    assert (sent["status"], sent["placement_status"]) == (c.MISSED_NOW, c.SENT_UNCONFIRMED), sent
     carrier = _carried(ran)
     assert len(carrier) == 1
     argv, kw = carrier[0]
@@ -2123,7 +2211,9 @@ def test_a_claude_refusal_is_final_and_anything_unproved_is_uncertain_never_rese
     service = svc_mod.Service(tmp_path / "state")
     sent = service.send(_Ctx(), "claude_code", SID, "hello", wait_sec=0)
     refused = word == "refused"
-    assert sent["status"] == (c.FAILED if refused else c.SENT_UNCONFIRMED) and word in sent["detail"]
+    assert sent["status"] == (c.FAILED if refused else c.MISSED_NOW) and word in sent["detail"]
+    if not refused:
+        assert sent["placement_status"] == c.SENT_UNCONFIRMED
     assert ("nothing sent" in sent["detail"]) == refused
     record = service.outbox.get(sent["correlation_id"])
     # Claude's own refusal ends the letter. Anything unproved may have arrived: it is watched from the mark and the
@@ -2184,6 +2274,19 @@ def _claude_row(kind, text="", **extra):
     return {"type": kind, "sessionId": SID, "message": message, **extra}
 
 
+def _claude_final(text):
+    leaf = "0a1b2c3d-0000-4000-8000-0000000000ff"
+    return (_claude_row("assistant", text, uuid=leaf), {"type": "last-prompt", "sessionId": SID, "leafUuid": leaf})
+
+
+def _claude_reply_log(cc, root, sha):
+    path = root / "projects" / "-w-repo" / f"{SID}.jsonl"
+    path.parent.mkdir(parents=True)
+    _rollout(path, _claude_row("user", "earlier"), _claude_row("assistant", "old"))
+    mark = cc.watermark({"profile": str(root), "sessionId": SID, "cwd": "/w/repo", "status": "idle"})
+    return path, {**mark, "letter_sha256": sha}
+
+
 def test_claude_progress_reads_the_turn_our_letter_started(skill, tmp_path):
     cc, c = skill.claude_code, skill.common
     corr = "dag-0123456789ab"
@@ -2194,21 +2297,30 @@ def test_claude_progress_reads_the_turn_our_letter_started(skill, tmp_path):
                                  "</cross-session-message>", isMeta=True,
                          origin={"kind": "peer", "plugin": "ouroboros-letter", "body": body, "verifiedLocal": True})
     envelope = letter["message"]["content"]
-    path = tmp_path / "t.jsonl"
+    path, mark = _claude_reply_log(cc, tmp_path / "main", sha)
+    legacy = {k: v for k, v in mark.items() if k not in ("session_id", "file", "pre_send_state")}
     # The person pasting our reference, or another plugin's peer message carrying it, is not our letter.
-    _rollout(path, _claude_row("user", "earlier"), _claude_row("assistant", "old"))
-    mark = {"path": str(path), "offset": path.stat().st_size, "letter_sha256": sha}
     _rollout(path, _claude_row("user", f"what was {corr}?"), _claude_row("assistant", "no idea"),
              {**letter, "origin": {**letter["origin"], "plugin": "other"}})
     assert cc.progress(mark, corr)[0] == "queued"
+    # End the other plugin's turn before the sole-input positive case. No boundary is tested below.
+    _rollout(path, *_claude_final("Other agent's answer."))
     _rollout(path, letter,
              _claude_row("assistant", "", stop="tool_use"),
              _claude_row("user", content=[{"type": "tool_result", "content": "ok"}]))
     state, reply, mark = cc.progress(mark, corr)
     assert (state, reply, mark["seen"]) == ("running", None, True)
-    _rollout(path, _claude_row("assistant", "Build is green."))
+    final, leaf = _claude_final("Build is green.")
+    _rollout(path, final)
+    state, reply, mark = cc.progress(mark, corr)
+    assert (state, reply) == ("running", None)  # EOF is not the final boundary
+    _rollout(path, leaf)
     assert cc.progress(mark, corr)[:2] == ("replied", "Build is green.")
+    state, reply, observed = cc.progress(legacy, corr)
+    assert (state, reply, observed["took"]) == ("ambiguous", None, True)
     for name, rows in {
+        "another session before our letter without a prompt id": [
+            {**letter, "origin": {**letter["origin"], "plugin": "other"}}, letter, *_claude_final("Done both.")],
         "someone else inside our turn": [letter, _claude_row("user", "also fix docs"),
                                          _claude_row("assistant", "Done both.")],
         "another session inside our turn": [letter, {**letter, "origin": {"kind": "peer", "body": "and this"}},
@@ -2216,15 +2328,15 @@ def test_claude_progress_reads_the_turn_our_letter_started(skill, tmp_path):
         "folded into a running turn": [{"type": "attachment", "attachment": {"type": "queued_command",
                                                                              "prompt": envelope}}],
     }.items():
-        other = tmp_path / f"{len(name)}.jsonl"
+        other, start = _claude_reply_log(cc, tmp_path / str(len(name)), sha)
         _rollout(other, *rows)
-        assert cc.progress({"path": str(other), "offset": 0, "letter_sha256": sha}, corr)[0] == "ambiguous", name
+        assert cc.progress(start, corr)[:2] == ("ambiguous", None), name
     assert cc.progress({"path": str(path), "offset": 0}, corr)[0] == "queued"  # no digest, no proof
     # An engine error (as the logged-out recipient produced in the probe) ends this letter's attribution, even when
     # the reads are split and a real turn follows later.
-    synthetic = tmp_path / "synthetic.jsonl"
+    synthetic, start = _claude_reply_log(cc, tmp_path / "synthetic", sha)
     _rollout(synthetic, letter)
-    state, _, held = cc.progress({"path": str(synthetic), "offset": 0, "letter_sha256": sha}, corr)
+    state, _, held = cc.progress(start, corr)
     assert state == "running"
     _rollout(synthetic, _claude_row("assistant", "Not logged in", model="<synthetic>", stop="stop_sequence",
                                     isApiErrorMessage=True))
@@ -2238,9 +2350,10 @@ def test_input_queued_into_our_running_claude_turn_makes_its_answer_ambiguous(sk
     """A second letter or the person's words that Claude folds into the turn our letter started are recorded as an
     attachment, not a user row, and the one answer speaks to both."""
     cc, c = skill.claude_code, skill.common
-    body = "[Message from Ouroboros · room: Main · ref: dag-0123456789ab · hop: 1] hi"
+    corr = "dag-0123456789ab"
+    body = f"[Message from Ouroboros · room: Main · ref: {corr} · hop: 1] hi"
     ours = [_claude_row("user", "the envelope", isMeta=True,
-                        origin={"kind": "peer", "plugin": "ouroboros-letter", "body": body}),
+                        origin={"kind": "peer", "plugin": "ouroboros-letter", "body": body, "verifiedLocal": True}),
             _claude_row("assistant", "", stop="tool_use"),
             _claude_row("user", content=[{"type": "tool_result", "content": "ok"}])]
     for n, (attachment, expected) in enumerate((
@@ -2248,15 +2361,15 @@ def test_input_queued_into_our_running_claude_turn_makes_its_answer_ambiguous(sk
             ({"type": "queued_command", "prompt": "also fix docs", "commandMode": "prompt"}, "ambiguous"),
             ({"type": "queued_command", "prompt": "the build ended", "commandMode": "task-notification"}, "replied"),
             ({"type": "todo_reminder", "content": []}, "replied"))):
-        rows = [*ours, {"type": "attachment", "attachment": attachment}, _claude_row("assistant", "Done both.")]
+        rows = [*ours, {"type": "attachment", "sessionId": SID, "isSidechain": False, "attachment": attachment},
+                *_claude_final("Done both.")]
         for split in (len(rows), 3, 4):  # read at once, and cut before or after the attachment
-            log = tmp_path / f"{n}-{split}.jsonl"
-            mark = {"path": str(log), "offset": 0, "letter_sha256": c.letter_digest(body)}
+            log, mark = _claude_reply_log(cc, tmp_path / f"{n}-{split}", c.letter_digest(body))
             _rollout(log, *rows[:split])
-            state, reply, mark = cc.progress(mark, "x")
+            state, reply, mark = cc.progress(mark, corr)
             if state == "running":
                 _rollout(log, *rows[split:])
-                state, reply, mark = cc.progress(mark, "x")
+                state, reply, mark = cc.progress(mark, corr)
             assert (state, reply) == (expected, "Done both." if expected == "replied" else None), (attachment, split)
 
 
@@ -2323,7 +2436,7 @@ def test_a_claude_session_id_in_two_profiles_is_read_from_neither(skill, home, t
     log.parent.mkdir(parents=True, exist_ok=True)
     _rollout(log, _claude_row("user", "the envelope", isMeta=True,
                               origin={"kind": "peer", "plugin": "ouroboros-letter", "body": letter}),
-             _claude_row("assistant", "From A."))
+             *_claude_final("From A."))
     live, running_in = {"sessionId": SID, "cwd": "/w/repo", "status": "idle"}, [root]
     monkeypatch.setattr(cc, "live_sessions", lambda r, run=None: ([live] if r in running_in else [], ""))
     assert [t["text"] for t in cc.read(SID, 6)["turns"]] == ["the envelope", "From A."]
@@ -2351,7 +2464,7 @@ def test_a_claude_session_id_in_two_profiles_is_read_from_neither(skill, home, t
     assert len(_carried(ran)) == 1  # neither the duplicate id nor the failed ref started a carrier
     follow = service.send(_Ctx(), "claude_code", SID, "follow up to A", wait_sec=0, reply_to_correlation_id=corr)
     assert follow["reply_to"] == {"basis": "our_letter", "correlation_id": corr}
-    assert follow["status"] == c.DELIVERED_WAITING and len(_carried(ran)) == 2
+    assert follow["status"] == c.MISSED_NOW and len(_carried(ran)) == 2
     assert _carried(ran)[-1][1]["env"]["CLAUDE_CONFIG_DIR"] == str(root)
     copy.unlink()
     running_in[:] = [other]  # running in one profile, a transcript of that id in another: neither either
@@ -2377,7 +2490,7 @@ def test_a_claude_session_id_in_two_profiles_is_read_from_neither(skill, home, t
     monkeypatch.setattr(cc, "config_roots", lambda: [alias, root, other])
     monkeypatch.setattr(service, "_max_hops", lambda: 3)
     third = service.send(_Ctx(), "claude_code", SID, "another follow-up", wait_sec=0, reply_to_correlation_id=second)
-    assert third["status"] == c.DELIVERED_WAITING and third["reply_to"]["basis"] == "our_letter"
+    assert third["status"] == c.MISSED_NOW and third["reply_to"]["basis"] == "our_letter"
     assert len(_carried(ran)) == 3 and _carried(ran)[-1][1]["env"]["CLAUDE_CONFIG_DIR"] == str(alias)
 
 
@@ -2451,7 +2564,700 @@ def test_the_claude_carrier_registers_and_answers_every_failure_itself():
     assert out["sent"] == [SID, SID, SID], "only a prepared letter is ever handed to $.session.send"
 
 
+PEER_OTHER = "0a1b2c3d-0000-4000-8000-000000000001"
+PEER_SOURCE = "0a1b2c3d-0000-4000-8000-000000000002"
+PEER_DELIVERY = "0a1b2c3d-0000-4000-8000-000000000003"
+PEER_CORR = "dag-0123456789ab"
+PEER_LETTER = f"[Message from Ouroboros · room: test · ref: {PEER_CORR} · hop: 1]\nDo C instead. UTF-8: ё."
+CLAUDE_PEER_WRAPPER = f'<cross-session-message from-name="work-1" from-mode="prompting">\n{PEER_LETTER}\n</cross-session-message>'
+CLAUDE_PEER_ORIGIN = {"kind": "peer", "plugin": "ouroboros-letter", "verifiedPeerPid": 1234, "body": PEER_LETTER}
+
+
+def _append_peer_rows(path, *rows):
+    with path.open("ab") as handle:
+        for row in rows:
+            handle.write(row if isinstance(row, bytes) else (json.dumps(row, ensure_ascii=False) + "\n").encode())
+
+
+def _claude_peer_log(skill, tmp_path):
+    path = tmp_path / "projects" / "-work" / f"{SID}.jsonl"
+    path.parent.mkdir(parents=True)
+    _append_peer_rows(path, _claude_peer_user("The earlier turn already existed"))
+    mark = skill.claude_code.watermark({"profile": str(tmp_path), "sessionId": SID, "cwd": "/work"})
+    return path, {**mark, "letter_sha256": skill.common.letter_digest(PEER_LETTER)}
+
+
+def _claude_peer_user(text, **fields):
+    return {"type": "user", "sessionId": SID, "message": {"role": "user", "content": text}, **fields}
+
+
+def _claude_peer_media(kind, **fields):
+    mime = "image/png" if kind == "image" else "application/pdf"
+    part = {"type": kind, "source": {"type": "base64", "media_type": mime, "data": "AA=="}}
+    return _claude_peer_user([part], **fields)
+
+
+def _claude_our_peer_user():
+    return _claude_peer_user(CLAUDE_PEER_WRAPPER, uuid="our-input", isMeta=True, origin=CLAUDE_PEER_ORIGIN, promptId="first-prompt")
+
+
+def _claude_compact_summary(**fields):
+    return _claude_peer_user("Earlier work: read the fixture.", **{
+        "uuid": "compact-summary", "timestamp": "2026-01-01T02:00:00Z", "isSidechain": False,
+        "isCompactSummary": True, "isVisibleInTranscriptOnly": True, **fields,
+    })
+
+
+def _claude_peer_attachment(**fields):
+    return {"type": "attachment", "sessionId": SID, "isSidechain": False, "attachment": {
+        "type": "queued_command", "commandMode": "prompt", "origin": CLAUDE_PEER_ORIGIN, "prompt": CLAUDE_PEER_WRAPPER,
+        "source_uuid": PEER_SOURCE, "delivery_id": PEER_DELIVERY, "isMeta": True, **fields}}
+
+
+def _claude_peer_absorption(**fields):
+    return {"type": "queue-operation", "sessionId": SID, "operation": "remove", "reason": "absorbed_mid_turn",
+            "commandUuid": PEER_SOURCE, "deliveryId": PEER_DELIVERY, "content": CLAUDE_PEER_WRAPPER, **fields}
+
+
+def _claude_peer_reply_block(index, content, *, mid="message-1", parent=None, ref="request-1", stop="end_turn"):
+    if isinstance(content, str):
+        content = [{"type": "text", "text": content}]
+    return {"type": "assistant", "sessionId": SID, "isSidechain": False, "uuid": f"block-{index}",
+            "parentUuid": parent if parent is not None else f"block-{index - 1}" if index else "our-input",
+            "requestRef": ref, "apiBlockIndex": index, "message": {"role": "assistant", "id": mid,
+                                                                      "stop_reason": stop, "content": content}}
+
+
+def _claude_peer_close(index):
+    return {"type": "last-prompt", "sessionId": SID, "leafUuid": f"block-{index}"}
+
+
+def _claude_peer_card_answer(**fields):
+    """A person's answer on an AskUserQuestion card, as Claude Code records it on the user row."""
+    return {"type": "user", "sessionId": SID, "isSidechain": False,
+            "toolUseResult": {"questions": [{"question": "Which way?"}], "answers": {"Which way?": "Left"}},
+            "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1",
+                                                    "content": "answered"}]}, **fields}
+
+
+def _claude_peer_tool_result(tool_use_result=None):
+    row = {"type": "user", "sessionId": SID, "isSidechain": False,
+           "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1",
+                                                   "content": "plain output"}]}}
+    return {**row, "toolUseResult": tool_use_result} if tool_use_result is not None else row
+
+
+def test_claude_transport_receipt_does_not_claim_when_the_recipient_takes_it(skill, tmp_path):
+    class Carrier:
+        command = False
+
+        def write(self, row):
+            self.command = row["type"] == "user"
+
+        def until(self, want, _deadline):
+            row = ({"type": "result", "result": 'ouroboros-letter: {"isDelivered":true}'} if self.command else
+                   {"type": "control_response", "response": {"request_id": "ouroboros-init", "subtype": "success",
+                                                              "response": {"commands": [{"name": "ouroboros-letter"}]}}})
+            assert want(row)
+            return row
+
+        def close(self):
+            pass
+
+    status, detail = skill.claude_code.carry(["fake-claude"], {}, str(tmp_path), opener=lambda *_: Carrier())
+    assert status == skill.common.DELIVERED_WAITING
+    assert "accepted at Claude's recipient queue" in detail
+    assert "neither when the chat takes it nor a separate answer is confirmed" in detail
+    assert "next turn" not in detail
+
+
+def test_claude_proves_busy_take_only_at_native_absorption_and_withholds_shared_reply(skill, tmp_path):
+    log, mark = _claude_peer_log(skill, tmp_path)
+    mark["pre_send_state"] = "busy"
+    _append_peer_rows(log, _claude_peer_attachment())
+    state, reply, mark = skill.claude_code.progress(mark, PEER_CORR)
+    assert (state, reply, mark.get("took")) == ("queued", None, None)
+    assert PEER_LETTER not in json.dumps(mark, ensure_ascii=False)
+    _append_peer_rows(log, _claude_peer_absorption(), _claude_peer_reply_block(0, "A shared final."), _claude_peer_close(0))
+    state, reply, mark = skill.claude_code.progress(json.loads(json.dumps(mark)), PEER_CORR)
+    assert (state, reply, mark["took"], mark["turn_effect"]) == ("steered", None, True, "steered")
+    assert "A shared final." not in json.dumps(mark)
+
+
+@pytest.mark.parametrize("split", [False, True])
+def test_claude_desktop_absorption_before_attachment_is_also_a_take(skill, tmp_path, split):
+    log, mark = _claude_peer_log(skill, tmp_path)
+    check = skill.claude_code.progress
+    _append_peer_rows(log, _claude_peer_absorption())  # Desktop records the native removal before the peer attachment.
+    if split:
+        state, reply, mark = check(mark, PEER_CORR)
+        assert (state, reply, mark.get("took")) == ("queued", None, None)
+        assert mark["peer_absorption"] == [PEER_SOURCE, PEER_DELIVERY, hashlib.sha256(CLAUDE_PEER_WRAPPER.encode()).hexdigest()]
+        mark = json.loads(json.dumps(mark))
+    _append_peer_rows(log, _claude_peer_attachment())
+    state, reply, mark = check(mark, PEER_CORR)
+    assert (state, reply, mark["took"], mark["turn_effect"]) == ("steered", None, True, "steered")
+    _append_peer_rows(log, _claude_peer_reply_block(0, "A shared final."), _claude_peer_close(0))
+    assert check(mark, PEER_CORR) == ("steered", None, mark)
+
+
+@pytest.mark.parametrize(("receipt", "later_rows", "expected"), [
+    (_claude_peer_absorption(reason="expired"), [_claude_peer_attachment()], "queued"),
+    (_claude_peer_absorption(deliveryId=PEER_OTHER), [_claude_peer_attachment()], "queued"),
+    (_claude_peer_absorption(commandUuid=PEER_OTHER), [_claude_peer_attachment()], "queued"),
+    (_claude_peer_absorption(content=CLAUDE_PEER_WRAPPER.replace("\n", "\r\n")), [_claude_peer_attachment()], "queued"),
+    (_claude_peer_absorption(sessionId=PEER_OTHER), [_claude_peer_attachment()], "queued"),
+    (_claude_peer_absorption(isSidechain=True), [_claude_peer_attachment()], "queued"),
+    (_claude_peer_absorption(), [_claude_peer_attachment(origin={**CLAUDE_PEER_ORIGIN, "verifiedPeerPid": False})], "ambiguous"),
+    (_claude_peer_absorption(), [b"{unreadable\n", _claude_peer_attachment()], "queued"),
+])
+def test_claude_receipt_first_needs_both_exact_native_halves(skill, tmp_path, receipt, later_rows, expected):
+    log, mark = _claude_peer_log(skill, tmp_path)
+    _append_peer_rows(log, receipt)
+    state, reply, mark = skill.claude_code.progress(mark, PEER_CORR)
+    assert (state, reply) == ("queued", None) and not mark.get("took")
+    _append_peer_rows(log, *later_rows)
+    state, reply, mark = skill.claude_code.progress(mark, PEER_CORR)
+    assert (state, reply) == (expected, None) and not mark.get("took")
+
+
+@pytest.mark.parametrize(("status", "expected"), [("idle", "idle"), ("running", "running"), (None, "unknown")])
+def test_claude_watermark_preserves_observed_registry_status_without_claiming_a_take(skill, tmp_path, monkeypatch,
+                                                                                      status, expected):
+    cc = skill.claude_code
+    monkeypatch.setattr(cc, "carrier_unavailable", lambda *_: "")
+    monkeypatch.setattr(cc, "_sessions", lambda *_: [(tmp_path, {"cwd": "/work", "status": status}, None)])
+    target, refusal, _ = cc.target(SID)
+    assert not refusal
+    mark = cc.watermark(target)
+    assert mark["pre_send_state"] == expected and not mark.get("took")
+
+
+@pytest.mark.parametrize(("receipt", "state"), [
+    (_claude_peer_absorption(reason="expired"), "queued"),
+    (_claude_peer_absorption(deliveryId=PEER_OTHER), "queued"),
+    (_claude_peer_absorption(commandUuid=PEER_OTHER), "queued"),
+    (_claude_peer_absorption(content=CLAUDE_PEER_WRAPPER + " altered"), "queued"),
+    (_claude_peer_absorption(sessionId=PEER_OTHER), "ambiguous"),
+    (b"{unreadable\n", "ambiguous"),
+])
+def test_claude_absorption_requires_exact_session_command_delivery_and_content(skill, tmp_path, receipt, state):
+    log, mark = _claude_peer_log(skill, tmp_path)
+    _append_peer_rows(log, _claude_peer_attachment(), receipt)
+    found, reply, mark = skill.claude_code.progress(mark, PEER_CORR)
+    assert (found, reply) == (state, None) and not mark.get("took")
+
+
+@pytest.mark.parametrize(("row", "state"), [
+    (_claude_peer_user(PEER_LETTER), "queued"),
+    (_claude_peer_attachment(origin={}, prompt=f"Someone mentioned {PEER_CORR}."), "queued"),
+    (_claude_peer_attachment(origin={**CLAUDE_PEER_ORIGIN, "plugin": "different"}), "ambiguous"),
+    (_claude_peer_attachment(origin={**CLAUDE_PEER_ORIGIN, "verifiedPeerPid": False}), "ambiguous"),
+    (_claude_peer_attachment(origin={**CLAUDE_PEER_ORIGIN, "body": PEER_LETTER + " other"}), "ambiguous"),
+    (_claude_peer_attachment(prompt=CLAUDE_PEER_WRAPPER.replace("Do C", "Do X")), "ambiguous"),
+    ({**_claude_peer_attachment(), "isSidechain": True}, "queued"),
+    ({**_claude_peer_attachment(), "sessionId": PEER_OTHER}, "queued"),
+])
+def test_claude_quotes_and_legacy_attachment_shapes_do_not_prove_takes(skill, tmp_path, row, state):
+    log, mark = _claude_peer_log(skill, tmp_path)
+    _append_peer_rows(log, row, _claude_peer_absorption(), _claude_peer_reply_block(0, "Not our answer."), _claude_peer_close(0))
+    found, reply, mark = skill.claude_code.progress(mark, PEER_CORR)
+    assert (found, reply) == (state, None) and not mark.get("took")
+
+
+@pytest.mark.parametrize("split", [True, False])
+def test_claude_collects_all_blocks_of_one_final_message_before_masking_and_return(skill, tmp_path, monkeypatch, split):
+    log, mark = _claude_peer_log(skill, tmp_path)
+    rows = [_claude_our_peer_user(), _claude_peer_reply_block(0, [{"type": "thinking", "thinking": "not text"}]),
+            _claude_peer_reply_block(1, "Part one 🐦; token=synthetic"), _claude_peer_reply_block(2, "secret12345"), _claude_peer_close(2)]
+    masked = []
+
+    def redact(text, limit):
+        masked.append((text, limit))
+        return text.replace("token=syntheticsecret12345", "[redacted]")
+
+    monkeypatch.setattr(skill.common, "redact", redact)
+    if split:
+        for row in rows[:-1]:
+            _append_peer_rows(log, row)
+            state, reply, mark = skill.claude_code.progress(mark, PEER_CORR)
+            assert (state, reply, mark["took"]) == ("running", None, True)
+            assert mark["turn_effect"] == "separate"
+            assert not masked and "synthetic" not in json.dumps(mark)
+            mark = json.loads(json.dumps(mark))  # a watcher can restore between any two rows
+        rows = rows[-1:]
+    _append_peer_rows(log, *rows)
+    assert skill.claude_code.progress(mark, PEER_CORR)[:2] == ("replied", "Part one 🐦; [redacted]")
+    assert masked == [("Part one 🐦; token=syntheticsecret12345", None)]
+
+
+def test_claude_idle_multipart_reply_waits_for_linked_next_prompt_when_last_prompt_is_absent(skill, tmp_path):
+    log, mark = _claude_peer_log(skill, tmp_path)
+    check = skill.claude_code.progress
+    _append_peer_rows(log, _claude_our_peer_user(), _claude_peer_reply_block(0, "First. "), _claude_peer_reply_block(1, "Middle. "), _claude_peer_reply_block(2, "Last."))
+    state, reply, mark = check(mark, PEER_CORR)
+    assert (state, reply, mark["took"]) == ("running", None, True)
+    assert check(mark, PEER_CORR)[:2] == ("running", None)  # EOF can persist while this session is open and idle.
+    _append_peer_rows(log, _claude_peer_user("A new turn.", parentUuid="block-2", promptId="different"),
+            _claude_peer_reply_block(0, "Not the letter's answer.", mid="message-2"))
+    assert check(json.loads(json.dumps(mark)), PEER_CORR)[:2] == ("replied", "First. Middle. Last.")
+
+
+@pytest.mark.parametrize(("boundary", "state"), [
+    (_claude_peer_user("A new turn.", parentUuid="block-0", promptId="different"), "replied"),
+    (_claude_peer_media("image", parentUuid="block-0", promptId="different"), "replied"),
+    (_claude_peer_media("document", parentUuid="block-0", promptId="first-prompt"), "ambiguous"),
+    (_claude_peer_user("Still this turn.", parentUuid="block-0", promptId="first-prompt"), "ambiguous"),
+    (_claude_peer_user("Not linked.", parentUuid="old-block", promptId="different"), "ambiguous"),
+    (_claude_peer_reply_block(0, "New message, no boundary", mid="message-2"), "ambiguous"),
+    (_claude_peer_reply_block(2, "Missing index 1", parent="block-0"), "ambiguous"),
+    (b"{unreadable\n", "ambiguous"),
+])
+def test_claude_does_not_bind_later_input_or_another_message(skill, tmp_path, monkeypatch, boundary, state):
+    log, mark = _claude_peer_log(skill, tmp_path)
+    monkeypatch.setattr(skill.common, "redact", lambda text, limit: text)
+    _append_peer_rows(log, _claude_our_peer_user(), _claude_peer_reply_block(0, "Our text."))
+    _append_peer_rows(log, boundary, _claude_peer_reply_block(0, "Unrelated answer.", mid="message-3"))
+    observed, reply, mark = skill.claude_code.progress(mark, PEER_CORR)
+    assert (observed, reply) == (state, "Our text." if state == "replied" else None)
+    assert mark["took"] and mark["turn_effect"] == "separate"  # a reply gap does not undo the take
+
+
+def test_claude_compact_summary_neither_competes_nor_closes_a_linked_reply(skill, tmp_path):
+    log, mark = _claude_peer_log(skill, tmp_path)
+    check = skill.claude_code.progress
+    _append_peer_rows(log, {**_claude_our_peer_user(), "timestamp": "2026-01-01T02:01:00Z"},
+                      _claude_compact_summary(), _claude_peer_reply_block(0, "Our "),
+                      _claude_compact_summary(uuid="second-summary", parentUuid="block-0", promptId="different"))
+    state, reply, mark = check(mark, PEER_CORR)
+    assert (state, reply, mark["took"]) == ("running", None, True)
+    _append_peer_rows(log, _claude_peer_reply_block(1, "answer."), _claude_peer_close(1))
+    assert check(json.loads(json.dumps(mark)), PEER_CORR)[:2] == ("replied", "Our answer.")
+
+
+@pytest.mark.parametrize("break_link", ["summary_parent", "wrong_parent", "missing_message_id", "no_block_session",
+                                       "other_message", "missing_block"])
+@pytest.mark.parametrize("summary_first", [False, True])
+def test_claude_compact_summary_does_not_supply_missing_reply_ancestry(skill, tmp_path, break_link, summary_first):
+    log, mark = _claude_peer_log(skill, tmp_path)
+    block = _claude_peer_reply_block(0, "Unattributed answer.")
+    rest = [_claude_peer_close(0)]
+    if break_link == "missing_message_id":
+        del block["message"]["id"]
+    elif break_link == "no_block_session":
+        del block["sessionId"]
+    elif break_link == "other_message":
+        rest = [_claude_peer_reply_block(0, "A different answer.", mid="message-2", parent="block-0"),
+                _claude_peer_close(0)]
+    elif break_link == "missing_block":
+        rest = [_claude_peer_reply_block(2, "Later fragment.", parent="block-0"), _claude_peer_close(2)]
+    else:
+        block["parentUuid"] = "compact-summary" if break_link == "summary_parent" else "other-input"
+    summary = _claude_compact_summary(parentUuid="our-input", promptId="first-prompt")
+    middle = (summary, block) if summary_first else (block, summary)
+    _append_peer_rows(log, _claude_our_peer_user(), *middle, *rest)
+    state, reply, mark = skill.claude_code.progress(mark, PEER_CORR)
+    assert (state, reply, mark["took"]) == ("ambiguous", None, True)
+
+
+@pytest.mark.parametrize("other", [
+    _claude_peer_user("A real question.", promptId="first-prompt"), _claude_peer_card_answer(), b"{unreadable\n",
+])
+@pytest.mark.parametrize("before_letter", [False, True])
+def test_claude_compact_summary_does_not_clear_a_competing_input_or_gap(skill, tmp_path, other, before_letter):
+    log, mark = _claude_peer_log(skill, tmp_path)
+    letter, summary = _claude_our_peer_user(), _claude_compact_summary()
+    middle = (other, summary, letter) if before_letter else (letter, summary, other)
+    _append_peer_rows(log, *middle, _claude_peer_reply_block(0, "A shared answer."), _claude_peer_close(0))
+    state, reply, mark = skill.claude_code.progress(mark, PEER_CORR)
+    assert (state, reply, mark["took"]) == ("ambiguous", None, True)
+
+
+@pytest.mark.parametrize("fields", [
+    {"isCompactSummary": "true"}, {"isVisibleInTranscriptOnly": None}, {"isSidechain": None},
+    {"origin": {"kind": "human"}}, {"isMeta": True}, {"toolUseResult": _claude_peer_card_answer()["toolUseResult"]},
+    {"message": {"role": "user", "content": []}},
+])
+def test_claude_only_the_observed_compact_summary_shape_is_neutral(skill, tmp_path, fields):
+    log, mark = _claude_peer_log(skill, tmp_path)
+    _append_peer_rows(log, _claude_our_peer_user(), _claude_peer_reply_block(0, "A shared answer."),
+                      _claude_compact_summary(parentUuid="block-0", promptId="different", **fields),
+                      _claude_peer_close(0))
+    state, reply, mark = skill.claude_code.progress(mark, PEER_CORR)
+    assert (state, reply, mark["took"]) == ("ambiguous", None, True)
+
+
+def test_claude_compact_summary_leaves_native_absorption_to_its_receipt(skill, tmp_path):
+    log, mark = _claude_peer_log(skill, tmp_path)
+    check = skill.claude_code.progress
+    quoted = _claude_compact_summary(message={"role": "user", "content": PEER_LETTER})
+    _append_peer_rows(log, _claude_peer_attachment(), quoted)
+    state, reply, mark = check(mark, PEER_CORR)
+    assert (state, reply, mark.get("took")) == ("queued", None, None)
+    _append_peer_rows(log, _claude_peer_absorption(), _claude_peer_reply_block(0, "A shared answer."), _claude_peer_close(0))
+    state, reply, mark = check(mark, PEER_CORR)
+    assert (state, reply, mark["took"], mark["turn_effect"]) == ("steered", None, True, "steered")
+
+
+def test_claude_no_text_requires_a_terminal_boundary(skill, tmp_path):
+    log, mark = _claude_peer_log(skill, tmp_path)
+    _append_peer_rows(log, _claude_our_peer_user(), _claude_peer_reply_block(0, [{"type": "thinking", "thinking": "not an answer"}]))
+    state, reply, mark = skill.claude_code.progress(mark, PEER_CORR)
+    assert (state, reply) == ("running", None)
+    _append_peer_rows(log, _claude_peer_close(0))
+    state, reply, mark = skill.claude_code.progress(mark, PEER_CORR)
+    assert (state, reply, mark["closed"]) == ("interrupted", None, "no_text")
+    _append_peer_rows(log, _claude_peer_user("Different question"), _claude_peer_reply_block(0, "Unrelated answer.", mid="message-2"), _claude_peer_close(0))
+    assert skill.claude_code.progress(mark, PEER_CORR)[:2] == ("interrupted", None)
+
+
+def test_claude_a_partly_written_final_row_is_not_lost(skill, tmp_path, monkeypatch):
+    log, mark = _claude_peer_log(skill, tmp_path)
+    monkeypatch.setattr(skill.common, "redact", lambda text, limit: text)
+    _append_peer_rows(log, _claude_our_peer_user(), _claude_peer_reply_block(0, "First. "))
+    _append_peer_rows(log, json.dumps(_claude_peer_reply_block(1, "Last.")).encode())  # no newline yet
+    state, reply, mark = skill.claude_code.progress(mark, PEER_CORR)
+    assert (state, reply) == ("running", None) and mark["offset"] < log.stat().st_size
+    _append_peer_rows(log, b"\n", _claude_peer_close(1))
+    assert skill.claude_code.progress(mark, PEER_CORR)[:2] == ("replied", "First. Last.")
+
+
+@pytest.mark.parametrize("change", ["removed", "replaced", "truncated", "rewritten_part"])
+def test_claude_changed_file_cannot_complete_an_old_reply(skill, tmp_path, change):
+    log, mark = _claude_peer_log(skill, tmp_path)
+    _append_peer_rows(log, _claude_our_peer_user(), _claude_peer_reply_block(0, "Original text."), {"type": "metadata", "placeholder": "_" * 700})
+    state, _, mark = skill.claude_code.progress(mark, PEER_CORR)
+    assert state == "running"
+    if change in ("removed", "replaced"):
+        log.rename(tmp_path / "previous.jsonl")  # keep the old inode from being reused
+        if change == "replaced":
+            _append_peer_rows(log, {"type": "metadata", "placeholder": "_" * mark["offset"]}, _claude_peer_close(0))
+    elif change == "truncated":
+        log.write_bytes(b"")
+    else:  # preserve inode, total length and the checkpoint's trailing anchor
+        log.write_bytes(log.read_bytes().replace(b"Original text.", b"Modified text."))
+        _append_peer_rows(log, _claude_peer_close(0))
+    state, reply, result = skill.claude_code.progress(mark, PEER_CORR)
+    assert (state, reply, result["took"]) == ("running" if change == "removed" else "ambiguous", None, True)
+
+
+def test_claude_question_card_answer_is_a_competing_input_not_the_letters_final(skill, tmp_path, monkeypatch):
+    log, mark = _claude_peer_log(skill, tmp_path)
+    monkeypatch.setattr(skill.common, "redact", lambda text, limit: text)
+    _append_peer_rows(log, _claude_our_peer_user(), _claude_peer_reply_block(0, "Which way?", stop="tool_use"), _claude_peer_card_answer(),
+            _claude_peer_reply_block(1, " A general final shaped by the answer."), _claude_peer_close(1))
+    state, reply, mark = skill.claude_code.progress(mark, PEER_CORR)
+    assert (state, reply) == ("ambiguous", None)
+    assert mark["took"] is True and mark["turn_effect"] == "separate"  # the take stays proven, not the reply
+    assert "A general final" not in json.dumps(mark)
+
+
+def test_claude_question_card_answer_keeps_the_native_absorption_proof_of_a_queued_letter(skill, tmp_path):
+    log, mark = _claude_peer_log(skill, tmp_path)
+    mark["pre_send_state"] = "running"
+    _append_peer_rows(log, _claude_peer_attachment(), _claude_peer_card_answer(), _claude_peer_absorption(), _claude_peer_reply_block(0, "A shared final."), _claude_peer_close(0))
+    state, reply, mark = skill.claude_code.progress(mark, PEER_CORR)
+    assert (state, reply, mark["took"], mark["turn_effect"]) == ("steered", None, True, "steered")
+    assert "A shared final." not in json.dumps(mark)
+
+
+def _claude_rival_peer_user(text, **fields):
+    """Another session's letter as Claude Code records peer rows: our plugin's shape, a different letter's body."""
+    return _claude_peer_user(f"<cross-session-message>{text}</cross-session-message>", isMeta=True, promptId="first-prompt",
+                 origin={"kind": "peer", "plugin": "ouroboros-letter", "body": text, "verifiedLocal": True}, **fields)
+
+
+@pytest.mark.parametrize(("rival", "split"), [
+    (_claude_rival_peer_user("Another room's letter."), False),
+    (_claude_rival_peer_user("Another room's letter."), True),
+    (_claude_peer_user("The person typed too", promptId="first-prompt"), True),
+    (_claude_peer_card_answer(promptId="first-prompt"), True),
+    (_claude_peer_media("image", promptId="first-prompt"), True),
+    (_claude_peer_media("document", promptId="first-prompt"), False),
+])
+def test_claude_an_input_sharing_our_letters_prompt_before_it_shares_the_final(skill, tmp_path, monkeypatch,
+                                                                               rival, split):
+    """Claude Code can fold two inputs into one prompt; its one final then answers neither alone, whichever
+    row came first, and a rival read in an earlier look is still remembered when the letter takes the prompt."""
+    log, mark = _claude_peer_log(skill, tmp_path)
+    monkeypatch.setattr(skill.common, "redact", lambda text, limit: text)
+    _append_peer_rows(log, rival)
+    if split:
+        state, reply, mark = skill.claude_code.progress(mark, PEER_CORR)
+        assert (state, reply, mark["peer_rival"]) == ("queued", None, "first-prompt")
+        mark = json.loads(json.dumps(mark))  # a watcher can restore the mark between looks
+    _append_peer_rows(log, _claude_our_peer_user(), _claude_peer_reply_block(0, "A shared final."), _claude_peer_close(0))
+    state, reply, mark = skill.claude_code.progress(mark, PEER_CORR)
+    assert (state, reply, mark["took"], mark["turn_effect"]) == ("ambiguous", None, True, "unknown")
+    assert "A shared final." not in json.dumps(mark) and "peer_rival" not in mark
+
+
+@pytest.mark.parametrize("rival", [
+    _claude_rival_peer_user("Another room's letter."),
+    _claude_peer_media("image", promptId="first-prompt"),
+    _claude_peer_media("document", promptId="first-prompt"),
+])
+def test_claude_the_same_prompt_rival_after_our_letter_also_withholds_the_final(skill, tmp_path, monkeypatch, rival):
+    """The take of a prompt that held only ours stays separate; a rival that joins the same prompt still leaves
+    the one final shared, so it is withheld in either order."""
+    log, mark = _claude_peer_log(skill, tmp_path)
+    monkeypatch.setattr(skill.common, "redact", lambda text, limit: text)
+    _append_peer_rows(log, _claude_our_peer_user(), rival, _claude_peer_reply_block(0, "A shared final."), _claude_peer_close(0))
+    state, reply, mark = skill.claude_code.progress(mark, PEER_CORR)
+    assert (state, reply, mark["took"], mark["turn_effect"]) == ("ambiguous", None, True, "separate")
+    assert "A shared final." not in json.dumps(mark)
+
+
+@pytest.mark.parametrize("other", [_claude_peer_user("Also this"), _claude_peer_card_answer(), _claude_peer_user("Also this", promptId="different")])
+def test_claude_needs_a_boundary_not_merely_an_unknown_or_different_input_id(skill, tmp_path, other):
+    log, mark = _claude_peer_log(skill, tmp_path)
+    _append_peer_rows(log, other)
+    _, _, mark = skill.claude_code.progress(mark, PEER_CORR)
+    _append_peer_rows(log, _claude_our_peer_user(), _claude_peer_reply_block(0, "A shared final."), _claude_peer_close(0))
+    state, reply, mark = skill.claude_code.progress(mark, PEER_CORR)
+    assert (state, reply, mark["took"]) == ("ambiguous", None, True)
+
+
+def test_claude_an_earlier_prompts_input_leaves_a_new_prompts_letter_alone(skill, tmp_path, monkeypatch):
+    """A rival input of an earlier, completed prompt is a proven boundary away: the letter's own new prompt
+    keeps its take separate and its final its own."""
+    log, mark = _claude_peer_log(skill, tmp_path)
+    monkeypatch.setattr(skill.common, "redact", lambda text, limit: text)
+    _append_peer_rows(log, _claude_peer_user("The person's own question", promptId="earlier-prompt"),
+            _claude_peer_reply_block(9, "Earlier answer.", mid="message-0"), _claude_peer_close(9),
+            _claude_our_peer_user(), _claude_peer_reply_block(0, "Our final."), _claude_peer_close(0))
+    state, reply, mark = skill.claude_code.progress(mark, PEER_CORR)
+    assert (state, reply, mark["turn_effect"]) == ("replied", "Our final.", "separate")
+    assert "peer_rival" not in mark
+
+
+@pytest.mark.parametrize("gap", ["malformed", "over_window", "split_at_send"])
+@pytest.mark.parametrize("evidence", ["unclosed", "boundary", "absorption"])
+def test_claude_unknown_input_before_the_letter_needs_a_boundary_not_a_new_id(
+        skill, tmp_path, monkeypatch, gap, evidence):
+    cc, c = skill.claude_code, skill.common
+    log, mark = _claude_peer_log(skill, tmp_path)
+    monkeypatch.setattr(c, "redact", lambda text, limit: text)
+    if gap == "split_at_send":
+        _append_peer_rows(log, b'{"type":"user", "message":')
+        mark = {**cc.watermark({"profile": str(tmp_path), "sessionId": SID, "cwd": "/work"}),
+                "letter_sha256": c.letter_digest(PEER_LETTER)}
+        _append_peer_rows(log, b'{"content":"Another input"}}\n')
+    elif gap == "over_window":
+        monkeypatch.setattr(cc, "_WINDOW", 2400)
+        _append_peer_rows(log, _claude_peer_user("x" * 2500))
+    else:
+        _append_peer_rows(log, b'{"unreadable\n')
+    state, reply, mark = cc.progress(mark, PEER_CORR)
+    assert (state, reply, mark.get("took")) == ("queued", None, None)
+    mark = json.loads(json.dumps(mark))
+    if evidence == "absorption":
+        _append_peer_rows(log, _claude_peer_absorption(), _claude_peer_attachment(), _claude_peer_reply_block(0, "Shared final."), _claude_peer_close(0))
+        expected = "steered", None, "steered"
+    else:
+        # The missing prompt id makes a new id insufficient, even with the earlier terminal leaf as a parent.
+        _append_peer_rows(log, _claude_peer_reply_block(9, "Earlier reply."))
+        if evidence == "boundary":
+            _append_peer_rows(log, _claude_peer_close(9))
+        _append_peer_rows(log, {**_claude_our_peer_user(), "parentUuid": "block-9"}, _claude_peer_reply_block(0, "Our final."), _claude_peer_close(0))
+        expected = (("replied", "Our final.", "separate") if evidence == "boundary"
+                    else ("ambiguous", None, "unknown"))
+    state, reply, mark = cc.progress(mark, PEER_CORR)
+    assert mark["took"] is True
+    assert (state, reply, mark["turn_effect"]) == expected
+
+
+def _mask_peer_fixture(skill, monkeypatch):
+    monkeypatch.setattr(skill.common, "redact", lambda text, limit:
+                        text.replace("synthetic-mask-value", "[masked]")[:limit])
+
+
+def test_claude_masks_one_message_before_a_history_page_or_preview_can_show_any_fragment(skill, tmp_path, monkeypatch):
+    cc = skill.claude_code
+    log, _ = _claude_peer_log(skill, tmp_path)
+    monkeypatch.setattr(cc, "_sessions", lambda *_args, **_kwargs: [(tmp_path, None, log)])
+    _mask_peer_fixture(skill, monkeypatch)
+    _append_peer_rows(log, _claude_peer_reply_block(0, [{"type": "text", "text": "Reply: synthetic-"},
+                               {"type": "text", "text": "mask-"}]))
+    cursor = log.stat().st_size
+    _append_peer_rows(log, {"type": "attachment", "attachment": {"type": "queued_command", "commandMode": "prompt",
+                                                        "prompt": "Queued on its own", "origin": {"kind": "human"}}},
+            _claude_peer_reply_block(1, "value"), _claude_peer_close(1))
+    latest = cc.read(SID, last_n=1)
+    assert [t["text"] for t in latest["turns"]] == ["Queued on its own"]
+    assert latest["earlier"] == cursor  # even if the byte cursor cuts the model's message
+    earlier = cc.read(SID, last_n=10, before=cursor)
+    assert [t["text"] for t in earlier["turns"]] == ["The earlier turn already existed", "Reply: [masked]"]
+    assert "earlier" not in earlier
+    # A later independent message stays distinct; the joined masked output is what a preview can show.
+    _append_peer_rows(log, _claude_peer_reply_block(0, "Preview: synthetic-", mid="message-2"),
+            _claude_peer_reply_block(1, "mask-value", mid="message-2"), _claude_peer_close(1))
+    assert cc._preview(log, SID) == "Preview: [masked]"
+    assert [t["text"] for t in cc.read(SID, last_n=10)["turns"]][-3:] == [
+        "Reply: [masked]", "Queued on its own", "Preview: [masked]"]
+
+
+def test_claude_history_closes_a_terminal_group_only_on_a_linked_new_input(skill, tmp_path, monkeypatch):
+    cc = skill.claude_code
+    log, _ = _claude_peer_log(skill, tmp_path)
+    monkeypatch.setattr(cc, "_sessions", lambda *_args, **_kwargs: [(tmp_path, None, log)])
+    _mask_peer_fixture(skill, monkeypatch)
+    _append_peer_rows(log, _claude_peer_reply_block(0, "Reply: synthetic-"),
+                      _claude_peer_reply_block(1, "mask-value"))
+    assert "gap" in cc.read(SID, last_n=10)["turns"][-1]
+    _append_peer_rows(log, _claude_peer_user("Next.", parentUuid="block-1", promptId="different"))
+    assert [r.get("text") for r in cc.read(SID, last_n=10)["turns"]][-2:] == ["Reply: [masked]", "Next."]
+
+
+def test_claude_does_not_publish_a_suffix_at_a_byte_window_edge(skill, tmp_path, monkeypatch):
+    cc, c = skill.claude_code, skill.common
+    log, _ = _claude_peer_log(skill, tmp_path)
+    monkeypatch.setattr(cc, "_sessions", lambda *_args, **_kwargs: [(tmp_path, None, log)])
+    _mask_peer_fixture(skill, monkeypatch)
+    _append_peer_rows(log, _claude_peer_reply_block(0, "Reply: synthetic-"))
+    cursor = log.stat().st_size
+    _append_peer_rows(log, _claude_peer_reply_block(1, "mask-value"), _claude_peer_close(1), _claude_peer_user("Still readable."))
+    monkeypatch.setattr(c, "TAIL_BYTES", log.stat().st_size - cursor)
+    latest = cc.read(SID, last_n=10)
+    assert latest["earlier"] == cursor
+    assert "whole for masking" in latest["turns"][0]["gap"]
+    assert [t["text"] for t in latest["turns"] if "text" in t] == ["Still readable."]
+    earlier = cc.read(SID, last_n=10, before=cursor)
+    assert [t["text"] for t in earlier["turns"] if "text" in t][-1] == "Reply: [masked]"
+
+
+def test_claude_history_withholds_both_sides_of_an_unreadable_block(skill, tmp_path, monkeypatch):
+    cc = skill.claude_code
+    log, _ = _claude_peer_log(skill, tmp_path)
+    monkeypatch.setattr(cc, "_sessions", lambda *_args, **_kwargs: [(tmp_path, None, log)])
+    _mask_peer_fixture(skill, monkeypatch)
+    _append_peer_rows(log, _claude_peer_reply_block(0, "Unmaskable: synthetic-"), b'{unreadable\n', _claude_peer_reply_block(2, "value"), _claude_peer_close(2),
+            _claude_peer_reply_block(0, "An independent reply.", mid="message-2"), _claude_peer_close(0))
+    got = cc.read(SID, last_n=10)["turns"]
+    assert any("gap" in t for t in got)
+    assert [t["text"] for t in got if "text" in t] == ["The earlier turn already existed", "An independent reply."]
+    assert cc._preview(log, SID) == "An independent reply."
+
+
+def test_claude_history_never_previews_a_terminal_flagged_fragment_of_an_open_message(skill, tmp_path, monkeypatch):
+    cc = skill.claude_code
+    log, _ = _claude_peer_log(skill, tmp_path)
+    monkeypatch.setattr(cc, "_sessions", lambda *_args, **_kwargs: [(tmp_path, None, log)])
+    _mask_peer_fixture(skill, monkeypatch)
+    _append_peer_rows(log, _claude_peer_reply_block(0, "Reply: synthetic-"))  # even end_turn can occur on the first block
+    assert "whole for masking" in cc.read(SID, last_n=10)["turns"][-1]["gap"]
+    assert "synthetic-" not in cc._preview(log, SID)
+    _append_peer_rows(log, _claude_peer_reply_block(1, "mask-value"), _claude_peer_close(1))
+    assert cc.read(SID, last_n=1)["turns"][0]["text"] == "Reply: [masked]"
+    assert cc._preview(log, SID) == "Reply: [masked]"
+
+
+@pytest.mark.parametrize("started_earlier", [False, True])
+def test_claude_mask_failure_retains_take_and_retries_the_same_source(skill, tmp_path, monkeypatch, started_earlier):
+    cc, c = skill.claude_code, skill.common
+    log, mark = _claude_peer_log(skill, tmp_path)
+    _append_peer_rows(log, _claude_our_peer_user(), _claude_peer_reply_block(0, "synthetic-"))
+    if started_earlier:
+        state, _, mark = cc.progress(mark, PEER_CORR)
+        assert state == "running"
+    _append_peer_rows(log, _claude_peer_reply_block(1, "mask-value"), _claude_peer_close(1))
+
+    def unavailable(text, limit):
+        assert (text, limit) == ("synthetic-mask-value", None)
+        raise MaskingFailed("synthetic masker fault")
+
+    monkeypatch.setattr(c, "redact", unavailable)
+    state, reply, held = cc.progress(mark, PEER_CORR)
+    assert (state, reply, held) == ("unmasked", None, {**mark, "took": True, "turn_effect": "separate"})
+    assert "synthetic-mask-value" not in json.dumps(held)
+    _mask_peer_fixture(skill, monkeypatch)
+    state, reply, after = cc.progress(json.loads(json.dumps(held)), PEER_CORR)
+    assert (state, reply, after["offset"]) == ("replied", "[masked]", log.stat().st_size)
+
+
+def test_claude_two_rooms_letters_in_one_prompt_neither_gets_the_shared_final(skill, tmp_path, monkeypatch):
+    """Two rooms send to one chat: the first letter's watcher meets the second letter after its take, the second
+    meets it before, and the one final is attributed to neither."""
+    log, mark = _claude_peer_log(skill, tmp_path)
+    monkeypatch.setattr(skill.common, "redact", lambda text, limit: text)
+    body = "Another room's letter."
+    _append_peer_rows(log, _claude_rival_peer_user(body), _claude_our_peer_user(), _claude_peer_reply_block(0, "One final for both."), _claude_peer_close(0))
+    state, reply, ours = skill.claude_code.progress(mark, PEER_CORR)
+    assert (state, reply, ours["took"], ours["turn_effect"]) == ("ambiguous", None, True, "unknown")
+    theirs = {**mark, "letter_sha256": skill.common.letter_digest(body)}
+    state, reply, theirs = skill.claude_code.progress(theirs, PEER_CORR)
+    assert (state, reply, theirs["took"], theirs["turn_effect"]) == ("ambiguous", None, True, "separate")
+    assert "One final for both." not in json.dumps(ours) + json.dumps(theirs)
+
+
+def test_claude_a_rival_before_a_queued_letter_does_not_break_its_native_steer(skill, tmp_path):
+    log, mark = _claude_peer_log(skill, tmp_path)
+    mark["pre_send_state"] = "running"
+    _append_peer_rows(log, _claude_peer_user("The person is busy typing", promptId="busy-prompt"))
+    state, reply, mark = skill.claude_code.progress(mark, PEER_CORR)
+    assert (state, reply, mark["peer_rival"]) == ("queued", None, "busy-prompt")
+    _append_peer_rows(log, _claude_peer_attachment(), _claude_peer_absorption(), _claude_peer_reply_block(0, "A shared final."), _claude_peer_close(0))
+    state, reply, mark = skill.claude_code.progress(json.loads(json.dumps(mark)), PEER_CORR)
+    assert (state, reply, mark["took"], mark["turn_effect"]) == ("steered", None, True, "steered")
+    assert "A shared final." not in json.dumps(mark) and "peer_rival" not in mark
+
+
+@pytest.mark.parametrize("tool_use_result", [None, "plain output", {"stdout": "plain output"}])
+def test_claude_ordinary_tool_results_keep_working_between_blocks(skill, tmp_path, monkeypatch, tool_use_result):
+    log, mark = _claude_peer_log(skill, tmp_path)
+    monkeypatch.setattr(skill.common, "redact", lambda text, limit: text)
+    tool_result = _claude_peer_tool_result(tool_use_result)
+    tool_result["message"]["content"][0]["content"] = _claude_peer_media("image")["message"]["content"]
+    _append_peer_rows(log, _claude_our_peer_user(), _claude_peer_reply_block(0, "Checking.", stop="tool_use"), tool_result,
+            _claude_peer_media("document", isSidechain=True, promptId="first-prompt"),
+            _claude_peer_reply_block(1, " The letter's answer."), _claude_peer_close(1))
+    state, reply, mark = skill.claude_code.progress(mark, PEER_CORR)
+    assert (state, reply, mark["took"]) == ("replied", "Checking. The letter's answer.", True)
+
+
+def test_claude_legacy_mark_take_is_never_a_sole_input_proof(skill, tmp_path, monkeypatch):
+    log, mark = _claude_peer_log(skill, tmp_path)
+    monkeypatch.setattr(skill.common, "redact", lambda text, limit: text)
+    mark.pop("session_id")  # a 1.0.4 mark: no session or file anchor, its offset was never witnessed
+    mark.pop("file", None)
+    _append_peer_rows(log, _claude_our_peer_user(), _claude_peer_reply_block(0, "The answer."), _claude_peer_close(0))
+    state, reply, mark = skill.claude_code.progress(mark, PEER_CORR)
+    # A legacy lookup may establish take, but returning words would stamp a new proof on an unwitnessed window.
+    assert (state, reply, mark["took"]) == ("ambiguous", None, True)
+    assert mark.get("turn_effect") != "separate"  # never the new sole-input proof
+
+
 # -- Cursor ------------------------------------------------------------------------------------------------------
+
+
+def _cursor_daemon(cu, monkeypatch, row, answer=(200, {}), *, after=None, held=None, held_after=None):
+    """Cursor's daemon and one chat's store as ``cursor.send`` asks them, nothing real.
+    ``row`` is the chat's fresh ``ListSessions`` row before the request, ``after`` (else
+    ``row``) the one a look right after it finds, ``held``/``held_after`` the turns its store holds back
+    (``{turn: message ids}``, or ``"unreadable"``), ``answer`` the request's ``(status, body)`` or the error it
+    raises. Returns the requests made, ``(method, body)``."""
+    calls = []
+
+    def now(before, later):
+        return later if calls and later is not None else before
+
+    def look(sid, *args, **kwargs):
+        held_now = now(held, held_after)
+        unreadable = held_now == "unreadable"
+        return {"root_id": "", "root": b"", "turn": None, "error": "the store is locked" if unreadable else "",
+                "held": None if unreadable else dict(held_now or {})}
+
+    def call(method, body, timeout=0):
+        calls.append((method, body))
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(cu, "session_row", lambda sid: ({"sessionId": sid, **now(row, after)}, ""))
+    monkeypatch.setattr(cu, "_meta", lambda sid: {})
+    monkeypatch.setattr(cu, "_look", look)
+    monkeypatch.setattr(cu, "_call", call)
+    return calls
 
 
 def _pb(number, payload):
@@ -2917,35 +3723,6 @@ def test_cursor_watches_an_interrupted_letter_through_idle_until_its_carried_tur
     assert record["status"] == c.REPLY_AMBIGUOUS and record["pre_send_watermark"]["took"] is True
 
 
-def _cursor_daemon(cu, monkeypatch, row, answer=(200, {}), *, after=None, held=None, held_after=None):
-    """Cursor's daemon and one chat's store as ``cursor.send`` asks them, nothing real: ``row`` is the chat's fresh
-    ``ListSessions`` row before the request and ``after`` (else ``row``) the one a look right after it finds; ``held``
-    and ``held_after`` the turns its store holds back (``{turn: message ids}``, or ``"unreadable"``); ``answer`` the
-    request's ``(status, body)`` or the error it raises. Returns the requests made, ``(method, body)``."""
-    calls = []
-
-    def now(before, later):
-        return later if calls and later is not None else before
-
-    def look(sid, *args, **kwargs):
-        held_now = now(held, held_after)
-        unreadable = held_now == "unreadable"
-        return {"root_id": "", "root": b"", "turn": None, "error": "the store is locked" if unreadable else "",
-                "held": None if unreadable else dict(held_now or {})}
-
-    def call(method, body, timeout=0):
-        calls.append((method, body))
-        if isinstance(answer, BaseException):
-            raise answer
-        return answer
-
-    monkeypatch.setattr(cu, "session_row", lambda sid: ({"sessionId": sid, **now(row, after)}, ""))
-    monkeypatch.setattr(cu, "_meta", lambda sid: {})
-    monkeypatch.setattr(cu, "_look", look)
-    monkeypatch.setattr(cu, "_call", call)
-    return calls
-
-
 def test_cursor_send_checks_the_delivery_mode_and_never_falls_back_after_a_refusal(skill, monkeypatch):
     """An ordinary letter is one ``SendMessage`` to an idle chat. The receipt's ``deliveredAs`` is kept; ``QUEUE`` is
     acceptance only, so a look right after places the turn: running, queued behind work the chat took up meanwhile,
@@ -2977,11 +3754,13 @@ def test_cursor_send_checks_the_delivery_mode_and_never_falls_back_after_a_refus
             ((503, "unavailable"), None, (c.SENT_UNCONFIRMED, False, "")),
             ((200, {"turnId": "t3"}), None, (c.SENT_UNCONFIRMED, False, "t3")),  # no mode named
             ((200, {"turnId": "t4", "deliveredAs": None}), None, (c.SENT_UNCONFIRMED, False, "t4")),
-            ((200, {"turnId": "t5", "deliveredAs": 7}), None, (c.SENT_UNCONFIRMED, False, "t5")),
+            ((200, {"turnId": "t5", "deliveredAs": 7}), {"status": cu.BUSY, "runningTurnId": "t5"},
+             (c.SENT_UNCONFIRMED, False, "t5")),  # numeric metadata cannot trigger a placement check
             ((200, {"turnId": "t6", "deliveredAs": " "}), None, (c.SENT_UNCONFIRMED, False, "t6")),
             ((200, {"turnId": "t7", "deliveredAs": "AGENT_HOST_SEND_DELIVERY_UNSPECIFIED"}), None,
              (c.SENT_UNCONFIRMED, False, "t7")),
             ((200, {"turnId": "t8", "deliveredAs": "unknown"}), None, (c.SENT_UNCONFIRMED, False, "t8")),
+            ((200, {"deliveredAs": 7}), None, (c.SENT_UNCONFIRMED, False, "")),
             ((200, {"turnId": {}}), None, (c.SENT_UNCONFIRMED, False, "")),
             ((200, {}), None, (c.SENT_UNCONFIRMED, False, "")),  # taken without a turn: watched by our messageId
             ((200, "{not json"), None, (c.SENT_UNCONFIRMED, False, ""))):
@@ -2993,6 +3772,7 @@ def test_cursor_send_checks_the_delivery_mode_and_never_falls_back_after_a_refus
             assert ids["message_id"] == made[0][1]["messageId"]
             assert ids["receipt"].get("delivered_as", "") == str((answer[1] if isinstance(answer[1], dict) else {})
                                                                  .get("deliveredAs") or "")
+            assert ids["receipt"]["turn_effect"] == ("queued" if answer == queued else "unknown"), answer
             assert ids["receipt"]["model_default"] is True  # no saved model went along, whatever the answer
             took = (after or {}).get("runningTurnId") == "t1" and (after or {}).get("status") in (cu.BUSY, cu.AWAITING)
             assert ids.get("mark", {}).get("took", False) is took, answer
@@ -3023,13 +3803,14 @@ def test_a_busy_or_unclear_cursor_chat_gets_no_letter_and_its_sender_learns_whic
     """The daemon is asked for the chat again right before the request. An ordinary letter goes only to an idle chat
     that runs, queues and holds back nothing: behind a running turn it would wait unseen, and a held letter would
     join its turn. A busy chat is refused with its running turn's id, the one a letter sent now may name; the sender
-    waits and sends again itself, nobody is asked to press anything. An archived chat, one awaiting its person, an
+    sends immediately if already authorized to interrupt. An archived chat, one awaiting its person, an
     unknown state or held letters that cannot be read are refused too, Stop and Panic last of all."""
     cu, c = skill.cursor, skill.common
     idle, busy = {"status": cu.IDLE}, {"status": cu.BUSY, "runningTurnId": "t-run"}
     for row, held, expected in (
             (busy, None, c.SESSION_BUSY), ({**idle, "queuedTurnIds": ["t-q"]}, None, c.SESSION_BUSY),
             ({**idle, "runningTurnId": "t-run"}, None, c.SESSION_BUSY),
+            ({**busy, "queuedTurnIds": ["t-q"]}, None, c.SESSION_BUSY),
             ({"status": cu.AWAITING}, None, c.HELD_BY_RECIPIENT),
             ({**idle, "marks": {"isArchived": True}}, None, c.SESSION_CLOSED),
             ({"status": "AGENT_HOST_SESSION_STATUS_UNSPECIFIED"}, None, c.FAILED), ({}, None, c.FAILED),
@@ -3039,10 +3820,15 @@ def test_a_busy_or_unclear_cursor_chat_gets_no_letter_and_its_sender_learns_whic
         status, detail, incompatible, ids = cu.send({"sessionId": "s", **idle}, "hello")  # the fresh row decides
         assert (status, incompatible, ids, calls) == (expected, False, {}, []), row
         assert "nothing sent" in detail, row
+        if expected == c.SESSION_BUSY and row != busy:
+            assert "cursor_send_now_for" not in detail, row
     _cursor_daemon(cu, monkeypatch, busy)
     detail = cu.send({"sessionId": "s", **idle}, "hello")[1]
-    assert "t-run" in detail and "nothing sent" in detail and "await_messages" in detail
-    assert "cursor_send_now_for='t-run'" in detail
+    assert "t-run" in detail and "nothing sent" in detail and "already have authority" in detail
+    assert "cannot grant that authority" in detail
+    assert "await_messages" not in detail
+    assert "send immediately with cursor_send_now_for='t-run'" in detail
+    assert cu._summary({"sessionId": "s", **busy})["running_turn_id"] == "t-run"
     assert cu.read("s", 1)["running_turn_id"] == "t-run"  # what desktop_agent_read shows the sender: the same id
     calls = _cursor_daemon(cu, monkeypatch, idle)
     status, detail, incompatible, _ = cu.send({"sessionId": "s"}, "hello", may_act=lambda: False)
@@ -3057,51 +3843,9 @@ def test_a_busy_or_unclear_cursor_chat_gets_no_letter_and_its_sender_learns_whic
 
 
 def test_a_letter_sent_now_interrupts_only_the_running_turn_its_sender_named(skill, monkeypatch):
-    """``cursor_send_now_for`` names the one turn its sender may interrupt. Only while exactly that turn runs alone
-    (its own held request aside) the letter is one ``SendAction`` with delivery ``NOW``: our signed text and
-    messageId as the user message and the chat's saved model, no cancel, queue change or client identity. Cursor
-    compares nothing, so the result names the turn last seen running and warns that its commands may have stopped
-    midway; ``INTERRUPTED`` belongs to that earlier turn, never to our letter. Never the hook, never twice."""
+    """Anything but the exact lone target is refused before any request."""
     cu, c = skill.cursor, skill.common
-    busy, model = {"status": cu.BUSY, "runningTurnId": "t-run"}, {"modelId": "model-a", "maxMode": True}
-    ours = {"status": cu.BUSY, "runningTurnId": "t-new"}
-    calls = _cursor_daemon(cu, monkeypatch, {**busy, "requestedModel": model},
-                           (200, {"turnId": "t-new", "deliveredAs": cu.INTERRUPTED_DELIVERY}), after=ours,
-                           held={"t-run": {"m-own"}})  # the running turn's own held request is no other letter
-    status, detail, incompatible, ids = cu.send({"sessionId": "s"}, "signed letter", now_for="t-run")
-    (method, body), = calls
-    assert method == "SendAction" and body == {
-        "sessionId": "s", "delivery": cu.NOW_DELIVERY, "requestedModel": model, "action": {"userMessageAction": {
-            "userMessage": {"text": "signed letter", "messageId": ids["message_id"]}}}}
-    assert (status, incompatible, ids["turn_id"]) == (c.DELIVERED_WAITING, False, "t-new")
-    assert ids["receipt"]["delivered_as"] == cu.INTERRUPTED_DELIVERY and ids["mark"]["took"] is True
-    warning = ids["receipt"]["interrupted"]
-    assert warning in detail and "t-new" in detail and "not resent" in detail
-    assert "t-run" in warning and "later" in warning and "command" in warning
-    assert all(word in warning.lower() for word in ("person", "chat", "interrupt"))
-    for answer, after, expected in (
-            ((200, {"turnId": "t-new", "deliveredAs": cu.QUEUE_DELIVERY}), ours, c.DELIVERED_WAITING),
-            ((200, {"turnId": "t-run", "deliveredAs": cu.STEERED_DELIVERY}), busy, c.REPLY_AMBIGUOUS),
-            ((200, {"turnId": "t-new", "deliveredAs": cu.NOW_DELIVERY}), {"status": cu.IDLE}, c.SENT_UNCONFIRMED),
-            ((200, {"turnId": "t-new", "deliveredAs": "AGENT_HOST_SEND_DELIVERY_X"}), ours, c.SENT_UNCONFIRMED),
-            ((500, {}), busy, c.SENT_UNCONFIRMED), ((404, {"code": "unimplemented"}), busy, c.PROTOCOL_UNSUPPORTED)):
-        calls = _cursor_daemon(cu, monkeypatch, busy, answer, after=after)
-        status, detail, incompatible, ids = cu.send({"sessionId": "s"}, "signed letter", now_for="t-run")
-        assert (status, incompatible, len(calls)) == (expected, False, 1), answer
-        assert "interrupted" not in ids.get("receipt", {}), answer  # only INTERRUPTED says a turn was stopped
-    assert detail.startswith("SendAction refused: 404")
-    calls = _cursor_daemon(cu, monkeypatch, busy, (200, {"turnId": "t-run", "deliveredAs": cu.STEERED_DELIVERY}))
-    status, detail, _, ids = cu.send({"sessionId": "s"}, "signed letter", now_for="t-run")
-    assert ids["mark"] == {"seen": "t-run", "took": True} and "not this letter's alone" in detail  # never its answer
-    calls = _cursor_daemon(cu, monkeypatch, busy, (200, {"turnId": "t-new", "deliveredAs": cu.QUEUE_DELIVERY}),
-                           after=ours)
-    detail = cu.send({"sessionId": "s"}, "signed letter", now_for="t-run")[1]
-    assert ("stopped no turn" in detail or "nothing was interrupted" in detail) and "turn t-new runs" in detail
-    gone = cu.h2c.H2Error("cannot connect: gone", sent=False)
-    gone.__cause__ = FileNotFoundError(errno.ENOENT, "gone")
-    _cursor_daemon(cu, monkeypatch, busy, gone)
-    assert cu.send({"sessionId": "s"}, "signed letter", now_for="t-run")[::2] == (c.FAILED, False)  # no hook
-    # Anything but exactly that turn running alone: refused before any request, nothing sent or interrupted.
+    busy = {"status": cu.BUSY, "runningTurnId": "t-run"}
     for row, held, expected in (
             ({"status": cu.IDLE}, None, c.FAILED),  # it ended meanwhile: nothing left to interrupt
             ({**busy, "runningTurnId": "t-later"}, None, c.FAILED),  # another turn runs now
@@ -3139,6 +3883,202 @@ def test_a_send_now_that_cannot_go_is_refused_before_anything_is_looked_up(skill
         assert result["status"] == c.FAILED and result["detail"].endswith("nothing was sent"), (program, value)
         assert "correlation_id" not in result, (program, value)
     assert not service.outbox.db.exists()  # no record was ever opened
+
+
+def test_the_listing_names_the_one_running_turn_a_letter_sent_now_may_target(skill, home, monkeypatch):
+    """A socket row names ``running_turn_id`` only while exactly its one turn runs alone with nothing queued and the
+    chat is not archived — the same rule and the same id ``desktop_agent_read`` gives, so a sender that lists learns
+    the Send Now target without a read. A queued chat, an idle row's residual id, a chat waiting for its person and
+    an archived one name nothing; the hook road has no live row and never names one."""
+    cu = skill.cursor
+    monkeypatch.setattr(cu, "gate", lambda: "")
+    monkeypatch.setattr(cu, "_look", lambda sid, *a, **k: {"root_id": "", "root": b"", "turn": None, "held": {},
+                                                           "error": "", "prepended": []})
+    alone = {"sessionId": SID, "status": cu.BUSY, "runningTurnId": "t-run"}
+    for extra, named, state in (
+            ({}, "t-run", "busy"),                       # one turn runs alone: the Send Now target
+            ({"queuedTurnIds": ["t-q"]}, "", "busy"),    # queued work would run after ours: no target
+            ({"status": cu.IDLE}, "", "idle"),           # an idle row's residual id is no work the chat does
+            ({"status": cu.AWAITING}, "", "held"),       # it waits for its person, not runs
+            ({"marks": {"isArchived": True}}, "", "closed")):
+        row = {**alone, **extra}
+        monkeypatch.setattr(cu, "_call", lambda method, body, timeout=0: (200, {"sessions": [row]}))
+        shown = cu.discover(include_closed=True)["sessions"]
+        assert [s["session_id"] for s in shown] == [SID], row
+        assert shown[0].get("running_turn_id", "") == named, row
+        assert shown[0]["state"] == state, row
+        assert shown[0].get("queued_turns", 0) == len(extra.get("queuedTurnIds", ())), row
+        assert cu.read(SID, 1).get("running_turn_id", "") == named, row  # the read's own rule, unchanged
+    assert "running_turn_id" not in cu._hook_session(  # no live row on the hook road: never a target from metadata
+        {"session_id": SID, "workspace_path": "", "_meta": {}, "_closed": False})
+
+
+def test_a_send_now_receipt_says_what_the_daemon_said_happened_to_the_turn(skill, monkeypatch):
+    """The receipt's ``turn_effect`` is the daemon's own word, and only that word: ``STEERED`` folded the letter into
+    the running turn — a successful terminal delivery (``delivered_steered``), taken, whose answer is not the
+    letter's alone and none is forwarded; ``INTERRUPTED`` stopped the running turn (the loud warning kept);
+    ``QUEUE`` after a send-now stopped nothing; ``NOW``, an unnamed mode or no answer at all proves neither, so no
+    steer is claimed and the letter stays unconfirmed, watched, never resent."""
+    cu, c = skill.cursor, skill.common
+    assert c.DELIVERED_STEERED == "delivered_steered"
+    busy, ours = {"status": cu.BUSY, "runningTurnId": "t-run"}, {"status": cu.BUSY, "runningTurnId": "t-new"}
+    _cursor_daemon(cu, monkeypatch, busy, (200, {"turnId": "t-run", "deliveredAs": cu.STEERED_DELIVERY}))
+    status, detail, incompatible, ids = cu.send({"sessionId": SID}, "correction", now_for="t-run")
+    assert (status, incompatible) == (c.DELIVERED_STEERED, False)  # terminal success: never FAILED, never WAITING
+    assert ids["turn_id"] == "t-run" and ids["mark"] == {"seen": "t-run", "took": True}  # the fold itself proves the take
+    assert ids["receipt"]["turn_effect"] == "steered"
+    assert ids["receipt"]["delivered_as"] == cu.STEERED_DELIVERY
+    assert "interrupted" not in ids["receipt"]  # nothing was stopped
+    assert "not this letter's alone" in detail and "none is forwarded" in detail
+    _cursor_daemon(cu, monkeypatch, busy, (200, {"turnId": "t-new", "deliveredAs": cu.INTERRUPTED_DELIVERY}),
+                   after=ours, held={"t-run": {"m-own"}})
+    status, detail, incompatible, ids = cu.send({"sessionId": SID}, "correction", now_for="t-run")
+    assert (status, incompatible, ids["turn_id"]) == (c.DELIVERED_WAITING, False, "t-new")
+    assert ids["receipt"]["turn_effect"] == "interrupted" and ids["mark"]["took"] is True
+    warning = ids["receipt"]["interrupted"]  # the loud warning, kept word for word in its place
+    assert warning in detail and "commands it ran may have stopped midway" in warning
+    assert "t-run" in warning and "later" in warning and "person" in warning.lower() and "chat" in warning
+    for answer, after, expected, effect in (
+            ((200, {"turnId": "t-new", "deliveredAs": cu.QUEUE_DELIVERY}), ours, c.DELIVERED_WAITING, "queued"),
+            ((200, {"turnId": "t-new", "deliveredAs": cu.NOW_DELIVERY}), ours, c.DELIVERED_WAITING, "unknown"),
+            ((200, {"turnId": "t-new", "deliveredAs": cu.NOW_DELIVERY}), {"status": cu.IDLE}, c.SENT_UNCONFIRMED,
+             "unknown"),
+            ((200, {"turnId": "t-new", "deliveredAs": "AGENT_HOST_SEND_DELIVERY_X"}), None, c.SENT_UNCONFIRMED,
+             "unknown"),
+            ((500, {}), None, c.SENT_UNCONFIRMED, "unknown")):
+        calls = _cursor_daemon(cu, monkeypatch, busy, answer, after=after)
+        status, detail, incompatible, ids = cu.send({"sessionId": SID}, "correction", now_for="t-run")
+        assert (status, incompatible) == (expected, False), answer
+        assert ids["receipt"]["turn_effect"] == effect, answer
+        assert "interrupted" not in ids["receipt"], answer  # only INTERRUPTED says a turn was stopped
+        assert len(calls) == 1, answer
+        assert ("nothing was interrupted" in detail) is (effect == "queued"), answer
+        if answer[1].get("deliveredAs") == cu.NOW_DELIVERY:
+            assert "did not confirm whether it interrupted a turn" in detail, answer
+    calls = _cursor_daemon(cu, monkeypatch, busy, (404, {"code": "unimplemented"}))
+    status, detail, incompatible, ids = cu.send({"sessionId": SID}, "correction", now_for="t-run")
+    assert (status, incompatible, ids, len(calls)) == (c.PROTOCOL_UNSUPPORTED, False, {}, 1)
+    assert detail.startswith("SendAction refused: 404")
+    cut = cu.h2c.H2Error("stream reset", sent=True)
+    calls = _cursor_daemon(cu, monkeypatch, busy, cut)
+    status, _, incompatible, ids = cu.send({"sessionId": SID}, "correction", now_for="t-run")
+    assert (status, incompatible, len(calls)) == (c.SENT_UNCONFIRMED, False, 1)
+    assert "turn_effect" not in ids.get("receipt", {})  # no answer came back: the receipt claims nothing at all
+
+
+@pytest.mark.parametrize(("mode", "evidence"), [([], ""), ({"opaque": "not a mode"}, ""), (1, "1"), (False, ""), (None, "")])
+def test_a_non_text_delivery_mode_is_unconfirmed(skill, monkeypatch, mode, evidence):
+    cu, c = skill.cursor, skill.common
+    calls = _cursor_daemon(cu, monkeypatch, {"status": cu.BUSY, "runningTurnId": "t-1"},
+                           (200, {"turnId": "t-2", "deliveredAs": mode}),
+                           after={"status": cu.BUSY, "runningTurnId": "t-2"})
+    status, _, incompatible, ids = cu.send({"sessionId": SID}, "correction", now_for="t-1")
+    assert (status, incompatible, ids["turn_id"]) == (c.SENT_UNCONFIRMED, False, "t-2")
+    # Preserve a numeric delivery code as evidence. It is not proof of a known mode.
+    assert ids["receipt"]["delivered_as"] == evidence
+    assert ids["receipt"]["turn_effect"] == "unknown"
+    assert "mark" not in ids and len(calls) == 1
+
+
+@pytest.mark.parametrize("start, delayed_at", [("immediately_placed", 0), ("send_now", 0), ("late_unseen", 1),
+                                               ("send_now_queued", 0), ("send_now_queued", 1),
+                                               ("late_stale_watch", 1), ("late_interrupted", 2)])
+def test_a_fresh_signed_correction_can_target_the_confirmed_successor(skill, home, tmp_path, monkeypatch,
+                                                                      start, delayed_at):
+    """A socket start and successive corrections keep all watches; a native backlog still refuses before a send."""
+    cu, c, st = skill.cursor, skill.common, skill.store
+    _own_command(monkeypatch, "ouroboros")
+    svc = skill.service.Service(tmp_path / "state")
+    ctx = SimpleNamespace(task_id="sender", current_chat_id=1)
+
+    saved = {}
+    target = "t-0" if start.startswith("send_now") else None
+    for i, words in enumerate(("Use the fixture first.", "Start with the short example.", "Check it again.",
+                               "Use the updated example."), 1):
+        turn = f"t-{i}"
+        row = {"status": cu.BUSY, "runningTurnId": target} if target else {"status": cu.IDLE}
+        queued = not target or (i == 1 and start == "send_now_queued")
+        mode = cu.QUEUE_DELIVERY if queued else cu.INTERRUPTED_DELIVERY
+        delayed = i == delayed_at
+        after = row if delayed else {"status": cu.BUSY, "runningTurnId": turn}
+        calls = _cursor_daemon(cu, monkeypatch, row, (200, {"turnId": turn, "deliveredAs": mode}),
+                               after=after)
+        result = svc.send(ctx, "cursor", SID, words, wait_sec=0, cursor_send_now_for=target)
+        assert result["status"] == (c.SENT_UNCONFIRMED if delayed else c.DELIVERED_WAITING)
+        assert result["turn_effect"] == ("queued" if queued else "interrupted")
+        (method, body), = calls
+        assert body["sessionId"] == SID
+        if target:
+            assert method == "SendAction" and body["delivery"] == cu.NOW_DELIVERY
+            message = body["action"]["userMessageAction"]["userMessage"]
+        else:
+            assert method == "SendMessage"
+            message = body
+        corr_id = result["correlation_id"]
+        assert corr_id not in saved and message["text"].startswith(c.header("Main", corr_id, 1))
+        assert message["text"].endswith(words)
+        record = svc.outbox.get(corr_id)
+        assert record["state"] == st.WAITING
+        assert record["pre_send_watermark"].get("ran") == (None if delayed else turn)
+        assert record["pre_send_watermark"]["sent_turn_id"] == turn
+        if target and saved:
+            prior_id = next(reversed(saved))
+            prior = saved[prior_id]
+            if delayed_at and i == delayed_at + 1 and start != "late_unseen":
+                # This watch read the correlation before the reservation and finishes after its successor replaced it.
+                stale = svc._check(prior, carrier="watcher")
+                assert stale["last_error"] != prior["last_error"]
+                prior = {**prior, "last_error": stale["last_error"], "updated_at": stale["updated_at"],
+                         "pre_send_watermark": {**prior["pre_send_watermark"], "why": stale["pre_send_watermark"]["why"]}}
+            # This witness is for admission only, and neither moves the old reply cursor nor takes its watch.
+            saved[prior_id] = {**prior, "cursor_placed_turn": target}
+            assert svc.outbox.get(prior_id) == saved[prior_id]
+        saved[corr_id] = record
+        target = turn
+
+    for native_queue in ({"queuedTurnIds": ["owner-input"]}, {}):
+        calls = _cursor_daemon(cu, monkeypatch, {"status": cu.BUSY, "runningTurnId": target, **native_queue},
+                               held=None if native_queue else {"owner-input": {"owner-message"}})
+        refused = svc.send(ctx, "cursor", SID, "Unsent correction.", wait_sec=0, cursor_send_now_for=target)
+        assert refused["status"] == (c.FAILED if native_queue else c.HELD_BY_RECIPIENT)
+        assert "nothing sent" in refused["detail"] and not calls and "correlation_id" not in refused
+    assert svc.outbox.cursor_slot(SID) is None
+    assert {row["corr_id"]: row for row in svc.outbox.active()} == saved
+
+
+def test_an_ordinary_letter_with_a_steered_receipt_is_also_a_terminal_delivery(skill, monkeypatch):
+    cu, c = skill.cursor, skill.common
+    idle = {"sessionId": SID, "status": cu.IDLE}
+    _cursor_daemon(cu, monkeypatch, idle, (200, {"turnId": "t1", "deliveredAs": cu.STEERED_DELIVERY}))
+    status, detail, _, ids = cu.send({"sessionId": SID}, "letter")
+    assert status == c.DELIVERED_STEERED and ids["receipt"]["turn_effect"] == "steered"
+    assert ids["mark"] == {"seen": "t1", "took": True} and "not this letter's alone" in detail
+
+
+def test_a_send_now_is_still_one_sendaction_and_nothing_else_moves(skill, monkeypatch):
+    """The receipt work changes no transport: a letter sent now is still exactly one ``SendAction`` with delivery
+    ``NOW``, our text and messageId as the user message and the chat's saved model — no cancel, queue change or
+    client identity; the turn id comes only from the caller (nothing is looked up to interrupt); a proven-absent
+    socket still fails a send-now without the hook, while an ordinary letter may still take it."""
+    cu, c = skill.cursor, skill.common
+    model = {"modelId": "model-a", "maxMode": True}
+    ours = {"status": cu.BUSY, "runningTurnId": "t-new"}
+    calls = _cursor_daemon(cu, monkeypatch, {"status": cu.BUSY, "runningTurnId": "t-run", "requestedModel": model},
+                           (200, {"turnId": "t-new", "deliveredAs": cu.INTERRUPTED_DELIVERY}), after=ours,
+                           held={"t-run": {"m-own"}})  # the running turn's own held request is no other letter
+    status, detail, incompatible, ids = cu.send({"sessionId": SID}, "signed correction", now_for="t-run")
+    (method, body), = calls  # one request, nothing else asked of the daemon
+    assert method == "SendAction" and body == {
+        "sessionId": SID, "delivery": cu.NOW_DELIVERY, "requestedModel": model,
+        "action": {"userMessageAction": {"userMessage": {"text": "signed correction",
+                                                         "messageId": ids["message_id"]}}}}
+    assert (status, incompatible, ids["turn_id"]) == (c.DELIVERED_WAITING, False, "t-new")  # placed by the look
+    gone = cu.h2c.H2Error("cannot connect: gone", sent=False)
+    gone.__cause__ = FileNotFoundError(errno.ENOENT, "gone")
+    _cursor_daemon(cu, monkeypatch, {"status": cu.BUSY, "runningTurnId": "t-run"}, gone)
+    assert cu.send({"sessionId": SID}, "x", now_for="t-run")[::2] == (c.FAILED, False)  # never the hook
+    _cursor_daemon(cu, monkeypatch, {"status": cu.IDLE}, gone)
+    assert cu.send({"sessionId": SID}, "x")[::2] == (c.FAILED, True)  # an ordinary letter still may take it
 
 
 def test_cursor_send_repeats_the_chats_saved_model_and_nothing_else(skill, monkeypatch):
@@ -3240,16 +4180,19 @@ def test_a_daemon_without_a_clear_answer_fails_the_send_and_opens_no_hook_road(s
         row, refusal, reason = cu.target(SID)
         assert (row, refusal) == (None, c.FAILED) and "nothing was changed or sent" in reason, listing
         listed = cu.discover(hook="enabled")
-        assert listed["bridge_status"] == "unknown" and [s["send_capable"] for s in listed["sessions"]] == [False]
+        assert listed["bridge_status"] == "unknown"
+        assert [(s["send_capable"], s["next_turn_capable"]) for s in listed["sessions"]] == [(False, False)]
     monkeypatch.setattr(cu, "_call", daemon((404, {"code": "unimplemented"})))
-    assert cu.target(SID)[:2] == (None, "") and cu.discover(hook="enabled")["sessions"][0]["send_capable"] is True
+    assert cu.target(SID)[:2] == (None, "")
+    [hooked] = cu.discover(hook="enabled")["sessions"]
+    assert (hooked["send_capable"], hooked["next_turn_capable"]) == (False, True)
 
 
-def test_only_a_daemon_proven_absent_or_lacking_the_interface_opens_the_hook_road(skill, home, daemon_socket,
-                                                                                monkeypatch):
-    """Nothing listening on the socket, or no socket file, is the hook's road. A socket that cannot be looked at or
-    is not privately this user's, a handshake that timed out before connecting, a status naming no incompatibility,
-    and a handshake or chat list that cannot be read fail the send with nothing changed and offer no chat."""
+def test_a_daemon_distinguishes_an_absent_or_incompatible_socket_from_an_unreadable_one(skill, home, daemon_socket,
+                                                                                        monkeypatch):
+    """Nothing listening on the socket, or no socket file, is a known immediate unavailability. A socket that cannot
+    be looked at or is not privately this user's, a handshake that timed out before connecting, a status naming no
+    incompatibility, and an unreadable handshake or chat list fail the send with nothing changed and offer no chat."""
     cu, c, h2 = skill.cursor, skill.common, skill.h2c
     _cursor_chat(home, SID)
     assert cu.gate().startswith(cu._ABSENT) and cu.target(SID)[:2] == (None, "")  # bound, nobody listens
@@ -3323,16 +4266,18 @@ def test_cursor_never_reads_a_refusal_of_this_user_as_a_missing_socket(skill, ho
     assert cu.send({"sessionId": SID}, "hello")[0] == c.ACCESS_REFUSED
 
 
-def test_cursor_on_windows_uses_the_hook_and_never_normalises_a_chat_id(skill, home, monkeypatch):
+def test_cursor_on_windows_exposes_local_hook_targets_without_normalising_a_chat_id(skill, home, monkeypatch):
     cu, c = skill.cursor, skill.common
     monkeypatch.setattr(c, "windows", lambda: True)
-    assert cu.gate() == cu.NAMED_PIPE and cu.target(SID) == (None, "", cu.NAMED_PIPE)  # the hook's road
+    assert cu.gate() == cu.NAMED_PIPE and cu.target(SID) == (None, "", cu.NAMED_PIPE)  # no immediate socket
     folder = cu.daemon_dir() / "sessions" / "abc"
     folder.mkdir(parents=True)
     (folder / "meta.json").write_text(json.dumps({"sessionId": "abc", "latestRootBlobIdHex": "00",
                                                   "workspacePaths": ["/c:/Users/a/Repo"]}), encoding="utf-8")
     (folder / "session.sqlite").write_bytes(b"")
     assert [(s["session_id"], s["workspace_path"]) for s in cu.hook_sessions()] == [("abc", "c:\\Users\\a\\Repo")]
+    [shown] = cu.discover(hook="enabled")["sessions"]
+    assert (shown["send_capable"], shown["next_turn_capable"]) == (False, True)
     assert cu._meta("abc")["sessionId"] == "abc" and cu.local_session("abc") == ""
     for forged in ("a/bc", "a.bc", "../sessions/abc", "ab c", "abc\n", ""):  # never cleaned into another's id
         assert cu._meta(forged) == {} and cu.last_turn(forged) is None
@@ -3630,19 +4575,23 @@ def test_a_waiting_hook_letter_goes_only_while_its_work_would_take_the_answer(sk
 
 def test_two_racing_hook_sends_to_one_chat_never_replace_each_other(skill, home, long_state, monkeypatch):
     svc_mod, c = skill.service, skill.common
-    monkeypatch.setattr(svc_mod.cursor, "target", lambda sid, *_: (None, "", "SendMessage refused: 404 unimplemented"))
+    looked = []
+    monkeypatch.setattr(svc_mod.cursor, "target",  # the passive lookup permits a busy chat; it never interrupts
+                        lambda sid, *a, **k: looked.append((sid, a, k)) or (None, c.SESSION_BUSY, "a turn runs"))
     monkeypatch.setattr(svc_mod.cursor, "watermark", lambda row: {"turn_id": ""})
-    monkeypatch.setattr(svc_mod.cursor, "send", lambda *a, **k: pytest.fail("the socket lacks the interface"))
+    monkeypatch.setattr(svc_mod.cursor, "send", lambda *a, **k: pytest.fail("the socket is never sent through"))
     _cursor_chat(home, SID)
     service = svc_mod.Service(long_state)
+    assert service.connect("cursor_hooks", "enable")["enabled"] is True
     service._open_epoch()
     with _authority(service):
-        first = service.send(_Ctx(), "cursor", SID, "first", wait_sec=0)
+        first = service.send(_Ctx(), "cursor", SID, "first", wait_sec=0, delivery="next_turn")
         monkeypatch.setattr(service.outbox, "cursor_pending", lambda sid, **_: False)  # both looked, neither queued
-        second = service.send(_Ctx(), "cursor", SID, "second", wait_sec=0)
+        second = service.send(_Ctx(), "cursor", SID, "second", wait_sec=0, delivery="next_turn")
     slot = json.loads((service.outbox.cursor_inbox / f"{SID}.json").read_text(encoding="utf-8"))
     assert first["status"] == c.QUEUED_NEXT_TURN and slot["corr_id"] == first["correlation_id"]
     assert second["status"] == c.FAILED and svc_mod.cursor.OPEN_LETTER in second["detail"]  # held at its start
+    assert looked == [(SID, (), {})] * 2  # each deferred letter: one read-only look, with no turn to interrupt
 
 
 def test_a_reply_ref_says_whether_it_names_our_letter_to_this_chat(skill, tmp_path, monkeypatch):
@@ -3652,7 +4601,8 @@ def test_a_reply_ref_says_whether_it_names_our_letter_to_this_chat(skill, tmp_pa
     service = svc_mod.Service(tmp_path / "state")
 
     def send(message, ref=""):  # each letter taken and answered before the next: a Codex thread takes one at a time
-        result = service.send(_Ctx(), "codex", SID, message, wait_sec=0, reply_to_correlation_id=ref, delivery="next_turn")
+        result = service.send(_Ctx(), "codex", SID, message, wait_sec=0, reply_to_correlation_id=ref,
+                              delivery="next_turn")
         service.outbox.transition(result["correlation_id"], state="replied", status=c.DELIVERED_REPLIED,
                                   pre_send_watermark={"took": True})
         return result
@@ -3705,20 +4655,25 @@ def test_antigravity_paths_closed_chats_and_the_turn_boundary(skill, home, tmp_p
     _rollout(log, {"type": "USER_INPUT", "content": "earlier"})
     letter = "[Message from Ouroboros ... ref: dag-0123456789ab]"
     sha = skill.common.letter_digest(letter)
-    mark = {"path": str(log), "offset": log.stat().st_size, "letter_sha256": sha}
+    mark = {"path": str(log), "offset": log.stat().st_size, "letter_sha256": sha, "pre_send_state": "idle"}
     model = {"type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE"}  # the recorded form of an answer
     _rollout(log, {"type": "USER_INPUT", "content": f"what is {letter}?"},  # quoting is not provenance
-             {**model, "content": "No idea."},
-             {"type": "SYSTEM_MESSAGE", "source": "SYSTEM", "content": letter},
+             {**model, "content": "No idea."})
+    state, reply, looked = ag.progress(mark, "dag-0123456789ab", "live-1")
+    assert (state, reply) == ("queued", None) and not looked.get("took")
+    idle_after_prior_turn = {**mark, "offset": log.stat().st_size}
+    _rollout(log, {"type": "SYSTEM_MESSAGE", "source": "SYSTEM", "content": letter},
              {**model, "content": "Our answer."},
              {"type": "USER_INPUT", "content": "the person's next words"},
              {**model, "content": "An answer to them."})
-    state, reply, _ = ag.progress(mark, "dag-0123456789ab", "live-1")
+    state, reply, shared = ag.progress(looked, "dag-0123456789ab", "live-1")
+    assert (state, reply, shared["took"], shared["turn_effect"]) == ("ambiguous", None, True, "unknown")
+    state, reply, _ = ag.progress(idle_after_prior_turn, "dag-0123456789ab", "live-1")
     assert (state, reply) == ("replied", "Our answer.")  # ends at the person's next turn
     cut = tmp_path / "cut.jsonl"
     _rollout(cut, {"type": "SYSTEM_MESSAGE", "source": "SYSTEM", "content": letter},
              {"type": "USER_INPUT", "content": "interrupt"})
-    assert ag.progress({"path": str(cut), "offset": 0, "letter_sha256": sha}, "dag-0123456789ab", "live-1")[0] == "ambiguous"
+    assert ag.progress({**mark, "path": str(cut), "offset": 0}, "dag-0123456789ab", "live-1")[0] == "ambiguous"
     assert ag.progress({"path": str(cut), "offset": 0}, "dag-0123456789ab", "live-1")[0] == "queued"  # no proof
 
 
@@ -3755,9 +4710,10 @@ def test_the_antigravity_sidecar_sends_only_a_granted_signed_letter_once(skill, 
 
 
 @pytest.mark.parametrize(("mode", "status", "launches"), [
-    ("accepted", "delivered_waiting", 1), ("cli-timeout", "sent_unconfirmed", 1),
-    ("lost-receipt", "sent_unconfirmed", 1), ("exit-2", "sent_unconfirmed", 1), ("signal", "sent_unconfirmed", 1),
-    ("unreadable-output", "sent_unconfirmed", 1), ("another-recipient", "sent_unconfirmed", 1),
+    ("accepted", "missed_now", 1), ("cli-timeout", "missed_now", 1),
+    ("accepted-without-transcript", "missed_now", 1),
+    ("lost-receipt", "missed_now", 1), ("exit-2", "missed_now", 1), ("signal", "missed_now", 1),
+    ("unreadable-output", "missed_now", 1), ("another-recipient", "missed_now", 1),
     ("no-proof", "adapter_not_connected", 0), ("grant-refused", "adapter_not_connected", 0),
     ("missing-executable", "failed", 0), ("null-in-argument", "failed", 0),
 ])
@@ -3774,7 +4730,11 @@ def test_antigravity_watches_unknown_sends_without_replaying_them(skill, home, t
     monkeypatch.setattr(ag, "_bridge", lambda _: (1, "test-secret", 2))
     monkeypatch.setattr(sidecar, "_agentapi", lambda: (["/opt/Antigravity/bin/antigravity", "agentapi"], "exe"))
     monkeypatch.setattr(sidecar, "_grant", lambda *_: None if mode == "grant-refused" else {})
-    _antigravity(home, ("agy-1", "Chat", "", 3, 50, "", "IDLE", 0, 0))
+    _antigravity(home, ("agy-1", "Chat", "", 3, 50, "", "CASCADE_RUN_STATUS_IDLE", 0, 0))
+    log = ag.transcript("agy-1")
+    log.parent.mkdir(parents=True, exist_ok=True)
+    if mode != "accepted-without-transcript":
+        _rollout(log, {"type": "USER_INPUT", "source": "USER_EXPLICIT", "status": "DONE", "content": "Earlier."})
     fence, exchanges, calls = skill.common.fence(), [], []
     leak = "STDOUT-AND-STDERR-WORDS /private/path token=abcdefghijklmnop"
 
@@ -3812,19 +4772,26 @@ def test_antigravity_watches_unknown_sends_without_replaying_them(skill, home, t
         assert private not in shown, private  # codes and the launch's mode only, also on success
     assert len(calls) == launches and (not calls or calls[0][:3] == ["/opt/Antigravity/bin/antigravity", "agentapi",
                                                                       "send-message"])
-    if status in ("sent_unconfirmed", "delivered_waiting"):
+    if status == "missed_now":
+        assert result["placement_status"] == "sent_unconfirmed" and result["turn_effect"] == "unknown"
+        assert record["transport_status"] == ("delivered_waiting" if mode.startswith("accepted") else "sent_unconfirmed")
         assert record["state"] == "waiting_reply" and record["carrier"] == "watcher"
         assert result["watched_until"] == record["expires_at"]
-        log = ag.transcript("agy-1")
-        log.parent.mkdir(parents=True, exist_ok=True)
-        _rollout(log, {"type": "SYSTEM_MESSAGE", "source": "SYSTEM", "content": exchanges[0]["text"]},
+        _rollout(log, {"type": "SYSTEM_MESSAGE", "source": "SYSTEM", "status": "DONE",
+                       "content": _wrapped(exchanges[0]["text"])},
                  {"type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "content": "Got it."})
         service.watch_once()
         observed = service.outbox.get(record["corr_id"])
-        assert observed["status"] == "delivered_replied" and observed["reply_text"] == "Got it."
+        if mode == "accepted-without-transcript":
+            # The exact letter reappeared, but no pre-send transcript position was witnessed.
+            assert observed["pre_send_watermark"]["took"] and observed["status"] == "reply_ambiguous"
+            assert not observed.get("reply_text")
+        else:
+            assert observed["status"] == "delivered_replied" and observed["reply_text"] == "Got it."
+            assert observed["proof"] == "antigravity_sole_input_v1"
     else:
         assert record["state"] == "failed" and "watched_until" not in result
-    assert len(exchanges) == 1
+    assert len(exchanges) == 1 and len(calls) == launches  # the watcher never retries the physical send
 
 
 class _Launch:
@@ -3880,7 +4847,7 @@ def test_antigravity_counts_only_its_own_system_record_of_the_exact_letter(skill
     corr = "dag-0123456789ab"
     letter = c.signed_text("Please check the build.\nВторая строка & 100%", room="Main", corr_id=corr, hop=1,
                            program="antigravity", session_id="agy-1", workspace="/w/repo")
-    mark, logs = {"letter_sha256": c.letter_digest(letter)}, iter(range(100))
+    mark, logs = {"letter_sha256": c.letter_digest(letter), "pre_send_state": "idle"}, iter(range(100))
 
     def outcome(*rows):
         log = tmp_path / f"t{next(logs)}.jsonl"
@@ -3919,7 +4886,8 @@ def test_antigravity_answers_only_from_a_transcript_read_to_its_end_and_keeps_al
         return {"source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "content": content}
 
     def sent(name):
-        return tmp_path / name, {"path": str(tmp_path / name), "offset": 0, "letter_sha256": c.letter_digest(letter)}
+        return tmp_path / name, {"path": str(tmp_path / name), "offset": 0, "letter_sha256": c.letter_digest(letter),
+                                 "pre_send_state": "idle"}
 
     log, mark = sent("long.jsonl")
     report = "word " * 6600 + "token=abcdefghijklmnop"  # past the 32,000 characters once kept
@@ -4119,8 +5087,8 @@ def test_antigravity_restart_notice_requires_a_proven_idle_anchor(antigravity_re
     if reason == "old-mark":
         mark.pop("pre_send_state", None)
         _rollout(chat.log, chat.ours)
-        state, _, mark = chat.watch(mark)
-        assert state == "running"
+        state, text, mark = chat.watch(mark)
+        assert (state, text, mark.get("took")) == ("ambiguous", None, True)
     else:
         if reason == "partial-line":
             with chat.log.open("a", encoding="utf-8") as handle:
@@ -4153,6 +5121,26 @@ def test_antigravity_restart_needs_a_finished_previous_reply(antigravity_restart
     mark = chat.mark()
     _rollout(chat.log, chat.ours, chat.notice, chat.answer)
     assert chat.watch(mark)[:2] == ("ambiguous", None)
+
+
+@pytest.mark.parametrize("partial_input", [False, True], ids=["clean", "torn-user-input"])
+def test_antigravity_ordinary_reply_keeps_the_input_at_the_send_boundary(antigravity_restart, partial_input):
+    chat = antigravity_restart
+    if partial_input:
+        earlier = {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "Concurrent input.", "step_index": 3}
+        with chat.log.open("ab") as handle:
+            handle.write(json.dumps(earlier).encode("utf-8"))
+    mark = chat.mark()
+    with chat.log.open("ab") as handle:
+        if partial_input:
+            handle.write(b"\n")
+        for row in ({**chat.ours, "step_index": 4 if partial_input else 3},
+                    {**chat.answer, "step_index": 5 if partial_input else 4}):
+            handle.write(json.dumps(row).encode("utf-8") + b"\n")
+    state, reply, after = chat.watch(mark)
+    assert (state, reply, after["took"]) == (
+        ("ambiguous", None, True) if partial_input else ("replied", "Example checked.", True)
+    )
 
 
 @pytest.mark.parametrize("split", [False, True], ids=["together", "newline-first"])
@@ -4208,7 +5196,8 @@ def test_antigravity_restart_watcher_returns_only_its_own_reply_once(antigravity
     ctx = _ReturningCtx()
     result = service.send(ctx, "antigravity", "test-restart", "Check the example.", wait_sec=0)
     corr = result["correlation_id"]
-    assert len(sent) == 1 and result["status"] == "delivered_waiting", result
+    assert len(sent) == 1 and (result["status"], result["placement_status"]) == ("missed_now", "sent_unconfirmed"), result
+    assert service.outbox.get(corr)["transport_status"] == "delivered_waiting"
     _rollout(chat.log, {**chat.ours, "content": _wrapped(sent[0])}, chat.notice)
     service.watch_once()
     assert not returned and service.outbox.get(corr)["state"] == "waiting_reply"
@@ -4218,17 +5207,64 @@ def test_antigravity_restart_watcher_returns_only_its_own_reply_once(antigravity
     service.outbox.transition(corr, expires_at="2000-01-01T00:00:00+00:00")  # final look, even during backoff
     service.watch_once()
     assert service.watch_once() == 0 and len(sent) == 1
-    assert service.outbox.get(corr)["status"] == ("reply_ambiguous" if other else "delivered_replied")
+    final = service.outbox.get(corr)
+    assert final["status"] == ("reply_ambiguous" if other else "delivered_replied")
+    assert final["pre_send_watermark"]["took"] and final["missed_now"]
     assert [(r["call_ref"], r["report_id"], r["text"]) for r in returned] == (
         [] if other else [(ctx.call_ref, corr, "Example checked.")])
 
 
-def test_antigravity_restart_rotation_before_the_letter_preserves_an_ordinary_reply(antigravity_restart):
+def test_antigravity_restart_rotation_before_the_letter_preserves_an_ordinary_reply(
+        antigravity_restart, skill, monkeypatch):
     chat = antigravity_restart
     mark = chat.mark()
     chat.log.rename(chat.log.with_name("old.jsonl"))
     _rollout(chat.log, chat.ours, chat.answer)
-    assert chat.watch(mark)[:2] == ("replied", "Example checked.")
+    with monkeypatch.context() as mp:
+        def unavailable(*_):
+            raise MaskingFailed("synthetic masking failure")
+
+        mp.setattr(skill.common, "redact", unavailable)
+        state, reply, mark = chat.watch(mark)
+        assert (state, reply, mark["took"], mark["offset"]) == ("unmasked", None, True, 0)
+    state, reply, after = chat.watch(mark)
+    assert (state, reply, after["took"]) == ("replied", "Example checked.", True)
+
+
+@pytest.mark.parametrize("lost", ["step", "earlier-input", "missing-flag"])
+def test_antigravity_rotation_does_not_erase_a_break_before_an_ordinary_reply(antigravity_restart, lost):
+    chat = antigravity_restart
+    if lost == "missing-flag":
+        chat.status("IDLE", busy=None)
+    mark = chat.mark()
+    chat.status("IDLE")
+    if lost == "earlier-input":
+        _rollout(chat.log, {"type": "USER_INPUT", "content": "Second request"})
+        state, _, mark = chat.watch(mark)
+        assert state == "queued" and mark["mixed"]
+    chat.log.rename(chat.log.with_name("earlier.jsonl"))
+    _rollout(chat.log, {**chat.ours, "step_index": 4 if lost == "step" else 3}, chat.answer)
+    assert chat.watch(mark)[:2] == ("ambiguous", None)
+
+
+@pytest.mark.parametrize("split", [False, True])
+def test_antigravity_restart_rewinds_to_the_last_masked_position(antigravity_restart, skill, monkeypatch, split):
+    chat = antigravity_restart
+    mark = chat.mark()
+    _rollout(chat.log, chat.ours, chat.notice)
+    if split:
+        state, _, mark = chat.watch(mark)
+        assert state == "running" and mark["took"] and mark["passed_notice"]
+    _rollout(chat.log, chat.answer)
+
+    def unavailable(*_):
+        raise MaskingFailed("synthetic masking failure")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(skill.common, "redact", unavailable)
+        state, reply, held = chat.watch(mark)
+    assert (state, reply, held) == ("unmasked", None, {**mark, "took": True, "turn_effect": "unknown"})
+    assert chat.watch(held)[:2] == ("replied", "Example checked.")
 
 
 @pytest.mark.parametrize("replace", [True, False], ids=["replace", "truncate"])
@@ -4253,7 +5289,9 @@ def test_antigravity_restart_rotation_during_read_before_letter(antigravity_rest
         state, text, mark = chat.watch(mark)
     assert (state, text, mark["offset"], mark["mixed"]) == ("queued", None, 0, True)
     _rollout(chat.log, chat.ours, *([chat.notice] if restart else []), chat.answer)
-    assert chat.watch(mark)[:2] == (("ambiguous", None) if restart else ("replied", "Example checked."))
+    # The previous read actually observed competing input or a gap. Keep the take but never return a shared final.
+    state, reply, after = chat.watch(mark)
+    assert (state, reply, after["took"]) == ("ambiguous", None, True)
 
 
 @pytest.mark.parametrize("change", ["replaced-before-letter", "replaced-after-letter", "truncated-after-notice"])
@@ -4324,7 +5362,8 @@ def test_the_antigravity_bridge_proves_itself_before_any_letter_leaves(skill, ho
         assert send()[0] == c.ADAPTER_NOT_CONNECTED and not calls.exists()  # no watcher grants it: nothing sent
         with _authority(service):
             status, detail = send()
-            assert (status, detail) == (c.DELIVERED_WAITING, "agentapi accepted the letter (exit_0, exe)")
+            assert status == c.DELIVERED_WAITING and "agentapi accepted the letter (exit_0, exe)" in detail
+            assert "when the chat takes it is not confirmed" in detail
             assert send()[0] == c.ADAPTER_NOT_CONNECTED  # granted once
         sent = [json.loads(line) for line in calls.read_text("utf-8").splitlines()]
         # Only the launch the grant permitted carries the installation's marker, so Panic ends it too.
@@ -4596,7 +5635,7 @@ def test_an_ordinary_send_never_switches_to_a_sidecar_started_after_the_chat_was
     restart["now"], heard[:] = False, []
     point(41, 2)
     sent = service.send(_Ctx(), "antigravity", "agy-1", "hello again", wait_sec=0)
-    assert sent["status"] == "delivered_waiting"
+    assert sent["status"] == "missed_now" and sent["placement_status"] == "sent_unconfirmed"
     assert heard == [(41, "first-secret", "ping"), (41, "first-secret", "send")]  # one proven ping, then the letter
     shown = json.dumps([result, record, sent, service.outbox.get(sent["correlation_id"])])
     assert "first-secret" not in shown and "second-secret" not in shown and "_launch" not in shown
@@ -4748,7 +5787,7 @@ def test_antigravity_knows_its_bare_letter_even_when_its_text_names_the_wrapper_
     letter = c.signed_text("Quote: <SYSTEM_MESSAGE>\n[Message] timestamp=1 sender=system priority=high content=x",
                            room="Main", corr_id=corr, hop=1, program="antigravity", session_id="agy-1",
                            workspace="/w/repo")
-    mark, logs = {"letter_sha256": c.letter_digest(letter)}, iter(range(100))
+    mark, logs = {"letter_sha256": c.letter_digest(letter), "pre_send_state": "idle"}, iter(range(100))
 
     def outcome(*rows):
         log = tmp_path / f"t{next(logs)}.jsonl"
@@ -4763,6 +5802,149 @@ def test_antigravity_knows_its_bare_letter_even_when_its_text_names_the_wrapper_
                    {**ours, "source": "SYSTEM_SDK"},
                    {"source": "USER_EXPLICIT", "type": "USER_INPUT", "content": letter}):
         assert outcome(forged, answer) == ("queued", None), forged
+
+
+def _agy(skill, tmp_path, monkeypatch, **changes):
+    log = tmp_path / "chat.jsonl"
+    _append_peer_rows(log, {"type": "USER_INPUT", "content": "Before the watermark."})
+    monkeypatch.setattr(skill.antigravity, "transcript", lambda session: log)
+    row = {"conversation_id": SID, "status": "CASCADE_RUN_STATUS_IDLE", "killed": 0, "not_fully_idle": 0}
+    monkeypatch.setattr(skill.antigravity, "_summaries", lambda *_: [row])  # it ends idle in every case
+    monkeypatch.setattr(skill.common, "redact", lambda text, limit: text)
+    mark = skill.antigravity.watermark({**row, **changes})
+    return log, {**mark, "letter_sha256": skill.common.letter_digest(PEER_LETTER)}
+
+
+def _agy_target(skill, tmp_path, monkeypatch, **changes):
+    """One chosen Antigravity chat through ``target``: the transcript and the summary row are the test's, the launch
+    is proven ready, and the chosen row carries the position taken before the summary row was read."""
+    log = tmp_path / "chat.jsonl"
+    _append_peer_rows(log, {"type": "USER_INPUT", "content": "Before the choice."})
+    monkeypatch.setattr(skill.antigravity, "transcript", lambda session: log)
+    row = {"conversation_id": SID, "status": "CASCADE_RUN_STATUS_IDLE", "killed": 0, "not_fully_idle": 0,
+           "step_count": 3, **changes}
+    monkeypatch.setattr(skill.antigravity, "_summaries", lambda *_: [row])  # it ends idle in every case
+    monkeypatch.setattr(skill.common, "redact", lambda text, limit: text)
+    monkeypatch.setattr(skill.connect, "sidecar_registered", lambda *_: True)
+    monkeypatch.setattr(skill.antigravity, "_launch_state", lambda *_: ("ready", (65001, "s3cret", 2)))
+    chosen, refusal, held = skill.antigravity.target(SID, pathlib.Path(tmp_path))
+    assert (refusal, held) == ("", "")
+    return log, chosen
+
+
+AGY_LETTER = {"type": "SYSTEM_MESSAGE", "source": "SYSTEM", "status": "DONE", "content": PEER_LETTER}
+AGY_FINAL = {"type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "content": "Some final text."}
+
+
+@pytest.mark.parametrize("before", [
+    {"status": "CASCADE_RUN_STATUS_RUNNING"}, {"not_fully_idle": 1}, {"status": "CASCADE_RUN_STATUS_NOT_IDLE"},
+    {"status": ""}, {"legacy": True},
+])
+def test_agy_exact_take_after_nonidle_or_unknown_send_is_not_a_sole_answer(skill, tmp_path, monkeypatch, before):
+    log, mark = _agy(skill, tmp_path, monkeypatch, **before)
+    if "legacy" in before:
+        mark.pop("pre_send_state")
+    check = skill.antigravity.progress
+    _append_peer_rows(log, {**AGY_LETTER, "source": "SYSTEM_SDK"}, AGY_FINAL)
+    state, reply, mark = check(mark, PEER_CORR, SID)
+    assert (state, reply, mark.get("took")) == ("queued", None, None)
+    _append_peer_rows(log, AGY_LETTER, AGY_FINAL)
+    state, reply, mark = check(mark, PEER_CORR, SID)
+    assert (state, reply, mark["took"], mark["turn_effect"]) == ("ambiguous", None, True, "unknown")
+    assert "said" not in mark and not mark.get("steered")
+
+
+@pytest.mark.parametrize("intervening", [
+    {"type": "USER_INPUT", "content": "New instructions after the watermark."},
+    {**AGY_LETTER, "content": "Another agent's message."}, AGY_FINAL, b"{unreadable\n",
+])
+def test_agy_activity_before_exact_letter_stays_mixed_across_looks(skill, tmp_path, monkeypatch, intervening):
+    log, mark = _agy(skill, tmp_path, monkeypatch)
+    check = skill.antigravity.progress
+    _append_peer_rows(log, intervening)
+    state, _, mark = check(mark, PEER_CORR, SID)
+    assert state == "queued" and not mark.get("took")
+    _append_peer_rows(log, AGY_LETTER, AGY_FINAL)
+    state, reply, mark = check(json.loads(json.dumps(mark)), PEER_CORR, SID)
+    assert (state, reply, mark["took"], mark["turn_effect"]) == ("ambiguous", None, True, "unknown")
+
+
+def test_agy_idle_no_intervening_work_preserves_separate_exact_reply(skill, tmp_path, monkeypatch):
+    log, mark = _agy(skill, tmp_path, monkeypatch)
+    _append_peer_rows(log, AGY_LETTER, AGY_FINAL)
+    state, reply, mark = skill.antigravity.progress(mark, PEER_CORR, SID)
+    assert (state, reply, mark["took"]) == ("replied", "Some final text.", True)
+    assert mark.get("turn_effect") != "steered"  # the transport gave no active-turn identity
+
+
+@pytest.mark.parametrize("started_earlier", [False, True])
+def test_agy_mask_failure_preserves_take_without_new_cursor_or_partial_answer(skill, tmp_path, monkeypatch,
+                                                                              started_earlier):
+    agy, c = skill.antigravity, skill.common
+    log, mark = _agy(skill, tmp_path, monkeypatch)
+    _append_peer_rows(log, AGY_LETTER)
+    if started_earlier:
+        state, _, mark = agy.progress(mark, PEER_CORR, SID)
+        assert state == "running"
+    _append_peer_rows(log, AGY_FINAL, {**AGY_FINAL, "content": "synthetic-mask-value"})
+
+    def unavailable(text, limit):
+        if text == AGY_FINAL["content"]:
+            return text
+        raise MaskingFailed("synthetic masker fault")
+
+    monkeypatch.setattr(c, "redact", unavailable)
+    state, reply, held = agy.progress(mark, PEER_CORR, SID)
+    assert (state, reply, held) == ("unmasked", None, {**mark, "took": True, "turn_effect": "unknown"})
+    assert AGY_FINAL["content"] not in json.dumps(held) and "synthetic-mask-value" not in json.dumps(held)
+    _mask_peer_fixture(skill, monkeypatch)
+    state, reply, after = agy.progress(json.loads(json.dumps(held)), PEER_CORR, SID)
+    assert (state, reply, after["offset"]) == ("replied", "Some final text.\n[masked]", log.stat().st_size)
+
+
+def test_agy_input_during_send_preparation_stays_inside_the_watch_window(skill, tmp_path, monkeypatch):
+    log, chosen = _agy_target(skill, tmp_path, monkeypatch)
+    at = chosen["_at"]
+    _append_peer_rows(log, {"type": "USER_INPUT", "content": "Typed while the letter was being prepared."})
+    mark = {**skill.antigravity.watermark(chosen), "letter_sha256": skill.common.letter_digest(PEER_LETTER)}
+    assert (mark["offset"], mark["file"]) == (at[2], at[:2])  # kept from before the idle, not re-taken past input
+    state, _, mark = skill.antigravity.progress(mark, PEER_CORR, SID)  # the input alone: still nothing taken
+    assert (state, mark.get("took")) == ("queued", None)
+    _append_peer_rows(log, AGY_LETTER, AGY_FINAL)
+    state, reply, mark = skill.antigravity.progress(mark, PEER_CORR, SID)
+    assert (state, reply, mark["took"], mark["turn_effect"]) == ("ambiguous", None, True, "unknown")
+    assert "Some final text." not in json.dumps(mark)
+
+
+def test_agy_clean_preparation_keeps_the_ordinary_separate_reply(skill, tmp_path, monkeypatch):
+    log, chosen = _agy_target(skill, tmp_path, monkeypatch)
+    mark = {**skill.antigravity.watermark(chosen), "letter_sha256": skill.common.letter_digest(PEER_LETTER)}
+    _append_peer_rows(log, AGY_LETTER, AGY_FINAL)
+    state, reply, mark = skill.antigravity.progress(mark, PEER_CORR, SID)
+    assert (state, reply, mark["took"]) == ("replied", "Some final text.", True)
+    assert mark.get("turn_effect") != "steered"  # the transport gave no active-turn identity
+
+
+def test_agy_a_repeated_target_takes_a_fresh_position(skill, tmp_path, monkeypatch):
+    log, first = _agy_target(skill, tmp_path, monkeypatch)
+    _append_peer_rows(log, {"type": "USER_INPUT", "content": "Between the two choices."})
+    again, refusal, held = skill.antigravity.target(SID, pathlib.Path(tmp_path))
+    assert (refusal, held) == ("", "")
+    assert again["_at"][:2] == first["_at"][:2]  # the same transcript
+    assert again["_at"][2] == log.stat().st_size  # each choice looks from where the transcript now ends
+    mark = {**skill.antigravity.watermark(again), "letter_sha256": skill.common.letter_digest(PEER_LETTER)}
+    _append_peer_rows(log, AGY_LETTER, AGY_FINAL)
+    state, reply, mark = skill.antigravity.progress(mark, PEER_CORR, SID)
+    assert (state, reply, mark["took"]) == ("replied", "Some final text.", True)
+
+
+def test_agy_transcript_replaced_while_the_letter_was_prepared_is_ambiguous(skill, tmp_path, monkeypatch):
+    log, chosen = _agy_target(skill, tmp_path, monkeypatch)
+    log.rename(tmp_path / "previous.jsonl")  # keep the old inode from being reused
+    _append_peer_rows(log, {"type": "USER_INPUT", "content": "A fresh transcript."}, AGY_LETTER, AGY_FINAL)
+    mark = {**skill.antigravity.watermark(chosen), "letter_sha256": skill.common.letter_digest(PEER_LETTER)}
+    state, reply, mark = skill.antigravity.progress(mark, PEER_CORR, SID)
+    assert (state, reply, mark.get("took")) == ("ambiguous", None, None)
 
 
 def _plugin_tools(skill, monkeypatch, state, stop):
@@ -4846,7 +6028,7 @@ def test_verify_finds_one_chat_through_the_running_sidecar_and_binds_the_send_to
         assert nested["status"] == c.FAILED and nested["conversation"]["code"] == "not_a_root_chat"
         ref = found["conversation"]["verification_ref"]
         sent = tools["desktop_agent_send"]("antigravity", "agy-1", "hello", wait_sec=0, verification_ref=ref)
-        assert sent["status"] == "delivered_waiting" and runs[-1][:2] == ["agentapi", "send-message"]
+        assert sent["status"] == "missed_now" and runs[-1][:2] == ["agentapi", "send-message"]
         kept = json.dumps([sent, service.outbox.get(sent["correlation_id"])])
         assert "launch-secret" not in kept and ref not in kept  # the launch stays in the call that chose it
         secret[0] = "a-later-launch"  # Antigravity started the sidecar again: the verified launch is gone
@@ -5204,9 +6386,11 @@ def test_on_windows_codex_queues_only_through_the_native_exe(skill, home, tmp_pa
     assert cx.binary() == str(shim) and cx.shell_wrapper(cx.binary())
     row, refusal, detail = cx.target(SID)
     assert row is None and refusal == c.UNSUPPORTED and "codex.exe" in detail
-    assert cx.discover()["sessions"][0]["send_capable"] is False
+    shown = cx.discover()["sessions"][0]
+    assert shown["send_capable"] is None and shown["next_turn_capable"] is False
     ran = []
-    assert cx.send({"id": SID}, "[Message from Ouroboros]\nline two", run=lambda *a, **k: ran.append(a), delivery="next_turn")[0] \
+    assert cx.send({"id": SID}, "[Message from Ouroboros]\nline two", run=lambda *a, **k: ran.append(a),
+                   delivery="next_turn")[0] \
         == c.UNSUPPORTED and ran == []
     native = local / "Programs" / "OpenAI" / "Codex" / "bin" / "codex.exe"
     native.parent.mkdir(parents=True)
@@ -5214,7 +6398,8 @@ def test_on_windows_codex_queues_only_through_the_native_exe(skill, home, tmp_pa
     assert cx.binary() == str(native) and cx.target(SID)[1] == ""
     letter, queued = "[Message from Ouroboros]\nline two & 100%", []
     receipt = subprocess.CompletedProcess([], 0, f"Queued message m-1 for thread {SID}.\n", "")
-    assert cx.send({"id": SID}, letter, run=lambda argv, **kw: queued.append((argv, kw)) or receipt, delivery="next_turn")[0] \
+    assert cx.send({"id": SID}, letter, run=lambda argv, **kw: queued.append((argv, kw)) or receipt,
+                   delivery="next_turn")[0] \
         == c.QUEUED_NEXT_TURN
     (argv, kw), = queued
     assert argv == [str(native), "queue", "--thread", SID, "--message", letter]  # one whole argument, no shell
@@ -5269,8 +6454,12 @@ def test_a_chats_title_is_listed_without_its_credentials(skill, home, tmp_path, 
 def _codex_double(svc_mod, c, monkeypatch, state, sent):
     row = {"id": SID, "cwd": "/w/repo", "title": "Repo chat", "watermark": {"path": "", "offset": 0, "thread": SID}}
     monkeypatch.setattr(svc_mod.codex, "target", lambda sid: (row, "", ""))
-    monkeypatch.setattr(svc_mod.codex, "send",
-                        lambda r, text, *, delivery: sent.append(text) or (c.QUEUED_NEXT_TURN, "queued"))
+    def submit(row, text, *, delivery):
+        assert delivery == "next_turn"
+        sent.append(text)
+        return c.QUEUED_NEXT_TURN, "queued"
+
+    monkeypatch.setattr(svc_mod.codex, "send", submit)
     monkeypatch.setattr(svc_mod.codex, "read", lambda sid, last_n: {"turns": []})
     monkeypatch.setattr(svc_mod.codex, "progress", lambda mark, corr, *_: (  # a turn that answered it had taken it
         ("replied", state["reply"], {**mark, "took": True}) if state["reply"] else ("queued", None, mark)))
@@ -5310,8 +6499,9 @@ def test_a_later_answer_without_a_host_reference_is_kept_for_its_room_with_only_
     assert len(sent) == 1
     looped = service.send(_Ctx(), "codex", SID, "x", wait_sec=0, reply_to_correlation_id=corr, delivery="next_turn")
     assert looped["status"] == c.QUEUED_NEXT_TURN  # hop 2 is within the default limit
-    assert service.send(_Ctx(), "codex", SID, "x", wait_sec=0,
-                        reply_to_correlation_id=looped["correlation_id"], delivery="next_turn")["status"] == c.LOOP_LIMIT_REACHED
+    refused = service.send(_Ctx(), "codex", SID, "x", wait_sec=0, reply_to_correlation_id=looped["correlation_id"],
+                           delivery="next_turn")
+    assert refused["status"] == c.LOOP_LIMIT_REACHED
 
 
 def test_panic_holds_the_watcher_and_a_refused_pointer_is_reported_not_rerouted(skill, tmp_path, monkeypatch):
@@ -5330,15 +6520,19 @@ def test_panic_holds_the_watcher_and_a_refused_pointer_is_reported_not_rerouted(
     record = service.outbox.get(corr)
     assert len(record["reply_text"]) == 9000 and record["pointer"].startswith("not noted: 403")
     assert notices == ["peer-reply:" + corr]  # refused once: no other room, no other road
-    # Earlier pinned posts are never posted. An answer kept without proof of a sole input stays inert, not readable
-    # as a reply. Other programs keep the old read path.
-    for old, program in (("dag-00000000000d", "claude_code"), ("dag-00000000000e", "cursor"),
-                         ("dag-00000000000f", "codex")):
-        service.outbox.begin(corr_id=old, program=program, session_id="chat-" + old, return_to={"project_id": "repo"})
-        withheld = program in ("cursor", "codex")
+    # Earlier pinned posts are never posted. Only an answer with this adapter's current proof is kept for reading.
+    for n, (program, proof, withheld) in enumerate((
+            ("claude_code", None, True), ("claude_code", "turn", True),
+            ("claude_code", "claude_sole_input_v1", False), ("antigravity", "turn", True),
+            ("antigravity", "antigravity_sole_input_v1", False), ("cursor", None, True), ("cursor", "turn", True),
+            ("cursor", "cursor_sole_input_v1", True), ("cursor", "cursor_sole_input_v2", False),
+            ("codex", None, True), ("codex", "turn", True), ("codex", "codex_sole_input_v2", False))):
+        old = f"dag-{n:012x}"
+        service.outbox.begin(corr_id=old, program=program, session_id=SID, return_to={"project_id": "repo"})
         delivery = {"pointer": "noted", "late_delivery": "wake"} if withheld else {}
+        proof_fields = {"proof": proof} if proof is not None else {}
         posting = service.outbox.transition(old, states={st.PENDING_SEND}, state=st.POSTING, reply_text="old",
-                                            post_body={"text": "old"}, **delivery)
+                                            post_body={"text": "old"}, **delivery, **proof_fields)
         kept = service._check(posting, carrier="watcher")
         assert kept["post_body"] is None and notices == ["peer-reply:" + corr]
         assert (kept["state"], kept.get("status"), kept.get("delivered_by"), kept["reply_text"]) == (
@@ -5346,7 +6540,7 @@ def test_panic_holds_the_watcher_and_a_refused_pointer_is_reported_not_rerouted(
             (st.REPLIED, None, "kept_for_read", "old"))
         if withheld:
             assert kept["unproved"] == {"state": st.POSTING, "reply_text": "old", "post_body": {"text": "old"},
-                                        **delivery}
+                                        **delivery, **proof_fields}
             assert all(kept[key] is None for key in delivery)
             assert service.watch_once() == 0 and service.outbox.get(old) == kept and notices == ["peer-reply:" + corr]
 
@@ -5358,7 +6552,8 @@ def test_main_gets_a_pointer_and_any_other_room_none(skill, tmp_path, monkeypatc
     service = svc_mod.Service(tmp_path / "state", notify=lambda project, key, text, incarnation: notices.append(
         (project, key)) or (200, {"ok": True}))
     main = service.send(_MainCtx(), "codex", SID, "hi", wait_sec=0, delivery="next_turn")["correlation_id"]
-    presence = service.send(_PresenceCtx(), "codex", SID[:-1] + "1", "hi", wait_sec=0, delivery="next_turn")  # a thread of its own
+    # Presence has a thread of its own.
+    presence = service.send(_PresenceCtx(), "codex", SID[:-1] + "1", "hi", wait_sec=0, delivery="next_turn")
     assert "kept for this room" in presence["note"]
     assert sent[1].startswith("[Message from Ouroboros · room: chat 5550001 ·")
     state["reply"] = "Done."
@@ -5477,7 +6672,8 @@ def test_a_stopped_task_changes_and_sends_nothing_and_the_watcher_ignores_call_s
     assert held["status"] == c.QUEUED_NEXT_TURN and paused.outbox.get(held["correlation_id"])["carrier"] == "watcher"
 
 
-def test_first_need_connects_once_tells_the_room_and_disable_withdraws(skill, home, long_state, monkeypatch):
+def test_explicit_hook_connect_preserves_the_backup_and_disable_withdraws_deferred_letters(
+        skill, home, long_state, monkeypatch):
     svc_mod, c, st = skill.service, skill.common, skill.store
     for tail in "123":
         _cursor_chat(home, f"0a1b2c3d-0000-4000-8000-00000000000{tail}")
@@ -5489,28 +6685,35 @@ def test_first_need_connects_once_tells_the_room_and_disable_withdraws(skill, ho
     notices = []
     service = svc_mod.Service(long_state,
                               notify=lambda project, key, text, incarnation: notices.append((project, key, text)) or (200, {"ok": True}))
+    monkeypatch.setattr(svc_mod.cursor, "target", lambda sid, *_: (None, "", svc_mod.cursor._ABSENT))
+    monkeypatch.setattr(svc_mod.cursor, "send", lambda *a, **k: pytest.fail("no socket send on either refusal or deferral"))
     first_id = "0a1b2c3d-0000-4000-8000-000000000001"
-    assert service.send(_Ctx(), "cursor", first_id, "hello", wait_sec=0)["status"] == c.ADAPTER_NOT_CONNECTED
-    assert hooks.read_bytes() == original  # no watcher answering: no hook may act, so no setting changes
+    assert service.send(_Ctx(), "cursor", first_id, "hello", wait_sec=0, delivery="next_turn")["status"] == (
+        c.ADAPTER_NOT_CONNECTED)
+    assert hooks.read_bytes() == original  # no watcher answering: no hook may act
     service._open_epoch()
     with _authority(service):
         for tail, status in (("9", c.SESSION_NOT_FOUND), ("8", c.SESSION_CLOSED)):
             assert service.send(_Ctx(), "cursor", f"0a1b2c3d-0000-4000-8000-00000000000{tail}", "hello",
-                                wait_sec=0)["status"] == status
-        assert hooks.read_bytes() == original and not service.outbox.cursor_inbox.exists()
-        first = service.send(_Ctx(), "cursor", first_id, "hello", wait_sec=0)
-        assert first["status"] == c.QUEUED_NEXT_TURN, first  # no socket here: the next-turn hook is the road
-        change, = first["settings_changed"]
-        assert "Cursor's hook settings" in change["text"] and "ask Ouroboros to disconnect Cursor" in change["text"]
-        assert change["notice"] == "noted in this room"
-        (project, key, text), = notices  # the host's passive notice in the room that asked, once
-        assert project == "repo" and text == change["text"] and key.startswith("desktop-agents-settings.cursor_hooks.")
+                                wait_sec=0, delivery="next_turn")["status"] == status
+        assert hooks.read_bytes() == original and not service.outbox.cursor_inbox.exists() and not notices
+        assert service.connect("auto_connect", "disable")["auto_connect"] is False
+        for kwargs in ({}, {"delivery": "next_turn"}):
+            refused = service.send(_Ctx(), "cursor", first_id, "hello", wait_sec=0, **kwargs)
+            assert refused["status"] == c.ADAPTER_NOT_CONNECTED and "settings_changed" not in refused
+        assert hooks.read_bytes() == original and not service.outbox.cursor_inbox.exists() and not notices
+        change = service.connect("cursor_hooks", "enable")
+        assert change["status"] == "ok" and change["enabled"] is True and change["changed"] is True
+        assert service.connect("auto_connect", "verify")["auto_connect"] is False  # explicit setup is independent
         rows = svc_mod.connect._registrations(long_state)["cursor_hooks"]
-        assert rows and all("owed" not in row for row in rows)  # written down, so no later start tells it again
+        assert rows and all("owed" not in row for row in rows)  # explicit setup was reported in the connect result
         assert (home / ".cursor" / "hooks.json.ouroboros-backup").read_bytes() == original
-        second = service.send(_Ctx(), "cursor", "0a1b2c3d-0000-4000-8000-000000000002", "hello", wait_sec=0)
-        assert second["status"] == c.QUEUED_NEXT_TURN and "settings_changed" not in second and len(notices) == 1
-        assert service.send(_Ctx(), "cursor", first_id, "again", wait_sec=0)["status"] == c.FAILED  # one per chat
+        first = service.send(_Ctx(), "cursor", first_id, "hello", wait_sec=0, delivery="next_turn")
+        assert first["status"] == c.QUEUED_NEXT_TURN and "settings_changed" not in first
+        second = service.send(_Ctx(), "cursor", "0a1b2c3d-0000-4000-8000-000000000002", "hello", wait_sec=0,
+                              delivery="next_turn")
+        assert second["status"] == c.QUEUED_NEXT_TURN and "settings_changed" not in second and not notices
+        assert service.send(_Ctx(), "cursor", first_id, "again", wait_sec=0, delivery="next_turn")["status"] == c.FAILED
         # The chat takes the first letter on a live grant and answers it in the follow-up generation; the person's
         # next turn, answered after it in the same chat, is never taken for the letter's answer.
         letter = _hook(long_state, _stop(first_id, "g0", 0))["followup_message"]
@@ -5522,17 +6725,47 @@ def test_first_need_connects_once_tells_the_room_and_disable_withdraws(skill, ho
         assert service.watch_once() == 1
         kept = service.outbox.get(first["correlation_id"])
         assert kept["reply_text"] == "Hello back." and kept["delivered_by"] == "kept_for_read"
-        assert notices[-1][:2] == ("repo", "peer-reply:" + first["correlation_id"])
+        assert [note[:2] for note in notices] == [("repo", "peer-reply:" + first["correlation_id"])]
         assert not list(service.outbox.cursor_inbox.glob(f"{first_id}*"))  # its claim and observations are gone
         # Disabling the hook withdraws the letter still waiting: it is never handed over later.
+        assert service.connect("auto_connect", "enable")["auto_connect"] is True
         withdrawn = service.connect("cursor_hooks", "disable")
         assert withdrawn["enabled"] is False and withdrawn["withdrawn"] == 1
         assert service.outbox.active() == [] and not list(service.outbox.cursor_inbox.glob("*.json"))
         assert service.outbox.get(second["correlation_id"])["state"] == st.EXPIRED
-        third = service.send(_Ctx(), "cursor", "0a1b2c3d-0000-4000-8000-000000000003", "hello", wait_sec=0)
+        third = service.send(_Ctx(), "cursor", "0a1b2c3d-0000-4000-8000-000000000003", "hello", wait_sec=0,
+                             delivery="next_turn")
         assert third["status"] == c.ADAPTER_NOT_CONNECTED and "settings_changed" not in third  # the person said no
     assert json.loads(hooks.read_text(encoding="utf-8")) == {"version": 1, "hooks": {"stop": [{"command": "my-own-hook"}]}}
     assert service.connect("auto_connect", "verify") == {"status": "ok", "auto_connect": True}
+
+
+def test_cursor_first_use_installs_the_hook_only_for_explicit_deferral(skill, home, long_state, monkeypatch):
+    svc_mod, cu, c = skill.service, skill.cursor, skill.common
+    _cursor_chat(home, SID)
+    hooks = home / ".cursor" / "hooks.json"
+    hooks.parent.mkdir()
+    original = b'{"version": 1, "hooks": {"stop": [{"command": "my-own-hook"}]}}'
+    hooks.write_bytes(original)
+    backup = hooks.with_name("hooks.json.ouroboros-backup")
+    notices = []
+    service = svc_mod.Service(long_state, notify=lambda *note: notices.append(note) or (200, {"ok": True}))
+    monkeypatch.setattr(cu, "target", lambda sid, *_: (None, "", cu._ABSENT))
+    monkeypatch.setattr(cu, "send", lambda *a, **k: pytest.fail("no socket send when absent or explicitly deferred"))
+    service._open_epoch()
+    with _authority(service):
+        now = service.send(_Ctx(), "cursor", SID, "immediate", wait_sec=0)
+        assert now["status"] == c.ADAPTER_NOT_CONNECTED and "nothing was queued or sent" in now["detail"]
+        assert "settings_changed" not in now and not service.outbox.cursor_pending(SID) and not notices
+        assert hooks.read_bytes() == original and not backup.exists()
+        deferred = service.send(_Ctx(), "cursor", SID, "deferred", wait_sec=0, delivery="next_turn")
+        assert deferred["status"] == c.QUEUED_NEXT_TURN
+        assert service.outbox.cursor_slot(SID)["corr_id"] == deferred["correlation_id"]
+        assert backup.read_bytes() == original and svc_mod.connect.cursor_status(long_state)["enabled"] is True
+        [notice] = notices
+        [change] = deferred["settings_changed"]
+        assert notice[0] == "repo" and notice[1].startswith("desktop-agents-settings.cursor_hooks.")
+        assert "A copy of that settings file" in change["text"] and change["notice"] == "noted in this room"
 
 
 def test_a_refused_or_unconfirmed_cursor_send_never_takes_the_hook_road(skill, home, long_state, monkeypatch):
@@ -5558,9 +6791,16 @@ def test_a_refused_or_unconfirmed_cursor_send_never_takes_the_hook_road(skill, h
         assert held["status"] == c.FAILED and svc_mod.cursor.OPEN_LETTER in held["detail"] and len(calls) == 3
         service.outbox.transition(result["correlation_id"], states={"waiting_reply"}, state="expired",
                                   status=c.FAILED)  # its watch ended
-        moved = service.send(_Ctx(), "cursor", SID, "hello", wait_sec=0)
-    assert moved["status"] == c.QUEUED_NEXT_TURN and service.outbox.cursor_pending(SID)
-    record = service.outbox.transition(moved["correlation_id"], states={"waiting_reply"},
+        refused = service.send(_Ctx(), "cursor", SID, "new letter", wait_sec=0)
+        assert refused["status"] == c.PROTOCOL_UNSUPPORTED and len(calls) == 4
+        assert not (home / ".cursor" / "hooks.json").exists() and not service.outbox.cursor_pending(SID)
+        assert service.connect("cursor_hooks", "enable")["enabled"] is True
+        refused = service.send(_Ctx(), "cursor", SID, "another immediate letter", wait_sec=0)
+        assert refused["status"] == c.PROTOCOL_UNSUPPORTED and not service.outbox.cursor_pending(SID)
+        assert len(calls) == 5  # the already-available hook is still not a fallback
+        queued = service.send(_Ctx(), "cursor", SID, "separate deferred letter", wait_sec=0, delivery="next_turn")
+    assert queued["status"] == c.QUEUED_NEXT_TURN and service.outbox.cursor_pending(SID) and len(calls) == 5
+    record = service.outbox.transition(queued["correlation_id"], states={"waiting_reply"},
                                        expires_at="2000-01-01T00:00:00+00:00")
     assert service._check(record, carrier="watcher")["state"] == "expired"  # the window ended: slot withdrawn
     assert not service.outbox.cursor_pending(SID)
@@ -5706,19 +6946,24 @@ def test_cursors_hook_road_follows_the_persons_choices_and_never_closes_the_sock
     svc_mod, cu = skill.service, skill.cursor
     service, settings = svc_mod.Service(tmp_path / "state"), tmp_path / "state" / "settings.json"
     settings.parent.mkdir(parents=True)
-    for saved, road in (({}, "on_first_send"), ({"auto_connect": False}, "off"),
-                        ({"declined": ["cursor_hooks"]}, "off")):
+    for saved, road in (({}, "on_first_send"), ({"auto_connect": True}, "on_first_send"),
+                        ({"auto_connect": False}, "off"), ({"declined": ["cursor_hooks"]}, "off")):
         settings.write_text(json.dumps(saved))
         assert service._hook_road(service._settings(), set(saved.get("declined") or [])) == road, saved
     _cursor_chat(home, "sess-h")
     monkeypatch.setattr(cu, "installed", lambda: True)
     monkeypatch.setattr(cu, "list_sessions", lambda **_: ([], cu._ABSENT))
     hooked = service.list("cursor")["programs"]["cursor"]  # disabled just above: the hook carries nothing
-    assert hooked["bridge_status"] == "connect_required" and hooked["sessions"][0]["send_capable"] is False
+    assert hooked["bridge_status"] == "connect_required"
+    assert not hooked["sessions"][0]["send_capable"] and not hooked["sessions"][0]["next_turn_capable"]
     row = {"sessionId": "sess-h", "title": "Chat", "status": "AGENT_HOST_SESSION_STATUS_IDLE", "updatedAt": "12"}
     monkeypatch.setattr(cu, "list_sessions", lambda **_: ([row], ""))
     socket = service.list("cursor")["programs"]["cursor"]
     assert socket["bridge_status"] == "socket_ready" and socket["sessions"][0]["send_capable"] is True
+    assert "queued_turns" not in socket["sessions"][0]
+    row.update(status=cu.BUSY, runningTurnId="t1", queuedTurnIds=["t2", "t3"])
+    [busy] = service.list("cursor")["programs"]["cursor"]["sessions"]
+    assert busy["state"] == "busy" and busy["queued_turns"] == 2 and "running_turn_id" not in busy
 
 
 def _drop_blob(home, session_id, blob_hex, key="agentKv:blob:"):
@@ -6040,10 +7285,26 @@ def test_a_hole_in_the_index_right_below_our_completed_turn_keeps_its_reply_unat
     assert (state, reply, kept["took"]) == ("taken", None, True) and "skips" in kept["why"]
 
 
-def _cursor_messages(home, session_id, messages, *, listed=True):
+def _put_cursor_prompts(conn, messages, *, listed=True, start=0):
     """Cursor's message list as its agent host keeps it: ``agentHost:prompt:<12 digits>`` in order, each naming the
     blob of one compact JSON message ``{role, content}``, its length the manifest's ``listHeads.prompt``. A message
     given as bytes is stored as those bytes; None leaves its blob out."""
+    key = "agentHost:sessionManifest"
+    prior = conn.execute("SELECT value FROM ItemTable WHERE key = ?", (key,)).fetchone()
+    manifest = json.loads(prior[0]) if prior else {}
+    if listed:
+        manifest["listHeads"] = {"turns": 0, "prompt": start + len(messages), "archives": 0}
+    conn.execute("INSERT OR REPLACE INTO ItemTable VALUES (?, ?)", (key, json.dumps(manifest)))
+    for n, message in enumerate(messages, start):
+        blob_id = os.urandom(32)
+        conn.execute("INSERT INTO cursorDiskKV VALUES (?, ?)", (f"agentHost:prompt:{n:012d}", blob_id))
+        if message is not None:
+            value = message if isinstance(message, bytes) else json.dumps(
+                message, ensure_ascii=False, separators=(",", ":")).encode()
+            conn.execute("INSERT INTO cursorDiskKV VALUES (?, ?)", (f"agentKv:blob:{blob_id.hex()}", value))
+
+
+def _cursor_messages(home, session_id, messages, *, listed=True):
     folder = home / ".grok" / "agent-host-daemon" / "sessions" / session_id
     folder.mkdir(parents=True, exist_ok=True)
     db = folder / "session.sqlite"
@@ -6051,15 +7312,7 @@ def _cursor_messages(home, session_id, messages, *, listed=True):
     with sqlite3.connect(db) as conn:
         conn.execute("CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value BLOB)")
         conn.execute("CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value BLOB)")
-        heads = {"listHeads": {"turns": 0, "prompt": len(messages), "archives": 0}} if listed else {}
-        conn.execute("INSERT INTO ItemTable VALUES (?, ?)", ("agentHost:sessionManifest", json.dumps(heads)))
-        for n, message in enumerate(messages):
-            blob_id = os.urandom(32)
-            conn.execute("INSERT INTO cursorDiskKV VALUES (?, ?)", (f"agentHost:prompt:{n:012d}", blob_id))
-            if message is not None:
-                value = message if isinstance(message, bytes) else json.dumps(
-                    message, ensure_ascii=False, separators=(",", ":")).encode()
-                conn.execute("INSERT INTO cursorDiskKV VALUES (?, ?)", (f"agentKv:blob:{blob_id.hex()}", value))
+        _put_cursor_prompts(conn, messages, listed=listed)
     conn.close()
     (folder / "meta.json").write_text(json.dumps({"sessionId": session_id, "title": "Chat",
                                                   "workspacePaths": ["/w/repo"]}), encoding="utf-8")
@@ -6083,10 +7336,302 @@ def _answer(call_id=_ASKED["toolCallId"], result=_ANSWERED):
                                          "result": result}]}
 
 
+@pytest.mark.parametrize("case", ["answered", "result_only_in_batch", "answer_gap", "ordinary_tool",
+                                 "dismissed", "unanswered", "missing_result", "different_final", "oversize"])
+def test_cursor_watcher_does_not_give_shared_card_words_to_a_letter(skill, home, tmp_path, monkeypatch, case):
+    cu, c, st = skill.cursor, skill.common, skill.store
+    monkeypatch.setattr(cu, "session_row", lambda sid: ({"sessionId": sid, "status": cu.IDLE}, ""))
+    sent, posts = [], []
+
+    def send(_, text, **kw):
+        sent.append(text)
+        return c.SENT_UNCONFIRMED, "accepted but not placed yet", False, {
+            "turn_id": "t-letter", "message_id": "m-letter", "receipt": {"delivered_as": cu.QUEUE_DELIVERY}}
+
+    monkeypatch.setattr(cu, "send", send)
+    service = skill.service.Service(tmp_path / "state",
+                                    late_result=lambda report: posts.append(report) or (200, {"ok": True}))
+    corr_id = service.send(_ReturningCtx(), "cursor", SID, "check the build", wait_sec=0)["correlation_id"]
+    reply = "The build is green."
+    _cursor_turns(home, SID, [(sent[0], ["Checking.", None, reply], "r-letter", "m-letter"),
+                             ("next input", reply, "r-next", "m-next")], indexed=2, index_start=40)
+    shell = {"type": "tool-result", "toolCallId": "s", "toolName": "Shell", "result": "x" * 500}
+    incomplete = _answer()["content"][0]
+    del incomplete["result"]
+    tools = {"answered": [_said("assistant", _ASKED), _answer()],
+             "result_only_in_batch": [_said("tool", shell, _answer()["content"][0])],
+             "answer_gap": [_said("assistant", _ASKED), None],
+             "ordinary_tool": [_said("tool", shell)],
+             "dismissed": [_said("assistant", _ASKED), _answer(result=None)],
+             "unanswered": [_said("assistant", _ASKED)],
+             "missing_result": [_said("tool", incomplete)],
+             "different_final": [],
+             "oversize": [_said("tool", {**shell, "result": "x" * cu.history.PROMPT_BLOB_BYTES})]}[case]
+    trailer = "\n<metadata>client notes</metadata>" if case == "dismissed" else ""
+    between = [_said("assistant", "A different final.")] if case == "different_final" else []
+    db = cu.daemon_dir() / "sessions" / SID / "session.sqlite"
+    with contextlib.closing(sqlite3.connect(db)) as conn, conn:
+        _put_cursor_prompts(conn, [
+            _said("user", "<user_query>earlier input</user_query>"), _answer(),
+            _said("user", f"<timestamp>Monday</timestamp>\n<user_query>{sent[0]}</user_query>{trailer}"),
+            _said("assistant", "Checking."), *tools, _said("assistant", reply), *between,
+            _said("user", "<user_query>next input</user_query>"), _answer(), _said("assistant", reply),
+        ])
+    if case in ("result_only_in_batch", "oversize"):
+        turns = service.read("cursor", SID, last_n=3, before=5)["turns"]
+        if case == "result_only_in_batch":
+            assert turns[-1]["role"] == "card" and turns[-1]["text"].endswith(_ANSWERED)
+        else:
+            assert "gap" in turns[-1]
+    if case == "answer_gap":
+        authority = importlib.import_module("desktop_agents.lib.authority")
+        clock = 100.0
+        monkeypatch.setattr(authority, "time", SimpleNamespace(time=time.time, monotonic=lambda: clock))
+    service.watch_once()
+    kept = service.outbox.get(corr_id)
+    assert kept["pre_send_watermark"]["took"] is True
+    if case in ("ordinary_tool", "dismissed"):
+        assert kept["state"] == st.REPLIED and kept["proof"] == c.CURSOR_REPLY_PROOF
+        assert [p["text"] for p in posts] == [reply]
+    elif case == "answer_gap":
+        assert (kept["state"], kept["status"]) == (st.WAITING, c.DELIVERED_WAITING)
+        assert "cannot rule out" in kept["last_error"] and not kept.get("reply_text") and not posts
+        due, _ = service._next_check[corr_id]
+        assert due > clock
+        with contextlib.closing(sqlite3.connect(db)) as conn, conn:
+            (missing,) = conn.execute("SELECT value FROM cursorDiskKV WHERE key = ?",
+                                      (f"{cu.history.MESSAGE}{5:012d}",)).fetchone()
+            conn.execute("INSERT INTO cursorDiskKV VALUES (?, ?)",
+                         (f"agentKv:blob:{missing.hex()}", json.dumps(_answer()).encode()))
+        assert service.watch_once() == 1  # the newly written answer cannot change the record before the next look
+        assert service.outbox.get(corr_id) == kept and not posts
+        clock = due
+        assert service.watch_once() == 0
+        ended = service.outbox.get(corr_id)
+        assert (ended["state"], ended["status"], c.letter_taken(ended)) == (st.FAILED, c.REPLY_AMBIGUOUS, True)
+        assert not ended.get("reply_text") and not posts
+    else:
+        assert kept["status"] == c.REPLY_AMBIGUOUS and not kept.get("reply_text") and not posts
+
+
+@pytest.mark.parametrize("message_id", ["m-first", "m-second"])
+def test_cursor_does_not_join_repeated_prompt_text_and_final_across_native_executions(skill, home, monkeypatch,
+                                                                                      message_id):
+    cu, c = skill.cursor, skill.common
+    monkeypatch.setattr(cu, "session_row", lambda sid: ({"sessionId": sid, "status": cu.IDLE}, ""))
+    text, reply = "[Message from Ouroboros · ref: dag-00000000000a] Check the build.", "The build is green."
+    _cursor_turns(home, SID, [(text, [None, reply], "r-first", "m-first"), (text, reply, "r-second", "m-second")],
+                  indexed=2, index_start=40)
+    prompt = _said("user", f"<user_query>{text}</user_query>")
+    db = cu.daemon_dir() / "sessions" / SID / "session.sqlite"
+    with contextlib.closing(sqlite3.connect(db)) as conn, conn:
+        _put_cursor_prompts(conn, [prompt, _said("assistant", _ASKED), _answer(), _said("assistant", reply),
+                                  prompt, _said("assistant", reply)])
+    state, words, mark = cu.progress(SID, {"sent_message_id": message_id, "letter_sha256": c.letter_digest(text)}, "x")
+    assert (state, words, mark["took"]) == ("ambiguous", None, True)
+
+
+@pytest.mark.parametrize("case", ["ordinary", "split_dismissal", "older_answer", "new_frontier", "new_root",
+                                 "append_new_input", "append_to_foreign", "append_and_rewrite", "same_blob_rewrite"])
+def test_cursor_reply_scan_advances_and_checks_its_checkpoint(skill, home, monkeypatch, case):
+    cu, c, history = skill.cursor, skill.common, skill.cursor.history
+    monkeypatch.setattr(cu, "session_row", lambda sid: ({"sessionId": sid, "status": cu.IDLE}, ""))
+    text, reply = "[Message from Ouroboros · ref: dag-00000000000a] Check the build.", "The build is green."
+    _cursor_turns(home, SID, [(text, [None] * 68 + [reply], "r-letter", "m-letter")], indexed=1, index_start=40)
+    shell = [_said("assistant", {"type": "tool-call", "toolName": "Shell"}),
+             _said("tool", {"type": "tool-result", "toolName": "Shell", "result": "ok"})]
+    monkeypatch.setattr(history, "PROMPT_WINDOWS", 1)  # force a cross-observation checkpoint with this short store
+    cards = [_said("assistant", _ASKED), _answer(result=None)] if case in (
+        "split_dismissal", "new_frontier", "new_root", "append_and_rewrite", "same_blob_rewrite") else []
+    if case == "older_answer":
+        cards = [_answer()]  # before the first window, with no call in the prompt list
+    messages = [_said("user", f"<user_query>{text}</user_query>\n"), *(shell * 4), *cards, *(shell * 63),
+                _said("assistant", reply)]
+    foreign = _said("user", "<user_query>other work</user_query>")
+    if case == "append_to_foreign":
+        messages.extend([foreign, *shell])
+    db = cu.daemon_dir() / "sessions" / SID / "session.sqlite"
+    with contextlib.closing(sqlite3.connect(db)) as conn, conn:
+        _put_cursor_prompts(conn, messages)
+    loaded, read_prompt = [], history._prompt_bytes
+
+    def counted(conn, blob_id):
+        loaded.append(blob_id)
+        return read_prompt(conn, blob_id)
+
+    monkeypatch.setattr(history, "_prompt_bytes", counted)
+    decoded, decode = [], history._reply_prompt
+
+    def counted_decode(raw):
+        decoded.append(raw)
+        return decode(raw)
+
+    monkeypatch.setattr(history, "_reply_prompt", counted_decode)
+    words_read, read_words = [], history._words
+
+    def counted_words(conn, turn, limit=None):
+        words_read.append(turn["turn_id"])
+        return read_words(conn, turn, limit)
+
+    monkeypatch.setattr(history, "_words", counted_words)
+    mark = {"sent_message_id": "m-letter", "letter_sha256": c.letter_digest(text)}
+    state, words, mark = cu.progress(SID, mark, "x")
+    assert (state, words, mark["took"]) == ("taken", None, True)
+    assert len(loaded) == history.PROMPT_LOOKBACK
+    assert not words_read  # the pending proof need not decode the native steps
+    scan = mark[history.PROMPT_SCAN]
+    assert scan["before"] == len(messages) - history.PROMPT_LOOKBACK
+    if case.startswith("append_"):
+        # Append a distinct question, or add to the distinct already-seen question; its card belongs to other work.
+        suffix = [_answer(), _said("assistant", "Other answer")] if case == "append_to_foreign" else [foreign, _answer()]
+        with contextlib.closing(sqlite3.connect(db)) as conn, conn:
+            _put_cursor_prompts(conn, suffix, start=len(messages))
+    rewrite = case in ("new_frontier", "new_root", "append_and_rewrite", "same_blob_rewrite")
+    if rewrite:
+        # A new tail alone keeps the fold. A changed reference in its middle, even with the same frontier, does not.
+        replaced = scan["before"] + (0 if case == "new_frontier" else 2)
+        with contextlib.closing(sqlite3.connect(db)) as conn, conn:
+            key = f"{history.MESSAGE}{replaced:012d}"
+            if case == "same_blob_rewrite":
+                (old_blob,) = conn.execute("SELECT value FROM cursorDiskKV WHERE key = ?", (key,)).fetchone()
+                conn.execute("UPDATE cursorDiskKV SET value = ? WHERE key = ?",
+                             (json.dumps(_answer()).encode(), f"agentKv:blob:{old_blob.hex()}"))
+            else:
+                new_blob = os.urandom(32)
+                conn.execute("INSERT INTO cursorDiskKV VALUES (?, ?)",
+                             (f"agentKv:blob:{new_blob.hex()}", json.dumps(_answer()).encode()))
+                conn.execute("UPDATE cursorDiskKV SET value = ? WHERE key = ?", (new_blob, key))
+            if case == "new_root":
+                (raw,) = conn.execute("SELECT value FROM ItemTable WHERE key = ?", (history.MANIFEST,)).fetchone()
+                manifest, new_root = json.loads(raw), os.urandom(32).hex()
+                conn.execute("INSERT INTO cursorDiskKV SELECT ?, value FROM cursorDiskKV WHERE key = ?",
+                             (f"agentKv:blob:{new_root}", f"agentKv:blob:{manifest['latestRootBlobIdHex']}"))
+                manifest["latestRootBlobIdHex"] = new_root
+                conn.execute("UPDATE ItemTable SET value = ? WHERE key = ?", (json.dumps(manifest), history.MANIFEST))
+    monkeypatch.setattr(history, "PROMPT_WINDOWS", 3)  # enough to start over even when the old bytes changed
+    loaded.clear()
+    decoded.clear()
+    state, words, mark = cu.progress(SID, mark, "x")
+    expected = (len(messages) + (2 if case == "append_and_rewrite" else 0)) if rewrite else (
+        scan["before"] + (case == "append_new_input"))
+    assert len(decoded) == expected and len(loaded) == expected + (
+        0 if case == "new_root" else history.PROMPT_LOOKBACK)
+    assert len(words_read) == 1  # even the resumed look reads the native step bodies at most once
+    assert not mark.get(history.PROMPT_SCAN)
+    assert (state, words) == (("replied", reply) if case in ("ordinary", "split_dismissal", "append_new_input",
+                                                          "append_to_foreign") else ("ambiguous", None))
+
+
+@pytest.mark.parametrize("case", ["resume", "append", "row_bound", "byte_bound", "hole", "rewritten"])
+def test_cursor_rechecks_do_not_spend_the_next_prompt_window(skill, home, monkeypatch, case):
+    """A completed run outlives one look. Resume under the same budget, or end without claiming its words."""
+    cu, c, history = skill.cursor, skill.common, skill.cursor.history
+    monkeypatch.setattr(cu, "session_row", lambda sid: ({"sessionId": sid, "status": cu.IDLE}, ""))
+    text, reply = "[Message from Ouroboros · ref: dag-00000000000b] Test.", "Finished."
+    budget = history.PROMPT_LOOKBACK * history.PROMPT_WINDOWS
+    chunks = 2 if case == "append" else 1
+    _cursor_turns(home, SID, [(text, [None] * (chunks * budget // 2) + [reply], "r", "m")], indexed=1)
+    pair = [_said("assistant", {"type": "tool-call", "toolName": "Shell"}),
+            _said("tool", {"type": "tool-result", "toolName": "Shell", "result": "ok"})]
+    messages = [_said("user", f"<user_query>{text}</user_query>"), *(pair * (chunks * budget // 2)),
+                _said("assistant", reply)]
+    if case == "hole":
+        messages[1] = None
+    db = cu._session_dir(SID) / "session.sqlite"
+    with contextlib.closing(sqlite3.connect(db)) as conn, conn:
+        _put_cursor_prompts(conn, messages)
+    mark = {"sent_message_id": "m", "letter_sha256": c.letter_digest(text)}
+    state, words, mark = cu.progress(SID, mark, "x")
+    assert (state, words, mark["took"]) == ("taken", None, True)
+    assert mark[history.PROMPT_SCAN]["before"] == len(messages) - budget
+    if case in ("row_bound", "byte_bound"):
+        monkeypatch.setattr(history, "_PROMPT_RECHECK_ROWS" if case == "row_bound" else "_PROMPT_RECHECK_BYTES",
+                            budget - 1, raising=False)
+        monkeypatch.setattr(history, "_words", lambda *a: pytest.fail("unattributable final was read"))
+        state, words, mark = cu.progress(SID, mark, "x")
+        assert (state, words, mark["took"]) == ("ambiguous", None, True)
+        assert history.PROMPT_SCAN not in mark
+        return
+    if case == "append":
+        with contextlib.closing(sqlite3.connect(db)) as conn, conn:
+            _put_cursor_prompts(conn, [_said("user", "<user_query>New task</user_query>"), _answer()], start=len(messages))
+        state, words, mark = cu.progress(SID, mark, "x")
+        assert (state, words, mark[history.PROMPT_SCAN]["before"]) == ("taken", None, 3)
+    if case in ("hole", "rewritten"):
+        if case == "hole":
+            state, words, mark = cu.progress(SID, mark, "x")
+            assert (state, words, mark[history.PROMPT_SCAN].get("gap")) == ("taken", None, True)
+        with contextlib.closing(sqlite3.connect(db)) as conn, conn:
+            index = 1 if case == "hole" else budget // 2
+            (key,) = conn.execute("SELECT value FROM cursorDiskKV WHERE key=?", (f"{history.MESSAGE}{index:012d}",)).fetchone()
+            conn.execute("INSERT OR REPLACE INTO cursorDiskKV VALUES (?, ?)",
+                         (f"agentKv:blob:{key.hex()}", json.dumps(_answer()).encode()))
+        if case == "rewritten":
+            state, words, mark = cu.progress(SID, mark, "x")
+            assert (state, words) == ("taken", None)
+    state, words, mark = cu.progress(SID, mark, "x")
+    assert (state, words) == (("ambiguous", None) if case in ("hole", "rewritten") else ("replied", reply))
+    assert mark["took"] and history.PROMPT_SCAN not in mark
+
+
+@pytest.mark.parametrize("hook", [False, True])
+@pytest.mark.parametrize("view", ["passive", "inline", "late", "late_cut", "late_gap", "resume_at_expiry"])
+def test_long_cursor_reply_is_found_in_one_look(skill, home, tmp_path, monkeypatch, hook, view):
+    """A complete 67-tool-pair execution, observed only after the answer exists."""
+    cu, c, store = skill.cursor, skill.common, skill.store
+    letter, reply = "[Message from Ouroboros · ref: dag-00000000000a] Check the build.", "The build is green."
+    _cursor_turns(home, SID, [(letter, [None] * 67 + [reply], "r-letter", "m-letter")], indexed=1, index_start=40)
+    call = _said("assistant", {"type": "tool-call", "toolName": "Shell"})
+    result = _said("tool", {"type": "tool-result", "toolName": "Shell", "result": "ok"})
+    pairs = cu.history.PROMPT_LOOKBACK * cu.history.PROMPT_WINDOWS // 2 if view in ("late_cut", "resume_at_expiry") else 67
+    messages = [_said("user", f"<user_query>{letter}</user_query>"), *([call, result] * pairs), _said("assistant", reply)]
+    if view == "late_gap":
+        messages[1] = None
+    with contextlib.closing(sqlite3.connect(cu._session_dir(SID) / "session.sqlite")) as conn, conn:
+        _put_cursor_prompts(conn, messages)
+    monkeypatch.setattr(cu, "session_row", lambda sid: ({"sessionId": sid, "status": cu.IDLE}, ""))
+    service = skill.service.Service(tmp_path / "state")
+    monkeypatch.setattr(service, "_cursor_claim_status", lambda record: "")  # already-proven grant/claim/stop
+    ref, carrier = "dag-00000000000a", "inline" if view == "inline" else "watcher"
+    service.outbox.begin(corr_id=ref, program="cursor", session_id=SID, return_to={"chat_id": 1},
+                         expires_at="1999-01-01T00:00:00+00:00" if view.startswith("late") else
+                         "2999-01-01T00:00:00+00:00")
+    record = service.outbox.transition(ref, states={store.PENDING_SEND}, state=store.WAITING, carrier=carrier,
+                                       via_hook=hook, status=c.DELIVERED_WAITING,
+                                       pre_send_watermark={"letter_sha256": c.letter_digest(letter), "took": True,
+                                                           **({} if hook else {"sent_message_id": "m-letter"})})
+    real, snapshots = cu._look, []
+
+    def look(*args, **kwargs):
+        snapshots.append(args[0])
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(cu, "_look", look)
+    if view == "resume_at_expiry":
+        pending = service._check(record, carrier=carrier)
+        assert pending["state"] == store.WAITING and snapshots == [SID]
+        assert pending["pre_send_watermark"][cu.history.PROMPT_SCAN]["before"] == 2
+        snapshots.clear()
+        record = service.outbox.transition(ref, states={store.WAITING}, expires_at="1999-01-01T00:00:00+00:00")
+    if view == "passive":
+        assert service.read(correlation_id=ref, ctx=_MainCtx())["correlation"]["observed_reply"] == reply
+        assert service.outbox.get(ref) == record
+    else:
+        done = service._check(record, carrier=carrier)
+        if view in ("late_cut", "late_gap"):
+            assert done["state"] == store.EXPIRED and not done.get("reply_text")
+            assert c.letter_taken(done)
+            assert done["pre_send_watermark"][cu.history.PROMPT_SCAN]["before"] == 2
+        else:
+            assert (done["state"], done["reply_text"]) == (store.REPLIED, reply)
+        assert cu.PROMPT_LOOKED not in done["pre_send_watermark"]
+    assert snapshots == [SID]
+
+
 def test_a_cursor_read_pages_its_whole_message_list_back_to_the_first(skill, home, tmp_path, monkeypatch):
     """Cursor's own message list is read a page at a time from the end, and ``earlier.next`` goes on back to its
     first message without a hole or a repeat. Each turn is whole (a choice past the 4,000th character is there); a
-    tool's work is passed over by its head, never loaded; a user message without ``<user_query>`` is the
+    tool batch without a card is skipped without decoding it; a user message without ``<user_query>`` is the
     program's own (``system``); a question card is one turn where it was answered, its title, questions, options
     with their ids and the recorded answer. An unreadable message is one gap in its place. An archived chat is
     closed: no running turn or queue to offer a letter."""

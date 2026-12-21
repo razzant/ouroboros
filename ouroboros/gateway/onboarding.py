@@ -451,8 +451,10 @@ async def resolve_install_preset(
     owner_draft: Optional[ConfiguredSubagents] = None,
     select_model_settings: Optional[Callable[[Mapping[str, Any]], Dict[str, Any]]] = None,
     project_actor_settings: Optional[Callable[[Dict[str, Any]], None]] = None,
+    add_reviewers: bool = True,
 ) -> Tuple[Optional[SubscriptionInstallPreset], Optional[PresetFailure]]:
-    """Zero daemon reads for API/local-only, exactly one when subscriptions exist."""
+    """Zero daemon reads for API/local-only, exactly one when subscriptions exist. ``add_reviewers=False``
+    (``keeps_posted``) picks no reviewer seat; the account and model-list checks stay."""
     snapshot: Dict[str, Any] = {}
     discoveries: Sequence[HarnessDiscovery] = ()
     capability: Mapping[str, Any] = {}
@@ -489,6 +491,7 @@ async def resolve_install_preset(
         model_catalog=snapshot.get("model_catalog") or (),
         select_model_settings=select_model_settings,
         project_actor_settings=project_actor_settings,
+        add_reviewers=add_reviewers,
     )
     if not preset.ok:
         refusal = preset.refusal.as_dict() if preset.refusal else {}
@@ -909,19 +912,12 @@ def with_factory_review_rows(catalog: Mapping[str, Any], doc: Mapping[str, Any])
     return {**catalog, "items": (items + minted)[:MAX_CONFIGURED_SUBAGENTS]}
 
 
-def shown_catalog(preset: SubscriptionInstallPreset, doc: Mapping[str, Any],
-                  owner_draft: Optional[ConfiguredSubagents], *, allow_empty: bool,
-                  kept: bool = False) -> Dict[str, Any]:
-    """The catalog the wizard shows and the completion saves. A posted draft holding reviewers, whose empty pool
-    the owner confirmed, or of a catalog the install ``kept`` (``install_catalog_kept``) stays as posted: re-marking
-    the reviewers the preview showed would mint a twin of each. An unmarked draft of an automatic catalog keeps
-    the reviewers the preset appends."""
-    draft = configured_subagents_dict(owner_draft) if owner_draft is not None else None
-    if draft is not None and (allow_empty or kept
-                              or any(row.get("review_eligible") is True for row in draft["items"])):
-        return draft
-    catalog = json.loads(preset.available_subagents)
-    return catalog if draft is not None else with_factory_review_rows(catalog, doc)
+def keeps_posted(owner_draft: Optional[ConfiguredSubagents], *, allow_empty: bool, kept: bool) -> bool:
+    """Decide before picking seats. Only a missing draft or a legacy unmarked, nonempty draft on an automatic
+    catalog needs reviewer proposals. A disabled mark still counts as a choice; the save judge checks consent."""
+    if owner_draft is None:
+        return False
+    return allow_empty or kept or not owner_draft.items or any(row.review_eligible for row in owner_draft.items)
 
 
 def preset_saving(preset: SubscriptionInstallPreset, catalog: Mapping[str, Any]) -> SubscriptionInstallPreset:
@@ -1033,6 +1029,8 @@ async def api_onboarding_subagents_preview(request: Request) -> JSONResponse:
     # The wizard names the slots still its proposal's. A body without the field may be offered any model the catalog
     # proposes (none over a model of its own); the rest it takes as Start fills it, so a Light or Fallback it sends stays.
     project_tiers = partial(read_retained_tiers, document=stored, chosen=_tiers_chosen(body, current, saved_settings))
+    from ouroboros.gateway.settings import ALLOW_EMPTY_REVIEW_POOL
+    as_posted = keeps_posted(owner_draft, allow_empty=body.get(ALLOW_EMPTY_REVIEW_POOL) is True, kept=kept)
     preset, failure = await resolve_install_preset(
         current,
         subscriptions_connected=subscriptions_connected and not skip_presets,
@@ -1040,6 +1038,7 @@ async def api_onboarding_subagents_preview(request: Request) -> JSONResponse:
         select_model_settings=lambda found: _offered_models(found, current, (
             fill if fill is not None else _start_leaves_open(body, authored) | found.keys()) - authored),
         project_actor_settings=project_tiers,
+        add_reviewers=not as_posted,
     )
     if failure is not None:
         return unsaved_error(
@@ -1050,10 +1049,10 @@ async def api_onboarding_subagents_preview(request: Request) -> JSONResponse:
     assert preset is not None
     current.update(preset.model_settings)  # the one draft its roster, reviewers and limits are made for
     project_tiers(current)  # with the tiers Start reads for it
-    from ouroboros.gateway.settings import ALLOW_EMPTY_REVIEW_POOL
     try:
-        catalog = shown_catalog(preset, current, owner_draft, kept=kept,
-                                allow_empty=body.get(ALLOW_EMPTY_REVIEW_POOL) is True)
+        catalog = json.loads(preset.available_subagents)
+        if owner_draft is None:
+            catalog = with_factory_review_rows(catalog, current)
         if subscriptions_connected and skip_presets and not kept:
             catalog = review_rows_on_main(catalog, current)
         available = normalize_configured_subagents(catalog)[0]
@@ -1220,10 +1219,11 @@ async def api_onboarding_complete(request: Request) -> JSONResponse:
             current.update(preset_fields := preset.settings_keys(include_marker=False))
             disk.update(preset_fields)
     else:
+        as_posted = keeps_posted(owner_draft, allow_empty=allow_empty_pool, kept=install_catalog_kept(stored))
         preset, failure = await resolve_install_preset(
             current, subscriptions_connected=subscriptions_connected, owner_draft=owner_draft,
             select_model_settings=lambda found: _offered_models(found, current, _start_leaves_open(body, authored)),
-            project_actor_settings=project_tiers)
+            project_actor_settings=project_tiers, add_reviewers=not as_posted)
         if failure is not None:
             return failure.as_response()
         preset_reason = "applied"
@@ -1238,9 +1238,8 @@ async def api_onboarding_complete(request: Request) -> JSONResponse:
     if not has_startup_ready_provider(current):
         return unsaved_error("The connected accounts do not provide a Main model. Connect Codex, an API provider, or a local model.",
                              400, code="model_source_unavailable")
-    if install_preset_applied:  # the catalog the preview showed (``shown_catalog``)
-        preset = preset_saving(preset, shown_catalog(preset, current, owner_draft, allow_empty=allow_empty_pool,
-                                                     kept=install_catalog_kept(stored)))
+    if install_preset_applied and owner_draft is None:  # only a generated roster can still need factory API rows
+        preset = preset_saving(preset, with_factory_review_rows(json.loads(preset.available_subagents), current))
         current.update(preset_fields := preset.settings_keys(include_marker=False))
         disk.update(preset_fields)
 

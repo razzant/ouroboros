@@ -484,6 +484,37 @@ test('Second check says its state in one phrase and opens the dedicated permissi
     await settle();
     assert.equal(xhighLegacy.server.writes('/api/owner/safety-model').at(-1).settings.OUROBOROS_MODEL_SAFETY_RECHECK,
         'claudexor::codex=gpt-6.3-astra');
+    // A mark without effort runs at low on the host (safety_evidence reads none as low): the note says so and that Save
+    // makes it High; Save writes the dedicated route as for any other mark.
+    const lowLegacy = await open(t, 'permissions/second-check', { values: {
+        OUROBOROS_MODEL_SAFETY_RECHECK: '',
+        OUROBOROS_SUBAGENTS: JSON.stringify({ enabled: true, items: [{
+            subagent_id: 'deep', enabled: true, rechecks_flags: true, delivery: 'packet',
+            route: { kind: 'api_model', target_id: 'claudexor::codex=gpt-6.3-astra' },
+        }] }),
+    } });
+    assert.match(lowLegacy.container.querySelector('[data-recheck-legacy]').textContent, /low effort.*High effort/);
+    await lowLegacy.container.querySelector('[data-editor-save]').fire('click');
+    await settle();
+    assert.equal(lowLegacy.server.writes('/api/owner/safety-model').at(-1).settings.OUROBOROS_MODEL_SAFETY_RECHECK,
+        'claudexor::codex=gpt-6.3-astra');
+    // A level in the model's name is the one sent, now and after Save (`@default` is this computer's engine): the note
+    // names it instead of a switch from low to High.
+    const namedLegacy = await open(t, 'permissions/second-check', { values: {
+        OUROBOROS_MODEL_SAFETY_RECHECK: '',
+        OUROBOROS_SUBAGENTS: JSON.stringify({ enabled: true, items: [{
+            subagent_id: 'fast', enabled: true, rechecks_flags: true, delivery: 'packet',
+            route: { kind: 'api_model', target_id: 'claudexor@default::cursor =grok-4.7-xhigh-fast' },
+        }] }),
+    } });
+    const namedNote = namedLegacy.container.querySelector('[data-recheck-legacy]').textContent;
+    assert.match(namedNote, /model name.*xhigh effort/i);
+    assert.doesNotMatch(namedNote, /low effort|switches to High/);
+    assert.equal(namedLegacy.container.querySelector('[data-recheck-source]').value, 'subscription:cursor');
+    await namedLegacy.container.querySelector('[data-editor-save]').fire('click');
+    await settle();
+    assert.equal(namedLegacy.server.writes('/api/owner/safety-model').at(-1).settings.OUROBOROS_MODEL_SAFETY_RECHECK,
+        'claudexor::cursor=grok-4.7-xhigh-fast');
 
     // Error envelope handling: 500 with body.saved=true never claims "Not saved.", 409 reloads, unknown stays unknown,
     // and a background read arriving while dirty does NOT overwrite draftBaseline tokens.

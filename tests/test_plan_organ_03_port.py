@@ -139,7 +139,7 @@ def test_cold_collection_reads_a_delegated_seat_attach_only_and_names_a_dead_api
 
     def observe(root, request, slot, row, operation_id, *, controller_known=True, usage_ctx=None, lookup_only=None,
                 prompt_ref=None, raise_source_busy=False, delivery_status=None, decide_claim=False, unattended=False,
-                held_refusal=None):
+                wait=None, held_refusal=None, stop=None):
         assert held_refusal is None
         assert not unattended  # The author is reading this plan.
         assert prompt_ref and raise_source_busy  # the Plan collector must propagate source-read contention
@@ -230,7 +230,7 @@ def test_a_v2_wave_still_owed_at_upgrade_reaches_the_author_as_history_without_w
 
     def observe(root, request, slot, row, operation_id, *, controller_known=True, usage_ctx=None, lookup_only=None,
                 prompt_ref=None, raise_source_busy=False, delivery_status=None, decide_claim=False, unattended=False,
-                held_refusal=None):
+                wait=None, held_refusal=None, stop=None):
         assert held_refusal is None
         assert not unattended  # The live author is reading the old wave.
         assert prompt_ref

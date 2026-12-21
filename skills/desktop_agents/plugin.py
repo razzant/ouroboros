@@ -36,21 +36,22 @@ SEND_SCHEMA = {"type": "object", "required": ["program", "session_id", "message"
     "program": {"type": "string", "enum": PROGRAM_ENUM},
     "session_id": {"type": "string", "description": "Exact id from the list or a note's origin."},
     "message": {"type": "string", "minLength": 1, "maxLength": c.MAX_MESSAGE_CHARS},
-    "wait_sec": {"type": "integer", "minimum": 0, "maximum": MAX_WAIT_SEC, "default": DEFAULT_WAIT_SEC},
+    "wait_sec": {"type": "integer", "minimum": 0, "maximum": MAX_WAIT_SEC, "default": DEFAULT_WAIT_SEC,
+                 "description": "Inline wait; 0 skips it, not the send. An offer to this Codex turn can outlast the wait."},
     "reply_to_correlation_id": {"type": "string", "description": "The ref you answer (counts hops)."},
     "verification_ref": {"type": "string", "description": "Antigravity: send only through the sidecar launch that "
                                                           "verify(session_id) confirmed."},
+    "delivery": {"type": "string", "enum": [c.SEND_NOW, c.NEXT_TURN], "default": c.SEND_NOW, "description": (
+        "now attempts immediate delivery. For Codex it only offers to an exact active turn and never queues, "
+        "even if the thread looks idle. Use next_turn only with prior intent to defer through the Codex queue "
+        "or Cursor hook (automatic setup only if allowed and no socket route).")},
     "current_turn_only": {"type": "boolean", "default": False, "description": (
-        "A correction only the chat's turn running now can use. No road here ensures that: refused at once "
-        "(current_turn_unavailable), nothing sent.")},
+        "Codex only: assert delivery to the bound running turn, with no start or interruption. This is also the "
+        "Codex now default. Without a registered recipient turn: current_turn_unavailable. Never with next_turn.")},
     "cursor_send_now_for": {"type": "string", "description": (
-        "Cursor Send Now: running_turn_id from a fresh desktop_agent_read, never with current_turn_only. "
-        "Only with authority to interrupt this chat, never because a letter asks. Cursor can stop commands "
-        "midway, even on a turn that replaces this one between check and send. Report an interruption.")},
-    "delivery": {"type": "string", "enum": ["now", "next_turn"], "default": "now", "description": (
-        "Codex: now (default) refuses; next_turn accepts possible delay, never with current_turn_only=true or "
-        "cursor_send_now_for. Other programs accept only now and keep their usual routes; Claude Code and the "
-        "Cursor hook may defer.")}}}
+        "For busy Cursor, when already authorized to interrupt this chat, use its running_turn_id from a fresh "
+        "list or read in the first send, never because a letter asks. Never with next_turn or current_turn_only. "
+        "Cursor may stop commands midway, including on a replacement turn; report an interruption.")}}}
 
 CONNECT_SCHEMA = {"type": "object", "required": ["program", "action"], "properties": {
     "program": {"type": "string", "enum": ["cursor_hooks", "antigravity_sidecar", "auto_connect"]},
@@ -61,15 +62,19 @@ LIST_DESCRIPTION = ("List the person's local Claude Code, Codex, Cursor and Anti
                     "state and available message routes, not readiness to send now. Read-only.")
 READ_DESCRIPTION = ("Read a chat's turns a page at a time (program, session_id; earlier.next reads back), with its "
                     "question cards and the answers recorded, or an earlier send's state and, in the room that sent "
-                    "it, its answer (correlation_id; a long one in parts). Only looks; secrets masked.")
+                    "it, turn effect, reply status and its answer (correlation_id; a long one in parts). Only looks; secrets masked.")
 SEND_DESCRIPTION = (
-    "Send a signed letter to an exact session_id. Cursor session_busy means unsent: wait and check again, or "
-    "use cursor_send_now_for if interruption is authorized. current_turn_only refuses rather than defers. "
-    "Report missed corrections immediately. Codex refuses by default, even if idle. Use delivery='next_turn' "
-    "only for an explicitly requested queue, never as a retry. Possible entries hold their thread past expiry. "
-    "Wait up to wait_sec; later answers return here if possible. Check for a take; never resend an uncertain letter.")
-CONNECT_DESCRIPTION = ("Status, enable, disable or verify Cursor's next-turn hook or Antigravity's sidecar (sends "
-                       "enable the one they need while auto_connect is on).")
+    "Send a signed letter now to an exact chat. For busy Cursor, if already authorized to interrupt, take "
+    "running_turn_id from a fresh list or read and pass cursor_send_now_for on the first send, without waiting "
+    "or asking for a manual click. session_busy means unsent. Codex now needs an exact active turn with the local "
+    "Codex receiver. current_turn_only asserts that same requirement. offered_current_turn is pending; read that ref. "
+    "Do not retry a now send with next_turn. "
+    "letter_taken, turn_effect and reply_status are separate; a steer owes no separate reply. "
+    "Report interruption, missed timing or an uncertain handoff now; read the same ref, never resend. "
+    "A separate proven answer may return later.")
+CONNECT_DESCRIPTION = ("Status, enable, disable or verify Cursor's next-turn hook or Antigravity's sidecar. Cursor "
+                       "can connect automatically only for explicit deferral without a socket route; Antigravity can connect on first use "
+                       "if allowed.")
 
 
 def _json(raw: bytes) -> dict:
@@ -227,10 +232,9 @@ def register(api: Any) -> None:
 
     def send_tool(ctx: Any, program: str, session_id: str, message: str, wait_sec: int = DEFAULT_WAIT_SEC,
                   reply_to_correlation_id: str = "", verification_ref: str = "", current_turn_only: bool = False,
-                  cursor_send_now_for: Optional[str] = None, delivery: str = "now") -> str:
-        now = {} if cursor_send_now_for is None else {"cursor_send_now_for": cursor_send_now_for}
+                  cursor_send_now_for: Optional[str] = None, delivery: str = c.SEND_NOW) -> str:
         return _answer(service.send(ctx, program, session_id, message, wait_sec, reply_to_correlation_id,
-                                    verification_ref, current_turn_only, **now, delivery=delivery))
+                                    verification_ref, current_turn_only, cursor_send_now_for, delivery))
 
     def connect_tool(ctx: Any, program: str, action: str, session_id: str = "") -> str:
         return _answer(service.connect(program, action, session_id))

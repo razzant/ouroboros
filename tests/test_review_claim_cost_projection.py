@@ -274,7 +274,7 @@ def test_observed_review_start_joins_live_or_reports_unviewable_acceptance(tmp_p
     monkeypatch.setattr(execution_domain, "run_gateway", lambda *a, **k: engine.gateway())
     observed_runs = []
 
-    def observe(_root, request, _slot, _operation, run_id, invocation, *_args, raise_source_busy):
+    def observe(_root, request, _slot, _operation, run_id, invocation, *_args, raise_source_busy, stop=None):
         assert not raise_source_busy
         assert invocation["task_id"] == request.task_id and invocation["run_id"] == run_id
         observed_runs.append(run_id)
@@ -297,6 +297,139 @@ def test_observed_review_start_joins_live_or_reports_unviewable_acceptance(tmp_p
         engine.settle_result = (404, {})
         again, _ = review_operation._observe_delegated_review(tmp_path, request, slot, row, "op", controller_known=False)
         assert again.usage["claim_resolution"] == actor.usage["claim_resolution"]
+
+
+def _credited_claim_seat(tmp_path, monkeypatch, body):
+    """A credited claim-mode seat of an ended author whose create reply was lost: its engine, its START's sha and one
+    after-end collection pass, whose wait carries over as the owed duty keeps it."""
+    from dataclasses import asdict
+
+    from ouroboros import delegate_invocation, execution_domain, observability
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+    from ouroboros.owner_pause import run_operation
+    from ouroboros.review_dispatch import review_operation_binding, review_reconciliation_identity
+    from ouroboros.review_records import ReviewRequest, ReviewRouteKind
+
+    _billing_trees(tmp_path, "tree")
+    engine = ClaimEngine(tmp_path)
+    engine.create_result, engine.settle_result = "not_received", (503, {})
+    launch = SimpleNamespace(task_id="buyer", root_task_id="tree", drive_root=tmp_path)
+    with engine.gateway() as gateway:
+        assert custody.record_start_requested(tmp_path, task_id="buyer", root_task_id="tree", invocation_id="credit",
+            request=body, route="test", idempotency_key="credit", handshake_store_id=engine.store,
+            source="review_substrate", surface="multi_model_review", slot_id="slot", operation_id="op",
+            **claims.opt_in(gateway))
+        with pytest.raises(ClaudexorUnavailable):
+            run_operation(launch, claims.armed(tmp_path, "credit", "buyer",
+                lambda: gateway.start_run(body, idempotency_key="credit"), first=True, required=True))
+    monkeypatch.setattr(execution_domain, "run_gateway", lambda *a, **k: engine.gateway())
+    # The seat's retained assignment, as its ended author's wave left it; the collector proves the wave from it.
+    request = ReviewRequest(surface="multi_model_review", task_id="buyer", retry_key="wave-credit", goal="review it",
+                            subject="subject", policy={"parts": ["result"], "output_shape": "array"})
+    slot = ReviewSlot(slot_id="slot", model="test", route=ReviewRouteKind.AGENT_SESSION, session_target="codex")
+    request.reconciliation_identity = review_reconciliation_identity(request, [slot], root_task_id="tree")
+    binding = {**review_operation_binding(request, slot, "op"), "pending_invocation_id": "credit"}
+    observability.persist_call(tmp_path, task_id="buyer", call_id="op_prompt", call_type="review_prompt",
+                               payload={"request": asdict(request), "slot": asdict(slot)},
+                               manifest={"review_operation_binding": binding})
+    row = {"operation_id": "op", "slot_id": "slot", "pending_invocation_id": "credit", "usage": {},
+           "operation_state": "in_flight", "status": "not_dispatched", "recovery_binding": binding}
+    seat = SimpleNamespace(engine=engine, wait={}, sha=delegate_invocation.snapshot(tmp_path, ["credit"])["credit"][0][
+        "request"]["request_ref"]["sha256"])
+    seat.collect = lambda: review_operation.collect_recorded_review_actor(
+        tmp_path, task_id="buyer", surface="multi_model_review", row=row, retry_key=request.retry_key,
+        root_task_id="tree", unattended=True, wait=seat.wait)
+    return seat
+
+
+def test_credited_accepted_claim_with_a_busy_start_body_stays_owed_until_it_reads(tmp_path, monkeypatch):
+    """The after-end collector reads a credited claim whose START envelope is busy: an unread outcome retried at $0,
+    no settle request, no POST and one body read; once readable it is the never-busy outcome, an owed in-flight seat,
+    never closed. Later unchanged passes of the same wait keep only that this exact START asked for credit: each asks
+    its claim again, none reads the envelope (#3813)."""
+    from ouroboros import delegate_invocation, observability
+    from ouroboros.evidence_packs import EvidenceUnavailable
+
+    seat = _credited_claim_seat(tmp_path, monkeypatch, {"prompt": "Review it",
+                                                        "creditApproval": {"client": "test-client", "revisions": ["grant"]}})
+    engine, collect = seat.engine, seat.collect
+    engine.settle_result = (200, {"status": "accepted_unavailable", "acceptedAs": {"kind": "job", "id": "original-job"},
+                                  "reason": "generation_unavailable"})
+    monkeypatch.setattr(review_operation, "_attach_only_run", lambda *a, **k: pytest.fail("no run is bound"))
+    readable, reads, busy = observability.read_blob_ref, [], [True]
+
+    def start_body(root, ref, **kwargs):
+        if isinstance(ref, dict) and ref.get("sha256") == seat.sha:
+            reads.append(ref["sha256"])
+            if busy[0]:
+                raise EvidenceUnavailable("the retained START envelope is temporarily busy", reason="busy")
+        return readable(root, ref, **kwargs)
+
+    monkeypatch.setattr(observability, "read_blob_ref", start_body)
+    settles = len(engine.settle_requests)
+    unread = collect()
+    assert unread["failure_code"] == review_operation.UNREAD_OUTCOME and unread["late_result_pending"], unread
+    assert (len(reads), len(engine.settle_requests), len(engine.creates)) == (1, settles, 1)
+    assert delegate_invocation.snapshot(tmp_path, ["credit"])["credit"][0]["state"] == "pending"
+    busy[0] = False
+    actor = collect()
+    assert (actor["operation_state"], actor["late_result_pending"], len(engine.creates)) == ("in_flight", True, 1)
+    assert actor["usage"]["engine_claim"] == "accepted" and actor["usage"]["start_lookup"] == "found"
+    assert actor["usage"]["claim_resolution"]["accepted_as"]["id"] == "original-job"
+    assert len(reads) == 2 and len(engine.settle_requests) == settles + 1
+    assert set(seat.wait["credit_start"]) == {"source"} and seat.wait["credit_start"]["source"]["source_sha256"] == seat.sha
+    for repeat in (2, 3):
+        assert collect() == actor, "an unchanged pass answers the same owed seat"
+        assert len(reads) == 2 and len(engine.settle_requests) == settles + repeat and len(engine.creates) == 1
+
+
+@pytest.mark.parametrize("busy", [False, True], ids=["start-reads", "start-busy-then-reads"])
+def test_a_claim_bound_run_is_read_only_against_its_original_schema(tmp_path, monkeypatch, busy):
+    """#3813: the after-end read whose claim binds the original run reads that run only against the schema its START
+    asked for, through the same wait. A START that cannot be read right after the binding defers that read (a bound
+    pending seat, nothing read without its schema), and the next pass reads the run against the original schema."""
+    from ouroboros import delegate_accepted, delegate_invocation, observability
+    from ouroboros.evidence_packs import EvidenceUnavailable
+    from ouroboros.review_execution import review_session_output_schema
+
+    schema = review_session_output_schema("multi_model_review", "array")
+    assert schema
+    seat = _credited_claim_seat(tmp_path, monkeypatch, {"prompt": "Review it", "outputSchema": schema, "harnesses": ["codex"],
+                                                        "creditApproval": {"client": "test-client", "revisions": ["grant"]}})
+    engine = seat.engine
+    engine.pending["credit"]["job"] = engine.accept("credit", engine.pending["credit"]["body"], state="running")
+    engine.settle_result = None  # the claim settles to the original accepted job, a running run
+    observed, readable, bind, unreadable = [], observability.read_blob_ref, delegate_accepted.recover, [False]
+
+    def attach(_root, _request, _slot, _operation, run_id, invocation, _usage_ctx, _prompt_ref, wait, *, raise_source_busy,
+               stop=None):
+        observed.append((run_id, invocation["request"].get("outputSchema"), wait is seat.wait))  # the run is still live
+
+    def start_body(root, ref, **kwargs):
+        if unreadable[0] and isinstance(ref, dict) and ref.get("sha256") == seat.sha:
+            raise EvidenceUnavailable("the retained START envelope is temporarily busy", reason="busy")
+        return readable(root, ref, **kwargs)
+
+    def bound_then_busy(*args, **kwargs):  # the START envelope turns busy right after the claim's binding lands
+        try:
+            return bind(*args, **kwargs)
+        finally:
+            unreadable[0] = busy
+
+    monkeypatch.setattr(review_operation, "_attach_only_run", attach)
+    monkeypatch.setattr(observability, "read_blob_ref", start_body)
+    monkeypatch.setattr(delegate_accepted, "recover", bound_then_busy)
+    first = seat.collect()
+    run_id = first["usage"]["delegated_run_id"]
+    assert run_id and delegate_invocation.snapshot(tmp_path, ["credit"])["credit"][0]["state"] == "started"
+    assert (first["operation_state"], first["late_result_pending"], len(engine.creates)) == ("in_flight", True, 1)
+    if busy:
+        assert observed == [] and "wire" not in seat.wait, "no answer read without its schema, no unread wire kept"
+        unreadable[0] = False
+        again = seat.collect()
+        assert (again["operation_state"], again["usage"]["delegated_run_id"]) == ("in_flight", run_id)
+    assert observed == [(run_id, schema, True)] and len(engine.creates) == 1
+    assert seat.wait["wire"]["body"]["outputSchema"] == schema
 
 
 def test_fresh_claim_create_checks_stop_after_its_registered_handoff(tmp_path, monkeypatch):

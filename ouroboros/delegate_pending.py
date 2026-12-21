@@ -462,7 +462,8 @@ def replay_store_unproven(record: Dict[str, Any], serving_store_id: Any, *, requ
 
 
 def request_body(drive_root: Any, row: Dict[str, Any], *,
-                 raise_unavailable: bool = False, raise_source_busy: bool = False) -> Optional[Dict[str, Any]]:
+                 raise_unavailable: bool = False, raise_source_busy: bool = False,
+                 raise_retryable: bool = False) -> Optional[Dict[str, Any]]:
     """Resolve the canonical replay envelope, legacy inline first, then raw CAS.
 
     The raw CAS blob holds the full unredacted envelope, stored before the
@@ -474,6 +475,8 @@ def request_body(drive_root: Any, row: Dict[str, Any], *,
     unknown too, never unrecorded: ``raise_unavailable`` hands its
     ``EvidenceUnavailable`` to a caller that would otherwise record the request as
     unrecorded. ``raise_source_busy`` passes only typed contention to a collector.
+    ``raise_retryable`` (a collector's strict read) also passes an ordinary I/O failure a later read may heal
+    (``_retryable_io``); absence and corrupt bytes still answer None.
     """
     inline = row.get("request")
     if isinstance(inline, dict) and inline:
@@ -493,10 +496,18 @@ def request_body(drive_root: Any, row: Dict[str, Any], *,
                 expected_kind="txt", task_id=task_id))}
     except Exception as exc:
         if ((raise_unavailable and isinstance(exc, EvidenceUnavailable))
-                or (raise_source_busy and evidence_read_contended(exc))):
+                or ((raise_source_busy or raise_retryable) and evidence_read_contended(exc))
+                or (raise_retryable and _retryable_io(exc))):
             raise
         return None
     return body if isinstance(body, dict) and body else None
+
+
+def _retryable_io(exc: BaseException) -> bool:
+    """An I/O failure (EIO, a timeout) that says nothing about the bytes: not a missing file, not a damaged stream."""
+    import gzip
+
+    return isinstance(exc, OSError) and not isinstance(exc, (FileNotFoundError, gzip.BadGzipFile))
 
 
 __all__ = ["pending_invocations", "remote_phase_admits", "replay_store_unproven", "request_body"]

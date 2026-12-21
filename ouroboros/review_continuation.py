@@ -44,7 +44,7 @@ import time
 from contextlib import ExitStack
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 PREFIX = "review_continue_"
 WINDOW_SPENT = "continuation_window_spent"
@@ -506,6 +506,11 @@ def _prepare(ctx: Any, custody: Any, record: Dict[str, Any], roster: Roster, sea
              "origin_invocation_id": origin, "predecessor_invocation_id": str(invocation.get("invocation_id") or ""),
              "surface": surface, "max_seconds": body.get("maxSeconds"), "window_end": window_end, "stop": stop,
              "decided_by_task": str(getattr(ctx, "task_id", "") or "")}
+    if own_run and ((row.get("usage") or {}).get("partial_output") or {}).get("retry") == "transient":
+        # Keep only the evidence address and typed need to read; the receipt still owns the words.
+        entry["stopped_row"] = {**{key: row[key] for key in ("slot_id", "operation_id", "status", "failure_code", "model",
+                                 "operation_state") if key in row},
+                                "usage": {"partial_output": {"partial": True, "votes": False, "retry": "transient"}}}
     from ouroboros.review_dispatch import review_operation_binding
 
     prompt_payload = {"request": asdict(request), "slot": asdict(slot), "session_prompt": prompt,
@@ -605,7 +610,9 @@ def _record_choice(drive: Any, record: Dict[str, Any], choices: List[_Choice]) -
         if not reopened:
             return {**payload, "rows": rows}
         before = dict(payload.get("verdict") or {})
-        verdict = ledger.reduce_verdict(rows, dispatch_refusal=payload.get("dispatch_refusal"), pending=True)
+        # The same recorded-decision reduction as a settlement: a reopen never re-derives an older body's decisions.
+        verdict = ledger.reduce_verdict(rows, dispatch_refusal=payload.get("dispatch_refusal"), pending=True,
+                                        recorded=ledger._recorded_decisions(before, rows))
         verdict.update({key: list(before.get(key) or []) for key in (*ledger.HEAVY_VERDICT_FIELDS, "degraded_reasons", "wave_failures")})
         return {**payload, "rows": rows, "verdict": verdict, "state": ledger.STATE_PENDING, "cost": ledger.record_cost(rows),
                 "panel": {**dict(payload.get("panel") or {}), "not_reached": ledger.panel_not_reached(rows)}}
@@ -661,6 +668,112 @@ def continued_operations(record: Dict[str, Any]) -> List[str]:
                   if row.get("superseded_operation_ids"))
 
 
+def frozen_rows(custody: Any, record: Dict[str, Any], attempt: Any, *, stop: Any = None) -> Iterator[Tuple[str, str, Dict[str, Any]]]:
+    """``(surface, slot_id, row)``: each exact stopped row a recorded Continue superseded, as its decision kept it
+    (``stopped_row``), for a late mark's words only (``review_owner_custody.recover_stop_words``); it votes nothing
+    and never replaces the current roster. One per decision, so a seat continued twice yields both of its stops. A
+    decision proves its row only when that row names the decision's predecessor operation and seat, the successor is
+    that decision's own (``successor_operation_id``), the seat's lineage and the attempt row's current roster row of
+    that seat both list the predecessor (``superseded_operation_ids``), and the predecessor's START binds the same
+    task, seat, operation and surface (#3813). Anything unproven is skipped, never inferred."""
+    from ouroboros.review_pause import _ask_stop, _left_rows
+    from ouroboros.delegate_invocation import invocation_state
+    from ouroboros.review_dispatch import invocation_mismatch
+
+    rid, task = str(record.get("record_id") or ""), str(record.get("task_id") or "")
+    carried = {(kind, slot): {str(op) for op in row.get("superseded_operation_ids") or ()}
+               for kind, slot, row in (_left_rows(attempt) if attempt is not None else ())}
+    for seat in record.get("rows") or []:
+        sid = str(seat.get("seat_id") or "")
+        lineage = {str(op) for op in seat.get("superseded_operation_ids") or ()}
+        for entry in seat.get("continuations") or []:
+            row, prior, token = entry.get("stopped_row"), str(entry.get("supersedes") or ""), entry.get("predecessor_invocation_id")
+            surface = str(entry.get("surface") or "")
+            if (not isinstance(row, dict) or not prior or not token or str(row.get("operation_id") or "") != prior
+                    or str(row.get("slot_id") or sid) != sid or prior not in lineage or prior not in carried.get((surface, sid), ())
+                    or entry.get("operation_id") != successor_operation_id(rid, sid, prior)):
+                continue
+            _ask_stop(stop)
+            start = invocation_state(custody, str(token))
+            binding = {"task_id": task, "slot_id": sid, "operation_id": prior, "surface": surface}
+            if root_task := getattr(attempt, "root_task_id", ""):
+                binding["root_task_id"] = root_task
+            if start is None or invocation_mismatch(start, binding, set()):
+                continue
+            yield surface, sid, {**row, "pending_invocation_id": str(token), "frozen_by": str(entry["operation_id"])}
+
+
+def _stop_seat_key(seat):
+    return tuple(str(seat.get(key) or "") for key in ("surface", "slot_id", "operation_id"))
+
+
+def _stop_partial(seat):
+    return (seat.get("usage") or {}).get("partial_output") or {}
+
+
+def stop_read_publication_facts(outcome, seats):
+    """The whole wave already reported these exact stops, as words or a final gap. Never claim a transient read."""
+    keys = {_stop_seat_key(seat) for seat in seats if seat.get("operation_id")
+            and (partial := _stop_partial(seat)).get("retry") != "transient"
+            and (partial.get("text") or partial.get("gap"))}
+    return {**(outcome or {}), "stop_read_owned": json.dumps(sorted(keys))} if keys else outcome
+
+
+def late_stop_reads(duty, record, attempt, seats, *, stop=None):
+    """``(history, readable, elsewhere)`` for the room, never for the verdict or attempt. A Continue's notice reads
+    its new generation. The exact base stop_read duty owns superseded stops and those Continue left in place;
+    after its publication, only proven words or final gaps are owned. One addressed lookup, no history scan.
+    """
+    from ouroboros import store
+    from ouroboros.chronicle_store import ChronicleStore, is_late_review_mark
+    from ouroboros.late_review_marks import OWED_SET
+    from ouroboros.review_pause import _ask_stop, _custody_root, _left_binding, _left_mark_id, _left_publication_id, _left_review_root
+
+    root = _custody_root(duty)
+    history = list(frozen_rows(root, record, attempt, stop=stop))
+    if not (attempt is not None and duty.get("continued") and duty["surface"] == "change"
+            and duty["task_id"] == attempt.task_id and _left_binding(duty, attempt) == "record"):
+        return history, seats, []
+    current = {_stop_seat_key(seat) for seat in seats if _stop_partial(seat) and seat.get("operation_id")
+               and seat["operation_id"] not in duty["continued"]}
+    if not (history or current):
+        return history, seats, []
+    base = {**duty, "continued": ()}
+    mark_id = _left_mark_id(base)
+    _ask_stop(stop)
+    with store.open_store(root, write=False) as txn:
+        held = txn.get_row(OWED_SET, mark_id) or {}
+    owner = held.get("left_review") or {}
+    if (owner.get("left") == "stop_read" and owner.get("task_id") == duty["task_id"]
+            and _left_mark_id(owner) == mark_id and _left_binding(owner, attempt) == "record"
+            and _left_review_root(owner) == _left_review_root(duty)):
+        history = []  # this exact base still owes the same reads
+    else:
+        _ask_stop(stop)
+        mark = ChronicleStore(root).get(mark_id) or {}
+        publication = mark["review"] if is_late_review_mark(mark) else held.get("record") or {}
+        subject = publication.get("subject") or {}
+        if (publication.get("publication_id") != _left_publication_id(base) or publication.get("task_id") != duty["task_id"]
+                or subject.get("retry_key") != duty["retry_key"] or subject.get("record_id") != duty["record_id"]):
+            return history, seats, []
+        try:
+            owned = json.loads((publication.get("outcome") or {}).get("stop_read_owned") or "[]")
+        except (TypeError, ValueError):
+            return history, seats, []
+        keys = {tuple(key) for key in owned if isinstance(key, list) and len(key) == 3
+                and all(isinstance(part, str) and part for part in key)} if isinstance(owned, list) else set()
+        history = [item for item in history if (*item[:2], item[2]["operation_id"]) not in keys]
+        current.intersection_update(keys)
+    readable, elsewhere = [], []
+    for seat in seats:
+        if _stop_seat_key(seat) in current:
+            # Keep the failed seat's recorded state, not a second reading or an old transient gap.
+            elsewhere.append({**seat, "usage": {k: v for k, v in seat["usage"].items() if k != "partial_output"}})
+        else:
+            readable.append(seat)
+    return history, readable, elsewhere
+
+
 def _decision_author(record: Dict[str, Any], decision: Dict[str, Any]) -> str:
     return str(decision.get("decided_by_task") or record.get("task_id") or "")
 
@@ -677,17 +790,14 @@ def _generation(record: Dict[str, Any], seat: Dict[str, Any], decision: Dict[str
             len(seat.get("continuations") or ()), tuple(str(op) for op in seat.get("superseded_operation_ids") or ()))
 
 
-def unsent_decisions(drive: Any, record_id: str, seats: List[Dict[str, Any]], *, author: str = "",
+def unsent_decisions(drive: Any, doc: Dict[str, Any], seats: List[Dict[str, Any]], *, author: str = "",
                      attempt: Any = None, attempt_root: Any = None, settlement: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
     """Plan ``not_dispatched`` closures for choices whose verified holder ended before dispatch (uncarried or stopped at
-    ``HANDOFF_UNSENT``); the attempt-row CAS and START retirement run inside ``settlement["accept"]`` under the ledger lock."""
-    from ouroboros import review_ledger as ledger
+    ``HANDOFF_UNSENT``), from ``doc``, the record its caller already read strictly: no second read here, whose failure
+    could only drop the checks below. The attempt-row CAS and START retirement run inside ``settlement["accept"]``
+    under the ledger lock, which recomputes each generation and live holder on the locked record."""
     from ouroboros.review_state_custody import confirm_unsent_continuation_row, continuation_decision_state, plan_unsent_continuation_rows
 
-    try:
-        doc = (ledger.load_record(drive, record_id) if record_id else None) or {}
-    except (OSError, ValueError):
-        return []
     owner, decisions = str(author or ""), current_decisions(doc)
     rows_by_seat = {str(r.get("seat_id") or ""): r for r in doc.get("rows") or [] if isinstance(r, dict)}
     carried = {(str(s.get("slot_id") or ""), str(s.get("operation_id") or "")) for s in seats

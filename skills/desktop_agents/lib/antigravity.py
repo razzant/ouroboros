@@ -15,9 +15,11 @@ nothing in time is ``busy`` (it answers one request at a time), and one that pro
 steps) is ``session_not_started``.
 
 Our letter in the transcript is only a ``SYSTEM_MESSAGE`` from ``SYSTEM`` carrying exactly the letter sent, bare
-or in the agent-message wrapper with ``sender=system`` (``_ours``); the answer is the model's own finished text after
-it (``_model_answer``), and ends at the next input of anyone else (the person, or another agent's message).
-One exact restart notice can follow the letter in an otherwise clean, idle chat; see ``progress``.
+or in the agent-message wrapper with ``sender=system`` (``_ours``). Neither agentapi's receipt nor that record names
+an active turn. A busy or unreadable pre-send state, or work between the send position and our letter, prevents
+assigning a separate answer. In an otherwise idle chat, the model's own finished text after our letter ends at the
+next input or the transcript's observed end when the chat is idle again. One exact restart notice can follow
+our letter in a continuous transcript; see ``progress``.
 """
 from __future__ import annotations
 
@@ -31,6 +33,8 @@ import sqlite3
 import stat
 from datetime import datetime
 from typing import Callable, Optional
+
+from ouroboros.secret_masking import MaskingFailed
 
 from . import common as c
 
@@ -107,9 +111,10 @@ def local_path(uri: str) -> str:
 def _state(row: dict) -> str:
     if row.get("killed"):
         return "closed"
-    if row.get("not_fully_idle") or str(row.get("status") or "").endswith("RUNNING"):
+    status = row.get("status")
+    if row.get("not_fully_idle") or status in ("RUNNING", "CASCADE_RUN_STATUS_RUNNING"):
         return "busy"
-    return "idle" if str(row.get("status") or "").endswith("IDLE") else "unknown"
+    return "idle" if status in ("IDLE", "CASCADE_RUN_STATUS_IDLE") else "unknown"
 
 
 def _confirmed_idle(row: dict) -> bool:
@@ -311,13 +316,18 @@ def target(conversation_id: str, state_dir: pathlib.Path) -> tuple[Optional[dict
 
 
 def watermark(row: dict) -> dict:
+    """The letter's watch anchor: the transcript position ``target`` took before it read the summary row (``_at``),
+    kept across the whole connection, so input that reaches the transcript while the launch is checked or the letter
+    prepared stays inside the watched window; without one (a direct look) the transcript's current end. The file
+    identity travels with the offset. Keep just the expected next index after a completed reply, never its text."""
     path = transcript(str(row["conversation_id"]))
-    at = row.get("_at")
-    state = _state(row) if at else "unknown"
+    seen = row["_at"] if "_at" in row else _file(path)
+    state = _state(row) if seen else "unknown"
     if state == "idle" and not _confirmed_idle(row):
         state = "unknown"
-    seen = at if state == "idle" else _file(path)
-    return {"path": str(path), "offset": seen[2] if seen else 0, "pre_send_state": state,
+    return {"path": str(path), "offset": seen[2] if seen else 0,
+            "pre_send_state": state,
+            "after_reply": _after_reply(path, seen[:2], seen[2]) if seen and state == "idle" else None,
             **({"file": seen[:2]} if seen else {})}
 
 
@@ -359,7 +369,8 @@ def send(row: dict, text: str, *, room: str, state_dir: pathlib.Path, corr_id: s
     except (OSError, ValueError):  # the request may have reached the sidecar; no receipt
         return c.SENT_UNCONFIRMED, "no complete sidecar receipt; the letter may have arrived; not resent"
     if answer.get("ok") is True and answer.get("outcome") == "accepted":  # the chat's own record is read after it
-        return c.DELIVERED_WAITING, f"agentapi accepted the letter ({_said(answer)})"
+        return c.DELIVERED_WAITING, (f"agentapi accepted the letter ({_said(answer)}); when the chat takes it is "
+                                    "not confirmed")
     if answer.get("refused") is True:  # the grant was refused before agentapi ran: nothing was sent
         return c.ADAPTER_NOT_CONNECTED, ("Ouroboros did not grant this letter (stopped, Panic, skill off or a stale "
                                          "request); nothing sent")
@@ -446,106 +457,149 @@ def _model_answer(row: dict) -> bool:
         and bool(str(row.get("content") or "").strip())
 
 
-def _follows_reply(path: pathlib.Path, identity: list, start: int, index: int) -> bool:
+def _after_reply(path: pathlib.Path, identity: list, start: int) -> Optional[int]:
     """Idle after a restart can also mean interrupted. Check the last complete step at the original position."""
-    if start <= 0 or index <= 0:
-        return False
+    if start <= 0:
+        return None
+    try:
+        with path.open("rb") as handle:
+            opened = os.fstat(handle.fileno())
+            if [opened.st_dev, opened.st_ino] != identity:
+                return None
+            rows, _ = c.jsonl_window_on(handle, start, c.TAIL_BYTES)
+    except (OSError, ValueError):
+        return None
+    prior = rows[-1] if rows else {}
+    step = prior.get("step_index")
+    if (not c.is_gap(prior) and type(step) is int and step >= 0
+            and isinstance(prior.get("content"), str) and _model_answer(prior)):
+        return step + 1
+    return None
+
+
+def _at_line_boundary(path: pathlib.Path, identity: list, offset: int) -> bool:
+    """Prove the read did not start inside a row whose newline was still owed."""
+    if offset == 0:
+        return True
     try:
         with path.open("rb") as handle:
             opened = os.fstat(handle.fileno())
             if [opened.st_dev, opened.st_ino] != identity:
                 return False
-            rows, _ = c.jsonl_window_on(handle, start, c.TAIL_BYTES)
-    except (OSError, ValueError):
+            handle.seek(offset - 1)
+            return handle.read(1) == b"\n"
+    except OSError:
         return False
-    prior = rows[-1] if rows else {}
-    step = prior.get("step_index")
-    return (not c.is_gap(prior) and type(step) is int and step == index - 1
-            and isinstance(prior.get("content"), str) and _model_answer(prior))
 
 
 def progress(mark: dict, corr_id: str, conversation_id: str) -> tuple[str, Optional[str], dict]:
-    """Read one bounded window after the mark and keep masked model text until the next input or a complete idle read.
-
-    For a chat observed idle after a finished answer, the first step after our letter can be the restart notice.
-    The mark carries activity before the letter and this one-step window across reads of the same file. Every other
-    input ends the reply window. A gap inside the turn leaves the answer ambiguous.
-    """
+    """Observe one bounded transcript window. Preserve an exact take separately from answer attribution. Activity
+    before the letter (including an unreadable row) can leave only a shared answer, as can a non-idle send. An idle
+    snapshot alone proves no steering: it only allows reading an otherwise separate answer. The mark keeps that
+    answer's masked words until the next input or a complete read of the same file with the chat idle again.
+    Only the first numbered step after our letter can be a restart notice. Once passed, all steps through
+    the answer must be consecutive, including across reads."""
     if not mark.get("path"):
         return "queued", None, mark
     previous = mark
     path = pathlib.Path(mark["path"])
-    before, seen = _file(path), bool(mark.get("seen"))
+    before = _file(path)
+    seen = bool(mark.get("seen"))
     waiting = "running" if seen else "queued"
     if before is None:
         return waiting, None, mark
-    file, idle = mark.get("file"), mark.get("pre_send_state") == "idle"
     start = int(mark.get("offset") or 0)
-    anchored = idle and bool(file) and not mark.get("mixed")
-    if (file and file != before[:2]) or before[2] < start:
-        if seen:
-            return "ambiguous", None, mark
-        # Rotation before the letter still allows an ordinary answer. Never pass a notice on this new file.
-        start, anchored = 0, False
+    mixed = mark.get("pre_send_state") != "idle" or bool(mark.get("mixed"))
+    rotated = before[2] < start or (mark.get("file") and mark["file"] != before[:2])
+    expected = mark.get("after_reply")
+    if rotated:
+        if mixed or seen or mark.get("took") or expected is None:
+            return _ambiguous(mark)
+        start = 0  # never seek in another file using the original offset
     rows, offset = c.jsonl_after(path, start)
-    if anchored and offset != start:
-        observed = _file(path)
-        if observed is None:
-            return waiting, None, previous
-        if observed[:2] != file or offset < start or observed[2] < offset:
-            if not seen and not any(_ours(row, mark) for row in rows):
-                return "queued", None, {**previous, "offset": 0, "mixed": True}
-            return "ambiguous", None, previous
-    mark = {**mark, "file": before[:2]}
-    # A newline alone may have finished the row that was partial at target selection.
-    # Advancing past it must not turn that position into a clean restart anchor.
-    mixed = not anchored or (not seen and not rows and offset != start)
+    observed = _file(path)
+    if observed is None:
+        return waiting, None, mark
+    if observed[:2] != before[:2] or offset < start or observed[2] < offset:
+        if not seen and not mark.get("took") and not any(_ours(row, mark) for row in rows):
+            # We may still find the exact input on the next read, but cannot exclude intervening work.
+            return "queued", None, {**mark, "offset": 0, "file": observed[:2], "mixed": True}
+        return _ambiguous(mark)
+    if rotated:
+        if not rows:
+            return ("queued", None, mark) if not offset else _ambiguous(mark)
+        # A new file can continue an ordinary reply only when it starts with our exact next step.
+        if (type(rows[0].get("step_index")) is not int or rows[0]["step_index"] != expected
+                or not c.is_our_letter(_canonical_body(rows[0], "HIGH"), mark)):
+            return _ambiguous(mark)
+        expected = None  # never skip a restart notice across files
+        # Masking can fail transiently. Retry from this verified file, never the old file's end.
+        previous = {**previous, "offset": 0, "file": before[:2], "after_reply": None}
+    elif not seen and not mixed and "after_reply" not in mark and mark.get("file") and rows:
+        expected = _after_reply(path, before[:2], start)  # a still-waiting 1.0.5 letter
+    mark = {**mark, "offset": offset, "file": before[:2]}
+    if not seen and not mixed and offset != start:
+        # The terminator of a pre-existing input can be followed by the letter and a shared answer in this read.
+        mixed = not rows or not _at_line_boundary(path, before[:2], start)
+    if seen and mixed:
+        return _ambiguous(mark)
     said, ended = list(mark.get("said") or []), False
-    # A numbered letter opens exactly one slot. Once used, require consecutive steps through the reply.
-    next_step = mark.get("next_step") if anchored and seen else None
-    passed = bool(mark.get("passed_notice"))
+    next_step, passed = mark.get("next_step"), bool(mark.get("passed_notice"))
     for row in rows:
-        if c.is_gap(row):
-            if seen:
-                return "ambiguous", None, {**mark, "offset": offset, "seen": True, "said": said}
-            mixed = True
-            continue
-        ours, index = _ours(row, mark), row.get("step_index")
+        index = row.get("step_index")
         if not seen:
-            seen = ours
-            if (seen and not mixed and not said and type(index) is int
-                    and c.is_our_letter(_canonical_body(row, "HIGH"), mark)
-                    and _follows_reply(path, file, start, index)):
-                next_step = index + 1
-            mixed = mixed or not seen
+            seen = _ours(row, mark)
+            if seen:
+                mark = {**mark, "seen": True, "took": True}
+                if mixed:
+                    return _ambiguous(mark)
+                if (not said and type(index) is int and index == expected
+                        and c.is_our_letter(_canonical_body(row, "HIGH"), mark)):
+                    next_step = index + 1
+            elif c.is_gap(row) or _input(row) or row.get("source") == "MODEL":
+                mixed = True
+            expected = None
+            mark["after_reply"] = None
             continue
+        if c.is_gap(row) or _ours(row, mark):  # an unread step or a repeated copy cannot identify one answer
+            return _ambiguous(mark)
         adjacent = type(index) is int and index == next_step
         if passed:
             if not adjacent:
-                return "ambiguous", None, mark
+                return _ambiguous(mark)
             next_step = index + 1
         elif next_step is not None:
             if adjacent and not said and _canonical_body(row, "LOW") == _RESTART_NOTICE:
                 next_step, passed = index + 1, True
                 continue
             next_step = None
-        if _input(row) and (not ours or passed):
+        if _input(row):
             ended = True
             break
         if _model_answer(row):
-            said.append(c.redact(row["content"], None))
-    mark = {**mark, "offset": offset, "seen": seen, "said": said}
-    if idle:
-        mark.update(mixed=mixed, next_step=next_step, passed_notice=passed)
+            try:
+                said.append(c.redact(row["content"], None))
+            except MaskingFailed:
+                return "unmasked", None, {**previous, "took": True, "turn_effect": "unknown"}
     if not seen:
-        return "queued", None, mark
-    summary = c.first(_summaries("AND conversation_id = ?", (conversation_id,), 1)) or {}
-    if said and (ended or (_confirmed_idle(summary) if passed else _state(summary) == "idle")):
-        observed = _file(path)
+        return "queued", None, {**mark, "mixed": mixed}
+    mark.update(took=True, next_step=next_step, passed_notice=passed)
+    if said:
+        row = {} if ended else c.first(_summaries("AND conversation_id = ?", (conversation_id,), 1)) or {}
+        observed = _file(path)  # the summary could have changed while this file grew or was replaced
         if observed is None:
             return waiting, None, previous
         if observed[:2] != mark["file"] or observed[2] < offset:
-            return "ambiguous", None, mark
-        if ended or observed[2] == offset:
+            return _ambiguous(mark)
+        if ended or (observed[2] == offset and (_confirmed_idle(row) if passed else _state(row) == "idle")):
             return "replied", "\n".join(said), mark
-    return ("ambiguous" if ended else "running"), None, mark
+    if ended:
+        return _ambiguous(mark)
+    return "running", None, {**mark, "said": said}
+
+
+def _ambiguous(mark: dict) -> tuple[str, None, dict]:
+    mark = {k: v for k, v in mark.items() if k != "said"}
+    if mark.get("seen"):
+        mark.update(took=True, turn_effect="unknown")
+    return "ambiguous", None, mark

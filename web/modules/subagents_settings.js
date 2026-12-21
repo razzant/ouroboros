@@ -331,7 +331,7 @@ function reviewPoolSummary(state, settings = false) {
     if (!note && payload.config_error) note = `The saved review pool has an error: ${payload.config_error}`;
     note = [note, migration.current, credentialsNote(payload)].filter(Boolean).join(' ');
     return {
-        count: `Reviewers: ${pool}`,
+        count: state.loaded ? `Reviewers: ${pool}` : '',
         // Said when it matters: Delegation off leaves review on for the marked rows.
         stays: !marked || state.setting?.enabled ? '' : settings ? 'Subagents are off; agents marked Reviewer still review.'
             : 'Delegation is off; rows marked Reviewer still review.',
@@ -380,6 +380,10 @@ export function validateAvailableSubagentsSetting(setting, { uniqueEngines = fal
 
 export function buildAvailableSubagentsSetting(setting) {
     return { enabled: Boolean(setting?.enabled), items: (setting?.items || []).map(canonicalRow) };
+}
+
+function sameSaved(a, b) {  // canonicalRow leaves each row's engine to agent_computer_field.js
+    return JSON.stringify(buildAvailableSubagentsSetting(a)) === JSON.stringify(buildAvailableSubagentsSetting(b));
 }
 
 export function availableSubagentsSavePayload({ loaded = false, parseError = '', setting, allowEmptyReviewPool = false } = {}) {
@@ -755,8 +759,7 @@ export function createAvailableSubagentsEditor({
 
     function validationErrors() {
         // Malformed saved bytes and a preview that has not arrived are both said, never saved over.
-        if (!state.loaded) return [state.parseError || 'Available subagents draft is still loading. Retry the preview before finishing.'];
-        if (state.parseError) return [state.parseError];
+        if (!state.loaded || state.parseError) return [state.parseError || 'The list of available subagents is still loading.'];
         return [
             ...validateAvailableSubagentsSetting(state.setting, { uniqueEngines: state.dirty, processingPreference: state.processingPreference, computers: state.computers }),
             ...poolErrors(),
@@ -785,6 +788,8 @@ export function createAvailableSubagentsEditor({
             if (text !== null) node.textContent = text;
             if (shown !== undefined) node.hidden = !shown;
         }
+        const allow = container.querySelector('[data-review-pool-allow-empty]');
+        if (allow) allow.checked = state.allowEmptyReviewPool;
         const intentEl = container.querySelector('[data-subagents-intent]');
         if (intentEl) {
             Object.assign(intentEl, { textContent: intent.label, title: intent.title });
@@ -792,9 +797,7 @@ export function createAvailableSubagentsEditor({
         }
     }
 
-    // Patch verdicts and inherited intent in place, preserving the caret.
-    // Structural errors always show; row errors follow an attempted save.
-    /** Patch every verdict in place; answers how many errors it shows. */
+    // Patch in place to preserve the caret. Structural errors always show; row errors follow a save attempt.
     function renderValidation() {
         const container = host();
         if (!container) return 0;
@@ -1064,9 +1067,14 @@ export function createAvailableSubagentsEditor({
         const container = host();
         if (!container || state.destroyed) return false;
         const nextSignature = availableSubagentsRenderSignature(state);
-        if (nextSignature === state.signature || (page && !state.loaded && !state.parseError)) return false;  // Settings draws once it has read
-        const focused = focusSnapshot(container, getDoc());
+        if (nextSignature === state.signature || (page && !state.loaded && !state.parseError)) return false;
         state.signature = nextSignature;
+        if (!state.loaded && state.baseline === 'generated') {
+            container.innerHTML = !state.parseError ? LOADING_AGENTS : `<div class="available-subagents-empty">Could not prepare agent suggestions. Check your access under Accounts, then continue to try again.</div>
+                <details class="ui-disclosure"><summary>Details</summary>${escapeHtml(state.parseError)}</details>`;
+            return true;
+        }
+        const focused = focusSnapshot(container, getDoc());
         const errors = validationErrors();
         const diagnostics = diagnosticsText(state.diagnostics);
         const entry = page?.entry ? current() : null, managed = scoped.usesWorkCursor(entry);
@@ -1152,7 +1160,7 @@ export function createAvailableSubagentsEditor({
                     <input class="ui-checkbox" type="checkbox" data-subagents-enabled aria-label="Delegation to these subagents" ${state.setting.enabled ? 'checked' : ''} ${state.loaded ? '' : 'disabled'}>
                     Delegation
                 </label>
-                <span class="available-subagents-count">${items.length}/${MAX_AVAILABLE_SUBAGENTS}</span>
+                <span class="available-subagents-count">${state.loaded ? `${items.length}/${MAX_AVAILABLE_SUBAGENTS}` : ''}</span>
                 <span class="available-subagents-count" data-review-pool-count>${escapeHtml(pool.count)}</span>
                 <span class="settings-inline-status available-subagents-intent" data-subagents-intent data-tone="${intent.tone}" title="${escapeHtml(intent.title)}">${intent.label}</span>
                 <span class="ui-hint-host" data-full-hint><button type="button" class="btn btn-default" data-subagent-add ${state.loaded ? '' : 'disabled'}${held(state)}>Add subagent</button></span>
@@ -1299,12 +1307,11 @@ export function createAvailableSubagentsEditor({
         state.source = String(response?.source || state.source || 'onboarding_default');
         state.diagnostics = response?.diagnostics || [];
         const canApply = generatedPreviewCanReplace({ dirty: state.dirty, parsedSetting: parsed.setting });
-        const sameAssignment = parsed.setting && state.loaded
-            && JSON.stringify(buildAvailableSubagentsSetting(parsed.setting)) === JSON.stringify(buildAvailableSubagentsSetting(state.setting))
+        const sameAssignment = parsed.setting && state.loaded && sameSaved(parsed.setting, state.setting)
             && parsed.setting.items.every((row, index) => row.route.engine === state.setting.items[index].route.engine);
         if (canApply) {
             adoptPreviewComparison(response);
-            Object.assign(state, { loaded: true, parseError: '', saveAttempted: false });
+            Object.assign(state, { loaded: true, parseError: '', saveAttempted: false, allowEmptyReviewPool: sameAssignment && state.allowEmptyReviewPool });
             if (!sameAssignment) state.setting = attachUiKeys(parsed.setting, state.setting.items);
         } else if (!parsed.setting && !state.loaded) state.parseError = parsed.error;
         state.signature = '';
@@ -1405,19 +1412,21 @@ export function createAvailableSubagentsEditor({
     }
 
     return {
-        mount,
-        destroy,
-        load,
-        paint,
-        write,
-        reloadStatus,
+        mount, destroy, load, paint, write, reloadStatus,
+        previewStarted() {
+            if (state.loaded || !state.parseError) return;
+            Object.assign(state, { parseError: '', diagnostics: [], signature: '' });
+            paint();
+        },
         refreshGeneratedPreview: maybeRefreshGeneratedPreview,
         applyGeneratedPreview,
         applyOwnerPreview(response) {
             const parsed = parseAvailableSubagentsSetting(response?.available_subagents);
             if (!parsed.setting) return { applied: false, error: parsed.error };
+            const confirmed = state.allowEmptyReviewPool && sameSaved(parsed.setting, state.setting);  // the tick holds for the list it was given for
             adoptPreviewComparison(response);
             load(parsed.setting, { source: 'configured_by_owner', diagnostics: response?.diagnostics || [] });
+            state.allowEmptyReviewPool = confirmed;
             markDirty({ structural: true }); paint();
             return { applied: true, error: '' };
         },
@@ -1443,8 +1452,7 @@ export function createAvailableSubagentsEditor({
         setPreviewFailure, adoptCatalog, adoptSources,
         refreshCatalogs(options) { scoped.refresh({ ...options, list: listView }); },
         resetCatalogs() { scoped.reset(); },
-        validate: validationErrors,
-        noteSaveAttempt,
+        validate: validationErrors, noteSaveAttempt,
         /** Adopt GET /api/review-pool for the catalog loaded last. */
         setReviewPool(payload) {
             state.reviewPool = payload && typeof payload === 'object' ? payload : null;
@@ -1458,18 +1466,17 @@ export function createAvailableSubagentsEditor({
         get setting() { return buildAvailableSubagentsSetting(state.setting); },
         get assignmentsRead() { return state.assignmentsRead; },
         get seats() { return new Map(state.setting.items.map((row) => [row.subagent_id, startSeat(canonicalRow(row), state.computers, state.savedPins?.get(row.subagent_id))])); },  // Setup's Summary: each row's seat as Start saves it
-        discardDraft() { state.dirty = false; state.signature = ''; },  // the next read of the saved roster replaces every row
-        get loaded() { return state.loaded; },
-        get destroyed() { return state.destroyed; },
-        get dirty() { return state.dirty; },
-        get parseError() { return state.parseError; },
+        discardDraft() { Object.assign(state, { dirty: false, signature: '', allowEmptyReviewPool: false }); },  // Reload drops the draft and its confirmation
+        get loaded() { return state.loaded; }, get destroyed() { return state.destroyed; },
+        get dirty() { return state.dirty; }, get parseError() { return state.parseError; },
         setProcessingPreference(value) { state.processingPreference = String(value || ''); paint({ discoveryOnly: true }); },
         setSourceContext,
     };
 }
 
+const LOADING_AGENTS = '<div class="available-subagents-empty">Loading Available subagents…</div>';
 export function availableSubagentsEditorHost(hostId = 'available-subagents-editor') {
-    return `<div id="${escapeHtml(hostId)}" class="available-subagents-editor"><div class="available-subagents-empty">Loading Available subagents…</div></div>`;
+    return `<div id="${escapeHtml(hostId)}" class="available-subagents-editor">${LOADING_AGENTS}</div>`;
 }
 
 // What the Reviewer tick means under the SAVED Access, one line each (IMPL_SPEC §5): Cyber Pro

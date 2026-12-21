@@ -36,7 +36,7 @@ from typing import Any, Callable, Optional
 
 from . import antigravity
 from . import common as c
-from . import connect, cursor
+from . import codex_inbox, connect, cursor
 from .store import ACTIVE, EXPIRED, PENDING_SEND, POSTING, WAITING, expired, new_corr_id, now_iso, read_json
 
 fence = c.fence()
@@ -50,6 +50,7 @@ _BACKOFF = (1, 2, 5, 15, 30)  # seconds between the watcher's looks at one lette
 
 class Authority:
     _epoch_run: Optional[threading.Event] = None  # the latch of the watcher's run that opened the current epoch
+    _codex_inbox: Optional[codex_inbox.Inbox] = None
 
     def _admit(self, connection: str, corr_id: str, queue: Optional[Callable[[], Optional[dict]]] = None,
                **mark: Any) -> Optional[dict]:
@@ -260,6 +261,11 @@ class Authority:
         another program's own queue (Codex) are not ours to recall. Returns how many."""
         count = 0
         for record in self.outbox.active() + self.outbox.pending():
+            if record.get("codex_offer") is True:
+                if not connection and record.get("authority_epoch") and (
+                        not epoch or record["authority_epoch"] == epoch):
+                    count += bool(codex_inbox.withdraw(self, record, reason))
+                continue
             hook = bool(record.get("via_hook"))
             if record.get("state") not in (WAITING, PENDING_SEND) or not (hook or record.get("authority_epoch")) \
                     or (connection and connection != ("cursor_hooks" if hook else "antigravity_sidecar")) \
@@ -278,6 +284,8 @@ class Authority:
         connection is ``fence``'s mutual proof: the watcher proves this epoch's secret over the asker's nonce, then
         answers one request the asker proved over the watcher's nonce; nothing else is answered."""
 
+        offers = self._codex_inbox = codex_inbox.Inbox(self, self._live)
+
         async def say(writer: asyncio.StreamWriter, value: dict) -> None:
             writer.write((json.dumps(value, ensure_ascii=True) + "\n").encode("ascii"))
             await writer.drain()
@@ -292,15 +300,21 @@ class Authority:
                 await say(writer, reply)
                 raw = await asyncio.wait_for(reader.readline(), timeout=2.0)
                 request = fence.proven_request(secret, theirs, mine, _line_value(raw))
-                await say(writer, {"ok": False, "detail": "not this installation's request"} if request is None
-                          else await asyncio.to_thread(self._grant, request, secret))
+                if request is None:
+                    answer = {"ok": False, "detail": "not this installation's request"}
+                elif request.get("op") == "codex_offer":
+                    answer = await offers.accept(request, secret)
+                else:
+                    answer = await asyncio.to_thread(self._grant, request, secret)
+                await say(writer, answer)
             except Exception:  # malformed, slow or gone: the asker acts on nothing it did not read
                 pass
             finally:
                 writer.close()
 
         try:
-            server = await asyncio.start_server(answer, host="127.0.0.1", port=0)
+            # Escaping an allowed Unicode letter can exceed asyncio's default 64 KiB line limit.
+            server = await asyncio.start_server(answer, host="127.0.0.1", port=0, limit=fence.MAX_LINE)
         except OSError as exc:
             self._log("warning", f"desktop_agents: no loopback authority ({exc}); hooks and the sidecar stay inactive")
             return None
@@ -366,32 +380,63 @@ class Authority:
             return False
 
     # -- the watcher's run ---------------------------------------------------------------------------
+    def _prune_checks(self, live_refs: set[str]) -> None:
+        """Asynchronous completions disappear from the active snapshot before the pass can see them settle."""
+        for corr_id in self._next_check.keys() - live_refs:
+            self._next_check.pop(corr_id, None)
+        if self._codex_inbox is not None:
+            self._codex_inbox.prune_checks(live_refs)
+
+    def _take_expired_inline(self, record: dict, now: float) -> Optional[dict]:
+        """Transfer custody and record an unconfirmed peer take in the same write."""
+        def needs_miss(row: dict) -> bool:
+            return (row.get("state") == WAITING and c.peer_now(row)
+                    and not row.get("missed_now") and not c.letter_taken(row))
+
+        def lease_ended(row: dict) -> bool:
+            return float(row.get("lease") or 0) <= now
+
+        handoff = {"states": ACTIVE, "by": "inline", "carrier": "watcher", "lease": 0}
+        corr_id = record["corr_id"]
+        if needs_miss(record):
+            taken = self.outbox.transition(corr_id, where=lambda row: lease_ended(row) and needs_miss(row),
+                                           missed_now=True, **handoff)
+            if taken is not None:
+                return taken
+        # Recheck the row: the sender may have confirmed a take or started a fresh reply lease.
+        return self.outbox.transition(corr_id, where=lambda row: lease_ended(row) and not needs_miss(row), **handoff)
+
     def watch_once(self, live: Optional[threading.Event] = None) -> int:
-        """One pass: close the epoch on Panic, else end a send whose sender died (``unknown``, never resent; also one
-        cut short by a restart, once it is old enough) and advance due records the watcher carries (taking over an
-        inline one whose lease ended); returns how many still wait. ``live`` is the latch of the run this pass
-        belongs to: once that run is cancelled the pass takes up no further record (the next run carries them)."""
+        """One pass: close the epoch on Panic, else settle stale sends without replay (including a restart) and
+        advance due records (taking over inline ones whose leases ended); returns how many still wait. Once its
+        run's ``live`` latch is cleared, this pass takes up no further record (the next run carries them)."""
         if not self._authority_tick(live):
             return len(self.outbox.active())
-        self.outbox.recover()
+        self.outbox.recover(notify=bool(self.notify))
         now, waiting = time.monotonic(), 0
-        for record in self.outbox.active():  # the pass's one reading of what waits; the count comes from it too
+        active = self.outbox.active()  # one reading of what waits; the count and the timer cleanup share it
+        if _over(live):
+            return len(active)
+        self._prune_checks({record["corr_id"] for record in active})
+        for record in active:
             if _over(live):
                 return len(self.outbox.active())
             corr_id = record["corr_id"]
+            coop = self._codex_inbox if record.get("codex_offer") is True else None
             if record.get("carrier") == "inline":
-                if float(record.get("lease") or 0) > time.time():
+                if float(record.get("lease") or 0) <= (wall_now := time.time()):
+                    record = self._take_expired_inline(record, wall_now)
+                    if not record:  # its sender moved it meanwhile: only this one is read again
+                        waiting += self._get(corr_id).get("state") in ACTIVE
+                        continue
+                elif not coop:
                     waiting += 1
                     continue  # the send that is still waiting inline carries its own answer
-                record = self.outbox.transition(corr_id, states=ACTIVE, by="inline", carrier="watcher", lease=0)
-                if not record:  # its sender moved it meanwhile: only this one is read again
-                    waiting += self._get(corr_id).get("state") in ACTIVE
-                    continue
             due, step = self._next_check.get(corr_id, (0.0, 0))
             if now < due and not (record.get("state") == WAITING and expired(record)):
                 waiting += 1
                 continue
-            after = self._check(record, carrier="watcher", live=live)
+            after = coop.check(record) if coop else self._check(record, carrier="watcher", live=live)
             waiting += after.get("state") in ACTIVE
             if after.get("state") == POSTING:
                 continue  # the return keeps its own retry time
@@ -407,17 +452,29 @@ class Authority:
         run's own latch, because cancelling the run does not stop a thread of it: that thread opens, publishes,
         repairs and withdraws nothing once the latch is cleared, whatever watcher serves by then."""
         server = None
+        offers = None
+        registration_retry, registration_step = 0.0, 0
         live = self._live = threading.Event()  # this run's own latch: a later run never revives it
         live.set()
         try:
             server = await self._serve_authority()  # the port first, so the epoch file can name it
+            offers = self._codex_inbox
+            if server is not None and offers is not None and not await offers.start():
+                registration_retry = time.monotonic() + _BACKOFF[registration_step]
             await asyncio.to_thread(self._start, live)
             compacted = time.monotonic()
             while True:
+                if offers is not None and registration_retry and time.monotonic() >= registration_retry:
+                    if await offers.start():
+                        registration_retry = 0.0
+                    else:
+                        registration_step = min(registration_step + 1, len(_BACKOFF) - 1)
+                        registration_retry = time.monotonic() + _BACKOFF[registration_step]
                 if self.outbox.flag_mtime():
                     await asyncio.to_thread(self.watch_once, live)
                     await asyncio.sleep(1)
                 else:
+                    self._prune_checks(set())  # the last active row may have settled between passes
                     if not self._quiet():  # Panic may have begun or ended, or no epoch is open: the full reading
                         await asyncio.to_thread(self._authority_tick, live)
                     await asyncio.sleep(2)
@@ -432,6 +489,8 @@ class Authority:
             live.clear()
             if server is not None:
                 server.close()
+            if offers is not None:
+                offers.close()
             self.port = 0
             try:
                 await asyncio.to_thread(self._retire, live, "withdrawn: the skill was turned off or Ouroboros stopped")
@@ -443,7 +502,7 @@ class Authority:
         while the installation may act (``_repair``); during Panic nothing of them is written and what waited is
         withdrawn. ``live`` is the latch of the run that starts: cancelled meanwhile (this step can outlive it), it
         opens and withdraws nothing."""
-        self.outbox.recover()
+        self.outbox.recover(notify=bool(self.notify))
         self.outbox.compact()
         if self._host_ok():
             self._repair(live)
@@ -509,7 +568,8 @@ class Authority:
         answer = fence.ask(self.state_dir, {"op": "ping"})
         return str(answer.get("epoch") or "") if answer.get("ok") is True else ""
 
-    def _auto_connect(self, target: str, origin: dict, notices: list) -> bool:
+    def _auto_connect(self, target: str, origin: dict, notices: list,
+                      reservation: Optional[Callable[[], bool]] = None) -> bool:
         """On first need, add only our entry and back up the old file. ``connect`` checks the person's choices
         again under lock and asks ``may_act`` at each write. Before replacing a file it records the notice key
         and room, so startup can tell the owner even if this process dies (``connect.owed_notices``).
@@ -520,7 +580,11 @@ class Authority:
             return False
         key = f"desktop-agents-settings.{target}.{new_corr_id()}"  # one change, one notice, one key for good
         owed = {"key": key, **self._settings_room(origin)} if self.notify else None
-        done = connect.run_action(target, "enable", self.state_dir, may_act=self._may_act, automatic=True, owed=owed)
+
+        def allowed() -> bool:
+            return self._may_act() and (reservation is None or reservation())
+
+        done = connect.run_action(target, "enable", self.state_dir, may_act=allowed, automatic=True, owed=owed)
         ok, facts = done.get("status") == "ok", {"changes": done["changes"]} if done.get("changes") else {}
         if ok:
             text = connect.change_notice(target, done)
@@ -549,33 +613,56 @@ class Authority:
         return status, (f"{reason}; next-turn delivery needs {connect.tool_name('desktop_agent_connect')}"
                         "(program='cursor_hooks', action='enable')")
 
-    def _cursor_hook_target(self, session_id: str, reason: str, notices: list) -> tuple[Optional[dict], str, str]:
-        """Plan first-use setup, but only change Cursor settings after reserving this chat in the outbox."""
+    def _cursor_hook_target(self, session_id: str, socket_reason: str, notices: list) -> tuple[Optional[dict], str, str]:
+        """An existing hook can defer explicitly; only a proven unavailable socket allows first-use setup."""
+        reason = socket_reason or "explicit next-turn delivery"
         if refusal := cursor.local_session(session_id):  # before any setting change or queue slot
             return None, refusal, f"{reason}; Cursor's own records hold no open chat with this exact id"
+        first_use = not connect.cursor_status(self.state_dir).get("enabled")
+        if first_use and (not cursor.socket_unavailable(socket_reason)
+                          or not self._first_use_allowed("cursor_hooks", notices)):
+            return None, *self._hook_unavailable(socket_reason or "the Cursor socket is available")
         epoch = self._live_epoch()
         if not epoch:
             return None, c.ADAPTER_NOT_CONNECTED, (f"{reason}; the skill's watcher in the running Ouroboros does not "
                                                    "grant hook letters now, so no hook may act")
-        first_use = not connect.cursor_status(self.state_dir).get("enabled")
-        if first_use and not self._first_use_allowed("cursor_hooks", notices):
-            return None, *self._hook_unavailable(reason)
         if self._chat_holds_letter(session_id):
             return None, c.FAILED, "an earlier Ouroboros message to this chat still waits for its next turn"
         meta = cursor._meta(session_id)
         return {"sessionId": session_id, "hook": True, "authority_epoch": epoch, "title": str(meta.get("title") or ""),
                 "workspace": {"workspacePaths": list(meta.get("workspacePaths") or [])},
-                **({"first_use": True} if first_use else {})}, "", reason
+                **({"first_use": True} if first_use else {})}, "", "explicit next-turn delivery"
 
-    def _cursor_first_use(self, reason: str, origin: dict, notices: list) -> Optional[dict]:
+    def _cursor_first_use(self, reason: str, origin: dict, notices: list, corr_id: str, epoch: str) -> Optional[dict]:
         """Connect outside the outbox transaction. Another sender may already have enabled the hook."""
         if connect.cursor_status(self.state_dir).get("enabled"):
             return None
-        self._auto_connect("cursor_hooks", origin, notices)
+
+        def reserved() -> bool:
+            # cursor_enable checks again under connection_lock after interpreter discovery. Don't reacquire it.
+            row = self.outbox.get(corr_id) or {}
+            return (row.get("state") == PENDING_SEND and row.get("authority_epoch") == epoch
+                    and (read_json(self.state_dir / AUTHORITY_FILE) or {}).get("epoch") == epoch)
+
+        self._auto_connect("cursor_hooks", origin, notices, reserved)
         if connect.cursor_status(self.state_dir).get("enabled"):
             return None
         status, detail = self._hook_unavailable(reason)
         return {"status": status, "detail": f"{detail}; nothing was sent"}
+
+    def _cursor_claim_status(self, record: dict) -> str:
+        """'' for a proven hook follow-up boundary; otherwise its pending or inconclusive claim status."""
+        where, claim, seen = self.outbox.cursor_letter(record["session_id"], record["corr_id"])
+        if claim is None:
+            return where  # queued, or lost after the second look
+        epoch, loop, follow_up = record.get("authority_epoch"), claim.get("claim_loop"), seen.get("loop")
+        if epoch and (claim.get("epoch") != epoch or not record.get("granted_at")):
+            return "running"  # this claim is not backed by the letter's recorded grant
+        before, after = claim.get("claim_generation"), seen.get("generation")
+        if type(loop) is not int or loop < 0 or type(follow_up) is not int or not (
+                isinstance(before, str) and before and isinstance(after, str) and after):
+            return "running"  # partial claim write or the follow-up has not reported a stop
+        return "" if follow_up == loop + 1 and before != after and seen.get("status") == "completed" else "ambiguous"
 
     def _chat_holds_letter(self, session_id: str) -> bool:
         """Does the chat still hold a hook letter? A waiting slot whose letter is over (its record ended, or the work
