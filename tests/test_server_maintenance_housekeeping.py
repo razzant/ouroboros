@@ -1267,6 +1267,23 @@ def test_the_copy_retirement_pass_hands_its_retirers_the_supervisor_probe_and_it
     assert all(stop() for stop in stops.values()), "each walk ends once the pass's own generation closed"
 
 
+def test_the_review_copies_pass_hands_its_prune_its_generation_token(root, open_generation, monkeypatch):
+    """The review copies' prune can walk for hours: the ``stop`` it is handed answers for its pass's own generation,
+    open while that is and closed once it closed (a prune without it would walk on through its generation's end)."""
+    from ouroboros import review_checking_prune
+
+    stops = []
+    monkeypatch.setattr(sm, "_startup_live_task_ids", lambda _root, include_pending=False: set())
+    monkeypatch.setattr(review_checking_prune, "prune_review_checkouts",
+                        lambda _root, _live, *, views_since, stop: stops.append(stop) or {"rested": True})
+    generation = threading.Event()
+    _finished_copy_pass(REVIEW_PASS, generation)
+    [stop] = stops
+    assert stop() is False, "an open generation ends no walk"
+    generation.set()
+    assert stop() is True, "the walk ends once the pass's own generation closed"
+
+
 @pytest.fixture
 def idle_tick(custody_pass, monkeypatch):
     """A supervisor tick on which only the three 600 s duties can be due, each under a latch of this test's own (a
