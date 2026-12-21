@@ -769,7 +769,8 @@ def test_a_later_project_binding_does_not_substitute_a_saved_opening(tmp_path, m
     start, middle, end = (_row(minute, text, **work) for minute, text in (
         (1, 'Start of the task.'), (3, 'Middle of the task.'), (4, 'End of the task.')))
     opening = _row(2, 'One opening, two identical copies.', direction='in', task_id='other01')
-    journal = resume_import_behind_live_rows(tmp_path, monkeypatch, start, [opening], [middle, dict(opening), end])
+    journal = resume_import_behind_live_rows(tmp_path, monkeypatch, start, opening, [middle, dict(opening)])
+    dialogue_store.append(tmp_path, 'chat', end)
     ref, text = owner_row_source(opening)
     bind_task_to_project(tmp_path, _WORK, project['id'], origin={'ref': ref, 'text': text, 'snapshot': {'projectable': True}})
     assert [pos for _, _, pos in chat_chain.iter_room_rows(tmp_path, room)] == [0, 3, 1, 4]

@@ -696,11 +696,11 @@ def _unseen(root: Path, entries: List[memory_inventory.Entry], matched: List[mem
             or filed > 1 and _earliest(root, whole, entry[1], seq := entry[0]["hint"].get("seq", inf), kept) < seq}
 
 
-def _choose(copies: List[memory_inventory.Entry], asked: List[tuple], intervals: List[tuple], at: Mapping[int, int],
-            read: Optional[Tuple[int, int]], present: set, frontier: int, opened: set, open_tasks: set,
+def _choose(copies: List[memory_inventory.Entry], room: str, asked: List[tuple], intervals: List[tuple],
+            at: Mapping[int, int], read: Optional[Tuple[int, int]], present: set, frontier: int, opened: set, open_tasks: set,
             may_open: set, possible_open_tasks: Optional[set], earlier: dict, unseen: set) -> Optional[memory_inventory.Entry]:
-    """First selector wins. Unproved selectors share a default room; a conversation may hold other rooms.
-    When different copies or a task's historical open-set fallback are uncertain, keep only a provable choice."""
+    """First provable selector wins. Unproved selectors share a default room; a conversation may hold other rooms.
+    An unknown task binding matches Main's own copies together by digest, but can change which copies a Project holds."""
     sha, room_taken = copies[0][0]["row_sha256"], False
     read, below, deferred, possible = read if sha in unseen else None, sha not in present, [], set()
     for (start, _end, conversation, tasks, own), (low, high, first, last) in zip(asked, intervals):
@@ -725,7 +725,8 @@ def _choose(copies: List[memory_inventory.Entry], asked: List[tuple], intervals:
         if own and task_holds and not maybe_open:
             return sure if not possible or possible == {take[2]} else None
         if maybe_open or (task_holds is None if own else conversation or not room_taken):
-            possible.update(entry[2] for entry in (inside if sure is None or task_holds is None else (take,)))
+            may_vary = task_holds is None and (room, take[0]["chat_id"]) != (_MAIN, 1)
+            possible.update(entry[2] for entry in (inside if sure is None or may_vary else (take,)))
         room_taken = room_taken or not (own or conversation or maybe_open) and task_holds is True and sure is not None
         deferred.append(sure)
     return deferred[0] if deferred and len(possible) <= 1 else None
@@ -762,7 +763,6 @@ def _read_sealed(root: Path, store: ChronicleStore, record: Mapping[str, Any], r
     range_page = record.get("kind") == "page" and isinstance(covers, Mapping) and covers.get("mode") in ("range", "open_to")
     asked, known = _asked(root, record, room), {}
     window, fences, edges, picked = _page_window(root, covers, wanted) if range_page else (None, False, (None, None), (False, False))
-    # The intervals whose coordinates a read keeps, as ``_intervals`` gives them.
     proof = [(-inf if edges[0] is None else edges[0], inf if edges[1] is None else edges[1])] if edges != (None, None) else []
 
     def members(entries: List[memory_inventory.Entry], settled: bool, proven: Iterable[tuple] = (), *, ordinal_read=False) -> tuple:
@@ -826,7 +826,7 @@ def _read_sealed(root: Path, store: ChronicleStore, record: Mapping[str, Any], r
                 positions = ({a["hint"].get("seq"): pos for a, _, pos in entries if span is None or span[0] <= pos <= span[1]}
                              if moved else {})
                 earlier = {sha: (seq, positions.get(seq)) for sha, seq in moved.items() if not settled or seq in positions}
-                choice = (asked, proven, at, (at[ends[0][2]], at[ends[1][2]]) if ends else None,
+                choice = (room, asked, proven, at, (at[ends[0][2]], at[ends[1][2]]) if ends else None,
                           {a["row_sha256"] for a, _, pos in matched if pos in firsts}, frontier,
                           opened, open_tasks, may_open, possible_open_tasks, earlier, unseen)
             matched = [entry for entry in matched if any(low <= at[entry[2]] <= high for low, high, *_ in proven)]
