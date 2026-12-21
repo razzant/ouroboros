@@ -997,6 +997,77 @@ test('on a phone-width bar a preparing room drops its start step before its word
     } finally { applyPayload({ language: 'en' }); work?.destroy(); restoreDom(prior); }
 });
 
+// Main behind another page keeps its room mounted while its bar has no box (style.css): a status painted there is
+// fitted against no width, and one unchanged is not fitted again, so its return would paint it clipped until a resize
+// delivery's frame. page_header.js places Restart and the budget on the return, then fits the status here, in the
+// switch's own task.
+test('Main\'s status fits on its return in the switch\'s own task, changed while away or not', () => {
+    const { prior, mount } = installDom(async () => ({ ok: true, json: async () => ({}) }), { windowEvents: true });
+    let work;
+    try {
+        globalThis.ResizeObserver = class { observe() {} disconnect() {} };
+        const node = (tag, cls, parent) => {
+            const el = document.createElement(tag); el.className = cls; parent.appendChild(el); return el;
+        };
+        const page = node('div', 'page', mount);
+        const header = node('div', 'chat-page-header', page);
+        const titleRow = node('div', 'app-page-title-row', node('div', 'app-page-title-block', header));
+        const badge = node('span', 'status-badge thinking', node('div', 'app-page-actions ui-chrome-group', header));
+        // 7 px a character, as above; away, the bar and all in it have no box.
+        let space = 600, away = false, measured = 0;
+        const shown = () => {
+            const off = badge.parentNode.dataset;
+            if (off.word === 'off') return '';
+            return badge.textContent + (badge.dataset.step && off.step !== 'off' ? ` · ${badge.dataset.step}` : '');
+        };
+        Object.defineProperty(badge, 'scrollWidth', { get: () => { measured += 1; return away ? 0 : 7 * shown().length; } });
+        Object.defineProperty(badge, 'clientWidth', { get: () => (away ? 0 : Math.min(7 * shown().length, space)) });
+        badge.getClientRects = () => (away ? [] : [badge.getBoundingClientRect()]);
+        for (const box of [header, titleRow]) Object.defineProperty(box, 'clientWidth', { get: () => (away ? 0 : space) });
+        work = createRoomWork({ page, statusBadge: badge, messagesDiv: node('div', 'chat-messages', page), search: { open() {} },
+            ws: { isConnected: () => true }, reading: { cancel() {}, scroll() {} },
+            works: () => workState(), liveCardRecords: new Map(), pendingSubmissions: new Map() });
+        const trigger = titleRow.children.find(el => el.classList.contains('rw-trigger'));
+        const paint = (state) => {
+            const view = roomStatusView(state);
+            badge.textContent = view.text;
+            Object.assign(badge.dataset, { tone: view.tone, mark: view.mark, owner: view.owner ? '1' : '', amber: view.amber,
+                step: view.step || '' });
+            badge.statusTitle = view.stepSource ? { source: `${view.wordSource} · ${view.stepSource}` } : null;
+            work.update(); nextFrame();
+        };
+        const whole = 'Preparing · Building context';
+        const preparing = reconcileWorkState(emptyWorkState(),
+            { supervisor_ready: true, ...structuredClone(SERVER_CASES.direct_preparing) }, 1);
+        paint(preparing);
+        assert.equal(shown(), whole, 'a wide bar says both');
+        // Unchanged: Settings was shown meanwhile and the window narrowed, with nothing painted or delivered since.
+        space = 90;
+        let before = measured;
+        work.fit();
+        assert.equal(shown(), 'Preparing', 'the step goes before any frame');
+        assert.ok(measured > before, 'measured in this task');
+        assert.equal(trigger.title, whole, 'the name keeps both');
+        // Changed while away: fitted against no width, which cuts nothing.
+        paint(workState([], room('working')));
+        away = true;
+        paint(preparing);
+        assert.equal(shown(), whole, 'nothing measured away: no part dropped');
+        space = 40;
+        away = false;
+        work.fit();
+        assert.equal(shown(), '', 'back narrower still: the word goes whole, the mark stays');
+        // The frame after the return paints the same fit without measuring again.
+        before = measured;
+        work.update(); nextFrame();
+        assert.equal(measured, before);
+        assert.equal(shown(), '');
+        work.destroy();
+        work.fit();
+        assert.equal(measured, before, 'a room taken down fits nothing');
+    } finally { work?.destroy(); restoreDom(prior); }
+});
+
 // A Project's bar and its room, as app.js and chat.js mount them: the name in the title row, the consciousness chip,
 // and the instance's page whose status badge the room's control takes.
 function projectRoom(mount) {
