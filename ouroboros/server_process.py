@@ -43,6 +43,7 @@ log = logging.getLogger("server")
 PROCESS_STARTED_MONOTONIC = time.monotonic()  # the boot clock's zero: this module loads first in the server
 
 
+# Signal handlers can interrupt an inbox put: latching a stop must not acquire bridge locks.
 _restart_requested = threading.Event()
 # Set FIRST in the lifespan teardown: the supervisor loop reads it in its
 # ``while`` and in its crash handler, so the bus/Manager being torn down by

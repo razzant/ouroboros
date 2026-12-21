@@ -317,11 +317,14 @@ export function terminalDeliveryClause(delivery) {
         return tr('task.cause.terminal_delivery_unknown', 'Delivery of the final answer could not be confirmed because the delivery registry could not be read. The result is in task details.');
     }
     if (state === 'exhausted' && delivery.scope === 'task') {
-        return tr('task.delivery.unidentified', 'Delivery attempts ran out for a terminal message from this task. The affected answer is unknown.');
+        return tr('task.delivery.unidentified', 'Delivery of a terminal message from this task could not be confirmed. The affected answer is unknown.');
     }
     if (!TASK_CAUSE_PHRASES[`terminal_delivery_${state}`]) return '';
     const path = String(delivery?.preserved_path || '');
-    return taskReasonPhrase(`terminal_delivery_${state}`) + (state !== 'exhausted' ? ''
+    const cause = state === 'exhausted' && delivery.reason === 'first_send_unconfirmed'
+        ? tr('task.delivery.first_send_unconfirmed', 'The first attempt to send the final answer could not be confirmed')
+        : taskReasonPhrase(`terminal_delivery_${state}`);
+    return cause + (state !== 'exhausted' ? ''
         : delivery.preserved_path === null ? '; the saved copy for this answer could not be verified.'
         : path ? `; a copy of the answer is saved at ${path}.` : '; no copy of the answer could be saved.');
 }
@@ -636,7 +639,8 @@ export function isTerminalTaskDetail(record) {
     const status = String(record?.status || '').toLowerCase();
     const synthesis = String(record?.root_phase_checkpoint?.post_task_synthesis || '').toLowerCase();
     return TERMINAL_TASK_DETAIL_STATUSES.has(status)
-        && !(['completed', 'failed'].includes(status) && OPEN_POST_TASK_SYNTHESIS_STATUSES.has(synthesis));
+        && !(['completed', 'failed'].includes(status)
+            && (record?.task_phase === 'finalizing' || OPEN_POST_TASK_SYNTHESIS_STATUSES.has(synthesis)));
 }
 
 // An outcome whose post-task work is still open ends nothing.
@@ -1241,7 +1245,9 @@ function summarizeChatLiveEventView(evt, known) {
     if (evt.is_progress && evt.narration === true && evt.reasoning === true) {
         return Object.assign(chatView({ headline: progressText.full ? tr('task.progress.thinking', 'Thinking') : '',
             body: progressText.preview, fullBody: progressText.full, visible: Boolean(progressText.full), activityPreview: '', chip: executorChip(evt, known),
-            model: evt.model, dedupeKey: `reasoning:${progressText.full}` }), { reasoning: true });
+            model: evt.model,
+            // A stored thought keys on its physical row so the history page and the delayed live echo are one line.
+            dedupeKey: evt.stored_history_id ? `history:${evt.stored_history_id}` : `reasoning:${progressText.full}` }), { reasoning: true });
     }
     if ((evt.is_progress || t === 'send_message') && isSubagentEvent(evt)) {
         const note = evt.system_type === 'subagent_terminal_notice' ? { full: '', preview: '' }  // the supervisor's typed notice is recorded fact, never current speech
@@ -1340,8 +1346,11 @@ function summarizeChatLiveEventView(evt, known) {
             // too whenever the frame disclosed a delegated executor.
             chip: executorChip(evt, known),
             model: evt.model,
-            // A refusal keys on its source notice; ordinary progress keys on stored words, never localized copy.
+            // A refusal keys on its source notice; a frame naming its stored row keys on that physical row
+            // (the history page's own line, whichever of the two arrived first); unstored frames key on stored
+            // words, never localized copy.
             dedupeKey: evt.refusalKey ? `cardrow|admission-refusal:${evt.refusalKey}`
+                : evt.stored_history_id ? `history:${evt.stored_history_id}`
                 : storedText ? [`progress:${storedText}`, noticeBody(evt).fullBody].filter(Boolean).join('\n') : `progress:${evt.task_id || ''}`,
         }), noticeBody(evt), hostProjection && { hostProjection });
     }

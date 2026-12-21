@@ -82,6 +82,8 @@ supervisor/ — background thread inside server.py (§5)
   owner_pause_control.py — owner Pause fence, member wake, tree settlement (§6)
   continuation_admission.py, tree_census.py — Continue admission (replay first, predecessor claim); writer census memo (§6)
   terminal_delivery.py, terminal_cascade.py, terminal_supersession.py — dedupe, byte receipts, bounded outbox (`ouroboros/terminal_outbox.py`); one owner message per settled cascade (§10)
+  progress_delivery.py — named delivery's fixed predecessor cut and first send (§5)
+  progress_writer.py — one off-loop progress slot, inbox wake and child ending (§5, §9)
   evolution_lifecycle.py, evolution_cleanup.py — campaign lifecycle, Git cleanup (§6)
   events.py, event_observation.py — worker→supervisor dispatch; idle-input index, `main_llm_call_state`
   subagent_task_truth.py — `task_done` delegation-truth enrichment (§11.1)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import logging
 import os
 import json
 import pathlib
@@ -12,10 +13,13 @@ import time
 from typing import Any
 
 from ouroboros.platform_layer import IS_WINDOWS
+from ouroboros.process_logging import RecordHandoff
 
 # The successor this generation spawned, published before custody I/O so Panic can stop it.
 _restart_successors: list = []
 _restart_stop_requested = False
+SUPERVISOR_JOIN_SEC = 2.0  # the existing ordinary teardown allowance, shared with its final delivery pass
+_DIALOGUE_EXIT_LOG = RecordHandoff("dialogue-exit-log")
 # Panic's installation input, published once per data folder when Panic is accepted (#5015).
 PANIC_INPUT_BOUND_SEC = 2.0  # the hard exit's wait for the name to hold it: the old final write's bound
 PANIC_ACK_BOUND_SEC = 1.5  # an acknowledgement's wait for it to be flushed: inside the clients' own 2-second waits
@@ -457,7 +461,7 @@ def restart_current_process(
         log.info("Re-executing direct server mode on %s:%d", desired_host, port)
         if _restart_stop_requested:
             return  # the watcher parks in exit_after_shutdown; Panic keeps its thread and writes
-        finish_display_and_socket_lines()  # the exec ends this image as an exit would, each wait bounded
+        finish_display_and_socket_lines(leaving_process=True)
         if _restart_stop_requested:
             return  # a Panic accepted during those waits owns the exit as well
         try:
@@ -562,7 +566,7 @@ def exit_after_shutdown(exit_code: int) -> None:
     wait for any of them.
     """
     if not _restart_stop_requested:
-        finish_display_and_socket_lines()
+        finish_display_and_socket_lines(leaving_process=True)
         try:
             from ouroboros.owned_shutdown import stop_deadline
             from ouroboros.process_logging import finish_output_relay
@@ -582,7 +586,7 @@ def exit_after_shutdown(exit_code: int) -> None:
 exit_after_restart = exit_after_shutdown
 
 
-def finish_display_and_socket_lines() -> None:
+def finish_display_and_socket_lines(*, leaving_process: bool = False) -> None:
     """An ordinary end of this image's serving, at each door that has one (the lifespan teardown right after its
     terminal custody, the exit, the direct re-exec): the worker-event telemetry prefix and the in-flight clock pass,
     then the display projections' last pass and the record handoffs (socket lifecycle lines and drain warnings).
@@ -596,6 +600,8 @@ def finish_display_and_socket_lines() -> None:
         finish_supervisor_telemetry(share)
         finish_consciousness_tick(share)
         drain_display_projections(share)
+        if leaving_process and not _restart_stop_requested:
+            _report_dialogue_exit()
         _finish_record_handoffs(share)
 
 
@@ -617,6 +623,36 @@ def finish_supervisor_telemetry(share: float | None = None) -> bool:
         except Exception:
             pass  # no known grace: signal no new work and do not wait
     return finish_telemetry(share)
+
+
+def dialogue_exit_facts(root: pathlib.Path) -> dict:
+    """The same process-local facts for the last log and the restart's store-transfer census."""
+    maintenance = sys.modules.get("ouroboros.server_maintenance")
+    delivery = sys.modules.get("supervisor.events_chat_delivery")
+    progress = sys.modules.get("supervisor.progress_writer")
+    # The delivery latch is held across the writer's unbounded close join, and a spent-grace exit
+    # never takes it: a busy writer slot is the owner the exit must own up to either way.
+    return {"terminal_delivery_replay_alive": bool(maintenance and maintenance.host_duty("terminal_delivery_replay").latch.locked()),
+            "terminal_delivery_unsaved": delivery.unsaved_deferred_delivery_count(root) if delivery is not None else 0,
+            "progress_owner_active": bool(progress and (progress.load_snapshot(root) or {}).get("busy"))}
+
+
+def _report_dialogue_exit() -> None:
+    """Snapshot volatile debt before exit or exec, without publishing chat or waiting on a log sink."""
+    from ouroboros.server_process import DATA_DIR, log
+
+    retry = sys.modules.get("ouroboros.dialogue_retry")
+    try:
+        rows = retry.snapshot()["rows"] if retry is not None else 0
+        facts = dialogue_exit_facts(DATA_DIR)
+        unsaved = facts["terminal_delivery_unsaved"]
+        active = facts["terminal_delivery_replay_alive"] or facts["progress_owner_active"]
+        if rows or unsaved or active:
+            _DIALOGUE_EXIT_LOG.log(log, logging.WARNING,
+                "Ordinary exit: %d buffered dialogue rows and %d terminal deliveries lack confirmed durable custody; "
+                "a delivery or progress owner is still active: %s", rows, unsaved, active)
+    except Exception as exc:
+        _DIALOGUE_EXIT_LOG.log(log, logging.WARNING, "Dialogue custody at exit is unconfirmed (%s)", type(exc).__name__)
 
 
 def drain_display_projections(share: float | None = None) -> bool:
@@ -641,6 +677,82 @@ def _half_of_the_grace_left() -> float | None:
 
     deadline, now = stop_deadline(), time.monotonic()
     return None if deadline is None else now + max(0.0, (deadline - now) / 2)
+
+
+def finish_supervisor_progress(root: pathlib.Path, writer: Any, *, deadline: float | None, taken_tail=()) -> None:
+    """Save without sending on the exiting supervisor; a slow COMMIT stays owned after the bounded join."""
+    if deadline is None or panic_termination_requested():
+        if writer is not None:
+            writer.close()
+        return
+
+    from ouroboros import dialogue_retry
+    from ouroboros.owned_shutdown import stop_deadline
+    from ouroboros.server_maintenance import host_duty, log
+    from supervisor.events_chat_delivery import (
+        handoff_volatile, retain_taken_terminal_tail, save_closed_child_endings, unsaved_deferred_delivery_count,
+    )
+
+    latch = host_duty("terminal_delivery_replay").latch
+
+    def end() -> float:
+        grace = stop_deadline()
+        return deadline if grace is None else min(deadline, grace)
+
+    def saving() -> bool:
+        return not panic_termination_requested() and time.monotonic() < end()
+
+    held = False
+    unsaved = 0
+    child_terminal = None
+    try:
+        try:
+            if taken_tail:
+                retain_taken_terminal_tail(root, taken_tail)  # no wait or write: the original pass may spend all the grace
+            if saving():
+                held = latch.acquire(timeout=max(0.0, end() - time.monotonic()))
+            if held and saving():
+                try:  # Save the terminal envelope before joining a potentially slow progress writer.
+                    unsaved = handoff_volatile(root, deadline=end(), saving=saving)
+                except Exception as exc:
+                    unsaved = unsaved_deferred_delivery_count(root)
+                    log.warning("Shutdown could not confirm terminal-delivery handoff (%s)", type(exc).__name__)
+        finally:
+            if writer is not None:
+                child_terminal = writer.close(retain_unwritten=not panic_termination_requested())
+        if saving():
+            try:
+                from ouroboros.server_owner_routing import drain_owed_refusals
+
+                # Closing the writer may have freed the dialogue lock. Save decided refusals before
+                # the retry drain can spend the remaining grace, without repeating their notices.
+                drain_owed_refusals(may_start=saving)
+            except Exception as exc:
+                log.warning("Shutdown could not save an owed owner-routing refusal (%s)", type(exc).__name__)
+        if held and saving():
+            if unsaved:
+                from ouroboros._usage_wait import ACQUISITION_SLICE_SEC
+
+                # Retry only record custody, with the existing wait slice and only what is left of ordinary grace.
+                until = min(end(), time.monotonic() + ACQUISITION_SLICE_SEC)
+                try:
+                    handoff_volatile(root, deadline=until, saving=lambda: saving() and time.monotonic() < until,
+                                     wait_sec=ACQUISITION_SLICE_SEC)
+                except Exception as exc:
+                    log.warning("Shutdown could not confirm terminal-delivery handoff (%s)", type(exc).__name__)
+        if held and saving():
+            until = end()
+            dialogue_retry.drain(wait_sec=max(0.0, until - time.monotonic()), deadline=until, may_continue=saving)
+            save_closed_child_endings(root, saving=saving)
+            if child_terminal is not None and saving():
+                # The notice is already committed or had the first chance from the shared retry buffer.
+                try:
+                    child_terminal(saving=saving)
+                except Exception as exc:
+                    log.warning("Shutdown could not confirm a child's ending projection (%s)", type(exc).__name__)
+    finally:
+        if held:
+            latch.release()
 
 
 def _finish_record_handoffs(deadline: float | None) -> None:

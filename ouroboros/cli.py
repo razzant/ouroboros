@@ -1265,14 +1265,13 @@ def _watch_task(
     final = False
     deadline = time.time() + timeout_sec if timeout_sec and timeout_sec > 0 else None
     while not final:
-        wait_param = 30
-        request_timeout = 40.0
-        if deadline is not None and time.time() >= deadline:
+        remaining = deadline - time.time() if deadline is not None else float("inf")
+        if remaining <= 0:
             raise TaskTimeoutCLIError(f"task {task_id} did not finish within {timeout_sec:g}s")
-        if deadline is not None:
-            remaining = max(0.0, deadline - time.time())
-            wait_param = max(0, min(30, int(remaining)))
-            request_timeout = max(1.0, min(40.0, remaining + 1.0))
+        # A zero server wait selects a snapshot, bypassing progress catch-up.
+        # Follow for the last fraction as well; frame acceptance still checks the deadline.
+        wait_param = max(1, int(min(30, remaining)))
+        request_timeout = min(40.0, remaining + 1.0)
         path = f"/api/tasks/{urllib.parse.quote(task_id)}/events"
         saw_event = False
         resumed_from = (cursor, legacy_seq)

@@ -1081,7 +1081,12 @@ export function updateLiveTimelineItem(record, summary, { ts, rawTs, syntheticKe
             ...timelineReadFields(summary, it),
         };
         if (Object.entries(patch).every(([key, value]) => it[key] === value)) timelineUpdate = 'duplicate-skip';
-        else { Object.assign(it, patch); it.count += 1; timelineUpdate = 'patch-last'; }
+        else {
+            Object.assign(it, patch);
+            // A stored row's live echo is that one occurrence: it rewords its line, never a second count.
+            if (!syntheticKey.startsWith('history:')) it.count += 1;
+            timelineUpdate = 'patch-last';
+        }
     } else if (existingIdx !== -1) {
         // An older duplicate only refreshes its timestamp.
         record.items[existingIdx].ts = ts || record.items[existingIdx].ts;

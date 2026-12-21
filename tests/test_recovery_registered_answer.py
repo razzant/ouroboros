@@ -984,6 +984,144 @@ def test_live_recovered_card_follows_its_receipt_across_terminal_publication(tmp
     assert logs("task_outcome_updated") == [update] and logs("task_done") == [done]
 
 
+@pytest.mark.parametrize("delivery_end", ["ack", "exhausted", "ack_before_first_frame", "ack_after_frame_read"])
+def test_dispatched_recovered_card_closes_finalizing_once(tmp_path, monkeypatch, delivery_end):
+    """One settlement even when the ACK overtakes frame assembly or the push of an already assembled frame."""
+    from pathlib import Path
+
+    from ouroboros.headless import prepare_terminal_task_files
+    from ouroboros.working_checkpoint import adopt_registered_answer
+    from supervisor import message_bus
+    from supervisor.events import dispatch_event
+    from tests._dialogue import chat_rows
+    from tests._task_done_host import task_done_host
+
+    root, tid = tmp_path, "recovered-live-closure"
+    task = {**_task(tid), "_is_direct_chat": True}
+    write_task_result(root, tid, "running", chat_id=1, task_attempt=1, _is_direct_chat=True)
+    event = {**_event(tid), "task_attempt": 1}
+    did = event["delivery_id"]
+    assert td.register_pending_delivery(root, event)
+    recovered = adopt_registered_answer(root, task, tid, attempt=1, cause="worker_crash")
+    assert recovered["finalization_recovery"]["delivery_bound"] is False
+    assert not prepare_terminal_task_files(root, task)["error"]
+
+    answer_host, frames = local_answer_host(root, monkeypatch)
+    ctx = task_done_host(root, [], [])
+    ctx.bridge = message_bus.get_bridge()
+    ctx.EVENT_Q = wire = answer_host.EVENT_Q
+    ctx.send_with_budget = answer_host.send_with_budget
+    ctx.RUNNING[tid] = {"task": task, "attempt": 1}
+    monkeypatch.setattr(message_bus, "_BRIDGE", ctx.bridge)
+
+    def endings():
+        return [f for f in frames if f["type"] == "log" and f["data"].get("task_id") == tid
+                and f["data"]["type"] in {"task_done", "task_outcome_updated"}]
+
+    def cards():
+        return [r for r in chat_rows(root) if r.get("summary_id") == f"task-terminal:{tid}"]
+
+    raced = delivery_end.startswith("ack_")
+    if delivery_end == "ack_before_first_frame":
+        def acknowledge_before_first_push(*, reason):
+            # task_done chose to wait; its normal snapshot runs before the live frame is pushed.
+            assert reason == "task_done" and not endings() and not cards()
+            assert td.terminal_answer_receipts(root, tid)["state"] == "owed"
+            dispatch_event(dict(event), ctx)
+            assert td.terminal_answer_receipts(root, tid)["state"] == "delivered" and cards()
+
+        ctx.persist_queue_snapshot = acknowledge_before_first_push
+    elif delivery_end == "ack_after_frame_read":
+        push = ctx.bridge.push_log
+
+        def acknowledge_after_frame_read(frame):
+            # _push_terminal_frame already computed this frame, but the consumer has not received it yet.
+            if (frame.get("type"), frame.get("task_id")) == ("task_done", tid):
+                assert frame["task_phase"] == "finalizing" and not endings() and not cards()
+                dispatch_event(dict(event), ctx)
+                assert td.terminal_answer_receipts(root, tid)["state"] == "delivered" and cards()
+            push(frame)
+
+        monkeypatch.setattr(ctx.bridge, "push_log", acknowledge_after_frame_read)
+    dispatch_event({"type": "task_done", "task_id": tid, "task_type": "task", "status": "failed",
+                    "chat_id": 1, "worker_id": 0, "_files_prepared_attempt": 1}, ctx)
+    first = endings()[-1]
+    initial = first["data"]
+    assert (first["chat_id"], initial["type"], initial["task_attempt"]) == (1, "task_done", 1)
+    if not raced:
+        assert endings() == [first] and initial["task_phase"] == "finalizing" and initial["outcome_final"] is False
+        assert not cards() and td.terminal_answer_receipts(root, tid)["state"] == "owed"
+
+    def sweep():
+        return td.replay_pending_deliveries(root, event_queue=wire)
+
+    if delivery_end != "exhausted":
+        if not raced:
+            dispatch_event(dict(event), ctx)
+        dispatch_event(dict(event), ctx)  # a duplicate ACK must neither resend nor repaint
+    else:
+        send = ctx.bridge.send_message
+
+        def refuse_answer(chat_id, text, **kwargs):
+            if (kwargs.get("progress_meta") or {}).get("delivery_id") == did:
+                return False, "synthetic transport refusal"
+            return send(chat_id, text, **kwargs)
+
+        monkeypatch.setattr(ctx.bridge, "send_message", refuse_answer)
+        monkeypatch.setattr(td, "_REPLAY_MIN_AGE_SEC", 0)
+        for number in range(1, td._PENDING_MAX_REPLAYS + 1):
+            sweep()  # the first retry can be queued; a deferred retry can execute inside the sweep
+            if not wire.empty():
+                retry = wire.get_nowait()
+                assert retry["delivery_id"] == did
+                dispatch_event(retry, ctx)
+                wire.release_delivery(did)
+            (owed,) = td.pending_deliveries(root)
+            assert owed["dispatch_attempts"] == number and endings() == [first]
+        assert sweep() == []  # the first sweep after the last failed transport closes the debt
+
+    assert sweep() == [] and wire.empty()
+    update, kept = endings() if raced else reversed(endings())
+    assert kept == first and (update["chat_id"], update["data"]["type"]) == (1, "task_outcome_updated")
+    current = update["data"]["current_outcome"]
+    assert (current["task_id"], current["task_attempt"], current["status"]) == (tid, 1, "failed")
+    if delivery_end == "ack_before_first_frame":
+        assert initial["finalization_recovery"]["delivery_bound"] is True
+        # An earlier repaint may have found no card. The first task_done must stand on its own.
+        assert initial.get("task_phase") != "finalizing" and initial.get("outcome_final") is not False
+        assert initial["revision"] >= current["revision"]
+    else:
+        assert current["revision"] > initial["revision"]
+    if delivery_end == "ack_after_frame_read":
+        import asyncio
+
+        from ouroboros.gateway.tasks import api_task_get
+
+        assert initial["outcome_final"] is False  # the consumer can see an older frame even after the repaint
+        request = SimpleNamespace(path_params={"task_id": tid}, query_params={},
+                                  app=SimpleNamespace(state=SimpleNamespace(drive_root=root)))
+        response = asyncio.run(api_task_get(request))
+        assert response.status_code == 200
+        detail = json.loads(response.body)
+        assert detail.get("task_phase") != "finalizing" and detail["finalization_recovery"]["delivery_bound"] is True
+    (card,) = cards()
+    assert card["outcome_final"] is True and card["outcome_phase"] == current["outcome_phase"]
+    replies = [f for f in frames if f["type"] == "chat" and f.get("delivery_id") == did]
+    incidents = [f for f in frames if f.get("system_type") == "terminal_incident"]
+    if delivery_end != "exhausted":
+        assert current["outcome_phase"] == "done" and current["finalization_recovery"]["delivery_bound"] is True
+        assert "terminal_delivery" not in current and td.terminal_answer_receipts(root, tid)["state"] == "delivered"
+        assert [f["content"] for f in replies] == [event["text"]] and not incidents
+    else:
+        assert current["outcome_phase"] == "error" and current["finalization_recovery"]["delivery_bound"] is False
+        delivery = current["terminal_delivery"]
+        assert delivery == card["terminal_delivery"] and delivery["state"] == "exhausted"
+        assert (delivery["delivery_id"], delivery["chat_id"]) == (did, 1)
+        assert Path(delivery["preserved_path"]).read_text(encoding="utf-8") == event["text"]
+        assert "terminal_delivery_exhausted" in current["outcome_axes"]["objective"]["warnings"]
+        assert not replies and [f["chat_id"] for f in incidents] == [1]
+
+
 @pytest.mark.parametrize("fault", ["store-busy", "source-unavailable", "other-attempt", "other-source"])
 def test_late_sender_binding_survives_a_retired_projection_and_receipt_eviction(tmp_path, monkeypatch, fault):
     from datetime import datetime
