@@ -171,7 +171,8 @@ def test_old_observe_metadata_keeps_cap_read_only(data_root, listed_rooms, super
                              disabled_tools=["start_task"])
 
     result = _tool(ctx)
-    assert json.loads(result.text)["error"] == "sender_tool_withheld"
+    # The registry applies the level's current exclusions to a task row saved before them.
+    assert result.code == "RESOURCE_CONSTRAINT_BLOCKED", result.text
     assert _stored(root) is None and not supervisor.calls
 
 

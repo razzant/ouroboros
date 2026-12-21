@@ -15,7 +15,9 @@ from ouroboros.tools.registry import ToolContext, ToolRegistry
 from ouroboros.tools.tool_discovery import bind_resident_schemas
 from ouroboros.tools.tool_result import ToolResult
 from supervisor import queue, queue_snapshot
-from tests._safety_fixtures import settings_install
+from tests._safety_fixtures import settings_install as install_fixture
+
+settings_install = install_fixture
 
 
 _VIDEO_CALLS = {
