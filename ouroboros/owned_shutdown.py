@@ -29,8 +29,9 @@ stop before its teardown (its restart transaction records it).
 
 ``stop_owned_work`` is the generation's one stop. The first caller starts it; a later caller
 joins it until completion or the shared deadline and never starts a second one. It first forgets,
-in one write, every executor record whose file is gone (nothing is left to stop by), as the next
-start's retry does, so none of them takes a thread or a lock wait of the grace. It stops through
+in one write, each executor record among its targets whose file is gone (nothing is left to stop
+by; this installation's own, outside in-memory handling), as the next start's retry does among the
+stamped ones, so together they take one lock wait of the grace and no thread. It stops through
 the existing typed kill helpers, forgets what the existing liveness predicates confirm, stamps the
 rest ``unconfirmed_since`` without waiting for a lock once the deadline passed, and returns: the
 exit owner exits. A target recorded after the stop began (the owner Restart stops before the
@@ -738,7 +739,7 @@ def _stop_records(root: Any, entries: List[Dict[str, Any]], deadline: float, *,
     owner_threads = [(name, _start(f"owned-stop-{name}", fn, results)) for name, fn in owners]
     threads = [thread for _name, thread in owner_threads]
     # An executor entry whose custody record is gone has nothing left to stop by: they all leave in one write, before
-    # the shared pass and any per-entry step, so none takes a thread or a lock wait of the deadline from a real stop.
+    # the shared pass and any per-entry step, so they take one lock wait between them and no thread from a real stop.
     gone: set = set()
     for entry in entries:
         if entry.get("record_path") not in skip_paths and _record_gone(entry):
