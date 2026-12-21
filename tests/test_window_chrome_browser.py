@@ -327,13 +327,16 @@ def project_inset(page):
         return feed.offsetWidth - feed.clientWidth; }""")
 
 
-@pytest.mark.parametrize("width,panel_width,sidebar_width", [(1230, None, None), (1024, "650px", None), (800, None, "426px")],
-                         ids=["clear", "partly-under", "fills-the-column"])
+@pytest.mark.parametrize("width,panel_width,sidebar_width",
+                         [(1230, None, None), (1024, "650px", None), (800, None, "426px"), (1500, "1100px", "320px")],
+                         ids=["clear", "partly-under", "fills-the-column", "sidebar-drag"])
 def test_an_rtl_project_panel_clears_the_lights_only_where_it_reaches_them(subscription_ui, width, panel_width, sidebar_width):
     """In an RTL page the docked Project panel stands beside Main: at a wide window it keeps its own inset (no gap
     beside the lights it is far from); where it reaches the window's left edge its Close and Panic start past them."""
     page = shell_page(subscription_ui, width, 838)
     page.evaluate("document.documentElement.dir = 'rtl'")
+    if width == 1500:
+        page.locator("#primary-sidebar .resize-handle-right").wait_for()
     # With a mouse: a stored panel width that reaches part way under the lights, or a stored sidebar that leaves a
     # content column narrower than the panel, which then fills it to the window's edge.
     for name, value in (("--project-panel-width", panel_width), ("--sidebar-width", sidebar_width)):
@@ -365,6 +368,35 @@ def test_an_rtl_project_panel_clears_the_lights_only_where_it_reaches_them(subsc
         assert 0 < panel["x"] < START + 12, panel  # partly under the lights
     if width == 800:
         assert panel["x"] <= 1, panel  # at the window's edge
+    if width == 1500:
+        # During capture the panel moves with the sidebar, but the preference still has its old value.
+        assert 0 < panel["x"] < START + 12, panel
+        handle = page.locator("#primary-sidebar .resize-handle-right")
+
+        def pointer(kind, delta=0):
+            handle.dispatch_event(f"pointer{kind}", {
+                "pointerId": 1, "pointerType": "mouse", "clientX": 500 + delta,
+            })
+
+        stored = "document.documentElement.style.getPropertyValue('--sidebar-width')"
+        pointer("down")
+        try:
+            for delta in (20, 65):  # first partway under the lights, then all the way to the edge
+                pointer("move", delta)
+                page.wait_for_function("""w => Math.abs(
+                    document.getElementById('primary-sidebar').getBoundingClientRect().width - w
+                ) < 0.5""", arg=facts["side"]["width"] + delta)
+                assert page.evaluate(stored) == sidebar_width
+                held = box(page, "#project-panel")
+                assert held["x"] == pytest.approx(max(0, panel["x"] - delta), abs=0.5), held
+                assert box(page, "#project-panel-close")["x"] == pytest.approx(close["x"], abs=0.5)
+                assert clear_of_lights(box(page, "#project-panel .project-panel-bar [data-chat-command='panic']"))
+        finally:
+            pointer("up", 65)
+        assert page.evaluate(stored) == "385px"
+        assert box(page, "#project-panel-close")["x"] == pytest.approx(close["x"], abs=0.5)
+        bar = page.locator("#project-panel .project-panel-bar")
+        assert not bar.evaluate("el => el.style.getPropertyValue('--sidebar-drag-width')")
 
 
 # A wide room's column with the lights on its left (DESIGN "A wide room reads in one column"; owner 27.11: "one width
@@ -385,9 +417,10 @@ COLUMN_FACTS = """() => { const b = (s) => document.querySelector(s).getBounding
 
 
 def test_a_wide_rtl_room_keeps_one_column_past_the_lights_and_a_narrow_one_its_clearance(subscription_ui):
-    """Mirrored, a wide room's margins already clear the lights: the bar's two insets stay equal (their clearance never
-    wins over a wider margin), the owner's message ends at the column's left edge and Ouroboros starts at its right. A
-    narrow window still starts the bar past the lights, the room's inset on its other side."""
+    """Mirrored, a wide room's capsules stand at its edges, the left ones just past the lights, while the
+    owner's message ends at the column's left edge and Ouroboros starts at its right; the work list hangs from the
+    status capsule on the right, a reading column wide. A narrow window still starts the bar past the lights, the
+    room's inset on its other side."""
     page = shell_page(subscription_ui, 1800, 900, history=COLUMN_HISTORY)
     page.wait_for_selector("#chat-messages .chat-bubble.assistant")
     page.evaluate("document.documentElement.dir = 'rtl'")
@@ -397,11 +430,11 @@ def test_a_wide_rtl_room_keeps_one_column_past_the_lights_and_a_narrow_one_its_c
     page.wait_for_timeout(150)
     wide = page.evaluate(COLUMN_FACTS)
     assert wide["dir"] == "rtl" and wide["layout"] == "docked", wide
-    assert wide["pad"][0] == pytest.approx(wide["pad"][1], abs=1) and wide["pad"][0] > START + 12, ("equal insets", wide)
+    assert wide["pad"] == pytest.approx([START + 12, 16], abs=0.5), ("the lights' clearance, the room's inset", wide)
     assert wide["owner"] == pytest.approx(wide["field"][0], abs=1), ("the owner's message ends at the column's edge", wide)
     assert wide["ouroboros"] == pytest.approx(wide["field"][1], abs=1), ("Ouroboros starts at the column's start", wide)
-    # The search sheet stands at the room's trailing edge, the column's left one right to left, as the page's notices
-    # stand at the inline end: they stand below it while they would cross it (toast.js), so neither covers the other.
+    # The search sheet stands at the column's trailing edge, its left one right to left, as the page's notices stand
+    # at the inline end: they stand below it while they would cross it (toast.js), so neither covers the other.
     page.evaluate("async () => { const {showToast} = await import('/static/modules/toast.js'); showToast('A notice', 'info', {ttl: 0}); }")
     page.keyboard.press("ControlOrMeta+f")
     page.wait_for_selector("#page-chat .chat-find:not([hidden])")
@@ -412,6 +445,14 @@ def test_a_wide_rtl_room_keeps_one_column_past_the_lights_and_a_narrow_one_its_c
             or sheet["y"] >= notice["y"] + notice["height"] or notice["y"] >= sheet["y"] + sheet["height"]), (sheet, notice)
     page.keyboard.press("Escape")
     capture(page, "window-chrome-rtl-column")
+    page.locator("#page-chat .rw-trigger").click()
+    page.wait_for_function("""() => { const s = document.querySelector('#page-chat .rw-shade:not(.cx-shade)');
+        return Boolean(s) && !s.hidden && !(s.getAnimations?.() || []).some((a) => a.playState === 'running'); }""")
+    shade = box(page, "#page-chat .rw-shade:not(.cx-shade)")
+    status = box(page, "#page-chat .chat-page-header .app-page-title-row")
+    assert shade["x"] + shade["width"] == pytest.approx(status["x"] + status["width"], abs=1.5), (shade, status)
+    assert shade["width"] == pytest.approx(960, abs=1.5), ("a reading column wide", shade)
+    page.keyboard.press("Escape")
     page.set_viewport_size({"width": 600, "height": 722})
     page.wait_for_function("document.documentElement.dataset.layout === 'stack'")
     page.wait_for_timeout(300)

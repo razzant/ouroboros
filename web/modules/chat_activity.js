@@ -19,7 +19,6 @@ import { placeIngressNote } from './chat_attachments.js';
 import { hostRowDisplayText, hostSentenceText, hostWords, noticeBody, noticeLine } from './host_notice_text.js';
 import { rawTimestampEpoch } from './chat_timeline_order.js';
 export { rawTimestampEpoch, stampNodeTimestamp } from './chat_timeline_order.js';
-export { bootPhase, startingStatus, supervisorReady } from './host_starting_status.js';
 import {
     plainActivityText, accountedUpperBound,
     accountedUpperBoundWithChildren, formatMsgTime, formatUsdKnown,
@@ -222,20 +221,13 @@ export function buildTimelineItemHtml(item, record) {
 // Folded tool evidence (docs/DESIGN.md "Conversation activity block").
 // ---------------------------------------------------------------------------
 
-/**
- * One row per turn. Invocation keys reconcile repeated, reordered and concurrent
- * frames; the current attempt's aggregate is a floor, not another set of calls.
- */
+// One row per turn, keyed by invocation. The selected aggregate is a floor, never added to observed work.
 function ensureToolFold(record) {
     if (!record.toolFold) record.toolFold = { calls: new Map(), host: null, retried: Boolean(record.toolsRetried) };
     return record.toolFold;
 }
 
-/**
- * One frame's fact about one invocation: {key, status, receipt, tool}. Status
- * preserves independent start/wait/settlement facts. Reordered starts never reopen
- * a settled call; a true result replaces only one the host settled (host_error, interrupted).
- */
+// Start, wait and settlement are independent. Only a provisional host result can be superseded.
 export function noteToolCall(record, observation) {
     const key = observation?.key;
     if (!record || !key) return record;
@@ -266,13 +258,11 @@ export function noteToolCall(record, observation) {
     return record;
 }
 
-/**
- * Merge host fields independently. Missing counts never erase known errors, turn addressing receipts into content, or
- * clear names. Invocation totals never fall on replay; a breakdown naming fewer calls never replaces one naming more.
- * Read windows overlap and a later one can lose an old legacy row: each legacy fact keeps its largest window, never a sum.
- */
+// Keep absent fields and the fullest breakdown. Overlapping windows can lose a legacy row: keep maxima, never a sum.
 export function noteToolHostMetrics(record, host) {
-    for (const observation of host?.evidence?.observations || []) applyToolObservation(record, observation);
+    let clearedNotice = false;
+    for (const observation of host?.evidence?.observations || [])
+        clearedNotice = applyToolObservation(record, observation).clearedNotice || clearedNotice;
     const fold = ensureToolFold(record), legacy = host?.evidence?.legacy, held = fold.legacy;
     const most = key => Math.max(Number(held[key] || 0), Number(legacy[key] || 0));
     if (host?.evidence?.coverage) Object.assign(fold, { coverage: host.evidence.coverage, legacy: held && legacy
@@ -280,32 +270,37 @@ export function noteToolHostMetrics(record, host) {
     if (record.finished) restToolCalls(fold);
     const known = fold.host || {};
     const rise = key => (host?.[key] == null ? (known[key] ?? null) : Math.max(host[key], known[key] ?? 0));
-    const listed = list => Object.values(list || {}).reduce((sum, n) => sum + (Number(n) || 0), 0), next = host?.counts;
-    const counts = next && typeof next === 'object' && listed(next) > 0 && listed(next) >= listed(known.counts) ? next : known.counts ?? null;
-    fold.host = { calls: rise('calls'), errors: host?.errors ?? known.errors ?? null, routing: rise('routing'), completion: rise('completion'), counts };
-    return toolEvidenceView(record.toolFold);
+    const listed = list => Object.values(list || {}).reduce((sum, n) => sum + (Number(n) || 0), 0);
+    const next = host?.counts, size = typeof next === 'object' && listed(next);
+    const counts = size && size >= listed(known.counts) ? next : known.counts ?? null;
+    fold.host = {
+        calls: rise('calls'), errors: host?.errors ?? known.errors ?? null, routing: rise('routing'), completion: rise('completion'), counts,
+        // A new count names its waits (possibly none); an old one has no such list.
+        waits: host?.waits ? new Set(host.waits.map(id => `tool:${record.groupId}:${id}`))
+            : host?.errors == null ? known.waits : undefined,
+    };
+    return { ...toolEvidenceView(record.toolFold), clearedNotice };
 }
-
 // A duplicate start cannot revive an old invocation. Its wait and actual outcome may still arrive.
 export const restToolCalls = fold => fold.calls.forEach(call => {
     call.retired = true; call.live = false; call.status = call.settlement?.status || (call.waitEnded ? 'wait_ended' : 'unknown');
 });
 
-// Project the same count and lower-bound mark to the card and the row.
 export function applyToolObservation(record, observation) {
+    const key = observation.key;
+    const prior = record.toolFold?.calls.get(key)?.settlement;
     noteToolCall(record, observation);
     const view = toolEvidenceView(record.toolFold);
     Object.assign(record, { toolCalls: view.calls, toolCallsAtLeast: view.atLeast ? view.calls : null, toolErrors: view.errors });
-    // Successful settlement retires an earlier provisional error/wait notice;
-    // the fold retains the independent wait fact, including after task terminal.
-    if (record.toolFold.calls.get(observation.key)?.settlement?.status === 'ok' && record.items) {
+    // An accepted failure retires only the provisional wait; its actual diagnostic remains.
+    const settled = record.toolFold.calls.get(key)?.settlement;
+    if (record.items && settled && (settled.status === 'ok' || settled !== prior)) {
         const count = record.items.length;
-        record.items = record.items.filter(item => item.dedupeKey !== observation.key);
+        record.items = record.items.filter(item => item.dedupeKey !== key || !(settled.status === 'ok' || item.provisionalToolWait));
         view.clearedNotice = count !== record.items.length;
     }
     return view;
 }
-
 const perToolLine = (entries) => entries
     .filter(([name, n]) => name && n > 0)
     .map(([name, n]) => (n > 1 ? `${name} ×${n}` : name)).join(' · ');
@@ -318,6 +313,13 @@ export function toolEvidenceIncomplete(coverage) {
     return Boolean(coverage && (toolReadFailed(coverage) || coverage.matched > coverage.shown));
 }
 
+// Compact counts belong to this attempt. Look up just the waits it counted, once per invocation.
+function retiredWaits(fold) {
+    let n = 0;
+    for (const key of fold?.host?.waits || []) if (fold.calls.get(key)?.settlement?.status === 'ok') n++;
+    return n;
+}
+
 // One tool row combines host counts with invocation facts; names and read scope
 // live behind Expand. A bounded read is not an unknown invocation outcome.
 export function toolEvidenceView(fold = null) {
@@ -327,16 +329,16 @@ export function toolEvidenceView(fold = null) {
     const observed = executions.length + (fold?.legacy?.calls || 0);
     const calls = Math.max(Number.isInteger(host?.calls) ? host.calls : 0, observed);
     const coverage = fold?.coverage;
-    // Frozen totals count model wait errors. Canonical evidence reports operation outcomes; a read names
-    // its extent, never revives a wait: a counted call without a record is unread behind a bound, else missing.
+    // A counted call without a record is unread behind a bound, otherwise missing.
     const bounded = Boolean(coverage) && (coverage.archives_bounded || coverage.archives_available > coverage.archives
         || coverage.live_size > coverage.live_window || coverage.matched > coverage.shown);
-    // A settled execution can retire its own wait or provisional error. A separate admission error
-    // can exist even when every counted execution succeeded.
-    const outcomesKnown = calls > 0 && executions.length === calls && !(fold?.legacy?.calls)
-        && executions.every(call => call.settlement);
+    // Preserve the row's complete-journal fallback for superseded host errors and pre-ID summaries only.
+    let retired = retiredWaits(fold);
+    if (executions.length === host?.calls && !fold.legacy?.calls && !toolEvidenceIncomplete(coverage) && executions.every(c => c.settlement)) {
+        for (const [key, call] of fold.calls) if (call.settlement?.status === 'ok' && !host.waits?.has(key)
+            && (call.hadHostError || (!host.waits && call.waitEnded))) retired++;
+    }
     const observedErrors = live.filter(call => call.status === 'error').length + (fold?.legacy?.errors || 0);
-    const retired = outcomesKnown ? executions.filter(call => call.status !== 'error' && (call.waitEnded || call.hadHostError)).length : 0;
     const errors = Math.max((Number.isInteger(host?.errors) ? host.errors : 0) - retired, observedErrors);
     const liveCounts = new Map();
     for (const call of executions) liveCounts.set(call.tool, (liveCounts.get(call.tool) || 0) + 1);
@@ -355,7 +357,7 @@ export function toolEvidenceView(fold = null) {
         phase: errors > 0 ? 'warn'
             : ((!host && live.some((call) => call.status === 'calling')) ? 'calling' : 'result'),
         headline: headline + (errors > 0 ? ` · ${fmt(errors === 1 ? '{n} error' : '{n} errors', { n: errors })}` : '')
-            + (live.some(call => call.waitEnded) || fold?.legacy?.wait_ended ? ` · ${tr('task.tools.wait_ended', 'wait ended')}` : '')
+            + (host?.waits?.size || live.some(call => call.waitEnded) || fold?.legacy?.wait_ended ? ` · ${tr('task.tools.wait_ended', 'wait ended')}` : '')
             + (calls && (live.some(call => ['unknown', 'wait_ended'].includes(call.status)) || fold?.legacy?.unknown)
                 ? ` · ${tr('task.tools.outcome_unknown', 'outcome unknown')}` : ''),
         body: '',
@@ -739,7 +741,7 @@ export const costPresentationDetail = (presentation, context = null) => {
 
 export function taskCostMeta(payload = {}) {
     // Presence means a VALUE, exactly as in `resolveCostPair`: a browser
-    // producer literal (chat.js `costMetaKeys`) materializes every cost name it
+    // producer literal (`cardMetaKeys`) materializes every cost name it
     // knows, so a bare own property proves nothing about the frame. Counting
     // those as evidence made an evidence-free terminal frame project
     // "cost pending" and outrank a live ceiling on recency alone — the very
@@ -1347,9 +1349,6 @@ const COST_META_KEYS = [
     'unknown_unmetered', 'non_final_rows', 'cost_presentation', 'cost_custody',
     'ledger_integrity_degraded',
 ];
-export function costMetaKeys(src) {
-    return Object.fromEntries(COST_META_KEYS.map((key) => [key, src?.[key]]));
-}
 
 const CARD_META_KEYS = [
     ...COST_META_KEYS, 'executor_route', 'requested_executor_route', 'execution_evidence', 'actual_substrate', 'parent_cognitive_route',
@@ -1449,7 +1448,8 @@ export function renderLiveCardMeta(record, { agentModel = record?.agentModel || 
     if (!record?.metaEl) return false;
     // Expandable cards share the evidence row's projection, `≥` included. A portal's live census outranks frozen attempt facts.
     const portal = record.root?.dataset?.portal === '1', census = portal ? record.portalActivity?.tool_calls : null;
-    const metrics = record.attemptMetrics, toolErrors = record.toolErrors ?? metrics?.toolErrors;
+    const metrics = record.attemptMetrics, own = metrics?.toolErrors;
+    const toolErrors = own == null ? record.toolErrors : own - retiredWaits(record.toolFold);
     const count = Number.isInteger(census) ? census : portal ? metrics?.toolCalls ?? record.toolCalls : record.toolCalls ?? metrics?.toolCalls;
     const toolCalls = Number.isInteger(count) ? toolCallWords(count, !portal && count === record.toolCallsAtLeast) : '';
     const n = record.rounds, rounds = Number.isInteger(n) && n >= 0 ? fmt(n === 1 ? '{n} round' : '{n} rounds', { n }) : '';
@@ -1482,10 +1482,7 @@ export function renderLiveCardMeta(record, { agentModel = record?.agentModel || 
     const retried = !portal && standardRetryStands(record);
     const settledCall = record.finished && receiptWords(record.modelExecution?.processing);
     const processingDetail = record.processingDetail || (settledCall ? fmt('Last call: {receipt}', { receipt: settledCall }) : '');
-    // The executor block is ONE part of this line, joined by the same text
-    // separator as the rest: concatenating it left the chip and the first fact
-    // touching in a copied line and running together for a screen reader,
-    // because only the flex gap separated them.
+    // A flex gap vanishes in copied text and for screen readers: join the executor block with the same separator.
     const availability = record.historicalUnavailable ? tx('Outcome unavailable')
         : record.historicalUnconfirmed ? tr('task.chip.activity_unconfirmed', 'Activity unconfirmed') : '';
     const html = portal ? metaLineHtml([

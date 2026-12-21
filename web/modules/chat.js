@@ -2571,8 +2571,8 @@ export function createChatInstance({
                     + box(inputArea).height - box(input).height)}px`);
             }
         }
-        // The scrollbar the feed draws (none where scrollbars overlay the page), on the room that holds its bar: its rows
-        // give the lane back at their inline end, keeping the bar's edges (style.css "A wide room reads in one column").
+        // The scrollbar the feed draws (none where scrollbars overlay), on the room that holds its bar: its rows give
+        // the lane back at their inline end, keeping the column's edges (style.css "A wide room reads in one column").
         const laneMoved = setProperty('--chat-feed-lane', `${messagesDiv.offsetWidth - messagesDiv.clientWidth}px`, focusPanel || page);
         placeRoomEdges(pageHeader, inputArea);  // a room's edges end at its capsules (page_header.js)
         if (changes.length || shortMoved && composer) {

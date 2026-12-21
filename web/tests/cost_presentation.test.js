@@ -154,7 +154,7 @@ test('a bare per-round cost_usd delta is NOT task cost (v6.82 P1)', () => {
     // evidence — so it must render nothing and produce no sticky projection.
     assert.deepEqual(taskCostMeta({ cost_usd: 0.03 }), []);
     assert.equal(taskCostProjection({ cost_usd: 0.03 }, '2026-07-29T00:00:00Z'), null);
-    // Nor is a frame that merely carries the NAMES: chat.js `costMetaKeys`
+    // Nor is a frame that merely carries the NAMES: chat_activity.js `cardMetaKeys`
     // materializes all twelve as own properties valued `undefined`, and a key
     // without a value is not accounting evidence.
     assert.deepEqual(taskCostMeta({

@@ -58,6 +58,7 @@ BUILTIN_VERSIONED_CACHE = b"private, max-age=31536000, immutable"
 _GZIP_TYPES = frozenset({"application/json", "text/javascript", "application/javascript", "text/css", "text/plain",
                          "image/svg+xml"})
 _GZIP_MIN_BYTES = 1024
+_WINDOWS = os.name == "nt"  # Starlette 1.11.2's own test before it refuses a colon in a static path
 _GZIP_THREAD_BYTES = 128 * 1024
 _NO_MAIN_UI_PAGE = """<!DOCTYPE html>
 <html lang="en"><head><meta charset="UTF-8"><title>Ouroboros</title></head>
@@ -267,7 +268,12 @@ class NoCacheStaticFiles:
     The builtin tree says ``private`` too: the Telegram proxy keeps exactly that answer and turns
     any other into ``no-store``, so a selected directory's files are never kept on the phone. With
     ``versions`` (the builtin ``/static`` mount only), a GET whose ``v`` names the file's bytes is answered
-    by ``ProgramVersions.answer`` with ``BUILTIN_VERSIONED_CACHE`` instead."""
+    by ``ProgramVersions.answer`` with ``BUILTIN_VERSIONED_CACHE`` instead.
+
+    On Windows a colon in the path names an NTFS alternate data stream or a drive, never a file of the tree, so
+    such a path is answered 404 before any branch reads, as Starlette 1.11.2's ``lookup_path`` answers it
+    (GHSA-x93w-7jmp-whwp): Python 3.10's Starlette 1.6.0 lacks the rule, and ``ProgramVersions.answer`` reads
+    before Starlette's lookup on any version."""
 
     def __init__(self, *, cache_control: bytes = b"no-cache, must-revalidate",
                  versions: ProgramVersions | None = None, **kwargs):
@@ -278,6 +284,9 @@ class NoCacheStaticFiles:
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
             await self._app(scope, receive, send)
+            return
+        if _WINDOWS and ":" in self._app.get_path(scope):
+            await PlainTextResponse("Not Found", status_code=404)(scope, receive, send)
             return
         kept = await self._versions.answer(scope, self._app) if self._versions is not None else None
         if kept is not None:

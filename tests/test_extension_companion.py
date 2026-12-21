@@ -29,6 +29,7 @@ import ouroboros.extension_loader as extension_loader
 import ouroboros.extension_plugin_api as extension_plugin_api
 from ouroboros import extension_health
 from ouroboros.skill_loader import SkillReviewState, find_skill, save_enabled, save_review_state
+from tests._extension_dispatch_harness import _restore_server_pid  # noqa: F401  (autouse fixture applies on import)
 
 
 def test_companion_supervisor_starts_and_stops_process(tmp_path: pathlib.Path) -> None:
