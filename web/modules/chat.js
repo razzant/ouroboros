@@ -34,7 +34,7 @@ import { applyCardWorkViews, cardControls, changedOffers, emptyWorkState, member
 import { createMainWaiting } from './main_waiting.js';
 import { createHostStart } from './host_starting_status.js';
 import { createModelWaitController, isModelWaitReference } from './model_wait.js';
-import { acceptLiveFrame, applyCardEnding, attemptOf, childFailureLine, childLifecycleWriter, SUBAGENT_LIFECYCLE_EVENTS, reconcileFailedChildDetail, cardDetailReader, cardMetricFacts, closingLine, foldCardMetrics, grantStop, hydrateOpenSettledChild, hydrateRevealedCard, hydrateRevealedChildren, lateEnding, markBusy, newerSince, noteCardLane, noteHandoverAttempt, outlivesStop, readCardDetail, readMissingCardDetail, refreshSettledCardDetail, releaseStop, replayedTerminalRecords, revokeStop, syncClosingSentence, syncSettledItems, terminalChildFrame } from './settled_card.js';
+import { acceptLiveFrame, applyCardEnding, attemptOf, childFailureLine, childLifecycleWriter, SUBAGENT_LIFECYCLE_EVENTS, reconcileFailedChildDetail, cardDetailReader, cardMetricFacts, closingLine, foldCardMetrics, grantStop, hydrateOpenSettledChild, hydrateRevealedCard, hydrateRevealedChildren, lateEnding, markBusy, newerSince, noteCardGap, noteCardLane, noteHandoverAttempt, outlivesStop, readCardDetail, readMissingCardDetail, refreshSettledCardDetail, releaseStop, replayedTerminalRecords, revokeStop, scopeQualifies, syncClosingSentence, syncSettledItems, terminalChildFrame } from './settled_card.js';
 import { noteOrigin, paintOrigin, resayOrigin } from './task_origin.js';
 import { createChatReadingPosition } from './chat_reading_position.js';
 import { createRowSleep } from './chat_row_sleep.js';
@@ -116,7 +116,6 @@ import {
     keepSelection,
     releaseTimelineLine,
     replayedEvidenceTs,
-    retireToolFoldRow,
     resayTerminalActivity,
     syncLiveCardToggle,
     syncOutcomeActivity,
@@ -582,7 +581,7 @@ export function createChatInstance({
         if (document.hidden) return void held.owe();  // read again on its return
         if (data) void refreshChildProjectHolds();
         const before = workState;
-        workState = reconcileWorkState(workState, data, chatId, wsUp(), snapshotRequestedAt);
+        workState = reconcileWorkState(workState, data, chatId, wsUp(), snapshotRequestedAt, dispatchOrder);
         if (Array.isArray(data?.works)) settleAbsentChildren(snapshotRequestedAt);
         withStableViewport(() => applyCardWorkViews(liveCardRecords, workState));
         chatDecision.syncWorks(workState);
@@ -763,8 +762,10 @@ export function createChatInstance({
     function noteToolMetrics(taskId, metrics, rawTs, { suppressDomInsert = false, attempt, recorded = false } = {}) {
         const facts = taskId && cardMetricFacts(metrics, _historyReplayActive && _historyReadOrder);
         if (!facts) return false;
-        if (!facts.hasMetrics && !facts.evidence?.coverage) {
-            const ordinal = attemptOf(metrics), record = liveCardRecords.get(taskId);
+        const record = liveCardRecords.get(taskId);
+        if (!facts.hasMetrics && !scopeQualifies(record, facts)) {
+            if (metrics._is_direct_chat !== true) return false;
+            const ordinal = attemptOf(metrics);
             if (record) return noteCardLane(record, ordinal, facts.readOrder);
             if ((ordinal ?? 0) > (pendingCardLanes.get(taskId)?.[0] ?? -1)) {
                 pendingCardLanes.set(taskId, [ordinal ?? 0, facts.readOrder ?? nextRevisionOrder()]);
@@ -1230,7 +1231,7 @@ export function createChatInstance({
             paintMeta: () => { renderLiveCardMeta(record); drawTextBubble.follow(record.groupId); },
             paintTimeline: renderLiveCardTimeline,
             paintNotes: () => { updateLiveCardCount(record); if (record.root.isConnected) ensureLiveCardVisible(record); },  // retireToolFoldRow
-            toolHistory: () => catchUp.reconnecting,
+            toolHistory: () => catchUp.wait,
             toolFocusRoom: () => historyVisible() && input,
             write: withStableViewport,
         };
@@ -1707,11 +1708,8 @@ export function createChatInstance({
         record.root.dataset.finished = '1';
         endLetters(messagesDiv, record.groupId);  // its open letters are read no more (peer_letter_card.js)
         if (record.toolFold) {
-            const view = noteToolHostMetrics(record, {});
-            if (view.visible) {
-                upsertToolFoldRow(record, view, '', '');
-                renderLiveCardTimeline(record);
-            } else retireToolFoldRow(record);
+            upsertToolFoldRow(record, noteToolHostMetrics(record, {}), '', '');
+            renderLiveCardTimeline(record);
         }
         cancelableTaskIds.delete(record.groupId);
         missingManagedTaskIds.delete(record.groupId);
@@ -3212,6 +3210,7 @@ export function createChatInstance({
 
     onWs('open', (msg) => {
         const { first, reconnect, reopened, flight, current } = roomReturn.open(msg, historyUpdating());
+        if (reconnect) liveCardRecords.forEach(noteCardGap);
         // A body polled during a real outage may predate the restart.
         if (reconnect && reopened) hostStart.forget();
         mainWaiting?.setConnected(true);

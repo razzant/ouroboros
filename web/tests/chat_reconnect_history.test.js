@@ -2977,3 +2977,78 @@ test('a later owner transcription corrects the saved voice bubble without anothe
     assert.equal(bubble.querySelector(':scope > .message').textContent, corrected.text);
     assert.ok(holdsHistory(bubble, 'chat:1') && holdsHistory(bubble, 'chat:2'));
 });
+
+// Count recovery across a room's own returns (#5771). A task's saved evidence carrier: its calls, read whole.
+const evidenceRow = (n, { task = 'agg', attempt = 1, prefix = 'a', calls = 2, ...extra } = {}) => ({ role: 'system',
+    system_type: 'task_evidence', chat_id: 2, task_id: task, text: '', content: '', narration: false, ts: ts(n),
+    history_id: `chat:${n}`, history_position: { source: 'chat', offset: n }, task_attempt: attempt,
+    tool_evidence: { observations: Array.from({ length: calls }, (_, i) => ({ key: `tool:${task}:host-${prefix}${i + 1}`,
+        tool: 'read_file', fact: 'settled', status: 'ok' })), legacy: { calls: 0 }, coverage: { source: 'logs/tools.jsonl',
+        live_size: 10, live_window: 10, archives: 0, archives_available: 0, shown: calls, matched: calls } }, ...extra });
+const toolRow = (r, task = 'agg') => walkCard(r.messages, task)?.querySelector('[data-live-timeline]')?.children
+    .find(line => /tool call|Tool calls/.test(line.querySelector('.chat-live-line-title')?.textContent || ''));
+const rowTitle = row => row?.querySelector('.chat-live-line-title')?.textContent || '';
+const cardMeta = (r, task = 'agg') => walkCard(r.messages, task)?.querySelector('[data-live-meta]')?.innerHTML || '';
+
+// A Project left unheld and shown again may have missed frames (room_retire.js resume): its card's count stays, a known
+// minimum on both faces in the same row, until the return's read sent since proves it (R3 item 1).
+test('a return to a room left unheld keeps a count a minimum in its row until its read proves it', async (t) => {
+    const r = makeReconnectRoom(t, { chatId: 2, timelineText: true });
+    await until(() => r.reads.length === 1);
+    await quiet();
+    r.rawWs.emit('log', { type: 'log', chat_id: 2, data: { type: 'task_started', task_id: 'agg', task_attempt: 1, ts: ts(2) } });
+    r.rows.push(evidenceRow(3));
+    await r.instance.refreshHistory({ revision: 2 });
+    const row = toolRow(r);
+    assert.match(rowTitle(row), /(?<!≥)2 tool calls/);
+    assert.match(cardMeta(r), /(?<!≥)2 tool calls/);
+    r.instance.leave(); r.ws.pause();
+    r.rows.push(evidenceRow(4, { calls: 3 }));
+    const release = r.holdHistory();
+    r.instance.stay(); r.ws.resume();
+    await quiet();
+    assert.match(rowTitle(toolRow(r)), /≥2 tool calls/, 'frames of the time away may hold calls');
+    assert.match(cardMeta(r), /≥2 tool calls/);
+    assert.equal(toolRow(r), row, 'in the same row');
+    release();
+    await until(() => /(?<!≥)3 tool calls/.test(rowTitle(toolRow(r))));
+    assert.match(cardMeta(r), /(?<!≥)3 tool calls/, 'the return\'s read proves the count');
+    assert.equal(toolRow(r), row);
+});
+
+// An aggregate-only row the owner opened stays the same open, focused row when the Project comes back before its read
+// lands and a retry clears the estimate meanwhile: it says it is loading until the read speaks (R3 item 2).
+for (const historyFirst of [false, true]) test(`an opened aggregate-only row survives a return ${historyFirst ? 'whose read lands first' : 'that a retry outruns'}`, async (t) => {
+    const r = makeReconnectRoom(t, { chatId: 2, timelineText: true });
+    await until(() => r.reads.length === 1);
+    await quiet();
+    const log = data => r.rawWs.emit('log', { type: 'log', chat_id: 2, data: { task_id: 'agg', ts: ts(2), ...data } });
+    log({ type: 'task_started', task_attempt: 1 });
+    log({ type: 'task_metrics_event', task_attempt: 1, tool_calls: 3, tool_call_counts: { read_file: 3 } });
+    const row = toolRow(r), timeline = walkCard(r.messages, 'agg').querySelector('[data-live-timeline]');
+    assert.match(rowTitle(row), /(?<!≥)3 tool calls/);
+    const toggle = row.querySelector('[data-live-line-toggle]');
+    for (const listener of timeline.listeners.get('keydown')) listener({ key: 'Enter', target: toggle,
+        preventDefault() {}, stopPropagation() {} });
+    nextFrame();
+    toggle.focus();
+    const kept = () => [toolRow(r) === row, toggle.getAttribute('aria-expanded'), globalThis.document.activeElement === toggle];
+    assert.deepEqual(kept(), [true, 'true', true]);
+    r.instance.leave(); r.ws.pause();
+    r.rows.push(evidenceRow(3, { attempt: 2, prefix: 'b', tool_calls: 2 }));
+    const release = r.holdHistory();
+    r.instance.stay(); r.ws.resume();
+    await quiet();  // the return's read asked, its order taken
+    if (historyFirst) { release(); await until(() => /2 tool calls/.test(rowTitle(toolRow(r)))); }
+    log({ type: 'task_started', task_attempt: 2 });
+    await quiet();
+    assert.deepEqual(kept(), [true, 'true', true], 'the open row and its focus stay while the read is out');
+    if (!historyFirst) {
+        assert.match(rowTitle(row), /Tool calls/, 'it says the saved history is loading');
+        release();
+        await until(() => /2 tool calls/.test(rowTitle(toolRow(r))));
+    }
+    assert.match(rowTitle(row), historyFirst ? /(?<!≥)2 tool calls/ : /≥2 tool calls/,
+        historyFirst ? 'the read sent after the return proves the retry\'s count' : 'a read sent before the retry was known does not');
+    assert.deepEqual(kept(), [true, 'true', true], 'the same open row keeps its focus');
+});

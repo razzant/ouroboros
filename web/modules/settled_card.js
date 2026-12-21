@@ -10,7 +10,7 @@ import { syncReviewGateItem } from './review_gate_card.js';
 import { cardMetaKeys, closingWords, isReplayEvidenceRow, positiveTaskTerminalFact, renderLiveCardMeta, TERMINAL_SUBAGENT_EVENTS } from './chat_activity.js';
 import { anchorCard, referencesTaskOnly } from './chat_row_placement.js';
 import { resetToolFoldRow, retireToolFoldRow } from './chat_render_batch.js';
-import { noteToolAttempt, noteToolCount, noteToolHostMetrics, noteZeroBased, toolEvidenceIncomplete, toolEvidenceView } from './tool_evidence.js';
+import { noteToolAttempt, noteToolCount, noteToolGap, noteToolHostMetrics, noteZeroBased, toolEvidenceIncomplete, toolEvidenceView } from './tool_evidence.js';
 import { childCauseFacts, childFailureText, childLineCause, isTerminalTaskDetail, taskCancelPending, taskDoneIsTerminal, taskTerminalPhase } from './log_events.js';
 import { selectedRoute } from './harness_presentation.js';
 import { isoMicros, plainCauseText } from './utils.js';
@@ -429,6 +429,16 @@ export function noteCardLane(record, attempt, order) {
     return true;
 }
 
+/** The room may have missed this card's frames (tool_evidence.js noteToolGap): a count it shows becomes a known minimum
+ *  on both faces until fresh proof, in the same row. A portal says its census's count; a finished card's count stands. */
+export function noteCardGap(record) {
+    if (portalCard(record)) return false;
+    const shown = showsToolCount(record), before = shown && toolEvidenceView(record.toolFold);
+    if (!noteToolGap(record, shown) || !shown || sameToolView(before, toolEvidenceView(record.toolFold))) return false;
+    (record.write || (write => write()))(() => { sayToolCount(record); record.paintMeta?.(); });
+    return true;
+}
+
 // A numbered ending/metric owns only its presentation. The task's anchor, money, history and review receipts
 // survive a new physical attempt of the same task. An unnumbered carrier cannot assert a metric for it.
 // `order` is the history read that carried the selection (api_client.js `readOrder`); a read sampled before a
@@ -471,12 +481,14 @@ export function selectCardAttempt(record, attempt, order) {
  *  names one (work_status.js). What it already holds is that attempt's own — an observed journal, a held cause, its
  *  outgoing line — so it adopts the number and starts an attempt-local metric slot without clearing what it observed.
  *  A repeat said before any attempt was known binds to this one, as to the first one selected. */
-export function adoptCardAttempt(record, attempt) {
+export function adoptCardAttempt(record, attempt, order) {
     if (!record || record.cardAttempt != null || !Number.isSafeInteger(attempt) || attempt < 0) return false;
     bindStandardRetry(record, attempt);
-    // A later attempt is a retry learned now: a whole read sampled earlier no longer proves its count, unless the count
-    // was already told of this attempt, and a call an earlier attempt numbered rests (noteToolRetry).
-    if (noteToolAttempt(record, attempt) || followsRun(record, attempt)) sayToolCount(record);
+    // A later attempt is a retry learned by the body that named it (`order`: its read's dispatch, so a cached census
+    // adopted by a later card leaves a full read sent after that census proving): a whole read sampled before it no
+    // longer proves the count, unless the count was already told of this attempt, and a call an earlier attempt
+    // numbered rests (noteToolRetry).
+    if (noteToolAttempt(record, attempt, { order }) || followsRun(record, attempt)) sayToolCount(record);
     record.cardAttempt = attempt;
     record.attemptMetrics = {};
     return true;
@@ -591,6 +603,9 @@ export function applyCardEnding(record, stamp, order) {
 }
 
 const knownCount = value => Number.isInteger(value) && value >= 0 ? value : null;
+// A read's scope alone qualifies only a count it can settle: a card's fold, its retry or a gap still to prove.
+export const scopeQualifies = (record, facts) => Boolean(facts?.evidence?.coverage
+    && (record?.toolFold || record?.toolsRetried || record?.toolsGap));
 // `readOrder`: the history read carrying `row`, if any; a live frame has none.
 export function cardMetricFacts(row, readOrder) {
     const { tool_evidence: evidence } = row;
@@ -638,7 +653,7 @@ export function foldCardMetrics(record, row, facts, selectedAttempt, recorded = 
     const stated = ownAttempt && (recorded || row.system_type === 'task_summary');
     // A retry's first whole read can prove an explicit zero even when no row preceded it. Keep its scope whether
     // it arrives before, with or after the zero. A scope alone is not a count and does not mint a Notes row.
-    const coverageOnly = Boolean(facts.evidence?.coverage && (record.toolFold || record.toolsRetried));
+    const coverageOnly = scopeQualifies(record, facts);
     if (!coverageOnly && (!facts.hasMetrics || !owned && !stated && !facts.journal)) return null;
     const { rounds, duration, calls, errors } = facts;
     if (rounds !== null) {
@@ -664,7 +679,8 @@ export function foldCardMetrics(record, row, facts, selectedAttempt, recorded = 
         if (!summary.visible) retireToolFoldRow(record);
         else if (!showRow) resetToolFoldRow(record, summary);
     }
-    return { owned, summary: showRow && summary.visible ? summary : null };
+    // Journal evidence goes on to its diagnostics even when the aggregate draws no row (an interrupted call never started).
+    return { owned, summary: showRow ? summary : null };
 }
 
 /** A known attempt comes first. Two lifecycles within it are two endings, and the later statement is the task's

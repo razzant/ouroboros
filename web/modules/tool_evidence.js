@@ -9,7 +9,7 @@ import { nextRevisionOrder } from './chat_timeline_order.js';
  * frames all settle on the same totals. The host's total for the selected attempt is a floor under the calls seen,
  * never added to them, so neither side counts a call twice. */
 function ensureToolFold(record) {
-    if (!record.toolFold) record.toolFold = { calls: new Map(), host: null, retried: Boolean(record.toolsRetried) };
+    if (!record.toolFold) record.toolFold = { calls: new Map(), host: null, retried: Boolean(record.toolsRetried), gap: record.toolsGap };
     return record.toolFold;
 }
 
@@ -62,16 +62,19 @@ export function noteToolCall(record, observation) {
  * fold, a stale read's too, and a numbered one tells its attempt as of the read's dispatch (`readOrder`), so the read
  * never fences out its own coverage. That coverage, whole or partial, replaces the held one only when the read was
  * dispatched at or after both the retry boundary and the held coverage's read: a whole read sent before a retry cannot
- * have seen the newer attempt's calls, and an older partial read must not hide a newer read's scope. A partial read
- * held from before a retry stays (noteToolRetry): it still says why the count is a minimum. */
+ * have seen the newer attempt's calls, and an older partial read must not hide a newer read's scope. An incomplete
+ * read (failed, or short of this task's own calls: toolEvidenceIncomplete) held from before a retry stays
+ * (noteToolRetry): it still says why the count is a minimum; a whole or only globally bounded one does not. The
+ * observations fold first and the count is projected once per read. */
 export function noteToolHostMetrics(record, host) {
     let clearedNotice = false;
     for (const observation of host?.evidence?.observations || [])
-        clearedNotice = applyToolObservation(record, observation, host.readOrder).clearedNotice || clearedNotice;
+        clearedNotice = foldObservation(record, observation, host.readOrder) || clearedNotice;
     const fold = ensureToolFold(record), legacy = host?.evidence?.legacy, held = fold.legacy;
     const most = key => Math.max(Number(held[key] || 0), Number(legacy[key] || 0));
     const order = host?.readOrder ?? -Infinity;
-    if (host?.evidence?.coverage && order >= (record.toolsSince ?? -Infinity) && order >= (fold.coverageOrder ?? -Infinity)) {
+    const adopted = Boolean(host?.evidence?.coverage) && order >= (record.toolsSince ?? -Infinity) && order >= (fold.coverageOrder ?? -Infinity);
+    if (adopted) {
         fold.coverage = host.evidence.coverage;
         fold.coverageOrder = host.readOrder;
     }
@@ -85,6 +88,14 @@ export function noteToolHostMetrics(record, host) {
         fold.worked = Math.max(fold.worked ?? 0, host.calls - host.routing - host.completion);
     const known = fold.host || {};
     const rise = key => (host?.[key] == null ? (known[key] ?? null) : Math.max(host[key], known[key] ?? 0));
+    // A gap (noteToolGap) is paid once: by a whole read dispatched since, or within one attempt by a live total (a read
+    // replays saved rows, whose totals may predate the gap) that counts every call seen and the total kept. Calls after
+    // it arrive live, so no later read or total reopens it.
+    const seen = executionsOf([...fold.calls.values()]).length + (fold.legacy?.calls || 0);
+    if (fold.gap && (adopted && !boundedRead(fold.coverage) && !toolReadFailed(fold.coverage)
+        || !fold.retried && host?.readOrder == null && host?.calls >= Math.max(known.calls ?? 0, seen))) {
+        fold.gap = record.toolsGap = undefined;
+    }
     const listed = list => Object.values(list || {}).reduce((sum, n) => sum + (Number(n) || 0), 0);
     const next = host?.counts, size = typeof next === 'object' && listed(next);
     const counts = size && size >= listed(known.counts) ? next : known.counts ?? null;
@@ -103,7 +114,7 @@ export function noteToolHostMetrics(record, host) {
  * frames numbered (it can precede the selection that heals a missed task_started) stays as it was. `numbered` rests
  * only calls an earlier attempt numbered: a newer attempt the producer showed before any selection (noteToolRetry)
  * may still own the unnumbered ones. Without an attempt (a finished card), every call rests. */
-export function restToolCalls(fold, attempt, numbered = false) {
+function restToolCalls(fold, attempt, numbered = false) {
     for (const call of fold.calls.values()) {
         if (call.attempt >= attempt || numbered && !Number.isSafeInteger(call.attempt)) continue;
         call.retired = true; call.live = false; call.status = call.settlement?.status || (call.waitEnded ? 'wait_ended' : 'unknown');
@@ -132,6 +143,20 @@ export function noteToolRetry(record, { attempt, order, switched = false } = {})
     if (newer) record.toolsAttempt = attempt;
     if (fold && (switched || newer)) restToolCalls(fold, attempt, !switched);
     return fresh || newer;
+}
+
+/** The room may have missed this unfinished card's frames: its socket dropped, or a room left unheld or a hold that shed
+ * frames resumed (room_retire.js). The calls and reads already folded stay, and the count is a known minimum on both
+ * faces until proof pays the gap (noteToolHostMetrics). The room says so as frames resume, before it asks for history, so
+ * a read sent during the gap proves nothing. `fold` creates the fold when the card already shows a count, so an earlier
+ * zero stops reading as proven. */
+export function noteToolGap(record, fold = false) {
+    if (record.finished) return false;
+    const order = nextRevisionOrder();
+    record.toolsGap = order;
+    record.toolsSince = Math.max(record.toolsSince ?? order, order);
+    if (fold || record.toolFold) ensureToolFold(record).gap = order;
+    return true;
 }
 
 /** Every attempt the card's count is told of: a selection, an adoption, a numbered call or a numbered fact, whether or
@@ -164,25 +189,27 @@ export function noteToolCount(record, view) {
  * attempt (noteToolAttempt): one of another attempt than the card was told of, or of a later attempt seen first,
  * proves the journal spans attempts, so the count turns into a known minimum at once, before any start or selection;
  * the call never selects the card's attempt or its controls. `order` is the history read that carried the observation,
- * if any; a live call speaks as of now. */
-export function applyToolObservation(record, observation, order) {
+ * if any; a live call speaks as of now. Returns whether a provisional row left. */
+function foldObservation(record, observation, order) {
     const key = observation.key;
     const prior = record.toolFold?.calls.get(key)?.settlement;
     noteToolCall(record, observation);
-    const fold = record.toolFold, attempt = fold.calls.get(key)?.attempt;
-    if (observation.direct === true) noteZeroBased(record, attempt, order);
-    noteToolAttempt(record, attempt, { order });
-    const view = toolEvidenceView(fold);
+    const call = record.toolFold?.calls.get(key);
+    if (observation.direct === true) noteZeroBased(record, call?.attempt, order);
+    noteToolAttempt(record, call?.attempt, { order });
+    // An accepted failure retires only the provisional wait; its actual diagnostic remains.
+    const settled = call?.settlement;
+    if (!record.items || !settled || settled.status !== 'ok' && settled === prior) return false;
+    const count = record.items.length;
+    record.items = record.items.filter(item => item.dedupeKey !== key || !(settled.status === 'ok' || item.provisionalToolWait));
+    return count !== record.items.length;
+}
+
+export function applyToolObservation(record, observation, order) {
+    const clearedNotice = foldObservation(record, observation, order), view = toolEvidenceView(record.toolFold);
     noteToolCount(record, view);
     record.toolErrors = view.errors;
-    // An accepted failure retires only the provisional wait; its actual diagnostic remains.
-    const settled = fold.calls.get(key)?.settlement;
-    if (record.items && settled && (settled.status === 'ok' || settled !== prior)) {
-        const count = record.items.length;
-        record.items = record.items.filter(item => item.dedupeKey !== key || !(settled.status === 'ok' || item.provisionalToolWait));
-        view.clearedNotice = count !== record.items.length;
-    }
-    return view;
+    return Object.assign(view, { clearedNotice });
 }
 
 const perToolLine = (entries) => entries
@@ -195,6 +222,13 @@ const namedWithin = (list, counts) => list.every(([name, n]) => !name || (counts
 // A read that failed (a recorded gap, an unreadable live file), not one that stopped at a bound.
 const toolReadFailed = coverage => Boolean(coverage && (coverage.gaps?.length
     || coverage.source && !Number.isFinite(coverage.live_size)));
+
+// A read that stopped at a bound: a counted call without a record is unread behind it, otherwise missing.
+const boundedRead = coverage => Boolean(coverage && (coverage.archives_bounded || coverage.archives_available > coverage.archives
+    || coverage.live_size > coverage.live_window || coverage.matched > coverage.shown));
+
+// An invocation proven not started is no execution: it never raises the count.
+const executionsOf = calls => calls.filter(call => !call.settlement?.notStarted);
 
 // `matched`/`shown` count logical invocations, proven not-started ones included (memory.py): they witness coverage
 // only and never raise the execution count.
@@ -222,18 +256,15 @@ export function attemptToolErrors(record) {
 /** One tool row combines host counts with invocation facts; names and read scope live behind Expand, and the card's
  * compact line reads the same count and `≥` mark. The count is the larger of the distinct executions seen across all
  * attempts and the selected attempt's total (which can include restored history), deduplicated and never summed. It
- * is a known minimum while the journal is not fully read after a retry, or while a lagging total sits under an
- * incomplete read. A bounded read is not an unknown invocation outcome. */
+ * is a known minimum while the journal is not fully read after a retry, while frames may have been missed (noteToolGap),
+ * or while a lagging total sits under an incomplete read. A bounded read is not an unknown invocation outcome. */
 export function toolEvidenceView(fold = null) {
     const live = fold?.calls instanceof Map ? [...fold.calls.values()] : [];
     const host = fold?.host || null;
-    const executions = live.filter(call => !call.settlement?.notStarted);
+    const executions = executionsOf(live);
     const observed = executions.length + (fold?.legacy?.calls || 0);
     const calls = Math.max(Number.isInteger(host?.calls) ? host.calls : 0, observed);
-    const coverage = fold?.coverage;
-    // A counted call without a record is unread behind a bound, otherwise missing.
-    const bounded = Boolean(coverage) && (coverage.archives_bounded || coverage.archives_available > coverage.archives
-        || coverage.live_size > coverage.live_window || coverage.matched > coverage.shown);
+    const coverage = fold?.coverage, bounded = boundedRead(coverage);
     // Preserve the row's complete-journal fallback for superseded host errors and pre-ID summaries only.
     let retired = retiredWaits(fold);
     if (executions.length === host?.calls && !fold.legacy?.calls && !toolEvidenceIncomplete(coverage) && executions.every(c => c.settlement)) {
@@ -253,9 +284,11 @@ export function toolEvidenceView(fold = null) {
     const partial = toolReadFailed(coverage) || (!bounded && observed < calls && (Boolean(coverage) || partialNames));
     // The selected total vouches for the calls seen only when it counts at least as many: a lagging one does not.
     const vouched = Number.isInteger(host?.calls) && host.calls >= observed;
-    // A retry may inherit some calls, and a lagging total over an incomplete read leaves calls unread: until the full
+    // Frames the room may have missed (noteToolGap) leave calls unread until proof pays the gap (noteToolHostMetrics). A
+    // retry may inherit some calls, and a lagging total over an incomplete read leaves calls unread: until the full
     // journal is read, the larger count is a minimum, and no call seen is not a proven zero.
-    const unsure = fold?.retried ? !coverage || partial || bounded : !vouched && (partial || bounded);
+    const gap = Boolean(fold?.gap);
+    const unsure = gap || (fold?.retried ? !coverage || partial || bounded : !vouched && (partial || bounded));
     const atLeast = calls > 0 && unsure;
     const displayCount = calls === 0 && (partial || unsure) ? null : calls;
     const headline = displayCount === null ? tr('task.tools.history_incomplete', 'Tool history incomplete') : toolCallWords(displayCount, atLeast);
@@ -264,13 +297,16 @@ export function toolEvidenceView(fold = null) {
     const apart = (partial || bounded || unsure) && named.length > 0 && liveCounts.size > 0
         && !namedWithin(named, liveCounts) && !namedWithin([...liveCounts], new Map(named));
     const shown = useHost ? hostNamed : identified, unnamed = shown > 0 && !partial && !bounded ? calls - shown : 0;
-    // A host total can settle only its own attempt's calls, and not when it counts fewer than this card saw run
-    // live (a total sent while they ran): one of those may still be running. A journal read alone leaves a host slot that
-    // states nothing (noteToolHostMetrics), so a live start of the selected attempt under it is still `calling`. A
-    // finished or superseded call is never live again (restToolCalls), so neither can bring `calling` back.
+    // A host total can settle only its own attempt's calls, and not when it counts fewer than the executions that can be
+    // its own: the calls this card saw run live (a total sent while they ran), and the journal's, which carry no attempt,
+    // when no other attempt ran or the total's attempt is unknown. One of those may still be running. A total of an
+    // unknown attempt settles no numbered call. A journal read alone leaves a host slot that states nothing
+    // (noteToolHostMetrics), so a live start of the selected attempt under it is still `calling`. A finished or superseded
+    // call is never live again (restToolCalls), so neither can bring `calling` back.
     const stated = [host?.calls, host?.errors, host?.routing, host?.completion, host?.counts].some(value => value != null);
-    const lagging = Number.isInteger(host?.calls) && host.calls < executions.filter(call => call.live).length;
-    const calling = live.some(call => call.status === 'calling' && (!stated || lagging || call.attempt > host.attempt));
+    const lagging = Number.isInteger(host?.calls)
+        && host.calls < executions.filter(call => call.live || host.attempt == null || !fold.retried).length;
+    const calling = live.some(call => call.status === 'calling' && (!stated || lagging || call.attempt > (host.attempt ?? -1)));
     const waited = host?.waits?.size || live.some(call => call.waitEnded) || fold?.legacy?.wait_ended;
     return {
         phase: errors > 0 ? 'warn' : calling ? 'calling' : 'result',
@@ -279,7 +315,7 @@ export function toolEvidenceView(fold = null) {
             + (calls && (live.some(call => ['unknown', 'wait_ended'].includes(call.status)) || fold?.legacy?.unknown)
                 ? ` · ${tr('task.tools.outcome_unknown', 'outcome unknown')}` : ''),
         body: '',
-        fullBody: (partial || bounded || unsure ? (partial ? tr('task.tools.incomplete', 'Invocation evidence is incomplete.')
+        fullBody: (partial || bounded || unsure ? (partial || gap ? tr('task.tools.incomplete', 'Invocation evidence is incomplete.')
             : bounded ? tr('task.tools.bounded_window', 'Only recent tool history was read.')
             : tr('task.tools.earlier_attempts', 'Earlier attempts count only the calls seen here.'))
             + (coverage?.source ? ` ${fmt('Source: {source}.', { source: coverage.source })}` : '') + ' ' : '')
@@ -287,8 +323,10 @@ export function toolEvidenceView(fold = null) {
                 : perToolLine(useHost ? named : [...liveCounts])  // a counted call no list names (a legacy row) is said, never dropped
                 + (unnamed > 0 ? ` · ${fmt(unnamed === 1 ? '{n} more call' : '{n} more calls', { n: unnamed })}` : '')),
         // A proven zero with nothing else to say is a fact of Details (and of Supervision), never a row: the one
-        // predicate for keeping, upserting or retiring the folded row. An unproven zero still says its gap.
-        visible: displayCount !== 0 || errors > 0 || Boolean(waited),
+        // predicate for keeping, upserting or retiring the folded row. An unproven zero says its gap only when this
+        // task's own evidence is short (a failed read, calls matched beyond those shown); a global bound, a retry or a
+        // missed frame alone proves no call (gateway/history.py), so a silent turn draws no row and states no zero.
+        visible: calls > 0 || errors > 0 || Boolean(waited) || displayCount === null && toolEvidenceIncomplete(coverage),
         // Host-stamped routing/completion acts are receipts, never work: an observed call that is neither stays
         // content whatever the scalars say, and so does a work an attempt's own counts proved (noteToolHostMetrics),
         // whatever receipt calls were seen. Missing aggregates do not erase complete per-invocation receipt evidence.

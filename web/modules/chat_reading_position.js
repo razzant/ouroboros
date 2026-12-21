@@ -133,6 +133,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
         moving = false;
         if (dragging !== 'held') dragging = '';
         if (!alive()) return;
+        takeReveal();
         pay();
         if (relayout) { relayout = false; state.reflow(); }
         if (edgeOwed) keepEdge();
@@ -334,7 +335,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
     // at a motion not yet at rest (watch): what grew under a rubber band past where the feed stands ended it with no scroll
     // to tell. The take-back carries a held follower's edge by the end's pull too (settle): an edge stood at the pulled
     // scroll before it would count that pull twice.
-    const heardMove = () => { settle(); if (sticking) keepEdge(); if (moving) watch(); };
+    const heardMove = () => { if (!takeReveal()) settle(); if (sticking) keepEdge(); if (moving) watch(); };
     // A size heard again unchanged is no change: a box's first report against the whole pixels it was handed over at, a
     // later one to the fraction; without a fraction reported, every later report is a change. A batch with no change
     // finds where the line lies now (fold).
@@ -472,21 +473,28 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
     // Following ends with a move away from where it last stood at the end (a rubber band's way past it included), never
     // with what grows at the end on its own, nor with the end pulled nearer or the feed's box changing: a gesture or a
     // scrollbar ends it at once (bindGestures), a focus brought into view above it as soon as it moved the feed
-    // (revealedAway), any other move (find in page) once its scroll is read short of the end (readScroll), or by a write
+    // (takeReveal), any other move (find in page) once its scroll is read short of the end (readScroll), or by a write
     // before that; the end is no longer kept meanwhile. A move toward newer while the reader holds the feed (`holding`:
     // a finger's drag, a press's selection, a glide on its way) is that hold's own, on toward the end it holds the
     // follower short of: it leaves nothing, and the end is kept once the hold lets go.
-    // A focus brought into the feed (Tab, a control focused) since its scroll was last read: the engine moves the feed to
-    // reveal it, the reader's move whatever sizes change with it (readScroll). One with no scroll is forgotten on its frame.
-    let revealed = false;
-    // One that took the reader up from where it stood at the end, more than a pixel short of it, has left that end
-    // whatever the box did with it (a keyboard risen with it), its scroll read or still to come (`reveal`: that scroll's,
-    // as it is read): what arrives next stays below the control shown.
-    const revealedAway = (reveal = revealed) => reveal && reached() < edge - 1 && !state.nearBottom(1);
+    // A focus only takes over if the engine actually reveals an earlier passage. Use the place at focus, which may
+    // include an unread forward step; a clamp to the end is not a reveal. Retire older placement and glide together
+    // before a reflow can restore the old bookmark or a late scroll can renew the old follow.
+    let focusFrom = null;
+    function takeReveal() {
+        if (focusFrom === null || intent || !visible() || reached() >= focusFrom - 1 || state.nearBottom(1)) return false;
+        focusFrom = null;
+        generation++;
+        if (dragging !== 'held') dragging = '';
+        state.stick = false;
+        state.top = reached();
+        state.remember(true);
+        updateButton();
+        return true;
+    }
     const leftEnd = () => {
         const off = reached() - edge;
-        return revealedAway()
-            || ((off < -1 || (off > drawnPast + 1 && !holding())) && !state.nearBottom() && feedBox() === settledBox);
+        return (off < -1 || (off > drawnPast + 1 && !holding())) && !state.nearBottom() && feedBox() === settledBox;
     };
     // How far the boxes heard could have pulled the feed's end in since they were last reported: what shrank, and what
     // left (readScroll).
@@ -734,23 +742,23 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
     function readScroll(own = false) {
         if (!scrollNoted) return;
         scrollNoted = false;
-        const reveal = revealed;
-        revealed = false;
-        if (!visible()) return;
+        if (!visible()) { focusFrom = null; return; }
         reband();
         // Room drawn above the first row (something above shrank) that the scroll has run into is let go as it is read:
         // the rows rest at the top as under a written scroll, nothing left for the rest to move (pay).
         const past = owedShift < 0 ? drawable(0) : 0;
         if (past) { draw(owedShift + past); rebase(viewportAnchor); }
+        const reveal = !own && takeReveal();
+        focusFrom = null;
         // The scroll of the owner's own take-back moves no line: the line it kept, with the part it carries, stays (a
         // search may find its neighbour at the band's edge and drop that part). The row a reflow puts back is read again,
         // as after any scroll: a take-back of what grew inside that row moved it.
-        const kept = !own && !dragging && !intent && reached() === tookBack ? lastPlace : null;
+        const kept = !own && !reveal && !dragging && !intent && reached() === tookBack ? lastPlace : null;
         tookBack = null;
         // Geometry taken back as another's scroll is read keeps the passage that scroll moved to, which is then read as
         // the place; the take-back's own scroll, read on the next frame, is this owner's.
         let wrote = false;
-        if (!intent) {
+        if (!intent && !reveal) {
             if (!own && (!sizes || unheard())) wrote = settle();
             // A drag on the feed itself that moved it, and the scrolls it (or a downward gesture) still owes after its
             // release, follow exactly where it leaves the feed. A resize is no part of a released drag (reflow), even
@@ -758,25 +766,19 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
             // where it put it. An upward gesture's first scrolls, still near the end, follow nothing; a downward one that
             // came near the end follows on, whatever grows there before it lands.
             if (dragging === 'released' && feedBox() !== grip?.box) dragging = '';
-            // A focus revealed short of the end is the reader's own later move, whatever a gesture before it still owes:
-            // that gesture decides nothing after it. A follower the reveal took away has left the end (leftEnd,
-            // revealedAway); a reader not following begins no following at the control shown.
-            // A visible control can take focus during forward travel without moving the feed at all.
-            if (reveal && dragging !== 'held' && !state.nearBottom(1) && (!sticking || revealedAway(reveal))) dragging = '';
             // A scroll no gesture made that leaves the end can still be the end's own pull, read before the size that
             // caused it: HTML runs the scroll steps and the frame before it delivers resize observations, and a
             // ResizeObserver has no records to take before then, so a layout forced between frames that clamps the feed to
             // a shrunk end, with a growth laid out past it since, is read first. That pull is no farther up than the boxes
             // heard lost (shrunk), or than NEAR_END (one that shrank and grew again shows only its growth): following
-            // stands where it pulled the feed, whose end the size delivered keeps (keepEdge). A focus revealed is the
-            // reader's move (revealedAway). A hold's own move toward newer stands where it carried the follower: a focus
-            // revealed above that spot later is measured from there (leftEnd).
+            // stands where it pulled the feed, whose end the size delivered keeps (keepEdge). A hold's own move toward
+            // newer stands where it carried the follower; a later backward reveal is measured from that place.
             if (drags() && (dragging === 'held' || reached() !== grip.placed)) state.stick = end() > 0 && state.nearBottom();
             else if (dragging === 'owed' && owedDir > 0) state.stick = sticking || (end() > 0 && state.nearBottom());
             else if (!own && !dragging && sticking) {
                 const up = edge - reached();
-                if (leftEnd() || revealedAway(reveal)) {
-                    if (!reveal && up > 0 && up <= Math.max(NEAR_END, shrunk() + 1)) stand();
+                if (leftEnd()) {
+                    if (up > 0 && up <= Math.max(NEAR_END, shrunk() + 1)) stand();
                     else state.stick = false;
                 } else if (up < -1 && holding()) stand();
             }
@@ -798,7 +800,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
             // Rows a width wrapped anew that no reflow has laid out yet (chat.js hears the size a frame later) are read
             // nowhere. HTML runs a resize before the scroll steps, so a step the reader's gesture took before the width
             // moved is read only now: it moved the place read in the old rows by as much.
-            const unlaid = (!own && !reveal && lastPlace?.size === null) || (width !== feed.clientWidth && widthMoved());
+            const unlaid = (!own && lastPlace?.size === null) || (width !== feed.clientWidth && widthMoved());
             const across = unlaid && Boolean(dragging) && Math.abs(travel) > 0.5 && !pulled && Boolean(viewportAnchor);
             state.top = top;
             if (across) { viewportTop = null; shiftPlace(travel); if (lastPlace) lastPlace.top = top; }
@@ -823,8 +825,9 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
     const catchUp = () => {
         flushBoxes();
         if (scrollNoted) readScroll();
-        else if (!sizes || unheard()) settle();
-        else fold();
+        else if (!takeReveal()) {
+            if (!sizes || unheard()) settle(); else fold();
+        }
     };
     const state = {
         top: 0,
@@ -892,9 +895,6 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
         },
         reflow(writeGeometry) {
             catchUp();
-            // A restyle can run between a focus reveal and its scroll event. Keep the place the engine just revealed,
-            // before writing the new geometry or restoring the old bookmark over it.
-            if (!intent && sticking && revealedAway()) { state.stick = false; state.remember(true); }
             const previousRowsWidth = rowsWidth, from = reached();
             // The resize already changed layout. Apply reserves and any resulting composer remeasure before the one
             // restoration, not as a second capture/rebase over the same feed. This callback writes geometry only.
@@ -1224,6 +1224,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
                 if (event.type === 'wheel') wheelAt = event.timeStamp;
                 const nested = continuing ? latched : nestedScroller(origin, direction);
                 latched = event.type === 'keydown' ? null : nested;
+                takeReveal();  // retire an earlier reveal before this gesture borrows any remaining follow
                 // The reader's own box scrolling supersedes a pending place or a ↓
                 // still awaiting history, which must not override it later; other
                 // layout stays. The feed pages nothing, and following can only
@@ -1231,7 +1232,10 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
                 // An unread opening can still be walking older pages after its first read. Its provisional end
                 // belongs to that navigation: a gesture interrupts it, even if the page on its way lands this frame.
                 const opening = state.arriving !== null;
-                const follow = state.stick && !state.returning && !opening;
+                // A ↓ can set stick before its first layout even without a pending history read. Only the actual
+                // place (or the gesture's own end below), not that claimed intent, can follow after supersession.
+                const follow = state.stick && !state.returning && !opening
+                    && (claimed !== generation || state.nearBottom(1));
                 const absorb = box => {
                     state.stick = follow && direction > 0 && state.nearBottom();
                     // The outer feed may never send a scroll. Hand off to this scroller's edge once,
@@ -1262,8 +1266,8 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
                 // begins no farther back than that one stood: a wheel's or a swipe's next step, a reply landed between them.
                 const kept = stood && reached() >= edge - 1;
                 if (direction > 0) stand();
-                const atEnd = !opening && direction > 0 && end() > 0 && feedBox() === settledBox
-                    && (sticking || kept || state.nearBottom()) ? feedBox() : null;
+                const atEnd = !opening && direction > 0 && feedBox() === settledBox
+                    && (sticking || (end() > 0 && (kept || state.nearBottom()))) ? feedBox() : null;
                 standing = atEnd ? `${generation} ${atEnd}` : '';
                 state.ownMove = true;
                 if (owes(event.type, direction)) { dragging = 'owed'; owedBy = by; owedDir = direction; }
@@ -1272,6 +1276,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
                     if (token !== generation || own !== gestures) return;
                     standing = '';
                     if (!alive() || !visible()) { if (dragging === 'owed') { dragging = ''; pay(); } return; }
+                    if (takeReveal()) return;
                     // A browser may move the box before it reports the gesture: when the
                     // box under it scrolled, the gesture was that box's after all.
                     for (let box = origin; boxScrolled?.at >= since - 50 && box && box !== feed; box = box.parentElement) {
@@ -1280,8 +1285,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
                             latched = box; absorb(box); return;
                         }
                     }
-                    // Gone back up from where it began, past the end's own pull: a focus reveal can move the reader before
-                    // this frame even though its scroll is read later (revealedAway).
+                    // A move back since the gesture began cannot borrow its earlier place at the end.
                     const back = reached() < edge - 1 && !state.nearBottom(1);
                     if (!opening) {
                         state.stick = direction > 0 && ((sticking && !leftEnd()) || (!back && end() > 0 && state.nearBottom()));
@@ -1332,8 +1336,13 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
             // A focus brought into the feed is revealed by the engine: its scroll, read on the next frame (scrolls are read
             // before frames run), is the reader's move (readScroll); a focus that moved nothing is forgotten then.
             const focused = () => {
-                revealed = true;
-                requestAnimationFrame(() => { if (!scrollNoted) revealed = false; });
+                // Chromium may already have moved the feed at focusin; WebKit can move it afterwards.
+                focusFrom = Math.max(reached(), sticking ? edge : state.top);
+                requestAnimationFrame(() => {
+                    if (scrollNoted) return;
+                    if (alive()) takeReveal();
+                    focusFrom = null;
+                });
             };
             feed.addEventListener('focusin', focused, { passive: true });
             const pointer = ['pointerdown', 'pointerup', 'pointercancel', ...takeover];
@@ -1405,7 +1414,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
          * own claim, so a superseded one spends nothing. Nothing to move (on screen
          * there, unknown, never reached) leaves the claim's own navigation in charge. */
         land(measure, token) {
-            if (arriving !== generation || token !== generation) return;
+            if (arriving !== generation || token !== generation || takeReveal()) return;
             arriving = null;
             if (!visible()) return;
             if (scrollQueued) readFrame();  // the reader's last scroll is read where it was, not at the landing
@@ -1423,7 +1432,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
             if (yielding && claimed === token && !state.stick) return;
             let passes = 0;
             const apply = () => {
-                if (!alive() || token !== generation) return;
+                if (!alive() || token !== generation || takeReveal()) return;
                 put(feed.scrollHeight); state.top = feed.scrollTop;
                 state.stick = true; state.remember(); updateButton();
                 restAgain();  // an explicit ↓ now wants the new, not the held, end

@@ -1158,13 +1158,14 @@ export function resetToolFoldRow(record, journal) {
     record.paintTimeline?.(record);
 }
 
-// A retired estimate's slot survives the selecting pass and any ongoing reconnect read in its room.
+// A retired estimate's slot survives the selecting pass and any ongoing catch-up read in its room.
 const retiringRows = new WeakSet();
 
-/** The new attempt has no evidence yet. During a reconnect, retire the estimate immediately but let history fill
- *  its existing slot, preserving the node, expansion and focus in either arrival order. The room supplies the
- *  catch-up promise, which settles on paint, failure or cancellation. An ordinary selection can fill the slot
- *  in its synchronous pass. If neither supplies evidence, retire the row and update Notes in the viewport write. */
+/** The new attempt has no evidence yet. While the room's history catch-up runs (a reconnect's, a return's to a room
+ *  left unheld), retire the estimate immediately but let history fill its existing slot, preserving the node, expansion
+ *  and focus in either arrival order. The room supplies that read's promise, which settles on paint, failure or
+ *  cancellation. An ordinary selection can fill the slot in its synchronous pass. If neither supplies evidence, retire
+ *  the row and update Notes in the viewport write. */
 export function retireToolFoldRow(record) {
     const row = record.items?.find(item => item.dedupeKey === toolFoldKey(record));
     if (!row || retiringRows.has(row)) return;
@@ -1199,8 +1200,11 @@ export function retireToolFoldRow(record) {
 }
 
 /** Live frames and host metrics upsert one folded tool row, keeping its first position and time through a burst. The row
- *  is its fold's whole projection (`whole`): a call that left the fold takes its name out of the row's body too. */
+ *  is its fold's whole projection (`whole`): a call that left the fold takes its name out of the row's body too. A view
+ *  with nothing to say (toolEvidenceView `visible`) draws no row and retires one, live, on replay and at the ending
+ *  alike; a call's own diagnostic is its caller's. */
 export function upsertToolFoldRow(record, view, ts, rawTs) {
+    if (view.visible === false) { retireToolFoldRow(record); return { timelineUpdate: 'none' }; }
     const syntheticKey = toolFoldKey(record);
     const held = record.items.find((item) => item.dedupeKey === syntheticKey);
     if (held) retiringRows.delete(held);  // folded again before its retirement: the row lives on (retireToolFoldRow)

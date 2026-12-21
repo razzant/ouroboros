@@ -2659,6 +2659,17 @@ test('a gesture that supersedes a ↓ still loading at the retained end follows 
     }
 });
 
+test('a wheel superseding ↓ before placement keeps the actual passage, even with the newest page loaded', t => {
+    const { reading, feed, frame, wheel, gap, reply } = endRoom(t);
+    feed.scrollTop -= 600; reading.observe(); frame();
+    const current = reading.claim();
+    reading.stick = true; reading.followAfterLayout();  // showLatest's confirmed present needs no wait
+    wheel(20); feed.scrollTop += 20; reading.observe();
+    reply(300);
+    for (let i = 0; i <= GLIDE_FRAMES; i++) frame();
+    assert.deepEqual([current(), reading.stick, gap()], [false, false, 880]);
+});
+
 test('a wheel interrupting an unread opening does not follow the temporary page as its outstanding read lands', t => {
     for (const before of [true, false]) {
         const { feed, reading, frame, wheel, last, gap } = followRoom(t);
@@ -4440,6 +4451,30 @@ test('a wheel toward newer gliding on to the very end follows a reply, unless a 
     }
 });
 
+test('a reflow before the backward focus scroll keeps the revealed control and retires a pending wheel or glide', t => {
+    for (const gliding of [false, true]) for (const movedFirst of [false, true]) {
+        const { feed, reading, frame, wheel, gap, reply, addRow, feedHeard, last } = endRoom(t);
+        wheel(20);
+        if (gliding) {
+            reply(300); wheel(20); frame();  // following, but the wheel still owes travel
+            feed.scrollTop += 290; reading.observe(); frame();
+            assert.equal(reading.stick, true);
+        }
+        const control = addRow({ historyId: 'chat:control', y: feed.scrollTop - 30, height: 30 });
+        feed.children.splice(feed.children.indexOf(last), 0, feed.children.pop());
+        if (movedFirst) feed.scrollTop -= 30;
+        feedHeard.get('focusin')({ type: 'focusin', target: control });
+        if (!movedFirst) feed.scrollTop -= 30;
+        reading.reflow(() => {});
+        assert.equal(control.getBoundingClientRect().top, 0, 'reflow cannot put the old line back over the control');
+        frame();  // the focus frame runs before the scroll event is delivered
+        reading.observe(); frame();
+        for (let i = 0; i <= GLIDE_FRAMES; i++) frame();
+        reply(300);
+        assert.deepEqual([reading.stick, gap(), control.getBoundingClientRect().top], [false, gliding ? 340 : 330, 0]);
+    }
+});
+
 // A follower's room (followRoom), kept scrollable or made too short to scroll (`short`: everything fits, the end is the
 // start). `reply(by)`: a reply `by` px tall lands below; `step(by)`: the feed's own scroll by `by`, heard on its frame;
 // `touch(type, y, target)`: a finger on `target` (the row read unless given), as the document and the feed hear it.
@@ -4459,6 +4494,19 @@ function swipeRoom(t, short) {
             if (type !== 'touchend') feedHeard.get(type)(event);
         } };
 }
+
+test('a wheel on a short feed preserves a follower through native travel into asynchronous growth', t => {
+    for (const following of [true, false]) {
+        const { feed, reading, frame, wheel, heard, last, gap } = swipeRoom(t, true);
+        reading.stick = following; reading.scroll(); frame();
+        wheel(20);
+        last.height += 300; feed.scrollHeight += 300;  // a picture resizes outside a viewport write
+        feed.scrollTop += 20; reading.observe(); frame();
+        heard.resized();
+        for (let i = 0; i <= GLIDE_FRAMES; i++) frame();
+        assert.deepEqual([reading.stick, gap()], following ? [true, 0] : [false, 280]);
+    }
+});
 
 test('a swipe toward newer from a followed end follows a reply that lands after its frame, through the finger\'s later moves and its lift, on a feed too short to scroll as well', t => {
     // At the end it owed no glide, so its first scroll into the reply was read as no gesture's: a move away from the end,

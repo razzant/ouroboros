@@ -2816,8 +2816,8 @@ provisional notice; either the journal or the host can attest “wait ended” o
 the evidence row. A late failure keeps its error in either arrival order. A historical start
 alone means outcome unknown, never Running or Failed.
 `toolEvidenceView` gives the card and Details one count for the work, live and
-on replay. Retry drops the old estimate but keeps observed calls. Mark minima
-with ≥ on both faces; explain gaps and distinguish partial sources in Details.
+on replay. Retry drops the old estimate but keeps observed calls. Identify
+lower bounds on both faces; explain gaps and partial sources in Details.
 Invocation IDs join start, wait and settlement. Exclude unstarted calls. Keep
 unidentified legacy observations separate even with matching names and arguments.
 Host metrics fill gaps field by field. Bounded reads state coverage; history and
