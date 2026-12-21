@@ -44,8 +44,8 @@ class UiPublicConfigResponse(TypedDict):
     nothing is set. Each key is the name of an ``OUROBOROS_UI_PUBLIC_<NAME>`` launch variable after that exact
     prefix, removed once; its case is the host's (POSIX keeps it, on Windows names arrive upper-cased) and the
     bare prefix names nothing. Each value is the variable's string as given, empty included. The core reads them
-    once per server generation, whatever ``OUROBOROS_UI_DIR`` selects, and every user of the interface reads them:
-    they never carry a secret."""
+    once per server generation, whatever ``OUROBOROS_UI_DIR`` selects, and every user of the interface reads them.
+    The core does not filter or redact these public values, so operators must never publish a secret this way."""
 
 
 class SetupStep(TypedDict):
