@@ -316,6 +316,8 @@ def extract_openrouter_attempts(
     limit: int = _UPSTREAM_LIMIT,
 ) -> List[List[Any]]:
     """Extract bounded ``[provider, status]`` pairs from OpenRouter failure metadata."""
+    if getattr(exc, "interrupted_tool_batch", False):
+        return []  # Rejected tool-batch envelopes are private, including provider-shaped sidecars.
     from ouroboros._usage_response import provider_failure_payload
 
     body = payload if isinstance(payload, Mapping) else None
@@ -620,7 +622,8 @@ def observe_attempt_outcome(
     """Best-effort hook from physical attempt settlement to ``route_health.json``."""
     try:
         provider = str(getattr(reservation, "provider", "") or "").strip().lower()
-        if provider not in PROVIDER_KINDS:
+        if provider not in PROVIDER_KINDS or getattr(exc, "interrupted_tool_batch", False):
+            # A rejected generation cannot testify about whether this connection admits requests.
             return
         drive_root = getattr(reservation, "drive_root", None)
         connection = str(getattr(reservation, "connection", "") or "")

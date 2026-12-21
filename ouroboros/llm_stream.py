@@ -410,7 +410,9 @@ class ChatAccumulator(_Accumulator):
         choice = self.choices.setdefault(index, {"index": index, "message": {"role": "assistant", "content": None}})
         # OpenRouter's final usage frame repeats finish_reason and an empty
         # delta. It updates accounting without creating a second answer.
-        substantive = any(value not in (None, "", [], {}) for key, value in delta.items() if key != "role")
+        zai = self.token_receipt.tiers.provider == "zai"
+        substantive = any(value not in (None, "", [], {}) for part in (delta, update.get("message") if zai else None)
+                          if isinstance(part, dict) for key, value in part.items() if key != "role")
         if substantive:
             self.token_receipt.last_work_report = len(self.usage_reports)
         if choice.get("finish_reason") and substantive:
@@ -422,6 +424,7 @@ class ChatAccumulator(_Accumulator):
         elif logprobs is not None:
             self._note(f"choice {index}: logprobs is {type(logprobs).__name__}, not an object; skipped")
         finish = update.get("finish_reason")
+        label = finish.strip().lower() if isinstance(finish, str) else ""
         if finish is not None:
             if not isinstance(finish, str) or not finish:
                 self._note(f"choice {index}: finish_reason {finish!r} is not a non-empty string; ignored")
@@ -430,17 +433,15 @@ class ChatAccumulator(_Accumulator):
                                           usage=self.body.get("usage"), prior_usage=self.usage_reports)
             elif choice.get("finish_reason") not in (None, finish):
                 self._note(f"choice {index}: finish_reason {choice['finish_reason']!r} then {finish!r}; kept first")
-                if (finish.strip().lower() in OUTPUT_LIMIT_FINISH_REASONS
+                if (label in OUTPUT_LIMIT_FINISH_REASONS
                         and choice["finish_reason"].strip().lower() not in OUTPUT_LIMIT_FINISH_REASONS):
                     self.later_output_limits.setdefault(index, finish)  # beside the kept finish, never instead of it
             else:
                 choice["finish_reason"] = finish
         _snapshot(choice, {key: value for key, value in update.items()
                            if key not in {"delta", "logprobs", "index", "finish_reason"}})
-        if self.token_receipt.tiers.provider == "zai":
-            label = finish.strip().lower() if isinstance(finish, str) else ""
-            message = choice["message"]
-            self.requires_done |= bool(message.get("tool_calls") or message.get("function_call") or label in TOOL_CALL_FINISH_REASONS)
+        if zai:
+            self.requires_done |= label in TOOL_CALL_FINISH_REASONS or any(choice["message"].get(k) for k in ("tool_calls", "function_call"))
             if label in ZAI_INTERRUPTED_FINISHES:
                 self.interrupted_finishes.setdefault(index, label)  # Drain through usage first.
 
@@ -798,7 +799,6 @@ class _StreamAssembly:
     def bind_pending_generations(self) -> None:
         """One transaction per newly observed ID; async callers join off-loop."""
         pending, self.pending_generations = self.pending_generations, []
-        self.generation_bound = False
         try:
             from ouroboros.usage_accounting import bind_provider_generation
 

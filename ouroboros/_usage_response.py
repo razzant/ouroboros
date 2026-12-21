@@ -616,7 +616,7 @@ def _work_counter_items(reported: dict, wire: dict | None = None):
 
 
 class ChatUsageReceipt:
-    """Attempt-bound counters of one Chat or native Messages SSE stream. None means no actual usage object arrived."""
+    """Attempt-bound Chat or native Messages counters. None means no usage object arrived."""
 
     def __init__(self, attempt_id: str, provider: str = ""):
         self.attempt_id = attempt_id
@@ -1165,6 +1165,7 @@ class _FailureBill(NamedTuple):
     invalid: bool = False
     confirmed_zero: bool = False
     disputed: bool = False
+    partial_wallet: bool = False
 
 
 def _reconcile_failure_price(reports, terminal_count, *, routing=(), provider="", prefer_standard=False, strict_wallet=False):
@@ -1210,7 +1211,8 @@ def _reconcile_failure_price(reports, terminal_count, *, routing=(), provider=""
             return _FailureBill(invalid=True, disputed=partial_wallet)
         return bill
     disputed = (chosen is None and (partial_wallet or minimum > 0)) or (strict_wallet and has_byok and not basis)
-    return _FailureBill(None if disputed else chosen, basis, malformed or disputed, confirmed_zero or meta_amounts == {0.0}, disputed)
+    return _FailureBill(None if disputed else chosen, basis, malformed or disputed,
+                        confirmed_zero or meta_amounts == {0.0}, disputed, partial_wallet)
 
 
 def _confirmed_zero_bill(payload: Any, cost: Optional[float], final: bool) -> bool:

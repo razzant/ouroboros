@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import contextvars
 import copy
 import hashlib
 import logging
@@ -17,6 +16,7 @@ import pathlib
 import threading
 import time
 import uuid
+from contextvars import ContextVar
 from dataclasses import InitVar, asdict, dataclass, field, replace
 from typing import Any, Callable, Dict, Iterator, Literal, Optional, Tuple, get_args
 
@@ -62,17 +62,13 @@ __all__ = (
     "usage_writer_snapshot", "read_usage_records",
     "review_wave_admission",
 )
-def _context_var(name: str) -> contextvars.ContextVar:
-    """One named context variable with a None default, as this module's bindings declare."""
-    return contextvars.ContextVar(name, default=None)
-
-_CURRENT_SCOPE: contextvars.ContextVar[Optional["UsageScope"]] = _context_var("ouroboros_usage_scope")
-_ATTEMPT_COLLECTOR: contextvars.ContextVar[Optional[list[str]]] = _context_var("ouroboros_usage_attempt_collector")
-_PHYSICAL_LIMIT: contextvars.ContextVar[Optional["_AttemptLimit"]] = _context_var("ouroboros_physical_attempt_limit")
-_PHYSICAL_CONTEXT: contextvars.ContextVar[Optional["PhysicalAttemptContext"]] = _context_var("ouroboros_physical_attempt_context")
-_PHYSICAL_PREDICATE: contextvars.ContextVar[Optional[Callable[["AttemptRequest"], Any]]] = _context_var("ouroboros_physical_attempt_predicate")
-_LAST_PHYSICAL_ATTEMPT: contextvars.ContextVar[Optional["PhysicalAttemptCapture"]] = _context_var("ouroboros_last_physical_attempt")
-_PHYSICAL_DRIVE_ROOT: contextvars.ContextVar[Optional[Tuple[str, pathlib.Path]]] = contextvars.ContextVar("ouroboros_physical_drive_root", default=None)
+_CURRENT_SCOPE: ContextVar[Optional["UsageScope"]] = ContextVar("ouroboros_usage_scope", default=None)
+_ATTEMPT_COLLECTOR: ContextVar[Optional[list[str]]] = ContextVar("ouroboros_usage_attempt_collector", default=None)
+_PHYSICAL_LIMIT: ContextVar[Optional["_AttemptLimit"]] = ContextVar("ouroboros_physical_attempt_limit", default=None)
+_PHYSICAL_CONTEXT: ContextVar[Optional["PhysicalAttemptContext"]] = ContextVar("ouroboros_physical_attempt_context", default=None)
+_PHYSICAL_PREDICATE: ContextVar[Optional[Callable[["AttemptRequest"], Any]]] = ContextVar("ouroboros_physical_attempt_predicate", default=None)
+_LAST_PHYSICAL_ATTEMPT: ContextVar[Optional["PhysicalAttemptCapture"]] = ContextVar("ouroboros_last_physical_attempt", default=None)
+_PHYSICAL_DRIVE_ROOT: ContextVar[Optional[Tuple[str, pathlib.Path]]] = ContextVar("ouroboros_physical_drive_root", default=None)
 _ROOT_ACCOUNTING_TELEMETRY: Dict[str, Dict[str, Any]] = {}
 _ROOT_ACCOUNTING_TELEMETRY_LOCK = threading.Lock()
 _ROOT_ACCOUNTING_TELEMETRY_CAP = 64
@@ -1339,27 +1335,25 @@ def _terminalize_failed_attempt(reservation: AttemptReservation, exc: BaseExcept
         usage, cost, final = priced  # in the row, the reply's own label (``named``) outranks its usage report's
         settle_attempt(reservation, {**usage, **named}, cost_usd=cost, cost_final=final, token_source=exc)
         return "settled"
-    if (getattr(exc, "interrupted_tool_batch", False) and not tier_conflict and not stream_usage
-            and (getattr(exc, "response_body_error", False) or isinstance(receipt, dict)
-                 and receipt.get("complete") is True and receipt.get("attempt_id") == reservation.attempt_id)):
-        settle_attempt(reservation, {**usage, **named}, token_source=exc)
-        return "settled"
     if not tier_conflict and (reason := openrouter_free_rejection(reservation, request, exc, payload)):
         _transition(reservation, "settled", cost_usd=0.0, cost_final=True, settle_reason=reason,
                     **physical_timing_fields(exc, reservation.attempt_id))
         return "settled"
-    if (not tier_conflict and not usage.get("_failure_price_disputed")
-            and isinstance(stream_usage, dict) and stream_usage and not any(
-            isinstance(frame, dict) and frame.get("object") == "response" for frame in getattr(exc, "stream_prior_usage", None) or ())):
-        _, _, billed = usage_from_response({"usage": stream_usage}, provider=provider, opencode_go=reservation.opencode_go)
-        if not billed or provider == "aimlapi" and isinstance(getattr(exc, "_assembled_chat_usage", None), dict):
+    interrupted = getattr(exc, "interrupted_tool_batch", False)
+    unpriced = interrupted and (getattr(exc, "response_body_error", False) or (
+        isinstance(receipt, dict) and receipt.get("complete") is True and receipt.get("attempt_id") == reservation.attempt_id))
+    if not tier_conflict and not usage.get("_failure_price_disputed"):
+        if not interrupted and isinstance(stream_usage, dict) and stream_usage and not any(
+                isinstance(frame, dict) and frame.get("object") == "response" for frame in getattr(exc, "stream_prior_usage", None) or ()):
+            _, _, billed = usage_from_response({"usage": stream_usage}, provider=provider, opencode_go=reservation.opencode_go)
             # An accepted AI/ML assembly may keep its counters after a failed close, but never a rejected price.
-            # An estimate uses the frame's own facts and its bound send's TTL; an empty TTL means unbound.
-            settle_attempt(reservation, {**named, **usage}, cost_usd=None, cost_final=False, token_source=exc,
+            unpriced = not billed or provider == "aimlapi" and isinstance(getattr(exc, "_assembled_chat_usage", None), dict)
+        if unpriced:  # Estimates use the frame's own facts and its bound send's TTL; an empty TTL means unbound.
+            settle_attempt(reservation, {**named, **usage}, token_source=exc,
                            estimate_cache_ttl=_usage_settlement.frame_estimate_ttl(reservation, request, exc))
             return "settled"
     mark_unresolved(reservation, _usage_settlement.failure_description(exc), token_source=exc, **named,
-                    cost_invalid=provider == "aimlapi" and bool(usage.get("cost_invalid")), _response_end=end)
+                    cost_invalid=(provider == "aimlapi" or interrupted) and bool(usage.get("cost_invalid")), _response_end=end)
     return "unresolved"
 
 

@@ -302,6 +302,132 @@ def test_tool_batch_needs_an_uninterrupted_reply(isolated, monkeypatch, finish, 
             assert retained['choices'][0]['message']['tool_calls'] == calls
 
 
+@pytest.mark.parametrize('nested_bill', [False, True], ids=['route-health', 'nested-bill'])
+def test_interrupted_json_keeps_its_bill_and_leaves_connection_health_alone(isolated, nested_bill):
+    from types import SimpleNamespace
+
+    import httpx
+    from openai import AuthenticationError
+
+    from ouroboros.route_health import active_connection_refusal
+
+    route = _zai_target('glm-5.4')
+    connection = 'interrupted-json'
+    connection_id = f'zai@{connection}'
+    revision = f"api:{connection_id}#{'a' * 32}"
+    route.update(connection=connection, dispatch_account=revision, usage_model=f'{connection_id}::glm-5.4')
+    request = payload(model='glm-5.4')
+
+    def refusal_episode():
+        return active_connection_refusal(isolated, 'zai', connection, current_revision=revision)
+
+    call = {'id': 'one', 'type': 'function', 'function': {'name': 'capture', 'arguments': '{"code":"connection_unavailable"}'}}
+    body = completion(usage={'prompt_tokens': 13, 'completion_tokens': 4})
+    body['choices'][0].update(finish_reason='network_error', message={'role': 'assistant', 'tool_calls': [call]})
+    if nested_bill:
+        body['error'] = {'usage': {'cost': 0.25}}
+    else:
+        body['usage']['cost'] = 0.25  # No error sidecar to hide the arguments from a refusal reader.
+    with pytest.raises(RuntimeError, match='Interrupted tool batch') as caught:
+        run_driver(lambda **_: SimpleNamespace(model_dump=lambda: body), request, route, asynchronous=nested_bill)
+
+    row, = rows(isolated)
+    capture = caught.value.physical_attempt_capture
+    assert capture.attempt_id == row['attempt_id']
+    assert capture.provider == row['provider'] == 'zai' and row['connection'] == connection
+    # connection_revision is a live InitVar on the capture, omitted from the ledger row.
+    assert capture.connection_revision == revision
+    assert refusal_episode() is None
+    assert (row['state'], row['cost_usd'], row['cost_final']) == ('settled', 0.25, True)
+    assert (row['prompt_tokens'], row['completion_tokens']) == (13, 4)
+    assert row['provider_token_receipt'] == {'prompt_tokens': 13, 'completion_tokens': 4}
+    assert row['physical_failure']['stage'] == 'response_body_error' and not row['physical_failure']['stream_rejected']
+    assert 'connection_unavailable' not in row['physical_failure']['words']
+
+    # A received HTTP 401 must open an episode at the very address checked above.
+    error = {'code': 401, 'message': 'Fixture key rejected'}
+    response = httpx.Response(401, json={'error': error}, request=httpx.Request(
+        'POST', route['base_url'].rstrip('/') + '/chat/completions'))
+
+    def refuse(**_kwargs):
+        raise AuthenticationError(error['message'], response=response, body=error)
+
+    with pytest.raises(AuthenticationError) as control:
+        run_driver(refuse, request, route, asynchronous=nested_bill)
+
+    kept_row, refusal_row = rows(isolated)
+    control_capture = control.value.physical_attempt_capture
+    assert kept_row['attempt_id'] == row['attempt_id'] != control_capture.attempt_id == refusal_row['attempt_id']
+    assert (refusal_row['provider'], refusal_row['connection'], control_capture.connection_revision) == (
+        'zai', connection, revision)
+    assert refusal_row['physical_failure']['provider_status_code'] == 401
+    episode = refusal_episode()
+    assert episode is not None
+    assert (episode['connection_id'], episode['connection_revision'], episode['status_code'], episode['count']) == (
+        connection_id, revision, 401, 1)
+
+
+@pytest.mark.parametrize(('case', 'state', 'cost', 'invalid'), [
+    ('json_absent', 'settled', 0.42, False), ('json_bare_zero', 'settled', None, True),
+    ('json_total_zero', 'settled', 0.0, False), ('json_malformed', 'settled', None, True),
+    ('json_conflicting_totals', 'unresolved', None, True), ('stream_wallet_share', 'unresolved', None, True),
+    ('stream_late_zero', 'settled', 0.0, False), ('stream_early_zero', 'settled', None, True),
+    ('stream_snapshot_early_zero', 'settled', None, True),
+])
+def test_interrupted_batch_accounts_only_a_supported_bill(isolated, monkeypatch, case, state, cost, invalid):
+    from types import SimpleNamespace
+
+    from ouroboros import usage_accounting
+
+    estimates = []
+
+    def estimate(_model, prompt, output, **_kwargs):
+        estimates.append((prompt, output))
+        return 0.42
+
+    monkeypatch.setattr(usage_accounting, 'estimate_cost_optional', estimate)
+    counters = {'prompt_tokens': 13, 'completion_tokens': 4}
+    call = {'index': 0, 'id': 'one', 'type': 'function', 'function': {'name': 'capture', 'arguments': '{}'}}
+    calls = {'role': 'assistant', 'tool_calls': [call]}
+    streamed = case.startswith('stream')
+    if streamed:
+        frames = []
+        if case == 'stream_early_zero':
+            frames.append({'choices': [], 'usage': {'cost': 0}})
+        terminal = chunk(calls, finish='network_error')
+        if case == 'stream_snapshot_early_zero':
+            frames.append(chunk(finish='tool_calls', usage={**counters, 'cost': 0}))
+            terminal = chunk(finish='network_error')  # Same counters later: only the snapshot dates the new work.
+            terminal['choices'][0]['message'] = calls
+        amounts = {'cost': 0} if case == 'stream_late_zero' else (
+            {'cost': 0.1, 'is_byok': True} if case == 'stream_wallet_share' else {})
+        response = WireResponse(sse(*frames, terminal, {'choices': [], 'usage': {**counters, **amounts}}))
+    else:
+        usage = {**counters, **{
+            'json_bare_zero': {'cost': 0}, 'json_total_zero': {'total_cost': 0},
+            'json_malformed': {'cost': 'invalid'}, 'json_conflicting_totals': {'cost': 0.25},
+        }.get(case, {})}
+        body = completion(usage=usage)
+        body['choices'][0].update(finish_reason='network_error', message=calls)
+        if case == 'json_conflicting_totals':
+            body['error'] = {'usage': {'total_cost': 0.5}}
+        response = SimpleNamespace(model_dump=lambda: body)
+
+    with pytest.raises(RuntimeError, match='interrupted tool batch|Interrupted tool batch'):
+        run_driver(lambda **_: response, payload(model='glm-5.4', stream=streamed), _zai_target('glm-5.4'))
+
+    row, = rows(isolated)
+    estimated = case == 'json_absent'
+    assert estimates == ([(13, 4)] if estimated else [])
+    assert (row['state'], row.get('cost_usd'), bool(row.get('cost_invalid'))) == (state, cost, invalid)
+    assert bool(row.get('cost_final')) is (cost is not None and not estimated)
+    assert row['provider_token_receipt'] == counters and row['physical_failure']['stream_rejected'] is streamed
+    if state == 'unresolved':
+        assert row['reservation_upper_bound_usd'] == 1.0
+    else:
+        assert (row['prompt_tokens'], row['completion_tokens']) == (13, 4)
+
+
 def test_snapshot_tool_calls_need_done_even_with_a_stop_finish():
     from ouroboros.llm_stream import ChatAccumulator, IncompleteProviderStream
 
@@ -325,7 +451,7 @@ def test_text_and_other_providers_keep_their_clean_close_contract():
         assert acc.result()['choices'][0]['message']['content'] == 'preface'
 
 
-@pytest.mark.parametrize('ending', ['socket', 'partial_usage', 'partial_interruption', 'declared_only'])
+@pytest.mark.parametrize('ending', ['socket', 'partial_usage', 'partial_interruption', 'declared_only', 'clean_eof_with_counts'])
 def test_a_socket_cut_is_not_a_completed_interruption(isolated, ending):
     import httpx
     from ouroboros.llm_stream import IncompleteProviderStream
@@ -337,13 +463,19 @@ def test_a_socket_cut_is_not_a_completed_interruption(isolated, ending):
     failure = httpx.RemoteProtocolError('lost connection') if ending == 'socket' else None
     if ending == 'declared_only':
         wire = sse(chunk({'content': 'preface'}, finish='tool_calls'), done=False)
+    elif ending == 'clean_eof_with_counts':
+        wire += sse({'choices': [], 'usage': {'prompt_tokens': 13, 'completion_tokens': 4}}, done=False)
     elif not failure:
         wire += b'data: {"usage":' if ending == 'partial_usage' else b'data: {"choices":[{"finish_reason":"net'
     with pytest.raises(httpx.RemoteProtocolError if failure else IncompleteProviderStream) as caught:
         run_driver(lambda **kw: WireResponse(wire, failure=failure),
                    payload(model='glm-5.4', stream=True), _zai_target('glm-5.4'))
     assert not attempt_end_known(caught.value.physical_attempt_capture, caught.value)
-    assert [row['state'] for row in rows(isolated)] == ['unresolved']
+    row, = rows(isolated)
+    assert row['state'] == 'unresolved'
+    if ending == 'clean_eof_with_counts':
+        assert row['provider_token_receipt'] == {'prompt_tokens': 13, 'completion_tokens': 4}
+        assert row.get('cost_usd') is None
 
 
 class TestSingleProviderIndependence:

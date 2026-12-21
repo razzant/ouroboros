@@ -110,10 +110,9 @@ _MALFORMED = object()
 
 def _exact(source: Any, key: str) -> Any:
     """``None`` when absent, ``_MALFORMED`` when not a nonnegative integer, else the count."""
-    if not isinstance(source, Mapping) or source.get(key) is None:
-        return None
-    value = source[key]
-    return value if type(value) is int and value >= 0 else _MALFORMED
+    if isinstance(source, Mapping) and (value := source.get(key)) is not None:
+        return value if type(value) is int and value >= 0 else _MALFORMED
+    return None
 
 
 def _billed_tokens(usage: Mapping[str, Any]) -> Tuple[Optional[Tuple[int, int, int]], str]:
@@ -219,7 +218,6 @@ def _manual_price(reservation, usage: Mapping[str, Any], cache_usage: Dict[str, 
     the reply stated without its whole, unless ``billed`` already holds the amount) or counts that do not name each
     token's class once (an unreported total, a stated total that is not prompt plus completion, reads and writes
     beyond the prompt)."""
-    from ouroboros._usage_response import provider_tool_work
     from ouroboros.manual_pricing import served_ordinary
     from ouroboros.pricing import _cost_from_pricing
 
@@ -258,7 +256,7 @@ def _stated_total_contradicts(usage: Mapping[str, Any], prompt: Optional[int], c
 
 def _cloudru_price(reservation, usage: Dict[str, Any], cache: Dict[str, Any],
                    prompt: Optional[int], completion: Optional[int], *, billed: bool) -> Optional[float]:
-    from ouroboros._usage_response import malformed_token_counts, provider_tool_work
+    from ouroboros._usage_response import malformed_token_counts
     from ouroboros.pricing import cloudru_cost
 
     if (usage.get("cost_invalid") or usage.get("cost_coverage") == "partial" or not (prompt or completion)
@@ -649,7 +647,9 @@ def priced_failure_usage(error: BaseException, payload: Any, provider: str, *, f
         prior = getattr(response, "stream_prior_usage", None)
     alternate = getattr(error, "refusal_alternate_payload", None)
     processing = is_processing_refusal(error)
-    if (provider != "aimlapi" and prior is None and not processing and alternate is None and not isinstance(error, ProviderStreamError)
+    interrupted = getattr(error, "interrupted_tool_batch", False)
+    if (not interrupted and provider != "aimlapi" and prior is None and not processing
+            and alternate is None and not isinstance(error, ProviderStreamError)
             and not _response_failed(payload) and not (provider == "openrouter" and isinstance(response, httpx.Response))):
         # Adapters without ordered reports may return one intact usage view.
         for source in ({"usage": stream_usage}, payload):
@@ -682,7 +682,7 @@ def priced_failure_usage(error: BaseException, payload: Any, provider: str, *, f
     routing = getattr(error, "openrouter_metadata", None)
     bill = _reconcile_failure_price(reports, terminal_count, routing=(routing,) if isinstance(routing, dict) else (),
                                     provider=provider, prefer_standard=aimlapi_finish and not end_of_envelopes)
-    if provider == "aimlapi" and facts is not None and bill.invalid:
+    if (provider == "aimlapi" or interrupted) and facts is not None and bill.invalid:
         facts["cost_invalid"] = True
         if bill.disputed:
             facts["_failure_price_disputed"] = True
@@ -698,13 +698,15 @@ def priced_failure_usage(error: BaseException, payload: Any, provider: str, *, f
         unfinished_aimlapi_zero = (provider == "aimlapi" and prior is not None and not aimlapi_finish
                                    and selected >= terminal_count and (last_work_report >= 0
                                        or stream_shows_work(stream_attempt_receipt(error))))
-        if stale or unfinished_aimlapi_zero:
-            if provider == "aimlapi" and facts is not None:
-                facts["_failure_price_disputed"] = True  # Keep the late-bill right despite usable counters.
-                if aimlapi_finish:
+        choice_final = end_of_envelopes <= selected < terminal_count
+        unproved_zero = interrupted and (selected >= terminal_count or not (choice_final or bill.confirmed_zero))
+        if stale or unfinished_aimlapi_zero or unproved_zero:
+            if facts is not None:
+                if provider == "aimlapi" or interrupted and bill.partial_wallet:
+                    facts["_failure_price_disputed"] = True  # Unaccounted wallet shares keep the late-bill right.
+                if aimlapi_finish or interrupted:
                     facts["cost_invalid"] = True
             return None  # A zero that predates work or cannot account for it is not a bill.
-        choice_final = end_of_envelopes <= selected < terminal_count
         if bill.invalid and not bill.confirmed_zero:
             return None  # A malformed snapshot alone need not invalidate an independently confirmed terminal zero.
         if selected >= terminal_count:
@@ -748,19 +750,15 @@ def priced_failure_usage(error: BaseException, payload: Any, provider: str, *, f
 def _failure_counts(reports, selected, provider):
     """Newest reported counters win independently of which report supplies the whole bill."""
     usage, _, _ = usage_from_response(reports[selected][0], provider=provider, provider_reported_cost_only=True)
+    keys = ["prompt_tokens", "completion_tokens", "cached_tokens"]
+    if not usage.get("cache_write_tokens_invalid"):
+        keys.append("cache_write_tokens")
     latest = {}
     for index, (report, _, raw) in enumerate(reports):
-        if not raw:
-            continue
-        counts = usage if index == selected else usage_from_response(
-            report, provider=provider, provider_reported_cost_only=True)[0]
-        for key in ("prompt_tokens", "completion_tokens", "cached_tokens", "cache_write_tokens"):
-            if counts[key] is not None:
-                latest.setdefault(key, counts[key])
-    if usage.get("cache_write_tokens_invalid"):
-        latest.pop("cache_write_tokens", None)
-    usage.update(latest)
-    return usage
+        if raw:
+            counts = usage if index == selected else usage_from_response(report, provider=provider, provider_reported_cost_only=True)[0]
+            latest.update({key: counts[key] for key in keys if key not in latest and counts[key] is not None})
+    return {**usage, **latest}
 
 
 def yielded_settlement(reservation, exc) -> Dict[str, Any]:

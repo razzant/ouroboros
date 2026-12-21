@@ -19,10 +19,10 @@ from functools import partial
 from typing import Any, Dict, Optional
 
 from ouroboros._usage_response import (
-    _first_chat_choice, _plain, failed_chat_completion, failed_chat_completion_shows_work, provider_body_error,
+    ChatUsageReceipt, _first_chat_choice, _plain, failed_chat_completion, failed_chat_completion_shows_work, provider_body_error,
     refusal_body_conflicts, refusal_failure_payload, stamp_physical_timing,
 )
-from ouroboros.llm_ollama import limit_compatible_send
+from ouroboros.llm_ollama import forget_rejection, limit_compatible_send
 from ouroboros.local_role_order import (
     body_refusal, note_accepted, note_accepted_async, ordinary_accepted, remember_alternating, role_order_refused,
     role_order_retry, role_order_unlearned,
@@ -97,10 +97,6 @@ def _rediscovers_on_failure(driver: Any) -> Any:
     import functools
     import inspect
 
-    def forget(target: Any, error: Exception) -> None:
-        from ouroboros.llm_ollama import forget_rejection
-        forget_rejection(target, error)
-
     # The driver's keyword-only options pass through unchanged: the search legs send ``search_server_tool``.
     if inspect.iscoroutinefunction(driver):
         @functools.wraps(driver)
@@ -108,7 +104,7 @@ def _rediscovers_on_failure(driver: Any) -> Any:
             try:
                 return await driver(self, create_fn, kwargs, target, **options)
             except Exception as error:
-                forget(target, error)
+                forget_rejection(target, error)
                 raise
         return driven_async
 
@@ -117,7 +113,7 @@ def _rediscovers_on_failure(driver: Any) -> Any:
         try:
             return driver(self, create_fn, kwargs, target, **options)
         except Exception as error:
-            forget(target, error)
+            forget_rejection(target, error)
             raise
     return driven
 
@@ -146,6 +142,8 @@ def _check_received_error(client, response, request, target, candidate, *, accou
             error.provider_response_received = error.response_body_error = error.adapter_typed_body = True
             error.status_code, error.response, error.body = 200, response, {"finish_reason": finish}
             error.interrupted_tool_batch = error.stream_rejected = True
+            error._chat_usage_receipt = ChatUsageReceipt(getattr(last_physical_attempt_capture(), "attempt_id", ""), request.provider)
+            error._chat_usage_receipt.observe_frame(body, 0)
             raise error  # Only the private evidence and billing reader opens the completion.
     if tier and (native := client._provider_body_error(body)):
         error = RuntimeError(str(native.get("message") or "Provider refused the submitted processing tier"))
