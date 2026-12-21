@@ -146,7 +146,7 @@ def test_late_execution_scope_outcome_keeps_the_drive_before_its_store_closes(tm
     assert _settle(root, drive)["status"] == "removed"
 
 
-def test_two_changing_launch_reads_leave_the_next_drive_usable(tmp_path, monkeypatch):
+def test_launch_reads_that_never_stand_leave_the_next_drive_usable(tmp_path, monkeypatch):
     root = tmp_path / "data"
     drive, sibling, _ = _family(root)
     target = process_custody.ledger_path(sibling.resolve())
@@ -156,9 +156,9 @@ def test_two_changing_launch_reads_leave_the_next_drive_usable(tmp_path, monkeyp
     real_read, real_stamp = use._read_launches.__func__, drive_use._scope_stamp
     reads = []
 
-    def read(self):
+    def read(self, owners=None):
         reads.append(self.moving)
-        return real_read(self)
+        return real_read(self, owners)
 
     monkeypatch.setattr(drive_use.DriveUse, "_read_launches", read)
     assert not task_custody.drive_use_observation(use, drive, TASK).reason
@@ -174,11 +174,13 @@ def test_two_changing_launch_reads_leave_the_next_drive_usable(tmp_path, monkeyp
 
     with monkeypatch.context() as churn:
         churn.setattr(drive_use, "_scope_stamp", stamp)
-        assert _settle(root, drive, use=use)["reason"] == drive_use.PROCESS_PENDING
-    assert reads == [False, True] and drive.is_dir()
+        outcome = _settle(root, drive, use=use)
+    assert (outcome["reason"], outcome["detail"]) == (drive_use.PROCESS_PENDING, drive_use.SHARED_MOVED)
+    taken = [False, *[True] * drive_use.LAUNCH_READS]  # the pass's own read, then the move's bounded reads
+    assert reads == taken and drive.is_dir()
     assert not task_custody.drive_use_observation(use, sibling, "sibling").reason
     assert task_custody.settle_child_drive(root, "sibling", sibling, live=not_live, use=use)["status"] == "removed"
-    assert reads == [False, True], "a refused probe did not destroy the pass's last usable sample"
+    assert reads == taken, "a refused probe did not destroy the pass's last usable sample"
 
 
 def test_executor_source_fault_outranks_a_live_record_and_settled_docker_does_not_hold(tmp_path, monkeypatch):

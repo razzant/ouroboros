@@ -529,6 +529,10 @@ test('held-work facts say what is known, and an unknown start is never called ru
     assert.equal(heldWorkFacts([RUNNING]), 'delegated run run-leaf is running');
     assert.equal(heldWorkFacts([{ kind: 'running_member', task_id: 'c-1' }, { kind: 'custody_unreadable', task_id: 'x' },
         { kind: 'attempt_custody_unreadable' }]), 'task c-1 is still running; its custody record could not be read');
+    assert.equal(heldWorkFacts([
+        { kind: 'process_custody_unreadable', detail: 'process exit has not been confirmed' },
+        { kind: 'process_exit_unconfirmed', detail: 'launch of process 424242 unobserved' },
+    ]), 'its custody record could not be read; process exit has not been confirmed');
     assert.equal(heldWorkFacts([{ kind: 'some_future_kind' }]), 'some_future_kind', 'a kind with no sentence stays raw');
     assert.equal(heldWorkFacts([1, 2, 3, 4].map((n) => ({ kind: 'running_member', task_id: `c-${n}` }))),
         'task c-1 is still running; task c-2 is still running; task c-3 is still running; and 1 more');
@@ -556,6 +560,8 @@ test('held-work facts stay English by default and read the dictionary only where
         load({ language: 'fr', english: false, revision: 4, entries: {
             'a delegated start has an unknown outcome (no run was recorded)': { text: 'un démarrage délégué à issue inconnue', provenance: 'generated' },
             'delegated run {id} is running': { text: 'exécution déléguée {id} en cours', provenance: 'generated' },
+            'process exit has not been confirmed': { text: 'la sortie du processus reste à confirmer', provenance: 'generated' },
+            'its custody record could not be read': { text: 'son dossier de suivi est illisible', provenance: 'generated' },
             '{facts}; and {n} more': { text: '{facts} ; et {n} de plus', provenance: 'generated' },
             'the {tool} call of task {id} returned; its {effects} are not confirmed': { text: '{tool} ({id}) : {effects} à confirmer', provenance: 'generated' },
             'the {tool} call of task {id} returned; its {effects} is not confirmed': { text: '{tool} ({id}) : {effects} à confirmer', provenance: 'generated' },
@@ -572,6 +578,9 @@ test('held-work facts stay English by default and read the dictionary only where
         assert.equal(heldWorkFacts(blockers, 3, { localized: true }), 'exécution déléguée run-leaf en cours; '
             + 'un démarrage délégué à issue inconnue; task c-1 is still running ; et 1 de plus');
         assert.equal(heldWorkFacts([{ kind: 'some_future_kind' }], 3, { localized: true }), 'some_future_kind');
+        assert.equal(heldWorkFacts([{ kind: 'process_exit_unconfirmed' }, { kind: 'process_custody_unreadable' }],
+            3, { localized: true }),
+        'la sortie du processus reste à confirmer; son dossier de suivi est illisible');
         const effect = { kind: 'tool_handoff', task_id: 'child-93', tool: 'tool_id_92', reason: 'returned_effect_unconfirmed',
             effects: ['MCP request', 'literal_effect_91'] };
         assert.equal(heldWorkFacts([effect]), 'the tool_id_92 call of task child-93 returned; its MCP request and literal_effect_91 are not confirmed');
@@ -617,10 +626,14 @@ test('a refused Resume of a held Continue toasts its facts, with wait-or-stop on
     await resumeTaskAction('succ-2', { resume: refuse({ error: 'predecessor_writers_unsettled', blockers: [RUNNING],
         action: 'wait_or_stop_the_previous_work' }), toast });
     await resumeTaskAction('succ-3', { resume: refuse({ error: 'replay_unsafe' }), toast });
+    await resumeTaskAction('succ-4', { resume: refuse({ error: 'predecessor_writers_unsettled',
+        blockers: [{ kind: 'process_exit_unconfirmed', detail: 'launch of process 424242 unobserved' },
+            { kind: 'process_custody_unreadable' }] }), toast });
     assert.deepEqual(toasts, [
         ['Resume refused: a delegated start has an unknown outcome (no run was recorded).', 'error'],
         ['Resume refused: delegated run run-leaf is running. Wait for that work or stop it.', 'error'],
         ['Resume refused: replay_unsafe', 'error'],
+        ['Resume refused: process exit has not been confirmed; its custody record could not be read.', 'error'],
     ]);
 });
 

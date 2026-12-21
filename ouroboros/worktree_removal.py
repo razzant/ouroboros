@@ -470,12 +470,16 @@ def _saved_survivor(path: Path, saved: Dict[str, Any]) -> bool:
 
 
 def custody_hold(row: Dict[str, Any], data_root: Path, result: Dict[str, Any], runs, owed=None) -> str:
-    """Why nothing may remove this plain copy yet: its task or tree is paused, a run of ``runs`` (``data_root`` -> rows)
-    is its task's or works inside it, or a kept service still owes outputs in it or in the ``.env`` that goes with it
-    (``owed``: the debts a listing already read). One list for the automatic pass, Free's preview and the owner's
-    discard; a fact that cannot be read raises."""
+    """Why nothing may remove this plain copy yet: its task or tree is paused, a run of ``runs`` (``data_root`` and the
+    open runs read here -> rows) is its task's or works inside it, a start that is requested and not yet bound executes
+    inside it, or a kept service still owes outputs in it or in the ``.env`` that goes with it (``owed``: the debts a
+    listing already read). The engine may already be at work where such a start executes, whoever requested it; a start
+    that only names the copy as its target, or is its task's and executes elsewhere, holds nothing (a review of its
+    source may stay unbound for good). Runs and starts are one snapshot, so a start bound meanwhile is seen as its run.
+    One list for the automatic pass, Free's preview and the owner's discard; a fact that cannot be read raises."""
     from ouroboros import owner_pause, subagent_worktrees as sw
     from ouroboros.delegate_custody import custody_log_unreadable
+    from ouroboros.delegate_custody_current import open_held_and_pending
     from ouroboros.tools.kept_service_outputs import owed_declarations, owed_output_hold
 
     task_id, path = str(row.get("task_id") or ""), Path(str(row.get("path") or ""))
@@ -484,11 +488,14 @@ def custody_hold(row: Dict[str, Any], data_root: Path, result: Dict[str, Any], r
         return "owner_paused"
     if custody_log_unreadable(data_root):
         return "record_unreadable"
-    for run in runs(data_root):
+    held, starts = open_held_and_pending(data_root)
+    for run in runs(data_root, held):
         places = [str(getattr(run, name, "") or "") for name in ("execution_root", "target_root")]
         if task_id in (run.task_id, getattr(run, "snapshot_task_id", "")) or any(
                 place and sw._is_within(Path(place), path) for place in places):
             return "custody_held"
+    if any(place and sw._is_within(Path(place), path) for place in (str(start.get("execution_root") or "") for start in starts)):
+        return "custody_held"
     owed = owed_declarations(data_root) if owed is None else owed
     return owed_output_hold(data_root, path, owed=owed) or owed_output_hold(data_root, f"{path}.env", owed=owed)
 

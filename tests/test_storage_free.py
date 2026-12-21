@@ -448,6 +448,40 @@ def test_a_folder_not_previewed_is_untouched_and_a_task_live_again_is_kept(tmp_p
     assert run["removed"] + run["deleting"] == 1 and run["selected"] == 2
 
 
+def test_a_free_run_carries_no_untried_adoption_and_keeps_no_rest(tmp_path, monkeypatch):
+    """The run goes through the shared pruner with ``only=``. A folder whose adoption its allowance did not reach is
+    kept with that reason and named for no later pass: the run takes its folders in name order whatever a background
+    pass carries, and leaves that pass's rest and cursor as they are."""
+    from ouroboros import drive_pruning, maintenance_jobs
+    from tests._store_shared import seed_result
+
+    def unadopted(names):  # finished folders whose answer is still in the folder alone: each needs adoption
+        made = _drives(root, [(name, "direct", "completed", OLD) for name in names])
+        for name in names:
+            seed_result(root / "task_drives" / name, name, {"status": "completed", "result": f"answer of {name}", "artifacts": []})
+        return made
+
+    monkeypatch.setattr(drive_pruning, "_ADOPT_PER_PASS_LIMIT", 1)  # a pass's allowance: one adoption
+    root = tmp_path / "data"
+    probes = {**_drives(root, [("plain", "direct", "completed", OLD)]), **unadopted(["first", "second"])}
+    owner = _owner(probes)
+    _preview(owner, root, tmp_path, measure=False)
+    run = _run(owner, root, tmp_path)["run"]
+    assert run["kept"] == [{"reason": "results_pending", "count": 1, "causes": [{"cause": "adoption_deferred", "count": 1}]}]
+    assert owner._run["kept_items"] == {"direct:second": "results_pending"} and run["removed"] + run["deleting"] == 2
+    assert not (root / "task_drives" / "first").exists() and not (root / "task_drives" / "plain").exists()
+    assert maintenance_jobs.job(root, "drive_settlement") is None, "the run wrote no cursor and no rest"
+
+    unadopted(["fourth", "third"])
+    rest = {"untried_adoptions": ["third"], "waiting": ["fourth"]}  # what a background pass keeps for its own next turn
+    carried = {key: list(value) for key, value in rest.items()}
+    report = headless.prune_task_drives(root, retention_days=0, only=["fourth", "third"], live=lambda _t: False, guard=_guard,
+                                        budget=None, progress=lambda _report: None, rest=rest)
+    assert [row["task_id"] for row in report["pruned"]] == ["fourth"], "name order: a carried folder has no first turn here"
+    assert [(row["task_id"], row["reason"]) for row in report["custody_pending"]] == [("third", "adoption_deferred")]
+    assert rest == carried and (root / "task_drives" / "third").is_dir()
+
+
 def test_free_reads_each_related_result_once_across_work_folder_layouts(tmp_path, monkeypatch):
     from collections import Counter
 

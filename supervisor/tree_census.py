@@ -29,7 +29,8 @@ from ouroboros.work_stop import held_for_release, pause_marker
 log = logging.getLogger(__name__)
 
 # What a census reads from a member's document; a held row keeps these, never the body it was decoded from.
-MEMBER_FIELDS = ("launch_handoffs", "merge_receipts", "retired_model_consumers", "review_operations",
+_DRIVE_FIELDS = ("drive_root", "child_drive_root", "headless_child_drive_root")
+MEMBER_FIELDS = (*_DRIVE_FIELDS, "metadata", "launch_handoffs", "merge_receipts", "retired_model_consumers", "review_operations",
                  "accepted_predecessor_starts")  # ``delegate_resume.CARRIED``: a Continue's accepted start
 # What a census reads from an observed run.
 RUN_FIELDS = ("run_id", "invocation_id", "review_owned", "state", "stop_outcome", "source", "independent_review",
@@ -152,8 +153,12 @@ def _read_facts(root: pathlib.Path, tree: str, linked: Iterable[str], key: Any,
         facts.tree_error = str(exc)[:200] or type(exc).__name__
     try:
         census = tree_member_results(root, tree, linked={*links, *facts.tree_ids}, known=known)
-        facts.rows = {task_id: {name: row[name] for name in MEMBER_FIELDS if name in row}
-                      for task_id, row in census.members.items()}
+        for task_id, row in census.members.items():
+            kept = {name: row[name] for name in MEMBER_FIELDS if name in row and name != "metadata"}
+            # child_drive_candidates reads both locations; keep only addresses, not a task's metadata.
+            if isinstance(meta := row.get("metadata"), dict):
+                kept["metadata"] = {name: meta[name] for name in _DRIVE_FIELDS if name in meta}
+            facts.rows[task_id] = kept
         facts.unresolved = dict(census.unresolved)
     except Exception as exc:
         facts.census_error = str(exc)[:200] or type(exc).__name__
@@ -342,16 +347,15 @@ def conflicting_writers(q: Any, predecessor: str, *, drive_root: Any = None, own
         from ouroboros.delegate_resume import carried_start_writers
         blockers.extend(carried_start_writers(custody_root, carried, unbound=for_continue))
     try:
-        from ouroboros.launch_custody import unsettled_rows
+        from ouroboros.launch_custody import unconfirmed_process_blocker, unsettled_rows
         from ouroboros.tool_custody import task_process_blockers
         blockers.extend(task_process_blockers(custody_root, members))
         process_gaps = []
-        for row, state in unsettled_rows(custody_root, members, gaps=process_gaps):
+        for row, state in unsettled_rows(custody_root, members, gaps=process_gaps, member_rows=facts.rows):
             pid = int(row.get("pid") or 0)
             blockers.append({"kind": "owned_process", "task_id": row.get("owner_task"), "pid": pid}
                             if state == "live" else
-                            {"kind": "process_custody_unreadable", "task_id": row.get("owner_task"),
-                             "detail": f"launch of process {pid} unobserved"})
+                            {**unconfirmed_process_blocker(row, state), "task_id": row.get("owner_task")})
         blockers.extend({"kind": "process_custody_unreadable", "detail": gap} for gap in process_gaps)
     except Exception as exc:
         blockers.append({"kind": "process_custody_unreadable", "detail": str(exc)[:200]})

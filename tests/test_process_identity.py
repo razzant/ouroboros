@@ -17,7 +17,13 @@ import time
 import pytest
 
 from ouroboros import platform_darwin_abi, platform_layer
-from ouroboros.process_identity import birth_identity, different_birth, process_kernel_birth, same_birth
+from ouroboros.process_identity import (
+    birth_identity,
+    different_birth,
+    observe_process,
+    process_kernel_birth,
+    same_birth,
+)
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 _BOOT = "0123456789abcdef0123456789abcdef"
@@ -126,6 +132,91 @@ def test_an_unreadable_start_time_is_no_birth_and_no_exception(monkeypatch):
     monkeypatch.setattr(platform_darwin_abi, "IS_DARWIN", False)
     monkeypatch.setattr(platform_layer, "process_start_time", broken)
     assert process_kernel_birth(4242) is None
+
+
+@pytest.mark.parametrize("open_error,birth_ok,wait_result,closed,expected", [
+    pytest.param(0, True, 0x102, True, "live", id="exit-code-set-but-not-signalled"),
+    pytest.param(0, True, 0, True, None, id="signalled"),
+    pytest.param(0, False, 0x102, True, "unknown", id="filetime-unreadable"),
+    pytest.param(0, False, 0, True, None, id="signalled-no-filetime"),
+    pytest.param(0, True, 0xFFFFFFFF, True, "unknown", id="wait-failed"),
+    pytest.param(0, True, 0, False, "unknown", id="close-failed"),
+    pytest.param(5, True, 0, True, "unknown", id="access-denied"),
+    pytest.param(87, True, 0, True, None, id="absent"),
+])
+def test_windows_unsettled_rows_require_a_signalled_process(tmp_path, monkeypatch, open_error, birth_ok,
+                                                           wait_result, closed, expected):
+    import ctypes
+    import json
+    from types import SimpleNamespace
+
+    from ouroboros import process_custody, process_identity
+    from ouroboros.launch_custody import unsettled_rows
+
+    class FileTime(ctypes.Structure):
+        _fields_ = [("dwLowDateTime", ctypes.c_uint32), ("dwHighDateTime", ctypes.c_uint32)]
+
+    pid, owner, handle = 880205, "synthetic-writer", 0x1_2345_6789
+    recorded = _KINDS["windows"][0]
+    creation = int(recorded.split(":")[1])
+    row = dict(pid=pid, pgid=0, purpose="synthetic-writer", owner_task=owner, scope="task", kernel_birth=recorded)
+    ledger = process_custody.ledger_path(tmp_path)
+    ledger.parent.mkdir()
+    saved = (json.dumps(row) + "\n").encode()
+    ledger.write_bytes(saved)
+    calls = []
+
+    def open_process(access, inherit, target):
+        calls.append(("open", access, inherit, target))
+        return None if open_error else handle
+
+    def process_times(process, created, *_):
+        calls.append(("times", process))
+        if birth_ok:
+            created._obj.dwHighDateTime, created._obj.dwLowDateTime = divmod(creation, 2**32)
+        return birth_ok
+
+    def exit_code(process, out):
+        calls.append(("exit-code", process))
+        out._obj.value = 3  # the older observer sees an exit code before termination has finished
+        return True
+
+    def observe_windows(target):
+        # Keep the host ABI for ownership reads and file locks.
+        with monkeypatch.context() as m:
+            m.setattr(platform_layer, "IS_WINDOWS", True)
+            m.setattr(platform_layer, "ctypes", SimpleNamespace(
+                byref=ctypes.byref, wintypes=SimpleNamespace(FILETIME=FileTime, DWORD=ctypes.c_uint32),
+                get_last_error=lambda: open_error), raising=False)
+            m.setattr(platform_layer, "_kernel32", SimpleNamespace(
+                OpenProcess=open_process, GetProcessTimes=process_times, GetExitCodeProcess=exit_code,
+                WaitForSingleObject=lambda process, timeout: calls.append(("wait", process, timeout)) or wait_result,
+                CloseHandle=lambda process: calls.append(("close", process)) or closed), raising=False)
+            return observe_process(target)
+
+    monkeypatch.setattr(process_identity, "observe_process", observe_windows)
+    gaps = []
+    assert unsettled_rows(tmp_path, {owner}, gaps=gaps) == ([] if expected is None else [(row, expected)])
+    assert gaps == []
+    wanted = [("open", 0x00101000, False, pid)]
+    if not open_error:
+        wanted.extend([("times", handle), ("wait", handle, 0), ("close", handle)])
+    assert calls == wanted
+    assert ledger.read_bytes() == saved
+
+
+@pytest.mark.parametrize("threads,alive", [(1, False), (2, True)])
+def test_linux_zombie_leader_with_live_threads(monkeypatch, threads, alive):
+    pl, darwin = platform_layer, platform_darwin_abi
+
+    monkeypatch.setattr(pl, "IS_WINDOWS", False)
+    monkeypatch.setattr(pl, "IS_LINUX", True)
+    monkeypatch.setattr(darwin, "IS_DARWIN", False)
+    monkeypatch.setattr(pl, "pid_provably_gone", lambda pid: False)
+    monkeypatch.setattr(pl, "_BOOT_ID", "a" * 32)
+    fields = [b"Z"] + [b"0"] * 16 + [str(threads).encode(), b"0", b"12345"]
+    monkeypatch.setattr(pathlib.Path, "read_bytes", lambda _: b"880201 (a) b) " + b" ".join(fields))
+    assert observe_process(880201) == ("12345." + "a" * 32, alive)
 
 
 def test_the_darwin_reader_answers_nothing_off_macos(monkeypatch):
@@ -276,6 +367,8 @@ def test_an_exited_unreaped_child_reads_as_a_zombie_with_its_birth():
     try:
         recorded = platform_darwin_abi.kernel_birth(child.pid)
         assert recorded is not None and recorded[2] is False
+        token = f"darwin-start:{recorded[0]}.{recorded[1]:06d}"
+        assert observe_process(child.pid) == (token, True)
         child.stdin.close()  # the child exits; nothing reaps it until wait()
         deadline = time.monotonic() + 10
         state = recorded
@@ -283,6 +376,7 @@ def test_an_exited_unreaped_child_reads_as_a_zombie_with_its_birth():
             time.sleep(0.01)
             state = platform_darwin_abi.kernel_birth(child.pid)
         assert state == (recorded[0], recorded[1], True)
+        assert observe_process(child.pid) == (token, False)
     finally:
         _stop(child)
     assert child.returncode == 3

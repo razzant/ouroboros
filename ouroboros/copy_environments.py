@@ -119,7 +119,7 @@ def environment_folders(copies_root: pathlib.Path) -> List[pathlib.Path]:
 
 def prune_environments(data_root: Any, live: Callable[[str], Any], *, retention_days: Optional[int] = None,
                        stop: Optional[Callable[[], bool]] = None) -> Dict[str, Any]:
-    """The custody pass's step: the shared retention term for finished work's declared environments."""
+    """The copy-retirement pass's step: the shared retention term for finished work's declared environments."""
     from ouroboros.retention import age_cutoff, get_gc_retention_days
     from ouroboros.subagent_worktrees import _resolve_root
 
