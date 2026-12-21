@@ -22,6 +22,7 @@ from ouroboros.platform_peer import local_connection_peer  # noqa: F401 — plat
 from ouroboros import platform_tcp_owner as windows_tcp_owner  # noqa: F401 — loopback TCP owner / owner-only paths
 from ouroboros.platform_process_target import (  # noqa: F401 — platform facade
     capture_process_stop_target, observe_child_exit, retained_child_group, job_members_running, release_job_members,
+    linux_process_stat, proc_start_ticks as _proc_start_ticks, windows_process_observation,
 )
 
 log = logging.getLogger(__name__)
@@ -845,28 +846,31 @@ def _group_has_spared_process(pgid: int, roots: "set[int] | None") -> bool:
                for p in [root, *collect_descendant_pids(root)])
 
 
-_BOOT_ID = ""  # full hex of the /proc boot id; empty until a successful read, then latched
+_BOOT_ID = ""  # Full hex once read; retry transient failures, never downgrade.
+
+
+def _proc_boot_id() -> str:
+    global _BOOT_ID
+    if not _BOOT_ID:
+        try:
+            _BOOT_ID = pathlib.Path("/proc/sys/kernel/random/boot_id").read_text().strip().replace("-", "")
+        except (OSError, ValueError):
+            pass  # A transient failure must not abort a custody sweep; retry next time.
+    return _BOOT_ID
 
 
 def process_start_time(pid: int) -> str:
-    """Stable birth token: Linux boot-qualified ticks, legacy fallback, or Windows FILETIME. Mint order,
+    """Birth token: Linux boot-qualified ticks, ps wall clock on macOS/BSD or fallback, Windows FILETIME. Mint order,
     cross-boot limits and downgrade-compatible ledger fields: ARCHITECTURE §1 "Platform substrate"."""
-    global _BOOT_ID
     if pid <= 0:
         return ""
     if IS_WINDOWS:
         return _windows_process_start_time(pid)
     if not (ticks := _proc_start_ticks(pid)):
         return process_start_time_legacy(pid)  # no /proc here (macOS, BSD): ps is the only source
-    if not _BOOT_ID:  # a failed read is transient: retry next call, never downgrade the generation
-        try:
-            _BOOT_ID = pathlib.Path("/proc/sys/kernel/random/boot_id").read_text().strip().replace("-", "")
-        except (OSError, ValueError):  # matches _proc_start_ticks; an escapee would abort a custody sweep
-            pass
-    if _BOOT_ID:
-        return f"{ticks}.{_BOOT_ID}"
-    # legacy degrades to str(ticks) when ps ALSO failed; only then is the separator form the best we have.
-    return legacy if (legacy := process_start_time_legacy(pid)) and legacy != str(ticks) else f"{ticks}."
+    if boot := _proc_boot_id():
+        return f"{ticks}.{boot}"
+    return legacy if (legacy := process_start_time_legacy(pid)) and legacy != str(ticks) else f"{ticks}."  # ps failed too
 
 
 def process_start_time_legacy(pid: int) -> str:
@@ -887,16 +891,6 @@ def process_start_time_legacy(pid: int) -> str:
         pass
     ticks = _proc_start_ticks(pid)
     return str(ticks) if ticks else ""
-
-
-def _proc_start_ticks(pid: int) -> int:
-    """Boot-relative start time (``/proc/<pid>/stat`` field 22), or 0 when it cannot be read."""
-    try:
-        with open(f"/proc/{int(pid)}/stat", "rb") as handle:
-            fields = handle.read().rpartition(b")")[2].split()
-        return int(fields[19]) if len(fields) >= 20 else 0  # rpartition dropped fields 1-2
-    except (OSError, ValueError):
-        return 0
 
 
 def process_command(pid: int) -> str:
@@ -1366,14 +1360,17 @@ if IS_WINDOWS:
     )
 
 
-def _windows_query(pid: int, read: Callable[[Any], Any]) -> tuple:
-    """``(open_error, read(handle))`` under one limited-query handle; error 0 when opened."""
-    if not (handle := _kernel32.OpenProcess(0x1000, False, int(pid))):  # PROCESS_QUERY_LIMITED_INFORMATION
+def _windows_query(pid: int, read: Callable[[Any], Any], *, synchronize: bool = False) -> tuple:
+    """``(error, read(handle))`` under one limited-query handle. Wait callers add
+    SYNCHRONIZE and receive an unknown error if closing the handle fails."""
+    access = 0x101000 if synchronize else 0x1000  # PROCESS_QUERY_LIMITED_INFORMATION, optionally SYNCHRONIZE
+    if not (handle := _kernel32.OpenProcess(access, False, int(pid))):
         return ctypes.get_last_error() or -1, None
     try:
-        return 0, read(handle)
+        result = read(handle)
     finally:
-        _kernel32.CloseHandle(handle)
+        closed = _kernel32.CloseHandle(handle)
+    return (-1, None) if synchronize and not closed else (0, result)
 
 
 def _windows_handle_birth(handle: Any) -> str:
