@@ -1044,7 +1044,11 @@
             "kind": "response",
             "status_code": 400,
             "reason": "Bad Request",
-            "text": "{\"error\": {\"message\": \"temperature: unsupported parameter\"}}"
+            "json": {
+              "error": {
+                "message": "temperature: unsupported parameter"
+              }
+            }
           },
           {
             "kind": "response",
