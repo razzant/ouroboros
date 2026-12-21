@@ -417,7 +417,7 @@ def test_saved_main_with_a_missing_key_is_not_described_as_unset(subscription_ui
 # --- Kimi Code membership: the first start on its key alone ---
 
 KIMI_KEY = "fixture-membership-key"
-KIMI_SOURCE = "openai-compatible@kimi-code"
+KIMI_SOURCE = re.compile(r"openai-compatible@kimi-code-[a-z0-9]{6}")  # a new key: its label's words and a suffix of its own
 KIMI_TERMS = "https://www.kimi.com/code/docs/en/kimi-code/community-guidelines.html"
 QUOTA_ONLY = "On a subscription alone its wakes use the subscription's quota between your messages."
 KIMI_TEST_HINT = "Choose its model on the Models step. Test it after Start, in Settings → Accounts and keys."
@@ -573,7 +573,8 @@ def test_kimi_code_only_first_start_reaches_main_without_another_provider(subscr
     report["main_before_choice"] = {"source": source.input_value(), "model": model.input_value()}
     report["main_sources"] = main.locator("[data-model-role-source] option").evaluate_all(
         "nodes => nodes.map(n => ({value: n.value, label: n.textContent.trim()}))")
-    assert "api:" + KIMI_SOURCE in [option["value"] for option in report["main_sources"]]
+    sources = [option["value"].removeprefix("api:") for option in report["main_sources"]]
+    [kimi_source] = [value for value in sources if KIMI_SOURCE.fullmatch(value)]  # no route left on an older key reaches it
     expect(page.locator("#compatible-model-source")).to_have_count(0)  # the address loader does not offer this key
     # Negative control, where the step offers OpenRouter without its key: a model on it is refused by name.
     if "api:openrouter" in [option["value"] for option in report["main_sources"]]:
@@ -583,7 +584,7 @@ def test_kimi_code_only_first_start_reaches_main_without_another_provider(subscr
         expect(page.locator("#next-btn")).to_be_disabled()
         report["typed_on_unkeyed_openrouter"] = page.locator(".wizard-error [role=status]").inner_text()
         assert "OpenRouter" in report["typed_on_unkeyed_openrouter"]
-    source.select_option("api:" + KIMI_SOURCE)
+    source.select_option("api:" + kimi_source)
     model.fill("k3.1-pro")
     model.press("Escape")
     expect(page.locator("#next-btn")).to_be_enabled()
@@ -603,8 +604,13 @@ def test_kimi_code_only_first_start_reaches_main_without_another_provider(subscr
     expect(row.locator("[data-connection-profile-note]")).to_be_visible()
     expect(hint).to_be_visible()
     expect(test_button).to_be_hidden()  # still not saved: the row is redrawn, its hint stays
+    # And its plan stays open (a press would make another new key), and Show reads the typed key in place: none is saved.
+    expect(row.locator("[data-kimi-plan]").get_by_role("button", name="Pay as you go")).to_be_enabled()
+    row.locator(".secret-toggle").click()
+    expect(row.locator(".settings-secret-value")).to_have_text(KIMI_KEY)
+    row.locator(".secret-toggle").click()
     page.click("#next-btn")
-    expect(source).to_have_value("api:" + KIMI_SOURCE)
+    expect(source).to_have_value("api:" + kimi_source)  # the same name: Back and Continue keep the key
     expect(model).to_have_value("k3.1-pro")
 
     order = step_order(page)
@@ -647,9 +653,9 @@ def test_kimi_code_only_first_start_reaches_main_without_another_provider(subscr
         rows = document["OUROBOROS_CONNECTIONS"]
         rows = json.loads(rows) if isinstance(rows, str) else rows
         assert [{field: entry.get(field) for field in fields} for entry in rows] == [{
-            "kind": "openai-compatible", "name": "kimi-code", "label": "Kimi Code", "base_url": KIMI_URL,
+            "kind": "openai-compatible", "name": kimi_source.partition("@")[2], "label": "Kimi Code", "base_url": KIMI_URL,
             "api_key": KIMI_KEY, "profile": "kimi-code"}]
-        assert document["OUROBOROS_MODEL"] == KIMI_SOURCE + "::k3.1-pro"
+        assert document["OUROBOROS_MODEL"] == kimi_source + "::k3.1-pro"
         assert document.get("OUROBOROS_MODEL_FALLBACKS", "") == ""
         assert not [k for k, v in document.items() if k.endswith(("_API_KEY", "_CREDENTIALS")) and str(v or "").strip()]
     routes = {k: saved[k] for k in saved if k.startswith(("OUROBOROS_MODEL", "USE_LOCAL"))}
@@ -698,13 +704,14 @@ def test_an_ordinary_server_beside_a_kimi_code_key_keeps_the_address_loader(subs
     expect(main).to_be_visible()
     compatible = [value.removeprefix("api:") for value in main.locator("[data-model-role-source] option").evaluate_all(
         "nodes => nodes.map(n => n.value)") if value.startswith("api:openai-compatible@")]
-    assert KIMI_SOURCE in compatible and len(compatible) == 2
-    ordinary = [value for value in compatible if value != KIMI_SOURCE]
+    [kimi_source] = [value for value in compatible if KIMI_SOURCE.fullmatch(value)]
+    assert len(compatible) == 2
+    ordinary = [value for value in compatible if value != kimi_source]
     loader = page.locator("#compatible-model-source option").evaluate_all("nodes => nodes.map(n => n.value)")
     assert loader == ordinary
     main.locator("[data-model-role-source]").select_option("api:" + ordinary[0])
     main.locator("[data-model-role-model]").fill("same-model")
-    main.locator("[data-model-role-source]").select_option("api:" + KIMI_SOURCE)
+    main.locator("[data-model-role-source]").select_option("api:" + kimi_source)
     main.locator("[data-model-role-model]").fill("k3.1-pro")
 
     # Consciousness beside a key that bills by use: the paid wording, on the ordinary server's model and on Main's key.

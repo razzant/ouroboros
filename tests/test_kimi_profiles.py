@@ -1,7 +1,7 @@
 """Both Kimi billing profiles read one table (``kimi_code.EFFORT_MODELS``, ``EFFORT_TIERS``): setup publishes it, the
 wire maps each decided level through it and records what it sent, the host's temperature hint yields only where a model
-fixes its own, Test reads the saved Models and then the saved API Agents on its key and names each plan's console, and
-a reasoning echo outlives an unrelated save but never a replaced key, another model or a removed profile."""
+fixes its own, Test picks the exact key's configured model and names each plan's console, and a reasoning echo
+outlives an unrelated save while staying bound to its key, model and plan."""
 from __future__ import annotations
 
 import json
@@ -151,6 +151,39 @@ def test_a_kimi_test_sends_an_agent_id_whole_and_its_refusal_names_both_doors(ki
     assert len(posts(server)) == 1
 
 
+def test_a_kimi_test_keeps_reviewers_when_agents_are_off_and_checks_second_last(kimi):
+    server, _ = kimi
+    profile = "openai-compatible@metered::"
+    composer, fallback, reviewer, checker = "kimi-k3.1-pro-highspeed", "kimi-k3.1-pro", "kimi-k3", "kimi-k2.6"
+    roster = _roster((profile + "kimi-k2.7-code (local)", True), (profile + "kimi-k2.7-code-highspeed", False),
+                     (profile + "kimi-k4", True), (ROUTE, True), (profile + reviewer, True), enabled=False)
+    for index in (0, 1, 3, 4):
+        roster["items"][index]["review_eligible"] = True
+    doc = settings([ROW, PAYG], model=ROUTE, OUROBOROS_SUBAGENTS=roster,
+                   OUROBOROS_MAIN_CHAT_MODEL=profile + composer,
+                   OUROBOROS_MODEL_FALLBACKS=f"{ROUTE},{profile}{fallback}",
+                   OUROBOROS_MODEL_SAFETY_RECHECK=profile + checker)
+    for change, expected in (({}, composer), ({"OUROBOROS_MAIN_CHAT_MODEL": ""}, fallback),
+                             ({"USE_LOCAL_FALLBACK": True}, reviewer)):
+        doc.update(change)
+        server.body = {**BODY, "model": expected}
+        result = provider_api._run_provider_test_with_settings("openai-compatible", doc, "metered")
+        assert result["ok"] and result["model"] == expected
+
+    roster["items"][4]["enabled"] = False
+    server.body = {**BODY, "model": checker}
+    result = provider_api._run_provider_test_with_settings("openai-compatible", doc, "metered")
+    assert result["ok"] and result["model"] == checker
+
+    # The remaining enabled reviewer on another key, the local reviewer, and the local checker cannot borrow this key.
+    doc["OUROBOROS_MODEL_SAFETY_RECHECK"] += " (local)"
+    assert provider_api._run_provider_test_with_settings("openai-compatible", doc, "metered")["ok"] is False
+    assert [body["model"] for body in posts(server)] == [composer, fallback, reviewer, checker]
+    assert len(server.requests) == 4
+    assert all(request.url.host == "api.moonshot.ai" and request.headers["authorization"] == f"Bearer {PAYG['api_key']}"
+               for request, _ in server.requests)
+
+
 @pytest.mark.parametrize("connection,route,console,other", [
     (NAME, ROUTE, "Kimi Code Console", "Kimi Open Platform keys"),
     ("metered", PAYG_ROUTE, "Kimi Open Platform", "Kimi Code membership keys"),
@@ -212,3 +245,71 @@ def test_reasoning_outlives_an_unrelated_save_not_a_moved_key_model_or_profile(k
     echoed = [next(m for m in body["messages"] if m["role"] == "assistant").get("reasoning_content")
               for body in posts(server)[1:]]
     assert echoed == ["Read it first.", "", "", None]
+
+
+@pytest.mark.parametrize("row,route", [(ROW, ROUTE), (PAYG, PAYG_ROUTE)])
+def test_reasoning_survives_the_first_owner_save_but_does_not_cross_saved_revisions(kimi, monkeypatch, tmp_path,
+                                                                                   row, route):
+    from ouroboros.gateway.owner_settings import _owner_update_settings, fields_on_saved_document
+    from ouroboros.llm_routing import resolve_target
+    from ouroboros.provider_connections import connection_account_matches
+
+    server, _ = kimi
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(config, "SETTINGS_PATH", tmp_path / "settings.json")
+    monkeypatch.delenv("OUROBOROS_CONNECTIONS")
+    save_document(**settings([row], model=route, TOTAL_BUDGET=100.0))  # old installation, without a revision record
+    revision_file = tmp_path / "state" / "connection_revisions.json"
+    assert not revision_file.exists()
+    before = resolve_target(route)
+    assert before["connection_document"].startswith("document:") and not before.get("dispatch_account")
+
+    def history(reply):
+        return json.loads(json.dumps([{"role": "user", "content": "Read file."}, reply,
+                                      {"role": "tool", "content": "four", "tool_call_id": "call_fixture"}]))
+
+    server.exchange = True
+    first, _ = send(server, route, tools=TOOLS, bypass_response_cache=True)
+    original = history(first)
+    _owner_update_settings(fields_on_saved_document({"TOTAL_BUDGET": 50.0}))
+    assert revision_file.exists() and float(json.loads(config.SETTINGS_PATH.read_text("utf-8"))["TOTAL_BUDGET"]) == 50.0
+    recorded = resolve_target(route)
+    revision = recorded["dispatch_account"]
+    assert connection_account_matches(revision, route, False) and recorded["api_key"] == before["api_key"]
+    send(server, route, messages=original, tools=TOOLS, bypass_response_cache=True)
+
+    bound, _ = send(server, route, tools=TOOLS, bypass_response_cache=True)
+    # A real change and change back leave the exact same credential bytes under a different established revision.
+    for saved in ({**row, "api_key": "fixture-intermediate-key"}, row):
+        _owner_update_settings(fields_on_saved_document({"OUROBOROS_CONNECTIONS": [saved]}))
+    replaced = resolve_target(route)
+    assert replaced["api_key"] == recorded["api_key"] and replaced["dispatch_account"] != revision
+    send(server, route, messages=history(bound), tools=TOOLS, bypass_response_cache=True)
+
+    assert bound[kimi_code.ECHO_OWNER_KEY][3] == revision and original[1] == first
+    _, after_save, _, after_rotation = posts(server)
+    echoed = [next(m for m in body["messages"] if m["role"] == "assistant")["reasoning_content"]
+              for body in (after_save, after_rotation)]
+    assert echoed == ["Read it first.", ""]
+    assert all(kimi_code.ECHO_OWNER_KEY not in message for body in posts(server) for message in body["messages"])
+
+
+def test_old_unrecorded_and_unproven_kimi_stamps_never_echo(kimi, monkeypatch, tmp_path):
+    from ouroboros.llm_routing import resolve_target
+
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(config, "SETTINGS_PATH", tmp_path / "settings.json")
+    target = resolve_target(ROUTE)
+    reply = {"role": "assistant", "content": "Reply.", "reasoning_content": "Private notes."}
+    mark = kimi_code.ECHO_OWNER_KEY
+    valid = kimi_code.stamp_reasoning_echo(dict(reply), target)
+    unproven = {**target, "connection_document": "unproven:fixture"}
+    uncertain = kimi_code.stamp_reasoning_echo(dict(reply), unproven)
+    assert kimi_code.project_reasoning_echo([valid], target) == [reply]
+    assert uncertain[mark] == [] and kimi_code.project_reasoning_echo([uncertain], {}) == [
+        {"role": "assistant", "content": "Reply."}]
+    assert kimi_code.project_reasoning_echo([valid], unproven)[0]["reasoning_content"] == ""
+    for old in ("", "document:fixture", "unproven:fixture"):
+        deprecated = {**reply, mark: [*valid[mark][:3], old, *valid[mark][4:]]}
+        assert kimi_code.project_reasoning_echo([deprecated, uncertain], target) == [
+            {**reply, "reasoning_content": ""}, {**reply, "reasoning_content": ""}]

@@ -1080,30 +1080,17 @@ def _provider_test_model(provider_id: str, settings: dict, connection: str = "")
     connection wins; a fixed provider serves the same ids on every key, while another
     compatible connection is another server with its own models (catalog discovery). The web search
     Model is no chat route: in its own grammar a bare id is OpenAI-native (``search_routes``)."""
-    from ouroboros.composer_cognition import MAIN_CHAT_MODEL_KEY
     from ouroboros.model_slots import MODEL_ROLE_SETTINGS
-    from ouroboros.route_choice import box_checked
-    from ouroboros.settings_defaults import SETTINGS_DEFAULTS
 
     row = find_row(connection_rows(settings.get(CONNECTIONS_KEY)), provider_id, connection) if connection else None
-    kimi = profile_of(row) in {kimi_code.PROFILE, kimi_payg.PROFILE}
-    keys = (MAIN_CHAT_MODEL_KEY, *ACTIVE_MODEL_SETTING_KEYS) if kimi else ACTIVE_MODEL_SETTING_KEYS
-    # A Kimi role with a local box is read on the lane its send takes (``route_choice.following_route``, the chain's one
-    # box): checked is this computer's runtime, never this key; unchecked the network, where a `` (local)`` label is part
-    # of the ID. The composer, Vision and Safety have no box: their label is their lane.
-    pairs = (*MODEL_ROLE_SETTINGS.items(), ("fallback", "OUROBOROS_MODEL_FALLBACK"))  # the legacy chain shares its box
-    boxes = {key: f"USE_LOCAL_{role.upper()}" for role, key in pairs if kimi}
-    lanes = {key: box_checked(settings.get(box)) for key, box in boxes.items() if box in SETTINGS_DEFAULTS}
-    # Only the fallback chains hold several IDs; the composer and each single role hold one complete ID, whose
-    # printable characters (a comma too) are its own (``composer_cognition.normalize_model_choice``).
-    chains = {MODEL_ROLE_SETTINGS["fallback"], "OUROBOROS_MODEL_FALLBACK"}
-    routes = [route for key in keys if key != MODEL_ROLE_SETTINGS["websearch"]
-              for route in (parse_model_route(text, use_local=lanes.get(key))
-                            for text in ((str(settings.get(key, "") or "").split(",") if key in chains or not kimi
-                                          else [str(settings.get(key, "") or "")])))
+    if profile_of(row) in {kimi_code.PROFILE, kimi_payg.PROFILE}:
+        from ouroboros.llm_probe import kimi_test_model
+
+        return _api_model_value(connection_id(provider_id, connection), kimi_test_model(settings, connection))
+    routes = [route for key in ACTIVE_MODEL_SETTING_KEYS if key != MODEL_ROLE_SETTINGS["websearch"]
+              for route in (parse_model_route(text) for text in str(settings.get(key, "") or "").split(","))
               if route.kind == provider_id and route.valid and route.model.strip()]
-    own = [route for route in routes if route.connection == connection] or (
-        _agent_test_routes(provider_id, settings, connection) if kimi else [])
+    own = [route for route in routes if route.connection == connection]
     # Another key's route only where it proposes the same profile as the key under test: an OpenAI key on
     # Chat Completions never borrows a model its peer runs on Responses (``direct_provider_defaults``).
     profile = direct_provider_defaults(provider_id, settings, connection)
@@ -1114,26 +1101,6 @@ def _provider_test_model(provider_id: str, settings: dict, connection: str = "")
         default = OPENROUTER_DEFAULTS if provider_id == "openrouter" else profile  # its connection's own profile
         native = parse_model_route(str(default.get("main") or "").strip()).model.strip()
     return _api_model_value(connection_id(provider_id, connection), native)
-
-
-def _agent_test_routes(provider_id: str, settings: dict, connection: str) -> list:
-    """The first switched-on API Agent of a saved, switched-on list on this very key, read as dispatch reads it
-    (``subagent_runtime.model_visible_subagent_catalog``, ``configured_actor_route``): a `` (local)`` target runs on
-    this computer, never on the key; its target is one complete ID, commas included."""
-    from ouroboros.configured_subagents import SOURCE_UNDECIDED, resolve_configured_subagents
-    from ouroboros.route_spec import ROUTE_KIND_API_MODEL
-    from ouroboros.subagent_runtime import configured_actor_route
-
-    resolution = resolve_configured_subagents(settings)
-    config = resolution.config if resolution.source != SOURCE_UNDECIDED else None
-    for row in config.items if config is not None and config.enabled else ():
-        if not row.enabled or row.route.kind != ROUTE_KIND_API_MODEL:
-            continue
-        model, local = configured_actor_route({"route": {"kind": row.route.kind, "target_id": row.route.target_id}}, {})
-        route = parse_model_route(model, use_local=False)
-        if not local and route.kind == provider_id and route.valid and route.model.strip() and route.connection == connection:
-            return [route]
-    return []
 
 
 def _discover_provider_test_model(source_id: str, settings: dict) -> str:
@@ -1159,13 +1126,12 @@ def _discover_provider_test_model(source_id: str, settings: dict) -> str:
 
 QWENCLOUD_NO_MODEL = ("No model chosen: QwenCloud publishes no model list. In Models, choose this key and enter "
                       "a model ID such as qwen3.8-flash, then Test again")
-# Test reads the saved Models, then the saved API Agents (``_provider_test_model``); the card states the charges.
-KIMI_NO_MODEL = ("No model chosen: in Models or Agents, choose this {key} with a model ID such as {model}, then Test "
-                 "again once that is saved (in setup: after Start Ouroboros)")
 
 
 def _profile_test_refusal(provider_id: str, connection: str, settings: dict, model: str) -> dict | None:
     """Profiled Test needs a bound key and an explicit model on that row: never guess one from discovery."""
+    from ouroboros.llm_probe import kimi_test_no_model
+
     row = find_row(connection_rows(settings.get(CONNECTIONS_KEY)), provider_id, connection) if connection else None
     if not (profile := profile_of(row)):
         return None
@@ -1173,12 +1139,10 @@ def _profile_test_refusal(provider_id: str, connection: str, settings: dict, mod
         return {"ok": False, "error": problem, "exception_type": "ProviderNotConfigured"}
     if not str(row.get("api_key") or "").strip():
         return {"ok": False, "error": "Provider is not configured", "exception_type": "ProviderNotConfigured"}
-    reason = {
-        qwencloud.PROFILE: QWENCLOUD_NO_MODEL,
-        kimi_code.PROFILE: KIMI_NO_MODEL.format(key="Kimi Code membership key", model="k3.1-pro"),
-        kimi_payg.PROFILE: KIMI_NO_MODEL.format(key="Kimi Open Platform key", model="kimi-k3.1-pro"),
-    }[profile]
-    return None if model else {"ok": False, "error": reason, "exception_type": "ModelNotChosen"}
+    if model:
+        return None
+    reason = QWENCLOUD_NO_MODEL if profile == qwencloud.PROFILE else kimi_test_no_model(profile)
+    return {"ok": False, "error": reason, "exception_type": "ModelNotChosen"}
 
 
 def _provider_test_log(provider_id: str, model: str, result: dict, duration_ms: int) -> None:

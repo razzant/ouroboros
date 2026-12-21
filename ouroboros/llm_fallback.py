@@ -22,9 +22,11 @@ from functools import partial
 from typing import Any, Dict, Optional
 
 from ouroboros._usage_response import (
-    _plain, failed_chat_completion, failed_chat_completion_shows_work, provider_body_error, refusal_body_conflicts,
+    _plain, failed_chat_completion, provider_body_error, refusal_body_conflicts,
     refusal_failure_payload, stamp_physical_timing,
 )
+from ouroboros.request_wire_contract import physical_candidate_sha256
+from ouroboros.request_wire_prework import raised_retry_conflicts, returned_retry_conflicts
 from ouroboros.llm_ollama import limit_compatible_send
 from ouroboros.local_role_order import (
     body_refusal, note_accepted, note_accepted_async, ordinary_accepted, remember_alternating, role_order_refused,
@@ -87,11 +89,13 @@ def _before_dispatch(target, candidate, request):
     return _candidate_before_dispatch(candidate, request)
 
 
-def _retryable_body_error(client: Any, body: Any) -> Optional[Dict[str, Any]]:
+def _retryable_body_error(client: Any, body: Any, response: Any) -> Optional[Dict[str, Any]]:
     error = client._provider_body_error(body)
-    return None if error and (failed_chat_completion_shows_work(body)
-                              or (error.get("code") == 402 or "_stream_receipt" in body) and returned_refusal_conflicts(
-                                  last_physical_attempt_capture(), body, error.get("code"))) else error
+    if error and (returned_retry_conflicts(body, response, last_physical_attempt_capture())
+                  or (error.get("code") == 402 or "_stream_receipt" in body) and returned_refusal_conflicts(
+                      last_physical_attempt_capture(), body, error.get("code"))):
+        return None
+    return error
 
 
 def _rediscovers_on_failure(driver: Any) -> Any:
@@ -128,10 +132,7 @@ def _rediscovers_on_failure(driver: Any) -> Any:
 def _response_body_error(client: Any, response: Any, *, for_retry: bool = False) -> Optional[Dict[str, Any]]:
     try:
         body = response.model_dump()
-        if not for_retry:
-            return client._provider_body_error(body)
-        error = _retryable_body_error(client, body)
-        return error if error and not returned_refusal_conflicts(last_physical_attempt_capture(), body, None) else None
+        return _retryable_body_error(client, body, response) if for_retry else client._provider_body_error(body)
     except Exception:
         return None
 
@@ -177,15 +178,17 @@ class _RecoveryLadderMixin:
     def _retry_without_prompt_cache_parameter(
         payload: Dict[str, Any],
         target: Dict[str, Any],
-        exc: BaseException,
+        error: BaseException | Dict[str, Any],
     ) -> Optional[Dict[str, Any]]:
-        """Remove only an explicitly rejected cache control or affinity once."""
-        if getattr(exc, "stream_incomplete", False) or is_processing_refusal(exc):
+        """Remove a refused cache parameter from the last send; the remaining rungs read that copy."""
+        from ouroboros.request_wire_recovery import (
+            _CAPABILITY_REJECTION_MARKERS, _UNKNOWN_FIELD, _shape_refusal, _value_implicated, _wire_rejection,
+            rebind_registered_source,
+        )
+
+        raised = isinstance(error, BaseException)
+        if is_size_refusal(error) or raised and (_is_provider_policy_refusal(error) or is_processing_refusal(error)):
             return None
-        if is_size_refusal(exc) or _is_provider_policy_refusal(exc):
-            return None
-        from ouroboros.failure_classification import raised_refusal_conflicts
-        from ouroboros.request_wire_recovery import _UNKNOWN_FIELD, _shape_refusal, _wire_rejection, rebind_registered_source
 
         provider = str(target.get("provider") or "").strip().lower()
         extra_body = payload.get("extra_body")
@@ -207,44 +210,35 @@ class _RecoveryLadderMixin:
         if not param:
             return None
 
-        text = str(exc or "").lower()
-        evidence = _wire_rejection(exc)
-        unknown = _UNKNOWN_FIELD.search(evidence.message)
+        evidence = _wire_rejection(error)
+        text = evidence.message
+        unknown = _UNKNOWN_FIELD.search(text)
         allowed_paths = {param} if param == "prompt_cache_key" else {param, f"extra_body.{param}"}
-        if (param not in text or (evidence.typed_param and evidence.typed_param not in allowed_paths)
-                or (unknown and unknown[1] not in allowed_paths)):
+        typed = evidence.typed_param.removeprefix("body.")
+        if ((param not in text and not typed) or (typed and typed not in allowed_paths)
+                or (unknown and unknown[1] not in allowed_paths)
+                or (not unknown and _value_implicated(evidence, text)
+                    and not any(marker in text for marker in ("extra_forbidden", "extra inputs")))):
             return None
         if param == "cache":
             import re
 
-            if not (evidence.typed_param or unknown) and not re.search(
+            if not (typed or unknown) and not re.search(
                 r"(?:^|[\s,(\[{])(?:extra_body\.)?cache(?=\s*[:=])"
                 r"|\b(?:parameter|field|property|argument|supplied)[\s:=]+['\"`]?cache\b(?![_-])"
                 r"|['\"`](?:extra_body\.)?cache['\"`]\s*(?:is\s+not|not\s+supported|not\s+permitted|unknown|unexpected|was\s+unexpected|unrecognized|extra|invalid)",
                 text,
             ):
                 return None
-        if not any(
-            marker in text
-            for marker in (
-                "unsupported",
-                "not supported",
-                "unknown parameter",
-                "unknown field",
-                "unrecognized",
-                "unexpected keyword",
-                "unexpected field",
-                "invalid parameter",
-                "not permitted",
-                "extra inputs",
-                "additional properties",
-                "no endpoints found",
-                "requested parameter",
-            )
-        ):
+        cache_refusals = (*_CAPABILITY_REJECTION_MARKERS, "unknown field", "unexpected keyword",
+                          "unexpected field", "additional properties")
+        if not any(marker in text for marker in cache_refusals):
             return None
-        if ((evidence.status is not None or getattr(exc, "physical_attempt_capture", None) is not None)
-                and not _shape_refusal(evidence)) or raised_refusal_conflicts(exc, evidence.status):
+        capture = getattr(error, "physical_attempt_capture", None)
+        if capture is not None and capture.candidate_raw_sha256 != physical_candidate_sha256(payload):
+            return None
+        if ((evidence.status is not None or capture is not None or not raised) and not _shape_refusal(evidence)
+                or raised and raised_retry_conflicts(error, evidence.status)):
             return None
 
         def drop(candidate):
@@ -501,7 +495,7 @@ class _RecoveryLadderMixin:
             resp_dict = resp.model_dump()
         except Exception:
             return None
-        err = _retryable_body_error(self, resp_dict)
+        err = _retryable_body_error(self, resp_dict, resp)
         if not err or is_size_refusal(err):  # read on the whole object, before the transient heuristic below
             return None
         if not self._is_transient_body_error(err):
@@ -532,7 +526,7 @@ class _RecoveryLadderMixin:
             resp_dict = resp.model_dump()
         except Exception:
             return None
-        body_err = _retryable_body_error(self, resp_dict)
+        body_err = _retryable_body_error(self, resp_dict, resp)
         if not isinstance(body_err, dict) or is_size_refusal(body_err):
             return None
         try:
@@ -648,7 +642,8 @@ class _RecoveryLadderMixin:
                     role_send, shed_send, standard = False, False, False
                     if current_failure is None:
                         body = _response_body_error(self, current_response, for_retry=True)
-                        retry_kwargs = plan_next_wire_retry(current_candidate, error=body, body_error=True, target=target)
+                        retry_kwargs = self._retry_without_prompt_cache_parameter(sent[0], target, body) if body else None
+                        retry_kwargs = retry_kwargs or plan_next_wire_retry(current_candidate, error=body, body_error=True, target=target)
                         if retry_kwargs is None and shed_info is None:
                             if shed := mind_layer_shed_kwargs(target, current_candidate, response=current_response, rotate_affinity=self._rotate_openrouter_session_affinity):
                                 retry_kwargs, shed_info, shed_send = shed[0], shed[1], True
@@ -658,7 +653,8 @@ class _RecoveryLadderMixin:
                         # A typed refusal is permanent by class (D09): no rung may re-attempt the refused call.
                         if _is_provider_policy_refusal(current_failure):
                             raise current_failure
-                        retry_kwargs = plan_next_wire_retry(current_candidate, error=current_failure, target=target)
+                        retry_kwargs = (self._retry_without_prompt_cache_parameter(sent[0] or current_candidate, target, current_failure)
+                                        or plan_next_wire_retry(current_candidate, error=current_failure, target=target))
                         standard = retry_kwargs is not None and is_processing_refusal(current_failure)
                         if retry_kwargs is None and not signature_used:
                             retry_kwargs = self._openrouter_signature_retry_kwargs(target, current_candidate, current_failure, sent[0])
@@ -725,6 +721,7 @@ class _RecoveryLadderMixin:
             raise  # _send already discarded any pending clamp note (triad r4)
         except Exception as exc:
             # A router's own verdict is re-asked before any repair reads it.
+            # A successful first cache repair still enters the existing router/body-error rails below.
             retry_kwargs = (self._router_reask_kwargs(target, kwargs, failure=exc)
                             or self._retry_without_prompt_cache_parameter(sent[0] or kwargs, target, exc))
             if retry_kwargs is not None:
@@ -874,7 +871,8 @@ class _RecoveryLadderMixin:
                     role_send, shed_send, standard = False, False, False
                     if current_failure is None:
                         body = _response_body_error(self, current_response, for_retry=True)
-                        retry_kwargs = plan_next_wire_retry(current_candidate, error=body, body_error=True, target=target)
+                        retry_kwargs = self._retry_without_prompt_cache_parameter(sent[0], target, body) if body else None
+                        retry_kwargs = retry_kwargs or plan_next_wire_retry(current_candidate, error=body, body_error=True, target=target)
                         if retry_kwargs is None and shed_info is None:
                             if shed := mind_layer_shed_kwargs(target, current_candidate, response=current_response, rotate_affinity=self._rotate_openrouter_session_affinity):
                                 retry_kwargs, shed_info, shed_send = shed[0], shed[1], True
@@ -884,7 +882,8 @@ class _RecoveryLadderMixin:
                         # A typed refusal is permanent by class (D09): no rung may re-attempt the refused call.
                         if _is_provider_policy_refusal(current_failure):
                             raise current_failure
-                        retry_kwargs = plan_next_wire_retry(current_candidate, error=current_failure, target=target)
+                        retry_kwargs = (self._retry_without_prompt_cache_parameter(sent[0] or current_candidate, target, current_failure)
+                                        or plan_next_wire_retry(current_candidate, error=current_failure, target=target))
                         standard = retry_kwargs is not None and is_processing_refusal(current_failure)  # its Standard retry
                         if retry_kwargs is None and not signature_used:
                             retry_kwargs = self._openrouter_signature_retry_kwargs(target, current_candidate, current_failure, sent[0])
@@ -937,6 +936,7 @@ class _RecoveryLadderMixin:
             raise  # _send already discarded any pending clamp note (triad r4)
         except Exception as exc:
             # A router's own verdict is re-asked before any repair reads it.
+            # A successful first cache repair still enters the existing router/body-error rails below.
             retry_kwargs = (self._router_reask_kwargs(target, kwargs, failure=exc)
                             or self._retry_without_prompt_cache_parameter(sent[0] or kwargs, target, exc))
             if retry_kwargs is not None:

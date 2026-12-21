@@ -182,7 +182,8 @@ def test_platform_reasoning_stays_on_its_own_model_and_key(both):
     doc = settings(rows=[ROW, PAYG])
     target = resolve_target(PAYG_ROUTE, doc)
     history = [stamp_reasoning_echo({'role': 'assistant', 'reasoning_content': 'fixture'}, target)]
-    for other in (resolve_target(ROUTE, doc), {**target, 'resolved_model': 'kimi-k3'}, {**target, 'api_key': 'replacement'}):
+    for other in (resolve_target(ROUTE, doc), resolve_target(PAYG_ROUTE),
+                  {**target, 'resolved_model': 'kimi-k3'}, {**target, 'api_key': 'replacement'}):
         assert project_reasoning_echo(history, other)[0]['reasoning_content'] == ''
     assert project_reasoning_echo(history, target) == [{'role': 'assistant', 'reasoning_content': 'fixture'}]
 

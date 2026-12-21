@@ -1496,6 +1496,9 @@ def _account_response(reservation, request, response, extractor, manifest_ref):
         usage, cost, final = (extractor(response, payload=payload, provider=request.provider, opencode_go=reservation.opencode_go,
                                         provider_reported_cost_only=reported_only) if extractor is usage_from_response else extractor(response))
         usage = dict(usage or {})
+        from ouroboros.kimi_code import is_kimi_profile
+        if is_kimi_profile({"provider": request.provider, "profile": request.connection_profile}):
+            usage.pop("prompt_cache_ttl", None)  # a Kimi reply states no cache tier: the accepted attempt's own, or none
         if request.prompt_cache_ttl and not usage.get("prompt_cache_ttl"):
             usage["prompt_cache_ttl"] = request.prompt_cache_ttl
         if usage.pop("_failure_price_disputed", False) and cost is None:

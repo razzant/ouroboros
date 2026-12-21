@@ -146,7 +146,7 @@ const TEST_TITLE = 'Runs a short, bounded test. Provider charges may apply.';
 // A profiled key the launch holds cannot be cleared: this drops a replacement typed over it (settings_connections.js shows it then).
 const KEEP_SAVED_KEY_HTML = '<button type="button" class="btn btn-default" data-connection-keep-saved hidden title="Drop what you typed and keep the key this launch provides">Keep saved key</button>';
 
-function connectionFieldHtml(card, field, { stem, value, builtin, keyName }) {
+function connectionFieldHtml(card, field, { stem, value, builtin, keyName, unsaved = false }) {
     const id = builtin ? field.id : `${stem}-${field.rowField.replace(/_/g, '-')}`;
     // The visible label stays short inside its card; the field's accessible name says whose key it is.
     const accessible = escapeHtml([card.title, keyName, field.label].filter(Boolean).join(' '));
@@ -159,7 +159,7 @@ function connectionFieldHtml(card, field, { stem, value, builtin, keyName }) {
     }
     const attrs = `id="${id}" name="${builtin && field.secret ? field.settingKey : id}"${builtin && field.secret ? ` data-secret-setting="${field.settingKey}"` : ''}`
         + ` data-connection-field="${field.rowField}" placeholder="${escapeHtml(field.placeholder)}" aria-label="${accessible}"`
-        + `${builtin ? '' : ` value="${escapeHtml(value)}" data-applied-value="${escapeHtml(value)}"`} autocomplete="off" spellcheck="false"`;
+        + `${builtin ? '' : ` value="${escapeHtml(value)}" data-applied-value="${escapeHtml(field.secret && unsaved ? '' : value)}"`} autocomplete="off" spellcheck="false"`;
     if (!field.secret) return `<div class="form-field ui-field"><label for="${id}">${field.label}</label>`
         + `<input ${attrs} type="text" class="ui-control"${field.help ? ` aria-describedby="${id}-note"` : ''}>`
         + `${field.help ? `<div class="ui-field-help" id="${id}-note">${escapeHtml(field.help)}</div>` : ''}</div>`;
@@ -348,16 +348,17 @@ export function createFlatKeyChoices({ state, initial = {}, providerFields = [],
 
 /** A key's form, the same in setup's card and on the key's own page in Settings: a Kimi key's Plan (`card.plan`,
  *  kimiFormCard; held once saved), its name (an added key) and the fields of its kind. Without `row.uid` it is the
- *  card's built-in key ("Default"). `choices` adds the kind's choice fields (the key's own page). */
+ *  card's built-in key ("Default"). `choices` adds the kind's choice fields (the key's own page). A key typed in setup
+ *  and not saved yet (`row.unsaved`) keeps its Plan open, and its typed secret is no saved one for Show to look up. */
 export function connectionFieldsHtml(card, row = {}, { choices = false } = {}) {
     const builtin = !row.uid;
     const stem = builtin ? `s-${card.id}-default` : `conn-${row.uid}`;
     const keyName = builtin ? '' : String(row.label || row.name || '');
     const values = row.values || {};
     return [
-        card.plan && !builtin ? kimiPlanHtml(card.plan, { id: `${stem}-plan`, held: !row.draft }) : '',
+        card.plan && !builtin ? kimiPlanHtml(card.plan, { id: `${stem}-plan`, held: !row.draft && !row.unsaved }) : '',
         builtin ? '' : `<div class="form-field ui-field"><label for="${stem}-label">Name</label><input id="${stem}-label" class="ui-control" type="text" data-connection-label value="${escapeHtml(text(row.label))}" placeholder="e.g. Claude credits" aria-label="${escapeHtml(`${card.title} key name`)}" autocomplete="off" spellcheck="false"></div>`,
-        ...card.fields.map((field) => (!field.choices ? connectionFieldHtml(card, field, { stem, value: text(values[field.rowField]), builtin, keyName })
+        ...card.fields.map((field) => (!field.choices ? connectionFieldHtml(card, field, { stem, value: text(values[field.rowField]), builtin, keyName, unsaved: row.unsaved })
             : !choices ? '' : connectionChoiceHtml(card, field, { id: builtin ? field.id : `${stem}-${field.rowField.replace(/_/g, '-')}`,
                 value: text(values[field.rowField]), start: row.draft ? field.seed : '', keyName }))),
     ].join('');

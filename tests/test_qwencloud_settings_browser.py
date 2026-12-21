@@ -9,6 +9,7 @@ key's Plan switches its address, words and key field in place, and a saved key k
 from __future__ import annotations
 
 import json
+import re
 
 import pytest
 
@@ -194,7 +195,7 @@ def test_kimi_code_door_to_a_named_subscription_and_main(qwen_ui, monkeypatch):
     expect(editor.get_by_role("link", name="official terms")).to_have_attribute("href", KIMI_TERMS)
     expect(editor.get_by_role("link", name="official terms")).to_have_css("font-weight", "600")  # the note's theme link style, not the browser's blue
     expect(editor).to_contain_text("personal interactive use only and exclude non-interactive automation")
-    expect(editor).to_contain_text("choose a model on it in the composer, for a role in Settings › Models or for an enabled API agent")  # Test asks the first of these
+    expect(editor).to_contain_text("with the first model chosen on this membership key")  # Test asks the first in the order its note states
     expect(editor).not_to_contain_text("billed per token")
     expect(editor.locator("[data-connection-test]")).to_have_count(0)  # no chosen model yet: saved first, then tested
     _frames(page, "kimi-code-membership-key", editor.get_by_role("link", name="official terms"))
@@ -203,15 +204,20 @@ def test_kimi_code_door_to_a_named_subscription_and_main(qwen_ui, monkeypatch):
     editor.locator('[data-connection-field="api_key"]').fill("fixture-membership-key")
     editor.locator("[data-editor-save]").click()
     account_list = settings_page(page, "accounts")
-    expect(account_list.locator('[data-entry-id="openai-compatible@kimi-code"]')).to_be_visible()
-    expect(account_list.locator('[data-entry-id="openai-compatible@kimi-code"]')).to_contain_text("Kimi membership key")  # what pays, by any name
+    # A new key's name is its label's words and a suffix of its own, so no route left on an older key reaches it.
+    listed = account_list.locator('[data-entry-id^="openai-compatible@kimi-code-"]')
+    expect(listed).to_be_visible()
+    expect(listed).to_contain_text("Kimi membership key")  # what pays, by any name
     expect(account_list.locator('[data-setting-row="OUROBOROS_CONNECTIONS"] .settings-card-title')).to_have_text('API and membership keys')  # paid APIs offered beside it are not titled as membership keys
     choice.roles.capture(page, "kimi-code-accounts")
     [stored] = choice._disk(ui)[CONNECTIONS_KEY]
     assert stored["profile"] == "kimi-code" and stored["base_url"] == KIMI_URL
+    assert re.fullmatch(r"kimi-code-[a-z0-9]{6}", stored["name"]), stored["name"]
+    kimi_source = f"openai-compatible@{stored['name']}"
+    expect(listed).to_have_attribute("data-entry-id", kimi_source)
     assert not any(str(value).startswith("openai-compatible@kimi-code") for value in choice._disk(ui).values())
 
-    key = open_entry(page, "openai-compatible@kimi-code")
+    key = open_entry(page, kimi_source)
     expect(key.locator("[data-kimi-plan]").get_by_role("button", name="Pay as you go")).to_be_disabled()  # a saved key keeps its plan
     expect(key.locator("[data-kimi-plan]")).to_contain_text("A saved key keeps its plan")
     key.locator("[data-connection-test]").click()
@@ -219,20 +225,20 @@ def test_kimi_code_door_to_a_named_subscription_and_main(qwen_ui, monkeypatch):
     _frames(page, "kimi-code-saved-key", key.locator("[data-editor-result]"))
     assert ui["sends"] == []
     page = choice._open(ui, "models/role/main")
-    choice._choose_main(page, source="api:openai-compatible@kimi-code", model="k3.1-pro")
+    choice._choose_main(page, source=f"api:{kimi_source}", model="k3.1-pro")
     choice._save(ui)
-    assert choice._disk(ui)["OUROBOROS_MODEL"] == "openai-compatible@kimi-code::k3.1-pro"
+    assert choice._disk(ui)["OUROBOROS_MODEL"] == f"{kimi_source}::k3.1-pro"
     # Back on the saved key, Test sends: Main's model on the key's own profile, address and kept key reach the
     # probe, whose synthetic reply reads as success.
     probed, answer = [], {"ok": True}
     monkeypatch.setattr(LLMClient, "probe_provider_readiness", lambda self, model, *, settings, **_: probed.append(
         (model, *(resolve_target(model, settings).get(f) for f in ("profile", "base_url", "api_key")))) or dict(answer))
     open_settings(page, "accounts")
-    key = open_entry(page, "openai-compatible@kimi-code")
+    key = open_entry(page, kimi_source)
     key.locator("[data-connection-test]").click()
     expect(key.locator("[data-editor-result]")).to_contain_text("Works")
     expect(key.locator("[data-editor-result]")).not_to_contain_text("model tested")  # control: no model reported, none said
-    sent = ("openai-compatible@kimi-code::k3.1-pro", "kimi-code", KIMI_URL, "fixture-membership-key")
+    sent = (f"{kimi_source}::k3.1-pro", "kimi-code", KIMI_URL, "fixture-membership-key")
     assert probed == [sent]
     answer["model"] = "k3.1-pro"
     key.locator("[data-connection-test]").click()
@@ -248,7 +254,7 @@ def test_kimi_code_door_to_a_named_subscription_and_main(qwen_ui, monkeypatch):
     choice.roles.capture(page, "kimi-code-main")
     # A composer-only membership choice answers that chat alone: Settings › Models keeps Main and its roles, with no warning.
     choice._seed(ui, {**choice._disk(ui), 'OUROBOROS_MODEL': 'openrouter::test/global',
-                      'OUROBOROS_MAIN_CHAT_MODEL': 'openai-compatible@kimi-code::k3.1-pro'})
+                      'OUROBOROS_MAIN_CHAT_MODEL': f'{kimi_source}::k3.1-pro'})
     page = choice._open(ui, 'models')
     models = settings_page(page, 'models')
     expect(models.locator('.models-main-meta')).to_contain_text('OpenRouter')
@@ -260,7 +266,7 @@ def test_kimi_code_door_to_a_named_subscription_and_main(qwen_ui, monkeypatch):
     state = {"sha": "", "supervisor_ready": True, "active_chat_activities": [], "projects": [],
              "main_route": {"model": saved["OUROBOROS_MODEL"], "use_local": False},
              "main_chat": main_chat_choice(saved, withheld=True)}
-    assert state["main_chat"]["model_choice"]["model"] == "openai-compatible@kimi-code::k3.1-pro"
+    assert state["main_chat"]["model_choice"]["model"] == f"{kimi_source}::k3.1-pro"
     page.route("**/api/state", lambda route: route.fulfill(
         status=200, content_type="application/json", body=json.dumps(state)))
     page.goto(ui["url"] + "/")

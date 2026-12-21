@@ -397,15 +397,18 @@ def cache_hint_address(path: str) -> tuple[str, str]:
     if not marker or tail not in {"", ".ttl"} or (parent and not parent.endswith(".")):
         return "", ""
     field = "cache_control.ttl" if tail else "tools.cache_control" if parent.startswith("tools.") else marker
-    return field, parent[:-1] if parent != "tools." else ""
+    return field, parent.removesuffix(".")
 
 
 def cache_hint_holders(payload: Mapping[str, Any], field: str, *, at: str = "") -> list:
     """The objects carrying the prompt-cache hint ``field`` names (``CACHE_HINT_FIELDS``):
     ``tools`` items, ``system``/``messages`` items, their blocks and a tool_result's nested
     blocks, the send-time finalizer's holder set (replayed native content stays untouched)."""
+    keys = ("tools",) if field == "tools.cache_control" else ("tools", "system", "messages")
+    if at in keys:
+        keys, at = (at,), ""  # collection scope is a selection, not the holder itself
     holders: list = []
-    for key in ("tools",) if field == "tools.cache_control" else ("tools", "system", "messages"):
+    for key in keys:
         part = payload.get(key)
         for item in part if isinstance(part, list) else [part]:
             if not isinstance(item, dict):
@@ -424,7 +427,7 @@ def cache_hint_holders(payload: Mapping[str, Any], field: str, *, at: str = "") 
     for segment in at.split("."):
         if isinstance(selected, Mapping):
             selected = selected.get(segment)
-        elif isinstance(selected, list) and re.fullmatch(r"-1|[0-9]{1,9}", segment):
+        elif isinstance(selected, list) and re.fullmatch(r"-?[0-9]{1,9}", segment):
             index = int(segment)
             selected = selected[index] if -len(selected) <= index < len(selected) else None
         else:
@@ -441,6 +444,18 @@ def drop_cache_hint(payload: Dict[str, Any], field: str, *, at: str = "", flatte
             holder["cache_control"].pop("ttl", None)
         else:
             holder.pop("cache_control", None)
+    if at and field == "cache_control.ttl":
+        from ouroboros.llm_attempt import _PayloadCachePolicyMixin
+
+        # Keep the finalizer's ordering, without reinstating a refused TTL or
+        # touching a later valid marker. Only the transformed holders can go.
+        changed = {id(holder) for holder in holders}
+        extended = False
+        for holder in reversed(_PayloadCachePolicyMixin._payload_cache_breakpoints(payload)):
+            if holder["cache_control"].get("ttl") == "1h":
+                extended = True
+            elif extended and id(holder) in changed:
+                holder.pop("cache_control")
     if field != "cache_control" or not flatten:
         return
     # A user/tool row that became a one-part text list to carry its marker reads as the

@@ -144,7 +144,7 @@ export function createModelCatalogStore({ readCatalog = () => fetchCatalog(), re
     // it was sent.
     const state = { catalog: null, readAt: null, failed: false, reading: null, recents: [], recentsReading: null,
         recentsAgain: false, served: [], pins: [], pinning: new Map(), pinSeq: 0, pinOut: 0, pinWriting: null,
-        pinsWritten: 0, connections: null, connectionsReading: null, connectionsAgain: false,
+        pinsWritten: 0, connections: null, connectionsReading: null, connectionsAgain: false, connectionsUnconfirmed: false,
         index: null, tiers: null, cacheTier: null, readTier: null,
         mainAccount: null, mainAccountRoute: null, details: new Map(), processingSelector: null, processingProbe: null,
         generation: null, detailEpoch: 0, revisions: null,
@@ -326,6 +326,7 @@ export function createModelCatalogStore({ readCatalog = () => fetchCatalog(), re
     function adoptSettings(settings) {
         state.settingsSeen += 1;  // a read of the settings sent before this one is of an older document
         state.connections = apiConnections(settings, settings?._meta?.setup_contract?.providerProfiles || {});
+        state.connectionsUnconfirmed = false;
         // Another connection under the same routed value: what its endpoints and its transport said before is no longer
         // told (a late answer of the earlier one stands nowhere: readDetail), and the catalog is read again.
         const generation = connectionGeneration(settings);
@@ -355,7 +356,6 @@ export function createModelCatalogStore({ readCatalog = () => fetchCatalog(), re
         adoptTiers({ main: mainOption(settings, MODEL_PROCESSING_PREFERENCES_KEY), default: '' });
         state.mainAccount = mainOption(settings, MODEL_ACCOUNTS_KEY);
         state.mainAccountRoute = Object.hasOwn(settings, 'USE_LOCAL_MAIN') ? mainRoute(settings) : null;
-        state.connectionsFailed = false;
         // The tier a call is sent with: another one than before makes the held catalog stale (the next opened capsule
         // reads that tier's figures), and a held figure of another tier is unsaid at once (`index`).
         const cacheTier = String(settings?.OUROBOROS_PROMPT_CACHE_TTL || '').trim().toLowerCase();
@@ -377,16 +377,22 @@ export function createModelCatalogStore({ readCatalog = () => fetchCatalog(), re
     const tierPricedFor = (role) => (state.tiers ? tierPriced(role === 'main' ? state.tiers.main || state.tiers.default
         : state.tiers.default) : true);
 
-    /** The settings document (connections, Main's pin and tiers). A fresh read sets aside the old pin at once.
+    /** The settings document (connections, Main's pin and tiers). A fresh read sets aside the old pin and payment
+     *  plans at once, keeping the other connection facts for display.
      *  If a GET is already out, it may predate this opening: one fresh GET follows it, without adopting its answer.
      *  A document applied while this read was out is the newer one: the read's late answer, or its failure, never
      *  stands over it (`settingsSeen` counts the documents; a confirmed Main write is one of them). */
     function readConnections({ fresh = false, retryFailed = false } = {}) {
+        const withdrawPlans = fresh && state.connections !== null && !state.connectionsUnconfirmed;
         if (fresh) {
             state.mainAccount = state.mainAccountRoute = null;
+            state.connectionsUnconfirmed = true;
             if (state.connectionsReading) state.connectionsAgain = true;
-        } else if (state.connections || (state.connectionsFailed && !retryFailed)) return Promise.resolve();
-        if (state.connectionsReading) return state.connectionsReading;
+        } else if (state.connections || (state.connectionsUnconfirmed && !state.connectionsReading && !retryFailed)) return Promise.resolve();
+        if (state.connectionsReading) {
+            if (withdrawPlans) notify();
+            return state.connectionsReading;
+        }
         let seen = state.settingsSeen;
         const superseded = () => state.connectionsAgain || state.settingsSeen !== seen;
         state.connectionsReading = Promise.resolve().then(async () => {
@@ -395,7 +401,7 @@ export function createModelCatalogStore({ readCatalog = () => fetchCatalog(), re
                     const settings = await readSettings();
                     if (!superseded()) adoptSettings(settings);
                 } catch {
-                    if (!superseded()) state.connectionsFailed = true;
+                    if (!superseded()) state.connectionsUnconfirmed = true;
                 }
                 if (!state.connectionsAgain) break;
                 state.connectionsAgain = false;
@@ -404,6 +410,7 @@ export function createModelCatalogStore({ readCatalog = () => fetchCatalog(), re
             state.connectionsReading = null;
             notify();
         });
+        if (withdrawPlans) notify();
         return state.connectionsReading;
     }
 
@@ -480,11 +487,15 @@ export function createModelCatalogStore({ readCatalog = () => fetchCatalog(), re
         /** The index of the catalog as last read (chat_model_routes.js), built once per change. Each row keeps the
          *  catalog's own price; whoever says a row decides whether its context pays it (`describeRoute`'s tier). */
         index() { return state.index ||= buildModelIndex({ catalog: state.catalog || {}, connections: state.connections,
+            connectionPlansKnown: state.connections !== null && !state.connectionsUnconfirmed,
             cacheTier: state.cacheTier, remoteEngines: state.remote }); },
         /** The connected computers as last read for the sheet (`readRemoteEngines`), [] before any. */
         remoteEngines: () => state.remote,
         /** The configured API connections as last adopted from Settings, null before any. */
         connections: () => state.connections,
+        /** How many settings documents this window adopted: a reader that asked for a fresh one (`readConnections`)
+         *  knows a later one stands once the count passes the one it asked under. */
+        settingsSeen: () => state.settingsSeen,
         tierPriced: tierPricedFor,
         recents: () => state.recents,
         pins: () => state.pins,

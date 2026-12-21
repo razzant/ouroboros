@@ -303,7 +303,7 @@ export function createEffortRangeControl({
         busy: () => Boolean(state.drag), onClosed: () => { if (state.drag) cancelDrag(); },
         afterOpen: () => {
             revealHandle('rec');
-            readEffortSource?.()?.then(() => { if (!state.destroyed && capsule.isOpen()) capsule.sayHint(); });
+            readEffortSource?.(true);
         },
         afterOverflow: () => revealHandle(HANDLES.find((which) => handles[which] === doc.activeElement) || 'rec'),
     });
@@ -369,6 +369,11 @@ export function createEffortRangeControl({
         isPinned: () => capsule.isPinned(),
         shown: () => ({ ...state.shown }),
         stored: () => ({ ...state.stored }),
+        /** The room's state was read: another model may be under the open capsule. Its old words go at once and its
+         *  own come with its read (`readEffortSource`); the same model asks and says nothing again. */
+        followSource() {
+            if (!state.destroyed && capsule.isOpen() && readEffortSource?.(false)) capsule.sayHint();
+        },
         /** The containing composer supplies only its room's authoritative value. */
         syncState(data) {
             const range = data?.effort_range;
@@ -725,7 +730,7 @@ export function createComposerOwnerControls({ row, byId, apiFetch, saveEffortRan
     const context = contextEl ? createContextModeControl({ el: contextEl, row: row || contextEl.parentElement, chatId, saveContextMode, ...shared }) : null;
     let model;
     const effort = row ? createEffortRangeControl({ row, saveEffortRange: saveRoomEffort, effortHint: (tier) => model?.effortHint(tier),
-        readEffortSource: () => model?.readEffortSource(), ...shared }) : null;
+        readEffortSource: (opened) => model?.readEffortSource(opened), ...shared }) : null;
     const subagentsEl = row && saveSubagentsMode ? byId('subagents-mode') : null;
     const saveRoomSubagents = async ({ mode }) => {
         const reply = await saveSubagentsMode(scoped({ mode }));
@@ -736,6 +741,7 @@ export function createComposerOwnerControls({ row, byId, apiFetch, saveEffortRan
     // The room's Model, first in the row. Its endpoint answers the room's own choice, so it scopes and checks itself.
     const modelEl = row && saveChatModel ? byId('model-mode') : null;
     model = modelEl ? createModelControl({ el: modelEl, row, projectId, chatId, save: saveChatModel,
+        onEffortSourceChange: () => { if (effort?.isOpen()) effort.capsule.sayHint(); },
         openSettings: () => openSettings('accounts'), ...shared, ...modelDeps }) : null;
     const controls = [model, subagents, context, effort].filter(Boolean);
     for (const control of controls) capsules.push(control.capsule);
@@ -780,6 +786,7 @@ export function createComposerOwnerControls({ row, byId, apiFetch, saveEffortRan
             const values = projectId ? data?.projects?.find(project => project.id === projectId)?.cognition : data;
             subagents?.syncState(values, data?.subagents_availability);
             model?.syncState(data);
+            effort?.followSource();
             context?.observe(data);
             if (!values) return;
             context?.syncState(values); effort?.syncState(values); fitNames();

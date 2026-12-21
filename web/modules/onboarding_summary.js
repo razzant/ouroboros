@@ -12,7 +12,8 @@ import { familyLabels } from './onboarding_agents_step.js';
 import { sourcePresentation } from './harness_presentation.js';
 import { languageBlockHtml } from './settings_language.js';
 import { apiConnections, apiProviderLabel, compoundSessionEffort, isLocalFilesystemSource, isSubscriptionSource, processingIntentLabel } from './route_editor_primitives.js';
-import { kimiPayment, kimiCodeSource } from './kimi_code_preset.js';
+import { kimiPayment, kimiCodeSource, kimiPinLabel } from './kimi_code_preset.js';
+import { apiRowKey, kimiRowEffort } from './agent_reasoning_facets.js';
 import { computerLabel } from './computers.js';
 import { effortLabel } from './effort_levels.js';
 import { PACKET_ONLY_POOL_WARNING, packetOnlyReviewPool, reviewPoolRows } from './subagents_settings.js';
@@ -94,10 +95,17 @@ export function createSummaryStep({ contract = {}, state, consciousness, localSl
 
     // Its seat's computer and account are what the Agents editor reads for the row (`read.agents.seats`): the pin shown
     // is the one the seat asks there, never the saved profile of another computer. A key or the local model names none.
-    const reviewer = (row, seat) => [seat?.target || row.route?.target_id || row.subagent_id,
-        ...(seat ? [`Computer: ${computerLabel(seat.engine)}`, seat.pin ? `Account: ${seat.pin}` : 'Auto rotation'] : []),
-        `Effort: ${effortLabel(compoundSessionEffort(row.route?.target_id)) || row.effort || 'Auto'}`,
-        `Processing: ${processingIntentLabel(row.processing_preference, '')}`].filter(Boolean).join(' · ');
+    // A reviewer on a Kimi key is named as a role on it is (its label says what pays), and its effort as the Agents editor
+    // says it (agent_reasoning_facets.js): the level its call sends, an older pin kept in view with what it sends.
+    function reviewer(row, seat, connections) {
+        const key = apiRowKey(row), kimi = kimiRowEffort(row, { connections });
+        const name = key && kimiPayment(key.source, connections) ? `${apiProviderLabel(key.source, profiles, connections)} · ${key.model}`
+            : seat?.target || row.route?.target_id || row.subagent_id;
+        const effort = !kimi ? effortLabel(compoundSessionEffort(row.route?.target_id)) || row.effort || 'Auto'
+            : row.effort ? kimiPinLabel(kimi, row.effort) : kimi.fixed ? 'Fixed by the model' : 'Auto';
+        return [name, ...(seat ? [`Computer: ${computerLabel(seat.engine)}`, seat.pin ? `Account: ${seat.pin}` : 'Auto rotation'] : []),
+            `Effort: ${effort}`, `Processing: ${processingIntentLabel(row.processing_preference, '')}`].filter(Boolean).join(' · ');
+    }
 
     function parts(read) {
         const connected = read.subscription && !read.api
@@ -144,7 +152,8 @@ export function createSummaryStep({ contract = {}, state, consciousness, localSl
                 ...slots.map((slot) => [slot.slot === 'consciousness' ? 'Consciousness model' : slot.label.replace(/ Model$/, ''),
                     roles.filter((role) => role.slot === slot.slot).map((role) => assignment(role, read, local.name)).join(' → ') || 'None']),
                 ['Agents', agentsValue(read)],
-                ['Reviewers', reviewPoolRows(read.catalog).map((row) => reviewer(row, read.agents.seats?.get(row.subagent_id))).join('; ') || 'None — the main model reviews alone']],
+                ['Reviewers', reviewPoolRows(read.catalog).map((row) => reviewer(row, read.agents.seats?.get(row.subagent_id), connections)).join('; ')
+                    || 'None — the main model reviews alone']],
         };
     }
 

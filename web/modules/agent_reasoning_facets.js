@@ -6,7 +6,7 @@ import { awayEngine, localSeat } from './agent_computer_field.js';
 import { agentContextRead } from './agent_model_catalog.js';
 import { computerLabel } from './computers.js';
 import { effortLabel } from './effort_levels.js';
-import { kimiEffort } from './kimi_code_preset.js';
+import { kimiEffort, kimiPinLabel } from './kimi_code_preset.js';
 import { writeHtml, writeText } from './kept_rows.js';
 import {
     EFFORT_CHOICES, ROUTE_KIND_AGENT_SESSION, ROUTE_KIND_API_MODEL, parseModelSource, compoundSessionEffort, composeSessionTarget, contextSelectorModel,
@@ -168,13 +168,16 @@ export function contextFieldHtml(row, ordinal, state) {
 // The effort facet's mode: the levels of a window (a saved or drafted one), the level a model name carries, or a select.
 const effortMode = (row, view) => (view && (row._uiContextWindow || (view.saved && view.level)) ? 'context'
     : namedRowEffort(row) ? 'named' : 'select');
-// A Kimi key's rules for an API row's model (kimi_code_preset.js `kimiEffort`); none on the local lane, which a
-// ` (local)` suffix names on an agent's route (subagent_runtime.configured_actor_route).
-function kimiRowEffort(row, state) {
-    const target = String(row.route?.target_id || '').trim();
-    if (row.route?.kind !== ROUTE_KIND_API_MODEL || target.endsWith(' (local)')) return null;
-    const { source, model } = parseModelSource(target);
-    return kimiEffort(state?.connections?.find((key) => key.id === source), model);
+/** The key and model an API row's call goes through (`{ source, model }`), or null: none on the local lane, which a
+ *  ` (local)` suffix names on an agent's route (subagent_runtime.configured_actor_route). */
+export function apiRowKey(row) {
+    const target = String(row?.route?.target_id || '').trim();
+    return row?.route?.kind !== ROUTE_KIND_API_MODEL || target.endsWith(' (local)') ? null : parseModelSource(target);
+}
+/** A Kimi key's rules for an API row's model (kimi_code_preset.js `kimiEffort`); `state.connections`: apiConnections. */
+export function kimiRowEffort(row, state) {
+    const key = apiRowKey(row);
+    return key && kimiEffort(state?.connections?.find((entry) => entry.id === key.source), key.model);
 }
 function modeKey(row, mode, state) {
     if (mode === 'named') return `named:${namedRowEffort(row)}`;
@@ -187,9 +190,7 @@ function kimiLevels(row, effort) {
     const options = [{ value: '', label: effort.fixed ? 'Fixed by the model' : effortDefaultLabel(row) }];
     for (const { value, tier } of effort.levels) options.push({ value: tier, label: effortLabel(value) });
     if (row.effort && !effort.levels.some((item) => item.tier === row.effort)) {
-        const sent = effort.level(row.effort);
-        const note = effort.fixed ? 'fixed by model' : sent ? `sends ${effortLabel(sent)}` : 'not offered';
-        options.push({ value: row.effort, label: `${effortLabel(row.effort)} (saved; ${note})`, disabled: true });
+        options.push({ value: row.effort, label: kimiPinLabel(effort, row.effort), disabled: true });
     }
     return [{ label: '', options }];
 }

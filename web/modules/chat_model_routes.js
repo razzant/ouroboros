@@ -20,7 +20,18 @@ const SUBSCRIPTION = 'subscription:';
 // computer's own catalog (`remoteEngines`, computers.js `readRemoteEngines`), never from this computer's.
 const REMOTE = 'remote:';
 // How a source is paid for, in the owner's words (a local model is neither).
-export const PAY_WORDS = Object.freeze({ subscription: 'subscription', remote: 'subscription', api: 'paid by key', local: 'on this computer' });
+export const PAY_WORDS = Object.freeze({ subscription: 'subscription', remote: 'subscription', api: 'paid by key', local: 'on this computer',
+    unknown: 'payment plan unknown' });
+
+/** Only a named compatible key can carry a payment plan that the catalog does not publish. */
+export const settingsPlanSource = (id) => id.startsWith('openai-compatible@');
+
+function paymentFacts(id, lane, connections, plansKnown = Array.isArray(connections)) {
+    const fromSettings = settingsPlanSource(id);
+    const payment = fromSettings && !plansKnown ? '' : kimiPayment(id, connections);
+    const payKind = payment === KIMI_CODE_PAY ? 'membership' : payment ? 'payg' : fromSettings && !plansKnown ? 'unknown' : lane;
+    return { payment, payKind, pay: payment || PAY_WORDS[payKind] };
+}
 
 /** The canonical room choice; anything unreadable follows Main, which is what the room then runs as. */
 export function normalizeChoice(raw) {
@@ -218,10 +229,12 @@ export function compareNewerFirst(a, b) {
  * gap kept from an earlier read, or from another engine store, stays in the list and proves nothing. An account
  * that was not read, listed nothing, or whose list is one a program ships says nothing either way, and an empty
  * transport list is no list.
+ * `connectionPlansKnown` says whether the settings' payment plans still stand; other connection facts stay in view.
  * `cacheTier` is the cache tier the settings name: a row's cache-write figure is said only for that tier.
- * @param {{catalog?: object, connections?: ?Array, cacheTier?: ?string}} input
+ * @param {{catalog?: object, connections?: ?Array, connectionPlansKnown?: boolean, cacheTier?: ?string, remoteEngines?: Array}} input
  */
-export function buildModelIndex({ catalog = {}, connections = null, cacheTier = null, remoteEngines = [] } = {}) {
+export function buildModelIndex({ catalog = {}, connections = null, connectionPlansKnown = Array.isArray(connections),
+    cacheTier = null, remoteEngines = [] } = {}) {
     const sources = new Map();
     const rows = new Map();
     const descriptors = Array.isArray(catalog.model_sources) ? catalog.model_sources : [];
@@ -250,9 +263,8 @@ export function buildModelIndex({ catalog = {}, connections = null, cacheTier = 
                 : lane === 'remote' ? sourcePresentation(sub, [remote.get(id)?.entry].filter(Boolean)) : null;
             const { kind, name } = connectionParts(id);
             const branded = lane === 'subscription' || lane === 'remote';
-            const payment = kimiPayment(id, connections);
             sources.set(id, {
-                id, lane, payKind: payment === KIMI_CODE_PAY ? 'membership' : payment ? 'payg' : lane, pay: payment || PAY_WORDS[lane],
+                id, lane, ...paymentFacts(id, lane, connections, connectionPlansKnown),
                 leads: false, count: 0, problems: [],
                 // The source's name, never what pays: the list's facts say that once, from `pay`, whoever named the source.
                 label: lane === 'local' ? 'Local' : presented ? presented.label : apiBareLabel(id, {}, connections || []),
@@ -348,7 +360,7 @@ export function buildModelIndex({ catalog = {}, connections = null, cacheTier = 
         firstOfKind.add(kindKey);
     }
     return {
-        problems, connections, priced, cacheFigures, cacheTier,
+        problems, connections, connectionPlansKnown, priced, cacheFigures, cacheTier,
         modelSources: descriptors,
         sources: sorted,
         source: (id) => sources.get(id) || null,
@@ -480,9 +492,7 @@ export function describeRoute(index, raw, { tier } = {}) {
     const lane = laneOf(id);
     // This is a published route: its flag, not the spelling of the model ID, says which transport runs it.
     const own = index?.source(id);
-    const payment = kimiPayment(id, index?.connections);
-    const payKind = own?.payKind || (payment === KIMI_CODE_PAY ? 'membership' : payment ? 'payg' : lane);
-    const pay = payment || own?.pay || PAY_WORDS[lane];
+    const { payment, payKind, pay } = own || paymentFacts(id, lane, index?.connections, index?.connectionPlansKnown);
     const listed = index?.row(route) || null;
     // The one visual answer of a subscription source's name and mark (harness_presentation.sourcePresentation),
     // read from whatever the index holds; an API source keeps its connection's own label.

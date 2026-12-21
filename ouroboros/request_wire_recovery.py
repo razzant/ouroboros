@@ -40,6 +40,7 @@ from dataclasses import dataclass, replace
 from typing import Any, Callable, Dict, Iterator, Mapping, Optional, Sequence, Tuple
 
 from ouroboros.openai_chat_custom import CustomToolProjectionError
+from ouroboros.request_wire_prework import FIELD_PATH, diagnostic_field_path, raised_retry_conflicts
 from ouroboros.request_wire_contract import (
     CACHE_HINT_FIELDS,
     HINT_WITHDRAWAL_REASON,
@@ -102,10 +103,8 @@ _CAPABILITY_REJECTION_MARKERS = (
     "no endpoints found",
 )
 _MANDATORY_MARKERS = ("mandatory", "cannot be disabled", "must be enabled")
-_FIELD_PATH = r"[a-z_][a-z0-9_]*(?:\[-?\d+\]|\.[a-z0-9_]+)*"
 # A serde refusal names one unknown field; the fields it lists next are not refused.
-_UNKNOWN_FIELD = re.compile(rf"\bunknown field\W+({_FIELD_PATH})")
-_LEADING_FIELD = re.compile(rf"^(?:(?:the |unrecognized request argument supplied:\s*|(?:unknown |unsupported |invalid )?parameter[:\s]+)*)['\"`]?({_FIELD_PATH})")
+_UNKNOWN_FIELD = re.compile(rf"\bunknown field\W+({FIELD_PATH})(?![\w\[\]-]|\.[\w.])")
 # A capability refusal whose object is the model's thinking refuses the standard effort field
 # without naming it (Ollama maps reasoning_effort to think: '"<model>" does not support thinking').
 _THINKING_REFUSAL = re.compile(r"\b(?:does not|doesn't|do not|don't)\s+support\s+(?:thinking|reasoning)\b"
@@ -197,7 +196,7 @@ def _safe_target(target: Mapping[str, Any]) -> Dict[str, Any]:
     keys = (
         "provider", "resolved_model", "usage_model", "base_url", "contract_headers", "processing_preference",
         "processing_native_origin", "requested_reasoning_effort", "temperature_hint", "openrouter_session_base",
-        "profile", "requires_reasoning_echo",
+        "profile", "requires_reasoning_echo", "effort_is_contracted",
     )
     return {key: copy.deepcopy(target.get(key)) for key in keys if target.get(key) is not None}
 
@@ -481,7 +480,7 @@ def _records_for_step(
             profile,
             requested_effort=payload_effort(payload) or requested_effort,
             records=(record for record in read_wire_action_records(profile)
-                     if not _changes_kimi_effort(target, record.action)),
+                     if not _changes_contracted_effort(target, record.action)),
         )
         if resolution.effort_conflict:
             continue
@@ -744,6 +743,7 @@ def _wire_rejection(error: Any) -> _WireRejection:
             body = response.json()
         except Exception:
             body = None
+    words = body if isinstance(body, str) else str(error or "")
     body = body if isinstance(body, Mapping) else {}
     node = body.get("error") if isinstance(body.get("error"), Mapping) else body
     status = (getattr(error, "status_code", None) or getattr(response, "status_code", None)
@@ -752,7 +752,7 @@ def _wire_rejection(error: Any) -> _WireRejection:
         status = int(status) if status is not None else None
     except (TypeError, ValueError, OverflowError):
         status = None
-    message = str(node.get("message") or str(error or "")).lower()
+    message = str(node.get("message") or words).strip().lower()
     param = typed_param = str(node.get("param") or getattr(error, "param", "") or "").lower()
     if not param and isinstance(body.get("detail"), list):
         locs = [
@@ -892,10 +892,9 @@ def _field_drop(*fields: str) -> Dict[str, Any]:
     return {"kind": "drop_field", "fields": list(fields), "reason_code": "provider_unsupported_field"}
 
 
-def _changes_kimi_effort(target, action) -> bool:
-    from ouroboros.kimi_code import known_adjustable_effort
-
-    return known_adjustable_effort(target) and (action.get("field") == "effort" or "reasoning_effort" in action.get("fields", ()))
+def _changes_contracted_effort(target, action) -> bool:
+    return target.get("effort_is_contracted") is True and (
+        action.get("field") == "effort" or "reasoning_effort" in action.get("fields", ()))
 
 
 def _shape_refusal(evidence: _WireRejection) -> bool:
@@ -1019,30 +1018,43 @@ def _classify_action(
         return None
     if effort_implicated and current_effort in error_tokens and "extra_forbidden" not in low:  # pydantic echoes inputs
         return None
-    named = []
-    compact = low.replace(".", "_")
-    for field in (*OPTIONAL_REQUEST_FIELDS, NESTED_REASONING_FIELD, NESTED_TEMPLATE_FIELD):
-        # Responses names its carrier's tier, not the object: a refused ``reasoning.effort`` drops ``reasoning``.
-        aliases = {field, field.replace(".", "_"), field.split(".")[-1], *(("reasoning.effort",) if field == "reasoning" else ())}
-        implicated = (refused in aliases if refused else
-                      field in error_tokens if field in {"stream", "stream_options"}
-                      else any(alias in low or alias in compact for alias in aliases)
-                      or (field == "reasoning_effort" and thinking_refused))
-        if _field_is_present(payload, field) and implicated:
-            if value_implicated or (
-                field != NESTED_REASONING_FIELD
-                and _names_exact_scalar_value(low, payload.get(field))
-            ):
-                return None
-            if field == "temperature" and _allowed_temperatures(evidence) is not None:
-                continue  # Capability wording around a stated value: its field stays.
-            named.append(field)
-    if "stream" in named and "stream_options" in payload and "stream_options" not in named:
-        named.append("stream_options")
+    named = _optional_field_drops(payload, evidence, refused, value_implicated, thinking_refused=thinking_refused)
     if not named:
+        if value_implicated and (refused in OPTIONAL_REQUEST_FIELDS or error_tokens.intersection(OPTIONAL_REQUEST_FIELDS)):
+            return None  # A validation complaint about a value does not justify a speculative drop elsewhere.
         hint_free = _field_less_hint_drop(payload, evidence, low, provider=profile.provider)
         return PendingWireAction(profile, hint_free) if hint_free is not None else None
     return PendingWireAction(profile, _field_drop(*named))
+
+
+def _optional_field_drops(payload, evidence, refused, value_implicated, *, carrierless=False, thinking_refused=False):
+    """Name only carried fields. ``stream_options`` does not implicate ``stream``."""
+    if value_implicated:
+        return []
+    low, named = evidence.message, []
+    candidates = (_NON_REASONING_OPTIONAL_FIELDS if carrierless else
+                  (*OPTIONAL_REQUEST_FIELDS, NESTED_REASONING_FIELD, NESTED_TEMPLATE_FIELD))
+    tokens = _error_tokens(low)
+    for field in candidates:
+        aliases = {field, field.replace(".", "_"), field.split(".")[-1]}
+        if field == "reasoning":
+            aliases.add("reasoning.effort")  # Responses names the tier, not its enclosing object.
+        if refused:
+            implicated = refused in aliases
+        elif field in {"stream", "stream_options", "prompt_cache_key"} or carrierless:
+            implicated = field in tokens or (field != "stream" and field.replace("_", ".") != field
+                                             and field.replace("_", ".") in low)
+        else:
+            implicated = any(alias in low for alias in aliases) or (field == "reasoning_effort" and thinking_refused)
+        if not (implicated and _field_is_present(payload, field)):
+            continue
+        if field != NESTED_REASONING_FIELD and _names_exact_scalar_value(low, payload.get(field)):
+            return []
+        if field != "temperature" or _allowed_temperatures(evidence) is None:
+            named.append(field)
+    if "stream" in named and "stream_options" in payload and "stream_options" not in named:
+        named.append("stream_options")
+    return named
 
 
 def _named_message_reasoning_content(
@@ -1074,23 +1086,26 @@ def _named_cache_hint(payload: Mapping[str, Any], evidence: _WireRejection, low:
     if not any(marker in low for marker in _HINT_REFUSAL_MARKERS):
         return "", ""
     unknown = _UNKNOWN_FIELD.search(low)
-    named = evidence.typed_param or (unknown[1] if unknown else "")
-    if exact and not named and (leading := _LEADING_FIELD.match(low)):
-        named = leading[1]
-    if named:
-        named = named.removeprefix("body.")
-        field, at = cache_hint_address(named)
-        if unknown and unknown[1] not in {named, field, named.rsplit(".", 1)[-1]} and cache_hint_address(unknown[1]) != (field, at):
-            return "", ""
-        if named == "prompt_cache_key" and named in payload:
+    asserted = evidence.typed_param or (unknown[1] if unknown else "")
+    named = (asserted or diagnostic_field_path(low)).removeprefix("body.")
+    if named == "prompt_cache_key":
+        unknown_key = bool(unknown and unknown[1] == named)
+        extra = "extra_forbidden" in low or "extra inputs" in low
+        if named in payload and (not unknown or unknown_key) and (unknown_key or extra or not _value_implicated(evidence, low)):
             return named, ""
-        if field and cache_hint_holders(payload, field, at=at):
-            return field, at
-        if named != "ttl" or exact:  # the legacy bound classifier can still read a contextualized TTL refusal
-            return "", ""
-    if exact:
         return "", ""
-    named = f"{evidence.param} {low}"
+    field, at = cache_hint_address(named)
+    if field:
+        ttl = "ttl" in _error_tokens(low.split("'input'", 1)[0].split("input:", 1)[0] if exact else low)
+        if ttl:
+            field = "cache_control.ttl"
+        if unknown and unknown[1] not in {named, named.rsplit(".", 1)[-1], "ttl" if ttl else ""} and (
+                cache_hint_address(unknown[1]) != (field, at)):
+            return "", ""
+        return (field, at) if cache_hint_holders(payload, field, at=at) else ("", "")
+    if exact or (asserted and asserted != "ttl"):
+        return "", ""
+    named = f"{evidence.param} {low}"  # retain the older bound validator's family-level diagnostic
     if "cache_control" not in named:
         return "", ""
     for field, implicated in (
@@ -1189,7 +1204,7 @@ def _plan_retry(evidence: _WireRejection, classify: Any = _classify_action) -> O
             registered,
             evidence=evidence,
         )
-        if pending is None or _changes_kimi_effort(registered.target, pending.action):
+        if pending is None or _changes_contracted_effort(registered.target, pending.action):
             return None
         existing = registered.candidate.applied_actions
         identity = (pending.profile.fingerprint, wire_action_identity(pending.action))
@@ -1330,10 +1345,16 @@ def plan_nonlearning_optional_retry(
     target: Optional[Mapping[str, Any]] = None,
 ) -> Optional[Dict[str, Any]]:
     """Repair named fields on the last carrierless body without teaching the route."""
-    if payload_effort(payload) or not isinstance(error, Mapping if body_error else BaseException):
+    if not isinstance(error, Mapping if body_error else BaseException) or _context_overflow_evidence(error):
         return None
     evidence = _wire_rejection(error)
-    if not _shape_refusal(evidence) or _context_overflow_evidence(error):
+    if not body_error and raised_retry_conflicts(error, evidence.status):
+        return None
+    return _nonlearning_optional_retry(payload, evidence, target)
+
+
+def _nonlearning_optional_retry(payload, evidence, target):
+    if payload_effort(payload) or not _shape_refusal(evidence):
         return None
     low = evidence.message
     hint, at = _named_cache_hint(payload, evidence, low, exact=True)
@@ -1353,23 +1374,18 @@ def plan_nonlearning_optional_retry(
     elif _parameter_filter_refusal(evidence):
         named = (_parameter_filter_drop(payload, evidence) or {}).get("fields", [])
     else:
-        if not any(m in low for m in (*_VALUE_REJECTION_MARKERS, *_CAPABILITY_REJECTION_MARKERS)) or _value_evidence(low):
-            return None
         unknown = _UNKNOWN_FIELD.search(low)
         refused = evidence.typed_param or (unknown[1] if unknown else "")
-        if not refused and (leading := _LEADING_FIELD.match(low)) and cache_hint_address(leading[1])[0]:
-            return None  # a named but absent marker cannot implicate a later field in the diagnostic
-        named = [
-            field for field in _NON_REASONING_OPTIONAL_FIELDS
-            if field in payload and (
-                refused == field if refused else field in _error_tokens(low) or field.replace("_", ".") in low
-            ) and not (field == "temperature" and _allowed_temperatures(evidence) is not None)
-        ]
-    if "stream" in named and "stream_options" in payload and "stream_options" not in named:
-        named.append("stream_options")
-    if not named:
-        return None
-    return {key: copy.deepcopy(value) for key, value in payload.items() if key not in named}
+        unknown_field = bool(unknown and refused == unknown[1])
+        if not (unknown_field or any(m in low for m in _CAPABILITY_REJECTION_MARKERS)):
+            return None
+        stated = diagnostic_field_path(low)
+        if not refused and (cache_hint_address(stated)[0] or stated in _NON_REASONING_OPTIONAL_FIELDS):
+            refused = stated
+        # A named but absent optional field cannot implicate a later one in the diagnostic.
+        named = _optional_field_drops(payload, evidence, refused, not unknown_field and _value_implicated(evidence, low),
+                                      carrierless=True)
+    return {key: copy.deepcopy(value) for key, value in payload.items() if key not in named} if named else None
 
 
 def plan_wire_retry_from_body_error(error: Any) -> Optional[Dict[str, Any]]:
@@ -1466,10 +1482,8 @@ def plan_next_wire_retry(
             return google
     if not isinstance(error, Mapping if body_error else BaseException):
         return None
-    from ouroboros.failure_classification import raised_refusal_conflicts
-
     evidence = _wire_rejection(error)
-    if not body_error and raised_refusal_conflicts(error, evidence.status):
+    if not body_error and _shape_refusal(evidence) and raised_retry_conflicts(error, evidence.status):
         return None
     overflow = _context_overflow_evidence(error)
     planned = None if overflow else _plan_retry(evidence)
@@ -1486,7 +1500,7 @@ def plan_next_wire_retry(
         return hint_retry
     if overflow:
         return None
-    repaired = plan_nonlearning_optional_retry(current, error=error, body_error=body_error, target=target)
+    repaired = _nonlearning_optional_retry(current, evidence, target)
     if repaired is None and registered is None and target is not None and _refuses_hint(target, current, evidence):
         return {key: copy.deepcopy(value) for key, value in current.items() if key != "temperature"}
     return repaired

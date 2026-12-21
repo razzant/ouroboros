@@ -28,9 +28,9 @@ import { setResult } from './ui_primitives.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
 
 const kimiForm = (card, plan) => (plan ? kimiFormCard(card, plan) : card);
-// The names a new Kimi key may not take beside its card's: those roles or agents still name. A key removed while in use
-// leaves its name to that work, so a new key, perhaps on the other plan, never silently takes it over.
-const namedByWork = (usage, kind) => [...usage.keys()].filter((id) => id.startsWith(`${kind}@`)).map((id) => id.slice(kind.length + 1));
+// A new Kimi key's name ends in six random characters its draft keeps until saved (`connectionNameFor`): a route left on a
+// removed key of the same label, by a role, an agent, a Project or Safety's check, never reaches the new key.
+const freshSuffix = () => Array.from(crypto.getRandomValues(new Uint8Array(6)), (byte) => (byte % 36).toString(36)).join('');
 
 export const CONNECTIONS_KEY = 'OUROBOROS_CONNECTIONS';
 export { connectionUsage };
@@ -50,10 +50,11 @@ export function connectionRows(value) {
     return Array.isArray(rows) ? rows.filter((row) => row && typeof row === 'object' && !Array.isArray(row)) : [];
 }
 
-/** An added key's stored name, derived once from its label: lower-case words joined by `-`, unique in its card. */
-export function connectionNameFor(label, taken = []) {
-    const base = String(label || '').normalize('NFKD').replace(/[\u0300-\u036f]/g, '').toLowerCase()
-        .replace(/[^a-z0-9]+/g, '-').replace(/^-+/, '').slice(0, 32).replace(/-+$/, '') || 'key';
+/** An added key's stored name, derived once from its label: lower-case words joined by `-` and, given one, `-suffix`, unique in its card. */
+export function connectionNameFor(label, taken = [], suffix = '') {
+    const end = suffix ? `-${suffix}` : '';
+    const base = (String(label || '').normalize('NFKD').replace(/[\u0300-\u036f]/g, '').toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-').replace(/^-+/, '').slice(0, 32 - end.length).replace(/-+$/, '') || 'key') + end;
     const used = new Set(['default', ...taken]);
     if (!used.has(base)) return base;
     for (let n = 2; ; n += 1) {
@@ -175,14 +176,13 @@ export function createConnectionsEditor({ root, onChange = () => {}, test = (bod
         if (body) body.hidden = !open;
     }
 
-    // A draft takes the first free name of its card, after every saved one, in the order shown.
+    // A draft takes the first free name of its card, after every saved one, in the order shown; a Kimi draft's ends in its own suffix.
     function names(kind) {
         const rows = addedRows(kind);
         const taken = rows.filter((row) => row.dataset.draft !== '1').map((row) => row.dataset.name);
-        const named = namedByWork(usage, kind);
         return new Map(rows.map((row) => {
             if (row.dataset.draft !== '1') return [row, row.dataset.name];
-            const name = connectionNameFor(row.querySelector('[data-connection-label]')?.value, kimiRow(row) ? [...taken, ...named] : taken);
+            const name = connectionNameFor(row.querySelector('[data-connection-label]')?.value, taken, row.dataset.nameSuffix);
             taken.push(name);
             return [row, name];
         }));
@@ -229,7 +229,8 @@ export function createConnectionsEditor({ root, onChange = () => {}, test = (bod
         // The built-in compatible row's pair is also edited beside it (Settings' legacy address, the OpenAI key a
         // legacy pair travels with): the facts loaded or refreshed stand only while the draft still reaches their pair.
         const moved = builtin && kind === 'openai-compatible' && reachesAnotherPair(pageSettings, flatDraft());
-        const changed = draft || moved || rowFingerprint(row) !== rowBaselines.get(row);
+        const unsaved = draft || row.dataset.unsaved === '1';  // typed in this setup: a Kimi key says Not saved, as its hint does, until Start
+        const changed = (kimiRow(row) ? unsaved : draft) || moved || rowFingerprint(row) !== rowBaselines.get(row);
         const fixed = !draft && checkerUses(deployment, id);
         const facts = connectionRowFacts({ draft: changed, enabled, fixed,
             configured: Boolean(entry?.configured), source: entry?.source, usedBy: usage.get(id) || [], legacyAddress: legacy,
@@ -274,7 +275,6 @@ export function createConnectionsEditor({ root, onChange = () => {}, test = (bod
         row.querySelector('[data-connection-fixed]').hidden = !fixed;
         const hint = row.querySelector('[data-connection-test-hint]');  // no chosen model yet: a Test could only fail
         if (hint) {
-            const unsaved = draft || row.dataset.unsaved === '1';
             hint.hidden = !unsaved;
             row.querySelector('[data-connection-test]').hidden = unsaved;
         }
@@ -374,17 +374,18 @@ export function createConnectionsEditor({ root, onChange = () => {}, test = (bod
         baseline = JSON.stringify(collectRows());
     }
 
-    // `plan`: a Kimi key (the card's Add Kimi, or a Plan pressed on a new one, which takes the place of `replaced` with
-    // nothing typed in it, its reveal or its Test). Its name and fixed address stand filled as typed, not as stored, so a
-    // Test sends them; the caret goes to its key, or stays on the Plan pressed.
+    // `plan`: a Kimi key (the card's Add Kimi, or a Plan pressed on a key not saved yet, whose place it takes with nothing of
+    // `replaced`: no typed key, reveal, Test or stored name, so a role chosen for that key is not moved). Its name and fixed
+    // address stand filled as typed, not as stored, so a Test sends them; the caret goes to its key, or stays on the Plan.
     function addRow(kind, plan, replaced = null) {
         const card = cards.get(kind);
         const host = rowsHost(kind);
         if (!card || !host) return;
         host.insertAdjacentHTML('beforeend', connectionRowHtml(kimiForm(card, plan), { uid: `${card.id}-${serial += 1}`, draft: true }));
         const row = host.lastElementChild;
-        if (replaced) { resetSecretReveals(replaced); replaced.before(row); replaced.remove(); }  // a plan press swaps the draft in place
+        if (replaced) { resetSecretReveals(replaced); originals.delete(replaced.dataset.uid); replaced.before(row); replaced.remove(); }  // a plan press swaps the draft in place, dropping what it was loaded from (its typed key)
         if (plan) {
+            row.dataset.nameSuffix = freshSuffix();
             row.querySelector('[data-connection-label]').value = plan.label;
             fieldInput(row, { rowField: 'base_url' }).value = plan.baseUrl;
         }
@@ -527,7 +528,7 @@ export function createConnectionsEditor({ root, onChange = () => {}, test = (bod
         const row = target?.closest('[data-connection-row]');
         if (!row) return;
         const plan = kimiPlan(target.closest('[data-kimi-plan-value]')?.dataset.kimiPlanValue);
-        if (plan) { if (row.dataset.draft === '1' && plan.profile !== row.dataset.profile) addRow(row.dataset.kind, plan, row); return; }
+        if (plan) { if ((row.dataset.draft === '1' || row.dataset.unsaved === '1') && plan.profile !== row.dataset.profile) addRow(row.dataset.kind, plan, row); return; }
         const option = target.closest('[data-connection-choice-value]');
         if (option) { if (pressConnectionChoice(option)) onInput({ target: option }); return; }
         if (target.closest('[data-connection-keep-saved]')) keepSavedKey(row);
@@ -768,7 +769,7 @@ export function mountKeyPage(container, { path, ctx = {}, test = (body) => apiCl
     let asRead = '';        // the stored row this form was drawn from: a save over a newer one is refused
     let kind = key.kind || PROVIDER_CARDS[0].kind;
     let preset = key.preset || null;  // QwenCloud's choice or Kimi Code's page: an OpenAI Compatible draft it fills, checks and saves with its profile
-    let rows = null;
+    let rows = null, suffix = freshSuffix();  // a new Kimi key's name ends in `suffix`, drawn again for the next key once one is added
     let generation = 0;     // an edit ends the Test in flight
     let dirty = false, conflicted = false, pending = '';
     let switchOn = true, switchRevision = '', fieldFacts = '', refusalBanner = '';
@@ -1030,12 +1031,12 @@ export function mountKeyPage(container, { path, ctx = {}, test = (body) => apiCl
         if (kimi()) overrides.profile = kimi().profile;
         else if (preset) overrides.profile = preset.profile;
         const request = builtin ? builtinTestRequest(kind, overrides, flatDraft())
-            : { provider_id: kind, connection: key.name || connectionNameFor(find('[data-connection-label]')?.value, takenNames()), overrides };
+            : { provider_id: kind, connection: key.name || newName(find('[data-connection-label]')?.value), overrides };
         return key.fresh ? { ...request, draft_only: true } : { ...request, connection_edit: binding() };
     }
-    // A new key's name, unique in its kind; a Kimi key's also leaves the names work still holds (`namedByWork`).
-    const takenNames = (doc = settings, list = connectionRows(doc?.[CONNECTIONS_KEY])) => [...list.filter((row) => row.kind === kind).map((row) => row.name),
-        ...(kimi() ? namedByWork(connectionUsage(doc, doc?._meta?.setup_contract?.modelSlots || []), kind) : [])];
+    // A new key's name, unique in its kind of `list`; a Kimi key's ends in this draft's `suffix` (`freshSuffix`).
+    const newName = (label, list = connectionRows(settings?.[CONNECTIONS_KEY])) => connectionNameFor(label,
+        list.filter((row) => row.kind === kind).map((row) => row.name), kimi() ? suffix : '');
 
     async function runTest() {
         const button = find('[data-connection-test]');
@@ -1044,6 +1045,7 @@ export function mountKeyPage(container, { path, ctx = {}, test = (body) => apiCl
         const lacking = presetProblem();  // nothing is sent while the draft has no key or no QwenCloud region's address
         if (lacking) { lacking.input?.setAttribute('aria-invalid', 'true'); say({ text: `Not tested. ${lacking.message}`, tone: 'danger' }); return; }
         const sent = generation, request = testRequest();
+        const asSaved = !key.fresh && !card().fields.some(changed) && consentValue() === null;  // no typed key, address or consent
         testing = request;
         setButtonBusy(button, true);
         say({ text: 'Testing…', tone: 'muted' }, true);
@@ -1066,8 +1068,8 @@ export function mountKeyPage(container, { path, ctx = {}, test = (body) => apiCl
         paintActions();
         if (!current) return;
         if (conflicted) { say(verdict); return; }
-        // The list's head says it short; the key's own line carries the server's words.
-        if (!key.fresh && !moved()) TESTS.set(id(), { text: verdict.code ? guardChip(verdict.code) : verdict.text, tone: verdict.tone, revision: request.connection_edit });
+        // The list's head says it short, of the key as saved alone (a draft's verdict stays here); the key's own line carries the server's words.
+        if (asSaved && !moved()) TESTS.set(id(), { text: verdict.code ? guardChip(verdict.code) : verdict.text, tone: verdict.tone, revision: request.connection_edit });
         const refusalBanner = find('[data-connection-refusal]');
         if (refusalBanner && verdict.tone === 'ok') refusalBanner.hidden = true;
         withheld = nextOutcome(answered, withheld);  // what the check withheld for decides the box (connection_server_check.js)
@@ -1176,7 +1178,7 @@ export function mountKeyPage(container, { path, ctx = {}, test = (body) => apiCl
         if (!later.includes(label)) label.value = preset?.label || '';
         if (box && !later.includes(box)) restoreConsent(box, { stands: false, url: consentUrl() });
         resetSecretReveals(container);
-        withheld = '';
+        [withheld, suffix] = ['', freshSuffix()];  // the next key added here is another one, with a name of its own
         paintConnectionChoices(container);
         paintServer();
         dirty = later.length > 0;
@@ -1209,7 +1211,7 @@ export function mountKeyPage(container, { path, ctx = {}, test = (body) => apiCl
             outcome = !key.fresh && JSON.stringify(wanted) === comparison ? { state: 'unchanged' } : await writeKeyList((list, fresh) => {
                 const at = list.findIndex((row) => row.kind === pressedKind && row.name === key.name);
                 if (key.fresh) {
-                    name = connectionNameFor(wanted.label, takenNames(fresh, list));
+                    name = newName(wanted.label, list);
                     return [...list, { ...wanted, name }];
                 }
                 // A masked row can look the same after a credential rotation. Its observed binding must still stand.

@@ -1,3 +1,4 @@
+import { EFFORT_SCALE, effortLabel } from './effort_levels.js';
 import { KIMI_PAYG, isKimiPaygRow } from './kimi_payg_preset.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
 
@@ -33,7 +34,9 @@ export function kimiEffortRules(providerProfiles, profile) {
 
 /** What a Kimi key (`connection.effort`) does with `model`'s effort, by the server's rules: null where the common scale
  *  applies; else `fixed`, or the `levels` it sends, each with the stored tier that sends it, and `level(tier)`. The
- *  model is matched as the request names it, exactly; a model name never makes a key Kimi's. */
+ *  model is matched as the request names it, exactly; a model name never makes a key Kimi's. The levels stand in the
+ *  common scale's order (effort_levels.js `EFFORT_SCALE`), whatever order the table's keys arrive in: each is stored as
+ *  the tier of its own name, else as the lowest tier that sends it. */
 export function kimiEffort(connection, model) {
     const rules = connection?.effort, id = String(model ?? '').trim();
     if (!rules || !id) return null;
@@ -41,10 +44,19 @@ export function kimiEffort(connection, model) {
     const kind = own(rules.fixed) ? 'fixed' : own(rules.adjustable) ? 'adjustable' : rules.default;
     if (kind === 'fixed') return { fixed: true, levels: [], level: () => '' };
     if (kind !== 'adjustable') return null;
-    const tiers = Object.entries(rules.tiers).map(([tier, level]) => [tier, String(level)]);
-    const levels = [...new Set(tiers.map(([, level]) => level))]
-        .map((value) => ({ value, tier: tiers.find(([tier, level]) => tier === value && level === value)?.[0] || tiers.find(([, level]) => level === value)[0] }));
-    return { fixed: false, levels, level: (tier) => tiers.find(([name]) => name === tier)?.[1] || '' };
+    const sent = new Map(Object.entries(rules.tiers).map(([tier, level]) => [tier, String(level)]));
+    const scale = EFFORT_SCALE.filter((tier) => sent.has(tier));
+    const levels = [...new Set(scale.map((tier) => sent.get(tier)))].map((value) => ({ value,
+        tier: scale.find((tier) => tier === value && sent.get(tier) === value) || scale.find((tier) => sent.get(tier) === value) }));
+    return { fixed: false, levels, level: (tier) => sent.get(tier) || '' };
+}
+
+/** A saved effort `pin` on a Kimi row (`kimiEffort`) as Agents and Setup's Summary say it: the level it sends where it
+ *  is one of the levels offered, else the pin kept in view with what its call does (`Medium (saved; sends High)`). */
+export function kimiPinLabel(effort, pin) {
+    if (effort.levels.some((item) => item.tier === pin)) return effortLabel(effort.level(pin));
+    const sent = effort.level(pin);
+    return `${effortLabel(pin)} (saved; ${effort.fixed ? 'fixed by model' : sent ? `sends ${effortLabel(sent)}` : 'not offered'})`;
 }
 
 const link = (href, text) => `<a href="${href}" target="_blank" rel="noopener noreferrer">${text}</a>`;
@@ -64,12 +76,17 @@ const FIELDS = {
 };
 
 /** A Kimi key's form in setup's card and on its own key page: its card under the plan's words, profile and notes. The
- *  Test sends the model chosen on this key in the composer, else a role's, else an enabled API agent's (CLIENT_CONTRACT §4). */
+ *  key page shows `testNote` before and after the save, so it states what holds in both. Test sends the first model
+ *  on this key in the server's order (llm_probe.kimi_test_model, CLIENT_CONTRACT §4): Main's composer, the Models
+ *  roles with the Fallback chains, switched-on saved API agents (only marked Reviewers while Delegation is off), then
+ *  Second check. */
 export function kimiFormCard(card, plan) {
     const own = FIELDS[plan.profile];
     return { ...card, title: plan.title, profile: plan.profile, plan, lead: own.lead, note: NOTES[plan.profile],
-        testNote: `Save this ${own.what}, then choose a model on it in the composer, for a role in Settings › Models or for an enabled API agent, for example `
-            + `<code>${own.example}</code>. Test makes one request ${own.cost} with the first of these, in that order; its result names the model tested.`,
+        testNote: `Test makes one request ${own.cost} with the first model chosen on this ${own.what}, for example <code>${own.example}</code>, `
+            + 'looking in this order: the Main chat’s composer, the roles in Settings › Models with the Fallback models, switched-on saved '
+            + 'API agents (only those marked Reviewer while Delegation is off), then Second check. A new key can be tested once it is saved; '
+            + 'the result names the model tested.',
         unsavedTestHint: 'Choose its model on the Models step. Test it after Start, in Settings → Accounts and keys.',
         fields: card.fields.map((field) => ({ ...field, ...(field.rowField === 'api_key' ? own.key : {}), ...(field.rowField === 'base_url' ? { help: own.help } : {}) })) };
 }

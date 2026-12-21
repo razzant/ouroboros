@@ -277,3 +277,15 @@ test('Kimi levels arrive with a late contract and successive changes keep the sa
     }
     editor.destroy();
 });
+
+// The table's keys may arrive in any order (a serializer that sorts them, as the setup fixture's do): the levels stand
+// in the common scale's order all the same, each stored as the tier of its own name.
+test('Kimi levels stand in the common scale\'s order whatever order the table\'s keys arrive in', () => {
+    const sorted = Object.fromEntries(Object.entries(KIMI_TIERS).sort(([a], [b]) => a.localeCompare(b)));
+    const row = api({ route: { kind: ROUTE_KIND_API_MODEL, target_id: 'openai-compatible@mine::k3.1-pro' }, effort: 'medium' });
+    const html = availableSubagentRowMarkup(row, { ...QUIET, connections: apiConnections(kimiKey('kimi-code'), kimiContract({}, sorted)) }, 0)
+        .split('data-subagent-field="effort"')[1].split('</select>')[0];
+    assert.deepEqual(optionValues(html), ['', 'low', 'high', 'max', 'medium']);
+    assert.match(html, /<option value="low">Low<\/option><option value="high">High<\/option><option value="max">Max<\/option>/);
+    assert.match(html, /value="medium" selected disabled>Medium \(saved; sends High\)/);
+});

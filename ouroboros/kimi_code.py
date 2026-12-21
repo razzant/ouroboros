@@ -106,38 +106,55 @@ def metadata_cache_key(route_fp: str, target: dict | None, model: str) -> str:
     return f"{target['profile']}:{bound_target_scope(target, model)}:{route_fp}"
 
 
-def _echo_owner(target: dict) -> list[str]:
+_ECHO_KEY_ONLY = "key-only"  # a host witness of the resolved key without a recorded connection revision
+
+
+def _echo_owner(target: dict) -> list[str] | None:
     from ouroboros.context_window import bound_target_scope
     from ouroboros.llm_routing import target_connection_identity
 
-    # Only a bound Kimi reasoning target on the remote lane can produce this witness. It names no key: a key replaced
-    # under the same name is told apart by the writer's revision where there is one and by the private digest learned
-    # limits already use (``bound_target_scope``). A document's generation (``connection_document``) is no account:
-    # it moves on every save, so it would drop the reasoning on an unrelated edit of an environment or unrecorded key.
-    model = str(target["resolved_model"])
-    return [*target_connection_identity(target)[:3], str(target.get("dispatch_account") or ""), model,
-            bound_target_scope(target, model)]
+    # A document generation moves on every save, but does not name the key. Legacy document or empty markers stay
+    # private on replay. A new key-only stamp needs the digest of the resolved credential and a coherent route read.
+    if not target.get("api_key") or str(target.get("connection_document") or "").startswith("unproven:"):
+        return None
+    provider, connection, endpoint, _ = target_connection_identity(target)
+    model = str(target.get("resolved_model") or "")
+    if connection and endpoint and model and (scope := bound_target_scope(target, model)):
+        # A request-local mapping can prove its own exact binding but never inherits a saved account's revision.
+        account = "request-local" if target.get("_explicit_settings") else target.get("dispatch_account") or _ECHO_KEY_ONLY
+        return [provider, connection, endpoint, str(account), model, scope]
+    return None
+
+
+def _same_echo_owner(source: object, owner: list[str]) -> bool:
+    if not isinstance(source, list) or len(source) != len(owner) or source[:3] != owner[:3] or source[4:] != owner[4:]:
+        return False
+    # An unchanged exact key can gain its first revision. Never bridge two established revisions, or replay a
+    # revision-bound reply to a target that no longer proves that revision. Do not rewrite the retained message.
+    return source[3] == owner[3] or (source[3] == _ECHO_KEY_ONLY and owner[3].startswith("api:"))
 
 
 def stamp_reasoning_echo(message: dict, target: dict) -> dict:
     """Stamp only the physical reply, never a replayed or provider-supplied identity."""
     message.pop(ECHO_OWNER_KEY, None)
     if uses_kimi_reasoning_echo(target) and message.get("reasoning_content"):
-        message[ECHO_OWNER_KEY] = _echo_owner(target)
+        # Even an unproven reply needs a private marker so another provider cannot treat its reasoning as ordinary.
+        message[ECHO_OWNER_KEY] = _echo_owner(target) or []
     return message
 
 
 def project_reasoning_echo(messages: list[dict], target: dict) -> list[dict]:
     """One send-copy check, independent of which path rebuilt the history."""
-    owner = _echo_owner(target) if uses_kimi_reasoning_echo(target) else None
+    needs_echo = uses_kimi_reasoning_echo(target)
+    owner = _echo_owner(target) if needs_echo else None
     result = []
     for row in messages:
-        if ECHO_OWNER_KEY in row or (owner is not None and row.get("role") == "assistant"):
+        if ECHO_OWNER_KEY in row or (needs_echo and row.get("role") == "assistant"):
             row = dict(row)
             source = row.pop(ECHO_OWNER_KEY, None)
-            if owner is None or row.get("role") != "assistant":
+            if not needs_echo or row.get("role") != "assistant":
                 row.pop("reasoning_content", None)
-            elif source != owner or not isinstance(row.get("reasoning_content"), str):
+            elif owner is None or not _same_echo_owner(source, owner) or not isinstance(row.get("reasoning_content"), str):
                 row["reasoning_content"] = ""
         result.append(row)
     return result

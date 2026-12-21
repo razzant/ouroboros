@@ -14,6 +14,7 @@ from ouroboros.kimi_payg import BASE_URL as PLATFORM_URL, PROFILE as PLATFORM_PR
 from ouroboros.llm import LLMClient
 from ouroboros.llm_attempt import single_physical_send
 from ouroboros.llm_stream import IncompleteProviderStream
+from ouroboros.usage_accounting import read_usage_records
 from tests._kimi_code_fixtures import BODY, MODEL, ROW, TOOLS, Stub, chat, stub as stub_fixture
 from tests._openrouter_wire import chunk, sse
 
@@ -27,6 +28,10 @@ MESSAGE = {"message": "Unknown field cache_control", "param": "messages.0.conten
 TOOL = {"message": "tools[-1].cache_control: Extra inputs are not permitted"}
 TTL = {"message": "Unknown field `ttl`, expected `type`", "param": "messages.0.content.0.cache_control.ttl"}
 KEY = {"message": "unknown field `prompt_cache_key`, expected one of `temperature`, `response_format`"}
+SERIALIZED_TTL = {"message": "[{'type': 'extra_forbidden', 'loc': ('body', 'messages', 0, 'content', 0, "
+                             "'cache_control', 'ttl'), 'msg': 'Extra inputs are not permitted', 'input': '1h'}]",
+                  "type": "BadRequestError", "code": 400}
+LITELLM_TOOL = {"message": "litellm.BadRequestError: OpenAIException - Unknown parameter: 'tools[-1].cache_control'."}
 
 
 @pytest.fixture
@@ -82,6 +87,171 @@ def _assert_binding(request, body, row, model):
     assert body["model"] == model
 
 
+def _accepted_row(drive_root, usage):
+    attempts = {row["attempt_id"]: row for row in read_usage_records(drive_root)}
+    return attempts[usage["ledger_attempt_ids"][-1]]
+
+
+@pytest.mark.parametrize("row,model", FIXED, ids=["membership-highspeed", "platform-k27"])
+def test_safety_retries_a_carrierless_unknown_response_format(peer, monkeypatch, row, model):
+    from ouroboros.safety import _run_llm_check
+
+    server, evidence = peer
+    route = _route(row, model, monkeypatch, server)
+    monkeypatch.setenv("OUROBOROS_MODEL_SAFETY", route)
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "")
+    server.error = (400, "Unknown field response_format, expected one of `stream`, `temperature`")
+
+    allowed, detail = _run_llm_check("fixture_tool", {"path": "fixture.txt"}, [], None)
+    assert not allowed and "response_format" in detail
+    posts = [(request, body) for request, body in server.requests if request.method == "POST"]
+    [(req1, first), (req2, second)] = posts
+    for request, body in posts:
+        _assert_binding(request, body, row, model)
+        assert "reasoning_effort" not in body
+    assert first.pop("response_format") == {"type": "json_object"}
+    assert {key: value for key, value in first.items() if key != "messages"} == {
+        key: value for key, value in second.items() if key != "messages"}
+    assert req1.url == req2.url and not evidence.exists()
+
+
+@pytest.mark.parametrize("field,asynchronous", [("stream_options", True), ("stream", False)])
+def test_fixed_stream_retry_removes_only_the_rejected_stream_field(peer, monkeypatch, field, asynchronous):
+    server, evidence = peer
+    row, model = FIXED[0]
+    route = _route(row, model, monkeypatch, server)
+    ordinary = Stub.__call__
+
+    def reply(self, request):
+        result = ordinary(self, request)
+        body = self.requests[-1][1]
+        if request.method == "POST" and field in body:
+            if field == "stream":
+                return httpx.Response(400, text="Unsupported parameter: stream")
+            return httpx.Response(422, json={"error": {"message": f"Unsupported parameter: {field}", "code": 400}})
+        if body.get("stream"):
+            return httpx.Response(200, headers={"content-type": "text/event-stream"},
+                                  content=sse(chunk({"role": "assistant", "content": "OK"}, "stop", usage=BODY["usage"])))
+        return result
+
+    monkeypatch.setattr(Stub, "__call__", reply)
+    assert _chat(route, _messages(), asynchronous=asynchronous, stream=True)[0]["content"] == "OK"
+    [(req1, first), (req2, second)] = server.requests
+    _assert_binding(req1, first, row, model)
+    _assert_binding(req2, second, row, model)
+    assert first.pop("stream_options")["include_usage"] is True
+    if field == "stream":
+        assert first.pop("stream") is True and "stream" not in second
+    assert first == second and not evidence.exists()
+
+
+@pytest.mark.parametrize("case", ["serialized", "scoped-tool", "parent-param", "litellm-negative-index"])
+def test_fixed_cache_path_repairs_only_the_named_holder(peer, monkeypatch, case, tmp_path):
+    server, evidence = peer
+    row, model = FIXED[case in {"parent-param", "litellm-negative-index"}]
+    route = _route(row, model, monkeypatch, server)
+    refusal = {"serialized": SERIALIZED_TTL, "litellm-negative-index": LITELLM_TOOL,
+               "scoped-tool": {"message": "Unsupported parameter: tools.cache_control.ttl"},
+               "parent-param": {"message": "Unsupported field ttl in cache_control",
+                                "param": "messages.0.content.1.cache_control"}}[case]
+    tools = copy.deepcopy(TOOLS)
+    if case == "scoped-tool":
+        server.body = {**server.body, "usage": {**BODY["usage"], "prompt_cache_ttl": "5m",
+                                                "cache_creation": {"ephemeral_5m_input_tokens": 4, "ephemeral_1h_input_tokens": 1}}}
+    if case == "litellm-negative-index":
+        tools.append(copy.deepcopy(tools[0]))
+        tools[1]["function"]["name"] = "zeta_fixture"
+        # The Chat builder discards caller-supplied tool hints and marks the last schema itself.
+
+    def holder(body):
+        if case == "scoped-tool":
+            return body["tools"][0]
+        if case == "litellm-negative-index":
+            return body["tools"][-1]
+        return body["messages"][0]["content"][int(case == "parent-param")]
+
+    def carried(body):
+        marker = holder(body).get("cache_control")
+        return marker is not None and (case == "litellm-negative-index" or "ttl" in marker)
+
+    _install_response(monkeypatch, lambda: httpx.Response(400, json={"error": refusal}), match=carried)
+    reply, usage = _chat(route, _messages(second=True), asynchronous=case == "parent-param", tools=tools)
+    assert reply["content"] == "OK" and usage["prompt_cache_ttl"] == "1h"
+    if case == "scoped-tool":
+        settled = _accepted_row(tmp_path, usage)
+        assert settled["prompt_cache_ttl"] == "1h"
+        assert usage["cache_write_tokens_by_ttl"] == {"5m": 4, "1h": 1} == settled["cache_write_tokens_by_ttl"]
+    [(req1, first), (req2, second)] = server.requests
+    _assert_binding(req1, first, row, model)
+    _assert_binding(req2, second, row, model)
+    if case == "parent-param":
+        assert holder(first)["cache_control"].pop("ttl") == "1h"
+    else:
+        assert holder(first).pop("cache_control") == {"type": "ephemeral", "ttl": "1h"}
+    assert first == second and not evidence.exists()
+
+
+def test_negative_tool_index_selects_only_the_marked_schema():
+    from ouroboros.request_wire_recovery import plan_nonlearning_optional_retry
+
+    # Exercise an earlier marker at the planner boundary, where both hints are actually present.
+    body = {"tools": [{"cache_control": {"type": "ephemeral"}, "name": name} for name in ("a", "b")]}
+    refusal = {"message": LITELLM_TOOL["message"].replace("[-1]", "[-2]"), "code": 400}
+    assert plan_nonlearning_optional_retry(body, error=refusal, body_error=True) == {
+        "tools": [{"name": "a"}, {"name": "b", "cache_control": {"type": "ephemeral"}}]}
+    assert all("cache_control" in tool for tool in body["tools"])
+
+
+@pytest.mark.parametrize("carrierless", [True, False])
+def test_invalid_cache_key_value_keeps_the_first_refusal_without_learning(peer, monkeypatch, carrierless):
+    server, evidence = peer
+    row, model = (FIXED if carrierless else ADJUSTABLE)[1]
+    route = _route(row, model, monkeypatch, server)
+    refusal = {"error": {"param": "prompt_cache_key", "message": "Invalid value for parameter prompt_cache_key"}}
+    _install_response(monkeypatch, lambda: httpx.Response(400, json=refusal), match=lambda body: "prompt_cache_key" in body)
+    with pytest.raises(openai.BadRequestError) as error:
+        _chat(route, _messages(), asynchronous=carrierless, reasoning_effort="medium")
+    assert error.value.response.json() == refusal
+    [(request, body)] = server.requests
+    _assert_binding(request, body, row, model)
+    assert body["prompt_cache_key"] and not evidence.exists()
+
+
+@pytest.mark.parametrize("cache_first", [True, False])
+def test_two_different_cache_refusals_repair_the_current_fixed_effort_body(peer, monkeypatch, cache_first):
+    server, evidence = peer
+    row, model = FIXED[int(cache_first)]
+    route = _route(row, model, monkeypatch, server)
+    ordinary = Stub.__call__
+
+    def reply(self, request):
+        result = ordinary(self, request)
+        body = self.requests[-1][1]
+        marked = "cache_control" in body["messages"][0]["content"][0]
+        if "cache" in body and (cache_first or not marked):
+            # The body offender may arrive after a raised rejection; both see the same physical progression.
+            return httpx.Response(200, json={**self.body, "error": {"code": 400, "param": "cache",
+                "message": "Unsupported parameter: cache"}, "choices": [], "usage": {}})
+        if marked:
+            return httpx.Response(400, json={"error": MESSAGE})
+        return result
+
+    monkeypatch.setattr(Stub, "__call__", reply)
+    # Only synchronous Chat offers the response-cache bypass used by the Main loop.
+    assert chat(route=route, messages=_messages(), bypass_response_cache=True)[0]["content"] == "OK"
+    [(req1, first), (req2, second), (req3, third)] = server.requests
+    for request, body in ((req1, first), (req2, second), (req3, third)):
+        _assert_binding(request, body, row, model)
+        assert "reasoning_effort" not in body
+    if cache_first:
+        assert first.pop("cache") == {"no-cache": True} and first == second
+        assert second["messages"][0]["content"][0].pop("cache_control")
+    else:
+        assert first["messages"][0]["content"][0].pop("cache_control") and first == second
+        assert second.pop("cache") == {"no-cache": True}
+    assert second == third and not evidence.exists()
+
+
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("row,model", FIXED, ids=["membership-highspeed", "platform-k27"])
 def test_fixed_effort_retry_preserves_bound_tool_reasoning(peer, monkeypatch, row, model, asynchronous):
@@ -118,14 +288,15 @@ def test_fixed_effort_retry_preserves_bound_tool_reasoning(peer, monkeypatch, ro
 @pytest.mark.parametrize("where,refusal,final_ttl", [
     ("tool", TOOL, None), ("ttl", TTL, "default"), ("key", KEY, "1h"),
 ])
-def test_carrierless_retry_changes_only_the_named_hint_and_reports_final_ttl(peer, monkeypatch, asynchronous, where,
+def test_carrierless_retry_changes_only_the_named_hint_and_reports_final_ttl(peer, monkeypatch, tmp_path, asynchronous, where,
                                                                            refusal, final_ttl):
     server, evidence = peer
     row, model = PLATFORM, "kimi-k2.6"
     route = _route(row, model, monkeypatch, server)
     messages = [{"role": "user", "content": "Use a tool."}] if where == "tool" else _messages()
     # Provide an intentionally inaccurate provider extension: only the physical attempt can report its TTL.
-    server.body = {**server.body, "usage": {**BODY["usage"], "prompt_cache_ttl": "1h"}}
+    server.body = {**server.body, "usage": {**BODY["usage"], "prompt_cache_ttl": "1h",
+                                            "cache_creation": {"ephemeral_5m_input_tokens": 2, "ephemeral_1h_input_tokens": 3}}}
 
     def holder(body):
         if where == "tool":
@@ -151,7 +322,39 @@ def test_carrierless_retry_changes_only_the_named_hint_and_reports_final_ttl(pee
     assert first == second, "the provider's expected fields and other request content remain"
     assert usage.get("prompt_cache_ttl") == final_ttl
     assert ("prompt_cache_ttl" in usage) is (final_ttl is not None)
+    settled = _accepted_row(tmp_path, usage)
+    assert (settled.get("prompt_cache_ttl") or None) == final_ttl
+    # The provider's lifetime bins remain independent of the accepted request's TTL.
+    assert usage["cache_write_tokens_by_ttl"] == {"5m": 2, "1h": 3} == settled["cache_write_tokens_by_ttl"]
     assert not evidence.exists()
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("row,model", [(ROW, "kimi-for-coding-highspeed"), (PLATFORM, "kimi-k2.6")],
+                         ids=["membership", "platform"])
+def test_kimi_ledger_row_matches_chat_for_an_ordinary_accepted_send(peer, monkeypatch, tmp_path, asynchronous, row, model):
+    server, _ = peer
+    route = _route(row, model, monkeypatch, server)
+    server.body = {**server.body, "usage": {**BODY["usage"], "prompt_cache_ttl": "5m",
+                                            "cache_creation": {"ephemeral_5m_input_tokens": 2, "ephemeral_1h_input_tokens": 3}}}
+    reply, usage = _chat(route, _messages(), asynchronous=asynchronous)
+    assert reply["content"] == "OK" and len(server.requests) == 1
+    settled = _accepted_row(tmp_path, usage)
+    assert usage["prompt_cache_ttl"] == "1h" == settled["prompt_cache_ttl"]
+    assert usage["cache_write_tokens_by_ttl"] == {"5m": 2, "1h": 3} == settled["cache_write_tokens_by_ttl"]
+
+
+def test_non_kimi_ordinary_route_keeps_its_own_reported_ttl_and_bins(stub, tmp_path, monkeypatch):
+    server, _ = stub
+    row = {**ROW, "profile": "", "base_url": "https://proxy.invalid/v1"}
+    monkeypatch.setenv("OUROBOROS_CONNECTIONS", json.dumps([row]))
+    server.body = {**BODY, "usage": {**BODY["usage"], "prompt_cache_ttl": "5m",
+                                     "cache_creation": {"ephemeral_5m_input_tokens": 6}}}
+    reply, usage = chat()  # no client-side cache markers
+    assert reply["content"] == "OK" and len(server.requests) == 1
+    settled = _accepted_row(tmp_path, usage)
+    assert usage["prompt_cache_ttl"] == "5m" == settled["prompt_cache_ttl"]
+    assert usage["cache_write_tokens_by_ttl"] == {"5m": 6} == settled["cache_write_tokens_by_ttl"]
 
 
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])

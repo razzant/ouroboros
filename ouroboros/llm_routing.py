@@ -147,6 +147,8 @@ def resolve_target(model: str, settings: Optional[Dict[str, Any]] = None, *,
             "connection": route.connection, **compatible_profiles.target_profile(provider, get, route.connection)}
     if kimi_code.uses_kimi_reasoning_echo(target):
         target["requires_reasoning_echo"] = True
+    if kimi_code.known_adjustable_effort(target):
+        target["effort_is_contracted"] = True
     if overridden:
         target["_explicit_settings"] = True
     if require_configured and not route.connection:

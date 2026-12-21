@@ -17,7 +17,7 @@
  * what a Pin or a tier answers while it stays open is said in it (`modalNotice(handle.el, page)`, named at the press) and
  * leaves with it; the desktop's floating sheet is not modal and its answers stay the page's.
  */
-import { routeKey } from './chat_model_routes.js';
+import { routeKey, routeSource, settingsPlanSource } from './chat_model_routes.js';
 import { translateNow } from './i18n.js';
 import { MODEL_ID_HELP } from './model_chooser.js';
 import { createModelList, modelSearchField } from './model_list.js';
@@ -88,6 +88,7 @@ export function openModelSheet({ anchor, label = 'Model', head = null, list, tie
     // return to a route it left included (the pin may have gone with the model). A repaint, a failed or a mismatched
     // read is not a poll.
     let askedPin = '';  // the route now under the sheet, once its pin was asked for
+    let askedSettings = false;  // a fresh settings read was asked since this sheet opened
     function readMainPin() {
         const route = tier.mainRoute?.();
         const { store } = list;
@@ -95,6 +96,18 @@ export function openModelSheet({ anchor, label = 'Model', head = null, list, tie
         if (key !== askedPin) askedPin = '';
         if (!route || askedPin || !pinDecides(store.index(), route)) return;
         askedPin = key;
+        askedSettings = true;
+        void store.readConnections?.({ fresh: true });
+    }
+    // Settings alone names the plan of a named compatible key, even when that key is only in Main, Pins or Recent.
+    // Ask once for this sheet; the store keeps the plan unknown until it adopts the next document.
+    function readKeyPlans() {
+        const { store } = list;
+        if (askedSettings || !(store.index()?.sources?.some((entry) => settingsPlanSource(entry.id))
+            || [list.main(), list.current(), ...store.pins(), ...list.recents()]
+                .some((route) => route && settingsPlanSource(routeSource(route))))) return;
+        askedSettings = true;
+        askedPin = routeKey(tier.mainRoute?.());
         void store.readConnections?.({ fresh: true });
     }
     const rows = createModelList({ ...list, el: grid, input, id,
@@ -102,6 +115,7 @@ export function openModelSheet({ anchor, label = 'Model', head = null, list, tie
     const paint = () => {
         if (closed) return;
         readMainPin();
+        readKeyPlans();
         rows.paint();
         strip.paint(tier.view());
         position?.reposition();

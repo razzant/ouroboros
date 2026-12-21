@@ -41,6 +41,56 @@ _PROBE_FUNCTION = {"name": "provider_test", "description": "Confirms that this c
                                   "required": ["ok"], "additionalProperties": False}}
 
 
+def kimi_test_model(settings: Mapping[str, Any], connection: str) -> str:
+    """First configured native ID on this key, without discovery: Main chat, Models, Agents, then Second check."""
+    from ouroboros.compatible_profiles import KIND
+    from ouroboros.composer_cognition import MAIN_CHAT_MODEL_KEY
+    from ouroboros.configured_subagents import SOURCE_UNDECIDED, resolve_configured_subagents
+    from ouroboros.model_slots import MODEL_ROLE_SETTINGS, model_role_local_key
+    from ouroboros.provider_models import ACTIVE_MODEL_SETTING_KEYS, parse_model_route
+    from ouroboros.route_choice import box_checked
+    from ouroboros.safety_config import SAFETY_RECHECK_MODEL_KEY
+
+    def on_key(text: Any, *, use_local: bool | None = None) -> str:
+        route = parse_model_route(text, use_local=use_local)
+        return route.model.strip() if route.valid and route.kind == KIND and route.connection == connection else ""
+
+    # Roles with a box keep their lane even if the ID ends in " (local)"; boxless choices read the suffix.
+    # Only the fallback chains separate IDs by commas. The legacy chain shares the modern chain's local box.
+    legacy_fallback = "OUROBOROS_MODEL_FALLBACK"
+    chains = {MODEL_ROLE_SETTINGS["fallback"], legacy_fallback}
+    boxes = {key: box for role, key in MODEL_ROLE_SETTINGS.items() if (box := model_role_local_key(role))}
+    boxes[legacy_fallback] = model_role_local_key("fallback")
+    for key in (MAIN_CHAT_MODEL_KEY, *ACTIVE_MODEL_SETTING_KEYS):
+        if key in {MODEL_ROLE_SETTINGS["websearch"], SAFETY_RECHECK_MODEL_KEY}:
+            continue
+        text = str(settings.get(key) or "")
+        local = box_checked(settings.get(box)) if (box := boxes.get(key)) else None
+        for choice in text.split(",") if key in chains else (text,):
+            if model := on_key(choice, use_local=local):
+                return model
+
+    resolution = resolve_configured_subagents(settings)
+    catalog = resolution.config if resolution.source != SOURCE_UNDECIDED else None
+    if catalog is not None:
+        for row in catalog.items:
+            # The roster switch withholds delegation, while review_pool_slots still uses marked, enabled rows.
+            if row.enabled and not row.route.is_session and (catalog.enabled or row.review_eligible):
+                if model := on_key(row.route.target_id):
+                    return model
+    return on_key(settings.get(SAFETY_RECHECK_MODEL_KEY))
+
+
+def kimi_test_no_model(profile: str) -> str:
+    """The place to give a Kimi key a model while keeping its own plan."""
+    from ouroboros import kimi_code, kimi_payg
+
+    key, model = {kimi_code.PROFILE: ("Kimi Code membership key", "k3.1-pro"),
+                  kimi_payg.PROFILE: ("Kimi Open Platform key", "kimi-k3.1-pro")}[profile]
+    return (f"No model chosen: in Models or Agents, choose this {key} with a model ID such as {model}, then Test "
+            "again once that is saved (in setup: after Start Ouroboros)")
+
+
 class ProbeEnvelopeError(RuntimeError):
     """A provider returned HTTP success without a completion envelope."""
 
