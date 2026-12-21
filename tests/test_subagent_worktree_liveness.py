@@ -17,6 +17,7 @@ from ouroboros import body_candidate
 from ouroboros import subagent_worktrees as sw, worktree_removal
 from ouroboros.platform_layer import _lock_identity
 from ouroboros.task_results import write_task_result
+from tests._cancel_intents_shared import qenv  # noqa: F401 -- the queue fixture of the accepted-start test
 
 
 def _git(repo, *args):
@@ -555,6 +556,118 @@ def test_a_finished_helpers_copy_goes_before_its_term_once_its_exact_result_is_d
     assert _prune(world, live=live, reasons=reasons) == {"removed": 1, "kept": 0} and reasons == {}
     assert not path.exists() and sw.list_worktrees(data) == []
     assert worktree_removal.early_release(row, data, live) == expected  # what it went by, from the task facts alone
+
+
+@pytest.mark.parametrize("executes", ["inside", "elsewhere"])
+def test_a_copy_released_before_its_term_stays_while_a_requested_start_executes_inside_it(world, executes):
+    """Its line is over, so age holds it no longer; a start its helper requested that is not yet bound may still have an
+    engine session at work inside it, and the copy stays (``custody_held``) until that start is closed. A start that
+    executes elsewhere and only names the copy as its target holds nothing."""
+    from ouroboros import delegate_custody as custody
+    from tests.test_child_scratch_custody import CHILD
+
+    repo, data, root = world
+    path, _row = _helper(world, lead="completed")
+    where = path / "pkg" if executes == "inside" else root / "a-review-seat"
+    assert custody.emit(data, custody.START_REQUESTED, {
+        "invocation_id": "inv-1", "task_id": CHILD, "request": {"prompt": "x"}, "execution_root": str(where),
+        "target_root": str(path)})
+    live, reasons = (lambda _task: False), {}
+    if executes == "inside":
+        assert _prune(world, live=live, reasons=reasons) == {"removed": 0, "kept": 1} and path.is_dir()
+        assert reasons == {str(path): "custody_held"}
+        assert custody.emit(data, custody.START_FAILED, {
+            "invocation_id": "inv-1", "task_id": CHILD, "definite": True, "error": "refused"})
+        reasons.clear()
+    assert _prune(world, live=live, reasons=reasons) == {"removed": 1, "kept": 0} and reasons == {} and not path.exists()
+
+
+@pytest.mark.parametrize("bound_first", [False, True], ids=["retired_before_the_reconcile", "bound_before_the_pass"])
+def test_a_start_the_engine_accepted_keeps_its_helpers_copy_whichever_pass_runs_first(world, qenv, monkeypatch, bound_first):  # noqa: F811
+    """An acting helper started an in-place run in its own copy. Its worker died after the engine accepted the start and
+    before STARTED was recorded; the queued retry of the same id was stopped, so the task is cancelled, owes no capture
+    and has no local owner: only custody speaks for the session. The copies' pass and the delegated reconcile run on
+    cadences of their own, so either may come first. The copy stays in both orders, held by the requested start and then
+    by the run the reconcile binds, and nothing the session writes meanwhile is lost with it."""
+    import threading
+
+    from ouroboros import cancel_intents, claudexor_daemon, delegate_custody as custody, delegate_directory
+    from ouroboros import server_maintenance as sm
+    from ouroboros.task_results import load_task_result
+    from tests._delegated_transport_shared import _LiveRunStub
+
+    class Accepted(_LiveRunStub):
+        """The engine that holds the accepted start: a lookup finds its run, still running; nothing is submitted again."""
+        store_identity = "test-engine-store"
+
+        def operations(self):
+            return [{"method": "POST", "path": "/v2/runs/lookup"}]
+
+        def lookup_run(self, body, *, idempotency_key):
+            assert idempotency_key == "accepted"
+            return {"status": "found", "storeId": self.store_identity,
+                    "handle": {"jobId": "job", "runId": self.run_id, "state": "running"}}
+
+        def get_run(self, rid, **_kwargs):
+            return {"lastSeq": 1, "summary": {"state": "running", "effectiveAccess": "workspace_write"}}
+
+        def start_run(self, *_args, **_kwargs):
+            raise AssertionError("an accepted start is looked up, never sent again")
+
+    repo, data, root = world
+    engine, task = Accepted("accepted-run"), "acting"
+    for name, value in (("DRIVE_ROOT", data), ("QUEUE_SNAPSHOT_PATH", data / "state" / "queue_snapshot.json"),
+                        ("INITIALIZED", True), ("_emit_cancel_task_done", lambda *_a, **_k: None)):
+        monkeypatch.setattr(qenv.q, name, value)
+    monkeypatch.setattr(sm, "DATA_DIR", data)
+    monkeypatch.setattr(sm, "_stop_requested", lambda token=None: token is not None and token.is_set())
+    monkeypatch.setattr(claudexor_daemon, "read_owned_gateway", lambda: engine)
+    monkeypatch.setattr(claudexor_daemon, "ensure_owned_gateway", lambda: engine)
+    path = _copy(world, task)
+    _age(data)
+    acting = dict(workspace_root=str(path), workspace_mode="self_worktree", parent_task_id="parent", root_task_id="parent",
+                  delegation_role="subagent",
+                  task_constraint=dict(mode="acting_subagent", surface="self_worktree", write_root=str(path)))
+    write_task_result(data, "parent", "running")
+    write_task_result(data, task, "running", **acting)
+    assert custody.record_start_requested(
+        data, task_id=task, invocation_id="accepted", idempotency_key="accepted", route="r", project_id="p",
+        project_owned=False, root_task_id="parent", parent_task_id="parent", daemon_store_id=engine.store_identity,
+        execution_root=str(path), target_root=str(path), resource_ref=delegate_directory.in_place_ref(),
+        request=dict(prompt="edit", primaryHarness="r", model="m", access="workspace_write",
+                     execution=dict(workspaceRoot=str(path), delegated=True)))
+    write_task_result(data, task, "interrupted")  # the worker died; the retry of the same id waits in the queue
+    qenv.q.PENDING.append(dict(id=task, _attempt=2, chat_id=0, drive_root=str(data), **acting))
+    cancel_intents.request_cancel(data, task, source="owner", reason="Stop")
+    assert qenv.tl.cancel_task_custody(task, deliver=False) == qenv.tl.CANCEL_CANCELLED and not qenv.q.PENDING
+    stored = load_task_result(data, task)
+    assert stored["status"] == "cancelled" and stored["artifact_status"] == "missing" and not stored.get("native_capture_pending")
+    assert qenv.q.task_settlement_liveness(task) is False
+
+    def reconcile():
+        custody.reconcile_orphaned_runs(data, {"parent"}, gateway_factory=lambda: engine, observe_pending=lambda: True,
+                                        attach_remote=False)
+
+    remove, late = sw.work_domain.remove_tree, []
+
+    def removing(folder, **kwargs):
+        if pathlib.Path(folder) == path:  # the session's next write lands while the copy is being removed
+            late.append((path / "late.txt").write_text("written by the running session", encoding="utf-8"))
+        return remove(folder, **kwargs)
+
+    monkeypatch.setattr(sw.work_domain, "remove_tree", removing)
+    if bound_first:
+        reconcile()
+    writers = delegate_directory.live_direct_writers(data, task, path)
+    assert writers == (["run accepted-run"] if bound_first else ["start accepted"])
+    sm._prune_worktrees(threading.Event())
+    assert path.is_dir() and late == [], "the copy is the accepted session's working directory"
+    assert [row["task_id"] for row in sw.list_worktrees(data)] == [task]
+    if not bound_first:
+        reconcile()
+    assert delegate_directory.live_direct_writers(data, task, path) == ["run accepted-run"]
+    sm._prune_worktrees(threading.Event())
+    assert path.is_dir() and late == [], "bound: the copy is its run's until the run settles"
 
 
 @pytest.mark.parametrize("case", [

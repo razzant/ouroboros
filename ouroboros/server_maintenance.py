@@ -436,7 +436,7 @@ def _periodic_supervisor_maintenance(
             _duty_busy(latch, CUSTODY_SWEEP_SEC)
     # Finished copies leave on their own stamps and latches, never behind the custody pass's delegated reconcile, nor
     # helper copies behind review copies: each retirer reads custody fresh for what it judges and keeps what it cannot
-    # prove, so a run the reconcile has not settled yet only holds its copy until the next pass.
+    # prove, so a run the reconcile has not settled, or a start it has not bound, holds its copy until a later pass.
     for name, latch in _COPY_RETIREMENT_LOCKS.items():
         if now - _LAST_COPY_RETIREMENT[name] > CUSTODY_SWEEP_SEC:
             if latch.acquire(blocking=False):
