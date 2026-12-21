@@ -204,7 +204,8 @@ def _pinned(selectors: List[Dict[str, Any]], taken: List[Tuple[str, Entry]], fil
     """Name a selected copy whose historical scope, open membership or task binding might be lost. Reuse
     ``first_copies``' slots: an extra row in a slot can be a rival copy or another text at the same time."""
     task = any(selector.get("task_ids") is not None for selector in selectors)
-    pinned = coverage.task_opening_pins((entry for _, entry in taken), filed) if task else set()
+    keep_openings = task or len(selectors) > 1 or any(s.get("conversation") is True for s in selectors)
+    pinned = coverage.opening_pins((entry for _, entry in taken), filed) if keep_openings else set()
     wide = mixed_rooms or any(selector.get("to") and not selector.get("from") for selector in selectors)
     if len(selectors) < 2 or not (wide or task):
         return pinned

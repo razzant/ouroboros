@@ -46,7 +46,7 @@ from ouroboros.chronicle_import import LEGACY_ROOM_ID, legacy_frontier, row_line
 from ouroboros.chronicle_store import STORY_KINDS, ChronicleStore, capture, draft_signer, source_time_span
 from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
 from ouroboros.dialogue_provenance import in_reading_order, rooms_read_by_time, row_author
-from ouroboros.memory_coverage import STREAM_ORDER
+from ouroboros.memory_coverage import STREAM_ORDER, projected_opening
 from ouroboros.store import StoreError
 from ouroboros.text_sentences import first_sentence
 from ouroboros.tool_capabilities import result_window
@@ -699,8 +699,7 @@ def _unseen(root: Path, entries: List[memory_inventory.Entry], matched: List[mem
 def _choose(copies: List[memory_inventory.Entry], room: str, asked: List[tuple], intervals: List[tuple],
             at: Mapping[int, int], read: Optional[Tuple[int, int]], present: set, frontier: int, opened: set, open_tasks: set,
             may_open: set, possible_open_tasks: Optional[set], earlier: dict, unseen: set) -> Optional[memory_inventory.Entry]:
-    """First provable selector wins. Unproved selectors share a default room; a conversation may hold other rooms.
-    An unknown task binding matches Main's own copies together by digest, but can change which copies a Project holds."""
+    """First provable selector wins; unproved selectors share a default room except conversations spanning rooms."""
     sha, room_taken = copies[0][0]["row_sha256"], False
     read, below, deferred, possible = read if sha in unseen else None, sha not in present, [], set()
     for (start, _end, conversation, tasks, own), (low, high, first, last) in zip(asked, intervals):
@@ -721,11 +720,11 @@ def _choose(copies: List[memory_inventory.Entry], room: str, asked: List[tuple],
             continue
         take = min(inside, key=lambda entry: entry[2]) if stream else inside[0]
         sure = take if first <= at[take[2]] <= last else None
-        task_holds = True if tasks is None else _holds(tasks, take[1])
+        may_vary = (stream or len(asked) > 1) and projected_opening(room, take)
+        task_holds = None if may_vary else True if tasks is None else _holds(tasks, take[1])
         if own and task_holds and not maybe_open:
             return sure if not possible or possible == {take[2]} else None
         if maybe_open or (task_holds is None if own else conversation or not room_taken):
-            may_vary = task_holds is None and (room, take[0]["chat_id"]) != (_MAIN, 1)
             possible.update(entry[2] for entry in (inside if sure is None or may_vary else (take,)))
         room_taken = room_taken or not (own or conversation or maybe_open) and task_holds is True and sure is not None
         deferred.append(sure)

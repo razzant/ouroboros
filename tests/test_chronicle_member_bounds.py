@@ -119,14 +119,14 @@ def _follow(ctx, room, first, last):
     return [ref for ref, _words in _read_items(text, room)]
 
 
-def _follow_all(ctx, listing):
-    """Follow every reader a members listing prints: the rows they return, and the stream positions then read."""
+def _follow_all(ctx, listing, room=_ROOM):
+    """Follow every reader a members listing prints, then inspect the stream positions read in ``room``."""
     opened = []
     for args in _CALL.findall(listing):
         match = _ROW_ARGS.fullmatch(args)
         assert match, listing
         opened.extend(_follow(ctx, *match.groups()))
-    return opened, memory_reading.record_of(ctx)['rooms'][_ROOM]['read']
+    return opened, memory_reading.record_of(ctx)['rooms'][room]['read']
 
 
 def _reader(first, last):
@@ -756,9 +756,10 @@ def test_task_moved_after_telling_does_not_change_another_tasks_copy(copied_room
     assert journal.log_path.read_bytes() == before
 
 
-@pytest.mark.parametrize('kind', ['page', 'telling'])
 @pytest.mark.parametrize('legacy', [True, False], ids=['retained', 'pinned'])
-def test_a_later_project_binding_does_not_substitute_a_saved_opening(tmp_path, monkeypatch, kind, legacy):
+@pytest.mark.parametrize(('kind', 'selection'), [(kind, selection) for kind in ('page', 'telling')
+    for selection in ('tasks', 'lineage', 'conversation', 'open_to')] + [('telling', 'ranges')])
+def test_a_later_project_binding_does_not_substitute_a_saved_opening(tmp_path, monkeypatch, kind, legacy, selection):
     from ouroboros.owner_relay import owner_row_source
     from ouroboros.projects_registry import bind_task_to_project, create_project
 
@@ -776,8 +777,13 @@ def test_a_later_project_binding_does_not_substitute_a_saved_opening(tmp_path, m
     assert [pos for _, _, pos in chat_chain.iter_room_rows(tmp_path, room)] == [0, 3, 1, 4]
     writer = _context(tmp_path, room=room)
     assert _follow(writer, room, _address(start), _address(end)) == list(map(_address, (start, opening, middle, end)))
-    selector = {'task_ids': [_WORK]}
-    args = {'covers': selector} if kind == 'page' else {'over': [dict(selector, room_id=room)]}
+    selector = {'tasks': {'task_ids': [_WORK]}, 'lineage': {'task_ids': [_WORK, 'other01']},
+                'conversation': {'to': _address(end), 'conversation': True},
+                'open_to': {'to': _address(end)}}.get(selection)
+    if selection == 'ranges':
+        args = {'over': [{'room_id': room, 'from': _address(row), 'to': _address(end)} for row in (middle, start)]}
+    else:
+        args = {'covers': selector} if kind == 'page' else {'over': [dict(selector, room_id=room)]}
     with monkeypatch.context() as retained:
         if legacy:
             retained.setattr(memory_coverage, 'copy_hints', lambda *_args, **_kwargs: {})
@@ -795,10 +801,44 @@ def test_a_later_project_binding_does_not_substitute_a_saved_opening(tmp_path, m
         assert match and match[1] == room, listing
         _follow(reader, *match.groups())
     read = memory_reading.record_of(reader)['rooms'][room]['read']
-    assert {pos for pos in range(5) if memory_reading.inside(read, pos)} == (original - {3} if legacy else original), listing
-    assert ('4 recorded, 3 found, 1 missing' if legacy else '4 recorded, 4 found, 0 missing') in listing, listing
-    assert stored.get('copies', {}) == ({} if legacy else {chat_chain.source_row_id(opening): 3})
+    missing = legacy and selection != 'open_to'
+    assert {pos for pos in range(5) if memory_reading.inside(read, pos)} == (original - {3} if missing else original), listing
+    assert ('4 recorded, 3 found, 1 missing' if missing else '4 recorded, 4 found, 0 missing') in listing, listing
+    assert stored.get('copies', {}) == ({} if legacy or selection == 'open_to' else {chat_chain.source_row_id(opening): 3})
     assert journal.log_path.read_bytes() == before
+
+
+@pytest.mark.parametrize('selector', ['tasks', 'conversation'])
+def test_retained_native_project_input_keeps_the_provable_first_stream_copy(tmp_path, monkeypatch, selector):
+    from ouroboros.owner_relay import owner_row_source
+    from ouroboros.projects_registry import bind_task_to_project, create_project
+
+    _dialogue.confirm_first_use(tmp_path)
+    project = create_project(tmp_path, 'native-coverage', name='Native coverage')
+    chat = project['chat_id']
+    room = str(chat)
+    start, middle, end = (_row(minute, text, chat_id=chat, direction='out', task_id=_WORK) for minute, text in (
+        (1, 'Start.'), (3, 'Middle.'), (4, 'End.')))
+    owner = _row(2, 'Native owner line stored twice.', chat_id=chat, direction='in')
+    journal = resume_import_behind_live_rows(tmp_path, monkeypatch, start, owner, [middle, dict(owner)])
+    dialogue_store.append(tmp_path, 'chat', end)
+    ref, text = owner_row_source(owner)
+    bind_task_to_project(tmp_path, _WORK, project['id'], origin={'ref': ref, 'text': text, 'snapshot': {'projectable': True}})
+    assert [pos for _, _, pos in chat_chain.iter_room_rows(tmp_path, room)] == [0, 3, 1, 2, 4]
+    writer = _context(tmp_path, room=room)
+    _follow(writer, room, _address(start), _address(start))
+    _follow(writer, room, _address(middle), _address(end))
+    covers = {'task_ids': [_WORK]} if selector == 'tasks' else {'to': _address(end), 'conversation': True}
+    with monkeypatch.context() as retained:
+        retained.setattr(memory_coverage, 'copy_hints', lambda *_args, **_kwargs: {})
+        node = _write(writer, 'page', room_id=room, covers=covers)['node_id']
+    before = journal.log_path.read_bytes()
+    reader = _context(tmp_path, task='reader03', room=room)
+    listing = _memory_read(reader, node_id=node, members=True)
+    opened, read = _follow_all(reader, listing, room)
+    assert Counter(opened) == Counter(map(_address, (start, middle, owner, end))), listing
+    assert {pos for pos in range(5) if memory_reading.inside(read, pos)} == {0, 1, 2, 4}, listing
+    assert '4 recorded, 4 found, 0 missing' in listing and journal.log_path.read_bytes() == before
 
 
 def test_a_retained_task_telling_can_fall_back_to_rows_below_the_frontier(copied_room, tmp_path, monkeypatch):

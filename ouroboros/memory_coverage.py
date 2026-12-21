@@ -19,6 +19,7 @@ from functools import cache
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, TypeVar
 
 from ouroboros.chronicle_rules import own_draft
+from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
 from ouroboros.memory_reading import ProjectChats, inside, needs_exact_span, row_keys
 
 
@@ -344,7 +345,7 @@ def restrict(covers: Dict[str, Any], kept: List[Tuple[Dict[str, Any], Dict[str, 
     named notes (with their tasks): the rows, their bounds and stream span (``reader_ends``, which reads coordinates
     under ``root`` for a selector of ``STREAM_ORDER``), tasks and times; a conversation's room map keeps only what
     is kept. ``copies`` (``copy_hints``) pins selected occurrences that a reader cannot infer safely; see
-    ``task_opening_pins`` for a binding that may change. ``memory_members`` reads that copy, no other."""
+    ``opening_pins`` for an input whose binding may change. ``memory_members`` reads that copy, no other."""
     from ouroboros import chat_chain
     from ouroboros.chronicle_store import source_time_span
 
@@ -361,8 +362,8 @@ def restrict(covers: Dict[str, Any], kept: List[Tuple[Dict[str, Any], Dict[str, 
     if kept and root is not None:
         memo: Dict[str, dict] = {}
         first_copies = chat_chain.first_copies(root, kept, memo)
-        if covers.get("mode") == "tasks":
-            copied |= task_opening_pins(kept, memo["slots"])
+        if covers.get("mode") in STREAM_ORDER:
+            copied |= opening_pins(kept, memo["slots"])
         if named := copy_hints(kept, copied, first_copies):
             out["copies"] = named
     if isinstance(covers.get("rooms"), dict):
@@ -373,13 +374,22 @@ def restrict(covers: Dict[str, Any], kept: List[Tuple[Dict[str, Any], Dict[str, 
     return out
 
 
-def task_opening_pins(kept: Iterable[RowEntry], filed: Mapping[Any, Any]) -> set[str]:
-    """An inbound task source can admit another copy when its Project bindings change. Pin a contested slot
-    even if the room holds just its first copy today. ``filed`` is the existing batched first-copy probe."""
+def opening_pins(kept: Iterable[RowEntry], filed: Mapping[Any, Any]) -> set[str]:
+    """Pin a contested input before a binding changes room admission or which task selects it. A room may hold
+    just the first copy today. ``filed`` is the existing batched first-copy probe."""
     from ouroboros import chat_chain
 
     return {address["row_sha256"] for address, row, _pos in kept
             if row.get("direction") == "in" and len(filed.get(chat_chain.row_slot(row), ())) > 1}
+
+
+def projected_opening(room: str, entry: RowEntry) -> bool:
+    """An incoming row read in another Project can be reached there solely by an opening reference:
+    ``room_holds`` admits its first stored copy and any independently reached copies. Task lineage alone
+    does not show which of those probes worked when the record was written. Main's inbound probes apply to
+    all copies by their physical chat or Telegram identity; a Project's own native rows use its chat probe."""
+    address, row, _pos = entry
+    return room != str(WEB_UI_CHAT_ID) and row.get("direction") == "in" and str(address["chat_id"]) != room
 
 
 def copy_hints(kept: Iterable[RowEntry], copied: set, first: set) -> Dict[str, int]:
