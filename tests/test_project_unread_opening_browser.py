@@ -642,6 +642,7 @@ def test_docked_project_credits_a_shared_notice_only_after_arrival(direct_server
 
 
 @pytest.mark.parametrize("opening, engine", [("start", "chromium"), ("files", "chromium"), ("files-phone", "webkit"),
+                                             ("late-cursor", "chromium"),
                                              ("project-closed", "webkit"), ("pressed-again", "chromium")])
 def test_an_unread_main_opens_on_the_reply_its_cards_buried(direct_server_with_data, monkeypatch, opening, engine):
     from ouroboros.projects_registry import create_project
@@ -686,7 +687,30 @@ def test_an_unread_main_opens_on_the_reply_its_cards_buried(direct_server_with_d
             load(lambda: page.goto(url, wait_until="domcontentloaded"))
             news = revision()
             assert _wait_for(page, lambda: news in writes, attempts=200), "Main opened read"
-            if opening == "start":
+            if opening == "late-cursor":
+                # The first preferences read outlasts a round-trip through Files. Returning while the
+                # cursor is unknown must not count as a jump to a place the reader chose in the feed.
+                _bury_main(bus, cards=160)
+                news = revision()
+                held = []
+                holding = True
+
+                def hold_cursor(route):
+                    if holding and route.request.method == "GET":
+                        held.append(route)
+                    else:
+                        route.continue_()
+
+                page.route("**/api/ui/preferences", hold_cursor)
+                load(lambda: page.reload(wait_until="domcontentloaded"), '#chat-messages[data-history-hydrated="true"]')
+                go("files")
+                go("chat")
+                assert held and news not in writes
+                holding = False
+                for route in held:
+                    route.continue_()
+                page.unroute("**/api/ui/preferences", hold_cursor)
+            elif opening == "start":
                 _bury_main(bus, cards=160)  # came while the app was closed: drawn folded, so a card per word
                 news = revision()
                 load(lambda: page.reload(wait_until="domcontentloaded"), "#chat-messages > *")  # its cards, at least

@@ -191,7 +191,7 @@ export function createChatInstance({
     // defers its first hydration to it (bounded by an unconditional deadline).
     isProjectOpening = null,
     onHistoryRetry = null,
-    onReadingLatest, revealQuotedSource, isReadExposed = () => true,
+    onNavigate, onReadingLatest, revealQuotedSource, isReadExposed = () => true,
 }) {
     const container = mountEl || document.getElementById('content');
     const chatSessionId = getOrCreateChatSessionId(sessionStorage, globalThis.crypto);
@@ -627,7 +627,7 @@ export function createChatInstance({
     const reading = createChatReadingPosition({
         feed: messagesDiv, alive: () => !destroyed, band, wakeRow: node => rowSleep.wake(node),
         afterWrite: () => { rowSleep.flush(); updateRoomWork(); }, activity: () => { _hasNewActivity = true; },
-        updateButton: updateScrollButton,
+        updateButton: updateScrollButton, onNavigate,
         visible: () => !destroyed && isInstanceVisible(),
         ready: () => historyLoaded && anchorOwnersReady(reading.target?.historyAnchor, reviewHydrator.ready),
         anchors: { serialize: serializeTimelineAnchor, restore: restoreVisibleTimelineAnchor, capture: captureVisibleTimelineAnchor },
@@ -2452,7 +2452,7 @@ export function createChatInstance({
         openSettings, onLayout: () => updateMessagesPadding(),
         onSent: showSent, readingBack: () => !reading.stick && reading.ownMove });
 
-    // A send the composer made, shown in the feed: the bubble, its doubt until the host's saved echo, `Sending...`.
+    // Show a sent bubble as `Sending...` until the host's saved echo.
     function showSent({ text, frame, reply, result, views }) {
         const sentTs = new Date().toISOString();
         reading.cancel(); // an accepted Send supersedes any saved place
@@ -2500,9 +2500,9 @@ export function createChatInstance({
     function presentHeld() {
         return historyLoaded && !catchUp.owed && !historyWindow?.failed && !historyPager.getState().away && !historyWindow?.horizonGap;
     }
-    async function showLatest({ arrive = false, reason = 'navigate' } = {}) {
+    async function showLatest({ arrive = false, reason = 'navigate', automatic = arrive || reason === 'resume' } = {}) {
         if (reading.returning && reading.arriving === null && !arrive) { reading.followAfterLayout(); return; }
-        const here = roomVisit(), claim = reading.claim(arrive === true);
+        const here = roomVisit(), claim = reading.claim(arrive, automatic);
         const current = () => here() && claim();
         historyPager.toPresent();
         cardRowAnchors.toPresent();
