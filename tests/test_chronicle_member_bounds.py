@@ -945,13 +945,17 @@ def test_owner_words_no_task_names_are_read_at_the_copy_the_range_held(tmp_path,
     assert [memory_reading.inside(read, pos) for pos in range(5)] == [True, True, bound, not bound, True], read
 
 
-def test_a_single_selector_over_owner_words_names_no_copy(tmp_path, monkeypatch):
-    """Owner words stored twice, taken by {to} alone: no task selector stands beside it, so nothing is pinned."""
+def test_a_single_selector_pins_the_owner_words_it_took(tmp_path, monkeypatch):
     journal, (owner, early, closing), opening = _copied(tmp_path, monkeypatch, _row(2, 'Owner words delivered twice.'))
     ctx = _context(tmp_path)
     _follow(ctx, _ROOM, _address(opening), _address(closing))
     node = _write(ctx, 'telling', text='Up to the early answer.', over=[{'room_id': _ROOM, 'to': _address(early)}])['node_id']
-    assert 'copies' not in journal.get(node)['over']['scope']['rooms'][_ROOM]
+    assert journal.get(node)['over']['scope']['rooms'][_ROOM]['copies'] == {chat_chain.source_row_id(owner): 3}
+    follower = _context(tmp_path, task='reader03')
+    listing = _memory_read(follower, node_id=node, members=True)
+    opened, read = _follow_all(follower, listing)
+    assert Counter(opened) == Counter(map(_address, (opening, owner, early))), listing
+    assert {pos for pos in range(5) if memory_reading.inside(read, pos)} == {0, 1, 3}, listing
 
 
 @pytest.mark.parametrize('case', ['ambiguous', 'sole', 'same'])
