@@ -857,7 +857,10 @@ def carry_overload_return(owner, choice, failure, role, answer):
                    "refusal": failure["llm_call_id"]}
     if pending["primary"] == home and pending["role"] == owner.primary_route["role"]:
         choice["overload_return"] = {**pending, "spare": spare, "spare_role": role}
-        choice["overload_return"].pop("awaiting_answer", None)
+        if answer.get("awaiting_answer"):
+            choice["overload_return"]["awaiting_answer"] = True
+        else:
+            choice["overload_return"].pop("awaiting_answer", None)
 
 
 def request_due_return(limit, transport_wait) -> bool:

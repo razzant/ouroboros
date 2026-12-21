@@ -1264,6 +1264,19 @@ def _init_call_round_usage(accumulated_usage: Dict[str, Any], round_idx: int) ->
     return execution_id, round_id
 
 
+def _repeat_blocked(usage, round_id):
+    """Keep the unknown-outcome and repeat records only for the round that owns them."""
+    restored = legacy_transport_round(usage)
+    if restored is None or restored.get("round_id") != round_id:
+        usage.pop(RESTORED_UNKNOWN_ROUND_KEY, None)
+    if timeout_repeat_blocked(usage):
+        return True
+    record = usage.get(TIMEOUT_REPEAT_KEY)
+    if record and not record.get("state") and record.get("round_id") != round_id:
+        usage.pop(TIMEOUT_REPEAT_KEY, None)
+    return False
+
+
 def call_llm_with_retry(
     llm: LLMClient, messages: List[Dict[str, Any]], model: str,
     tools: Optional[List[Dict[str, Any]]], effort: str, max_retries: int,
@@ -1303,13 +1316,8 @@ def call_llm_with_retry(
     resume_send = legacy_resume_send(accumulated_usage, round_idx)
     if resume_send is not None and not legacy_resume_send_available(resume_send, task_id, round_id):
         return None, None
-    restored = legacy_transport_round(accumulated_usage)
-    if restored is None or restored.get("round_id") != round_id:
-        accumulated_usage.pop(RESTORED_UNKNOWN_ROUND_KEY, None)
-    record = accumulated_usage.get(TIMEOUT_REPEAT_KEY) or {}
-    if timeout_repeat_blocked(accumulated_usage): return None, None
-    if record and not record.get("state") and record.get("round_id") != round_id:
-        accumulated_usage.pop(TIMEOUT_REPEAT_KEY, None)  # legacy, unrelated round
+    if _repeat_blocked(accumulated_usage, round_id):
+        return None, None
     context_fit_event_fields = _context_fit_event_fields(accumulated_usage) if physical_context is not None else {}
     overload_trial = return_call is not None and return_call.overload_trial
     transient_budget = 1 if local_consideration or overload_trial or resume_send is not None else _attempt_loop_budget(max_retries, attempt_cap)
@@ -1443,9 +1451,10 @@ def call_llm_with_retry(
             accumulated_usage["_observed_route"] = observed_route_stamp(usage)
             add_usage(accumulated_usage, usage)
             fold_retrieval_usage(accumulated_usage, usage)
+            rejected = return_call is not None and _rejected_return_cut(usage, msg, later_output_limit)
             response_ref = record_main_response(
                 drive_root, task_id=task_id, llm_call_id=llm_call_id,
-                rejected_cut=return_call is not None and _rejected_return_cut(usage, msg, later_output_limit),
+                rejected_cut=rejected,
                 msg=msg, usage=usage, accumulated_usage=accumulated_usage, call_ids=call_ids,
                 model=model, display_model=display_model, provider=provider, use_local=use_local,
                 request_ref=request_ref, physical=physical, host_route=host_route,
@@ -1462,13 +1471,15 @@ def call_llm_with_retry(
             )
             tool_calls = msg.get("tool_calls") or []
             content = msg.get("content")
-            if local_consideration and not included:
+            excluded = local_consideration and not included
+            if not excluded:
+                _replace_response_meta(response_meta_out, usage, msg, later_output_limit=later_output_limit)
+                accumulated_usage["_presence_pre_dispatch_only"] = False
+            if excluded or (rejected and usage_reply_usability(usage, msg) == "usable" and (content or tool_calls)):
                 attempts.close(None, accumulated_usage)
                 _emit_main_llm_call_state(event_queue, call_identity, "failed", capture=physical,
                                           processing_last=answered_receipt(usage), response_received_at=response_received_at)
-                return None, cost  # the reply is retained above, but cannot act for the original room
-            accumulated_usage["_presence_pre_dispatch_only"] = False  # a response has been received
-            _replace_response_meta(response_meta_out, usage, msg, later_output_limit=later_output_limit)
+                return (None if excluded else msg), cost  # only trial_result consumes the cut; it is not a finished round
             # A provider-stated terminal that is no result reads as a reply without usable output (``reply_usability``).
             if usage_reply_usability(usage, msg) == "unusable" or (not tool_calls and (not content or not content.strip())):
                 event_type, is_provider_glitch, permanent = _record_and_emit_empty_response(

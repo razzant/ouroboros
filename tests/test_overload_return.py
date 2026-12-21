@@ -309,6 +309,7 @@ def test_partial_trial_never_transfers_authorship_or_executes_calls(main_call, m
     assert run.models == [A, B, A, B] and run.text == "continued"
     assert run.usage["primary_return_results"][0]["status"] == "no_accepted_response"
     assert [r["to_binding"][0] for r in run.usage["accepted_routes"]] == [SIBLING]
+    assert run.usage["rounds"] == 2  # both B replies, not the rejected A fragment
     sent = str(run.uploads[-1][0]["messages"])
     assert "partial reply was not accepted" in sent and ("cut-call" in sent) == calls
     assert "partial text from A" not in sent
@@ -629,6 +630,31 @@ def test_proved_release_rebuilds_trial_without_losing_spare_replay(main_call, mo
     text, _, _, _ = _run_sibling_loop(ctx, tools, events)
     assert text == "stayed" and [payload["model"] for payload, _ in gateway.uploads[4:]] == [A, B]
     assert "spare-replay" not in str(gateway.uploads[4][0]) and "spare-replay" in str(gateway.uploads[5][0])
+
+
+@pytest.mark.parametrize("refused", [True, False])
+def test_first_spare_cut_keeps_the_exclusion_until_a_whole_reply(main_call, monkeypatch, clock, refused):
+    def partial():
+        row, state = _cut()
+        row["message"]["tool_calls"] = _step(clock, 100)()[0]["message"]["tool_calls"]
+        return row, state
+
+    run = _scripted_round(main_call, monkeypatch, [SIBLING, THIRD], {
+        A: [_overload(), _step(clock, 410), _says("home")], B: [partial, _BAD if refused else _step(clock, 400), _says("missed")],
+        C: [_step(clock, 400), _says("missed")]})
+    assert run.models == [A, B, B, *([C] if refused else []), A, A] and run.text == "home"
+    assert run.usage["primary_return_results"][0]["retry_after_until_ts"] == 1800000337
+
+
+def test_saved_refusal_does_not_invent_an_empty_reply(monkeypatch):
+    from ouroboros import loop
+    from ouroboros import loop_output_exhaustion as recovery
+
+    ctx = SimpleNamespace(accumulated_usage={recovery.KEY: {"return_walk": "provider_transient"}}, messages=[], llm_trace={})
+    monkeypatch.setattr(loop, "_live_delivery_candidate", lambda _: None)
+    monkeypatch.setattr(loop, "_forced_fallback_result", lambda c, trace, text, *a, **k: (text, c.accumulated_usage, trace))
+    text, usage, _ = recovery.finish(ctx, reason="deadline")
+    assert "return to the primary" in text and "length-limited" not in text and usage["reason_code"] == "deadline"
 
 
 def test_replacement_spare_needs_a_whole_reply_before_the_due_trial(main_call, monkeypatch, clock):

@@ -613,8 +613,10 @@ def _return_cut(owner, msg):
 
 
 def fallback_answer(owner, msg, receipt):
-    """Ordinary cut handling still owns the intermediate reply; it cannot authorize a return."""
-    return receipt if msg is not None and not _return_cut(owner, msg) else None
+    """An adopted cut provides a binding for the exclusion, not permission to return yet."""
+    if not receipt or (msg is not None and not _return_cut(owner, msg)):
+        return receipt
+    return {**receipt, "awaiting_answer": True}
 
 
 def returning(ctx):
@@ -822,6 +824,9 @@ def finish(ctx: Any, *, reason: str = REASON, key: str = "") -> tuple:
               f"Work is incomplete: the provider again ended the reply {_unfinished_cause(record['finishes'][-1])} "
               "after one informed turn; the replies stay as written and no extra generation summarized the failure."
               if key == UNFINISHED_KEY else
+              "Work is incomplete: the return to the primary did not produce an accepted answer and the work "
+              "ended before an alternative answered. No extra generation summarized the failure."
+              if record.get("return_walk") else
               "Work is incomplete: the model returned empty length-limited replies and the permitted "
               "recovery steps did not produce an answer. No extra generation was made to summarize the failure.")
     notice += " Saved work remains available; choose whether and how to continue."
