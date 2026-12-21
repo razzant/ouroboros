@@ -244,8 +244,9 @@ def _prune_drives(base: pathlib.Path, parent: pathlib.Path, *, drive_of: Any, no
     names; a drive beyond that is met by the walk again), and the next pass looks at the carried drives first,
     while its allowance is whole, then walks with the budget they left. A carried drive never moves the cursor.
     It stays carried while a pass does not reach it or again does not try its adoption (the first that finds
-    the allowance spent ends the carried turn: those behind it cost no attempt), and leaves on any other look,
-    or with its folder. ``rested`` is the caller's durable verdicts
+    the allowance spent ends the carried turn: those behind it cost no attempt), and leaves on any other look
+    (an adoption begun was tried, also when a closing generation cut it off) or with its folder.
+    ``rested`` is the caller's durable verdicts
     (``task_custody.rested_verdict``), updated in place, or a callable that loads them: a pass that walks reads
     them, one that looks at named drives only when one of them reaches a verdict (a running or young drive
     never does), one at rest never. ``rest`` is the layout's durable rest, updated in place: the inputs
@@ -408,10 +409,11 @@ def _prune_drives(base: pathlib.Path, parent: pathlib.Path, *, drive_of: Any, no
                                              related_cutoff=cutoff if days > 0 else None)
             if outcome["status"] == "removed":
                 report["pruned"].append({"task_id": task_id, "path": str(task_dir)})
-            untried = outcome["reason"] == "adoption_deferred" and adopt_budget["attempts"] == adoptions
-            spent = spent or untried  # the allowance is out: the carried drives behind this one keep their place
-            if untried or (task_id in ahead and outcome["reason"] == "generation_closed"):
-                carry.append(task_id)  # adoption not tried: the next pass begins with it, so no lap skips it forever
+            if adopt_budget["attempts"] == adoptions:  # none begun for it (a begun one was tried, whatever cut it off)
+                untried = outcome["reason"] == "adoption_deferred"
+                spent = spent or untried  # the allowance is out: the carried drives behind this one keep their place
+                if untried or (task_id in ahead and outcome["reason"] == "generation_closed"):
+                    carry.append(task_id)  # adoption not tried: the next pass begins with it, so no lap skips it forever
             if outcome["reason"] in HOLDS or outcome["reason"] in {"task_result_unreadable", "task_live", "liveness_unknown"}:
                 waiting.add(task_id)
             else:

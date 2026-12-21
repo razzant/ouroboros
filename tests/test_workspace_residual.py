@@ -208,8 +208,9 @@ def test_slow_selection_spends_no_adoption_allowance_and_a_spent_allowance_still
 def test_a_carried_drive_leaves_with_its_folder_its_try_or_its_eligibility(tmp_path, monkeypatch):
     """What a pass carries is the drives whose adoption it did not try, one budget of names at most. A carried drive
     whose folder is gone, whose row is at work again or young again, or whose adoption the next pass tries (here it
-    meets a busy publisher: the outcome does not matter) is carried no longer; one the pass again cannot try is, and
-    so is one a closing generation cut off, with the drives behind it."""
+    meets a busy publisher: the outcome does not matter) is carried no longer; one the pass again cannot try is.
+    A generation that closes inside a carried drive's settlement leaves it its place only while its adoption was not
+    begun: a begun one was tried, whatever cut it off. The drives behind it stay carried either way."""
     import shutil
 
     monkeypatch.setattr(drive_pruning, "_ADOPT_PER_PASS_LIMIT", 0)  # the first pass can try no adoption
@@ -249,10 +250,22 @@ def test_a_carried_drive_leaves_with_its_folder_its_try_or_its_eligibility(tmp_p
     assert {row["task_id"]: row["reason"] for row in second["skipped"] if row["task_id"] in (at_work, young)} == {
         at_work: "task_not_terminal", young: "younger_than_retention"}
     assert second["cursor"] == names[5] and not second["pruned"]
-    third = one_pass(second["cursor"], stop=lambda: bool(closed))
-    assert begun == [tried, names[4]] and third["custody_pending"] == [{"task_id": names[4], "reason": "generation_closed"}]
-    assert rest["untried_adoptions"] == names[4:] and names[5] in third["deferred"], "a closed pass tried neither"
-    assert third["cursor"] == second["cursor"]
+    gate, cut_off = wr.try_adopt_unadopted_drive, [{"task_id": names[4], "reason": "generation_closed"}]
+
+    def closing_gate(*args, **kwargs):
+        closed.append(True)  # the generation closes inside this drive's settlement, before its adoption is begun
+        return gate(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(wr, "try_adopt_unadopted_drive", closing_gate)
+        third = one_pass(second["cursor"], stop=lambda: bool(closed))
+    assert begun == [tried] and third["custody_pending"] == cut_off and names[5] in third["deferred"]
+    assert rest["untried_adoptions"] == names[4:], "stopped before its adoption began: it keeps its place"
+    closed.clear()  # the next generation, which closes while the same drive's adoption runs
+    fourth = one_pass(third["cursor"], stop=lambda: bool(closed))
+    assert begun == [tried, names[4]] and fourth["custody_pending"] == cut_off and names[5] in fourth["deferred"]
+    assert rest["untried_adoptions"] == names[5:], "stopped after its adoption began: the drive behind it is first now"
+    assert fourth["cursor"] == third["cursor"] == second["cursor"]
 
 
 def test_maintenance_job_order_and_one_promotion_run_attempts_every_member(tmp_path, monkeypatch):
