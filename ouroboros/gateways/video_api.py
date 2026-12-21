@@ -549,8 +549,11 @@ def _gemini_file_bytes(base: str, headers: dict, file_id: str, timeout_sec: floa
     wait = (_READ_WAIT if timeout_sec is None else timeout_sec) - (time.monotonic() - started)
     if wait <= 0:
         raise _VideoNotDispatched("VIDEO_DOWNLOAD_FAILED", "The wait ended before the Gemini file was downloaded.")
-    return _request("GET", f"{base}/files/{file_id}:download?alt=media", headers,
+    data = _request("GET", f"{base}/files/{file_id}:download?alt=media", headers,
                     limit=MAX_VIDEO_BYTES, media=True, timeout_sec=wait)
+    if size is not None and len(data) != size:
+        raise VideoAPIError("VIDEO_DOWNLOAD_FAILED", "The MP4 length differs from the Gemini file size.")
+    return data
 
 
 def download_video(target: dict, job: dict, *, timeout_sec: float | None = None,

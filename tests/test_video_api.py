@@ -127,6 +127,20 @@ def test_gemini_file_output_is_read_only_for_its_own_interaction(monkeypatch, st
     assert all(r.headers["x-goog-api-key"] == "fixture-google" for r in seen)
 
 
+def test_gemini_rejects_a_short_but_playable_file_then_collects_the_same_job(monkeypatch):
+    reply = {"id": "v1_job", "status": "completed", "output_video": {"uri": "files/clip-7"}}
+    complete = MP4 + b"\x00\x00\x00\x08free"
+    meta = {"name": "files/clip-7", "state": "ACTIVE", "sizeBytes": str(len(complete))}
+    seen, _ = _wire(monkeypatch, [httpx.Response(200, json=reply), httpx.Response(200, json=meta), _clip(),
+                                   httpx.Response(200, json=meta), _clip(complete)])
+    job = _submit(GEMINI, G_MODEL)
+    with pytest.raises(api.VideoAPIError, match="size") as error:
+        api.download_video(GEMINI, job)
+    assert error.value.code == "VIDEO_DOWNLOAD_FAILED"
+    assert api.download_video(GEMINI, job) == complete
+    assert [r.method for r in seen] == ["POST", "GET", "GET", "GET", "GET"]
+
+
 @pytest.mark.parametrize("reply", [
     {"output_video": {"data": ENCODED}, "steps": [{"type": "model_output", "content": [
         {"type": "video", "mime_type": "video/mp4", "uri": "https://example.test/files/clip-7"}]}]},

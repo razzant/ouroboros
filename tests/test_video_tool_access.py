@@ -239,7 +239,11 @@ def test_video_held_calls_need_a_whole_matching_take_identity(name, held, admitt
     ("generate_video", "VIDEO_PROVIDER_REJECTED", False, False),
     ("generate_video", "VIDEO_RATE_LIMITED", False, False),
     ("generate_video", "VIDEO_OUTCOME_UNKNOWN", True, False),
+    ("recover_video", "VIDEO_NOT_DISPATCHED", False, True),
+    ("recover_video", "VIDEO_PROVIDER_REJECTED", True, True),
+    ("recover_video", "VIDEO_RATE_LIMITED", True, True),
     ("recover_video", "VIDEO_PROVIDER_REJECTED", False, False),
+    ("recover_video", "TOOL_ARG_ERROR", False, False),
 ])
 def test_only_proven_no_order_is_recovered_by_a_corrected_create(registry, name, code, rejected, recovered):
     attempt = "fixture" if code in {"VIDEO_NOT_DISPATCHED", "VIDEO_PROVIDER_REJECTED", "VIDEO_RATE_LIMITED",
@@ -259,6 +263,39 @@ def test_only_proven_no_order_is_recovered_by_a_corrected_create(registry, name,
     else:
         leftovers = [*axes["unresolved_tool_errors"], *axes["policy_denials"]]
         assert [e["tool"] for e in leftovers] == [name]
+
+
+@pytest.mark.parametrize("name,code,attempt,rejected,recovered", [
+    ("generate_video", "VIDEO_INPUT_INVALID", None, False, True),
+    ("recover_video", "VIDEO_NOT_DISPATCHED", "fixture", False, True),
+    ("recover_video", "VIDEO_PROVIDER_REJECTED", "fixture", True, True),
+    ("recover_video", "VIDEO_PROVIDER_REJECTED", "fixture", False, False),
+    ("generate_video", "VIDEO_OUTCOME_UNKNOWN", "fixture", False, False),
+])
+def test_corrected_pending_video_needs_its_own_collected_clip(registry, name, code, attempt, rejected, recovered):
+    trace = {"tool_calls": []}
+
+    def record(tool, args, code, attempt, **meta):
+        registry.override_handler(tool, lambda ctx, **_: _video_return(code, attempt, **meta))
+        assert _trace_call(registry, trace, tool, args).code == code
+
+    # This already existing order cannot become a correction, even if observed as pending again.
+    record("generate_video", _GENERATE, "VIDEO_GENERATION_PENDING", "existing-take")
+    record(name, _CALLS[name], code, attempt, create_rejected=rejected)
+    record("generate_video", {**_GENERATE, "model": "openrouter::fixture/corrected-video"},
+           "VIDEO_GENERATION_PENDING", "corrected-take")
+    record("generate_video", _GENERATE, "VIDEO_GENERATION_PENDING", "newer-take")
+    record("recover_video", {}, "OK", None)  # order listing
+    record("recover_video", {"request_id": "existing-take"}, "VIDEO_GENERATION_PENDING", "existing-take")
+    record("recover_video", {"request_id": "existing-take"}, "OK", "existing-take", artifact=True)
+    record("recover_video", {"request_id": "corrected-take"}, "OK", "corrected-take")
+    assert not _execution(trace)["recoveries"]
+
+    record("recover_video", {"request_id": "corrected-take"}, "OK", "corrected-take", artifact=True)
+    axes = _execution(trace)
+    assert [e["recovered_by_call_index"] for e in axes["recoveries"]] == ([9] if recovered else [])
+    leftovers = [*axes["unresolved_tool_errors"], *axes["policy_denials"]]
+    assert [e["tool"] for e in leftovers] == ([] if recovered else [name])
 
 
 def test_video_recovery_requires_the_original_attempt_and_a_clip(registry):

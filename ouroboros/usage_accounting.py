@@ -1093,9 +1093,9 @@ def release_attempt(
 
 
 def mark_unresolved(reservation: AttemptReservation, reason: str, *, token_source: Any = None,
-                    response_provider: str = "", cost_invalid: bool = False, _pending: dict | None = None) -> None:
+                    response_provider: str = "", cost_invalid: bool = False, _job_end: dict | None = None) -> None:
     observed = {key: value for key, value in (("response_provider", response_provider), ("cost_invalid", cost_invalid)) if value}
-    _transition(reservation, "unresolved", **dict(_pending or {}, **unresolved_fields(reservation, reason, token_source), **observed))
+    _transition(reservation, "unresolved", **dict(_job_end or {}, **unresolved_fields(reservation, reason, token_source), **observed))
 
 
 def terminalize_abandoned_attempt(
@@ -1330,15 +1330,15 @@ def _terminalize_failed_attempt(reservation: AttemptReservation, exc: BaseExcept
                     cost_final=priced is not None, settle_reason="processing_not_started", **named,
                     **chat_usage_fields(exc, reservation.attempt_id), **physical_timing_fields(exc, reservation.attempt_id))
         return "settled"
+    if not tier_conflict and (not priced or video_job and priced[1] == 0) and (
+            reason := openrouter_free_rejection(reservation, request, exc, payload, cost_invalid=usage.get("cost_invalid", False))):
+        _transition(reservation, "settled", cost_usd=0.0, cost_final=True, settle_reason=reason,
+                    **physical_timing_fields(exc, reservation.attempt_id))
+        return "settled"
     if priced:
         # A reconciled provider bill settles, a reported zero included, even with work evidence.
         usage, cost, final = priced  # in the row, the reply's own label (``named``) outranks its usage report's
         settle_attempt(reservation, {**usage, **named}, cost_usd=cost, cost_final=final, token_source=exc)
-        return "settled"
-    if not tier_conflict and not (video_job and usage.get("cost_invalid")) and (
-            reason := openrouter_free_rejection(reservation, request, exc, payload)):
-        _transition(reservation, "settled", cost_usd=0.0, cost_final=True, settle_reason=reason,
-                    **physical_timing_fields(exc, reservation.attempt_id))
         return "settled"
     if (not video_job and not tier_conflict and not usage.get("_failure_price_disputed")
             and isinstance(stream_usage, dict) and stream_usage and not any(
@@ -1495,16 +1495,16 @@ def _account_response(reservation, request, response, extractor, manifest_ref):
     job = response if isinstance(response, ProviderJob) else None
     response = job.payload if job else response
     payload = response if job else _retain_physical_failure(reservation, response=response, request=request)
-    terminal_state, settled, density_scope, pending = "settled", None, None, {}
+    terminal_state, settled, density_scope, job_end = "settled", None, None, {}
     try:
-        if job and (pending := job.pending_fields()):
-            terminal_state = _transition(reservation, "unresolved", **pending)["state"]
+        if job and (job_end := job.local_response_fields()).get("reason"):
+            terminal_state = _transition(reservation, "unresolved", **job_end)["state"]
         else:
             usage, cost, final = _usage_settlement.received_usage(reservation, request, response, payload, extractor)
             if usage.pop("_failure_price_disputed", False) and cost is None:
                 mark_unresolved(reservation, "Received failure does not establish a complete bill", token_source=response,
                                 response_provider=usage.get("response_provider", "") if request.provider == "aimlapi" else "",
-                                cost_invalid=request.provider == "aimlapi" and bool(usage.get("cost_invalid")))
+                                cost_invalid=request.provider == "aimlapi" and bool(usage.get("cost_invalid")), _job_end=job_end)
                 terminal_state = "unresolved"
             else:
                 settled = settle_attempt(reservation, usage, cost_usd=cost, cost_final=final, token_source=response,
@@ -1517,7 +1517,7 @@ def _account_response(reservation, request, response, extractor, manifest_ref):
         terminal_state = "dispatched"
         try:
             mark_unresolved(reservation, f"post_response_accounting_failed:{type(exc).__name__}", token_source=response,
-                            _pending=pending)
+                            _job_end=job_end)
             terminal_state = "unresolved"
         except Exception:
             log.exception("Failed to mark post-response accounting failure unresolved")

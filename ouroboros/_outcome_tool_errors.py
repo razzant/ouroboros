@@ -258,7 +258,7 @@ def _video_request_id(args: Any) -> str | None:
     return None
 
 
-def _video_recovered(item: Dict[str, Any], later: Dict[str, Any]) -> bool:
+def _video_recovered(item: Dict[str, Any], later: Dict[str, Any], pending_creates: set[str]) -> bool:
     """Credit the original take, or a corrected create when the first produced no order."""
     failed, collected = item.get("tool_result_meta"), later.get("tool_result_meta")
     if (later.get("tool") not in _VIDEO_JOB_TOOLS or not isinstance(collected, dict)
@@ -269,11 +269,17 @@ def _video_recovered(item: Dict[str, Any], later: Dict[str, Any]) -> bool:
         return False
     previous_attempt = failed.get("video_attempt_id") if isinstance(failed, dict) else None
     code, tool = item.get("tool_result_code"), item.get("tool")
-    if later["tool"] == "generate_video":
-        return tool == "generate_video" and attempt != previous_attempt and (
-            code in _VIDEO_CREATE_NOT_SENT or (
-                code in {"VIDEO_PROVIDER_REJECTED", "VIDEO_RATE_LIMITED"} and isinstance(previous_attempt, str)
-                and bool(previous_attempt) and failed.get("video_create_rejected") is True))
+    created = later["tool"] == "generate_video"
+    if attempt != previous_attempt and (created or attempt in pending_creates):
+        if tool == "generate_video" and code in _VIDEO_CREATE_NOT_SENT:
+            return True
+        if isinstance(previous_attempt, str) and previous_attempt and (
+                (tool == "recover_video" and code == "VIDEO_NOT_DISPATCHED")
+                or (code in {"VIDEO_PROVIDER_REJECTED", "VIDEO_RATE_LIMITED"}
+                    and failed.get("video_create_rejected") is True)):
+            return True
+    if created:
+        return False  # a new order cannot repair a paid or unknown original
     if previous_attempt:
         return attempt == previous_attempt
     wait_end = item.get("late_watch")
@@ -517,9 +523,19 @@ def _classify_tool_errors(llm_trace: Dict[str, Any]) -> Dict[str, List[Dict[str,
         recovered_by: int | None = None
         held = status in SAFETY_HELD_STATUSES
         held_identity = _held_call_identity(item) if held else None
+        video_error = tool in _VIDEO_JOB_TOOLS and not held
+        pending_creates: set[str] = set()
         for later_idx, later in enumerate(calls[idx + 1:], start=idx + 2):
             later_tool = str(later.get("tool") or "")
             later_status = str(later.get("status") or "ok")
+            if (video_error and later_tool == "generate_video" and later_status == "video_generation_pending"
+                    and later.get("tool_result_code") == "VIDEO_GENERATION_PENDING" and not later.get("is_error")):
+                # Pending proves only that this later create placed an order. Credit waits for its own clip.
+                meta = later.get("tool_result_meta")
+                attempt = meta.get("video_attempt_id") if isinstance(meta, dict) else None
+                if isinstance(attempt, str) and attempt:
+                    pending_creates.add(attempt)
+                continue
             # The typed per-call fact that the mind's repeat let this call past Safety over a DANGEROUS reading
             # (``safety_overridden``) retires the hold whatever the tool then answered: a later failure or an unknown
             # delivery stays that call's own record. A SUSPICIOUS repeat carries no such fact.
@@ -547,9 +563,9 @@ def _classify_tool_errors(llm_trace: Dict[str, Any]) -> Dict[str, List[Dict[str,
             # trace preview — the same typed signal turn_has_reviewable_effects uses, so
             # the marker is never re-derived from prose on this layer (C9.5).
             artifact_registered = bool(later.get("artifact_registered"))
-            if tool in _VIDEO_JOB_TOOLS and not held:
+            if video_error:
                 # An empty path signature or a different take cannot clear a paid attempt's failure.
-                recovered = _video_recovered(item, later)
+                recovered = _video_recovered(item, later, pending_creates)
             elif status in ("artifact_output_error", "artifact_output_undeclared"):
                 recovered = artifact_registered and (same_path or not target_paths)
             elif held:

@@ -61,7 +61,7 @@ may have left the machine, use recovery rather than generating again:
    download that job by GET. If OpenRouter accepted an order but omitted
    its polling URL or returned an incompatible one, the tool cannot poll
    that job. Check provider activity before considering any new order.
-   If the original receipt is missing, the outcome stays unknown. Recovery
+   If no job receipt or explicit refusal survives, the outcome stays unknown. Recovery
    never sends a second creation request. Stopping the local wait cannot
    cancel an order already accepted by the provider.
 3. Collect before the **ordering task ends**, including when a helper orders
@@ -88,10 +88,12 @@ the clip could not be saved.
 OpenRouter's [video API](https://openrouter.ai/docs/api_reference/videos)
 reports USD in `usage.cost`. A confirmed refusal to create a job costs $0;
 a timeout or a failed rendering job can still leave a charge. Catalog SKU
-rates use dollars, or cents where
-the key says `cents`. They can exclude an upstream minimum. A BYOK fee alone
-does not price the upstream job. Direct Gemini reports usage in tokens;
-see [Google pricing](https://aistudio.google.com/docs/pricing). Missing
-totals stay unknown. `recover_video(request_id=..., refresh_price=True)`
-can request an outstanding price again for the same job. A final receipt
-counts once, including when two readers collect it concurrently.
+rates use dollars, or cents where the key says `cents`. They can exclude
+an upstream minimum. If a job uses your own provider key (BYOK), the
+gateway fee and upstream amount together make up the bill. Use
+`recover_video(request_id=..., refresh_price=True)` to ask OpenRouter for
+a missing price, even after saving the file. A final receipt counts once,
+including when two readers collect it concurrently.
+
+Direct Gemini reports usage in tokens; see [Google pricing](https://aistudio.google.com/docs/pricing).
+The dollar amount stays unknown, including on a direct Gemini refusal.

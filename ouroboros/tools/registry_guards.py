@@ -312,7 +312,12 @@ def _disabled_tools(ctx: Any) -> frozenset:
     manifest are byte-identical to an owner turn's and the provider prompt cache
     prefix is shared (owner decision В31=B). The model then sees tools it may not
     call and gets the typed refusal instead; the wake message names the level.
+
+    A retained list still withholds its names, but cannot replace the current
+    tool exclusions of the task's recorded Observe level after an upgrade.
     """
+    from ouroboros.consciousness_authority import LEVEL_OBSERVE, disabled_tools_for, is_observe_origin
+
     metadata = getattr(ctx, "task_metadata", {}) if isinstance(getattr(ctx, "task_metadata", {}), dict) else {}
     contract = metadata.get("task_contract") if isinstance(metadata.get("task_contract"), dict) else {}
     if not contract and isinstance(getattr(ctx, "task_contract", None), dict):
@@ -322,6 +327,8 @@ def _disabled_tools(ctx: Any) -> frozenset:
         raw = source.get("disabled_tools") if isinstance(source, dict) else None
         if isinstance(raw, (list, tuple)):
             names.update(str(n).strip() for n in raw if str(n).strip())
+    if is_observe_origin(metadata):
+        names.update(disabled_tools_for(LEVEL_OBSERVE))
     # D10 compatibility: `claude_code_edit` was retired; saved contracts that
     # withheld the external coding gateway keep withholding its SUCCESSOR — the
     # delegated coding session's start verb. The dead name stays in the set

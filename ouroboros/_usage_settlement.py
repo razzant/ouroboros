@@ -58,14 +58,15 @@ class ProviderJob:
             super().__init__(fields)
             self.source = source
 
-    def pending_fields(self) -> dict:
-        """The local response ended for this attempt; the external job and its price remain open."""
-        if self.status not in {"pending", "in_progress"}:
-            return {}
-        if (not isinstance(self.payload, dict) or self.payload.get("status") != self.status
-                or not isinstance(self.payload.get("id"), str) or not self.payload["id"]):
-            raise ValueError("Missing matching accepted job receipt")
-        return {"reason": "provider_job_pending", "provider_job_status": self.status, "local_response_ended": True}
+    def local_response_fields(self) -> dict:
+        """A matched job receipt ends the local model handoff independently of tool custody and money."""
+        matched = (isinstance(self.payload, dict) and self.payload.get("status") == self.status
+                   and isinstance(self.payload.get("id"), str) and bool(self.payload["id"]))
+        if self.status in {"pending", "in_progress"}:
+            if not matched:
+                raise ValueError("Missing matching accepted job receipt")
+            return {"reason": "provider_job_pending", "provider_job_status": self.status, "local_response_ended": True}
+        return {"local_response_ended": True} if matched and self.status in self.TERMINAL else {}
 
     def terminal_fields(self, reservation) -> dict:
         """One observation for immediate replies and revision-checked recovery; failure never implies free."""
@@ -440,14 +441,14 @@ def video_job_request(request) -> bool:
     return (getattr(request, "provider_receipt_binding", None) or {}).get("api_surface") == "video_generation"
 
 
-def openrouter_free_rejection(reservation, request, exc: BaseException, payload: Any) -> str:
-    """The basis for an inferred zero after an actual priced failure has already been considered."""
+def openrouter_free_rejection(reservation, request, exc: BaseException, payload: Any, *, cost_invalid=False) -> str:
+    """The basis for a proven, unbilled refusal, whether or not the provider also reported zero."""
     if str(reservation.provider or "").strip().lower() != "openrouter":
         return ""
     if video_job_request(request):
         from ouroboros.gateways.video_api import openrouter_video_create_rejected
 
-        return "video_create_rejected" if openrouter_video_create_rejected(exc, payload) else ""
+        return "video_create_rejected" if not cost_invalid and openrouter_video_create_rejected(exc, payload) else ""
     if reservation.provider_reported_cost_only:
         return ""
     # A gateway 400 must not fall through to the legacy text signatures for 403/404.
@@ -684,8 +685,8 @@ def priced_failure_usage(error: BaseException, payload: Any, provider: str, *, f
         facts["cost_invalid"] = True
         if bill.disputed:
             facts["_failure_price_disputed"] = True
-    if bill.chosen is None:
-        return None
+    if bill.chosen is None or (video_job and bill.chosen[0] == 0 and not bill.confirmed_zero):
+        return None  # A bare create-error zero can be a job placeholder; only independent refusal proof can infer zero.
     cost, selected = bill.chosen
     if cost == 0:
         if aimlapi_error and selected >= end_of_envelopes:

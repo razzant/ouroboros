@@ -189,8 +189,11 @@ def _openrouter_catalog_item(item: dict) -> dict:
 
 
 def _read_openrouter_catalog(ctx, base: str) -> tuple[dict, dict]:
+    from ouroboros.owner_pause import admit_tool_dispatch
+
     url = f"{base}/videos/models"
     # `base` was supplied by video_endpoint, not a model or a provider response. Send neither key nor account headers.
+    admit_tool_dispatch(ctx)
     data = video_api.request_json("GET", url, {}, timeout_sec=deadline_clamped_timeout_sec(ctx, _CATALOG_TIMEOUT_SEC))
     if not isinstance(rows := data.get("data"), list):
         raise video_api.VideoAPIError("VIDEO_CATALOG_UNAVAILABLE", "Invalid public video catalog.")

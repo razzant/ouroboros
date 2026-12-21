@@ -114,11 +114,21 @@ def test_job_response_is_explicit_and_unwrapped_for_async_senders(request_job, s
     assert ordinary["state"] == "settled" and "provider_job_status" not in ordinary and "local_response_ended" not in ordinary
 
 
-def test_a_pending_job_without_an_observed_id_is_not_response_end_evidence(request_job):
+@pytest.mark.parametrize("status,body", [
+    pytest.param("pending", {"status": "pending"}, id="pending-without-id"),
+    pytest.param("completed", {"status": "completed"}, id="terminal-without-id"),
+    pytest.param("completed", {"id": "job-123", "status": "pending"}, id="terminal-status-mismatch"),
+    pytest.param(None, {"id": "job-123", "status": "completed"}, id="untyped-response"),
+])
+def test_only_a_matching_typed_job_receipt_is_response_end_evidence(request_job, status, body):
     attempts = []
-    body = {"status": "pending"}
-    assert ua.execute_physical_attempt(request_job, lambda: ua.ProviderJob(body, "pending"),
-                                       before_dispatch=attempts.append) is body
+
+    def fail_accounting(_):
+        raise OSError("synthetic post-response accounting failure")
+
+    reply = ua.ProviderJob(body, status) if status else body
+    assert ua.execute_physical_attempt(request_job, lambda: reply, before_dispatch=attempts.append,
+                                       extractor=fail_accounting) is body
     row = _row(attempts[0])
     assert row["state"] == "unresolved" and row.get("cost_usd") is None
     assert "local_response_ended" not in row and "provider_job_status" not in row
@@ -180,9 +190,14 @@ def test_create_settlement_keeps_the_basis_of_a_complete_byok_bill(request_job):
         "settled", 0.45, True, BYOK_COST_BASIS)
 
 
-@pytest.mark.parametrize("write_fails", [False, True], ids=["initial-write", "fallback-write"])
+@pytest.mark.parametrize("status,write_fails", [
+    pytest.param("pending", False, id="pending-write"),
+    pytest.param("pending", True, id="pending-fallback"),
+    pytest.param("completed", True, id="completed-fallback"),
+    pytest.param("failed", True, id="failed-fallback"),
+])
 @pytest.mark.parametrize("task_receiver", [True, False], ids=["bound", "tool-owned"])
-def test_warm_census_releases_only_the_accepted_job_answer(request_job, task_receiver, write_fails, monkeypatch):
+def test_warm_census_releases_only_the_accepted_job_answer(request_job, task_receiver, status, write_fails, monkeypatch):
     req = request_job
     write_task_result(req.drive_root, req.task_id, "running", root_task_id=req.root_task_id)
     task = {"id": req.task_id, "root_task_id": req.root_task_id, "_attempt": 1}
@@ -190,11 +205,12 @@ def test_warm_census_releases_only_the_accepted_job_answer(request_job, task_rec
     attempts, failed_writes = [], []
     if write_fails:
         transition = ua._transition
+        initial_state = "unresolved" if status == "pending" else "settled"
 
         def fail_first_write(reservation, state, **fields):
-            if fields.get("reason") == "provider_job_pending" and not failed_writes:
+            if state == initial_state and fields.get("provider_job_status") == status and not failed_writes:
                 failed_writes.append(reservation.attempt_id)
-                raise OSError("synthetic pending-job write failure")
+                raise OSError("synthetic job accounting write failure")
             return transition(reservation, state, **fields)
 
         monkeypatch.setattr(ua, "_transition", fail_first_write)
@@ -210,16 +226,18 @@ def test_warm_census_releases_only_the_accepted_job_answer(request_job, task_rec
 
             def submit():
                 assert set(handoffs()) == {peer.attempt_id, attempts[0].attempt_id}
-                return ua.ProviderJob({"id": "job-123", "status": "pending"}, "pending")
+                return ua.ProviderJob({"id": "job-123", "status": status}, status)
 
-            ua.execute_physical_attempt(req, submit, before_dispatch=attempts.append, task_receiver=task_receiver)
+            ua.execute_physical_attempt(req, submit, before_dispatch=attempts.append, task_receiver=task_receiver,
+                                        extractor=lambda _: ({}, 0.42, True))
             row = _row(attempts[0])
             assert failed_writes == ([row["attempt_id"]] if write_fails else [])
             assert row["reason"] == ("post_response_accounting_failed:OSError" if write_fails else "provider_job_pending")
-            assert row["provider_job_status"] == "pending" and row["local_response_ended"] is True
+            assert row.get("provider_job_status") == ("pending" if status == "pending" else None)
+            assert row["local_response_ended"] is True
             assert row.get("local_answer_consumer_id") == (owner.answer_consumer_id if task_receiver else None)
             assert not owner.closed and handoffs() == [peer.attempt_id]
-            assert row["state"] == "unresolved" and row.get("cost_usd") is None
+            assert row["state"] == "unresolved" and row.get("cost_usd") is None and not row.get("cost_final")
 
             put_handoffs(req.drive_root, req.task_id, "launch_handoffs", {"live-recovery": {
                 "state": "claimed", "tool": "recover_video", "owner_proof": owner_proof()}})
@@ -346,3 +364,30 @@ def test_create_failure_bills_only_exact_cash_evidence_or_documented_rejection(r
         assert row["settle_reason"] == "video_create_rejected"
     if usage.get("cost", 0) < 0 or usage.get("is_byok") == "true":
         assert row.get("cost_invalid") is True
+
+
+@pytest.mark.parametrize("status,body,refused", [
+    pytest.param(400, {}, True, id="no-job-refusal"),
+    pytest.param(400, {"total_cost_usd": 0}, True, id="no-job-refusal-with-confirmed-zero"),
+    pytest.param(400, {"id": "job-123", "status": "pending"}, False, id="pending-job-in-error"),
+    pytest.param(502, {}, False, id="unknown-create-without-id"),
+])
+def test_bare_create_error_zero_needs_independent_refusal_proof(request_job, status, body, refused):
+    payload = {**body, "usage": {"cost": 0}, "error": {"code": status, "message": "Synthetic error"}}
+    error = VideoAPIError("VIDEO_PROVIDER_REJECTED" if refused else "VIDEO_OUTCOME_UNKNOWN",
+                          "Synthetic response", status_code=status)
+    _attach_receipt(error, httpx.Response(status, json=payload), "POST", "https://openrouter.ai/api/v1/videos",
+                    time.monotonic() + 30)
+    attempts = []
+
+    def send():
+        raise error
+
+    with pytest.raises(VideoAPIError):
+        ua.execute_physical_attempt(request_job, send, before_dispatch=attempts.append, task_receiver=False)
+    row = _row(attempts[0])
+    assert row["physical_failure"]["provider_status_code"] == status
+    assert row["state"] == ("settled" if refused else "unresolved")
+    assert row.get("cost_usd") == (0.0 if refused else None)
+    assert bool(row.get("cost_final")) is refused
+    assert row.get("settle_reason") == ("video_create_rejected" if refused else None)

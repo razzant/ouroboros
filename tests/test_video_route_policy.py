@@ -252,6 +252,17 @@ def test_catalog_fetches_each_official_origin_once_and_refuses_other_origins(set
     assert set(calls) == {f"{base}/videos/models" for base in (_OR_BASE, european_base)} and len(calls) == 2
     assert {row["model"] for row in result["models"]} == {_MODEL, _NAMED}
 
+    # The live call ends during the first fetch. Its other regional request must not start.
+    from ouroboros.llm_attempt import PhysicalDispatchInterrupted
+    from ouroboros.owner_pause import call_end_reader
+
+    calls.clear()
+    ctx = _context(path)
+    with call_end_reader(ctx, lambda: "the call's end" if calls else None):
+        with pytest.raises(PhysicalDispatchInterrupted) as stopped:
+            video_routes.discover_video_models(ctx)
+    assert stopped.value.control_reason == "the call's end" and len(calls) == 1
+
     calls.clear()
     monkeypatch.setattr(openrouter_attribution, "OPENROUTER_BASE_URL", "https://openrouter.ai.example.invalid/api/v1")
     result = video_routes.discover_video_models(_context(path), _MODEL)

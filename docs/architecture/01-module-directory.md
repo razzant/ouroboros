@@ -167,7 +167,7 @@ ouroboros/ — agent core and shared runtime (§6)
   loop_tool_execution.py, tool_call_log.py, late_tool_results.py — tool dispatch, invocation logs, late settlements
   deadline_utils.py — deadline parsing, transport-vs-logical wait seam
   evidence_part_cache.py — read ordering and walk-bounded part reuse for evidence promotion (PERSISTENCE)
-  observability.py, redaction.py, source_retention.py, child_promotion_retry.py, shared_values.py — private CAS (a task's call bodies in its private call container, taskless gzip-1 blobs, hardlinks), redaction, source retention, the child-ref promotion retry and its observations, `$shared` dedupe (§10; PERSISTENCE)
+  observability.py, redaction.py, source_retention.py, child_promotion_retry.py, shared_values.py — private call manifests and CAS, redaction, source retention, child-ref promotion retry and observations, `$shared` dedupe (§10; PERSISTENCE)
   evidence_packs.py, evidence_index_retry.py, evidence_xz.py, unpack_evidence.py — frozen per-task XZ packs read where they lie: readers, seek, the index and its `evidence_index` maintenance job with its witnesses, standalone restore (§5); missing ≠ `evidence_corrupt` (PERSISTENCE)
   finalization_timing.py — `task_finalization_timing` (§6)
   model_send_seal.py, context_assembly_trace.py — `model-visible ⟺ logged` seal; proven source contributions (docs/MODEL_SEND_OBSERVABILITY.md)
@@ -569,7 +569,7 @@ ouroboros/ — agent core and shared runtime (§6)
   tools/ — Auto-discovered tool plugins (§6)
     registry.py — registry SSOT; owns shell-guard/process-tool membership sets
     registry_core.py, registry_guards.py, registry_guard_process.py, tool_context.py — load/dispatch, capability/resource/update/skill guards, process admission, `ToolContext`/`BrowserState` (contracts/tool_context.py) (§6 Safety and runtime mode)
-    core.py — registers file, delivery, card and mailbox tools, `search_code` and `escalate`
+    core.py — `read_file`, `list_files`, `write_file`, `edit_text`, `send_photo`, `send_video`, `send_file`, `send_links`, `show_card`, `search_code`, `escalate`, `forward_to_worker`
     cards.py — `show_card` (stored before `send_card`; §4)
     core_file_tools.py, core_secret_paths.py, core_artifacts.py — file reads/lists (opt-in bounded tree), delegated action/runtime-secret helpers, human artifact delivery (§6 Credential mutation and diagnostic redaction)
     core_task_mail.py — `forward_to_worker`'s handler: a task's message written to another task's mailbox; `ended_work_facts`: an ended recipient's room and recorded Continue or retry in its and `tell_task`'s refusals
@@ -588,8 +588,7 @@ ouroboros/ — agent core and shared runtime (§6)
     search.py — `web_search` (`search_routes.py`) (§6 Web access mechanisms)
     browser.py, browser_session.py, browser_download.py — Playwright; session loop, document facts and file handoff (§6 MCP)
     mcp_sign_in.py — MCP OAuth sign-in (§6 MCP)
-    imagegen.py — `list_image_models`/`generate_image`/`recover_image` (explicit routes, artifacts first, separate view/send; docs/IMAGE_GENERATION.md)
-    video_tools.py — per-take generation, billing and collection (docs/VIDEO_GENERATION.md)
+    imagegen.py, video_tools.py — model discovery, generation and recovery (per-call routes, task files; §6.1–2, Reference Atlas)
     vision.py, vision_process.py, vision_media.py — VLM tools; tracked vision-child IPC (parent-owned cancel); video/audio/PDF originals for `vlm_query` and the Main send
     media.py — `extract_pdf_text` (`ocr_pdf`; text layer, not OCR), `youtube_transcript`, `extract_video_frames`, `read_archive` (`archive_reader.py`; nothing extracted); `archive_reader.byte_kind` also names a non-text file's kind for `read_file` and the result subject
     task_retention.py — `set_task_retention` (Keep)
