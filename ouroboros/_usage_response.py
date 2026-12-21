@@ -10,7 +10,7 @@ import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from decimal import Decimal
-from typing import Any, Dict, Iterator, List, NamedTuple, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, NamedTuple, Optional, Tuple
 
 from ouroboros.credit_admission_evidence import HOST_USAGE_FIELDS
 from ouroboros.manual_pricing import StreamTiers, stream_tier, tier_reports
@@ -996,7 +996,8 @@ class ProviderAnswer:
         return {key: value for key, value in facts.items() if value}
 
 
-def provider_answer(source: Any, *, exclude_attempt_history: bool = False) -> ProviderAnswer:
+def provider_answer(source: Any, *, exclude_attempt_history: bool = False,
+                    omit_field: Optional[Callable[[dict, str], bool]] = None) -> ProviderAnswer:
     """Read one provider answer structurally; no gateway is named and no phrase matched.
 
     ``source`` is an exception (its received body, then its explicit causes') or a body. Every error object at
@@ -1007,7 +1008,7 @@ def provider_answer(source: Any, *, exclude_attempt_history: bool = False) -> Pr
     ``provider_name`` names who speaks below it. A list holds earlier attempts (history) only where its own
     document also states a sentence outside lists; otherwise the list is the answer. An engine-typed problem
     (``problem``) keeps its typed attributes only (``typed_values``): its message is the engine's, its body private.
-    Effort repair excludes explicit attempt histories even when the current refusal has no prose.
+    Explicit histories can be excluded even without current prose; ``omit_field`` skips fields before reading them.
     """
     said: List[Tuple[str, str, bool]] = []
     codes: List[Tuple[str, str, bool]] = []
@@ -1048,7 +1049,7 @@ def provider_answer(source: Any, *, exclude_attempt_history: bool = False) -> Pr
         return isinstance(node, dict) and any(
             states(value) or (isinstance(value, str) and key not in _ANSWER_CODE_KEYS and key != "provider_name"
                               and " " in opened(value)[1])
-            for key, value in node.items())
+            for key, value in node.items() if omit_field is None or not omit_field(node, key))
 
     def walk(node: Any, speaker: str, history: bool, lists_are_history: bool, parent: int = -1,
              inline: bool = False, via: str = "") -> None:
@@ -1068,7 +1069,8 @@ def provider_answer(source: Any, *, exclude_attempt_history: bool = False) -> Pr
             speaker = node["provider_name"].strip()
         inner, error_text, message = [], [], ""
         for key, value in sorted(node.items(), key=lambda item: item[0] != "message"):  # its message leads
-            if exclude_attempt_history and key in ("previous_errors", "attempts", "history"):
+            if ((exclude_attempt_history and key in ("previous_errors", "attempts", "history"))
+                    or (omit_field is not None and omit_field(node, key))):
                 continue
             if key in _ANSWER_CODE_KEYS:
                 if isinstance(value, (str, int)) and not isinstance(value, bool) and str(value).strip():

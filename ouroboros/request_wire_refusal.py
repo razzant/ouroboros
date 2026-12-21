@@ -21,7 +21,7 @@ from typing import Any, Callable, List, Mapping, Optional, Tuple
 from ouroboros.request_wire_contract import (
     DROP_FIELDS, NESTED_REASONING_FIELD, NESTED_TEMPLATE_FIELD, OPTIONAL_REQUEST_FIELDS, PendingWireAction,
 )
-from ouroboros.request_wire_prework import _received_work, raised_retry_conflicts
+from ouroboros.request_wire_prework import _PYDANTIC_LOC, _received_work, raised_retry_conflicts
 from ouroboros.request_wire_temperature import structured_temperatures
 from ouroboros.settings_scales import EFFORT_SCALE, effort_rank
 
@@ -137,13 +137,15 @@ class WireRejection:
     bare_effort_enum: bool = False
     # A current access denial may sit beside a field diagnostic or in its nested metadata.
     current_codes: Tuple[str, ...] = ()
+    denial_scan_complete: bool = True
 
     @property
     def non_compatibility(self) -> bool:
-        """A typed quota, billing, auth, context or policy refusal, whatever the wording says of a field."""
+        """A typed non-compatibility refusal or insufficient evidence to rule one out before shape repair."""
         from ouroboros.route_health import _KEY_AUTH_CODES
 
-        return (self.code in _KEY_AUTH_CODES or bool(_KEY_AUTH_CODES.intersection(self.current_codes))
+        return (not self.denial_scan_complete
+                or self.code in _KEY_AUTH_CODES or bool(_KEY_AUTH_CODES.intersection(self.current_codes))
                 or any(token in self.code for token in _NON_COMPATIBILITY_TOKENS))
 
 
@@ -197,6 +199,13 @@ def _refusal_text(source: Any, received: Any, body: Mapping, node: Mapping) -> s
             and len(source.args) == 1 and isinstance(source.args[0], str) and "{" not in source.args[0]):
         return source.args[0]
     return ""
+
+
+def _validation_echo(node: dict, key: str) -> bool:
+    """Skip the structured validator's input, or its serialized diagnostic, only in the denial scan."""
+    if key == "input":
+        return isinstance(node.get("loc"), list) and isinstance(node.get("msg"), str)
+    return key == "message" and isinstance(node[key], str) and bool(_PYDANTIC_LOC.match(node[key]))
 
 
 def read_wire_rejection(error: Any) -> WireRejection:
@@ -283,13 +292,13 @@ def read_wire_rejection(error: Any) -> WireRejection:
                 allowed = _clause_values(message, clauses[0].end())[0]
     if declared and not allowed and (not param or param in EFFORT_FIELDS):
         enum_unread = True  # an empty, numeric or mixed list states no tier of the effort field it may bind
-    # Use the same current-only answer reader as the effort resend gate, without importing its work or billing rules.
-    answer = provider_answer(received, exclude_attempt_history=True)
+    # The field reader needs the original diagnostic; its echo supplies no denial evidence or scan cost.
+    answer = provider_answer(received, exclude_attempt_history=True, omit_field=_validation_echo)
     current = typed_values(error, answer) if isinstance(error, BaseException) else answer.own_codes()
     return WireRejection(status, message, param, code, allowed, value_constraint,
                          str(rejected).lower() if rejected is not None else None, routing_step, numbers, typed_param,
                          enum_unread or status_conflict, bare_effort_enum,
-                         current_codes=tuple(value.lower() for value in current))
+                         current_codes=tuple(value.lower() for value in current), denial_scan_complete=answer.walk_complete)
 
 
 def _negated_before(message: str, start: int) -> bool:

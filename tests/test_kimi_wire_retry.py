@@ -569,6 +569,8 @@ def test_only_effort_repair_can_follow_counted_input_and_auth_type_never_drops_c
 @pytest.mark.parametrize("metadata,denied", [
     pytest.param({"error_type": "invalid_api_key"}, True, id="current-type"),
     pytest.param({"cause": {"code": "invalid_api_key"}}, True, id="current-cause"),
+    pytest.param({"diagnostics": [{} for _ in range(400)], "cause": {"code": "invalid_api_key"}},
+                 True, id="scan-exhausted-before-cause"),
     pytest.param({"previous_errors": [{"error_type": "invalid_api_key"}]}, False, id="previous-only"),
     pytest.param({}, False, id="field-only"),
 ])
@@ -727,11 +729,16 @@ def _refuse_listed_tool_result(monkeypatch, case):
 
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("row,model", FIXED, ids=["membership-highspeed", "platform-k27"])
-@pytest.mark.parametrize("case", ["exact", "prose", "detail", "serialized"])
-def test_sealed_tool_result_returns_to_its_string(peer, monkeypatch, case, row, model, asynchronous):
+@pytest.mark.parametrize("case,text", [
+    *((case, "four") for case in ("exact", "prose", "detail", "serialized")),
+    pytest.param("detail", '  {"code":"invalid_api_key","records":[1,2]}\r\n', id="detail-echoes-code"),
+    pytest.param("serialized", '  {"error_type":"invalid_api_key","records":[1,2]}\r\n',
+                 id="serialized-echoes-error-type"),
+])
+def test_sealed_tool_result_returns_to_its_string(peer, monkeypatch, case, text, row, model, asynchronous):
     server, evidence = peer
     route = _route(row, model, monkeypatch, server)
-    transcript = _sealed_transcript(route, server, asynchronous=asynchronous)
+    transcript = _sealed_transcript(route, server, asynchronous=asynchronous, text=text)
     unchanged = copy.deepcopy(transcript)
     _refuse_listed_tool_result(monkeypatch, case)
 
@@ -743,9 +750,9 @@ def test_sealed_tool_result_returns_to_its_string(peer, monkeypatch, case, row, 
         _assert_binding(request, body, row, model)
         assert "reasoning_effort" not in body and body["messages"][2]["reasoning_content"] == "Read it first."
         assert body["messages"][1]["content"] == [{"type": "text", "text": "Read the fixture."}]  # a sealed user turn
-    assert first["messages"][3]["content"] == [{"type": "text", "text": "four", "cache_control": HOUR}]
-    assert second["messages"][3]["content"] == "four"
-    first["messages"][3]["content"] = "four"
+    assert first["messages"][3]["content"] == [{"type": "text", "text": text, "cache_control": HOUR}]
+    assert second["messages"][3]["content"] == text
+    first["messages"][3]["content"] = text
     if case == "prose":  # the sentence names no holder: every mark goes
         system, tool = first["messages"][0]["content"][0], first["tools"][-1]
         assert system.pop("cache_control") == tool.pop("cache_control") == HOUR
