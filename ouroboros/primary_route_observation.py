@@ -4,7 +4,7 @@ A host-driven switch renders its facts once, from what the host recorded: both b
 the triggering attempt's own failure, the answering call's own money and the primary's last
 accepted call with the binding it answered on. Observations are changed, dated,
 non-generating metadata at natural round boundaries; cadence bounds that work independently
-of retry cooldown. The mind chooses whether to return; only an accepted real response
+of retry cooldown. A return is explicit unless the owner opted into a dated overload return; only an accepted real response
 records a route transition.
 """
 from __future__ import annotations
@@ -475,7 +475,7 @@ def tell_fallback_trial(messages: list, *, tool_ctx, model: str, use_local: bool
         f"as the fallback (role {role}) while preparing this request in round {round_idx}. "
         f"The task's primary then was {_route_words(lead)} (role {primary['role']}{'; ' + chooser if chooser else ''}). "
         f"The primary's payment: {_payment_basis(*lead[:2])}.{past} The selected route's payment: {_payment_basis(*binding[:2])}. "
-        "That selection required no action to stay on the route and scheduled no automatic return. "
+        "Selection alone schedules no return. A dated overload return, if enabled, needs an accepted fallback answer. "
         "This is a record of that request, not a later route decision or instruction."))
     return row
 
@@ -594,12 +594,15 @@ def with_refusal_facts(ctx, pending: str) -> str:
     met a provider content refusal (``refusal_facts``), each kept whole; the facts close for their reader by binding
     (``primary_and_acting``): the primary is never told to return to itself, a spare reads its means once."""
     usage = ctx.accumulated_usage
+    scheduled = (getattr(ctx.tools._ctx, "route_choice", None) or {}).get("overload_return")
+    if scheduled and pending.endswith(_SPARE_CLOSING):
+        pending = pending.removesuffix(_SPARE_CLOSING) + _return_notice(scheduled)
     if not (usage.get(ROUND_REFUSALS_KEY) and (facts := refusal_facts(usage, ctx.round_idx))):
         return pending  # the common request: no answered earlier round's refusal is kept
     from ouroboros.model_wait import current_model_wait
 
     bindings = primary_and_acting(ctx, current_model_wait())
-    spare = bool(bindings) and bindings[0] != bindings[1] and _SPARE_CLOSING not in pending
+    spare = bool(bindings) and bindings[0] != bindings[1] and _SPARE_CLOSING not in pending and not scheduled
     return "\n\n".join(filter(None, (pending, f"[ROUTE FACTS] {facts} "
                                               f"{_SPARE_CLOSING if spare else 'Facts, not an instruction.'}")))
 
@@ -795,8 +798,138 @@ def observe_primary_route(ctx) -> str:
         "Metadata does not establish generation recovery."
         + (" Quota facts are the engine's quota-only reading: unknown is not exhaustion and available is not admission."
            if quota is not None else "")
-        + ' Stay on the acting route or choose switch_model(primary="return") / primary="wait". '
-        "Return reprojects context and may change cache reuse.")
+        + (" " + _return_notice(pending) if (pending := (getattr(owner, "route_choice", None) or {}).get("overload_return"))
+           else ' Stay on the acting route or choose switch_model(primary="return") / primary="wait".')
+        + " Return reprojects context and may change cache reuse.")
+
+
+def _return_notice(pending):
+    from datetime import datetime, timezone
+
+    when = datetime.fromtimestamp(pending["until"], timezone.utc).isoformat()
+    return (f"Owner policy: try the same primary once on the next ordinary round at or after {when}, "
+            "unless the route changes. No background generation. An explicit model switch supersedes this.")
+
+
+def _overload_enabled(owner) -> bool:
+    from ouroboros.config import runtime_setting
+    from ouroboros.route_choice import box_checked
+
+    return (not getattr(owner, "exact_model_route", False)
+            and box_checked(runtime_setting("OUROBOROS_RETURN_AFTER_OVERLOAD", ""), typed=True))
+
+
+def _home(owner, waiter):
+    primary = owner.primary_route
+    return list(_prepared_binding(owner, primary["model"], primary["use_local"], primary["role"], waiter))
+
+
+def carry_overload_return(owner, choice, failure, role, answer):
+    """Only on adoption. A second spare inherits the same deadline, never one of its own trial failures."""
+    from ouroboros.loop_transport import ended_provider_failure
+    from ouroboros.model_wait import current_model_wait
+    from ouroboros.route_choice import opening_choice
+
+    previous = getattr(owner, "route_choice", None) or {}
+    pending = previous.get("overload_return")
+    if not pending and failure.get("failure_cause") != "overload":
+        return
+    if not _overload_enabled(owner) or not getattr(owner, "primary_route", None):
+        return
+    home, spare = _home(owner, current_model_wait()), _request_binding(answer)
+    if not spare or spare == home or not answer.get("llm_call_id"):
+        return
+    if not pending:
+        # A terminal SSE refusal may leave generation unknown. overload_role is stamped only on received
+        # failed operations with neither answer nor usage/cost evidence of work, never on a lost reply.
+        if (previous != opening_choice(owner) or getattr(owner, "_lead_return_from", None)
+                or failure.get("overload_role") != owner.primary_route["role"] or _request_binding(failure) != home
+                or failure.get("failure_code") != "provider_transient" or not ended_provider_failure(failure)
+                or failure.get("failure_generation") not in ("not_started", "unknown") or failure.get("model_output_received")
+                or not failure.get("retry_after_until_ts") or not failure.get("llm_call_id")):
+            return
+        pending = {"primary": home, "role": owner.primary_route["role"], "until": failure["retry_after_until_ts"],
+                   "refusal": failure["llm_call_id"]}
+    if pending["primary"] == home and pending["role"] == owner.primary_route["role"]:
+        choice["overload_return"] = {**pending, "spare": spare, "spare_role": role}
+
+
+def request_due_return(limit, transport_wait) -> bool:
+    """One ordinary round after owner controls, never a timer, continuation resend or recovery call."""
+    owner, usage = limit.tools._ctx, limit.accumulated_usage
+    choice = getattr(owner, "route_choice", None) or {}
+    if not (pending := choice.get("overload_return")):
+        return False
+    from ouroboros.loop_llm_call import RESTORED_UNKNOWN_ROUND_KEY, TIMEOUT_REPEAT_KEY, round_sent_before
+    from ouroboros.loop_output_exhaustion import RECORD_KEYS
+    from ouroboros.model_wait import current_model_wait
+    from ouroboros.owner_model import primary_action
+    from ouroboros.transport_custody import LEGACY_RESUME_SEND_KEY
+
+    waiter = current_model_wait()
+    role = getattr(owner.context_fit_plan, "model_role", None) or getattr(owner, "_lead_role", None)
+    if (choice.get("source") != "fallback" or not _overload_enabled(owner) or not getattr(owner, "primary_route", None)
+            or pending["role"] != owner.primary_route["role"] or pending["primary"] != _home(owner, waiter)
+            or pending["spare_role"] != role
+            or pending["spare"] != list(_prepared_binding(owner, limit.active_model, limit.active_use_local, role, waiter))):
+        choice.pop("overload_return")
+        return False
+    if (time.time() < pending["until"] or transport_wait is not None or round_sent_before(usage, limit.round_idx)
+            or not usage.keys().isdisjoint((TIMEOUT_REPEAT_KEY, RESTORED_UNKNOWN_ROUND_KEY, LEGACY_RESUME_SEND_KEY,
+                                           "_pending_transport_outcome", *RECORD_KEYS))
+            or getattr(owner, "_late_report_ref", None)):
+        return False
+    primary_action(owner, "return")  # replaces the choice before a send; a failed trial cannot arm another one
+    owner.route_choice["overload_trial"] = pending
+    owner._pending_handover_reason = "overload_return"
+    prior = (getattr(owner, "_route_facts_pending", "") or "").removesuffix(_SPARE_CLOSING).rstrip()
+    owner._route_facts_pending = (prior + "\n[ROUTE FACTS] The primary's overload delay elapsed. This ordinary request tries "
+                                  "the primary again under the owner's return policy. This is not proof of recovery.").lstrip()
+    return True
+
+
+def claim_return(usage, task_id, model, reservation):
+    """The primary trial owns one reservation. Save before dispatch even if the request itself did not change."""
+    from ouroboros.usage_accounting import PhysicalAttemptPreconditionFailed
+    from ouroboros.working_checkpoint import save_model_call
+
+    if return_interrupted(usage, usage):
+        raise PhysicalAttemptPreconditionFailed("primary return already claimed", attempt_id=reservation.attempt_id)
+    usage["_return_claim"] = {"attempt_id": reservation.attempt_id, "ledger_root": str(reservation.drive_root),
+                              "task_id": task_id, "model": model}
+    save_model_call(require_scope=True)
+
+
+def return_interrupted(saved, usage):
+    """An interrupted execution cannot grant itself the same trial, even when continued under a new task ID."""
+    claim = saved.get("_return_claim")
+    if not claim:
+        return False
+    from ouroboros.transport_custody import reservation_released
+
+    if reservation_released(claim, claim["task_id"]):
+        usage.pop("_return_claim", None)
+        return False
+    usage["_return_claim"] = claim
+    usage["_last_llm_error_kind"] = "provider_outcome_unknown"
+    usage.setdefault("_pending_transport_outcome", {"physical_attempt_id": claim["attempt_id"], "model": claim["model"],
+                                                    "outcome": "unknown"})
+    return True
+
+
+def overload_account(call, role, waiter):
+    """Recheck after fit, then carry the request's account choice by value (empty Auto, never a later pin)."""
+    from ouroboros.route_choice import ROUTE_MOVED_WAKE, following_moved, live_route_scope
+
+    owner = call.tools._ctx
+    trial = (owner.route_choice or {}).get("overload_trial")
+    with live_route_scope():
+        if (trial and trial["role"] == role and not following_moved(owner) and _overload_enabled(owner)
+                and trial["primary"][:2] == [call.active_model, call.active_use_local] and trial["primary"] == _home(owner, waiter)):
+            return trial["primary"][2]
+    call.accumulated_usage["_last_llm_error_kind"] = ROUTE_MOVED_WAKE
+    record_round_route_result(call, role, accepted=False)
+    return None
 
 
 def record_primary_return_request(owner, model: str, use_local: bool, role: str) -> None:
@@ -807,6 +940,9 @@ def record_primary_return_request(owner, model: str, use_local: bool, role: str)
     waiter = current_model_wait()
     row = {"requested_binding": route_binding(model, use_local, role, overrides=waiter.overrides if waiter else None),
            "status": "requested", "at": utc_now_iso()}
+    if trial := (getattr(owner, "route_choice", None) or {}).get("overload_trial"):
+        row.update(reason="overload_return", refusal=trial["refusal"], retry_after_until_ts=trial["until"],
+                   requested_binding=tuple(trial["primary"]))
     from ouroboros.lead_fact import requested_return
 
     requested_return(owner)
@@ -837,6 +973,11 @@ def record_round_route_result(ctx, role: str, *, accepted: bool, own_call: dict 
     observed = dict(ctx.accumulated_usage.get("_model_route") or {})
     request = getattr(owner, "_primary_return_requested", None)
     owner._primary_return_requested = None
+    if accepted:
+        ctx.accumulated_usage.pop("_return_claim", None)
+    if accepted and (request or role == (getattr(owner, "primary_route", None) or {}).get("role")):
+        if (getattr(owner, "route_choice", None) or {}).pop("overload_trial", None):
+            binding = tuple(_request_binding(own_call or {}) or ())  # a later settings read cannot prove a return
     if request:
         # Only the requested route's own accepted reply is a return; a reply that a
         # fallback or wait reroute produced in that round answered on another route.

@@ -632,7 +632,9 @@ def call(ctx: Any, ordinary_call: Any) -> tuple:
         return msg, cost, mode
     if record is None:
         first_call = usage.get("_last_llm_failure") or {}
-        usage[KEY] = {"stage": "informed", "owner_revision": _owner_revision(ctx),
+        # A dated return cannot spend another generation on the primary: the informed call goes to an alternative.
+        stage = "fallback" if getattr(ctx, "overload_trial", False) else "informed"
+        usage[KEY] = {"stage": stage, "owner_revision": _owner_revision(ctx),
                       "tried": [binding(ctx)], "first": dict(usage.get("_last_llm_output_exhausted") or {}),
                       "first_call": {name: first_call.get(name) for name in ("llm_call_id", "physical_attempt_id")}}
         _loop()._append_or_merge_user_message(ctx.messages, _loop()._output_exhausted_notice(usage[KEY]["first"]))

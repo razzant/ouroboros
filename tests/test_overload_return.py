@@ -1,0 +1,241 @@
+"""One ordinary request, not a timer: actual route loop, scripted subscription operations."""
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from ouroboros import failure_classification, llm_probe, route_choice
+from ouroboros import primary_route_observation as observation
+from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
+from tests._native_model_testing import (
+    _BAD,
+    _LOST,
+    _QUOTA,
+    MODEL,
+    ROUTE,
+    SIBLING,
+    THIRD,
+    A,
+    B,
+    C,
+    _reply,
+    _run_sibling_loop,
+    _says,
+    _scripted_round,
+    _sibling_main,
+    result,
+)
+from tests._native_model_testing import live_wait as live_wait
+from tests._native_model_testing import main_call as main_call
+from tests._native_model_testing import setup as setup
+
+OPTION = "OUROBOROS_RETURN_AFTER_OVERLOAD"
+
+
+def _overload(ms=337000, *, cause="overload", generation="unknown", work=False):
+    row = result(outcome="failed", problem={"code": "provider_failed", "retryable": False,
+        "message": "Overloaded. Retry-After: 337", "context": {"vendorCode": "server_is_overloaded",
+        "failure": {"cause": cause, "scope": "unknown", "generation": generation, "retryAfterMs": ms,
+                    "otherCleanAccountsAvailable": False}}})
+    row.update(message=None, usage={"output_tokens": 1} if work else dict.fromkeys(row["usage"]), cost=None)
+    return row, "response_received"
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    tick = [0.0]
+    fake = SimpleNamespace(time=lambda: 1800000000 + tick[0], monotonic=lambda: tick[0])
+    monkeypatch.setattr(failure_classification, "time", fake)
+    monkeypatch.setattr(observation, "time", fake)
+    monkeypatch.setattr(llm_probe, "upstream_transport_reachable", lambda *a, **kw: {})
+    monkeypatch.setenv(OPTION, "true")
+    return tick
+
+
+def _step(clock, at, *, arguments="{}"):
+    def answer():
+        clock[0] = at
+        tool = {"id": f"tool-{at}", "type": "function", "function": {"name": "switch_model", "arguments": arguments}}
+        return _reply(ROUTE, {"role": "assistant", "content": "", "tool_calls": [tool]}), "response_received"
+    return answer
+
+
+@pytest.mark.parametrize("delay", [337, 375])
+def test_original_deadline_not_time_since_adoption(main_call, monkeypatch, clock, delay):
+    run = _scripted_round(main_call, monkeypatch, [SIBLING], {
+        A: [_overload(delay * 1000), _step(clock, delay + 1), _says("home")],
+        B: [_step(clock, delay - .001), _step(clock, delay), _says("missed")]})
+    assert run.models == [A, B, B, A, A], (run.models, run.usage.get("llm_call_refs"))
+    assert run.text == "home" and not run.waits and not run.cards
+    assert run.sent[3] == (A, "account-a")
+    assert "Owner policy: try the same primary once" in str(run.uploads[2][0]["messages"])
+    returned, = run.usage["primary_return_results"]
+    assert returned["reason"] == "overload_return" and returned["status"] == "accepted_response"
+    assert returned["retry_after_until_ts"] == 1800000000 + delay
+    assert returned["refusal"] == run.usage["llm_call_refs"][0]["llm_call_id"]
+    assert [row["tool_call_id"] for row in run.uploads[3][0]["messages"] if row.get("role") == "tool"
+            and row["tool_call_id"].startswith("tool-")] == [f"tool-{delay - .001}", f"tool-{delay}"]
+
+
+def test_failed_return_does_not_schedule_a_second_probe(main_call, monkeypatch, clock):
+    run = _scripted_round(main_call, monkeypatch, [SIBLING], {
+        A: [_overload(), _overload(), _says("unexpected")],
+        B: [_step(clock, 400), _step(clock, 900), _says("stayed")]})
+    assert run.models == [A, B, A, B, B] and run.text == "stayed"
+    returned, = run.usage["primary_return_results"]
+    assert returned["status"] == "no_accepted_response"
+    assert [row["to_binding"][0] for row in run.usage["accepted_routes"]] == [SIBLING]
+
+
+def test_spare_failure_does_not_cut_ahead_or_replace_the_original_delay(main_call, monkeypatch, clock):
+    run = _scripted_round(main_call, monkeypatch, [SIBLING, MODEL, THIRD], {
+        A: [_overload(), _step(clock, 338), _says("home")], B: [_step(clock, 100), _BAD], C: [_step(clock, 337), _says("missed")]},
+        accounts=("account-b", "account-a", "account-c"))
+    assert run.models == [A, B, B, C, A, A] and run.text == "home"
+    assert len(run.usage["primary_return_results"]) == 1
+
+
+@pytest.mark.parametrize("case", ["off", "server_error", "rate_limit", "started", "work", "manual"])
+def test_only_a_clean_typed_primary_overload_arms_a_return(main_call, monkeypatch, clock, case):
+    if case == "off":
+        monkeypatch.delenv(OPTION)
+    step = _step(clock, 400, arguments='{"primary":"return"}' if case == "manual" else '{}')
+    failed = _overload(cause=case if case in ("rate_limit", "server_error") else "overload",
+                       generation="started" if case == "started" else "unknown", work=case == "work")
+    run = _scripted_round(main_call, monkeypatch, [SIBLING], {A: [failed, _says("back")], B: [step, _says("spare")]})
+    if case == "manual":
+        assert run.models == [A, B, A] and not run.usage["primary_return_results"][0].get("reason")
+    else:
+        assert run.models == [A, B, B] and not run.usage.get("primary_return_results")
+
+
+@pytest.mark.parametrize("trial", ["refused", "lost"])
+def test_spent_trial_cannot_open_another_generation(main_call, monkeypatch, clock, trial):
+    run = _scripted_round(main_call, monkeypatch, [SIBLING], {
+        A: [_overload(), _LOST if trial == "lost" else _overload(), _says("unexpected")],
+        B: [_step(clock, 400), _BAD, _says("unexpected")]})
+    assert run.models == ([A, B, A] if trial == "lost" else [A, B, A, B])
+    assert not run.waits and "unexpected" not in run.text
+    assert run.usage["primary_return_results"][0]["status"] == "no_accepted_response"
+    if trial == "lost":
+        assert run.source == "provider_outcome_unknown_no_resend"
+
+
+def test_auto_never_pins_the_account_that_served_the_failed_request(main_call, monkeypatch, clock):
+    def script(tools):
+        monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": ["account-b"]}))
+        return {A: [_overload(), _step(clock, 401), _says("home")], B: [_step(clock, 400), _says("missed")]}
+
+    run = _scripted_round(main_call, monkeypatch, [SIBLING], script, served={A: "account-a"})
+    assert run.sent == [(A, None), (B, "account-b"), (A, None), (A, None)]
+    assert run.usage["primary_return_results"][0]["actual_binding"] == (MODEL, False, "")
+
+
+def test_live_pin_change_after_selection_prevents_trial_dispatch(main_call, monkeypatch, clock):
+    bind = observation.record_primary_return_request
+
+    def change(*args, **kwargs):
+        bind(*args, **kwargs)
+        monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "new-pin", "fallback": ["account-b"]}))
+
+    monkeypatch.setattr(observation, "record_primary_return_request", change)
+    run = _scripted_round(main_call, monkeypatch, [SIBLING], {
+        A: [_overload(), _says("unexpected")], B: [_step(clock, 400), _says("stayed")]})
+    assert run.sent == [(A, "account-a"), (B, "account-b"), (B, "account-b")]
+    assert run.usage["primary_return_results"][0]["status"] == "no_accepted_response"
+
+
+def test_checkpoint_retains_delay_not_permission_to_override_a_control(clock):
+    from ouroboros.loop_llm_call import RESTORED_UNKNOWN_ROUND_KEY
+
+    role = "consciousness"
+    ctx = SimpleNamespace(primary_route={"model": MODEL, "role": role, "use_local": False}, task_metadata={},
+                          context_fit_plan=SimpleNamespace(model_role="fallback:0"), route_choice=route_choice.following(role),
+                          active_model=SIBLING, active_use_local=False)
+    limit = SimpleNamespace(tools=SimpleNamespace(_ctx=ctx), accumulated_usage={}, active_model=SIBLING,
+                            active_use_local=False, round_idx=2)
+    failure = dict(model=MODEL, use_local=False, requested_profile="", failure_code="provider_transient", overload_role=role,
+                   failure_cause="overload", failure_generation="unknown", llm_call_id="f", attempt_custody_state="settled",
+                   retry_after_until_ts=1800000337, retry_after_sec=337)
+    answer = dict(model=SIBLING, use_local=False, requested_profile="", llm_call_id="a")
+    for changed in [dict(overload_role="fallback:1"), dict(failure_cause="quota"), dict(retry_after_until_ts=None),
+                    dict(attempt_end_known=False), dict(failure_generation="started"), dict(requested_profile="other")]:
+        choice = route_choice.explicit("fallback")
+        observation.carry_overload_return(ctx, choice, {**failure, **changed}, "fallback:0", answer)
+        assert "overload_return" not in choice
+    choice = route_choice.explicit("fallback")
+    observation.carry_overload_return(ctx, choice, failure, "fallback:0", answer)
+    state = json.loads(json.dumps({"route": {"route_choice": choice}}))
+    ctx.route_choice = route_choice.restored_choice(ctx, state)
+    clock[0] = 400
+    limit.accumulated_usage[RESTORED_UNKNOWN_ROUND_KEY] = {}
+    assert not observation.request_due_return(limit, None)
+    limit.accumulated_usage.clear()
+    assert not observation.request_due_return(limit, object())
+    assert observation.request_due_return(limit, None) and ctx.active_role_override == role
+    assert not observation.request_due_return(limit, None)
+    ctx.route_choice = route_choice.restored_choice(ctx, state)
+    ctx.primary_route["model"] = THIRD
+    assert not observation.request_due_return(limit, None) and "overload_return" not in ctx.route_choice
+
+
+def _cut():
+    row = _reply(ROUTE, {"role": "assistant", "content": ""})
+    row.update(outcome="incomplete", problem={"code": "incomplete", "context": {"reason": "max_output_tokens"}})
+    return row, "response_received"
+
+
+def test_trial_cut_informs_the_spare_not_another_primary_request(main_call, monkeypatch, clock):
+    run = _scripted_round(main_call, monkeypatch, [SIBLING], {
+        A: [_overload(), _cut, _says("unexpected")], B: [_step(clock, 400), _says("continued")]})
+    assert run.models == [A, B, A, B] and run.text == "continued"
+    assert "length limit before any visible text" in str(run.uploads[-1][0]["messages"])
+
+
+@pytest.mark.parametrize("lost", [True, False])
+def test_unknown_or_quota_on_the_spare_does_not_buy_another_generation(main_call, monkeypatch, clock, lost):
+    run = _scripted_round(main_call, monkeypatch, [SIBLING, THIRD] if lost else [SIBLING], {
+        A: [_overload(), _overload(), _says("unexpected")], B: [_step(clock, 400), _LOST if lost else _QUOTA, _says("unexpected")],
+        C: [_says("unexpected")]})
+    assert [row[0]["model"] for row in run.uploads] == [A, B, A, B]
+    assert not run.waits and not run.cards
+    assert run.source == ("provider_outcome_unknown_no_resend" if lost else "resource_refusal_no_resend")
+
+
+def test_no_answer_spare_does_not_discard_trial_exclusion(main_call, monkeypatch, clock):
+    run = _scripted_round(main_call, monkeypatch, [SIBLING], {
+        A: [_overload(), _overload(), _says("unexpected")], B: [_step(clock, 400), _cut, _cut, _says("unexpected")]})
+    assert run.models == [A, B, A, B] and "unexpected" not in run.text
+
+
+def test_spent_primary_stays_excluded_after_in_flight_pin_change(main_call, monkeypatch, clock):
+    def moved():
+        monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "new-pin", "fallback": ["account-b", "account-a"]}))
+        return _overload()
+
+    run = _scripted_round(main_call, monkeypatch, [SIBLING, MODEL], {
+        A: [_overload(), moved, _says("unexpected")], B: [_step(clock, 400), _BAD]}, accounts=("account-b", "account-a"))
+    assert run.models == [A, B, A, B]
+
+
+def test_trial_claim_is_durable_before_the_engine_receives_it(main_call, monkeypatch, clock):
+    from ouroboros import working_checkpoint
+
+    frozen = []
+
+    def trial():
+        saved = working_checkpoint.read_working(main_call[0].drive_root, "task-one", 1)[1]
+        frozen.append(saved)
+        return _step(clock, 401)()
+
+    run = _scripted_round(main_call, monkeypatch, [SIBLING], {
+        A: [_overload(), trial, _says("home")], B: [_step(clock, 400), _says("missed")]})
+    assert run.models == [A, B, A, A] and "_return_claim" not in run.usage
+    ctx, gateway, owner, events, *_ = main_call
+    tools = _sibling_main(monkeypatch, ctx, owner, [SIBLING])
+    monkeypatch.setattr("ouroboros.loop._load_working_recovery", lambda *_: frozen[0])
+    _, restored, _, trace = _run_sibling_loop(ctx, tools, events)
+    assert len(gateway.uploads) == 4 and trace["forced_finalization"]["source"] == "provider_outcome_unknown_no_resend"
+    assert restored["_pending_transport_outcome"]["physical_attempt_id"] == frozen[0]["usage"]["_return_claim"]["attempt_id"]
+    monkeypatch.setattr("ouroboros.transport_custody.reservation_released", lambda record, task: task == "task-one")
+    assert not observation.return_interrupted(frozen[0]["usage"], {})

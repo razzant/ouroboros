@@ -181,9 +181,21 @@ def fallback_cause(failure: Mapping) -> str:
     return refusal if refusal in API_KEY_WAIT_REASONS else str(failure.get("failure_code") or "configured fallback")
 
 
-def adopt_fallback(ctx: Any, is_primary: bool, failure: Mapping, role: str, choice: Mapping | None = None) -> None:
+def adopt_fallback(ctx: Any, is_primary: bool, failure: Mapping, role: str, choice: Mapping | None = None, *,
+                   answer: dict | None = None) -> None:
     """Publish after adoption, never while the chain is merely trying a row; an owner's ``choice`` stays the owner's."""
-    ctx.route_choice = dict(choice) if choice else route_choice.after_fallback(ctx, is_primary)
+    from ouroboros.primary_route_observation import carry_overload_return
+
+    adopted = dict(choice) if choice else route_choice.after_fallback(ctx, is_primary)
+    if not is_primary and adopted.get("source") == "fallback" and is_integrating_focus(ctx):
+        if answer:
+            carry_overload_return(ctx, adopted, failure, role, answer)
+        elif pending := (getattr(ctx, "route_choice", None) or {}).get("overload_return"):
+            # Output recovery may adopt a spare with no usable answer. It inherits the exclusion, not a fresh grant.
+            overrides = getattr(getattr(ctx, "model_wait_context", None), "overrides", None)
+            spare = route_binding(ctx.active_model, ctx.active_use_local, role, overrides=overrides)
+            adopted["overload_return"] = {**pending, "spare": list(spare), "spare_role": role}
+    ctx.route_choice = adopted
     ctx._lead_return_from = None
     ctx._lead_role = role
     ctx._lead_cause = fallback_cause(failure)

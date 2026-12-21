@@ -1128,6 +1128,9 @@ class _ModelInvocation:
             error.physical_attempt_capture = self.capture
             error.usage = usage
             error.provider_response_received = (self.detail.get("dispatch") or {}).get("state") == "response_received"
+            if (error.provider_response_received and result.get("outcome") == "failed" and error.failure_cause == "overload"
+                    and not (problem.get("context") or {}).get("generationStarted") and claudexor_no_model_work(result)):
+                error.overload_role = self.role
             raise self.bind_credit_error(error)
         message = result.get("message")
         if rejection == "message":

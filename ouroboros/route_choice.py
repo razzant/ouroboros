@@ -24,7 +24,8 @@ Choice. ``following(role)``: the acting route is the role's current binding, re-
 logical call; a changed binding moves the route through the existing switch handover (an acting
 route that differs for another reason, a card's reprepare, is left alone); ``explicit(source)``: the task's own route
 (a configured row, a Presence turn, a task argument, ``switch_model``, a wait-card choice, an
-adopted fallback, the room's chat model) stays until the mind returns to its primary. The choice rides the continuation
+adopted fallback, the room's chat model) stays until a switch or return. Only an adopted fallback can carry an
+opted-in overload return (``primary_route_observation``). The choice rides the continuation
 ``route`` block; a checkpoint written without one is classified from what it did carry
 (``classify_legacy``: a disclosed migration policy, never reconstructed intent).
 

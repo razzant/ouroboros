@@ -63,7 +63,7 @@ from ouroboros.loop_llm_call import TIMEOUT_REPEAT_KEY, RESTORED_UNKNOWN_ROUND_K
 from ouroboros.loop_llm_call import TRANSPORT_WAIT_REDIAL_KEY, timeout_repeat_blocked  # noqa: F401
 from ouroboros.failure_classification import avoid_profiles_scoped, stamp_transport_wait_redial_flags
 from ouroboros.transport_custody import legacy_resume_held, legacy_transport_round, prepare_legacy_round, round_provider_outcome_unknown
-from ouroboros.primary_route_observation import ROUND_REFUSALS_KEY, round_failure_words, terminal_display_cause
+from ouroboros.primary_route_observation import ROUND_REFUSALS_KEY, request_due_return, return_interrupted, round_failure_words, terminal_display_cause
 from ouroboros.preflight_receipts import canonical_data_root
 from ouroboros.context_renewal import notes_as_input
 from ouroboros.openai_chat_dispatch import CUSTOM_RECEIPTS_USAGE_KEY
@@ -498,6 +498,8 @@ def _provider_unavailable_result(
 
     no_call, wall = provider_no_call_source(ctx.accumulated_usage, is_deadline_exhausted,
                                            compare_output_limit=not is_deadline_exhausted, recap_round=ctx.round_idx)
+    if not no_call and (getattr(getattr(ctx.tools, "_ctx", None), "route_choice", None) or {}).get("overload_trial"):
+        no_call = "same_route_refusal_no_resend"  # a recap would redial the spent trial
     if not no_call and kind in PRIMARY_ACCESS_WAIT_REASONS and getattr(getattr(ctx.tools, "_ctx", None), "route_wait_on_primary", False):
         no_call = "same_route_refusal_no_resend"  # keeping the primary does not grant a recap of its failed request
     quota_terminal = (no_call == "resource_refusal_no_resend"
@@ -610,7 +612,7 @@ def _provider_unavailable_result(
 def _timeout_repeat_handover(limit_ctx: Any, transport_wait: Any, llm_trace: Dict[str, Any]) -> Tuple[str, Dict[str, Any], Dict[str, Any]]:
     """A fenced round ends on the no-call provider terminal, with no configured route, wait, renewal or summary call:
     a configured API child's timeout repeat that did not answer (#1886; the parent that chose the actor decides), or a
-    saved round whose old request is unresolved and whose Resume send is spent or was never granted. An outage episode
+    spent overload trial with no answering alternative, or an unresolved round with no Resume send left. An outage episode
     this round was redialing closes with its own durable row."""
     if transport_wait is not None:
         _end_episode_budget(transport_wait, limit_ctx.drive_logs, limit_ctx.task_id, limit_ctx.active_model,
@@ -989,6 +991,7 @@ def run_llm_loop(
             cost_ceiling, budget_remaining_usd, retry_mail_root=retry_mail_root)
         if continuation:  # its saved attempt's Standard retry, which a new attempt never takes
             ctx._standard_retry_mark.resume()
+        interrupted_trial = return_interrupted((continuation or {}).get("usage") or {}, accumulated_usage)
         pending_candidate = resume_delivery_candidate(tools, saved_working or saved_pause, tool_schemas)
         restored = saved_working  # retired once the first round read what its owed diagram repair left (settle_repair)
         candidate_tail = ((continuation.get("resume_point") or continuation.get("working") or {}).get("budget_tail")
@@ -1013,6 +1016,8 @@ def run_llm_loop(
                 drive_root=drive_root, llm_trace=llm_trace, emit_progress=emit_progress,
                 incoming_messages=incoming_messages, owner_msg_seen=_owner_msg_seen, tool_schemas=tool_schemas)
             _finalize_limit_ctx(limit_ctx, tools, llm_trace)
+            if interrupted_trial:
+                return _timeout_repeat_handover(limit_ctx, transport_wait, llm_trace)
             limit_ctx.resume_candidate = pending_candidate
             limit_ctx.budget_tail = ((candidate_tail if pending_candidate else None)
                                      or ("tool" if pending_tool_budget else "no_tool"))
@@ -1083,6 +1088,10 @@ def run_llm_loop(
                     msg, cost = None, 0.0
                 else:
                     deliver_owed_task_wait(limit_ctx)  # a woken native task wait answers in this very request
+                    returning = request_due_return(limit_ctx, transport_wait)
+                    if returning:
+                        active_model, active_use_local, active_effort, context_fit_plan, active_context_mode = rebind_limit(
+                            limit_ctx, context_fit_plan, active_context_mode, _preferred_context_mode)
                     _inject_round_checkpoints(
                         round_idx=round_idx, messages=messages, accumulated_usage=accumulated_usage, tools=tools,
                         event_queue=event_queue, task_id=task_id, drive_logs=drive_logs,
@@ -1102,7 +1111,7 @@ def run_llm_loop(
                         drive_logs=drive_logs, task_id=task_id, round_idx=round_idx,
                         event_queue=event_queue, accumulated_usage=accumulated_usage, task_type=task_type,
                         active_use_local=active_use_local, active_context_mode=active_context_mode,
-                        drive_root=drive_root, emit_progress=emit_progress)
+                        drive_root=drive_root, emit_progress=emit_progress, overload_trial=bool((ctx.route_choice or {}).get("overload_trial")))
                     model_call.transport_continuation = stamp_transport_wait_redial_flags(accumulated_usage, transport_wait, PRIMARY_REFUSAL_KINDS)
                     with round_window(ctx), receiver_abandonable(), working_checkpoint.model_call_scope(limit_ctx):
                         msg, cost, active_context_mode = _call_round_model(model_call)
@@ -1141,6 +1150,8 @@ def run_llm_loop(
             limit_ctx.active_use_local = ctx.active_use_local = active_use_local
             ctx.context_fit_plan, ctx.active_context_mode = context_fit_plan, active_context_mode
             ctx._current_llm_call_meta = dict(accumulated_usage.get("_last_llm_call_meta") or {})  # after a recovered route too
+            if msg is None and (ctx.route_choice or {}).get("overload_trial"):
+                return _timeout_repeat_handover(limit_ctx, transport_wait, llm_trace)
             if msg is None and (output_step := output_recovery.next_step(accumulated_usage)):
                 if output_step == "finish":
                     return output_recovery.finish(limit_ctx)
@@ -1378,7 +1389,7 @@ from ouroboros.loop_forced_finalization import (  # noqa: E402, F401 -- intentio
 )
 
 from ouroboros.loop_routes import _apply_round_route_overrides, final_request  # noqa: E402, F401 -- loop facade
-from ouroboros.loop_routes import bind_round_route, after_mail
+from ouroboros.loop_routes import bind_round_route, after_mail, rebind_limit
 from ouroboros.delivery_facts import settle_repair  # noqa: E402 -- a restored owed repair's row, read first
 from ouroboros.context_input_selection import project_start_input
 from ouroboros.route_choice import initial_round_route as _initial_round_route

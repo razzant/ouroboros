@@ -828,6 +828,8 @@ def _record_llm_call_error(
                                  _last_llm_error_kind=classification.kind, _last_llm_retry_same_request=will_retry, _last_llm_attempt_custody=custody_fields.get("attempt_custody_state", ""))
     from ouroboros.failure_classification import stamp_failure_classification_fields
     stamp_failure_classification_fields(error, classification, failure, ctx.accumulated_usage)
+    if role := getattr(error, "overload_role", None):
+        failure["overload_role"] = role
     if classification.reset_at:  # a disclosed fact for the terminal hint, never a retry schedule
         ctx.accumulated_usage["_last_llm_reset_at"] = classification.reset_at
     else:
@@ -1274,7 +1276,7 @@ def call_llm_with_retry(
     physical_fit_predicate: Optional[Callable[[Any], Any]] = None,  # every send; candidate_predicate is first-attempt-only
     local_consideration: bool = False, letter_send: Any = None,
     processing_connection: tuple[str, str] | None = None, work_role: str = "", first_attempt: int = 0,
-    tools_optional: Callable = bool, continuation_retry=None,
+    tools_optional: Callable = bool, continuation_retry=None, overload_trial: bool = False,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[float]]:
     """Call one model with bounded retries and deadline-aware transport.
 
@@ -1301,7 +1303,7 @@ def call_llm_with_retry(
     if record and not record.get("state") and record.get("round_id") != round_id:
         accumulated_usage.pop(TIMEOUT_REPEAT_KEY, None)  # legacy, unrelated round
     context_fit_event_fields = _context_fit_event_fields(accumulated_usage) if physical_context is not None else {}
-    transient_budget = 1 if local_consideration or resume_send is not None else _attempt_loop_budget(max_retries, attempt_cap)
+    transient_budget = 1 if local_consideration or overload_trial or resume_send is not None else _attempt_loop_budget(max_retries, attempt_cap)
     if task_attempt is not None:
         accumulated_usage["_task_attempt"] = task_attempt
     task_attempt = accumulated_usage.get("_task_attempt")
@@ -1392,11 +1394,14 @@ def call_llm_with_retry(
                 return None, None
             _emit_main_llm_call_state(event_queue, call_identity, "started")
             repeat = TIMEOUT_REPEAT_KEY in accumulated_usage
-            if repeat or letter or resume_send is not None: kwargs["wait_for_resources"] = False
+            if repeat or letter or overload_trial or resume_send is not None: kwargs["wait_for_resources"] = False
             ordinary_resume = not (repeat or letter)
+            from ouroboros.primary_route_observation import claim_return
+
             strict = (single_physical_send(LegacyResumeSend(resume_send, task_id, round_id, auth_reissue=ordinary_resume,
                                                            prefer_alternating=ordinary_resume and not local_consideration))
                       if resume_send is not None else single_physical_send(lambda r: claim_timeout_repeat(accumulated_usage, call_ids, r)) if repeat
+                      else single_physical_send(lambda r, target=model: claim_return(accumulated_usage, task_id, target, r)) if overload_trial
                       else single_physical_send(lambda _reservation: None) if letter else contextlib.nullcontext())
             physical_context = refresh_attempt_prefix(physical_context, accumulated_usage, model, use_local)  # a retry after its own answer
             attempts.prepared_messages(send_messages)
