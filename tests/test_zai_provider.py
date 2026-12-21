@@ -209,7 +209,7 @@ class TestEffortCarriage:
     ('network_error', 'stream'), ('sensitive', 'json'), ('model_context_window_exceeded', 'async'),
     ('network_error', 'late'), ('network_error', 'json_async'), ('tool_calls', 'stream'),
     ('tool_calls', 'json'), ('network_error', 'compatible'), ('network_error', 'json_tokens'),
-    ('network_error', 'stream_tokens'),
+    ('network_error', 'stream_tokens'), ('network_error', 'stream_unmetered'), ('sensitive', 'json_unmetered'),
 ])
 def test_tool_batch_needs_an_uninterrupted_reply(isolated, monkeypatch, finish, mode):
     """Synthetic Chat replies. Even the whole first call must not start on an interrupted batch."""
@@ -238,19 +238,23 @@ def test_tool_batch_needs_an_uninterrupted_reply(isolated, monkeypatch, finish, 
     usage = completion()['usage']
     if mode.endswith('_tokens'):
         usage.pop('cost')
+    if mode.endswith('_unmetered'):
+        usage.clear()
 
     def send(**kwargs):
         sent.append(kwargs)
         if not streamed:
             message = {'role': 'assistant', 'content': 'private placeholder words', 'tool_calls': calls}
             data = completion(usage=usage, choices=[{'index': 0, 'finish_reason': finish, 'message': message}])
+            if not usage:
+                del data['usage']
             return SimpleNamespace(model_dump=lambda: data)
         first = {**calls[0], 'index': 0, 'function': {'name': 'capture', 'arguments': '{"value":'}}
         return WireResponse(sse(
             chunk({'tool_calls': [first, dict(calls[1], index=1)]}),
             chunk({'tool_calls': [{'index': 0, 'function': {'arguments': '"first"}'}}]}),
             *([chunk(finish='tool_calls')] if mode == 'late' else []), chunk(finish=finish),
-            {'choices': [], 'usage': usage}))
+            *([{'choices': [], 'usage': usage}] if usage else [])))
 
     def dispatch():
         reply = run_driver(send, payload(model='glm-5.4', tools=[schema], stream=streamed), route,
@@ -270,8 +274,10 @@ def test_tool_batch_needs_an_uninterrupted_reply(isolated, monkeypatch, finish, 
     assert len(sent) == 1
     row, = rows(isolated)
     assert (row['state'], row['cost_usd'], row['cost_final']) == ('settled', usage.get('cost'), 'cost' in usage)
-    assert (row['prompt_tokens'], row['completion_tokens']) == (10, 2)
+    assert (row['prompt_tokens'], row['completion_tokens']) == ((10, 2) if usage else (None, None))
     if not observed:
+        from ouroboros.transport_custody import attempt_end_known
+        assert attempt_end_known(caught.value.physical_attempt_capture, caught.value)
         failure = row['physical_failure']
         assert failure['stream_rejected'] is streamed
         assert failure['stage'] == ('raised_exception' if streamed else 'response_body_error')
@@ -280,16 +286,37 @@ def test_tool_batch_needs_an_uninterrupted_reply(isolated, monkeypatch, finish, 
             from ouroboros.lead_fact import PROCESSING_LAST_KEY
             from ouroboros.llm_observability import NO_NEW_ANSWER, failed_call_last
             from ouroboros.loop_llm_call import _exception_provider_message
+            from ouroboros.loop_transport import owner_provider_message
             from ouroboros.observability import read_blob_ref
 
             previous = {PROCESSING_LAST_KEY: {'observed': 'old'}}
             assert failed_call_last(caught.value, previous) is not NO_NEW_ANSWER
             assert previous[PROCESSING_LAST_KEY] != {'observed': 'old'}
-            assert failure['words'] == _exception_provider_message(caught.value) == str(caught.value)
+            assert not owner_provider_message(caught.value)
+            assert failure['words'] == _exception_provider_message(caught.value, str(caught.value)) == str(caught.value)
             assert 'private' not in failure['words']
             retained = read_blob_ref(isolated, failure['evidence_ref'])['body']
             assert retained['choices'][0]['message']['content'] == 'private placeholder words'
             assert retained['choices'][0]['message']['tool_calls'] == calls
+
+
+@pytest.mark.parametrize('ending', ['socket', 'partial_usage', 'partial_interruption'])
+def test_a_socket_cut_is_not_a_completed_interruption(isolated, ending):
+    import httpx
+    from ouroboros.llm_stream import IncompleteProviderStream
+    from ouroboros.transport_custody import attempt_end_known
+
+    call = {'index': 0, 'id': 'one', 'type': 'function', 'function': {'name': 'capture', 'arguments': '{}'}}
+    finish = 'tool_calls' if ending == 'partial_interruption' else 'network_error'
+    wire = sse(chunk({'tool_calls': [call]}), chunk(finish=finish), done=False)
+    failure = httpx.RemoteProtocolError('lost connection') if ending == 'socket' else None
+    if not failure:
+        wire += b'data: {"usage":' if ending == 'partial_usage' else b'data: {"choices":[{"finish_reason":"net'
+    with pytest.raises(httpx.RemoteProtocolError if failure else IncompleteProviderStream) as caught:
+        run_driver(lambda **kw: WireResponse(wire, failure=failure),
+                   payload(model='glm-5.4', stream=True), _zai_target('glm-5.4'))
+    assert not attempt_end_known(caught.value.physical_attempt_capture, caught.value)
+    assert [row['state'] for row in rows(isolated)] == ['unresolved']
 
 
 class TestSingleProviderIndependence:

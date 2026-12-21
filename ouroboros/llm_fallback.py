@@ -143,9 +143,9 @@ def _check_received_error(client, response, request, target, candidate, *, accou
         if finish in ZAI_INTERRUPTED_FINISHES and isinstance(message, dict) and (
                 message.get("tool_calls") or message.get("function_call")):
             error = RuntimeError(f"Interrupted tool batch ({finish})")
-            error.provider_response_received = True  # A parsed completion, not the SDK's HTTP response.
-            error.status_code, error.response, error.response_body_error = 200, response, True
-            error.body, error.adapter_typed_body, error.stream_rejected = {"message": str(error)}, True, True
+            error.provider_response_received = error.response_body_error = error.adapter_typed_body = True
+            error.status_code, error.response, error.body = 200, response, {"finish_reason": finish}
+            error.interrupted_tool_batch = error.stream_rejected = True
             raise error  # Only the private evidence and billing reader opens the completion.
     if tier and (native := client._provider_body_error(body)):
         error = RuntimeError(str(native.get("message") or "Provider refused the submitted processing tier"))

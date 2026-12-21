@@ -1329,9 +1329,9 @@ def _terminalize_failed_attempt(reservation: AttemptReservation, exc: BaseExcept
         usage, cost, final = priced  # in the row, the reply's own label (``named``) outranks its usage report's
         settle_attempt(reservation, {**usage, **named}, cost_usd=cost, cost_final=final, token_source=exc)
         return "settled"
-    if (getattr(exc, "response_body_error", False) and getattr(exc, "stream_rejected", False)
-            and not tier_conflict and receipt is None and isinstance(payload, dict)):
-        # A complete JSON reply rejected after generation: known terminal and counters, not a free refusal.
+    if (getattr(exc, "interrupted_tool_batch", False) and not tier_conflict and not stream_usage
+            and (getattr(exc, "response_body_error", False) or isinstance(receipt, dict)
+                 and receipt.get("complete") is True and receipt.get("attempt_id") == reservation.attempt_id)):
         settle_attempt(reservation, {**usage, **named}, token_source=exc)
         return "settled"
     if not tier_conflict and (reason := openrouter_free_rejection(reservation, request, exc, payload)):

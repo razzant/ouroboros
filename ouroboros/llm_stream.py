@@ -446,10 +446,10 @@ class ChatAccumulator(_Accumulator):
     def result(self) -> dict:
         """Judge once, after terminal framing: unknown outcome vs. unusable body."""
         if not self.done:
-            # A body the provider closed cleanly after every choice finished is
-            # terminal framing too ([DONE] is the other witness); a close before
-            # that is the one unknown outcome this assembler still reports.
-            if not self._choices_finished():
+            # A clean close can witness finished choices, except for direct Z.ai calls:
+            # a lost tail could still have carried a later interruption or a bill.
+            if not self._choices_finished() or self.token_receipt.tiers.provider == "zai" and any(
+                    c["message"].get("tool_calls") or c["message"].get("function_call") for c in self.choices.values()):
                 raise IncompleteProviderStream("Stream ended without complete terminal framing")
             self._note("stream closed without [DONE] after every choice finished")
             self.done = True
@@ -463,12 +463,11 @@ class ChatAccumulator(_Accumulator):
             message = choice["message"]
             calls = message.get("tool_calls")
             if (calls or message.get("function_call")) and (failure := self.interrupted_finishes.get(choice["index"])):
-                self._reject(f"{path}: interrupted tool batch ({failure})")
+                self._reject(f"{path}: interrupted tool batch ({failure})", interrupted=True)
             if calls is not None and not isinstance(calls, list):
                 self._reject(f"{path}: tool_calls is {type(calls).__name__}, not a list")
             for position, call in enumerate(calls or []):
-                problem = _tool_call_problem(call)
-                if problem:
+                if problem := _tool_call_problem(call):
                     self._reject(f"{path} tool call {position}: {problem}")
             legacy = message.get("function_call")
             if legacy is not None and (not isinstance(legacy, dict) or not isinstance(legacy.get("name"), str)
@@ -476,9 +475,11 @@ class ChatAccumulator(_Accumulator):
                 self._reject(f"{path} function_call: name or arguments incomplete")
         return body
 
-    def _reject(self, detail: str) -> None:
-        raise RejectedProviderStream(f"Stream rejected after terminal framing: {detail}",
-                                     usage=self.body.get("usage"), anomalies=self.anomalies)
+    def _reject(self, detail: str, *, interrupted: bool = False) -> None:
+        error = RejectedProviderStream(f"Stream rejected after terminal framing: {detail}",
+                                       usage=self.body.get("usage"), anomalies=self.anomalies)
+        error.interrupted_tool_batch = interrupted
+        raise error
 
     def output_received(self) -> bool:
         """Whether a typed model-output field carried non-blank text before the stream ended.
