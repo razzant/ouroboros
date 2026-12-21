@@ -216,7 +216,7 @@ def _run_cross_model_fallback_chain(
             round_idx=round_idx, answered=answered, own_call=own_call)
         if not is_primary:
             slot.route_wait_on_primary = False
-        adopt_fallback(slot, is_primary, entry_failure, role, fallback_trial_choice(slot, call, waiter), answer=own_call if answered else None)
+        adopt_fallback(slot, is_primary, entry_failure, role, fallback_trial_choice(slot, call, waiter), answer=output_recovery.fallback_answer(slot, msg, own_call))
         if not answered:
             count_processed_send(call, adopted=True)  # before the save: the checkpoint carries the base it departs from
         output_recovery.trial_left(adopted=True, answered=answered)  # a no-reply end is saved with the adopted route

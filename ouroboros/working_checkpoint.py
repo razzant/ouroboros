@@ -143,22 +143,10 @@ def _write(ctx: Any, limit_ctx: Any, boundary: str, *, model_call: Any = None,
         ctx, limit_ctx.messages, limit_ctx.llm_trace if isinstance(limit_ctx.llm_trace, dict) else {},
         {key: value for key, value in usage.items() if key not in _TRANSIENT_USAGE},
         int(limit_ctx.round_idx), list(limit_ctx.tool_schemas or []), set(limit_ctx.owner_msg_seen or ()))
-    if model_call is not None:  # a provisional alternative can checkpoint before route adoption
-        from ouroboros.lead_fact import fallback_cause, fallback_trial_choice
+    if model_call is not None or usage.get("_return_claim"):
+        from ouroboros.lead_fact import checkpoint_projection
 
-        state["messages"] = list(model_call.messages)  # retain dated selection facts, not the mutable fit handle
-        state["tool_schemas"] = list(model_call.tool_schemas or [])
-        role = model_call.model_role or state["context_model_role"]
-        state["route"].update(active_model=model_call.active_model, active_model_override=model_call.active_model,
-                              active_use_local=model_call.active_use_local, active_use_local_override=model_call.active_use_local,
-                              active_context_mode=model_call.active_context_mode, active_role_override=role)
-        state["context_model_role"] = role
-        if (primary := getattr(model_call, "fallback_is_primary", None)) is not None:
-            state["route"].update(route_choice=fallback_trial_choice(ctx, model_call), _route_facts_pending="",
-                                  _lead_role=role, _lead_cause=fallback_cause(model_call.fallback_entry_failure or {}),
-                                  _lead_return_from=None, _lead_episode=None)
-            if not primary:
-                state["route"]["route_wait_on_primary"] = False
+        checkpoint_projection(state, ctx, model_call, getattr(limit_ctx, "return_source", None))
     if resumed_from is not None:  # before rebind on either Resume boundary; the plan is still the new worker's
         from ouroboros.context_fit import carried_start
 

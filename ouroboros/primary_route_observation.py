@@ -807,6 +807,8 @@ def _return_notice(pending):
     from datetime import datetime, timezone
 
     when = datetime.fromtimestamp(pending["until"], timezone.utc).isoformat()
+    if pending.get("awaiting_answer"):
+        return "The replacement fallback has not answered yet. No overload return before it gives a usable reply."
     return (f"Owner policy: try the same primary once on the next ordinary round at or after {when}, "
             "unless the route changes. No background generation. An explicit model switch supersedes this.")
 
@@ -852,6 +854,7 @@ def carry_overload_return(owner, choice, failure, role, answer):
                    "refusal": failure["llm_call_id"]}
     if pending["primary"] == home and pending["role"] == owner.primary_route["role"]:
         choice["overload_return"] = {**pending, "spare": spare, "spare_role": role}
+        choice["overload_return"].pop("awaiting_answer", None)
 
 
 def request_due_return(limit, transport_wait) -> bool:
@@ -874,7 +877,7 @@ def request_due_return(limit, transport_wait) -> bool:
             or pending["spare"] != list(_prepared_binding(owner, limit.active_model, limit.active_use_local, role, waiter))):
         choice.pop("overload_return")
         return False
-    if (time.time() < pending["until"] or transport_wait is not None or round_sent_before(usage, limit.round_idx)
+    if (pending.get("awaiting_answer") or time.time() < pending["until"] or transport_wait is not None or round_sent_before(usage, limit.round_idx)
             or not usage.keys().isdisjoint((TIMEOUT_REPEAT_KEY, RESTORED_UNKNOWN_ROUND_KEY, LEGACY_RESUME_SEND_KEY,
                                            "_pending_transport_outcome", *RECORD_KEYS))
             or getattr(owner, "_late_report_ref", None)):
@@ -940,11 +943,12 @@ def record_primary_return_request(owner, model: str, use_local: bool, role: str)
     from ouroboros.utils import utc_now_iso
 
     waiter = current_model_wait()
-    row = {"requested_binding": route_binding(model, use_local, role, overrides=waiter.overrides if waiter else None),
-           "status": "requested", "at": utc_now_iso()}
+    row = {"status": "requested", "at": utc_now_iso()}
     if trial := (getattr(owner, "route_choice", None) or {}).get("overload_trial"):
         row.update(reason="overload_return", refusal=trial["refusal"], retry_after_until_ts=trial["until"],
                    requested_binding=tuple(trial["primary"]))
+    else:
+        row["requested_binding"] = route_binding(model, use_local, role, overrides=waiter.overrides if waiter else None)
     from ouroboros.lead_fact import requested_return
 
     requested_return(owner)
@@ -971,15 +975,18 @@ def record_round_route_result(ctx, role: str, *, accepted: bool, own_call: dict 
 
     owner = ctx.tools._ctx
     waiter = current_model_wait()
-    binding = route_binding(ctx.active_model, ctx.active_use_local, role, overrides=waiter.overrides if waiter else None)
     observed = dict(ctx.accumulated_usage.get("_model_route") or {})
     request = getattr(owner, "_primary_return_requested", None)
     owner._primary_return_requested = None
+    target = request["requested_binding"] if request and request.get("reason") == "overload_return" else None
+    if target:  # no later Settings pin (possibly on a different engine) can name this send
+        binding = tuple(_request_binding(own_call or {}) or ()) if accepted else target
+    else:
+        binding = route_binding(ctx.active_model, ctx.active_use_local, role, overrides=waiter.overrides if waiter else None)
     if accepted:
         ctx.accumulated_usage.pop("_return_claim", None)
-    if accepted and (request or role == (getattr(owner, "primary_route", None) or {}).get("role")):
-        if (getattr(owner, "route_choice", None) or {}).pop("overload_trial", None):
-            binding = tuple(_request_binding(own_call or {}) or ())  # a later settings read cannot prove a return
+        if target:
+            owner.route_choice.pop("overload_trial", None)
     if request:
         # Only the requested route's own accepted reply is a return; a reply that a
         # fallback or wait reroute produced in that round answered on another route.
@@ -993,14 +1000,14 @@ def record_round_route_result(ctx, role: str, *, accepted: bool, own_call: dict 
         return
     from ouroboros.lead_fact import accepted_return
 
-    accepted_return(owner, ctx.active_model, ctx.active_use_local, role, binding)
+    accepted_return(owner, ctx.active_model, ctx.active_use_local, role, binding, requested=target)
     primary, call = getattr(owner, "primary_route", None), accepted_call(ctx.accumulated_usage, getattr(ctx, "round_idx", None))
     if isinstance(primary, dict) and primary.get("model") and call:
         if (role == primary["role"] and own_call and (call_id := call.get("llm_call_id"))
                 and call_id == own_call.get("llm_call_id")):
             ctx.accumulated_usage[PRIMARY_CALL_KEY] = {**call, "request_binding": _request_binding(own_call)}
-        if tuple(binding) == route_binding(primary["model"], bool(primary["use_local"]), primary["role"],
-                                           overrides=waiter.overrides if waiter else None):
+        if tuple(binding) == (target or route_binding(primary["model"], bool(primary["use_local"]), primary["role"],
+                                                     overrides=waiter.overrides if waiter else None)):
             owner._primary_view = None  # the primary answered on its own view: nothing is held for a return any more
     previous = getattr(owner, "_accepted_route_binding", None)
     previous_observed = getattr(owner, "_accepted_model_route", None)

@@ -59,7 +59,7 @@ def is_integrating_focus(ctx: Any) -> bool:
 
 
 def lead_fact(ctx: Any, *, model: str | None = None, use_local: bool | None = None,
-              role: str | None = None) -> dict:
+              role: str | None = None, accepted_primary: tuple | None = None) -> dict:
     """Build one fact from the loop's route, retaining the departure's date and cause.
 
     Bindings include the account policy: a chain row on the same model but another
@@ -79,8 +79,8 @@ def lead_fact(ctx: Any, *, model: str | None = None, use_local: bool | None = No
     role = role or (getattr(ctx, "_lead_role", None) if source == "fallback" else None) or task_model_binding({"task_metadata": getattr(ctx, "task_metadata", {})},
                                      context_fit_plan=getattr(ctx, "context_fit_plan", None))[0]
     overrides = getattr(getattr(ctx, "model_wait_context", None), "overrides", None)
-    home = route_binding(primary["model"], bool(primary.get("use_local")), primary["role"])
-    acting = route_binding(model, local, role, overrides=overrides)
+    home = accepted_primary or route_binding(primary["model"], bool(primary.get("use_local")), primary["role"])
+    acting = accepted_primary or route_binding(model, local, role, overrides=overrides)
     basis = primary_basis(ctx)
     departed = acting != home
     fact = {"model": model, "use_local": local, "basis": basis}
@@ -167,6 +167,35 @@ def fallback_trial_choice(ctx: Any, model_call: Any, waiter: Any = None) -> dict
     return route_choice.after_fallback(ctx, bool(getattr(model_call, "fallback_is_primary", False)))
 
 
+def checkpoint_projection(state, ctx, call, spare):
+    """The working view to resume before route adoption. Save one projection, never the active-turn token."""
+    route = state["route"]
+    if call is None:
+        # A claimed return has not answered. Only a proved release permits another attempt, freshly
+        # projected from the spare. Otherwise the loop stops on the original claim before any dispatch.
+        trial = (route.get("route_choice") or {}).get("overload_trial")
+        if not spare or not trial:
+            return
+        _, rows, schemas, mode, model = spare
+        state.update(messages=list(rows), tool_schemas=list(schemas), context_model_role=trial["spare_role"])
+        route.update(active_model=model, active_use_local=trial["spare"][1], active_context_mode=mode,
+                     active_model_override=None, active_use_local_override=None, active_role_override=None,
+                     route_choice={**route_choice.explicit("fallback"), "overload_return": trial},
+                     _lead_return_from=None, _lead_role=trial["spare_role"], _pending_handover_reason=None)
+        return
+    role = call.model_role or state["context_model_role"]
+    state.update(messages=list(call.messages), tool_schemas=list(call.tool_schemas or []), context_model_role=role)
+    route.update(active_model=call.active_model, active_model_override=call.active_model,
+                 active_use_local=call.active_use_local, active_use_local_override=call.active_use_local,
+                 active_context_mode=call.active_context_mode, active_role_override=role)
+    if (primary := getattr(call, "fallback_is_primary", None)) is not None:
+        route.update(route_choice=fallback_trial_choice(ctx, call), _route_facts_pending="",
+                     _lead_role=role, _lead_cause=fallback_cause(call.fallback_entry_failure or {}),
+                     _lead_return_from=None, _lead_episode=None)
+        if not primary:
+            route["route_wait_on_primary"] = False
+
+
 def fallback_cause(failure: Mapping) -> str:
     """Why a fallback took the work over: the failed call's class, or this computer's own refusal to send to a server
     engine nobody confirmed here. That one's class says only that the route was unavailable, though nothing was sent.
@@ -194,7 +223,7 @@ def adopt_fallback(ctx: Any, is_primary: bool, failure: Mapping, role: str, choi
             # Output recovery may adopt a spare with no usable answer. It inherits the exclusion, not a fresh grant.
             overrides = getattr(getattr(ctx, "model_wait_context", None), "overrides", None)
             spare = route_binding(ctx.active_model, ctx.active_use_local, role, overrides=overrides)
-            adopted["overload_return"] = {**pending, "spare": list(spare), "spare_role": role}
+            adopted["overload_return"] = {**pending, "spare": list(spare), "spare_role": role, "awaiting_answer": True}
     ctx.route_choice = adopted
     ctx._lead_return_from = None
     ctx._lead_role = role
@@ -209,13 +238,13 @@ def requested_return(ctx: Any) -> None:
         ctx._lead_return_from = copy.deepcopy(previous)
 
 
-def accepted_return(ctx: Any, model: str, use_local: bool, role: str, binding: tuple) -> None:
+def accepted_return(ctx: Any, model: str, use_local: bool, role: str, binding: tuple, *, requested=None) -> None:
     primary = getattr(ctx, "primary_route", None) or {}
     overrides = getattr(getattr(ctx, "model_wait_context", None), "overrides", None)
     if (getattr(ctx, "_lead_return_from", None) and primary.get("model")
-            and binding == route_binding(primary["model"], bool(primary["use_local"]), primary["role"], overrides=overrides)):
+            and binding == (requested or route_binding(primary["model"], bool(primary["use_local"]), primary["role"], overrides=overrides))):
         ctx._lead_return_from = None
-        publish_lead(ctx, model=model, use_local=use_local, role=role)
+        publish_lead(ctx, model=model, use_local=use_local, role=role, accepted_primary=requested)
 
 
 def project_lead(fact: Any = None, task: Mapping | None = None, *, queued: bool = False) -> dict:

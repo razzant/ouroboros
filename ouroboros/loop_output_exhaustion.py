@@ -600,14 +600,29 @@ def _invoke(ctx: Any, send: Any, step: str, key: str = KEY) -> Any:
     return result
 
 
+def fallback_answer(owner, msg, receipt):
+    """Ordinary cut handling still owns the intermediate reply; it cannot authorize a return."""
+    return receipt if msg is not None and not _reply_cut(owner, msg) else None
+
+
 def trial_result(ctx, result):
-    """Keep a partial primary reply in its own response record. No cut tool batch or prose transfers authorship."""
+    """No cut tool batch or prose transfers authorship during a return, including the walk if refused."""
     msg, cost = result
-    if not getattr(ctx, "overload_trial", False) or not msg or not _reply_cut(ctx.tools._ctx, msg):
+    choice = getattr(ctx.tools._ctx, "route_choice", None) or {}
+    if not choice.get("overload_trial"):
+        pending = choice.get("overload_return") or {}
+        if (pending.get("awaiting_answer") and getattr(ctx, "fallback_is_primary", None) is None
+                and msg and not _reply_cut(ctx.tools._ctx, msg)):
+            from ouroboros.primary_route_observation import _request_binding
+
+            if _request_binding(ctx.accumulated_usage.get("_last_llm_call_meta") or {}) == pending["spare"]:
+                pending.pop("awaiting_answer")
+        return result
+    if not msg or not _reply_cut(ctx.tools._ctx, msg):
         return result
     usage = ctx.accumulated_usage
-    row = usage["_last_llm_call_meta"]
-    row.update(failure_code=KIND, error="The primary return reply ended unfinished.", reply_returned=True)
+    row = usage.get("_last_llm_call_meta") or {}
+    row.update(failure_code=KIND, error="The reply during the return trial ended unfinished.", reply_returned=True)
     calls = [call["id"] for call in _whole_calls(msg)] if msg.get("tool_calls") else []
     usage.update(_last_llm_error_kind=KIND, _last_llm_failure=row, _last_llm_output_exhausted={
         "trial_cut": True, "not_started": calls, "raw_reply": row.get("response_ref")})
