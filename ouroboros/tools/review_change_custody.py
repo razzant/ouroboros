@@ -22,7 +22,7 @@ import pathlib
 from contextlib import nullcontext
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
-from ouroboros.review_owner_custody import OPENED_SURFACES, durable_outcome
+from ouroboros.review_owner_custody import OPENED_SURFACES, read_seat_outcome
 from ouroboros.utils import utc_now_iso
 
 log = logging.getLogger(__name__)
@@ -608,23 +608,26 @@ def settle_attempt(ctx: Any, wave: Any, outcome: Dict[str, Any], payload: Dict[s
     commit) with the wave's final roster: a seat still owed stays
     ``late_result_pending`` with its exact operation and start token, so a later
     rerun of the round — in this process or after a restart — finds what to collect.
-    The row's paid fact is its dispatch stamp's alone: a wave that sent nothing stays unpaid."""
+    The row's paid fact is its dispatch stamp's alone: a wave that sent nothing stays unpaid. A whole wave whose stopped
+    seat still owes its run's words (``review_pause._owes_stop_read``) stays held too, findable by the derived pass,
+    until a duty owes that read with its roster pinned (``_settled_row``, ``review_owner_custody.owe_with_roster``)."""
     number = (int((outcome.get("attempt") or {}).get("attempt") or 0)
               or int(getattr(getattr(wave, "rejoin", None), "attempt", 0) or 0))
     if number <= 0:
         return True
+    from ouroboros.review_pause import _owes_stop_read
     from ouroboros.review_state import update_state
 
     verdict = dict(payload.get("verdict") or {})
+    triad = copy.deepcopy([row for row in forensic.get("triad_raw") or [] if isinstance(row, dict)])
     try:
         update_state(review_state_root(ctx), lambda state: state.record_attempt(attempt_record(
             wave, ctx, status="reviewed", phase="review", paid=False, attempt=number,
-            late_result_pending=payload.get("state") == "pending",
+            late_result_pending=payload.get("state") == "pending" or _owes_stop_read(triad),
             block_reason=str(outcome.get("block_reason") or ""),
             # The record's wave failure note in its safe words; the complete note stays on the record.
             block_details="\n".join(str(note.get("reported_cause") or "") for note in verdict.get("wave_failures") or []),
-            triad_raw_results=copy.deepcopy([row for row in forensic.get("triad_raw") or [] if isinstance(row, dict)]),
-            degraded_reasons=[str(item) for item in verdict.get("degraded_reasons") or []])))
+            triad_raw_results=triad, degraded_reasons=[str(item) for item in verdict.get("degraded_reasons") or []])))
         return True
     except Exception:
         log.warning("review_change attempt row was not settled", exc_info=True)
@@ -926,17 +929,21 @@ def _merge_seat(rows, incoming):
     rows[key] = merged
 
 
-def _settled_row(current, seats, record):
+def _settled_row(current, seats, record, *, close_stop_hold=False):
     """``current`` with each collected seat merged: a scope seat onto the scope roster, every other seat onto the
     triad (``_merge_seat``). Once every counted seat is terminal with no start token holding (a settled seat's
     leftover token holds nothing, ``review_state_custody._start_token_open``), a row still ``reviewing``
     takes its tool's settled projection (``_SETTLED_PROJECTION``): counted completion ends the review phase, while an
-    additional seat still running keeps its own physical custody (the late flag). Pure, so a row it leaves equal
-    needs no save."""
+    additional seat still running keeps its own physical custody. A pending/absent ledger can checkpoint partial
+    progress, but its last recoverable roster row stays held until settlement: restarting between the two writes
+    must not mistake an unpublished review for an abandoned process-local one. A pin may belong to a tentative
+    Continue choice that can roll back; only a confirmed handoff or a placed or frozen outcome ends a stop-read hold."""
     from dataclasses import replace
     from ouroboros.review_custody import _row_is_pending
     from ouroboros.review_ledger import counted_pending
+    from ouroboros.review_pause import _owes_stop_read
     from ouroboros.review_state import _review_roster_row_is_pending, _utc_now, counted_roster_rows
+    from ouroboros.review_state_custody import _stop_read_hold
 
     rows = {str(row.get("slot_id") or ""): copy.deepcopy(row) for row in current.triad_raw_results}
     wrapper = copy.deepcopy(current.scope_raw_result) if isinstance(current.scope_raw_result, dict) else {}
@@ -951,17 +958,23 @@ def _settled_row(current, seats, record):
     elif wrapper:  # a historical single scope row is its own wrapper
         wrapper = next(iter(scope.values()), wrapper)
     roster = [*rows.values(), *scope.values()]
+    if (record is None or record.get("state") == "pending") and not any(map(_review_roster_row_is_pending, roster)):
+        return current
     status, phase = ((_SETTLED_PROJECTION.get(current.tool_name, ("reviewed", "review")))
-                     if roster and current.status == "reviewing" and not counted_pending(roster)
+                     if record is not None and roster and current.status == "reviewing" and not counted_pending(roster)
                      and not any(_review_roster_row_is_pending(row) for row in counted_roster_rows(roster))
                      else (current.status, current.phase))
+    stop_held = not close_stop_hold and _owes_stop_read(roster) and (
+        not current.owed_roster_publication or _stop_read_hold(current))
     return replace(current, triad_raw_results=list(rows.values()), scope_raw_result=wrapper,
-                   late_result_pending=any(_row_is_pending(row) for row in roster), status=status, phase=phase,
+                   late_result_pending=(record is None or any(_row_is_pending(row) for row in roster)
+                                        or stop_held),
+                   status=status, phase=phase,
                    finished_ts=current.finished_ts or (_utc_now() if status != current.status else ""),
-                   review_record_id=record["record_id"])
+                   review_record_id=current.review_record_id if record is None else record["record_id"])
 
 
-def settle_collected_attempt(root, attempt, seats, record, *, ledger=None, late_commit=False):
+def settle_collected_attempt(root, attempt, seats, record, *, ledger=None, late_commit=False, close_stop_hold=False):
     """Merge each collected seat against the current attempt under its state lock (``_settled_row``). The record's
     verdict and every recorded answer stay as they are, and a collection that changes nothing (a periodic replay of a
     wave still waiting, a seat already merged) writes nothing (``ReviewStateMutation``). ``late_commit``: a commit wave
@@ -969,15 +982,18 @@ def settle_collected_attempt(root, attempt, seats, record, *, ledger=None, late_
     goes on over its late FAIL or no verdict leaves the loud trace (``review_overrides._went_on_over``, BIBLE P3)."""
     from dataclasses import replace
     from ouroboros.review_state import ReviewStateMutation, update_state
+    from ouroboros.review_state_records import _attempt_identity_tuple
 
     def mutate(state):
         for index, current in enumerate(state.attempts):
-            if current.raw_stripped or (current.repo_key, current.tool_name, current.task_id, current.attempt) != (
-                    attempt.repo_key, attempt.tool_name, attempt.task_id, attempt.attempt) or (
-                    current.review_record_id and current.review_record_id != record["record_id"]):
+            bound = attempt.review_record_id if record is None else record["record_id"]
+            if (current.raw_stripped or _attempt_identity_tuple(current) != _attempt_identity_tuple(attempt)
+                    or current.review_retry_key != attempt.review_retry_key
+                    or current.pre_review_fingerprint != attempt.pre_review_fingerprint
+                    or current.review_record_id not in ("", bound)):
                 continue
-            settled = _settled_row(current, seats, record)
-            late = late_commit and not settled.review_override_reason
+            settled = _settled_row(current, seats, record, close_stop_hold=close_stop_hold)
+            late = late_commit and record is not None and not settled.review_override_reason
             state.attempts[index] = replace(settled, review_override_reason="review_late_result_pending") if late else settled
             # The saved bytes decide: the file keeps each seat's named evidence as a reference to its producer
             # payload, so a seat collected again with its full inventory differs in memory and not on disk.
@@ -1069,15 +1085,17 @@ def settled_record(ledger, attempt, record=None, *, rows_closed=True, all_seats=
     return record
 
 
-def settled_seats(ledger, attempt, record=None):
+def settled_seats(ledger, attempt, record=None, reads=None):
     """A persisted attempt's own seats that its bound settled record (``settled_record``, ``record`` when the caller
     already read it) confirms closed, each under the operation its record seat names: ``(record, seats)``. A seat the
     row already closed stands as it is. One the row still holds open (a row write an earlier collection's busy
     shared-state lock deferred, #2779) stands only with its own operation's durable terminal outcome, never on the
-    record's word alone: its producer's retained outcome (``review_owner_custody.durable_outcome``), else, for a delegated seat
-    whose outcome still names its start, that start's own custody record (``custody_closed_seats``). Every counted seat
-    must stand; an additional seat that does not (a running adviser) keeps its custody and is left out. ``None`` when the
-    record proves nothing, a counted seat does not stand, or the attempt keeps no rows of its own."""
+    record's word alone: its producer's retained outcome (``review_owner_custody.read_seat_outcome``), else, for a
+    delegated seat whose outcome still names its start, that start's own custody record (``custody_closed_seats``). A
+    retained outcome that does not read now keeps its row held, never closed by that start's word (#3813); ``reads``
+    keeps each read for the caller, so none repeats. Every counted seat must stand; an additional seat that does not
+    (a running adviser) keeps its custody and is left out. ``None`` when the record proves nothing, a counted seat does
+    not stand, or the attempt keeps no rows of its own."""
     from ouroboros.review_custody import _row_is_pending
     from ouroboros.review_dispatch import recorded_withheld_operations
     from ouroboros.review_ledger import seat_open
@@ -1097,21 +1115,29 @@ def settled_seats(ledger, attempt, record=None):
 
     def seat_key(row):
         return row["surface"], str(row.get("slot_id") or row.get("slot") or "")
-    counted, seats, held = counted_roster_rows(rows), [], set()
+    if reads is None:
+        reads = {}
+    counted = counted_roster_rows(rows)
+    seats, held = [], set()
     for row in rows:
         operation = str(row.get("operation_id") or "")
         if not operation or confirmed.get(seat_key(row)[1]) != operation:
             if row in counted:
                 return None
             continue
-        seat = row if not _row_is_pending(row) else durable_outcome(ledger, attempt, row)
-        if seat is None:
-            held.add(seat_key(row))
+        if not _row_is_pending(row):
+            seats.append(row)
+            continue
+        key = seat_key(row)
+        reads[key] = read_seat_outcome(ledger, attempt, row)
+        outcome = reads[key][0]
+        if outcome is None:
+            held.add(key)
         else:
-            seats.append(seat)
+            seats.append(outcome)
     if held:
-        seats += [seat for seat in custody_closed_seats(ledger, attempt, record, {seat_key(seat) for seat in seats})
-                  if seat_key(seat) in held]
+        covered = {seat_key(seat) for seat in seats}
+        seats += [seat for seat in custody_closed_seats(ledger, attempt, record, covered, reads) if seat_key(seat) in held]
     standing = {seat_key(seat) for seat in seats}
     if not (counted or rows) or any(seat_key(row) not in standing for row in counted):
         return None
@@ -1212,9 +1238,11 @@ def _invocation_closed(root, attempt, row, surface):
     return "late_settled", {"invocation_id": token, "run_id": str(fate["run_id"]), "run_state": entry.terminal_state}
 
 
-def custody_closed_seats(root, attempt, record, covered=()):
+def custody_closed_seats(root, attempt, record, covered=(), reads=None):
     """Repair in-flight seats by exact invocation proof (#2710), never age or task end. A closed claimed create
-    keeps its diagnostic gap; bound runs need their recorded outcomes. Pending/unbound or foreign stays open.
+    keeps its diagnostic gap; bound runs need their recorded outcomes, and the producer's own retained outcome is read
+    once for one (``reads``: ``(outcome, unread)`` by ``(surface, slot)``, already read): one that does not read now
+    keeps the row held for a later $0 read (#3813). Pending/unbound or foreign stays open.
     ``covered``: ``(surface, slot)`` pairs already proven."""
     from ouroboros.review_ledger import seat_open
 
@@ -1255,6 +1283,13 @@ def custody_closed_seats(root, attempt, record, covered=()):
             closed.append({**seat, "status": "not_dispatched", "operation_state": "not_dispatched", "failure_code": "",
                            "error": "The daemon definitively refused this reviewer's start."})
         elif outcome and not seat_open(outcome) and "not_dispatched" not in (outcome.get("status"), outcome.get("operation_state")):
+            already = (reads or {}).get((surface, slot))
+            own, unread = already or read_seat_outcome(root, attempt, {**row, "surface": surface})
+            if unread:
+                continue
+            if own:
+                closed.append({**seat, **{key: value for key, value in own.items() if key != "surface"}})
+                continue
             closed.append({**seat, "operation_state": "late_settled", **{key: outcome[key] for key in (
                 "status", "failure_code", "transport_status", "reported_cause") if key in outcome}})
     return closed
@@ -1278,10 +1313,11 @@ def repair_held_attempts(root, state, ledger=None):
             record = load_record(ledger, attempt.review_record_id) if attempt.review_record_id else None
         except (OSError, ValueError):
             continue  # an unreadable record proves nothing
-        found = settled_seats(ledger, attempt, record)
+        reads = {}  # each retained outcome read once in this pass (``settled_seats``, then ``custody_closed_seats``)
+        found = settled_seats(ledger, attempt, record, reads)
         seats = list(found[1]) if found is not None else []
         seats += custody_closed_seats(root, attempt, record, {
-            (seat["surface"], str(seat.get("slot_id") or seat.get("slot") or "")) for seat in seats})
+            (seat["surface"], str(seat.get("slot_id") or seat.get("slot") or "")) for seat in seats}, reads)
         bound = found[0] if found is not None else {"record_id": attempt.review_record_id}
         if seats and _settled_row(attempt, seats, bound) != attempt:
             plans.append((_attempt_identity_tuple(attempt), attempt, (bound, seats)))

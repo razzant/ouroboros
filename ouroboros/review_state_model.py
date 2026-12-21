@@ -438,6 +438,8 @@ class AdvisoryReviewState:
                 continue
             if int(getattr(item, "review_owner_pid", 0) or 0) not in dead_pids:
                 continue
+            if _rs()._stop_read_held(item):
+                continue  # a settled wave held only for its stop's owed read: no worker of it was lost
             item_changed = False
             roster_rows = _rs()._attempt_review_roster_rows(item)
             for row in roster_rows:

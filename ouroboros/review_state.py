@@ -90,6 +90,7 @@ def _commit_attempt_from_dict(d: Dict[str, Any]) -> CommitAttemptRecord:
         staging_handback_consumed=bool(d.get("staging_handback_consumed", False)),
         review_owner_pid=_coerce_int(d.get("review_owner_pid", 0)),
         raw_stripped=bool(d.get("raw_stripped", False)),
+        owed_roster_publication=bool(d.get("owed_roster_publication", False)),
         compacted_non_send_sha256=proof if isinstance(proof := d.get("compacted_non_send_sha256"), str) else "",
     )
 
@@ -101,6 +102,7 @@ _ATTEMPT_AUTHORITY_STRING_FIELDS = frozenset({
 })
 _ATTEMPT_AUTHORITY_BOOL_FIELDS = frozenset({
     "blocked", "paid", "late_result_pending", "raw_stripped", "staging_handback_consumed",
+    "owed_roster_publication",
 })
 
 
@@ -954,7 +956,9 @@ from ouroboros.review_state_custody import (  # noqa: E402, F401 -- intentional 
     _attempt_has_active_review_custody,
     _attempt_history_evictable,
     _attempt_review_roster_rows,
+    _end_stop_read_hold,
     _review_roster_row_is_pending,
+    _stop_read_held,
     _strip_attempt_heavy_payload,
     attempt_counted_seats_closed,
     checkpoint_pending_review_invocation,
