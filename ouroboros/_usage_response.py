@@ -996,7 +996,7 @@ class ProviderAnswer:
         return {key: value for key, value in facts.items() if value}
 
 
-def provider_answer(source: Any) -> ProviderAnswer:
+def provider_answer(source: Any, *, exclude_attempt_history: bool = False) -> ProviderAnswer:
     """Read one provider answer structurally; no gateway is named and no phrase matched.
 
     ``source`` is an exception (its received body, then its explicit causes') or a body. Every error object at
@@ -1007,6 +1007,7 @@ def provider_answer(source: Any) -> ProviderAnswer:
     ``provider_name`` names who speaks below it. A list holds earlier attempts (history) only where its own
     document also states a sentence outside lists; otherwise the list is the answer. An engine-typed problem
     (``problem``) keeps its typed attributes only (``typed_values``): its message is the engine's, its body private.
+    Effort repair excludes explicit attempt histories even when the current refusal has no prose.
     """
     said: List[Tuple[str, str, bool]] = []
     codes: List[Tuple[str, str, bool]] = []
@@ -1067,6 +1068,8 @@ def provider_answer(source: Any) -> ProviderAnswer:
             speaker = node["provider_name"].strip()
         inner, error_text, message = [], [], ""
         for key, value in sorted(node.items(), key=lambda item: item[0] != "message"):  # its message leads
+            if exclude_attempt_history and key in ("previous_errors", "attempts", "history"):
+                continue
             if key in _ANSWER_CODE_KEYS:
                 if isinstance(value, (str, int)) and not isinstance(value, bool) and str(value).strip():
                     codes.append((speaker, str(value).strip(), history))
@@ -1328,6 +1331,29 @@ def _reply_shows_work(body: dict, *, quoted=None, for_zero=False) -> bool:
         for node, _, raw in reports)
 
 
+def quoted_replies(raw: Any, limit: int = _ANSWER_WALK_LIMIT) -> Optional[list]:
+    """The replies a gateway quotes (``metadata.raw``): a JSON document or list, or SSE frames (the gateway can quote
+    only the frame data, omitting its final blank line); [] for plain words. None when the quote is not read whole:
+    malformed, past ``limit`` replies, an SSE frame of another event type, or SSE events with no frame but [DONE]."""
+    try:
+        if isinstance(raw, str) and raw.lstrip().startswith(("{", "[")):
+            raw = json.loads(raw)
+        elif isinstance(raw, str):
+            from itertools import islice
+            from ouroboros.llm_stream import _SSEFrames
+
+            events = list(islice(_SSEFrames().feed((raw + "\n\n").encode(), final=True), limit + 1))
+            frames = [(event, json.loads(data)) for event, data in events if (event, data) != ("", "[DONE]")]
+            if len(events) > limit or (events and not frames) or not all(isinstance(frame, dict) and (
+                    event in ("", "message") or event == frame.get("type")) for event, frame in frames):
+                return None
+            return [frame for _, frame in frames]
+    except (ValueError, RecursionError):
+        return None
+    replies = raw if isinstance(raw, list) else [raw]
+    return replies if 0 < len(replies) <= limit and all(isinstance(reply, dict) for reply in replies) else None
+
+
 def refusal_body_conflicts(body: Any, status: Optional[int] = None, *, for_zero: bool = False, validate_rejection=None) -> bool:
     if not isinstance(body, dict):
         return False
@@ -1345,32 +1371,12 @@ def refusal_body_conflicts(body: Any, status: Optional[int] = None, *, for_zero:
     if not quoted:
         return bool(validate_rejection and not validate_rejection(status or body_status, error))
     # Read each quoted JSON/SSE reply, not just the recognizable objects in a diagnostic excerpt.
-    raw = quoted
+    replies = quoted_replies(quoted)
     try:
-        if isinstance(raw, str) and raw.lstrip().startswith(("{", "[")):
-            raw = json.loads(raw)
-        elif isinstance(raw, str):
-            from ouroboros.llm_stream import _SSEFrames
-
-            # The gateway can quote only the frame data, omitting its final blank line.
-            events = _SSEFrames().feed((raw + "\n\n").encode(), final=True)
-            raw = []
-            for i, (event, data) in enumerate(events):
-                if i >= _ANSWER_WALK_LIMIT:
-                    return True
-                if (event, data) == ("", "[DONE]"):
-                    continue
-                frame = json.loads(data)
-                if not isinstance(frame, dict) or (event not in ("", "message") and event != frame.get("type")):
-                    return True
-                raw.append(frame)
-        replies = raw if isinstance(raw, list) else [raw]
-        if not replies or any(not isinstance(reply, dict) for reply in replies):
-            return True
-        answer = provider_answer({"raw": replies})
+        answer = provider_answer({"raw": replies}) if replies else None
     except (ValueError, RecursionError):
         return True
-    if not answer.walk_complete:
+    if answer is None or not answer.walk_complete:
         return True
     outer_status = status or body_status
     rejected = False

@@ -38,7 +38,7 @@ import json
 import logging
 import pathlib
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Mapping
 
 from ouroboros._usage_response import OUTPUT_LIMIT_FINISH_REASONS, TOOL_CALL_FINISH_REASONS
 from ouroboros.transport_custody import attempt_end_known
@@ -93,29 +93,40 @@ def _finish(tool_ctx: Any) -> str:
     return str(facts.get("finish_reason") or "") if facts.get("finish_reason_present") is True else ""
 
 
+def reply_cut(finish: Any, later: Any, msg: Mapping[str, Any]) -> str:
+    """The finish of a reply that did not end whole; loops and wire learning read this same typed evidence.
+
+    With typed calls, the stated output limit or the assembler's later limit on the selected Chat choice ends
+    the reply without allowing those calls to start; the retained first finish cannot cancel that later limit.
+    With text but no calls, an output-limit or tool-call finish is unfinished. Reply text never supplies a finish.
+    """
+    label = str(finish or "")
+    reason = label.strip().lower()
+    if msg.get("tool_calls"):
+        if reason in OUTPUT_LIMIT_FINISH_REASONS:
+            return label
+        later = str(later or "").strip()
+        return later if later.lower() in OUTPUT_LIMIT_FINISH_REASONS else ""
+    typed = reason in OUTPUT_LIMIT_FINISH_REASONS | TOOL_CALL_FINISH_REASONS
+    return label if typed and str(msg.get("content") or "").strip() else ""
+
+
+def _reply_cut(tool_ctx: Any, msg: dict) -> str:
+    facts = getattr(tool_ctx, "_round_response_facts", None) or {}
+    return reply_cut(_finish(tool_ctx), facts.get("later_output_limit"), msg)
+
+
 def unfinished_finish(tool_ctx: Any, msg: dict) -> str:
     """That projection's finish when a usable reply ended unfinished: with text and no typed call at its output
     limit or for a tool call, or cut at its output limit with typed calls none of which is whole, text or none
     (its fragments stay in the raw record); '' otherwise (stop, end_turn, absent, a whole typed call)."""
-    if cut := _cut_call_finish(tool_ctx, msg):
-        return "" if _whole_calls(msg) else cut
-    finish = _finish(tool_ctx)
-    typed = finish.strip().lower() in OUTPUT_LIMIT_FINISH_REASONS | TOOL_CALL_FINISH_REASONS
-    return finish if typed and not msg.get("tool_calls") and str(msg.get("content") or "").strip() else ""
+    cut = _reply_cut(tool_ctx, msg)
+    return "" if cut and msg.get("tool_calls") and _whole_calls(msg) else cut
 
 
 def _cut_call_finish(tool_ctx: Any, msg: dict) -> str:
-    """That projection's output limit when a reply with typed calls ended there: its stated finish, or an
-    assembler-issued later recognized output limit for the selected Chat stream choice (independent of the kept
-    first finish, which never cancels this zero-start decision); '' otherwise."""
-    if not msg.get("tool_calls"):
-        return ""
-    finish = _finish(tool_ctx)
-    if finish.strip().lower() in OUTPUT_LIMIT_FINISH_REASONS:
-        return finish
-    facts = getattr(tool_ctx, "_round_response_facts", None) or {}
-    later = str(facts.get("later_output_limit") or "").strip()
-    return later if later.lower() in OUTPUT_LIMIT_FINISH_REASONS else ""
+    """That projection's output limit when a reply with typed calls ended there (``reply_cut``); '' otherwise."""
+    return _reply_cut(tool_ctx, msg) if msg.get("tool_calls") else ""
 
 
 def _completed(tool_ctx: Any) -> bool:
