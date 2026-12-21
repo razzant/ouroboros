@@ -283,10 +283,8 @@ def _video_recovered(item: Dict[str, Any], later: Dict[str, Any], pending_create
     if previous_attempt:
         return attempt == previous_attempt
     wait_end = item.get("late_watch")
-    if code != "TOOL_TIMEOUT" or not isinstance(wait_end, dict):
-        return False
-    invocation = wait_end.get("invocation_id")
-    if not isinstance(invocation, str) or not invocation:
+    invocation = wait_end.get("invocation_id") if isinstance(wait_end, dict) else item.get("wait_ended_invocation_id")
+    if code != "TOOL_TIMEOUT" or not isinstance(invocation, str) or not invocation:
         return False
     if tool == "generate_video":
         return invocation == collected.get("video_origin_invocation_id")

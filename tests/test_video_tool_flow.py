@@ -60,8 +60,9 @@ class _Provider:
     mistaken for another's. ``hold_create`` pauses the first POST inside the transport, as a slow provider does.
     """
 
-    def __init__(self, hold_create=False):
+    def __init__(self, hold_create=False, status_in_create=True):
         self.requests, self.bodies, self.jobs, self.hold_create = [], [], {}, hold_create
+        self.status_in_create = status_in_create
         self.entered, self.release = threading.Event(), threading.Event()
         self.create_worker = None
 
@@ -77,13 +78,16 @@ class _Provider:
                 self.create_worker = threading.current_thread()
                 self.entered.set()
                 assert self.release.wait(60), "test did not release its paused create"
-            return httpx.Response(202, json={"id": job, "status": "pending", "polling_url": f"{_BASE}/videos/{job}"})
+            receipt = {"id": job, "polling_url": f"{_BASE}/videos/{job}"}
+            if self.status_in_create:
+                receipt["status"] = "pending"
+            return httpx.Response(202, json=receipt)
         job, _, tail = request.url.path.removeprefix("/api/v1/videos/").partition("/")
         mp4, cost = self.jobs[job]
         if tail == "content":
             return httpx.Response(200, content=mp4, headers={"content-type": "video/mp4"})
         return httpx.Response(200, json={"id": job, "status": "completed",
-                                         "unsigned_urls": [f"{_BASE}/videos/{job}/content?index=0"], "usage": {"cost": cost}})
+                                         "unsigned_urls": [f"{_BASE}/videos/{job}/content?index=0"], "usage": {"cost": cost, "is_byok": False}})
 
 
 def _serve(monkeypatch, provider):
@@ -156,8 +160,11 @@ def _discover(registry, ctx, provider):
     return _facts(messages[-1]["content"])
 
 
-def test_create_outliving_its_tool_timeout_is_listed_then_collected_by_get_without_a_second_charge(ctx, monkeypatch):
-    provider = _serve(monkeypatch, _Provider(hold_create=True))
+@pytest.mark.parametrize("status_in_create", [True, False], ids=["pending", "202-without-status"])
+def test_create_outliving_its_tool_timeout_is_listed_then_collected_by_get_without_a_second_charge(
+    ctx, monkeypatch, status_in_create,
+):
+    provider = _serve(monkeypatch, _Provider(hold_create=True, status_in_create=status_in_create))
     registry, result, elapsed, (found, held) = _timed_out_create(
         ctx, monkeypatch, provider, lambda registry: (_discover(registry, ctx, provider), _ledger(ctx.drive_root)))
     # The executor names no attempt and claims no outcome; the listing is how the take is found again.

@@ -98,7 +98,8 @@ types match its encoding. No network work runs in the transaction.
 - An accepted pending `ProviderJob` ([video generation](VIDEO_GENERATION.md))
   stays `unresolved` without a physical failure. `local_response_ended` tells
   the writer census that the local reply arrived, including when the
-  first write of a terminal bill fails; the tool still owns its work
+  first write of a terminal bill fails. A finished unbound send can also keep
+  this fact when exception evidence could not be written; the tool owns its work
   until it returns. Settlement records the observed terminal
   `provider_job_status` and any failure. A later bill refines the same attempt.
   A documented OpenRouter create rejection with matching error code and
@@ -195,6 +196,12 @@ then sequence order for the same money reduction. The open-set indexes
   Lookup misses defer by `recovery.due_at` (honoring a
   later `Retry-After`); a confirmed unsupported catalog can defer until the engine
   descriptor changes. Neither ends unknown spend or licenses a resend.
+- For an ended owner's video order, the same maintenance pass consults its
+  fixed receipt records before closing open spend. `video_price_recovery`
+  names already settled orders owed an offline read of a possible late bill.
+  `video_order_receipts` uses the same job and payer evidence as `recover_video`;
+  conflicting bills and insufficient BYOK evidence stay unknown. The pass does
+  no provider request, media read, or settled-history scan.
 - A partial root index seeks possible handoffs (dispatched or unresolved),
   falling back to the old open index. Paused cards batch sends per owned
   payer (queue row, else metadata, else local). A display reads only published

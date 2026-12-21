@@ -1165,22 +1165,20 @@ class _FailureBill(NamedTuple):
 
 
 def _reconcile_failure_price(reports, terminal_count, *, routing=(), provider="", prefer_standard=False, strict_wallet=False):
-    """Terminal bills agree; older snapshots can be lower. Routing metadata constrains a bill; only AI/ML API's
-    own cash leaf can fill a missing standard amount. A finished AI/ML phase tries its standard reports first."""
+    """Terminal bills agree; older snapshots can be lower. Only AI/ML API can fill a missing bill from metadata."""
     hints = [node for meta in (*routing, *(m for body, _, _ in reports for m in _metadata_carriers(body)))
              for node in (meta, meta.get("usage")) if isinstance(node, dict)]
-    has_byok = (any(node.get("is_byok") is True for node in hints)
-                or any(body.get("is_byok") is True or raw.get("is_byok") is True for body, _, raw in reports))
+    modes = [node["is_byok"] for node in (*hints, *(n for body, _, raw in reports for n in (body, raw))) if "is_byok" in node]
+    has_byok = any(mode is True for mode in modes)
     chosen, basis, confirmed_zero = None, "", False
     meta_amounts = {provider_cost_value(aimlapi_reply_meta(body, provider, "usage", "usd_spent"))
                     for body, _, _ in reports[:terminal_count]} - {None} if provider == "aimlapi" else set()
     gateway_min = upstream_min = unlabelled_min = 0.0
     malformed = partial_wallet = False
     conflict = _FailureBill(invalid=True, disputed=True)
-
+    if strict_wallet and (any(type(mode) is not bool for mode in modes) or has_byok and False in modes):
+        return conflict
     for index, (body, sdk_total, raw) in enumerate([*reports, *((None, None, node) for node in hints)]):
-        if strict_wallet and any("is_byok" in node and type(node["is_byok"]) is not bool for node in (body or {}, raw)):
-            return conflict
         total = body.get("total_cost_usd") if body is not None else None
         meta = aimlapi_reply_meta(body, provider, "usage", "usd_spent") if not prefer_standard else None
         price = _refusal_price(raw, total, sdk_total, byok_known=has_byok, meta=meta)
@@ -1191,15 +1189,13 @@ def _reconcile_failure_price(reports, terminal_count, *, routing=(), provider=""
         unlabelled_min = max(unlabelled_min, price.unlabelled_min)
         malformed |= price.malformed
         partial_wallet |= price.partial_wallet
-        if price.total is None:
-            continue
-        if body is None:
-            unlabelled_min = max(unlabelled_min, price.total)  # Metadata bounds, never supplies a bill.
+        if price.total is None or body is None:
+            unlabelled_min = max(unlabelled_min, price.total or 0.0)  # Metadata bounds, never supplies a bill.
             continue
         if index < terminal_count and price.total == 0:
             confirmed_zero |= bool(price.basis) or any(provider_cost_value(v) == 0 for v in (
                 total, sdk_total, raw.get("total_cost"), raw.get("total_cost_usd")))
-        if chosen is None:
+        if chosen is None or (strict_wallet and not basis and index < terminal_count and price.basis and price.total == chosen[0]):
             chosen, basis = (price.total, index), price.basis
         elif price.total != chosen[0] and not (index >= terminal_count and price.total < chosen[0]):
             return conflict
@@ -1214,6 +1210,18 @@ def _reconcile_failure_price(reports, terminal_count, *, routing=(), provider=""
         return bill
     disputed = (chosen is None and (partial_wallet or minimum > 0)) or (strict_wallet and has_byok and not basis)
     return _FailureBill(None if disputed else chosen, basis, malformed or disputed, confirmed_zero or meta_amounts == {0.0}, disputed)
+
+
+def video_job_price(body: dict, byok: bool | None) -> tuple[float | None, bool, str]:
+    """Explicit USD from an unsuccessful OpenRouter job; an unknown wallet needs a complete split."""
+    reports = _billing_reports(((body, None),))
+    prior = ({"is_byok": True},) if byok is True else ()  # An earlier receipt labels unmarked amounts.
+    reports = [(node, total, {**prior[0], **raw}) for node, total, raw in reports] if prior else reports
+    bill = _reconcile_failure_price(reports, len(reports), routing=prior, strict_wallet=True)
+    cost = bill.chosen[0] if bill.chosen else None
+    if bill.invalid or (cost is not None and (cost == 0 and not bill.confirmed_zero or byok is None and not bill.basis)):
+        return None, True, ""
+    return cost, False, bill.basis
 
 
 def _confirmed_zero_bill(payload: Any, cost: Optional[float], final: bool) -> bool:
@@ -1509,13 +1517,7 @@ def _provider_exception_facts(exc: BaseException, *, payload=_UNREAD_PAYLOAD) ->
 
 def physical_failure_evidence(root, attempt_id: str, *, payload, exc=None, response=None, job_failure=False,
                               private_body=None) -> Optional[dict]:
-    """Retain full failure source in private CAS and expose only structural facts.
-
-    A returned reply is a failure exactly when the adapters find it no result (``_response_failed``: a provider error
-    beside no usable completion, a Chat ``error`` finish; a Responses body as its adapter reads it, a typed refusal
-    without a valid call included), even when its monetary evidence settles; a raised one marks ``stream_rejected``
-    when its stream ended whole and was judged unusable, whatever it cost. Retention failure leaves an explicit gap.
-    """
+    """Retain failures (unusable adapter replies or exceptions) in private CAS even when a bill settles."""
     from ouroboros.credit_admission_evidence import create_refusal_fields
     from ouroboros.llm_stream import AssembledResponse
     from ouroboros.observability import write_blob

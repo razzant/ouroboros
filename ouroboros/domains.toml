@@ -239,6 +239,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/_usage_response.py" = "D16"
 "ouroboros/_usage_rows.py" = "D16"
 "ouroboros/_usage_wait.py" = "D16"
+"ouroboros/video_order_receipts.py" = "D16"
 "ouroboros/checkpoint_waits.py" = "D16"
 "ouroboros/agent.py" = "D01"
 "ouroboros/focus.py" = "D01"

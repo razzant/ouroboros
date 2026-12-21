@@ -301,12 +301,24 @@ def test_abandoned_tool_owned_video_response_keeps_receipt_without_inline_media(
 
 
 @pytest.mark.parametrize("task_receiver", [True, False], ids=["main-keeps-writer", "tool-returned"])
-def test_unknown_create_without_id_does_not_retire_a_bound_receiver(request_job, task_receiver):
+@pytest.mark.parametrize("evidence_fails", [False, True], ids=["retained-failure", "unresolved-fallback"])
+def test_unknown_create_without_id_does_not_retire_a_bound_receiver(request_job, task_receiver, evidence_fails, monkeypatch):
+    from supervisor.tree_census import _model_handoff
+
     req = request_job
     write_task_result(req.drive_root, req.task_id, "running", root_task_id=req.root_task_id)
-    attempts = []
+    attempts, refused = [], []
+    if evidence_fails:
+        def refuse_failure(_txn, attempt_id, fields, *, expected_revision):
+            assert fields["physical_failure"]["stage"] == "raised_exception"
+            refused.append(attempt_id)
+            raise OSError("synthetic evidence store failure")
+
+        monkeypatch.setattr(usage_store.Txn, "record_evidence", refuse_failure)
 
     def send():
+        row = _row(attempts[0])
+        assert row["state"] == "dispatched" and _model_handoff(row, {}, for_continue=False)
         raise VideoAPIError("VIDEO_OUTCOME_UNKNOWN", "response could not be read")
 
     with model_wait.task_model_wait_scope(task={"id": req.task_id, "root_task_id": req.root_task_id, "_attempt": 1},
@@ -314,8 +326,13 @@ def test_unknown_create_without_id_does_not_retire_a_bound_receiver(request_job,
         with pytest.raises(VideoAPIError):
             ua.execute_physical_attempt(req, send, before_dispatch=attempts.append, task_receiver=task_receiver)
         row = _row(attempts[0])
-        assert row["state"] == "unresolved" and row.get("cost_usd") is None
-        assert not row.get("local_response_ended") and row["physical_failure"]["stage"] == "raised_exception"
+        assert row["state"] == "unresolved" and row.get("cost_usd") is None and not row.get("cost_final")
+        assert ua.usage_projection(req.drive_root)["unresolved_upper_bound_usd"] == 1.5
+        assert refused == ([row["attempt_id"]] if evidence_fails else [])
+        assert row.get("physical_failure", {}).get("stage") == (None if evidence_fails else "raised_exception")
+        assert bool(row.get("local_response_ended")) == (evidence_fails and not task_receiver)
+        assert bool(row.get("local_answer_consumer_id")) == task_receiver
+        assert bool(_model_handoff(row, {}, for_continue=False)) == task_receiver
         blockers = model_handoffs(req.drive_root, req.root_task_id, member_results={req.task_id: {}})
         assert [b["attempt_id"] for b in blockers] == ([row["attempt_id"]] if task_receiver else [])
 

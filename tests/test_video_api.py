@@ -286,6 +286,15 @@ class _Cut(httpx.SyncByteStream):
     ("gemini", httpx.Response(400, json={"error": {"code": 429}}), False, "VIDEO_OUTCOME_UNKNOWN"),
     ("gemini", httpx.Response(408, json={"error": {"code": 408}}), False, "VIDEO_OUTCOME_UNKNOWN"),
     ("gemini", httpx.Response(429, json={"error": {"code": 429}, "id": "v1_job"}), False, "VIDEO_OUTCOME_UNKNOWN"),
+    # openrouter_metadata is a job-evidence carrier like metadata, on the envelope and on the error
+    ("create", httpx.Response(400, json={"error": {"code": 400}, "openrouter_metadata": {"job_id": "job_9", "status": "pending"}}),
+     False, "VIDEO_OUTCOME_UNKNOWN"),
+    ("create", httpx.Response(400, json={"error": {"code": 400, "openrouter_metadata": {"job_id": "job_9"}}}),
+     False, "VIDEO_OUTCOME_UNKNOWN"),
+    ("create", httpx.Response(429, json={"error": {"code": 429, "openrouter_metadata": {"status": "in_progress"}}}),
+     False, "VIDEO_OUTCOME_UNKNOWN"),
+    ("create", httpx.Response(402, json={**REFUSED, "openrouter_metadata": {"polling_url": POLL}}),
+     False, "VIDEO_OUTCOME_UNKNOWN"),
 ])
 def test_create_refusal_is_read_only_from_this_errors_own_post_receipt(monkeypatch, call, response, rejected, code):
     seen, _ = _wire(monkeypatch, [response])
@@ -363,6 +372,98 @@ def test_unconfirmed_create_body_at_cutoff_is_not_a_refusal(monkeypatch, framing
     assert error.code == "VIDEO_OUTCOME_UNKNOWN" and error.status_code == 402 and error.body is None
     assert getattr(error, "response", None) is None and not api.openrouter_video_create_rejected(error, error.body)
     assert len(seen) == 1
+
+
+def test_accepted_create_without_status_keeps_the_exact_job_as_pending(monkeypatch):
+    accepted = {"id": "job_001", "polling_url": POLL}
+    done = {"id": "job_001", "status": "completed", "unsigned_urls": [CONTENT], "usage": {"cost": 0.2, "is_byok": False}}
+    seen, _ = _wire(monkeypatch, [httpx.Response(202, json=accepted), httpx.Response(200, json=done), _clip()])
+    pending = _submit(OR, OR_MODEL)
+    assert pending == {"id": "job_001", "status": "pending", "usage": {}, "polling_url": POLL}  # no cost or outcome invented
+    assert pending.source == accepted and "status" not in pending.source  # the private body is unchanged
+    completed = api.poll_video(OR, pending)
+    assert completed["status"] == "completed" and completed["usage"] == {"cost": 0.2, "is_byok": False}
+    assert api.download_video(OR, completed) == MP4
+    assert [(r.method, str(r.url)) for r in seen] == [("POST", OR_BASE + "/videos"), ("GET", POLL), ("GET", CONTENT)]
+
+
+@pytest.mark.parametrize(("status", "reply"), [
+    (200, {"id": "job_001", "polling_url": POLL}),  # only HTTP 202 is an acceptance
+    (201, {"id": "job_001", "polling_url": POLL}),
+    (202, {"id": "job_001"}),
+    (202, {"id": "job_001", "polling_url": None}),
+    (202, {"id": "job_001", "polling_url": OR_BASE + "/videos/other"}),
+    (202, {"id": "job_001", "polling_url": "https://openrouter.ai/api/v1/videos/job_001"}),  # another origin
+    (202, {"id": "job_001", "polling_url": POLL + "?index=0"}),
+    (202, {"id": "bad id", "polling_url": POLL}),
+    (202, {"polling_url": POLL}),
+    (202, {"id": "job_001", "polling_url": POLL, "status": None}),  # present but not a state
+    (202, {"id": "job_001", "polling_url": POLL, "status": "accepted"}),
+    (202, {"id": "job_001", "polling_url": POLL, "error": {"code": 500}}),
+    (202, {"id": "job_001", "polling_url": POLL, "unsigned_urls": [CONTENT]}),
+    (202, {"id": "job_001", "polling_url": POLL, "urls": ["https://example.test/signed"]}),
+])
+def test_create_without_a_usable_status_is_not_an_accepted_job(monkeypatch, status, reply):
+    seen, _ = _wire(monkeypatch, [httpx.Response(status, json=reply)])
+    with pytest.raises(api.VideoAPIError) as error:
+        _submit(OR, OR_MODEL)
+    assert error.value.code == "VIDEO_OUTCOME_UNKNOWN" and error.value.body == reply and len(seen) == 1
+
+
+def test_a_poll_reply_without_status_is_never_read_as_pending(monkeypatch):
+    _wire(monkeypatch, [httpx.Response(200, json={"id": "job_001", "polling_url": POLL})])
+    with pytest.raises(api.VideoAPIError, match="unrecognized job state"):
+        api.poll_video(OR, {"id": "job_001", "status": "pending", "polling_url": POLL})
+
+
+@pytest.mark.parametrize(("target", "status", "receipt"), [
+    (OR, 202, {"id": "job_001", "status": "pending", "polling_url": POLL}),
+    (OR, 202, {"id": "job_001", "polling_url": POLL}),
+    (OR, 429, {"error": {"code": 429}}),
+    (GEMINI, 200, {"id": "v1_job", "status": "completed", "usage": {"total_tokens": 9}}),
+])
+def test_complete_create_reply_after_a_slow_connect_is_kept(monkeypatch, target, status, receipt):
+    now = [0.0]
+    body = json.dumps(receipt).encode()
+
+    class Immediate(httpx.SyncByteStream):
+        def __iter__(self):
+            yield body  # one clean read, once the body clock below has started
+
+    def replies():
+        now[0] = 2.0  # connect, write and the wait for headers consumed the whole 1 s read window
+        response = httpx.Response(status, stream=Immediate(), headers={"Content-Length": str(len(body))})
+        assert not response.is_stream_consumed  # a real stream, not pre-buffered: the deadline check still runs
+        yield response
+
+    monkeypatch.setattr(api, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    seen, _ = _wire(monkeypatch, replies())
+    payload = api.generation_body(target, OR_MODEL if target is OR else G_MODEL, "A garden", **TAKE)
+    if status == 429:
+        with pytest.raises(api.VideoAPIError) as raised:
+            api.start_video(target, payload, timeout_sec=1)
+        assert raised.value.body == receipt and json.loads(raised.value.response.content) == receipt
+    else:
+        job = api.start_video(target, payload, timeout_sec=1)
+        assert job.source == receipt and job["id"] == receipt.get("id")
+    assert len(seen) == 1
+
+
+def test_later_reads_still_stop_at_the_reply_window_that_opened_with_the_headers(monkeypatch):
+    now = [0.0]
+    body = json.dumps({"id": "job_001", "status": "pending", "polling_url": POLL}).encode()
+
+    class Slow(httpx.SyncByteStream):
+        def __iter__(self):
+            now[0] += 1.0  # the first read lands exactly as the window closes
+            yield body[:10]
+            pytest.fail("no read may start once the window opened by the headers has closed")
+
+    monkeypatch.setattr(api, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    seen, _ = _wire(monkeypatch, [httpx.Response(202, stream=Slow(), headers={"Content-Length": str(len(body))})])
+    with pytest.raises(api.VideoAPIError) as raised:
+        api.start_video(OR, api.generation_body(OR, OR_MODEL, "A garden", **TAKE), timeout_sec=1)
+    assert raised.value.code == "VIDEO_OUTCOME_UNKNOWN" and len(seen) == 1
 
 
 def _box(kind, data, *, extended=False):

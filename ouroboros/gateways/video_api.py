@@ -210,11 +210,13 @@ def _attach_receipt(error: VideoAPIError, response: httpx.Response, method: str,
 
 
 def _video_job_evidence(payload: Any) -> bool:
+    """Any sign of accepted work, on the envelope or its error, in either metadata carrier the reducer reads."""
     body = _object(payload)
     error = _object(body.get("error"))
     return "status" in body or any(
         _JOB_EVIDENCE & node.keys() or (isinstance(state := node.get("status"), str) and state in _JOB_STATES)
-        for node in (body, error, _object(body.get("metadata")), _object(error.get("metadata"))))
+        for source in (body, error)
+        for node in (source, *(_object(source.get(key)) for key in ("metadata", "openrouter_metadata"))))
 
 
 def _failure_code(error: VideoAPIError, method: str, url: str, status: int) -> str:
@@ -237,7 +239,8 @@ def _failure_code(error: VideoAPIError, method: str, url: str, status: int) -> s
 def _request(
     method: str, url: str, headers: dict, *, body: dict | None = None,
     limit: int = _MAX_JSON_BYTES, timeout_sec: float | None = None, timeout_max: float = _READ_WAIT, media: bool = False,
-) -> bytes:
+) -> tuple[int, bytes]:
+    """One bounded exchange: the accepted HTTP status and the complete body."""
     if not isinstance(headers, dict) or method not in ("GET", "POST") or (body is None) != (method == "GET"):
         raise _VideoNotDispatched("VIDEO_INPUT_INVALID", "Video request shape is invalid.")
     if not _official_url(url, headers):
@@ -257,10 +260,16 @@ def _request(
     cap = min(timeout_max, timeout_sec) if timeout_sec is not None else timeout_max
     timeout = physical_dispatch_timeout(
         httpx.Timeout(cap, connect=min(10.0, cap), write=min(20.0, cap), pool=min(10.0, cap)))
-    deadline = time.monotonic() + timeout.read
     try:
         with _client(timeout) as client:
+            # A GET's window opens here, before connecting: unchanged from before this gateway created jobs.
+            deadline = time.monotonic() + timeout.read if method == "GET" else None
             with client.stream(method, url, headers=request_headers, content=content) as response:
+                if deadline is None:
+                    # A POST's window opens only once its headers arrive: each read is bounded by the
+                    # transport's own read timeout, but connecting, writing and waiting for headers cannot
+                    # discard a complete created job that follows them.
+                    deadline = time.monotonic() + timeout.read
                 status = response.status_code
                 if status not in ((200, 201, 202) if method == "POST" else (200,)):
                     error = VideoAPIError("VIDEO_OUTCOME_UNKNOWN", f"Video provider returned HTTP {status}.", status_code=status)
@@ -272,7 +281,7 @@ def _request(
                     "video/mp4", "application/octet-stream",
                 }:
                     raise VideoAPIError("VIDEO_DOWNLOAD_FAILED", "Video download did not return MP4 media.")
-                return _read_body(response, limit, deadline)
+                return status, _read_body(response, limit, deadline)
     except _PRE_DISPATCH_ERRORS:
         raise _VideoNotDispatched("VIDEO_NOT_DISPATCHED", "Video request could not connect to the provider.") from None
     except (httpx.HTTPError, TimeoutError, ValueError):
@@ -280,19 +289,27 @@ def _request(
         raise VideoAPIError(code, "Video provider response could not be read within its bounds.") from None
 
 
-def request_json(
+def _json_exchange(
     method: str, url: str, headers: dict, *, timeout_sec: float | None = None,
     body: dict | None = None, limit: int = _MAX_JSON_BYTES, timeout_max: float = _READ_WAIT,
-) -> dict:
-    """One bounded JSON object from an official video API; empty headers make a public read."""
-    raw = _request(method, url, headers, body=body, limit=limit, timeout_sec=timeout_sec, timeout_max=timeout_max)
+) -> tuple[int, dict]:
+    status, raw = _request(method, url, headers, body=body, limit=limit, timeout_sec=timeout_sec, timeout_max=timeout_max)
     try:
         data = json.loads(raw)
     except (ValueError, RecursionError):
         data = None
     if not isinstance(data, dict):
         raise VideoAPIError("VIDEO_OUTCOME_UNKNOWN", "Video provider did not return a JSON object.")
-    return data
+    return status, data
+
+
+def request_json(
+    method: str, url: str, headers: dict, *, timeout_sec: float | None = None,
+    body: dict | None = None, limit: int = _MAX_JSON_BYTES, timeout_max: float = _READ_WAIT,
+) -> dict:
+    """One bounded JSON object from an official video API; empty headers make a public read."""
+    return _json_exchange(method, url, headers, timeout_sec=timeout_sec, body=body, limit=limit,
+                          timeout_max=timeout_max)[1]
 
 
 def _object(value: Any) -> dict:
@@ -337,8 +354,18 @@ def _job_id(raw: Any) -> str:
     return raw
 
 
-def _job(backend: str, base: str, body: dict, known_id: str | None = None) -> dict:
-    """Validated operational fields of one job reply; the reply itself stays private as ``.source``."""
+def _accepted_without_status(body: dict, base: str, job_id: str) -> bool:
+    """An OpenRouter HTTP 202 create that names its job and exact official locator and shows no other outcome."""
+    return ("status" not in body and body.get("polling_url") == f"{base}/videos/{job_id}"
+            and not {"error", "unsigned_urls", "urls"} & body.keys())
+
+
+def _job(backend: str, base: str, body: dict, known_id: str | None = None, *, accepted_create: bool = False) -> dict:
+    """Validated operational fields of one job reply; the reply itself stays private as ``.source``.
+
+    ``accepted_create`` is true only for the HTTP 202 reply of a create. Such a reply that omits ``status`` is read
+    as a pending acceptance, keeping the order recoverable; its cost and outcome stay as the private body shows them.
+    """
     from ouroboros._usage_settlement import ProviderJob
 
     if not isinstance(body, dict):
@@ -348,6 +375,8 @@ def _job(backend: str, base: str, body: dict, known_id: str | None = None) -> di
         if known_id is not None and job_id != known_id:
             raise VideoAPIError("VIDEO_OUTCOME_UNKNOWN", "Provider returned a different video job.")
         status = body.get("status")
+        if accepted_create and backend == "openrouter" and _accepted_without_status(body, base, job_id):
+            status = "pending"
         if isinstance(status, str) and backend == "gemini" and status in _GEMINI_FAILURE_STATES:
             status = "failed"
         if not isinstance(status, str) or status not in _JOB_STATES:
@@ -414,10 +443,10 @@ def start_video(target: dict, payload: dict, *, timeout_sec: float | None = None
     if not isinstance(text, str) or not set(payload) <= _BODY_KEYS[backend]:
         raise _VideoNotDispatched("VIDEO_INPUT_INVALID", "Only a text-to-video body from generation_body can be submitted.")
     if backend == "openrouter":
-        reply = request_json("POST", f"{base}/videos", headers, body=payload, timeout_sec=timeout_sec)
-    else:
-        reply = request_json("POST", f"{base}/interactions", headers, body=payload,
-                             limit=_MAX_ENCODED_VIDEO + _MAX_JSON_BYTES, timeout_sec=timeout_sec, timeout_max=595.0)
+        http_status, reply = _json_exchange("POST", f"{base}/videos", headers, body=payload, timeout_sec=timeout_sec)
+        return _job(backend, base, reply, accepted_create=http_status == 202)
+    reply = request_json("POST", f"{base}/interactions", headers, body=payload,
+                         limit=_MAX_ENCODED_VIDEO + _MAX_JSON_BYTES, timeout_sec=timeout_sec, timeout_max=595.0)
     return _job(backend, base, reply)
 
 
@@ -549,8 +578,8 @@ def _gemini_file_bytes(base: str, headers: dict, file_id: str, timeout_sec: floa
     wait = (_READ_WAIT if timeout_sec is None else timeout_sec) - (time.monotonic() - started)
     if wait <= 0:
         raise _VideoNotDispatched("VIDEO_DOWNLOAD_FAILED", "The wait ended before the Gemini file was downloaded.")
-    data = _request("GET", f"{base}/files/{file_id}:download?alt=media", headers,
-                    limit=MAX_VIDEO_BYTES, media=True, timeout_sec=wait)
+    _, data = _request("GET", f"{base}/files/{file_id}:download?alt=media", headers,
+                       limit=MAX_VIDEO_BYTES, media=True, timeout_sec=wait)
     if size is not None and len(data) != size:
         raise VideoAPIError("VIDEO_DOWNLOAD_FAILED", "The MP4 length differs from the Gemini file size.")
     return data
@@ -569,7 +598,7 @@ def download_video(target: dict, job: dict, *, timeout_sec: float | None = None,
         url = job.get("content_url")
         if url != f"{base}/videos/{job_id}/content?index=0":
             raise _VideoNotDispatched("VIDEO_DOWNLOAD_FAILED", "OpenRouter returned no authenticated MP4 locator for this job.")
-        data = _request("GET", url, headers, limit=MAX_VIDEO_BYTES, media=True, timeout_sec=timeout_sec)
+        _, data = _request("GET", url, headers, limit=MAX_VIDEO_BYTES, media=True, timeout_sec=timeout_sec)
     else:
         if isinstance(job, ProviderJob.Projection):
             job = _job(backend, base, job.source, known_id=job_id)  # locators only from this interaction's reply

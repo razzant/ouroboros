@@ -322,7 +322,8 @@ def test_video_recovery_requires_the_original_attempt_and_a_clip(registry):
 
 
 @pytest.mark.parametrize("name", ["generate_video", "recover_video"], ids=["create-invocation", "recovery-selector"])
-def test_video_wait_end_correlates_to_the_original_order(registry, monkeypatch, name):
+@pytest.mark.parametrize("manifest_saved", [True, False], ids=["saved-watch", "unsaved-wait-end"])
+def test_video_wait_end_correlates_to_the_original_order(registry, monkeypatch, name, manifest_saved):
     from ouroboros.tool_call_log import current_args_source
 
     entered, release = Event(), Event()
@@ -342,11 +343,24 @@ def test_video_wait_end_correlates_to_the_original_order(registry, monkeypatch, 
 
     registry.override_handler(name, wait_for_job)
     monkeypatch.setattr(execution, "future_result", end_wait)
+    if not manifest_saved:
+        persist_call = execution.persist_call
+
+        def fail_timeout_manifest(*args, **kwargs):
+            if kwargs.get("call_type") == "tool_timeout":
+                raise OSError("synthetic timeout manifest write failure")
+            return persist_call(*args, **kwargs)
+
+        monkeypatch.setattr(execution, "persist_call", fail_timeout_manifest)
     trace = {"tool_calls": []}
     try:
         waited = _trace_call(registry, trace, name, _CALLS[name], timeout=20)
         assert waited.code == "TOOL_TIMEOUT" and "video_attempt_id" not in waited.meta
-        assert trace["tool_calls"][0]["late_watch"]["invocation_id"] == origin[0]
+        timed_out = trace["tool_calls"][0]
+        if manifest_saved:
+            assert timed_out["late_watch"]["invocation_id"] == origin[0]
+        else:
+            assert "late_watch" not in timed_out and timed_out["wait_ended_invocation_id"] == origin[0]
     finally:
         release.set()
         for future in futures:
@@ -355,7 +369,7 @@ def test_video_wait_end_correlates_to_the_original_order(registry, monkeypatch, 
         "OK", "second-take", artifact=True, invocation=origin[0]))
     _trace_call(registry, trace, "generate_video", _GENERATE)
     assert [e["status"] for e in _execution(trace)["unresolved_tool_errors"]] == ["timeout"]
-    mismatch = (("fixture", None) if name == "generate_video" else ("second-take", origin[0]))
+    mismatch = (("second-take", "different-origin") if name == "generate_video" else ("second-take", origin[0]))
     for attempt, invocation in (mismatch, ("fixture", origin[0])):
         registry.override_handler("recover_video", lambda ctx, **_: _video_return(
             "OK", attempt, artifact=True, invocation=invocation))
@@ -366,3 +380,17 @@ def test_video_wait_end_correlates_to_the_original_order(registry, monkeypatch, 
             assert [e["recovered_by_call_index"] for e in axes["recoveries"]] == [4]
         else:
             assert [e["status"] for e in axes["unresolved_tool_errors"]] == ["timeout"]
+
+
+@pytest.mark.parametrize("name", ["generate_video", "recover_video"])
+def test_video_handler_timeout_without_wait_end_cannot_claim_recovery(registry, name):
+    trace = {"tool_calls": []}
+    registry.override_handler(name, lambda ctx, **_: _video_return("TOOL_TIMEOUT", attempt=None))
+    assert _trace_call(registry, trace, name, _CALLS[name]).code == "TOOL_TIMEOUT"
+    assert not (trace["tool_calls"][0].keys() & {"late_watch", "wait_ended_invocation_id"})
+    registry.override_handler("recover_video", lambda ctx, **_: _video_return(
+        "OK", artifact=True, invocation="fixture-origin"))
+    _trace_call(registry, trace, "recover_video", _CALLS["recover_video"])
+    axes = _execution(trace)
+    assert [e["status"] for e in axes["unresolved_tool_errors"]] == ["timeout"]
+    assert not axes["recoveries"]

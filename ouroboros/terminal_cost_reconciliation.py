@@ -29,6 +29,7 @@ _UNRESOLVED_LOCK = threading.Lock()
 # current entries only.
 _LAST_UNRESOLVED: dict[tuple[str, str], dict] = {}
 ATTEMPTS, COST_PROJECTIONS = "attempt", "cost_projection"
+VIDEO_PRICE_RECOVERY_SET = "video_price_recovery"
 _ID_FIELDS = {ATTEMPTS: "attempt_ids", COST_PROJECTIONS: "task_ids"}
 _CODE = re.compile(r"[a-z][a-z0-9_.:-]{0,63}")
 
@@ -43,9 +44,9 @@ def _candidate(row):
                  or (row.get("provider") == "claudexor" and is_abandoned_settlement(row))))
 
 
-def _raw_review_candidates(txn, review_debts):
-    """Only explicitly owed physical review attempts; seek by the attempt PK, not by reviewer history."""
-    return txn.attempt_rows("attempt_id IN (SELECT value FROM json_each(?))", (json.dumps(list(review_debts)),))
+def _addressed_attempts(txn, attempt_ids):
+    """Seek explicitly owed attempts by PK; never search settled history for debt."""
+    return txn.attempt_rows("attempt_id IN (SELECT value FROM json_each(?))", (json.dumps(sorted(attempt_ids)),))
 
 
 def _pending_raw_review(row):
@@ -56,6 +57,22 @@ def _pending_raw_review(row):
         is_abandoned_settlement(row) and not has_closed_fact(row.get("recovery")))
     return (row.get("kind", "attempt") == "attempt" and row.get("provider") == "claudexor"
             and bool(row.get("review_slot_id")) and open_receipt)
+
+
+def _reconcile_video(root, row):
+    from ouroboros.video_order_receipts import reconcile
+
+    return reconcile(root, row)
+
+
+def _video_order(row):
+    from ouroboros._usage_rows import REVIEW_CUSTODY_KEYS
+
+    binding = row.get("provider_receipt_binding")
+    return (row.get("kind", "attempt") == "attempt" and row.get("category") == "video_generation"
+            and row.get("provider") != "claudexor"
+            and isinstance(binding, dict) and binding.get("api_surface") == "video_generation"
+            and not any(row.get(key) for key in REVIEW_CUSTODY_KEYS))
 
 
 def _recovery_fact(root, row, outcome, basis, *, revision=None, due_at=None):
@@ -424,23 +441,30 @@ def reconcile_abandoned_usage(drive_root: pathlib.Path) -> None:
 
     root = pathlib.Path(drive_root).resolve()
     try:
-        review_debts = obligations.members(root, REVIEW_RECOVERY_SET)
+        with store.open_store(root, write=False) as txn:
+            review_debts = obligations.members_in(txn, REVIEW_RECOVERY_SET)
+            video_debts = obligations.members_in(txn, VIDEO_PRICE_RECOVERY_SET)
     except store.StoreError:
-        log.debug("Raw review recovery addresses unreadable; they stay owed", exc_info=True)
-        review_debts = {}
+        log.debug("Addressed usage recovery obligations unreadable; they stay owed", exc_info=True)
+        review_debts, video_debts = {}, {}
     with usage_store.read(root) as txn:  # captured in one step, decoded after the read closed
         captured = txn.recoverable_attempt_rows()
-        captured_reviews = _raw_review_candidates(txn, review_debts) if review_debts else None
+        addressed = review_debts.keys() | video_debts.keys()
+        captured_debts = _addressed_attempts(txn, addressed) if addressed else None
     rows = usage_store.decode_attempts(captured)
-    done_reviews = set()
-    for row in usage_store.decode_attempts(captured_reviews) if captured_reviews is not None else ():
+    done_reviews, video_selected, done_videos = set(), set(), set()
+    for row in usage_store.decode_attempts(captured_debts) if captured_debts is not None else ():
         attempt_id = row["attempt_id"]
-        if row.get("task_id") != review_debts[attempt_id].get("task_id"):
-            continue  # retain a mismatched address; never use it as custody
-        if _pending_raw_review(row):
-            rows.append(row)
-        elif row.get("state") in {"settled", "released"}:
-            done_reviews.add(attempt_id)  # ordinary completion or a prior recovery discharged it
+        if attempt_id in review_debts and row.get("task_id") == review_debts[attempt_id].get("task_id"):
+            if _pending_raw_review(row):
+                rows.append(row)
+            elif row.get("state") in {"settled", "released"}:
+                done_reviews.add(attempt_id)  # ordinary completion or a prior recovery discharged it
+        if (isinstance(video_debt := video_debts.get(attempt_id), dict) and video_debt.get("task_id")
+                and row.get("task_id") == video_debt["task_id"]
+                and row.get("state") in {"settled", "released"} and _video_order(row)):
+            video_selected.add(attempt_id)
+            rows.append(row)  # active rows are already selected by the working index
     reads, eligible, observations, faults = TaskOwnershipRead(root), {}, {}, {}
     # A task proven absent or not settled yet cannot be eligible: one statement, not 3-4 reads per task per pass.
     ids, facts = _present_facts(root, {str(row.get("task_id") or "") for row in rows})
@@ -511,7 +535,8 @@ def reconcile_abandoned_usage(drive_root: pathlib.Path) -> None:
         for row in rows:
             task_id = str(row.get("task_id") or "")
             raw_review = bool(row.get("review_slot_id"))
-            if not (raw_review or _candidate(row)) or not eligible_task(task_id):
+            video_price_debt = row["attempt_id"] in video_selected
+            if not (raw_review or video_price_debt or _candidate(row)) or not eligible_task(task_id):
                 continue
             remote, abandoned = row.get("provider") == "claudexor", is_abandoned_settlement(row)
             probe_key = str(root), row["attempt_id"]
@@ -544,6 +569,28 @@ def reconcile_abandoned_usage(drive_root: pathlib.Path) -> None:
                         continue
                 if task_has_live_ownership(task_id, ownership=reads):
                     continue
+                if video_price_debt:
+                    current = (row if row.get("cost_final") is True or row["state"] == "released"
+                               else _reconcile_video(root, row))
+                    if (current.get("cost_final") is True or current.get("state") == "released"
+                            or current.get("revision") == row["revision"]):
+                        # The ended owner had no applicable retained bill, or the bill is now final.
+                        if not task_has_live_ownership(task_id, ownership=reads):
+                            done_videos.add(attempt_id)
+                            unproven.discard(attempt_id)
+                    continue
+                if (row.get("category") == "video_generation" and row.get("state") in {"dispatched", "unresolved"}
+                        and _video_order(row)):
+                    if row.get("cost_final") is True:
+                        continue
+                    current = _reconcile_video(root, row)
+                    if current.get("state") in {"settled", "released"}:
+                        unproven.discard(attempt_id)
+                        continue
+                    if current.get("revision") != row.get("revision"):
+                        continue  # retry from the current row, not the stale observation
+                    if task_has_live_ownership(task_id, ownership=reads):
+                        continue
                 disposition, reported, cost, final = recovered or ("abandoned", {}, None, False)
                 if disposition == "lookup_deferred":
                     _defer_lookup(root, row, reported)
@@ -628,8 +675,10 @@ def reconcile_abandoned_usage(drive_root: pathlib.Path) -> None:
         if gateway is not None:
             _close_gateway(root, gateway)
         _publish_unresolved(root, observations, faults=faults, keep=unproven, complete=probes_complete)
-    if done_reviews:
+    if done_reviews or done_videos:
         with store.open_store(root, write=True) as txn:
             for attempt_id in done_reviews:
                 txn.delete_row(REVIEW_RECOVERY_SET, attempt_id)
+            for attempt_id in done_videos:
+                txn.delete_row(VIDEO_PRICE_RECOVERY_SET, attempt_id)
     _refresh_costs(root, reads)

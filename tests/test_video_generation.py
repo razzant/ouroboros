@@ -14,7 +14,7 @@ from pathlib import Path
 import httpx
 import pytest
 
-from ouroboros import owner_pause, usage_accounting, usage_store
+from ouroboros import obligations, owner_pause, usage_accounting, usage_store, video_order_receipts as receipts
 from ouroboros._usage_response import BYOK_COST_BASIS
 from ouroboros.artifacts import registered_task_artifact, store_task_artifact_bytes
 from ouroboros.gateways import video_api
@@ -71,7 +71,7 @@ def _job(job="job_1", status="pending", **extra):
 
 
 def _done(job="job_1", cost=0.41, **extra):
-    usage = {} if cost is None else {"usage": {"cost": cost}}
+    usage = {} if cost is None else {"usage": {"cost": cost, "is_byok": False}}
     return _job(job, "completed", unsigned_urls=[f"{_OR}/videos/{job}/content?index=0"], **usage, **extra)
 
 
@@ -221,7 +221,7 @@ def test_a_route_change_at_the_send_holds_the_create(world, monkeypatch):
 
 def test_key_rotation_refuses_recovery_until_the_original_key_returns(world, monkeypatch):
     registry, ctx = world
-    provider = _openrouter(monkeypatch, _job(status="failed", usage={"cost": 0.05}))
+    provider = _openrouter(monkeypatch, _job(status="failed", usage={"cost": 0.05, "is_byok": False}))
     request = {"request_id": _facts(registry.execute_result("generate_video", _ARGS))["request_id"]}
     monkeypatch.setenv("OPENROUTER_API_KEY", "rotated-secret")
     assert registry.execute_result("recover_video", request).code == "VIDEO_RECIPIENT_UNPROVEN"
@@ -359,7 +359,7 @@ def test_the_first_recorded_terminal_reply_is_the_outcome_for_every_reader(world
 
     def another_reader_records_first(_request):  # while this reader's GET is in flight
         earlier = video_api._job("openrouter", _OR, _job(status="expired", polling_url=f"{_OR}/videos/job_1",
-                                                         usage={"cost": 0.02}))
+                                                         usage={"cost": 0.02, "is_byok": False}))
         stage, notes = f"obs_{uuid.uuid4().hex}", []
         ref = video_tools._keep(ctx, order[0], _ARGS["model"], stage, "openrouter", earlier, notes)
         won = video_tools._claim(ctx, order[0], _ARGS["model"], "terminal", "openrouter", (earlier, stage, ref), notes)
@@ -392,10 +392,10 @@ def test_a_reply_lost_to_storage_never_discards_its_terminal_bill(world, monkeyp
 
     monkeypatch.setattr(video_tools, "_retain", lose)
     if lost == "obs":  # the order's outcome and bill records are lost too: only the reply in hand remains
-        monkeypatch.setattr(video_tools, "write_blob", lambda *_args, **_kwargs: (_ for _ in ()).throw(
+        monkeypatch.setattr(receipts, "write_blob", lambda *_args, **_kwargs: (_ for _ in ()).throw(
             OSError("private storage failure")))
     monkeypatch.setattr(video_tools, "_PAUSES", (0.01,))
-    terminal = _done(cost=0.41) if status == "completed" else _job(status="failed", usage={"cost": 0.41})
+    terminal = _done(cost=0.41) if status == "completed" else _job(status="failed", usage={"cost": 0.41, "is_byok": False})
     provider = _openrouter(monkeypatch, terminal)
     result = registry.execute_result("generate_video", {**_ARGS, "wait_sec": 0 if lost == "submission" else 60})
     assert result.code == code and "private storage" not in result.text, result.text
@@ -572,7 +572,11 @@ def test_a_gemini_create_needs_time_for_its_render(world, monkeypatch):
     ({"cost": 0.02, "cost_details": {"upstream_inference_cost": 0.18}}, True, 0.2, False),
     ({"cost": 0.02, "is_byok": False}, True, None, True), ({"cost": 0.2}, None, None, True),
     ({"cost": 0.02, "is_byok": "yes"}, False, None, True), ({"cost": "0.2"}, False, None, True),
-    ({}, False, None, False)])
+    ({}, False, None, False),
+    # Degraded evidence (no create receipt kept or seen): retail needs the reply's own word.
+    ({"cost": 0.2}, receipts.UNPROVEN, None, True), ({"cost": 0.2, "is_byok": False}, receipts.UNPROVEN, 0.2, False),
+    ({"cost": 0.02, "is_byok": True, "cost_details": {"upstream_inference_cost": 0.18}}, receipts.UNPROVEN, 0.2, False),
+    ({}, receipts.UNPROVEN, None, False)])
 def test_one_reading_of_an_openrouter_bill(usage, established, cost, invalid):
     job = video_api._job("openrouter", _OR, _job(status="completed", usage=usage))
     counters, observed, final = video_tools._counters("openrouter", job, established)
@@ -589,16 +593,16 @@ def test_one_reading_of_an_openrouter_bill(usage, established, cost, invalid):
 def test_a_job_that_stated_byok_never_reads_a_later_fee_as_its_whole_bill(world, monkeypatch, stated_by):
     registry, ctx = world
     monkeypatch.setattr(video_tools, "_PAUSES", (0.01,))
-    write, byok = video_tools.write_call_manifest, {"is_byok": True}
+    write, byok = receipts.write_call_manifest, {"is_byok": True}
 
     def lose_marker(*args, **kwargs):  # the marker's own record is never written; a kept reply still states it
         if stated_by.endswith("unrecorded") and kwargs["call_id"].endswith("_video_byok"):
             raise OSError("fixture: marker record lost")
         return write(*args, **kwargs)
 
-    monkeypatch.setattr(video_tools, "write_call_manifest", lose_marker)
+    monkeypatch.setattr(receipts, "write_call_manifest", lose_marker)
     create = _job(polling_url=f"{_OR}/videos/job_1", **({"usage": byok} if stated_by.startswith("create") else {}))
-    fee = _done(cost=None, usage={"cost": 0.02, **byok}) if stated_by == "terminal" else _done(cost=0.02)
+    fee = _done(cost=None, usage={"cost": 0.02, **(byok if stated_by == "terminal" else {})})
     whole = {"cost": 0.02, "is_byok": True, "cost_details": {"upstream_inference_cost": 0.18}}
     provider = _openrouter(monkeypatch, *([_job(usage=byok)] if stated_by.startswith("interim") else []), fee,
                            _done(cost=0.02), _done(cost=None, usage=whole), create=create)
@@ -619,23 +623,49 @@ def test_a_job_that_stated_byok_never_reads_a_later_fee_as_its_whole_bill(world,
         assert video_tools._observation(ctx, attempt, "byok_reply", _ARGS["model"])[0]["usage"]["is_byok"] is True
 
 
-def test_polling_stops_when_neither_interim_billing_record_can_be_kept(world, monkeypatch):
+@pytest.mark.parametrize("ledger", ["kept", "lost", "lost_and_worker_exited"])
+def test_a_byok_marker_neither_record_kept_survives_the_process(world, monkeypatch, ledger):
     registry, ctx = world
-    monkeypatch.setattr(video_tools, "_PAUSES", (0.01,))
-    write = video_tools.write_call_manifest
+    model, write = _ARGS["model"], receipts.write_call_manifest
 
     def lose_witness(*args, **kwargs):
         if kwargs["call_id"].endswith(("_video_byok", "_video_byok_reply")):
             raise OSError("fixture: billing observation lost")
         return write(*args, **kwargs)
 
-    monkeypatch.setattr(video_tools, "write_call_manifest", lose_witness)
-    provider = _openrouter(monkeypatch, _job(usage={"is_byok": True}), _done(cost=0.02))
+    monkeypatch.setattr(receipts, "write_call_manifest", lose_witness)
+    if ledger != "kept":  # the ledger row's evidence write fails too: only this process holds the marker
+        monkeypatch.setattr(receipts, "mark_mode", lambda *_args: False)
+    rests = iter([True])  # the call reads the job once, then its wait ends
+    monkeypatch.setattr(video_tools, "_rest", lambda _ctx, _pause: next(rests, False))
+    fee = _done(cost=None, usage={"cost": 0.02})
+    provider = _openrouter(monkeypatch, _job(usage={"is_byok": True}), fee, fee)
     result = registry.execute_result("generate_video", {**_ARGS, "wait_sec": 60})
-    assert result.code == "VIDEO_OUTCOME_UNKNOWN" and "billing mode could not be saved" in result.text
-    row = _row(ctx.drive_root, _facts(result)["request_id"])
+    attempt = _facts(result)["request_id"]
+    row = _row(ctx.drive_root, attempt)
     assert row["state"] == "unresolved" and row.get("cost_usd") is None
     assert provider.requests == [("POST", "/api/v1/videos"), ("GET", "/api/v1/videos/job_1")]
+    if ledger == "kept":  # the marker is the row's own revision-checked evidence; polling may go on
+        assert result.code == "VIDEO_GENERATION_PENDING", result.text
+        assert row["provider_receipt_binding"]["is_byok"] is True
+        monkeypatch.setattr(video_tools, "_HELD", type(video_tools._HELD)())  # the next recovery is another process
+    else:
+        assert result.code == "VIDEO_OUTCOME_UNKNOWN" and "billing mode could not be saved" in result.text
+        assert "is_byok" not in row["provider_receipt_binding"]
+    if ledger == "lost_and_worker_exited":
+        monkeypatch.setattr(video_tools, "_HELD", type(video_tools._HELD)())
+    # The next recovery reads the job again (a GET, never a create); its fee is never read as the whole bill.
+    collected = registry.execute_result("recover_video", {"request_id": attempt, "wait_sec": 0})
+    assert collected.code == "OK" and (_facts(collected)["actual_cost_usd"], _facts(collected)["cost_final"]) == (
+        None, False), collected.text
+    if ledger == "lost":  # the held marker rode on the outcome record: a later process reads BYOK too
+        assert video_tools._read(ctx, attempt, "terminal", model)[0]["is_byok"] is True
+        monkeypatch.setattr(video_tools, "_HELD", type(video_tools._HELD)())
+    assert receipts.mode(ctx.drive_root, ctx.task_id, attempt, model, "openrouter") == (
+        receipts.UNPROVEN if ledger == "lost_and_worker_exited" else True)
+    again = registry.execute_result("recover_video", {"request_id": attempt, "refresh_price": True})
+    assert again.code == "OK" and (_facts(again)["actual_cost_usd"], _facts(again)["cost_final"]) == (None, False)
+    assert provider.requests.count(("POST", "/api/v1/videos")) == 1
 
 
 def test_a_bill_whose_ledger_write_was_cut_off_lands_offline_from_its_first_kept_reply(world, monkeypatch):
@@ -669,7 +699,7 @@ def test_a_bill_whose_ledger_write_was_cut_off_lands_offline_from_its_first_kept
 
 def test_a_receipt_that_ended_the_take_stays_its_outcome_against_a_later_reply(world, monkeypatch):
     registry, ctx = world
-    provider = _openrouter(monkeypatch, _job(status="expired", polling_url=f"{_OR}/videos/job_1", usage={"cost": 0.02}),
+    provider = _openrouter(monkeypatch, _job(status="expired", polling_url=f"{_OR}/videos/job_1", usage={"cost": 0.02, "is_byok": False}),
                            create=_done(cost=None, polling_url=f"{_OR}/videos/job_1"))
     died = []
 
@@ -739,7 +769,7 @@ def test_a_price_receipt_also_identifies_the_terminal_reply_if_its_first_pointer
     registry, ctx = world
     provider = _openrouter(monkeypatch, _job(status="completed"), _done(cost=0.42))
     attempt = _facts(registry.execute_result("generate_video", _ARGS))["request_id"]
-    write = video_tools.write_call_manifest
+    write = receipts.write_call_manifest
 
     def fail_terminal(*args, **kwargs):
         if kwargs["call_id"].endswith("_video_terminal"):
@@ -750,7 +780,7 @@ def test_a_price_receipt_also_identifies_the_terminal_reply_if_its_first_pointer
         raise OSError("fixture: settlement interrupted")
 
     with monkeypatch.context() as patch:
-        patch.setattr(video_tools, "write_call_manifest", fail_terminal)
+        patch.setattr(receipts, "write_call_manifest", fail_terminal)
         patch.setattr(usage_accounting, "apply_provider_price_receipt", fail_price)
         kept = registry.execute_result("recover_video", {"request_id": attempt})
     assert kept.code == "OK" and not _facts(kept)["cost_final"]
@@ -785,8 +815,12 @@ def test_a_priced_reply_read_before_its_reader_died_is_recorded_without_another_
     row, bill = _row(ctx.drive_root, attempt), video_tools._pointed(ctx, attempt, _ARGS["model"], "bill")
     if late and late["status"] == "expired":  # a reply contradicting the kept outcome claims nothing
         assert bill is None and (row["cost_usd"], row["cost_final"]) == (None, False)
+    elif late is None:
+        terminal = video_tools._pointed(ctx, attempt, _ARGS["model"], "terminal")
+        assert bill is None and terminal[0]["id"] == "job_1"
+        assert (row["cost_usd"], row["cost_final"]) == (0.41, True)
     else:
-        assert bill[0]["id"] == "job_1" and (row["cost_usd"], row["cost_final"]) == (0.5 if late else 0.41, True)
+        assert bill[0]["id"] == "job_1" and (row["cost_usd"], row["cost_final"]) == (0.5, True)
 
 
 def test_a_receipt_kept_once_storage_returns_lets_a_later_call_collect(world, monkeypatch):
@@ -906,3 +940,146 @@ def test_a_live_calls_end_holds_an_unsent_create_and_leaves_a_sent_one_recoverab
     assert provider.requests == [("POST", "/api/v1/videos")] and row["state"] == "unresolved"
     collected = registry.execute_result("recover_video", {"request_id": row["attempt_id"], "wait_sec": 0})
     assert collected.code == "OK" and _facts(collected)["cost_final"], collected.text
+
+
+def test_the_first_kept_price_of_an_outcome_is_its_bill_for_every_reader(world, monkeypatch):
+    registry, ctx = world
+    model, order = _ARGS["model"], []
+
+    def another_reader_prices_first(_request):  # while this reader's GET is in flight
+        earlier = video_api._job("openrouter", _OR, _done(cost=0.3, polling_url=f"{_OR}/videos/job_1"))
+        won = video_tools._claim(ctx, order[0], model, "terminal", "openrouter", (earlier, "", None), [])
+        assert won[0] is earlier and won[1] == "terminal" and won[2]
+        return _done(cost=0.5)  # the same outcome, priced differently
+
+    provider = _openrouter(monkeypatch, another_reader_prices_first)
+    attempt = _facts(registry.execute_result("generate_video", _ARGS))["request_id"]
+    order.append(attempt)
+    collected = registry.execute_result("recover_video", {"request_id": attempt})
+    assert collected.code == "OK" and (_facts(collected)["actual_cost_usd"], _facts(collected)["cost_final"]) == (
+        0.3, True), collected.text
+    row, terminal = _row(ctx.drive_root, attempt), video_tools._pointed(ctx, attempt, model, "terminal")
+    assert (row["cost_usd"], row["cost_final"]) == (0.3, True)
+    assert video_tools._counters("openrouter", terminal[0])[1] == 0.3  # the first kept price, never the later one
+    assert video_tools._pointed(ctx, attempt, model, "bill") is None  # a priced kept outcome is its own bill
+    assert provider.requests.count(("GET", "/api/v1/videos/job_1")) == 1
+
+
+def test_an_explicit_retail_bill_outlives_a_lost_create_receipt(world, monkeypatch):
+    registry, ctx = world
+    model, retain, settle = _ARGS["model"], video_tools._retain, usage_accounting.settle_attempt
+
+    def lose_submission(context, attempt, model, stage, payload):
+        if stage == "submission":
+            raise OSError("fixture: create receipt lost")
+        return retain(context, attempt, model, stage, payload)
+
+    def ledger_down(*_args, **_kwargs):
+        raise OSError("fixture: ledger write interrupted")
+
+    def priced_while_the_ledger_is_down(_request):  # after the create's own accounting
+        monkeypatch.setattr(usage_accounting, "settle_attempt", ledger_down)
+        return _done(cost=0.41)
+
+    monkeypatch.setattr(video_tools, "_retain", lose_submission)
+    monkeypatch.setattr(video_tools, "_PAUSES", (0.01,))
+    provider = _openrouter(monkeypatch, priced_while_the_ledger_is_down)
+    result = registry.execute_result("generate_video", {**_ARGS, "wait_sec": 60})
+    attempt = _facts(result)["request_id"]
+    assert result.code == "OK" and _row(ctx.drive_root, attempt)["state"] == "unresolved", result.text
+    # The terminal reply, rather than an assumption about the earlier create, establishes retail pricing.
+    assert video_tools._pointed(ctx, attempt, model, "terminal")[0]["usage"]["is_byok"] is False
+    monkeypatch.setattr(usage_accounting, "settle_attempt", settle)
+    monkeypatch.setattr(video_tools, "_HELD", type(video_tools._HELD)())  # as another process sees it
+    settled = receipts.reconcile(ctx.drive_root, _row(ctx.drive_root, attempt))
+    assert (settled["state"], settled["cost_usd"], settled["cost_final"]) == ("settled", 0.41, True)
+    assert provider.requests.count(("POST", "/api/v1/videos")) == 1
+    # With neither the receipt nor a reader's word, retail is unproven and a bare amount is not a bill.
+    unseen = uuid.uuid4().hex
+    assert receipts.mode(ctx.drive_root, ctx.task_id, unseen, model, "openrouter") == receipts.UNPROVEN
+
+
+@pytest.mark.parametrize("reader", ["reconcile", "recover"])
+def test_a_contradicting_outcome_record_claims_nothing_but_the_ledgers_bill_still_lands(world, monkeypatch, reader):
+    registry, ctx = world
+    model = _ARGS["model"]
+    provider = _openrouter(monkeypatch, create=_done(cost=None, polling_url=f"{_OR}/videos/job_1"))
+    died = []
+
+    def worker_dies(_ctx, _route, attempt, *_args, **_kwargs):  # the ledger settled the create, unpriced
+        died.append(attempt)
+        raise RuntimeError("worker died")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(video_tools, "_finish", worker_dies)
+        with pytest.raises(RuntimeError):
+            video_tools._generate_video(ctx, **_ARGS)
+    attempt = died[0]
+    row = _row(ctx.drive_root, attempt)
+    assert (row["state"], row["provider_job_status"], row.get("cost_final")) == ("settled", "completed", False)
+    # Racing readers kept a contradicting outcome first and then a bill of the outcome the ledger settled.
+    expired = video_api._job("openrouter", _OR, _job(status="expired", usage={"cost": 0.02, "is_byok": False}))
+    priced = video_api._job("openrouter", _OR, _done(cost=0.5))
+    assert video_tools._claim(ctx, attempt, model, "terminal", "openrouter", (expired, "", None), [])[2]
+    assert video_tools._claim(ctx, attempt, model, "bill", "openrouter", (priced, "", None), [])[2]
+    sent = len(provider.requests)
+    if reader == "reconcile":
+        landed = receipts.reconcile(ctx.drive_root, row)
+        assert provider.requests[sent:] == []
+    else:
+        recovered = registry.execute_result("recover_video", {"request_id": attempt})
+        assert recovered.code == "OK" and _facts(recovered)["job_status"] == "completed", recovered.text
+        assert Path(_facts(recovered)["video"]["absolute_path"]).read_bytes() == MP4
+        # The kept bill names the file: no status read is needed to find or price it.
+        assert provider.requests[sent:] == [("GET", "/api/v1/videos/job_1/content?index=0")]
+        landed = _row(ctx.drive_root, attempt)
+    assert (landed["provider_job_status"], landed["cost_usd"], landed["cost_final"]) == ("completed", 0.5, True)
+    assert video_tools._pointed(ctx, attempt, model, "terminal")[0]["status"] == "expired"  # left as it was kept
+
+
+def test_reconcile_reads_only_the_rows_own_kept_records(world, monkeypatch):
+    registry, ctx = world
+    model = _ARGS["model"]
+    provider = _openrouter(monkeypatch)
+    attempt = _facts(registry.execute_result("generate_video", _ARGS))["request_id"]
+    row = _row(ctx.drive_root, attempt)
+    assert receipts.reconcile(ctx.drive_root, row) == row  # nothing terminal kept: unchanged
+    foreign = {**row, "task_id": "another-task"}
+    assert receipts.reconcile(ctx.drive_root, foreign) is foreign  # not this row's identity
+    assert receipts.reconcile(ctx.drive_root, {"attempt_id": "missing"}) == {"attempt_id": "missing"}
+    done = video_api._job("openrouter", _OR, _done(cost=0.41))
+    assert video_tools._claim(ctx, attempt, model, "terminal", "openrouter", (done, "", None), [])[2]
+    with monkeypatch.context() as patch:  # an unreadable record raises, so the debt stays owed
+        patch.setattr(receipts, "read_call_payload", lambda *_a, **_k: (_ for _ in ()).throw(OSError("unreadable")))
+        with pytest.raises(OSError):
+            receipts.reconcile(ctx.drive_root, row)
+    older = {**row, "revision": row["revision"] - 1}  # a newer revision than the one supplied is not written
+    assert receipts.reconcile(ctx.drive_root, older) == row and _row(ctx.drive_root, attempt)["state"] == "unresolved"
+    settled = receipts.reconcile(ctx.drive_root, row)
+    assert (settled["state"], settled["provider_job_status"], settled["cost_usd"], settled["cost_final"]) == (
+        "settled", "completed", 0.41, True)
+    assert video_tools._pointed(ctx, attempt, model, "bill") is None  # the kept outcome settles as it is
+    assert receipts.reconcile(ctx.drive_root, settled) == settled  # a final bill: nothing more to record
+    assert provider.requests == [("POST", "/api/v1/videos")]
+
+
+def test_a_settled_takes_late_bill_is_owed_before_it_is_kept(world, monkeypatch):
+    registry, ctx = world
+    model = _ARGS["model"]
+    from ouroboros.terminal_cost_reconciliation import VIDEO_PRICE_RECOVERY_SET
+
+    provider = _openrouter(monkeypatch, _done(cost=None), _done(cost=0.5))
+    attempt = _facts(registry.execute_result("generate_video", _ARGS))["request_id"]
+    first = registry.execute_result("recover_video", {"request_id": attempt, "wait_sec": 0})
+    assert first.code == "OK" and not _facts(first)["cost_final"], first.text
+    real, owed = obligations.add, []
+
+    def add(root, name, identity, facts=None):
+        owed.append((name, identity, facts, video_tools._pointed(ctx, attempt, model, "bill")))
+        return real(root, name, identity, facts)
+
+    monkeypatch.setattr(obligations, "add", add)
+    priced = registry.execute_result("recover_video", {"request_id": attempt, "refresh_price": True})
+    assert (_facts(priced)["actual_cost_usd"], _facts(priced)["cost_final"]) == (0.5, True), priced.text
+    assert owed and set(map(str, owed)) == {str((VIDEO_PRICE_RECOVERY_SET, attempt, {"task_id": ctx.task_id}, None))}
+    assert provider.requests.count(("POST", "/api/v1/videos")) == 1

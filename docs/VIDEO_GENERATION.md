@@ -58,9 +58,10 @@ may have left the machine, use recovery rather than generating again:
    older entries. A late worker can still record a receipt after the timeout.
 2. Call `recover_video(request_id=...)` with the **host attempt ID**.
    With a retained provider ID and valid locator, the tool can check and
-   download that job by GET. If OpenRouter accepted an order but omitted
-   its polling URL or returned an incompatible one, the tool cannot poll
-   that job. Check provider activity before considering any new order.
+   download that job by GET. OpenRouter HTTP 202 with the exact job and
+   polling URL keeps the order recoverable even if the status is absent.
+   If the polling URL is missing or incompatible, check provider activity
+   before considering any new order.
    If no job receipt or explicit refusal survives, the outcome stays unknown. Recovery
    never sends a second creation request. Stopping the local wait cannot
    cancel an order already accepted by the provider.
@@ -90,10 +91,13 @@ reports USD in `usage.cost`. A confirmed refusal to create a job costs $0;
 a timeout or a failed rendering job can still leave a charge. Catalog SKU
 rates use dollars, or cents where the key says `cents`. They can exclude
 an upstream minimum. If a job uses your own provider key (BYOK), the
-gateway fee and upstream amount together make up the bill. Use
+gateway fee and upstream amount together make up the bill. A bare amount
+without evidence of its billing mode may be only a fee; its total stays unknown. Use
 `recover_video(request_id=..., refresh_price=True)` to ask OpenRouter for
-a missing price, even after saving the file. A final receipt counts once,
-including when two readers collect it concurrently.
+a missing price, even after saving the file. The first retained outcome
+and its first complete bill govern settlement. If the task ends after
+keeping the bill but before recording the charge, maintenance can settle
+from the retained receipt without contacting the provider.
 
 Direct Gemini reports usage in tokens; see [Google pricing](https://aistudio.google.com/docs/pricing).
 The dollar amount stays unknown, including on a direct Gemini refusal.
