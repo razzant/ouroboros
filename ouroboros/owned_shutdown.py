@@ -158,7 +158,8 @@ def _pending_files(root: Any, *, strict: bool = False, only: Optional[set] = Non
 
 
 def _read_document(root: Any, *, pending: Optional[Dict[pathlib.Path, Dict[str, Any]]] = None,
-                   strict: bool = False, only: Optional[set] = None, damaged: Optional[set] = None) -> Dict[str, Any]:
+                   strict: bool = False, only: Optional[set] = None, damaged: Optional[set] = None,
+                   pid_versions: Optional[list] = None) -> Dict[str, Any]:
     """The stored set plus the contended registrations not folded yet. Only a missing file reads as an empty
     set, without the import mark, so the next start indexes the records on disk again. Unreadable or anything
     but a set is unknown, never empty: a strict reader raises, a lenient one (the exit's best effort) sees
@@ -197,6 +198,8 @@ def _read_document(root: Any, *, pending: Optional[Dict[pathlib.Path, Dict[str, 
             for field in ("stop_requested_at", "unconfirmed_since")}}
     document["records"] = records
     for entry in pending.values():
+        if pid_versions is not None and str(key := entry["record_id"]).startswith("pid-"):
+            pid_versions.extend(item for item in (records.get(key), entry) if isinstance(item, dict))
         _put(document, _canonical(entry))
     return document
 
@@ -224,11 +227,11 @@ def _launch_alias(entry: Any) -> bool:
 
 
 def owned_records(drive_root: Any, *, strict: bool = False, only: Optional[set] = None,
-                  damaged: Optional[set] = None) -> List[Dict[str, Any]]:
+                  damaged: Optional[set] = None, pid_versions: Optional[list] = None) -> List[Dict[str, Any]]:
     """Every record the set names; strict consumers distinguish unreadable from empty (``only``, ``damaged``:
     ``_pending_files``)."""
     return [dict(entry) for entry in _read_document(installation_root(drive_root), strict=strict, only=only,
-                                                    damaged=damaged)["records"].values()]
+                                                    damaged=damaged, pid_versions=pid_versions)["records"].values()]
 
 
 def _require_owned_entry(root: Any, entry: Dict[str, Any]) -> None:
