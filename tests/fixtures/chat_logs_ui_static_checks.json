@@ -63,7 +63,7 @@
     "id": "test_chat_progress_updates_route_into_live_card",
     "path": "web/modules/chat.js",
     "kind": "contains",
-    "value": "updateLiveCardFromProgressMessage(msg, { grantCancelAuthority: true });"
+    "value": "settled(updateLiveCardFromProgressMessage(msg, true));"
   },
   {
     "id": "test_chat_progress_updates_route_into_live_card",
@@ -87,7 +87,7 @@
     "id": "test_chat_progress_updates_route_into_live_card",
     "path": "web/modules/chat.js",
     "kind": "contains",
-    "value": "withRemoteActivity(() => updateLiveCardFromLogEvent({ ...msg.data, _live_tool_frame: !msg.data._historical }));"
+    "value": "withRemoteActivity(() => updateLiveCardFromLogEvent({ ...rowReceipts.complete(evt), _live_tool_frame: !evt._historical }));"
   },
   {
     "id": "test_chat_progress_updates_route_into_live_card",
@@ -526,6 +526,12 @@
     "path": "web/modules/chat.js",
     "kind": "contains",
     "value": "const view = portals.summary(record, msg, taskTerminalSummary(msg));"
+  },
+  {
+    "id": "test_chat_history_replays_failed_task_summaries",
+    "path": "web/modules/chat.js",
+    "kind": "contains",
+    "value": "else appendTaskSummaryToLiveCard(msg, { suppressDomInsert: true });"
   },
   {
     "id": "test_chat_history_replays_task_summaries_into_live_cards",

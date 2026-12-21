@@ -282,8 +282,8 @@ def test_progress_notice_stays_english_in_storage_and_projects_once_live(tmp_pat
                     assert bridge.inbox_signal.wait_for(lambda: writer.ready, timeout=5)
                 assert not delivered and not misses
                 assert writer.publish_ready()
-        assert [kind for kind, _ in delivered] == ["log", "chat", message_bus.CHAT_OUTBOUND]
-        log, chat, outgoing = [frame for _, frame in delivered]
+        assert [kind for kind, _ in delivered] == ["chat", message_bus.CHAT_OUTBOUND, "log"]
+        chat, outgoing, log = [frame for _, frame in delivered]
         assert log["data"]["notice"] == canonical
         assert (chat["content"], outgoing["text"]) == (text, text)
         if mode == "authored":
@@ -296,16 +296,22 @@ def test_progress_notice_stays_english_in_storage_and_projects_once_live(tmp_pat
         if mode == "deferred":
             assert all(not ({"row_address", "stored_history_id"} & frame.keys())
                        for frame in (log["data"], chat, outgoing))
+            assert log["data"]["pending_row"] == chat["pending_row"] == outgoing["pending_row"]
             [held] = dialogue_retry.held_rows(tmp_path, "progress")
             assert held["notice"] == canonical and not list(dialogue_store.iter_rows(tmp_path, "progress"))
             entries[i18n_memory.key_text(template)] = {"text": "Помощник завершил работу ({role})."}
-            assert dialogue_retry.drain() == 1 and len(delivered) == 3 and len(misses) == 1
+            assert dialogue_retry.drain() == 1 and len(misses) == 1
+            [(_, confirmation)] = delivered[3:]
+            assert confirmation["type"] == "chat_row_saved" and confirmation["pending_row"] == chat["pending_row"]
+            assert not ({"content", "text"} & confirmation.keys())
         [saved] = dialogue_store.iter_rows(tmp_path, "progress")
         assert saved.row["notice"] == canonical and saved.row["text"] == text
-        if mode == "committed":
-            assert chat["row_address"] == outgoing["row_address"] == projection_fields(saved.row)["row_address"]
-            assert chat["stored_history_id"] == outgoing["stored_history_id"] == f"progress:{saved.seq}"
+        if mode != "deferred":
+            assert log["data"]["row_address"] == chat["row_address"] == outgoing["row_address"] == projection_fields(saved.row)["row_address"]
+            assert log["data"]["stored_history_id"] == chat["stored_history_id"] == outgoing["stored_history_id"] == f"progress:{saved.seq}"
         if mode == "deferred":
+            assert confirmation["row_address"] == projection_fields(saved.row)["row_address"]
+            assert confirmation["stored_history_id"] == f"progress:{saved.seq}"
             history_view = host_notice.view(saved.row, drive_root=tmp_path)
             assert history_view["notice"]["line"] == "Помощник завершил работу (Analyst)."
     finally:

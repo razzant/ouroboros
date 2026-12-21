@@ -191,6 +191,8 @@ EVENT_DISPOSITIONS: Dict[str, EventDisposition] = {
         "supervisor.events_worker_reports", "ouroboros/agent_dispatch.py"),
     "task_focus_updated": _handled(
         "supervisor.events_worker_reports", "ouroboros/tools/project_journal.py"),
+    "chat_row_saved": _handled("supervisor.events_worker_reports", "ouroboros/gateway/chat_receipts.py",
+                              note="a held worker row committed: one browser receipt, never the original row"),
     # --- the conversation lane's carrier frames (a carrier's start facts, bound facts and title) --
     "direct_turn_phase": _handled(
         "supervisor.conversation_lane", "supervisor/worker_chat_lane.py",

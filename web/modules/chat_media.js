@@ -7,10 +7,11 @@ import { copyTextToClipboard, downloadBlobViaHostBridge, downloadViaHostBridge, 
 import { MAX_LINK_ACTIONS } from './api_types.js';
 import { apiFetch, taskArtifactDownloadUrl } from './api_client.js';
 import { bindMenu } from './ui_interactions.js';
-import { stampHistoryNode } from './chat_history_replay.js';
+import { historyNodeIsHeld, stampHistoryNode } from './chat_history_replay.js';
+import { createMediaRows, mediaAddress, mediaPending, stampMediaFacts } from './chat_media_rows.js';
 import { buildAttachmentBlock } from './chat_attachments.js';
 import { createDocumentReader, documentReaderKind } from './document_reader.js';
-import { createChatCards } from './chat_cards.js';
+import { cardPublicationWords, createChatCards } from './chat_cards.js';
 import { recordCardSource } from './message_actions.js';
 import { artifactNameText } from './result_files.js';
 import { takeFileDrops } from './window_file_drop.js';
@@ -31,6 +32,15 @@ const MIME_RE = /^[A-Za-z0-9!#$&^_.+-]+\/[A-Za-z0-9!#$&^_.+-]+$/;
 const BASE64_RE = /^[A-Za-z0-9+/=\s]+$/;
 const FILE_URL_RE = /^\/api\/files\/download\?/;
 const SPEEDS = [1, 1.5, 2, 0.5];
+const ownsNode = (root, node) => node === root || root?.contains?.(node);
+function hasMediaPayload(node) {
+    const file = node.querySelector('.chat-file-card');
+    return Boolean(file ? !file.disabled : node.querySelector('.chat-media-player') || node.querySelector('.chat-photo'));
+}
+function isPlaying(node) {
+    const media = node.querySelector('video, audio');
+    return media?.paused === false && !media.ended && !media.error;
+}
 
 function cleanMime(value, fallback) {
     const mime = String(value || '');
@@ -283,6 +293,12 @@ export function createChatMedia({
     senderLabel,
     stampNodeTimestamp,
     onDomWrite = (mutate) => mutate(),
+    // The room's retirement path and the same receipt lookup its other row families use.
+    removeMessageNode = null,
+    knownReceipt = () => null,
+    retainedRanges,
+    afterRelease,
+    reconcileMedia,
     replies = null,
     composer = () => null,
 }) {
@@ -295,6 +311,7 @@ export function createChatMedia({
     const playerRegistry = new Set();
     const photoGroups = new Map();
     const fileGroups = new Map();
+    const photoMenus = new Map(); // exact opener tile -> portalled menu binding, only while open
     let fileDialog = null;
     let dialogOpening = null;  // {file} of the file dialog as it stands; every opening is its own
     let dialogOwner = null;  // the card's item (buildGallery may move it to an earlier group): releasing it or its holder closes the dialog
@@ -302,8 +319,18 @@ export function createChatMedia({
     // with its row (release) and with the room (reset, destroy).
     const transients = new Map();  // close -> its row
     let destroyed = false;
-    // Living cards are delivered rows too: Copy takes their fallback text, Reply their row address, Share the card
-    // itself (chat_cards.js), with this room's hold on its sheet. Their reads keep the room's visit (`wireDeliveries`).
+    let releaseQueued = false;
+    function surfaceReleased() {
+        if (!afterRelease || releaseQueued || destroyed) return;
+        releaseQueued = true;
+        queueMicrotask(() => {
+            releaseQueued = false;
+            // View transfers from a photo menu to the reader in the same click. Retry only after focus and custody settle.
+            if (!destroyed) afterRelease();
+        });
+    }
+    // Copy and Share describe the current card; Reply keeps its publication and exact address (chat_cards.js).
+    // Share's sheet belongs to this room. Card reads keep the room's visit (`wireDeliveries`).
     let cardVisit = null;
     const cards = createChatCards({ frameNode: bubbleFrameNode, composer, onDomWrite, visit: () => cardVisit?.(),
         decorate(bubble, msg, text, describe) {
@@ -342,6 +369,17 @@ export function createChatMedia({
         return { label, defaultRole: label === DEFAULT_AUTHOR[role] ? role : '' };
     }
 
+    const remove = removeMessageNode || ((node) => { if (!retireTile(node)) { release(node); node.remove(); } });
+    const mediaRows = createMediaRows({ apply: addressRow, retire, knownReceipt, retainedRanges, holdsOverlay, hasPayload: hasMediaPayload, isPlaying });
+    // What a quote of this tile or caption names as its source: the row's own author and time.
+    function stampSource(node, msg) {
+        const { label, defaultRole } = messageAuthor(msg);
+        node.dataset.sourceTs = String(msg.ts || '');
+        node.dataset.sourceAuthor = label;
+        if (defaultRole) node.dataset.sourceAuthorDefault = '1';
+        else delete node.dataset.sourceAuthorDefault;
+    }
+
     function bubbleFrame(msg, bodyHtml) {
         const role = msg.role === 'user' ? 'user' : 'assistant';
         const bubble = document.createElement('div');
@@ -357,8 +395,10 @@ export function createChatMedia({
         if (defaultRole) bubble.querySelector('.sender').dataset.mediaAuthorDefault = defaultRole;
         decorateContactSource(bubble, msg.presence_contact || msg.quiz?.presence_contact);
         stampNodeTimestamp(bubble, rawTs);
-        // The row's address makes a delivered photo, file, link card or question a reply target (CONTRACTS K6).
+        // The row's address makes a delivered photo, file, link card or question a reply target (CONTRACTS K6); a live
+        // frame not saved yet carries only its pending name, which its save's receipt replaces (confirmRow).
         if (msg.row_address) bubble.dataset.rowAddress = String(msg.row_address);
+        else if (mediaPending(msg)) bubble.dataset.pendingRow = mediaPending(msg);
         if (msg.history_id) bubble.dataset.historyId = msg.history_id;
         if (msg.history_position) {
             bubble.dataset.historySource = msg.history_position.source;
@@ -547,7 +587,7 @@ export function createChatMedia({
         },
         copy: (file, notify) => copyImage(file.source, file.mime, notify),
     };
-    const reader = createDocumentReader({ actions: fileActions, formatSize: humanSize });
+    const reader = createDocumentReader({ actions: fileActions, formatSize: humanSize, onRelease: surfaceReleased });
 
     // The reader over the chat for a card or photo tile; it is the one transient, so a file dialog closes first.
     function openReader(file, owner, trigger, event) {
@@ -603,10 +643,12 @@ export function createChatMedia({
 
     function closeFileDialog() {
         endOpening();
+        const hadOwner = dialogOwner !== null;
         dialogOwner = null;
         if (!fileDialog) return;
         if (typeof fileDialog.close === 'function') fileDialog.close();
         else fileDialog.removeAttribute('open');
+        if (hadOwner) surfaceReleased();
     }
 
     function openFileDialog(file, owner = null) {
@@ -614,6 +656,7 @@ export function createChatMedia({
         const dialog = ensureFileDialog();
         endOpening();  // a native close may still owe its event: nothing of that opening stays
         dialogOpening = { file };
+        if (dialogOwner && dialogOwner !== owner) surfaceReleased();
         dialogOwner = owner;
         dialog.querySelector('.chat-file-dialog-title').textContent = file.filename;
         const open = dialog.querySelector('[data-file-action="open"]');
@@ -780,30 +823,29 @@ export function createChatMedia({
         const details = item.querySelector('.chat-photo-actions');
         const trigger = details.querySelector('summary');
         const menu = details.querySelector('.chat-photo-menu');
-        let binding = null;
+        const releaseMenu = () => { if (photoMenus.delete(item)) surfaceReleased(); };
         listen(trigger, 'click', (event) => {
             event.preventDefault();
+            const binding = photoMenus.get(item);
             if (binding) return binding.close({ restoreFocus: true });
             document.body.appendChild(menu);
             menu.hidden = false;
             details.open = true;
             trigger.setAttribute('aria-expanded', 'true');
-            binding = bindMenu(menu, { anchor: trigger, onClose: () => {
-                binding = null;
+            photoMenus.set(item, bindMenu(menu, { anchor: trigger, onClose: () => {
                 menu.hidden = true;
                 details.open = false;
                 trigger.setAttribute('aria-expanded', 'false');
                 details.appendChild(menu);
-            } });
+                releaseMenu();
+            } }));
         });
         listen(menu, 'click', (event) => {
             const action = event.target.closest('[data-photo-action]');
             // View hands focus to the reader; revealing a clipped summary here moves the feed.
-            if (action) binding?.close({ restoreFocus: action.dataset.photoAction !== 'view' });
+            if (action) photoMenus.get(item)?.close({ restoreFocus: action.dataset.photoAction !== 'view' });
         }, { capture: true }, item);
-        const disposeMenu = () => { binding?.destroy(); menu.remove(); };
-        disposers.add(disposeMenu);
-        resourceOwners.set(disposeMenu, item);
+        own(() => { photoMenus.get(item)?.destroy(); releaseMenu(); menu.remove(); }, item);
 
         // The tile and the menu's View show the image in the reader, from the very source it displays;
         // focus goes back to whichever opened it.
@@ -819,16 +861,24 @@ export function createChatMedia({
         listen(action('copy'), 'click', () => copyImage(sourceRef, mime), undefined, item);
     }
 
-    function captionMarker(msg, caption) {
-        if (!caption.trim() || !msg.row_address?.startsWith('row:') || msg.text_placeholder
-            || (msg.role !== 'assistant' && msg.role !== 'user')) return '';
+    // A saved row's caption quotes as that row's own words; a stand-in line, a system row's or an unsaved one's does not.
+    function captionFacts(msg, caption) {
+        if (!String(caption || '').trim() || !msg.row_address?.startsWith('row:') || msg.text_placeholder
+            || (msg.role !== 'assistant' && msg.role !== 'user')) return null;
         const { label, defaultRole } = messageAuthor(msg);
-        return ` data-reply-caption data-row-address="${escapeHtmlAttr(msg.row_address)}"`
-            + ` data-source-ts="${escapeHtmlAttr(msg.ts || '')}" data-source-author="${escapeHtmlAttr(label)}"`
-            + (defaultRole ? ' data-source-author-default="1"' : '');
+        return { rowAddress: msg.row_address, sourceTs: String(msg.ts || ''), sourceAuthor: label,
+            ...(defaultRole ? { sourceAuthorDefault: '1' } : {}) };
     }
 
-    function buildMediaBubble(msg) {
+    function captionMarker(msg, caption) {
+        const facts = captionFacts(msg, caption);
+        if (!facts) return '';
+        return ` data-reply-caption data-row-address="${escapeHtmlAttr(facts.rowAddress)}"`
+            + ` data-source-ts="${escapeHtmlAttr(facts.sourceTs)}" data-source-author="${escapeHtmlAttr(facts.sourceAuthor)}"`
+            + (facts.sourceAuthorDefault ? ' data-source-author-default="1"' : '');
+    }
+
+    function buildMediaBubble(msg, { payloadOnly = false } = {}) {
         if (destroyed) return null;
         const type = msg.msg_type || msg.type;
         if (type !== 'photo' && type !== 'video') return null;
@@ -838,7 +888,7 @@ export function createChatMedia({
         const source = mediaSource(msg, type, mime);
         const caption = String(msg.caption || '');
         const captionBody = caption ? `<div class="message"${captionMarker(msg, caption)}>${escapeHtml(caption)}</div>` : '';
-        if (!source) return captionBody ? bubbleFrame(msg, captionBody) : null;
+        if (!source) return captionBody && !payloadOnly ? bubbleFrame(msg, captionBody) : null;
         if (type === 'video') {
             const extension = (mime.split('/')[1]?.split('+')[0] || '').slice(0, 10) || 'mp4';
             const sourceRef = mediaSourceRef(msg, source);
@@ -863,10 +913,11 @@ export function createChatMedia({
         return bubble;
     }
 
-    function buildDocumentBubble(msg, { displayName, saveAs } = {}) {
+    function buildDocumentBubble(msg, { displayName, saveAs, payloadOnly = false } = {}) {
         if (destroyed) return null;
         const mime = cleanMime(msg.mime, 'application/octet-stream');
         const source = fileSource(msg, mime);
+        if (payloadOnly && !source.src) return null;
         // The type is read from the whole name; only its display is cut. `msg.filename` stays the retained
         // copy's name — the reader's type and the canonical address; `displayName` is display text and
         // `saveAs` the explicit safe save suggestion, falling back to the name's own download spelling.
@@ -962,9 +1013,14 @@ export function createChatMedia({
         const item = bubble.querySelector(selector);
         if (!item) return insertMessageNode(bubble) !== false; // caption only
         if (bubble.dataset.messageKey) item.dataset.messageKey = bubble.dataset.messageKey;
+        // The photo or file is a row of its own inside any group it joins: its own frame's address (or, until its save
+        // is confirmed, its pending name, never the group's), author and time ride on it for its Reply.
+        item.dataset.replyTile = '';
         if (bubble.dataset.rowAddress) item.dataset.rowAddress = bubble.dataset.rowAddress;
+        else if (bubble.dataset.pendingRow) item.dataset.pendingRow = bubble.dataset.pendingRow;
+        stampSource(item, msg);
         if (msg.history_id) {
-            item.dataset.historyId = msg.history_id;
+            stampHistoryNode(item, msg.history_id, msg.history_position);  // its own place in history, in any group
             stampNodeTimestamp(item, msg.ts);
             delete bubble.dataset.historyId;
         }
@@ -1081,6 +1137,7 @@ export function createChatMedia({
         groupingWrappers.clear();
         photoGroups.clear();
         fileGroups.clear();
+        mediaRows.reset();
         closeTransient();
         if (fileDialog) {
             try { fileDialog.remove(); } catch {}
@@ -1088,10 +1145,10 @@ export function createChatMedia({
         }
     }
 
-    // The chat left the screen: the reader or file dialog a card opened closes, nothing else; a room another place
-    // replaces (`pause`) also pauses what plays, each player keeping its place.
+    // Leaving closes this room's overlays; a room another place replaces (`pause`) also pauses what plays.
     function closeTransient(pause = false) {
         closeTransients();
+        for (const menu of photoMenus.values()) menu.close();
         reader.close({ restoreFocus: false });
         closeFileDialog();
         if (pause) for (const player of playerRegistry) { try { player.pause(); } catch {} }
@@ -1102,7 +1159,14 @@ export function createChatMedia({
     /** Hold `close` for an overlay opened from `owner` (a row of this room); returns its release. */
     function holdTransient(owner, close) {
         transients.set(close, owner);
-        return () => transients.delete(close);
+        return () => { if (transients.delete(close)) surfaceReleased(); };
+    }
+
+    function holdsOverlay(root) {
+        if ((dialogOwner && ownsNode(root, dialogOwner)) || reader.holds(root)) return true;
+        for (const owner of photoMenus.keys()) if (ownsNode(root, owner)) return true;
+        for (const owner of transients.values()) if (ownsNode(root, owner)) return true;
+        return false;
     }
 
     function closeTransients(owns = () => true) {
@@ -1116,7 +1180,7 @@ export function createChatMedia({
     function release(root) {
         reader.release(root);
         cards.release(root);
-        const owns = (node) => node === root || root?.contains?.(node);
+        const owns = (node) => ownsNode(root, node);
         closeTransients(owns);
         if (dialogOwner && owns(dialogOwner)) closeFileDialog();  // no actions on a released message's file
         for (const [dispose, owner] of resourceOwners) if (owns(owner)) {
@@ -1136,6 +1200,98 @@ export function createChatMedia({
             for (const map of [photoGroups, fileGroups]) {
                 for (const [key, value] of map) if (value === wrapper) map.delete(key);
             }
+        }
+        mediaRows.release(root);
+    }
+
+    // Ordinary history eviction and duplicate retirement use the same tile removal and recompute the live wrapper.
+    function retireTile(node) {
+        const tile = node.closest?.('[data-reply-tile]'), wrapper = tile?.closest('.chat-bubble');
+        if (!wrapper) return false;
+        const tiles = [...wrapper.querySelectorAll('[data-reply-tile]')];
+        const rest = tiles.filter(other => other !== tile);
+        if (!rest.length) { remove(wrapper); return true; }
+        release(tile);
+        tile.remove();
+        if (tiles[0] === tile) reframe(wrapper, rest[0]);
+        rest.forEach((part, index) => stampNodeTimestamp(wrapper, part.dataset.sourceTs, { anchor: index > 0 }));
+        if (rest.length === 1) {
+            wrapper.classList.remove('is-multiple');
+            wrapper.querySelector('.chat-group-title')?.remove();
+        }
+        return true;
+    }
+
+    // The copy that leaves is never the reading anchor. A spare tile can leave without disturbing the rest of its album.
+    function retire(node) {
+        const wrapper = node.dataset.replyTile !== undefined ? node.closest('.chat-bubble') : null;
+        const leaving = wrapper?.querySelectorAll('[data-reply-tile]').length === 1 ? wrapper : node;
+        onDomWrite(() => { remove(leaving); return true; }, { excludeAnchorNode: leaving });
+        if (photoMenus.size) {
+            const opened = [...photoMenus];
+            // A removed tile can move another tile's anchor. Take its new geometry after the room keeps its place,
+            // before the resulting scroll is read as a gesture away from the menu.
+            queueMicrotask(() => {
+                for (const [item, binding] of opened) if (photoMenus.get(item) === binding) binding.reposition();
+            });
+        }
+    }
+
+    function reframe(wrapper, tile) {
+        // A wrapper mirrors the first tile's visible corner, not its own history id or read credit.
+        for (const key of ['rowAddress', 'pendingRow', 'messageKey', 'historySource', 'historyOffset', 'storedHistoryId', 'replyExcerptDisabled']) {
+            if (tile.dataset[key]) wrapper.dataset[key] = tile.dataset[key];
+            else delete wrapper.dataset[key];
+        }
+        const { sourceTs: ts, sourceAuthor: label, sourceAuthorDefault } = tile.dataset;
+        const sender = wrapper.querySelector(':scope > .sender'), time = wrapper.querySelector(':scope > .msg-time');
+        const defaultRole = sourceAuthorDefault === '1' ? (wrapper.classList.contains('user') ? 'user' : 'assistant') : '';
+        if (sender && label) {
+            writeLeadingText(sender, defaultRole ? authorOf(defaultRole) : label);
+            if (defaultRole) sender.dataset.mediaAuthorDefault = defaultRole; else delete sender.dataset.mediaAuthorDefault;
+        }
+        const at = time && ts && formatMsgTime(ts);
+        if (at) { time.dataset.messageTime = String(new Date(ts).getTime()); time.title = at.full; writeLeadingText(time, at.short); }
+    }
+
+    function captionNode(node) {
+        if (node.dataset.replyTile !== undefined) return node.querySelector(':scope > figcaption, :scope > .chat-file-caption');
+        return Array.from(node.querySelectorAll(':scope > .message'))
+            .find((body) => !body.querySelector('.chat-gallery-grid, .chat-file-grid, .chat-media-player')) || null;
+    }
+
+    // Adopt the exact row in place. Before a save, the item has only its pending key. With a save, the same selected
+    // caption may become quotable; keep its native selection and re-evaluate whether its words have an address now.
+    function addressRow(node, saved) {
+        stampMediaFacts(node, saved);
+        if (node.dataset.cardId || node.dataset.cardPublicationCopy) {
+            if (saved.row_address) delete node.dataset.pendingRow;
+            replies?.stamp(node, saved);
+            return;
+        }
+        if (saved.row_address) {
+            node.dataset.rowAddress = saved.row_address;
+            delete node.dataset.pendingRow;
+        }
+        const bubble = node.dataset.replyTile !== undefined ? node.closest('.chat-bubble') : null;
+        if (bubble) {
+            stampSource(node, saved);
+            if (saved.history_id) stampNodeTimestamp(node, saved.ts);
+            if (bubble.querySelector('[data-reply-tile]') === node) reframe(bubble, node);
+        } else if (saved.reply_author_label) {
+            node.dataset.replyAuthor = saved.reply_author_label;
+            if (saved.reply_author_default === true) node.dataset.replyAuthorDefault = '1';
+            else delete node.dataset.replyAuthorDefault;
+        }
+        const facts = captionFacts(saved, saved.caption);
+        const caption = facts && captionNode(node);
+        if (caption) {
+            Object.assign(caption.dataset, { replyCaption: '', ...facts });
+            if (!facts.sourceAuthorDefault) delete caption.dataset.sourceAuthorDefault;
+            // A retained live caption is kept under the reader's selection. Its coordinates are only for saved words.
+            if (caption.textContent.trim() !== String(saved.caption).replace(/\r\n?/g, '\n').trim()) caption.dataset.replyExcerptDisabled = '1';
+            else delete caption.dataset.replyExcerptDisabled;
+            replies?.refreshSelection?.(caption);
         }
     }
 
@@ -1166,49 +1322,70 @@ export function createChatMedia({
     }) {
         cardVisit = captureCardVisit;
         const keysFor = (msg, legacy) => ({ legacy, exact: msg.history_id ? `history:${msg.history_id}` : legacy });
-        function alreadyRendered(msg, keys) {
+        // `unnamed`: a frame matched by its words (an older host's, or a replay reaching a row such a frame drew) matches
+        // only a row drawn without names, never a named row sharing them, nor a group's bubble, whose photos are rows.
+        function alreadyRendered(msg, keys, unnamed = false) {
             if (seenMessageKeys.has(keys.exact)) return true;
             const existing = Array.from(messagesRoot().querySelectorAll('[data-message-key]'))
                 .sort((a, b) => Number(b.matches('.chat-gallery-item, .chat-file-item'))
                     - Number(a.matches('.chat-gallery-item, .chat-file-item')))
                 .find(node => msg.history_id && node.dataset.historyId === msg.history_id
-                    || node.dataset.messageKey === keys.legacy && (!msg.history_id || !node.dataset.historyId));
+                    || node.dataset.messageKey === keys.legacy && (!msg.history_id || !node.dataset.historyId)
+                        && !(unnamed && (node.dataset.rowAddress || node.dataset.pendingRow || node.querySelector('[data-reply-tile]'))));
             if (!existing) return false;
             if (msg.history_id) stampHistoryNode(existing, msg.history_id, msg.history_position);
+            if (unnamed) mediaRows.note(existing, msg);
             rememberMessageKey(keys.exact);
             return true;
         }
-        function rememberBubble(bubble, keys) {
+        // Named deliveries join by identity. Only unnamed legacy drawings can be matched by their words.
+        function rowRendered(node, msg, keys, legacyLookup) {
+            if (!node) {
+                const unnamed = !mediaAddress(msg) && !mediaPending(msg);
+                return legacyLookup ? (unnamed || Boolean(msg.history_id)) && alreadyRendered(msg, keys, true)
+                    : (unnamed || Boolean(msg.history_id)) && seenMessageKeys.has(keys.exact);
+            }
+            if (msg.history_id) rememberMessageKey(keys.exact);
+            mediaRows.note(node, msg);
+            return true;
+        }
+        function rememberBubble(bubble, keys, named = false) {
             bubble.dataset.messageKey = keys.legacy;
-            rememberMessageKey(keys.exact);
-            rememberMessageKey(keys.legacy);
+            // A named row's words are no key: another row may share them.
+            if (!named || keys.exact !== keys.legacy) rememberMessageKey(keys.exact);
+            if (!named) rememberMessageKey(keys.legacy);
+        }
+        // Draw a delivery row once: `draw(bubble)` places the built bubble; the row's tile (or bubble) is noted by its names.
+        function appendRow(frame, legacy, build, draw, { legacyLookup = true } = {}) {
+            const msg = mediaRows.complete(frame);
+            const deferred = mediaPending(msg) && mediaAddress(msg) && mediaRows.confirm(msg) === null;
+            const keys = keysFor(msg, legacy), match = mediaRows.find(msg);
+            const richer = match && ['photo', 'video', 'document'].includes(msg.msg_type || msg.type) && mediaRows.canEnrich(msg, match)
+                && build(msg, { payloadOnly: true });
+            if (!richer && (deferred || rowRendered(match, msg, keys, legacyLookup))) return false;
+            const bubble = richer || build(msg);
+            if (!bubble) return false;
+            const named = Boolean(mediaAddress(msg) || mediaPending(msg));
+            rememberBubble(bubble, keys, named);
+            const node = bubble.querySelector('.chat-gallery-item, .chat-file-item') || bubble;
+            const drawn = draw(msg, bubble);
+            if (drawn) {
+                mediaRows.note(node, msg);
+                if (mediaAddress(msg) && hasMediaPayload(node)) reconcileMedia?.(msg);
+            }
+            return drawn;
         }
         function appendMediaBubble(msg) {
-            const keys = keysFor(msg, chatMediaMessageKey(msg));
-            if (alreadyRendered(msg, keys)) return false;
-            const bubble = buildMediaBubble(msg);
-            if (!bubble) return false;
-            rememberBubble(bubble, keys);
-            if ((msg.msg_type || msg.type) === 'photo') return buildGallery('photos', msg, bubble);
-            return insertMessageNode(bubble) !== false;
+            return appendRow(msg, chatMediaMessageKey(msg), buildMediaBubble, (row, bubble) => (
+                (row.msg_type || row.type) === 'photo' ? buildGallery('photos', row, bubble) : insertMessageNode(bubble) !== false));
         }
         function appendDocumentBubble(msg) {
-            const keys = keysFor(msg, documentMessageKey(msg));
-            if (alreadyRendered(msg, keys)) return false;
-            const bubble = buildDocumentBubble(msg);
-            if (!bubble) return false;
-            rememberBubble(bubble, keys);
-            return buildGallery('files', msg, bubble);
+            return appendRow(msg, documentMessageKey(msg), buildDocumentBubble, (row, bubble) => buildGallery('files', row, bubble));
         }
         function appendLinksMessage(msg) {
             const actions = Array.isArray(msg.actions) ? msg.actions.slice(0, MAX_LINK_ACTIONS) : [];
             const key = `links:${msg.task_id || ''}:${msg.ts || ''}:${JSON.stringify(actions)}:${msg.title || ''}`;
-            const keys = keysFor(msg, key);
-            if (alreadyRendered(msg, keys)) return false;
-            const bubble = buildLinksMessage(msg);
-            if (!bubble) return false;
-            rememberBubble(bubble, keys);
-            return insertMessageNode(bubble) !== false;
+            return appendRow(msg, key, buildLinksMessage, (row, bubble) => insertMessageNode(bubble) !== false);
         }
         // `requestedAt`: a history row's read start (a full read of the question's record); a live frame names none.
         function appendQuizMessage(msg, requestedAt) {
@@ -1222,13 +1399,39 @@ export function createChatMedia({
             rememberBubble(bubble, keys);
             return insertMessageNode(bubble) !== false;
         }
-        function appendCardMessage(msg) {
-            const keys = keysFor(msg, `card:${msg.card?.card_id || ''}`);
-            if (alreadyRendered(msg, keys)) return false;
-            const bubble = cards.buildCard(msg);
-            if (!bubble) return false;
-            rememberBubble(bubble, keys);
-            return insertMessageNode(bubble) !== false;
+        function appendCardMessage(frame) {
+            const id = frame.card?.card_id;
+            if (!id) return false;
+            const legacy = `card:${id}`;
+            const copy = frame.history_id && !mediaRows.hasCard(id) ? mediaRows.find(frame) : null;
+            if (copy?.dataset.cardPublicationCopy && !holdsOverlay(copy) && !historyNodeIsHeld(copy, undefined, retainedRanges?.())) {
+                // A read may outlive the earlier editor's history window. The exact text row can mount an editor again
+                // when it is released, without rendering both or taking the place of another publication.
+                const bubble = cards.buildCard(frame);
+                if (bubble) {
+                    rememberBubble(bubble, keysFor(frame, legacy), true);
+                    if (insertMessageNode(bubble) === false) return false;
+                    mediaRows.note(bubble, frame);
+                    retire(copy);
+                    return true;
+                }
+            }
+            return appendRow(frame, legacy, (msg) => {
+                // One body can have several publications. An independently saved row has its own words and Reply;
+                // drawing it must not tear down the already mounted editor for this card id. An exact receipt later
+                // joins a saved copy to its pending editor (if they are one publication).
+                if (!mediaRows.hasCard(id)) return cards.buildCard(msg);
+                const words = cardPublicationWords(msg);
+                const text = document.createElement('div');
+                text.className = 'message';
+                text.textContent = words;
+                const bubble = bubbleFrameNode(msg, text);
+                bubble.dataset.cardPublicationCopy = '1';
+                bubble.dataset.rowWords = bubble.dataset.publicationWords = words;
+                attachCopyControl(bubble, () => words);
+                replies?.decorate(bubble, { ...msg, reply_excerpt_disabled: true });
+                return bubble;
+            }, (_row, bubble) => insertMessageNode(bubble) !== false, { legacyLookup: false });
         }
         // One replayed delivery row (a file, photo, video, link card, question or living card), drawn before final
         // handling: a mid-task delivery cannot finish its task card. False for any other row.
@@ -1236,8 +1439,9 @@ export function createChatMedia({
             card: appendCardMessage, photo: appendMediaBubble, video: appendMediaBubble };
         function appendDelivery(msg, requestedAt) {
             const append = Object.hasOwn(replayed, msg?.msg_type || '') ? replayed[msg.msg_type] : null;
-            if (append) append(msg, requestedAt);
-            return Boolean(append);
+            if (!append) return mediaRows.adoptFallback(msg);
+            append(msg, requestedAt);
+            return true;
         }
         // Media frames carry no activity identity: hide the dots row but keep
         // the authoritative active set intact; sync derives the header from it.
@@ -1280,11 +1484,16 @@ export function createChatMedia({
         mountAttachments,
         wireDeliveries,
         replayCards: cards.replayCards,
+        confirmRow: (receipt) => !destroyed && mediaRows.confirm(receipt),
+        adoptFallback: mediaRows.adoptFallback,
+        hasPendingRow: mediaRows.hasPendingRow, hasSavedTwin: mediaRows.hasSavedTwin,
+        retireTile,
         reset,
         release,
         closeTransient,
         own,
         holdTransient,
+        holdsOverlay,
         destroy,
     };
 }

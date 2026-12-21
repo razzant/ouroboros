@@ -602,18 +602,23 @@ def test_saved_notice_reply_keeps_author_and_address_but_no_quote_when_source_ca
     assert ref["snippet"] == "Notice · synthetic-mailbox"  # receipt as seen by old readers
     owner = {"chat_id": chat, "ts": "2026-12-11T00:00:00Z", "direction": "in", "text": "When?", "reply_to": ref}
     author = ref["author_label"]
+    attempts = []
 
-    def unavailable(*args):
+    def unavailable(_root, at, *, stream="chat"):
+        attempts.append((at, stream))
         raise StoreBusy("test source temporarily unreadable")
 
     with monkeypatch.context() as fault:
         fault.setattr(chat_chain, "resolve_row", unavailable)
         fault.setattr(chat_references, "resolve_row", unavailable)
         current = chat_references.reply_target(mailbox.root, ref, with_source=True)
+        exact = address.rsplit("#", 1)[0] + "#" + ref["row_sha256"]
+        assert attempts == [(exact, "chat"), (exact, "progress")]
         assert current["source_available"] is False and not current.get("snippet")
         expected = f"[Reply to {author} at {address}; original text not available in this read]"
         assert program_reply_text(current) == program_reply_text(ref) == expected
         projected = chat_references.projection_fields(owner, mailbox.root)["reply_to"]
+        assert attempts[-1] == (address, "chat")
         assert projected == {**ref, "unresolved": True, "snippet": ""}
 
     assert chat_references.projection_fields(owner, mailbox.root)["reply_to"] == {**ref, "snippet": words}

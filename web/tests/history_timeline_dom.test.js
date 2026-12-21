@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { bindLiveCardTimeline, buildTimelineItemHtml, selectionInside } from '../modules/chat_activity.js';
 import { createLiveCardTimelineRenderer, createTimelineAnchors, timelineScroll, updateLiveTimelineItem } from '../modules/chat_render_batch.js';
-import { historyStamps, mergeHistoricalTimelineItem } from '../modules/chat_history_replay.js';
+import { historyNodeIsHeld, historyStamps, mergeHistoricalTimelineItem } from '../modules/chat_history_replay.js';
+import { lineReplyFields } from '../modules/chat_row_placement.js';
 import { createChatStatus } from '../modules/chat_status.js';
 import { delegatedLineView, reconcileDelegatedItems } from '../modules/delegated_activity.js';
 import { batch, measure } from '../modules/layout_batch.js';
@@ -31,7 +32,8 @@ class Node {
     get lastElementChild() { return this.children.at(-1); }
     get lastChild() { return this.childNodes.at(-1); }
     get attributes() { return Object.entries(this.attrs).map(([name, value]) => ({ name, value })); }
-    get dataset() { return { liveLineKey: this.attrs['data-live-line-key'], expanded: this.attrs['data-expanded'] }; }
+    get dataset() { return { liveLineKey: this.attrs['data-live-line-key'], expanded: this.attrs['data-expanded'],
+        rowAddress: this.attrs['data-row-address'], pendingRow: this.attrs['data-pending-row'] }; }
     get isConnected() { return this === this.ownerDocument.root || Boolean(this.parentNode?.isConnected); }
     get scrollHeight() { return this.children.length * 20; }
     // The fixture's geometry: a timeline is a scroll box and each of its lines 20px tall unless a test gives another
@@ -82,6 +84,8 @@ function rendererFixture(options = {}) {
     doc.root = timelineEl;
     const record = { timelineEl, root: { dataset: { expanded: '1' } }, expandedLineKeys: new Set(), items: [] };
     const build = (item) => JSON.stringify(['DIV', { 'data-live-line-key': item.lineKey,
+        ...(item.replyAddress && { 'data-row-address': item.replyAddress }),
+        ...(item.pendingRow && { 'data-pending-row': item.pendingRow }),
         'data-expanded': record.expandedLineKeys.has(item.lineKey) ? '1' : '0' }, [
         ['DIV', { role: 'button', 'aria-expanded': String(record.expandedLineKeys.has(item.lineKey)) }, [
             ['SPAN', { class: 'title' }, [text(item.title || item.lineKey)]],
@@ -92,6 +96,23 @@ function rendererFixture(options = {}) {
     const renderer = createLiveCardTimelineRenderer({ withStableViewport: (fn) => fn(), buildTimelineItemHtml: (item, record) => { options.whileBuilding?.(item); return build(item, record); }, ...options });
     return { doc, record, ...renderer };
 }
+
+test('the retained timeline node reports both directions of a Reply identity change after its patch', () => {
+    const old = 'row:1@2026-12-21T04:00:00Z#111111111111';
+    const next = 'row:1@2026-12-21T04:01:00Z#222222222222';
+    const changed = [];
+    const f = rendererFixture({ addressed: node => changed.push([node, node.dataset.rowAddress || node.dataset.pendingRow]) });
+    const item = { lineKey: 'service-stop:launch-a', title: 'Service stop', replyAddress: old };
+    f.record.items.push(item);
+    f.renderLiveCardTimeline(f.record);
+    const [shown] = f.record.timelineEl.children;
+    Object.assign(item, { replyAddress: '', pendingRow: 'pending:retry' });
+    f.patchTimelineItemAt(item, f.record);
+    Object.assign(item, { replyAddress: next, pendingRow: '' });
+    f.renderLiveCardTimeline(f.record);
+    assert.equal(f.record.timelineEl.firstElementChild, shown);
+    assert.deepEqual(changed.map(([node, target]) => [node === shown, target]), [[true, 'pending:retry'], [true, next]]);
+});
 
 for (const kind of ['receipt', 'lifecycle', 'terminal', 'activity']) {
 test(`a live ${kind} retains its physical page and exact row through canonical adoption`, () => {
@@ -356,6 +377,62 @@ test('timeline markup uses a selectable accessible header and exact history attr
     assert.doesNotMatch(receipt, /data-history-id/);
     const live = buildTimelineItemHtml({ lineKey: 'live', phase: 'working', headline: 'Live only' }, { expandedLineKeys: new Set(), groupId: 'task' });
     assert.doesNotMatch(live, /history-id/);
+});
+
+test('a pending System note owns a row before save and keeps the pressed node through keyed confirmation', t => {
+    const { prior } = installDom();
+    t.after(() => restoreDom(prior));
+    const ts = '2026-12-20T12:00:00Z', source = '1@' + ts;
+    const frame = { role: 'system', is_progress: true, narration: false, system_type: 'owner_pause_notice',
+        pending_row: `pending:progress:${source}#${'f'.repeat(64)}` };
+    const address = `row:${source}#123456789abc`;
+    const attrs = item => {
+        const html = buildTimelineItemHtml({ ...item, headline: 'Review is finishing' }, { groupId: 'task', expandedLineKeys: new Set() });
+        return Object.fromEntries([...html.matchAll(/(data-work-reply-row|data-pending-row|data-row-address)="([^"]+)"/g)]
+            .map(([, key, value]) => [key, value]));
+    };
+    const f = rendererFixture({ buildTimelineItemHtml(item) {
+        return JSON.stringify(['DIV', { ...attrs(item), 'data-live-line-key': item.lineKey }, [['DIV', {}, [text('Review is finishing')]]]]);
+    } });
+    const pending = lineReplyFields(frame);
+    assert.deepEqual(attrs(pending), { 'data-work-reply-row': 'system', 'data-pending-row': frame.pending_row });
+    for (const synthetic of [{ lifecycle_virtual: true }, { lifecycle: { kind: 'skill' } }, { origin_projected: true },
+        { delegated_activity: { run_id: 'run' } }, { narration: true }, { system_type: 'subagent_terminal_notice' }]) {
+        assert.deepEqual(attrs(lineReplyFields({ ...frame, row_address: address, ...synthetic })), {});
+    }
+    const item = { ...pending, lineKey: 'pause' };
+    f.record.items.push(item);
+    f.renderLiveCardTimeline(f.record);
+    const mounted = f.record.timelineEl.firstElementChild, head = mounted.firstElementChild;
+    mounted.setAttribute('data-row-menu-open', '1');
+    head.focus();
+    Object.assign(item, lineReplyFields({ ...frame, row_address: address, stored_history_id: 'progress:12' }));
+    f.patchTimelineItemAt(item, f.record);
+    assert.equal(f.record.timelineEl.firstElementChild, mounted);
+    assert.equal(f.doc.activeElement, head);
+    assert.equal(mounted.getAttribute('data-row-menu-open'), '1');
+    assert.equal(mounted.getAttribute('data-row-address'), address);
+    assert.equal(mounted.getAttribute('data-work-reply-row'), 'system');
+    assert.equal(mounted.hasAttribute('data-pending-row'), false);
+});
+
+test('ported menus and gestures hold only their exact tile, beside focus and selection', () => {
+    const ownerDocument = { activeElement: null };
+    const wrapper = { isConnected: true, dataset: { rowMenuOpen: '1', rowPress: 'lift' }, ownerDocument, contains: () => true };
+    const tile = { isConnected: true, ownerDocument, dataset: {}, parentElement: wrapper, contains: node => node === tile };
+    assert.equal(historyNodeIsHeld(wrapper, null), true);
+    assert.equal(historyNodeIsHeld(tile, null), false, 'the shared wrapper holds no sibling tile');
+    for (const [key, value] of [['rowMenuOpen', '1'], ['rowPress', 'hold'], ['rowPress', 'lift'], ['rowSwipe', 'drag']]) {
+        tile.dataset = { [key]: value };
+        assert.equal(historyNodeIsHeld(tile, null), true, key);
+    }
+    tile.dataset = { rowPress: 'release', rowSwipe: 'settle' };
+    assert.equal(historyNodeIsHeld(tile, null), false);
+    ownerDocument.activeElement = tile;
+    assert.equal(historyNodeIsHeld(tile, null), true);
+    ownerDocument.activeElement = null;
+    const selected = { isCollapsed: false, rangeCount: 1, getRangeAt: () => ({ intersectsNode: node => node === tile }) };
+    assert.equal(historyNodeIsHeld(tile, selected), true);
 });
 
 test('history stamps pair each row and source-only locator with its node', () => {

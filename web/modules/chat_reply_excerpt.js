@@ -12,14 +12,19 @@ const EXCLUDED = '.chat-quote, button, input, textarea, select, summary, [conten
     + '[hidden], [aria-hidden=true], details:not([open]), .md-code-language, .md-image-label, .md-diagram-error-note, .md-mermaid, .md-chart, .katex, '
     + 'script, style, svg, canvas, iframe, img, video, audio';
 const TEXT_TYPES = new Set(['', 'message', 'text', 'main_notice', 'proactive_message', 'relay_reply']);
+const ALBUM = '.chat-bubble.is-multiple[data-media-group]';
 const sourceRow = element => element?.closest?.('[data-reply-caption], .chat-bubble');
 
 export function excerptBody(row) {
     const bubble = row?.closest?.('.chat-bubble');
+    const source = row?.closest?.('[data-reply-tile]') || bubble;
     if (!bubble?.matches('.user, .assistant') || !row.dataset.rowAddress?.startsWith('row:')
-        || bubble.matches('.progress, [data-portal="1"], [data-origin-projected="1"], [data-ephemeral="1"], [data-reply-excerpt-disabled="1"]')
+        || bubble.matches('.progress, [data-portal="1"], [data-origin-projected="1"], [data-ephemeral="1"]')
+        || source.dataset.replyExcerptDisabled === '1' || row.dataset.replyExcerptDisabled === '1'
         || bubble.querySelector('.chat-quiz-card, .chat-routing-card, .chat-relay-deck')) return null;
     if (row.matches('[data-reply-caption]')) return row;
+    // A delivered group's frame has no words of its own: each photo's or file's caption is its own row's.
+    if (row.matches(ALBUM)) return null;
     const kind = row.dataset.systemType || '';
     const note = kind === 'agent_note_received' && row.classList.contains('user') && Boolean(row.dataset.replyAuthor);
     if (TEXT_TYPES.has(kind) || note || (row.classList.contains('assistant') && PROJECT_ROW_TYPES.has(kind))) {
@@ -278,7 +283,7 @@ function installNativeQuote(win) {
 // reader adjusts (or makes a fresh long press) matters on engines that don't show handles for a scripted range.
 export function bindExcerptAction({ feed, present, choose }) {
     const doc = feed.ownerDocument, win = doc.defaultView;
-    let button = null, candidate = null, touchRow = null, touchBody = null, pressing = false, secondary = false;
+    let button = null, candidate = null, touchHost = null, touchBody = null, pressing = false, secondary = false;
     installNativeQuote(win);
     const clearClaim = () => { if (nativeClaims.get(win)?.feed === feed) nativeClaims.delete(win); };
     function stage(picked) {
@@ -292,7 +297,7 @@ export function bindExcerptAction({ feed, present, choose }) {
     }
     const hideButton = () => { button?.remove(); button = null; pressing = false; };
     const hide = () => { hideButton(); candidate = null; };
-    const leaveTouch = () => { if (touchRow) delete touchRow.dataset.selectText; touchRow = touchBody = null; };
+    const leaveTouch = () => { if (touchHost) delete touchHost.dataset.selectText; touchHost = touchBody = null; };
     function refresh() {
         // Touch engines may dismiss native handles between pointerdown and click.
         if (pressing && present()) return;
@@ -377,29 +382,47 @@ export function bindExcerptAction({ feed, present, choose }) {
     };
     // On the scroll's frame, once: laid out inside a scroller's scroll event (any scroller's, heard here in capture), the
     // page can lose WebKit's scroll anchoring for that scroller.
-    let scrollFrame = 0;
+    let scrollFrame = 0, refreshRange = false;
+    const onFrame = () => {
+        scrollFrame = 0;
+        if (refreshRange) { refreshRange = false; refresh(); }
+        else reposition();
+    };
+    const nextFrame = () => { if (!scrollFrame) scrollFrame = win.requestAnimationFrame(onFrame); };
     const repositionLater = () => {
-        if (candidate && !pressing && !scrollFrame) scrollFrame = requestAnimationFrame(() => { scrollFrame = 0; reposition(); });
+        if (candidate && !pressing) nextFrame();
     };
     doc.addEventListener('scroll', repositionLater, true);
     win?.addEventListener?.('resize', reposition);
-    const atPoint = (row, point) => {
-        const chosen = point && sourceRow(doc.elementFromPoint?.(point.x, point.y));
-        return chosen && row.contains(chosen) ? chosen : row;
-    };
+    const selectable = (row) => feed.contains(row) && excerptBody(row);
     return {
-        canSelect: (row, point) => Boolean(excerptBody(atPoint(row, point))),
-        select(row, point) {
-            const body = excerptBody(atPoint(row, point));
+        // The host just named the selected words. A still range emits no selectionchange; re-evaluate it on the next frame,
+        // without focusing the command or staging a reply. Other rows' saves do nothing to this selection.
+        refreshFor(node) {
+            const selection = doc.getSelection?.();
+            if (selection?.rangeCount !== 1 || selection.isCollapsed
+                || (node && !node.contains(selection.getRangeAt(0).commonAncestorContainer))) return;
+            if (!win?.requestAnimationFrame) { refresh(); return; }
+            refreshRange = true;
+            nextFrame();
+        },
+        canSelect(row, origin) {
+            const body = selectable(row);
+            // A lone delivery has one caption; in an album Select text belongs to the caption the press reached.
+            return Boolean(body && (!row.closest(ALBUM) || (origin && body.contains(origin))));
+        },
+        select(row, point, host = row) {
+            const body = selectable(row);
             if (!body) return;
             leaveTouch();
-            touchRow = row;
+            touchHost = host;
             touchBody = body;
-            row.dataset.selectText = '1';
-            delete row.dataset.rowPress;
+            host.dataset.selectText = '1';
+            delete host.dataset.rowPress;
             const stream = bodyStream(body);
             const caret = point && (doc.caretPositionFromPoint?.(point.x, point.y) || doc.caretRangeFromPoint?.(point.x, point.y));
             const node = caret?.offsetNode || caret?.startContainer;
+            // A regrouped album can put a neighbour under the old point: only this caption's runs can seed a word.
             const run = stream.runs.find(item => item.node === node) || stream.runs.find(item => item.node.data.trim());
             if (!run) return;
             const at = run.node === node ? (caret.offset ?? caret.startOffset) : 0;
@@ -418,7 +441,7 @@ export function bindExcerptAction({ feed, present, choose }) {
             doc.removeEventListener('selectionchange', refresh);
             doc.removeEventListener('pointerdown', outside, true);
             doc.removeEventListener('keydown', escape);
-            if (scrollFrame && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(scrollFrame);
+            if (scrollFrame) win.cancelAnimationFrame(scrollFrame);
             doc.removeEventListener('scroll', repositionLater, true);
             win?.removeEventListener?.('resize', reposition);
         },

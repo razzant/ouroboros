@@ -81,13 +81,16 @@ export function createTextBubbles({ chatMedia, replies, feed, isMain = false, ow
     const revisionState = new WeakMap();
     const hostText = new WeakMap();
     const senders = new WeakMap();
+    // Enhancement rewrites the DOM (e.g. highlighting a code fence), not the pending row's generated markup.
+    const pendingMarkup = new WeakMap();
+    const copyText = new WeakMap(), confirmedHistory = new WeakSet(), deferredRevision = new WeakMap();
     const bubbleOptions = (opts, markdown, systemType, source, attachments) => ({ markdown, systemType, source,
         attachments, narration: opts.narration, textPlaceholder: opts.textPlaceholder, skillReview: opts.skillReview,
         notice: opts.reply?.notice, provenance: opts.reply?.provenance, declared_author: opts.reply?.declared_author });
-    const copyWords = (node, shown) => hostText.has(node) ? () => {
+    const copyWords = (node) => () => {
         const kept = hostText.get(node);
-        return kept ? (kept.markup == null ? hostBubbleText(kept.row) : kept.shown) : String(shown);
-    } : String(shown);
+        return kept ? (kept.markup == null ? hostBubbleText(kept.row) : kept.shown) : copyText.get(node);
+    };
     const detailsLabel = () => tr('chat.notice.details', 'Details');
     function keepNotice(node, row, phrase, options, body, markup, shown) {
         const previous = hostText.get(node);
@@ -156,6 +159,8 @@ export function createTextBubbles({ chatMedia, replies, feed, isMain = false, ow
         stampVersion(bubble, opts.reply, opts.historyId);
         if (legacyKey) bubble.dataset.messageKey = legacyKey;
         if (opts.reply?.stored_history_id) bubble.dataset.storedHistoryId = opts.reply.stored_history_id;
+        // A row shown before its write keeps the key its receipt names (chat_row_receipts.js); progress takes no address.
+        if (typeof opts.reply?.pending_row === 'string' && !isProgress) bubble.dataset.pendingRow = opts.reply.pending_row;
         stampHistoryNode(bubble, opts.historyId, opts.historyPosition);
 
         const options = bubbleOptions(opts, markdown, systemType, source, attachments);
@@ -176,11 +181,13 @@ export function createTextBubbles({ chatMedia, replies, feed, isMain = false, ow
         `;
         stampNodeTimestamp(bubble, ts);
         if (hostRow) keepNotice(bubble, hostRow, noticePhrase, options, bubble.querySelector('.message'), richMarkdown ? rendered : null, shown);
+        else if (richMarkdown && bubble.dataset.pendingRow) pendingMarkup.set(bubble, rendered);
         decorateContactSource(bubble, opts.presenceContact);
         if (attachments.length) chatMedia.mountAttachments(bubble, attachments, shown);
         if (!isProgress && shown) {
             // Copy preserves a notice's line, including a rich line held in its earlier language by selection.
-            chatMedia.attachCopyControl(bubble, copyWords(bubble, shown));
+            copyText.set(bubble, String(shown));
+            chatMedia.attachCopyControl(bubble, copyWords(bubble));
             // What Share passes on: Ouroboros's own message, Copy's exact words (a note between works is not one).
             if (role === 'assistant' && systemType !== 'relay_entry' && !String(systemType).startsWith('peer_letter') && opts.textPlaceholder !== true) {
                 recordAnswerWords(bubble, String(shown), (close) => chatMedia.holdTransient(bubble, close));
@@ -196,7 +203,11 @@ export function createTextBubbles({ chatMedia, replies, feed, isMain = false, ow
         syncSavedProjectContext(bubble, opts.originProjected, opts.originId);
         if (skillReview) wireSkillReviewDisclosure(bubble, { onDomWrite, own: dispose => chatMedia.own(dispose, bubble) });
         if (isHistoryWrite(opts)) recordRevision(bubble, opts, false);
-        else if (!pending && !ephemeral && (captionKey || opts.reply?.row_address)) recordRevision(bubble, opts, true);
+        // A receipt may have named this live append already. It confirmed the address, not a newer paint of its words.
+        else if (!pending && !ephemeral && (captionKey || (opts.reply?.row_address
+            && (!bubble.dataset.pendingRow || opts.reply.version_of?.address)))) {
+            recordRevision(bubble, opts, true);
+        }
         return { bubble, rich: richMarkdown };
     }
     function paintNotice(bubble, body, kept, words) {
@@ -274,13 +285,18 @@ export function createTextBubbles({ chatMedia, replies, feed, isMain = false, ow
         const versionOf = opts.reply?.version_of?.address || '';
         const isVersion = Boolean(versionOf && (versionOf === prevAddress || versionOf === node.dataset.versionOf));
         const isCaption = Boolean(captionKey || node.dataset.captionKey);
-        if (!isCaption && !sameStemRevised && !isVersion) return false;
+        // The receipt can give the pending node the very same address before history supplies its canonical words
+        // and author. The first exact history copy still has to paint them, even on an identical hash.
+        const savedPending = Boolean(opts.historyId && node.dataset.pendingRow && opts.historyId === node.dataset.storedHistoryId
+            && rowAddressStem(prevAddress) && rowAddressStem(prevAddress) === rowAddressStem(nextAddress));
+        const firstHistory = savedPending && !confirmedHistory.has(node);
+        if (!isCaption && !sameStemRevised && !isVersion && !firstHistory) return false;
         // Words a later version took never give way to an earlier version a later page or a replay brings back.
         if ((Number(opts.reply?.version_of?.version) || 1) < (Number(node.dataset.captionVersion) || 1)) return false;
         const fromHistory = isHistoryWrite(opts);
         // An original append redelivered after history's stored revision is not another edit.
         if (!fromHistory && !isVersion && opts.reply?.stored_history_id && opts.reply.stored_history_id === node.dataset.historyId) return false;
-        if (prevAddress && nextAddress && prevAddress === nextAddress) {
+        if (prevAddress && nextAddress && prevAddress === nextAddress && !firstHistory) {
             if (fromHistory && !isStaleHistoryWrite(node, opts)) recordRevision(node, opts, false);
             return false;
         }
@@ -291,50 +307,71 @@ export function createTextBubbles({ chatMedia, replies, feed, isMain = false, ow
         const attachments = role === 'user' ? attachmentViews(opts.attachments) : [];
         const options = bubbleOptions(opts, markdown, systemType, source, attachments);
         const { rendered, rich: richMarkdown, shown, unparsed, hostRow, noticePhrase } = bubbleWords(text, role, options);
-        if (!sameStemRevised && !nextAddress && body.innerHTML === rendered && !hostRow && !hostText.has(node)) return false;
+        const changesMarkup = () => (hostText.get(node)?.markup ?? pendingMarkup.get(node) ?? body.innerHTML) !== rendered;
+        if (!sameStemRevised && !nextAddress && !changesMarkup() && !hostRow && !hostText.has(node)) return false;
 
-        destroyChatMarkdown(node);
-        body.innerHTML = rendered;
-        body.classList.toggle('ui-rich-content', richMarkdown);
-        keepNotice(node, hostRow, noticePhrase, options, body, richMarkdown ? rendered : null, shown);
-        writeLeadingText(node.querySelector('.sender'), sender(node, role, isProgress, systemType, meta));
-        const authored = ['user', 'assistant'].includes(role) && !isProgress && opts.textPlaceholder !== true && Boolean(shown)
-            && !unparsed;
-        if (authored) body.setAttribute('data-reply-body', '');
-        else body.removeAttribute('data-reply-body');
         if (captionKey) node.dataset.captionKey = captionKey;
         stampVersion(node, opts.reply, opts.historyId);
         if (legacyKey) node.dataset.messageKey = legacyKey;
-
-        const doc = node.ownerDocument || globalThis.document;
-        const actionsRow = [...(node.children || [])].find((child) => child.classList?.contains('chat-message-actions')) || null;
-        const oldCopy = [...((actionsRow || node).children || [])].find((child) => child.classList?.contains('chat-message-copy')) || null;
-        const hadCopyFocus = Boolean(oldCopy && doc?.activeElement === oldCopy);
-        const copyBefore = oldCopy && actionsRow && oldCopy.parentNode === actionsRow
-            ? (oldCopy.nextSibling ?? oldCopy.nextElementSibling) : null;
-        if (oldCopy) { chatMedia.release?.(oldCopy); oldCopy.remove(); }
-        if (!isProgress && shown) {
-            const copy = chatMedia.attachCopyControl(node, copyWords(node, shown));
-            if (copy && actionsRow && copy.parentNode !== actionsRow) {
-                if (copyBefore && copyBefore.parentNode === actionsRow) actionsRow.insertBefore(copy, copyBefore);
-                else actionsRow.appendChild(copy);
-            }
-            if (hadCopyFocus) copy?.focus?.({ preventScroll: true });
-            if (role === 'assistant' && systemType !== 'relay_entry' && !String(systemType).startsWith('peer_letter') && opts.textPlaceholder !== true) {
-                recordAnswerWords(node, String(shown), (close) => chatMedia.holdTransient(node, close));
-            }
+        if (savedPending) {
+            confirmedHistory.add(node);
+            if (opts.reply.reply_excerpt_disabled) node.dataset.replyExcerptDisabled = '1';
+            else delete node.dataset.replyExcerptDisabled;
+            if (opts.reply.room_revisions) node.dataset.roomRevisions = JSON.stringify(opts.reply.room_revisions);
+            if (firstHistory && role === 'user') replies.syncDerivedQuestion?.(node, opts.reply, { savedPending: true });
         }
         if (!isProgress) {
             replies.stamp?.(node, opts.reply);
             replies.syncDerivedQuotes?.(node);
         }
-        if (richMarkdown) enhanceMarkdown(node);
-        // call_card.js observes `feed` with `{ childList: true }`: re-inserting a folded node at its exact index
-        // keeps its DOM identity while queueing a childList mutation so the folded call card refreshes.
-        if (node.classList?.contains('call-folded') && node.parentNode === feed) {
-            feed.insertBefore(node, node.nextSibling ?? node.nextElementSibling);
-        }
         recordRevision(node, opts, !fromHistory);
+        const paint = () => {
+            const rewrite = changesMarkup();
+            if (rewrite) { destroyChatMarkdown(node); body.innerHTML = rendered; }
+            if (richMarkdown && !hostRow && node.dataset.pendingRow) pendingMarkup.set(node, rendered);
+            else pendingMarkup.delete(node);
+            body.classList.toggle('ui-rich-content', richMarkdown);
+            keepNotice(node, hostRow, noticePhrase, options, body, richMarkdown ? rendered : null, shown);
+            writeLeadingText(node.querySelector('.sender'), sender(node, role, isProgress, systemType, meta), retainedRanges());
+            const authored = ['user', 'assistant'].includes(role) && !isProgress && opts.textPlaceholder !== true && Boolean(shown)
+                && !unparsed;
+            if (authored) body.dataset.replyBody = '';
+            else delete body.dataset.replyBody;
+            // The mounted Copy keeps its identity, focus and in-progress gesture; its text follows this paint.
+            const child = (parent, name) => Array.from(parent.children).find(el => el.classList?.contains(name));
+            const actionsRow = child(node, 'chat-message-actions');
+            const copy = child(actionsRow || node, 'chat-message-copy');
+            copyText.set(node, String(shown));
+            if (!isProgress && shown) {
+                if (!copy) {
+                    const button = chatMedia.attachCopyControl(node, copyWords(node));
+                    if (button && actionsRow) actionsRow.appendChild(button);
+                }
+                if (role === 'assistant' && systemType !== 'relay_entry' && !String(systemType).startsWith('peer_letter') && opts.textPlaceholder !== true) {
+                    recordAnswerWords(node, String(shown), (close) => chatMedia.holdTransient(node, close));
+                }
+            } else if (copy) { chatMedia.release?.(copy); copy.remove(); }
+            if (rewrite && richMarkdown) enhanceMarkdown(node);
+            // call_card.js observes `feed` with `{ childList: true }`; keep the same node at the same index.
+            if (node.classList?.contains('call-folded') && node.parentNode === feed) {
+                feed.insertBefore(node, node.nextSibling ?? node.nextElementSibling);
+            }
+            replies.refreshSelection?.(node);
+            return true;
+        };
+        const prior = deferredRevision.get(node);
+        if (prior) for (const stop of prior.deferred) stop();
+        if (savedPending && changesMarkup()) {
+            // With the old words still selected, they cannot name a passage in the newly addressed row.
+            delete body.dataset.replyBody;
+            replies.refreshSelection?.(node);
+            const state = prior || { deferred: new Set(), retainedRanges };
+            writeUnselected(node, state, onDomWrite, paint);
+            if (!prior && state.deferred.size) {
+                deferredRevision.set(node, state);
+                chatMedia.own(() => { for (const stop of state.deferred) stop(); }, node);
+            }
+        } else paint();
         return true;
     };
     // A row's words and what it says of the repeat on Standard are read together, in place (standard_retry_notes.js).
