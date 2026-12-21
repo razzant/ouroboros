@@ -1434,8 +1434,13 @@ def call_llm_with_retry(
             accumulated_usage["_observed_route"] = observed_route_stamp(usage)
             add_usage(accumulated_usage, usage)
             fold_retrieval_usage(accumulated_usage, usage)
+            from ouroboros.loop_output_exhaustion import KEY as output_episode
+            from ouroboros.loop_output_exhaustion import reply_cut
+
+            returning = accumulated_usage.get("_return_claim") or (accumulated_usage.get(output_episode) or {}).get("return_cut")
             response_ref = record_main_response(
                 drive_root, task_id=task_id, llm_call_id=llm_call_id,
+                rejected_cut=bool(returning and reply_cut(response_finish_reason(usage, msg)[1], later_output_limit, msg)),
                 msg=msg, usage=usage, accumulated_usage=accumulated_usage, call_ids=call_ids,
                 model=model, display_model=display_model, provider=provider, use_local=use_local,
                 request_ref=request_ref, physical=physical, host_route=host_route,

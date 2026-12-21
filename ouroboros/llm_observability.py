@@ -804,6 +804,7 @@ def record_main_response(
     call_ids: Dict[str, Any], model: str, display_model: str, provider: str,
     use_local: bool, request_ref: Dict[str, Any], physical: Any,
     host_route: Dict[str, Any], model_account_override: Optional[str],
+    rejected_cut: bool = False,
     persist: Any = persist_observed_call, writer: Any = persist_call, now: Any = utc_now_iso,
 ) -> Dict[str, Any]:
     """Persist the Main call's response projection and append its call metadata to ``accumulated_usage``, its
@@ -823,6 +824,7 @@ def record_main_response(
         },
         manifest={
             "first_answer_at": accumulated_usage.setdefault("first_answer_at", now()),
+            **({"rejected_return_cut": True} if rejected_cut else {}),
             **call_ids,
             "model": model,
             "resolved_model": display_model,

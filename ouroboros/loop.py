@@ -516,11 +516,10 @@ def _provider_unavailable_result(
         salvaged = selected_final_answer("", llm_trace)
     else:
         salvaged = _last_assistant_text(ctx.messages)
-    # A rejected trial's raw bytes are intermediate evidence only; salvage from the accepted transcript above.
-    if not trial and not quota_terminal and candidate is None and not salvaged and ctx.drive_root is not None:
+    if not quota_terminal and candidate is None and not salvaged and ctx.drive_root is not None:
         try:
             from ouroboros.observability import latest_llm_response_text
-            salvaged = latest_llm_response_text(pathlib.Path(ctx.drive_root), ctx.task_id) or ""
+            salvaged = latest_llm_response_text(pathlib.Path(ctx.drive_root), ctx.task_id, for_answer=True) or ""
         except Exception:
             log.debug("latest_llm_response_text salvage failed", exc_info=True)
     if salvaged:

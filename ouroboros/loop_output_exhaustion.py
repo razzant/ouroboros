@@ -639,6 +639,7 @@ def save_return_cut(ctx, spare):
     _loop()._append_or_merge_user_message(rows, _loop()._output_exhausted_notice(usage[KEY]["first"]))
     usage.pop("_return_claim", None)
     trial["cut"] = True
+    usage[KEY]["return_cut"] = True
     _save(replace(ctx, messages=rows, tool_schemas=schemas, active_context_mode=mode, active_model=model,
                   active_use_local=trial["spare"][1], model_role=trial["spare_role"]))
 
@@ -646,9 +647,13 @@ def save_return_cut(ctx, spare):
 def call(ctx: Any, ordinary_call: Any) -> tuple:
     """Wrap the ordinary call; preserve transport, unknown and control ownership."""
     usage = ctx.accumulated_usage
-    if getattr(ctx, "overload_trial", False) and ctx.tools._ctx.route_choice["overload_trial"].get("cut"):
-        usage["_last_llm_error_kind"] = KIND
-        return None, None, ctx.active_context_mode  # restore into the walk, even with new words
+    recovery = usage.get(KEY) or {}
+    if recovery.get("return_cut") and not recovery.get("pending"):
+        # A model act replaces the choice; newer words update the owed walk, including the candidate's claim.
+        if (getattr(ctx.tools._ctx, "route_choice", None) or {}).get("overload_trial"):
+            recovery["owner_revision"] = _owner_revision(ctx)
+        else:
+            usage.pop(KEY)
     for key in RECORD_KEYS:  # new owner words end an episode; never a claimed send's unconfirmed outcome
         if (stale := usage.get(key)) and not stale.get("pending") and stale["owner_revision"] < _owner_revision(ctx):
             usage.pop(key)
@@ -679,9 +684,10 @@ def call(ctx: Any, ordinary_call: Any) -> tuple:
     if record is None:
         first_call = usage.get("_last_llm_failure") or {}
         # A dated return cannot spend another generation on the primary: the informed call goes to an alternative.
-        stage = "fallback" if getattr(ctx, "overload_trial", False) else "informed"
+        trial = ctx.tools._ctx.route_choice["overload_trial"] if getattr(ctx, "overload_trial", False) else None
+        stage = "fallback" if trial else "informed"
         usage[KEY] = {"stage": stage, "owner_revision": _owner_revision(ctx),
-                      "tried": [binding(ctx)], "first": dict(usage.get("_last_llm_output_exhausted") or {}),
+                      "tried": [trial["primary"] if trial else binding(ctx)], "first": dict(usage.get("_last_llm_output_exhausted") or {}),
                       "first_call": {name: first_call.get(name) for name in ("llm_call_id", "physical_attempt_id")}}
         _loop()._append_or_merge_user_message(ctx.messages, _loop()._output_exhausted_notice(usage[KEY]["first"]))
         if stage != "fallback":  # a return saves the answering spare's projection in save_return_cut

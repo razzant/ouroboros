@@ -263,15 +263,14 @@ def test_refused_trial_keeps_spare_native_bytes_off_primary_and_on_spare(main_ca
 def test_a_rejected_cut_cannot_supply_the_terminal_answer(main_call, monkeypatch, clock):
     from ouroboros.observability import latest_llm_response_text
 
-    raw_reads = []
-    monkeypatch.setattr("ouroboros.observability.latest_llm_response_text", lambda *a: raw_reads.append(True) or latest_llm_response_text(*a))
     row, state = _cut()
     row["message"]["content"] = "rejected partial trial"
     run = _scripted_round(main_call, monkeypatch, [SIBLING], {
         A: [_overload(), (row, state)], B: [_step(clock, 400), _BAD]})
     assert run.models == [A, B, A, B]
     assert latest_llm_response_text(main_call[0].drive_root, "task-one") == "rejected partial trial"
-    assert not raw_reads and "rejected partial trial" not in run.text
+    assert latest_llm_response_text(main_call[0].drive_root, "task-one", for_answer=True) == ""
+    assert "rejected partial trial" not in run.text
 
 
 def test_placement_is_visible_on_both_projections(main_call, monkeypatch, clock):
@@ -286,8 +285,10 @@ def test_placement_is_visible_on_both_projections(main_call, monkeypatch, clock)
     assert all(str(payload["messages"]).count("[PROJECT_PLACEMENT moved]") == 1 for payload, _ in run.uploads[2:])
 
 
-def test_cut_checkpoint_resumes_spare_walk_without_replaying_primary(main_call, monkeypatch, clock):
-    from ouroboros import working_checkpoint
+@pytest.mark.parametrize("change", ["none", "words", "model"])
+def test_cut_checkpoint_resumes_spare_walk_without_replaying_primary(main_call, monkeypatch, clock, change):
+    from ouroboros import loop_output_exhaustion as recovery
+    from ouroboros import owner_model, working_checkpoint
 
     saved = []
     write = working_checkpoint.save_model_call
@@ -297,19 +298,66 @@ def test_cut_checkpoint_resumes_spare_walk_without_replaying_primary(main_call, 
         if not saved and getattr(kwargs.get("model_call"), "overload_trial", False):
             saved.append(working_checkpoint.read_working(main_call[0].drive_root, "task-one", 1)[1])
 
+    def resumed_spare():
+        claim = working_checkpoint.read_working(main_call[0].drive_root, "task-one", 2)[1]["usage"][recovery.KEY]
+        assert claim["pending"] == "fallback" and claim["attempt_id"]
+        return _says("continued")
+
+    native = result()["message"]["nativeContinuation"]
+    native["route"] = {**SIBLING_C, "credentialProfileId": "account-b"}
+
+    def spare():
+        row, state = _step(clock, 400)()
+        row["message"]["nativeContinuation"] = native
+        return row, state
+
+    def script(tools):
+        tools._ctx.task_model_override = None  # a follower must not rebind the spare's saved rows to Main
+        return {A: [_overload(), _cut, _says("unexpected")], B: [spare, _says("continued"), resumed_spare],
+                C: [_says("selected")]}
+
     monkeypatch.setattr(working_checkpoint, "save_model_call", watch)
-    run = _scripted_round(main_call, monkeypatch, [SIBLING], {
-        A: [_overload(), _cut, _says("unexpected")], B: [_step(clock, 400), _says("continued")]})
+    run = _scripted_round(main_call, monkeypatch, [SIBLING], script, served={C: "account-c"})
     assert run.models == [A, B, A, B] and "_return_claim" not in saved[0]["usage"]
     assert saved[0]["route"]["active_model"] == SIBLING
+    assert saved[0]["route"]["route_choice"]["source"] == "fallback"
     ctx, gateway, owner, events, *_ = main_call
     tools = _sibling_main(monkeypatch, ctx, owner, [SIBLING])
+    tools._ctx.task_model_override = None
     tools._ctx.task_attempt = 2
     saved[0]["_working_handoff"] = {"source_task_id": "task-one", "from_attempt": 1, "boundary": "ready", "cause": "worker_crash"}
     monkeypatch.setattr("ouroboros.loop._load_working_recovery", lambda *_: saved[0])
+    if change == "words":
+        revision = saved[0]["usage"][recovery.KEY]["owner_revision"] + 1
+        monkeypatch.setattr(recovery, "_owner_revision", lambda _: revision)
+    elif change == "model":
+        monkeypatch.setattr(owner_model, "read_current", lambda _: {"owner_model": {"action": "set", "request_id": "change"},
+            "metadata": {"lead": {"model": THIRD, "use_local": False, "source": "owner"}}})
     text, _, _, _ = _run_sibling_loop(ctx, tools, events)
+    if change == "model":
+        assert gateway.uploads[4][0]["model"] == C and text == "selected"
+        return
     assert text == "continued" and [payload["model"] for payload, _ in gateway.uploads[4:]] == [B]
+    assert native in [r.get("nativeContinuation") for r in gateway.uploads[-1][0]["messages"]]
     assert "length limit before any visible text" in str(gateway.uploads[-1][0]["messages"])
+
+
+def test_cut_after_engine_edit_uses_the_binding_that_was_sent(main_call, monkeypatch, clock):
+    from ouroboros import loop_output_exhaustion as recovery
+    from ouroboros import working_checkpoint
+
+    def moved():
+        monkeypatch.setenv("OUROBOROS_MODEL", "claudexor@build-box::codex=gpt-6")
+        monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "remote-pin", "fallback": ["account-b"]}))
+        return _cut()
+
+    def continued():
+        record = working_checkpoint.read_working(main_call[0].drive_root, "task-one", 1)[1]["usage"][recovery.KEY]
+        assert record["tried"][0] == [MODEL, False, "account-a"]
+        return _says("continued")
+
+    run = _scripted_round(main_call, monkeypatch, [SIBLING], {A: [_overload(), moved], B: [_step(clock, 400), continued]})
+    assert run.models == [A, B, A, B] and run.text == "continued"
 
 
 @pytest.mark.parametrize("lost", [True, False])

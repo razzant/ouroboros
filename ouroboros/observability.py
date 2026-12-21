@@ -1328,7 +1328,7 @@ def persist_physical_candidate(
     )
 
 
-def latest_llm_response_text(drive_root: pathlib.Path, task_id: str) -> str:
+def latest_llm_response_text(drive_root: pathlib.Path, task_id: str, *, for_answer: bool = False) -> str:
     """Best-effort salvage of the last persisted assistant text for a task.
 
     Used by the supervisor kill path: when a worker is hard-killed at the
@@ -1351,16 +1351,15 @@ def latest_llm_response_text(drive_root: pathlib.Path, task_id: str) -> str:
         key=lambda p: p.stat().st_mtime,
         reverse=True,
     )
-    # Scan ALL manifests, newest first: long tool-driven tasks legitimately
-    # have dozens of newest responses with empty assistant content (tool-call
-    # rounds), and the salvage must still reach the older real text. Manifests
-    # are tiny JSON files; blobs are read only until the first non-empty hit.
+    # Scan past tool rounds. Rejected cuts remain intermediate evidence, never answers.
     for manifest_path in manifests:
         try:
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
             if not isinstance(manifest, dict) or (manifest.get("task_id"), manifest.get("call_id")) != (
                     task_id, manifest_path.stem):
                 continue  # The physical folder is not a task identity.
+            if for_answer and manifest.get("rejected_return_cut"):
+                continue
             from ouroboros.evidence_packs import EvidenceUnavailable, blob_bytes
             try:
                 payload = json.loads(blob_bytes(drive_root, manifest.get("full_payload_ref"), task_id=str(task_id)
