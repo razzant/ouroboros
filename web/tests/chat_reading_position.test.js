@@ -2018,7 +2018,7 @@ function observersFor(defaultView) {
 // scrollBy; `observers`: the window has ResizeObserver and MutationObserver, delivered by the test (observersFor);
 // `measured`: the bookmark is handed the reading owner's measure, as chat.js hands it.
 function growthRoom(t, { anchoring = 'none', scrollTop = 1000, afterScroll = () => {}, observers = false,
-    measured = true, band = undefined, wakeRow, alive = () => true } = {}) {
+    measured = true, band = undefined, wakeRow, alive = () => true, menuAnchor } = {}) {
     let shown = true;
     const previous = globalThis.requestAnimationFrame, frames = [];
     globalThis.requestAnimationFrame = fn => frames.push(fn);
@@ -2037,7 +2037,7 @@ function growthRoom(t, { anchoring = 'none', scrollTop = 1000, afterScroll = () 
     const row = addRow({ historyId: 'chat:read', y: scrollTop + 390, height: 100 });
     const writes = [], by = feed.scrollBy, searched = { count: 0 };
     feed.scrollBy = (x, y) => { writes.push(y); by(x, y); };
-    const reading = createChatReadingPosition({ feed, visible: () => shown, alive, wakeRow, ready: () => true,
+    const reading = createChatReadingPosition({ feed, visible: () => shown, alive, wakeRow, menuAnchor, ready: () => true,
         anchors: { serialize: () => null, restore: anchors.restoreVisibleTimelineAnchor,
             capture: (...args) => { searched.count++; return anchors.captureVisibleTimelineAnchor(...args); } },
         changed() {}, afterWrite() {}, activity() {}, updateButton() {}, afterScroll, ...(band ? { band } : {}) });
@@ -2395,6 +2395,32 @@ test('a reply written while a finger or a held press holds a follower keeps the 
         frame(); frame(); frame();
         assert.deepEqual([end(), reading.stick], [0, true], `${hold}: the end followed once it lets go`);
     }
+});
+
+test('a row menu holds its exact opener across growth, then resumes following on a quiet feed', t => {
+    let opener = null;
+    const { feed, reading, frame, addRow, heard } = growthRoom(t, { observers: true, menuAnchor: () => opener });
+    const earlier = addRow({ historyId: 'chat:earlier', y: 3050, height: 100 });
+    const selected = addRow({ historyId: 'chat:selected', y: 3300, height: 200 });
+    const end = () => feed.scrollHeight - feed.clientHeight;
+    feed.scrollTop = end(); reading.stick = true; reading.scroll(); frame();
+    opener = selected;
+    const top = selected.getBoundingClientRect().top;
+    reading.mutate(() => {
+        selected.y += 80;
+        feed.scrollHeight += 240;  // 80 before the opener and 160 after it
+    });
+    assert.deepEqual([feed.scrollTop, selected.getBoundingClientRect().top, reading.stick, reading.ownMove],
+        [end() - 160, top, true, false]);
+    frame(); frame();
+    // An image above the menu loads between writes: the reading owner's observer also keeps the opener.
+    earlier.height += 40; selected.y += 40; feed.scrollHeight += 40;
+    heard.resized(); frame();
+    assert.deepEqual([feed.scrollTop, selected.getBoundingClientRect().top], [end() - 160, top]);
+    opener = null;
+    reading.releaseHold();
+    for (let i = 0; i < SETTLE_FRAMES; i++) frame();
+    assert.deepEqual([feed.scrollTop, reading.stick, reading.ownMove], [end(), true, false]);
 });
 
 test('a press on the feed\'s own background or scrollbar that moved nothing ends at its rest: growth after it is taken back, a follower kept at the end', t => {

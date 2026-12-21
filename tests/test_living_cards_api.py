@@ -17,6 +17,7 @@ from starlette.testclient import TestClient
 
 from ouroboros.card_store import load_card, store_app_bytes, write_card
 from ouroboros.gateway.cards import PINNED_CARDS_SKILL, card_routes
+from tests._dialogue import isolated_retry  # noqa: F401 - isolate the held publication and its drain
 
 ACTION = {"type": "action", "label": "Book it", "submit": {"id": "book"}}
 FORM = {"type": "form", "title": "Dates", "fields": [{"name": "from"}, {"name": "to"}],
@@ -225,12 +226,13 @@ def test_widget_and_app_cards_have_no_host_drawn_controls(tmp_path, decide):
 
 def test_a_press_after_the_author_ended_is_the_owners_message_in_the_cards_chat(tmp_path, decide):
     """The owner's bubble holds their own words (the pressed label, each value), as a Reply to the card."""
+    from ouroboros.card_store import publication_address
     from supervisor.card_delivery import send_card
 
     card = _component_card(tmp_path)
     assert send_card(decide.bridge, card, 1, task_id="task-1", interactive=True) == (True, "ok")
     [shown] = [f for f in decide.frames if f.get("type") == "card"]
-    assert load_card(tmp_path, card["card_id"])["publication_address"] == shown["row_address"]
+    assert publication_address(tmp_path, load_card(tmp_path, card["card_id"])) == shown["row_address"]
     decide.state["live"] = False
     decision_id = f"card:{card['card_id']}:book"
     response = decide({"request_id": "r1", "revision": 1, "decision_id": decision_id})
@@ -250,6 +252,228 @@ def test_a_press_after_the_author_ended_is_the_owners_message_in_the_cards_chat(
     assert again.json()["duplicate"] is True and again.json()["delivery"] == "forwarded"
     assert decide.bridge._inbox.empty()
     assert load_card(tmp_path, card["card_id"])["submissions"][0]["delivered"] == "forwarded"
+
+
+def test_held_card_press_recovers_the_first_room_and_row_after_drain_and_republication(tmp_path, decide, monkeypatch):
+    from ouroboros import card_store, dialogue_retry as retry
+    from ouroboros.store import StoreMigrating
+    from ouroboros.utils import json_update_lock
+    from supervisor import card_delivery, message_bus
+    from tests._dialogue import pin_retry_store as pinned, seed_retry_store as seed
+
+    seed(tmp_path, monkeypatch, "WAL")
+    stamp = "2026-12-20T10:00:00.1Z"
+    monkeypatch.setattr(card_delivery, "utc_now_iso", lambda: stamp)
+    card = _component_card(tmp_path)
+    card_id = card["card_id"]
+    decision_id = f"card:{card_id}:book"
+    decide.state["live"] = False
+    with pinned(tmp_path, writer=True):
+        assert card_delivery.send_card(decide.bridge, card, 1, task_id="task-1", interactive=True) == (True, "ok")
+        # A row with the same timestamp and visible words but a different card id has its own identity.
+        assert card_delivery.send_card(decide.bridge, _component_card(tmp_path), 1, task_id="task-1",
+                                       interactive=True) == (True, "ok")
+    first, unrelated = [f["pending_row"] for f in decide.frames if f.get("type") == "card"]
+    assert first != unrelated
+    assert card_store.load_card(tmp_path, card_id)["publication_pending"] == first
+    body = {"request_id": "r1", "revision": 1, "decision_id": decision_id}
+    response = decide(body)
+    assert (response.status_code, response.json()["reason_code"]) == (202, "card_publication_unavailable")
+    assert decide.bridge._inbox.empty()
+    recover = {"request_id": "r1", "decision_id": decision_id, "recover": True}
+
+    def migrating(*args):
+        raise StoreMigrating("source slot is being migrated")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(retry, "resolve_pending", migrating)
+        response = decide(recover)
+        assert (response.status_code, response.json()["reason_code"]) == (202, "card_publication_unavailable")
+        assert response.json()["duplicate"] and decide.bridge._inbox.empty()
+
+    # The selected card's sidecar is held during the entire drain. Instrument the actual writer so that a forbidden
+    # attempt fails immediately instead of waiting 4 seconds (or silently eating the timeout).
+    writes = []
+    original = card_store.update_json_locked
+
+    def refuse_card_writes(path, mutator, **kwargs):
+        if path.name == f"{card_id}.json":
+            writes.append(path)
+            raise TimeoutError("card sidecar is busy")
+        return original(path, mutator, **kwargs)
+
+    with json_update_lock(tmp_path / card_store.CARDS_DIR / f"{card_id}.json"), monkeypatch.context() as patch:
+        patch.setattr(card_store, "update_json_locked", refuse_card_writes)
+        assert retry.drain() == 2
+    assert writes == [] and retry.drain() == 0
+    receipts = [f for f in decide.frames if f.get("type") == "chat_row_saved"]
+    assert [f["pending_row"] for f in receipts] == [first, unrelated]
+    saved = {f["pending_row"]: f["row_address"] for f in receipts}
+    assert saved[first] != saved[unrelated]
+
+    # A new publication in another room must not change the accepted press's reply target or its idempotency key.
+    monkeypatch.setattr(card_delivery, "utc_now_iso", lambda: "2026-12-20T11:00:01+01:00")
+    assert card_delivery.send_card(decide.bridge, card, 2, task_id="task-1", interactive=True) == (True, "ok")
+    assert card_store.load_card(tmp_path, card_id)["publication_chat_id"] == 2
+    response = decide(recover)
+    assert response.status_code == 200 and response.json()["duplicate"] and response.json()["delivery"] == "forwarded"
+    queued = decide.bridge._inbox.get_nowait()
+    assert queued["chat_id"] == 1 and queued["client_message_id"] == f"card_input:{card_id}:r1"
+    accepted = message_bus.accepted_chat_message(tmp_path, 1, queued["client_message_id"])
+    assert accepted["reply_to"]["address"] == saved[first]
+    assert message_bus.accepted_chat_message(tmp_path, 2, queued["client_message_id"]) is None
+    assert decide(recover).json()["delivery"] == "forwarded" and decide.bridge._inbox.empty()
+
+
+@pytest.mark.parametrize("loss", ["overflow", "restart", "immediate"])
+def test_lost_publication_recovers_the_once_form_in_its_saved_room(tmp_path, decide, monkeypatch, loss):
+    from ouroboros import card_store, dialogue_retry as retry, dialogue_store, store
+    from ouroboros.chat_chain import format_address, row_address
+    from ouroboros.projects_registry import create_project, get_project
+    from supervisor import card_delivery, message_bus
+    from tests._dialogue import chat_rows, pin_retry_store as pinned, seed_retry_store as seed
+
+    seed(tmp_path, monkeypatch, "WAL")
+    project = create_project(tmp_path, "trips")
+    room = project["chat_id"]
+    other_room = create_project(tmp_path, "elsewhere")["chat_id"]
+    before = get_project(tmp_path, project["id"])["visible_revision"]
+    first_stamp = "2026-12-20T10:00:00.000001+00:00"
+    monkeypatch.setattr(card_delivery, "utc_now_iso", lambda: first_stamp)
+    events = []
+    monkeypatch.setattr(card_delivery, "publish_event", lambda topic, frame: events.append(topic))
+    monkeypatch.setattr(retry, "MAX_ROWS", 0 if loss == "immediate" else 1)
+    card = _component_card(tmp_path, chat_id=room)
+    card_id = card["card_id"]
+    # Before the task ends, this card was shown with no address. The owner uses it after the task ends.
+    with pinned(tmp_path, writer=True):
+        assert card_delivery.send_card(decide.bridge, card, room, task_id="task-1", interactive=True) == (True, "ok")
+        [shown] = [f for f in decide.frames if f["type"] == "card"]
+        pending = shown["pending_row"]
+        original = load_card(tmp_path, card_id)["publication_rows"][pending]
+        assert "row_address" not in shown and retry.resolve_pending(tmp_path, pending) is None
+        assert (shown["card"], shown["fallback_text"], shown["chat_id"]) == (original["card"], original["text"], room)
+        if loss != "immediate":
+            assert retry.held_rows(tmp_path, "chat") == [original]
+            if loss == "restart":
+                retry.finish()  # exit cannot save the row while this process owns the SQLite writer
+                assert retry.snapshot()["lost_at_exit"] == 1
+            else:
+                retry.retain(tmp_path, "chat", {"chat_id": room, "ts": first_stamp, "direction": "out", "text": "another line"})
+                assert retry.snapshot()["evicted"] == 1
+        assert not retry.holds_pending(tmp_path, pending)
+        decide.state["live"] = False
+        press = {"request_id": "lost-dates", "decision_id": f"card:{card_id}:dates"}
+        owed = decide({**press, "revision": 1, "values": {"from": "Mon", "to": "Fri"}, "entered": ["from"]})
+        assert (owed.status_code, owed.json()["reason_code"]) == (202, "card_publication_unavailable")
+        assert decide.bridge._inbox.empty()
+    if loss == "restart":
+        store.close_connections()  # reopen the same data without the process's retry custody
+
+    # Even a newer published copy in another room cannot change the accepted request's revision or target.
+    newer = write_card(tmp_path, chat_id=room, task_id="task-2", title="Later dates", fallback_text="July only",
+                       kind="components", body={"components": [FORM]}, replace=card_id)
+    stale = decide({**press, "request_id": "stale", "revision": 1})
+    assert stale.status_code == 409 and stale.json()["reason_code"] == "card_stale"
+    monkeypatch.setattr(card_delivery, "utc_now_iso", lambda: "2026-12-20T10:00:01+00:00")
+    assert card_delivery.send_card(decide.bridge, newer, other_room, task_id="task-2", interactive=True) == (True, "ok")
+    assert retry.resolve_pending(tmp_path, pending) is None
+    recover = {**press, "recover": True}
+
+    # In the restart case, also lose the press sidecar's delivery mark *after* named ingress accepts it.
+    def lose_mark(*args, **kwargs):
+        raise OSError("card delivery mark unavailable after named ingress")
+
+    with monkeypatch.context() as fault:
+        if loss == "restart":
+            fault.setattr(card_store, "mark_delivery", lose_mark)
+        outcome = decide(recover)
+    assert outcome.status_code == (202 if loss == "restart" else 200), outcome.text
+    queued = decide.bridge._inbox.get_nowait()
+    assert queued["chat_id"] == room and queued["text"] == "Dates\nfrom: Mon\nto: Fri"
+    accepted = message_bus.accepted_chat_message(tmp_path, room, queued["client_message_id"])
+    assert message_bus.accepted_chat_message(tmp_path, other_room, queued["client_message_id"]) is None
+    saved = retry.resolve_pending(tmp_path, pending)
+    assert saved is not None and saved.row == original
+    for marker in (dialogue_store.APPEARANCES_MARK, dialogue_store.APPEARANCES_COVERED):
+        assert dialogue_store.meta(tmp_path, marker) >= saved.seq + saved.length
+    address = row_address(saved.row)
+    assert accepted["reply_to"]["address"] == format_address(address)
+    assert accepted["reply_to"]["row_sha256"] == address["row_sha256"]
+    assert accepted["card_press"]["task_id"] == "task-1"
+    snapshot = accepted["card_press"]["submission"]
+    assert (snapshot["revision"], snapshot["entered"]) == (1, ["from"])
+    [receipt] = [f for f in decide.frames if f.get("pending_row") == pending and f["type"] == "chat_row_saved"]
+    assert receipt["row_address"] == format_address(address) and receipt["chat_id"] == room
+    [replayed] = [row for row in chat_rows(tmp_path) if row.get("type") == "card" and row["chat_id"] == room]
+    assert replayed == original and get_project(tmp_path, project["id"])["visible_revision"] == before + 1
+
+    # The original writer's delayed exact bytes, through the regular drain, still name the one restored row.
+    monkeypatch.setattr(retry, "MAX_ROWS", 2)
+    retry.retain(tmp_path, "chat", original, feed=True, appearances=[])
+    retry.drain()
+    assert retry.resolve_pending(tmp_path, pending).seq == saved.seq
+    assert [row for row in chat_rows(tmp_path) if row.get("type") == "card" and row["chat_id"] == room] == [original]
+    assert get_project(tmp_path, project["id"])["visible_revision"] == before + 1
+    assert len([f for f in decide.frames if f["type"] == "card"]) == 2 and len(events) == 4
+    final = decide(recover)
+    assert final.status_code == 200 and final.json()["duplicate"] and final.json()["delivery"] == "forwarded"
+    assert decide.bridge._inbox.empty() and _mail(tmp_path) == []
+
+
+def test_a_changed_publication_snapshot_does_not_supply_a_reply_address(tmp_path, decide, monkeypatch):
+    from ouroboros import card_store, dialogue_retry as retry
+    from ouroboros.utils import update_json_locked
+    from supervisor.card_delivery import send_card
+    from tests._dialogue import chat_rows, pin_retry_store as pinned, seed_retry_store as seed
+
+    seed(tmp_path, monkeypatch, "WAL")
+    monkeypatch.setattr(retry, "MAX_ROWS", 0)
+    card = _component_card(tmp_path)
+    with pinned(tmp_path, writer=True):
+        assert send_card(decide.bridge, card, 1, task_id="task-1", interactive=True) == (True, "ok")
+    card_id = card["card_id"]
+    pending = load_card(tmp_path, card_id)["publication_pending"]
+
+    def replace_text(record):
+        record["publication_rows"][pending]["text"] = "Different words under the old name"
+        return record
+
+    update_json_locked(tmp_path / card_store.CARDS_DIR / f"{card_id}.json", replace_text)
+    decide.state["live"] = False
+    response = decide({"request_id": "changed", "revision": 1, "decision_id": f"card:{card_id}:dates"})
+    assert (response.status_code, response.json()["reason_code"]) == (202, "card_publication_unavailable")
+    assert retry.resolve_pending(tmp_path, pending) is None
+    assert [row["text"] for row in chat_rows(tmp_path)] == ["seed"] and decide.bridge._inbox.empty()
+
+
+def test_delayed_primary_card_append_coalesces_with_press_recovery(tmp_path, decide, monkeypatch):
+    from ouroboros import dialogue_store
+    from supervisor import card_delivery, message_bus
+    from tests._dialogue import chat_rows
+
+    card = _component_card(tmp_path)
+    card_id = card["card_id"]
+    first, second = "2026-12-20T10:00:00Z", "2026-12-20T10:00:01Z"
+    monkeypatch.setattr(card_delivery, "utc_now_iso", lambda: first)
+    assert card_delivery.send_card(decide.bridge, card, 1, task_id="task-1", interactive=True) == (True, "ok")
+    decide.state["live"] = False
+    monkeypatch.setattr(card_delivery, "utc_now_iso", lambda: second)
+    quiet_append = dialogue_store.append_quietly
+
+    def late_primary(root, stream, row, **kwargs):
+        # The second publication bound its row, but the owner can still press on the already open card.
+        response = decide({"request_id": "race", "decision_id": f"card:{card_id}:book", "revision": 1})
+        assert response.status_code == 200 and response.json()["delivery"] == "forwarded", response.text
+        return quiet_append(root, stream, row, **kwargs)
+
+    monkeypatch.setattr(dialogue_store, "append_quietly", late_primary)
+    assert card_delivery.send_card(decide.bridge, card, 1, task_id="task-1", interactive=True) == (True, "ok")
+    assert [row["ts"] for row in chat_rows(tmp_path) if row.get("type") == "card"] == [first, second]
+    queued = decide.bridge._inbox.get_nowait()
+    accepted = message_bus.accepted_chat_message(tmp_path, 1, queued["client_message_id"])
+    [shown] = [frame for frame in decide.frames if frame["type"] == "card" and frame["ts"] == second]
+    assert accepted["reply_to"]["address"] == shown["row_address"] and decide.bridge._inbox.empty()
 
 
 def test_a_kept_copy_cannot_press_a_replaced_card_but_a_recorded_press_still_retries(tmp_path, decide):

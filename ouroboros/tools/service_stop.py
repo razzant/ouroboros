@@ -83,14 +83,45 @@ def publish_stop(ctx, payload: dict, *, confirmed: bool) -> None:
     if task_id := getattr(ctx, "task_id", None):
         from ouroboros.loop_messages import _emit_checkpoint_event
 
-        text = "Background service stop"
+        outcome = "stopped" if confirmed else "stop unconfirmed"
+        exit_code = facts["process"]["returncode"]
+        exit_detail = f" (exit {exit_code})" if type(exit_code) is int else ""
+        text = f"Background service stop · {facts['name']}: {outcome}{exit_detail}. Journal: {journal_state}."
         chat_id = getattr(ctx, "current_chat_id", None)
+        root = canonical_data_root(ctx)
         _emit_checkpoint_event(getattr(ctx, "event_queue", None), task_id, ctx.drive_logs(), {
             "checkpoint_kind": "service_stop", "service_stop": facts, "text": text,
             "role": "system", "system_type": "task_checkpoint",
-            "card_row_revision": 2 if confirmed else 1,
+            "card_row": "timeline", "card_row_id": f"service-stop:{launch_id}", "card_row_revision": 2 if confirmed else 1,
             **({"chat_id": chat_id} if chat_id is not None else {}),
-        })
+        }, publish_dialogue=lambda event: _publish_stop_row(root, event))
+
+
+def _publish_stop_row(root: Path, event: dict) -> dict:
+    """The explicit stop's one dialogue row, in the installation that can confirm it to Chat.
+
+    The producer's event log stays on its execution drive. A routed progress row uses the same task/ancestor
+    room rule as the supervisor's log forwarding. On a failed binding read, keep the stamped physical address;
+    history applies the work's current appearance to that row. An unstamped address cannot default to Main.
+    """
+    from ouroboros import dialogue_retry, dialogue_store, store
+    from ouroboros.chat_references import projection_fields
+    from ouroboros.projects_registry import RoomResolver
+
+    chat_id = event.get("chat_id")
+    try:
+        with store.acquisition_budget(0):
+            chat_id = RoomResolver(root, strict=True)(event["task_id"], event.get("parent_task_id"),
+                                                      event.get("root_task_id")) or chat_id
+    except (store.StoreError, OSError, ValueError):
+        log.debug("Could not move service-stop checkpoint from its stamped chat", exc_info=True)
+    if type(chat_id) is not int:
+        return {}
+    row = {**event, "chat_id": chat_id}
+    saved, held = dialogue_retry.held_write(dialogue_store.append_quietly, root, "progress", row,
+                                            emit_live=False, idempotent=True)
+    return {"chat_id": chat_id, **held, **(
+        {**projection_fields(saved.row), "stored_history_id": f"progress:{saved.seq}"} if saved is not None else {})}
 
 
 _FINALIZATION_KINDS = frozenset({

@@ -488,7 +488,7 @@ class HistorySource:
         from ouroboros.chat_chain import source_row_id
         from ouroboros.chat_references import projection_fields
         body = {**row.row, ds.ROW_SHA_KEY: source_row_id(row.row)}
-        return {**body, **projection_fields(body, self.root), "history_id": row.history_id,
+        return {**body, **projection_fields(body, self.root, progress=self.source == "progress"), "history_id": row.history_id,
                 "history_position": {"source": self.source, "offset": row.seq}, "_history_end": row.end}
 
     def _entries(self, rows):

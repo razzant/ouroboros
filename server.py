@@ -43,7 +43,6 @@ from ouroboros.launcher_bootstrap import automatic_launch_allowed
 from ouroboros import body_adoption, display_projections, host_notice, places, server_boot, starlette_backport, store_switch
 from ouroboros.server_web import TEXT_COMPRESSION, ServedUI
 from ouroboros.config import resolve_port_file
-from ouroboros.task_finalization import host_operation_reply_kwargs
 from ouroboros import usage_store  # the boot import of the retired journal (run_startup_phase below)
 from ouroboros.gateway import collect_routes
 from ouroboros.gateway import settings as _gateway_settings
@@ -299,12 +298,9 @@ def _handle_bridge_update_batch(bridge, updates, offset: int, ctx: Any, cursor: 
         source = str(msg.get("source") or "web")
         sender_session_id = str(msg.get("sender_session_id") or "")
         client_message_id = str(msg.get("client_message_id") or "")
-        transport = msg.get("transport") if isinstance(msg.get("transport"), dict) else {}
         image_base64 = str(msg.get("image_base64") or "")
         image_mime = str(msg.get("image_mime") or "image/jpeg")
         image_caption = str(msg.get("image_caption") or "")
-        task_constraint = msg.get("task_constraint") if isinstance(msg.get("task_constraint"), dict) else None
-        image_data = (image_base64, image_mime, image_caption) if image_base64 else None
         declared = declared_author(msg.get("accepted_source_row"))
         log_text = text if declared else local_message_words(source, text, image_caption) or attachment_placeholder(image_base64, msg.get("task_metadata"))
         now_iso = utc_now_iso()
@@ -324,7 +320,7 @@ def _handle_bridge_update_batch(bridge, updates, offset: int, ctx: Any, cursor: 
                     "bridge_generation": upd.get("bridge_generation", ""),
                     "text": text,
                     "caption": image_caption,
-                    "transport": transport,
+                    "transport": msg.get("transport") if isinstance(msg.get("transport"), dict) else {},
                 },
                 ensure_ascii=False,
                 sort_keys=True,
@@ -349,7 +345,7 @@ def _handle_bridge_update_batch(bridge, updates, offset: int, ctx: Any, cursor: 
         st = ctx.load_state()
         if getattr(bridge, "panic", None) is not None:
             bridge.panic.observe_owner(st)
-        from ouroboros.server_control import command_line, external_owner_binding
+        from ouroboros.server_control import command_line, command_reply_kwargs, external_owner_binding
 
         ext_known, owner_ext_id, bound_pair = external_owner_binding(st)
         bound_owner = external_identity_present and ext_known and owner_ext_id is not None and bound_pair == (user_id, chat_id)
@@ -371,7 +367,8 @@ def _handle_bridge_update_batch(bridge, updates, offset: int, ctx: Any, cursor: 
                 task_metadata["_host_operation"] = True
         reply_source = origin_message_ref if msg.get("accepted_source_ref") else None
         def reply(body: str, status: str = "completed", said=None) -> None:  # said: a host notice's fields (principle 7)
-            ctx.send_with_budget(chat_id, body, **host_notice.carried(host_operation_reply_kwargs(reply_source, status, client_message_id), said), role="system", system_type="command_reply")
+            kwargs = command_reply_kwargs(msg, reply_source, status, client_message_id, bound_external_owner=bound_external_owner)
+            ctx.send_with_budget(chat_id, body, **host_notice.carried(kwargs, said), role="system", system_type="command_reply")
         def bind_primary_owner(live: dict) -> None:
             # Global owner = primary chat for outbound notices (web on desktop, the first
             # transport on headless Colab), bound once — only into a slot KNOWN to be empty.
@@ -479,8 +476,8 @@ def _handle_bridge_update_batch(bridge, updates, offset: int, ctx: Any, cursor: 
                     "text": text,
                     "image_caption": image_caption,
                     "client_message_id": client_message_id,
-                    "image_data": image_data,
-                    "task_constraint": task_constraint,
+                    "image_data": (image_base64, image_mime, image_caption) if image_base64 else None,
+                    "task_constraint": msg.get("task_constraint") if isinstance(msg.get("task_constraint"), dict) else None,
                     "task_metadata": task_metadata,
                     "log_text": log_text, "origin_message_ref": origin_message_ref,
                     "accepted_source_row": msg.get("accepted_source_row") if reply_source else None,
