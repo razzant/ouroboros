@@ -47,6 +47,7 @@ from ouroboros.provider_models import aimlapi_reply_meta
 class ProviderJob:
     """An adapter's explicit job receipt. Arbitrary provider JSON cannot opt in via a status key."""
 
+    TERMINAL = frozenset({"completed", "failed", "cancelled", "expired"})
     payload: dict
     status: str
 
@@ -57,13 +58,18 @@ class ProviderJob:
             super().__init__(fields)
             self.source = source
 
-    @property
-    def pending(self) -> bool:
-        return self.status in {"pending", "in_progress"}
+    def pending_fields(self) -> dict:
+        """The local response ended for this attempt; the external job and its price remain open."""
+        if self.status not in {"pending", "in_progress"}:
+            return {}
+        if (not isinstance(self.payload, dict) or self.payload.get("status") != self.status
+                or not isinstance(self.payload.get("id"), str) or not self.payload["id"]):
+            raise ValueError("Missing matching accepted job receipt")
+        return {"reason": "provider_job_pending", "provider_job_status": self.status, "local_response_ended": True}
 
     def terminal_fields(self, reservation) -> dict:
         """One observation for immediate replies and revision-checked recovery; failure never implies free."""
-        if (self.status not in {"completed", "failed", "cancelled", "expired"}
+        if (self.status not in self.TERMINAL
                 or not isinstance(self.payload, dict) or self.payload.get("status") != self.status):
             raise ValueError("Missing matching terminal job status")
         fields: dict = {"provider_job_status": self.status}
@@ -430,9 +436,20 @@ def _openrouter_pre_upstream_400(reservation, request, exc: BaseException, paylo
         receipt if receipt is not None else {}))
 
 
+def video_job_request(request) -> bool:
+    return (getattr(request, "provider_receipt_binding", None) or {}).get("api_surface") == "video_generation"
+
+
 def openrouter_free_rejection(reservation, request, exc: BaseException, payload: Any) -> str:
     """The basis for an inferred zero after an actual priced failure has already been considered."""
-    if str(reservation.provider or "").strip().lower() != "openrouter" or reservation.provider_reported_cost_only:
+    if str(reservation.provider or "").strip().lower() != "openrouter":
+        return ""
+    if video_job_request(request):
+        from ouroboros.gateways.video_api import openrouter_video_create_rejected
+
+        return "video_create_rejected" if (openrouter_video_create_rejected(exc, payload)
+            and not refusal_conflicts(exc, retained_payload=payload, for_zero=True)) else ""
+    if reservation.provider_reported_cost_only:
         return ""
     # A gateway 400 must not fall through to the legacy text signatures for 403/404.
     wire_status = getattr(getattr(exc, "response", None), "status_code", None)
@@ -447,7 +464,9 @@ def openrouter_free_rejection(reservation, request, exc: BaseException, payload:
     return reason if reason and not refusal_conflicts(exc, retained_payload=payload, for_zero=True) else ""
 
 
-def failure_settlement_price(error: BaseException, payload: Any, provider: str, *, opencode_go: bool, facts=None):
+def failure_settlement_price(error: BaseException, payload: Any, provider: str, *, opencode_go: bool, facts=None, video_job=False):
+    if video_job and provider != "openrouter":
+        return None  # Gemini video counters are not a bill.
     if opencode_go:
         # Go's only designated cash field may be explicitly estimated.
         for evidence in ({"usage": getattr(error, "stream_usage", None)}, payload):
@@ -455,7 +474,7 @@ def failure_settlement_price(error: BaseException, payload: Any, provider: str, 
             if cost is not None:
                 return usage, cost, final
         return None
-    return (*priced, True) if (priced := priced_failure_usage(error, payload, provider, facts=facts)) else None
+    return (*priced, True) if (priced := priced_failure_usage(error, payload, provider, facts=facts, video_job=video_job)) else None
 
 
 def unresolved_fields(reservation, reason, token_source):
@@ -615,7 +634,7 @@ def completed_stream_price(accumulator):
     return cost, False, bill.basis, False
 
 
-def priced_failure_usage(error: BaseException, payload: Any, provider: str, *, facts=None):
+def priced_failure_usage(error: BaseException, payload: Any, provider: str, *, facts=None, video_job=False):
     """Settle whole bills from the failure's wire reports, never a second reading of the SDK body."""
     import httpx
     from ouroboros.llm_stream import AssembledResponse, IncompleteProviderStream, ProviderStreamError, RejectedProviderStream
@@ -629,7 +648,7 @@ def priced_failure_usage(error: BaseException, payload: Any, provider: str, *, f
         prior = getattr(response, "stream_prior_usage", None)
     alternate = getattr(error, "refusal_alternate_payload", None)
     processing = is_processing_refusal(error)
-    if (provider != "aimlapi" and prior is None and not processing and alternate is None and not isinstance(error, ProviderStreamError)
+    if (not video_job and provider != "aimlapi" and prior is None and not processing and alternate is None and not isinstance(error, ProviderStreamError)
             and not _response_failed(payload) and not (provider == "openrouter" and isinstance(response, httpx.Response))):
         # Adapters without ordered reports may return one intact usage view.
         for source in ({"usage": stream_usage}, payload):
@@ -661,8 +680,8 @@ def priced_failure_usage(error: BaseException, payload: Any, provider: str, *, f
                                                           envelopes=end_of_envelopes)
     routing = getattr(error, "openrouter_metadata", None)
     bill = _reconcile_failure_price(reports, terminal_count, routing=(routing,) if isinstance(routing, dict) else (),
-                                    provider=provider, prefer_standard=aimlapi_finish and not end_of_envelopes)
-    if provider == "aimlapi" and facts is not None and bill.invalid:
+                                    provider=provider, prefer_standard=aimlapi_finish and not end_of_envelopes, strict_wallet=video_job)
+    if (provider == "aimlapi" or video_job) and facts is not None and bill.invalid:
         facts["cost_invalid"] = True
         if bill.disputed:
             facts["_failure_price_disputed"] = True
@@ -722,6 +741,8 @@ def priced_failure_usage(error: BaseException, payload: Any, provider: str, *, f
     usage.update(cost=cost)
     if bill.basis:
         usage["cost_basis"] = bill.basis
+    if video_job:
+        return {key: usage[key] for key in ("prompt_tokens", "completion_tokens", "cost_basis") if key in usage}, cost
     return stream_tier(usage, stream_usage, stated), cost
 
 

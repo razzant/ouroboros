@@ -1071,7 +1071,6 @@ class LocalChatBridge:
                 "state": str(state or "open"),
                 **({"host_facts": str(host_facts)} if host_facts else {}),
                 "computer_offer": bool(block.get("computer_offer")),  # row-only provenance; no fingerprint
-                **({"video_offer": True} if block.get("video_offer") else {}),
             },
         )
         from ouroboros.chat_references import projection_fields

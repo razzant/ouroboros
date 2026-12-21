@@ -1,6 +1,6 @@
 # 1.1 Module Directory
 
-I maintain this directory of selected modules and file groups by tree, purpose and owning section. `query_code`'s `module_map` projects the same addresses live with each file's lead.
+I group modules by purpose and owning section. `query_code`'s `module_map` adds live file leads.
 
 ```
 User → launcher.py (desktop/native) — lifecycle over packaged seed or managed checkout (Runtime topology; §2)
@@ -114,7 +114,7 @@ ouroboros/ — agent core and shared runtime (§6)
   secret_masking.py — Settings/MCP wire placeholders and secret repair (§7)
   settings_integrity.py — settings pin and views; settings_launch_inputs.py — launch inputs and row bindings (§7)
   route_choice.py — live route keys, turn route choice (§7)
-  video_routes.py — eligible video routes (§6.2)
+  video_routes.py — video routes and catalogs (§6.2)
   credential_shapes.py — credential leaf names and physical locations (§6 Credential mutation and diagnostic redaction)
   update_channels.py — Stable/QA/Development mapping (§8)
   update_letter.py — update description: check facts, owner request, writer (§3)
@@ -498,7 +498,7 @@ ouroboros/ — agent core and shared runtime (§6)
   gateways/ — Thin outbound adapters; no business logic (§6)
     claudexor_images.py — `requestKind=image` upload/ACK (docs/IMAGE_GENERATION.md)
     image_api.py — image API (one send, bounded results, cost evidence)
-    video_api.py — Gemini and OpenRouter video HTTP
+    video_api.py — OpenRouter/Gemini video jobs (§6.2)
     search_api.py — `web_search` wire
     claudexor.py, claudexor_uploads.py, claudexor_threads.py, claudexor_identity.py — `discover_daemon_at` (`daemon/control-api.json`)/handshake/runs/quota; uploads; threads/export/retirement; final-attempt proof, the submitted `--model` member of an Antigravity/Cursor attempt (§6)
     claudexor_metadata.py — handshake/catalog cache (`storeId`); account view, resources, failure evidence; `model_families_declaration`, `model_contexts_declaration`
@@ -589,8 +589,7 @@ ouroboros/ — agent core and shared runtime (§6)
     search.py — `web_search` (`search_routes.py`) (§6 Web access mechanisms)
     browser.py, browser_session.py, browser_download.py — Playwright; session loop, document facts and file handoff (§6 MCP)
     mcp_sign_in.py — MCP OAuth sign-in (§6 MCP)
-    imagegen.py — `list_image_models`/`generate_image`/`recover_image` (explicit routes, artifacts first, separate view/send; docs/IMAGE_GENERATION.md)
-    video_tools.py — analysis, creation, recovery (docs/VIDEO_AUXILIARY.md)
+    imagegen.py, video_tools.py — explicit routes, generation and recovery; view/send separately (docs/IMAGE_GENERATION.md, docs/VIDEO_GENERATION.md)
     vision.py, vision_process.py, vision_media.py — VLM tools; tracked vision-child IPC (parent-owned cancel); video/audio/PDF originals for `vlm_query` and the Main send
     media.py — `extract_pdf_text` (`ocr_pdf`; text layer, not OCR), `youtube_transcript`, `extract_video_frames`, `read_archive` (`archive_reader.py`; nothing extracted); `archive_reader.byte_kind` also names a non-text file's kind for `read_file` and the result subject
     task_retention.py — `set_task_retention` (Keep)

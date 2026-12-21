@@ -1,0 +1,245 @@
+"""Generation-only catalog admission and attempt-bound video trace results."""
+
+import json
+import sys
+from threading import Event
+
+import httpx
+import pytest
+
+from ouroboros import consciousness_authority, loop_tool_execution as execution, task_pacing
+from ouroboros.contracts.task_constraint import TaskConstraint
+from ouroboros.outcomes import build_verification_ledger, derive_loop_outcome, reviewable_effect_projection
+from ouroboros.task_results import write_task_result
+from ouroboros.tool_policy import select_tool_schemas
+from ouroboros.tools.registry import ToolContext, ToolRegistry
+from ouroboros.tools.tool_discovery import bind_resident_schemas
+from ouroboros.tools.tool_result import ToolResult
+from tests._safety_fixtures import settings_install
+
+
+_GENERATE = {"prompt": "A paper boat on a pond", "model": "openrouter::fixture/video",
+             "duration": 5, "resolution": "720p", "aspect_ratio": "16:9", "wait_sec": 0}
+_CALLS = {"list_video_models": {}, "generate_video": _GENERATE, "recover_video": {"request_id": "fixture"}}
+_EFFECT_TOOLS = {"generate_video", "recover_video"}
+
+
+@pytest.fixture
+def registry(tmp_path, monkeypatch, settings_install):
+    settings_install.write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "advanced")
+    monkeypatch.setattr("ouroboros.safety.check_safety", lambda *a, **kw: (True, ""))
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", lambda *a, **kw: pytest.fail("unexpected provider HTTP"))
+    repo, workspace, drive = (tmp_path / name for name in ("repo", "workspace", "drive"))
+    for path in (repo, workspace, drive):
+        path.mkdir()
+    ctx = ToolContext(repo_dir=repo, drive_root=drive, task_id="video-task",
+                      workspace_root=workspace, workspace_mode="external")
+    write_task_result(drive, ctx.task_id, "running", chat_id=1)
+    reg = ToolRegistry(repo, drive)
+    reg.set_context(ctx)
+    return reg
+
+
+def _returned(ctx, **_kwargs):
+    return ToolResult(status="ok", code="OK", text="Reached the permitted handler.")
+
+
+def _stop_at_handler(ctx, **_kwargs):
+    pytest.fail("a boundary refusal entered the handler")
+
+
+@pytest.mark.parametrize("frozen", [False, True], ids=["package-scan", "frozen-list"])
+def test_video_tools_are_registered_but_cold(monkeypatch, registry, frozen):
+    monkeypatch.setattr(sys, "frozen", frozen, raising=False)
+    reg = ToolRegistry(registry._ctx.repo_dir, registry._ctx.drive_root)
+    reg.set_context(registry._ctx)
+    schemas = reg.schemas()
+    names = {row["function"]["name"] for row in schemas}
+    assert _CALLS.keys() <= names and "inspect_video" not in names
+    for mode in ("nano", "low", "max"):
+        standing = select_tool_schemas(schemas, context_mode=mode, standing_pins=())
+        assert not _CALLS.keys() & set(standing.chosen)
+    bind_resident_schemas(reg, list(standing.schemas), gateway=True)
+    reg.override_handler("list_video_models", _returned)
+    result = reg.execute_result("call_tool", {"name": "list_video_models", "arguments": {}})
+    assert result.code == "OK" and "Reached the permitted handler" in result.text
+
+
+@pytest.mark.parametrize("profile", ["acting", "readonly", "observe", "network-disabled"],
+                         ids=["child-artifacts", "child-discovery-only", "observe-dispatch-only", "offline"])
+def test_video_access_matches_image_tools(registry, profile):
+    ctx = registry._ctx
+    if profile == "acting":
+        ctx.task_constraint = TaskConstraint(mode="acting_subagent", surface="external_workspace",
+                                             write_root=str(ctx.workspace_root), allow_enable=False)
+    elif profile == "readonly":
+        ctx.task_constraint = TaskConstraint(mode="local_readonly_subagent", allow_enable=False)
+    elif profile == "observe":
+        ctx.task_metadata = {"initiator": "consciousness", "consciousness_autonomy": "observe",
+                             "disabled_tools": consciousness_authority.disabled_tools_for("observe")}
+    else:
+        ctx.task_metadata = {"allowed_resources": {"network": False}}
+    registry.set_context(ctx)
+    for name, args in _CALLS.items():
+        hidden = profile == "network-disabled" or (profile == "readonly" and name in _EFFECT_TOOLS)
+        blocked = hidden or (profile == "observe" and name in _EFFECT_TOOLS)
+        assert (registry.get_schema_by_name(name) is None) == hidden
+        registry.override_handler(name, _stop_at_handler if blocked else _returned)
+        result = registry.execute_result(name, args)
+        if profile == "network-disabled":
+            assert result.code == "RESOURCE_CONSTRAINT_BLOCKED" and "network" in result.text.lower()
+        elif blocked:
+            assert result.status == "blocked"
+        else:
+            assert result.code == "OK"
+
+
+def test_video_presence_grant_does_not_add_recovery_or_delivery(registry):
+    from ouroboros.presence_authority import presence_ceiling_payload
+    from tests._presence_authority_fixtures import _ceiling
+    from tests.frozen_presence_capabilities import PresenceToolTarget
+
+    ceiling = _ceiling(PresenceToolTarget("builtin", "generate_video"))
+    ctx = registry._ctx
+    ctx.task_contract = {"capability_ceiling": presence_ceiling_payload(ceiling)}
+    registry.set_context(ctx)
+    registry.override_handler("generate_video", _returned)
+    assert registry.execute_result("generate_video", _GENERATE).code == "OK"
+    for name in ("list_video_models", "recover_video", "send_video"):
+        assert registry.get_schema_by_name(name) is None
+        registry.override_handler(name, _stop_at_handler)
+        assert "PRESENCE_CAPABILITY_BLOCKED" in registry.execute_result(name, _CALLS.get(name, {})).text
+
+
+def test_video_generation_and_recovery_can_be_held_before_handler(registry, monkeypatch):
+    def supervisor(name, args, *, declared_policy, **_kwargs):
+        assert declared_policy == ("check" if name in _EFFECT_TOOLS else "skip")
+        return (False, "SAFETY_RETURNED: fixture refusal") if name in _EFFECT_TOOLS else (True, "")
+
+    monkeypatch.setattr("ouroboros.safety.check_safety", supervisor)
+    registry.override_handler("list_video_models", _returned)
+    assert registry.execute_result("list_video_models", {}).code == "OK"
+    for name in sorted(_EFFECT_TOOLS):
+        registry.override_handler(name, _stop_at_handler)
+        assert registry.execute_result(name, _CALLS[name]).code == "SAFETY_RETURNED"
+
+
+def test_video_network_tools_share_the_task_deadline_clamp(registry, monkeypatch):
+    monkeypatch.setattr("ouroboros.deadline_utils.deadline_remaining_sec", lambda _: 40)
+    monkeypatch.setattr(task_pacing, "effective_finalization_reserve_sec", lambda _: 15)
+    for name, args in _CALLS.items():
+        assert execution._get_tool_timeout(registry, name, args) == 25
+
+
+def _trace_call(registry, trace, name, args, *, timeout=None):
+    ctx = registry._ctx
+    # The model's call id may repeat in a later turn; it is not the paid or host identity.
+    tc = {"id": "reused-id", "function": {"name": name, "arguments": json.dumps(args)}}
+    common = (registry, tc, ctx.drive_root / "logs")
+    if timeout is None:
+        row = execution._execute_single_tool(*common, task_id=ctx.task_id)
+    else:
+        row = execution._execute_with_timeout(*common, timeout_sec=timeout, task_id=ctx.task_id)
+    errors = execution.process_tool_results([row], [], trace, lambda _: None, tools=registry)
+    assert errors == int(trace["tool_calls"][-1]["is_error"])
+    return row["tool_result"]
+
+
+def _video_return(code, attempt="fixture", *, artifact=False, invocation=None):
+    meta = {"artifact_registered": artifact}
+    if attempt is not None:
+        meta["video_attempt_id"] = attempt
+    if invocation is not None:
+        meta["video_origin_invocation_id"] = invocation
+    return ToolResult(status="ok" if code in {"OK", "VIDEO_GENERATION_PENDING"} else "error",
+                      code=code, text=code, meta=meta)
+
+
+def test_pending_video_trace_is_an_observation_until_collection(registry):
+    def pending(ctx, **_):
+        return _video_return("VIDEO_GENERATION_PENDING")
+
+    registry.override_handler("generate_video", pending)
+    registry.override_handler("recover_video", pending)
+    trace = {"tool_calls": []}
+    for name in ("generate_video", "recover_video"):
+        assert _trace_call(registry, trace, name, _CALLS[name]).code == "VIDEO_GENERATION_PENDING"
+    assert not reviewable_effect_projection(trace)
+    registry.override_handler("recover_video", lambda ctx, **_: _video_return("OK", artifact=True))
+    _trace_call(registry, trace, "recover_video", _CALLS["recover_video"])
+    assert [effect["index"] for effect in reviewable_effect_projection(trace)] == [2]
+    outcome = derive_loop_outcome("Collected.", {}, trace)
+    ledger = build_verification_ledger(task={}, loop_outcome=outcome, llm_trace=trace, artifact_bundle={})
+    assert [e["status"] for e in ledger["entries"] if e["kind"] == "tool_call"] == ["video_generation_pending"] * 2
+    assert ledger["summary"]["has_failures"] is False
+
+
+def _execution(trace):
+    return derive_loop_outcome("Video result.", {}, trace)["outcome_axes"]["execution"]
+
+
+def test_video_recovery_requires_the_original_attempt_and_a_clip(registry):
+    trace = {"tool_calls": []}
+    for name in ("generate_video", "recover_video"):
+        registry.override_handler(name, lambda ctx, **_: _video_return("VIDEO_ARTIFACT_UNAVAILABLE"))
+        _trace_call(registry, trace, name, _CALLS[name])
+    for name, args, attempt, artifact in (
+        ("generate_video", _GENERATE, "second-take", True),
+        ("recover_video", {}, None, False),
+        ("recover_video", {"request_id": "second-take"}, "second-take", True),
+        ("recover_video", _CALLS["recover_video"], "fixture", False),
+        ("recover_video", _CALLS["recover_video"], "fixture", True),
+    ):
+        registry.override_handler(name, lambda ctx, **_: _video_return("OK", attempt, artifact=artifact))
+        _trace_call(registry, trace, name, args)
+        axes = _execution(trace)
+        if name == "recover_video" and attempt == "fixture" and artifact:
+            assert not axes["unresolved_tool_errors"]
+            assert [e["recovered_by_call_index"] for e in axes["recoveries"]] == [7, 7]
+        else:
+            assert [e["tool"] for e in axes["unresolved_tool_errors"]] == ["generate_video", "recover_video"]
+            assert not axes["recoveries"]
+
+
+@pytest.mark.parametrize("name", ["generate_video", "recover_video"], ids=["create-invocation", "recovery-selector"])
+def test_video_wait_end_correlates_to_the_original_order(registry, monkeypatch, name):
+    from ouroboros.tool_call_log import current_args_source
+
+    entered, release = Event(), Event()
+    origin, futures = [], []
+
+    def wait_for_job(ctx, **_):
+        call_id = current_args_source()["args_source_ref"]["call_id"]
+        origin.append(call_id.removeprefix("tool_dispatch_"))
+        entered.set()
+        assert release.wait(15)
+        return _video_return("VIDEO_GENERATION_PENDING")
+
+    def end_wait(future, timeout):
+        futures.append(future)
+        assert entered.wait(15)
+        raise TimeoutError
+
+    registry.override_handler(name, wait_for_job)
+    monkeypatch.setattr(execution, "future_result", end_wait)
+    trace = {"tool_calls": []}
+    try:
+        waited = _trace_call(registry, trace, name, _CALLS[name], timeout=20)
+        assert waited.code == "TOOL_TIMEOUT" and "video_attempt_id" not in waited.meta
+        assert trace["tool_calls"][0]["late_watch"]["invocation_id"] == origin[0]
+    finally:
+        release.set()
+        for future in futures:
+            future.result(timeout=15)
+    mismatch = (("fixture", None) if name == "generate_video" else ("second-take", origin[0]))
+    for attempt, invocation in (mismatch, ("fixture", origin[0])):
+        registry.override_handler("recover_video", lambda ctx, **_: _video_return(
+            "OK", attempt, artifact=True, invocation=invocation))
+        _trace_call(registry, trace, "recover_video", {"request_id": attempt})
+        axes = _execution(trace)
+        if (attempt, invocation) != mismatch:
+            assert not axes["unresolved_tool_errors"]
+            assert [e["recovered_by_call_index"] for e in axes["recoveries"]] == [3]
+        else:
+            assert [e["status"] for e in axes["unresolved_tool_errors"]] == ["timeout"]

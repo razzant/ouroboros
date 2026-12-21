@@ -598,31 +598,6 @@ _REPORTED = "reported"
 _NO_SEARCH = {"OUROBOROS_WEBSEARCH_BACKEND": "ddgs"}  # the free backend carries no price of its own
 
 
-@pytest.mark.parametrize("analysis, generation, gaps, partial", [
-    ("openai-compatible@google::gemini-helium", "openrouter@team::google/veo-3.1", "Video analysis", "Video generation"),
-    ("openrouter@team::google/gemini-helium", "openai-compatible@google::gemini-omni-1.2-flash", "Video generation", "Video analysis"),
-])
-def test_video_spend_coverage_uses_the_selected_connected_operation(analysis, generation, gaps, partial):
-    from ouroboros.pricing import spend_coverage
-
-    settings = {**_NO_SEARCH, "OUROBOROS_MODEL": "claudexor::codex=fixture",
-                "OUROBOROS_CONNECTIONS": [
-                    {"kind": "openai-compatible", "name": "google", "api_key": "fixture-google",
-                     "base_url": "https://generativelanguage.googleapis.com/v1beta/openai"},
-                    {"kind": "openrouter", "name": "team", "api_key": "fixture-router"},
-                ]}
-    on = {**settings, "OUROBOROS_VIDEO_ANALYSIS_MODEL": analysis, "OUROBOROS_VIDEO_GENERATION_MODEL": generation,
-          "OUROBOROS_MANUAL_PRICING": {analysis: _RATES, generation: _RATES}}
-    with patch("requests.sessions.Session.request") as requests, patch("httpx.Client.request") as httpx:
-        assert spend_coverage(on) == ([gaps], [{"name": partial, "condition": "openrouter_reported"}])
-        assert spend_coverage(settings) == ([], [])  # connected is not selected
-        assert spend_coverage({**on, "OUROBOROS_CONNECTIONS": []}) == ([], [])  # selected but no longer connected
-        assert spend_coverage({**on, "OUROBOROS_VIDEO_ANALYSIS_MODEL": generation,
-                               "OUROBOROS_VIDEO_GENERATION_MODEL": analysis}) == ([], [])  # wrong operation
-        requests.assert_not_called()
-        httpx.assert_not_called()
-
-
 def _api_helper(target_id, ident="helper"):
     return {"subagent_id": ident, "enabled": True, "route": {"kind": "api_model", "target_id": target_id}}
 

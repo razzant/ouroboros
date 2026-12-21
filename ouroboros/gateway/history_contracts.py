@@ -74,7 +74,6 @@ class ChatHistoryQuiz(TypedDict, total=False):
     wait_ended_at: str
     presence_contact: PresenceContact
     host_facts: str
-    video_offer: bool  # history-only host provenance; no internal fingerprint or approval
     answered_index: int
     comment: str
     attachments: List[QuizAnswerFile]

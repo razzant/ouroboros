@@ -1,20 +1,32 @@
 """One sender, one usage row: a remote queue receipt says nothing final about answer or price."""
 
 import asyncio
+import os
+import threading
+import time
+from dataclasses import replace
+from types import SimpleNamespace
 
+import httpx
 import pytest
 
-from ouroboros import route_health, usage_accounting as ua, usage_store
+from ouroboros import model_wait, route_health, usage_accounting as ua, usage_store
+from ouroboros.gateways.video_api import VideoAPIError, _attach_receipt
 from ouroboros.route_inspection import _empirical_route_stats
+from ouroboros.task_results import write_task_result
+from ouroboros.task_store import put_handoffs
+from ouroboros.tool_custody import owner_proof
+from supervisor.tree_census import conflicting_writers, model_handoffs
 
 
 @pytest.fixture
 def request_job(tmp_path, monkeypatch):
     monkeypatch.setenv("OUROBOROS_DATA_DIR", str(tmp_path))
     return ua.AttemptRequest(model="openrouter@work::vendor/model", provider="openrouter", connection="work",
-                             connection_revision="api:work#rev", drive_root=tmp_path, task_id="job-owner",
+                             connection_revision="api:work#rev", drive_root=tmp_path, task_id="job-owner", root_task_id="job-owner",
                              reservation_usd=1.5, global_limit_usd=100, allow_live_fetch=False,
-                             provider_reported_cost_only=True, provider_receipt_binding={"api_surface": "job"})
+                             category="video_generation", prompt_count_basis="", provider_reported_cost_only=True,
+                             provider_receipt_binding={"api_surface": "video_generation", "recipient": "synthetic-bound"})
 
 
 def _stats(req):
@@ -42,6 +54,7 @@ def test_pending_then_revision_checked_terminal_receipt(request_job, monkeypatch
         assert job is submission and ua.last_physical_attempt_capture().state == "unresolved"
         row = _row(attempt)
         assert row["provider_job_status"] == "pending" and row["state"] == "unresolved"
+        assert row["local_response_ended"] is True
         assert not observations and "physical_failure" not in row and row.get("cost_usd") is None
         assert ua.usage_projection(req.drive_root)["unresolved_upper_bound_usd"] == 1.5
         stats = _stats(req)
@@ -63,7 +76,7 @@ def test_pending_then_revision_checked_terminal_receipt(request_job, monkeypatch
         late = "failed" if accepted else "completed"
         assert ua.settle_attempt(attempt, cost_usd=8, cost_final=True, job_status=late,
                                  token_source={"id": "one", "status": late}, expected_revision=row["revision"]) == settled
-        assert observations == [(attempt.attempt_id, accepted)]
+        assert not observations  # Video job completion does not clear or poison Chat connection health.
         assert sent == [attempt.attempt_id] and _row(attempt) == settled
     stats = _stats(req)
     assert stats["cost"] == price and stats["settled_calls"] == stats["calls"] == 1
@@ -94,15 +107,31 @@ def test_job_response_is_explicit_and_unwrapped_for_async_senders(request_job, s
     # The same JSON alone is not authoritative. It leaves ordinary request accounting unchanged.
     ua.execute_physical_attempt(request_job, lambda: job, before_dispatch=reservations.append, extractor=extract)
     ordinary = _row(reservations[1])
-    assert ordinary["state"] == "settled" and "provider_job_status" not in ordinary
+    assert ordinary["state"] == "settled" and "provider_job_status" not in ordinary and "local_response_ended" not in ordinary
+
+
+def test_a_pending_job_without_an_observed_id_is_not_response_end_evidence(request_job):
+    attempts = []
+    body = {"status": "pending"}
+    assert ua.execute_physical_attempt(request_job, lambda: ua.ProviderJob(body, "pending"),
+                                       before_dispatch=attempts.append) is body
+    row = _row(attempts[0])
+    assert row["state"] == "unresolved" and row.get("cost_usd") is None
+    assert "local_response_ended" not in row and "provider_job_status" not in row
 
 
 def test_unpriced_terminal_after_abandonment_accepts_a_later_bill_not_another_answer(request_job):
     req = request_job
     attempts = []
-    ua.execute_physical_attempt(req, lambda: ua.ProviderJob({"status": "pending"}, "pending"),
+    ua.execute_physical_attempt(req, lambda: ua.ProviderJob({"id": "one", "status": "pending"}, "pending"),
                                 before_dispatch=attempts.append)
     attempt, = attempts
+    price = {"attempt_id": attempt.attempt_id, "provider": req.provider, "binding": req.provider_receipt_binding,
+             "cost_usd": 0.97, "evidence_ref": "fixture:bill"}
+    pending = _row(attempt)
+    assert ua.apply_provider_price_receipt(req.drive_root, attempt.attempt_id, price,
+                                           expected_revision=pending["revision"])["status"] == "ineligible"
+    assert _row(attempt) == pending
     ua.terminalize_abandoned_attempt(attempt, reason="owner_task_terminal")
     row = _row(attempt)
     assert _stats(req)["unresolved_calls"] == 1
@@ -113,9 +142,118 @@ def test_unpriced_terminal_after_abandonment_accepts_a_later_bill_not_another_an
     settled = ua.settle_attempt(attempt, token_source={"status": "completed"}, job_status="completed",
                                 expected_revision=row["revision"])
     assert settled["cost_usd"] is None and _stats(req)["accepted_calls"] == 1
-    price = {"attempt_id": attempt.attempt_id, "provider": req.provider, "binding": req.provider_receipt_binding,
-             "cost_usd": 0.97, "evidence_ref": "fixture:bill"}
+    assert ua.apply_provider_price_receipt(req.drive_root, attempt.attempt_id, price,
+                                           expected_revision=row["revision"])["status"] == "stale"
+    assert ua.apply_provider_price_receipt(req.drive_root, attempt.attempt_id,
+            {**price, "binding": dict(price["binding"], recipient="changed")},
+            expected_revision=settled["revision"])["status"] == "ineligible"
+    assert _row(attempt) == settled
     assert ua.apply_provider_price_receipt(req.drive_root, attempt.attempt_id, price,
                                            expected_revision=settled["revision"])["status"] == "applied"
+    assert ua.apply_provider_price_receipt(req.drive_root, attempt.attempt_id, price)["status"] == "duplicate"
+    assert ua.apply_provider_price_receipt(req.drive_root, attempt.attempt_id,
+                                           {**price, "cost_usd": 0.31})["status"] == "conflict"
     stats = _stats(req)
     assert stats["cost"] == 0.97 and stats["accepted_calls"] == stats["calls"] == 1
+
+
+@pytest.mark.parametrize("task_receiver", [True, False], ids=["bound", "tool-owned"])
+def test_warm_census_releases_only_the_accepted_job_answer(request_job, task_receiver):
+    req = request_job
+    write_task_result(req.drive_root, req.task_id, "running", root_task_id=req.root_task_id)
+    task = {"id": req.task_id, "root_task_id": req.root_task_id, "_attempt": 1}
+    owner = model_wait.TaskModelWait(task=task, drive_root=req.drive_root, event_queue=None, worker_slot_held=True)
+    attempts = []
+
+    def handoffs():
+        return [row["attempt_id"] for row in model_handoffs(req.drive_root, req.root_task_id, member_results={req.task_id: {}})]
+
+    try:
+        with model_wait.operation_wait_scope(owner):
+            peer = ua.reserve_attempt(replace(req, category="chat", provider_receipt_binding=None))
+            ua.mark_dispatched(peer, local_answer_owner_pid=os.getpid())
+            ua.mark_unresolved(peer, "awaiting Main response")
+
+            def submit():
+                assert set(handoffs()) == {peer.attempt_id, attempts[0].attempt_id}
+                return ua.ProviderJob({"id": "job-123", "status": "pending"}, "pending")
+
+            ua.execute_physical_attempt(req, submit, before_dispatch=attempts.append, task_receiver=task_receiver)
+            row = _row(attempts[0])
+            assert row.get("local_answer_consumer_id") == (owner.answer_consumer_id if task_receiver else None)
+            assert not owner.closed and handoffs() == [peer.attempt_id]
+            assert row["state"] == "unresolved" and row.get("cost_usd") is None
+
+            put_handoffs(req.drive_root, req.task_id, "launch_handoffs", {"live-recovery": {
+                "state": "claimed", "tool": "recover_video", "owner_proof": owner_proof()}})
+            queue = SimpleNamespace(_queue_lock=threading.Lock(), RUNNING={}, PENDING=[], BUDGET_ROOT_FENCES={})
+            writers = conflicting_writers(queue, req.root_task_id, drive_root=req.drive_root, owner_pause_fence_id="pause")
+            assert any(b["kind"] == "tool_handoff" and b["operation_id"] == "live-recovery" for b in writers)
+            assert [b["attempt_id"] for b in writers if b["kind"] == "model_handoff"] == [peer.attempt_id]
+    finally:
+        owner.close()
+
+
+@pytest.mark.parametrize("task_receiver", [True, False], ids=["main-keeps-writer", "tool-returned"])
+def test_unknown_create_without_id_does_not_retire_a_bound_receiver(request_job, task_receiver):
+    req = request_job
+    write_task_result(req.drive_root, req.task_id, "running", root_task_id=req.root_task_id)
+    attempts = []
+
+    def send():
+        raise VideoAPIError("VIDEO_OUTCOME_UNKNOWN", "response could not be read")
+
+    with model_wait.task_model_wait_scope(task={"id": req.task_id, "root_task_id": req.root_task_id, "_attempt": 1},
+            drive_root=req.drive_root, event_queue=None, worker_slot_held=True):
+        with pytest.raises(VideoAPIError):
+            ua.execute_physical_attempt(req, send, before_dispatch=attempts.append, task_receiver=task_receiver)
+        row = _row(attempts[0])
+        assert row["state"] == "unresolved" and row.get("cost_usd") is None
+        assert not row.get("local_response_ended") and row["physical_failure"]["stage"] == "raised_exception"
+        blockers = model_handoffs(req.drive_root, req.root_task_id, member_results={req.task_id: {}})
+        assert [b["attempt_id"] for b in blockers] == ([row["attempt_id"]] if task_receiver else [])
+
+
+@pytest.mark.parametrize("status,method,path,provider,usage,price", [
+    pytest.param(400, "POST", "https://openrouter.ai/api/v1/videos", "openrouter", {}, 0.0, id="documented-create-refusal"),
+    pytest.param(402, "POST", "https://eu.openrouter.ai/api/v1/videos", "openrouter", {}, 0.0, id="regional-credit-refusal"),
+    pytest.param(429, "POST", "https://openrouter.ai/api/v1/videos", "openrouter", {}, 0.0, id="rate-refusal"),
+    pytest.param(499, "POST", "https://openrouter.ai/api/v1/videos", "openrouter", {}, None, id="cancelled-unknown"),
+    pytest.param(502, "POST", "https://openrouter.ai/api/v1/videos", "openrouter", {}, None, id="server-error-unknown"),
+    pytest.param(502, "POST", "https://openrouter.ai/api/v1/videos", "openrouter", {"cost": .21}, .21, id="server-error-bill"),
+    pytest.param(400, "POST", "https://openrouter.ai/api/v1/videos", "openrouter", {"cost": .21}, .21, id="contrary-bill-wins"),
+    pytest.param(400, "POST", "https://openrouter.ai/api/v1/videos", "openrouter", {"cost": -.21}, None, id="negative-is-not-free"),
+    pytest.param(403, "POST", "https://openrouter.ai/api/v1/videos", "openrouter", {"cost": 0, "is_byok": True}, None, id="byok-partial"),
+    pytest.param(403, "POST", "https://openrouter.ai/api/v1/videos", "openrouter", {"cost": 0, "is_byok": "true"}, None, id="byok-malformed"),
+    pytest.param(403, "POST", "https://openrouter.ai/api/v1/videos", "openrouter", {"cost": .05, "is_byok": True,
+                 "cost_details": {"upstream_inference_cost": .40}}, .45, id="byok-complete"),
+    pytest.param(400, "POST", "", "openrouter", {}, None, id="no-wire-receipt"),
+    pytest.param(404, "GET", "https://openrouter.ai/api/v1/videos/job", "openrouter", {}, None, id="poll-is-not-create"),
+    pytest.param(400, "POST", "https://openrouter.ai/api/v1/chat/completions", "openrouter", {}, None, id="chat-is-not-video"),
+    pytest.param(400, "POST", "https://generativelanguage.googleapis.com/v1beta/interactions", "openai-compatible", {}, None, id="gemini-unknown"),
+])
+def test_create_failure_bills_only_exact_cash_evidence_or_documented_rejection(request_job, monkeypatch,
+        status, method, path, provider, usage, price):
+    req = replace(request_job, provider=provider, reservation_usd=None, force_unknown_reservation=True)
+    monkeypatch.setattr(ua, "estimate_cost_optional", lambda *a, **k: pytest.fail("video errors must not use text prices"))
+    payload = {"error": {"code": status, "message": "Synthetic error"}}
+    if usage:
+        payload["error"]["usage"] = usage
+    error = VideoAPIError("VIDEO_PROVIDER_REJECTED", "Synthetic response", status_code=status)
+    if path:
+        _attach_receipt(error, httpx.Response(status, json=payload), method, path, time.monotonic() + 30)
+    attempts = []
+
+    def send():
+        raise error
+
+    with pytest.raises(VideoAPIError):
+        ua.execute_physical_attempt(req, send, before_dispatch=attempts.append, task_receiver=False)
+    row = _row(attempts[0])
+    assert row["physical_failure"]["provider_status_code"] == status
+    assert row.get("cost_usd") == price and (row.get("cost_final") is True) == (price is not None)
+    assert row["state"] == ("settled" if price is not None else "unresolved")
+    if price == 0:
+        assert row["settle_reason"] == "video_create_rejected"
+    if usage.get("cost", 0) < 0 or usage.get("is_byok") == "true":
+        assert row.get("cost_invalid") is True

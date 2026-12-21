@@ -126,7 +126,7 @@ LOCAL_READONLY_SUBAGENT_TOOL_NAMES: frozenset[str] = frozenset({
     # This child's own callable catalog (the name-miss answer points here) and the loader
     # of a permitted schema a route's ceiling or Nano left out; neither grants a tool.
     # Installed and connected-source skill discovery (read-only; mutations stay with root).
-    "list_available_tools", "enable_tools", "list_image_models", "list_skills", "skill_search",
+    "list_available_tools", "enable_tools", "list_image_models", "list_video_models", "list_skills", "skill_search",
     TOOL_GATEWAY_NAME, MCP_GATEWAY_TOOL_NAME,
 })
 
@@ -181,6 +181,7 @@ ACTING_SUBAGENT_TOOL_NAMES: frozenset[str] = frozenset({
     "web_search", "browse_page", "browser_action", "analyze_screenshot", "vlm_query", "view_image",
     "ocr_pdf", "extract_pdf_text", "youtube_transcript", "extract_video_frames", "read_archive",
     "list_available_tools", "enable_tools", "list_image_models", "generate_image", "recover_image",
+    "list_video_models", "generate_video", "recover_video",
     "list_skills", "skill_search",
     TOOL_GATEWAY_NAME, MCP_GATEWAY_TOOL_NAME,
 })
@@ -595,7 +596,7 @@ OBSERVE_WORLD_MUTATION_TOOLS: frozenset[str] = frozenset({
     # writing files, running processes, integrating patches
     "write_file", "edit_text", "apply_patch", "edit_batch",
     "generate_image", "recover_image",
-    "inspect_video", "generate_video", "recover_video",
+    "generate_video", "recover_video",
     "run_command", "run_script", "start_service", "stop_service", "verify_and_record",
     "skill_exec",  # an enabled skill's script
     # repository refs the catalog marks mutates_worktree

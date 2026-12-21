@@ -95,10 +95,11 @@ types match its encoding. No network work runs in the transaction.
   finalize a nonfinal `settled` price, including after an error reply with a
   malformed bill. It cannot release the attempt or replace a final price, and
   leaves open-set/continuation ownership unchanged.
-- An accepted asynchronous `ProviderJob` (video generation) stays `unresolved`
-  without a physical failure while queued. An observation of that original job
-  records its terminal `provider_job_status` and any failure together with
-  settlement. A later media bill refines the same attempt, not a second send.
+- An accepted pending `ProviderJob` ([video generation](VIDEO_GENERATION.md))
+  stays `unresolved` without a physical failure. `local_response_ended` tells
+  the writer census that the local reply arrived; the tool still owns its
+  work until it returns. Settlement records the observed terminal
+  `provider_job_status` and any failure. A later bill refines the same attempt.
 - `mark_dispatched` re-checks known spend against the global, root and group
   limits and the owner Pause/admission fences in the same transaction. Reserve
   records a request's independent root maximum apart from the original root

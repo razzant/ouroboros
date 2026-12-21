@@ -1,4 +1,4 @@
-"""Fixture-based request, reply, and custody tests; no provider credentials or sockets."""
+"""Fixture-based text-to-video request, reply and custody tests; no provider credentials or sockets."""
 
 import base64
 import json
@@ -9,7 +9,6 @@ import pytest
 
 from ouroboros.gateways import video_api as api
 from ouroboros.transport_custody import ProviderNotDispatched, is_pre_dispatch_transport_failure
-from tests._safety_fixtures import settings_install as install
 
 OR_BASE = "https://eu.openrouter.ai/api/v1"
 GOOGLE_BASE = "https://generativelanguage.googleapis.com/v1beta"
@@ -20,10 +19,13 @@ GEMINI = {"video_backend": "gemini", "base_url": GOOGLE_BASE + "/openai/", "api_
           "default_headers": {"authorization": "wrong", "cookie": "wrong"}}
 MP4 = bytes.fromhex("000000186674797069736f6d0000000069736f6d69736f32")
 ENCODED = base64.b64encode(MP4).decode()
-OR_MODEL = "google/veo-3.1"
-G_MODEL = "gemini-omni-1.2-flash"
+# Identities outside any documented list: the gateway keeps no model allowlist.
+OR_MODEL = "fixture-lab/text-video-1"
+G_MODEL = "fixture-gemini-video"
+TAKE = {"duration": 8, "resolution": "720p", "aspect_ratio": "16:9"}
 POLL = OR_BASE + "/videos/job_001"
 CONTENT = POLL + "/content?index=0"
+FILE = GOOGLE_BASE + "/files/clip-7"
 
 
 def _wire(monkeypatch, replies):
@@ -46,215 +48,239 @@ def _wire(monkeypatch, replies):
     return seen, timeouts
 
 
-def _submit(target, model, prompt, **kwargs):
-    return api.start_video(target, api.generation_body(target, model, prompt, **kwargs))
+def _clip():
+    return httpx.Response(200, content=MP4, headers={"Content-Type": "video/mp4"})
 
 
-@pytest.mark.parametrize(('finish', 'expected'), [
-    ('stop', 'OK'), ('commentary', 'VIDEO_RESULT_INVALID'), (None, 'VIDEO_OUTCOME_UNKNOWN')])
-def test_approved_chat_keeps_raw_reply_and_exact_price_binding(install, tmp_path, monkeypatch, finish, expected):
-    from ouroboros import openrouter_cost as cost, owner_quiz, usage_store
-    from ouroboros.observability import read_call_payload
-    from ouroboros.task_results import STATUS_RUNNING, write_task_result
-    from ouroboros.tools.registry import ToolContext, ToolRegistry
-    from ouroboros.video_routes import VIDEO_MODEL_SETTINGS
-    from scripts.reconcile_openrouter_cost import reconcile_selected
-
-    monkeypatch.setattr(httpx.HTTPTransport, 'handle_request', lambda *_: pytest.fail('unexpected live request'))
-    monkeypatch.setattr('ouroboros.safety.check_safety', lambda *a, **kw: (True, ''))
-    monkeypatch.setenv('OPENROUTER_API_KEY', 'fixture-key')
-    install.write_text(json.dumps({VIDEO_MODEL_SETTINGS['read']: 'openrouter::google/gemini-helium'}), encoding='utf-8')
-    repo, workspace = tmp_path / 'repo', tmp_path / 'workspace'
-    repo.mkdir()
-    workspace.mkdir()
-    ctx = ToolContext(repo_dir=repo, drive_root=install.parent, task_id='video-chat',
-                      workspace_root=workspace, workspace_mode='external')
-    ctx.current_chat_id = 1
-    ctx.owner_wait_callback = lambda *_a, **_kw: None
-    write_task_result(ctx.drive_root, ctx.task_id, STATUS_RUNNING, chat_id=1)
-    registry = ToolRegistry(repo, ctx.drive_root)
-    registry.set_context(ctx)
-    (workspace / 'clip.mp4').write_bytes(MP4)
-    args = {'file_path': 'clip.mp4', 'prompt': 'What happened?'}
-    source = {'id': 'gen-42', 'choices': [{'finish_reason': finish, 'message': {'content': 'One bird'}}],
-              'usage': {'prompt_tokens': 90, 'completion_tokens': 2, 'response_finish_reason': 'stop'}}
-    if finish is None:  # On an HTTP failure, only the header identifies this generation.
-        source = {'error': {'code': 502, 'message': 'private failure'}}
-        response = httpx.Response(502, json=source, headers={'x-generation-id': 'gen-42'})
-    else:
-        response = httpx.Response(200, json=source)
-    seen, _ = _wire(monkeypatch, [response])
-    first = registry.execute_result('inspect_video', args)
-    questions = owner_quiz.quiz_states(ctx.drive_root, ctx.task_id)
-    assert len(questions) == 1, first
-    (quiz_id,) = questions
-    assert not seen and owner_quiz.record_answered(ctx.drive_root, ctx.task_id, quiz_id=quiz_id,
-                                                   option_index=0, request_id='approved')['ok']
-    ctx._owner_wait_requested = ''
-    result = registry.execute_result('inspect_video', args)
-    assert result.code == expected and ('One bird' in result.text) == (expected == 'OK'), result
-    assert 'private failure' not in result.text
-    assert [request.method for request in seen] == ['POST']
-    attempt = json.loads((result.producer_text or result.text).rsplit('\n', 1)[1])['request_id']
-    assert read_call_payload(ctx.drive_root, task_id=ctx.task_id, call_id=attempt + '_video_response')[1] == source
-    with usage_store.read(ctx.drive_root) as txn:
-        row = txn.attempt(attempt)
-    assert not row.get('cost_final') and row.get('cost_usd') is None
-    assert row['provider_receipt_binding'] == {**cost.binding_for_target({
-        'provider': 'openrouter', 'base_url': 'https://openrouter.ai/api/v1', 'api_key': 'fixture-key'}),
-        'generation_id': 'gen-42'}
-    assert reconcile_selected(ctx.drive_root, [attempt])[0]['binding_available']
-    receipt = cost.retain_generation_receipt(ctx.drive_root, row, {'data': {'id': 'gen-42', 'total_cost': 0.21}})
-    priced = cost.apply_retained_receipt(ctx.drive_root, attempt, receipt, expected_revision=row['revision'])
-    assert priced['status'] == 'applied' and priced['row']['cost_usd'] == 0.21
-
-
-def test_sealed_chat_refuses_stream_tools_and_redirects(monkeypatch):
-    body = api.analysis_body(OR, 'google/gemini-3.8-flash', 'Inspect', MP4, 'video/mp4')
-    seen, _ = _wire(monkeypatch, [httpx.Response(307, headers={'Location': 'https://other.invalid'})])
-    for changed in (dict(body, stream=True), dict(body, tools=[{'type': 'function'}])):
-        with pytest.raises(ProviderNotDispatched):
-            api.read_video(OR, changed)
-    assert not seen
-    with pytest.raises(api.VideoAPIError) as error:
-        api.read_video(OR, body)
-    assert len(seen) == 1 and error.value.status_code == 307
-
-
-def test_openrouter_inline_video_wire(monkeypatch):
-    source = {"choices": [{"message": {"content": "Many things happened."}}],
-              "usage": {"prompt_tokens": 30, "completion_tokens": 7, "cost": 0.125, "discard": "not usage"}}
-    seen, timeouts = _wire(monkeypatch, [httpx.Response(200, json=source)])
-    body = api.analysis_body(OR, "google/gemini-3.8-flash", "What happened?", MP4, "video/mp4", {"zdr": True})
-    result = api.read_video(OR, body, timeout_sec=0.25)
-    assert result == source and api.analysis_text('openrouter', result) == 'Many things happened.'
-    request, = seen
-    assert request.method == "POST"
-    assert str(request.url) == OR_BASE + "/chat/completions"
-    assert request.headers["authorization"] == "Bearer fixture-key"
-    assert request.headers["http-referer"] == "https://example.test/"
-    assert "cookie" not in request.headers
-    assert timeouts[0].as_dict() == dict.fromkeys(("read", "write", "connect", "pool"), 0.25)
-    assert json.loads(request.content) == {
-        "model": "google/gemini-3.8-flash", "stream": False, "provider": {"zdr": True},
-        "plugins": [{"id": "context-compression", "enabled": False}],
-        "messages": [{"role": "user", "content": [{"type": "text", "text": "What happened?"},
-                     {"type": "video_url", "video_url": {"url": f"data:video/mp4;base64,{ENCODED}"}}]}],
-    }
-
-
-def test_gemini_inline_video_wire_and_no_retention(monkeypatch):
-    reply = {"status": "completed", "steps": [{"type": "thought", "content": [{"type": "text", "text": "private"}]},
-             {"type": "model_output", "content": [{"type": "text", "text": "First"},
-                                                   {"type": "text", "text": "Second"}]}],
-             "usage": {"total_input_tokens": 80, "total_output_tokens": 2}}
-    seen, _ = _wire(monkeypatch, [httpx.Response(200, json=reply)])
-    result = api.read_video(GEMINI, api.analysis_body(GEMINI, "gemini-3.8-flash", "What happened?", MP4, "video/mp4"))
-    assert result == reply and api.analysis_text('gemini', result) == 'First\nSecond'
-    request, = seen
-    assert request.method == "POST" and str(request.url) == GOOGLE_BASE + "/interactions"
-    assert request.headers["x-goog-api-key"] == "fixture-google"
-    assert request.headers["api-revision"] == "2026-05-20"
-    assert "authorization" not in request.headers and "cookie" not in request.headers
-    assert json.loads(request.content) == {"model": "gemini-3.8-flash", "store": False, "stream": False,
-        "input": [{"type": "video", "mime_type": "video/mp4", "data": ENCODED},
-                  {"type": "text", "text": "What happened?"}]}
+def _submit(target, model, prompt="A garden", **kwargs):
+    return api.start_video(target, api.generation_body(target, model, prompt, **{**TAKE, **kwargs}))
 
 
 def test_openrouter_submit_poll_and_download_same_regional_job(monkeypatch):
-    job = {"id": "job_001", "polling_url": POLL, "status": "pending"}
-    done = {**job, "status": "completed", "unsigned_urls": [CONTENT], "urls": ["https://example.test/signed"],
+    submitted = {"id": "job_001", "polling_url": POLL, "status": "pending"}
+    # This status reply omits polling_url: the locator validated at submission still names the job.
+    done = {"id": "job_001", "status": "completed", "unsigned_urls": [CONTENT], "urls": ["https://example.test/signed"],
             "usage": {"cost": 0.2, "is_byok": False, "unknown": "discard"}}
-    seen, _ = _wire(monkeypatch, [httpx.Response(202, json=job), httpx.Response(200, json=done),
-                                  httpx.Response(200, content=MP4, headers={"Content-Type": "video/mp4"})])
-    pending = _submit(OR, OR_MODEL, "A landscape", provider_policy={"only": ["google-vertex"], "data_collection": "deny"})
-    assert pending == {"id": job["id"], "status": job["status"], "usage": {}}
+    seen, timeouts = _wire(monkeypatch, [httpx.Response(202, json=submitted), httpx.Response(200, json=done), _clip()])
+    body = api.generation_body(OR, OR_MODEL, "A landscape", duration=6, resolution="1080p", aspect_ratio="9:16",
+                               generate_audio=False, provider_policy={"only": ["fixture-upstream"], "data_collection": "deny"})
+    pending = api.start_video(OR, body, timeout_sec=0.25)
+    assert pending == {"id": "job_001", "status": "pending", "usage": {}, "polling_url": POLL}
     completed = api.poll_video(OR, pending)
-    assert completed == {"id": "job_001", "status": "completed", "content_url": CONTENT,
-                         "usage": {"cost": 0.2, "is_byok": False}}
+    assert completed == {"id": "job_001", "status": "completed", "usage": {"cost": 0.2, "is_byok": False},
+                         "polling_url": POLL, "content_url": CONTENT}
+    assert completed.source == done  # signed URLs and unknown fields stay in the private reply
     assert api.download_video(OR, completed) == MP4
-    assert [(r.method, str(r.url)) for r in seen] == [
-        ("POST", OR_BASE + "/videos"), ("GET", POLL), ("GET", CONTENT)]
-    assert all(r.headers["authorization"] == "Bearer fixture-key" for r in seen)
-    assert json.loads(seen[0].content) == {"model": OR_MODEL, "prompt": "A landscape", "duration": 8,
-        "resolution": "720p", "aspect_ratio": "16:9", "provider": {"only": ["google-vertex"], "data_collection": "deny"}}
+    assert [(r.method, str(r.url)) for r in seen] == [("POST", OR_BASE + "/videos"), ("GET", POLL), ("GET", CONTENT)]
+    assert all(r.headers["authorization"] == "Bearer fixture-key" and r.headers["http-referer"] == "https://example.test/"
+               and "cookie" not in r.headers for r in seen)
+    assert timeouts[0].as_dict() == dict.fromkeys(("read", "write", "connect", "pool"), 0.25)
+    assert json.loads(seen[0].content) == {"model": OR_MODEL, "prompt": "A landscape", "duration": 6,
+        "resolution": "1080p", "aspect_ratio": "9:16", "generate_audio": False,
+        "provider": {"only": ["fixture-upstream"], "data_collection": "deny"}}
 
 
 @pytest.mark.parametrize("start_state", ["completed", "in_progress"])
 def test_gemini_one_submit_and_retrieve_by_id_only(monkeypatch, start_state):
     complete = {"id": "v1_job", "status": "completed", "steps": [{"type": "model_output", "content": [
         {"type": "video", "mime_type": "video/mp4", "data": ENCODED}]}]}
-    responses = [httpx.Response(200, json=complete)] if start_state == "completed" else [
+    replies = [httpx.Response(200, json=complete)] if start_state == "completed" else [
         httpx.Response(200, json={"id": "v1_job", "status": "in_progress", "polling_url": "https://example.test/"}),
         httpx.Response(200, json=complete)]
-    seen, _ = _wire(monkeypatch, responses)
-    job = _submit(GEMINI, G_MODEL, "A piano")
-    assert job["status"] == start_state
+    seen, _ = _wire(monkeypatch, replies)
+    job = _submit(GEMINI, G_MODEL, "A piano", duration=15, resolution="4k", aspect_ratio="9:16")
     if start_state == "in_progress":
         assert job == {"id": "v1_job", "status": "in_progress", "usage": {}}
         job = api.poll_video(GEMINI, job)
-        assert seen[1].method == "GET" and str(seen[1].url) == GOOGLE_BASE + "/interactions/v1_job"
     assert job == {"id": "v1_job", "status": "completed", "usage": {}, "mp4": ENCODED}
     assert api.download_video(GEMINI, job) == MP4
-    assert [r.method for r in seen] == (["POST", "GET"] if start_state == "in_progress" else ["POST"])
-    assert json.loads(seen[0].content) == {"model": G_MODEL, "input": "A piano", "store": True,
-        "stream": False, "background": False,
-        "response_format": {"type": "video", "duration": "8s", "resolution": "720p", "aspect_ratio": "16:9", "delivery": "uri"}}
+    assert [(r.method, str(r.url)) for r in seen] == [("POST", GOOGLE_BASE + "/interactions")] + (
+        [("GET", GOOGLE_BASE + "/interactions/v1_job")] if start_state == "in_progress" else [])
+    assert all(r.headers["x-goog-api-key"] == "fixture-google" and "api-revision" not in r.headers
+               and "authorization" not in r.headers and "cookie" not in r.headers for r in seen)
+    assert json.loads(seen[0].content) == {"model": G_MODEL, "input": "A piano", "store": True, "stream": False,
+        "background": False, "response_format": {"type": "video", "duration": "15s", "resolution": "4k",
+                                                 "aspect_ratio": "9:16", "delivery": "uri"}}
 
 
-@pytest.mark.parametrize("policy", [{"zdr": True}, {"only": []}, {"allow_fallbacks": False}, {"sort": "price"}])
-def test_unexpressible_generation_policy_never_dispatches(monkeypatch, policy):
+@pytest.mark.parametrize("state", ["ACTIVE", "PROCESSING"])
+def test_gemini_file_output_is_read_only_for_its_own_interaction(monkeypatch, state):
+    reply = {"id": "v1_job", "status": "completed", "output_video": {"uri": "files/clip-7"},
+             "steps": [{"type": "model_output", "content": [{"type": "video", "mime_type": "video/mp4", "uri": FILE}]}]}
+    meta = {"name": "files/clip-7", "state": state, "mimeType": "video/mp4", "sizeBytes": str(len(MP4))}
+    seen, _ = _wire(monkeypatch, [httpx.Response(200, json=reply), httpx.Response(200, json=meta), _clip()])
+    job = _submit(GEMINI, G_MODEL)
+    assert job == {"id": "v1_job", "status": "completed", "usage": {}, "file_id": "clip-7"}
+    with pytest.raises(ProviderNotDispatched):  # a hand-built receipt cannot name a file
+        api.download_video(GEMINI, dict(job))
+    assert len(seen) == 1
+    if state == "ACTIVE":
+        assert api.download_video(GEMINI, job) == MP4
+    else:
+        with pytest.raises(api.VideoAPIError, match="not an active MP4") as error:
+            api.download_video(GEMINI, job)
+        assert error.value.file_state == "PROCESSING"
+    assert [str(r.url) for r in seen] == [GOOGLE_BASE + "/interactions", FILE] + (
+        [FILE + ":download?alt=media"] if state == "ACTIVE" else [])
+    assert all(r.headers["x-goog-api-key"] == "fixture-google" for r in seen)
+
+
+@pytest.mark.parametrize("reply", [
+    {"output_video": {"data": ENCODED}, "steps": [{"type": "model_output", "content": [
+        {"type": "video", "mime_type": "video/mp4", "uri": "https://example.test/files/clip-7"}]}]},
+    {"output_video": {"uri": "files/clip-7"}, "steps": [{"type": "model_output", "content": [
+        {"type": "video", "uri": "files/clip-8"}]}]},
+    {"steps": [{"type": "thought", "content": [{"type": "video", "uri": "files/clip-7"}]},
+               {"type": "model_output", "content": [{"type": "video", "uri": "files/../clip-7"}]}]},
+    {"output_video": {"uri": "files/clip-7", "mime_type": "video/quicktime"}, "steps": [{"type": "model_output",
+        "content": [{"type": "video", "mime_type": "video/webm", "uri": FILE}]}]},
+])
+def test_gemini_ignores_foreign_ambiguous_or_non_mp4_video_references(monkeypatch, reply):
+    seen, _ = _wire(monkeypatch, [httpx.Response(200, json={"id": "v1_job", "status": "completed", **reply})])
+    job = _submit(GEMINI, G_MODEL)
+    assert job == {"id": "v1_job", "status": "completed", "usage": {}}
+    with pytest.raises(api.VideoAPIError) as error:
+        api.download_video(GEMINI, job)
+    assert error.value.code == "VIDEO_DOWNLOAD_FAILED" and len(seen) == 1
+
+
+def test_failed_jobs_keep_their_counters_and_a_malformed_byok_marker():
+    job = api._job("gemini", GOOGLE_BASE, {"id": "v1_job", "status": "requires_action", "usage": {"total_tokens": 9}})
+    assert job == {"id": "v1_job", "status": "failed", "usage": {"total_tokens": 9}}
+    job = api._job("openrouter", OR_BASE, {"id": "job_001", "status": "failed", "usage": {"cost": 0.4, "is_byok": "no"}})
+    assert job["usage"] == {"cost": 0.4, "is_byok": None}  # present but malformed: never read as absent, so never retail
+
+
+@pytest.mark.parametrize(("target", "change"), [
+    (OR, {"duration": True}), (OR, {"duration": 0}), (OR, {"duration": "8"}), (OR, {"duration": 8.0}),
+    (OR, {"resolution": "720 p"}), (OR, {"resolution": "hd"}), (OR, {"resolution": 720}),
+    (OR, {"aspect_ratio": "16x9"}), (OR, {"aspect_ratio": "0:9"}), (OR, {"generate_audio": 1}),
+    (OR, {"model": " "}), (OR, {"prompt": ""}), (GEMINI, {"generate_audio": True}), (GEMINI, {"generate_audio": False}),
+])
+def test_take_values_are_refused_by_wire_shape(target, change):
+    args = {"model": OR_MODEL, "prompt": "A garden", **TAKE, **change}
+    with pytest.raises(api.VideoAPIError) as error:
+        api.generation_body(target, args.pop("model"), args.pop("prompt"), **args)
+    assert error.value.code == "VIDEO_INPUT_INVALID"
+
+
+def test_documented_ranges_belong_to_the_route_not_the_gateway():
+    body = api.generation_body(GEMINI, "fixture-later-video", "A garden", duration=21, resolution="1440p",
+                               aspect_ratio="4:3")
+    assert body["response_format"] == {"type": "video", "duration": "21s", "resolution": "1440p",
+                                       "aspect_ratio": "4:3", "delivery": "uri"}
+
+
+@pytest.mark.parametrize(("target", "policy"), [
+    (OR, {"zdr": True}), (OR, {"only": []}), (OR, {"allow_fallbacks": False}), (OR, {"sort": "price"}),
+    (GEMINI, {"only": ["fixture-upstream"]}),
+])
+def test_unexpressible_generation_policy_never_dispatches(monkeypatch, target, policy):
     seen, _ = _wire(monkeypatch, [])
     with pytest.raises(api.VideoAPIError) as error:
-        _submit(OR, OR_MODEL, "A garden", provider_policy=policy)
+        _submit(target, OR_MODEL, provider_policy=policy)
     assert error.value.code == "VIDEO_POLICY_UNSUPPORTED" and seen == []
 
 
-@pytest.mark.parametrize("url", [None, "https://example.test/videos/job_001", OR_BASE + "/videos/other"])
+@pytest.mark.parametrize("url", [None, "https://example.test/videos/job_001", "https://openrouter.ai/api/v1/videos/job_001",
+                                 OR_BASE + "/videos/other"])
 def test_job_and_bill_are_retained_without_trusting_provider_locators(monkeypatch, url):
-    submitted = {"id": "job_001", "status": "pending", "polling_url": url}
-    ended = {**submitted, "status": "completed", "unsigned_urls": [url], "usage": {"cost": 0.25}}
-    seen, _ = _wire(monkeypatch, [httpx.Response(202, json=submitted), httpx.Response(200, json=ended)])
-    pending = _submit(OR, OR_MODEL, "Garden")
-    job = api.poll_video(OR, pending)
-    assert str(seen[1].url) == POLL
-    assert job == {"id": "job_001", "status": "completed", "usage": {"cost": 0.25}}
+    seen, _ = _wire(monkeypatch, [httpx.Response(202, json={"id": "job_001", "status": "pending", "polling_url": url})])
+    pending = _submit(OR, OR_MODEL)
+    assert pending == {"id": "job_001", "status": "pending", "usage": {}}
+    with pytest.raises(ProviderNotDispatched):
+        api.poll_video(OR, pending)
+    ended = api._job("openrouter", OR_BASE, {"id": "job_001", "status": "completed", "unsigned_urls": [url],
+                                             "usage": {"cost": 0.25}})
+    assert ended == {"id": "job_001", "status": "completed", "usage": {"cost": 0.25}}
     with pytest.raises(api.VideoAPIError, match="no authenticated MP4 locator"):
-        api.download_video(OR, job)
-    assert len(seen) == 2
+        api.download_video(OR, ended)
+    assert len(seen) == 1
 
 
 def test_poll_receipt_cannot_replace_known_id(monkeypatch):
-    _wire(monkeypatch, [httpx.Response(200, json={"id": "other", "status": "completed", "polling_url": POLL})])
-    with pytest.raises(api.VideoAPIError, match="different video job"):
+    other = {"id": "other", "status": "completed", "polling_url": POLL}
+    _wire(monkeypatch, [httpx.Response(200, json=other)])
+    with pytest.raises(api.VideoAPIError, match="different video job") as error:
         api.poll_video(OR, {"id": "job_001", "status": "pending", "polling_url": POLL})
+    assert error.value.body == other
 
 
 def test_redirect_does_not_repeat_with_credential(monkeypatch):
     seen, _ = _wire(monkeypatch, [httpx.Response(302, headers={"Location": "https://example.test/"})])
     with pytest.raises(api.VideoAPIError) as error:
         api.download_video(OR, {"id": "job_001", "status": "completed", "content_url": CONTENT})
-    assert error.value.status_code == 302 and len(seen) == 1
+    assert error.value.status_code == 302 and len(seen) == 1 and getattr(error.value, "response", None) is None
     assert str(seen[0].url) == CONTENT and "example.test" not in str(error.value)
 
 
-@pytest.mark.parametrize(("response", "code", "status"), [
-    (httpx.ConnectError("fixture-key"), "VIDEO_NOT_DISPATCHED", None),
-    (httpx.ReadTimeout("fixture-key"), "VIDEO_OUTCOME_UNKNOWN", None),
-    (httpx.Response(503, text="fixture-key"), "VIDEO_OUTCOME_UNKNOWN", 503),
-    (httpx.Response(429, text="fixture-key"), "VIDEO_RATE_LIMITED", 429),
-    (httpx.Response(200, text="fixture-key"), "VIDEO_OUTCOME_UNKNOWN", None),
+@pytest.mark.parametrize(("response", "code", "status", "body", "received"), [
+    (httpx.ConnectError("fixture-key"), "VIDEO_NOT_DISPATCHED", None, None, False),
+    (httpx.ReadTimeout("fixture-key"), "VIDEO_OUTCOME_UNKNOWN", None, None, False),
+    (httpx.Response(503, text="fixture-key"), "VIDEO_OUTCOME_UNKNOWN", 503, None, True),
+    (httpx.Response(429, text="fixture-key"), "VIDEO_RATE_LIMITED", 429, None, True),
+    (httpx.Response(400, json={"error": {"code": 400, "message": "fixture-key refused"}}), "VIDEO_PROVIDER_REJECTED",
+     400, {"error": {"code": 400, "message": "fixture-key refused"}}, True),
+    (httpx.Response(401), "VIDEO_PROVIDER_REJECTED", 401, None, True),
+    (httpx.Response(307, headers={"Location": "https://example.test/"}), "VIDEO_OUTCOME_UNKNOWN", 307, None, False),
+    (httpx.Response(200, text="fixture-key"), "VIDEO_OUTCOME_UNKNOWN", None, None, False),
 ])
-def test_failure_is_typed_sanitized_and_single_submit(monkeypatch, response, code, status):
+def test_failure_is_typed_sanitized_and_single_submit(monkeypatch, response, code, status, body, received):
+    expected = response.content if received else None
     seen, _ = _wire(monkeypatch, [response])
     with pytest.raises(api.VideoAPIError) as error:
-        _submit(OR, OR_MODEL, "A garden")
-    assert error.value.code == code and error.value.status_code == status and len(seen) == 1
+        _submit(OR, OR_MODEL)
+    assert (error.value.code, error.value.status_code, error.value.body) == (code, status, body) and len(seen) == 1
+    # Only a complete bounded error reply leaves a witness, and the witness carries no request credential or header.
+    witness = getattr(error.value, "response", None)
+    assert (None if witness is None else witness.content) == expected
+    if witness is not None:
+        assert witness.status_code == status and set(witness.headers) <= {"content-type", "content-length"}
+        assert str(witness.request.url) == OR_BASE + "/videos" and "authorization" not in witness.request.headers
     assert "fixture-key" not in "".join(traceback.format_exception(error.value))
     assert is_pre_dispatch_transport_failure(error.value) == (code == "VIDEO_NOT_DISPATCHED")
+    assert api.openrouter_video_create_rejected(error.value, error.value.body) is (status == 400)
 
 
-def test_result_byte_limit_without_content_length(monkeypatch):
+REFUSED = {"error": {"code": 402, "message": "Insufficient credits"}}
+
+
+class _Cut(httpx.SyncByteStream):
+    def __iter__(self):
+        yield b'{"error": {"code": 402'
+        raise httpx.ReadTimeout("read deadline")
+
+
+@pytest.mark.parametrize(("call", "response", "rejected"), [
+    ("create", httpx.Response(402, json=REFUSED), True),
+    ("create", httpx.Response(402, json={"error": {"code": "402"}}), False),
+    ("create", httpx.Response(413, json=REFUSED), False),
+    ("create", httpx.Response(402, json={**REFUSED, "id": "job_001", "status": "failed"}), False),
+    ("create", httpx.Response(499, json={"error": {"code": 499}}), False),
+    ("create", httpx.Response(402, stream=_Cut(), headers={"Content-Type": "application/json"}), False),
+    ("poll", httpx.Response(404, json={"error": {"code": 404}}), False),
+    ("gemini", httpx.Response(400, json={"error": {"code": 400}}), False),
+])
+def test_create_refusal_is_read_only_from_this_errors_own_post_receipt(monkeypatch, call, response, rejected):
+    _wire(monkeypatch, [response])
+    with pytest.raises(api.VideoAPIError) as error:
+        if call == "poll":
+            api.poll_video(OR, {"id": "job_001", "status": "pending", "polling_url": POLL})
+        else:
+            _submit(GEMINI if call == "gemini" else OR, OR_MODEL)
+    assert api.openrouter_video_create_rejected(error.value, error.value.body) is rejected
+    if rejected:
+        assert not api.openrouter_video_create_rejected(error.value, {"error": {"code": 402}})  # another payload
+        copied = api.VideoAPIError(error.value.code, str(error.value), status_code=402)
+        copied.response, copied.body = error.value.response, error.value.body
+        assert not api.openrouter_video_create_rejected(copied, copied.body)  # a receipt taken from another error
+
+
+def test_clip_bound_matches_send_video_and_holds_without_content_length(monkeypatch):
+    from ouroboros.tools.core_artifacts import _MAX_VIDEO_FILE_BYTES
+
+    assert api.MAX_VIDEO_BYTES == _MAX_VIDEO_FILE_BYTES  # a deliverable paid clip is never refused here
+
     class Stream(httpx.SyncByteStream):
         def __iter__(self):
             yield MP4
@@ -267,27 +293,36 @@ def test_result_byte_limit_without_content_length(monkeypatch):
     assert error.value.code == "VIDEO_DOWNLOAD_FAILED" and len(seen) == 1
 
 
-def test_missing_text_preserves_original_envelope(monkeypatch):
-    _wire(monkeypatch, [httpx.Response(200, json={"usage": {"cost": 0, "unknown": "discard"}})])
-    result = api.read_video(OR, api.analysis_body(OR, "google/gemini-3.8-flash", "What happened?", MP4, "video/mp4"))
-    assert result == {'usage': {'cost': 0, 'unknown': 'discard'}} and api.analysis_text('openrouter', result) is None
+def test_public_read_and_credentials_reach_only_their_official_api(monkeypatch):
+    seen, _ = _wire(monkeypatch, [httpx.Response(200, json={"data": []})])
+    assert api.request_json("GET", "https://openrouter.ai/api/v1/videos/models", {}, timeout_sec=1) == {"data": []}
+    assert "authorization" not in seen[0].headers and "x-goog-api-key" not in seen[0].headers
+    for url, headers, body in [
+        ("https://example.test/api/v1/videos/models", {}, None),
+        ("http://openrouter.ai/api/v1/videos/models", {}, None),
+        ("https://openrouter.ai.example.test/api/v1/videos/models", {}, None),
+        ("https://openrouter.ai/api/v1/../v1/keys", {}, None),
+        (FILE + "#fragment", {}, None),
+        ("https://openrouter.ai/api/v1/videos/models", {"x-goog-api-key": "fixture-google"}, None),
+        (GOOGLE_BASE + "/interactions/v1_job", {"Authorization": "Bearer fixture-key"}, None),
+        (OR_BASE + "/videos/models", {}, {"query": "a GET carries no body"}),
+    ]:
+        with pytest.raises(ProviderNotDispatched):
+            api.request_json("GET", url, headers, body=body)
+    assert len(seen) == 1
 
 
-def test_inline_request_bound_applies_to_encoded_body(monkeypatch):
+@pytest.mark.parametrize(("target", "change"), [
+    (OR, {"input_references": [{"type": "image_url", "image_url": {"url": "https://example.test/a.png"}}]}),
+    (OR, {"prompt": ["A garden"]}),
+    (GEMINI, {"input": [{"type": "image", "uri": "files/clip-7"}, {"type": "text", "text": "A garden"}]}),
+    (GEMINI, {}),  # a text body over the request bound set below
+])
+def test_only_bounded_text_bodies_are_submitted(monkeypatch, target, change):
     seen, _ = _wire(monkeypatch, [])
-    monkeypatch.setattr(api, "_MAX_REQUEST_BYTES", len(ENCODED))
-    with pytest.raises(api.VideoAPIError) as error:
-        api.read_video(GEMINI, api.analysis_body(GEMINI, "gemini-3.8-flash", "What happened?", MP4, "video/mp4"))
+    if not change:
+        monkeypatch.setattr(api, "_MAX_REQUEST_BYTES", 10)
+    body = {**api.generation_body(target, G_MODEL, "A garden", **TAKE), **change}
+    with pytest.raises(ProviderNotDispatched) as error:
+        api.start_video(target, body)
     assert error.value.code == "VIDEO_INPUT_INVALID" and seen == []
-
-
-def test_gemini_does_not_use_sdk_or_uri_fields_as_inline_video(monkeypatch):
-    reply = {"id": "v1_job", "status": "completed", "output_video": {"data": ENCODED},
-             "steps": [{"type": "model_output", "content": [{"type": "video", "mime_type": "video/mp4",
-                        "uri": "https://example.test/video"}]}]}
-    seen, _ = _wire(monkeypatch, [httpx.Response(200, json=reply)])
-    job = _submit(GEMINI, G_MODEL, "A piano")
-    assert job == {"id": "v1_job", "status": "completed", "usage": {}}
-    with pytest.raises(api.VideoAPIError) as error:
-        api.download_video(GEMINI, job)
-    assert error.value.code == "VIDEO_DOWNLOAD_FAILED" and len(seen) == 1

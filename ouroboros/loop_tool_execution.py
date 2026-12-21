@@ -316,7 +316,7 @@ _DEADLINE_CLAMPED_TOOLS = frozenset({
     "web_search", "browse_page", "browser_action", "youtube_transcript",
     "wait_task", "wait_tasks", "await_messages", "plan_task",
     "analyze_screenshot", "vlm_query", "generate_image", "list_image_models", "recover_image",
-    "inspect_video", "generate_video", "recover_video",
+    "list_video_models", "generate_video", "recover_video",
 })
 
 

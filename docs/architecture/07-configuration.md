@@ -104,8 +104,6 @@ One row per key (`settings_defaults.py`). `unset`-default and `Env-only` rows ha
 | OUROBOROS_MAIN_CHAT_PROCESSING | "" | Its tier; Ultrafast names a route (API: also its saved revision) |
 | OUROBOROS_MODEL_CONTEXT_WINDOWS | {} | Role context-window assertions (0 = Auto; no reviewer authority). Ollama loads follow §6; a larger load needs RAM/VRAM |
 | OUROBOROS_MODEL_VISION | "" | Vision model (empty inherits) |
-| OUROBOROS_VIDEO_ANALYSIS_MODEL | "" | Qualified MP4 analysis route (empty disables; next call; never inherits) |
-| OUROBOROS_VIDEO_GENERATION_MODEL | "" | Qualified text-to-video route (empty disables; next call; never inherits) |
 | OUROBOROS_IMAGE_INPUT_MODE | auto | Send-time image routing (`vision_routing.py`) |
 | OUROBOROS_VISION_CAPTION_TIMEOUT_SEC | 90 | Caption ceiling |
 | OUROBOROS_MODEL_CONSCIOUSNESS | "" | Consciousness model (empty inherits) |

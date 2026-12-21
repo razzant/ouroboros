@@ -267,20 +267,6 @@ test('a row says what is true of its key now: status, use, and who provides it',
     assert.equal(cacheHintsNote({ cache_hints: { refused: false } }), '');
 });
 
-test('auxiliary video choices mark the exact keys as used without inheriting a chat role', () => {
-    const settings = { OUROBOROS_VIDEO_ANALYSIS_MODEL: 'openai-compatible@gemini::gemini-helium',
-        OUROBOROS_VIDEO_GENERATION_MODEL: 'openrouter@default::google/veo-3.1' };
-    const usage = connectionUsage(settings);
-    assert.deepEqual([...usage], [
-        ['openai-compatible@gemini', ['Video analysis model']], ['openrouter', ['Video generation model']],
-    ]);
-    assert.equal(connectionRowFacts({ configured: true, usedBy: usage.get('openai-compatible@gemini') }).meta,
-        'Enabled · used by Video analysis model');
-    const slots = [{ slot: 'main', settingKey: 'OUROBOROS_MODEL', label: 'Main model' }];
-    assert.deepEqual([...connectionUsage({ OUROBOROS_MODEL: 'openrouter::google/gemini-helium',
-        OUROBOROS_VIDEO_ANALYSIS_MODEL: '', OUROBOROS_VIDEO_GENERATION_MODEL: '' }, slots)], [['openrouter', ['Main model']]]);
-});
-
 test('a new key takes a stored name from its label once; the setting reads safely', () => {
     assert.equal(connectionNameFor('Claude credits'), 'claude-credits');
     assert.equal(connectionNameFor('  Crédits — équipe 2 '), 'credits-equipe-2');

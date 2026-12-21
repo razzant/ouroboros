@@ -1727,8 +1727,7 @@ test('the Models list shows each role\'s route in the picture\'s order, and the 
     assert.deepEqual(['light', 'safety', 'vision', 'consciousness', 'websearch'].map((slot) => value(`models:${slot}`)),
         ['gpt-light', 'gpt-light · 64K window · as Light', 'Main model', 'Main model · Flex', 'Auto'],
         'empty roles surface inherited tier and window inline');
-    assert.deepEqual(rowsOf('models', { fold: false }).map((row) => row.id), ['OUROBOROS_IMAGE_INPUT_MODE',
-        'OUROBOROS_VIDEO_ANALYSIS_MODEL', 'OUROBOROS_VIDEO_GENERATION_MODEL', 'models:context', 'models:local', 'models:catalogue']);
+    assert.deepEqual(rowsOf('models', { fold: false }).map((row) => row.id), ['OUROBOROS_IMAGE_INPUT_MODE', 'models:context', 'models:local', 'models:catalogue']);
     assert.deepEqual(rowsOf('models', { fold: true }).map((row) => row.id), ['OUROBOROS_PROMPT_CACHE_TTL', 'OUROBOROS_MODEL_MAX_CONCURRENCY', 'OUROBOROS_STANDING_TOOLS']);
     // A request over the limit waits in line and is never sent elsewhere for waiting: the queue names no clock of its own.
     const limit = page.container.querySelector('[data-setting-row="OUROBOROS_MODEL_MAX_CONCURRENCY"]').textContent;
@@ -1955,90 +1954,6 @@ test('how images reach a model stands right under Vision model, one row each wit
         ['When a model cannot read images', 'OUROBOROS_IMAGE_INPUT_MODE'], ['Vision', 'models:vision']]) {
         assert.ok(searchSettings(words, entries).some((hit) => hit.id === id), `${id} by "${words}"`);
     }
-});
-
-const VIDEO_READ = 'OUROBOROS_VIDEO_ANALYSIS_MODEL';
-const VIDEO_GENERATE = 'OUROBOROS_VIDEO_GENERATION_MODEL';
-const VIDEO_READER = 'openai-compatible@studio::gemini-3.5-flash-lite';
-const VIDEO_GENERATOR = 'openrouter@work::google/veo-3.1';
-const videoChoice = (model, provider) => ({ model, provider, documentation: 'https://example.test/video' });
-const videoRow = (page, key) => page.container.querySelector(`[data-setting-row="${key}"]`);
-const videoField = (page, key) => inside(videoRow(page, key), 'select');
-const optionValues = (field) => field.querySelectorAll('option').map((option) => option.getAttribute('value'));
-
-test('Models offers the host’s separate video choices, defaults both Off, and saves each exact connection on its displayed token', async (t) => {
-    const page = await open(t, 'models', { values: { [VIDEO_READ]: '', [VIDEO_GENERATE]: '' }, meta: { video_model_choices: {
-        read: [videoChoice(VIDEO_READER, 'gemini')], generate: [videoChoice(VIDEO_GENERATOR, 'openrouter')],
-    } } });
-    const otherRoles = page.container.querySelectorAll('section').find((card) => card.textContent.includes('Each uses Main'));
-    const { searchEntries, searchSettings } = await import('../modules/settings_home.js');
-    const entries = searchEntries({ forms: [] });
-    const read = videoField(page, VIDEO_READ), generate = videoField(page, VIDEO_GENERATE);
-    assert.deepEqual([read.value, generate.value], ['', '']);
-    assert.deepEqual([optionValues(read), optionValues(generate)], [['', VIDEO_READER], ['', VIDEO_GENERATOR]]);
-    assert.equal(page.server.posts.length, 0, 'rendering does not pick or save a model');
-    for (const [key, words, field, model] of [[VIDEO_READ, 'Video recognition', read, VIDEO_READER],
-        [VIDEO_GENERATE, 'Generate video', generate, VIDEO_GENERATOR]]) {
-        assert.ok(!otherRoles.contains(field), 'these controls do not follow Main');
-        assert.equal(page.container.querySelectorAll(`[data-setting-row="${key}"]`).length, 1);
-        assert.ok(searchSettings(words, entries).some((hit) => hit.id === key));
-        field.value = model;
-        await page.change(field);
-        assert.deepEqual(page.server.posts.at(-1), { settings: { [key]: model }, precondition: { [key]: `${key}@0` } });
-        assert.equal(field.value, model);
-        assert.equal(inside(videoRow(page, key), '[data-video-route]').textContent, model);
-    }
-    assert.equal(page.server.posts.length, 2);
-    assert.ok(!page.calls.some((url) => url.startsWith('/api/model-catalog')), 'the video lists do not query the live catalog');
-    assert.equal(page.server.values.OUROBOROS_MODEL, VALUES.OUROBOROS_MODEL);
-    assert.equal(page.server.values.OUROBOROS_MODEL_VISION, VALUES.OUROBOROS_MODEL_VISION);
-});
-
-test('a disconnected video route stays selected and clearable; a stale write never replaces the other device’s choice', async (t) => {
-    const disconnected = 'openrouter@retired::google/gemini-pro';
-    const page = await open(t, 'models', { values: { [VIDEO_READ]: disconnected, [VIDEO_GENERATE]: '' },
-        meta: { video_model_choices: { read: [videoChoice(VIDEO_READER, 'gemini')], generate: [] } } });
-    const read = videoField(page, VIDEO_READ);
-    assert.equal(read.value, disconnected);
-    assert.deepEqual(optionValues(read), ['', disconnected, VIDEO_READER]);
-    assert.equal(read.querySelectorAll('option')[1].hasAttribute('disabled'), true);
-    assert.match(inside(videoRow(page, VIDEO_READ), '[data-setting-meta]').textContent, /unavailable/);
-    assert.equal(inside(videoRow(page, VIDEO_READ), '[data-video-route]').textContent, disconnected);
-    assert.match(inside(videoRow(page, VIDEO_GENERATE), '[data-setting-meta]').textContent, /No compatible model/);
-
-    // Neither a synthetic choice of the saved disabled row nor an unoffered generation model is written.
-    await page.change(read);
-    read.value = VIDEO_GENERATOR;
-    await page.change(read);
-    assert.deepEqual(page.server.posts, []);
-    assert.equal(read.value, disconnected);
-
-    page.server.tokens[VIDEO_READ] = 1;
-    page.server.values[VIDEO_READ] = VIDEO_READER;
-    read.value = '';
-    await page.change(read);
-    assert.equal(page.server.posts.length, 1);
-    assert.equal(page.server.values[VIDEO_READ], VIDEO_READER);
-    assert.equal(videoField(page, VIDEO_READ), read, 'refresh keeps the control');
-    assert.equal(read.value, VIDEO_READER);
-    assert.match(inside(videoRow(page, VIDEO_READ), '[data-setting-result]').textContent, /Changed on another device/);
-
-    read.value = '';
-    await page.change(read);
-    assert.deepEqual(page.server.posts.at(-1), { settings: { [VIDEO_READ]: '' }, precondition: { [VIDEO_READ]: `${VIDEO_READ}@1` } });
-    assert.equal(page.server.values[VIDEO_READ], '');
-    assert.equal(read.value, '');
-    assert.equal(inside(videoRow(page, VIDEO_READ), '[data-video-route]').textContent, '');
-});
-
-test('an older Settings document without video keys or tokens does not offer a write', async (t) => {
-    const page = await open(t, 'models');
-    const field = videoField(page, VIDEO_READ);
-    assert.deepEqual(optionValues(field), ['']);
-    assert.equal(field.disabled, true);
-    assert.match(inside(videoRow(page, VIDEO_READ), '[data-setting-meta]').textContent, /Could not read the saved setting/);
-    await page.change(field);
-    assert.deepEqual(page.server.posts, []);
 });
 
 test('a route is said in the owner\'s words', () => {

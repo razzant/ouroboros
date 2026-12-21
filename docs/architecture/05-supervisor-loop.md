@@ -4,8 +4,6 @@ I schedule via `server.py::_run_supervisor()`, which owns the pooled tick and li
 
 ### Tick and locks
 
-Video authorization uses the existing owner question channel. `message_bus` publishes a boolean `video_offer` for host authorship, never its internal binding. A press is still the owner's act. Only the original task can claim it for the bound attempt (§6.1).
-
 Tick: liveness, log rotation, worker health, events, bridge intake, `enforce_due_task_timeouts`, maintenance, admission/assignment, queue publication (`start_queue_writer`), alarm, busy-minute `supervisor_load` (`loop_load.py`; Q by site). Outside shutdown (`_SignalStopServer`), bus loss (checked first: `EventBusLost`, `bus_lost`) or three consecutive failures including publication (`loop_failed`) end a ready generation (`server_process.end_generation_on_fault`, §9).
 
 `drain_worker_events`: one deadline, fresh bindings per batch. Serve one after a slow take; yield to bridge input or replay. Release deliveries singly. Restore tails by sequence, age intact. Retry busy progress alone for 2s from refusal; wait on the inbox only if blocked. Log exhaustion. Panic never waits (§9).

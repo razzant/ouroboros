@@ -139,8 +139,6 @@ _PARENT_MEMBERS = frozenset({
     "available_models", "_parse_tool_calls_from_content",
     "_stringify_tool_description", "_sanitize_chat_completion_tools", "_build_anthropic_tools",
     "_gigachat_sanitize_schema", "_gigachat_functions",
-    # Auxiliary video analysis uses the same caller-facing unary transport.
-    "openrouter_unary_body", "send_sealed_unary", "one_shot_chat_text",
 })
 
 
@@ -239,16 +237,15 @@ def test_llm_client_member_inventory_is_unchanged():
     ``clamp_effort_for_route`` band had no production caller either; it is retired
     with its floor/ceiling readers and caches. (11) The local reply reader's one
     rule (``local_reply_grammar.read_qwen_reply``) pairs think tags itself; ``_strip_reasoning_wrappers``
-    is retired with the Markdown model it read through. (12) Auxiliary video
-    analysis uses ``openrouter_unary_body``, ``send_sealed_unary`` and
-    ``one_shot_chat_text`` on the shared client instead of another Chat sender.
+    is retired with the Markdown model it read through.
     """
     assert _defined_members(pathlib.Path(llm.__file__), "LLMClient") == _PARENT_MEMBERS
     moved = {name for names in _MIXIN_OWNERS.values() for name in names.split()}
     composed = sorted(moved | _PARENT_MEMBERS)
     assert hashlib.sha256(
         json.dumps(composed, separators=(",", ":")).encode()
-    ).hexdigest() == "d94cf706eb79504775bf205cdf389b852f2a70450ad2c3ec1d53333688544549"
+
+    ).hexdigest() == "35451286b302f4e373822d2520574845bc6580a9fba52146c961d77e428323ee"
     for name in composed:
         assert hasattr(LLMClient, name), name
 

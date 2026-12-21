@@ -35,28 +35,6 @@ import { showToast } from './toast.js';
 
 const ROLE_ORDER = ['light', 'vision', 'consciousness', 'safety'];
 const IMAGES = rowById('OUROBOROS_IMAGE_INPUT_MODE');
-const VIDEO = [['OUROBOROS_VIDEO_ANALYSIS_MODEL', 'read'], ['OUROBOROS_VIDEO_GENERATION_MODEL', 'generate']].map(([key, purpose]) => {
-    const row = rowById(key);
-    return { ...row, control: { ...row.control, optionsFor: (settings, shown) => {
-        const reported = settings?._meta?.video_model_choices?.[purpose];
-        const connections = apiConnections(settings);
-        const label = (model) => {
-            const [connection, name] = model.split('::');
-            return name ? `${name} · ${apiProviderLabel(connection, {}, connections)}` : model;
-        };
-        const models = new Map();
-        for (const choice of Array.isArray(reported) ? reported : []) {
-            const { model } = choice || {};
-            if (typeof model !== 'string' || !model || models.has(model)) continue;
-            models.set(model, { value: model, label: label(model), authored: true });
-        }
-        const off = { ...row.control.options[0], note: !Array.isArray(reported) ? 'Could not read the available video models.'
-            : models.size ? '' : 'No compatible model is connected.' };
-        const unavailable = shown && !models.has(shown) ? [{ value: shown, label: label(String(shown)), authored: true, disabled: true,
-            note: 'The saved model is unavailable. Choose another model or Off.' }] : [];
-        return [off, ...unavailable, ...models.values()];
-    } } };
-});
 const slotsOf = (settings) => (Array.isArray(settings?._meta?.setup_contract?.modelSlots) ? settings._meta.setup_contract.modelSlots : []);
 const wordsOf = (id) => HAND_WRITTEN.find((row) => row.id === id) || { id, keys: [], name: id, meta: '' };
 
@@ -115,10 +93,7 @@ function mountModels(container, { path, ctx }) {
     const door = (row) => settingsRow(row).replace('data-setting-door', `data-setting-door data-entry-id="${row.id.split(':')[1]}"`);
     // How images reach a model stands right under the model that describes them: two rows, one writer each.
     const roles = doors.map((row) => door(row) + (row.id === 'models:vision' ? settingsRow(IMAGES) : '')).join('');
-    const video = VIDEO.map((row) => settingsRow(row, { fact: () => `<span id="${row.id}-route" class="settings-row-fact" data-video-route data-i18n-authored></span>`,
-        describedBy: () => `${row.id}-route` })).join('');
-    const plain = rowsOf('models', { fold: false }).filter((row) => row !== IMAGES && !VIDEO.some((video) => video.id === row.id))
-        .map((row) => settingsRow(row, { custom })).join('');
+    const plain = rowsOf('models', { fold: false }).filter((row) => row !== IMAGES).map((row) => settingsRow(row, { custom })).join('');
     // The catalogue a model sheet already holds: its descriptors brand the routes they name, and no read of its
     // own starts for a mark (the home's Models door reads the same held list, settings_home.js).
     const heldSources = () => {
@@ -150,8 +125,6 @@ function mountModels(container, { path, ctx }) {
         <section class="ui-card settings-card"><h3 class="settings-card-title">Other roles</h3>
             <p class="settings-card-lead">Each uses Main until you give it a model of its own.</p>
             <div class="settings-rows">${roles}</div></section>
-        <section class="ui-card settings-card"><h3 class="settings-card-title">Video tools</h3>
-            <div class="settings-rows">${video}</div></section>
         <section class="ui-card settings-card"><div class="settings-rows">${plain}</div></section>
         <section class="ui-card settings-card"><details class="ui-disclosure" data-settings-fold>
             <summary>More: processing, prompt cache, requests at once</summary>
@@ -160,11 +133,7 @@ function mountModels(container, { path, ctx }) {
     // every row's result does (settings.css "A row's result").
     container.querySelector('[data-setting-row="models:catalogue"]')
         ?.appendChild(Object.assign(container.ownerDocument.createElement('span'), { id: 'settings-model-catalog-status', className: 'ui-result settings-row-result' }));
-    const bound = bindSettingRows(container, { rows: [...doors, ...VIDEO], ask: ctx.ask, custom,
-        onPaint(settings, row, node) {
-            const route = node.querySelector('[data-video-route]');
-            if (route) writeText(route, String(settings?.[row.id] || ''));
-        },
+    const bound = bindSettingRows(container, { rows: doors, ask: ctx.ask, custom,
         openDoor: (row, opener) => ctx.openSettings(row.control.to, { opener }) });
     const foldHost = container.querySelector('[data-models-fold]');
     const entryResult = container.querySelector('[data-entry-result]');

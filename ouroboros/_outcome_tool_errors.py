@@ -241,18 +241,30 @@ _OK_TOOL_STATUSES = frozenset({"", "ok", "ok_autocorrected", "untyped", "artifac
 # Typed observations, not failures or proof of a reviewable effect: a fresh capture
 # before apply (#1969), or an accepted job whose clip is not yet available.
 _NON_EFFECT_OBSERVATION_STATUSES = frozenset({"inspection_required", "video_generation_pending"})
+_VIDEO_JOB_TOOLS = frozenset({"generate_video", "recover_video"})
 
 
 def _video_recovered(item: Dict[str, Any], later: Dict[str, Any]) -> bool:
-    """Only collection of the original job recovers it. Another upload is a separate attempt."""
-    if item.get("tool") not in {"generate_video", "recover_video"} or later.get("tool") != "recover_video":
-        return False
+    """Credit an artifact for the original job, using a host invocation only for a bare wait end."""
     failed, collected = item.get("tool_result_meta"), later.get("tool_result_meta")
-    if not isinstance(failed, dict) or not isinstance(collected, dict):
+    if (later.get("tool") != "recover_video" or not isinstance(collected, dict)
+            or collected.get("artifact_registered") is not True):
         return False
-    attempt = failed.get("video_attempt_id")
-    return (isinstance(attempt, str) and bool(attempt) and collected.get("video_attempt_id") == attempt
-            and collected.get("artifact_registered") is True)
+    attempt = collected.get("video_attempt_id")
+    if not isinstance(attempt, str) or not attempt:
+        return False
+    if isinstance(failed, dict) and failed.get("video_attempt_id"):
+        return attempt == failed["video_attempt_id"]
+    wait_end = item.get("late_watch")
+    if item.get("tool_result_code") != "TOOL_TIMEOUT" or not isinstance(wait_end, dict):
+        return False
+    invocation = wait_end.get("invocation_id")
+    if not isinstance(invocation, str) or not invocation:
+        return False
+    if item.get("tool") == "generate_video":
+        return invocation == collected.get("video_origin_invocation_id")
+    args = item.get("args")
+    return isinstance(args, dict) and args.get("request_id") == attempt
 
 
 def _user_file_basenames(args: Dict[str, Any]) -> set[str]:
@@ -502,13 +514,13 @@ def _classify_tool_errors(llm_trace: Dict[str, Any]) -> Dict[str, List[Dict[str,
             # trace preview — the same typed signal turn_has_reviewable_effects uses, so
             # the marker is never re-derived from prose on this layer (C9.5).
             artifact_registered = bool(later.get("artifact_registered"))
-            if status in ("artifact_output_error", "artifact_output_undeclared"):
+            if tool in _VIDEO_JOB_TOOLS and not held:
+                # An empty path signature or a different take cannot clear a paid attempt's failure.
+                recovered = _video_recovered(item, later)
+            elif status in ("artifact_output_error", "artifact_output_undeclared"):
                 recovered = artifact_registered and (same_path or not target_paths)
             elif held:
                 recovered = later_tool == tool and held_identity is not None and held_identity == _held_call_identity(later)
-            elif tool in {"generate_video", "recover_video", "inspect_video"}:
-                # The generic path/command signature is empty even for different paid video requests.
-                recovered = _video_recovered(item, later)
             else:
                 recovered = same_target or (artifact_registered and same_path)
             if recovered:

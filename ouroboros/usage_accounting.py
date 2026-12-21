@@ -1052,10 +1052,7 @@ def _transition_once(reservation: AttemptReservation, state: str, **fields: Any)
         else:
             appended = view.write(row, current)
         stash()
-    if state == "settled" and (status := fields.get("provider_job_status")):  # only the winning receipt, off-lock
-        from ouroboros.route_health import observe_attempt_outcome
-        observe_attempt_outcome(reservation, accepted=status == "completed", facts=fields.get("physical_failure"))
-    return copy.deepcopy(appended)
+        return copy.deepcopy(appended)
 
 
 def mark_dispatched(
@@ -1178,7 +1175,8 @@ def apply_provider_price_receipt(drive_root, attempt_id: str, receipt: dict, *, 
             return {"status": "ineligible", "reason": "binding_mismatch"}
         if current.get("cost_final") is True:
             return {"status": "duplicate" if amount(current.get("cost_usd")) == amount(cost) else "conflict", "row": current}
-        if not provider_price_refinable(current):
+        if not provider_price_refinable(current) or (binding.get("api_surface") == "video_generation"
+                and current.get("provider_job_status") not in ProviderJob.TERMINAL):
             return {"status": "ineligible", "reason": "attempt_state"}
         if expected_revision is not None and current["revision"] != expected_revision:
             return {"status": "stale", "row": current}
@@ -1209,7 +1207,7 @@ def _retain_physical_failure(reservation, *, exc=None, response=None, request=No
     payload = None
     try:
         payload = refusal_failure_payload(exc) if exc is not None else _plain(response)
-        http_ids = http_error_generations(request, exc, payload)
+        http_ids = () if _usage_settlement.video_job_request(request) else http_error_generations(request, exc, payload)
         if http_ids is None:
             try:
                 # Cleanup workers clear ambient captures; bind the received ID, even on failure, to its own reservation.
@@ -1313,8 +1311,10 @@ def _terminalize_failed_attempt(reservation: AttemptReservation, exc: BaseExcept
     if release_pre_dispatch_attempt(reservation, exc):
         _return_physical_claim(reservation.attempt_id)
         return "released"
-    from ouroboros.route_health import observe_attempt_outcome
-    observe_attempt_outcome(reservation, accepted=False, exc=exc, payload=payload, connection_profile=getattr(request, "connection_profile", ""))
+    video_job = _usage_settlement.video_job_request(request)
+    if not video_job:  # A video endpoint's outcome is not evidence about its account's Chat route.
+        from ouroboros.route_health import observe_attempt_outcome
+        observe_attempt_outcome(reservation, accepted=False, exc=exc, payload=payload, connection_profile=getattr(request, "connection_profile", ""))
     receipt = getattr(exc, "stream_receipt", None)
     if isinstance(receipt, dict) and receipt.get("attempt_id") not in (None, "", reservation.attempt_id):
         mark_unresolved(reservation, "Received stream evidence names another physical attempt")
@@ -1323,7 +1323,7 @@ def _terminalize_failed_attempt(reservation: AttemptReservation, exc: BaseExcept
     stream_usage = getattr(exc, "stream_usage", None)
     usage, _, _ = usage_from_failure(payload, stream_usage, opencode_go=reservation.opencode_go, provider=provider,
                                      stream_meta=getattr(exc, "stream_meta", None))  # Counters and invalid facts, not authority to settle a price.
-    priced = failure_settlement_price(exc, payload, provider, opencode_go=reservation.opencode_go, facts=usage)
+    priced = failure_settlement_price(exc, payload, provider, opencode_go=reservation.opencode_go, facts=usage, video_job=video_job)
     named = _usage_settlement.failure_upstream(exc, payload, provider)  # this attempt's own serving label, any outcome
     if isinstance(exc, ProcessingNotStarted) and not tier_conflict and not (reservation.opencode_go and priced):
         _transition(reservation, "settled", cost_usd=priced[1] if priced else None,
@@ -1335,11 +1335,12 @@ def _terminalize_failed_attempt(reservation: AttemptReservation, exc: BaseExcept
         usage, cost, final = priced  # in the row, the reply's own label (``named``) outranks its usage report's
         settle_attempt(reservation, {**usage, **named}, cost_usd=cost, cost_final=final, token_source=exc)
         return "settled"
-    if not tier_conflict and (reason := openrouter_free_rejection(reservation, request, exc, payload)):
+    if not tier_conflict and not (video_job and usage.get("cost_invalid")) and (
+            reason := openrouter_free_rejection(reservation, request, exc, payload)):
         _transition(reservation, "settled", cost_usd=0.0, cost_final=True, settle_reason=reason,
                     **physical_timing_fields(exc, reservation.attempt_id))
         return "settled"
-    if (not tier_conflict and not usage.get("_failure_price_disputed")
+    if (not video_job and not tier_conflict and not usage.get("_failure_price_disputed")
             and isinstance(stream_usage, dict) and stream_usage and not any(
             isinstance(frame, dict) and frame.get("object") == "response" for frame in getattr(exc, "stream_prior_usage", None) or ())):
         _, _, billed = usage_from_response({"usage": stream_usage}, provider=provider, opencode_go=reservation.opencode_go)
@@ -1353,7 +1354,7 @@ def _terminalize_failed_attempt(reservation: AttemptReservation, exc: BaseExcept
     suffix = f" [cause: {cause}]" if cause else ""
     # Suffix leads: a verbose provider body must not truncate it away (mark_unresolved keeps 500 chars).
     mark_unresolved(reservation, f"{type(exc).__name__}{suffix}: {exc}", token_source=exc, **named,
-                    cost_invalid=provider == "aimlapi" and bool(usage.get("cost_invalid")))
+                    cost_invalid=(provider == "aimlapi" or video_job) and bool(usage.get("cost_invalid")))
     return "unresolved"
 
 
@@ -1445,12 +1446,12 @@ def _pre_dispatch_failure(
 def execute_physical_attempt(
     request: AttemptRequest,
     send: Callable[[], Any],
-    *,
+    *, task_receiver: bool = True,
     extractor: Callable[[Any], Tuple[Dict[str, Any], Optional[float], bool]] = usage_from_response,
     before_dispatch: Optional[Callable[[AttemptReservation], Optional[Dict[str, Any]]]] = None,
     late_owner: Optional[Callable[[Any, Optional[BaseException]], None]] = None,
 ) -> Any:
-    """Execute one synchronous provider send with durable lifecycle accounting."""
+    """Execute one provider send; a tool that reads its own response sets ``task_receiver=False``."""
     _LAST_PHYSICAL_ATTEMPT.set(None)
     reservation = reserve_attempt(request)
     manifest_ref = None
@@ -1462,7 +1463,7 @@ def execute_physical_attempt(
         if (claim := single_send_claim()) is not None:
             claim(reservation)
         request = with_dispatch_stamp(request, mark_dispatched(reservation, candidate_manifest_ref=manifest_ref,
-                                                               local_answer_owner_pid=os.getpid()))
+                                                               local_answer_owner_pid=os.getpid(), task_receiver=task_receiver))
         dispatch_capture = replace(prepared_capture, state="dispatched", physical_context=request.physical_context)
         _LAST_PHYSICAL_ATTEMPT.set(dispatch_capture)
     except BaseException as exc:
@@ -1496,8 +1497,8 @@ def _account_response(reservation, request, response, extractor, manifest_ref):
     payload = response if job else _retain_physical_failure(reservation, response=response, request=request)
     terminal_state, settled, density_scope = "settled", None, None
     try:
-        if job and job.pending:
-            terminal_state = _transition(reservation, "unresolved", reason="provider_job_pending", provider_job_status=job.status)["state"]
+        if job and (pending := job.pending_fields()):
+            terminal_state = _transition(reservation, "unresolved", **pending)["state"]
         else:
             usage, cost, final = _usage_settlement.received_usage(reservation, request, response, payload, extractor)
             if usage.pop("_failure_price_disputed", False) and cost is None:

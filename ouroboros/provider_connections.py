@@ -412,17 +412,13 @@ def model_routes(settings: Mapping[str, Any]) -> list[str]:
 
 
 def connection_references(settings: Mapping[str, Any]) -> list[dict]:
-    """Role, fallback, agent and auxiliary video choices that name a connection which cannot serve them:
+    """Role, fallback and agent rows that name a connection which cannot serve them:
     removed, disabled, of another kind or misspelled. They keep their value and refuse."""
     from ouroboros.llm_attempt import ConnectionUnavailable
-    from ouroboros.settings_defaults import VIDEO_MODEL_SETTINGS
 
     read, rows = settings_view(settings)
-    # Video choices name accounts, but do not participate in chat route enumeration or inheritance.
-    named = _named_routes(settings) + [(key, "", model) for key in VIDEO_MODEL_SETTINGS.values()
-                                       if (model := _text(settings.get(key)))]
     out = []
-    for setting, entry, model in named:
+    for setting, entry, model in _named_routes(settings):
         route = parse_model_route(model)
         if route.kind not in PROVIDER_KINDS:
             continue

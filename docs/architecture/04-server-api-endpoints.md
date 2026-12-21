@@ -78,7 +78,7 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | POST | `/api/onboarding/subagents/preview` | |
 | POST | `/api/onboarding/model-catalog` | draft access, unsaved |
 | POST | `/api/onboarding/connection/identity` | |
-| GET | `/api/settings` | effects, tokens and local video choices (§7); clean key editors follow accepted reads; GET and previews (CLIENT_CONTRACT §9) run off-loop |
+| GET | `/api/settings` | effects and tokens (§7); clean key editors follow accepted reads; GET and previews (CLIENT_CONTRACT §9) run off-loop |
 | POST | `/api/settings` | origin, conditions and receipt, including the installed revision for conditional key edits (§7) |
 | POST | `/api/settings/secret` | |
 | GET | `/api/settings/github-origin` | Local code copy and saved choice; HEAD: same status, no body. No GitHub call. |

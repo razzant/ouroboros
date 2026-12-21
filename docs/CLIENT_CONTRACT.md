@@ -682,10 +682,7 @@ The list itself releases nothing. After explicit owner selection, send **only** 
 
 ## 9. Settings
 
-Video authorization is a host-written quiz. History may mark it with `video_offer: true`; live quiz delivery omits the provenance field. Neither carries the private recipient witness. `partly_counted_spend` uses `openrouter_reported` when coverage depends on OpenRouter reporting the price.
-
 **Reading.** `GET /api/settings` (`SettingsReadResponse`) returns all settings and `_meta` (`SettingsMeta`):
-- **Video tools:** `video_model_choices.read` and `.generate` list `{model, provider, documentation}` for connected documented endpoints, not live entitlements. Save the exact `model` to `OUROBOROS_VIDEO_ANALYSIS_MODEL` or `OUROBOROS_VIDEO_GENERATION_MODEL`, respectively, with its own `if_unchanged` token. Empty means Off, not Main. Preserve a now-unavailable selection until explicitly cleared or replaced. Absence of the key/token on an older server offers no write.
 - **`unreadable: true`:** the stored document could not be read. Settings retries on request; defaults must not replace a known choice, bind an edit or confirm a save. A missing file allows defaults.
 - **Network facts:** `bind_host` and `recommended_url`.
 - **`restart_state`:** saved settings awaiting restart; `running` holds each pending key's value still in force.

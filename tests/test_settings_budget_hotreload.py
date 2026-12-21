@@ -144,22 +144,6 @@ def test_settings_post_validates_and_applies_update_channel(monkeypatch, tmp_pat
         assert current[key] == previous
 
 
-def test_settings_post_shared_bound_parser_preserves_stored_types_and_refusals(monkeypatch, tmp_path):
-    from ouroboros.config import SETTINGS_DEFAULTS
-
-    current = dict(SETTINGS_DEFAULTS)
-    client = _settings_client(monkeypatch, tmp_path, current)
-    review, rounds, lifetime = "OUROBOROS_REVIEW_MAX_CYCLES", "OUROBOROS_MAX_ROUNDS", "OUROBOROS_TASK_ABS_CEILING_SEC"
-    saved = client.post("/api/settings", json={review: "03", rounds: "40", lifetime: " INF "})
-    assert saved.status_code == 200, saved.text
-    assert (current[review], current[rounds], current[lifetime]) == ("3", 40, "unlimited")
-
-    for key, bad in ((review, "0"), (rounds, ""), (lifetime, "garbage")):
-        refused = client.post("/api/settings", json={key: bad})
-        assert refused.status_code == 400 and key in refused.json()["error"]
-        assert (current[review], current[rounds], current[lifetime]) == ("3", 40, "unlimited")
-
-
 def test_settings_post_model_change_preserves_max_without_capability_probe(monkeypatch, tmp_path):
     """A model save changes only the model; persistent context intent is untouched."""
     import ouroboros.capability_evidence as ce

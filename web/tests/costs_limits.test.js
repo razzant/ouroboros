@@ -236,11 +236,6 @@ test('under the limits one line names what they cannot count, in the page langua
     const reported = costsPage(t, {}, { known_spend_gaps: [], partly_counted_spend: [{ name: 'Main', condition: 'reported' }] });
     await reported.refresh();
     assert.equal(reported.card.querySelector('#costs-gaps').textContent, 'Partly counted: Main (when AI/ML API reports a price).');
-    const video = costsPage(t, {}, { known_spend_gaps: ['Video analysis'], partly_counted_spend: [
-        { name: 'Video generation', condition: 'openrouter_reported' }, { name: 'Main', condition: 'reported' }] });
-    await video.refresh();
-    assert.equal(video.card.querySelector('#costs-gaps').textContent, 'Not counted: Video analysis (price unknown). '
-        + 'Partly counted: Video generation (when OpenRouter reports a price); Main (when AI/ML API reports a price).');
     // A name under two conditions is named once for each; roles that share the same conditions are one group.
     const mixed = costsPage(t, {}, { known_spend_gaps: ['Light'], partly_counted_spend: [
         { name: 'Fallback', condition: 'off_peak_usd' }, { name: 'Fallback', condition: 'reported' },

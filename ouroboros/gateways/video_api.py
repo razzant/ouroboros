@@ -1,8 +1,8 @@
-"""One video API request at a time; the caller owns route, payer and job custody.
+"""One text-to-video request at a time; the caller owns route, payer and job custody.
 
-The native Gemini Interactions API and public OpenRouter APIs are the only
-supported transports here. This port never submits again, follows redirects,
-or sends credentials to a provider-supplied origin.
+The native Gemini Interactions API and the public OpenRouter API are the only
+supported transports. This port never submits again, follows redirects, or
+sends a credential anywhere but its provider's configured official API root.
 """
 
 from __future__ import annotations
@@ -13,7 +13,7 @@ import json
 import math
 import re
 import time
-from typing import Any
+from typing import Any, Callable
 
 import httpx
 
@@ -22,26 +22,50 @@ from ouroboros.net_transport import env_proxies_configured, remote_httpx_transpo
 from ouroboros.openrouter_attribution import OPENROUTER_APP_HEADERS
 from ouroboros.transport_custody import ProviderNotDispatched
 
-# Conservative host limits, including headroom for base64 and JSON on the wire.
-MAX_INPUT_BYTES = 14_000_000
-MAX_VIDEO_BYTES = 32 * 1024 * 1024
-_MAX_REQUEST_BYTES = 20_000_000
+# Gateway processing bounds, not provider limits. A clip is kept up to the size send_video
+# delivers (tools/core_artifacts._MAX_VIDEO_FILE_BYTES); inline base64 and its JSON add headroom.
+MAX_VIDEO_BYTES = 50 * 1024 * 1024
+_MAX_REQUEST_BYTES = 1024 * 1024  # text-only request bodies
 _MAX_JSON_BYTES = 4 * 1024 * 1024
 _MAX_ENCODED_VIDEO = 4 * ((MAX_VIDEO_BYTES + 2) // 3)
+_READ_WAIT = 45.0  # one bounded exchange; a caller's timeout only shortens it
 _GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta"
-_GEMINI_REVISION = "2026-05-20"
 _OPENROUTER_BASES = {f"https://{region}openrouter.ai/api/v1" for region in ("", "eu.", "us.")}
 _ATTRIBUTION_HEADERS = {key.lower(): key for key in OPENROUTER_APP_HEADERS}
 _JOB_ID = re.compile(r"[A-Za-z0-9_-]{1,256}")
-_CONTENT_QUERY = re.compile(r"\?index=(?:0|[1-9][0-9]{0,8})")
+_SEGMENT = r"[A-Za-z0-9_-]+(?:[.:][A-Za-z0-9_-]+)*"
+_API_PATH = re.compile(rf"{_SEGMENT}(?:/{_SEGMENT})*(?:\?[A-Za-z0-9_.~=&,%:/-]{{1,512}})?")
+_GEMINI_FILE = re.compile(rf"(?:{re.escape(_GEMINI_BASE)}/)?files/([A-Za-z0-9_-]{{1,256}})(?::download\?alt=media)?")
+_RESOLUTION = re.compile(r"[1-9][0-9]{0,4}[pPkK]")  # the same shapes the route's catalog reader keeps
+_ASPECT_RATIO = re.compile(r"[1-9][0-9]{0,3}:[1-9][0-9]{0,3}")
+_BODY_KEYS = {
+    "openrouter": {"model", "prompt", "duration", "resolution", "aspect_ratio", "generate_audio", "provider"},
+    "gemini": {"model", "input", "store", "background", "stream", "response_format"},
+}
 _JOB_STATES = {"pending", "in_progress", "completed", "failed", "cancelled", "expired"}
 _GEMINI_FAILURE_STATES = {"incomplete", "requires_action", "requires_continuation"}
+_FILE_STATES = {"STATE_UNSPECIFIED", "PROCESSING", "ACTIVE", "FAILED"}
+_OR_CREATE_REFUSALS = {400, 401, 402, 403, 404, 409, 413, 429}
+_JOB_EVIDENCE = {"id", "status", "polling_url"}
 _OR_COUNTERS = {"prompt_tokens", "completion_tokens", "total_tokens"}
 _GEMINI_COUNTERS = {
     "total_input_tokens", "total_output_tokens", "total_tokens", "total_thought_tokens",
     "total_tool_use_tokens", "total_cached_tokens",
 }
 _PRE_DISPATCH_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout, httpx.ProxyError)
+
+# Wire facts, read in the documentation on 2026-12-20 without a live call; recheck when a page changes.
+# - OpenRouter, https://openrouter.ai/docs/api_reference/videos: POST /videos answers 202 {id, status,
+#   polling_url}; GET that polling_url; a completed job lists unsigned_urls[0] = /videos/{id}/content?index=0,
+#   while signed urls stay in the private reply. usage.cost may be null; is_byok marks a BYOK fee. The
+#   documented POST /videos errors are 400, 401, 402, 403, 404, 409, 413 and 429.
+# - Gemini, https://aistudio.google.com/docs/omni: an Interactions create with store true in the foreground,
+#   response_format {type video, duration "3s"-"15s", resolution 360p/720p/1080p/4k, aspect_ratio 16:9 or
+#   9:16, delivery uri}; no audio switch; the REST examples send no Api-Revision header. GET
+#   /interactions/{id} returns the clip inline; a files/<id> output is read through the Files API once ACTIVE.
+# - Gemini Files API, https://ai.google.dev/api/files (the known reference, not reread that day): File.state
+#   is STATE_UNSPECIFIED, PROCESSING, ACTIVE or FAILED; sizeBytes is an int64 carried as a JSON string.
+# The route chooses a take's values; this gateway checks their wire shape and keeps no model allowlist.
 
 
 class VideoAPIError(RuntimeError):
@@ -50,10 +74,11 @@ class VideoAPIError(RuntimeError):
         self.code = code
         self.status_code = status_code
         self.body = None  # private error envelope for the shared physical-attempt reducer
+        self.file_state = ""  # documented Files API state of a Gemini output that could not be read
 
 
 class _VideoNotDispatched(VideoAPIError, ProviderNotDispatched):
-    """The transport proved no request left; preserve this without a raw exception."""
+    """No request left this port: a refusal before the socket, or a transport failure before dispatch."""
 
 
 def openrouter_video_base(base_url: Any) -> str:
@@ -74,11 +99,11 @@ def _wire_target(target: dict) -> tuple[str, str, dict[str, str]]:
     base = video_endpoint(backend, target.get("base_url"))
     key = target.get("api_key")
     if not isinstance(key, str) or not re.fullmatch(r"[!-~]{1,4096}", key):
-        raise VideoAPIError("VIDEO_INPUT_INVALID", "Video connection has no usable API credential.")
+        raise _VideoNotDispatched("VIDEO_INPUT_INVALID", "Video connection has no usable API credential.")
     # Match complete normalized spellings. Path/query/userinfo supplied by an
     # untrusted peer cannot participate in selecting where these headers go.
     if backend == "gemini" and base:
-        return backend, _GEMINI_BASE, {"x-goog-api-key": key, "Api-Revision": _GEMINI_REVISION}
+        return backend, _GEMINI_BASE, {"x-goog-api-key": key}
     if backend == "openrouter" and base:
         headers = {}
         for name, value in _object(target.get("default_headers")).items():
@@ -86,7 +111,7 @@ def _wire_target(target: dict) -> tuple[str, str, dict[str, str]]:
             if canonical and isinstance(value, str) and re.fullmatch(r"[ -~]{1,2048}", value):
                 headers[canonical] = value
         return backend, base, {**headers, "Authorization": f"Bearer {key}"}
-    raise VideoAPIError("VIDEO_INPUT_INVALID", "Video connection is not an official supported API endpoint.")
+    raise _VideoNotDispatched("VIDEO_INPUT_INVALID", "Video connection is not an official supported API endpoint.")
 
 
 def openrouter_video_policy(policy: dict | None) -> dict:
@@ -120,15 +145,19 @@ def openrouter_video_policy(policy: dict | None) -> dict:
     return result
 
 
-def _video_inputs(model: str, prompt: str) -> None:
-    if not isinstance(model, str) or not model.strip() or not isinstance(prompt, str) or not prompt.strip():
-        raise VideoAPIError("VIDEO_INPUT_INVALID", "Video model and prompt are required.")
-
-
 def _client(timeout: httpx.Timeout) -> httpx.Client:
     # Same TLS/keepalive/proxy substrate as the other first-party LLM adapters.
     options = verify_kwargs() if env_proxies_configured() else {"transport": remote_httpx_transport()}
     return httpx.Client(timeout=timeout, follow_redirects=False, **options)
+
+
+def _official_url(url: Any, headers: dict) -> bool:
+    """An official API URL of the provider whose credential, if any, the headers carry."""
+    base = next((root for root in (_GEMINI_BASE, *_OPENROUTER_BASES)
+                 if isinstance(url, str) and url.startswith(root + "/")), "")
+    foreign = "authorization" if base == _GEMINI_BASE else "x-goog-api-key"
+    return (bool(base) and bool(_API_PATH.fullmatch(url[len(base) + 1:]))
+            and foreign not in {str(name).lower() for name in headers})
 
 
 def _read_body(response: httpx.Response, limit: int, deadline: float) -> bytes:
@@ -149,22 +178,44 @@ def _read_body(response: httpx.Response, limit: int, deadline: float) -> bytes:
     return bytes(data)
 
 
+def _attach_receipt(error: VideoAPIError, response: httpx.Response, method: str, url: str, deadline: float) -> None:
+    """The complete bounded error reply for the attempt reducer, as a request-free witness, or nothing."""
+    try:
+        raw = _read_body(response, _MAX_JSON_BYTES, deadline)
+    except (httpx.HTTPError, TimeoutError, ValueError):
+        return  # HTTP status observed; no complete receipt
+    kind = response.headers.get("content-type", "")
+    # The live response carries the credential-bearing request and every provider header; the witness neither.
+    error.response = error._witness = httpx.Response(
+        error.status_code, content=raw, request=httpx.Request(method, url),
+        headers={"Content-Type": kind} if kind.isascii() and 0 < len(kind) <= 256 else None)
+    try:
+        parsed = json.loads(raw)
+    except (ValueError, RecursionError):
+        parsed = None
+    error.body = parsed if isinstance(parsed, dict) else None
+
+
 def _request(
     method: str, url: str, headers: dict, *, body: dict | None = None,
-    limit: int = _MAX_JSON_BYTES, timeout_sec: float | None = None, timeout_max: float = 45.0, media: bool = False,
+    limit: int = _MAX_JSON_BYTES, timeout_sec: float | None = None, timeout_max: float = _READ_WAIT, media: bool = False,
 ) -> bytes:
+    if not isinstance(headers, dict) or method not in ("GET", "POST") or (body is None) != (method == "GET"):
+        raise _VideoNotDispatched("VIDEO_INPUT_INVALID", "Video request shape is invalid.")
+    if not _official_url(url, headers):
+        raise _VideoNotDispatched("VIDEO_INPUT_INVALID", "Video request is not addressed to its provider's official API.")
     request_headers = {**headers, "Accept-Encoding": "identity"}
     content = None
     if body is not None:
         try:
             content = json.dumps(body, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
         except (ValueError, TypeError, RecursionError):
-            raise VideoAPIError("VIDEO_INPUT_INVALID", "Video request payload could not be encoded.") from None
+            raise _VideoNotDispatched("VIDEO_INPUT_INVALID", "Video request payload could not be encoded.") from None
         if len(content) > _MAX_REQUEST_BYTES:
-            raise VideoAPIError("VIDEO_INPUT_INVALID", "Encoded video request exceeds the 20 MB wire limit.")
+            raise _VideoNotDispatched("VIDEO_INPUT_INVALID", "Encoded video request exceeds the text-only request bound.")
         request_headers["Content-Type"] = "application/json"
     if timeout_sec is not None and (type(timeout_sec) not in (int, float) or not 0 < timeout_sec < math.inf):
-        raise VideoAPIError("VIDEO_INPUT_INVALID", "Video request timeout must be a positive finite number.")
+        raise _VideoNotDispatched("VIDEO_INPUT_INVALID", "Video request timeout must be a positive finite number.")
     cap = min(timeout_max, timeout_sec) if timeout_sec is not None else timeout_max
     timeout = physical_dispatch_timeout(
         httpx.Timeout(cap, connect=min(10.0, cap), write=min(20.0, cap), pool=min(10.0, cap)))
@@ -180,12 +231,8 @@ def _request(
                     elif 400 <= status < 499:
                         code = "VIDEO_PROVIDER_REJECTED"
                     error = VideoAPIError(code, f"Video provider returned HTTP {status}.", status_code=status)
-                    if not media:
-                        error.response = response
-                        try:
-                            error.body = _object(json.loads(_read_body(response, _MAX_JSON_BYTES, deadline)))
-                        except (httpx.HTTPError, TimeoutError, ValueError, RecursionError):
-                            error.body = None  # HTTP status observed; no complete receipt
+                    if not media and not 300 <= status < 400:
+                        _attach_receipt(error, response, method, url, deadline)
                     raise error
                 if media and response.headers.get("content-type", "").split(";", 1)[0].strip().lower() not in {
                     "video/mp4", "application/octet-stream",
@@ -199,9 +246,12 @@ def _request(
         raise VideoAPIError(code, "Video provider response could not be read within its bounds.") from None
 
 
-def request_json(method: str, url: str, headers: dict, **kwargs: Any) -> dict:
-    """Decode the bounded JSON object from one authenticated provider request."""
-    raw = _request(method, url, headers, **kwargs)
+def request_json(
+    method: str, url: str, headers: dict, *, timeout_sec: float | None = None,
+    body: dict | None = None, limit: int = _MAX_JSON_BYTES, timeout_max: float = _READ_WAIT,
+) -> dict:
+    """One bounded JSON object from an official video API; empty headers make a public read."""
+    raw = _request(method, url, headers, body=body, limit=limit, timeout_sec=timeout_sec, timeout_max=timeout_max)
     try:
         data = json.loads(raw)
     except (ValueError, RecursionError):
@@ -229,8 +279,8 @@ def _usage(body: dict, backend: str) -> dict:
         cost = source.get("cost")
         if (type(cost) is int and 0 <= cost < 2**53) or (type(cost) is float and math.isfinite(cost) and cost >= 0):
             counters["cost"] = cost
-        if type(source.get("is_byok")) is bool:
-            counters["is_byok"] = source["is_byok"]
+        if "is_byok" in source:  # a present but malformed marker stays visible as None, never as retail
+            counters["is_byok"] = source["is_byok"] if type(source["is_byok"]) is bool else None
     return counters
 
 
@@ -239,56 +289,12 @@ def _gemini_parts(body: dict, kind: str) -> list[dict]:
             for part in _rows(step.get("content")) if part.get("type") == kind]
 
 
-def analysis_body(target, model, prompt, data, mime, provider_policy=None):
-    """The exact, credential-free request body for custody and the single POST."""
-    backend, _, _ = _wire_target(target)
-    _video_inputs(model, prompt)
-    if mime != "video/mp4" or not isinstance(data, bytes) or len(data) > MAX_INPUT_BYTES or data[4:8] != b"ftyp":
-        raise VideoAPIError("VIDEO_INPUT_INVALID", "Video understanding needs a valid MP4 of at most 14 MB.")
-    encoded = base64.b64encode(data).decode("ascii")
-    if backend == "openrouter":
-        from ouroboros.llm import LLMClient
-
-        content = [{"type": "text", "text": prompt},
-                   {"type": "video_url", "video_url": {"url": f"data:{mime};base64,{encoded}"}}]
-        return LLMClient.openrouter_unary_body(model, content, provider_policy)
-    if provider_policy:
-        raise VideoAPIError("VIDEO_POLICY_UNSUPPORTED", "Direct Gemini cannot honor OpenRouter routing preferences.")
-    inputs = [{"type": "video", "mime_type": mime, "data": encoded}, {"type": "text", "text": prompt}]
-    return {"model": model, "input": inputs, "store": False, "stream": False}
-
-
-def read_video(target, body, *, timeout_sec=None, retain=None):
-    """Send the sealed body; leave completion and error evidence intact for accounting."""
-    from ouroboros.llm import LLMClient
-
-    backend, base, headers = _wire_target(target)
-    try:
-        response = LLMClient.send_sealed_unary(base, headers, body, protocol=backend,
-                                             request_json=request_json, timeout_sec=timeout_sec)
-    except VideoAPIError as exc:
-        if retain and exc.body:
-            retain(exc.body)
-        raise
-    if retain:
-        retain(response)
-    if backend == "gemini" and not analysis_text(backend, response):
-        # A native interaction is not a Chat completion. Preserve its response for accounting.
-        error = VideoAPIError("VIDEO_RESULT_INVALID", "No usable analysis was returned. No retry.")
-        error.body = response
-        error.response_body_error = True
-        raise error
-    return response
-
-
-def analysis_text(backend, response):
-    if backend == "openrouter":
-        from ouroboros.llm import LLMClient
-
-        return LLMClient.one_shot_chat_text(response)
-    parts = _gemini_parts(response, "text") if response.get("status") == "completed" and not response.get("error") else []
-    text = "\n".join(part["text"] for part in parts if isinstance(part.get("text"), str))
-    return text if text.strip() else None
+def _gemini_file(body: dict) -> str:
+    """The one Files API name this interaction gives as its MP4 output; other URIs and stated types are ignored."""
+    outputs = [*_gemini_parts(body, "video"), _object(body.get("output_video"))]
+    names = {match[1] for part in outputs if part.get("mime_type", "video/mp4") == "video/mp4"
+             and isinstance(ref := part.get("uri"), str) and (match := _GEMINI_FILE.fullmatch(ref))}
+    return names.pop() if len(names) == 1 else ""
 
 
 def _job_id(raw: Any) -> str:
@@ -297,14 +303,12 @@ def _job_id(raw: Any) -> str:
     return raw
 
 
-def _openrouter_content(raw: Any, base: str, job_id: str) -> str:
-    prefix = f"{base}/videos/{job_id}/content"
-    return raw if isinstance(raw, str) and raw.startswith(prefix) and _CONTENT_QUERY.fullmatch(raw[len(prefix):]) else ""
-
-
 def _job(backend: str, base: str, body: dict, known_id: str | None = None) -> dict:
+    """Validated operational fields of one job reply; the reply itself stays private as ``.source``."""
     from ouroboros._usage_settlement import ProviderJob
 
+    if not isinstance(body, dict):
+        raise VideoAPIError("VIDEO_OUTCOME_UNKNOWN", "Video provider job reply is not an object.")
     try:
         job_id = _job_id(body.get("id"))
         if known_id is not None and job_id != known_id:
@@ -319,81 +323,163 @@ def _job(backend: str, base: str, body: dict, known_id: str | None = None) -> di
         raise
     job = ProviderJob.Projection(body, id=job_id, status=status, usage=_usage(body, backend))
     if backend == "openrouter":
+        # A missing or foreign locator does not erase the observed job or its bill.
+        locator = f"{base}/videos/{job_id}"
+        if body.get("polling_url") == locator:
+            job["polling_url"] = locator
         urls = body.get("unsigned_urls")
-        if status == "completed" and isinstance(urls, list) and urls:
-            # A missing/invalid download locator does not erase the observed job or bill.
-            if locator := _openrouter_content(urls[0], base, job_id):
-                job["content_url"] = locator
+        if status == "completed" and isinstance(urls, list) and urls and urls[0] == f"{locator}/content?index=0":
+            job["content_url"] = urls[0]
     elif status == "completed":
         for part in _gemini_parts(body, "video"):
             encoded = part.get("data")
             if part.get("mime_type") == "video/mp4" and isinstance(encoded, str) and 0 < len(encoded) <= _MAX_ENCODED_VIDEO:
                 job["mp4"] = encoded
                 break
+        if file_id := _gemini_file(body):
+            job["file_id"] = file_id
     return job
 
 
-def generation_body(target: dict, model: str, prompt: str, *, provider_policy: dict | None = None) -> dict:
-    """Prepare one text-to-video submission (8 seconds, 720p, landscape)."""
+def generation_body(
+    target: dict, model: str, prompt: str, *, duration: int, resolution: str, aspect_ratio: str,
+    generate_audio: bool | None = None, provider_policy: dict | None = None,
+) -> dict:
+    """The exact, credential-free body of one text-to-video take, for custody and the single create."""
     backend, _, _ = _wire_target(target)
-    _video_inputs(model, prompt)
+    if not (isinstance(model, str) and model.strip() and isinstance(prompt, str) and prompt.strip()
+            and type(duration) is int and duration > 0
+            and isinstance(resolution, str) and _RESOLUTION.fullmatch(resolution)
+            and isinstance(aspect_ratio, str) and _ASPECT_RATIO.fullmatch(aspect_ratio)
+            and (generate_audio is None or type(generate_audio) is bool)):
+        raise VideoAPIError("VIDEO_INPUT_INVALID",
+                            "Video model, prompt, duration, resolution, aspect ratio or audio setting is malformed.")
     if backend == "openrouter":
-        policy = openrouter_video_policy(provider_policy)
-        payload = {"model": model, "prompt": prompt, "duration": 8, "resolution": "720p", "aspect_ratio": "16:9"}
-        if policy:
+        payload = {"model": model, "prompt": prompt, "duration": duration,
+                   "resolution": resolution, "aspect_ratio": aspect_ratio}
+        if generate_audio is not None:
+            payload["generate_audio"] = generate_audio
+        if policy := openrouter_video_policy(provider_policy):
             payload["provider"] = policy
         return payload
-    else:
-        if provider_policy:
-            raise VideoAPIError("VIDEO_POLICY_UNSUPPORTED", "Direct Gemini cannot honor OpenRouter routing preferences.")
-        # Store only generation, so a known ID remains retrievable on the same
-        # project after an interruption. This is a foreground unary create;
-        # Omni is not documented as a background-execution model.
-        return {"model": model, "input": prompt, "store": True, "background": False, "stream": False,
-                "response_format": {"type": "video", "duration": "8s", "resolution": "720p",
-                                    "aspect_ratio": "16:9", "delivery": "uri"}}
+    if provider_policy:
+        raise VideoAPIError("VIDEO_POLICY_UNSUPPORTED", "Direct Gemini cannot honor OpenRouter routing preferences.")
+    if generate_audio is not None:
+        raise VideoAPIError("VIDEO_INPUT_INVALID", "Direct Gemini video documents no audio setting; leave it unset.")
+    # Stored, so a known ID stays retrievable on the same project after an interruption. A foreground
+    # unary create: Omni is not documented as a background-execution model.
+    return {"model": model, "input": prompt, "store": True, "background": False, "stream": False,
+            "response_format": {"type": "video", "duration": f"{duration}s", "resolution": resolution,
+                                "aspect_ratio": aspect_ratio, "delivery": "uri"}}
 
 
 def start_video(target: dict, payload: dict, *, timeout_sec: float | None = None) -> dict:
+    """The single create of one generation_body; its reply is the job receipt."""
     backend, base, headers = _wire_target(target)
+    text = payload.get("prompt" if backend == "openrouter" else "input") if isinstance(payload, dict) else None
+    if not isinstance(text, str) or not set(payload) <= _BODY_KEYS[backend]:
+        raise _VideoNotDispatched("VIDEO_INPUT_INVALID", "Only a text-to-video body from generation_body can be submitted.")
     if backend == "openrouter":
-        response = request_json("POST", f"{base}/videos", headers, body=payload, timeout_sec=timeout_sec)
+        reply = request_json("POST", f"{base}/videos", headers, body=payload, timeout_sec=timeout_sec)
     else:
-        response = request_json("POST", f"{base}/interactions", headers, body=payload,
-                                limit=_MAX_ENCODED_VIDEO + _MAX_JSON_BYTES, timeout_sec=timeout_sec, timeout_max=180.0)
-    return _job(backend, base, response)
+        reply = request_json("POST", f"{base}/interactions", headers, body=payload,
+                             limit=_MAX_ENCODED_VIDEO + _MAX_JSON_BYTES, timeout_sec=timeout_sec, timeout_max=595.0)
+    return _job(backend, base, reply)
+
+
+def openrouter_video_create_rejected(exc: BaseException, payload: Any) -> bool:
+    """Wire facts only: this error's own complete receipt shows OpenRouter refusing the create without a job.
+
+    A documented POST /videos error status, an integer ``error.code`` equal to it, a ``payload`` equal to
+    ``exc.body`` and to the received bytes, and no job field. What the refusal costs is the reducer's to decide.
+    """
+    witness = getattr(exc, "response", None)
+    if (type(exc) is not VideoAPIError or witness is None or witness is not getattr(exc, "_witness", None)
+            or exc.status_code not in _OR_CREATE_REFUSALS or witness.status_code != exc.status_code
+            or witness.request.method != "POST"
+            or str(witness.request.url) not in {f"{base}/videos" for base in _OPENROUTER_BASES}):
+        return False
+    try:
+        received = json.loads(witness.content)
+    except (ValueError, RecursionError):
+        return False
+    error = payload.get("error") if isinstance(payload, dict) else None
+    return (isinstance(error, dict) and type(error.get("code")) is int and error["code"] == exc.status_code
+            and payload == exc.body == received and not _JOB_EVIDENCE & payload.keys())
 
 
 def poll_video(target: dict, job: dict, *, timeout_sec: float | None = None) -> dict:
-    """One GET by previously observed job ID; no new generation or implicit retry."""
+    """One GET of a known job at its validated locator; no new generation or implicit retry."""
     backend, base, headers = _wire_target(target)
     job_id = _job_id(job.get("id"))
-    if backend == "openrouter":
-        response = request_json("GET", f"{base}/videos/{job_id}", headers, timeout_sec=timeout_sec)
-    else:
-        response = request_json("GET", f"{base}/interactions/{job_id}", headers,
-                                limit=_MAX_ENCODED_VIDEO + _MAX_JSON_BYTES, timeout_sec=timeout_sec)
-    return _job(backend, base, response, known_id=job_id)
+    if backend == "gemini":
+        reply = request_json("GET", f"{base}/interactions/{job_id}", headers,
+                             limit=_MAX_ENCODED_VIDEO + _MAX_JSON_BYTES, timeout_sec=timeout_sec)
+        return _job(backend, base, reply, known_id=job_id)
+    locator = job.get("polling_url")
+    if locator != f"{base}/videos/{job_id}":
+        raise _VideoNotDispatched("VIDEO_OUTCOME_UNKNOWN", "This OpenRouter job has no validated polling URL. Nothing was requested.")
+    observed = _job(backend, base, request_json("GET", locator, headers, timeout_sec=timeout_sec), known_id=job_id)
+    observed.setdefault("polling_url", locator)  # a status reply may omit it; the submitted locator still names this job
+    return observed
 
 
-def download_video(target: dict, job: dict, *, timeout_sec: float | None = None) -> bytes:
-    """Return the bounded MP4 of a completed job, without starting generation."""
+def _inline_mp4(encoded: Any) -> bytes:
+    if not isinstance(encoded, str) or len(encoded) > _MAX_ENCODED_VIDEO:
+        raise VideoAPIError("VIDEO_DOWNLOAD_FAILED", "Gemini returned no bounded inline MP4 for this job.")
+    try:
+        return base64.b64decode(encoded, validate=True)
+    except (binascii.Error, ValueError):
+        raise VideoAPIError("VIDEO_DOWNLOAD_FAILED", "Gemini returned malformed inline MP4 data.") from None
+
+
+def _gemini_file_bytes(base: str, headers: dict, file_id: str, timeout_sec: float | None,
+                       before_content: Callable[[], bool] | None) -> bytes:
+    """Read this interaction's named output at the fixed Files API origin, once it is ACTIVE, in one wait."""
+    started = time.monotonic()
+    meta = request_json("GET", f"{base}/files/{file_id}", headers, timeout_sec=timeout_sec)
+    size, state = meta.get("sizeBytes"), meta.get("state")
+    size = int(size) if isinstance(size, str) and size.isascii() and size.isdecimal() and len(size) <= 16 else size
+    if (meta.get("name") != f"files/{file_id}" or state != "ACTIVE"
+            or meta.get("mimeType", "video/mp4") != "video/mp4"
+            or not (size is None or (type(size) is int and 0 < size <= MAX_VIDEO_BYTES))):
+        error = VideoAPIError("VIDEO_DOWNLOAD_FAILED", "Gemini output file is not an active MP4 within the clip bound.")
+        named = meta.get("name") == f"files/{file_id}" and isinstance(state, str)
+        error.file_state = state if named and state in _FILE_STATES else ""
+        raise error
+    # Metadata is a separate exchange: the connection can be revoked while we wait for it.
+    if before_content is not None and not before_content():
+        raise _VideoNotDispatched("VIDEO_DOWNLOAD_FAILED", "The wait ended after reading Gemini file metadata.")
+    wait = (_READ_WAIT if timeout_sec is None else timeout_sec) - (time.monotonic() - started)
+    if wait <= 0:
+        raise _VideoNotDispatched("VIDEO_DOWNLOAD_FAILED", "The wait ended before the Gemini file was downloaded.")
+    return _request("GET", f"{base}/files/{file_id}:download?alt=media", headers,
+                    limit=MAX_VIDEO_BYTES, media=True, timeout_sec=wait)
+
+
+def download_video(target: dict, job: dict, *, timeout_sec: float | None = None,
+                   before_content: Callable[[], bool] | None = None) -> bytes:
+    """The bounded MP4 of a completed job, from that job's own validated output; never a new generation."""
+    from ouroboros._usage_settlement import ProviderJob
+
     backend, base, headers = _wire_target(target)
     job_id = _job_id(job.get("id"))
     if job.get("status") != "completed":
-        raise VideoAPIError("VIDEO_DOWNLOAD_FAILED", "Video job has not completed.")
-    if backend == "gemini":
-        encoded = job.get("mp4")
-        if not isinstance(encoded, str) or not encoded or len(encoded) > _MAX_ENCODED_VIDEO:
-            raise VideoAPIError("VIDEO_DOWNLOAD_FAILED", "Gemini returned no bounded inline MP4 for this job.")
-        try:
-            data = base64.b64decode(encoded, validate=True)
-        except (binascii.Error, ValueError):
-            raise VideoAPIError("VIDEO_DOWNLOAD_FAILED", "Gemini returned malformed inline MP4 data.") from None
-    else:
-        if not (url := _openrouter_content(job.get("content_url"), base, job_id)):
-            raise VideoAPIError("VIDEO_DOWNLOAD_FAILED", "OpenRouter returned no authenticated MP4 locator for this job.")
+        raise _VideoNotDispatched("VIDEO_DOWNLOAD_FAILED", "Video job has not completed. Nothing was requested.")
+    if backend == "openrouter":
+        url = job.get("content_url")
+        if url != f"{base}/videos/{job_id}/content?index=0":
+            raise _VideoNotDispatched("VIDEO_DOWNLOAD_FAILED", "OpenRouter returned no authenticated MP4 locator for this job.")
         data = _request("GET", url, headers, limit=MAX_VIDEO_BYTES, media=True, timeout_sec=timeout_sec)
+    else:
+        if isinstance(job, ProviderJob.Projection):
+            job = _job(backend, base, job.source, known_id=job_id)  # locators only from this interaction's reply
+        if job.get("mp4"):
+            data = _inline_mp4(job["mp4"])
+        elif isinstance(job, ProviderJob.Projection) and job.get("file_id"):
+            data = _gemini_file_bytes(base, headers, job["file_id"], timeout_sec, before_content)
+        else:
+            raise _VideoNotDispatched("VIDEO_DOWNLOAD_FAILED", "Gemini returned no bounded MP4 for this interaction.")
     if len(data) > MAX_VIDEO_BYTES or data[4:8] != b"ftyp":
         raise VideoAPIError("VIDEO_DOWNLOAD_FAILED", "Video output is not a bounded MP4.")
     return data

@@ -41,6 +41,7 @@ Keep three layers current: **Structural** components, modules, endpoints, flows 
 - [USAGE_STORE.md](USAGE_STORE.md) — `state/usage.sqlite`, the monetary authority.
 - [MODEL_SEND_OBSERVABILITY.md](MODEL_SEND_OBSERVABILITY.md) — every model-visible send is logged.
 - [IMAGE_GENERATION.md](IMAGE_GENERATION.md) — image creation and editing routes.
+- [VIDEO_GENERATION.md](VIDEO_GENERATION.md) — video orders, recovery and cost.
 - [DEPLOYMENT.md](DEPLOYMENT.md) — roots/ports, headless first run, containers, hosted UIs, deployment policy.
 - [ANDROID_INSTALL.md](ANDROID_INSTALL.md) and [ANDROID_RECOVERY.md](ANDROID_RECOVERY.md) — experimental Android host.
 - [inventories/UI_CONTROL_TEXT_INVENTORY.md](inventories/UI_CONTROL_TEXT_INVENTORY.md) — generated UI control text.

@@ -1,0 +1,548 @@
+"""generate_video and recover_video against the task's own ledger, receipts and artifact files.
+
+Invariant: one order sends at most one create, on the route it was placed on; every later read is a GET of that
+job on its original account; a terminal outcome and a bill are recorded once, and a kept clip is answered from
+the task's own records. Only the provider is synthetic (httpx MockTransport); no socket opens.
+"""
+
+import base64
+import dataclasses
+import json
+import uuid
+from pathlib import Path
+
+import httpx
+import pytest
+
+from ouroboros import usage_accounting, usage_store
+from ouroboros.artifacts import registered_task_artifact, store_task_artifact_bytes
+from ouroboros.gateways import video_api
+from ouroboros.task_results import STATUS_RUNNING, write_task_result
+from ouroboros.tools import video_tools
+from ouroboros.tools.registry import ToolContext, ToolRegistry
+from ouroboros.video_routes import VideoRoute
+
+_OR = "https://openrouter.ai/api/v1"
+_GEMINI = "https://generativelanguage.googleapis.com/v1beta"
+_MP4 = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2"
+_ARGS = {"prompt": "a paper boat crosses a puddle", "model": "openrouter::google/veo-3.1", "duration": 4,
+         "resolution": "720p", "aspect_ratio": "16:9", "wait_sec": 0}
+_GOOGLE = "openai-compatible@google::gemini-omni-1.2-flash"
+
+
+def _facts(result):
+    return json.loads((result.producer_text or result.text).strip().rsplit("\n", 1)[1])
+
+
+def _row(root, attempt):
+    with usage_store.read(root) as txn:
+        return txn.attempt(attempt)
+
+
+class _Provider:
+    """Answers each physical request from ``script`` and records it; a missing answer fails the test.
+
+    An answer is JSON, MP4 bytes, or a callable of the request that returns one (what happens meanwhile).
+    """
+
+    def __init__(self, monkeypatch, script):
+        self.script, self.requests = script, []
+        monkeypatch.setattr(video_api, "_client", lambda _timeout: httpx.Client(transport=httpx.MockTransport(self)))
+
+    def __call__(self, request):
+        key = (request.method, request.url.path + (f"?{request.url.query.decode()}" if request.url.query else ""))
+        self.requests.append(key)
+        answers = self.script.get(key)
+        assert answers, f"unexpected provider request {key}"
+        answer = answers.pop(0) if len(answers) > 1 else answers[0]
+        answer = answer(request) if callable(answer) else answer
+        if isinstance(answer, bytes):
+            return httpx.Response(200, content=answer, headers={"content-type": "video/mp4"})
+        return httpx.Response(202 if request.method == "POST" else 200, json=answer)
+
+
+def _job(job="job_1", status="pending", **extra):
+    return {"id": job, "status": status, **extra}
+
+
+def _done(job="job_1", cost=0.41, **extra):
+    usage = {} if cost is None else {"usage": {"cost": cost}}
+    return _job(job, "completed", unsigned_urls=[f"{_OR}/videos/{job}/content?index=0"], **usage, **extra)
+
+
+def _openrouter(monkeypatch, *polls, create=None):
+    """POST /videos answers ``create`` (a pending job with its polling URL); GETs answer ``polls`` in turn."""
+    return _Provider(monkeypatch, {
+        ("POST", "/api/v1/videos"): [create or _job(polling_url=f"{_OR}/videos/job_1")],
+        ("GET", "/api/v1/videos/job_1"): list(polls) or [_done()],
+        ("GET", "/api/v1/videos/job_1/content?index=0"): [_MP4]})
+
+
+@pytest.fixture(autouse=True)
+def offline(monkeypatch):
+    monkeypatch.setenv("OPENROUTER_API_KEY", "fixture-secret")
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "advanced")
+    monkeypatch.setattr("ouroboros.safety.check_safety", lambda *args, **kwargs: (True, ""))  # no paid Safety model
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", lambda *args: pytest.fail("unexpected real HTTP"))
+
+
+def _context(tmp_path, task_id="video-task"):
+    workspace, repo = tmp_path / "workspace", tmp_path / "repo"
+    workspace.mkdir(exist_ok=True)
+    repo.mkdir(exist_ok=True)
+    ctx = ToolContext(repo_dir=repo, drive_root=tmp_path / "drive", task_id=task_id,
+                      workspace_root=workspace, workspace_mode="external")
+    write_task_result(ctx.drive_root, task_id, STATUS_RUNNING, chat_id=0)
+    registry = ToolRegistry(repo_dir=repo, drive_root=ctx.drive_root)
+    registry.set_context(ctx)
+    return registry, ctx
+
+
+@pytest.fixture
+def world(tmp_path):
+    return _context(tmp_path)
+
+
+def _gemini_route(monkeypatch, recipient="fixture-google-witness"):
+    target = {"provider": "openai-compatible", "connection": "google", "base_url": _GEMINI + "/openai",
+              "api_key": "fixture-key", "video_backend": "gemini", "dispatch_account": "fixture-google-rev-1"}
+    witness = {"recipient": recipient}
+    monkeypatch.setattr(video_tools, "resolve_video_route", lambda model, *_args, **_kwargs: VideoRoute(
+        _GOOGLE, "gemini-omni-1.2-flash", "gemini", dict(target), witness["recipient"], {}) if model == _GOOGLE else None)
+    return witness
+
+
+def _interaction(status="completed", **part):
+    return {"id": "interaction_1", "status": status, "usage": {"total_input_tokens": 12, "total_tokens": 912},
+            "steps": [{"type": "model_output", "content": [{"type": "video", "mime_type": "video/mp4", **part}]}]}
+
+
+def test_zero_wait_sends_one_create_and_returns_its_id_without_reading(world, monkeypatch):
+    registry, ctx = world
+    provider = _openrouter(monkeypatch)
+    result = registry.execute_result("generate_video", _ARGS)
+    assert result.code == "VIDEO_GENERATION_PENDING", result.text
+    attempt = _facts(result)["request_id"]
+    assert result.meta["video_attempt_id"] == attempt and result.meta["artifact_registered"] is False
+    assert provider.requests == [("POST", "/api/v1/videos")]
+    assert _row(ctx.drive_root, attempt)["state"] == "unresolved"
+    # The receipt that proves the account and the exact body was kept before the create.
+    from ouroboros.observability import read_call_payload
+    request = read_call_payload(ctx.drive_root, task_id=ctx.task_id, call_id=f"{attempt}_video_request")[1]
+    assert request["body"]["prompt"] == _ARGS["prompt"] and request["backend"] == "openrouter"
+
+
+def test_generate_waits_in_its_call_and_keeps_the_clip_with_its_final_bill(world, monkeypatch):
+    registry, ctx = world
+    monkeypatch.setattr(video_tools, "_PAUSES", (0.01,))
+    # The status reply omits polling_url: every read stays on the locator the create returned.
+    provider = _openrouter(monkeypatch, _job(), _done(cost=0.25))
+    result = registry.execute_result("generate_video", {**_ARGS, "wait_sec": 60})
+    assert result.code == "OK", result.text
+    facts = _facts(result)
+    assert (facts["actual_cost_usd"], facts["cost_final"], result.meta["artifact_registered"]) == (0.25, True, True)
+    assert Path(facts["video"]["absolute_path"]).read_bytes() == _MP4 and facts["video"]["path"].endswith(".mp4")
+    assert provider.requests == [("POST", "/api/v1/videos"), ("GET", "/api/v1/videos/job_1"),
+                                 ("GET", "/api/v1/videos/job_1"), ("GET", "/api/v1/videos/job_1/content?index=0")]
+    row = _row(ctx.drive_root, facts["request_id"])
+    assert (row["state"], row["provider_job_status"], row["cost_usd"]) == ("settled", "completed", 0.25)
+    assert not ctx.pending_events  # keeping a clip is not sending it
+
+
+def test_recovery_collects_by_get_then_replays_the_kept_clip_offline(world, monkeypatch):
+    registry, ctx = world
+    provider = _openrouter(monkeypatch)
+    attempt = _facts(registry.execute_result("generate_video", _ARGS))["request_id"]
+    collected = registry.execute_result("recover_video", {"request_id": attempt, "wait_sec": 0})
+    assert collected.code == "OK", collected.text
+    facts = _facts(collected)
+    assert facts["request_id"] == collected.meta["video_attempt_id"] == attempt and facts["cost_final"]
+    sent = list(provider.requests)
+    assert sent == [("POST", "/api/v1/videos"), ("GET", "/api/v1/videos/job_1"),
+                    ("GET", "/api/v1/videos/job_1/content?index=0")]
+    for args in ({"request_id": attempt}, {"request_id": attempt, "refresh_price": True}):
+        again = registry.execute_result("recover_video", args)
+        assert again.code == "OK" and _facts(again)["video"] == facts["video"]
+    assert provider.requests == sent and len(usage_accounting.read_usage_records(ctx.drive_root)) == 1
+
+
+@pytest.mark.parametrize("arrives_during_download", [False, True])
+@pytest.mark.parametrize("foreign_bytes", [b"unrelated artifact", _MP4], ids=["different-bytes", "same-bytes"])
+def test_a_foreign_immutable_artifact_cannot_become_a_take(world, monkeypatch, arrives_during_download, foreign_bytes):
+    registry, ctx = world
+    provider = _openrouter(monkeypatch)
+    attempt = _facts(registry.execute_result("generate_video", _ARGS))["request_id"]
+    name = video_tools._clip_name(attempt)
+    captures = []
+
+    def keep_other_artifact(_request=None):
+        store_task_artifact_bytes(ctx.drive_root, ctx.task_id, name, foreign_bytes)
+        captures.append(registered_task_artifact(ctx.drive_root, ctx.task_id, name, strict=True))
+        return _MP4
+
+    if arrives_during_download:
+        provider.script[("GET", "/api/v1/videos/job_1/content?index=0")] = [keep_other_artifact]
+    else:
+        keep_other_artifact()
+    result = registry.execute_result("recover_video", {"request_id": attempt, "wait_sec": 0})
+    assert result.code == "VIDEO_ARTIFACT_UNAVAILABLE" and not result.meta["artifact_registered"], result.text
+    assert "video" not in _facts(result)
+    record = registered_task_artifact(ctx.drive_root, ctx.task_id, name, strict=True)
+    assert record == captures[0] and record["kind"] == "task_artifact" and record["immutable"] is True
+    assert Path(record["path"]).read_bytes() == foreign_bytes
+    if arrives_during_download:
+        assert provider.requests == [("POST", "/api/v1/videos"), ("GET", "/api/v1/videos/job_1"),
+                                     ("GET", "/api/v1/videos/job_1/content?index=0")]
+        assert _row(ctx.drive_root, attempt)["cost_usd"] == 0.41
+    else:
+        assert provider.requests == [("POST", "/api/v1/videos")]
+        assert _row(ctx.drive_root, attempt)["state"] == "unresolved"
+
+
+def test_a_route_change_at_the_send_holds_the_create(world, monkeypatch):
+    registry, ctx = world
+    provider, real, seen = _openrouter(monkeypatch), video_tools.resolve_video_route, []
+
+    def rotated_at_send(model, root, **kwargs):  # order, receipt, then the send's own check
+        seen.append(kwargs)
+        route = real(model, root, **kwargs)
+        return dataclasses.replace(route, recipient="another-key") if len(seen) == 3 else route
+
+    monkeypatch.setattr(video_tools, "resolve_video_route", rotated_at_send)
+    result = registry.execute_result("generate_video", _ARGS)
+    assert result.code == "VIDEO_NOT_DISPATCHED" and provider.requests == [], result.text
+    assert _row(ctx.drive_root, _facts(result)["request_id"])["state"] == "released"
+
+
+def test_key_rotation_refuses_recovery_until_the_original_key_returns(world, monkeypatch):
+    registry, ctx = world
+    provider = _openrouter(monkeypatch, _job(status="failed", usage={"cost": 0.05}))
+    request = {"request_id": _facts(registry.execute_result("generate_video", _ARGS))["request_id"]}
+    monkeypatch.setenv("OPENROUTER_API_KEY", "rotated-secret")
+    assert registry.execute_result("recover_video", request).code == "VIDEO_RECIPIENT_UNPROVEN"
+    assert provider.requests == [("POST", "/api/v1/videos")]  # never read with another account
+    monkeypatch.setenv("OPENROUTER_API_KEY", "fixture-secret")
+    ended = registry.execute_result("recover_video", request)
+    assert ended.code == "VIDEO_GENERATION_ENDED" and _facts(ended)["actual_cost_usd"] == 0.05, ended.text
+    row = _row(ctx.drive_root, request["request_id"])
+    assert (row["state"], row["provider_job_status"]) == ("settled", "failed")
+    assert registry.execute_result("recover_video", request).code == "VIDEO_GENERATION_ENDED"  # from its record
+    assert provider.requests == [("POST", "/api/v1/videos"), ("GET", "/api/v1/videos/job_1")]
+
+
+def test_a_key_changed_mid_order_stops_the_next_read_of_its_job(world, monkeypatch):
+    registry, ctx = world
+    monkeypatch.setattr(video_tools, "_PAUSES", (0.01,))
+
+    def rotating(answer):  # the account's key is replaced while this exchange is in flight
+        def respond(_request):
+            monkeypatch.setenv("OPENROUTER_API_KEY", "rotated-secret")
+            return answer
+        return respond
+
+    provider = _openrouter(monkeypatch, rotating(_done(cost=0.41)),
+                           create=rotating(_job(polling_url=f"{_OR}/videos/job_1")))
+    held = registry.execute_result("generate_video", {**_ARGS, "wait_sec": 60})
+    assert held.code == "VIDEO_RECIPIENT_UNPROVEN" and provider.requests == [("POST", "/api/v1/videos")], held.text
+    attempt = _facts(held)["request_id"]
+    assert held.meta["video_attempt_id"] == attempt and _row(ctx.drive_root, attempt)["state"] == "unresolved"
+    monkeypatch.setenv("OPENROUTER_API_KEY", "fixture-secret")  # back, then replaced again during the status read
+    read = registry.execute_result("recover_video", {"request_id": attempt, "wait_sec": 0})
+    assert read.code == "VIDEO_RECIPIENT_UNPROVEN", read.text
+    assert (_facts(read)["actual_cost_usd"], _facts(read)["cost_final"]) == (0.41, True)  # the bill it brought stays
+    assert provider.requests[1:] == [("GET", "/api/v1/videos/job_1")]  # the clip is not fetched with another key
+    monkeypatch.setenv("OPENROUTER_API_KEY", "fixture-secret")
+    collected = registry.execute_result("recover_video", {"request_id": attempt})
+    assert collected.code == "OK" and _facts(collected)["actual_cost_usd"] == 0.41, collected.text
+    assert provider.requests[2:] == [("GET", "/api/v1/videos/job_1/content?index=0")]  # its state is not read again
+
+
+def test_a_lost_create_without_a_job_id_stays_unknown_and_is_never_sent_again(world, monkeypatch):
+    registry, ctx = world
+    creates = []
+
+    def lost(*_args, **_kwargs):
+        creates.append(1)
+        raise video_api.VideoAPIError("VIDEO_OUTCOME_UNKNOWN", "fixture reply lost")
+
+    monkeypatch.setattr(video_api, "start_video", lost)
+    result = registry.execute_result("generate_video", _ARGS)
+    assert result.code == "VIDEO_OUTCOME_UNKNOWN", result.text
+    attempt = _facts(result)["request_id"]
+    assert _row(ctx.drive_root, attempt)["state"] == "unresolved"
+    later = registry.execute_result("recover_video", {"request_id": attempt})
+    assert later.code == "VIDEO_OUTCOME_UNKNOWN" and "no provider job ID" in later.text
+    assert creates == [1]
+
+
+@pytest.mark.parametrize("inline", [True, False])
+def test_a_gemini_file_only_reply_is_read_again_by_its_interaction(world, monkeypatch, inline):
+    registry, _ = world
+    _gemini_route(monkeypatch)
+    script = {("POST", "/v1beta/interactions"): [_interaction(uri="files/abc123")],
+              # Inline when the same interaction is read again; otherwise the first reply's verified file stays.
+              ("GET", "/v1beta/interactions/interaction_1"): [
+                  _interaction(data=base64.b64encode(_MP4).decode()) if inline else _job("interaction_1", "completed")],
+              ("GET", "/v1beta/files/abc123"): [{"name": "files/abc123", "state": "ACTIVE", "mimeType": "video/mp4",
+                                                 "sizeBytes": str(len(_MP4))}],
+              ("GET", "/v1beta/files/abc123:download?alt=media"): [_MP4]}
+    provider = _Provider(monkeypatch, script)
+    result = registry.execute_result("generate_video", {**_ARGS, "model": _GOOGLE})
+    assert result.code == "OK", result.text
+    facts = _facts(result)
+    assert facts["actual_cost_usd"] is None and not facts["cost_final"]  # tokens alone are not a video price
+    assert Path(facts["video"]["absolute_path"]).read_bytes() == _MP4
+    files = [] if inline else [("GET", "/v1beta/files/abc123"), ("GET", "/v1beta/files/abc123:download?alt=media")]
+    assert provider.requests == [("POST", "/v1beta/interactions"), ("GET", "/v1beta/interactions/interaction_1"), *files]
+    assert _facts(registry.execute_result("recover_video", {"request_id": facts["request_id"]}))["video"] == facts["video"]
+    assert len(provider.requests) == 2 + len(files)
+
+
+def test_gemini_key_change_during_metadata_read_prevents_content_get(world, monkeypatch):
+    registry, _ = world
+    witness = _gemini_route(monkeypatch)
+
+    def rotate(_request):
+        witness["recipient"] = "replaced"
+        return {"name": "files/clip", "state": "ACTIVE"}
+
+    provider = _Provider(monkeypatch, {
+        ("POST", "/v1beta/interactions"): [_interaction(uri="files/clip")],
+        ("GET", "/v1beta/interactions/interaction_1"): [_interaction(uri="files/clip")],
+        ("GET", "/v1beta/files/clip"): [rotate]})
+    held = registry.execute_result("generate_video", {**_ARGS, "model": _GOOGLE})
+    assert held.code == "VIDEO_RECIPIENT_UNPROVEN" and len(provider.requests) == 3, held.text
+
+
+def test_a_clip_that_came_inline_is_kept_without_another_request(world, monkeypatch):
+    registry, _ = world
+    witness, real = _gemini_route(monkeypatch), video_api.start_video
+
+    def render_spends_the_call(*args, **kwargs):  # the create used this call's time, and the key changed meanwhile
+        job = real(*args, **kwargs)
+        monkeypatch.setattr(video_tools._Clock, "left", lambda self, keep=0: 0.0)
+        witness["recipient"] = "another-key"
+        return job
+
+    monkeypatch.setattr(video_api, "start_video", render_spends_the_call)
+    provider = _Provider(monkeypatch, {
+        ("POST", "/v1beta/interactions"): [_interaction(data=base64.b64encode(_MP4).decode())]})
+    result = registry.execute_result("generate_video", {**_ARGS, "model": _GOOGLE})
+    assert result.code == "OK" and provider.requests == [("POST", "/v1beta/interactions")], result.text
+    assert Path(_facts(result)["video"]["absolute_path"]).read_bytes() == _MP4
+    again = registry.execute_result("recover_video", {"request_id": _facts(result)["request_id"], "refresh_price": True})
+    assert again.code == "OK" and "refresh_price" not in again.text  # Gemini reports no video price to ask for
+    assert len(provider.requests) == 1
+
+
+def test_the_first_recorded_terminal_reply_is_the_outcome_for_every_reader(world, monkeypatch):
+    registry, ctx = world
+    order = []
+
+    def another_reader_records_first(_request):  # while this reader's GET is in flight
+        earlier = video_api._job("openrouter", _OR, _job(status="expired", polling_url=f"{_OR}/videos/job_1",
+                                                         usage={"cost": 0.02}))
+        stage, notes = f"obs_{uuid.uuid4().hex}", []
+        ref = video_tools._keep(ctx, order[0], _ARGS["model"], stage, "openrouter", earlier, notes)
+        assert video_tools._claim_terminal(ctx, order[0], _ARGS["model"], (earlier, stage, ref), notes)[1] == ref
+        return _done(cost=0.3)
+
+    provider = _openrouter(monkeypatch, another_reader_records_first)
+    attempt = _facts(registry.execute_result("generate_video", _ARGS))["request_id"]
+    order.append(attempt)
+    ended = registry.execute_result("recover_video", {"request_id": attempt})
+    assert ended.code == "VIDEO_GENERATION_ENDED" and _facts(ended)["job_status"] == "expired", ended.text
+    row = _row(ctx.drive_root, attempt)
+    assert (row["state"], row["provider_job_status"], row["cost_usd"]) == ("settled", "expired", 0.02)
+    assert registry.execute_result("recover_video", {"request_id": attempt}).code == "VIDEO_GENERATION_ENDED"
+    assert provider.requests.count(("GET", "/api/v1/videos/job_1")) == 1
+
+
+@pytest.mark.parametrize("lost,status,code", [
+    ("request", None, "VIDEO_NOT_DISPATCHED"),  # no create without its account receipt
+    ("submission", None, "VIDEO_OUTCOME_UNKNOWN"),  # accepted, but no later call could read it
+    ("obs", "completed", "OK"), ("obs", "failed", "VIDEO_GENERATION_ENDED")])
+def test_a_reply_lost_to_storage_never_discards_its_terminal_bill(world, monkeypatch, lost, status, code):
+    registry, ctx = world
+    retain = video_tools._retain
+
+    def lose(context, attempt, model, stage, payload):
+        if stage.partition("_")[0] == lost:
+            raise OSError("private storage failure")
+        return retain(context, attempt, model, stage, payload)
+
+    monkeypatch.setattr(video_tools, "_retain", lose)
+    monkeypatch.setattr(video_tools, "_PAUSES", (0.01,))
+    terminal = _done(cost=0.41) if status == "completed" else _job(status="failed", usage={"cost": 0.41})
+    provider = _openrouter(monkeypatch, terminal)
+    result = registry.execute_result("generate_video", {**_ARGS, "wait_sec": 0 if lost == "submission" else 60})
+    assert result.code == code and "private storage" not in result.text, result.text
+    row = _row(ctx.drive_root, _facts(result)["request_id"])
+    assert provider.requests.count(("POST", "/api/v1/videos")) == (0 if lost == "request" else 1)
+    if lost == "request":
+        assert row["state"] == "released"
+        assert "could not be prepared" in result.text and "Nothing was sent or charged" in result.text
+    elif status:
+        assert (row["state"], row["cost_usd"], row["cost_final"]) == ("settled", 0.41, True)
+        assert any("could not be kept" in note for note in _facts(result)["notes"])
+
+
+def test_refresh_price_reads_a_late_bill_for_a_clip_already_kept(world, monkeypatch):
+    registry, ctx = world
+    provider = _openrouter(monkeypatch, _done(cost=None), _done(cost=0.5))
+    attempt = _facts(registry.execute_result("generate_video", _ARGS))["request_id"]
+    first = registry.execute_result("recover_video", {"request_id": attempt})
+    assert first.code == "OK" and _facts(first)["actual_cost_usd"] is None and not _facts(first)["cost_final"]
+    assert _facts(registry.execute_result("recover_video", {"request_id": attempt}))["video"] == _facts(first)["video"]
+    sent = len(provider.requests)
+    priced = registry.execute_result("recover_video", {"request_id": attempt, "refresh_price": True})
+    assert priced.code == "OK" and (_facts(priced)["actual_cost_usd"], _facts(priced)["cost_final"]) == (0.5, True)
+    assert _facts(priced)["video"] == _facts(first)["video"]
+    assert provider.requests[sent:] == [("GET", "/api/v1/videos/job_1")]  # the bill only; the clip is not fetched
+    row = _row(ctx.drive_root, attempt)
+    assert (row["cost_usd"], row["cost_final"]) == (0.5, True)
+
+
+@pytest.mark.parametrize("abandoned", [False, True])
+def test_a_kept_clip_settles_its_open_order_offline(world, monkeypatch, abandoned):
+    registry, ctx = world
+    provider = _openrouter(monkeypatch, create=_done("job_1", cost=0.37, polling_url=f"{_OR}/videos/job_1"))
+    settle, reservations = usage_accounting.settle_attempt, []
+
+    def ledger_down(reservation, *_args, **_kwargs):
+        reservations.append(reservation)
+        raise OSError("transient ledger failure")
+
+    monkeypatch.setattr(usage_accounting, "settle_attempt", ledger_down)
+    result = registry.execute_result("generate_video", _ARGS)
+    assert result.code == "OK" and not _facts(result)["cost_final"], result.text
+    attempt = reservations[0].attempt_id
+    assert _row(ctx.drive_root, attempt)["state"] == "unresolved"
+    if abandoned:
+        usage_accounting.terminalize_abandoned_attempt(reservations[0], reason="owner_task_terminal")
+    monkeypatch.setattr(usage_accounting, "settle_attempt", settle)
+    monkeypatch.setattr(video_tools, "resolve_video_route", lambda *_a, **_k: pytest.fail("needs no live account"))
+    recovered = registry.execute_result("recover_video", {"request_id": attempt})
+    assert recovered.code == "OK" and _facts(recovered)["video"] == _facts(result)["video"], recovered.text
+    assert (_facts(recovered)["actual_cost_usd"], _facts(recovered)["cost_final"]) == (0.37, True)
+    row = _row(ctx.drive_root, attempt)
+    assert (row["state"], row["provider_job_status"], row["cost_usd"]) == ("settled", "completed", 0.37)
+    assert provider.requests == [("POST", "/api/v1/videos"), ("GET", "/api/v1/videos/job_1/content?index=0")]
+
+
+@pytest.mark.parametrize("backend,status,after", [
+    ("openrouter", "completed", [("GET", "/api/v1/videos/job_1/content?index=0")]),
+    ("gemini", "completed", [("GET", "/v1beta/interactions/interaction_1")]),  # for its clip: the reply kept none
+    ("gemini", "failed", [])])
+def test_a_create_that_ended_the_take_is_recovered_from_its_kept_receipt(world, monkeypatch, backend, status, after):
+    registry, ctx = world
+    clip = {"data": base64.b64encode(_MP4).decode()}
+    if backend == "openrouter":
+        args, provider = _ARGS, _openrouter(monkeypatch, create=_done(cost=0.37, polling_url=f"{_OR}/videos/job_1"))
+    else:
+        _gemini_route(monkeypatch)
+        args = {**_ARGS, "model": _GOOGLE}
+        provider = _Provider(monkeypatch, {
+            ("POST", "/v1beta/interactions"): [_interaction(status, **(clip if status == "completed" else {}))],
+            ("GET", "/v1beta/interactions/interaction_1"): [_interaction(**clip)]})
+    finish, died = video_tools._finish, []
+
+    def worker_dies(_ctx, _route, attempt, *_args, **_kwargs):  # the ledger settled the create; nothing else is recorded
+        died.append(attempt)
+        raise RuntimeError("worker died")
+
+    monkeypatch.setattr(video_tools, "_finish", worker_dies)
+    with pytest.raises(RuntimeError):
+        video_tools._generate_video(ctx, **args)
+    monkeypatch.setattr(video_tools, "_finish", finish)
+    sent = len(provider.requests)
+    recovered = registry.execute_result("recover_video", {"request_id": died[0]})
+    assert recovered.code == ("OK" if status == "completed" else "VIDEO_GENERATION_ENDED"), recovered.text
+    assert provider.requests[sent:] == after  # never a status read to learn what the kept receipt already says
+    facts, row = _facts(recovered), _row(ctx.drive_root, died[0])
+    assert (row["state"], row["provider_job_status"]) == ("settled", status)
+    if backend == "openrouter":
+        assert (facts["actual_cost_usd"], facts["cost_final"], row["cost_usd"]) == (0.37, True, 0.37)
+    if status == "completed":
+        assert Path(facts["video"]["absolute_path"]).read_bytes() == _MP4
+
+
+def test_listing_reads_the_ledger_only_and_pages_within_the_task(world, monkeypatch, tmp_path):
+    registry, ctx = world
+    _Provider(monkeypatch, {("POST", "/api/v1/videos"): [_job(polling_url=f"{_OR}/videos/job_1")]})
+    ids = [_facts(registry.execute_result("generate_video", _ARGS))["request_id"] for _ in range(2)]
+    other_registry, _ = _context(tmp_path, "other-task")
+    foreign = _facts(other_registry.execute_result("generate_video", _ARGS))["request_id"]
+    monkeypatch.setattr(video_tools, "_PAGE", 1)
+    monkeypatch.setattr(video_api, "_client", lambda _timeout: pytest.fail("a listing sends nothing"))
+    first = _facts(registry.execute_result("recover_video", {}))
+    assert [row["attempt_id"] for row in first["attempts"]] == [ids[1]] and first["has_more"]
+    assert first["attempts"][0]["ledger_state"] == "unresolved" and "empty_means" in first
+    second = _facts(registry.execute_result("recover_video", {"after_request_id": first["next_after_request_id"]}))
+    assert [row["attempt_id"] for row in second["attempts"]] == [ids[0]] and not second["next_after_request_id"]
+    assert registry.execute_result("recover_video", {"after_request_id": foreign}).code == "TOOL_ARG_ERROR"
+    assert registry.execute_result("recover_video", {"request_id": foreign}).code == "TOOL_ARG_ERROR"
+
+
+def test_the_calling_invocation_is_published_only_from_the_orders_own_receipt(world, monkeypatch):
+    registry, ctx = world
+    origin = uuid.uuid4().hex
+    monkeypatch.setattr("ouroboros.tool_call_log.current_args_source", lambda: {
+        "args_source_status": "ready", "args_source_ref": {"call_id": f"tool_dispatch_{origin}"}})
+    _openrouter(monkeypatch)
+    pending = registry.execute_result("generate_video", _ARGS)
+    assert "video_origin_invocation_id" not in pending.meta
+    attempt = _facts(pending)["request_id"]
+    collected = registry.execute_result("recover_video", {"request_id": attempt})
+    assert collected.code == "OK" and collected.meta["video_origin_invocation_id"] == origin
+    # A clip whose request receipt cannot be read is still the take, without that correlation.
+    monkeypatch.setattr(video_tools, "_read", lambda *_args: (_ for _ in ()).throw(OSError("receipt unreadable")))
+    offline = registry.execute_result("recover_video", {"request_id": attempt})
+    assert offline.code == "OK" and "video_origin_invocation_id" not in offline.meta
+
+
+def test_controls_end_the_wait_or_hold_the_send(world, monkeypatch):
+    from ouroboros.model_wait import ModelWaitInterrupted
+
+    registry, ctx = world
+    provider, control = _openrouter(monkeypatch), {"reason": ""}
+    monkeypatch.setattr(video_tools, "_control", lambda: control["reason"])
+    real = video_api.start_video
+
+    def create(*args, **kwargs):
+        job = real(*args, **kwargs)
+        control["reason"] = "execution_deadline"  # this call's own bound ends while the job runs
+        return job
+
+    monkeypatch.setattr(video_api, "start_video", create)
+    pending = registry.execute_result("generate_video", {**_ARGS, "wait_sec": 240})
+    assert pending.code == "VIDEO_GENERATION_PENDING" and provider.requests == [("POST", "/api/v1/videos")]
+    control["reason"] = "cancelled"  # a task control at the send is the loop's, and nothing is sent
+    with pytest.raises(ModelWaitInterrupted):
+        video_tools._generate_video(ctx, **_ARGS)
+    assert len(provider.requests) == 1
+    states = sorted(row["state"] for row in usage_accounting.read_usage_records(ctx.drive_root))
+    assert states == ["released", "unresolved"]
+
+
+def test_a_gemini_create_needs_time_for_its_render(world, monkeypatch):
+    registry, ctx = world
+    _gemini_route(monkeypatch)
+    monkeypatch.setattr(video_tools._Clock, "left", lambda self, keep=0: 30.0)
+    monkeypatch.setattr(video_api, "_client", lambda _timeout: pytest.fail("nothing may be sent"))
+    assert registry.execute_result("generate_video", {**_ARGS, "model": _GOOGLE}).code == "VIDEO_NOT_DISPATCHED"
+    assert usage_accounting.read_usage_records(ctx.drive_root) == []
+
+
+@pytest.mark.parametrize("usage,cost,invalid", [
+    ({"cost": 0.2}, 0.2, False), ({"cost": 0.2, "is_byok": False}, 0.2, False),
+    ({"cost": 0.02, "is_byok": True, "cost_details": {"upstream_inference_cost": 0.18}}, 0.2, False),
+    ({"cost": 0.02, "is_byok": True}, None, False),  # a BYOK fee without its upstream share is not the bill
+    ({"cost": 0.02, "is_byok": "yes"}, None, True), ({"cost": "0.2"}, None, True), ({}, None, False)])
+def test_one_reading_of_an_openrouter_bill(usage, cost, invalid):
+    job = video_api._job("openrouter", _OR, _job(status="completed", usage=usage))
+    counters, observed, final = video_tools._counters("openrouter", job)
+    assert observed == pytest.approx(cost) if cost is not None else observed is None
+    assert final is (cost is not None) and counters.get("cost_invalid", False) is invalid
+    gemini = video_api._job("gemini", _GEMINI, {**_interaction(), "usage": {"total_tokens": 9, "cost": 1}})
+    assert video_tools._counters("gemini", gemini) == ({"total_tokens": 9}, None, False)

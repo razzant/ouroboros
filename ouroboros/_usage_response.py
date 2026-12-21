@@ -1164,7 +1164,7 @@ class _FailureBill(NamedTuple):
     disputed: bool = False
 
 
-def _reconcile_failure_price(reports, terminal_count, *, routing=(), provider="", prefer_standard=False):
+def _reconcile_failure_price(reports, terminal_count, *, routing=(), provider="", prefer_standard=False, strict_wallet=False):
     """Terminal bills agree; older snapshots can be lower. Routing metadata constrains a bill; only AI/ML API's
     own cash leaf can fill a missing standard amount. A finished AI/ML phase tries its standard reports first."""
     hints = [node for meta in (*routing, *(m for body, _, _ in reports for m in _metadata_carriers(body)))
@@ -1179,6 +1179,8 @@ def _reconcile_failure_price(reports, terminal_count, *, routing=(), provider=""
     conflict = _FailureBill(invalid=True, disputed=True)
 
     for index, (body, sdk_total, raw) in enumerate([*reports, *((None, None, node) for node in hints)]):
+        if strict_wallet and any("is_byok" in node and type(node["is_byok"]) is not bool for node in (body or {}, raw)):
+            return conflict
         total = body.get("total_cost_usd") if body is not None else None
         meta = aimlapi_reply_meta(body, provider, "usage", "usd_spent") if not prefer_standard else None
         price = _refusal_price(raw, total, sdk_total, byok_known=has_byok, meta=meta)
@@ -1210,8 +1212,8 @@ def _reconcile_failure_price(reports, terminal_count, *, routing=(), provider=""
             # The provisional zero cannot settle the fee or discharge the missing wallet share.
             return _FailureBill(invalid=True, disputed=partial_wallet)
         return bill
-    disputed = chosen is None and (partial_wallet or minimum > 0)
-    return _FailureBill(chosen, basis, malformed or disputed, confirmed_zero or meta_amounts == {0.0}, disputed)
+    disputed = (chosen is None and (partial_wallet or minimum > 0)) or (strict_wallet and has_byok and not basis)
+    return _FailureBill(None if disputed else chosen, basis, malformed or disputed, confirmed_zero or meta_amounts == {0.0}, disputed)
 
 
 def _confirmed_zero_bill(payload: Any, cost: Optional[float], final: bool) -> bool:

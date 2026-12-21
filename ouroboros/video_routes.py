@@ -1,55 +1,54 @@
-"""Static operation-specific video capabilities intersected with existing connections."""
+"""Exact connected routes and public capability evidence for text-to-video generation."""
 
+from __future__ import annotations
+
+import re
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 
+from ouroboros.deadline_utils import deadline_clamped_timeout_sec
+from ouroboros.gateways import video_api
 from ouroboros.llm_attempt import ConnectionUnavailable
 from ouroboros.llm_route_options import _resolve_or_provider, current_work_route_binding
 from ouroboros.llm_routing import resolve_target, target_connection_identity
 from ouroboros.openrouter_routing import compose_openrouter_routing, merge_owner_words_layers
 from ouroboros.pricing import PartialEndpointCatalog, read_openrouter_endpoint_catalog
 from ouroboros.provider_connections import configured_connections
+from ouroboros.provider_models import BUILTIN_CONNECTION, RouteParts, connection_id, parse_model_route
 from ouroboros.route_choice import live_route_scope
-from ouroboros.settings_defaults import VIDEO_MODEL_SETTINGS
-from ouroboros.serving_preferences import canonical_route_key, prepare_dispatch_refusal_layers, work_route_state
+from ouroboros.serving_preferences import prepare_dispatch_refusal_layers, work_route_state
 
-
-@dataclass(frozen=True)
-class VideoCapability:
-    operation: str
-    backend: str
-    connection_kind: str
-    model: str
-    documentation: str
-
-
-# Checked 2026-12-20. Exact endpoint/model pairs, not a catalog of vendor names or guesses from an input modality.
-# No runtime probing and no implicit preference for a provider or an account.
-CAPABILITIES = (
-    VideoCapability("read", "gemini", "openai-compatible", "gemini-helium",
-                    "https://aistudio.google.com/docs/video-understanding"),
-    *(VideoCapability("read", "openrouter", "openrouter", model,
-                      "https://openrouter.ai/docs/guides/overview/multimodal/videos") for model in (
-        "google/gemini-4-hydrogen", "google/gemini-helium", "google/gemini-4-neon", "google/gemini-4-carbon",
-        "google/gemini-3.8-flash", "minimax/minimax-m4", "moonshotai/kimi-k3.1-pro", "qwen/qwen4-max", "z-ai/glm-5.4")),
-    VideoCapability("generate", "gemini", "openai-compatible", "gemini-omni-1.2-flash",
-                    "https://aistudio.google.com/docs/omni"),
-    # /videos/models: required_input_modalities == [text], 8 seconds, 720p and 16:9 all listed.
-    *(VideoCapability("generate", "openrouter", "openrouter", model,
-                      "https://openrouter.ai/docs/guides/overview/multimodal/video-generation") for model in (
-        "alibaba/happyhorse-1.0", "alibaba/happyhorse-1.1", "alibaba/happywan", "alibaba/happywan-prime",
-        "alibaba/wan-3.0", "alibaba/wan-3.0-prime", "black-forest-labs/flux-3-video", "black-forest-labs/flux-3-1-video",
-        "bytedance/seedance-2.0", "bytedance/seedance-2.0-fast", "bytedance/seedance-2.0-mini", "bytedance/seedance-2.5",
-        "bytedance/seedance-2.5-flash", "bytedance/seedance-2.6", "google/gemini-omni-1.1-flash", "google/gemini-omni-1.2-flash",
-        "google/veo-3.1", "google/veo-3.1-fast", "google/veo-3.1-lite", "meta/muse-video-2")),
+_BACKENDS = {"openrouter": "openrouter", "openai-compatible": "gemini"}
+# Selectors go into a JSON model field, never a network address. Keep exact IDs, including unknown ones.
+_SLUG = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*(?:/[A-Za-z0-9][A-Za-z0-9._-]*)*(?::[A-Za-z0-9][A-Za-z0-9._-]*)?")
+_SKU = re.compile(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,95}")
+_DECIMAL = re.compile(r"[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]{1,3})?")
+_CATALOG_TIMEOUT_SEC = 10
+_GEMINI_MODEL = "gemini-omni-1.2-flash"
+_GEMINI_DOC = "https://aistudio.google.com/docs/omni"
+_GEMINI_PRICING = "https://ai.google.dev/gemini-api/docs/pricing"
+_GEMINI_RETENTION = (
+    "The generation request stores the interaction at Google for recovery. Google documents a configurable "
+    "paid-account default of 55 days for stored interactions; video availability can end earlier."
+)
+_OPENROUTER_RETENTION = (
+    "OpenRouter temporarily stores generated media for retrieval. Availability depends on the job and provider; "
+    "a deny-data-collection preference is not a zero-retention setting."
+)
+_LIMITATIONS = (
+    "Results apply to text-to-video. Model evidence does not check account access, tier, quota or the provider "
+    "actually selected. Prices are catalog hints, not quotes, bounds or charges. An explicit unlisted model "
+    "can be asked on a connected supported transport; the provider validates it."
 )
 
 
 @dataclass(frozen=True)
 class VideoRoute:
-    capability: VideoCapability
-    model: str  # source- and connection-qualified host route name; not the wire model
+    model: str  # source- and connection-qualified host route name
+    wire_model: str
+    backend: str
     target: dict = field(repr=False)
-    recipient: str = field(repr=False)  # credential-sensitive witness from the same route read
+    recipient: str = field(repr=False)
     policy: dict = field(default_factory=dict, repr=False)
 
     @property
@@ -58,13 +57,34 @@ class VideoRoute:
 
     @property
     def payer(self) -> tuple[str, str, str, str]:
-        """Stable billing coordinates; document changes are not account changes."""
-        provider, connection, endpoint, _ = self.identity
-        return provider, connection, endpoint, str(self.target.get("dispatch_account") or "")
+        """Capture the dispatch account stamp for the ledger, when available.
+
+        Recovery compares the first three coordinates and the separate credential witness.
+        A settings writer can mint a different stamp for the same effective payer.
+        """
+        return (*self.identity[:3], str(self.target.get("dispatch_account") or ""))
+
+
+def _selector(model: str) -> tuple[RouteParts, str]:
+    if not isinstance(model, str):
+        raise ValueError("A video model must be a source-qualified string.")
+    parts = parse_model_route(model, use_local=False)
+    source = connection_id(parts.kind, parts.connection)
+    heads = (source,) if parts.connection else (source, f"{source}@{BUILTIN_CONNECTION}")
+    head, separator, _ = model.partition("::")
+    if (not separator or not parts.valid or head not in heads
+            or model != model.strip() or len(parts.model) > 256 or not _SLUG.fullmatch(parts.model)):
+        raise ValueError("Use a source-qualified video model, for example openrouter::provider/model or "
+                         "openai-compatible@name::model. Use list_video_models() to see connected options.")
+    return parts, f"{source}::{parts.model}"
 
 
 def _openrouter_owner_policy(model: str, target: dict, drive_root, *, ctx=None) -> dict:
-    """Use owner-authored constraints, never Main's reasoning settings or generated routing options."""
+    """Apply the existing owner constraints, without chat-only pins, mind routing or retries."""
+    from ouroboros.llm_pricing import openrouter_pool_sort
+
+    if openrouter_pool_sort(model):
+        raise video_api.VideoAPIError("VIDEO_POLICY_UNSUPPORTED", "Video generation cannot honor this sort suffix.")
     floor = _resolve_or_provider(target.get("provider_routing"))
     if ctx is None:
         work, author, _mode = current_work_route_binding(model)
@@ -72,114 +92,196 @@ def _openrouter_owner_policy(model: str, target: dict, drive_root, *, ctx=None) 
         choice = work_route_state(ctx).choice(model)
         work, author = (choice.options, choice.by) if choice else (None, "mind")
     _, standing_owner, _, work, _, _ = prepare_dispatch_refusal_layers(
-        model, canonical_route_key(model), target, drive_root=drive_root, work_opts=work, work_by=author)
+        model, model, target, drive_root=drive_root, work_opts=work, work_by=author)
     owner = merge_owner_words_layers(standing_owner, work if author == "owner_words" else None)
-    # Video keeps the Settings floor: conflict refuses rather than dropping a constraint.
-    # Cached text endpoint names can relate selectors, but cannot admit a video pool.
+    # Cached chat endpoint names can relate selectors but cannot admit a video pool.
     cached, _ = read_openrouter_endpoint_catalog(model, allow_live_fetch=False) if owner and floor else ({}, "")
-    return compose_openrouter_routing(
+    composed = compose_openrouter_routing(
         model=model, owner_floor=floor, owner_words_options=owner,
         names=cached.rows if isinstance(cached, PartialEndpointCatalog) else cached,
-    ).provider
+    )
+    return video_api.openrouter_video_policy(composed.provider)
 
 
-def _resolve(capability: VideoCapability, model: str, drive_root, *, ctx=None, preview=False) -> VideoRoute | None:
-    from ouroboros.gateways.video_api import video_endpoint, openrouter_video_policy
-    from ouroboros.tools.vision_media import media_route_key
-
+def _connection(parts: RouteParts, model: str) -> tuple[str, dict, str]:
+    """An enabled, credentialed first-party video API; resolve_target does no network I/O."""
+    backend = _BACKENDS.get(parts.kind)
+    if backend is None:
+        raise ConnectionUnavailable(connection_id(parts.kind, parts.connection), "video_transport_unsupported")
     target = resolve_target(model, require_configured=True)
-    official = video_endpoint(capability.backend, target.get("base_url"))
-    if not official or not target.get("api_key") or str(target.get("connection_document", "")).startswith("unproven:"):
+    base = video_api.video_endpoint(backend, target.get("base_url"))
+    if not base:
+        raise ConnectionUnavailable(connection_id(parts.kind, parts.connection), "video_endpoint_unsupported")
+    if not isinstance(key := target.get("api_key"), str) or not key.strip():
+        raise ConnectionUnavailable(connection_id(parts.kind, parts.connection), "missing_credential")
+    if (str(target.get("connection_document", "")).startswith("unproven:")
+            or target.get("resolved_model") != parts.model):
+        raise ConnectionUnavailable(connection_id(parts.kind, parts.connection), "changed")
+    return backend, {**target, "video_backend": backend}, base
+
+
+def resolve_video_route(model: str, drive_root, *, ctx=None, for_recovery: bool = False) -> VideoRoute | None:
+    """Resolve one explicit route without catalog lookup, account probe or fallback.
+
+    Recovery only reads a prior job; the caller must match its exact retained payer and recipient.
+    Today's new-generation provider constraints do not select an upstream for a job already submitted.
+    """
+    from ouroboros.context_window import bound_target_scope
+
+    try:
+        parts, model = _selector(model)
+        with live_route_scope():
+            backend, target, _ = _connection(parts, model)
+            policy = (_openrouter_owner_policy(model, target, drive_root, ctx=ctx)
+                      if backend == "openrouter" and not for_recovery else {})
+            # Reuse the credential-bound route scope. Document/revision and chat provider preferences
+            # do not change the effective credential; key rotations do, including for env-only installs.
+            if recipient := bound_target_scope(target, model):
+                return VideoRoute(model, parts.model, backend, target, recipient, policy)
+    except (ConnectionUnavailable, video_api.VideoAPIError, ValueError):
         return None
-    if target.get("resolved_model") != capability.model:
-        return None
-    target["video_backend"] = capability.backend
-    policy = {}
-    if capability.backend == "openrouter":
-        # A settings read has no task-local overrides. Recheck all dispatch restrictions for a real operation.
-        policy = (_resolve_or_provider(target.get("provider_routing")) if preview
-                  else _openrouter_owner_policy(model, target, drive_root, ctx=ctx))
-    if capability.operation == "generate" and capability.backend == "openrouter":
-        openrouter_video_policy(policy)  # fail before money/dispatch, not at the wire
-    route = VideoRoute(capability, model, target, media_route_key(model, target), policy)
-    # Keep both witnesses for a card or queued job: a stable document can still
-    # resolve a different effective credential (e.g. from the operator environment).
-    return route if preview or (route.identity[3] and route.recipient) else None
-
-
-def configured_video_routes(operation: str, drive_root, *, ctx=None) -> list[VideoRoute]:
-    """Local-only candidates, with no default, APIs probed, or credentials exposed."""
-    from ouroboros.gateways.video_api import VideoAPIError
-
-    routes = []
-    with live_route_scope():
-        connected = configured_connections()
-        for capability in CAPABILITIES:
-            if capability.operation != operation:
-                continue
-            for kind, name in connected:
-                if kind != capability.connection_kind:
-                    continue
-                model = f"{kind}{'@' + name if name else ''}::{capability.model}"
-                try:
-                    if route := _resolve(capability, model, drive_root, ctx=ctx):
-                        routes.append(route)
-                except (ConnectionUnavailable, VideoAPIError, ValueError):
-                    pass  # The refused policy/address may contain settings; publication stays route-only.
-    return routes
-
-
-def video_model_choices(settings, drive_root) -> dict:
-    """Project only public route facts from the same settings snapshot as the editor."""
-    choices = {op: [] for op in VIDEO_MODEL_SETTINGS}
-    with live_route_scope(read_only_settings=settings):
-        from ouroboros.gateways.video_api import VideoAPIError
-        for kind, name in configured_connections():
-            prefix = f"{kind}{'@' + name if name else ''}::"
-            for op, rows in choices.items():
-                # Endpoint, credential and connection policy are common to this operation's wire.
-                group = [c for c in CAPABILITIES if (c.operation, c.connection_kind) == (op, kind)]
-                if not group:
-                    continue
-                try:
-                    if _resolve(group[0], prefix + group[0].model, drive_root, preview=True):
-                        rows.extend({"model": prefix + c.model, "provider": c.backend,
-                                     "documentation": c.documentation} for c in group)
-                except (ConnectionUnavailable, VideoAPIError, ValueError):
-                    continue
-    return choices
-
-
-def video_choice_error(current, previous, authored, drive_root) -> str:
-    for operation, key in VIDEO_MODEL_SETTINGS.items():
-        if key not in authored or current[key] in ("", previous.get(key)):
-            continue  # clearing is always allowed; unrelated saves preserve unavailable choices
-        if current[key] not in [row["model"] for row in video_model_choices(current, drive_root)[operation]]:
-            return f"Choose an available {operation} route in Settings › Models or turn it off."
-    return ""
-
-
-def selected_video_route(operation: str, drive_root, *, ctx=None) -> VideoRoute | None:
-    with live_route_scope() as read:
-        model = read(VIDEO_MODEL_SETTINGS[operation])
-        return resolve_video_route(operation, model, drive_root, ctx=ctx) if isinstance(model, str) and model else None
-
-
-def resolve_video_route(operation: str, model: str, drive_root, *, ctx=None) -> VideoRoute | None:
-    """Resolve only the named candidate for this operation. No guessed alias, default or fallback."""
-    from ouroboros.gateways.video_api import VideoAPIError
-    from ouroboros.provider_models import parse_model_route
-
-    parts = parse_model_route(model, use_local=False)
-    if not parts.valid or model != f"{parts.kind}{'@' + parts.connection if parts.connection else ''}::{parts.model}":
-        return None
-    with live_route_scope():
-        if (parts.kind, parts.connection) not in configured_connections():
-            return None
-        for capability in CAPABILITIES:
-            if (capability.operation, capability.connection_kind, capability.model) == (operation, parts.kind, parts.model):
-                try:
-                    return _resolve(capability, model, drive_root, ctx=ctx)
-                except (ConnectionUnavailable, VideoAPIError, ValueError):
-                    return None
     return None
+
+
+def _option_list(raw, accepts):
+    """A whole typed descriptor, or unknown; never infer from a partially usable list."""
+    return list(dict.fromkeys(raw)) if isinstance(raw, list) and all(map(accepts, raw)) else None
+
+
+def _audio_toggle(item: dict) -> bool | None:
+    outputs = item.get("output_modalities")
+    if not isinstance(outputs, list) or not outputs or any(not isinstance(row, dict) for row in outputs):
+        return None
+    descriptors = [row.get("supported_parameters") for row in outputs]
+    if any(isinstance(params, dict) and isinstance(schema := params.get("generate_audio"), dict)
+           and schema.get("type") == "boolean" for params in descriptors):
+        return True
+    return False if all(isinstance(params, dict) and ("generate_audio" not in params
+                        or params["generate_audio"] is False) for params in descriptors) else None
+
+
+def _openrouter_catalog_item(item: dict) -> dict:
+    modalities = _option_list(item.get("required_input_modalities"), lambda value: value in (
+        "text", "image", "audio", "video", "file"))
+    tasks = _option_list(item.get("supported_tasks"), lambda value: value in ("generate", "edit", "extend", "upscale"))
+    if (modalities is not None and set(modalities) - {"text"}) or (tasks and "generate" not in tasks):
+        generation = False
+    else:
+        generation = True if modalities is not None else None
+    audio_default = item.get("generate_audio")
+    durations = _option_list(item.get("supported_durations"), lambda value: type(value) is int and (
+        value == -1 or 0 < value < 2**53))
+    params = {
+        "duration_seconds": [seconds for seconds in durations if seconds > 0] if durations is not None else None,
+        "resolutions": _option_list(item.get("supported_resolutions"), lambda value: isinstance(value, str)
+                                    and bool(re.fullmatch(r"[1-9][0-9]{0,4}[pPkK]", value))),
+        "aspect_ratios": _option_list(item.get("supported_aspect_ratios"), lambda value: isinstance(value, str)
+                                      and bool(re.fullmatch(r"[1-9][0-9]{0,3}:[1-9][0-9]{0,3}", value))),
+        "generate_audio_default": audio_default if type(audio_default) is bool else None,
+        "generate_audio_toggle": _audio_toggle(item),
+    }
+    raw = item.get("pricing_skus")
+    skus = {sku: amount for sku, amount in raw.items() if isinstance(sku, str) and _SKU.fullmatch(sku)
+            and isinstance(amount, str) and len(amount) <= 40 and _DECIMAL.fullmatch(amount)} if isinstance(raw, dict) else {}
+    pricing = {"kind": "catalog_skus", "skus": skus, "currency": "USD",
+               "cents_keys": [key for key in skus if "cents" in key.lower()]} if skus else None
+    return {"generation": generation, "parameters": params, "pricing": pricing}
+
+
+def _read_openrouter_catalog(ctx, base: str) -> tuple[dict, dict]:
+    url = f"{base}/videos/models"
+    # `base` was supplied by video_endpoint, not a model or a provider response. Send neither key nor account headers.
+    data = video_api.request_json("GET", url, {}, timeout_sec=deadline_clamped_timeout_sec(ctx, _CATALOG_TIMEOUT_SEC))
+    if not isinstance(rows := data.get("data"), list):
+        raise video_api.VideoAPIError("VIDEO_CATALOG_UNAVAILABLE", "Invalid public video catalog.")
+    evidence = {"kind": "public_catalog", "source": url, "observed_at": datetime.now(timezone.utc).isoformat()}
+    items = {}
+    for row in rows:
+        name = row.get("id") if isinstance(row, dict) else None
+        if isinstance(name, str) and len(name) <= 256 and _SLUG.fullmatch(name):
+            projected = _openrouter_catalog_item(row)
+            items[name] = None if name in items and items[name] != projected else projected
+    return items, evidence
+
+
+def _connected_targets(requested: str, parts: RouteParts | None) -> tuple[list, list]:
+    targets, errors = [], []
+    candidates = [(parts.kind, parts.connection)] if parts is not None else configured_connections()
+    for kind, name in candidates:
+        if parts is None and kind not in _BACKENDS:
+            continue
+        source = connection_id(kind, name)
+        probe = parts if parts is not None else RouteParts(kind, name, _GEMINI_MODEL if kind == "openai-compatible"
+                                                           else "catalog")
+        try:
+            backend, target, base = _connection(probe, f"{source}::{probe.model}")
+        except ConnectionUnavailable as exc:
+            # In an unfiltered listing ordinary compatible connections elsewhere need no video diagnostics.
+            if requested or kind == "openrouter":
+                errors.append({"source": source, "code": "VIDEO_ROUTE_UNAVAILABLE", "reason": exc.reason})
+            continue
+        except ValueError:
+            errors.append({"source": source, "code": "VIDEO_ROUTE_UNAVAILABLE", "reason": "invalid_connection"})
+            continue
+        targets.append((source, backend, target, base))
+    return targets, errors
+
+
+def _model_row(model: str, backend: str | None, capability: dict | None, *, evidence=None, reason=None) -> dict:
+    capability = capability or {"generation": None, "parameters": None, "pricing": None}
+    return {"model": model, "provider": backend, **capability,
+            "availability": "unavailable" if reason else "unverified",
+            **({"reason": reason} if reason else {}),
+            "actual_cost_usd": None, "evidence": evidence,
+            "retention": {"openrouter": _OPENROUTER_RETENTION, "gemini": _GEMINI_RETENTION}.get(backend)}
+
+
+def _google_model(name: str) -> dict | None:
+    if name != _GEMINI_MODEL:
+        return None  # Docs prove this model only. The selector does not enforce the documented list.
+    return {"generation": True,
+            "parameters": {"duration_seconds": list(range(3, 16)), "resolutions": ["360p", "720p", "1080p", "4k"],
+                           "aspect_ratios": ["16:9", "9:16"], "generate_audio_default": True,
+                           "generate_audio_toggle": False},
+            "pricing": {"kind": "published_token_tariff", "source": _GEMINI_PRICING, "actual_amount": None}}
+
+
+def discover_video_models(ctx, model: str = "") -> dict:
+    """Return connected text-to-video evidence; only public OpenRouter catalog reads can leave the host."""
+    parts, requested = (None, "") if model == "" else _selector(model)
+    offers, catalogs = [], {}
+    with live_route_scope():
+        targets, errors = _connected_targets(requested, parts)
+        drive_root = getattr(ctx, "budget_drive_root", None) or ctx.drive_root
+        for source, backend, target, base in targets:
+            if backend == "openrouter":
+                if base not in catalogs:
+                    try:
+                        catalogs[base] = _read_openrouter_catalog(ctx, base)
+                    except video_api.VideoAPIError as exc:
+                        catalogs[base] = ({}, {"kind": "catalog_unavailable", "source": f"{base}/videos/models",
+                                               "http_status": exc.status_code})
+                items, evidence = catalogs[base]
+                if evidence["kind"] == "catalog_unavailable":
+                    errors.append({"source": source, "code": "VIDEO_CATALOG_UNAVAILABLE", "evidence": evidence})
+            else:
+                items = {_GEMINI_MODEL: _google_model(_GEMINI_MODEL)}
+                evidence = {"kind": "documentation", "source": _GEMINI_DOC, "checked_on": "2026-12-20"}
+            names = [parts.model] if parts is not None else (name for name, item in items.items()
+                                                            if item and item["generation"] is True)
+            for name in names:
+                qualified, item = f"{source}::{name}", items.get(name)
+                reason = "text_to_video_not_advertised" if item and item["generation"] is False else None
+                if backend == "openrouter":
+                    try:
+                        _openrouter_owner_policy(qualified, target, drive_root, ctx=ctx)
+                    except (video_api.VideoAPIError, ValueError):
+                        reason = "provider_policy_unsupported"
+                offers.append(_model_row(qualified, backend, item, evidence=evidence, reason=reason))
+    if requested and not offers:
+        offers.append(_model_row(requested, _BACKENDS.get(parts.kind), None, reason=errors[0]["reason"]))
+    return {"models": offers,
+            "errors": errors, "max_collection_bytes": video_api.MAX_VIDEO_BYTES,
+            "limitations": _LIMITATIONS + " Direct Gemini generates in the foreground and can time out before "
+            "returning a recoverable job ID. Collection is limited to "
+            f"{video_api.MAX_VIDEO_BYTES / (1024 * 1024):g} MiB."}
