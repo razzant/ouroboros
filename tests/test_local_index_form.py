@@ -68,6 +68,88 @@ def test_text_counts_come_from_the_running_instance_in_one_call(monkeypatch):
     assert len(calls) == 2 and calls[0] == ["note index", "zxqwv"]
 
 
+@pytest.mark.parametrize("case", ["matched", "different-artifact", "different-port", "withdrawn", "changed-between-batches"])
+def test_ruled_nano_fragment_prices_require_approval_before_post(monkeypatch, scene, case):
+    import requests
+
+    from ouroboros import local_model, local_model_server, route_choice, route_rules, routing_policy
+    from ouroboros.context_measurement import start_local_lead
+
+    core, params, parts, schemas, texts = scene
+    route = {"model": MODEL, "use_local": True}
+    selected = [MODEL, "approved/example", MODEL]
+    recipient = {"local": routing_policy._sha(selected)}
+    metadata = {route_choice.LEAD_KEY: {"source": route_rules.SOURCE, **route},
+                route_rules.APPROVAL_KEY: routing_policy._approval(route, recipient)}
+    grant, launch = recipient, {"port": 1, "selection": selected}
+    calls, slot = [], []
+    manager(monkeypatch)  # retain the pricing fixture's calibration, slot cap and queue identity
+    monkeypatch.setattr(routing_policy, "_settings", lambda _: {})
+
+    def current_grant(*_):
+        assert slot == ["acquired"]
+        return grant
+
+    monkeypatch.setattr(routing_policy, "_lead_grant", current_grant)
+
+    def acquire(_model, queue):
+        nonlocal grant
+        assert queue["base_url"] == "http://127.0.0.1:1/v1"
+        slot.append("acquired")
+        if case == "different-artifact":
+            launch["selection"] = [MODEL, "previous/example", MODEL]
+        elif case == "different-port":
+            launch["port"] = 2
+        elif case == "withdrawn":
+            grant = None
+        return SimpleNamespace(close=lambda: slot.append("closed"))
+
+    monkeypatch.setattr("ouroboros.model_concurrency._attempt_measurement_slot", acquire)
+    monkeypatch.setattr(local_model, "local_dispatch_port", lambda: 2)  # transport must keep the slot's port
+
+    def count(batch, *, expected_port=None):
+        assert expected_port == 1
+        return local_model_server.request_text_counts(owned, batch, expected_port=expected_port)
+
+    owned = SimpleNamespace(count_text_tokens=count, serving_artifact=lambda *, for_routing: launch,
+                            serving_context_evidence=lambda *, bind_endpoint: {
+                                "confirmed": True, "source": "published_server_arguments", "port": 1,
+                                "process_id": 7, "context_window": 80_000})
+    monkeypatch.setattr(local_model, "get_manager", lambda: owned)
+
+    class Session:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+        def post(self, url, *, json, timeout, allow_redirects):
+            assert slot == ["acquired"] and url == f"http://127.0.0.1:1{local_model_server.COUNT_TEXT_PATH}"
+            payload = json["texts"]
+            calls.append(payload)
+            if case == "changed-between-batches":
+                launch["selection"] = [MODEL, "previous/example", MODEL]
+            return SimpleNamespace(status_code=200, json=lambda: {
+                "supported": True, "input_is_exact": True, "counts": [vocabulary(text) for text in payload],
+                "native_input_sha256": text_fingerprint(payload), "process_id": 7, "context_window": 80_000,
+                "calibration_identity": CALIBRATION})
+
+    monkeypatch.setattr(requests, "Session", Session)
+    if case == "changed-between-batches":
+        monkeypatch.setattr(local_model_server, "count_text_batches", lambda batch: (batch[:1], batch[1:]))
+    fit = lif.StartIndexForms.for_start(core, **params, local_lead=start_local_lead(SimpleNamespace(task_metadata=metadata)))
+    fit.measure(parts, schemas, [({}, texts)], 50_000)
+    offered = fit.price(parts, {}, texts, 50_000)
+    assert slot == ["acquired", "closed"]
+    assert len(calls) == int(case in {"matched", "changed-between-batches"})
+    if case == "matched":
+        assert offered is not None and offered.parts["work"][2] == vocabulary(texts["work"])
+    else:
+        assert offered is None
+        assert fit.index_fits(offered, 71_808) is None
+
+
 @pytest.mark.parametrize("case", ["busy", "disabled", "unsupported", "wrong_bytes", "wrong_instance"])
 def test_unavailable_fragment_count_does_not_make_up_an_index_price(monkeypatch, scene, case):
     calls = manager(monkeypatch, busy=case == "busy", disabled=case == "disabled",

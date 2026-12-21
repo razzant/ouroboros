@@ -302,18 +302,17 @@ def owner_chose(metadata: Any) -> None:
 
 # A send these rules speak for, while it runs: ``(tool_ctx, model, use_local, role, waiter)``.
 _HELD: ContextVar = ContextVar("route_rules_send", default=None)
+_START_SEPARATE = (" If you still need a result, check any work already done, then choose a model by name and start "
+                   "a separate task.")
 _SEND_WORDS = {  # kind: what my human reads when the rules refuse a send ({model}: the route refused)
-    "consent": "{model} was not asked: a model this work's routing rules need is not confirmed now. Confirm it in "
-               "Settings › Models, or choose this work's model in the chat.",
-    "unread": "{model} was not asked: this work's routing rules could not be read now. Send it again, or choose this "
-              "work's model in the chat.",
+    "consent": "{model} was not asked: a model this work's routing rules need is not confirmed now.",
+    "unread": "{model} was not asked: this work's routing rules could not be read now.",
     "changed": "{model} was not asked: the routing rules changed its option or recipient after they chose it for this "
-               "work. Choose this work's model in the chat.",
-    "off": "{model} was not asked: the routing rules are off now. Choose this work's model in the chat.",
-    "local": "{model} was not asked: this work's routing rules keep it on this computer. To use it, choose this "
-             "work's model in the chat.",
-    "recipient": "{model} was not asked: it now reaches another recipient than the one confirmed for the routing "
-                 "rules. Confirm it in Settings › Models, or choose this work's model in the chat.",
+               "work.",
+    "off": "{model} was not asked: the routing rules are off now.",
+    "local": "{model} was not asked: this work's routing rules keep it on this computer.",
+    "recipient": "{model} was not asked: its connection now points to a different recipient than the one confirmed "
+                 "for the routing rules.",
 }
 
 
@@ -375,7 +374,7 @@ def _verdict(found: tuple, held: tuple) -> tuple:
 
     withheld, kind = found
     return (ROUTING_WITHHELD if withheld else ROUTING_REFUSED,
-            _SEND_WORDS[kind].format(model=local_lane_label(held[1], held[2]) or "This model"))
+            _SEND_WORDS[kind].format(model=local_lane_label(held[1], held[2]) or "This model") + _START_SEPARATE)
 
 
 def _refuse(found: tuple, held: tuple, cause: Optional[BaseException] = None) -> None:

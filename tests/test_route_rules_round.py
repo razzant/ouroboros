@@ -72,6 +72,8 @@ def _withheld(run, model, kind):
     assert vetoes[0]["provider_not_dispatched"] is True and words in vetoes[0]["presend_guidance"]
     notice = run.usage.get("terminal_provider_notice") or ""
     assert "was not asked" in notice and words in notice, notice
+    assert "check any work already done, then choose a model by name and start a separate task." in notice
+    assert "Any files written so far are preserved in the workspace." in notice
     assert run.source == "same_route_refusal_no_resend"
 
 

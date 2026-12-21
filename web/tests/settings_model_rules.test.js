@@ -143,11 +143,16 @@ test('Save sends the draft as it was pressed, on the revision it stands on, and 
     assert.equal(warning.hidden, true, 'changing the default keeps both lead routes');
     await page.press(page.container.querySelectorAll('[data-drop]').find((button) => button.dataset.drop === 'glm'));
     assert.equal(warning.hidden, false);
-    assert.match(warning.textContent, /stops before its next model call\. To continue that work, choose its model in the chat\./);
+    assert.match(warning.textContent, /ends before its next model call if its lead model loses approval\./);
+    assert.match(warning.textContent, /change the model on its task card before saving\./);
     await page.press('[data-editor-save]');
     assert.equal(warning.hidden, true, 'a settled Save is no longer a prospective withdrawal');
     assert.deepEqual(page.server.posts.at(-1).policy.options.map((row) => row.id), ['kimi']);
     assert.deepEqual([page.server.posts.at(-1).if_unchanged, page.server.posts.at(-1).policy.default], ['r6', 'kimi']);
+    await page.press('[data-form-remove]');
+    assert.equal(page.asked.at(-1).title, 'Remove your model rules?');
+    assert.match(page.asked.at(-1).body, /ends before its next model call\./);
+    assert.match(page.asked.at(-1).body, /change the model on its task card before removing the rules\./);
 });
 
 test('a body that arrives while the owner types moves what the draft stands on and never a word of it', async (t) => {
@@ -222,7 +227,8 @@ test('rules that wait for the owner\'s answer stand over the form; Confirm sends
     assert.deepEqual(page.server.posts.map((sent) => sent.policy.rules), [POLICY.rules, POLICY.rules]);
     assert.deepEqual(page.server.posts.map((sent) => sent.recipient_confirmation), [undefined, { fingerprint: 'fp-1' }]);
     assert.equal(page.asked[0].title, 'What each model will receive');
-    assert.match(page.asked[0].body, /stops before its next model call/);
+    assert.match(page.asked[0].body, /ends before its next model call if its lead model loses approval\./);
+    assert.match(page.asked[0].body, /change the model on its task card before saving\./);
     assert.deepEqual([page.obstacles(), page.field().value, page.handle.saveStatus()], [[], 'A draft that is not ready.', 'Not saved yet']);
     assert.match(page.toasts().at(-1), /^Model rules: Confirmed\. Your other changes are not saved yet\.$/);
 });

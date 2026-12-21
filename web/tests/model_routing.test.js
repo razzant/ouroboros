@@ -147,18 +147,22 @@ test('a chat\'s request to use the rules is given up to the page once', () => {
     assert.equal(takeAsked(), null);
 });
 
-test('the recipient dialog distinguishes a retained lead from the router and new lead grants', async () => {
+test('the recipient dialog matches a retained lead by route and its preview by draft option ID', async () => {
     const lead = { id: 'cedar', name: 'Cedar', model: 'openrouter::mock-cedar', use_local: false };
     const newLead = { id: 'birch', name: 'Birch', model: 'openrouter::mock-birch', use_local: false };
+    const renamed = { ...lead, id: 'cedar-next' };
     const savedPolicy = { ...POLICY, rules: 'Use Cedar.', evaluator: { model: 'openrouter::mock-elm', use_local: false },
         options: [lead], default: lead.id };
-    const draft = { ...savedPolicy, evaluator: { model: lead.model, use_local: false } };
-    // Even when the model name also appears as a lead, a router-only preview is a different grant.
-    const router = { scope: 'router', model: lead.model, skill: draft.router };
-    for (const [policy, send, warns] of [
-        [draft, router, false],
-        [{ ...savedPolicy, options: [lead, newLead] }, { scope: 'lead', model: newLead.model, option: newLead.id }, false],
-        [savedPolicy, { scope: 'lead', model: lead.model, option: lead.id }, true],
+    const withRename = { ...savedPolicy, options: [renamed], default: renamed.id };
+    const router = (model) => ({ scope: 'router', model, skill: savedPolicy.router });
+    const grant = (option) => ({ scope: 'lead', model: option.model, option: option.id });
+    for (const [label, policy, send, warns] of [
+        ['evaluator change to the same model as a lead', { ...savedPolicy, evaluator: { model: lead.model, use_local: false } }, router(lead.model), false],
+        ['evaluator reads change', { ...savedPolicy, reads: ['memory'] }, router(savedPolicy.evaluator.model), false],
+        ['new lead', { ...savedPolicy, options: [lead, newLead] }, grant(newLead), false],
+        ['same option and route', savedPolicy, grant(lead), true],
+        ['retained route with new option ID', withRename, grant(renamed), true],
+        ['preview must address the new option ID', withRename, grant(lead), false],
     ]) {
         const preview = { fingerprint: 'test-preview', recipients: [{ label: 'Mock', sends: [send] }] };
         const posts = [], asked = [];
@@ -175,8 +179,8 @@ test('the recipient dialog distinguishes a retained lead from the router and new
                 return true;
             } });
         assert.deepEqual(asked, [warns
-            ? 'Work still using a lead that loses approval stops before its next model call. To continue that work, choose its model in the chat.'
-            : 'Confirm to allow these requests.']);
+            ? 'A running task ends before its next model call if its lead model loses approval. To keep the task running, change the model on its task card before saving.'
+            : 'Confirm to allow these requests.'], label);
         assert.deepEqual(posts, [{ if_unchanged: 'r5', policy },
             { if_unchanged: 'r5', policy, recipient_confirmation: { fingerprint: preview.fingerprint } }]);
     }

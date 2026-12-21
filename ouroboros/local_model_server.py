@@ -222,6 +222,7 @@ def request_text_counts(manager: Any, texts, *, expected_port=None) -> dict:
     count with that refusal at once: this optional count never waits behind a generation.
     """
     from ouroboros.local_model import local_dispatch_port
+    from ouroboros.routing_policy import guard_local_target
 
     texts = list(texts)
     evidence = manager.serving_context_evidence(bind_endpoint=True)
@@ -241,6 +242,7 @@ def request_text_counts(manager: Any, texts, *, expected_port=None) -> dict:
         with requests.Session() as session:
             session.trust_env = False  # Owned loopback must not use an external proxy.
             for batch in count_text_batches(texts):
+                guard_local_target(f"http://127.0.0.1:{port}/v1")
                 response = session.post(f"http://127.0.0.1:{port}{COUNT_TEXT_PATH}", json={"texts": batch},
                                         timeout=5.0, allow_redirects=False)
                 if response.status_code != 200:

@@ -400,7 +400,8 @@ def _check_removals(page, look: _Look, writes: list) -> None:
     expect(lead_warning).to_be_hidden()
     rules.locator("[data-leads] .models-route-row").filter(has_text="mock-other").locator("[data-drop]").click()
     expect(lead_warning).to_be_visible()
-    expect(lead_warning).to_contain_text("stops before its next model call. To continue that work, choose its model in the chat.")
+    expect(lead_warning).to_contain_text("ends before its next model call if its lead model loses approval.")
+    expect(lead_warning).to_contain_text("change the model on its task card before saving.")
     look.take(page, "rules", "desk", "affected-lead", "[data-lead-withdrawal]",
               ready=rules.locator("[data-editor-save]").scroll_into_view_if_needed)
     rules.locator("[data-editor-discard]").click()
@@ -408,8 +409,9 @@ def _check_removals(page, look: _Look, writes: list) -> None:
     rules.locator("[data-form-remove]").click()
     remove_dialog = page.get_by_role("dialog", name="Remove your model rules?")
     expect(remove_dialog.locator("[data-confirm-body]")).to_contain_text(
-        "Work still using a lead chosen by these rules stops before its next model call.")
-    expect(remove_dialog.locator("[data-confirm-body]")).to_contain_text("To continue that work, choose its model in the chat.")
+        "A running task still using a model chosen by these rules ends before its next model call.")
+    expect(remove_dialog.locator("[data-confirm-body]")).to_contain_text(
+        "change the model on its task card before removing the rules.")
     look.take(page, "rules", "desk", "remove-rules", DIALOG, ready=remove_dialog.wait_for)
     updated_policy = {**_routing(_state(page))["policy"], "rules": f"{WORDS} Read this extra sentence first."}
     _save_routing_elsewhere(page, policy=updated_policy)
@@ -687,6 +689,7 @@ def test_by_my_rules_chooses_the_lead_of_a_new_task(direct_server_with_data, eng
             rules.locator("[data-editor-save]").click()
             page.wait_for_selector(".confirm-dialog [data-confirm-ok]", timeout=20_000)
             assert page.locator("#confirm-dialog-title").inner_text().strip() == "What each model will receive"
+            assert page.locator(f"{DIALOG} [data-confirm-body]").inner_text().strip() == "Confirm to allow these requests."
             told = page.locator("[data-confirm-content]").inner_text()
             seen["first_question"] = told
             assert "mock-light" in told and "mock-other" in told, told

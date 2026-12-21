@@ -514,7 +514,7 @@ function mountRules(container, { path, ctx }) {
         else if (pick) picker.pick(pick, 'Router model', () => normalizeRoute(form.draft?.evaluator), (route) => form.edit((now) => { now.evaluator = routeOf(route); }));
         else if (hit('[data-form-remove]')) {
             void form.remove({ title: 'Remove your model rules?', confirmLabel: 'Remove rules',
-                body: `Chats set to “By my rules” start new tasks on the model they had before. Work still using a lead chosen by these rules stops before its next model call. To continue that work, choose its model in the chat. ${PICK_ORIGINAL_MODEL}` });
+                body: `Chats set to “By my rules” start new tasks on the model they had before. A running task still using a model chosen by these rules ends before its next model call. To keep the task running, change the model on its task card before removing the rules. ${PICK_ORIGINAL_MODEL}` });
         }
     };
     const onInput = (event) => { if (event.target === field) form.edit((now) => { now.rules = field.value; }, { words: true }); };

@@ -59,18 +59,18 @@ export const leadsHere = (policy) => Boolean(policy?.options?.length && policy.o
 /** Whether every model the rules use does, the one that applies them included. */
 export const staysHere = (policy) => Boolean(policy?.evaluator?.use_local && leadsHere(policy));
 
-export const LEAD_WITHDRAWAL = 'Work still using a lead that loses approval stops before its next model call. To continue that work, choose its model in the chat.';
+export const LEAD_WITHDRAWAL = 'A running task ends before its next model call if its lead model loses approval. To keep the task running, change the model on its task card before saving.';
 
 /** The approval belongs to the route, so another option on that same route can keep it. */
 export const dropsLeadRoute = (saved, draft) => Boolean(saved?.options.some((old) =>
     !draft?.options.some((option) => routeKey(option) === routeKey(old))));
 
-/** The preview names grants that would change, not which approvals any work still uses. Tell only about a lead on
- *  a retained option and route; confirmation of a router or of a new lead grant says nothing about an old lead. */
+/** Match retained leads by route; the preview addresses the draft option's ID. It can report a new grant for the
+ *  same recipient after an ID change, so the warning describes what happens if approval is lost. */
 function revisitsLeadGrant(saved, draft, { recipients }) {
     if (!saved || !Array.isArray(recipients)) return false;
-    const retained = new Set(draft.options.filter((option) => saved.options.some((old) =>
-        old.id === option.id && routeKey(old) === routeKey(option))).map((option) => option.id));
+    const savedRoutes = new Set(saved.options.map(routeKey));
+    const retained = new Set(draft.options.filter((option) => savedRoutes.has(routeKey(option))).map((option) => option.id));
     return recipients.some((row) => Array.isArray(row?.sends) && row.sends.some((send) =>
         send?.scope === 'lead' && retained.has(send.option)));
 }

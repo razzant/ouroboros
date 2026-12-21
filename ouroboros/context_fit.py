@@ -27,7 +27,7 @@ from ouroboros.context_measurement import (
     messages_carry_native_images as messages_carry_native_images, payload_prompt_rows as payload_prompt_rows,
     tool_schema_tokens as tool_schema_tokens, FIRST_CONTACT_START as FIRST_CONTACT_START, _custom_ladder,
     _frame_choices as _frame_choices, resolved_api_surface, route_calibration_ratio as _route_calibration_ratio, own_count as own_count,
-    StartToolPrice, start_schema_observer, counterfactual_start_shape as counterfactual_start_shape,
+    StartToolPrice, start_local_lead, start_schema_observer, counterfactual_start_shape as counterfactual_start_shape,
     UncapturedStartToolShape as UncapturedStartToolShape,
     BOOK_NOTE_KEY, rebind_request_sizes, _physical_context_for_fit as _physical_context_for_fit,
     MinimumViewUnfit as MinimumViewUnfit, _request_rows as _request_rows,
@@ -1418,7 +1418,7 @@ def build_context_fit_plan(
             known_window=state.known_window, kept=None, route_fp=str(state.evidence.route_fp or ""),
             model=str(state.route.get("model") or ""), view_kind=view_kind, preferred=preferred,
             instance=getattr(state.window_record.total, "instance_id", ""), reasoning_effort=reasoning_effort,
-            model_role=forms.model_role)
+            model_role=forms.model_role, local_lead=start_local_lead(forms))
         whole_prices = new_prices()
         whole_refusal = None
 

@@ -381,15 +381,22 @@ def _cold_start_sample(forms, usable, sendable):
     return rows, schemas, chars, {"story": story, "room": room, "work": text_content(forms.core.user_content_json)}
 
 
-def _start_instance_count(rows, schemas, start, **options) -> int:
-    """Opening counts carry the same recipient approval as the ruled local lead's first send."""
+def start_local_lead(start) -> Optional[Tuple[str, str]]:
+    """The saved approval for both templated and fragment counts of a ruled local opening."""
     from ouroboros.route_rules import APPROVAL_KEY, _ruled
 
     metadata = getattr(start, "task_metadata", None)
     if (lead := _ruled(metadata)) and lead["use_local"]:
-        if lead["model"] != getattr(start, "count_model", None):
+        return lead["model"], str(metadata.get(APPROVAL_KEY) or "")
+    return None
+
+
+def _start_instance_count(rows, schemas, start, **options) -> int:
+    """Opening counts carry the same recipient approval as the ruled local lead's first send."""
+    if (local_lead := start_local_lead(start)) is not None:
+        if local_lead[0] != getattr(start, "count_model", None):
             return 0
-        options["local_lead"] = (lead["model"], str(metadata.get(APPROVAL_KEY) or ""))
+        options["local_lead"] = local_lead
     return _instance_count(rows, schemas, effort=getattr(start, "effort", ""),
                            role=getattr(start, "model_role", "main"), **options)
 
