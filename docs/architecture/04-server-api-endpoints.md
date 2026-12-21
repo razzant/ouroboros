@@ -151,6 +151,7 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | DELETE | `/api/circles/{circle_id}` | |
 | POST | `/api/owner/capability-ack` | |
 | GET | `/api/ui/contributions` | live controls, speech providers, offers |
+| GET | `/api/ui/config` | operator-published `OUROBOROS_UI_PUBLIC_*` strings: start-time snapshot, `no-store`, every `OUROBOROS_UI_DIR` mode (CLIENT_CONTRACT §2) |
 | GET | `/api/ui/preferences` | conditional 304; matching saved bytes skip parsing (CLIENT_CONTRACT §9); one warning traceback per unreadable episode, every GET still reads |
 | POST | `/api/ui/preferences` | |
 | POST | `/api/ui/holds` | |

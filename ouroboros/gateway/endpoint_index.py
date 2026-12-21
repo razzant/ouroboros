@@ -26,6 +26,7 @@ HTTP_ENDPOINTS: tuple[str, ...] = (
     "POST /api/settings/secret",
     "GET /api/settings/github-origin",
     "POST /api/settings/github-origin",
+    "GET /api/ui/config",
     "GET /api/ui/preferences",
     "POST /api/ui/preferences",
     "POST /api/ui/holds",
@@ -353,6 +354,9 @@ HTTP_SHAPES: dict[str, Shape] = {
     "POST /api/settings/github-origin": Shape(
         "200:GitHubOriginPreview|GitHubOriginSaved|GitHubOriginLocalOnly 400,403,409,502,503:SettingsWriteRefusal 500:SettingsPostCommitFailureResponse", "GitHubOriginRequest",
         note="POST alone interprets actions; omitting confirmation on a recognized connect/create previews; confirmation binds account, repository, visibility, current origin and local-only state; local_only stops further automatic pushes; does not push"),
+    "GET /api/ui/config": Shape(
+        "200:UiPublicConfigResponse",
+        note="no-store; read once per server generation; the query selects nothing; writes nothing"),
     "GET /api/ui/preferences": Shape("200:UiPreferencesResponse 304:empty", headers="If-None-Match",
                                      note="private, no-store; readable saved data has a weak ETag; naming its tag (weak or strong, also in a list) gets an empty 304; * alone does not"),
     "GET /api/ui/contributions": Shape("200:UiContributionsResponse", note="live contributions, offers and owner preferences; no-store"),
