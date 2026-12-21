@@ -751,9 +751,8 @@ _SEARCHED = {(False, False): "anywhere in the room", (True, True): "between the 
 
 def _read_sealed(root: Path, store: ChronicleStore, record: Mapping[str, Any], room: str, wanted: set,
                  whole: Dict[str, Any]) -> _Sealed:
-    """Read exact digests and intervening separators in the logical room. Range pages keep `_page_window`'s fences,
-    reaching only to proved requested edges. Recover clipped/reversed bounds by ordinal span or one room search per
-    answer. `_taken` pins an occurrence or reconstructs the saved selectors; digest equality alone cannot choose it."""
+    """Read exact digests and separators in the logical room, keeping `_page_window`'s proved fences.
+    Recover clipped/reversed bounds by ordinal span or one room search per answer; `_taken` pins or reconstructs."""
     first, last, named = _bounds(record, room)
     span, gaps, rooms = _recorded_span(record), set(), _rooms_of(record)
     if span and len(rooms) > 1 and whole.get("(shared)", (None,))[0] != record["id"]:
@@ -811,8 +810,9 @@ def _read_sealed(root: Path, store: ChronicleStore, record: Mapping[str, Any], r
                 unseen.update(late)
                 lineage = chat_chain._LINEAGE_FIELDS
                 open_tasks = {str(row[field]) for _, row, pos in matched if pos >= frontier for field in lineage if row.get(field)}
-                # Prove no open rows of *this task* only from the complete publication window. Inbound bindings can change.
-                complete = end is not None and (end < frontier or ordinal_read and span[0] <= frontier <= end <= span[1] and not gaps)
+                # A missing ordinal may have moved out of the room since publication.
+                observed = len({pos for _, _, pos in visible}) if ordinal_read and not gaps else 0
+                complete = end is not None and (end < frontier or observed == end - frontier + 1)
                 possible_open_tasks = ({str(row[field]) for _, row, _ in visible for field in lineage if row.get(field)}
                                        if complete and all(row.get("direction") != "in" for _, row, _ in visible) else None)
                 may_open = unseen.copy() if gaps and not complete else late

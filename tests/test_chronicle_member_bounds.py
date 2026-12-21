@@ -719,6 +719,43 @@ def test_a_task_selector_before_a_range_respects_what_was_open(copied_room, tmp_
     assert journal.log_path.read_bytes() == before
 
 
+@pytest.mark.parametrize('legacy', [True, False], ids=['retained', 'pinned'])
+def test_task_moved_after_telling_does_not_change_another_tasks_copy(copied_room, tmp_path, monkeypatch, legacy):
+    from ouroboros.projects_registry import bind_task_to_project, create_project
+
+    journal, (delayed, early, _closing), opening = copied_room
+    other = _row(43, 'Unread output later moved to a project.', direction='out', task_id='other01')
+    keep = _row(44, 'An independent line staying in Main.', direction='out', task_id='kept01')
+    assert journal.publish([], scan_state={'legacy_frontier': {'status': 'exact', 'pos': 5}}).ok
+    for row in (other, keep):
+        dialogue_store.append(tmp_path, 'chat', row)
+    if legacy:
+        _omit_new_copy_pins(monkeypatch)
+    writer = _context(tmp_path)
+    start, stop, last = map(_address, (opening, early, keep))
+    _follow(writer, _ROOM, start, stop)
+    _follow(writer, _ROOM, last, last)
+    node = _write(writer, 'telling', over=[{'task_ids': [_WORK, 'other01']}, {'from': start, 'to': stop},
+                                          {'from': last, 'to': last}])['node_id']
+    record = journal.get(node)
+    assert record['metadata']['terminal_after_pos'][_ROOM] == 6
+    assert record['over']['scope']['stream_span'] == [0, 6]
+    assert set(record['over']['rooms'][_ROOM]) == set(map(chat_chain.source_row_id, (opening, delayed, early, keep)))
+    assert sum(span['count'] for span in record['over']['left']['unread']) == 1
+    project = create_project(tmp_path, 'after', name='After publication')
+    bind_task_to_project(tmp_path, 'other01', project['id'], origin={'absent': 'post_hoc_unresolved'})
+    assert [pos for _, _, pos in chat_chain.iter_room_rows(tmp_path, _ROOM)] == [0, 3, 1, 2, 4, 6]
+    before = journal.log_path.read_bytes()
+    reader = _context(tmp_path, task='reader03')
+    listing = _memory_read(reader, node_id=node, members=True)
+    _, reading = _follow_all(reader, listing)
+    observed = {pos for pos in range(7) if memory_reading.inside(reading, pos)}
+    # The current room cannot prove the historical fallback. A saved exact pin still reads its original.
+    assert observed == ({0, 1, 6} if legacy else {0, 1, 3, 6}), listing
+    assert ('4 recorded, 3 found, 1 missing' if legacy else '4 recorded, 4 found, 0 missing') in listing, listing
+    assert journal.log_path.read_bytes() == before
+
+
 def test_a_retained_task_telling_can_fall_back_to_rows_below_the_frontier(copied_room, tmp_path, monkeypatch):
     journal, (delayed, early, closing), _ = copied_room
     assert journal.publish([], scan_state={'legacy_frontier': {'status': 'exact', 'pos': 5}}).ok
