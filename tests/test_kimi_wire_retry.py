@@ -457,6 +457,45 @@ def test_an_unlisted_code_model_can_still_take_a_named_effort_repair(peer, monke
 
 
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("quoted_tier", ["high", "medium"], ids=["matching-quote", "foreign-quote"])
+def test_code_cache_retry_reads_the_whole_returned_effort_refusal(peer, monkeypatch, asynchronous, quoted_tier):
+    """The accepted cache repair stays bound while the next refusal's current quote decides the tier resend."""
+    server, evidence = peer
+    model = "fixture-preview"
+    route = _route(ROW, model, monkeypatch, server)
+    ordinary = Stub.__call__
+    statement = f'unsupported {model} reasoning_effort "{{tier}}"; expected low, or off'
+
+    def reply(self, request):
+        result = ordinary(self, request)
+        body = self.requests[-1][1]
+        if request.method != "POST":
+            return result
+        if "cache_control" in body["messages"][0]["content"][0]:
+            return httpx.Response(400, json={"error": MESSAGE_ALTERNATIVES})
+        if body["reasoning_effort"] == "high":
+            quoted = {"error": {"code": 400, "message": statement.format(tier=quoted_tier)}}
+            return httpx.Response(200, json={**self.body, "choices": [], "usage": {},
+                "error": {"code": 400, "message": statement.format(tier="high")},
+                "metadata": {"raw": json.dumps(quoted)}})
+        return result
+
+    monkeypatch.setattr(Stub, "__call__", reply)
+    answer, usage = _chat(route, _messages(), asynchronous=asynchronous, reasoning_effort="medium")
+    posts = [(request, body) for request, body in server.requests if request.method == "POST"]
+    for request, body in posts:
+        _assert_binding(request, body, ROW, model)
+    sent = [body for _, body in posts]
+    assert [body["reasoning_effort"] for body in sent] == (["high", "high", "low"] if quoted_tier == "high" else ["high", "high"])
+    assert sent[0]["messages"][0]["content"][0].pop("cache_control")["ttl"] == "1h" and sent[0] == sent[1]
+    if quoted_tier == "high":
+        assert answer["content"] == "OK" and evidence.exists() and "prompt_cache_ttl" not in usage
+        assert sent[2] == {**sent[1], "reasoning_effort": "low"}
+    else:
+        assert usage["provider_error"]["code"] == 400 and not evidence.exists()
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("case", ["auth", "quota", "unrelated", "wrong-index", "spent", "body-spent", "cut-stream", "work-stream", "one-send"])
 def test_non_compatibility_or_already_working_refusals_do_not_repeat(peer, monkeypatch, asynchronous, case):
     server, evidence = peer

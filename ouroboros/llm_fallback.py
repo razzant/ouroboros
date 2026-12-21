@@ -182,9 +182,10 @@ class _RecoveryLadderMixin:
     ) -> Optional[Dict[str, Any]]:
         """Remove a refused cache parameter from the last send; the remaining rungs read that copy."""
         from ouroboros.request_wire_recovery import (
-            _CAPABILITY_REJECTION_MARKERS, _UNKNOWN_FIELD, _shape_refusal, _value_implicated, _wire_rejection,
+            _CAPABILITY_REJECTION_MARKERS, _shape_refusal, _unknown_field_path, _value_implicated,
             rebind_registered_source,
         )
+        from ouroboros.request_wire_refusal import read_wire_rejection
 
         raised = isinstance(error, BaseException)
         if is_size_refusal(error) or raised and (_is_provider_policy_refusal(error) or is_processing_refusal(error)):
@@ -210,13 +211,13 @@ class _RecoveryLadderMixin:
         if not param:
             return None
 
-        evidence = _wire_rejection(error)
+        evidence = read_wire_rejection(error)
         text = evidence.message
-        unknown = _UNKNOWN_FIELD.search(text)
+        unknown = _unknown_field_path(text)
         allowed_paths = {param} if param == "prompt_cache_key" else {param, f"extra_body.{param}"}
         typed = evidence.typed_param.removeprefix("body.")
         if ((param not in text and not typed) or (typed and typed not in allowed_paths)
-                or (unknown and unknown[1] not in allowed_paths)
+                or (unknown and unknown not in allowed_paths)
                 or (not unknown and _value_implicated(evidence, text)
                     and not any(marker in text for marker in ("extra_forbidden", "extra inputs")))):
             return None
@@ -643,7 +644,8 @@ class _RecoveryLadderMixin:
                     if current_failure is None:
                         body = _response_body_error(self, current_response, for_retry=True)
                         retry_kwargs = self._retry_without_prompt_cache_parameter(sent[0], target, body) if body else None
-                        retry_kwargs = retry_kwargs or plan_next_wire_retry(current_candidate, error=body, body_error=True, target=target)
+                        retry_kwargs = retry_kwargs or plan_next_wire_retry(
+                            current_candidate, error=body, body_error=True, target=target, envelope=current_response)
                         if retry_kwargs is None and shed_info is None:
                             if shed := mind_layer_shed_kwargs(target, current_candidate, response=current_response, rotate_affinity=self._rotate_openrouter_session_affinity):
                                 retry_kwargs, shed_info, shed_send = shed[0], shed[1], True
@@ -872,7 +874,8 @@ class _RecoveryLadderMixin:
                     if current_failure is None:
                         body = _response_body_error(self, current_response, for_retry=True)
                         retry_kwargs = self._retry_without_prompt_cache_parameter(sent[0], target, body) if body else None
-                        retry_kwargs = retry_kwargs or plan_next_wire_retry(current_candidate, error=body, body_error=True, target=target)
+                        retry_kwargs = retry_kwargs or plan_next_wire_retry(
+                            current_candidate, error=body, body_error=True, target=target, envelope=current_response)
                         if retry_kwargs is None and shed_info is None:
                             if shed := mind_layer_shed_kwargs(target, current_candidate, response=current_response, rotate_affinity=self._rotate_openrouter_session_affinity):
                                 retry_kwargs, shed_info, shed_send = shed[0], shed[1], True
