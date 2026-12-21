@@ -1412,9 +1412,9 @@ def settle_child_drive(canonical_root: Any, task_id: str, drive: Any, *, live: O
     generation closed): file census, addressed rechecks and rename under it; database prep and process reads off it.
     ``stop()`` closes a maintenance generation between phases. ``admission_rollback`` excepts one never-started occupant.
     Returns ``{"status": "removed" | "retained", "reason", "published"}``, plus ``detail`` ``drive_use.SHARED_MOVED`` when
-    launches and exits elsewhere outlasted every proof the move may take. A prune ``report`` also gets a kept drive,
-    the moved entry (``trash``) and step seconds (``under_q_sec`` per entry of the guard, ``move_phases_sec``, in the
-    ``headless_task_drive_prune`` event, not the job row). ``owed``: the pass's one read
+    only installation-wide process carriers moved under the reads and proofs it took (they name no owner). A prune
+    ``report`` also gets a kept drive, the moved entry (``trash``) and step seconds (``under_q_sec`` per entry of the
+    guard, ``move_phases_sec``, in the ``headless_task_drive_prune`` event, not the job row). ``owed``: the pass's one read
     of the kept-output debts (``owed_declarations``) for the first gate; the move rechecks with its own.
     ``use`` is the pass's selection cache; ``related_cutoff`` still applies to the family's fresh end time.
     """
@@ -1562,7 +1562,7 @@ def settle_child_drive(canonical_root: Any, task_id: str, drive: Any, *, live: O
                             raise _Retained("drive_occupant_changed")
                         if hold := drive_use.process_sources_changed(proof.scopes, proof.shared):
                             if hold == drive_use.SHARED_MOVED and left:
-                                continue  # a launch or exit elsewhere: leave Q and every lock, then prove this family again
+                                continue  # only shared carriers moved: leave Q and every lock, then prove this family again
                             raise _Retained(hold)
                     if closed():
                         raise _Retained("generation_closed")
@@ -1583,7 +1583,7 @@ def settle_child_drive(canonical_root: Any, task_id: str, drive: Any, *, live: O
             log.warning("Child drive %s kept: custody could not be proven", drive, exc_info=True)
     finally:
         shutil.rmtree(staging, ignore_errors=True)
-    if outcome["reason"] == drive_use.SHARED_MOVED:  # no read or proof this move may take outlasted launches and exits elsewhere
+    if outcome["reason"] == drive_use.SHARED_MOVED:  # only shared carriers moved under the reads and proofs this move took
         outcome.update(reason=drive_use.PROCESS_PENDING, detail=drive_use.SHARED_MOVED)
     if report is not None:
         for marks in under_q:
