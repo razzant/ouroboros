@@ -384,22 +384,24 @@ test('R5: a running scalar over a short or torn journal stays a minimum after a 
     assert.deepEqual([view.headline, view.phase], ['4 tool calls', 'calling'], 'c1, c2, c3, then c4');
 });
 
-test('R5: repeating a running scalar with a start in its journal does not identify a missing settlement', () => {
-    const record = card(), start = { key: `tool:${TASK}:c4`, tool: 'read_file', fact: 'started', status: 'unknown' };
-    const read = (observations, size, total) => progress(record, observations, { ...wholeRead, shown: size, matched: size },
-        nextRevisionOrder(), total === undefined ? {} : { tool_calls: total });
-    read(settled(2), 2, 3);
-    live(record, 'start', 'c4');
-    assert.deepEqual(said(record), ['≥3 tool calls', 3]);
-    read([...settled(2), start], 3, 3);
-    assert.deepEqual(said(record), ['≥3 tool calls', 3], 'the third journal entry is a start, not the missing settlement');
-    assert.equal(toolEvidenceView(record.toolFold).phase, 'calling');
+for (const attempt of [1, 2]) test(`R5: repeating a running scalar does not identify a missing settlement (attempt ${attempt})`, () => {
+    const record = card(attempt), start = { key: `tool:${TASK}:c4`, tool: 'read_file', fact: 'started', status: 'unknown' };
+    const read = (observations, total) => progress(record, observations,
+        { ...wholeRead, shown: observations.length, matched: observations.length }, nextRevisionOrder(),
+        { task_attempt: attempt, ...(total === undefined ? {} : { tool_calls: total }) });
+    const shown = () => [record.toolCalls, record.toolCallsAtLeast, record.items[0]?.headline, record.items[0]?.phase];
+    read(settled(2), 3);
+    assert.deepEqual(shown(), [3, 3, '≥3 tool calls', 'result'], 'only c1 and c2 have identified settlements');
+    upsertToolFoldRow(record, live(record, 'start', 'c4', { attempt }), '12:00:00', TS);
+    const liveStart = shown();
+    read([...settled(2), start], 3);
+    assert.deepEqual([liveStart, shown()], [[3, 3, '≥3 tool calls', 'calling'], [3, 3, '≥3 tool calls', 'calling']],
+        'the third journal entry is a start; neither observation identifies the missing settlement');
 
-    read([...settled(3), start], 4, 3);
-    assert.deepEqual(said(record), ['4 tool calls', null], 'the covering read identifies c1–c3; c4 is still running');
-    assert.equal(toolEvidenceView(record.toolFold).phase, 'calling');
-    read([...settled(3), start], 4);
-    assert.deepEqual(said(record), ['4 tool calls', null], 'a journal-only read keeps the aggregate’s existing proof');
+    read([...settled(3), start], 3);
+    assert.deepEqual(shown(), [4, null, '4 tool calls', 'calling'], 'the covering read identifies c1–c3; c4 is still running');
+    read([...settled(3), start]);
+    assert.deepEqual(shown(), [4, null, '4 tool calls', 'calling'], 'a journal-only read keeps the aggregate’s existing proof');
 });
 
 test('R5: a settled earlier carrier proves the total, while a general terminal stamp cannot', () => {

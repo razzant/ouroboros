@@ -327,14 +327,14 @@ export function toolEvidenceView(fold = null) {
     // while it counts calls never identified here (a bounded journal, or a total above every call identified) and some
     // call identified here is not proven among those it counts (noteToolHostMetrics `final`, `counted`): that call may
     // or may not be one of them, so the total stays a known minimum, never summed with it, and a running one stays
-    // `calling`, until a terminal or recorded total or a whole read covers them. Within one attempt only: after a retry
-    // the journal spans attempts and a whole read decides (below).
+    // `calling`, until a terminal or recorded total or a whole read covers them. After a retry, count membership
+    // from older reads cannot vouch for the selected attempt's total; use the settlements carried by its own read.
     const legacyCalls = fold?.legacy?.calls || 0;
-    const fresh = call => Number.isInteger(host?.calls) && !host.final && !fold.retried && !call.counted;
+    const running = Number.isInteger(host?.calls) && !host.final;
+    const fresh = call => running && (!call.counted || fold.retried && call.readAt !== host.aggRead);
     const after = executions.filter(fresh).length;
     // A running aggregate can count an unidentified call. Later evidence reaching its number does not prove overlap.
     const torn = toolReadFailed(coverage) || toolReadFailed(host?.aggScope?.coverage);
-    const running = Number.isInteger(host?.calls) && !host.final;
     const short = running && (torn || host.calls > (host.aggScope?.settled ?? 0));
     const ambiguous = after > 0 && (bounded || short || host.calls > executions.length + legacyCalls)
         && host.calls > executions.length - after + legacyCalls;
