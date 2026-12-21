@@ -57,6 +57,7 @@ _RELAYS = {
     "ouroboros.review_ledger._retain_wave_sources",
     "ouroboros.review_ledger.retain_text_source",
     "ouroboros.review_native_episode.NativeToolRoundReviewExecutor._store_source",
+    "ouroboros.review_pause._keep_room_review",
     "ouroboros.review_thread_retention._Pass.thread",
     "ouroboros.review_thread_retention._transfer",
     "ouroboros.review_thread_retention.retain_export",
@@ -67,8 +68,9 @@ _RELAYS = {
 _SINKS = {_WRITE, _STREAM, _ADDRESS}
 _CALLS = _RELAYS | _SINKS
 _WORDS = re.compile(r"\b(?:" + "|".join(sorted({key.rsplit(".", 1)[1] for key in _CALLS | {_SESSION_CALL}})) + r")\b")
-_VALUE_HELPERS = {"ouroboros.delegate_activity._source_id", "ouroboros.mermaid_repair._source",
-                  "ouroboros.plan_intention_ledger._producer_source_id", "ouroboros.review_ledger.new_record_id"}
+_VALUE_HELPERS = {"ouroboros.delegate_activity._source_id", "ouroboros.late_review_marks.late_review_mark_id",
+                  "ouroboros.mermaid_repair._source", "ouroboros.plan_intention_ledger._producer_source_id",
+                  "ouroboros.review_ledger.new_record_id"}
 _COPY_ONLY = {
     "ouroboros.owner_mailbox.promote_owner_attachments",
     "ouroboros.review_source_closure.promote_source_payload",
@@ -719,7 +721,6 @@ UNROWED_SOURCE_KINDS = frozenset().union(
         "host-*-*.md": "section_floor.retain_section",
         "host-state-*-*.json": "context_source_view.retire_host_rows",
         "late-result{,-a*}-*.json": "history_retention.retain_late_result",
-        "left-review-*-*-*.json": "review_pause._left_review_mark",
         "legacy_{blocks,meta}-*.json": "chronicle_import._import",
         "legacy_flat-*.md": "chronicle_import._import",
         "memory_fallback_response-*.md": "memory_fallback._refuse",
