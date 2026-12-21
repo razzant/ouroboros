@@ -387,6 +387,12 @@ def _retire_checkouts(data_root: Any, entries: list, live: Callable[[], Any], cu
             report["checkouts_removed"] += 1
 
 
+def _copy_present(home: pathlib.Path) -> bool:
+    """HOME holds a checking copy under either name of its folder. Both names are looked at: an older ``area`` that
+    cannot be read is a copy, where choosing one name first (``unindexed``) would read it as no entry at all."""
+    return _checking_area_present(home / "area") or _checking_area_present(home / ("area" + SUFFIX))
+
+
 def _copy_home(data_root: Any, home: pathlib.Path, marker: Mapping[str, Any]) -> pathlib.Path:
     """The home that keeps the copy HOME's operation works in, whose seat lock serializes that copy with a worker
     (``review_checking.capture_seat_evidence``'s choice): its thread's home, the home a stopped seat handed on
@@ -407,9 +413,9 @@ def _named_elsewhere(data_root: Any, home: pathlib.Path, marker: Mapping[str, An
     finds; ``_receipt`` reads there), so while the copy is present and names this home: ``seat_checking``; while
     its marker cannot be read: ``marker_unreadable`` (unknown is not "nothing needs it"). A copy that names another
     operation (a later turn, a later successor) holds nothing here, and neither does a home whose copy is gone.
-    Pure and constant per home: the copy's ``lstat`` and one marker read; no listing, no store."""
+    Pure and constant per home: a look at the copy and one marker read; no listing, no store."""
     keeper = _copy_home(data_root, home, marker)
-    if keeper.name == home.name or not _checking_area_present(unindexed(keeper, "area")):
+    if keeper.name == home.name or not _copy_present(keeper):
         return ""
     try:
         holder = _holder(json.loads((keeper / "checking.json").read_text(encoding="utf-8")),
@@ -422,7 +428,7 @@ def _named_elsewhere(data_root: Any, home: pathlib.Path, marker: Mapping[str, An
 def _seat_hold_cause(data_root: Any, home: pathlib.Path, marker: Mapping[str, Any], proven: bool, in_place: bool) -> str:
     """The exact fact that keeps a seat home, or ``""`` when it is finished: its own copy is present, its task is
     not proven over, or, for a caller that would remove it (not ``in_place``), another home's copy names it."""
-    if _checking_area_present(unindexed(home, "area")):
+    if _copy_present(home):
         return "seat_checking"
     if not proven:
         return "not_proven_over"
@@ -539,7 +545,7 @@ def orphan_review_checkouts(data_root: Any, live: Callable[[str], Any], homes: O
             marker = json.loads((home / "checking.json").read_text(encoding="utf-8"))
             sources.add(_checking_source_root(marker.get("source")))
         except (OSError, ValueError, RuntimeError, KeyError, TypeError, AttributeError):
-            if _checking_area_present(home / "area") or _checking_area_present(home / ("area" + SUFFIX)):
+            if _copy_present(home):
                 return unreadable()
     found = []
     for entry in entries:

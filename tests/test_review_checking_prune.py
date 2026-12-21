@@ -6,6 +6,7 @@ their frozen views stay past retention; complete captures release their copies.
 """
 from __future__ import annotations
 
+import errno
 import json
 import os
 import time
@@ -24,7 +25,6 @@ from tests._store_shared import seed_result
 from tests.test_review_checkout_lifecycle import (
     EDIT, LOG, TASK, _boom, _frozen, _seat, _thread, _work, directory_source,
 )
-from tests.test_store import document
 
 LATER = 400 * 86400  # past any retention period
 OVER = lambda _task_id: False  # noqa: E731 -- the supervisor's probe: proven not live
@@ -934,7 +934,7 @@ def _two_homes(root, source, layout):
     """A finished task's copy that lives apart from its receipt: ``(the home of the operation the copy names, the
     copy, that operation)``. ``thread``: a sticky thread's copy, its turn captured and kept; ``successor``: a stopped
     one-shot seat's copy handed to its explicit successor, which captured it and holds it."""
-    seed_result(root, TASK, document(TASK, "completed"))
+    seed_result(root, TASK, {"status": "completed"})
     if layout == "thread":
         area, operation = _thread(root, source, "turn-1"), "turn-1"
         _work(area)
@@ -1043,6 +1043,33 @@ def test_an_unreadable_marker_of_the_home_that_keeps_the_copy_keeps_the_home_it_
     assert "cleanup_error" not in rc._release_area(area, {}) and not area.exists()
     assert _listed(root)[home.name] == ("offer", "")
     assert rp.retire_seat_home(root, home, OVER, {}) == "" and not home.exists()
+
+
+@pytest.mark.parametrize("keeps", ["its own copy", "a copy kept elsewhere"])
+def test_a_copy_under_the_older_folder_name_that_cannot_be_looked_at_is_still_a_copy(tmp_path, monkeypatch, keeps):
+    """An install older than ``area.noindex`` may still hold a copy named ``area``. A look at that entry that fails (a
+    disk error) is not its absence: neither the home that holds the copy nor the one the copy names is offered or
+    removed while the look fails. The same look answering, it is the same hold; the copy gone, both homes go."""
+    root, source = _frozen(tmp_path)
+    home, area, _operation = _two_homes(root, source, "thread")
+    older = area.rename(area.with_name("area"))
+    asked = older.parent if keeps == "its own copy" else home
+    lexists, lstat = os.path.lexists, Path.lstat
+
+    def refused(path):
+        if Path(path) == older:
+            raise OSError(errno.EIO, "Input/output error", str(path))
+        return lstat(path)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(os.path, "lexists", lambda path: Path(path) != older and lexists(path))  # it answers False on any error
+        fault.setattr(Path, "lstat", refused)
+        assert _listed(root)[asked.name] == ("in_use", "seat_checking")
+        assert rp.retire_seat_home(root, asked, OVER, {}) == "in_use" and asked.is_dir()
+    assert _listed(root)[asked.name] == ("in_use", "seat_checking")
+    older.rename(tmp_path / "gone")
+    assert _listed(root)[asked.name] == ("offer", "")
+    assert rp.retire_seat_home(root, asked, OVER, {}) == "" and not asked.exists()
 
 
 def test_the_listing_reads_one_marker_more_only_for_a_home_whose_copy_is_kept_elsewhere(tmp_path, monkeypatch):
