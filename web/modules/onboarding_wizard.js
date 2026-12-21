@@ -157,13 +157,15 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
     const starterSkills = createStarterSkillsStep({ offered: STEP_ORDER.includes('skills'), open: () => navigateStep('skills', { restorePosition: true }),
         keyLabels: Object.fromEntries(PROVIDER_FIELDS.map((field) => [field.settingKey, field.label])),
         draftHasKey: (key) => starterDraftHasKey(key, state, PROVIDER_FIELDS, bootstrap.secretPlaceholder) });
+    const waitingForPreview = 'Available subagents are still updating. Try Start again when the list is ready.';
     const QUICK = STEP_ORDER.filter((id) => ['consciousness', 'skills', 'summary'].includes(id));  // Review & start's own steps, in order
     const consciousness = createConsciousnessStep(bootstrap.consciousnessOffer); // its position rides the one completion request
     const summary = createSummaryStep({ contract: SETUP_CONTRACT, state, consciousness, localSlot, accessLabel: runtimeModeLabel,
         keyWords: (key) => keyChoices.words(key),
         reads: () => ({ api: hasApiAccess(), subscription: hasModelSubscription(), quota: quotaOnly(), local: hasLocalModel(), profile: activeProviderProfile(),
             connected: modelSources, sources: sourceRead.model_sources || [], draft: draftSettings(), catalog: catalogDraft(),
-            agents: { snapshot: agentsStep?.snapshot, catalogKnown: Boolean(agentsStep?.catalogKnown), seats: agentsStep?.seats },
+            agents: { snapshot: agentsStep?.snapshot, catalogKnown: Boolean(agentsStep?.catalogKnown), seats: agentsStep?.seats,
+                loaded: subagentsRead(), previewError: agentsStep?.previewError || '' },
             mainBinding: mainBinding(), tiers: keptTier() }) });
     const supportsScopes = () => SETUP_CONTRACT.scopedModelCatalogs === true;
     const discovery = createOnboardingCatalog({ draftSettings, providerFields: PROVIDER_FIELDS, supportsScopes,
@@ -404,6 +406,8 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         }
         const back = document.getElementById('back-btn');
         if (back) back.disabled = state.saving || state.preparingRecovery || STEP_ORDER.indexOf(state.currentStep) === 0;
+        const reviewers = root.querySelector('[data-reviewers-note]'), said = reviewers && reviewersNote();  // a late preview, the mode
+        if (reviewers && reviewers.textContent !== said) reviewers.textContent = said;
     }
 
     function markStepEdited({ refreshPreview = false } = {}) {
@@ -707,6 +711,8 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
     }
 
     function catalogDraft() { return agentsStep?.availableSubagents || state.availableSubagents; }
+    // Whether that list was read (a preview answered; before the Agents step binds, a saved one): else a placeholder, no zero.
+    function subagentsRead() { return agentsStep?.subagentsLoaded ?? Boolean(state.availableSubagents); }
     // Everything one explicit save sends but its attempt id (the staged language is applied after, on its own): Start
     // posts it, and a confirmed attempt completes the wizard only while this still equals what that attempt sent.
     function completionPayload() {
@@ -832,7 +838,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
                 supportsScopes, readApiCatalog: discovery.readApi, apiCatalogAllowed: discovery.allowed,
                 onSubagentsChange: (setting) => { state.availableSubagents = setting; },
                 onSetupPreview: applySetupPreview,
-                onPreviewStatus: syncCurrentStepActionState,
+                onPreviewStatus: refreshSummary,  // pending or refused: Summary's agents rows say so, in place
                 onStatus: ({ catalogChanged } = {}) => {
                     if (catalogChanged) {
                         if (state.agentsConnected.length) void discovery.sources({ force: true });
@@ -945,11 +951,11 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         `;
     }
 
-    function reviewersNote() {
+    function reviewersNote() {  // a list not read yet is no zero; a read one, emptied too, is saved as shown
         const count = reviewPoolRows(catalogDraft()).length;
         if (count) return `Reviewers: ${count} — the rows marked Reviewer under Models → Available subagents. ${reviewerTickCaption(state.runtimeMode)}`;
         if (agentsStep?.previewError) return 'Automatic reviewers are unavailable.' + (shouldOfferPresetSkip() ? ' Press Skip agent defaults on the summary.' : '');  // the list may be empty or still unread: no row is asked for
-        return (catalogDraft()?.items || []).length ? 'No row is marked Reviewer, so the main model reviews alone. Mark rows under Models → Available subagents for a second opinion.'
+        return subagentsRead() ? 'The main model reviews alone. To get a second opinion, enable an agent and mark it Reviewer under Models → Available subagents.'
             : 'Reviewers will be prepared from your connected access.';
     }
 
@@ -1009,6 +1015,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         }
 
     function refreshSummary() {
+        if (state.error === waitingForPreview && !agentsStep?.previewPending) state.error = agentsStep?.previewError || '';
         summary.refresh(root);
         syncCurrentStepActionState();
     }
@@ -1317,9 +1324,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
                 choice.classList.toggle('active', selected);
                 choice.setAttribute('aria-pressed', String(selected));
             });
-            markStepEdited();
-            const note = root.querySelector('[data-reviewers-note]');  // what a tick means under the mode just chosen
-            if (note) note.textContent = reviewersNote();
+            markStepEdited();  // its sync says again what a tick means under the mode just chosen
         }));
     }
 
@@ -1476,15 +1481,12 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         const modelsError = validateModelsStep();
         const budgetError = validateBudgetStep();
         agentsStep?.noteSaveAttempt?.();
-        const subagentsError = agentsStep?.validateSubagents?.()?.[0] || '';
-        const previewError = agentsStep && !agentsStep.generatedPreviewReady
-            ? (agentsStep.previewPending
-                ? 'Available subagents are still updating from your latest setup choices. Try Finish again in a moment.'
-                : `Available subagents could not be refreshed from your latest setup choices${agentsStep.previewError ? `: ${agentsStep.previewError}` : '.'}`)
-            : '';
+        const needsPreview = agentsStep && !agentsStep.generatedPreviewReady;
+        const previewError = needsPreview
+            ? `Available subagents could not be refreshed from your latest setup choices${agentsStep.previewError ? `: ${agentsStep.previewError}` : '.'}` : '';
         state.error = (state.skipSubscriptionPresets && !state.recoveryPrepared ? 'Press Skip agent defaults to prepare the reviewer assignments before saving.' : '')
             || providersError || modelsError || budgetError
-            || subagentsError || previewError;
+            || (needsPreview && agentsStep.previewPending ? waitingForPreview : agentsStep?.validateSubagents?.()?.[0] || previewError);
         if (state.error) return syncCurrentStepActionState();
         state.saving = true;
         state.error = '';

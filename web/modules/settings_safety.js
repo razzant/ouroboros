@@ -7,7 +7,7 @@
 import { APP_SETTINGS_ORIGIN, apiClient } from './api_client.js';
 import { recheckFromSettings, saveCheckerSettings } from './consciousness_api.js';
 import { API_PROVIDER_LABELS } from './harness_presentation.js';
-import { API_PROVIDER_ORDER, PROCESSING_CHOICES, composeModelSource, parseModelSource, processingLabel } from './route_editor_primitives.js';
+import { API_PROVIDER_ORDER, PROCESSING_CHOICES, composeModelSource, compoundSessionEffort, parseModelSource, processingLabel } from './route_editor_primitives.js';
 import { commitSetting, outcomeLine, paintWithRow, settingsReadMessage, settingsSnapshot } from './settings_controls.js';
 import { deploymentOf, safetyExitsNote } from './settings_policy.js';
 import { rowById } from './settings_rows.js';
@@ -279,7 +279,7 @@ export function mountSecondCheckPage(container, { ctx, save = saveCheckerSetting
     const sourceOptions = SECOND_CHECK_SOURCES.map(({ value, label }) => `<option value="${value}">${label}</option>`).join('');
     const procOptions = PROCESSING_CHOICES.map((value) => `<option value="${value}">${processingLabel(value)}</option>`).join('');
     container.innerHTML = `<section class="ui-card settings-card" data-setting-row="${SAFETY_RECHECK_MODEL_KEY}">
-            <p class="settings-card-lead">Optional blind second model run only when the Safety Supervisor flags an action (no second call when the first says SAFE). Runs at High reasoning effort; its verdict replaces the first, while both stay recorded.</p>
+            <p class="settings-card-lead">A second model checks only actions flagged by the Safety Supervisor, without seeing the first verdict. Its verdict replaces the first; both stay recorded. Saving here requests High effort unless the model name sets the level.</p>
             <p class="settings-card-note" data-recheck-legacy hidden></p>
             <p class="settings-card-note" data-recheck-fixed hidden>Managed by your organization: its Safety Supervisor decides alone.</p>
             <label class="ui-field"><span>Source</span>
@@ -362,11 +362,14 @@ export function mountSecondCheckPage(container, { ctx, save = saveCheckerSetting
         legacyNote.hidden = !legacyRow;
         if (legacyRow) {
             const handle = agentRowHandle(recheck.rowId, settings);
-            const eff = String(legacyRow.effort || '').trim();
-            if (legacyActive && eff && eff !== 'high') {
+            const eff = String(legacyRow.effort || '').trim() || 'low';  // as the host runs the mark: no effort is low (safety_evidence)
+            // A level the model's name carries is the one sent, now and after Save; the route grammar reads `@default` as `claudexor::`.
+            const { source, model } = splitSecondCheckRoute(legacyRow.route?.target_id);
+            const named = source.startsWith('subscription:') && compoundSessionEffort(`claudexor::${source.slice(13)}=${model}`);
+            if (legacyActive && !named && eff !== 'high') {
                 legacyNote.textContent = `Currently using legacy Agents mark (${handle}, ${eff} effort). Saving here switches to High effort; leave unsaved to keep your current Agents mark, or choose Turn off.`;
             } else if (legacyActive) {
-                legacyNote.textContent = `Currently using legacy Agents mark (${handle}). Save here to manage it directly, or choose Turn off.`;
+                legacyNote.textContent = `Currently using legacy Agents mark (${handle}). ${named ? `The model name sets ${named} effort. ` : ''}Save here to manage it directly, or choose Turn off.`;
             } else {
                 legacyNote.textContent = `Legacy Agents mark (${handle}) is currently off (${secondCheckWords(recheck, settings)}). Save a model here to turn Second check on, or choose Turn off to clear the mark.`;
             }
