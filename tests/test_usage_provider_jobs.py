@@ -4,14 +4,18 @@ import asyncio
 import os
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from types import SimpleNamespace
 
 import httpx
 import pytest
 
-from ouroboros import model_wait, route_health, usage_accounting as ua, usage_store
+from ouroboros import model_wait, owner_pause, route_health, usage_accounting as ua, usage_store
+from ouroboros._usage_response import BYOK_COST_BASIS
+from ouroboros._usage_wait import receiver_abandonable
 from ouroboros.gateways.video_api import VideoAPIError, _attach_receipt
+from ouroboros.observability import read_call_payload
 from ouroboros.route_inspection import _empirical_route_stats
 from ouroboros.task_results import write_task_result
 from ouroboros.task_store import put_handoffs
@@ -120,7 +124,8 @@ def test_a_pending_job_without_an_observed_id_is_not_response_end_evidence(reque
     assert "local_response_ended" not in row and "provider_job_status" not in row
 
 
-def test_unpriced_terminal_after_abandonment_accepts_a_later_bill_not_another_answer(request_job):
+@pytest.mark.parametrize("basis", [None, BYOK_COST_BASIS], ids=["retail", "byok"])
+def test_unpriced_terminal_after_abandonment_accepts_a_later_bill_not_another_answer(request_job, basis):
     req = request_job
     attempts = []
     ua.execute_physical_attempt(req, lambda: ua.ProviderJob({"id": "one", "status": "pending"}, "pending"),
@@ -128,6 +133,8 @@ def test_unpriced_terminal_after_abandonment_accepts_a_later_bill_not_another_an
     attempt, = attempts
     price = {"attempt_id": attempt.attempt_id, "provider": req.provider, "binding": req.provider_receipt_binding,
              "cost_usd": 0.97, "evidence_ref": "fixture:bill"}
+    if basis is not None:
+        price["cost_basis"] = basis
     pending = _row(attempt)
     assert ua.apply_provider_price_receipt(req.drive_root, attempt.attempt_id, price,
                                            expected_revision=pending["revision"])["status"] == "ineligible"
@@ -150,6 +157,10 @@ def test_unpriced_terminal_after_abandonment_accepts_a_later_bill_not_another_an
     assert _row(attempt) == settled
     assert ua.apply_provider_price_receipt(req.drive_root, attempt.attempt_id, price,
                                            expected_revision=settled["revision"])["status"] == "applied"
+    paid = _row(attempt)
+    assert paid["provider_price_receipt"] == {**price, "prior": {"state": "settled", "settle_reason": "late_receipt"}}
+    assert paid["provider_job_status"] == settled["provider_job_status"] == "completed"
+    assert paid["local_response_ended"] is settled["local_response_ended"] is True
     assert ua.apply_provider_price_receipt(req.drive_root, attempt.attempt_id, price)["status"] == "duplicate"
     assert ua.apply_provider_price_receipt(req.drive_root, attempt.attempt_id,
                                            {**price, "cost_usd": 0.31})["status"] == "conflict"
@@ -157,13 +168,36 @@ def test_unpriced_terminal_after_abandonment_accepts_a_later_bill_not_another_an
     assert stats["cost"] == 0.97 and stats["accepted_calls"] == stats["calls"] == 1
 
 
+def test_create_settlement_keeps_the_basis_of_a_complete_byok_bill(request_job):
+    attempts = []
+    reply = {"id": "one", "status": "completed"}
+    counters = {"completion_tokens": 6, "cost_basis": BYOK_COST_BASIS}
+    received = ua.execute_physical_attempt(request_job, lambda: ua.ProviderJob(reply, "completed"),
+                                           before_dispatch=attempts.append, extractor=lambda _: (counters, 0.45, True))
+    row = _row(attempts[0])
+    assert received is reply and row["provider_job_status"] == "completed"
+    assert (row["state"], row["cost_usd"], row["cost_final"], row["cost_basis"]) == (
+        "settled", 0.45, True, BYOK_COST_BASIS)
+
+
+@pytest.mark.parametrize("write_fails", [False, True], ids=["initial-write", "fallback-write"])
 @pytest.mark.parametrize("task_receiver", [True, False], ids=["bound", "tool-owned"])
-def test_warm_census_releases_only_the_accepted_job_answer(request_job, task_receiver):
+def test_warm_census_releases_only_the_accepted_job_answer(request_job, task_receiver, write_fails, monkeypatch):
     req = request_job
     write_task_result(req.drive_root, req.task_id, "running", root_task_id=req.root_task_id)
     task = {"id": req.task_id, "root_task_id": req.root_task_id, "_attempt": 1}
     owner = model_wait.TaskModelWait(task=task, drive_root=req.drive_root, event_queue=None, worker_slot_held=True)
-    attempts = []
+    attempts, failed_writes = [], []
+    if write_fails:
+        transition = ua._transition
+
+        def fail_first_write(reservation, state, **fields):
+            if fields.get("reason") == "provider_job_pending" and not failed_writes:
+                failed_writes.append(reservation.attempt_id)
+                raise OSError("synthetic pending-job write failure")
+            return transition(reservation, state, **fields)
+
+        monkeypatch.setattr(ua, "_transition", fail_first_write)
 
     def handoffs():
         return [row["attempt_id"] for row in model_handoffs(req.drive_root, req.root_task_id, member_results={req.task_id: {}})]
@@ -180,6 +214,9 @@ def test_warm_census_releases_only_the_accepted_job_answer(request_job, task_rec
 
             ua.execute_physical_attempt(req, submit, before_dispatch=attempts.append, task_receiver=task_receiver)
             row = _row(attempts[0])
+            assert failed_writes == ([row["attempt_id"]] if write_fails else [])
+            assert row["reason"] == ("post_response_accounting_failed:OSError" if write_fails else "provider_job_pending")
+            assert row["provider_job_status"] == "pending" and row["local_response_ended"] is True
             assert row.get("local_answer_consumer_id") == (owner.answer_consumer_id if task_receiver else None)
             assert not owner.closed and handoffs() == [peer.attempt_id]
             assert row["state"] == "unresolved" and row.get("cost_usd") is None
@@ -192,6 +229,57 @@ def test_warm_census_releases_only_the_accepted_job_answer(request_job, task_rec
             assert [b["attempt_id"] for b in writers if b["kind"] == "model_handoff"] == [peer.attempt_id]
     finally:
         owner.close()
+
+
+def test_abandoned_tool_owned_video_response_keeps_receipt_without_inline_media(request_job):
+    req = replace(request_job, provider="openai-compatible", model="openai-compatible@work::gemini-omni-1.2-flash")
+    write_task_result(req.drive_root, req.task_id, "running", root_task_id=req.root_task_id)
+    entered, finish = threading.Event(), threading.Event()
+    receipt = {"id": "inline-job", "status": "completed", "usage": {"total_output_tokens": 100}}
+    inline = "AAAA" * 8192
+    original = {**receipt, "steps": [{"type": "model_output", "content": [{"type": "video", "data": inline}]}]}
+    job = ua.ProviderJob.Projection(original, **receipt, mp4=inline)
+    paid_response = ua.ProviderJob(job, "completed")
+    attempts, received = [], []
+
+    def send():
+        entered.set()
+        assert finish.wait(30)
+        return paid_response
+
+    def extract(observed):
+        received.append(observed)
+        return {"completion_tokens": 100}, None, False
+
+    def caller():
+        with receiver_abandonable():  # the accounting seam can inherit the opt-in even with task_receiver=False
+            return ua.execute_physical_attempt(req, send, before_dispatch=attempts.append,
+                                               extractor=extract, task_receiver=False)
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        waiting = executor.submit(caller)
+        try:
+            assert entered.wait(10)
+            owner_pause.install_fence(req.drive_root, req.root_task_id, request_id="pause")
+            with pytest.raises(model_wait.ModelWaitInterrupted) as caught:
+                waiting.result(timeout=10)
+            error = caught.value
+            assert error.receiver_abandoned is True
+            attempt, = attempts
+            assert not _row(attempt).get("local_answer_consumer_id")
+        finally:
+            finish.set()
+        assert error.model_sender_future.result(timeout=10) is paid_response
+
+    assert len(received) == 1 and received[0] is job
+    assert job["mp4"] == inline and job.source is original
+    settled = _row(attempt)
+    assert (settled["state"], settled["provider_job_status"], settled["completion_tokens"], settled["cost_final"]) == (
+        "settled", "completed", 100, False)
+    manifest, payload, _ref = read_call_payload(req.drive_root, task_id=req.task_id,
+                                                call_id=f"physical_{attempt.attempt_id}_response")
+    assert manifest["control_reason"] == "owner_pause_abandoned"
+    assert payload["response"] == receipt
 
 
 @pytest.mark.parametrize("task_receiver", [True, False], ids=["main-keeps-writer", "tool-returned"])
@@ -253,6 +341,7 @@ def test_create_failure_bills_only_exact_cash_evidence_or_documented_rejection(r
     assert row["physical_failure"]["provider_status_code"] == status
     assert row.get("cost_usd") == price and (row.get("cost_final") is True) == (price is not None)
     assert row["state"] == ("settled" if price is not None else "unresolved")
+    assert row.get("cost_basis") == (BYOK_COST_BASIS if usage.get("is_byok") is True and price is not None else None)
     if price == 0:
         assert row["settle_reason"] == "video_create_rejected"
     if usage.get("cost", 0) < 0 or usage.get("is_byok") == "true":

@@ -1,6 +1,6 @@
 # 1.1 Module Directory
 
-I group modules by purpose and owning section. `query_code`'s `module_map` adds live file leads.
+I maintain this directory of selected modules and file groups by tree, purpose and owning section. `query_code`'s `module_map` projects the same addresses live with each file's lead.
 
 ```
 User → launcher.py (desktop/native) — lifecycle over packaged seed or managed checkout (Runtime topology; §2)
@@ -497,8 +497,7 @@ ouroboros/ — agent core and shared runtime (§6)
     record_contract.py — JSONL ledger passport (§11.1)
   gateways/ — Thin outbound adapters; no business logic (§6)
     claudexor_images.py — `requestKind=image` upload/ACK (docs/IMAGE_GENERATION.md)
-    image_api.py — image API (one send, bounded results, cost evidence)
-    video_api.py — OpenRouter/Gemini video jobs (§6.2)
+    image_api.py, video_api.py — image and video APIs (one create, bounded results, cost evidence; §6.2)
     search_api.py — `web_search` wire
     claudexor.py, claudexor_uploads.py, claudexor_threads.py, claudexor_identity.py — `discover_daemon_at` (`daemon/control-api.json`)/handshake/runs/quota; uploads; threads/export/retirement; final-attempt proof, the submitted `--model` member of an Antigravity/Cursor attempt (§6)
     claudexor_metadata.py — handshake/catalog cache (`storeId`); account view, resources, failure evidence; `model_families_declaration`, `model_contexts_declaration`
@@ -570,7 +569,7 @@ ouroboros/ — agent core and shared runtime (§6)
   tools/ — Auto-discovered tool plugins (§6)
     registry.py — registry SSOT; owns shell-guard/process-tool membership sets
     registry_core.py, registry_guards.py, registry_guard_process.py, tool_context.py — load/dispatch, capability/resource/update/skill guards, process admission, `ToolContext`/`BrowserState` (contracts/tool_context.py) (§6 Safety and runtime mode)
-    core.py — `read_file`, `list_files`, `write_file`, `edit_text`, `send_photo`, `send_video`, `send_file`, `send_links`, `show_card`, `search_code`, `escalate`, `forward_to_worker`
+    core.py — registers file, delivery, card and mailbox tools, `search_code` and `escalate`
     cards.py — `show_card` (stored before `send_card`; §4)
     core_file_tools.py, core_secret_paths.py, core_artifacts.py — file reads/lists (opt-in bounded tree), delegated action/runtime-secret helpers, human artifact delivery (§6 Credential mutation and diagnostic redaction)
     core_task_mail.py — `forward_to_worker`'s handler: a task's message written to another task's mailbox; `ended_work_facts`: an ended recipient's room and recorded Continue or retry in its and `tell_task`'s refusals
@@ -583,13 +582,14 @@ ouroboros/ — agent core and shared runtime (§6)
     process_facts.py — per-call env, egress masking, `check_output_views`, `run_script` ref
     write_shape.py — Python AST, Node/Ruby write targets (observation, not permission) (§6 Safety and runtime mode)
     git.py, git_plumbing.py, git_repo_edit.py, git_vcs_ops.py, vcs_read.py, git_review_cycle.py, git_managed_postcommit.py, git_evolution.py — Git (§6)
-    ouroboros/tools/kept_staging.py — replaced index entries
+    kept_staging.py — replaced index entries
     git_rollback.py — emits `rollback_request` (§2; §8)
     release_sync.py — `sync_release_metadata`, `VERSION_CARRIER_SPANS` SSOT (§10.2)
     search.py — `web_search` (`search_routes.py`) (§6 Web access mechanisms)
     browser.py, browser_session.py, browser_download.py — Playwright; session loop, document facts and file handoff (§6 MCP)
     mcp_sign_in.py — MCP OAuth sign-in (§6 MCP)
-    imagegen.py, video_tools.py — explicit routes, generation and recovery; view/send separately (docs/IMAGE_GENERATION.md, docs/VIDEO_GENERATION.md)
+    imagegen.py — `list_image_models`/`generate_image`/`recover_image` (explicit routes, artifacts first, separate view/send; docs/IMAGE_GENERATION.md)
+    video_tools.py — per-take generation, billing and collection (docs/VIDEO_GENERATION.md)
     vision.py, vision_process.py, vision_media.py — VLM tools; tracked vision-child IPC (parent-owned cancel); video/audio/PDF originals for `vlm_query` and the Main send
     media.py — `extract_pdf_text` (`ocr_pdf`; text layer, not OCR), `youtube_transcript`, `extract_video_frames`, `read_archive` (`archive_reader.py`; nothing extracted); `archive_reader.byte_kind` also names a non-text file's kind for `read_file` and the result subject
     task_retention.py — `set_task_retention` (Keep)

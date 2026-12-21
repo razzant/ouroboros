@@ -447,8 +447,7 @@ def openrouter_free_rejection(reservation, request, exc: BaseException, payload:
     if video_job_request(request):
         from ouroboros.gateways.video_api import openrouter_video_create_rejected
 
-        return "video_create_rejected" if (openrouter_video_create_rejected(exc, payload)
-            and not refusal_conflicts(exc, retained_payload=payload, for_zero=True)) else ""
+        return "video_create_rejected" if openrouter_video_create_rejected(exc, payload) else ""
     if reservation.provider_reported_cost_only:
         return ""
     # A gateway 400 must not fall through to the legacy text signatures for 403/404.

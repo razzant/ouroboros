@@ -26,7 +26,7 @@ _DECIMAL = re.compile(r"[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]{1,3})?")
 _CATALOG_TIMEOUT_SEC = 10
 _GEMINI_MODEL = "gemini-omni-1.2-flash"
 _GEMINI_DOC = "https://aistudio.google.com/docs/omni"
-_GEMINI_PRICING = "https://ai.google.dev/gemini-api/docs/pricing"
+_GEMINI_PRICING = "https://aistudio.google.com/docs/pricing"
 _GEMINI_RETENTION = (
     "The generation request stores the interaction at Google for recovery. Google documents a configurable "
     "paid-account default of 55 days for stored interactions; video availability can end earlier."

@@ -23,9 +23,9 @@ from ouroboros.gateways import video_api
 from ouroboros.task_pacing import effective_finalization_reserve_sec
 from ouroboros.task_results import STATUS_RUNNING, write_task_result
 from ouroboros.tools.registry import ToolContext, ToolRegistry
+from tests._video_fixture import MP4
 
 _BASE = "https://openrouter.ai/api/v1"
-_MP4 = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2"
 _CLAMP_SEC = 15  # the near-deadline bound a timed-out call meets: the real clamp, without its wall-clock wait
 _ARGS = {"prompt": "a paper boat crosses a puddle", "model": "openrouter::google/veo-3.1",
          "duration": 4, "resolution": "720p", "aspect_ratio": "16:9", "wait_sec": 0}
@@ -71,7 +71,8 @@ class _Provider:
         if request.method == "POST":
             self.bodies.append(json.loads(request.content))
             job, take = f"job_{len(self.bodies)}", len(self.bodies)
-            self.jobs[job] = (_MP4 + f"take-{take}".encode(), 0.25 * take)
+            tag = f"take-{take}".encode()
+            self.jobs[job] = (MP4 + (8 + len(tag)).to_bytes(4, "big") + b"free" + tag, 0.25 * take)
             if self.hold_create and take == 1:
                 self.create_worker = threading.current_thread()
                 self.entered.set()

@@ -774,17 +774,18 @@ def test_the_schema_weight_shown_is_the_weight_loaded(registry):
 # Only Main's three Low/Max maps: the shorter escalate lead and memory_mark's anchor sentence.
 # Main's three Low/Max maps take the manage_project_folder (#5578), skill_review and skill_update (#5742)
 # descriptions through 275a31a5, then the manage_schedules and schedule_followup watch descriptions (308d9ff0).
-# #5772: on-demand video tools, briefer image descriptions and Nano discovery lead.
+# #5772 adds the on-demand video family. Listing details live on recover_image.request_id;
+# Nano no longer repeats enable_tools' selector syntax.
 BASE_MAPS = {
-    "main": ("8f73c6220bd842a332003b4b9b28b43e681bc744e63084a40b014f0c1ab4a61a",
+    "main": ("b5b19312ab62cefc4500231bb68ea6dd3b7655d56c50a529a9e7e759f58baf56",
              "d3af1ecc3bb2213f563124ed66b00b45dda93a880be137e0c09333d68e9ca270"),
     "helper": ("6c86b387822213be9278639abd93be54438f6c56134d4f1908652d2e3b30b2c4",
                "d3af1ecc3bb2213f563124ed66b00b45dda93a880be137e0c09333d68e9ca270"),
-    "main without list_available_tools": ("03f1fa69c33cf69a9dacb727b3aa363a39775c435c48669e3e544571fd1ab581",
+    "main without list_available_tools": ("2397b437bea3fdbc5cab5f926c814794f77b10025932d5c617950a791db7e189",
                                           "17777fe02556143fdcc4617f76246363744219f1f8396d4159c950987034d3dd"),
     "helper without list_available_tools": ("48bccd6d792d47fbaff2424695009dbd51b21825b51fc1d6797578377e572cd5",
                                             "17777fe02556143fdcc4617f76246363744219f1f8396d4159c950987034d3dd"),
-    "main without enable_tools": ("0b70724481686213548c2f74c6a3d8ace8b949eb79a19e6449584898fd6a04af",
+    "main without enable_tools": ("e9cf8b1dfb2049cb77eeaa5ff4c967770c44c290fa2c9d80f67f101413cc4734",
                                   "65ea40974c04e22eb778e923126c6469712c3d75bd3ab3f4136fac4cb899c016"),
     "helper without enable_tools": ("52fe4623a7fefa8876b24f2aa2527a36370e54b35cdd52b24ab0f15bed8a185a",
                                     "65ea40974c04e22eb778e923126c6469712c3d75bd3ab3f4136fac4cb899c016"),

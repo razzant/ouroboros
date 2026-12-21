@@ -1,6 +1,6 @@
 # 6.2 Agent Core — Model Calls, Usage & Budget
 
-I use API, local and subscription routes, bounded model choices (`switch_model`, `schedule_subagent`), OpenRouter `route_options`, `state/serving_preferences.json`, quota/auth waits and costs. `inspect_route` (alias `inspect_subagent`) reads controls, endpoint claims, usage and [passive quota](../PASSIVE_QUOTA_READ.md). [state/usage.sqlite](../USAGE_STORE.md) records attempts, not live quota. Known caps block paid starts; unknown prices stay unknown and don't block. `set_task_cost_cap` raises a cap on cited owner words.
+I find my API, local and subscription routes, model choices (`switch_model`, `schedule_subagent` within bounds), OpenRouter `route_options`, `state/serving_preferences.json`, quota/auth waits and money here. `inspect_route` (alias `inspect_subagent`) reads controls, endpoint claims, usage and passive quota ([PASSIVE_QUOTA_READ](../PASSIVE_QUOTA_READ.md)). `state/usage.sqlite` records attempts ([USAGE_STORE](../USAGE_STORE.md)). It cannot establish live quota. Unknown prices stay unknown and do not veto admission. Known caps refuse paid starts. `set_task_cost_cap` raises a cap on cited owner words.
 
 ### OpenRouter serving controls & route awareness
 

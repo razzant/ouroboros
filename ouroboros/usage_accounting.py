@@ -1093,9 +1093,9 @@ def release_attempt(
 
 
 def mark_unresolved(reservation: AttemptReservation, reason: str, *, token_source: Any = None,
-                    response_provider: str = "", cost_invalid: bool = False) -> None:
+                    response_provider: str = "", cost_invalid: bool = False, _pending: dict | None = None) -> None:
     observed = {key: value for key, value in (("response_provider", response_provider), ("cost_invalid", cost_invalid)) if value}
-    _transition(reservation, "unresolved", **unresolved_fields(reservation, reason, token_source), **observed)
+    _transition(reservation, "unresolved", **dict(_pending or {}, **unresolved_fields(reservation, reason, token_source), **observed))
 
 
 def terminalize_abandoned_attempt(
@@ -1495,7 +1495,7 @@ def _account_response(reservation, request, response, extractor, manifest_ref):
     job = response if isinstance(response, ProviderJob) else None
     response = job.payload if job else response
     payload = response if job else _retain_physical_failure(reservation, response=response, request=request)
-    terminal_state, settled, density_scope = "settled", None, None
+    terminal_state, settled, density_scope, pending = "settled", None, None, {}
     try:
         if job and (pending := job.pending_fields()):
             terminal_state = _transition(reservation, "unresolved", **pending)["state"]
@@ -1512,11 +1512,12 @@ def _account_response(reservation, request, response, extractor, manifest_ref):
                 from ouroboros.capability_evidence import observe_token_density
                 density_scope = observe_token_density(request, usage, payload, drive_root_resolver=_drive_root)
     except Exception as exc:
-        # Preserve a paid/useful response; accounting failure leaves an open bound.
+        # Keep the bound open without losing any already validated local job-receipt evidence.
         log.exception("Failed to account paid provider response: %s", reservation.attempt_id)
         terminal_state = "dispatched"
         try:
-            mark_unresolved(reservation, f"post_response_accounting_failed:{type(exc).__name__}", token_source=response)
+            mark_unresolved(reservation, f"post_response_accounting_failed:{type(exc).__name__}", token_source=response,
+                            _pending=pending)
             terminal_state = "unresolved"
         except Exception:
             log.exception("Failed to mark post-response accounting failure unresolved")

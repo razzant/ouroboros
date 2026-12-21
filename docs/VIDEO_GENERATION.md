@@ -57,7 +57,10 @@ may have left the machine, use recovery rather than generating again:
    task's attempts. Pass `next_after_request_id` as `after_request_id` for
    older entries. A late worker can still record a receipt after the timeout.
 2. Call `recover_video(request_id=...)` with the **host attempt ID**.
-   A retained provider ID lets the tool check and download that job by GET.
+   With a retained provider ID and valid locator, the tool can check and
+   download that job by GET. If OpenRouter accepted an order but omitted
+   its polling URL or returned an incompatible one, the tool cannot poll
+   that job. Check provider activity before considering any new order.
    If the original receipt is missing, the outcome stays unknown. Recovery
    never sends a second creation request. Stopping the local wait cannot
    cancel an order already accepted by the provider.
@@ -83,7 +86,9 @@ job can fail or its download can expire. Recovery records the bill even if
 the clip could not be saved.
 
 OpenRouter's [video API](https://openrouter.ai/docs/api_reference/videos)
-reports USD in `usage.cost`. Catalog SKU rates use dollars, or cents where
+reports USD in `usage.cost`. A confirmed refusal to create a job costs $0;
+a timeout or a failed rendering job can still leave a charge. Catalog SKU
+rates use dollars, or cents where
 the key says `cents`. They can exclude an upstream minimum. A BYOK fee alone
 does not price the upstream job. Direct Gemini reports usage in tokens;
 see [Google pricing](https://aistudio.google.com/docs/pricing). Missing

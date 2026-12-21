@@ -242,29 +242,49 @@ _OK_TOOL_STATUSES = frozenset({"", "ok", "ok_autocorrected", "untyped", "artifac
 # before apply (#1969), or an accepted job whose clip is not yet available.
 _NON_EFFECT_OBSERVATION_STATUSES = frozenset({"inspection_required", "video_generation_pending"})
 _VIDEO_JOB_TOOLS = frozenset({"generate_video", "recover_video"})
+_VIDEO_CREATE_NOT_SENT = frozenset({
+    "TOOL_ARG_ERROR", "VIDEO_INPUT_INVALID", "VIDEO_ROUTE_UNAVAILABLE", "VIDEO_TASK_REQUIRED",
+    "VIDEO_NOT_DISPATCHED", "VIDEO_POLICY_UNSUPPORTED",
+})
+
+
+def _video_request_id(args: Any) -> str | None:
+    """A recovery selects one order; a listing cursor never identifies a take."""
+    if not isinstance(args, dict) or args.get("after_request_id"):
+        return None
+    request_id = args.get("request_id")
+    if isinstance(request_id, str) and request_id and not any(c.isspace() for c in request_id):
+        return request_id
+    return None
 
 
 def _video_recovered(item: Dict[str, Any], later: Dict[str, Any]) -> bool:
-    """Credit an artifact for the original job, using a host invocation only for a bare wait end."""
+    """Credit the original take, or a corrected create when the first produced no order."""
     failed, collected = item.get("tool_result_meta"), later.get("tool_result_meta")
-    if (later.get("tool") != "recover_video" or not isinstance(collected, dict)
+    if (later.get("tool") not in _VIDEO_JOB_TOOLS or not isinstance(collected, dict)
             or collected.get("artifact_registered") is not True):
         return False
     attempt = collected.get("video_attempt_id")
     if not isinstance(attempt, str) or not attempt:
         return False
-    if isinstance(failed, dict) and failed.get("video_attempt_id"):
-        return attempt == failed["video_attempt_id"]
+    previous_attempt = failed.get("video_attempt_id") if isinstance(failed, dict) else None
+    code, tool = item.get("tool_result_code"), item.get("tool")
+    if later["tool"] == "generate_video":
+        return tool == "generate_video" and attempt != previous_attempt and (
+            code in _VIDEO_CREATE_NOT_SENT or (
+                code in {"VIDEO_PROVIDER_REJECTED", "VIDEO_RATE_LIMITED"} and isinstance(previous_attempt, str)
+                and bool(previous_attempt) and failed.get("video_create_rejected") is True))
+    if previous_attempt:
+        return attempt == previous_attempt
     wait_end = item.get("late_watch")
-    if item.get("tool_result_code") != "TOOL_TIMEOUT" or not isinstance(wait_end, dict):
+    if code != "TOOL_TIMEOUT" or not isinstance(wait_end, dict):
         return False
     invocation = wait_end.get("invocation_id")
     if not isinstance(invocation, str) or not invocation:
         return False
-    if item.get("tool") == "generate_video":
+    if tool == "generate_video":
         return invocation == collected.get("video_origin_invocation_id")
-    args = item.get("args")
-    return isinstance(args, dict) and args.get("request_id") == attempt
+    return _video_request_id(item.get("args")) == attempt
 
 
 def _user_file_basenames(args: Dict[str, Any]) -> set[str]:
@@ -324,6 +344,19 @@ def _held_call_identity(call: Dict[str, Any]) -> tuple[str, str] | None:
         return "", recorded
     if tool.startswith("ext_") or tool in {"place_reply", "call_tool", "call_mcp_tool"}:
         return None  # no historical declaration of the destination
+    if tool in _VIDEO_JOB_TOOLS and "[REDACTED_PRIVATE_KEY]" in recorded:
+        return None
+    if tool == "generate_video":
+        # Validate the same selector spelling as the producer, never resolve the current route at replay.
+        from ouroboros.video_routes import _selector
+
+        try:
+            _selector(args.get("model"))
+        except ValueError:
+            return None
+        return "", recorded
+    if tool == "recover_video":
+        return ("", recorded) if _video_request_id(args) else None
     # Enclosing root, cwd or repo alone never identifies an action. An integer GitHub target is an address too.
     targets = (args.get(key) for key in ("path", "cmd", "script", "name", "outputs", "task_id", "target"))
     if any(type(part) in (str, int) and str(part).strip() for target in targets

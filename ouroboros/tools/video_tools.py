@@ -17,14 +17,14 @@ import uuid
 from pathlib import Path
 
 from ouroboros import usage_accounting as usage, usage_store
-from ouroboros._usage_response import consumed_cost_value, provider_cost_value
+from ouroboros._usage_response import BYOK_COST_BASIS, consumed_cost_value, provider_cost_value
 from ouroboros.artifacts import (
     registered_task_artifact, store_task_artifact_bytes, stream_artifact_file, task_artifact_dir_path,
     task_id_for_artifacts,
 )
 from ouroboros.deadline_utils import deadline_clamped_timeout_sec
 from ouroboros.gateways import video_api
-from ouroboros.llm_attempt import CANDIDATE_CONTEXT_KEYS, _candidate_before_dispatch
+from ouroboros.llm_attempt import CANDIDATE_CONTEXT_KEYS, PhysicalDispatchInterrupted, _candidate_before_dispatch
 from ouroboros.model_concurrency import ModelSlotUnavailable, limit_physical_send
 from ouroboros.observability import call_manifest_path, persist_call, read_call_payload, write_call_manifest
 from ouroboros.request_wire_contract import physical_candidate_bytes
@@ -55,6 +55,8 @@ _PAUSES = (10, 15, 20, 25, 30)  # between status reads, then every 30
 _STAGE = re.compile(r"submission|obs_[0-9a-f]{32}")
 _ORIGIN = re.compile(r"tool_dispatch_([0-9a-f]{32})")
 _KEEP_ERRORS = (OSError, ValueError, TypeError, RecursionError, StoreError)
+_PROVEN_REFUSAL = "video_create_rejected"  # the ledger's $0 settlement of a documented create refusal without a job
+_OWN_BOUND = "execution_deadline"  # this call's own execution bound: it ends a wait, never the caller's turn
 _NO_TIME = ("VIDEO_NOT_DISPATCHED: too little of this call's or task's time is left to place the order safely. "
             "Nothing was sent or charged.")
 
@@ -75,7 +77,7 @@ def _clip_name(attempt: str) -> str:
     return f"video-{attempt}.mp4"  # one name per take: a later reader adopts the kept file, never replaces it
 
 
-def _result(ctx, code, text, *, origin="", **facts):
+def _result(ctx, code, text, *, origin="", rejected=False, **facts):
     if facts:
         text += "\n" + json.dumps(facts, ensure_ascii=False, default=str)
     meta = {"artifact_registered": bool(facts.get("video"))}  # only a checked kept clip attests a file
@@ -83,6 +85,8 @@ def _result(ctx, code, text, *, origin="", **facts):
         meta["video_attempt_id"] = attempt
     if origin:
         meta["video_origin_invocation_id"] = origin
+    if rejected:  # only the ledger's proven refusal of this order's create: no job was made
+        meta["video_create_rejected"] = True
     return _publish_tool_result(ctx, ToolResult(status=TOOL_CODE_SPECS[code].status, code=code, text=text, meta=meta))
 
 
@@ -123,35 +127,37 @@ class _Clock:
 
 
 class _Held(ProviderNotDispatched):
-    """Nothing was sent: this call's time ran out (empty ``reason``) or a task control stopped the send."""
+    """Nothing was sent: this call's time ran out (no ``control``) or the caller's ``control`` held the send."""
 
-    def __init__(self, reason: str = ""):
-        super().__init__(f"The video order was held before sending ({reason or 'call deadline'}).")
-        self.reason = reason
-
-
-def _control() -> str:
-    from ouroboros.model_wait import current_model_wait
-
-    waiter = current_model_wait()
-    return (waiter.control_reason() if waiter else None) or ""
+    def __init__(self, control: PhysicalDispatchInterrupted | None = None):
+        reason = control.control_reason if control is not None else "call deadline"
+        super().__init__(f"The video order was held before sending ({reason}).")
+        self.control = control
 
 
-def _rest(seconds: float) -> bool:
-    """Sleep while the task's controls allow; False when this call's own bound ends the wait."""
-    from ouroboros.model_wait import ModelWaitInterrupted
+def _admit(ctx) -> bool:
+    """The caller's controls at one effect boundary, read by owner_pause: task controls, and a live call's End or
+    drained Stop that its batch bound for this invocation. False once this call's own execution bound is spent; any
+    other control propagates, for its owner to translate into its own terms."""
+    from ouroboros.owner_pause import admit_tool_dispatch
 
+    try:
+        admit_tool_dispatch(ctx)
+    except PhysicalDispatchInterrupted as exc:
+        if exc.control_reason != _OWN_BOUND:
+            raise
+        return False
+    return True
+
+
+def _rest(ctx, seconds: float) -> bool:
+    """Wait while the caller's controls allow, reading them every second; False when this call's own bound ends it."""
     end = time.monotonic() + max(0.0, seconds)
-    while True:
-        reason = _control()
-        if reason == "execution_deadline":
-            return False
-        if reason:
-            raise ModelWaitInterrupted(reason)
-        remaining = end - time.monotonic()
-        if remaining <= 0:
+    while _admit(ctx):
+        if (remaining := end - time.monotonic()) <= 0:
             return True
         time.sleep(min(1.0, remaining))
+    return False
 
 
 def _origin() -> str:
@@ -195,17 +201,18 @@ class _Drift(Exception):
 
 
 def _guard(ctx, route):
-    """Before each GET: the task's controls, then the order's exact original account, endpoint and key witness.
+    """Before each GET: the caller's controls (a live call's End included), then the order's exact original account,
+    endpoint and key witness.
 
     Returns the current route to read with, or None when this call's own time ended; raises ``_Drift`` on change.
     """
-    if not _rest(0):
+    if not _admit(ctx):
         return None
     current = resolve_video_route(route.model, _root(ctx), ctx=ctx, for_recovery=True)
     if current is None or (current.model, current.backend, current.payer[:3], current.recipient) != (
             route.model, route.backend, route.payer[:3], route.recipient):
         raise _Drift()
-    return current
+    return current if _admit(ctx) else None  # read again after the lookup: an End meanwhile still holds the GET
 
 
 def _attempt_request(ctx, route, body):
@@ -229,8 +236,8 @@ def _counters(backend: str, job) -> tuple[dict, float | None, bool]:
     """``(counters, cost, final)`` of one validated reply: one reading for the create, every GET and a late bill.
 
     OpenRouter's ``usage.cost`` is the bill. With ``is_byok`` true it is the gateway fee alone, so the bill is known
-    only with the upstream share beside it; a malformed marker leaves it unknown. Gemini reports tokens, and a
-    generic cost there is not an established video price.
+    only with the upstream share beside it, and that sum carries the shared reader's ``cost_basis``; a malformed
+    marker leaves it unknown. Gemini reports tokens, and a generic cost there is not an established video price.
     """
     seen = job.get("usage") if isinstance(job.get("usage"), dict) else {}
     if backend == "gemini":
@@ -246,6 +253,8 @@ def _counters(backend: str, job) -> tuple[dict, float | None, bool]:
         cost = provider_cost_value(consumed_cost_value({
             "cost": seen["cost"], "is_byok": byok,
             "cost_details": {"upstream_inference_cost": details.get("upstream_inference_cost")}}))
+        if byok and cost is not None:
+            counters["cost_basis"] = BYOK_COST_BASIS  # the gateway fee with its upstream share: the whole bill
     if cost is None and (byok is None or (raw.get("cost") is not None and "cost" not in seen)):
         counters["cost_invalid"] = True  # a reported amount or marker is unreadable here
     return counters, cost, cost is not None
@@ -285,7 +294,8 @@ def _keep(ctx, attempt, model, stage, backend, job, notes):
         return _retain(ctx, attempt, model, stage, {
             "backend": backend, "job": fields, "reply": _private(backend, getattr(job, "source", {}))})["manifest_ref"]
     except _KEEP_ERRORS as exc:
-        notes.append(f"A provider reply could not be kept in this task's records ({type(exc).__name__}).")
+        if (note := f"A provider reply could not be kept in this task's records ({type(exc).__name__}).") not in notes:
+            notes.append(note)
         return None
 
 
@@ -325,42 +335,73 @@ def _observation(ctx, attempt, stage, model):
     return usage.ProviderJob.Projection(reply if isinstance(reply, dict) else {}, **fields), ref, backend
 
 
-def _terminal(ctx, attempt, model):
-    """The order's first recorded terminal reply ``(job, stage, ref, backend)``; None before one is recorded."""
-    pointer = read_json_dict(call_manifest_path(_root(ctx), _task(ctx), _call_id(attempt, "terminal")))
+def _readable(backend, job) -> bool:
+    """Whether a later GET can read this job: an OpenRouter reply must have named its validated status address."""
+    return backend != "openrouter" or bool(job.get("polling_url"))
+
+
+def _pointed(ctx, attempt, model, kind="terminal"):
+    """The kept reply this order's first ``kind`` record names, ``(job, stage, ref, backend)``; None before one is kept.
+
+    ``terminal`` names the order's first recorded outcome, ``bill`` the first kept reply that priced it."""
+    pointer = read_json_dict(call_manifest_path(_root(ctx), _task(ctx), _call_id(attempt, kind)))
     if not pointer:
         return None
     stage = pointer.get("observation")
     if ((pointer.get("invocation_id"), pointer.get("model")) != (attempt, model)
             or not isinstance(stage, str) or not _STAGE.fullmatch(stage)):
-        raise ValueError("The order's terminal record does not belong to it.")
+        raise ValueError(f"The order's {kind} record does not belong to it.")
     found = _observation(ctx, attempt, stage, model)
-    if found is None or found[0]["status"] != pointer.get("status") or found[0]["status"] not in _TERMINAL:
-        raise ValueError("The order's terminal record names a missing or different reply.")
+    if (found is None or found[0]["status"] != pointer.get("status") or found[0]["status"] not in _TERMINAL
+            or found[0]["id"] != pointer.get("job", found[0]["id"])):
+        raise ValueError(f"The order's {kind} record names a missing or different reply.")
     return found[0], stage, found[1], found[2]
 
 
-def _claim_terminal(ctx, attempt, model, observed, notes):
-    """The first kept terminal reply wins; a later reader adopts it, so every reader records one outcome."""
+def _claim(ctx, attempt, model, kind, observed, notes):
+    """The first kept reply of ``kind`` wins and is returned as ``(job, stage, ref)``; a later reader adopts it, so
+    every reader records one outcome and one bill. The record is created once, before any ledger write."""
     job, stage, ref = observed
     if not ref:
-        return job, ref  # nothing kept to point at; the ledger revision still orders the writers
+        return observed  # nothing kept to point at; the ledger revision still orders the writers
     try:
-        write_call_manifest(_root(ctx), task_id=_task(ctx), call_id=_call_id(attempt, "terminal"), create_only=True,
-                            manifest={"call_type": "video_api_terminal", "invocation_id": attempt, "request_kind": "video",
-                                      "model": model, "observation": stage, "status": job["status"]})
-        return job, ref
+        write_call_manifest(_root(ctx), task_id=_task(ctx), call_id=_call_id(attempt, kind), create_only=True,
+                            manifest={"call_type": f"video_api_{kind}", "invocation_id": attempt, "request_kind": "video",
+                                      "model": model, "observation": stage, "status": job["status"], "job": job["id"]})
+        return observed
     except FileExistsError:
         pass
     except OSError as exc:
-        notes.append(f"The take's terminal record could not be written ({type(exc).__name__}).")
-        return job, ref
+        notes.append(f"The take's {kind} record could not be written ({type(exc).__name__}).")
+        return observed
+    first = _first(ctx, attempt, model, kind, notes)
+    return first[:3] if first else observed
+
+
+def _first(ctx, attempt, model, kind, notes):
+    """The order's first kept ``kind`` reply ``(job, stage, ref, backend)``; None when none is kept or it is unreadable."""
     try:
-        first = _terminal(ctx, attempt, model)
+        return _pointed(ctx, attempt, model, kind)
     except _KEEP_ERRORS as exc:
-        notes.append(f"The take's first terminal record is unreadable ({type(exc).__name__}); this reply was used.")
-        first = None
-    return (first[0], first[2]) if first else (job, ref)
+        notes.append(f"The take's first {kind} record is unreadable ({type(exc).__name__}).")
+        return None
+
+
+def _recorded(row):
+    """The terminal job status the ledger already settled for this order, or None: the first outcome stands."""
+    status = row.get("provider_job_status") if row.get("state") == "settled" else None
+    return status if status in _TERMINAL else None
+
+
+def _first_bill(ctx, attempt, model, backend, observed, notes):
+    """The order's first kept priced reply ``(job, stage, ref)`` for this outcome, claimed by ``observed`` when it is
+    priced and none came before it; None while no kept reply has priced the take."""
+    job, ref = observed[0], observed[2]
+    priced = bool(ref) and _counters(backend, job)[2]
+    first = _claim(ctx, attempt, model, "bill", observed, notes) if priced else _first(ctx, attempt, model, "bill", notes)
+    if first and (first[0]["id"], first[0]["status"]) == (job["id"], job["status"]) and _counters(backend, first[0])[2]:
+        return first[:3]
+    return observed if priced else None
 
 
 def _row(ctx, attempt) -> dict:
@@ -383,16 +424,22 @@ def _reservation(root, row):
         manual_tariff=row.get("manual_tariff"))
 
 
-def _settle(ctx, attempt, backend, job, ref, notes) -> dict:
-    """Record one terminal reply once. A known final bill is never replaced and a missing one stays unknown;
-    concurrent readers are ordered by the row's revision, and only a kept reply can price a settled take."""
+def _settle(ctx, attempt, model, backend, observed, notes) -> dict:
+    """Record one terminal reply ``(job, stage, ref)`` once. A known final bill is never replaced and a missing one
+    stays unknown; concurrent readers are ordered by the row's revision, and only a kept reply can price a settled
+    take: the order's first kept priced reply, so a bill whose ledger write was cut off is recorded later from it.
+    A reply contradicting the outcome the ledger settled first claims nothing, not even the bill record."""
     root, row = _root(ctx), {}
-    counters, cost, final = _counters(backend, job)
     try:
         for _ in range(3):
             row = _row(ctx, attempt)
             if not row:
                 raise ValueError("The order's ledger row is missing.")
+            if _recorded(row) not in (None, observed[0]["status"]):
+                notes.append("The ledger already records another outcome for this order; it was left unchanged.")
+                return row
+            job, _, ref = _first_bill(ctx, attempt, model, backend, observed, notes) or observed
+            counters, cost, final = _counters(backend, job)
             if row["state"] in _OPEN or is_abandoned_settlement(row):
                 row = usage.settle_attempt(_reservation(root, row), counters, cost_usd=cost, cost_final=final,
                                            expected_revision=row["revision"], token_source=job, job_status=job["status"])
@@ -409,7 +456,9 @@ def _settle(ctx, attempt, backend, job, ref, notes) -> dict:
                 return row
             receipt = usage.apply_provider_price_receipt(root, attempt, {
                 "attempt_id": attempt, "provider": row["provider"], "cost_usd": cost,
-                "binding": row.get("provider_receipt_binding"), "evidence_ref": ref}, expected_revision=row["revision"])
+                "binding": row.get("provider_receipt_binding"), "evidence_ref": ref,
+                **({"cost_basis": counters["cost_basis"]} if "cost_basis" in counters else {})},
+                expected_revision=row["revision"])
             if receipt["status"] in {"applied", "duplicate"}:
                 return receipt["row"]
             if receipt["status"] != "stale":
@@ -458,12 +507,20 @@ def _media_ready(backend, job) -> bool:
     return bool(job.get("content_url") if backend == "openrouter" else job.get("mp4"))
 
 
+def _collectable(backend, *replies):
+    """Among one job's replies, newest first, the completed one to collect from: one naming its file wins, so a later
+    reply (a late bill read) without the file's address never hides an earlier one's."""
+    done = [reply for reply in replies if reply["status"] == "completed"]
+    return next((reply for reply in done if _media_ready(backend, reply)), done[0] if done else replies[0])
+
+
 def _media(ctx, route, attempt, job, clock, notes):
     """The reply naming a completed take's file, reading the same job once more when it does not: ``(job, observed)``.
 
     That read can name OpenRouter's content URL or carry Gemini's clip inline, and it can carry the first bill.
     """
-    if _media_ready(route.backend, job) or clock.left() < _MIN_READ_SEC or (current := _guard(ctx, route)) is None:
+    if (_media_ready(route.backend, job) or not _readable(route.backend, job) or clock.left() < _MIN_READ_SEC
+            or (current := _guard(ctx, route)) is None):
         return job, None
     try:
         again = video_api.poll_video(current.target, job, timeout_sec=min(_READ_SEC, clock.left()))
@@ -489,8 +546,9 @@ def _download(ctx, route, attempt, job, clock):
         current.target, job, timeout_sec=timeout, before_content=lambda: _guard(ctx, route) is not None))
 
 
-def _poll(ctx, route, attempt, submitted, clock, wait, notes, *, read_now):
-    """GET the job at its submitted locator until it ends or the wait does; never a create.
+def _poll(ctx, route, attempt, submitted, clock, wait, notes, *, read_now, kept=None):
+    """GET the job at its submitted locator until it ends or the wait does; never a create. ``kept`` runs after each
+    reply this task's records kept, so a receipt whose first keep failed is kept once storage works again.
 
     Returns the last reply read as ``(job, stage, ref)``, or None when none was read.
     """
@@ -499,7 +557,7 @@ def _poll(ctx, route, attempt, submitted, clock, wait, notes, *, read_now):
     while True:
         if not read_now:
             pause = min(next(pauses, _PAUSES[-1]), stop - time.monotonic())
-            if pause <= 0 or not _rest(pause):
+            if pause <= 0 or not _rest(ctx, pause):
                 return last
         read_now = False
         if clock.left() < _MIN_READ_SEC or (current := _guard(ctx, route)) is None:
@@ -511,6 +569,8 @@ def _poll(ctx, route, attempt, submitted, clock, wait, notes, *, read_now):
             raise
         stage = f"obs_{uuid.uuid4().hex}"
         last = (job, stage, _keep(ctx, attempt, route.model, stage, route.backend, job, notes))
+        if kept and last[2]:
+            kept()
         if job["status"] in _TERMINAL:
             return last
 
@@ -537,15 +597,31 @@ def _read_failed(ctx, attempt, model, exc, notes):
                    **_facts(attempt, model, _safe_row(ctx, attempt), notes))
 
 
+def _refused(ctx, attempt, model, row, notes, code="", reason=""):
+    """A refusal of this order's create. Only the ledger's proven refusal (no job made, nothing charged) is marked, so
+    the same reading answers now and on every later recover_video, and a later take replaces it, never doubles it."""
+    proven = row.get("settle_reason") == _PROVEN_REFUSAL
+    failure = row.get("physical_failure") if isinstance(row.get("physical_failure"), dict) else {}
+    code = code or ("VIDEO_RATE_LIMITED" if failure.get("provider_status_code") == 429 else "VIDEO_PROVIDER_REJECTED")
+    return _result(ctx, code, f"{code}: the provider refused this order{reason}. Nothing was resent."
+                   + (_bill(row) if row else ""), rejected=proven, **_facts(attempt, model, row, notes))
+
+
 def _create_failed(ctx, attempt, model, exc):
-    if exc.code in {"VIDEO_PROVIDER_REJECTED", "VIDEO_RATE_LIMITED"}:
-        code, text = exc.code, f"the provider refused this order ({exc}). Nothing was resent."
-    else:
-        code = exc.code if exc.code in TOOL_CODE_SPECS else "VIDEO_OUTCOME_UNKNOWN"
-        text = (f"the order may have reached the provider, but no job ID came back ({exc}). Nothing was resent; "
-                "recover_video(request_id) shows what is known, and generating again can place a second paid take.")
-    row = _safe_row(ctx, attempt)
-    return _result(ctx, code, f"{code}: {text}" + (_bill(row) if row else ""), **_facts(attempt, model, row, []))
+    row, refusal = _safe_row(ctx, attempt), exc.code in {"VIDEO_PROVIDER_REJECTED", "VIDEO_RATE_LIMITED"}
+    if refusal or row.get("settle_reason") == _PROVEN_REFUSAL:
+        return _refused(ctx, attempt, model, row, [], exc.code if refusal else "", f" ({exc})")
+    code = exc.code if exc.code in TOOL_CODE_SPECS else "VIDEO_OUTCOME_UNKNOWN"
+    return _result(ctx, code, f"{code}: the order may have reached the provider, but no confirmed job receipt came back "
+                   f"({exc}). Nothing was resent; recover_video(request_id) shows what is known, and generating again "
+                   "can place a second paid take." + (_bill(row) if row else ""), **_facts(attempt, model, row, []))
+
+
+def _uncollectible(ctx, attempt, model, status, row, notes, why):
+    return _result(ctx, "VIDEO_OUTCOME_UNKNOWN", f"VIDEO_OUTCOME_UNKNOWN: the provider accepted this order (job "
+                   f"{status}), but {why}, so it cannot be checked or collected later. Nothing was resent; generating "
+                   "again places and pays for another take." + _bill(row),
+                   **_facts(attempt, model, row, notes, job_status=status, collectible=False))
 
 
 def _unproven(ctx, attempt, model, row, notes, **extra):
@@ -556,22 +632,34 @@ def _unproven(ctx, attempt, model, row, notes, **extra):
 
 
 def _finish(ctx, route, attempt, observed, clock, notes, *, origin="", clip=None):
-    """Record a terminal reply once, then keep a completed take's MP4. ``observed`` is ``(job, stage, ref)``."""
-    job, ref = observed[0], observed[2]
-    outcome, outcome_ref = _claim_terminal(ctx, attempt, route.model, observed, notes)
-    row = _settle(ctx, attempt, route.backend, outcome, outcome_ref, notes)
-    if job is not outcome and job["status"] == outcome["status"]:
-        row = _settle(ctx, attempt, route.backend, job, ref, notes)  # a later reply can carry the bill
-    status = outcome["status"]
+    """Record a terminal reply once, then keep a completed take's MP4. ``observed`` is ``(job, stage, ref)``.
+
+    The order's first recorded outcome stands: its terminal record first, and the ledger's settled status over any
+    later reply that contradicts it."""
+    job, model, backend = observed[0], route.model, route.backend
+    if _recorded(_safe_row(ctx, attempt)) in (None, job["status"]):
+        outcome = _claim(ctx, attempt, model, "terminal", observed, notes)
+    else:  # the ledger settled another outcome first: this reply claims no record; a kept first one is adopted
+        outcome = (_first(ctx, attempt, model, "terminal", notes) or observed)[:3]
+    row = _settle(ctx, attempt, model, backend, outcome, notes)
+    if job is not outcome[0] and job["status"] == outcome[0]["status"]:
+        row = _settle(ctx, attempt, model, backend, observed, notes)  # a later reply can carry the bill
+    status, first = outcome[0]["status"], _recorded(row)
+    if first and first != status:
+        notes.append(f"The provider now reports {status}; this order's first recorded outcome, {first}, stands.")
+        status = first
     if status != "completed":
         return _result(ctx, "VIDEO_GENERATION_ENDED", f"VIDEO_GENERATION_ENDED: the provider ended this take as {status} "
                        "without a clip; a failed take can still be charged." + _bill(row),
                        **_facts(attempt, route.model, row, notes, job_status=status))
     try:
         if clip is None:
-            source, again = _media(ctx, route, attempt, job if job["status"] == "completed" else outcome, clock, notes)
+            source, again = _media(ctx, route, attempt, _collectable(backend, job, outcome[0]), clock, notes)
             if again and again[0]["status"] == status:
-                row = _settle(ctx, attempt, route.backend, again[0], again[2], notes)
+                row = _settle(ctx, attempt, model, backend, again, notes)
+            if not (_media_ready(backend, source) or _readable(backend, source)):
+                return _uncollectible(ctx, attempt, model, status, row, notes, "its reply named no valid file or "
+                                      "status address")
             clip = _download(ctx, route, attempt, source, clock)
     except _Drift:
         return _unproven(ctx, attempt, route.model, row, notes, job_status=status)
@@ -622,7 +710,7 @@ def _generate_video(ctx: ToolContext, prompt: str, model: str, duration: int, re
                                          provider_policy=route.policy)
     except video_api.VideoAPIError as exc:
         return _result(ctx, exc.code, f"{exc.code}: {exc} Nothing was sent.", model=route.model)
-    clock, notes, take = _Clock(ctx), [], {"attempt": "", "ref": None}
+    clock, notes, take = _Clock(ctx), [], {"attempt": "", "ref": None, "job": None}
     if clock.left() < _MIN_CREATE_SEC[route.backend]:
         return _result(ctx, "VIDEO_NOT_DISPATCHED", _NO_TIME, model=route.model)
     origin, request = _origin(), _attempt_request(ctx, route, body)
@@ -637,25 +725,33 @@ def _generate_video(ctx: ToolContext, prompt: str, model: str, duration: int, re
 
     def dispatch():
         current = _same_route(ctx, route)
-        if reason := _control():
-            raise _Held("" if reason == "execution_deadline" else reason)
+        try:  # the last boundary before the POST: a control here proves nothing was sent
+            admitted = _admit(ctx)
+        except PhysicalDispatchInterrupted as exc:
+            raise _Held(exc) from None
         timeout = min(_CREATE_SEC[route.backend], clock.left())  # never shortened by wait_sec
-        if timeout < _MIN_CREATE_SEC[route.backend]:
+        if not admitted or timeout < _MIN_CREATE_SEC[route.backend]:
             raise _Held()
-        job = video_api.start_video(current.target, body, timeout_sec=timeout)
+        take["job"] = job = video_api.start_video(current.target, body, timeout_sec=timeout)
         take["ref"] = _keep(ctx, take["attempt"], route.model, "submission", route.backend, job, notes)
         return usage.ProviderJob(job, job["status"])
+
+    def receipt():  # the create reply's receipt, kept again once storage works: a later call reads the job by it
+        if take["ref"] is None:
+            take["ref"] = _keep(ctx, take["attempt"], route.model, "submission", route.backend, take["job"], notes)
 
     try:
         job = usage.execute_physical_attempt(
             request, limit_physical_send(route.target, dispatch), task_receiver=False,
             before_dispatch=_candidate_before_dispatch(body, request, prepare=prepare),
             extractor=lambda observed: _counters(route.backend, observed))
-    except _Held as exc:
-        if exc.reason:
-            from ouroboros.model_wait import ModelWaitInterrupted
-
-            raise ModelWaitInterrupted(exc.reason) from None
+    except _Held as exc:  # released unsent: a caller's control propagates to its owner, this call's own time answers
+        if exc.control is not None and exc.control.control_reason not in {_OWN_BOUND, "deadline"}:
+            raise exc.control from None
+        return _result(ctx, "VIDEO_NOT_DISPATCHED", _NO_TIME, request_id=take["attempt"] or None, model=route.model)
+    except PhysicalDispatchInterrupted as exc:  # a control at a ledger gate, before any send
+        if exc.control_reason not in {_OWN_BOUND, "deadline"}:
+            raise
         return _result(ctx, "VIDEO_NOT_DISPATCHED", _NO_TIME, request_id=take["attempt"] or None, model=route.model)
     except (ProviderNotDispatched, usage.PhysicalAttemptPreparationFailed, usage.PhysicalAttemptLimitExceeded) as exc:
         code = "VIDEO_NOT_DISPATCHED"
@@ -676,12 +772,16 @@ def _generate_video(ctx: ToolContext, prompt: str, model: str, duration: int, re
     except video_api.VideoAPIError as exc:  # BudgetExceeded and task controls are the loop's: they propagate
         return _create_failed(ctx, take["attempt"], route.model, exc)
     attempt = take["attempt"]
+    receipt()
     if job["status"] in _TERMINAL:
         return _finish(ctx, route, attempt, (job, "submission", take["ref"]), clock, notes)
+    if not _readable(route.backend, job):  # no GET can ever reach it: say so now, never wait or resend
+        return _uncollectible(ctx, attempt, route.model, job["status"], _safe_row(ctx, attempt), notes,
+                              "its reply named no valid status address")
     observed = None
     if wait:
         try:
-            observed = _poll(ctx, route, attempt, job, clock, wait, notes, read_now=False)
+            observed = _poll(ctx, route, attempt, job, clock, wait, notes, read_now=False, kept=receipt)
         except video_api.VideoAPIError as exc:
             return _read_failed(ctx, attempt, route.model, exc, notes)
         except _Drift:
@@ -690,10 +790,7 @@ def _generate_video(ctx: ToolContext, prompt: str, model: str, duration: int, re
         return _finish(ctx, route, attempt, observed, clock, notes)
     status, row = (observed or (job,))[0]["status"], _safe_row(ctx, attempt)
     if take["ref"] is None:  # without its kept receipt a later call cannot read this job
-        return _result(ctx, "VIDEO_OUTCOME_UNKNOWN", f"VIDEO_OUTCOME_UNKNOWN: the provider accepted this order (job "
-                       f"{status}), but its receipt could not be kept, so it cannot be collected later. Nothing was "
-                       "resent; generating again places and pays for another take." + _bill(row),
-                       **_facts(attempt, route.model, row, notes, job_status=status))
+        return _uncollectible(ctx, attempt, route.model, status, row, notes, "its receipt could not be kept")
     return _pending(ctx, attempt, route.model, status, row, notes)
 
 
@@ -745,6 +842,8 @@ def _recover_video(ctx: ToolContext, request_id: str = "", after_request_id: str
     if row["state"] == "released":
         return _result(ctx, "VIDEO_NOT_DISPATCHED", "VIDEO_NOT_DISPATCHED: this order was never sent and nothing was "
                        "charged.", **_facts(attempt, model, row, notes))
+    if row.get("settle_reason") == _PROVEN_REFUSAL:  # the ledger proved the create refused: no job exists to read
+        return _refused(ctx, attempt, model, row, notes)
     try:
         clip = _clip(ctx, attempt)
     except (OSError, ValueError, StoreError) as exc:
@@ -754,7 +853,7 @@ def _recover_video(ctx: ToolContext, request_id: str = "", after_request_id: str
     try:
         request = _read(ctx, attempt, "request", model)
         submitted = _observation(ctx, attempt, "submission", model)
-        terminal = _terminal(ctx, attempt, model)
+        terminal = _pointed(ctx, attempt, model, "terminal")
     except _KEEP_ERRORS as exc:
         if clip:  # the checked file is the take; only its correlation and an open bill wait on these records
             notes.append(f"This order's provider records cannot be read ({type(exc).__name__}).")
@@ -763,25 +862,37 @@ def _recover_video(ctx: ToolContext, request_id: str = "", after_request_id: str
                        f"({type(exc).__name__}). Nothing was requested.", **_facts(attempt, model, row, notes))
     # Only this order's own request receipt correlates the take with the call that ordered it.
     origin = str(request[0].get("video_origin_invocation_id") or "") if request else ""
-    if terminal is None and submitted and submitted[0]["status"] in _TERMINAL:
-        # The create itself ended the take (a foreground Gemini render) and its call stopped before recording that:
-        # the kept receipt is the outcome and its bill, never something to learn again by GET.
-        terminal = (submitted[0], "submission", submitted[1], submitted[2])
-    if terminal and (row["state"] in _OPEN or is_abandoned_settlement(row)):
-        row = _settle(ctx, attempt, terminal[3], terminal[0], terminal[2], notes)  # offline, from the kept reply
+    if (terminal is None and submitted and submitted[0]["status"] in _TERMINAL
+            and _recorded(row) in (None, submitted[0]["status"])):
+        # The create itself ended the take (a foreground render) and its call stopped before recording that: the
+        # kept receipt is claimed as the outcome, so no later reply can replace it, and is never learned again by GET.
+        won = _claim(ctx, attempt, model, "terminal", (submitted[0], "submission", submitted[1]), notes)
+        terminal = (*won, submitted[2])
+    if terminal is None:
+        # A priced reply is itself a terminal receipt. Its pointer can survive a failed outcome write.
+        terminal = _first(ctx, attempt, model, "bill", notes)
+    if terminal and (row["state"] in _OPEN or row["state"] == "settled") and not row.get("cost_final"):
+        # Offline, from the kept replies, even beside a kept clip: a bill whose ledger write was cut off lands now.
+        row = _settle(ctx, attempt, model, terminal[3], terminal[:3], notes)
     final = bool(row.get("cost_final"))
+    found = submitted or (terminal and (terminal[0], terminal[2], terminal[3]))  # the job's locator, as it was kept
+    readable = bool(found) and _readable(found[2], found[0])
     # Gemini returns tokens only. Asking it for a bill would fetch the same large inline clip again.
     can_price = row.get("provider") == "openrouter" and not final
-    refresh_price = refresh_price and can_price
+    refresh_price = refresh_price and can_price and readable
     if clip and not refresh_price:
         if can_price:
-            notes.append("refresh_price=true asks the provider once more for this take's bill.")
+            notes.append("refresh_price=true asks the provider once more for this take's bill." if readable else
+                         "This take's bill cannot be asked for again: no valid status address was kept for it.")
         return _done(ctx, attempt, model, clip, row, notes, origin)
-    if terminal and terminal[0]["status"] != "completed" and not refresh_price:
+    ended = (_recorded(row) or terminal[0]["status"]) if terminal else None  # the ledger's first outcome stands
+    if ended and ended != "completed" and not refresh_price:
         return _result(ctx, "VIDEO_GENERATION_ENDED", f"VIDEO_GENERATION_ENDED: the provider ended this take as "
-                       f"{terminal[0]['status']} without a clip." + _bill(row),
-                       **_facts(attempt, model, row, notes, job_status=terminal[0]["status"]))
-    if submitted is None:
+                       f"{ended} without a clip." + _bill(row), **_facts(attempt, model, row, notes, job_status=ended))
+    if found and not (readable or terminal):
+        return _uncollectible(ctx, attempt, model, found[0]["status"], row, notes,
+                              "its reply named no valid status address")
+    if found is None:
         if row["state"] in {"reserved", "dispatched"}:
             state = "its create may still be running in another call, which records the job ID when it returns"
         else:
@@ -803,10 +914,10 @@ def _recover_video(ctx: ToolContext, request_id: str = "", after_request_id: str
     clock = _Clock(ctx)
     try:
         if terminal:  # its outcome is known: one GET only when asked for a bill still missing
-            observed = (_poll(ctx, route, attempt, submitted[0], clock, 0, notes, read_now=True)
+            observed = (_poll(ctx, route, attempt, found[0], clock, 0, notes, read_now=True)
                         if refresh_price else None)
         else:
-            observed = _poll(ctx, route, attempt, submitted[0], clock, wait, notes, read_now=True)
+            observed = _poll(ctx, route, attempt, found[0], clock, wait, notes, read_now=True)
     except _Drift:
         if clip:
             notes.append("The bill was not refreshed: this order's original key changed while reading.")

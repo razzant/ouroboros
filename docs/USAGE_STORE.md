@@ -100,6 +100,8 @@ types match its encoding. No network work runs in the transaction.
   the writer census that the local reply arrived; the tool still owns its
   work until it returns. Settlement records the observed terminal
   `provider_job_status` and any failure. A later bill refines the same attempt.
+  A documented OpenRouter create rejection with matching error code and
+  no conflicting job or usage evidence settles at $0 (`video_create_rejected`).
 - `mark_dispatched` re-checks known spend against the global, root and group
   limits and the owner Pause/admission fences in the same transaction. Reserve
   records a request's independent root maximum apart from the original root

@@ -14,7 +14,7 @@ from ouroboros.task_results import write_task_result
 from ouroboros.tool_policy import select_tool_schemas
 from ouroboros.tools.registry import ToolContext, ToolRegistry
 from ouroboros.tools.tool_discovery import bind_resident_schemas
-from ouroboros.tools.tool_result import ToolResult
+from ouroboros.tools.tool_result import TOOL_CODE_SPECS, ToolResult
 from tests._safety_fixtures import settings_install
 
 
@@ -146,14 +146,15 @@ def _trace_call(registry, trace, name, args, *, timeout=None):
     return row["tool_result"]
 
 
-def _video_return(code, attempt="fixture", *, artifact=False, invocation=None):
+def _video_return(code, attempt="fixture", *, artifact=False, invocation=None, create_rejected=False):
     meta = {"artifact_registered": artifact}
     if attempt is not None:
         meta["video_attempt_id"] = attempt
     if invocation is not None:
         meta["video_origin_invocation_id"] = invocation
-    return ToolResult(status="ok" if code in {"OK", "VIDEO_GENERATION_PENDING"} else "error",
-                      code=code, text=code, meta=meta)
+    if create_rejected:
+        meta["video_create_rejected"] = True
+    return ToolResult(status=TOOL_CODE_SPECS[code].status, code=code, text=code, meta=meta)
 
 
 def test_pending_video_trace_is_an_observation_until_collection(registry):
@@ -177,6 +178,87 @@ def test_pending_video_trace_is_an_observation_until_collection(registry):
 
 def _execution(trace):
     return derive_loop_outcome("Video result.", {}, trace)["outcome_axes"]["execution"]
+
+
+@pytest.mark.parametrize("name", ["generate_video", "recover_video"])
+def test_video_exact_admitted_repeat_retires_only_its_safety_hold(registry, monkeypatch, name):
+    from ouroboros.safety_records import SafetyNote
+
+    decisions = iter(((False, "SAFETY_RETURNED: fixture refusal"),
+                      (True, SafetyNote("SAFETY_NOTE: fixture release", overridden=True))))
+    monkeypatch.setattr("ouroboros.safety.check_safety", lambda *a, **kw: next(decisions))
+    registry.override_handler(name, lambda ctx, **_: _video_return("VIDEO_OUTCOME_UNKNOWN"))
+    trace = {"tool_calls": []}
+    assert _trace_call(registry, trace, name, _CALLS[name]).code == "SAFETY_RETURNED"
+    assert _trace_call(registry, trace, name, _CALLS[name]).meta["safety_overridden"] is True
+    axes = _execution(trace)
+    [recovery] = axes["recoveries"]
+    assert recovery["status"] == "safety_returned" and recovery["recovered_by_call_index"] == 2
+    assert [e["status"] for e in axes["unresolved_tool_errors"]] == ["error"]
+
+
+@pytest.mark.parametrize("name,held,admitted", [
+    ("generate_video", _GENERATE, {**_GENERATE, "prompt": "A different clip"}),
+    ("generate_video", _GENERATE, {**_GENERATE, "wait_sec": 30}),
+    ("generate_video", _GENERATE, {**_GENERATE, "model": "openrouter@other::fixture/video"}),
+    ("generate_video", {**_GENERATE, "model": "fixture/video"}, None),
+    ("generate_video", {**_GENERATE, "model": "openrouter::"}, None),
+    ("generate_video", {**_GENERATE, "model": "openrouter::bad model"}, None),
+    ("generate_video", {**_GENERATE, "prompt": "*** REDACTED ***"}, None),
+    ("generate_video", {**_GENERATE, "prompt": "[REDACTED_PRIVATE_KEY]"}, None),
+    ("generate_video", {**_GENERATE, "prompt": "<TRUNCATED:redacted preview>"}, None),
+    ("recover_video", _CALLS["recover_video"], {"request_id": "second-take"}),
+    ("recover_video", _CALLS["recover_video"], {"request_id": "fixture", "refresh_price": True}),
+    ("recover_video", _CALLS["recover_video"], {}),
+    ("recover_video", {"request_id": "***REDACTED***"}, None),
+    ("recover_video", {"request_id": "   "}, None),
+    ("recover_video", {"request_id": 123}, None),
+    ("recover_video", {"after_request_id": "fixture"}, None),
+    ("recover_video", {"request_id": "fixture", "after_request_id": "second-take"}, None),
+    ("recover_video", {}, None),
+])
+def test_video_held_calls_need_a_whole_matching_take_identity(name, held, admitted):
+    # Deliberately include malformed/partial persisted arguments and even an override marker:
+    # the execution outcome must not mistake either for evidence linking the two calls.
+    axes = _execution({"tool_calls": [
+        {"tool": name, "args": held, "is_error": True, "status": "safety_returned"},
+        {"tool": name, "args": held if admitted is None else admitted, "status": "ok",
+         "tool_result_meta": {"safety_overridden": True}},
+    ]})
+    assert not axes["recoveries"]
+    assert [e["status"] for e in axes["unresolved_tool_errors"]] == ["safety_returned"]
+
+
+@pytest.mark.parametrize("name,code,rejected,recovered", [
+    ("generate_video", "TOOL_ARG_ERROR", False, True),
+    ("generate_video", "VIDEO_INPUT_INVALID", False, True),
+    ("generate_video", "VIDEO_ROUTE_UNAVAILABLE", False, True),
+    ("generate_video", "VIDEO_NOT_DISPATCHED", False, True),
+    ("generate_video", "VIDEO_PROVIDER_REJECTED", True, True),
+    ("generate_video", "VIDEO_RATE_LIMITED", True, True),
+    ("generate_video", "VIDEO_PROVIDER_REJECTED", False, False),
+    ("generate_video", "VIDEO_RATE_LIMITED", False, False),
+    ("generate_video", "VIDEO_OUTCOME_UNKNOWN", True, False),
+    ("recover_video", "VIDEO_PROVIDER_REJECTED", False, False),
+])
+def test_only_proven_no_order_is_recovered_by_a_corrected_create(registry, name, code, rejected, recovered):
+    attempt = "fixture" if code in {"VIDEO_NOT_DISPATCHED", "VIDEO_PROVIDER_REJECTED", "VIDEO_RATE_LIMITED",
+                                    "VIDEO_OUTCOME_UNKNOWN"} else None
+    registry.override_handler(name, lambda ctx, **_: _video_return(code, attempt, create_rejected=rejected))
+    trace = {"tool_calls": []}
+    assert _trace_call(registry, trace, name, _CALLS[name]).code == code
+    registry.override_handler("generate_video", lambda ctx, **_: _video_return("OK", "second-take", artifact=False))
+    _trace_call(registry, trace, "generate_video", _GENERATE)
+    assert not _execution(trace)["recoveries"]  # an OK without a registered artifact is not a result
+    registry.override_handler("generate_video", lambda ctx, **_: _video_return("OK", "second-take", artifact=True))
+    _trace_call(registry, trace, "generate_video", {**_GENERATE, "model": "openrouter::fixture/corrected-video"})
+    axes = _execution(trace)
+    assert [e["recovered_by_call_index"] for e in axes["recoveries"]] == ([3] if recovered else [])
+    if recovered:
+        assert not axes["unresolved_tool_errors"] and not axes["policy_denials"]
+    else:
+        leftovers = [*axes["unresolved_tool_errors"], *axes["policy_denials"]]
+        assert [e["tool"] for e in leftovers] == [name]
 
 
 def test_video_recovery_requires_the_original_attempt_and_a_clip(registry):
@@ -232,6 +314,10 @@ def test_video_wait_end_correlates_to_the_original_order(registry, monkeypatch, 
         release.set()
         for future in futures:
             future.result(timeout=15)
+    registry.override_handler("generate_video", lambda ctx, **_: _video_return(
+        "OK", "second-take", artifact=True, invocation=origin[0]))
+    _trace_call(registry, trace, "generate_video", _GENERATE)
+    assert [e["status"] for e in _execution(trace)["unresolved_tool_errors"]] == ["timeout"]
     mismatch = (("fixture", None) if name == "generate_video" else ("second-take", origin[0]))
     for attempt, invocation in (mismatch, ("fixture", origin[0])):
         registry.override_handler("recover_video", lambda ctx, **_: _video_return(
@@ -240,6 +326,6 @@ def test_video_wait_end_correlates_to_the_original_order(registry, monkeypatch, 
         axes = _execution(trace)
         if (attempt, invocation) != mismatch:
             assert not axes["unresolved_tool_errors"]
-            assert [e["recovered_by_call_index"] for e in axes["recoveries"]] == [3]
+            assert [e["recovered_by_call_index"] for e in axes["recoveries"]] == [4]
         else:
             assert [e["status"] for e in axes["unresolved_tool_errors"]] == ["timeout"]

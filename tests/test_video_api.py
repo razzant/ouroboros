@@ -3,12 +3,14 @@
 import base64
 import json
 import traceback
+from types import SimpleNamespace
 
 import httpx
 import pytest
 
 from ouroboros.gateways import video_api as api
 from ouroboros.transport_custody import ProviderNotDispatched, is_pre_dispatch_transport_failure
+from tests._video_fixture import MP4
 
 OR_BASE = "https://eu.openrouter.ai/api/v1"
 GOOGLE_BASE = "https://generativelanguage.googleapis.com/v1beta"
@@ -17,8 +19,8 @@ OR = {"video_backend": "openrouter", "base_url": OR_BASE + "/", "api_key": "fixt
                           "authorization": "wrong", "cookie": "wrong"}}
 GEMINI = {"video_backend": "gemini", "base_url": GOOGLE_BASE + "/openai/", "api_key": "fixture-google",
           "default_headers": {"authorization": "wrong", "cookie": "wrong"}}
-MP4 = bytes.fromhex("000000186674797069736f6d0000000069736f6d69736f32")
 ENCODED = base64.b64encode(MP4).decode()
+FTYP = bytes.fromhex("000000186674797069736f6d0000000069736f6d69736f32")
 # Identities outside any documented list: the gateway keeps no model allowlist.
 OR_MODEL = "fixture-lab/text-video-1"
 G_MODEL = "fixture-gemini-video"
@@ -48,8 +50,8 @@ def _wire(monkeypatch, replies):
     return seen, timeouts
 
 
-def _clip():
-    return httpx.Response(200, content=MP4, headers={"Content-Type": "video/mp4"})
+def _clip(data=MP4):
+    return httpx.Response(200, content=data, headers={"Content-Type": "video/mp4"})
 
 
 def _submit(target, model, prompt="A garden", **kwargs):
@@ -218,10 +220,10 @@ def test_redirect_does_not_repeat_with_credential(monkeypatch):
     (httpx.ConnectError("fixture-key"), "VIDEO_NOT_DISPATCHED", None, None, False),
     (httpx.ReadTimeout("fixture-key"), "VIDEO_OUTCOME_UNKNOWN", None, None, False),
     (httpx.Response(503, text="fixture-key"), "VIDEO_OUTCOME_UNKNOWN", 503, None, True),
-    (httpx.Response(429, text="fixture-key"), "VIDEO_RATE_LIMITED", 429, None, True),
+    (httpx.Response(429, text="fixture-key"), "VIDEO_OUTCOME_UNKNOWN", 429, None, True),
     (httpx.Response(400, json={"error": {"code": 400, "message": "fixture-key refused"}}), "VIDEO_PROVIDER_REJECTED",
      400, {"error": {"code": 400, "message": "fixture-key refused"}}, True),
-    (httpx.Response(401), "VIDEO_PROVIDER_REJECTED", 401, None, True),
+    (httpx.Response(401), "VIDEO_OUTCOME_UNKNOWN", 401, None, True),
     (httpx.Response(307, headers={"Location": "https://example.test/"}), "VIDEO_OUTCOME_UNKNOWN", 307, None, False),
     (httpx.Response(200, text="fixture-key"), "VIDEO_OUTCOME_UNKNOWN", None, None, False),
 ])
@@ -251,29 +253,143 @@ class _Cut(httpx.SyncByteStream):
         raise httpx.ReadTimeout("read deadline")
 
 
-@pytest.mark.parametrize(("call", "response", "rejected"), [
-    ("create", httpx.Response(402, json=REFUSED), True),
-    ("create", httpx.Response(402, json={"error": {"code": "402"}}), False),
-    ("create", httpx.Response(413, json=REFUSED), False),
-    ("create", httpx.Response(402, json={**REFUSED, "id": "job_001", "status": "failed"}), False),
-    ("create", httpx.Response(499, json={"error": {"code": 499}}), False),
-    ("create", httpx.Response(402, stream=_Cut(), headers={"Content-Type": "application/json"}), False),
-    ("poll", httpx.Response(404, json={"error": {"code": 404}}), False),
-    ("gemini", httpx.Response(400, json={"error": {"code": 400}}), False),
+@pytest.mark.parametrize(("call", "response", "rejected", "code"), [
+    ("create", httpx.Response(402, json=REFUSED), True, "VIDEO_PROVIDER_REJECTED"),
+    ("create", httpx.Response(402, json={"error": {"code": "402"}}), False, "VIDEO_OUTCOME_UNKNOWN"),
+    ("create", httpx.Response(413, json=REFUSED), False, "VIDEO_OUTCOME_UNKNOWN"),
+    ("create", httpx.Response(402, json={**REFUSED, "id": "job_001", "status": "failed"}), False, "VIDEO_OUTCOME_UNKNOWN"),
+    ("create", httpx.Response(429, json={"error": {"code": 429, "metadata": {"job_id": "job_001"}}}),
+     False, "VIDEO_OUTCOME_UNKNOWN"),
+    ("create", httpx.Response(402, json={**REFUSED, "usage": {"cost": 0.25}}), False, "VIDEO_OUTCOME_UNKNOWN"),
+    ("create", httpx.Response(408, json={"error": {"code": 408}}), False, "VIDEO_OUTCOME_UNKNOWN"),
+    ("create", httpx.Response(499, json={"error": {"code": 499}}), False, "VIDEO_OUTCOME_UNKNOWN"),
+    ("create", httpx.Response(402, stream=_Cut(), headers={"Content-Type": "application/json"}),
+     False, "VIDEO_OUTCOME_UNKNOWN"),
+    ("poll", httpx.Response(404, json={"error": {"code": 404}}), False, "VIDEO_PROVIDER_REJECTED"),
+    ("gemini", httpx.Response(400, json={"error": {"code": 400}}), False, "VIDEO_PROVIDER_REJECTED"),
+    ("gemini", httpx.Response(429, text="no receipt"), False, "VIDEO_OUTCOME_UNKNOWN"),
+    ("gemini", httpx.Response(400, json={"error": {"code": 400}, "urls": ["redacted"]}), False, "VIDEO_OUTCOME_UNKNOWN"),
+    ("gemini", httpx.Response(400, json={"error": {"code": 429}}), False, "VIDEO_OUTCOME_UNKNOWN"),
+    ("gemini", httpx.Response(408, json={"error": {"code": 408}}), False, "VIDEO_OUTCOME_UNKNOWN"),
+    ("gemini", httpx.Response(429, json={"error": {"code": 429}, "id": "v1_job"}), False, "VIDEO_OUTCOME_UNKNOWN"),
 ])
-def test_create_refusal_is_read_only_from_this_errors_own_post_receipt(monkeypatch, call, response, rejected):
-    _wire(monkeypatch, [response])
+def test_create_refusal_is_read_only_from_this_errors_own_post_receipt(monkeypatch, call, response, rejected, code):
+    seen, _ = _wire(monkeypatch, [response])
     with pytest.raises(api.VideoAPIError) as error:
         if call == "poll":
             api.poll_video(OR, {"id": "job_001", "status": "pending", "polling_url": POLL})
         else:
             _submit(GEMINI if call == "gemini" else OR, OR_MODEL)
+    assert (error.value.code, error.value.status_code) == (code, response.status_code) and len(seen) == 1
     assert api.openrouter_video_create_rejected(error.value, error.value.body) is rejected
     if rejected:
         assert not api.openrouter_video_create_rejected(error.value, {"error": {"code": 402}})  # another payload
         copied = api.VideoAPIError(error.value.code, str(error.value), status_code=402)
         copied.response, copied.body = error.value.response, error.value.body
         assert not api.openrouter_video_create_rejected(copied, copied.body)  # a receipt taken from another error
+
+
+@pytest.mark.parametrize("framing", ["length", "eof"])
+@pytest.mark.parametrize(("target", "status", "receipt"), [
+    (OR, 202, {"id": "job_001", "status": "pending", "polling_url": POLL, "usage": {"cost": 0.25}}),
+    (GEMINI, 200, {"id": "v1_job", "status": "completed", "usage": {"total_tokens": 9}}),
+    (OR, 429, {"error": {"code": 429}}),
+    (GEMINI, 429, {"error": {"code": 429, "status": "RESOURCE_EXHAUSTED"}}),
+])
+def test_create_preserves_complete_streamed_receipts_at_cutoff(monkeypatch, framing, target, status, receipt):
+    now = [0.0]
+    body = json.dumps(receipt).encode()
+
+    class AtCutoff(httpx.SyncByteStream):
+        def __iter__(self):
+            if framing == "length":
+                yield body[:10]
+                now[0] = 1.0
+                yield body[10:]
+                pytest.fail("a complete Content-Length must not start another read at cutoff")
+            else:
+                yield body
+                now[0] = 1.0  # the read that started before cutoff returned clean EOF
+
+    monkeypatch.setattr(api, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    headers = {"Content-Length": str(len(body))} if framing == "length" else {}
+    seen, _ = _wire(monkeypatch, [httpx.Response(status, stream=AtCutoff(), headers=headers)])
+    payload = api.generation_body(target, OR_MODEL if target is OR else G_MODEL, "A garden", **TAKE)
+    if status == 429:
+        with pytest.raises(api.VideoAPIError) as raised:
+            api.start_video(target, payload, timeout_sec=1)
+        error = raised.value
+        assert error.code == "VIDEO_RATE_LIMITED" and error.body == receipt and error.response.content == body
+        assert api.openrouter_video_create_rejected(error, error.body) is (target is OR)
+    else:
+        job = api.start_video(target, payload, timeout_sec=1)
+        assert job.source == receipt and job["id"] == receipt["id"] and job["usage"] == receipt["usage"]
+    assert len(seen) == 1 and seen[0].method == "POST"
+
+
+@pytest.mark.parametrize("framing", ["short", "unframed", "transfer-encoding"])
+def test_unconfirmed_create_body_at_cutoff_is_not_a_refusal(monkeypatch, framing):
+    now = [0.0]
+    body = json.dumps(REFUSED).encode()
+
+    class AtCutoff(httpx.SyncByteStream):
+        def __iter__(self):
+            now[0] = 1.0
+            yield body[:-1] if framing == "short" else body
+            pytest.fail("do not start an additional read after cutoff to prove this response complete")
+
+    monkeypatch.setattr(api, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    headers = {} if framing == "unframed" else {"Content-Length": str(len(body))}
+    if framing == "transfer-encoding":
+        headers["Transfer-Encoding"] = "chunked"
+    seen, _ = _wire(monkeypatch, [httpx.Response(402, stream=AtCutoff(), headers=headers)])
+    with pytest.raises(api.VideoAPIError) as raised:
+        api.start_video(OR, api.generation_body(OR, OR_MODEL, "A garden", **TAKE), timeout_sec=1)
+    error = raised.value
+    assert error.code == "VIDEO_OUTCOME_UNKNOWN" and error.status_code == 402 and error.body is None
+    assert getattr(error, "response", None) is None and not api.openrouter_video_create_rejected(error, error.body)
+    assert len(seen) == 1
+
+
+def _box(kind, data, *, extended=False):
+    if extended:
+        return (1).to_bytes(4, "big") + kind + (len(data) + 16).to_bytes(8, "big") + data
+    return (len(data) + 8).to_bytes(4, "big") + kind + data
+
+
+def _movie(handler=b"vide"):
+    return _box(b"moov", _box(b"trak", _box(b"mdia", _box(b"hdlr", bytes(8) + handler + bytes(13)))))
+
+
+def _download_fixture(monkeypatch, target, data):
+    if target is OR:
+        _wire(monkeypatch, [_clip(data)])
+        return api.download_video(OR, {"id": "job_001", "status": "completed", "content_url": CONTENT})
+    job = api._job("gemini", GOOGLE_BASE,
+                   {"id": "v1_job", "status": "completed", "steps": [{"type": "model_output", "content": [
+                       {"type": "video", "mime_type": "video/mp4", "data": base64.b64encode(data).decode()}]}]})
+    return api.download_video(GEMINI, job)
+
+
+@pytest.mark.parametrize("target", [OR, GEMINI])
+@pytest.mark.parametrize("data", [
+    pytest.param(FTYP, id="file-type-only"),
+    pytest.param(FTYP + _movie(b"soun") + _box(b"mdat", b"data"), id="audio-only"),
+    pytest.param(FTYP + _movie() + _box(b"mdat", b""), id="empty-media"),
+    pytest.param(MP4 + bytes.fromhex("000000106672656501"), id="truncated-trailing-box"),
+])
+def test_clip_requires_video_track_media_and_complete_boxes(monkeypatch, target, data):
+    with pytest.raises(api.VideoAPIError) as raised:
+        _download_fixture(monkeypatch, target, data)
+    assert raised.value.code == "VIDEO_DOWNLOAD_FAILED"
+
+
+@pytest.mark.parametrize("target", [OR, GEMINI])
+def test_clip_accepts_fragmented_container_without_decoding_samples(monkeypatch, target):
+    # Structural test only; the normal MP4 used by both API paths is a playable fixture.
+    fragment = _box(b"moof", _box(b"mfhd", bytes.fromhex("0000000000000001")))
+    data = FTYP + _movie() + fragment + _box(b"mdat", b"data", extended=True)
+    assert _download_fixture(monkeypatch, target, data) == data
 
 
 def test_clip_bound_matches_send_video_and_holds_without_content_length(monkeypatch):

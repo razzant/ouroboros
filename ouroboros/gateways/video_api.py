@@ -13,7 +13,7 @@ import json
 import math
 import re
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 import httpx
 
@@ -28,9 +28,11 @@ MAX_VIDEO_BYTES = 50 * 1024 * 1024
 _MAX_REQUEST_BYTES = 1024 * 1024  # text-only request bodies
 _MAX_JSON_BYTES = 4 * 1024 * 1024
 _MAX_ENCODED_VIDEO = 4 * ((MAX_VIDEO_BYTES + 2) // 3)
+_MAX_MP4_BOXES = 16_384  # cap header work even when a short clip contains lots of small fragments
 _READ_WAIT = 45.0  # one bounded exchange; a caller's timeout only shortens it
 _GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta"
 _OPENROUTER_BASES = {f"https://{region}openrouter.ai/api/v1" for region in ("", "eu.", "us.")}
+_OR_CREATE_URLS = {f"{base}/videos" for base in _OPENROUTER_BASES}
 _ATTRIBUTION_HEADERS = {key.lower(): key for key in OPENROUTER_APP_HEADERS}
 _JOB_ID = re.compile(r"[A-Za-z0-9_-]{1,256}")
 _SEGMENT = r"[A-Za-z0-9_-]+(?:[.:][A-Za-z0-9_-]+)*"
@@ -46,7 +48,7 @@ _JOB_STATES = {"pending", "in_progress", "completed", "failed", "cancelled", "ex
 _GEMINI_FAILURE_STATES = {"incomplete", "requires_action", "requires_continuation"}
 _FILE_STATES = {"STATE_UNSPECIFIED", "PROCESSING", "ACTIVE", "FAILED"}
 _OR_CREATE_REFUSALS = {400, 401, 402, 403, 404, 409, 413, 429}
-_JOB_EVIDENCE = {"id", "status", "polling_url"}
+_JOB_EVIDENCE = {"id", "job_id", "generation_id", "interaction_id", "polling_url", "unsigned_urls", "urls", "steps", "output_video"}
 _OR_COUNTERS = {"prompt_tokens", "completion_tokens", "total_tokens"}
 _GEMINI_COUNTERS = {
     "total_input_tokens", "total_output_tokens", "total_tokens", "total_thought_tokens",
@@ -161,21 +163,32 @@ def _official_url(url: Any, headers: dict) -> bool:
 
 
 def _read_body(response: httpx.Response, limit: int, deadline: float) -> bytes:
-    length = response.headers.get("content-length", "")
-    if (length.isascii() and length.isdecimal()) and (len(length) > 16 or int(length) > limit):
-        raise ValueError("Video provider response exceeded the size limit.")
+    declared, length = response.headers.get("content-length", ""), None
+    if declared.isascii() and declared.isdecimal():
+        if len(declared) > 16 or (length := int(declared)) > limit:
+            raise ValueError("Video provider response exceeded the size limit.")
     if response.headers.get("content-encoding", "identity").lower() != "identity":
         raise ValueError("Video provider returned an unsupported content encoding.")
-    data = bytearray()
-    for chunk in response.iter_bytes():
-        if time.monotonic() >= deadline:
-            raise TimeoutError("Video provider read deadline elapsed.")
-        if len(data) + len(chunk) > limit:
-            raise ValueError("Video provider response exceeded the size limit.")
-        data.extend(chunk)
-    if time.monotonic() >= deadline:
-        raise TimeoutError("Video provider read deadline elapsed.")
-    return bytes(data)
+    if "transfer-encoding" in response.headers:
+        length = None  # Transfer-Encoding takes precedence; only the stream can attest its end.
+    if response.is_stream_consumed:
+        data = response.content  # already buffered; reading it needs no socket wait
+    else:
+        chunks, buf = iter(response.iter_bytes()), bytearray()
+        while length is None or len(buf) < length:
+            # The deadline admits another read. It cannot erase a frame (including EOF) returned by one already in flight.
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Video provider read deadline elapsed.")
+            chunk = next(chunks, None)
+            if chunk is None:
+                break
+            if len(buf) + len(chunk) > limit:
+                raise ValueError("Video provider response exceeded the size limit.")
+            buf.extend(chunk)
+        data = bytes(buf)
+    if len(data) > limit or (length is not None and len(data) != length):
+        raise ValueError("Video provider response exceeded its size limit or did not match its declared length.")
+    return data
 
 
 def _attach_receipt(error: VideoAPIError, response: httpx.Response, method: str, url: str, deadline: float) -> None:
@@ -194,6 +207,31 @@ def _attach_receipt(error: VideoAPIError, response: httpx.Response, method: str,
     except (ValueError, RecursionError):
         parsed = None
     error.body = parsed if isinstance(parsed, dict) else None
+
+
+def _video_job_evidence(payload: Any) -> bool:
+    body = _object(payload)
+    error = _object(body.get("error"))
+    return "status" in body or any(
+        _JOB_EVIDENCE & node.keys() or (isinstance(state := node.get("status"), str) and state in _JOB_STATES)
+        for node in (body, error, _object(body.get("metadata")), _object(error.get("metadata"))))
+
+
+def _failure_code(error: VideoAPIError, method: str, url: str, status: int) -> str:
+    if not 400 <= status < 499 or status == 408:
+        return "VIDEO_OUTCOME_UNKNOWN"
+    if method == "POST":
+        if url in _OR_CREATE_URLS:
+            refused = openrouter_video_create_rejected(error, error.body)
+        else:
+            from ouroboros._usage_response import refusal_conflicts
+
+            native_code = _object(_object(error.body).get("error")).get("code")
+            refused = (type(native_code) is int and native_code == status and not _video_job_evidence(error.body)
+                       and not refusal_conflicts(error, retained_payload=error.body))
+        if not refused:
+            return "VIDEO_OUTCOME_UNKNOWN"
+    return "VIDEO_RATE_LIMITED" if status == 429 else "VIDEO_PROVIDER_REJECTED"
 
 
 def _request(
@@ -225,14 +263,10 @@ def _request(
             with client.stream(method, url, headers=request_headers, content=content) as response:
                 status = response.status_code
                 if status not in ((200, 201, 202) if method == "POST" else (200,)):
-                    code = "VIDEO_OUTCOME_UNKNOWN"
-                    if status == 429:
-                        code = "VIDEO_RATE_LIMITED"
-                    elif 400 <= status < 499:
-                        code = "VIDEO_PROVIDER_REJECTED"
-                    error = VideoAPIError(code, f"Video provider returned HTTP {status}.", status_code=status)
+                    error = VideoAPIError("VIDEO_OUTCOME_UNKNOWN", f"Video provider returned HTTP {status}.", status_code=status)
                     if not media and not 300 <= status < 400:
                         _attach_receipt(error, response, method, url, deadline)
+                    error.code = _failure_code(error, method, url, status)
                     raise error
                 if media and response.headers.get("content-type", "").split(";", 1)[0].strip().lower() not in {
                     "video/mp4", "application/octet-stream",
@@ -391,13 +425,15 @@ def openrouter_video_create_rejected(exc: BaseException, payload: Any) -> bool:
     """Wire facts only: this error's own complete receipt shows OpenRouter refusing the create without a job.
 
     A documented POST /videos error status, an integer ``error.code`` equal to it, a ``payload`` equal to
-    ``exc.body`` and to the received bytes, and no job field. What the refusal costs is the reducer's to decide.
+    ``exc.body`` and to the received bytes, and no evidence of work. What the refusal costs is the reducer's to decide.
     """
+    from ouroboros._usage_response import refusal_conflicts
+
     witness = getattr(exc, "response", None)
     if (type(exc) is not VideoAPIError or witness is None or witness is not getattr(exc, "_witness", None)
             or exc.status_code not in _OR_CREATE_REFUSALS or witness.status_code != exc.status_code
             or witness.request.method != "POST"
-            or str(witness.request.url) not in {f"{base}/videos" for base in _OPENROUTER_BASES}):
+            or str(witness.request.url) not in _OR_CREATE_URLS):
         return False
     try:
         received = json.loads(witness.content)
@@ -405,7 +441,8 @@ def openrouter_video_create_rejected(exc: BaseException, payload: Any) -> bool:
         return False
     error = payload.get("error") if isinstance(payload, dict) else None
     return (isinstance(error, dict) and type(error.get("code")) is int and error["code"] == exc.status_code
-            and payload == exc.body == received and not _JOB_EVIDENCE & payload.keys())
+            and payload == exc.body == received and not _video_job_evidence(payload)
+            and not refusal_conflicts(exc, retained_payload=payload, for_zero=True))
 
 
 def poll_video(target: dict, job: dict, *, timeout_sec: float | None = None) -> dict:
@@ -431,6 +468,65 @@ def _inline_mp4(encoded: Any) -> bytes:
         return base64.b64decode(encoded, validate=True)
     except (binascii.Error, ValueError):
         raise VideoAPIError("VIDEO_DOWNLOAD_FAILED", "Gemini returned malformed inline MP4 data.") from None
+
+
+def _mp4_boxes(data: bytes, start: int, end: int, budget: Iterator[int]) -> Iterator[tuple[bytes, int, int]]:
+    """Read ISO BMFF headers within one parent, skipping payloads without copying them."""
+    while start < end:
+        if next(budget, None) is None or end - start < 8:
+            raise ValueError("Incomplete MP4 box or too many boxes.")
+        kind, header = data[start + 4:start + 8], 8
+        size = int.from_bytes(data[start:start + 4], "big")
+        if size == 1:
+            header = 16
+            if end - start < header:
+                raise ValueError("Incomplete extended MP4 box header.")
+            size = int.from_bytes(data[start + 8:start + 16], "big")
+        elif size == 0:
+            size = len(data) - start  # extends to EOF, not just the end of an enclosing box
+        if kind == b"uuid":
+            header += 16
+        if not header <= size <= end - start:
+            raise ValueError("MP4 box extends beyond its enclosure or is smaller than its header.")
+        yield kind, start + header, start + size
+        start += size
+
+
+def _mp4_video_track(data: bytes, start: int, end: int, budget: Iterator[int]) -> bool:
+    """A video handler must belong to moov/trak/mdia, including the init movie of a fragmented MP4."""
+    video = False
+    for kind, track, track_end in _mp4_boxes(data, start, end, budget):
+        if kind != b"trak":
+            continue
+        for kind, media, media_end in _mp4_boxes(data, track, track_end, budget):
+            if kind != b"mdia":
+                continue
+            for kind, handler, handler_end in _mp4_boxes(data, media, media_end, budget):
+                # hdlr FullBox: version/flags, pre-defined, handler type, then three reserved words.
+                if kind == b"hdlr" and handler_end - handler >= 24 and data[handler + 8:handler + 12] == b"vide":
+                    video = True
+    return video
+
+
+def _bounded_mp4(data: bytes) -> bool:
+    """Require a file type, a video track and media; codec/sample decoding is left to the player."""
+    if len(data) > MAX_VIDEO_BYTES:
+        return False
+    budget = iter(range(_MAX_MP4_BOXES))
+    boxes = _mp4_boxes(data, 0, len(data), budget)
+    try:
+        kind, start, end = next(boxes, (b"", 0, 0))
+        if kind != b"ftyp" or end - start < 8 or (end - start) % 4:
+            return False
+        video = media = False
+        for kind, start, end in boxes:
+            if kind == b"moov" and _mp4_video_track(data, start, end, budget):
+                video = True
+            elif kind == b"mdat" and end > start:
+                media = True
+        return video and media
+    except ValueError:
+        return False
 
 
 def _gemini_file_bytes(base: str, headers: dict, file_id: str, timeout_sec: float | None,
@@ -480,6 +576,6 @@ def download_video(target: dict, job: dict, *, timeout_sec: float | None = None,
             data = _gemini_file_bytes(base, headers, job["file_id"], timeout_sec, before_content)
         else:
             raise _VideoNotDispatched("VIDEO_DOWNLOAD_FAILED", "Gemini returned no bounded MP4 for this interaction.")
-    if len(data) > MAX_VIDEO_BYTES or data[4:8] != b"ftyp":
-        raise VideoAPIError("VIDEO_DOWNLOAD_FAILED", "Video output is not a bounded MP4.")
+    if not _bounded_mp4(data):
+        raise VideoAPIError("VIDEO_DOWNLOAD_FAILED", "Video output is not a bounded MP4 with a video track and media data.")
     return data
