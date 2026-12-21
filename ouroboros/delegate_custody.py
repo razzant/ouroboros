@@ -955,8 +955,8 @@ def open_snapshot_ids(drive_root: Any) -> set:
 
     A snapshot is open while its run is unsettled OR its captured patch has no
     explicit disposition, and while a PENDING invocation names it (the POST may
-    have bound a live run the worker died before recording). At boot and each
-    custody pass, GC may remove other ids only once their owning task is proven over.
+    have bound a live run the worker died before recording). On each copy-retirement
+    pass, GC may remove other ids only once their owning task is proven over.
     """
     from ouroboros.delegate_custody_current import held_runs
 

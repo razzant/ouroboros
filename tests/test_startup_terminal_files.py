@@ -521,6 +521,7 @@ def test_periodic_bulk_work_does_not_block_drain_or_duplicate_sweep(roots, monke
     monkeypatch.setattr(queue, "BUDGET_ROOT_FENCES", {})
     monkeypatch.setattr(task_lifecycle, "BUDGET_ROOT_FENCES", queue.BUDGET_ROOT_FENCES)
     monkeypatch.setattr(maintenance, "_LAST_CANCEL_INTENT_SWEEP", [0.0])
+    monkeypatch.setattr(maintenance, "_LAST_COPY_RETIREMENT", dict.fromkeys(maintenance._LAST_COPY_RETIREMENT, float("inf")))  # not these cadences
     monkeypatch.setattr(maintenance, "time", SimpleNamespace(time=lambda: clock[0]))
 
     def tracked(**kwargs):

@@ -367,6 +367,27 @@ def test_snapshot_gc_rechecks_custody_between_removals(world, monkeypatch):
     assert _git(repo, "rev-parse", handles[1].baseline_ref).stdout.strip() == handles[1].baseline_sha
 
 
+def test_snapshot_gc_ends_between_snapshots_once_its_pass_is_stopped(world, monkeypatch):
+    """``stop`` (the copy-retirement pass's generation token) is asked before each snapshot: a stopped pass leaves
+    what it has not reached to the next one, and one that is not stopped releases every snapshot it may."""
+    repo, data, root = world
+    handles = [sw.provision_execution_snapshot(target_root=repo, task_id="done", snapshot_id=name,
+                                               worktree_root=root, data_dir=data) for name in ("first", "second")]
+    write_task_result(data, "done", "completed")
+    monkeypatch.setattr("supervisor.queue.task_settlement_liveness", lambda _task: False)
+    asked = []
+
+    def stopped_after_the_first():
+        asked.append(None)
+        return len(asked) > 1
+
+    assert sw.prune_execution_snapshots(set(), worktree_root=root, data_dir=data, stop=stopped_after_the_first) == {
+        "removed": ["first"], "kept": []}
+    assert pathlib.Path(handles[1].path).is_dir() and sw.find_execution_snapshot("second", data) is not None
+    assert sw.prune_execution_snapshots(set(), worktree_root=root, data_dir=data, stop=lambda: False) == {
+        "removed": ["second"], "kept": []}
+
+
 @pytest.mark.parametrize("kind", ["plain", "body", "snapshot"])
 def test_failed_removal_waits_for_changed_directory_identity_without_rewriting_first_stamp(world, monkeypatch, kind):
     repo, data, root = world

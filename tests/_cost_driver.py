@@ -1035,6 +1035,24 @@ def _companions(srv: Any, root: pathlib.Path, facts: Dict[str, Any], ctx: Any = 
         (root / CENSUS_FILE).write_text("{}", encoding="utf-8")
         return "a torn census file and no engine descriptor"
 
+    def finished_copy() -> str:
+        """A helper's working copy whose task ended and whose retention term passed, laid by the real writers."""
+        from ouroboros import subagent_worktrees as worktrees
+        from tests._scale_root import _settled_task
+
+        source = root.resolve().parent / "sources" / companion["run_id"]  # the fixture repository beside the worktree root
+        handle = worktrees.provision_worktree(repo_dir=source, task_id="cur-helper-done")
+        _settled_task(root, "cur-helper-done")
+        worktrees._update_record(handle.path, lambda row: {**row, "created_at": 1.0}, op="cost_companion")
+        return "a finished helper's working copy past its retention term"
+
+    def unowned_checkout() -> str:
+        """What a materialization that died before its marker leaves under the review checkouts: a folder no marker and
+        no review round names. The pass keeps it and says so, typed (``owner_unknown``). No seat home, so no later
+        law's job reads it."""
+        (root / "state" / "review_checkouts" / "left-before-its-marker").mkdir(parents=True)
+        return "a review checkout folder nothing names"
+
     def usage_event() -> str:
         from supervisor.events_budget import _handle_llm_usage
 
@@ -1045,7 +1063,7 @@ def _companions(srv: Any, root: pathlib.Path, facts: Dict[str, Any], ctx: Any = 
     from tests._live_set import companions as live_set_companions
 
     return {"delegated-body": body, "abandoned_usage_reconciliation": late_body, "custody-maintenance": owed_projection,
-            "display-projections": usage_event,
+            "display-projections": usage_event, "copy-retirement": finished_copy, "review-copy-retirement": unowned_checkout,
             "reconcile-maintenance": owed_mark, "maintenance-child": child_job, "question_delivery_replay": question,
             "terminal_delivery_replay": delivery, "cancel_intent_sweep": cancel, "subscription-census": census_file,
             "wal_checkpoint_look": wal_backlog, **live_set_companions(root)}

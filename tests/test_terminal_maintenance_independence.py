@@ -33,6 +33,7 @@ def test_each_blocked_duty_leaves_the_other_four_runnable(subtests, tmp_path, mo
             guard = threading.Lock()
             monkeypatch.setattr(sm, "DATA_DIR", tmp_path)
             monkeypatch.setattr(sm, "_LAST_CANCEL_INTENT_SWEEP", [0.0])
+            monkeypatch.setattr(sm, "_LAST_COPY_RETIREMENT", dict.fromkeys(sm._LAST_COPY_RETIREMENT, float("inf")))
             monkeypatch.setattr(sm, "_DUTIES", {})
             monkeypatch.setattr(sm, "_STEP_FAILURES", {})
             monkeypatch.setattr(sm, "time", SimpleNamespace(time=lambda: clock[0]))
@@ -128,6 +129,7 @@ def test_cold_transfer_observation_uses_body_cadence_without_running_each_tick(t
     monkeypatch.setattr(sm, "time", SimpleNamespace(time=lambda: clock[0]))
     monkeypatch.setattr(sm, "_stop_requested", lambda _stop=None: False)
     monkeypatch.setattr(sm, "_LAST_CANCEL_INTENT_SWEEP", [clock[0]])
+    monkeypatch.setattr(sm, "_LAST_COPY_RETIREMENT", dict.fromkeys(sm._LAST_COPY_RETIREMENT, float("inf")))  # these keep their own cadence
     monkeypatch.setattr(sm, "_LAST_COLD_CUSTODY_SWEEP", [0.0])
     monkeypatch.setattr(sm, "_COLD_CUSTODY_SWEEP_LOCK", threading.Lock())
     monkeypatch.setitem(subscription_census._PASS, "dispatched", clock[0])  # the census keeps its own cadence

@@ -49,6 +49,7 @@ def _tick(monkeypatch, run=()):
     monkeypatch.setattr(sm, "_start_maintenance_thread", start)
     monkeypatch.setattr(sm, "_LAST_CANCEL_INTENT_SWEEP", [0.0])
     monkeypatch.setattr(sm, "_LAST_COLD_CUSTODY_SWEEP", [0.0])
+    monkeypatch.setattr(sm, "_LAST_COPY_RETIREMENT", dict.fromkeys(sm._LAST_COPY_RETIREMENT, float("inf")))  # the 600 s cadences rest
     sm._periodic_supervisor_maintenance([time.time()], [time.time()])
     assert not sm._CONTINUATION_SWEEP_LOCK.locked()
     return started

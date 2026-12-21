@@ -228,6 +228,8 @@ def tick_pass(sm: Any, name: str, stop: threading.Event) -> None:
     if name != "maintenance-child":
         sm._tick_maintenance_child = lambda: None
     sm._LAST_CANCEL_INTENT_SWEEP[0] = sm._LAST_COLD_CUSTODY_SWEEP[0] = 0.0
+    copies = getattr(sm, "_LAST_COPY_RETIREMENT", {})  # the finished-copy passes' own stamps; absent from an older measured body
+    copies.update(dict.fromkeys(copies, 0.0))
     census = sys.modules.get("ouroboros.subscription_census")  # absent from an older measured body
     if census is not None:
         census._PASS["dispatched"] = 0.0

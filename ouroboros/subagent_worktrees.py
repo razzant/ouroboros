@@ -1375,12 +1375,14 @@ def prune_execution_snapshots(
     only: Optional[Any] = None,
     live: Optional[Any] = None,
     reasons: Optional[Dict[str, str]] = None,
+    stop: Optional[Callable[[], bool]] = None,
 ) -> Dict[str, Any]:
     """Retire snapshots only after their task is proven over and custody releases them
     (``snapshot_released``, ``live`` as there; the keep-set is conservative, fresh custody is checked
     before each removal). A provisional snapshot can precede START_REQUESTED, so absent custody is not
     proof its owner is over; unknown task/process/custody state keeps even a missing checkout's row
-    and pin. ``only`` restricts the pass; surviving trees keep ``removal_failed``. ``reasons``: as in ``prune_orphans``."""
+    and pin. ``only`` restricts the pass; surviving trees keep ``removal_failed``. ``reasons``: as in ``prune_orphans``;
+    ``stop`` ends the pass between snapshots, as there."""
     from ouroboros.tools.kept_service_outputs import owed_declarations
     open_ids = {str(s) for s in (open_snapshot_ids or set())}
     chosen = None if only is None else {str(s) for s in only}
@@ -1393,6 +1395,8 @@ def prune_execution_snapshots(
         snap = str(entry.get("snapshot_id") or "")
         if chosen is not None and snap not in chosen:
             continue
+        if stop is not None and stop():
+            break  # Stop or restart: the next pass goes on
         if not snapshot_released(entry, open_ids, data_dir=data_dir, live=live, owed=owed):
             kept.append(snap)
             continue
@@ -1490,7 +1494,7 @@ def prune_orphans(
     reasons: Optional[Dict[str, str]] = None,
     stop: Optional[Callable[[], bool]] = None,
 ) -> Dict[str, Any]:
-    """Reconcile worktrees on the custody cadence and the owner's free action; ``stop`` ends the pass between copies.
+    """Reconcile worktrees on the copy-retirement pass and the owner's free action; ``stop`` ends the pass between copies.
 
     A plain copy missing, past retention or released early (``worktree_removal.early_release``, read again under its
     custody) goes only with proof its task is over: its record is terminal, ``live(task_id)``

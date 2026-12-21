@@ -649,11 +649,11 @@ def release(root: Any, row: Dict[str, Any], live: Callable[[str], Any], guard: C
                 if accounted is not None:
                     _publish(root, staging, accounted["slots"])
                     row["published"] = bool(accounted["slots"])  # in the trash now, zero-byte files too
-            except OSError:  # recorded released, its bytes still staged: the next custody pass hands them over
-                log.warning("Released files of %s stay staged until the next custody pass", task_id, exc_info=True)
+            except OSError:  # recorded released, its bytes still staged: the next scratch-release pass hands them over
+                log.warning("Released files of %s stay staged until the next scratch-release pass", task_id, exc_info=True)
                 accounted = None
     if accounted is None:
-        return "release_pending", 0  # moved into its staging; the next custody pass records and hands it over
+        return "release_pending", 0  # moved into its staging; the next scratch-release pass records and hands it over
     if accounted["slots"] and wake:
         maintenance.child.request()  # the trash entry's deletion is the maintenance child's job
     moved = int(accounted["bytes"])
@@ -800,14 +800,14 @@ def _publish(root: Any, staging: pathlib.Path, slots: Dict[str, List[int]]) -> N
             shell.rmdir()
             staging.rmdir()  # nothing held: no staging left behind
     if refused:
-        raise ReleaseUnavailable("staged_unproven")  # keep it staged for the next custody pass
+        raise ReleaseUnavailable("staged_unproven")  # keep it staged for the next scratch-release pass
 
 
 def recover(root: Any) -> Dict[str, Any]:
     """Finish what an interrupted release left: account each staging of this kind from its contents and move its
     accounted slots to the trash (a keep set since holds them in staging), and account a decision whose staging
     never appeared. Never renames a source and never publishes what the decision cannot explain. Runs on the
-    custody pass before the scratch release (``workspace_preflight.release_finished_scratch``)."""
+    copy-retirement pass, before its scratch release (``workspace_preflight.release_finished_scratch``)."""
     from ouroboros import maintenance
     from ouroboros.owner_keep import gate
     from ouroboros.task_custody import CustodyBusy

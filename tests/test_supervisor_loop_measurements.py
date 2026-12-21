@@ -270,6 +270,7 @@ def _run_custody_tick(monkeypatch, *, failing_step=None):
         return _run
 
     monkeypatch.setattr(sm, "_LAST_CANCEL_INTENT_SWEEP", [time.time()])  # 20s cadence stays quiet
+    monkeypatch.setattr(sm, "_LAST_COPY_RETIREMENT", dict.fromkeys(sm._LAST_COPY_RETIREMENT, float("inf")))  # so do the finished-copy passes
     monkeypatch.setattr(sm, "_installed_skill_names", lambda: None)
     monkeypatch.setattr(pc, "reap_orphaned_processes", _step("reap_orphaned_processes"))
     monkeypatch.setattr(sm, "_reconcile_delegated_runs", _step("reconcile_delegated_runs"))
@@ -797,6 +798,7 @@ def test_a_due_cadence_finding_its_latch_held_journals_the_duty_stall_with_its_s
 
     monkeypatch.setattr(sm, "_DUTIES", {})
     monkeypatch.setattr(sm, "_LAST_CANCEL_INTENT_SWEEP", [time.time()])
+    monkeypatch.setattr(sm, "_LAST_COPY_RETIREMENT", dict.fromkeys(sm._LAST_COPY_RETIREMENT, float("inf")))
     observed = []  # the after-update facts count each journaled stall once
     monkeypatch.setattr(update_generation_facts, "observe_duty_overrun", observed.append)
     release = threading.Event()
@@ -840,6 +842,7 @@ def test_a_reconcile_pass_just_started_after_an_old_end_stamp_is_not_a_stall(mon
 
     monkeypatch.setattr(sm, "_DUTIES", {})
     monkeypatch.setattr(sm, "_LAST_CANCEL_INTENT_SWEEP", [time.time()])
+    monkeypatch.setattr(sm, "_LAST_COPY_RETIREMENT", dict.fromkeys(sm._LAST_COPY_RETIREMENT, float("inf")))
     release = threading.Event()
 
     def _slow_reconcile_pass(marker, stop_event=None, latch=None):
@@ -877,6 +880,7 @@ def test_a_finished_pass_never_drops_the_duty_its_successor_registered(monkeypat
 
     monkeypatch.setattr(sm, "_DUTIES", {})
     monkeypatch.setattr(sm, "_LAST_CANCEL_INTENT_SWEEP", [time.time()])
+    monkeypatch.setattr(sm, "_LAST_COPY_RETIREMENT", dict.fromkeys(sm._LAST_COPY_RETIREMENT, float("inf")))
     schedule_pass = threading.Lock()
     schedule_pass.acquire()  # a schedule pass already runs: this test pins the custody duty alone
     monkeypatch.setattr(sm, "_SCHEDULE_SWEEP_LOCK", schedule_pass)

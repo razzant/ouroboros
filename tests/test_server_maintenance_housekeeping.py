@@ -1,6 +1,7 @@
 """Housekeeping stays live across a server generation. Age-only retirement runs in the child
-on producer/deadline/startup facts, with task sources behind the recovery gate. Working copies
-stay on the custody pass; the memory-journal observation stays once per generation."""
+on producer/deadline/startup facts, with task sources behind the recovery gate. Finished working
+and review copies leave on two server passes of their own, never behind the custody pass; the
+memory-journal observation stays once per generation."""
 from __future__ import annotations
 
 import json
@@ -1133,20 +1134,31 @@ def test_a_generation_closed_between_two_reconcile_prunes_starts_no_further_one(
     assert calls == ["delegate", "delegate", "skills", "caches"], "an open generation runs every step"
 
 
+RETIRERS = ("_prune_worktrees", "_prune_delegated_snapshots", "_prune_engine_runtimes", "_release_finished_scratch",
+            "_record_engine_pass", "_prune_review_checkouts")
+COPY_PASS, REVIEW_PASS = "copy-retirement", "review-copy-retirement"
+
+
 @pytest.fixture
-def custody_pass(root, monkeypatch):
+def open_generation(root, monkeypatch):
+    """Only a pass's own generation token closes it here (another test's stop of the process does not)."""
+    monkeypatch.setattr(sm, "_stop_requested", lambda stop_event=None: stop_event is not None and stop_event.is_set())
+
+
+@pytest.fixture
+def custody_pass(open_generation, monkeypatch):
     """The 600 s custody pass with its reaping and delegated-run steps idle."""
-    from ouroboros import claudexor_daemon, process_custody, process_scope, terminal_projection
+    from ouroboros import claudexor_daemon, claudexor_exit_facts, process_custody, process_scope, terminal_projection
 
     monkeypatch.setattr(terminal_projection, "reconcile_terminal_projections", lambda *_a: None)
     monkeypatch.setattr(claudexor_daemon, "get_owned_daemon", lambda: SimpleNamespace(
         clear_start_failure_latch=lambda *, cleared_by: False))
     monkeypatch.setattr(process_custody, "reap_orphaned_processes", lambda *a, **k: [])
     monkeypatch.setattr(process_scope, "settle_task_scopes", lambda *a, **k: None)
+    monkeypatch.setattr(claudexor_exit_facts, "refresh_route_health", lambda: None)
     monkeypatch.setattr(sm, "_installed_skill_names", lambda: None)
     monkeypatch.setattr(sm, "_reconcile_delegated_runs", lambda *a, **k: None)
     monkeypatch.setattr(sm, "_cursor_refresh_settled_terminals", lambda *a, **k: None)
-    monkeypatch.setattr(sm, "_prune_review_checkouts", lambda stop_event=None: None)
 
     def run(stop_event=None):
         latch = threading.Lock()
@@ -1156,29 +1168,242 @@ def custody_pass(root, monkeypatch):
     return run
 
 
-def test_every_custody_pass_prunes_the_working_copies_with_the_supervisor_probe(custody_pass, monkeypatch):
-    from ouroboros import delegate_custody, subagent_worktrees
+def _recorded_retirers(monkeypatch, inside=None):
+    """Every retirer replaced by a recorder; the names entered, in order (``inside(name)`` then runs in it)."""
+    entered = []
+    for name in RETIRERS:
+        def retire(*_args, _name=name, **_kwargs):
+            entered.append(_name)
+            if inside is not None:
+                inside(_name)
+        monkeypatch.setattr(sm, name, retire)
+    return entered
+
+
+def _finished_copy_pass(name, stop_event=None):
+    """One pass of a finished-copy duty as the tick starts it, on this thread, under a latch of its own."""
+    latch = threading.Lock()
+    latch.acquire()
+    sm._run_terminal_duty(sm.DATA_DIR, name, latch, stop_event)
+    assert not latch.locked()
+
+
+def _wait_until(condition, seconds=10.0):
+    deadline = time.monotonic() + seconds
+    while not condition() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    return condition()
+
+
+def test_the_custody_pass_calls_no_retirer_and_each_finished_copy_pass_runs_its_own_in_order(custody_pass, monkeypatch):
+    entered = _recorded_retirers(monkeypatch)
+    custody_pass()
+    assert entered == [], "the custody pass retires no copy: a finished copy never waits behind its delegated reconcile"
+    _finished_copy_pass(COPY_PASS)
+    assert entered == list(RETIRERS[:5])
+    entered.clear()
+    _finished_copy_pass(REVIEW_PASS)
+    assert entered == ["_prune_review_checkouts"]
+
+    entered.clear()
+    closed = threading.Event()
+    closed.set()
+    for name in (COPY_PASS, REVIEW_PASS):
+        _finished_copy_pass(name, closed)
+    assert entered == [], "a closed generation starts no retirer"
+    closing = threading.Event()
+    monkeypatch.setattr(sm, "_prune_delegated_snapshots", lambda *_a: entered.append("snapshots") or closing.set())
+    _finished_copy_pass(COPY_PASS, closing)
+    assert entered == ["_prune_worktrees", "snapshots"], "the generation closed mid-pass: no further retirer starts"
+
+
+def test_the_copy_retirement_pass_hands_its_retirers_the_supervisor_probe_and_its_generation_token(
+        root, open_generation, monkeypatch):
+    from ouroboros import copy_environments, delegate_custody, subagent_worktrees, workspace_preflight
     import supervisor.queue as queue
 
     def probe(_task_id):
         return False
 
-    calls = []
+    calls, stops = [], {}
     monkeypatch.setattr(queue, "task_settlement_liveness", probe)
-    monkeypatch.setattr(subagent_worktrees, "prune_orphans",
-                        lambda **kw: calls.append(("worktrees", kw)) or {"removed": 0, "kept": 1})
-    monkeypatch.setattr(subagent_worktrees, "prune_execution_snapshots",
-                        lambda open_ids: calls.append(("snapshots", open_ids)) or {"removed": [], "kept": []})
+    monkeypatch.setattr(sm, "_prune_engine_runtimes", lambda: None)
+    monkeypatch.setattr(sm, "_record_engine_pass", lambda: None)
     monkeypatch.setattr(delegate_custody, "custody_log_unreadable", lambda _root: False)
     monkeypatch.setattr(delegate_custody, "open_snapshot_ids", lambda _root: {"snapshot-open"})
 
-    custody_pass()
-    custody_pass()
-    assert calls == [("worktrees", {"live": probe, "reasons": {}, "stop": sm._stop_requested}),
-                     ("snapshots", {"snapshot-open"})] * 2
+    def worktrees(*, live, reasons, stop):
+        calls.append(("worktrees", live, reasons))
+        stops["worktrees"] = stop
+        return {"removed": 0, "kept": 1}
 
-    calls.clear()
+    def snapshots(open_ids, *, stop):
+        calls.append(("snapshots", open_ids))
+        stops["snapshots"] = stop
+        return {"removed": [], "kept": []}
+
+    def environments(data_root, live, *, stop):
+        calls.append(("environments", data_root, live))
+        stops["environments"] = stop
+        return {"removed": [], "kept": 0, "errors": 0}
+
+    def scratch(data_root, live, *, stop):
+        calls.append(("scratch", data_root, live))
+        stops["scratch"] = stop
+        return {"released": [], "holds": [], "errors": []}
+
+    monkeypatch.setattr(subagent_worktrees, "prune_orphans", worktrees)
+    monkeypatch.setattr(subagent_worktrees, "prune_execution_snapshots", snapshots)
+    monkeypatch.setattr(copy_environments, "prune_environments", environments)
+    monkeypatch.setattr(workspace_preflight, "release_finished_scratch", scratch)
+
+    generation = threading.Event()
+    _finished_copy_pass(COPY_PASS, generation)
+    _finished_copy_pass(COPY_PASS, generation)
+    assert calls == [("worktrees", probe, {}), ("snapshots", {"snapshot-open"}), ("environments", root, probe),
+                     ("scratch", root, probe)] * 2
+    assert len(stops) == 4 and not any(stop() for stop in stops.values()), "an open generation ends no retirer's walk"
+    generation.set()
+    assert all(stop() for stop in stops.values()), "each walk ends once the pass's own generation closed"
+
+
+@pytest.fixture
+def idle_tick(custody_pass, monkeypatch):
+    """A supervisor tick on which only the three 600 s duties can be due, each under a latch of this test's own (a
+    pass another test left running holds the process's). ``tick(custody_due)`` returns which of the three it started;
+    the stall rows it queues stay queued (no display pass writes them); every thread it started is joined at the end."""
+    from ouroboros import subscription_census
+    from supervisor import queue, schedule_time, schedule_watch
+
+    now, threads = time.time(), []
+    monkeypatch.setattr(sm, "_LAST_CANCEL_INTENT_SWEEP", [now])
+    monkeypatch.setattr(sm, "_LAST_COLD_CUSTODY_SWEEP", [now])
+    monkeypatch.setattr(sm, "_DELIVERY_WAKE", threading.Event())
+    monkeypatch.setitem(subscription_census._PASS, "dispatched", now)
+    monkeypatch.setattr(sm, "_tick_maintenance_child", lambda: None)
+    monkeypatch.setattr(sm, "dispatch_display_projections", lambda ctx=None: None)
+    for module, due in ((schedule_time, "pass_due"), (schedule_watch, "reads_due")):
+        monkeypatch.setattr(module, due, lambda *_a: False)
+    monkeypatch.setattr(queue, "RUNNING", {})
+    monkeypatch.setattr(queue, "PENDING", [])
+    monkeypatch.setattr(queue, "BUDGET_ROOT_FENCES", {})
+    monkeypatch.setattr(sm, "_DUTIES", {})
+    monkeypatch.setattr(sm, "_CUSTODY_SWEEP_LOCK", threading.Lock())
+    monkeypatch.setattr(sm, "_COPY_RETIREMENT_LOCKS", {name: threading.Lock() for name in sm._COPY_RETIREMENT_LOCKS})
+    monkeypatch.setattr(sm, "_LAST_COPY_RETIREMENT", dict.fromkeys(sm._LAST_COPY_RETIREMENT, 0.0))
+
+    def tracked(**kwargs):
+        threads.append(threading.Thread(**kwargs))
+        return threads[-1]
+
+    monkeypatch.setattr(sm, "threading", SimpleNamespace(Thread=tracked))
+
+    def tick(custody_due=False, stop_event=None):
+        before = len(threads)
+        sm._periodic_supervisor_maintenance([0.0 if custody_due else time.time()], [time.time()], stop_event=stop_event)
+        return [thread.name for thread in threads[before:] if thread.name in ("custody-maintenance", COPY_PASS, REVIEW_PASS)]
+
+    yield tick
+    for thread in threads:
+        thread.join(10)
+    assert not [thread.name for thread in threads if thread.is_alive()]
+
+
+def _due_again(*names):
+    for name in names:
+        sm._LAST_COPY_RETIREMENT[name] = 0.0
+
+
+def _resting(name):
+    return _wait_until(lambda: not sm._COPY_RETIREMENT_LOCKS[name].locked())
+
+
+def test_helper_copies_leave_while_the_custody_pass_and_the_review_copies_pass_still_run(idle_tick, monkeypatch):
+    """Working case of the copy-retirement duty: the custody pass stands inside its delegated reconcile and the review
+    copies' pass inside its prune; a due tick still starts the copy-retirement pass and its retirers run to the end,
+    then again at its next cadence."""
+    reconciling, pruning, release = threading.Event(), threading.Event(), threading.Event()
+
+    def reconcile(*_args, **_kwargs):
+        reconciling.set()
+        assert release.wait(20), "the test releases the custody pass"
+
+    def inside(name):
+        if name == "_prune_review_checkouts":
+            pruning.set()
+            assert release.wait(20), "the test releases the review copies' pass"
+
+    monkeypatch.setattr(sm, "_reconcile_delegated_runs", reconcile)
+    entered = _recorded_retirers(monkeypatch, inside)
+    try:
+        assert idle_tick(custody_due=True) == ["custody-maintenance", COPY_PASS, REVIEW_PASS]
+        assert reconciling.wait(10) and pruning.wait(10) and _resting(COPY_PASS)
+        assert [name for name in entered if name != "_prune_review_checkouts"] == list(RETIRERS[:5])
+        assert sm._CUSTODY_SWEEP_LOCK.locked() and sm._COPY_RETIREMENT_LOCKS[REVIEW_PASS].locked()
+        _due_again(COPY_PASS)
+        assert idle_tick() == [COPY_PASS] and _resting(COPY_PASS)
+        assert [name for name in entered if name != "_prune_review_checkouts"] == list(RETIRERS[:5]) * 2
+    finally:
+        release.set()
+
+
+def test_review_copies_leave_while_the_custody_pass_still_reconciles(idle_tick, monkeypatch):
+    """Working case of the review-copy-retirement duty: the custody pass stands inside its delegated reconcile."""
+    reconciling, release = threading.Event(), threading.Event()
+
+    def reconcile(*_args, **_kwargs):
+        reconciling.set()
+        assert release.wait(20), "the test releases the custody pass"
+
+    monkeypatch.setattr(sm, "_reconcile_delegated_runs", reconcile)
+    entered = _recorded_retirers(monkeypatch)
+    try:
+        assert REVIEW_PASS in idle_tick(custody_due=True)
+        assert reconciling.wait(10) and _resting(REVIEW_PASS)
+        assert "_prune_review_checkouts" in entered and sm._CUSTODY_SWEEP_LOCK.locked()
+    finally:
+        release.set()
+
+
+@pytest.mark.parametrize("duty, standing", [(COPY_PASS, "_prune_worktrees"), (REVIEW_PASS, "_prune_review_checkouts")])
+def test_a_finished_copy_pass_still_running_starts_no_second_one_and_journals_its_stall_once(idle_tick, monkeypatch, duty,
+                                                                                            standing):
+    """Blocked case of each new duty: the pass still running holds its latch, so a due tick starts no second pass
+    of it while the other duty's pass starts freely, and once it has outlived its cadence its stall is journaled
+    once, not on every due tick."""
+    from ouroboros import display_projections, update_generation_facts
+
+    stood, release, counted = threading.Event(), threading.Event(), []
+    monkeypatch.setattr(update_generation_facts, "observe_duty_overrun", counted.append)
+    other = REVIEW_PASS if duty == COPY_PASS else COPY_PASS
+
+    def inside(name):
+        if name == standing:
+            stood.set()
+            assert release.wait(20), "the test releases the standing pass"
+
+    entered = _recorded_retirers(monkeypatch, inside)
+    try:
+        assert idle_tick() == [COPY_PASS, REVIEW_PASS]
+        assert stood.wait(10) and _resting(other)
+        _due_again(COPY_PASS, REVIEW_PASS)
+        assert idle_tick() == [other] and _resting(other), "a due tick starts no second pass of the duty still running"
+        assert not counted and not display_projections._ROWS, "due again, but the pass has not yet run a cadence"
+        sm._DUTIES[id(sm._COPY_RETIREMENT_LOCKS[duty])]["since"] -= sm.CUSTODY_SWEEP_SEC + 1
+        for _tick in range(2):
+            _due_again(duty)
+            assert idle_tick() == []
+        rows = [(row["type"], row["duty"], row["cadence_sec"]) for _line, row in display_projections._ROWS]
+        assert rows == [("host_duty_stall", duty, sm.CUSTODY_SWEEP_SEC)] and counted == [duty], "once, not per due tick"
+        assert entered.count(standing) == 1 and sm._COPY_RETIREMENT_LOCKS[duty].locked()
+    finally:
+        release.set()
+
+
+def test_a_closed_generation_starts_no_finished_copy_pass(idle_tick, monkeypatch):
+    entered = _recorded_retirers(monkeypatch)
     closed = threading.Event()
     closed.set()
-    custody_pass(closed)
-    assert calls == [], "a closed generation retires nothing"
+    assert idle_tick(custody_due=True, stop_event=closed) == [] and entered == []
+    assert idle_tick() == [COPY_PASS, REVIEW_PASS], "the same tick of an open generation starts both"
+    assert _resting(COPY_PASS) and _resting(REVIEW_PASS) and entered

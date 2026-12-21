@@ -226,7 +226,7 @@ PREPARATION_FAILURES = {SCRATCH_UNAVAILABLE: "a dedicated scratch directory",
                         SERVICE_DIRECTORIES_UNAVAILABLE: ("the dedicated scratch directory and download-cache folders "
                                                           "its engine would have been granted")}
 # Under the canonical root, ``<task_id>/<key>.json`` names each record's folder while its task may still
-# reuse the scratch; the custody pass releases it once that task is over (``release_finished_scratch``).
+# reuse the scratch; the copy-retirement pass releases it once that task is over (``release_finished_scratch``).
 OPEN_SCRATCH_DIR = pathlib.Path("state") / "session_scratch"
 # A reviewer seat's record key (``review_session_preparation.seat_service_directories``): held by the
 # seat's copy, not by its task (``session_scratch.seat_hold``).
@@ -466,7 +466,7 @@ def release_finished_scratch(data_root: Any, live: Any, *, stop: Any = None) -> 
     held: List[Tuple[str, str, Any]] = []
     reads, members = TaskReads(root), {}
     owed = owed_declarations(root)
-    with contextlib.suppress(OSError):  # one pass at a time (the custody latch): staged entries are a stopped pass's
+    with contextlib.suppress(OSError):  # one pass at a time (the copy-retirement latch): its own staged entries are a stopped pass's
         for staged in sorted((root / _STAGING_DIR).glob(f"*{_RELEASE_MARK}*")):
             try:
                 task = entry_task_id(staged.name)
@@ -554,7 +554,7 @@ def session_service_directories(gateway: Any, route_id: str, *, access: str, mod
     when the home qualifies (``test_environment.private_scratch_problem``), else under the shared parent. No install,
     no links, and no Git ancestor. The engine never creates, captures or
     deletes them; the instructions declare the scratch disposable before use
-    (``DISPOSABLE_SCRATCH``); the record is noted under its task (``OPEN_SCRATCH_DIR``), the custody
+    (``DISPOSABLE_SCRATCH``); the record is noted under its task (``OPEN_SCRATCH_DIR``), the copy-retirement
     pass retires it once that task is over (``release_finished_scratch``), or its drive's settlement
     does, unless its producer retained it; the cache stays (PERSISTENCE). ``holder`` names another
     owner of the scratch than the task: a reviewer seat's home, whose copy the scratch serves, so the
