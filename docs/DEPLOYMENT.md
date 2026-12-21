@@ -510,6 +510,48 @@ hostname another site's page can still make the browser run GET/HEAD handlers,
 without reading the answers. A hostname that resolves to this machine (DNS
 rebinding) is not told apart either.
 
+## Public Interface Values
+
+An interface can show a few values the operator sets in the core's environment, such
+as an instance name, without any change to its files, so a mounted interface directory
+or an image layer can stay read-only. Each variable named `OUROBOROS_UI_PUBLIC_<NAME>`
+appears in `GET /api/ui/config` as `<NAME>` with the value as written. Use upper-case
+names for portability: POSIX preserves case and Python reports Windows environment
+names in upper case.
+
+With the [headless CLI installed by uv](../README.md#headless-cli-with-uv), start the core with:
+
+```bash
+OUROBOROS_UI_PUBLIC_INSTANCE_LABEL="Staging" ouroboros server
+```
+
+In a [source checkout](../README.md#run-from-source) prepared with `uv sync --locked`,
+use `uv run --locked ouroboros server` instead. The desktop app's CLI helper does not
+include the `server` command. In PowerShell, set
+`$env:OUROBOROS_UI_PUBLIC_INSTANCE_LABEL = "Staging"` before the launch command.
+In Docker, pass the value to the one-off `run` that the recipes use:
+
+```bash
+docker compose -f packaging/docker/compose.yaml run --rm --service-ports \
+  -e OUROBOROS_UI_PUBLIC_INSTANCE_LABEL=Staging image
+```
+
+For a lasting service put the variable under `services.image.environment` in a Compose
+override passed as a second `-f`. The core reads its environment once, at start: restart
+it (in Docker, recreate the container) and reload the page to see a change. The
+[minimal client example](examples/client_views/README.md) shows `INSTANCE_LABEL`
+below its chat form and setup links; the route and its rules are in
+[`CLIENT_CONTRACT.md`](CLIENT_CONTRACT.md#public-values-for-the-interface).
+
+Everyone who can use the API reads every published value, and with no network password
+that is anyone who can reach the port. Never publish a key, token, password or private
+address this way. The Ouroboros-specific prefix avoids picking up generic public
+variables from other programs that share the environment. Reserve it for deliberate
+publication. In Kubernetes, service links build environment variable names from Service
+names, so a Service named `ouroboros-ui-public` or starting `ouroboros-ui-public-` in the
+pod's namespace can inject a variable with this prefix. Avoid such Service names there, or
+set `enableServiceLinks: false` in the pod spec.
+
 ## Extra CA Certificates
 
 For a TLS-inspecting proxy or an endpoint signed by a CA the defaults lack (for

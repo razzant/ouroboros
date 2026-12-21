@@ -26,4 +26,6 @@ a { color: var(--accent); }
 :focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
 #error { color: var(--danger); }
 #messages { padding-left: 24px; }
+.instance { color: var(--muted); font-size: 0.875rem; white-space: pre-wrap; }
+.instance:empty { display: none; }
 @media (max-width: 480px) { body { padding: 16px; } main { padding: 20px; } }
