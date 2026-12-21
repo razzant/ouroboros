@@ -76,6 +76,7 @@ _ADDED_OWNERS = {
     "SUPERVISOR_EVENT_BATCH_MAX_EVENTS": runtime_limits,
     "SUPERVISOR_EVENT_BATCH_MAX_SEC": runtime_limits,
     "SUPERVISOR_EVENT_TAKE_MAX_EVENTS": runtime_limits,
+    "SUPERVISOR_BRIDGE_STOP_CHECK_SEC": runtime_limits,
     "BUDGET_PROJECTION_RETRY_SEC": runtime_limits,
     # The usage store display read's short wait (then the fact is reported unavailable).
     "USAGE_DISPLAY_LOCK_TIMEOUT_SEC": runtime_limits,
