@@ -2502,15 +2502,18 @@ test('Activity keeps a held Continue blocker readable without offering Pause or 
             detail: "the interrupted task's own work is not proven settled; this Continue waits",
             predecessor_task_id: 'pred-1', blockers: [{ kind: 'delegated_run', task_id: 'pred-1', run_id: '',
                 invocation_id: 'unbound', state: 'stop_unknown', stop_outcome: 'pending_invocation_unbound',
-                source: 'delegated_subagent' }] } } }] } }));
+                source: 'delegated_subagent' }, { kind: 'process_exit_unconfirmed',
+                detail: 'launch of process 424242 unobserved' }, { kind: 'process_custody_unreadable' }] } } }] } }));
     routes.set(backgroundUrl, response({ bg_consciousness_enabled: false, works: [projectedWork('pred-1-s1', 'waiting', {
         because: [{ code: 'earlier_work_unconfirmed', text: "Continue starts when the earlier attempt's work is confirmed finished" }],
         controls: [{ action: 'stop', target: 'pred-1-s1' }] })] }));
     const activity = initActivity({ mount, ws });
     await activity.refresh();
     const row = section(mount, 'queue').querySelector('.activity-row');
-    assert.match(row.querySelector('.activity-sub').textContent,
-        /^Waiting · Continue starts when the earlier attempt&#39;s work is confirmed finished · a delegated start has an unknown outcome \(no run was recorded\)$/);
+    assert.equal(row.querySelector('.activity-sub').textContent,
+        'Waiting · Continue starts when the earlier attempt&#39;s work is confirmed finished · '
+        + 'a delegated start has an unknown outcome (no run was recorded); process exit has not been confirmed; '
+        + 'its custody record could not be read');
     assert.ok(row.classList.contains('activity-held'), 'its cause wraps instead of ending in an ellipsis');
     assert.doesNotMatch(row.textContent, /paused \(budget\)/);
     const control = row.querySelector('[data-act="task-control"]');
