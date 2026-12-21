@@ -15,6 +15,7 @@ from __future__ import annotations
 import copy
 import json
 import logging
+from contextlib import nullcontext
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -34,7 +35,9 @@ from ouroboros.owner_held_state import owner_source_row as owner_source_row
 from ouroboros.owner_held_state import persist_held_state as persist_held_state
 from ouroboros.owner_held_state import takes_source as takes_source
 from ouroboros.owner_held_state import uncarried as _uncarried
+from ouroboros.reply_source import captured_selection as captured_selection
 from ouroboros.safety_evidence import CLOSED_STAMP, UNKINDED_STAMP
+from ouroboros.store import StoreError, acquisition_budget
 
 log = logging.getLogger(__name__)
 KIND_RELAY = "relay_entry"
@@ -387,7 +390,6 @@ def relay_sender_facts(root, teller_task_id: str) -> dict:
     """Where a note was written, for the receiving room's note card: the teller's room, else its name ("" for a
     nameless work: the card says `Another work`)."""
     from ouroboros.task_results import load_task_result
-    from ouroboros.store import StoreError
     task = load_task_result(root, teller_task_id) if teller_task_id else None
     if not task:
         return {}
@@ -699,10 +701,12 @@ def inject_relay(ctx, entry: dict, messages: list) -> list:
         reading = living or carried_form_reading(row)
         answered, asker = answered_card_source(row, source_root)
         carried_answer = row.get("corpus_answer") or {}  # a rebuilt quote's card, rejoined by its address
-        replied = (living.get("reply_to") or answered_card_reply(answered, asker)
-                   or card_reference_view(row.get("_owner_corpus_card") or carried_answer.get("reply_to") or {})
-                   or row.get("_owner_reply_target") or reply_target(source_root, row.get("reply_to"))
-                   or accepted_work_card(row.get("reply_to")) or None)
+        # The addressed letter is already admitted. Its optional Reply source must not wait behind progress.
+        with acquisition_budget(0) if addressed else nullcontext():
+            replied = (living.get("reply_to") or answered_card_reply(answered, asker)
+                       or card_reference_view(row.get("_owner_corpus_card") or carried_answer.get("reply_to") or {})
+                       or row.get("_owner_reply_target") or reply_target(source_root, row.get("reply_to"), with_source=addressed)
+                       or accepted_work_card(row.get("reply_to")) or None)
         source = reading.get("source") or row_source(row, "owner_mailbox", source_root)
         teller = entry.get("source_task_id")
         author = reading.get("source_task_id") or asker or carried_answer.get("source_task_id")
@@ -720,9 +724,11 @@ def inject_relay(ctx, entry: dict, messages: list) -> list:
                                              "row_sha256": owner_row_identity(row)["row_sha256"],
                                              "relay_source_root": str(source_root) if source_root and str(source_root) != str(root) else ""},
                                      reply_to=replied)
-        cited = reply_source.append_reply_source(messages, ctx, replied, source_root, owner=True, quoted=row)
         line = carried_quote_line(quote, address=address, input_source=source)
-        content = quote_content(ctx, entry, row, _quote_body(row, line, living, source_root, cited=cited is not None))
+        with acquisition_budget(0) if addressed else nullcontext():
+            cited = reply_source.append_reply_source(messages, ctx, replied, source_root, owner=True, quoted=row)
+            body = _quote_body(row, line, living, source_root, cited=cited is not None)
+        content = quote_content(ctx, entry, row, body)
         loop._append_or_merge_user_message(messages, content, slot=ctx, kind=OWNER_WORDS_KIND)
         owner_held_state.stamp_input(ctx, messages[-1], row, addressed=addressed, source=cited)
         if source == OWNER_PRESS:
@@ -931,26 +937,31 @@ def inject_carried(ctx, entry: dict, messages: list) -> list:
             seen, from_context = bool(sources), any(part.startswith("room_message") for part in sources)
         cited = (addressed_here and (not seen or from_context)  # the row its Reply answers, before its words or fact
                  and reply_source.append_carried_reply(messages, ctx, row, entry))
-        copy_files = not passive_mail(entry) and (
-            not limited_attachments or addressed_here and attachment_root is not None and row_attachments(row, source_root)
+        after_cut = not limited_attachments or (  # None: its first occurrence is unreadable behind a held writer
+            addressed_here and attachment_root is not None and row_attachments(row, source_root)
             and Path(source_root).resolve() == attachment_root
-            and owner_held_state.attachment_source_after_cut(attachment_root, owner_row_identity(row), upper, digest=digest))
+            and owner_held_state.files_after_cut(attachment_root, row, upper))
+        copy_files = not passive_mail(entry) and after_cut is True
         if not seen:
             living = card_input(row, source_root)
             kind = living.get("source") or row_source(row, "")
             line = carried_quote_line(quote, address=address, fact=fact_of, input_source=kind)
             read, bounded = (row, True) if cited else reply_source.carried_passage(ctx, row, source_root)
             note = ""
-            if limited_attachments and addressed_here and not copy_files and (files := row_attachments(row, source_root)):
-                # Give the same receipt as the birth view without annotating the held source row.
-                selected_birth_files(ctx.drive_root, ctx.task_id, [{"attachments": files}], contract, late_rows=set())
-                note = retained_attachments_note(files)
+            if limited_attachments and addressed_here and (files := row_attachments(row, source_root)):
+                owner_held_state.show_files_decision(row, files, pending=after_cut is None)
+                if not copy_files:
+                    if after_cut is not None:  # the same receipt as the birth view, without annotating the held row
+                        selected_birth_files(ctx.drive_root, ctx.task_id, [{"attachments": files}], contract, late_rows=set())
+                    note = retained_attachments_note(files)
             body = _quote_body(read, line, living, source_root, cited=bounded, attachment_note=note)
             loop._append_or_merge_user_message(messages, quote_content(ctx, entry, row, body) if copy_files else body,
                                                slot=ctx, kind=OWNER_WORDS_KIND)
             owner_held_state.stamp_input(ctx, messages[-1], row, addressed=addressed_here, source=cited)
             if kind == OWNER_PRESS:
                 mark_press_arrival(ctx, messages[-1])
+        elif after_cut is None:  # its words stand in view; the first drain that reads the cut decides its files
+            owner_held_state.show_files_decision(row, row_attachments(row, source_root), pending=True)
         elif ctx is not None and copy_files and row_attachments(row, source_root):
             stage_quoted(ctx, entry, row)  # its words stand in the first request; its bytes are on this drive
         if seen and (not addressed_here or not from_context):
@@ -1082,7 +1093,6 @@ def select_return(ctx, relay_id: str) -> tuple[dict, str]:
 def quoted_receipt_sources(root, relay: dict) -> dict:
     """Each quoted source, once in the store that owns it. Resolve old addressless quotes in one batch per store."""
     from ouroboros.dialogue_store import annotation_sources
-    from ouroboros.store import StoreError
 
     found, weak = {}, {}
     for quote in _relay_quotes(relay):
@@ -1493,34 +1503,20 @@ def carry_at_receipt(drive_root, work_id: str, quotes: list, *, went_to: str = "
     return place_at_receipt(drive_root, tree, rows) if rows and not quiet else None
 
 
-def captured_selection(drive_root, row: dict, reply=None) -> dict:
-    """The selected passage a row replies to, its source whole (words and files): the history row, else the source
-    acceptance captured into ``reply`` (``owner_words.reply_target``); ``{}`` for no selection or no source."""
-    stored = row.get("reply_to")
-    if not (isinstance(stored, dict) and stored.get("excerpt")):
-        return {}
-    from ouroboros.chat_references import delivery_reply, has_source
-    from ouroboros.owner_words import reply_target
-
-    target = reply_target(drive_root, delivery_reply(stored, reply))
-    return target if has_source(target) else {}
-
-
-def _delivery_source(root, client_message_id: str, *, source_ref=None, rooms=None):
-    """An accepted delivery names its source directly. Only older id-only deliveries need a uniqueness read."""
+def _delivery_source(root, client_message_id: str, *, source_ref=None, rooms=None, accepted_row=None):
+    """Reuse the row verified by ingress only for its exact reference and writing room."""
     from ouroboros.project_dialogue import owner_message_ref_is_valid, resolve_owner_message_source, unique_inbound_message
-    from ouroboros.store import StoreError
 
     try:
-        if source_ref is not None:
-            if (owner_message_ref_is_valid(source_ref) and source_ref["client_message_id"] == client_message_id
-                    and (rooms is None or source_ref["chat_id"] in rooms)):
-                return resolve_owner_message_source(root, source_ref)
-            return None  # an explicit source that cannot resolve is never replaced by a different row
-        return unique_inbound_message(root, rooms, client_message_id)
+        if source_ref is None:
+            return unique_inbound_message(root, rooms, client_message_id)
+        if (owner_message_ref_is_valid(source_ref) and source_ref["client_message_id"] == client_message_id
+                and (rooms is None or source_ref["chat_id"] in rooms)):
+            return (accepted_row if accepted_row and owner_row_source(accepted_row)[0] == source_ref
+                    else resolve_owner_message_source(root, source_ref))
     except (OSError, StoreError):
-        logging.getLogger(__name__).debug("Owner delivery source %s unavailable", client_message_id, exc_info=True)
-        return None
+        log.debug("Owner delivery source %s unavailable", client_message_id, exc_info=True)
+    return None  # an explicit source that cannot resolve is never replaced by a different row
 
 
 def carry_held_at_receipt(drive_root, work_id: str, row, *, reply=None, tree: str = "") -> Any:
@@ -1542,10 +1538,11 @@ def carry_held_at_receipt(drive_root, work_id: str, row, *, reply=None, tree: st
         logging.getLogger(__name__).warning("Carriage at receipt for %s failed; its drain carries", work_id, exc_info=True)
 
 
-def carry_row_at_receipt(drive_root, work_id: str, chat_id: int, client_message_id: str, reply=None, *, source_ref=None) -> Any:
+def carry_row_at_receipt(drive_root, work_id: str, chat_id: int, client_message_id: str, reply=None, *,
+                         source_ref=None, accepted_row=None) -> Any:
     """``carry_held_at_receipt`` of the accepted chat row the room delivered to ``work_id`` (``server_owner_routing``)."""
     return carry_held_at_receipt(drive_root, work_id, lambda: _delivery_source(
-        drive_root, client_message_id, source_ref=source_ref, rooms={chat_id}), reply=reply)
+        drive_root, client_message_id, source_ref=source_ref, rooms={chat_id}, accepted_row=accepted_row), reply=reply)
 
 
 def carry_relay_at_receipt(root, target: str, entry: dict) -> Any:
@@ -1567,7 +1564,7 @@ def carry_relay_at_receipt(root, target: str, entry: dict) -> Any:
 
 
 def carry_room_context(drive_root, chat_id: int, client_message_id: str, roots: list, went_to: str,
-                       reply=None, *, source_ref=None, delivery_unconfirmed=False) -> None:
+                       reply=None, *, source_ref=None, delivery_unconfirmed=False, accepted_row=None) -> None:
     """After Project routing, carry the accepted row to the other live roots (``addressable_roots``) and their trees.
     ``went_to`` names the recipient; ``ROUTED_BY_HEAD`` names fallback to a head. Unconfirmed routing leaves passive
     copies. Failure for one root stops neither the others nor the original delivery; each drain catches up its tree."""
@@ -1575,7 +1572,7 @@ def carry_room_context(drive_root, chat_id: int, client_message_id: str, roots: 
     from supervisor.queue_timeouts import _task_drive_for_task
 
     try:
-        row = _delivery_source(drive_root, client_message_id, source_ref=source_ref, rooms={chat_id})
+        row = _delivery_source(drive_root, client_message_id, source_ref=source_ref, rooms={chat_id}, accepted_row=accepted_row)
         if not quotable_owner_row(row, drive_root):
             return
         address = owner_row_address(row)

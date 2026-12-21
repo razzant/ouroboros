@@ -6,6 +6,7 @@ Split out of ``supervisor/events.py`` at the module-size boundary;
 
 from __future__ import annotations
 
+from contextvars import ContextVar
 import logging
 from typing import Any, Callable, Dict, Optional, Tuple
 
@@ -13,6 +14,14 @@ from ouroboros.contracts.chat_id_policy import HIDDEN_CHAT_ID, WEB_UI_CHAT_ID
 from supervisor.event_observation import PROGRESS_ANCESTORS_FIELD, carried_activity, progress_ancestors, retained_activity_put
 
 log = logging.getLogger(__name__)
+committed_progress_project: ContextVar[tuple[Dict[str, Any], bool] | None] = ContextVar(
+    "committed_progress_project", default=None)
+
+
+def progress_project(row: Dict[str, Any]) -> bool | None:
+    """A committed step's frozen Project lens applies to its own frame only, not a nested publisher."""
+    fact = committed_progress_project.get()
+    return fact[1] if fact is not None and fact[0] is row else None
 
 
 class ProjectThreadConflict(ValueError):
@@ -502,7 +511,8 @@ def make_server_log_sink(bridge: Any, drive_root: Any, running: Any = None):
                     live_running = getattr(_workers, "RUNNING", None)
                 else:
                     live_running = running
-                obj = address_task_event(live_running, drive_root, dict(obj))
+                if progress_project(obj) is None:
+                    obj = address_task_event(live_running, drive_root, dict(obj))  # the delayed commit already froze its address
             bridge.push_log(obj)
         except Exception:
             log.debug("Server log sink delivery failed", exc_info=True)

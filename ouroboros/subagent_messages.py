@@ -277,6 +277,19 @@ def _requester_of(admission: Mapping[str, Any]) -> str:
     return actor if actor in ("owner", "ouroboros") else "unknown"
 
 
+def terminal_subagent_execution_evidence(result: Mapping[str, Any]) -> Dict[str, Any]:
+    """Project observed child execution only when its terminal envelope carries evidence."""
+    envelope = result.get("subagent_envelope")
+    evidence = envelope.get("execution_evidence") if isinstance(envelope, dict) else None
+    if not isinstance(evidence, dict) or not evidence:
+        return {}
+    receipt: Dict[str, Any] = {"execution_evidence": dict(evidence)}
+    actual_substrate = str(envelope.get("actual_substrate") or result.get("actual_substrate") or "").strip()
+    if actual_substrate:
+        receipt["actual_substrate"] = actual_substrate
+    return receipt
+
+
 def subagent_message_meta(
     record: Mapping[str, Any] | None,
     *,

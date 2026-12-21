@@ -4,6 +4,7 @@ chain files, the resumable archive import with visible coverage, legacy addresse
 export read back by today's chain reader, and concurrent writer processes."""
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import multiprocessing
@@ -13,10 +14,19 @@ import sqlite3
 
 import pytest
 
-from ouroboros import chat_chain, dialogue_import as di, dialogue_positions as dp, dialogue_store as ds, store
+from ouroboros import chat_chain, dialogue_import as di, dialogue_positions as dp, dialogue_retry as retry, \
+    dialogue_store as ds, store, utils
 from ouroboros.utils import iter_jsonl_objects, jsonl_chain_handles, jsonl_generation_signature
 from tests._dialogue import chat_rows, lines, progress_rows, seed
 from tests._store_shared import independent_writer
+from tests.test_dialogue_retry import pinned, seed as retry_seed
+
+
+@pytest.fixture
+def frames(monkeypatch):
+    shown = []
+    monkeypatch.setattr(utils, "_log_sink", shown.append)
+    return shown
 
 
 def chat(cmid="", text="hi", *, chat_id=1, direction="in", ts="2026-10-17T00:00:00+00:00", **extra):
@@ -751,3 +761,249 @@ def test_four_writer_processes_lose_and_duplicate_nothing(tmp_path):
     for previous, following in zip(stored, stored[1:]):
         assert following.seq == previous.seq + len(ds.encode(previous.row).encode("utf-8")) + 1, "the chain coordinates stay contiguous"
     assert ds.stream_end(tmp_path, "progress") == stored[-1].seq + len(ds.encode(stored[-1].row).encode("utf-8")) + 1
+
+
+# append_progress makes one attempt and can read back an unconfirmed COMMIT once.
+# It never emits the live frame, matches an earlier row or writes twice.
+
+ROW = {"chat_id": 1, "ts": "2026-12-17T10:00:00+00:00", "type": "send_message", "task_id": "t", "text": "landed"}
+
+
+def _refuse(monkeypatch, owner, name, error):
+    def refused(*_args, **_kwargs):
+        raise error
+    monkeypatch.setattr(owner, name, refused)
+
+
+def _uncertain(monkeypatch, *, landed=True, then=None):
+    """One COMMIT (or ROLLBACK when not ``landed``), ``then(conn)``, then a lock error ``store.transaction`` cannot
+    confirm as rolled back; later transactions end as usual."""
+    real = store.commit
+
+    def finish(conn, *args, **kwargs):
+        monkeypatch.setattr(store, "commit", real)
+        if landed:
+            real(conn, *args, **kwargs)
+        else:
+            conn.execute("ROLLBACK")
+        if then:
+            then(conn)
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(store, "commit", finish)
+
+
+def _refusal(error):
+    return getattr(error, "reason", None), error.rollback_confirmed, error.store_phase
+
+
+def test_one_attempt_returns_its_receipt_with_no_live_frame_and_no_match(tmp_path, monkeypatch, frames):
+    retry_seed(tmp_path, monkeypatch)
+    first = ds.append_progress(tmp_path, ROW)
+    again = ds.append_progress(tmp_path, ROW)
+    assert (first.stream, first.row, first.duplicate, again.duplicate) == ("progress", ROW, False, False)
+    assert again.seq == first.seq + first.length and progress_rows(tmp_path) == [ROW, ROW]
+    assert frames == []
+
+
+def test_a_held_writer_is_proven_acquisition_contention(tmp_path, monkeypatch):
+    retry_seed(tmp_path, monkeypatch)
+    with pinned(tmp_path, writer=True), store.acquisition_budget(0), pytest.raises(store.StoreBusy) as refused:
+        ds.append_progress(tmp_path, ROW)
+    assert _refusal(refused.value) == ("contention", True, "acquire")
+    assert progress_rows(tmp_path) == []
+
+
+def test_a_lease_refusal_keeps_its_own_reason(tmp_path, monkeypatch):
+    retry_seed(tmp_path, monkeypatch)
+    _refuse(monkeypatch, store, "connection", store.StoreBusy("the store is moving", reason="move_fence"))
+    with pytest.raises(store.StoreBusy) as refused:
+        ds.append_progress(tmp_path, ROW)
+    assert _refusal(refused.value) == ("move_fence", True, "acquire")
+
+
+def test_only_sqlites_own_lock_refusal_is_proven_contention(tmp_path, monkeypatch):
+    retry_seed(tmp_path, monkeypatch)
+    _refuse(monkeypatch, store, "connection", sqlite3.OperationalError("unable to open: file locked by a tool"))
+    with pytest.raises(store.StoreBusy) as refused:
+        ds.append_progress(tmp_path, ROW)
+    assert _refusal(refused.value) == ("unknown", True, "acquire")
+    with pytest.raises(store.StoreBusy) as ordinary:  # the ordinary append keeps its classification
+        ds.append(tmp_path, "progress", ROW)
+    assert ordinary.value.reason == "contention"
+
+
+@pytest.mark.parametrize("message", ["database is locked", "disk I/O error"])
+def test_a_refused_body_is_body_and_not_stored(tmp_path, monkeypatch, message):
+    retry_seed(tmp_path, monkeypatch)
+    _refuse(monkeypatch, ds, "insert_row", sqlite3.OperationalError(message))
+    with pytest.raises(store.StoreError) as refused:
+        ds.append_progress(tmp_path, ROW)
+    assert isinstance(refused.value, store.StoreBusy) is (message == "database is locked")
+    assert _refusal(refused.value)[1:] == (True, "body")
+    assert progress_rows(tmp_path) == []
+
+
+@pytest.mark.parametrize("full", [True, False], ids=["sqlite-full", "row-data-error"])
+def test_commit_refusal_is_retryable_only_for_storage(tmp_path, monkeypatch, frames, full):
+    retry_seed(tmp_path, monkeypatch)
+    lease = store.connection
+    error = sqlite3.OperationalError("database or disk is full") if full else sqlite3.DataError("bad row")
+    if full:
+        error.sqlite_errorcode = getattr(sqlite3, "SQLITE_FULL", 13)  # also exercise the code on Python 3.10
+    endings = []
+
+    class Connection:
+        def __init__(self, conn):
+            self.conn = conn
+
+        def __getattr__(self, name):
+            return getattr(self.conn, name)
+
+        def execute(self, sql, *args, **kwargs):
+            if sql == "COMMIT":
+                assert self.conn.in_transaction
+                assert self.conn.execute("SELECT count(*) FROM dialogue WHERE stream='progress'").fetchone()[0] == 1
+                endings.append(sql)
+                raise error
+            result = self.conn.execute(sql, *args, **kwargs)
+            if sql == "ROLLBACK":
+                assert not self.conn.in_transaction
+                endings.append(sql)
+            return result
+
+    @contextlib.contextmanager
+    def fail_at_commit(path, *args, **kwargs):
+        with lease(path, *args, **kwargs) as conn:
+            yield Connection(conn) if path == ds.path(tmp_path) else conn
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "connection", fail_at_commit)
+        with pytest.raises(store.StoreError) as refused:
+            ds.append_progress(tmp_path, ROW)
+    assert endings == ["COMMIT", "ROLLBACK"]
+    assert _refusal(refused.value)[1:] == (True, "commit")
+    assert refused.value.__cause__ is error
+    assert retry.retryable_progress_error(refused.value) is full
+    assert progress_rows(tmp_path) == []
+    assert ds.append_progress(tmp_path, ROW).row == ROW
+    assert progress_rows(tmp_path) == [ROW] and frames == []
+
+
+@pytest.mark.parametrize("error_type", [sqlite3.OperationalError, sqlite3.DatabaseError])
+@pytest.mark.parametrize("landed", [False, True], ids=["rolled-back", "effect-unknown"])
+def test_required_chat_preserves_the_transactions_rollback_proof(tmp_path, monkeypatch, error_type, landed):
+    retry_seed(tmp_path, monkeypatch)
+    commit, error = store.commit, error_type("disk I/O error")
+
+    def fail_at_commit(conn):
+        assert conn.in_transaction
+        assert conn.execute("SELECT count(*) FROM dialogue WHERE stream='chat'").fetchone()[0] == 2
+        if landed:
+            commit(conn)
+        raise error
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "commit", fail_at_commit)
+        with pytest.raises(store.StoreError) as refused:
+            ds.append(tmp_path, "chat", {**ROW, "delivery_id": "final:t:once"}, idempotent=True)
+    assert type(refused.value) is (store.StoreError if error_type is sqlite3.OperationalError else store.StoreLost)
+    assert refused.value.__cause__ is error
+    assert refused.value.rollback_confirmed is (not landed)
+    assert [row["text"] for row in chat_rows(tmp_path)] == (["seed", "landed"] if landed else ["seed"])
+
+
+def test_required_chat_cold_header_refusal_proves_no_effect_before_the_lease(tmp_path, monkeypatch):
+    retry_seed(tmp_path, monkeypatch)
+    database = ds.path(tmp_path)
+    store.close_connections(database)  # take the same cold open as a fresh delivery-duty thread
+    refusal = sqlite3.OperationalError("database is locked")
+    steps = []
+
+    class BlockedHeader(sqlite3.Connection):
+        def execute(self, sql, *args):
+            steps.append(sql)
+            if sql == "PRAGMA user_version":
+                raise refusal
+            return super().execute(sql, *args)
+
+    row = {**ROW, "delivery_id": "final:t:once"}
+    connect = store.connect
+
+    def cold_connect(target, *args, **kwargs):
+        if target == database:
+            return sqlite3.connect(target, factory=BlockedHeader)
+        return connect(target, *args, **kwargs)
+
+    with monkeypatch.context() as cold:
+        cold.setattr(store, "connect", cold_connect)
+        with pytest.raises(store.StoreBusy) as refused:
+            ds.append(tmp_path, "chat", row, idempotent=True)
+    assert steps == ["PRAGMA user_version"]  # this is neither a BEGIN refusal nor a failed COMMIT
+    assert refused.value.__cause__ is refusal
+    assert _refusal(refused.value) == ("contention", True, "acquire")
+    assert [record["text"] for record in chat_rows(tmp_path)] == ["seed"]
+    ds.append(tmp_path, "chat", row, idempotent=True)
+    assert [record["text"] for record in chat_rows(tmp_path)] == ["seed", "landed"]
+
+
+@pytest.mark.parametrize(("seam", "error"), [("encode", ValueError("unencodable")), ("_plan_first", OSError("chain"))])
+def test_an_error_before_the_write_propagates_unchanged(tmp_path, monkeypatch, seam, error):
+    retry_seed(tmp_path, monkeypatch)
+    _refuse(monkeypatch, ds, seam, error)
+    with pytest.raises(type(error)) as raised:
+        ds.append_progress(tmp_path, ROW)
+    assert raised.value is error
+
+
+@pytest.mark.parametrize("landed", [True, False], ids=["stored", "rolled back"])
+def test_an_unconfirmed_commit_is_read_back_once_at_its_position(tmp_path, monkeypatch, frames, landed):
+    retry_seed(tmp_path, monkeypatch)
+    _uncertain(monkeypatch, landed=landed)
+    if landed:
+        assert ds.append_progress(tmp_path, ROW).row == ROW
+    else:
+        with pytest.raises(store.StoreBusy) as refused:
+            ds.append_progress(tmp_path, ROW)
+        assert _refusal(refused.value) == ("contention", True, "commit")  # proven, and never ``acquire``
+    assert progress_rows(tmp_path) == ([ROW] if landed else []) and frames == []
+
+
+def test_another_row_at_the_position_is_no_effect(tmp_path, monkeypatch):
+    retry_seed(tmp_path, monkeypatch)
+    _uncertain(monkeypatch, then=lambda conn: conn.execute(  # the same length, another row
+        "UPDATE dialogue SET body = replace(body, 'landed', 'Landed') WHERE stream='progress'"))
+    with pytest.raises(store.StoreBusy) as refused:
+        ds.append_progress(tmp_path, ROW)
+    assert _refusal(refused.value)[1:] == (True, "commit")
+    assert [row["text"] for row in progress_rows(tmp_path)] == ["Landed"]
+
+
+@pytest.mark.parametrize("failing", ["read", "expand", "close"])
+def test_a_failed_readback_leaves_the_outcome_unknown_and_writes_once(tmp_path, monkeypatch, failing):
+    retry_seed(tmp_path, monkeypatch)
+    real_transaction, real_whole = ds.transaction, ds.whole_body
+
+    def fails(*_args, **_kwargs):
+        monkeypatch.setattr(ds, "transaction", real_transaction)
+        monkeypatch.setattr(ds, "whole_body", real_whole)
+        raise store.StoreBusy("held", reason="contention")
+
+    @contextlib.contextmanager
+    def closing_fails(*args, **kwargs):
+        monkeypatch.setattr(ds, "transaction", real_transaction)
+        with real_transaction(*args, **kwargs) as conn:
+            yield conn
+        raise store.StoreError("the lease was not returned")
+
+    def arm(_conn):
+        if failing == "close":
+            monkeypatch.setattr(ds, "transaction", closing_fails)
+        else:
+            monkeypatch.setattr(ds, "transaction" if failing == "read" else "whole_body", fails)
+
+    _uncertain(monkeypatch, then=arm)
+    with pytest.raises(store.StoreBusy) as refused:
+        ds.append_progress(tmp_path, ROW)
+    assert _refusal(refused.value)[1:] == (False, "commit")
+    assert progress_rows(tmp_path) == [ROW]

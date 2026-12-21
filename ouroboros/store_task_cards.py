@@ -4,11 +4,12 @@ row per task (``task_cards``, schema 7), never in the task body.
 Every delivered tool result and every model narration changes one of these three facts; a body
 write for that would re-journal a document of up to tens of MB to move one counter. So the card
 has its own row: a row-only writer (``merge``) merges monotonically in SQL (``tool_calls`` never
-goes down, a line is replaced only by one that is not older), creates nothing for a task without a
+goes down, a newer line replaces the held one, one of the held stamp only for a narration writer that
+ordered it as newer or over the line it put there itself), creates nothing for a task without a
 lifecycle row, reads no body, writes no body and leaves ``tasks.write_seq`` (the document signature
 the memos key on) alone. Whole-document writes merge the card values a document carries through the
-same rule, so a stale writer and an import cannot regress a card, and ``encode_document`` stores no
-admissible card value in the body; readers project the row back (``project``: the row wins over a
+same rule and keep the held line at its stamp, so a stale writer and an import cannot regress a card,
+and ``encode_document`` stores no admissible card value in the body; readers project the row back (``project``: the row wins over a
 legacy body copy key by key, keys the body no longer keeps are appended in ``FIELDS`` order), so
 ``Txn.load``, the implicit document reads, the listings, the display views and the export all show
 the card. An inadmissible value (a string count, a negative one, a non-string line) is not a card
@@ -29,18 +30,19 @@ TABLE = "task_cards"
 VERSION = 7  # the store schema version that holds the table
 FIELDS = ("tool_calls", "last_line", "last_line_at")
 SCHEMA = f"CREATE TABLE IF NOT EXISTS {TABLE} (task_id TEXT PRIMARY KEY, tool_calls INTEGER, last_line TEXT, last_line_at TEXT);\n"
-# The monotonic merge: a count never goes down, a line is replaced only by one not older than the
-# held one (an absent new line keeps the held one). The INSERT selects its values so that a task
-# without a lifecycle row inserts nothing (a display observation creates no lifecycle owner).
+# The monotonic merge: a count never goes down; a line replaces a held stamp only when newer, at that stamp
+# only for a writer that ordered it as newer (?6) or over the held line ?7 (an absent new line, or a held
+# stamp alone, keeps the held one). The INSERT selects its values so that a task without a lifecycle row
+# inserts nothing (a display observation creates no lifecycle owner).
+_KEEP = (f"excluded.last_line_at IS NULL OR {TABLE}.last_line_at IS NOT NULL AND (excluded.last_line_at < "
+         f"{TABLE}.last_line_at OR excluded.last_line_at = {TABLE}.last_line_at AND NOT (?6 OR {TABLE}.last_line IS ?7))")
 _MERGE = f"""INSERT INTO {TABLE} (task_id, tool_calls, last_line, last_line_at)
-SELECT ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM tasks WHERE task_id=?)
+SELECT ?1, ?2, ?3, ?4 WHERE EXISTS (SELECT 1 FROM tasks WHERE task_id=?5)
 ON CONFLICT(task_id) DO UPDATE SET
  tool_calls = CASE WHEN excluded.tool_calls IS NULL THEN {TABLE}.tool_calls
   WHEN {TABLE}.tool_calls IS NULL THEN excluded.tool_calls ELSE max({TABLE}.tool_calls, excluded.tool_calls) END,
- last_line = CASE WHEN excluded.last_line_at IS NULL OR excluded.last_line_at < coalesce({TABLE}.last_line_at, '')
-  THEN {TABLE}.last_line ELSE excluded.last_line END,
- last_line_at = CASE WHEN excluded.last_line_at IS NULL OR excluded.last_line_at < coalesce({TABLE}.last_line_at, '')
-  THEN {TABLE}.last_line_at ELSE excluded.last_line_at END"""
+ last_line = CASE WHEN {_KEEP} THEN {TABLE}.last_line ELSE excluded.last_line END,
+ last_line_at = CASE WHEN {_KEEP} THEN {TABLE}.last_line_at ELSE excluded.last_line_at END"""
 
 
 def admissible(document: Mapping[str, Any]) -> Dict[str, Any]:
@@ -107,14 +109,17 @@ def read(txn, task_id: str) -> Optional[sqlite3.Row]:
                             (task_id,)).fetchone()
 
 
-def merge(txn, task_id: str, values: Mapping[str, Any]) -> int:
+def merge(txn, task_id: str, values: Mapping[str, Any], *, equal_replaces: bool = False,
+          over: Optional[str] = None) -> int:
     """Merge ``values`` (``admissible`` keys only) into the task's row: rows changed (0 for an
-    absent task, nothing admissible, or a store without the table)."""
+    absent task, nothing admissible, or a store without the table). A line of the held stamp replaces
+    the held one only with ``equal_replaces`` (a narration its writer ordered as newer) or when the held
+    line is ``over`` (one its writer put there)."""
     held = admissible(values)
     if not held or not present(txn):
         return 0
-    return txn.conn.execute(_MERGE, (task_id, held.get("tool_calls"), held.get("last_line"),
-                                     held.get("last_line_at"), task_id)).rowcount
+    return txn.conn.execute(_MERGE, (task_id, held.get("tool_calls"), held.get("last_line"), held.get("last_line_at"),
+                                     task_id, int(equal_replaces), over)).rowcount
 
 
 def delete(txn, task_id: str) -> None:

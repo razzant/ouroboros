@@ -648,6 +648,7 @@ def place_before_words(ctx: Any, messages: List[Dict[str, Any]], start: int, hea
     drain brings its own row before its own words, and renewal keeps the newest run of words with these rows whole
     (``context_renewal._cut_units``). A child or a delivery without its word's row gets none; a failed read is named."""
     from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, OWNER_WORDS_KIND, RETURN_FACTS_KIND
+    from ouroboros.store import acquisition_budget
 
     if ctx is None or (getattr(ctx, "task_metadata", None) or {}).get("delegation_role") == "subagent":
         return
@@ -661,13 +662,15 @@ def place_before_words(ctx: Any, messages: List[Dict[str, Any]], start: int, hea
     chat = getattr(ctx, "current_chat_id", None)
     try:
         task_id = str(getattr(ctx, "task_id", "") or "")
-        words = [row for row in (_word_row(root, origin, chat, task_id) or _pressed(root, origin) for origin in fresh)
-                 if row is not None and word_to_me(row.row)]
-        if not words:
-            return
-        told: Dict[str, Any] = {}
-        found = facts(root, words[0], Own(root_task_id=task_id), upper=words[-1], since=getattr(ctx, REACH_KEY, None),
-                      delivered=[row.seq for row in words], cards=[_quiz_id(row.row) for row in words], told=told)
+        # The letter is already read. Its optional history view must not hold the next round behind another writer.
+        with acquisition_budget(0):
+            words = [row for row in (_word_row(root, origin, chat, task_id) or _pressed(root, origin) for origin in fresh)
+                     if row is not None and word_to_me(row.row)]
+            if not words:
+                return
+            told: Dict[str, Any] = {}
+            found = facts(root, words[0], Own(root_task_id=task_id), upper=words[-1], since=getattr(ctx, REACH_KEY, None),
+                          delivered=[row.seq for row in words], cards=[_quiz_id(row.row) for row in words], told=told)
         text = _line(root, task_id, found) if found is not None else ""
         later = told.get("later")
         setattr(ctx, REACH_KEY, {"seq": later if later is not None else words[-1].seq + (1 if words[-1].length else 0),

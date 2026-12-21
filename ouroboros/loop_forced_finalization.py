@@ -1495,8 +1495,9 @@ def _forced_final_answer(
     # recovered from a control body must not be discarded as a truncated draft,
     # and a stale-evidence retention keeps its own reason (#447/issue-449).
     from ouroboros.context_window import publish_start_outcome
+    from ouroboros.loop_completion_schema import record_stopped_completion
     from ouroboros.loop_delivery import (
-        carry_forced_selection, forced_completion_call, record_forced_completion, record_stopped_completion,
+        carry_forced_selection, forced_completion_call, record_forced_completion,
     )
 
     # An adopted native completion request (a reply complete apart from that one call and a provider length

@@ -859,6 +859,7 @@ def _build_task_done_event(
         "status": str(stored_result.get("status") or ""),
         "_is_direct_chat": bool(task.get("_is_direct_chat")),
         "execution_owner": stored_result.get("execution_owner") or task.get("_execution_owner") or {},
+        **({"_child_answer_id": send_event["delivery_id"]} if task.get("delegation_role") == "subagent" and send_event.get("delivery_id") else {}),
         **({"typed_routing_action": typed_routing_action} if typed_routing_action else {}),
         **({"model_execution": send_event["progress_meta"]["model_execution"]}
            if "model_execution" in send_event.get("progress_meta", {}) else {}),
@@ -895,8 +896,8 @@ def emit_task_results(
 ) -> None:
     """Emit all end-of-task events to supervisor and run post-task processing.
 
-    A registered root answer goes live before cost and result storage (owner 1A(1)).
-    A selected answer without that debt commits its result before sending.
+    A root answer takes its ordinary live path before cost and result storage, even if the outbox refused.
+    A selected answer without outbox registration still commits through the result's publication gate.
     The buffered task_done reports the stored status.
     """
     from ouroboros.subagent_bootstrap import actor_first_terminal_projection
@@ -1014,7 +1015,7 @@ def emit_task_results(
                                            if key in task["metadata"]}
     if _ordinary and not quiet:
         pending_events.append(send_event)
-    # Every root registers its full answer payload in the durable outbox BEFORE
+    # Every addressed root attempts to register its full answer in the durable outbox BEFORE
     # the live send and the result write, including the nonblocking post-task
     # lane. After a crash, boot replays the owed row without scanning
     # task_results; reversing these writes could strand a terminal result with
@@ -1032,8 +1033,8 @@ def emit_task_results(
             send_event, task, terminal_status=terminal_status,
             post_task_open=not task.get("_skip_post_task_synthesis") and not _root_post_task_already_completed(env, task),
         )
-        if register_final_answer_owed(task, send_event, env_drive_root=env.drive_root,
-                                      **({"publication": publication} if publication else {})) == OWED_REGISTERED:
+        if register_final_answer_owed(task, send_event, env_drive_root=env.drive_root, publication=publication,
+                                      result_usage=usage if event_queue is not None else None) == OWED_REGISTERED:
             if publication:  # an already owed or delivered answer needs no new rename
                 ctx._selected_answer_context = None
                 publication = None
@@ -1066,8 +1067,8 @@ def emit_task_results(
         except Exception:
             log.warning("Failed to log task eval event", exc_info=True)
 
-    # Answer first (owner 1A(1)) once outbox debt is registered; without outbox debt the local
-    # result write below commits the selected publication first before any live put.
+    # Answer first (owner 1A(1)), even if outbox registration was refused. Without that debt, a
+    # selected publication still needs the result write below before its first live put.
     if not publication:
         complete_publication()
     task_cost_fields = _task_cost_fields(env, task)
@@ -1118,8 +1119,7 @@ def emit_task_results(
     ))
     # NOTE: task_done is NOT written to events.jsonl here.
     # It goes through EVENT_Q → supervisor _handle_task_done → append_jsonl.
-    # This ensures causal ordering: send_message reaches the UI before task_done,
-    # preventing the live card from collapsing before the assistant reply arrives.
+    # This keeps the reply ahead of Done: a held answer's fence also defers publication of the terminal card.
     restart_reason = str(getattr(ctx, "pending_restart_reason", "") or "").strip()
     evolution_restart = bool(getattr(ctx, "pending_restart_is_evolution", False))
     if restart_reason:

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -916,7 +917,7 @@ def _sent_card(chain) -> dict:
 _ROOT_ADDRESS = {"kind": "telegram", "conversation_id": "42", "bot_id": "123", "host_address": "root"}
 
 
-def _dispatch(chain, row, monkeypatch):
+def _dispatch(chain, row, monkeypatch, *, during=None, also=()):
     """The accepted row through the owner router as server.py hands it over: the turns it started, its source."""
     from ouroboros import server_owner_routing as routing
 
@@ -929,16 +930,20 @@ def _dispatch(chain, row, monkeypatch):
     monkeypatch.setattr(routing, "_route_main_followup", elsewhere)
     monkeypatch.setattr(routing, "addressable_roots", lambda _ctx: SimpleNamespace(rows=lambda *_a: [], gap=None))
     monkeypatch.setattr(routing, "_decision_turn_metadata", lambda _ctx, _room, _cmid, meta, _roots, **_kw: meta)
-    [incoming] = [item for item in chain.queued if item["client_message_id"] == row["client_message_id"]]
-    source = incoming["accepted_source_ref"]
+    sources = []
     ctx = SimpleNamespace(DRIVE_ROOT=chain.data, handle_chat_direct=lambda *args, **kwargs: started.append((args, kwargs)))
-    routing._route_owner_message(chain.bus, ctx, {
-        "chat_id": 42, "text": row["text"], "log_text": row["text"], "image_caption": "", "image_data": None,
-        "client_message_id": row["client_message_id"], "task_constraint": None, "origin_message_ref": source,
-        "accepted_source_row": incoming["accepted_source_row"],
-        "task_metadata": {**(incoming.get("task_metadata") or {}), "_host_operation": True},
-        "source": "skill:telegram", "received_at": row["ts"]})
-    return started, source
+    with during(ctx) if during is not None else nullcontext():
+        for saved in (row, *also):
+            [incoming] = [item for item in chain.queued if item["client_message_id"] == saved["client_message_id"]]
+            source = incoming["accepted_source_ref"]
+            sources.append(source)
+            routing._route_owner_message(chain.bus, ctx, {
+                "chat_id": 42, "text": saved["text"], "log_text": saved["text"], "image_caption": "", "image_data": None,
+                "client_message_id": saved["client_message_id"], "task_constraint": None, "origin_message_ref": source,
+                "accepted_source_row": incoming["accepted_source_row"],
+                "task_metadata": {**(incoming.get("task_metadata") or {}), "_host_operation": True},
+                "source": "skill:telegram", "received_at": saved["ts"]})
+    return started, sources[0]
 
 
 def _answer(chain, turn, source, text, room=None, metadata=None):
@@ -996,10 +1001,147 @@ def test_a_reply_about_a_helper_runs_in_its_project_and_quotes_that_helpers_card
         assert (sent, form["reply_to_message_id"], form["allow_sending_without_reply"]) == ("sendMessage", quoted, False)
 
 
-def test_a_reply_to_a_retired_project_card_is_refused_once_and_a_reply_to_that_refusal_is_ordinary(owner_bot, monkeypatch):
-    from types import SimpleNamespace
+@pytest.mark.parametrize("writer", [None, "slot", "retry"])
+def test_a_reply_to_a_retired_project_card_is_refused_once_and_a_reply_to_that_refusal_is_ordinary(owner_bot, monkeypatch, writer):
+    from ouroboros import custody_owed, dialogue_retry, dialogue_store, projects_registry as pr, store
+    from ouroboros.gateway.host_service import _accepted_inbound, _operation_state
+    from ouroboros.server_owner_routing import _settle_refused
+    from tests.test_progress_intake import _hold_progress_commit
 
-    from ouroboros import projects_registry as pr
+    chain = owner_bot
+    card = _helper_card(chain, "scheduled", "🗓️ Scheduled subagent helper (reviewer): check the tables")
+    pr.begin_project_deletion(chain.data, chain.project["id"])
+    pr.complete_project_deletion(chain.data, chain.project["id"])
+    row = chain.says(62, "Is it still running?", reply=card)
+    assert row["reply_to"]["address"] == "task:helper" and row["reply_to"]["telegram_room_chat_id"] is None
+    during, also = None, ()
+    if writer:
+        other = chain.says(63, "Do the tables still exist?", reply=card)
+        assert other["reply_to"]["telegram_room_chat_id"] is None
+        also = (other,)
+        monkeypatch.setattr(dialogue_store, "probed_tier", lambda _root: store.TIER_NAME)
+        dialogue_store.retier(chain.data)
+        monkeypatch.setattr(dialogue_retry, "MAX_ROWS", 1)  # two refusals still fit the separate required-fact owner
+        for key, value in {"_FACTS": {}, "_wake": None, "_wake_sent": False}.items():
+            monkeypatch.setattr(custody_owed, key, value)
+
+        @contextmanager
+        def during(ctx):
+            with _hold_progress_commit(ctx, monkeypatch, retry=writer == "retry") as assert_held:
+                yield
+                assert_held()
+                # An identical record obligation coalesces; another accepted message keeps its own debt.
+                assert custody_owed.pending() == 2
+                _settle_refused(ctx, 42, row["client_message_id"], "reply_target_unavailable")
+                with store.acquisition_budget(0):
+                    assert custody_owed.drain() == 2, "the same known facts remain owed if the duty also meets the lock"
+                assert_held()
+
+    later = {"kind": "telegram", "conversation_id": "42", "bot_id": "999"}  # another bot's later message in this chat
+    chain.bus.activate_update_transport({"chat_id": 42, "transport": later})
+    started, _source = _dispatch(chain, row, monkeypatch, during=during, also=also)
+    assert started == [], "never Main, never the retired room"
+    ack, *other_acks = [event for _topic, event in chain.events if event.get("annotation_type") == "routing_ack"]
+    assert ack["transport"] == {**_ROOT_ADDRESS, "host_address": "reply"}, "it answers in the bot and chat he wrote to"
+    assert chain.bus.chat_transport(42) == later, "the chat's binding stays its own"
+    (method, form, refusal), = [call for call in chain.calls if call[1].get("reply_to_message_id") == 62]
+    assert (method, form["text"], form["reply_to_message_id"]) == (
+        "sendMessage", "Not started: the message or card you replied to is unavailable", 62)
+    # The named operation ends where it was accepted, refused as its one notice said, after any restart too.
+    host = SimpleNamespace(data_dir=chain.data)
+    if writer:
+        assert len(other_acks) == 1 and custody_owed.pending() == 2
+        assert "refused" not in dialogue_store.dispatch_facts(chain.data, 42, row["client_message_id"])
+        assert custody_owed.drain() == 0 and custody_owed.drain() == 0
+        assert dialogue_store.dispatch_facts(chain.data, 42, other["client_message_id"])["refused"] == form["text"]
+    else:
+        assert not other_acks
+    state = _operation_state(host, _accepted_inbound(host, 42, row["client_message_id"]))
+    assert (state["status"], state["text"]) == ("failed", "Not started: the message or card you replied to is unavailable")
+    from ouroboros import process_custody
+
+    with monkeypatch.context() as restarted:
+        restarted.setattr(process_custody, "_SESSION_ID", "replacement-after-refusal")
+        assert _operation_state(host, _accepted_inbound(host, 42, row["client_message_id"])) == state
+    assert [call[1]["reply_to_message_id"] for call in chain.calls if call[1].get("text") == state["text"]] == (
+        [62, 63] if writer else [62]), "one visible notice per operation, including after the record retry"
+    before = len(chain.calls)
+    again = chain.says(64 if writer else 63, "Then do it in Main", reply=refusal)
+    assert again is not None and not again.get("reply_to"), "the refusal names no row: this chat's ordinary turn, unquoted"
+    assert chain.calls[before:] == [], "nothing refused and nothing noted"
+
+
+@contextmanager
+def _held_writer_commit_released_by_close(root, monkeypatch):
+    """The real name-tier lock stays held through the consumer assertions, the proven
+    ``_hold_progress_commit`` seam from ``tests.test_progress_intake`` (only our step's own
+    transaction is held); the supervisor's exit door joins that writer through close(), so the
+    hold ends exactly at the seam AC4 saves after."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from ouroboros import dialogue_store, store
+
+    commit_started, release = threading.Event(), threading.Event()
+    insert, commit = dialogue_store.insert_row, store.commit
+    progress_conn = None
+    row = {"chat_id": 1, "direction": "out", "task_id": "web-reader",
+           "text": "A progress step", "ts": "2026-01-01T00:00:00+00:00"}
+
+    def observe_insert(conn, stream, seq, record, *args, **kwargs):
+        nonlocal progress_conn
+        insert(conn, stream, seq, record, *args, **kwargs)
+        if stream == "progress" and record == row:
+            progress_conn = conn
+
+    def hold_commit(conn):
+        nonlocal progress_conn
+        if conn is progress_conn:
+            progress_conn = None  # the cold cutover check also commits; hold only our step's transaction
+            assert conn.in_transaction
+            commit_started.set()
+            assert release.wait(5), "the exit door closed the writer without joining its COMMIT"
+        return commit(conn)
+
+    with monkeypatch.context() as held, ThreadPoolExecutor(max_workers=1) as pool:
+        held.setattr(dialogue_store, "insert_row", observe_insert)
+        held.setattr(store, "commit", hold_commit)
+        step = pool.submit(dialogue_store.append_progress, root, row)
+
+        def assert_still_held():
+            assert not step.done(), "the writer already left the gate; the refusal was not tested under contention"
+            with pytest.raises(store.StoreBusy) as blocked, dialogue_store.transaction(
+                    root, write=False, wait_sec=0, existing_only=True):
+                pytest.fail("the genuine dialogue name lock should exclude this reader")
+            assert (blocked.value.store_phase, blocked.value.lock_name, blocked.value.reason) == (
+                "acquire", dialogue_store.LOCK_NAME, "contention")
+
+        def writer_close(*, retain_unwritten):
+            assert retain_unwritten is True  # ordinary restart, with grace remaining
+            assert_still_held()
+            release.set()
+            step.result(timeout=5)  # the close join's effect: the held COMMIT finishes before the door saves
+        try:
+            if not commit_started.wait(5):
+                if step.done():
+                    step.result()  # surface an early writer failure instead of a bare event timeout
+                pytest.fail("the writer never reached COMMIT for the progress row")
+            assert_still_held()
+            yield assert_still_held, writer_close
+        finally:
+            release.set()
+        step.result(timeout=5)
+
+
+def test_an_ordinary_restart_saves_a_held_refusal_after_the_writer_closes(owner_bot, monkeypatch):
+    """AC4: the decided Telegram refusal is owed only while progress holds the dialogue store. An
+    ordinary Restart during that hold used to lose the record with the process, so the next host
+    answered lost instead of failed with the issued reason. The exit door now lands one bounded
+    indexed update per record after the writer closes, and the notice never repeats."""
+    import time
+
+    from ouroboros import (custody_owed, dialogue_store, process_custody, projects_registry as pr, server_control,
+                           store)
     from ouroboros.gateway.host_service import _accepted_inbound, _operation_state
 
     chain = owner_bot
@@ -1008,25 +1150,240 @@ def test_a_reply_to_a_retired_project_card_is_refused_once_and_a_reply_to_that_r
     pr.complete_project_deletion(chain.data, chain.project["id"])
     row = chain.says(62, "Is it still running?", reply=card)
     assert row["reply_to"]["address"] == "task:helper" and row["reply_to"]["telegram_room_chat_id"] is None
-    later = {"kind": "telegram", "conversation_id": "42", "bot_id": "999"}  # another bot's later message in this chat
-    chain.bus.activate_update_transport({"chat_id": 42, "transport": later})
-    started, _source = _dispatch(chain, row, monkeypatch)
+    monkeypatch.setattr(dialogue_store, "probed_tier", lambda _root: store.TIER_NAME)
+    dialogue_store.retier(chain.data)
+    for key, clear in {"_FACTS": {}, "_wake": None, "_wake_sent": False}.items():
+        monkeypatch.setattr(custody_owed, key, clear)
+
+    @contextmanager
+    def during(ctx):
+        with _held_writer_commit_released_by_close(ctx.DRIVE_ROOT, monkeypatch) as (assert_held, writer_close):
+            yield
+            assert_held()
+            assert custody_owed.pending() == 1, "the decided refusal is owed while the writer holds the store"
+            server_control.finish_supervisor_progress(
+                ctx.DRIVE_ROOT, SimpleNamespace(close=writer_close), deadline=time.monotonic() + 10)
+            assert custody_owed.pending() == 0, "the exit door landed the owed refusal after the writer closed"
+            refused = dialogue_store.dispatch_facts(chain.data, 42, row["client_message_id"])["refused"]
+            assert refused == "Not started: the message or card you replied to is unavailable"
+
+    started, _source = _dispatch(chain, row, monkeypatch, during=during)
     assert started == [], "never Main, never the retired room"
-    [ack] = [event for _topic, event in chain.events if event.get("annotation_type") == "routing_ack"]
-    assert ack["transport"] == {**_ROOT_ADDRESS, "host_address": "reply"}, "it answers in the bot and chat he wrote to"
-    assert chain.bus.chat_transport(42) == later, "the chat's binding stays its own"
-    method, form, refusal = chain.calls[-1]
-    assert (method, form["text"], form["reply_to_message_id"]) == (
-        "sendMessage", "Not started: the message or card you replied to is unavailable", 62)
+    notice = [(call[0], call[1]["text"]) for call in chain.calls if call[1].get("reply_to_message_id") == 62]
+    assert notice == [("sendMessage", "Not started: the message or card you replied to is unavailable")]
     # The named operation ends where it was accepted, refused as its one notice said, after any restart too.
     host = SimpleNamespace(data_dir=chain.data)
     state = _operation_state(host, _accepted_inbound(host, 42, row["client_message_id"]))
-    assert (state["status"], state["text"]) == ("failed", "Not started: the message or card you replied to is unavailable")
-    assert len([call for call in chain.calls if call[1].get("text") == state["text"]]) == 1, "a single visible notice"
-    before = len(chain.calls)
-    again = chain.says(63, "Then do it in Main", reply=refusal)
-    assert again is not None and not again.get("reply_to"), "the refusal names no row: this chat's ordinary turn, unquoted"
-    assert chain.calls[before:] == [], "nothing refused and nothing noted"
+    assert (state["status"], state["text"]) == ("failed", notice[0][1])
+    with monkeypatch.context() as restarted:
+        restarted.setattr(process_custody, "_SESSION_ID", "replacement-after-held-refusal")
+        after = _operation_state(host, _accepted_inbound(host, 42, row["client_message_id"]))
+    assert after == state, "the saved record answers failed with the issued reason after the restart, not lost"
+    assert [call[1]["reply_to_message_id"] for call in chain.calls
+            if call[1].get("text") == state["text"]] == [62], "one notice per operation, never repeated"
+
+
+def test_the_exit_door_attempts_only_its_own_decided_refusals_once(tmp_path, monkeypatch):
+    """AC4's one registry: the exit door gives each still-owed decided refusal one zero-wait
+    attempt and only those. Another driver's owed fact is not this door's to write; a busy store
+    keeps the record owed without a wait or a raise, and a record the door lands is never applied
+    again by the ordinary drain that follows it."""
+    from ouroboros import custody_owed, dialogue_store, server_owner_routing, store
+    from ouroboros.server_owner_routing import _settle_refused
+
+    refused, foreign, held = [], [], {"store": True}
+
+    def refuse_dispatch(root, chat_id, client_message_id, cause):
+        refused.append((chat_id, client_message_id, cause))
+        if held["store"]:
+            raise store.StoreBusy("the dialogue name lock is held")
+
+    monkeypatch.setattr(dialogue_store, "refuse_dispatch", refuse_dispatch)
+    for key, clear in {"_FACTS": {}, "_wake": None, "_wake_sent": False}.items():
+        monkeypatch.setattr(custody_owed, key, clear)
+
+    _settle_refused(SimpleNamespace(DRIVE_ROOT=tmp_path), 42, "m62", "reply_target_unavailable")
+    custody_owed.owe(("engine_claim", tmp_path, "publish"), lambda: foreign.append("claim"),
+                     label="engine_claim:publish")
+    assert custody_owed.pending() == 2, "one decided refusal and another driver's fact, the same registry"
+
+    assert server_owner_routing.drain_owed_refusals() == 2, "a held store keeps both owed: no wait, no raise"
+    assert len(refused) == 2 and not foreign, "one more zero-wait attempt at the refusal; the foreign fact untouched"
+
+    held["store"] = False
+    assert server_owner_routing.drain_owed_refusals() == 1, "the freed store lands the record; the foreign fact stays"
+    assert len(refused) == 3 and refused[-1][:2] == (42, "m62") and refused[-1][2] and not foreign
+
+    custody_owed.drain()  # the ordinary drain: the foreign fact's own driver scope
+    assert len(refused) == 3 and foreign == ["claim"], "the landed refusal is never applied twice"
+    assert custody_owed.pending() == 0
+
+
+def test_the_exit_door_asks_its_remaining_grace_before_each_records_one_attempt(tmp_path, monkeypatch):
+    """AC4's remaining-time check is per record: the door's own grace is asked before each still-owed
+    refusal's single attempt, so a grace that expires mid-pass starts no new store operation; the
+    unattempted record stays owed to its ordinary drivers. No timer, no registry, no wait."""
+    from ouroboros import custody_owed, dialogue_store, server_owner_routing, store
+    from ouroboros.server_owner_routing import _settle_refused
+
+    refused = []
+    held = {"store": True}
+
+    def refuse_dispatch(root, chat_id, client_message_id, cause):
+        refused.append(client_message_id)
+        if held["store"]:
+            raise store.StoreBusy("the dialogue name lock is held")
+
+    monkeypatch.setattr(dialogue_store, "refuse_dispatch", refuse_dispatch)
+    for key, clear in {"_FACTS": {}, "_wake": None, "_wake_sent": False}.items():
+        monkeypatch.setattr(custody_owed, key, clear)
+
+    for message in ("m62", "m63"):
+        _settle_refused(SimpleNamespace(DRIVE_ROOT=tmp_path), 42, message, "reply_target_unavailable")
+    assert refused == ["m62", "m63"], "each decided refusal met the held store once at its decision"
+
+    assert server_owner_routing.drain_owed_refusals(may_start=lambda: False) == 2, \
+        "an expired grace starts no record's new operation: both stay owed, no attempt, no wait"
+    assert refused == ["m62", "m63"], "no store operation was started after the grace had expired"
+
+    held["store"] = False  # the writer has closed: an attempted record now lands
+    once = {"left": True}
+
+    def half_expired():
+        left, once["left"] = once["left"], False  # the first record's attempt fits, the second's does not
+        return left
+
+    assert server_owner_routing.drain_owed_refusals(may_start=half_expired) == 1
+    assert refused == ["m62", "m63", "m62"], "only the record whose attempt still had grace was attempted"
+    assert server_owner_routing.drain_owed_refusals() == 0, "the ordinary door lands the last record"
+    assert refused == ["m62", "m63", "m62", "m63"], "one attempt per record per pass, never two"
+
+
+def test_a_held_writer_leaves_the_turn_a_receipts_unreadable_gap_not_an_empty_list(tmp_path, monkeypatch):
+    """OC2: on a foreground turn the routing-receipts read under acquisition_budget(0) used to turn a
+    held store into a silent acts=[], so a work-reply fallback for the same message read "no receipt
+    exists" and could open a duplicate root. The contract now says the receipts were unreadable.
+
+    The hold is a real competitor at the genuine name tier, a writer thread parked at its COMMIT;
+    what that read actually reads is established first: its placement lookup on the held dialogue
+    store, refused by the lock's own named acquisition. The marker is the turn contract's answer to
+    this seam's read raising at the foreground (the seam's own function below); a non-foreground
+    turn keeps the old silent degrade."""
+    from ouroboros import dialogue_store, store
+    from ouroboros.chat_annotations import append_chat_annotation
+    from ouroboros.server_routing_context import _decision_turn_metadata
+    from tests.test_routing_decision import _decision_ctx, _seed_origin
+
+    _seed_origin(tmp_path, cmid="cm-held", chat_id=1)
+    append_chat_annotation(tmp_path, "cm-held", source_chat_id=1, action="promote_chat_to_task",
+                           target="root-a", target_label="Deck", status="dispatched", routing_token="tok-1")
+    ctx = _decision_ctx(tmp_path)
+    monkeypatch.setattr(dialogue_store, "probed_tier", lambda _root: store.TIER_NAME)  # the genuine name tier
+    dialogue_store.retier(tmp_path)
+
+    with _held_writer_commit_released_by_close(tmp_path, monkeypatch) as (assert_held, _writer_close):
+        assert_held()  # a real competing writer holds the genuine dialogue name lock
+        # what the receipts read actually reads: the placement lookup on the held dialogue store,
+        # proven by its own named acquisition refusal under the foreground's zero-wait budget
+        with pytest.raises(store.StoreBusy) as refused, store.acquisition_budget(0):
+            dialogue_store.annotation_sources(tmp_path, {"cm-held"})
+        assert (refused.value.store_phase, refused.value.lock_name, refused.value.reason) == (
+            "acquire", dialogue_store.LOCK_NAME, "contention"), "the receipts read meets the held lock itself"
+        contract = _decision_turn_metadata(ctx, 1, "cm-held", {}, foreground=True)["routing_contract"]
+        assert contract["message_routing_acts_unavailable"] == "routing receipts unreadable at foreground intake"
+        assert "message_routing_receipt" not in contract, "the held-out read disclosed no receipt as fact"
+
+    free = _decision_turn_metadata(ctx, 1, "cm-held", {}, foreground=True)["routing_contract"]
+    assert "message_routing_acts_unavailable" not in free
+    assert free["message_routing_receipt"]["target"] == "root-a", "the freed store discloses the real act"
+
+    # A non-foreground turn keeps the old silent degrade under the same held read: never a raise,
+    # and the disclosure gap stays a foreground-intake fact, not an invented global one.
+    from ouroboros import routing_wait
+
+    def held_acts(_root, _pairs, **kwargs):
+        raise store.StoreBusy("the routing receipts read met the held store")
+
+    monkeypatch.setattr(routing_wait, "message_routing_acts", held_acts)
+    assert _decision_turn_metadata(ctx, 1, "cm-held", {}, foreground=True)["routing_contract"][
+        "message_routing_acts_unavailable"] == "routing receipts unreadable at foreground intake"
+    quiet = _decision_turn_metadata(ctx, 1, "cm-held", {}, foreground=False)["routing_contract"]
+    assert "message_routing_acts_unavailable" not in quiet, "the old non-foreground degrade works, no gap"
+    assert "message_routing_receipt" not in quiet, "a held-out read is never read as 'no receipt exists'"
+
+
+def test_one_held_store_keeps_the_two_refusals_receipts_apart(tmp_path, monkeypatch):
+    """The boundary between the two refusals one held store produces: the foreground receipts read
+    (OC2) discloses no act and owes nothing, while the decided dispatch refusal (AC4) alone is owed
+    and lands its failed-with-reason record once the store is accessible. One real competitor, two
+    refusals, two different receipts; neither borrows the other's."""
+    from ouroboros import custody_owed, dialogue_store, server_owner_routing, store
+    from ouroboros.chat_annotations import append_chat_annotation
+    from ouroboros.project_dialogue import routing_refusal_cause
+    from ouroboros.server_owner_routing import _settle_refused
+    from ouroboros.server_routing_context import _decision_turn_metadata
+    from tests.test_routing_decision import _decision_ctx, _seed_origin
+
+    _seed_origin(tmp_path, cmid="cm-gap", chat_id=1)
+    append_chat_annotation(tmp_path, "cm-gap", source_chat_id=1, action="promote_chat_to_task",
+                           target="root-a", target_label="Deck", status="dispatched", routing_token="tok-1")
+    ctx = _decision_ctx(tmp_path)
+    monkeypatch.setattr(dialogue_store, "probed_tier", lambda _root: store.TIER_NAME)
+    dialogue_store.retier(tmp_path)
+    # the row sits where the owner router would refuse it: named, accepted, taken by its dispatcher
+    assert dialogue_store.note_dispatched(tmp_path, 1, "cm-gap", process="boundary-door")
+    for key, clear in {"_FACTS": {}, "_wake": None, "_wake_sent": False}.items():
+        monkeypatch.setattr(custody_owed, key, clear)
+
+    cause = routing_refusal_cause("project_route", "project_unavailable", "reply_target_unavailable")
+    with _held_writer_commit_released_by_close(tmp_path, monkeypatch) as (assert_held, _writer_close):
+        assert_held()
+        gap = _decision_turn_metadata(ctx, 1, "cm-gap", {}, foreground=True)["routing_contract"]
+        assert gap["message_routing_acts_unavailable"] == "routing receipts unreadable at foreground intake"
+        assert "message_routing_receipt" not in gap, "the held-out receipts read never discloses an act as fact"
+        assert custody_owed.pending() == 0, "the receipts read is not a refusal: it records and owes nothing"
+        _settle_refused(SimpleNamespace(DRIVE_ROOT=tmp_path), 1, "cm-gap", "reply_target_unavailable")
+        assert custody_owed.pending() == 1 and custody_owed.labels() == ["owner_routing_refusal:1:cm-gap"], \
+            "under the same held lock the decided refusal alone is owed, by its exact key"
+        still = _decision_turn_metadata(ctx, 1, "cm-gap", {}, foreground=True)["routing_contract"]
+        assert "message_routing_receipt" not in still, "the decided refusal never turns the gap into a receipt"
+
+    assert "refused" not in dialogue_store.dispatch_facts(tmp_path, 1, "cm-gap"), \
+        "the gap recorded nothing: only the drain of the decided refusal can answer refused"
+    assert server_owner_routing.drain_owed_refusals() == 0
+    assert dialogue_store.dispatch_facts(tmp_path, 1, "cm-gap")["refused"] == cause, \
+        "the decided refusal lands its failed-with-reason record once the store is accessible"
+    free = _decision_turn_metadata(ctx, 1, "cm-gap", {}, foreground=True)["routing_contract"]
+    assert "message_routing_acts_unavailable" not in free
+    assert free["message_routing_receipt"]["target"] == "root-a", \
+        "the freed store discloses the receipts' real act, not the refusal's reason"
+
+
+def test_a_decided_routing_ack_only_anchors_to_its_own_accepted_telegram_message(bridge):
+    state = _state(bridge.plugin)
+    address = "row:42@2026-01-01T00:00:00+00:00#abcdef123456"
+    reply = {"role": "user", "chat_id": 42, "address": address}
+    transport = {"kind": "telegram", "conversation_id": "42", "bot_id": "123", "host_address": "reply"}
+    ack = {
+        "annotation_type": "routing_ack", "routing_notice_carrier": "routing_ack",
+        "client_message_id": "tg:123:42:62", "source_row_address": address,
+        "reply_to": reply, "transport": transport,
+    }
+    assert state._native_reply_id(bridge.api, "123", 42, ack) == 62  # no local association needed
+    mismatches = {
+        "foreign account in the client id": {"client_message_id": "tg:999:42:62"},
+        "foreign conversation in the client id": {"client_message_id": "tg:123:41:62"},
+        "unbound id": {"client_message_id": "tg:42:62"},
+        "other bot's route": {"transport": {**transport, "bot_id": "999"}},
+        "other chat's route": {"transport": {**transport, "conversation_id": "41"}},
+        "another source row": {"source_row_address": "row:42@2026-01-01T00:00:00+00:00#111111111111"},
+        "another source room": {"reply_to": {**reply, "chat_id": 41}},
+        "another speaker": {"reply_to": {**reply, "role": "assistant"}},
+        "unresolved source": {"reply_to": {**reply, "unresolved": True}},
+        "ordinary reply": {"annotation_type": ""},
+    }
+    for mismatch, fields in mismatches.items():
+        assert state._native_reply_id(bridge.api, "123", 42, {**ack, **fields}) == 0, mismatch
 
 
 def test_a_reply_to_ordinary_words_stays_this_chats_turn_with_its_usual_quote(owner_bot):
