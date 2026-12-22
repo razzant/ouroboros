@@ -400,6 +400,32 @@ def test_a_turn_that_ends_while_its_retry_reads_the_row_answers_that_retry(tmp_p
             lease.release()
 
 
+@pytest.mark.parametrize("quiet", ["paused", "no_wake", None])
+def test_the_retry_of_a_turn_a_stop_ended_before_its_first_write_goes_through_the_door_as_new(tmp_path, monkeypatch, quiet):
+    """#5860: the stop's empty mark is no admitted work. Its retry is heard like a first delivery: a place paused
+    since, or a message no wake names, settles as heard with its reason, and otherwise one turn starts. An owner's
+    Stop, a letter's repeat and hearing meet no row either, so none of them takes the mark for a turn."""
+    from ouroboros import place_arrivals, places
+    from ouroboros.gateway import host_service_places as intake
+    from ouroboros.task_results import load_task_result, write_task_result
+
+    ctx, place, wire, event, admission, captured = _direct_message(
+        tmp_path, lambda **_kwargs: pytest.fail("the dispatch is recorded, not run"), *(() if quiet == "no_wake" else ("mention",)))
+    turn_id, dispatched = captured["id"], []
+    write_task_result(tmp_path, turn_id, "interrupted", result="Task interrupted by an owner-requested managed update.")
+    if quiet == "paused":
+        places.edit_place(tmp_path, place.place_id, "set_state", author="owner", state="paused")
+    monkeypatch.setattr("ouroboros.presence_carrier.dispatch_presence_turn", lambda execution, **_kwargs: dispatched.append(execution))
+    result, execution = intake.presence_intake(ctx, "telegram-bot", admission, event, wire, captured, continuing=2)
+    assert load_task_result(tmp_path, turn_id) is None
+    if quiet is None:
+        assert result is None and dispatched == [execution]
+        return
+    assert result.outcome == "silent" and execution is None and not dispatched
+    assert place_arrivals.heard_replay(tmp_path, turn_id, presence_runner.presence_event_identity(
+        admission.binding_id, event), 2).outcome == "silent"  # recorded, so the same event stays heard
+
+
 def test_two_wakes_held_in_their_money_question_hold_no_hearing_outbox_join_or_shared_worker(tmp_path, monkeypatch):
     """#5597 over HTTP, on the smallest default executor a loop has (``min(32, cpus + 4)``: five workers). Two waking
     events whose total-budget question (the real ``global_limit_refuses``) is held in its ledger read occupy only the

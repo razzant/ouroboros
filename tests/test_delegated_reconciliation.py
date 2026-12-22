@@ -366,10 +366,13 @@ def test_what_the_daemon_says_is_absent_is_closed_not_faulted_forever(tmp_path):
         def get_run(self, rid, **_kw):
             return {"lastSeq": 2, "summary": {"state": "succeeded", "spendUsd": 0.0}}
 
+    from ouroboros.delegate_custody_reconcile import retire_registrations
     from tests._bound_registration import BoundRegistry, owner_facts
+    from tests._store_shared import seed_result
 
     dc._CUSTODY.clear()
     for run_id, task in (("run-gone", "t-gone"), ("run-owns-a-dead-project", "t-also-gone")):
+        seed_result(tmp_path, task, {"_schema_version": 1, "task_id": task, "status": "completed"})
         dc.record_started(tmp_path, dc.RunCustody(
             run_id=run_id, task_id=task, route_id="r", model="m", project_id="prj-ours", **owner_facts("store-a"),
             project_owned=run_id.endswith("project"), root_task_id=task, ledger_root=str(tmp_path)))
@@ -384,6 +387,7 @@ def test_what_the_daemon_says_is_absent_is_closed_not_faulted_forever(tmp_path):
     passes = []
     for _ in range(3):
         passes.append(dc.reconcile_orphaned_runs(tmp_path, {"t-live"}, gateway_factory=_Router))
+        retire_registrations(tmp_path, lambda: ({"t-live"}, ()), gateway_factory=_Router)
         dc._CUSTODY.clear()
     assert [row["action"] for row in passes[0]] == ["absent", "settle_attempted"], passes[0]
     assert passes[1] == [] and passes[2] == [], "a closed run must not be reconciled again"
@@ -393,6 +397,7 @@ def test_what_the_daemon_says_is_absent_is_closed_not_faulted_forever(tmp_path):
     types = _event_types(tmp_path)
     assert "delegate_run_containment_fault" not in types, "absence is not a containment fault"
     assert "delegate_run_project_retire_failed" not in types, "absence IS discharge"
+    assert dc.owned_project_registrations(tmp_path) == [], "the absent registration was asked for and closed"
     # An absent run is CLOSED, not settled: no ledger row is invented for a run the daemon
     # cannot even describe.
     assert "delegate_run_closed_absent" in types

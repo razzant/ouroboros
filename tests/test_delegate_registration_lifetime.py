@@ -6,6 +6,7 @@ import pytest
 
 from ouroboros import delegate_collection, delegate_custody as custody
 from ouroboros.delegate_continuation import bind_continuation
+from ouroboros.delegate_custody_reconcile import retire_registrations
 from ouroboros.owner_continue import binding_sha
 from tests._bound_registration import ROOT, STORE, BoundRegistry, owner_facts
 from tests._store_shared import seed_result, unreadable_result
@@ -51,8 +52,12 @@ def settle(root, gateway, row):
         'state': 'cancelled', 'spendUsd': 0, 'spendEstimated': False}})['settled']
 
 
-def sweep(root, gateway, live):
-    custody.reconcile_orphaned_runs(root, live, gateway_factory=lambda: gateway)
+def sweep(root, gateway, live, handles=()):
+    """The periodic settlement pass, which walks no registration (#5845), then the duty that does."""
+    removed = list(gateway.removed)
+    custody.reconcile_orphaned_runs(root, live, gateway_factory=lambda: gateway, recoverable_handles=set(handles))
+    assert gateway.removed == removed, 'the settlement pass retired a registration no caller named'
+    retire_registrations(root, lambda: (live, set(handles)), gateway_factory=lambda: gateway)
 
 
 @pytest.mark.parametrize('check', ['first', 'final'])
@@ -232,9 +237,8 @@ def test_unknown_authority_or_reserved_owner_keeps_registration(tmp_path, monkey
             'state': 'cancelled', 'spendUsd': 0, 'spendEstimated': False}})['settled']
     else:
         settle(tmp_path, gateway, row)
-    custody.reconcile_orphaned_runs(tmp_path, None if authority == 'unknown_live' else set(),
-        gateway_factory=lambda: gateway,
-        recoverable_handles={(row.task_id, row.run_id, row.invocation_id)} if authority == 'reserved' else set())
+    sweep(tmp_path, gateway, None if authority == 'unknown_live' else set(),
+          {(row.task_id, row.run_id, row.invocation_id)} if authority == 'reserved' else ())
     assert gateway.removed == []
     assert custody.replay(tmp_path)['run'].project_owned
 
@@ -286,8 +290,7 @@ def test_reserved_handle_keeps_only_its_registration_until_released(tmp_path, in
     }[path_fact]
     if path_fact == 'folderless':
         assert recorded['registration_workspace'] == ''  # known no folder, unlike a missing START
-    custody.reconcile_orphaned_runs(tmp_path, set(), gateway_factory=lambda: gateway,
-                                   recoverable_handles={('owner', 'run-a', invocation)})
+    sweep(tmp_path, gateway, set(), {('owner', 'run-a', invocation)})
     distinct = path_fact in {'different', 'folderless'}
     assert gateway.removed == (['project-b'] if distinct else [])
     assert custody.replay(tmp_path)['run-a'].project_owned
@@ -316,9 +319,68 @@ def test_foreign_or_mismatched_invocation_reservation_does_not_keep_registration
     row = seed(tmp_path, invocation_id='inv')
     result(tmp_path, 'owner')
     settle(tmp_path, gateway, row)
-    custody.reconcile_orphaned_runs(tmp_path, set(), gateway_factory=lambda: gateway,
-                                   recoverable_handles={handle})
+    sweep(tmp_path, gateway, set(), {handle})
     assert gateway.removed == ['project']
+
+
+class ManyFolders(Gateway):
+    def registered_root(self, project_id):
+        return f"{ROOT}-{project_id.rpartition('-')[2]}"
+
+
+def finished(root, gateway, n, *, ended=True, **fields):
+    """An ended task whose settled run still owns the registration of a folder of its own."""
+    folder, task = f'{ROOT}-{n}', fields.pop('task_id', f'done-{n}')
+    assert custody.record_start_requested(root, task_id=task, project_id=f'project-{n}', invocation_id=f'inv-{n}',
+                                          daemon_store_id=STORE, request={'prompt': 'Work', 'execution': {'workspaceRoot': folder}})
+    row = seed(root, task_id=task, run_id=f'run-{n}', project=f'project-{n}', invocation_id=f'inv-{n}',
+               registration_root=folder, **fields)
+    result(root, task)
+    if ended:
+        settle(root, gateway, row)
+
+
+def test_no_settlement_finish_or_restart_walks_the_installations_registrations(tmp_path, monkeypatch):
+    """#5845, #5709: a Restart's reconcile and another task's finish end without one question about the registrations
+    this installation still owns, however many; the duty of their own then retires every one."""
+    from ouroboros import delegate_registration_policy as policy
+
+    asked, use = [], policy.registration_use
+    monkeypatch.setattr(policy, 'registration_use', lambda root, record, **kw: (
+        asked.append(str(policy._fact(record, 'project_id'))), use(root, record, **kw))[1])
+    gateway = ManyFolders()
+    for n in range(3):
+        finished(tmp_path, gateway, n)
+    asked.clear()
+    custody.reconcile_orphaned_runs(tmp_path, set(), gateway_factory=lambda: gateway, attach_remote=False)
+    assert asked == [] and gateway.removed == []
+    finished(tmp_path, gateway, 3, task_id='worker', ended=False)  # its run is still open: the finish settles it
+    asked.clear()
+    custody.reconcile_task_runs(tmp_path, 'worker', gateway_factory=lambda: gateway)
+    assert custody.replay(tmp_path)['run-3'].settled
+    assert asked == [] and gateway.removed == []  # its own is continuable too, so it waits for the duty with the rest
+    retire_registrations(tmp_path, lambda: (set(), ()), gateway_factory=lambda: gateway)
+    assert sorted(gateway.removed) == ['project-0', 'project-1', 'project-2', 'project-3']
+
+
+@pytest.mark.parametrize('ends', ['stopped', 'live_unknown'])
+def test_the_registration_duty_ends_between_two_duties_and_a_later_pass_finishes(tmp_path, ends):
+    """The duty asks again before each registration: a generation that stops, or a live set that cannot be read,
+    leaves the rest owed; the current live ids decide, never those of the pass's start."""
+    gateway = ManyFolders()
+    for n in range(3):
+        finished(tmp_path, gateway, n)
+
+    def look():
+        return (set(), ()) if not gateway.removed else None if ends == 'stopped' else (None, ())
+
+    retire_registrations(tmp_path, look, gateway_factory=lambda: gateway)
+    assert gateway.removed == ['project-0'] and custody.replay(tmp_path)['run-1'].project_owned
+    retire_registrations(tmp_path, lambda: ({'done-2'} if len(gateway.removed) > 1 else set(), ()),
+                         gateway_factory=lambda: gateway)
+    assert gateway.removed == ['project-0', 'project-1']  # ``done-2`` came alive again before its turn
+    retire_registrations(tmp_path, lambda: (set(), ()), gateway_factory=lambda: gateway)
+    assert gateway.removed == ['project-0', 'project-1', 'project-2']
 
 
 def test_review_settlement_keeps_immediate_retirement(tmp_path):

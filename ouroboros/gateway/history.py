@@ -59,9 +59,9 @@ from ouroboros.utils import json_dumps_utf8, strip_markdown, utc_now_iso
 log = logging.getLogger(__name__)
 
 
-def notice_view(row, data_dir):
+def notice_view(row, data_dir, *, stop_notices=None):
     live = LIVE.get()
-    return _notice_view(row, drive_root=data_dir, lang=None if live is None else live["language"])
+    return _notice_view(row, drive_root=data_dir, lang=None if live is None else live["language"], stop_notices=stop_notices)
 
 # Hard cap on binding-backed origin rows synthesized per /api/chat/history
 # response (realistically 1-3 per project; the cap keeps the endpoint's
@@ -687,8 +687,9 @@ def _collect_chat_rows(
 ) -> tuple[list, int] | tuple[list, int, set[str]]:
     """Project selected chat entries (or the legacy recent read), with quota/gaps; ``reads``: the
     request's ``TaskReads``, which reads every asking task's questions in one batch."""
-    from supervisor.message_ingress import delivery_facts
+    from supervisor.message_ingress import call_engine_fact, delivery_facts
 
+    from ouroboros.owner_stop_receipt import saved_notice_key, saved_notices
     from ouroboros.secret_requests import quiz_history_view
     from ouroboros.task_reads import TaskReads
     reads = reads if reads is not None else TaskReads(chat_path.parent.parent)
@@ -716,6 +717,8 @@ def _collect_chat_rows(
     try:
         _chat_entries = (_recent_entries(chat_path.parent.parent, "chat", n_human, _chat_counts_toward_quota)
                          if selected_entries is None else selected_entries)
+        stop_rows = (row for row in _chat_entries if (key := saved_notice_key(row)) and row_matches_thread(key[2], row))
+        stop_receipts = saved_notices(chat_path.parent.parent, stop_rows, reads)
         stream_gaps = set(entry_gaps or ())
         reads.prefetch(row.get("task_id") for row in _chat_entries if row.get("type") == "quiz")
         # Window accounting for the response's truncation metadata: how many
@@ -807,6 +810,7 @@ def _collect_chat_rows(
                 rec["attachments"] = attachment_views(entry["attachments"], chat_path.parent.parent)
             if role == "user" and entry.get("text_placeholder") is True:  # host-written text, not the owner's
                 rec["text_placeholder"] = True
+            rec.update(call_engine_fact(role, rec["system_type"], entry.get("host_fact")))  # a call opening's engine, as its echo said
             if role == "user" and isinstance(entry.get("new_work"), dict):  # as its live echo said: taken as new work
                 rec["new_work"] = True
             if rec["system_type"] in {"project_started", "project_handoff", "project_completion_summary"}:
@@ -897,7 +901,7 @@ def _collect_chat_rows(
             # a call's spoken provenance (its caption identity) and the row it is a later version of replay verbatim, or are absent.
             rec.update({field: entry[field] for field in (*SUBAGENT_MESSAGE_FIELDS, "initiator", "continue_requester", "place_origin", "convertible_to_project", "main_message_sent",
                         "card_row", "card_row_id", "card_row_revision", "late_evidence", "narration", "spoken", "version_of") if field in entry})
-            rec.update(notice_view(entry, chat_path.parent.parent))
+            rec.update(notice_view(entry, chat_path.parent.parent, stop_notices=stop_receipts))
             combined.append(rec)
     except StoreMigrating:
         raise  # the endpoint's own typed 503 (the store is importing), never a disclosed gap

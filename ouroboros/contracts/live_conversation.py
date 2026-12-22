@@ -76,7 +76,10 @@ class LiveConfig:
             if not isinstance(value, str) or value != value.strip() or len(value) > 160:
                 raise RealtimeSetupError("configuration", f"invalid {name}")
         if not isinstance(self.instructions, str) or len(self.instructions) > 8000:
-            raise RealtimeSetupError("configuration", "instructions must be text up to 8000 characters")
+            words = "instructions must be text up to 8000 characters"
+            raise RealtimeSetupError("configuration", words, notice={
+                "code": "call_instructions_invalid", "template": words, "values": {},
+            })
         if self.pause not in PAUSES:
             raise RealtimeSetupError("configuration", f"pause must be one of {PAUSES}")
         if self.enabled and not self.provider:

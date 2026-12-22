@@ -401,6 +401,52 @@ def test_a_call_opening_row_names_itself_on_its_live_echo():
     assert "row_client_message_id" not in projection_fields(owner), "the owner's own row keeps its id alone"
 
 
+_CALL_ENGINE = {"engine": "Fixture engine", "model": "Voice test", "vision": True}
+_CALL_FACT = {"kind": "call_open", "call_id": "synthetic", **_CALL_ENGINE}
+
+
+@pytest.mark.parametrize(("role", "system_type", "fact", "expected"), [
+    ("system", "call_open", _CALL_FACT, {"call_engine": _CALL_ENGINE}),
+    ("system", "call_open", {**_CALL_FACT, "vision": False}, {"call_engine": {**_CALL_ENGINE, "vision": False}}),
+    ("system", "call_open", {"kind": "call_open", "call_id": "synthetic"}, {}),  # an older saved opening
+    ("system", "call_open", {**_CALL_FACT, "engine": ""}, {}),
+    ("system", "call_open", {**_CALL_FACT, "model": 7}, {}),
+    ("system", "call_open", {**_CALL_FACT, "vision": "yes"}, {}),
+    ("system", "call_open", {**_CALL_FACT, "model": "m" * 201}, {"call_engine": {**_CALL_ENGINE, "model": "m" * 201}}),
+    ("system", "call_open", {**_CALL_FACT, "kind": "other"}, {}),
+    ("system", "call_open", "Fixture engine", {}),
+    ("user", "call_open", _CALL_FACT, {}),
+    ("system", "call_heard", _CALL_FACT, {}),
+    ("system", "", _CALL_FACT, {}),
+])
+def test_call_engine_projection_requires_a_typed_system_opening(role, system_type, fact, expected):
+    from supervisor.message_ingress import call_engine_fact
+
+    assert call_engine_fact(role, system_type, fact) == expected
+
+
+@pytest.mark.parametrize("typed", [False, True])
+def test_a_call_opening_keeps_its_words_and_projects_the_same_fact_on_echo_and_replay(tmp_path, monkeypatch,
+                                                                                    healthy_main, typed):
+    bridge, echoes = _web_bridge(tmp_path, monkeypatch)
+    monkeypatch.setattr(message_bus, "load_state", lambda: {})
+    words = "The owner has just opened this call and can hear you now. Engine: Fixture engine, Voice test; sees the shared screen."
+    name = "call:synthetic:open"
+    fact = _CALL_FACT if typed else {"kind": "call_open", "call_id": "synthetic"}
+    bridge.ui_send(words, client_message_id=name, task_metadata={"host_fact": dict(fact)})
+    [history] = _history(tmp_path)
+    [echo] = echoes
+    assert echo["row_client_message_id"] == history["client_message_id"] == name
+    assert echo["row_address"] == history["row_address"]
+    for frame, field in ((echo, "content"), (history, "text")):
+        assert (frame["role"], frame["system_type"], frame["client_message_id"], frame[field]) == (
+            "system", "call_open", name, words)
+        if typed:
+            assert frame["call_engine"] == _CALL_ENGINE
+        else:
+            assert "call_engine" not in frame
+
+
 # --- the owner bot's Reply: one room decision on its accepted row, one physical address for its own turn ------------
 
 def seed_bundled_bridge(root):

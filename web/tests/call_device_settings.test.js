@@ -116,3 +116,28 @@ test('a cancelled microphone test cannot attach to the next test while audio res
         assert.equal(contexts[1].analysers,1);
     } finally { contexts.forEach(context => context.finishResume()); f.restore(); }
 });
+
+test('a camera test that cannot open the camera says the camera; the microphone test keeps the microphone’s words', async () => {
+    const track = Object.assign(new EventTarget(), {stop() {}});
+    let failure = {name:'NotAllowedError'};
+    const f = fixture(async () => { if (failure) throw failure; return {getTracks:() => [track]}; });
+    const status = () => f.node('[data-call-device-status]').textContent;
+    let holder;
+    try {
+        f.click('camera'); await settle();
+        assert.equal(status(), 'Camera access was denied. Allow it in your browser or system settings.');
+        failure = {name:'NotFoundError'};
+        f.click('camera'); await settle();
+        assert.equal(status(), 'No camera is available. Connect one and try again.');
+        f.click('mic'); await settle();
+        assert.equal(status(), 'No microphone is available. Connect one and try again.');
+        failure = {name:'NotAllowedError'};
+        f.click('mic'); await settle();
+        assert.equal(status(), 'Microphone access was denied. Allow it in your browser or system settings.');
+        // Another holder of the camera is named as written, in the camera's sentence.
+        failure = null;
+        holder = await acquire({kind:'camera', owner:'live-call', label:'Live Conversation', keepWhenHidden:true});
+        f.click('camera'); await settle();
+        assert.equal(status(), 'The camera is in use by Live Conversation.');
+    } finally { holder?.release?.(); f.restore(); }
+});

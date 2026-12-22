@@ -2348,13 +2348,13 @@ def register(api):
     # Submit always POSTs the field values as JSON to the component's route
     # (a fieldless action is never read first and POSTs {}); Settings ignores
     # `method` and `target`, so a GET-only route answers 405. Beside the button
-    # appears the answer's `message`, else a summary of its `{state}` objects,
-    # else "Saved." ("Status checked." for a status form, below); a non-2xx
-    # answer, `error` or `ok: false` shows as a failure. A `json` component
-    # shows only its own `value`/`data`, never an answer.
-    # A form whose fields are all disabled is a status (Telegram's Connection):
-    # its neutral button checks again (busy_label) and refills them from the
-    # POST answer, announcing no save; a disabled textarea is shown whole.
+    # displays `message` or a `{state}` summary as written. The host supplies
+    # "Saved." or "Status checked." when neither is present; a status check can
+    # echo its exact acknowledgement. Non-2xx, `error` or `ok: false` shows
+    # failure. A `json` component shows only its own `value`/`data`.
+    # A form with all fields disabled (e.g. Connection) checks again (busy_label),
+    # refills values verbatim from POST and announces no save. Disabled textarea
+    # values are shown in full and stay outside the translation dictionary.
     api.register_settings_section(
         "config",
         title="Search settings",

@@ -7,13 +7,14 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { createExtensions, extensionsPageOf, installedAnswer, mcpServersAnswer } from '../modules/extensions.js';
+import { applyPayload, flushMisses, setMissTransport } from '../modules/i18n.js';
 import { refreshStatus } from '../modules/mcp_settings.js';
 import { initSettings } from '../modules/settings.js';
 import { homeAnswers, searchEntries, searchSettings } from '../modules/settings_home.js';
 import { registerSettingsPage, settingsPageFor } from '../modules/settings_pages.js';
 import { HOME_ROWS, rowById, rowsOf } from '../modules/settings_rows.js';
 import { canLeavePage, capturePagePlace, createPageNavigation } from '../modules/page_navigation.js';
-import { settle, world } from './helpers/settings_dom.js';
+import { settle, Stub, world } from './helpers/settings_dom.js';
 
 function memoryStorage(t) {
     const saved = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
@@ -69,6 +70,8 @@ function sectionWorld(t, { wide = false, draft = false, realTools = false } = {}
     const store = memoryStorage(t), history = [];
     const base = world(t, { history: { pushState: () => history.push('push'), back: () => history.push('back') } });
     const { env, state, layers } = base;
+    // A language test below leaves the overlay's translator standing for the process: in this fixture it finds no text.
+    env.document.createTreeWalker = () => ({ nextNode: () => null });
     const previousObserver = Object.getOwnPropertyDescriptor(globalThis, 'ResizeObserver'), observers = [];
     globalThis.ResizeObserver = class {
         constructor(callback) { this.callback = callback; this.targets = new Set(); observers.push(this); }
@@ -621,5 +624,54 @@ for (const wide of [false, true]) {
         await w.close('button');
         assert.equal(w.state.activePage, 'settings');
         assert.equal(w.env.document.activeElement === doorRow, true);
+    });
+}
+
+// A level put aside with unsaved words stands outside the document while the language changes, where the overlay does not
+// reach (an English switch restores `document.body` only): reopened, it says its fixed words in the language of now, as the
+// same nodes with the same draft. The fixture walks no text, so the page's accessible name stands for the form's fixed words.
+const LANGUAGES = {
+    ru: { language: 'ru', revision: 1, entries: { 'Server form': { text: 'Форма сервера' } } },
+    de: { language: 'de', revision: 1, entries: { 'Server form': { text: 'Serverformular' } } },
+    en: { language: 'en', english: true, revision: 1, entries: {} },
+};
+// The overlay's own pass, with no `ouro:language-changed` for the other listeners of the world.
+function say(name) {
+    const kept = globalThis.window;
+    globalThis.window = undefined;
+    try { applyPayload(LANGUAGES[name]); } finally { globalThis.window = kept; }
+}
+for (const [leg, before, away, expected] of [
+    ['English comes while it is away', 'ru', 'en', 'Server form'],
+    ['another language comes while it is away', 'en', 'de', 'Serverformular'],
+]) {
+    test(`a form kept aside with unsaved words returns in the language of now, as the same nodes (${leg})`, async t => {
+        const w = sectionWorld(t, { draft: true });
+        w.env.document.documentElement = new Stub('html');
+        setMissTransport(() => Promise.resolve(null));
+        try {
+            await w.section.open('tools', { map: true }); await settle();
+            w.section.go('tools/slack'); await settle();
+            const original = w.bodies.get('tools/slack'), page = original.closest('.settings-page');
+            original.querySelector('[data-draft]').value = 'kept words';
+            // A stub element does not say it is one: the overlay reads a root's own attributes only for an element.
+            Object.assign(page, { nodeType: 1 });
+            page.setAttribute('aria-label', 'Server form');
+            const words = () => page.getAttribute('aria-label');
+            say(before);
+            const left = before === 'ru' ? 'Форма сервера' : 'Server form';
+            assert.equal(words(), left, 'the page on screen is said by the overlay');
+            await w.close('button');
+            assert.equal(page.parentElement, null, 'put aside, outside the document');
+            say(away);
+            assert.equal(words(), left, 'the overlay does not reach a page outside the document');
+            w.section.go('tools/slack'); await settle();
+            assert.equal(page.parentElement !== null, true);
+            assert.equal(words(), expected, 'back in the document it says its words in the language of now');
+            assert.equal(w.bodies.get('tools/slack'), original, 'the form is not mounted again');
+            assert.equal(w.mounted.filter(path => path === 'tools/slack').length, 1);
+            assert.equal(w.gone.includes('tools/slack'), false);
+            assert.equal(original.querySelector('[data-draft]').value, 'kept words');
+        } finally { say('en'); await flushMisses(); }
     });
 }

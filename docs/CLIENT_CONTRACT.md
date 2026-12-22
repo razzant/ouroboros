@@ -405,11 +405,21 @@ Send `{"type": "chat", "content": "...", "client_message_id": "<unique id>", "ch
 `register_live_conversation` registration; its explicit configuration selects
 the provider, native model, voice, duration and per-connection exposure reserve.
 The beta is off by default. Credentials alone never enable it. Admission uses
-the ordinary owner ingress and current common context. Repeating the same
-message ID rejoins its existing call; a different message ID in an active room
-is refused.
+the ordinary owner ingress and current common context. A request for a room
+with a joinable call returns that call, even with a different request message ID.
+The host gives a new call its own opening row ID, separate from the request ID.
 `CallOpenResponse` returns `{call_id, ws_path, vision, joined?}`.
-Failure returns `{ok:false, code, error}` with its HTTP status.
+Talk failures carry `{ok:false, code, error}` with their HTTP status. A missing
+saved model adds `notice: {code:"model_unavailable", template, values:{model}}`
+to Talk (409) and Calls Save (400). The Calls Save instruction limit (400) adds
+`notice: {code:"call_instructions_invalid", template, values:{}}`. Translate known
+templates with literal values. `error` remains the original reason for Details or fallback.
+The `call_open` System row may carry `call_engine: {engine, model, vision}`
+in the ordinary chat echo and in history. Use it to say the engine line in
+the call card: translate the words selected by `vision`, and fill the engine
+and model as literal names. With no typed fact, use the old English engine
+line from the row. The echo's `row_client_message_id` names the opening itself;
+the recorded words and identity stay the same.
 
 The separate `/ws/call/{call_id}` socket carries JSON controls and
 binary PCM16 media. `GET /api/contract` publishes its header, payload limits
@@ -428,10 +438,12 @@ latest one that is not `ok`. Show it as information, never as an ending.
 Caption text has no byte cutoff. Append a partial caption's text to its item
 unless `replace:true` marks cumulative/revised text that replaces it; a final
 caption carries the item's whole text. `flush.epoch` invalidates older
-playback. A closed state carries its reason,
-detail and optional next action. A socket the server closes with reason
+playback. A closed state carries its reason, detail and optional next action.
+When the host writes the detail, `notice` may carry its typed phrase
+(`CallNotice`); render its template and keep its values literal. A socket closed with reason
 `call_closed` (the call ended, possibly before the peer's hello) may never receive
-that state; the room's System row says how the call ended. The ordinary chat
+that state; the room's System row keeps the original ending and can carry its typed clauses.
+Host-written refusals keep names as values there; a provider's own words remain literal. The ordinary chat
 socket also publishes `conversation_finished` with `chat_id`, `call_id`,
 `task_id` and `reason`.
 
@@ -475,7 +487,7 @@ In a Main or Project response, `window.latest_message` names the latest eligible
 - **Progress rows** (`is_progress: true`) carry the task-progress facts of live `chat` progress frames (`ChatOutbound`).
 - **Tool counts:** `wait_ended_invocation_ids` names the outer waits already included in this attempt's `tool_errors`, for roots and children. `[]` means none; omission leaves the count's composition unspecified. Only an accepted success of the named invocation in the same task retires that counted error, once; a failure or a wait alone does not. The wait and task outcome remain recorded. A complete matching journal can still discount superseded host errors on the expanded tool row, and successful waits there for older counts without the field.
 - **Program notes:** history and `ChatOutbound` show literal body, `declared_author`, `sender_label` and confirmed ingress. `late_report_id` is a display id, not a return reference; `role: "user"` grants no owner authority. Reply names its author; `program_source` distinguishes `agent_note`, `late_result` and `place_machine`. A skill's `project_notice` stays a signed System bubble, with the skill in search's `sender_label`. The composer skips the receipt line. A saved Reply (`program_source: "agent_note"`, `project_notice: true`) keeps that receipt for old readers; the UI previews the original, else keeps author and address with `unresolved: true` and no snippet.
-- **Host notices:** live frames, history and search can carry `notice` beside the original English System text. `code` identifies the notice; `line` is the rendered phrase and next step, and `phrase` omits the step. Direct socket refusals can omit this rendering to avoid waiting on storage in the command loop. Keep `details` behind a disclosure; a surface without one shows the exact `instruction` under the line. Localize the constant `template` and fill `{name}` slots from string `values`. `terms` maps closed-choice slots to `{text, scope?, code?}`: use the catalog code when present, otherwise the selector's English label. Context labels check `[data-mode="low"]` (or the corresponding mode), then `.chat-context-strip`, then unscoped text. Other text terms match their exact `scope` key even without a mounted element. Matching arbitrary ancestor selectors requires the mounted element. Leave other values literal. A canonical decimal `n` selects the plural form. `parts` replaces the single template with a list of `{template, values, terms?}` clauses joined by one space. For a constant notice without a template use the exact phrase. Resolve `step` through `code:notice.step.<step>`; `step_text` is its English fallback. If any required translation is missing, render the whole notice in English. `line`, `phrase` and `step_text` are projections; words, authorship and identity of the stored row stay unchanged. Authored, signed and narrated messages keep their own words.
+- **Host notices:** live frames, history and search may carry `notice` beside the stored English System text. `code` identifies a one-line notice. `line` includes the next step, `phrase` omits it; direct socket refusals may skip rendering to avoid storage waits. Keep `details` behind a disclosure; otherwise show the exact `instruction` below the notice. Translate the constant `template`, then fill `{name}` slots from literal `values`. `terms` gives closed-choice slots `{text, scope?, code?}`: use the code or English label at its scope. For context labels try `[data-mode="low"]` (or the actual mode), `.chat-context-strip`, then no scope; other terms match exact scope keys. Arbitrary ancestor selectors require a mounted element. Canonical decimal `n` selects plurals. `parts` is a list of clauses joined by one space. `lines` joins literal strings or lists of those clauses with newlines; blank lines and saved excerpts are literal. A multiline notice carries only `lines`. Stop and Wrap up keep the same canonical English chat row across generations. Web history and Find project `lines` from the matching task receipt when it is readable and reconstructs that row's exact English. Older clients and rows without this projection show the stored text. The Web projection may omit the producer's typed leading pictograph; it never examines marks in literal excerpts. Never look up a joined receipt or offer a literal to translation. For a constant notice without a template use its phrase. Resolve `step` by `code:notice.step.<step>`, with English `step_text`. If any required translation is missing, use the complete English text. Presentation does not change stored words, authorship or identity; signed and narrated messages stay literal.
 - **Rows that are not messages.** Do not show these as bubbles:
   - `system_type: "task_summary"` with `schedule_report_only: true` identifies a saved report. Its card links to the run's task result; the report is not a history message.
   - Replay evidence (`system_type` `quiz_answer`, `quiz_closed`, `task_evidence`, or `summary_kind` with `historical_terminal`) can serve cards on other pages; it carries `suggested_name`, `wake_summary` and `schedule_name`. A terminal receipt keeps its publication under `historical_terminal`; on the same numbered attempt a stored authored title or independently coined name replaces the outer name, title (empty if none) and its origin together. A card line's `wake_summary` is its first sentence; `wake_line`, present only where longer, is what to show for it, in the place of a name standing in for that sentence: the work's record (its rows, task reads, `task_done`) says so as `named_by_summary` beside its `suggested_name`, read from the whole record (a name its namer coined is its own, an older one may be the whole gist), a legacy row by that name equal, whole, to the sentence, never where the record has a `title` or an adoption named it. A Main portal takes its row's `task_name`, and shows the line there (the sentence where none is longer) only on that row's frozen `named_by_summary: true`, for that `task_name` or the sentence itself as its name, or on its own record's word; the work's record `title` (all a reload knows of an adoption) or a live adoption ends either, and the mirror's frozen name never replaces the one that record titled. Without either, name and line stay apart. Answers and closures carry the recorded `quiz` with its question's current `question_delivery`, as Main's `project_question_pointer` in a history read does; a full read of the question's own record (a history row, its replay or that pointer, a canonical detail read) that omits the field drops an older owed observation to unknown — the answer row's address proves recording, never receipt — while a delivery a live frame stated since that read began outlives the late snapshot, its stated fact or omission alike, and a partial frame (the census, a live pointer, a lifecycle event) changes nothing by omitting it. A readable saved `quiz_answer` or `quiz_closed` can settle a question card whose decision row lies off the page; an absent or unreadable one decides nothing. A parent's own row you hold other than a delivery, live state or in-room `task_evidence` (even of zero calls) establishes its card; a child's `parent_task_id` alone cannot. Show the child alone until its parent can be placed. A terminal carrier may name `task_terminal_status` and `task_attempt`; a child's words saved without an end name their result's as `outcome_attempt` (or null). `current_outcome` is the stored result's ending under its own `task_attempt`. It revises its row only if both name one attempt or neither names any; otherwise the row keeps its published facts and the outcome is separate, taking no status, words, metrics or clock from the row or another attempt's receipt. Its `terminal_time` is the host's validated fact, else unknown. An older ending settles no reopened attempt. On a revised outcome, `terminal_delivery.scope: "task"` means the affected answer is unknown; a null `preserved_path`, that its copy could not be verified. Routing refusals, `cancel_receipt`, question pointers, answers and closures only reference a task, never conclude it.
@@ -787,12 +799,12 @@ Room writers return saved `cognition` (`context_mode`, `effort_range`, `subagent
 **The file browser** works inside one root: the configured file-browser folder. Without one, a loopback request browses the home folder and a remote one is refused (400). Every path is relative to that root:
 - **Reading:** `GET /api/files/list` (at most 500 entries: the folder's own before its hidden dot entries, directories first in each; `filter=` keeps the names that contain it, ignoring case, before that cap), `read` (text capped at 256 KiB or 120,000 characters), `content` and `download` with `?path=`.
 - **Writing:** `POST /api/files/upload` (multipart `file` and `path`; at most 100 MiB), `mkdir`, `write`, `delete` and `transfer`. Each answers `FileChangeResponse`.
-- **Repeating a write:** `write` overwrites, so it is safe to repeat. `mkdir`, `upload` and a repeated copy answer 409 (the target exists); a repeated `delete` or `move` answers 404.
+- **Repeating a write:** `write` overwrites. A repeated `delete` or `move` answers 404 once its source is gone.
 
 Errors:
 - `..`, control characters or escaping links answer 400.
 - Owner-only files answer 403.
-- A target that already exists answers 409.
+- A destination collision on `mkdir`, `upload` or `transfer` answers 409 with the existing `error` text, `code: "path_already_exists"` and the destination leaf `name`. Translate the fixed message; insert `name` literally. Older or unknown responses retain their error text.
 
 Files produced by tasks are covered in §6.
 

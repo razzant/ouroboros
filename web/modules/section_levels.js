@@ -10,7 +10,7 @@
  * `detail.place`) and whether a page is the one on screen (`onScreen(path)`, what a mounted page asks before a late
  * read repaints it). Each section keeps its own list, band words, landing, search, attention and doors. */
 
-import { patchChromeAttribute } from './i18n.js';
+import { patchChromeAttribute, translateNow } from './i18n.js';
 import { bindScrollFade } from './scroll_fade.js';
 import { settingsPageFor } from './settings_pages.js';
 import { resetSecretReveals } from './settings_secrets.js';
@@ -43,7 +43,8 @@ export function createSectionLevels({ place, pane, layers = null, shown = () => 
     }
 
     // `opener` is the control that opened the level, where focus returns: WebKit does not focus a pressed button.
-    // A level put aside with unsaved words comes back as it was left; any other is drawn anew.
+    // A level put aside with unsaved words comes back as it was left, its fixed words in the language now; any other
+    // is drawn anew.
     function open(path, { row = '', jump = null, under = levels.length, opener = null, view = '' } = {}) {
         while (levels.length > under) close(levels.pop());
         const focused = document.activeElement === document.body ? null : document.activeElement;
@@ -59,7 +60,13 @@ export function createSectionLevels({ place, pane, layers = null, shown = () => 
         }
         // Only the arriving page moves (settings.css): the one that leaves is gone at once.
         arrive(level.el);
-        if (level.el.parentElement !== pane) pane.append(level.el);
+        if (level.el.parentElement !== pane) {
+            pane.append(level.el);
+            // A kept level stood outside the document while the language changed, and the overlay reaches only the
+            // document: its fixed words are said again now that they are seen (a miss is then a word somebody reads).
+            // A returning root also takes back what an English switch missed. Draft, focus and the mounted page stay.
+            if (kept && level.el.isConnected) translateNow(level.el, { returning: true });
+        }
         levels.push(level);
         if (mine) mine.show?.(row);
         else if (!kept) mount(level, row);

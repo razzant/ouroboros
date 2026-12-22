@@ -28,6 +28,7 @@ from ouroboros.task_results import (
     STATUS_INTERRUPTED,
     STATUS_RUNNING,
     is_reconciled_presence_placeholder,
+    presence_turn_never_began,
     load_task_result,
     task_results_dir,
 )
@@ -486,12 +487,18 @@ def _stored_turn(drive_root: Path, task_id: str, identity: str = "") -> dict[str
     A generic fail-soft read can quarantine a malformed task result and return None.
     That is correct for a list, but a transport retry must not treat an already
     admitted event as never started. Quarantine keeps the original id occupied.
+    The mark of a stop that came before the turn's RUNNING write is no authority: it is removed
+    here, so every reader (the door, hearing, Stop, a letter's repeat, the runner) meets the event as new.
     """
     from ouroboros.task_result_schema import TASK_RESULT_QUARANTINE_DIR
+    from ouroboros.task_store import delete_document
 
     quarantined = task_results_dir(drive_root, create=False) / TASK_RESULT_QUARANTINE_DIR
     try:
         current = load_task_result(drive_root, task_id, strict=True) or {}
+        if presence_turn_never_began(current):
+            delete_document(drive_root, task_id, when=presence_turn_never_began)
+            current = load_task_result(drive_root, task_id, strict=True) or {}
         if (quarantined / f"{task_id}.json").exists() or any(quarantined.glob(f"{task_id}.*.json")):
             # A strictly admitted, source-bound late terminal is newer authority than an old
             # quarantined attempt. Nothing else, including an unrelated or running row, clears it.
