@@ -47,7 +47,9 @@ class World(NamedTuple):
         return commit_on(self.server, name)
 
     def filtered(self, *refspecs: str, url: str = "", form: str = "blob:none") -> None:
-        git(self.body, "fetch", "-q", "--no-tags", f"--filter={form}", url or self.url, *refspecs)
+        options = [one for one in refspecs if one.startswith("--")]
+        git(self.body, "fetch", "-q", "--no-tags", f"--filter={form}", *options, url or self.url,
+            *(one for one in refspecs if one not in options))
 
     def reads(self, commit: str, name: str) -> bool:
         """The commit's own file, from this store alone."""
@@ -126,6 +128,17 @@ def test_an_object_nobody_can_bring_keeps_the_mark_and_waits_for_new_packs(world
     away.rename(world.server)
     git(world.body, "cat-file", "-e", world.foreign("early"))
     assert world.due() and world.pass_() == "done" and not world.marked() and not world.row()["errors"]
+
+
+def test_completing_a_store_changes_no_ref_whatever_the_persons_fetch_settings_say(world):
+    git(world.body, "tag", "only-here")
+    git(world.server, "tag", "only-there")
+    for key in ("fetch.prune", "fetch.pruneTags"):
+        git(world.body, "config", key, "true")
+    world.filtered("--no-prune-tags", f"{world.foreign('named')}:refs/remotes/x/named")
+    before = git(world.body, "for-each-ref").stdout
+    assert "only-here" in before and "only-there" not in before
+    assert world.pass_() == "done" and not world.marked() and git(world.body, "for-each-ref").stdout == before
 
 
 def test_a_broken_commit_nothing_refers_to_does_not_hold_the_mark(world):

@@ -171,14 +171,16 @@ def _missing(repo: pathlib.Path, *, every: bool) -> List[str]:
 
 def _ask(repo: pathlib.Path, names: List[str], remotes: List[Tuple[str, str]]) -> None:
     """Ask each remote for exactly these objects, in Git's own form for one it lacks (no history is negotiated), until
-    one has them all. A server refuses a whole request over one object it does not have: the halves are then asked apart."""
+    one has them all. A server refuses a whole request over one object it does not have: the halves are then asked apart.
+    No ref changes, whatever ``fetch.prune`` or a refspec in the person's configuration says."""
     from supervisor.update_source import _git_network_bounded
 
     refused = False
     for remote, form in remotes:
         code, _, said = _git_network_bounded(
-            ["fetch", "--quiet", form, "--no-tags", "--refmap=", "--no-write-fetch-head", "--recurse-submodules=no", "--stdin",
-             "--", remote], cwd=repo, config=("fetch.negotiationAlgorithm=noop", "maintenance.auto=false"),
+            ["fetch", "--quiet", form, "--no-tags", "--no-prune", "--no-prune-tags", "--refmap=", "--no-write-fetch-head",
+             "--recurse-submodules=no", "--stdin", "--", remote],
+            cwd=repo, config=("fetch.negotiationAlgorithm=noop", "maintenance.auto=false"),
             input_data="".join(f"{name}\n" for name in names).encode("ascii"))
         if code == 0:
             return
