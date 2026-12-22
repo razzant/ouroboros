@@ -33,7 +33,7 @@ import hashlib
 import os
 import pathlib
 import re
-from typing import Any, Callable, Dict, List, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple
 
 from ouroboros import maintenance_jobs
 
@@ -127,7 +127,7 @@ def run(root: pathlib.Path, should_stop: Callable[[], bool]) -> Dict[str, Any]:
             brought, incomplete = _complete(repo, managed_update_remote_url(record))
         except GitRefused as exc:
             brought, incomplete = False, str(exc)
-        if brought:  # an object it lacked may be why Git refused, and what came may crowd the store: Git decides again
+        if brought and not incomplete:  # what it lacked may be why Git refused, and what came may crowd it: Git decides again
             collected, refused = _collect(repo)
     left, problems = _seen(repo), [problem for problem in (incomplete, refused) if problem]
     state, released = "done" if collected and not incomplete else "failed", max(0, before - left["packs"])
@@ -155,6 +155,15 @@ def _git(repo: pathlib.Path, *args: str, stdin: str = "") -> Tuple[int, str, str
     return code, out.decode("utf-8", "surrogateescape"), said or f"exit {code}"
 
 
+def _remove(path: pathlib.Path) -> bool:
+    """Git leaves its packs and their notes read-only, which Windows takes for a refusal."""
+    from ouroboros.force_remove import force_remove_child
+
+    with contextlib.suppress(OSError):
+        force_remove_child(path, remove=os.unlink)
+    return not path.exists()
+
+
 def _collect(repo: pathlib.Path) -> Tuple[bool, str]:
     """``git gc --auto``: whether it collected, and what it refused. Before it go the packs a killed repack had finished
     but not put in place: Git names them by its process (``.tmp-<pid>-pack-*``) and never removes another's, though each
@@ -164,8 +173,7 @@ def _collect(repo: pathlib.Path) -> Tuple[bool, str]:
     for left in _packs(repo).glob(".tmp-*-pack*"):
         pid = left.name.split("-")[1]
         if pid.isdigit() and pid_provably_gone(int(pid)):
-            with contextlib.suppress(OSError):
-                left.unlink()
+            _remove(left)
     collect = ("-c", "gc.autoDetach=false", "gc", "--auto", "--quiet")
     code, _, said = _git(repo, *collect)
     if code and re.search(r"failed to run (reflog|pack-refs)", said):
@@ -191,29 +199,36 @@ def _missing(repo: pathlib.Path, *, every: bool) -> List[str]:
     return [line[1:] for line in out.splitlines() if line.startswith("?")]
 
 
-def _ask(repo: pathlib.Path, names: List[str], remotes: List[Tuple[str, str]]) -> bool:
-    """Ask each remote for exactly these objects, in Git's own form for one it lacks (no history is negotiated), until
-    one has them all. A server refuses a whole request over one object it does not have: it is then asked for the halves
-    apart. False when a remote gave no answer, so what is still missing may be there. No ref changes, whatever
-    ``fetch.prune`` or a refspec in the person's configuration says."""
+def _not_brought(repo: pathlib.Path, names: List[str], remotes: List[Tuple[str, str]]) -> Iterator[Tuple[str, bool]]:
+    """Ask the remotes for exactly these objects, in Git's own form for one it lacks (no history is negotiated). Yields
+    each object none of them brought, and whether every one said it does not have it: a remote that gave no answer may.
+    A server refuses a whole request over the first object it does not have, and names it: the other remotes are then
+    asked for that one, and all of them for the rest. No ref changes, whatever ``fetch.prune`` or a refspec in the
+    person's configuration says."""
     from supervisor.update_source import _git_network_bounded
 
-    refusing: List[Tuple[str, str]] = []
-    for remote, form in remotes:
+    def lacks(wanted: List[str], remote: str, form: str) -> Optional[str]:
+        """The object this remote does not have, "" when all of them came, ``None`` when it gave no answer."""
         code, _, said = _git_network_bounded(
             [_pinned(repo), "fetch", "--quiet", form, "--no-tags", "--no-prune", "--no-prune-tags", "--refmap=",
              "--no-write-fetch-head", "--recurse-submodules=no", "--stdin", "--", remote],
             cwd=repo, config=("fetch.negotiationAlgorithm=noop", "maintenance.auto=false"),
-            input_data="".join(f"{name}\n" for name in names).encode("ascii"))
-        if code == 0:
-            return True
-        if "not our ref" in said:
-            refusing.append((remote, form))
-    answered = len(refusing) == len(remotes)
-    if refusing and len(names) > 1:
-        half = len(names) // 2
-        answered = all([answered, _ask(repo, names[:half], refusing), _ask(repo, names[half:], refusing)])
-    return answered
+            input_data="".join(f"{name}\n" for name in wanted).encode("ascii"))
+        named = re.search(r"not our ref ([0-9a-f]+)", said)
+        return "" if code == 0 else named[1] if named and named[1] in wanted else None
+
+    left = list(names)
+    while left:
+        answers: Dict[Tuple[str, str], Optional[str]] = {}
+        for remote in remotes:
+            answers[remote] = lacks(left, *remote)
+            if answers[remote] == "":
+                return
+        one = next(filter(None, answers.values()), left[0])
+        of_one = [answer if answer in (None, one) else lacks([one], *remote) for remote, answer in answers.items()]
+        if "" not in of_one:
+            yield one, None not in of_one
+        left.remove(one)
 
 
 def _complete(repo: pathlib.Path, source: str) -> Tuple[bool, str]:
@@ -233,25 +248,27 @@ def _complete(repo: pathlib.Path, source: str) -> Tuple[bool, str]:
                                                         for kind in ("partialclonefilter", "promisor"))])
     # The update source last, unless it is one of them, and without a filter, which would mark the store again.
     remotes = [(name, "--filter=blob:none") for name in promised if name]
-    if source and github_url_slug(source) not in {github_url_slug(name) for name in promised} - {""}:
+    if source and source not in promised and (
+            github_url_slug(source) not in {github_url_slug(name) for name in promised} - {""}):
         remotes.append((source, "--no-filter"))
-    asked, answered = set(), True
+    asked: Set[str] = set()
+    lost: Set[str] = set()  # nothing in use needs these and no remote has them: they hold no mark
+    every = False  # what is in use first: one of those nobody brings keeps the mark, and the rest need not be asked for
     while True:  # a commit or folder brought shows what it needs in turn
-        notes = list(_packs(repo).glob("pack-*.promisor"))  # a later one belongs to a fetch this walk may have missed
-        missing = _missing(repo, every=True)
-        if asked and asked <= set(missing):  # what no remote has can hold the mark only if it is in use
-            missing = _missing(repo, every=False) if answered else missing
-            if missing:
-                return True, f"{len(missing)} objects are missing and could not be brought, first {missing[0]}"
-        if not missing:
+        notes = set(_packs(repo).glob("pack-*.promisor"))
+        missing = [name for name in _missing(repo, every=every) if name not in lost]
+        if not missing and every and notes == set(_packs(repo).glob("pack-*.promisor")):  # else a fetch landed meanwhile
             break
-        asked, answered = set(missing), _ask(repo, missing, remotes)
+        said_to_have_come = [(name, False) for name in missing[:1] if asked.issuperset(missing)]
+        for name, nobody_has in said_to_have_come or _not_brought(repo, missing, remotes):
+            if not (every and nobody_has):
+                return True, f"of {len(missing)} missing objects {name} could not be brought"
+            lost.add(name)
+        asked.update(missing)
+        every = every or not missing
     for key in keys:
         if _git(repo, "config", "--local", "--unset-all", key)[0] not in (0, 5):  # 5: there is no such key
             return bool(asked), "the repository's configuration could not be written"
-    for note in notes:  # without a mark it means nothing, and each repack would keep a second full pack for it
-        try:
-            note.unlink(missing_ok=True)
-        except OSError:
-            return bool(asked), f"a pack's note could not be removed: {note.name}"
-    return bool(asked), ""
+    # Without a mark a note means nothing, and each repack would keep a second full pack for it.
+    kept = [note.name for note in notes if not _remove(note)]
+    return bool(asked), f"a pack's note could not be removed: {kept[0]}" if kept else ""

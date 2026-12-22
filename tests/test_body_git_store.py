@@ -93,6 +93,16 @@ def world(tmp_path, monkeypatch):
     return World(root, body, server, server.as_uri())
 
 
+@pytest.fixture
+def asked(monkeypatch):
+    """The address of each request the job makes, in order."""
+    from supervisor import update_source
+
+    fetch, addresses = update_source._git_network_bounded, []
+    monkeypatch.setattr(update_source, "_git_network_bounded", lambda args, **kw: addresses.append(args[-1]) or fetch(args, **kw))
+    return addresses
+
+
 @pytest.mark.parametrize("form", ["blob:none", "tree:0"])
 def test_after_a_filtered_fetch_an_unknown_commit_is_again_a_local_no(world, tmp_path, form):
     named, copied = world.foreign("named"), world.foreign("copied")
@@ -123,7 +133,7 @@ def test_an_object_nobody_can_bring_keeps_the_mark_and_waits_for_new_packs(world
 
     assert world.pass_() == "failed" and world.marked()
     assert len(world.packs()) <= 3, "collected all the same: the mark tells Git what may be missing"
-    assert world.row()["errors"][0].startswith("1 objects are missing") and not world.due()
+    assert world.row()["errors"][0].startswith("of 1 missing objects ") and not world.due()
     assert world.url not in json.dumps(world.row())  # a remote's address may carry a credential
 
     away.rename(world.server)
@@ -144,13 +154,16 @@ def test_completing_a_store_changes_no_ref_whatever_the_persons_fetch_settings_s
     assert world.due() and world.pass_() == "done" and git(world.body, "for-each-ref").stdout == before
 
 
-def test_a_broken_commit_nothing_refers_to_does_not_hold_the_mark(world):
-    """A crash can leave one; no remote has what it names, and the request for the rest must not fail with it."""
+def test_a_broken_commit_nothing_refers_to_does_not_hold_the_mark(world, asked):
+    """A crash can leave one; no remote has what it names, the request for the rest must not fail with it, and what a
+    server said it does not have is not asked for again."""
     named = world.foreign("named")
     world.filtered(f"{named}:refs/remotes/x/named")
-    broken = f"tree {'1' * 40}\nauthor t <t@example.invalid> 1 +0000\ncommitter t <t@example.invalid> 1 +0000\n\nx\n"
-    git(world.body, "hash-object", "-t", "commit", "-w", "--stdin", "--literally", data=broken)
+    for n in (1, 2):
+        broken = f"tree {str(n) * 40}\nauthor t <t@example.invalid> 1 +0000\ncommitter t <t@example.invalid> 1 +0000\n\nx\n"
+        git(world.body, "hash-object", "-t", "commit", "-w", "--stdin", "--literally", data=broken)
     assert world.pass_() == "done" and not world.marked() and world.reads(named, "named")
+    assert asked == [world.url] * 3, "what is in use, then each of the two until none is left"
 
 
 def test_as_many_packs_as_a_failed_pass_left_but_other_ones_wake_it(world):
@@ -186,14 +199,14 @@ def test_a_pass_that_brought_nothing_does_not_repack_twice(world, monkeypatch):
 
 def test_a_note_that_cannot_be_removed_is_said_and_not_walked_for_at_every_look(world, monkeypatch):
     world.filtered(f"{world.foreign('named')}:refs/remotes/x/named")
-    unlink = pathlib.Path.unlink
+    unlink = os.unlink
 
-    def held(path, **kw):
-        if path.suffix == ".promisor":
+    def held(path, *args, **kw):
+        if str(path).endswith(".promisor"):
             raise PermissionError("held")
-        return unlink(path, **kw)
+        return unlink(path, *args, **kw)
 
-    monkeypatch.setattr(pathlib.Path, "unlink", held)
+    monkeypatch.setattr(os, "unlink", held)
     assert world.pass_() == "failed" and "note could not be removed" in world.row()["errors"][0] and not world.due()
 
 
@@ -210,14 +223,16 @@ def test_a_remote_that_gave_no_answer_keeps_its_promise_for_what_nothing_refers_
     assert world.due() and world.pass_() == "done" and not world.marked() and world.reads(idle, "idle")
 
 
-def test_an_absent_remote_is_not_asked_for_every_half(world, tmp_path, monkeypatch):
-    from supervisor import update_source
-
-    fetch, asked = update_source._git_network_bounded, []
-    monkeypatch.setattr(update_source, "_git_network_bounded", lambda args, **kw: asked.append(args[-1]) or fetch(args, **kw))
-    absent, names = (tmp_path / "gone.git").as_uri(), [f"{n:040x}" for n in range(1, 9)]
-    assert body_git_store._ask(world.body, names, [(absent, "--no-filter"), (world.url, "--no-filter")]) is False
-    assert asked.count(absent) == 1 and asked.count(world.url) == 15
+def test_a_pass_that_cannot_succeed_ends_at_the_first_object_nobody_brings(world, tmp_path, asked):
+    """Otherwise every pass would ask the update source for each file of a deleted fork, one by one."""
+    fork = tmp_path / "fork.git"
+    git(tmp_path, "clone", "-q", "--bare", str(world.server), str(fork))
+    git(fork, "config", "uploadpack.allowFilter", "true")
+    for name in ("one", "two", "three"):
+        world.filtered(f"{commit_on(fork, name)}:refs/remotes/y/{name}", url=fork.as_uri())
+    fork.rename(tmp_path / "gone.git")
+    assert world.pass_() == "failed" and world.marked() and asked == [fork.as_uri(), world.url]
+    assert world.row()["errors"][0].startswith("of 3 missing objects ")
 
 
 def test_each_of_two_remotes_brings_what_only_it_holds(world, tmp_path):
@@ -233,22 +248,25 @@ def test_each_of_two_remotes_brings_what_only_it_holds(world, tmp_path):
     assert world.reads(here, "here") and world.reads(there, "there")
 
 
-def test_a_filtered_fetch_that_lands_while_the_mark_goes_is_completed_by_the_next_pass(world, monkeypatch):
+@pytest.mark.parametrize("moment", ["rev-list", "--unset-all"])
+def test_a_filtered_fetch_that_lands_during_the_pass_is_completed_too(world, monkeypatch, moment):
+    """During a walk: by this pass. After the last one, while the mark goes: by the next, which the late pack's note wakes."""
     first, late = world.foreign("first"), world.foreign("late")
     world.filtered(f"{first}:refs/remotes/x/first")
-    walk = body_git_store._missing
+    run, landed = body_git_store._git, []
 
-    def landed(repo, **scope):
-        missing = walk(repo, **scope)
-        if not missing and not git(repo, "rev-parse", "-q", "--verify", "refs/remotes/x/late", check=False).stdout:
-            world.filtered(f"{late}:refs/remotes/x/late")
-        return missing
+    def at_that_moment(repo, *args, **kw):
+        if moment in args and world.reads(first, "first") and not landed:
+            done = run(repo, *args, **kw) if moment == "rev-list" else None  # the walk has not seen it
+            landed.append(world.filtered(f"{late}:refs/remotes/x/late"))
+            return done or run(repo, *args, **kw)
+        return run(repo, *args, **kw)
 
-    monkeypatch.setattr(body_git_store, "_missing", landed)
-    assert world.pass_() == "done" and not world.marked() and not world.reads(late, "late")
-    monkeypatch.setattr(body_git_store, "_missing", walk)
-    assert world.due(), "the late pack's own note says the store is not whole"
-    assert world.pass_() == "done" and world.reads(late, "late") and not world.due()
+    monkeypatch.setattr(body_git_store, "_git", at_that_moment)
+    assert world.pass_() == "done" and landed and not world.marked()
+    assert world.reads(late, "late") is (moment == "rev-list") is not world.due()
+    assert moment == "rev-list" or world.pass_() == "done"
+    assert world.reads(late, "late") and not world.due()
 
 
 def test_a_mark_taken_off_by_hand_leaves_a_store_the_pass_completes(world):
