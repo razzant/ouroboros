@@ -430,9 +430,9 @@ def _setup_job(name, data, monkeypatch):
     elif name == "body_git":
         from supervisor import git_ops
 
-        checkout = data.parent / "managed"  # a filtered fetch's mark on a store that lacks nothing
+        checkout = data.parent / "managed"  # a filtered fetch has landed in a store that lacks nothing
         subprocess.run(["git", "init", "-q", str(checkout)], check=True)
-        subprocess.run(["git", "config", "remote.https://example.invalid/x.git.promisor", "true"], cwd=checkout, check=True)
+        (checkout / ".git" / "objects" / "pack" / f"pack-{'0' * 40}.promisor").touch()
         (checkout / ".git" / git_ops.MANAGED_REPO_META_NAME).write_text(
             json.dumps({"managed_repo_dir": str(checkout)}), encoding="utf-8")
         monkeypatch.setattr(git_ops, "REPO_DIR", checkout)
