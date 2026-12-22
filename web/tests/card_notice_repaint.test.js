@@ -389,7 +389,8 @@ test('the mounted tool fold rewords its counts and evidence in place without a n
         const card = walkCard(document.byId.get('chat-messages'), task_id);
         const timeline = card.querySelector('[data-live-timeline]');
         const title = line => line.querySelector('.chat-live-line-title');
-        const row = timeline.children.find(line => title(line)?.textContent.startsWith('2 tool calls'));
+        // One attempt read only to a bound, with no host total: the two calls read are a known minimum, on the line and the row.
+        const row = timeline.children.find(line => title(line)?.textContent.startsWith('≥2 tool calls'));
         const toggle = row.querySelector('[data-live-line-toggle]');
         let pressed = false;
         for (const listener of timeline.listeners.get('keydown')) listener({ key: 'Enter', target: toggle,
@@ -398,11 +399,12 @@ test('the mounted tool fold rewords its counts and evidence in place without a n
         nextFrame();
         assert.equal(toggle.getAttribute('aria-expanded'), 'true');
         const body = row.querySelector('.chat-live-line-body'), time = row.querySelector('.chat-live-line-time');
-        assert.match(title(row).textContent, /2 tool calls · 1 error · wait ended · outcome unknown/);
+        assert.match(title(row).textContent, /≥2 tool calls · 1 error · wait ended · outcome unknown/);
         assert.match(body.textContent, /Only recent tool history was read\. Source: logs\/tool_calls\.jsonl\. read_file ×2/);
+        assert.match(card.querySelector('[data-live-meta]').innerHTML, /≥2 tool calls/);
         const before = requests.length;
         applyPayload({ language: 'ru', entries: {
-            '{n} tool calls': { text: 'Вызовов: {n}' }, '{n} error': { text: 'Ошибок: {n}' },
+            '≥{n} tool calls': { text: 'Вызовов: ≥{n}' }, '{n} error': { text: 'Ошибок: {n}' },
             'code:task.tools.wait_ended': { text: 'ожидание закончилось' }, 'code:task.tools.outcome_unknown': { text: 'исход неизвестен' },
             'code:task.tools.bounded_window': { text: 'Прочитаны последние вызовы.' }, 'Source: {source}.': { text: 'Источник: {source}.' },
             read_file: { text: 'Do not translate a tool name' }, [source]: { text: 'Do not translate a source path' },
@@ -412,9 +414,9 @@ test('the mounted tool fold rewords its counts and evidence in place without a n
         assert.equal(toggle.getAttribute('aria-expanded'), 'true');
         assert.equal(row.querySelector('.chat-live-line-time'), time);
         assert.equal(row.querySelector('.chat-live-line-body'), body);
-        assert.match(title(row).textContent, /Вызовов: 2 · Ошибок: 1 · ожидание закончилось · исход неизвестен/);
+        assert.match(title(row).textContent, /Вызовов: ≥2 · Ошибок: 1 · ожидание закончилось · исход неизвестен/);
         assert.match(body.textContent, /Прочитаны последние вызовы\. Источник: logs\/tool_calls\.jsonl\. read_file ×2/);
-        assert.match(card.querySelector('[data-live-meta]').innerHTML, /Вызовов: 2/);
+        assert.match(card.querySelector('[data-live-meta]').innerHTML, /Вызовов: ≥2/);
         assert.equal(requests.length, before);
     } finally { instance?.destroy(); restoreDom(prior); applyPayload(words); }
 });

@@ -34,6 +34,7 @@ import { notifyRetainedSelectionReleased, rangeFromEndpoints } from './selection
 import { heldOwnerReceipt, isRoutingAck, pendingRowKey, routingAckBubble } from './chat_history_replay.js';
 import { isRowReceipt } from './chat_row_receipts.js';
 import { isChatProgressCompanion } from './log_events.js';
+import { nextRevisionOrder } from './chat_timeline_order.js';
 
 function keptRanges(page) {
     const selection = page.ownerDocument?.getSelection?.();
@@ -64,7 +65,7 @@ function giveBackRanges(page, ranges, backward) {
     return selection.rangeCount > 0 && !selection.isCollapsed;
 }
 
-export function createRoomRetirement({ instances, cancelPaint = () => {}, restorePlaces = () => {}, latestState = () => null }) {
+export function createRoomRetirement({ instances, cancelPaint = () => {}, restorePlaces = () => {}, latestSnapshot = () => null }) {
     const retiring = new Map();  // pid → the instance leaving the screen
     const turns = new Map();     // pid → which exit that is
     const forgotten = new Set(); // pids the registry says are going away, until their room is let go
@@ -115,8 +116,8 @@ export function createRoomRetirement({ instances, cancelPaint = () => {}, restor
         inst.ws.resume();
         inst.back?.(showEvent);  // kept frames draw before the census below (chat.js)
         inst.page.dispatchEvent?.(new Event('ouro:feed-width-settled', { bubbles: true }));
-        const state = latestState();
-        if (state) inst.hydrateStateSnapshot?.(state, 0);
+        const snapshot = latestSnapshot();
+        if (snapshot?.data) inst.hydrateStateSnapshot?.(snapshot.data, 0, snapshot.dispatchOrder);
     };
     const setLeaving = (inst, leaving) => {
         // WebKit drops a range when its room becomes inert. Keep the place and selection before that write.
@@ -236,6 +237,26 @@ const cutWindow = ({ reason_code: refused, window } = {}) => Boolean(refused)
     || Boolean(window?.truncated_by?.some?.(cause => String(cause).endsWith('_projection_failed')));
 const degradedWindow = (data = {}) => cutWindow(data)
     || Boolean(data.window?.truncated_by?.some?.(cause => String(cause).endsWith('_source_unavailable')));
+
+/** The transport owns the occurrence of a gap; the card owns what that means for its count. */
+export function roomToolGaps(ws, cards, note, write) {
+    let order;
+    const mark = () => {
+        order = nextRevisionOrder();
+        write(() => {
+            let changed = false;
+            for (const card of cards.values()) changed = note(card, order) || changed;
+            return changed;
+        });
+    };
+    return { mark, recovering: () => Boolean(order),
+        open(deliveryGap) { if (deliveryGap && !ws.replayingGap) mark(); },
+        // Existing cards keep their own debt. A cold card drawn from post-gap bytes does not inherit it.
+        created(card, terminal, readOrder) { if (order && !terminal && (readOrder ?? 0) <= order) note(card, order); },
+        // The admitted newest page closes this delivery episode for future cards, not their journal proofs.
+        covered(readOrder) { if (readOrder > order) order = undefined; },
+    };
+}
 
 /** Local owner rows in a drawn history window by which the host answers for a pending send: its dispatch entered
  * (`ingress_dispatched`), or, its process having ended, no dispatch fact at all, an outcome unknown that the bubble says
@@ -387,6 +408,7 @@ export function createRoomHistoryReturn({ ws, connected, isHidden, catchUp, prof
     // open, separate from ordinary catch-up debt so restoring scroll cannot start a duplicate newest read.
     let missedBeforeOpen = false;
     const unopened = () => !seenSocket && ws.previouslyConnected?.() === false;
+    const missBeforeOpen = () => { if (catchUp.newestRequest) missedBeforeOpen = true; };
     const canRead = () => !closed && connected() && !isHidden();
     // A transport reconnect owns the pager's recovery gate. A same-connection check can share a newer whole read.
     const check = (reason, current) => read({ fromReconnect: reason === 'reconnect', whole: true, reason, current });
@@ -406,10 +428,10 @@ export function createRoomHistoryReturn({ ws, connected, isHidden, catchUp, prof
         unopened, canRead,
         left(kept) {
             catchUp.cancel(undefined, false, kept);
-            if (unopened() && catchUp.newestRequest) missedBeforeOpen = true;
+            if (unopened()) missBeforeOpen();
         },
         disconnected() {
-            if (unopened()) return false;
+            if (unopened()) { missBeforeOpen(); return false; }
             closed = true;
             catchUp.cancel(undefined, true);
             return true;
@@ -419,7 +441,8 @@ export function createRoomHistoryReturn({ ws, connected, isHidden, catchUp, prof
             const reconnect = typeof event?.previouslyConnected === 'boolean' ? event.previouslyConnected : !first;
             const reopened = !event?.resumed || closed;
             const reason = reopened || catchUp.reconnectOwed ? 'reconnect' : 'resume';
-            const recover = reconnect || missedBeforeOpen || catchUp.reconnectOwed || replaying && before > 0;
+            const deliveryGap = (event?.deliveryGap ?? reconnect) || missedBeforeOpen || closed;
+            const recover = deliveryGap || reconnect || catchUp.reconnectOwed || replaying && before > 0;
             closed = missedBeforeOpen = false;
             heardOpen = seenSocket = true;
             // Begin the independent preferences read in this turn; only history waits for the frame batch.
@@ -431,7 +454,7 @@ export function createRoomHistoryReturn({ ws, connected, isHidden, catchUp, prof
                 return check(reason, wanted);
             }, current, recover || replaying ? reason : '', true);
             deferredOpen = recover ? flight : null;
-            return { first, reconnect, reopened, flight, current };
+            return { first, reconnect, reopened, deliveryGap, flight, current };
         },
         back() {
             if (!catchUp.newestRequest) return;  // the first snapshot itself will be new enough
@@ -472,6 +495,12 @@ const CUSTODY = {
 const HOLD_FRAMES = 500, HOLD_CHARS = 4_000_000;
 const AT_ONCE = new Set(['outbound_sent', 'outbound_dropped', 'close']);
 const LIFECYCLE = new Set(['open', 'connection_profile']);
+const DROPPED_TOOL_EVIDENCE = Symbol('dropped room tool evidence');
+const TOOL_INVOCATION_LOG = new Set(['tool_call_started', 'tool_call_finished', 'tool_call', 'tool_call_timeout', 'tool_timeout']);
+const toolEvidenceLog = evt => Boolean(evt?.task_id || evt?.subagent_task_id || evt?.task?.id)
+    && !isChatProgressCompanion(evt)
+    && (TOOL_INVOCATION_LOG.has(evt.type || evt.event) || evt.tool_evidence || Number.isInteger(evt.tool_calls));
+
 const weigh = (msg) => { try { return JSON.stringify(msg)?.length || 0; } catch { return Infinity; } };
 const frameRow = (event, msg) => event === 'log' ? msg?.data : msg;
 const flood = (event, msg) => event === 'typing' && !msg?.client_message_id
@@ -504,7 +533,11 @@ export function createHeldAdmission({ feed, chatId = 1, thread, log, showsQuesti
     const takeOwed = () => { const was = owed; owed = false; return was; };
     const question = (msg) => JSON.stringify([String(msg?.task_id || ''), String(msg?.quiz?.quiz_id || msg?.quiz_id || '')]);
     const admit = (event, msg, seen, remember, pendingOnly) => {
-        if (pendingOnly && !(event === 'chat_row_saved' ? isRowReceipt(msg) : pendingRowKey(frameRow(event, msg)))) return false;
+        if (pendingOnly && !(event === 'chat_row_saved' ? isRowReceipt(msg) : pendingRowKey(frameRow(event, msg)))) {
+            // An away Project leaves its own invocation evidence to history. Another room's logs do not leave a gap here.
+            const evt = event === 'log' && msg?.data;
+            return toolEvidenceLog(evt) && log(msg, seen) ? DROPPED_TOOL_EVIDENCE : false;
+        }
         switch (event) {
         case 'message': return false;
         // A row naming a question it draws (its card, Main's pointer to a Project's) keeps that question's changes too.
@@ -541,9 +574,10 @@ export function createHeldAdmission({ feed, chatId = 1, thread, log, showsQuesti
     // A server-backed inline field can fall back to its stored copy. Record identities only once the socket
     // has room for the frame, so oversized deliveries do not widen the hold's view or its indexes.
     const admission = (pendingOnly) => (event, msg, seen = {}, remember = fn => fn()) => {
-        const kept = Boolean(admit(event, msg, seen, remember, pendingOnly));
+        const kept = admit(event, msg, seen, remember, pendingOnly);
+        if (kept === DROPPED_TOOL_EVIDENCE) return kept;
         const inline = !kept ? '' : event === 'photo' ? 'image_base64' : event === 'video' ? 'video_base64' : '';
-        return inline && typeof msg[inline] === 'string' && msg[inline] && stored(msg.download_url) ? inline : kept;
+        return inline && typeof msg[inline] === 'string' && msg[inline] && stored(msg.download_url) ? inline : Boolean(kept);
     };
     return {
         admits: admission(false),
@@ -615,7 +649,7 @@ export function createLookAway({ look, back }) {
 export function roomSocket(ws) {
     const subscriptions = new Set(), keepers = new Map();
     // held: { frames: [[event, msg, socket, scope, weight, flood, replaceableInlineField]], chars, gap, full, ... }
-    let paused = false, keeping = false, held = null;
+    let paused = false, keeping = false, held = null, replayingGap = false;
     const proof = () => [ws.ws, ws.servingProfileScope?.() || ''];
     const start = (admits, receipt) => ({ frames: [], chars: 0, gap: false, full: false, admits, receipt, seen: {} });
     const shedFlood = () => {
@@ -634,6 +668,7 @@ export function roomSocket(ws) {
         if (held.full || noise && held.gap) return;
         let remember;
         const admitted = held.admits(event, msg, held.seen, note => { remember = note; });
+        if (admitted === DROPPED_TOOL_EVIDENCE) return void (held.gap = true);
         if (!admitted) return;
         const inline = admitted === true ? '' : admitted;
         // The host emits standard base64 (no JSON escapes). Weigh without copying it into a large JSON string.
@@ -695,6 +730,7 @@ export function roomSocket(ws) {
         get socket() { return ws; },  // the page's own socket, for what outlives the room's view of it (a live call)
         get paused() { return paused; },
         get holding() { return Boolean(held); },
+        get replayingGap() { return replayingGap; },
         send: (...args) => ws.send(...args),
         isConnected: () => !paused && ws.isConnected?.() !== false,
         serverAnswersWhileDown: () => !paused && ws.serverAnswersWhileDown?.() === true,
@@ -723,7 +759,7 @@ export function roomSocket(ws) {
             held = held ? { ...held, admits, receipt } : start(admits, receipt);
             reattach();
         },
-        release(owed = false, draw = (replay) => replay()) {
+        release(owed = false, draw = (replay) => replay(), noteGap = () => {}) {
             if (!held) return false;
             const { frames } = held;
             let { gap } = held, opened = false;
@@ -731,6 +767,10 @@ export function roomSocket(ws) {
             reattach();
             if (ws.foreignProfile?.() === true) return false;  // another profile serves now: the page reloads
             const [socket, scope] = proof();
+            // Tell the painter about known losses before a surviving terminal can settle its card.
+            const eligible = frames.filter(([event, , from, as]) => from && from === socket
+                && (event === 'open' || as === scope && (as || LIFECYCLE.has(event))));
+            gap ||= eligible.length < frames.length;
             let failures = 0;
             const dispatch = (event, msg) => {
                 const before = failures;
@@ -743,12 +783,10 @@ export function roomSocket(ws) {
             };
             try {
                 draw(() => {
-                    for (const [event, msg, from, as] of frames) {
-                        // Rows need this socket and its nonempty profile. Lifecycle proofs can arrive before it.
-                        if (!from || from !== socket || event !== 'open' && (as !== scope || !as && !LIFECYCLE.has(event))) {
-                            gap = true; continue;
-                        }
-                        if (dispatch(event, msg) && event === 'open') opened = true;
+                    if (gap) { noteGap(); replayingGap = true; }
+                    for (const [event, msg] of eligible) {
+                        const open = event === 'open';
+                        if (dispatch(event, open && gap ? { ...msg, deliveryGap: true } : msg) && open) opened = true;
                     }
                 });
             } catch {
@@ -758,8 +796,9 @@ export function roomSocket(ws) {
             }
             // A delivered open already asks for history. Otherwise a gap returns through the ordinary catch-up path.
             if ((gap || owed) && !opened && ws.isConnected?.() !== false) {
-                opened = dispatch('open', { previouslyConnected: true, resumed: true });
+                opened = dispatch('open', { previouslyConnected: true, resumed: true, deliveryGap: gap });
             }
+            replayingGap = false;
             // A thrown value can itself contain private frame data; report the failure count only.
             if (failures) console.warn('Room frame replay failed', { failures });
             return opened;

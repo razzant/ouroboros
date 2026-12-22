@@ -61,6 +61,7 @@ from ouroboros.review_checking import (
     _seat_locked,
     seat_dir,
 )
+from ouroboros.review_continuation import _holder
 from ouroboros.session_scratch import release_seat_scratch
 from ouroboros.unindexed import SUFFIX, unindexed
 from ouroboros.workspace_preflight import SESSION_SCRATCH_DIRNAME
@@ -416,17 +417,63 @@ def _retire_checkouts(data_root: Any, entries: list, live: Callable[[], Any], cu
             report["checkouts_removed"] += 1
 
 
-def _seat_hold_cause(home: pathlib.Path, proven: bool) -> str:
-    """The exact fact behind a grouped seat-home hold."""
-    return "seat_checking" if _checking_area_present(unindexed(home, "area")) else "not_proven_over" if not proven else ""
+def _copy_present(home: pathlib.Path) -> bool:
+    """HOME holds a checking copy under either name of its folder. Both names are looked at: an older ``area`` that
+    cannot be read is a copy, where choosing one name first (``unindexed``) would read it as no entry at all."""
+    return _checking_area_present(home / "area") or _checking_area_present(home / ("area" + SUFFIX))
+
+
+def _copy_home(data_root: Any, home: pathlib.Path, marker: Mapping[str, Any]) -> pathlib.Path:
+    """The home that keeps the copy HOME's operation works in, whose seat lock serializes that copy with a worker
+    (``review_checking.capture_seat_evidence``'s choice): its thread's home, the home a stopped seat handed on
+    (``held_home``), else HOME. A handed-on home that is gone can hold no copy again (only a hand-on names a
+    successor, and it needs that copy), and taking a missing home's lock would only make an empty one: HOME then
+    stands for itself. A thread's home is named even when gone: a turn that rejoins makes its copy there."""
+    task_id, seat, held = (str(marker.get(key) or "") for key in ("task_id", "thread_seat", "held_home"))
+    if seat:
+        return seat_dir(data_root, task_id, f"thread:{seat}")
+    if held and (other := seat_dir(data_root, task_id, held)).is_dir():
+        return other
+    return home
+
+
+def _named_elsewhere(data_root: Any, home: pathlib.Path, marker: Mapping[str, Any]) -> str:
+    """Why HOME, its own copy gone, must stay for a copy another home keeps, or ``""``. That copy's capture and
+    receipt live in the home of the operation its marker names (the holder ``review_checking._capture_locked``
+    finds; ``_receipt`` reads there), so while the copy is present and names this home: ``seat_checking``; while
+    its marker cannot be read: ``marker_unreadable`` (unknown is not "nothing needs it"). A copy that names another
+    operation (a later turn, a later successor) holds nothing here, and neither does a home whose copy is gone.
+    Pure and constant per home: a look at the copy and one marker read; no listing, no store."""
+    keeper = _copy_home(data_root, home, marker)
+    if keeper.name == home.name or not _copy_present(keeper):
+        return ""
+    try:
+        holder = _holder(json.loads((keeper / "checking.json").read_text(encoding="utf-8")),
+                         "thread" if marker.get("thread_seat") else "held")
+    except (OSError, ValueError, AttributeError):
+        return "marker_unreadable"
+    return "seat_checking" if seat_dir(data_root, str(marker.get("task_id") or ""), holder).name == home.name else ""
+
+
+def _seat_hold_cause(data_root: Any, home: pathlib.Path, marker: Mapping[str, Any], proven: bool, in_place: bool) -> str:
+    """The exact fact that keeps a seat home, or ``""`` when it is finished: its own copy is present, its task is
+    not proven over, or, for a caller that would remove it (not ``in_place``), another home's copy names it."""
+    if _copy_present(home):
+        return "seat_checking"
+    if not proven:
+        return "not_proven_over"
+    return "" if in_place else _named_elsewhere(data_root, home, marker)
 
 
 def finished_seat_homes(data_root: Any, live: Callable[[str], Any], stopped: Callable[[], bool],
                         proven: Optional[Dict[Any, Any]] = None, only: Optional[Any] = None,
-                        *, causes: Optional[Dict[pathlib.Path, str]] = None) -> list:
+                        *, causes: Optional[Dict[pathlib.Path, str]] = None, in_place: bool = False) -> list:
     """For the owner's Storage -> Free and the ``record_compression`` job: ``(home, verdict, task_id)`` per
-    seat home (``only``: these home names), ``offer`` when its copy is gone and its task is proven over
-    (``proven`` caches that per task, per home for a pseudo owner: ``_proven``), else ``in_use`` or ``unreadable``.
+    seat home (``only``: these home names), ``offer`` when its copy is gone, its task is proven over
+    (``proven`` caches that per task, per home for a pseudo owner: ``_proven``) and no copy another home keeps
+    still names it (``_named_elsewhere``), else ``in_use``, or ``unreadable`` when its marker or that copy's
+    cannot be read. ``in_place``: the caller leaves the home where it is (the job compresses the same bytes
+    under the same paths), so a copy that names it does not hold it.
     Pure: markers and task rows are read, no seat lock is taken (a lock writes a file)."""
     seats, proven, found = pathlib.Path(data_root) / "state" / "review_checkouts" / "seats", {} if proven is None else proven, []
     for home in sorted(seats.iterdir()) if seats.is_dir() else ():
@@ -435,45 +482,46 @@ def finished_seat_homes(data_root: Any, live: Callable[[str], Any], stopped: Cal
         if home.name.startswith(".") or home.is_symlink() or not home.is_dir() or only is not None and home.name not in only:
             continue
         try:
-            task_id = str(json.loads((home / "checking.json").read_text(encoding="utf-8")).get("task_id") or "")
+            marker = json.loads((home / "checking.json").read_text(encoding="utf-8"))
+            task_id = str(marker.get("task_id") or "")
         except (OSError, ValueError, AttributeError):
             if causes is not None:
                 causes[home] = "marker_unreadable"
             found.append((home, "unreadable", ""))
             continue
-        over = _proven(data_root, proven, task_id, home, live)
-        bare = over and not _checking_area_present(unindexed(home, "area"))  # its copy is gone
-        if causes is not None and not bare:
-            causes[home] = _seat_hold_cause(home, over)
-        found.append((home, "offer" if bare else "in_use", task_id))
+        why = _seat_hold_cause(data_root, home, marker, _proven(data_root, proven, task_id, home, live), in_place)
+        if causes is not None and why:
+            causes[home] = why
+        found.append((home, "unreadable" if why == "marker_unreadable" else "in_use" if why else "offer", task_id))
     return found
 
 
 @contextlib.contextmanager
 def finished_home_held(data_root: Any, home: pathlib.Path, live: Callable[[str], Any], proven: Dict[Any, Any],
-                       *, causes: Optional[Dict[pathlib.Path, str]] = None):
-    """HOME under its seat lock (a thread seat's is its thread's; never waits): yields ``""`` while the home
-    is still finished (its copy gone, its task proven over), else ``busy`` or ``in_use``; the lock is held
-    until the caller's block ends, so no worker prepares, refreshes or captures it meanwhile."""
+                       *, causes: Optional[Dict[pathlib.Path, str]] = None, in_place: bool = False):
+    """HOME under the seat lock of the home that keeps its copy (``_copy_home``; never waits): yields ``""``
+    while the home is still finished (``_seat_hold_cause``; ``in_place`` as in ``finished_seat_homes``), else
+    ``busy``, ``in_use``, or ``marker_unreadable`` for a copy whose marker cannot be read; the lock is held until
+    the caller's block ends, so no worker prepares, refreshes, hands on or captures that copy meanwhile."""
     marker = json.loads((home / "checking.json").read_text(encoding="utf-8"))
-    task_id, thread = str(marker.get("task_id") or ""), str(marker.get("thread_seat") or "")
-    with _seat_locked(seat_dir(data_root, task_id, f"thread:{thread}") if thread else home, wait=False) as held:
+    task_id = str(marker.get("task_id") or "")
+    with _seat_locked(_copy_home(data_root, home, marker), wait=False) as held:
         if not held:
             if causes is not None:
                 causes[home] = "seat_busy"
             yield "busy"
             return
-        over = _proven(data_root, proven, task_id, home, live)
-        if causes is not None and (_checking_area_present(unindexed(home, "area")) or not over):
-            causes[home] = _seat_hold_cause(home, over)
-        yield "in_use" if _checking_area_present(unindexed(home, "area")) or not over else ""
+        why = _seat_hold_cause(data_root, home, marker, _proven(data_root, proven, task_id, home, live), in_place)
+        if causes is not None and why:
+            causes[home] = why
+        yield why if why in ("", "marker_unreadable") else "in_use"
 
 
 def retire_seat_home(data_root: Any, home: pathlib.Path, live: Callable[[str], Any], proven: Dict[Any, Any]) -> str:
     """Move one finished seat home (its evidence and marker) into the custody trash the maintenance child
-    empties, after re-checking it under the seat lock; returns why it stayed, or ``""``. Its task is proven
-    over before the owner's keep gate (the probe takes the supervisor's queue lock, which drive settlement
-    holds while it waits for custody); inside, only the recorded terminal status is read again."""
+    empties, after re-checking it under the seat lock (``finished_home_held``); returns why it stayed, or ``""``.
+    Its task is proven over before the owner's keep gate (the probe takes the supervisor's queue lock, which drive
+    settlement holds while it waits for custody); inside, only the recorded terminal status is read again."""
     from ouroboros.body_candidate import _recorded_terminal
     marker = json.loads((home / "checking.json").read_text(encoding="utf-8"))
     task_id = str(marker.get("task_id") or "")
@@ -483,12 +531,14 @@ def retire_seat_home(data_root: Any, home: pathlib.Path, live: Callable[[str], A
             return kept
         if over and task_id not in _PSEUDO_SEAT_OWNERS and not _recorded_terminal(task_id, data_root):
             return "in_use"  # continued since it was proven over: no stale proof deletes it
-        with finished_home_held(data_root, home, live, proven) as why:
-            if why:
+        with contextlib.ExitStack() as lock:
+            if why := lock.enter_context(finished_home_held(data_root, home, live, proven)):
                 return why
-        trash = pathlib.Path(data_root) / "state" / "custody_trash" / f"{home.name}-{uuid.uuid4().hex[:12]}"
-        trash.parent.mkdir(parents=True, exist_ok=True)
-        home.replace(trash)  # outside the seat lock: Windows moves no folder with an open file
+            if _copy_home(data_root, home, marker).name == home.name:
+                lock.close()  # its own lock's file is inside it: Windows moves no folder with an open file
+            trash = pathlib.Path(data_root) / "state" / "custody_trash" / f"{home.name}-{uuid.uuid4().hex[:12]}"
+            trash.parent.mkdir(parents=True, exist_ok=True)
+            home.replace(trash)  # another home's lock stays held: no turn or successor comes to name it meanwhile
     return ""
 
 
@@ -525,7 +575,7 @@ def orphan_review_checkouts(data_root: Any, live: Callable[[str], Any], homes: O
             marker = json.loads((home / "checking.json").read_text(encoding="utf-8"))
             sources.add(_checking_source_root(marker.get("source")))
         except (OSError, ValueError, RuntimeError, KeyError, TypeError, AttributeError):
-            if _checking_area_present(home / "area") or _checking_area_present(home / ("area" + SUFFIX)):
+            if _copy_present(home):
                 return unreadable()
     found = []
     for entry in entries:

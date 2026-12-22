@@ -374,8 +374,9 @@ def apply_consciousness_authority(task: Dict[str, Any]) -> Dict[str, Any]:
     Called BEFORE the contract is attached (``attach_task_contract`` reads
     ``metadata.disabled_tools`` into the contract when the contract has none).
     ``disabled_tools`` is only derived when the producer set none, so an
-    explicit list (a test, a narrower parent) stands; the mode cap is always
-    the level's. Any other task is returned untouched.
+    explicit list (a test, a narrower parent) stands here, and dispatch adds
+    Observe's current exclusions to it; the mode cap is always the level's.
+    Any other task is returned untouched.
     """
     metadata = task.get("metadata") if isinstance(task.get("metadata"), dict) else None
     if metadata is None or not is_consciousness_origin(metadata):
@@ -390,7 +391,8 @@ def apply_consciousness_authority(task: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def task_disabled_tools(task: Mapping[str, Any]) -> frozenset[str]:
-    """Every name a task record withholds, from all three carriers the registry unions."""
+    """Every name a task record withholds: its own list, its metadata's and its contract's; at
+    dispatch the registry adds Observe's current exclusions."""
     metadata = task.get("metadata") if isinstance(task.get("metadata"), Mapping) else {}
     contract = task.get("task_contract") if isinstance(task.get("task_contract"), Mapping) else {}
     if not contract and isinstance(metadata.get("task_contract"), Mapping):
