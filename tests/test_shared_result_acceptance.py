@@ -987,6 +987,7 @@ def test_a_decision_names_each_failed_write_of_its_own_evidence(shared, monkeypa
     for fact in ("verdict_artifact_write_failed", "custody_row_write_failed"):
         assert (fact in out) == (fact in failed), out
     assert s.disposition("A") == ("irrelevant" if decision == "reject" else "integrated")
+    assert f"Decision recorded: {s.disposition('A')}; no separate tree_note is needed." in out, out
 
 
 def test_a_successors_acceptance_names_its_unwritten_verdict(tmp_path, monkeypatch):

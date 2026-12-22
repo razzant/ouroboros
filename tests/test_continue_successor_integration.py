@@ -416,6 +416,7 @@ def test_one_decision_stands_for_the_same_successor_and_along_the_chain(world, k
     out = _integrate_subagent_patch(successor_ctx(world, task_id=first), task_id="child",
                                     decision=decision, reason="the first successor decides")
     assert "owner-Continue successor of pred" in out and "INTEGRATE_DISPOSITION_FAILED" not in out, out
+    assert "Decision recorded" not in out, out  # its own sentence: that task's tree ledger is unchanged
     receipt = verdict(world, first, "child")
     project = (world.project / "a.txt").read_bytes(), git(world.project, "diff", "--cached", "--name-only")
     for again in ("apply", "reject"):  # the same successor repeating either decision changes nothing

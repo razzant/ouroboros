@@ -104,7 +104,7 @@ def _record_integration_disposition(
     }, reason)
     recorded = outcome.text if isinstance(outcome, ToolResult) else outcome
     if recorded.startswith("OK:"):
-        return gap
+        return f"{gap}\nDecision recorded: {disposition}; no separate tree_note is needed."
     return f"{gap}\n⚠️ INTEGRATE_DISPOSITION_FAILED: {recorded}"
 
 
@@ -1490,8 +1490,8 @@ def get_tools() -> List[ToolEntry]:
                     "helpers stay outside its control. This never commits; use commit_reviewed for own-body commits. For "
                     "best-of-N pick a child and integrate it, or integrate several to synthesize. Own-body protected-path "
                     "changes require Pro or Cyber Pro runtime mode (in Pro, a nested acting parent also needs "
-                    "protected_paths_grant). Conflicts retain the result; inspect both diffs with vcs_read. Records "
-                    "subagent_patch_verdict_<task_id>.json; old verdicts stay readable."
+                    "protected_paths_grant). Conflicts retain the result; inspect both diffs with vcs_read. Records its own child "
+                    "decision (no separate tree_note) and subagent_patch_verdict_<task_id>.json; old verdicts stay readable."
                 ),
                 "parameters": {
                     "type": "object",

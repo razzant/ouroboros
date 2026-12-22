@@ -512,6 +512,7 @@ def test_integrate_apply_happy(tmp_path):
     ctx = _integrate_ctx(repo, drive)
     out = _integrate_subagent_patch(ctx, task_id="child1", reason="best of N")
     assert "Integrated subagent patch" in out
+    assert out.endswith("\nDecision recorded: integrated; no separate tree_note is needed."), out
     assert (repo / "a.txt").read_text(encoding="utf-8") == "hi\nworld\n"
     # verdict artifact written
     from ouroboros.artifacts import task_artifact_dir_path
