@@ -321,7 +321,7 @@ def _custody_blockers(root: Path, task_id: str, *, scope: bool = False, found: d
     process scope, last and only while nothing else holds (``tool_custody.task_scope_blockers``;
     ``found``: that hold's own poll).
     """
-    from ouroboros.launch_custody import unsettled_rows
+    from ouroboros.launch_custody import unconfirmed_process_blocker, unsettled_rows
     from ouroboros.task_results import load_task_result
     from ouroboros.tool_custody import retained_tool_custody, task_process_blockers
 
@@ -329,8 +329,8 @@ def _custody_blockers(root: Path, task_id: str, *, scope: bool = False, found: d
         row = load_task_result(root, task_id, strict=True) or {}
         blockers = retained_tool_custody(root, task_id, row) + task_process_blockers(root, {task_id})
         blockers += [{"kind": "owned_process", "detail": str(record.get("pid"))} if state == "live" else
-                     {"kind": "custody_unreadable", "detail": f"launch of process {record.get('pid')} unobserved"}
-                     for record, state in unsettled_rows(root, {task_id})]
+                     unconfirmed_process_blocker(record, state)
+                     for record, state in unsettled_rows(root, {task_id}, member_rows={task_id: row})]
         if scope and not blockers:
             from ouroboros.tool_custody import task_scope_blockers
 

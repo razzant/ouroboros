@@ -47,7 +47,7 @@ On the person's own model (`llm_openai_compatible.local_endpoint`: the built-in 
 
 ### Default settings
 
-One row per key (`settings_defaults.py`). `unset`-default and `Env-only` rows have no `settings.json` carrier; `(migrated)`/`(none)` rows convert retired disk keys at load (env inert); `ENDPOINT_AUTHORED_SETTINGS` are endpoint-authored, disk-only.
+One row per key (`settings_defaults.py`). `unset`-default and `Env-only` rows have no `settings.json` carrier; `(migrated)`/`(none)` rows convert retired disk keys at load (env inert); `ENDPOINT_AUTHORED_SETTINGS` are endpoint-authored, disk-only. `OUROBOROS_UI_PUBLIC_*` variables are separate from settings: `GET /api/ui/config` (§4) publishes their start-time values.
 
 | Key | Default | Description |
 |-----|---------|-------------|

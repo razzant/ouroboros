@@ -36,6 +36,7 @@ def _started_by_one_tick(monkeypatch) -> List[str]:
     monkeypatch.setattr(sm, "_tick_maintenance_child", lambda: names.append("maintenance-child"))
     monkeypatch.setattr(sm, "_LAST_CANCEL_INTENT_SWEEP", [0.0])
     monkeypatch.setattr(sm, "_LAST_COLD_CUSTODY_SWEEP", [0.0])
+    monkeypatch.setattr(sm, "_LAST_COPY_RETIREMENT", dict.fromkeys(sm._LAST_COPY_RETIREMENT, 0.0))
     monkeypatch.setitem(subscription_census._PASS, "dispatched", 0.0)
     monkeypatch.setattr(claudexor_daemon, "owned_daemon_provisioned", lambda: True)  # an engine the census reads
     # An actor: cold custody and the subscription census are due.

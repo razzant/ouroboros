@@ -13,6 +13,7 @@
     :root { --page: #182031; --card: #232f44; --ink: #eef2ff; --muted: #bdc9e0; --accent: #b6c9ff; --edge: #526078; --danger: #ff9da8; }
 }
 * { box-sizing: border-box; }
+html:has(body[data-client-view='main']) { scrollbar-gutter: stable; }
 body { margin: 0; padding: 32px 16px; color: var(--ink); background: var(--page); }
 main { max-width: 640px; margin: auto; padding: 28px; border-radius: 24px; background: var(--card); }
 h1 { margin: 8px 0 16px; font-size: clamp(1.5rem, 5vw, 2rem); line-height: 1.2; }
@@ -26,4 +27,6 @@ a { color: var(--accent); }
 :focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
 #error { color: var(--danger); }
 #messages { padding-left: 24px; }
+.instance { color: var(--muted); font-size: 0.875rem; white-space: pre-wrap; }
+.instance:empty { display: none; }
 @media (max-width: 480px) { body { padding: 16px; } main { padding: 20px; } }

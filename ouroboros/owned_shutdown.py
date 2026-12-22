@@ -39,9 +39,8 @@ it, so no next start retries it. Debt only the canonical ledger names that no st
 at the exit, or a selection the exit could not read, is ``ledger_unconfirmed`` and keeps it unconfirmed
 too; the next start's sweep reads that ledger. The next start's ``finish_unconfirmed_stops`` retries every
 stamped record under the same bound before admission and before any extension or replacement
-process starts; what it cannot confirm stays recorded and counted. Records an older release left
-on disk are indexed once by ``start_inherited_import`` on a background thread, so no start waits
-on that walk.
+process starts; what it cannot confirm stays recorded and counted. ``start_inherited_import`` indexes
+once the records an older release left on disk; until it ends the set may not name them (``inherited_import_running``).
 """
 
 from __future__ import annotations
@@ -159,7 +158,8 @@ def _pending_files(root: Any, *, strict: bool = False, only: Optional[set] = Non
 
 
 def _read_document(root: Any, *, pending: Optional[Dict[pathlib.Path, Dict[str, Any]]] = None,
-                   strict: bool = False, only: Optional[set] = None, damaged: Optional[set] = None) -> Dict[str, Any]:
+                   strict: bool = False, only: Optional[set] = None, damaged: Optional[set] = None,
+                   pid_versions: Optional[list] = None) -> Dict[str, Any]:
     """The stored set plus the contended registrations not folded yet. Only a missing file reads as an empty
     set, without the import mark, so the next start indexes the records on disk again. Unreadable or anything
     but a set is unknown, never empty: a strict reader raises, a lenient one (the exit's best effort) sees
@@ -198,6 +198,8 @@ def _read_document(root: Any, *, pending: Optional[Dict[pathlib.Path, Dict[str, 
             for field in ("stop_requested_at", "unconfirmed_since")}}
     document["records"] = records
     for entry in pending.values():
+        if pid_versions is not None and str(key := entry["record_id"]).startswith("pid-"):
+            pid_versions.extend(item for item in (records.get(key), entry) if isinstance(item, dict))
         _put(document, _canonical(entry))
     return document
 
@@ -225,11 +227,11 @@ def _launch_alias(entry: Any) -> bool:
 
 
 def owned_records(drive_root: Any, *, strict: bool = False, only: Optional[set] = None,
-                  damaged: Optional[set] = None) -> List[Dict[str, Any]]:
+                  damaged: Optional[set] = None, pid_versions: Optional[list] = None) -> List[Dict[str, Any]]:
     """Every record the set names; strict consumers distinguish unreadable from empty (``only``, ``damaged``:
     ``_pending_files``)."""
     return [dict(entry) for entry in _read_document(installation_root(drive_root), strict=strict, only=only,
-                                                    damaged=damaged)["records"].values()]
+                                                    damaged=damaged, pid_versions=pid_versions)["records"].values()]
 
 
 def _require_owned_entry(root: Any, entry: Dict[str, Any]) -> None:
@@ -995,3 +997,7 @@ def start_inherited_import(drive_root: Any) -> Optional[threading.Thread]:
                 "seconds": round(time.monotonic() - began, 3)})
 
     return _start("owned-records-import", run)
+
+
+def inherited_import_running() -> bool:  # this process's one import of inherited records: started, not yet ended
+    return any(thread.name == "owned-records-import" for thread in threading.enumerate())

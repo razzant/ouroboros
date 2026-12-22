@@ -553,16 +553,14 @@ def test_the_bootstrap_read_writes_nothing_and_equals_the_page_bootstrap(tmp_pat
 
 # --- the auth gate: anonymous refusal and a same-origin return ----------------------------
 
-@pytest.fixture
-def gated_client(tmp_path, monkeypatch):
+def _remote_client_behind_the_gate(inner, tmp_path, monkeypatch):
+    """A client for ``inner`` as a remote peer behind the network password gate (password ``gate-test-password``)."""
     from ouroboros import config as cfg
     from ouroboros import server_auth
 
     monkeypatch.setenv("OUROBOROS_NETWORK_PASSWORD", "gate-test-password")
     monkeypatch.setattr(cfg, "DATA_DIR", tmp_path)
     monkeypatch.setattr(server_auth, "_auth_secret_cache", None)
-    inner = Starlette(routes=[Route("/api/ping", lambda request: __import__(
-        "starlette.responses", fromlist=["JSONResponse"]).JSONResponse({"ok": True}))])
     gate = server_auth.NetworkAuthGate(inner)
 
     async def remote_peer(scope, receive, send):
@@ -571,6 +569,13 @@ def gated_client(tmp_path, monkeypatch):
         await gate(scope, receive, send)
 
     return TestClient(remote_peer, base_url="http://testserver")
+
+
+@pytest.fixture
+def gated_client(tmp_path, monkeypatch):
+    inner = Starlette(routes=[Route("/api/ping", lambda request: __import__(
+        "starlette.responses", fromlist=["JSONResponse"]).JSONResponse({"ok": True}))])
+    return _remote_client_behind_the_gate(inner, tmp_path, monkeypatch)
 
 
 @pytest.mark.parametrize(("next_url", "expected"), [
@@ -611,3 +616,66 @@ def test_an_anonymous_websocket_is_refused_before_accept(gated_client):
     with pytest.raises(WebSocketDisconnect):
         with gated_client.websocket_connect("/ws"):
             pass
+
+
+# --- the public interface configuration: a named contract behind the ordinary gate ----------
+
+def test_the_public_configuration_is_a_live_named_contract_of_string_values(tmp_path, monkeypatch):
+    from ouroboros import server_process
+    from ouroboros.server_web import ServedUI, api_ui_config
+    from tests._client_contract import assert_bound
+
+    monkeypatch.setattr(server_process, "_applied_restart_settings", {})
+    routes = collect_routes(data_dir=tmp_path)
+    assert [(route.path, sorted(route.methods)) for route in routes
+            if getattr(route, "endpoint", None) is api_ui_config] == [("/api/ui/config", ["GET", "HEAD"])]
+    app = Starlette(routes=routes)
+    app.state.drive_root = tmp_path
+    ServedUI(REPO).apply(app, {}, environ={"OUROBOROS_UI_PUBLIC_Theme": "ocean", "OUROBOROS_UI_PUBLIC_EMPTY": "",
+                                           "OUROBOROS_NETWORK_PASSWORD": "never-public"})
+    with TestClient(app) as client:
+        document = client.get("/api/contract").json()
+        answer = client.get("/api/ui/config", params={"name": "OUROBOROS_NETWORK_PASSWORD"})
+    entry = next(e for e in document["http"] if (e["method"], e["path"]) == ("GET", "/api/ui/config"))
+    assert entry["typed"] and entry["auth"] == "gate" and not {"query", "headers", "request"} & entry.keys()
+    assert entry["responses"] == {"200": {"content_type": "application/json", "schemas": ["UiPublicConfigResponse"]}}
+    schema = document["schemas"]["UiPublicConfigResponse"]
+    assert schema["properties"] == {} and "required" not in schema and "dict[str, str]" in schema["description"]
+    assert answer.status_code == 200 and answer.headers["cache-control"] == "no-store"
+    assert answer.json() == {"Theme": "ocean", "EMPTY": ""} and "never-public" not in answer.text
+    assert all(isinstance(value, str) for value in answer.json().values())
+    # An open map without declared keys: its keys are the operator's names, so no closed-key check applies.
+    assert assert_bound("GET /api/ui/config", answer, closed=False) == "UiPublicConfigResponse"
+
+
+def test_the_public_configuration_keeps_the_ordinary_ui_access_and_origin_rules(tmp_path, monkeypatch):
+    from ouroboros import server_process
+    from ouroboros.browser_boundary import CROSS_ORIGIN_CODE
+    from ouroboros.server_web import ServedUI
+
+    monkeypatch.setattr(server_process, "_applied_restart_settings", {})
+    paths = ("/api/ui/config", "/api/ui/preferences")  # the new read beside an existing UI read
+    inner = Starlette(routes=[route for route in collect_routes(data_dir=tmp_path)
+                              if getattr(route, "path", "") in paths])
+    inner.state.drive_root = tmp_path
+    ServedUI(REPO).apply(inner, {}, environ={"OUROBOROS_UI_PUBLIC_THEME": "ocean"})
+    client = _remote_client_behind_the_gate(inner, tmp_path, monkeypatch)
+    cross_site = {"Origin": "https://elsewhere.example", "Sec-Fetch-Site": "cross-site"}
+
+    def answers(headers=None):
+        return [(r.status_code, r.json()) for r in (client.get(path, headers=headers) for path in paths)]
+
+    def assert_refused(status, headers=None):
+        config, preferences = answers(headers)
+        assert config == preferences and config[0] == status
+        body = config[1]
+        assert isinstance(body["error"], str) and body["error"].strip()
+        if status == 403:
+            assert body["code"] == CROSS_ORIGIN_CODE
+
+    assert_refused(401)
+    assert_refused(403, cross_site)
+    assert client.post("/auth/login", json={"password": "gate-test-password", "next": "/"}).status_code == 200
+    same_site = answers({"Sec-Fetch-Site": "same-origin"})
+    assert [status for status, _ in same_site] == [200, 200] and same_site[0][1] == {"THEME": "ocean"}
+    assert_refused(403, cross_site)  # a session never lets another site's page read either
