@@ -1,8 +1,9 @@
 """The engine owns a remote session's absolute deadline (``run-deadline/1``).
 
-Mac renews permission; lost renewals leave the server to stop its own processes. An explicit finish time lets one
-session finish without Mac. The server keeps the deadline from acceptance, including while queued or preparing and
-across daemon restart. The bound includes clock margin and stop grace. ``require`` refuses a weaker boundary.
+Mac renews each session's recorded silence period; lost renewals leave the server to stop its own processes. An
+explicit finish time lets one session finish without Mac. Task time bounds both choices, including while queued or
+preparing. The server keeps its deadline across daemon restart. The bound includes clock margin and stop grace.
+``require`` refuses a weaker boundary.
 
 Wire: opt in with ``X-Claudexor-Capabilities: 1`` on ``POST /v2/handshake``; its Linux declaration supplies
 ``stopGraceSec`` and ``boundary``. Starts carry ``deadline.at`` in server time, continuations too. ``snapshot`` reads
@@ -17,11 +18,12 @@ One record per invocation in ``state/remote_permissions``: ``_bound`` matches cu
 never a bare run id. ``live_records``/``current_sessions`` read the live index and custody, not history. An unreadable
 record may run with unknown end. ``_held`` serializes local writes, never network; a lockless live marker carries
 Stop/Panic into every read. ``renew_due`` is not behind file transfer; it never sets after Stop/Panic or beyond the bound.
-An owner click is recorded before connecting, separately from the confirmed policy. ``apply`` writes one ask before
-sending; reads prove landing at its exact next revision and end, non-landing at another next end or unknown once
-past it. A still-armed ask may go once more only under the same CAS, current authority and bound; else a later press,
-or once a renewal, takes its place at that revision under its own key (``_next_ask``). Legacy explicit asks without a
-proven press are read-only. Restart reads first; ``bind_found`` controls a recovered start without POST.
+An owner click is recorded before connecting, separately from confirmed policy. ``apply`` writes one ask before
+sending. Earlier asks at its CAS survive a replacement as bounded evidence, not as send authority. Read-back needs
+the exact next revision and an unambiguous end to identify a choice. A still-armed ask may go once more only under
+the same CAS, current authority and bound; else a later press, or once a renewal, takes its place at that revision
+under its own key (``_next_ask``). Legacy explicit asks without a proven press are read-only. Restart reads first;
+``bind_found`` controls a recovered start without POST.
 """
 
 from __future__ import annotations
@@ -33,155 +35,43 @@ import threading
 import time
 import uuid
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass
-from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, Iterator, List, Mapping, Optional, Tuple
+
+from ouroboros.remote_deadline_protocol import (
+    ARMED as ARMED, BOUNDARIES as BOUNDARIES, CAPABILITY, CLOSED as CLOSED, DEADLINE_STATES, ENFORCING as ENFORCING,
+    EXPIRED as EXPIRED, NOTHING_TO_RENEW, SAFETY_SEC as SAFETY_SEC, ServerClock, _epoch, _iso,
+    boundary as boundary, deadline_path, deadline_problem, declares as declares, enforcement_report, matching_receipt,
+    measure, patch_problem, patch_refusal, snapshot as snapshot, stop_grace as stop_grace, unclear_patch, whole_snapshot,
+)
 
 log = logging.getLogger(__name__)
 
-CAPABILITY = "run-deadline/1"
 PERIOD_SEC = 900  # "Stop after 15 min": how long a silent Mac leaves remote work running
 RENEW_EVERY_SEC = 300  # the renewal rhythm; the period is at least three of them
-SAFETY_SEC = 2.0  # subtracted beside half the round trip when a local moment is said in server time
 POLICY_STOP = "stop"
 POLICY_FINISH = "finish_until"
-UPDATE_COMMAND = "claudexor update"  # what the owner runs on that computer (the engine's own updater)
 RECHECK_SEC = 2.0  # an engine just started declares the capability once its startup check is done: one more look
 SLACK_SEC = 60.0  # a clock measured again moves a confirmed end by seconds: a longer deadline is one past this
-ARMED, ENFORCING, EXPIRED, CLOSED = "armed", "enforcing", "expired", "closed"
-DEADLINE_STATES = frozenset({ARMED, ENFORCING, EXPIRED, CLOSED})
 _LOCK = threading.Lock()
 _INDEXED: set = set()  # live-index folders this process rebuilt once from every record (``_live_names``)
 
 
-def _iso(ts: float) -> str:
-    return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
-
-
-def _epoch(text: Any) -> Optional[float]:
-    try:
-        return datetime.fromisoformat(str(text).replace("Z", "+00:00")).timestamp()
-    except (TypeError, ValueError, OverflowError, OSError):
-        return None
+def _finite_seconds(value: Any) -> float:
+    if type(value) not in (int, float) or not math.isfinite(at := float(value)):
+        raise ValueError
+    return at
 
 
 def finish_time(value: Any, *, future: bool = False) -> float:
     """Validate the same epoch seconds at the HTTP boundary and at the direct policy entry."""
     try:
-        if type(value) not in (int, float):
-            raise ValueError
-        at = float(value)
-        if not math.isfinite(at):
-            raise ValueError
+        at = _finite_seconds(value)
         _iso(at)
     except (ValueError, OverflowError, OSError) as exc:
         raise ValueError("finish_until must be finite, representable epoch seconds") from exc
     if future and at <= time.time():
         raise ValueError("finish_until needs a time still to come")
     return at
-
-
-# --- the engine's clock and its capability -------------------------------------------------------------------------
-
-@dataclass(frozen=True)
-class ServerClock:
-    """``server = local + offset`` measured on one answer; ``margin`` is half that request's round trip plus
-    ``SAFETY_SEC``; ``grace`` the engine's declared ``stopGraceSec``, the bound of its stop (its ``enforcement`` says
-    what it could not rule out)."""
-
-    offset: float
-    margin: float
-    grace: float = 0.0
-
-    def to_server(self, local_ts: float) -> str:
-        """The deadline that makes ``local_ts`` the latest moment the engine's stop is due to end the run: early by
-        the margin and by the engine's stop grace (``deadline.at + stopGraceSec`` is never later than ``local_ts``)."""
-        return _iso(local_ts + self.offset - self.margin - self.grace)
-
-    def to_local(self, server_at: Any) -> Optional[float]:
-        at = _epoch(server_at)
-        return None if at is None else at - self.offset
-
-
-def measure(body: Mapping[str, Any], sent: float, answered: float, *, grace: float = 0.0,
-            date_header: str = "") -> Optional[ServerClock]:
-    """The clock of one answer: its ``serverNow`` against the middle of its own request, else its HTTP ``Date``
-    (whole seconds: one more second of margin), ``None`` without either."""
-    server_now = _epoch(body.get("serverNow")) if isinstance(body, Mapping) else None
-    coarse = 0.0
-    if server_now is None and date_header:
-        from email.utils import parsedate_to_datetime
-
-        try:
-            server_now, coarse = parsedate_to_datetime(date_header).timestamp() + 0.5, 1.0
-        except (TypeError, ValueError):
-            server_now = None
-    if server_now is None:
-        return None
-    rtt = max(0.0, answered - sent)
-    return ServerClock(offset=server_now - (sent + answered) / 2.0, margin=rtt / 2.0 + SAFETY_SEC + coarse,
-                       grace=grace)
-
-
-def _capability(body: Mapping[str, Any]) -> Optional[Mapping[str, Any]]:
-    caps = body.get("capabilities") if isinstance(body, Mapping) else None
-    return next((item for item in caps if isinstance(item, Mapping) and item.get("name") == CAPABILITY), None) \
-        if isinstance(caps, list) else None
-
-
-def stop_grace(body: Mapping[str, Any]) -> Optional[int]:
-    """The declared ``stopGraceSec`` (1–30 s) of ``run-deadline/1``, ``None`` when absent or out of range: such an
-    engine is unsuitable."""
-    value = (_capability(body) or {}).get("stopGraceSec")
-    return value if isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= 30 else None
-
-
-BOUNDARIES = ("cgroup", "marker")
-
-
-def boundary(body: Mapping[str, Any]) -> str:
-    """What the engine stops at a deadline: ``cgroup`` the run's control group, ``marker`` only those carrying its run
-    mark (work started through another service, such as docker, a running tmux server or systemd-run, goes on). Absent
-    or unknown reads as ``marker``, the weaker promise; only ``cgroup`` keeps a remote session's contract
-    (``deadline_problem``)."""
-    value = (_capability(body) or {}).get("boundary")
-    return value if value in BOUNDARIES else "marker"
-
-
-def declares(body: Mapping[str, Any]) -> bool:
-    return _capability(body) is not None and stop_grace(body) is not None
-
-
-def deadline_problem(gateway: Any) -> Tuple[str, str]:
-    """``("", "")`` when the engine can keep a remote session's deadline, else ``(code, sentence)``: an engine from
-    before the opt-in (update it), one that answers the opt-in without the capability (in this version only a Linux
-    server declares it: updating does not help), one that declares it outside the contract (a stop grace that is
-    not 1–30 s: update it or report it), or one whose stop reaches only marked processes (``marker``): its deadline
-    would leave other work of the session running, so it takes no remote session."""
-    name = str((getattr(gateway, "tunnel", None) or {}).get("connection") or "that computer")
-    if getattr(gateway, "deadline_capable", False) and getattr(gateway, "deadline_clock", None) is not None:
-        if getattr(gateway, "deadline_boundary", "") != "cgroup":  # unsaid is unproven: never the stronger promise
-            return "remote_engine_boundary_weak", (
-                f"The engine on {name} stops at a deadline only the processes carrying its run mark: work a session "
-                "starts through another service (docker, a running tmux server, systemd-run) would go on after this "
-                "computer goes silent. Remote sessions need an engine whose deadline stops the session's control group "
-                "(its cgroup boundary). Nothing was sent.")
-        return "", ""
-    caps = getattr(gateway, "deadline_capabilities", None)
-    declared = _capability({"capabilities": caps}) if isinstance(caps, list) else None
-    silent = "so a silent computer could leave a session running there without end"
-    if declared is not None:
-        return "remote_engine_deadline_contract_mismatch", (
-            f"The engine on {name} declares {CAPABILITY} but not as the contract says (stopGraceSec "
-            f"{declared.get('stopGraceSec')!r}, expected whole seconds from 1 to 30), {silent}. Update it on {name} "
-            f"with `{UPDATE_COMMAND}`; if it is already current, report this to Claudexor. Nothing was sent.")
-    if isinstance(caps, list):
-        return "remote_engine_platform_unsupported", (
-            f"The engine on {name} cannot keep a deadline for remote work on that server ({CAPABILITY} is declared "
-            f"on Linux servers only in this version), {silent}. Remote sessions need a Linux server. Nothing was sent.")
-    return "remote_engine_cannot_keep_deadline", (
-        f"The engine on {name} cannot keep a deadline for remote work ({CAPABILITY} is not declared), {silent}. "
-        f"Update it on {name} with `{UPDATE_COMMAND}`, then Check it in Settings › Claudexor engines. Nothing was sent.")
 
 
 def settled_problem(gateway: Any) -> Tuple[str, str]:
@@ -305,7 +195,7 @@ _MONOTONIC_FACTS = ("owed_stop", "stop_requested")  # once written, a later writ
 # A read's facts do not own the latest press, the effective policy or the outstanding command.
 _APPLY_KEYS = ("deadline_state", "deadline_word", "enforcement", "deadline_origin", "grace", "confirmed", "state",
                "ended", "renewed", "record_unavailable", "boundary", "unreachable_since", "unreachable_code", "refused_code")
-_POLICY_KEYS = ("policy", "finish_until", "policy_at", "bound_at", "period_sec")
+_POLICY_KEYS = ("policy", "finish_until", "policy_at", "bound_at", "period_sec", "change")
 _SNAPSHOT_KEYS = _APPLY_KEYS[:6]
 
 
@@ -323,9 +213,25 @@ def _ask_key(ask: Any) -> str:
     return str(ask.get("id") or f"{ask.get('sent')}|{ask.get('revision')}|{ask.get('at')}")
 
 
-def _write(record: Mapping[str, Any], root: Any = None, *, keys: Optional[Iterable[str]] = None, admitted=None) -> bool:
+def _record_revision(record: Mapping[str, Any]) -> Optional[int]:
+    value = record.get("record_revision")
+    return value if type(value) is int and value > 0 else None
+
+
+def _supersedes(held: Mapping[str, Any], observed: Mapping[str, Any]) -> bool:
+    """Concurrent local observations can advance enforcement at the same engine CAS revision."""
+    if _revision(held) != _revision(observed):
+        return _revision(held) > _revision(observed)
+    return ((_record_revision(held) or 0) > (_record_revision(observed) or 0)
+            and (held.get("state") == "terminal" and observed.get("state") != "terminal"
+                 or held.get("deadline_state") == ENFORCING and observed.get("deadline_state") == ARMED))
+
+
+def _write(record: Mapping[str, Any], root: Any = None, *, keys: Optional[Iterable[str]] = None, admitted=None,
+           inherited_press: str = "") -> bool:
     """Under ``_held``, keep terminal/stop facts; reads update engine facts, only settling the same ask sets policy,
-    only its press changes pending choice. Optional ``admitted()`` can decline at the final read-to-write boundary."""
+    only its press changes pending choice. Check an inherited refusal against the merged facts before retiring its
+    press; the local revision orders committed record writes. ``admitted()`` can decline at the write boundary."""
     from ouroboros.utils import atomic_write_json
 
     path = _path(str(record["invocation_id"]), root)
@@ -340,16 +246,19 @@ def _write(record: Mapping[str, Any], root: Any = None, *, keys: Optional[Iterab
         terminal_keys = ("state",) if keys is None else ("ended", "end_cause", "state")
         row.update({key: on_disk[key] for key in terminal_keys if key in on_disk})
     row.update({key: on_disk[key] for key in _MONOTONIC_FACTS if on_disk.get(key) and not row.get(key)})
-    held = _ask_key(on_disk.get("asked"))
-    if held and held == record.get("_settled"):
+    held, superseded = _ask_key(on_disk.get("asked")), _supersedes(on_disk, record)
+    if held and not superseded and held == record.get("_settled"):
         if keys is not None and "asked" not in keys:
             row.pop("asked", None)
-        if keys is not None and _revision(record) >= _revision(on_disk):
-            _record_set(row, on_disk["asked"], record.get("_set_result"))
+        if keys is not None:
+            _record_set(row, on_disk["asked"], record.get("_set_result"), record.get("_set_winner"))
     elif held and held not in (_ask_key(row.get("asked")), _ask_key((row.get("asked") or {}).get("prior"))):
         row["asked"] = on_disk["asked"]  # never dropped by a copy: only an ask naming it as ``prior`` takes its place
-    if _revision(on_disk) > _revision(row):
-        row.update({key: on_disk[key] for key in _SNAPSHOT_KEYS if key in on_disk})
+    if superseded:
+        row = {**{key: value for key, value in row.items() if key not in _SNAPSHOT_KEYS},
+               **{key: on_disk[key] for key in _SNAPSHOT_KEYS if key in on_disk}}
+    if inherited_press and row.get("deadline_origin") == "inherited" and not isinstance(row.get("asked"), Mapping):
+        _unapplied_press(row, inherited_press, "inherited")
     row.pop("_intents_unknown", None)
     live, marker = row.get("state") != "terminal", _marker(root, path.stem)
     if admitted is not None and not admitted():
@@ -358,7 +267,15 @@ def _write(record: Mapping[str, Any], root: Any = None, *, keys: Optional[Iterab
     if live:
         marker.touch()
     else:
+        press, change = str(row.get("press_id") or ""), row.get("change")
+        if press and isinstance(change, dict) and change.get("state") == "unconfirmed":
+            # Ending prevents another send, but discarding the ask must not erase its uncertain earlier effect.
+            if _has_press_ask(on_disk, press) or _has_press_ask(row, press):
+                row["change"] = {**change, "state": "unknown", "code": "moved" if change.get("code") == "moved" else "ended"}
+            else:
+                _unapplied_press(row, press, "terminal")
         row.pop("asked", None)  # nothing lands on an ended run
+    row["record_revision"] = (_record_revision(on_disk) or 0) + 1
     atomic_write_json(path, row)
     if not live:
         marker.unlink(missing_ok=True)
@@ -392,9 +309,9 @@ def _held(root: Any = None, *, wait: bool = True) -> Iterator[None]:
         _LOCK.release()
 
 
-def _save(record: Mapping[str, Any], root: Any = None) -> None:
+def _save(record: Mapping[str, Any], root: Any = None, *, inherited_press: str = "") -> None:
     with _held(root):
-        _write(record, root, keys=_APPLY_KEYS)
+        _write(record, root, keys=_APPLY_KEYS, inherited_press=inherited_press)
 
 
 def _update(invocation_id: str, root: Any, change: Any, *, wait: bool = True) -> bool:
@@ -568,7 +485,7 @@ def _no_replay() -> Exception:
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
 
     return ClaudexorUnavailable("remote_start_not_replayed", "An earlier start may already be on its recorded "
-                               "engine. Read its outcome there; nothing new was sent.")
+                               "engine. Read its outcome there; this call did not resend the start.")
 
 
 def _read_unposted(invocation_id: str, root: Any) -> Optional[dict]:
@@ -610,19 +527,33 @@ def _start_at(clock: ServerClock, record: Mapping[str, Any], now: float) -> Tupl
     at = clock.to_server(target)
     if (_epoch(at) or 0.0) <= now + clock.offset:
         raise _unsent("remote_deadline_already_reached", "The session's earliest bound leaves no time to start "
-                      "after the clock margin and stop grace. Nothing was sent.")
+                      "after the clock margin and stop grace.")
     return at, target
 
 
+def _earlier(*bounds: Optional[float]) -> Optional[float]:
+    return min((float(bound) for bound in bounds if bound is not None), default=None)
+
+
 def start_deadline(gateway: Any, request: Mapping[str, Any], invocation_id: str, *, root: Any = None,
-                   now: Optional[float] = None) -> None:
-    """Save the original absolute bound before staging; the renewable period starts at note_posting."""
+                   now: Optional[float] = None, bound_at: Optional[float] = None) -> None:
+    """Freeze the permitted silence period and earliest absolute bound before staging; the period starts at posting."""
     from ouroboros.remote_identity import installation_id
+    from ouroboros.remote_session_policy import silent_period_sec
 
     clock = require(gateway)
-    now = time.time() if now is None else now
-    bound = int(request.get("maxSeconds") or 0)
+    started_at = time.time() if now is None else now
+    seconds = int(request.get("maxSeconds") or 0)
+    try:
+        # Finite task ends can exceed the calendar; only the tighter of the two ends must fit it.
+        bound = _earlier(_finite_seconds(bound_at) if bound_at is not None else None,
+                         started_at + seconds if seconds > 0 else None)
+        if bound is not None:
+            _iso(bound)
+    except (ValueError, OverflowError, OSError) as exc:
+        raise _unsent("remote_deadline_bound_invalid", "The session's deadline is invalid. Nothing was sent.") from exc
     ref = dict(getattr(gateway, "engine_ref", None) or {})
+    period = silent_period_sec(ref)  # read settings outside the record lock
     try:
         with _held(root):
             record = _read_unposted(invocation_id, root)
@@ -631,15 +562,18 @@ def start_deadline(gateway: Any, request: Mapping[str, Any], invocation_id: str,
                     raise _no_replay()
                 if _stopped(record, root):
                     raise _unsent("remote_start_stopped", "This unsent start has been stopped.")
-                _start_at(clock, record, now)  # an unsent retry keeps its first bound and staging proof
+                if (earlier := _earlier(record.get("bound_at"), bound)) != record.get("bound_at"):
+                    record["bound_at"] = earlier  # an unsent retry may narrow, never reset its original bound
+                    _write(record, root)
+                _start_at(clock, record, time.time() if now is None else now)
                 return
             record = {"invocation_id": str(invocation_id), "run_id": "",
                       "connection": str((getattr(gateway, "tunnel", None) or {}).get("connection") or ""),
                       "engine_ref": ref, "installation_id": installation_id(), "policy": POLICY_STOP,
-                      "finish_until": None, "period_sec": PERIOD_SEC, "bound_at": now + bound if bound > 0 else None,
-                      "confirmed": None, "state": "unconfirmed", "created": now,
+                      "finish_until": None, "period_sec": period, "bound_at": bound,
+                      "confirmed": None, "state": "unconfirmed", "created": started_at,
                       "boundary": str(getattr(gateway, "deadline_boundary", "") or "")}
-            _start_at(clock, record, now)  # refuse a spent absolute bound without staging anything
+            _start_at(clock, record, time.time() if now is None else now)  # refuse a spent bound before staging
             _write(record, root)
     except (RecordUnwritten, UnicodeError) as exc:  # ``UnicodeError``: a Panic input that is not text (``_stopped``)
         raise _unsent("remote_permission_unwritten", f"This session's permission could not be saved first "
@@ -649,14 +583,14 @@ def start_deadline(gateway: Any, request: Mapping[str, Any], invocation_id: str,
 def note_started(invocation_id: str, handle: Mapping[str, Any], *, root: Any = None, clock: Any = None,
                  sent: Optional[Mapping[str, Any]] = None) -> None:
     """The run id, what this Mac sent for it (``remote_workspace.staged_request``'s ``_sent``: files, bytes, inputs,
-    instructions) and, when the start's answer carries it, the deadline the engine confirmed."""
+    instructions) and, when the start's answer carries it, the deadline the engine confirmed, including a settled end."""
     def started(record: dict) -> None:
         if isinstance(sent, Mapping):
             record["sent"] = {**{key: int(sent.get(key) or 0) for key in ("files", "bytes", "inputs",
                                                                          "instructions_bytes")}, "at": time.time()}
-        record["grace"] = float(getattr(clock, "grace", 0.0) or 0.0)
+        record.setdefault("grace", float(getattr(clock, "grace", 0.0) or 0.0))
         record["run_id"] = str(handle.get("runId") or handle.get("jobId") or record.get("run_id") or "")
-        _confirm(record, handle.get("deadline"), clock)
+        _confirm(record, handle.get("deadline"), clock, at_binding=True)
     _update(invocation_id, root, started)
 
 
@@ -677,7 +611,7 @@ def bind_found(invocation_id: str, run_id: str, *, gateway: Any, root: Any = Non
         _write(record, root)
     if found := read_after_start(gateway, str(run_id)):
         _update(invocation_id, root, lambda fresh: _contact(fresh, gateway) or _confirm(
-            fresh, found, getattr(gateway, "deadline_clock", None)))
+            fresh, found, getattr(gateway, "deadline_clock", None), at_binding=True))
     return "bound"
 
 
@@ -716,75 +650,59 @@ def note_returned(invocation_id: str, receipt: Mapping[str, Any], *, root: Any =
     _update(invocation_id, root, lambda row: merge_return_receipt(row, receipt, refresh_count=refresh_count))
 
 
-def snapshot(answer: Any) -> Optional[Dict[str, Any]]:
-    """The deadline snapshot an answer carries: itself (``GET``/``PATCH``), a receipt's ``deadline``, a lookup's
-    ``handle.deadline`` or a refusal's ``context.deadline`` (``ClaudexorUnavailable.problem``); ``None`` without one."""
-    body = getattr(answer, "problem", answer)
-    if not isinstance(body, Mapping):
-        return None
-    for found in (body.get("context", {}).get("deadline") if isinstance(body.get("context"), Mapping) else None,
-                  body.get("handle", {}).get("deadline") if isinstance(body.get("handle"), Mapping) else None,
-                  body.get("deadline")):
-        if isinstance(found, Mapping) and ("at" in found or "state" in found):
-            return dict(found)
-    return dict(body) if "at" in body and "revision" in body else None
-
-
-def _enforcement(value: Any) -> Optional[Dict[str, str]]:
-    """The engine's own report of its stop (``confirmed``, or ``unresolved`` with the remainder it names in ``detail``
-    or ``reason``); ``None`` when absent."""
-    if isinstance(value, str) and value:
-        return {"result": value[:40], "reason": ""}
-    if isinstance(value, Mapping):
-        result = value.get("result") or value.get("state") or value.get("outcome") or ""
-        return {"result": str(result)[:40], "reason": str(value.get("detail") or value.get("reason") or "")[:300]}
-    return None
-
-
-def _confirm(record: dict, deadline: Any, clock: Any) -> None:
+def _confirm(record: dict, deadline: Any, clock: Any, *, at_binding: bool = False) -> None:
     """What a snapshot says, kept as the engine said it: its ``state`` (a word outside the contract is ``unknown``,
     beside the word), the stop's report, where the deadline came from, and the deadline itself once it names one
     whole (``at`` and a revision: nothing stands in for a missing one), in this Mac's time only by the engine's
-    measured clock (none: its local end is unknown). A snapshot of an older revision than the record's says nothing."""
-    if not isinstance(deadline, Mapping) or (_whole(deadline) and deadline["revision"] < _revision(record)):
+    measured clock (none: its local end is unknown). A snapshot of an older revision than the record's says nothing.
+    At binding, settle a whole terminal deadline within that same locked write; renewal paths settle their own asks."""
+    if not isinstance(deadline, Mapping):
         return
+    revision = deadline["revision"] if whole_snapshot(deadline) else None
+    held = _revision(record)
     word = str(deadline.get("state") or "")
+    if revision is not None and revision < held:
+        return
+    if word == ARMED and record.get("deadline_state") == ENFORCING and (revision is None or revision == held):
+        return  # the same revision cannot go from enforcement back to armed, including after a locked reload
     if word:
         record["deadline_state"] = word if word in DEADLINE_STATES else "unknown"
         record["deadline_word"] = "" if word in DEADLINE_STATES else word[:40]
-    if (enforcement := _enforcement(deadline.get("enforcement"))) is not None:
+    if (enforcement := enforcement_report(deadline.get("enforcement"))) is not None:
         record["enforcement"] = enforcement
-    record["deadline_origin"] = ("inherited" if deadline.get("inheritedFrom") else
-                                 "successor" if deadline.get("successorOf") else "own")
+    elif revision is not None and revision > held:
+        record.pop("enforcement", None)
     grace = deadline.get("stopGraceSec")
     if isinstance(grace, int) and not isinstance(grace, bool) and 1 <= grace <= 30:
         record["grace"] = float(grace)  # the grace the engine states for THIS deadline, not only its handshake's
-    if not _whole(deadline):
+    if revision is None:
         return
+    record["deadline_origin"] = ("inherited" if deadline.get("inheritedFrom") else
+                                 "successor" if deadline.get("successorOf") else "own")
     local = clock.to_local(deadline["at"]) if clock is not None else None
-    record["confirmed"] = {"at": str(deadline["at"]), "local": local, "revision": deadline["revision"],
-                           "read": time.time(), "margin": getattr(clock, "margin", None), "grace": record.get("grace")}
+    record["confirmed"] = {"at": str(deadline["at"]), "local": local, "revision": revision,
+                           "read": time.time(), "margin": getattr(clock, "margin", None),
+                           "grace": max(clock.grace, float(record.get("grace") or 0)) if clock else None}
     if record.get("state") != "terminal":
-        record["state"] = "confirmed"
+        if at_binding and word in (EXPIRED, CLOSED):
+            _settle_asked(record)
+            _mark_ended(record, word)
+        else:
+            record["state"] = "confirmed"
 
 
-def _whole(snapshot: Any) -> bool:
-    """Whether a snapshot names a deadline whole: a readable ``at`` and a revision (a whole number from 0)."""
-    if not isinstance(snapshot, Mapping):
-        return False
-    revision = snapshot.get("revision")
-    return _epoch(snapshot.get("at")) is not None and type(revision) is int and revision >= 0
+def _finish_limit(record: Mapping[str, Any]) -> Optional[float]:
+    return _earlier(record.get("bound_at"), record.get("finish_until") if record.get("policy") == POLICY_FINISH else None)
 
 
 def earliest(record: Mapping[str, Any], now: float) -> float:
     """The latest moment this record may ask for now: one period from now, or the owner's finish time (the end
     promised to the owner: no renewal outgrows it), never past the session's own bound."""
-    if record.get("policy") == POLICY_FINISH and record.get("finish_until"):
-        wanted = float(record["finish_until"])
-    else:
-        wanted = now + float(record.get("period_sec") or PERIOD_SEC)
-    bound = record.get("bound_at")
-    return min(wanted, float(bound)) if bound else wanted
+    limit = _finish_limit(record)
+    if limit is not None and record.get("policy") == POLICY_FINISH and record.get("finish_until") is not None:
+        return limit
+    wanted = now + float(record.get("period_sec") or PERIOD_SEC)
+    return min(wanted, limit) if limit is not None else wanted
 
 
 def _contact(record: dict, gateway: Any) -> None:
@@ -795,7 +713,33 @@ def _contact(record: dict, gateway: Any) -> None:
         gateway, "deadline_capable", False) else ""
 
 
-def _settle_asked(record: dict) -> str:
+_OLDER_ASK_KEYS = ("prior", "alternatives", "compacted")
+
+
+def _earlier_asks(asked: Mapping[str, Any]) -> Tuple[Mapping[str, Any], ...]:
+    return tuple(cmd for cmd in (asked.get("prior"), *(asked.get("alternatives") or {}).values())
+                 if isinstance(cmd, Mapping))
+
+
+def _carry_asks(saved: Mapping[str, Any]) -> dict:
+    """At this CAS, keep the previous head for refusal and one older witness per kind of choice (including renewal).
+    An evicted end can still win: its range rules out false attribution without growing a list of every press."""
+    alternatives = dict(saved.get("alternatives") or {})
+    compacted = saved.get("compacted")
+    if isinstance(older := saved.get("prior"), Mapping):
+        kind = older.get("policy") or ""
+        if displaced := alternatives.get(kind):
+            if (displaced.get("at"), displaced.get("finish_until")) != (older.get("at"), older.get("finish_until")):
+                if (at := _epoch(displaced.get("at"))) is not None:
+                    low, high = compacted or (at, at)
+                    compacted = [min(at, low), max(at, high)]
+        alternatives[kind] = older
+    return {"prior": {k: v for k, v in saved.items() if k not in _OLDER_ASK_KEYS},
+            **({"alternatives": alternatives} if alternatives else {}),
+            **({"compacted": compacted} if compacted else {})}
+
+
+def _settle_asked(record: dict, *, direct: bool = False) -> str:
     """Settle only by a whole current snapshot, not by elapsed time; see ``_look``."""
     asked, confirmed = record.get("asked"), record.get("confirmed") or {}
     if not isinstance(asked, Mapping):
@@ -804,25 +748,30 @@ def _settle_asked(record: dict) -> str:
     revision = confirmed.get("revision") if type(confirmed.get("revision")) is int else base
     if revision <= base and record.get("deadline_state") not in (ENFORCING, EXPIRED, CLOSED):
         return ""
-    outcome = "landed" if _receipt(confirmed, asked, require_state=False) else "past" if revision <= base + 1 else "unknown"
-    _record_set(record, asked, outcome)
-    _drop_ask(record, outcome)
+    matches = [cmd for cmd in (asked, *_earlier_asks(asked)) if matching_receipt(confirmed, cmd, require_state=False)]
+    at = _epoch(confirmed.get("at"))
+    compacted = asked.get("compacted")
+    ambiguous = (revision == base + 1 and at is not None and compacted and compacted[0] <= at <= compacted[1]
+                 or len({(cmd.get("policy"), cmd.get("finish_until")) for cmd in matches}) > 1)
+    winner = asked if direct and matches and matches[0] is asked else matches[0] if matches and not ambiguous else None
+    outcome = "landed" if winner is asked else "unknown" if ambiguous or revision > base + 1 else "past"
+    _record_set(record, asked, outcome, winner)
+    _drop_ask(record, outcome, winner=winner)
     return outcome
 
 
-def _record_set(record: dict, asked: Mapping[str, Any], outcome: Optional[str]) -> None:
-    if outcome and outcome != "landed" and isinstance(prior := asked.get("prior"), Mapping) and _receipt(
-            record.get("confirmed"), prior, require_state=False):
-        _record_set(record, prior, "landed")  # what it superseded holds that end: in effect, whichever of them left
-    if not outcome or not asked.get("policy"):
+def _record_set(record: dict, asked: Mapping[str, Any], outcome: Optional[str], winner: Optional[Mapping[str, Any]]) -> None:
+    if not outcome:
         return
-    if outcome == "landed":  # actual engine policy, even when a later press is still outstanding
-        record.update(policy=asked["policy"], finish_until=asked.get("finish_until"), policy_at=record["confirmed"]["read"])
+    if winner and winner.get("policy"):  # an earlier winner sets policy without taking over the latest press
+        record.update(policy=winner["policy"], finish_until=winner.get("finish_until"), policy_at=record["confirmed"]["read"])
+    if not asked.get("policy"):
+        return
     change, press = record.get("change"), record.get("press_id")
     if not isinstance(change, Mapping) or not (asked.get("press_id", asked.get("id")) == press if press else change.get(
             "state") == "unconfirmed" and all(change.get(key) == asked.get(key) for key in ("policy", "finish_until"))):
         return  # for legacy rows only the unresolved projection of their sole saved ask may settle
-    if outcome == "landed":
+    if outcome == "landed" or (winner and press and (winner.get("press_id") or winner.get("id")) == press):
         record.pop("change", None)
     else:  # the engine moved on without it: the latest press goes once more (``moved``), then says what reads prove
         state, code = ("unconfirmed", "moved") if press and outcome != "ended" and change.get("code") != "moved" else {
@@ -830,31 +779,35 @@ def _record_set(record: dict, asked: Mapping[str, Any], outcome: Optional[str]) 
         record["change"] = {**change, "state": state, "code": code}
 
 
-def _drop_ask(record: dict, outcome: Optional[str] = None, *, unsent: Any = None) -> Any:
+def _has_press_ask(record: Mapping[str, Any], press: str) -> bool:
+    asked = record.get("asked")
+    return isinstance(asked, Mapping) and any(
+        isinstance(ask, Mapping) and (ask.get("press_id") or ask.get("id")) == press
+        for ask in (asked, *_earlier_asks(asked)))
+
+
+def _unapplied_press(record: dict, press: str, code: str) -> Any:
+    """A proven no-effect command retires only its current press without another unresolved send of that press."""
+    change = record.get("change")
+    if (not press or record.get("press_id") != press or not isinstance(change, dict) or change.get("state") != "unconfirmed"
+            or _has_press_ask(record, press)):
+        return False
+    if change.get("code") == "moved":  # an earlier snapshot moved past its revision without proving its effect
+        change.update(state="unknown")
+    else:
+        change.update(state="not_applied", code=code)
+
+
+def _drop_ask(record: dict, outcome: Optional[str] = None, *, unsent: Any = None, refused: str = "",
+              winner: Optional[Mapping[str, Any]] = None) -> Any:
     if unsent is not None and record.get("asked") != unsent:
         return False  # retiring an ask proven never sent or refused: only that very ask
     if isinstance(asked := record.pop("asked", None), Mapping):
-        record.update(_settled=_ask_key(asked), _set_result=outcome)
+        record.update(_settled=_ask_key(asked), _set_result=outcome, _set_winner=winner)
         if unsent is not None and isinstance(asked.get("prior"), Mapping):  # what it superseded may land as before
-            record["asked"] = dict(asked["prior"])
-
-
-def _receipt(answer: Any, asked: Mapping[str, Any], *, require_state: bool = True) -> bool:
-    if not isinstance(answer, Mapping) or (require_state and answer.get("state") not in DEADLINE_STATES):
-        return False
-    revision, at, wanted = answer.get("revision"), _epoch(answer.get("at")), _epoch(asked.get("at"))
-    return (type(revision) is int and revision == int(asked.get("revision") or 0) + 1 and at is not None
-            and at == wanted)
-
-
-def _unclear(exc: Any) -> bool:
-    """Whether a PATCH needs read-back: a lost or unusable answer, or failure without a typed refusal."""
-    from ouroboros.transport_custody import is_pre_dispatch_transport_failure
-
-    status = int(getattr(exc, "status_code", 0) or 0)
-    return (exc.code == "run_deadline_outcome_unknown" or 200 <= status < 300
-            or (status >= 500 and exc.code != "run_deadline_record_unavailable")
-            or (not status and not is_pre_dispatch_transport_failure(exc)))
+            record["asked"] = {**asked["prior"], **{key: asked[key] for key in ("alternatives", "compacted") if key in asked}}
+        if refused and asked.get("policy") and not asked.get("replayed"):
+            _unapplied_press(record, str(asked.get("press_id") or ""), refused)
 
 
 # --- reading and changing the engine's deadline --------------------------------------------------------------------
@@ -873,16 +826,17 @@ def _timed(gateway: Any, method: str, path: str, **kwargs: Any) -> Dict[str, Any
 
 def read_remote(gateway: Any, run_id: str) -> Dict[str, Any]:
     """The run's deadline snapshot ``{at, revision, serverNow, state, stopGraceSec, inheritedFrom}``."""
-    return _timed(gateway, "GET", f"/v2/runs/{run_id}/deadline")
+    return _timed(gateway, "GET", deadline_path(run_id))
 
 
 def set_remote(gateway: Any, run_id: str, at: str, revision: int) -> Dict[str, Any]:
-    return _timed(gateway, "PATCH", f"/v2/runs/{run_id}/deadline", json_body={"at": at, "expectedRevision": revision})
+    return _timed(gateway, "PATCH", deadline_path(run_id), json_body={"at": at, "expectedRevision": revision})
 
 
 # An answer older than the contract's own words names the run's state; its terminal words end the record the same way.
-_RUN_ENDED = frozenset({"completed", "failed", "cancelled", "canceled", "interrupted"})
-_NOTHING_TO_RENEW = frozenset({"run_deadline_closed", "run_deadline_absent"})  # a finished run, with a deadline or not
+_RUN_ENDED = frozenset({"completed", "succeeded", "failed", "cancelled", "canceled", "interrupted"})
+
+
 # Refusals of a start that accepted nothing (run-deadline/1), when they name no job: definitely not running there.
 START_UNACCEPTED = frozenset({"run_deadline_unsupported", "run_deadline_passed"})
 # A start's refusals that prove no non-admission: an accepted start its deadline ended; a record not saved, or not read
@@ -902,9 +856,13 @@ def read_after_start(gateway: Any, run_id: str) -> Optional[Dict[str, Any]]:
     return dict(answer) if isinstance(answer, Mapping) and "at" in answer else None
 
 
-def _ended(record: dict, why: str, root: Any) -> str:
+def _mark_ended(record: dict, why: str) -> None:
     record["state"], record["ended"] = "terminal", why
     _drop_ask(record, "ended")  # the ask can no longer land, but may have applied before the end
+
+
+def _ended(record: dict, why: str, root: Any) -> str:
+    _mark_ended(record, why)
     _save(record, root)
     return "terminal"
 
@@ -916,7 +874,7 @@ def _refusal(record: dict, exc: Any, clock: Any, root: Any) -> str:
     code = str(getattr(exc, "code", "") or "")
     _confirm(record, snapshot(exc), clock)
     state = record.get("deadline_state")
-    if code in _NOTHING_TO_RENEW or (code == "run_deadline_expired" and state in (EXPIRED, CLOSED)):
+    if code in NOTHING_TO_RENEW or (code == "run_deadline_expired" and state in (EXPIRED, CLOSED)):
         return _ended(record, EXPIRED if state == EXPIRED else CLOSED, root)
     if code == "run_deadline_expired":
         record["deadline_state"] = outcome = ENFORCING if state != "unknown" else "unknown"
@@ -963,15 +921,19 @@ def _claim_ask(gateway: Any, record: dict, before: tuple, asked: dict, replay: b
         held = fresh.get("asked")
         if str(fresh.get("run_id") or "") != record["run_id"] or not bound_to(fresh, gateway.engine_ref):
             return "unbound"
+        advanced = _supersedes(fresh, record)
         word = ("terminal" if fresh.get("state") == "terminal" else "stopping" if _stopped(fresh, root) else
-                "conflict" if (_revision(fresh) > _revision(record) or fresh.get("press_id") != record.get("press_id")
+                ENFORCING if advanced and fresh.get("deadline_state") == ENFORCING else
+                "conflict" if (advanced or fresh.get("press_id") != record.get("press_id")
                                or tuple(fresh.get(k) for k in _POLICY_KEYS) != before
                                or (replay and not held)) else
                 "pending" if (held != record.get("asked") if replay else
                               _ask_key(held) not in ("", record.get("_settled"), _ask_key(asked.get("prior")))) else "")
+        keys = _APPLY_KEYS
         if not word:
             record["asked"] = {**asked, "replayed": True} if replay else asked
-        _write(record, root, keys=_APPLY_KEYS if word else (*_APPLY_KEYS, "asked"))
+            keys = (*keys, "asked")
+        _write(record, root, keys=keys)
         return word
 
 
@@ -995,8 +957,9 @@ def apply(gateway: Any, record: dict, *, now: Optional[float] = None, explicit: 
             return outcome
         clock, confirmed, saved = getattr(gateway, "deadline_clock", None), record["confirmed"], record.get("asked")
         replay = isinstance(saved, Mapping)
-        if clock is None or (not replay and record.get("deadline_origin") == "inherited"):
-            _save(record, root)
+        inherited = not replay and record.get("deadline_origin") == "inherited"
+        if clock is None or inherited:
+            _save(record, root, inherited_press=str(record.get("press_id") or "") if inherited else "")
             return "clock_unknown" if clock is None else "inherited" if explicit or policy else "kept"
         now_ts = time.time() if now is None else now
         clock = ServerClock(clock.offset, clock.margin, max(clock.grace, float(record.get("grace") or 0)))
@@ -1006,7 +969,8 @@ def apply(gateway: Any, record: dict, *, now: Optional[float] = None, explicit: 
         try:  # what may leave while an ask is unsettled (``_next_ask``), and the end it asks for in server time
             mode = _next_ask(saved, record, clock, now_ts, explicit or policy is not None, ask_id) if replay else ""
             choice = policy or pending  # while pending, the latest press carries every set: its limit is never outgrown
-            target = earliest({**record, "policy": choice[0], "finish_until": choice[1]} if choice else record, now_ts)
+            selected = {**record, "policy": choice[0], "finish_until": choice[1]} if choice else record
+            target, hard = earliest(selected, now_ts), _finish_limit(selected)
             at = clock.to_server(target)
         except (ValueError, OverflowError, OSError):
             pass  # an end unsaid in server time: no new set leaves (``clock_unknown``), an unsettled one stays
@@ -1017,18 +981,23 @@ def apply(gateway: Any, record: dict, *, now: Optional[float] = None, explicit: 
             asked = dict(saved)
         else:
             current_local = None if confirmed.get("local") is None else float(confirmed["local"]) + clock.grace
-            if (not (explicit or mode or pending) and current_local is not None and current_local <= target + SLACK_SEC and
+            if (at and not (explicit or mode or pending) and current_local is not None and current_local <= target + SLACK_SEC and
+                    (hard is None or current_local + clock.margin <= hard) and
                     (current_local - now_ts >= float(record.get("period_sec") or PERIOD_SEC)
                      or target <= current_local + SLACK_SEC)):
                 _save(record, root)
                 return "set" if recovered else "kept"
             if not at or (_epoch(at) or 0) <= now_ts + clock.offset:
                 _save(record, root)
+                if at and choice:
+                    _update(str(record["invocation_id"]), root, lambda fresh: _unapplied_press(
+                        fresh, str(record.get("press_id") or ""), "run_deadline_passed"))
                 return "clock_unknown" if not at else "run_deadline_passed"
             asked = {"id": ask_id or uuid.uuid4().hex[:12], "at": at, "local": target,
                      "revision": confirmed["revision"], "sent": time.time(), "press_id": record.get("press_id"),
-                     **({"policy": choice[0], "finish_until": choice[1]} if choice else {}),
-                     **({"prior": {k: v for k, v in saved.items() if k != "prior"},
+                     **({"policy": choice[0], "finish_until": choice[1], "pressed": (record.get("change") or {}).get("at")}
+                        if choice else {}),
+                     **({**_carry_asks(saved),
                          "replayed": not policy and not (pending and saved.get("press_id") != record.get("press_id"))}
                         if mode else {})}
         replay = mode == "exact"
@@ -1039,25 +1008,34 @@ def apply(gateway: Any, record: dict, *, now: Optional[float] = None, explicit: 
         if fresh is None:
             raise RecordUnwritten(status)
         if (stopping := _stopped(fresh, root)) or fresh.get("state") == "terminal" or (
+                fresh.get("deadline_state") == ENFORCING or
                 fresh.get("press_id") != record.get("press_id") or fresh.get("asked") != record["asked"]):
             if not replay:
                 with suppress(RecordUnwritten):  # keep uncertainty when we cannot safely retire the reservation
                     _update(key, root, lambda row: _drop_ask(row, unsent=asked), wait=False)
-            return "stopping" if stopping else "terminal" if fresh.get("state") == "terminal" else "conflict"
+            return ("stopping" if stopping else "terminal" if fresh.get("state") == "terminal" else
+                    ENFORCING if fresh.get("deadline_state") == ENFORCING else "conflict")
+        if (_epoch(asked["at"]) or 0) <= (time.time() if now is None else now) + clock.offset:
+            if not replay:  # an unsent retry cannot end the older, still-unsettled command
+                _update(key, root, lambda row: _drop_ask(row, unsent=asked, refused="run_deadline_passed"))
+            return "run_deadline_passed"  # the lock and custody check can consume the remaining time before PATCH
         answer: Any = None
         try:
             answer = set_remote(gateway, run_id, asked["at"], asked["revision"])
         except ClaudexorUnavailable as exc:
-            if not (_unclear(exc) or (replay and exc.code in ("run_deadline_revision_conflict", "run_deadline_passed"))):
-                if replay:
+            problem = patch_problem(exc, run_id)
+            if not (unclear_patch(exc, problem) or (replay and exc.code in ("run_deadline_revision_conflict", "run_deadline_passed"))):
+                if replay or exc.code in NOTHING_TO_RENEW or exc.code == "run_deadline_expired":
+                    # Closure/expiry describes the run, not this press's effect. Keep its claim for settlement.
                     return _refusal(record, exc, clock, root)
-                if _update(key, root, lambda row: _drop_ask(row, unsent=asked)):
-                    _drop_ask(record, unsent=asked)  # what it superseded is unsettled again, here as on disk
+                refused = patch_refusal(exc, problem)
+                if _update(key, root, lambda row: _drop_ask(row, unsent=asked, refused=refused)):
+                    _drop_ask(record, unsent=asked, refused=refused)  # any superseded command stays unsettled
                     if exc.code == "run_deadline_revision_conflict" and not explicit and not policy:
                         continue
                     return _refusal(record, exc, clock, root)
                 # A twin recovery already claimed it (or settled it). Read what the engine actually did.
-        receipt = answer if _receipt(answer, asked) else None
+        receipt = answer if matching_receipt(answer, asked) else None
         settled = _look(gateway, record, clock, root, settling=True, current=receipt, when=now_ts if receipt else None)
         if not (replay and not asked.get("policy") and settled == "set") or stop_wanted(record, root):
             return settled
@@ -1068,8 +1046,9 @@ def apply(gateway: Any, record: dict, *, now: Optional[float] = None, explicit: 
 def _look(gateway: Any, record: dict, clock: Any, root: Any, *, settling: bool = False,
           current: Any = None, when: Optional[float] = None) -> str:
     """Read once (or accept an exact PATCH receipt). Incomplete or older armed snapshots confer no authority.
-    A settling read is observation only: the exact next revision and deadline prove landing; another end at that
-    revision rules it out; a later revision leaves its earlier effect unknown. At its own revision it may land yet."""
+    A settling read is observation only: the exact next revision and an unambiguous end prove landing. Another end at
+    that revision rules out the set; a collision or later revision leaves its effect unknown. At its own revision it
+    may land yet."""
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
 
     if current is None:
@@ -1080,11 +1059,14 @@ def _look(gateway: Any, record: dict, clock: Any, root: Any, *, settling: bool =
     current = current if isinstance(current, Mapping) else {}
     word = str(current.get("state") or "")
     ended = word in (EXPIRED, CLOSED) or word in _RUN_ENDED
-    if not ended and (not _whole(current) or current["revision"] < _revision(record)):
+    current_deadline = whole_snapshot(current) and current["revision"] >= _revision(record)
+    if not ended and not current_deadline:
         return "unconfirmed" if settling else "unknown"
     _contact(record, gateway)
     _confirm(record, current, getattr(gateway, "deadline_clock", None) or clock)
-    settled = _settle_asked(record)
+    if word == ARMED:
+        word = record["deadline_state"]  # _confirm may have kept enforcement at that revision
+    settled = _settle_asked(record, direct=when is not None) if current_deadline else ""
     landed = settling and settled == "landed" and (word == ARMED or when is not None)
     if landed:
         record["renewed"] = time.time() if when is None else when
@@ -1113,10 +1095,9 @@ def stop_wanted(record: Mapping[str, Any], root: Any = None) -> bool:
 def note_stop_requested(run_id: str, *, engine_ref: Any = None, root: Any = None, wait: bool = True) -> str:
     """A Stop of one remote run on the engine ``engine_ref`` names, recorded before its cancel is sent, locally and
     never at the engine: first in the session's live marker (no lock), then in its record (``wait=False``, Panic's
-    step: no writer is waited for). Returns ``recorded`` (in its record), ``marked`` (in the marker alone: every read
-    carries it, so still nothing lengthens the run), ``unrecorded`` (neither: a renewal may lengthen it until its
-    cancel lands) or ``no_permission`` (no permission of this run on that engine and store is recorded here: none
-    renews it; nothing was written)."""
+    step: no writer is waited for). ``recorded`` (in its record) or ``marked`` (in the marker alone, every read carries
+    it) bars new renewals; a sent extension can still land. ``unrecorded`` (neither) leaves renewal possible until
+    the cancel lands. ``no_permission`` means no matching run, engine and store permission was found; nothing was written."""
     said = []
     for found in _bound(str(run_id), engine_ref, root):
         invocation, marked = str(found["invocation_id"]), True
@@ -1178,8 +1159,11 @@ def start_refusal(invocation_id: str, exc: Any, *, root: Any = None, store: str 
     definite = code in START_UNACCEPTED and not job
     confirmed = code == "run_deadline_expired" and relation == "ours"
     ended = confirmed and state in TERMINAL_STATES  # its job's own terminal state, never the code alone
-    words = _START_REFUSALS[code] if definite or ended else _start_accepted if confirmed else _start_unconfirmed
-    exc.args = (f"{words(name)} ({code})",)
+    words = (_START_REFUSALS[code](name) if definite or ended else
+             f"{name} accepted this session; its answer does not show that it ended there. It is not sent again."
+             if confirmed else
+             f"Whether {name} accepted this session is not confirmed by its answer; it is not sent again.")
+    exc.args = (f"{words} ({code})",)
     named = {"accepted_job": job, "accepted_state": state, "accepted_store": store if confirmed else ""}
     if not definite and not ended:
         if job and relation != "foreign":  # still live or unconfirmed: kept for its store's next read, ends nothing
@@ -1219,51 +1203,43 @@ _START_REFUSALS = {
 }
 
 
-def _start_unconfirmed(name: str) -> str:
-    """The words of a start's refusal that does not confirm what it accepted (``START_UNPROVEN`` without a job of
-    this store, or any code naming a job)."""
-    return f"Whether {name} accepted this session is not confirmed by its answer; it is not sent again."
-
-
-def _start_accepted(name: str) -> str:
-    """The words of a start a ``409 run_deadline_expired`` naming a job of this very store says was accepted, while
-    that job's own state is not terminal or not given: no end is claimed."""
-    return f"{name} accepted this session; its answer does not show that it ended there. It is not sent again."
-
-
 def note_posting(gateway: Any, invocation_id: str, *, root: Any = None,
-                 now: Optional[float] = None) -> Dict[str, Any]:
-    """Mark the first POST and its refreshed deadline in the same write, after staging."""
+                 now: Optional[float] = None, admit=None) -> Dict[str, Any]:
+    """Mark the first POST and its deadline together; the period only shrinks. Legacy admission shares its settings read."""
     from ouroboros.model_wait import current_model_wait
+    from ouroboros.remote_session_policy import posting_period_sec, silent_period_sec
     from ouroboros.store import StoreError
 
     clock = getattr(gateway, "deadline_clock", None)  # already measured: no handshake while entering the POST
     if clock is None:
-        raise _unsent("remote_engine_clock_unavailable", "The engine's clock is unavailable. Nothing was sent.")
+        raise _unsent("remote_engine_clock_unavailable", "The engine's clock is unavailable.")
+    ref = getattr(gateway, "engine_ref", None)
+    period = posting_period_sec(ref, admit) if admit is not None else silent_period_sec(ref)
     try:
         with _held(root):
             record = _read_unposted(invocation_id, root)
             if record is None:
                 raise RecordUnwritten("absent")
-            if not bound_to(record, getattr(gateway, "engine_ref", None)):
+            if not bound_to(record, ref):
                 raise _no_replay()
             if record.get("state") == "terminal" or _stopped(record, root):
-                raise _unsent("remote_start_stopped", "The session stopped during staging. Nothing was sent.")
+                raise _unsent("remote_start_stopped", "Local controls blocked the start after staging.")
             stamp = time.time() if now is None else now
+            record["period_sec"] = min(int(record.get("period_sec") or PERIOD_SEC), period)
             at, target = _start_at(clock, record, stamp)
             record.update(posted=stamp, requested_at=at, requested_local=target)
             _write(record, root)
     except (RecordUnwritten, UnicodeError) as exc:  # ``UnicodeError``: a Panic input that is not text (``_stopped``)
         raise _unsent("remote_permission_unwritten", f"This start's permission was not confirmed saved "
-                      f"({getattr(exc, 'reason', type(exc).__name__)}). Nothing was sent.") from exc
+                      f"({getattr(exc, 'reason', type(exc).__name__)}).") from exc
     owner = current_model_wait()  # copied into the start worker; the staging handoff was not the POST
     try:  # a stop state that cannot be read now is unknown, never a stop or a Panic: nothing goes out meanwhile
         stop = owner and (owner.control_reason(strict_current=True) or owner.pre_dispatch_pause()) or stop_wanted(record, root)
     except (StoreError, OSError, UnicodeError) as exc:
         raise _unsent("remote_start_control_unreadable", "A stop state (the task's, or the installation's Panic input) "
-                      "could not be read. Nothing was sent.", posted=stamp) from exc
+                      "could not be read.", posted=stamp) from exc
     if stop:
-        raise _unsent("remote_start_stopped", "The session stopped before its POST. Nothing was sent.", posted=stamp)
+        raise _unsent("remote_start_stopped", "Local controls blocked the start before submission.", posted=stamp)
     return {"at": at}
 
 
@@ -1336,7 +1312,9 @@ def change_policy(invocation_id: str, policy: str, *, finish_until: Optional[flo
         if row.get("_intents_unknown"):
             raise RecordUnwritten("unreadable")
         if why := ("This session has ended there; there is nothing to change" if row.get("state") == "terminal" else
-                   "This session's stop was asked; its permission is never lengthened again" if _stopped(row, root) else
+                   "This session's stop was asked. No new renewals will be sent; "
+                   "an extension already sent may still take effect."
+                   if _stopped(row, root) else
                    "This session's start has not been answered yet; there is no run to change" if not row.get("run_id") else
                    "This session's record does not prove the engine and store it runs on; it is shown, never changed"
                    if not bound_to(row, row.get("engine_ref")) else ""):
@@ -1367,8 +1345,10 @@ def change_policy(invocation_id: str, policy: str, *, finish_until: Optional[flo
             status, fresh = _load(invocation_id, root)
             if fresh is None:  # whether this press left is unknown here: said neither sent nor not applied
                 raise RecordUnwritten(status) from exc
-            answered = isinstance(exc, ClaudexorUnavailable)  # unconfirmed only while this press's own set is held
-            outcome = ("unconfirmed" if (fresh.get("asked") or {}).get("id") == ask_id else "refused" if answered and
+            answered = isinstance(exc, ClaudexorUnavailable)
+            # A concurrent press may have compacted this command; the sender still knows its own reservation.
+            possible_send = _has_press_ask(fresh, ask_id) or _has_press_ask(record, ask_id)
+            outcome = ("unconfirmed" if possible_send else "refused" if answered and
                        exc.status_code >= 400 else "unreachable" if answered else "record_busy")
             code, message = str(getattr(exc, "code", "") or getattr(exc, "reason", "")), str(exc)
         finally:
@@ -1378,8 +1358,7 @@ def change_policy(invocation_id: str, policy: str, *, finish_until: Optional[flo
             change = fresh.get("change") or {}
             if fresh.get("press_id") != ask_id or not change or change.get("code"):
                 return False  # a later press or a settlement already spoke
-            final = outcome in ("stopping", "terminal", "inherited", "unbound", "run_deadline_passed", "refused") and (
-                code != "run_deadline_revision_conflict")  # else it still goes: renewals carry the latest press
+            final = outcome in ("stopping", "inherited", "unbound") and not _has_press_ask(fresh, ask_id)
             state = "unknown" if outcome == "moved" else "not_applied" if final else "unconfirmed"
             change.update(code=code or outcome, state=state)
             return None
@@ -1462,9 +1441,9 @@ def renew_due(root: Any = None, *, now: Optional[float] = None, gateway_for=None
             if current is None:  # unreadable or gone meanwhile: unknown, and no copy read before answers for it
                 raise RecordUnwritten(status)
             outcomes[key] = apply(gateway, current, now=now, root=root)
-        except ClaudexorUnavailable as exc:  # the engine's typed answer is kept by its code, never taken for an outage
-            answered = exc.status_code >= 400 and getattr(exc, "problem", None) is not None
-            outcomes[key] = _note(record, root, **({"refused": exc.code} if answered else {"unreachable": exc.code}))
+        except ClaudexorUnavailable as exc:
+            refused = patch_refusal(exc, patch_problem(exc, current["run_id"]))
+            outcomes[key] = _note(record, root, **({"refused": refused} if refused else {"unreachable": exc.code}))
         except RecordUnwritten:
             outcomes[key] = "record_busy"
         finally:
@@ -1483,7 +1462,7 @@ def _note(record: Mapping[str, Any], root: Any, *, unreachable: str = "", refuse
 
 
 def view(record: Mapping[str, Any]) -> Dict[str, Any]:
-    """What a card says: the policy its engine confirmed and the owner's last press it did not (``change``), the
+    """What a card says: confirmed policy, latest press (``change``), surviving earlier press (``pending_change``), the
     confirmed end ("stops no later than": centre of the clock estimate plus that snapshot's margin and stop grace;
     ``null`` when any is unknown or an unsettled set could have moved it), the engine's words of its deadline, why the run
     ended and its stop report, the boundary it declared at the last contact, whether the computer answers and its
@@ -1491,13 +1470,17 @@ def view(record: Mapping[str, Any]) -> Dict[str, Any]:
     confirmed = record.get("confirmed") or {}
     code = str(record.get("unreachable_code") or "")
     pieces = tuple(confirmed.get(key) for key in ("local", "margin", "grace"))
-    ends = None if None in pieces or isinstance(record.get("asked"), Mapping) else sum(float(x) for x in pieces)
-    change = record.get("change") if isinstance(record.get("change"), Mapping) else None
-    return {"computer": str(record.get("connection") or ""), "policy": str(record.get("policy") or POLICY_STOP),
+    asked, policy = record.get("asked"), str(record.get("policy") or POLICY_STOP)
+    ends = None if None in pieces or isinstance(asked, Mapping) or record.get("deadline_state") == "unknown" else sum(float(x) for x in pieces)
+    older = [cmd for cmd in (asked, *_earlier_asks(asked)) if cmd.get("policy") and cmd.get("press_id")
+             and cmd["press_id"] != record.get("press_id")] if isinstance(asked, Mapping) else []
+    pending = next((cmd for cmd in older if cmd["policy"] != policy), older[0] if older else None)
+    return {"computer": str(record.get("connection") or ""), "policy": policy,
             "finish_until": record.get("finish_until"), "period_sec": int(record.get("period_sec") or PERIOD_SEC),
+            "bound_at": record.get("bound_at"), "deadline_origin": str(record.get("deadline_origin") or "") if confirmed else "",
             "ends_at": ends, "boundary": str(record.get("boundary") or ""),
-            "change": None if change is None else {"finish_until": change.get("finish_until"), "at": float(change.get("at") or 0),
-                                                   **{k: str(change.get(k) or "") for k in ("policy", "state", "code")}},
+            "change": _change_view(record.get("change")), "pending_change": _change_view(
+                {**pending, "at": pending.get("pressed") or pending.get("sent"), "state": "unconfirmed"} if pending else None),
             "confirmed": bool(confirmed), "ended": str(record.get("ended") or ""),
             "deadline_state": str(record.get("deadline_state") or ""), "deadline_word": str(record.get("deadline_word") or ""),
             "end_cause": str(record.get("end_cause") or ""),
@@ -1508,7 +1491,12 @@ def view(record: Mapping[str, Any]) -> Dict[str, Any]:
             "started_by": str(record.get("installation_id") or ""),
             "sent": record.get("sent") if isinstance(record.get("sent"), Mapping) else None,
             "returned": record.get("returned") if isinstance(record.get("returned"), Mapping) else None,
-            "state": str(record.get("state") or "")}
+            "state": str(record.get("state") or ""), "record_revision": _record_revision(record)}
+
+
+def _change_view(change: Any) -> Optional[Dict[str, Any]]:
+    return ({"finish_until": change.get("finish_until"), "at": float(change.get("at") or 0),
+             **{k: str(change.get(k) or "") for k in ("policy", "state", "code")}} if isinstance(change, Mapping) else None)
 
 
 def maybe_running(record: Mapping[str, Any]) -> bool:
@@ -1519,9 +1507,12 @@ def maybe_running(record: Mapping[str, Any]) -> bool:
 
 
 def promised_end(facts: Mapping[str, Any]) -> Optional[float]:
-    """A ``view``'s confirmed end, only where its engine last declared the ``cgroup`` boundary: the engine's
-    promise of when its stop is due, never a read end."""
-    return facts.get("ends_at") if facts.get("boundary") == "cgroup" else None
+    """A ``view``'s confirmed cgroup deadline as a stop promise, unless the engine is known not to be running.
+    Its historical ``ends_at`` remains in the view; a promise is never an observed end."""
+    if (facts.get("boundary") == "cgroup" and facts.get("deadline_state") != "unknown"
+            and not facts.get("engine_not_running")):
+        return facts.get("ends_at")
+    return None
 
 
 def panic_summary(root: Any = None, rows: Optional[List[dict]] = None) -> List[Dict[str, Any]]:
@@ -1587,14 +1578,3 @@ def ensure_renewer(root: Any = None) -> Optional[Renewer]:
 
 
 assert PERIOD_SEC >= 3 * RENEW_EVERY_SEC, "the period is at least three renewal intervals"
-
-__all__ = ["ARMED", "BOUNDARIES", "CAPABILITY", "CLOSED", "DEADLINE_STATES", "ENFORCING", "EXPIRED", "PERIOD_SEC",
-           "POLICY_FINISH", "POLICY_STOP", "RENEW_EVERY_SEC", "RecordUnwritten", "Renewer", "SLACK_SEC",
-           "START_UNACCEPTED", "START_UNPROVEN", "ServerClock", "accepted_job", "apply", "bind_found", "bound_to",
-           "boundary", "change_policy", "check_start",
-           "current_sessions", "deadline_problem", "declares", "earliest", "end", "end_cause", "ensure_renewer",
-           "finish_time",
-           "live_records", "mark_owed", "maybe_running", "measure", "note_posting", "note_returned", "note_run_end",
-           "note_started", "note_unsent", "panic_summary", "promised_end", "proven_ref", "read", "note_stop_requested",
-           "read_after_start", "records", "renew_due", "require", "settled_problem", "snapshot", "start_deadline",
-           "start_proven_unrun", "start_refusal", "start_renewer", "stop_wanted", "unknown_session", "view"]

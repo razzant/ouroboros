@@ -60,15 +60,16 @@ def test_the_delivery_fact_decides_a_slot_window(monkeypatch, route, native, unb
     """R3: a native API episode used to take the 2700 s socket bound as its whole window,
     and a session the 6 h fallback; now only a true bound gives either one."""
     import ouroboros.review_custody as custody
+    from ouroboros.review_session_preparation import review_calendar_bounds
     from ouroboros.review_substrate import ReviewRequest
 
     slot = _slot(route, native)
     request = ReviewRequest(surface="multi_model_review", goal="g", task_id="t-r3")
-    assert custody._logical_timeout(slot, request, {}) == unbounded
+    assert custody._logical_timeout(slot, review_calendar_bounds(request, {})) == unbounded
     monkeypatch.setenv("OUROBOROS_TASK_ABS_CEILING_SEC", "3600")
-    assert custody._logical_timeout(slot, request, {}) == (2700.0 if unbounded else 3600.0)
+    assert custody._logical_timeout(slot, review_calendar_bounds(request, {})) == (2700.0 if unbounded else 3600.0)
     soon = ReviewRequest(surface="multi_model_review", goal="g", task_id="t-r3", deadline_at=_iso_in(600))
-    assert 0 < custody._logical_timeout(slot, soon, {}) <= 600 - 120  # the owner deadline less the grace
+    assert 0 < custody._logical_timeout(slot, review_calendar_bounds(soon, {})) <= 600 - 120  # the owner deadline less the grace
 
 
 def _custody_wave(tmp_path, monkeypatch, slot, task_id):

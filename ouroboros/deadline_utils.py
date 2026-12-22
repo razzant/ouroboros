@@ -500,6 +500,48 @@ def task_execution_window_sec() -> Optional[float]:
     return None if lifetime is None else float(lifetime)
 
 
+def task_wall_origin(frame: Any) -> Optional[float]:
+    """The wall origin of the task frame (#4917): a frozen review frame's ``started_wall``, else the task's
+    ``task_started_at``. A continuation preserves the original start; a fresh pool worker shares the
+    supervisor's dispatch timestamp. ``None`` means the frame has no recorded wall origin."""
+    origin = getattr(frame, "started_wall", None)
+    if origin is None:
+        origin = getattr(getattr(frame, "tool_context", None), "task_started_at", None)
+    valid = isinstance(origin, (int, float)) and not isinstance(origin, bool) and math.isfinite(origin) and origin > 0
+    return float(origin) if valid else None
+
+
+def execution_window_bounds(frame: Any, opened: float) -> tuple[Optional[float], Optional[float]]:
+    """One read of a task frame's remaining execution seconds and its wall end for a remote START (#4917).
+
+    The frame already charges carried execution and excludes recorded pauses. Place the reading at the earlier
+    of ``opened`` (the caller's wall reading just before) and the frame's wall origin plus elapsed monotonic
+    time. Suspend time skipped by the monotonic clock stays spent, as in the supervisor's wall accounting.
+    With no recorded origin, use ``opened``; with no frame or no bound, return ``(None, None)``.
+    """
+    stamp = time.monotonic()  # before the remainder, so the projection cannot round time back into the window
+    left = None if frame is None else frame.execution_window_remaining()
+    if left is None:
+        return None, None
+    origin = task_wall_origin(frame)
+    start = opened if origin is None else min(opened, origin + (stamp - frame.started_monotonic))
+    return left, start + left
+
+
+def task_execution_end_at(opened: float) -> Optional[float]:
+    """The current task's wall end for a remote review START. A review operation uses its author's frame,
+    including an unbounded author; without an author or bound, retain the global fallback from ``opened``."""
+    from ouroboros.config import get_task_abs_ceiling_sec
+    from ouroboros.model_wait import current_model_wait
+
+    frame = current_model_wait()
+    author = getattr(frame, "author_frame", None)
+    _, end = execution_window_bounds(author or frame, opened)
+    if end is None and author is None and (fallback := get_task_abs_ceiling_sec()) is not None:
+        end = opened + fallback
+    return end
+
+
 def review_operation_timeout_sec(
     explicit: Any = None,
     *,

@@ -4,7 +4,7 @@ I maintain this directory of selected modules and file groups by tree, purpose a
 
 ```
 User → launcher.py (desktop/native) — lifecycle over packaged seed or managed checkout (Runtime topology; §2)
-launcher.py spawns server.py (Starlette+uvicorn) — HTTP/WS server; bind via `OUROBOROS_SERVER_HOST` (§4; §7)
+  spawns server.py — Starlette/uvicorn HTTP/WS; binds via `OUROBOROS_SERVER_HOST` (§4; §7)
 web/ — build-free ES-module SPA (§3, plus unlisted modules/pages)
   ui.css — shared palette/control stylesheet (SPA, onboarding, author pages) (§3 Navigation)
   modules/ — browser modules (§3)
@@ -52,37 +52,37 @@ supervisor/ — background thread inside server.py (§5)
   message_ingress.py — one accepted row per message id, durable dispatch (§4)
   workers.py — pool: forkserver Linux, spawn elsewhere, never fork (why: its comment)
   worker_assignment.py, dispatch_choice.py, worker_chat_lane.py, update_quiz_turn.py, worker_health.py, worker_pool_lifecycle.py, worker_process.py, worker_promotion.py — pool (§5; §6 Owner routing verbs)
-  worker_owner_wait.py — required owner wait lends active slot; task stays RUNNING, custodied (§5)
+  worker_owner_wait.py — required owner wait lends active slot; task stays RUNNING, custodied
   conversation_lane.py — lane slots, admission, spare, census (§5 Conversation lane)
   inline_carrier.py — the two inline executors (§5 Conversation lane)
   state.py, state_initialization.py — `state/state.json` updates (typed read quality); init witness (§2)
   queue.py — queue state SSOT (PENDING/RUNNING)
-  loop_load.py — measures supervisor queue/loop load (§5)
-  queue_publication.py, park_confirmation.py — revisioned snapshots, exact parks and independent Activity receipts (§5)
-  queue_snapshot.py, queue_timeouts.py — re-exported by `supervisor.queue`: snapshot/restore; activity timeouts (§5)
+  loop_load.py — measures supervisor queue/loop load
+  queue_publication.py, park_confirmation.py — revisioned snapshots, exact parks and independent Activity receipts
+  queue_snapshot.py, queue_timeouts.py — re-exported by `supervisor.queue`: snapshot/restore; activity timeouts
   queue_transitions.py, task_ownership.py — root seal (`acceptance_fences`), Resume, evolution stop, fenced Project delete; ownership reads precede queue lock (§6)
-  queue_schedules.py, schedule_lifecycle.py, followup_policy.py — `queue` exports: schedules, edits, `followup_relation` (§5)
+  queue_schedules.py, schedule_lifecycle.py, followup_policy.py — `queue` exports: schedules, edits, `followup_relation`
   schedule_time.py, schedule_occurrence.py — cron/tz; at most one root per occurrence
   schedule_notes.py — due `notify` → signed `reminder` System row (no model/retry)
-  schedule_watch.py, schedule_view.py — watch reads and triggers; pure facts and digest (§5)
-  work_stop_migration.py — one-time boot conversion of legacy stops by `work_stop_format` (no execution authority) (§5)
+  schedule_watch.py, schedule_view.py — watch reads and triggers; pure facts and digest
+  work_stop_migration.py — one-time boot conversion of legacy stops by `work_stop_format` (no execution authority)
   restart_retention.py, restart_returns.py — stop retention and queue return (§9)
   cognitive_operations.py — operation leases/wait marks (`wait_for_tasks` picks responsible parent); no durable ledger (§6)
-  silence_attention.py — silence episodes and mail to source and one waiting ancestor (§5)
+  silence_attention.py — silence episodes and mail to source and one waiting ancestor
   task_model_wait.py — live model-wait projection with quota-clock reads (§6)
-  task_admission.py — duplicate-ingress reservation fences before effects (§5)
-  task_dispatch.py, workspace_preparation.py — admitted worker payload; off-loop workspace prep with durable phases (§5)
+  task_admission.py — duplicate-ingress reservation fences before effects
+  task_dispatch.py, workspace_preparation.py — admitted worker payload; off-loop workspace prep with durable phases
   task_lifecycle.py — cancellation settlement, `sweep_cancel_intents`, root-budget fence (§10.14)
-  cancel_publication.py, ended_work_helpers.py — `CANCEL_*` settlement (artifact-honest fields); ended work's parked or stranded sleeping helpers close (§5)
+  cancel_publication.py, ended_work_helpers.py — `CANCEL_*` settlement (artifact-honest fields); ended work's parked or stranded sleeping helpers close
   owner_stop.py — graceful stop: `finalize_now`, then cancel on same cancel intent (`OWNER_STOP_OUTER_CAP_SEC`)
-  task_reaper.py — off-loop reaper (timeout never retries, crash, idle, unready; unconfirmed death keeps reaping; mints no cancel intents) (§5)
+  task_reaper.py — off-loop reaper (timeout never retries, crash, idle, unready; unconfirmed death keeps reaping; mints no cancel intents)
   budget_resume.py, budget_resume_unstarted.py, exact_resume_publication.py — Resume grant and revocation, queued handoff and rollback, tree holds (§5–6)
   sleep_wake.py — exact wake grants for ready sleeps/technical waits (§6)
   consciousness_carriers.py — settles own-clock wake from carrier terminal (§6)
   owner_pause_control.py — owner Pause fence, member wake, tree settlement (§6)
   continuation_admission.py, tree_census.py — Continue admission (replay first, predecessor claim); writer census memo (§6)
   terminal_delivery.py, terminal_cascade.py, terminal_supersession.py — dedupe, byte receipts, bounded outbox (`ouroboros/terminal_outbox.py`); one owner message per settled cascade (§10)
-  progress_delivery.py — named delivery's fixed predecessor cut and first send (§5)
+  progress_delivery.py — named delivery's fixed predecessor cut and first send
   progress_writer.py — one off-loop progress slot, inbox wake and child ending (§5, §9)
   evolution_lifecycle.py, evolution_cleanup.py — campaign lifecycle, Git cleanup (§6)
   events.py, event_observation.py — worker→supervisor dispatch; idle-input index, `main_llm_call_state`
@@ -92,7 +92,7 @@ supervisor/ — background thread inside server.py (§5)
   event_taxonomy.py, events_budget.py, events_chat_delivery.py, events_coop_checkpoint.py, events_evolution_done.py, events_mind_controls.py, events_project_routing.py, events_runtime_controls.py, events_schedule_task.py, events_subagent_admission.py, events_task_done.py, events_worker_reports.py — `EVENT_HANDLERS` leaves; taxonomy: `EVENT_Q` dispositions; routing refusals only from events_project_routing.py (§5)
   log_addressing.py — task-log audience (project binding wins, `HIDDEN_CHAT_ID` = 0, A2A dropped at `push_log`; §4; §12)
   steering.py — host-minted `issuer` mailbox steering (refused during pending cancel; §6)
-  direct_roots.py — retired: old file folded/removed at boot (§5)
+  direct_roots.py — retired: old file folded/removed at boot
   git_ops.py — bounded Git facade: clone/checkout/rescue/rollback/push/credentials (§2, §8)
   git_ops_remotes.py, git_ops_rescue.py, git_ignore_transition.py, git_ops_reset.py — remotes, rescue, future ignore rules, reset (§2)
   git_ops_updates.py — status/Colab: `colab_checkout_kind`, `colab_update_pending`, `colab_boot_source_matches`, `advance_colab_recovery_point` (§8)
@@ -105,13 +105,13 @@ supervisor/ — background thread inside server.py (§5)
 ouroboros/ — agent core and shared runtime (§6)
   config.py, launch_roots.py — SSOT facade: paths, settings I/O, PID lock (§7)
   settings_defaults.py, settings_scales.py, model_slots.py, review_model_routes.py, runtime_limits.py — settings vocabularies `config.py` re-exports (§7; §10.3)
-  version.py — VERSION string with metadata fallback
+  version.py — VERSION (metadata fallback)
   deployment_policy.py, deployment_extensions.py, execution_domain.py, work_domain.py, work_skill_payloads.py — deployment settings, Safety, body, extensions, work domains (§7; §13)
   work_domain_commands.py — command Stop/wait ownership and stdin transport (§9)
   remote_placement.py, remote_recipients.py — pick the computer; admit what a server may receive (§6.3)
-  remote_engines.py, remote_ssh.py, remote_identity.py — hold the tunnel, prove its principal, mark whose work (§6.3)
-  remote_workspace.py, remote_directory.py, remote_collector.py, remote_returns.py, remote_fact_mirror.py, remote_retirement.py — send the folder; bring results home; retire it (§6.3)
-  remote_deadline.py, remote_stops.py — renew the permission; deliver Panic's owed stops (§6.3)
+  remote_engines.py, remote_ssh.py, remote_identity.py — tunnel, principal proof, work ownership (§6.3)
+  remote_workspace.py, remote_directory.py, remote_collector.py, remote_returns.py, remote_fact_mirror.py, remote_retirement.py — stage folders, return results, retire copies (§6.3)
+  remote_session_policy.py, remote_deadline.py, remote_deadline_protocol.py, remote_stops.py — trusted silence interval, lease renewal, clock/capability protocol, Panic Stop debt (§6.3)
   runtime_mode_policy.py — protected-path policy (§6 Safety and runtime mode)
   secret_masking.py — Settings/MCP wire placeholders and secret repair (§7)
   settings_integrity.py — settings pin and views; settings_launch_inputs.py — launch inputs and row bindings (§7)

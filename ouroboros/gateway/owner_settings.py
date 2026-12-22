@@ -2,7 +2,7 @@
 
 Every owner endpoint that persists SETTINGS goes through here: the generic
 ``POST /api/settings``, the single-decision owner endpoints (runtime mode,
-auto-grant, context mode, the Safety model, levels and rules, desktop keep-running),
+auto-grant, context mode, the Safety model, levels and rules, desktop keep-running, a trusted engine's silent period),
 a model-wait card's saved choice, and the atomic ``POST /api/onboarding/complete``. Membership is defined by calling
 ``_owner_update_settings`` — directly with a transform, or through
 ``_owner_write_settings`` with a whole document — not by wearing the decorator:
@@ -1017,6 +1017,13 @@ def fields_on_saved_document(changes: Dict[str, Any],
     return _SavedDocumentFields(changes, check)
 
 
+class _SavedDocumentChoice:
+    """One choice using both views of the locked read, with a check of what survived write normalization."""
+
+    def __init__(self, choose: Callable, judge: Callable[[dict], None]) -> None:
+        self.choose, self.judge_prepared = choose, judge
+
+
 class DecidedSettings(dict):
     """What one Settings save decided (owner, 13.12.2026, #5044): ``_owner_write_settings`` lands these keys as
     explicit choices on the document as it is inside the lock, keeps every other saved value as saved
@@ -1082,7 +1089,7 @@ STALE_SETTINGS_READ_REFUSAL = (
 
 
 def _owner_update_settings(
-    transform: Callable[[Dict[str, Any]], Optional[Dict[str, Any]]],
+    transform: Callable[[Dict[str, Any]], Optional[Dict[str, Any]]] | _SavedDocumentChoice,
     expected_digest: str = "",
     *,
     authored_keys: Sequence[str] = (),
@@ -1134,7 +1141,8 @@ def _owner_update_settings(
 
     The read is strict: only an absent document is new, and a present one that does not read as
     an object refuses every writer with ``SettingsDocumentUnreadable``, its bytes untouched. A
-    ``fields_on_saved_document`` transform receives that one read's authored document.
+    ``fields_on_saved_document`` transform receives that one read's authored document. ``_SavedDocumentChoice``
+    receives it beside the token-checked effective view and can check the prepared document before it lands.
 
     A waiting task may supply ``commit_if_current`` to commit inside its row transaction and publish the
     decision only after the file lands. A replay can return False without calling the commit.
@@ -1177,7 +1185,8 @@ def _owner_update_settings(
         check_setting_tokens(document, if_unchanged, raw=raw, effective=view)
         restores = _undo_restores(undo, if_unchanged)
         exact = isinstance(transform, _SavedDocumentFields)
-        proposed = transform(dict(document) if exact else dict(view))
+        proposed = (transform.choose(dict(view), dict(document)) if isinstance(transform, _SavedDocumentChoice) else
+                    transform(dict(document) if exact else dict(view)))
         if proposed is None:
             return {}
         for key, old in restores.items():  # the inverse of the proven change, as stored
@@ -1236,13 +1245,18 @@ def _owner_update_settings(
         from ouroboros.gateway.owner_effort import check_main_ultrafast, keep_chat_ultrafast
 
         # Main's Ultrafast binding judges the same document as deployment policy, before the prologue's effects.
+        def judge_prepared(prepared):
+            check_main_ultrafast(document, prepared, if_unchanged)
+            if isinstance(transform, _SavedDocumentChoice):
+                transform.judge_prepared(prepared)
+
         try:
             to_write = _config.prepare_settings_for_persist(
                 to_write, authored_keys=authored_keys, unset=unset,
                 allow_context_lowering=allow_context_lowering,
                 allow_safety_lowering=allow_safety_lowering,
                 drive_root=drive_root, whole_document=whole_document,
-                judge=lambda prepared: check_main_ultrafast(document, prepared, if_unchanged))
+                judge=judge_prepared)
         except SettingsDocumentUnknown as exc:
             raise SettingsDocumentUnreadable(UNREADABLE_SETTINGS_REFUSAL) from exc
         # The Main chat's own Ultrafast: its confirmed write is judged here; any other write that moves it ends it.
@@ -1386,6 +1400,68 @@ def _committed_changes(saved: dict, written: dict, before: dict, after: dict, *,
 
 _ABSENT = object()
 
+# A trusted engine's silent period (``remote_session_policy``) has this one writer. It names the read tokens of the
+# rows and the trust it binds to and of the value it replaces; the generic save never writes the key.
+SILENT_PERIOD_CONDITION = ("OUROBOROS_ENGINE_CONNECTIONS", "OUROBOROS_ENGINE_TRUST", "OUROBOROS_ENGINE_SILENT_PERIODS")
+
+
+class _SilentPeriodEngineMissing(LookupError):
+    """The token-checked view has no engine by that name."""
+
+
+@owner_write_guard
+async def api_engine_silent_period(request: Request) -> JSONResponse:
+    """``POST /api/engine-connections/{name}/silent-period`` (``EngineSilentPeriodRequest``): the period new sessions on
+    that trusted engine get, answered ``{period_sec}``. Refusals are typed settings-write refusals that save nothing."""
+    from ouroboros.gateway._helpers import request_json_or
+    from ouroboros.gateway.settings import _run_settings_writer
+
+    body = await request_json_or(request, None)
+    if not isinstance(body, dict):
+        return unsaved_error("The request body must be a JSON object.", 400, code="silent_period_invalid")
+    return await _run_settings_writer(_save_silent_period, request, body)
+
+
+def _save_silent_period(request: Request, body: Dict[str, Any]) -> JSONResponse:
+    from ouroboros import remote_session_policy as policy
+
+    name = str(request.path_params.get("name") or "")
+    period, condition, choices = body.get("period_sec"), body.get("if_unchanged"), policy.period_choices()
+    if (set(body) != {"period_sec", "if_unchanged"} or type(period) is not int or period not in choices
+            or not isinstance(condition, dict) or set(condition) != set(SILENT_PERIOD_CONDITION)
+            or not all(isinstance(token, str) and token for token in condition.values())):
+        return unsaved_error(f"Send period_sec, one of {', '.join(map(str, choices))}, and if_unchanged with the read "
+                             f"tokens of {', '.join(SILENT_PERIOD_CONDITION)}.", 400, code="silent_period_invalid")
+
+    text = None
+
+    def choose(view: Dict[str, Any], saved: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        nonlocal text
+        row = next((row for row in policy.saved_engine_rows(saved, view) if row["name"] == name), None)
+        if row is None:
+            raise _SilentPeriodEngineMissing(name)
+        try:
+            text = policy.chosen_silent_periods(saved, row, period)
+        except LookupError:
+            raise SettingsPreconditionFailed(f"{name!r} is not a trusted engine now, so its silent period was not "
+                                             "saved. Reload Settings and trust the engine first.") from None
+        return None if text is None else {**view, policy.SILENT_PERIODS_KEY: text}
+
+    def still_bound(prepared: dict) -> None:
+        if not policy.kept_silent_period(prepared, name, text):
+            raise SettingsChangedElsewhere("The engine changed while this setting was being saved. Reload Settings.")
+
+    try:
+        with settings_document_mutation():
+            changes = _owner_update_settings(_SavedDocumentChoice(choose, still_bound), if_unchanged=condition,
+                                             authored_keys=(policy.SILENT_PERIODS_KEY,),
+                                             drive_root=request_drive_root(request))
+    except _SilentPeriodEngineMissing:
+        return unsaved_error(f"No engine connection is named {name!r}.", 404, code="engine_connection_unknown")
+    owner_audit(request, "engine_silent_period", {"engine": name, "period_sec": period})
+    record_settings_change(request, changes)
+    return JSONResponse({"period_sec": period})
+
 
 __all__ = [
     "CommitBoundary", "DecidedSettings", "UNDO_FIELD", "undo_shape_error",
@@ -1406,6 +1482,7 @@ __all__ = [
     "_owner_update_settings",
     "fields_on_saved_document",
     "_owner_write_settings",
+    "api_engine_silent_period",
     "owner_write_guard",
     "post_commit_failure_response",
     "record_context_mode_change",

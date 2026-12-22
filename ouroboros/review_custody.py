@@ -30,7 +30,8 @@ from ouroboros import review_pause, usage_accounting
 from ouroboros.review_pause import author_detaches
 from ouroboros.delegate_registration_policy import SCOPE_REFUSALS
 from ouroboros.review_session_custody import REVIEW_START_LOOKUP_ONLY
-from ouroboros.review_session_preparation import review_first_start_window
+from ouroboros.review_session_preparation import (
+    first_start_closes_at, fresh_send_window, review_calendar_bounds, review_first_start_window)
 from ouroboros.model_wait import (
     calendar_scope, copy_wait_context, execution_deadline_scope, monotonic_now,
 )
@@ -791,21 +792,16 @@ def _attempt_key(request: Any, slot: Any) -> str:
     return hashlib.sha256(raw.encode("utf-8", errors="replace")).hexdigest()
 
 
-def _logical_timeout(slot: Any, request: Any, usage_meta: Dict[str, Any]) -> Optional[float]:
+def _logical_timeout(slot: Any, calendar: Dict[str, Any]) -> Optional[float]:
     """The slot's logical window, ``None`` when nothing true bounds it: the delivery fact
     decides, so a retrieving api row's episode never borrows one send's socket timeout."""
-    deadline = str(getattr(request, "deadline_at", "") or "").strip()
-    if not deadline and isinstance(usage_meta, dict):
-        deadline = str(usage_meta.get("deadline_at") or "").strip()
-    from ouroboros.config import get_finalization_grace_sec
     from ouroboros.review_execution import delivery_retrieves
 
     return review_operation_timeout_sec(
         getattr(slot, "timeout_sec", None),
         retrieves=delivery_retrieves(getattr(slot, "route", None), getattr(slot, "native_retrieval", None)),
-        deadline_at=deadline,
         transport_timeout_sec=getattr(slot, "transport_timeout_sec", None),
-        reserve_sec=get_finalization_grace_sec(),
+        **calendar,
     )
 
 
@@ -1276,7 +1272,7 @@ def run_custodied_review_slots(*, request: Any, slots: List[Any], usage_ctx: Any
 
 def _execute_review_attempt(*, admitted, request, slot, entry, usage_ctx, task_id,
                             review_usage_scope, run_slot, error_actor, settle_actor,
-                            result_queue, logical_deadline, first_window, opened_at):
+                            result_queue, logical_deadline, first_window, opened_at, closes_at):
     _emit_operation(
         usage_ctx, task_id=task_id, request=request, entry=entry, slot=slot,
         phase="started",
@@ -1293,7 +1289,8 @@ def _execute_review_attempt(*, admitted, request, slot, entry, usage_ctx, task_i
                   execution_deadline_scope(logical_deadline, review_slot_id=str(slot.slot_id)) if bounded
                   else contextlib.nullcontext(),
                   review_pause.slot_episode(entry, review_usage_scope),
-                  review_first_start_window(first_window, opened_at, lambda: monotonic_now(str(slot.slot_id)))):
+                  review_first_start_window(first_window, opened_at, lambda: monotonic_now(str(slot.slot_id)),
+                                            closes_at=closes_at)):
                 actor = run_slot(
                     slot, entry.operation_id, entry.retry_state,
                     logical_deadline if bounded else None,
@@ -1356,8 +1353,8 @@ def _run_custodied_review_slots(
         def binding_matches(binding, operation):
             return not binding or {k: v for k, v in binding.items() if k != "pending_invocation_id"} == review_operation_binding(request, slot, operation)
         reserved_operation_id = str(reserved_operations.get(slot_id) or "")
-        window = _logical_timeout(slot, request, usage_meta)
-        opened_at = monotonic_now(slot_id)
+        closes_at = first_start_closes_at(calendar := review_calendar_bounds(request, usage_meta))
+        window, opened_at = _logical_timeout(slot, calendar), monotonic_now(slot_id)
         set_slot_window(slot_id, window, opened_at)
         custody_lost = False
         frozen_row = _slot_record(usage_ctx, "_review_frozen_rows", request, slot_id)
@@ -1442,6 +1439,8 @@ def _run_custodied_review_slots(
                     # Rejoin the same paid operation for what remains of ITS window (#1547).
                     window = _rejoin_window(root, retry_token, frozen_row, window)
                     set_slot_window(slot_id, window, opened_at if window is None else monotonic_now(slot_id))
+                else:  # a new send also ends with its author's task (#4917)
+                    set_slot_window(slot_id, window := fresh_send_window(slot, window), opened_at)
                 if window is None or window > 0:
                     entry = ActiveReviewAttempt(
                         key=key,
@@ -1534,8 +1533,8 @@ def _run_custodied_review_slots(
                 permit = contextlib.nullcontext(True) if exact_recovery else wave.worker(entry)
                 with permit as admitted:
                     if entry.waiting_for_capacity:
-                        # The old fan-out semaphore waited before opening the slot window.
-                        first_window = _logical_timeout(slot, request, usage_meta)
+                        # The old fan-out semaphore waited before opening the slot window; closes_at stays as measured.
+                        first_window = fresh_send_window(slot, _logical_timeout(slot, calendar))
                         first_opened_at = monotonic_now(slot_id)
                         entry.logical_deadline = set_slot_window(slot_id, first_window, first_opened_at)
                         entry.waiting_for_capacity = False
@@ -1543,7 +1542,8 @@ def _run_custodied_review_slots(
                         admitted=admitted, request=request, slot=slot, entry=entry, usage_ctx=usage_ctx,
                         task_id=task_id, review_usage_scope=review_usage_scope, run_slot=run_slot,
                         error_actor=error_actor, settle_actor=settle_actor, result_queue=result_queue,
-                        logical_deadline=slot_deadlines[slot_id], first_window=first_window, opened_at=first_opened_at)
+                        logical_deadline=slot_deadlines[slot_id], first_window=first_window, opened_at=first_opened_at,
+                        closes_at=None if exact_recovery else closes_at)
                 if retry is not None:
                     retry_unsaved_answer(entry, retry)  # only the ended worker writes a held answer
 

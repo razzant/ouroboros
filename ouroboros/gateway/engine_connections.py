@@ -44,12 +44,13 @@ def _waiting(invocation: str) -> List[Dict[str, Any]]:
     return out
 
 
-def _recorded_places(runs: Iterable[str]) -> List[Tuple[dict, Optional[dict], List[Dict[str, Any]]]]:
+def _recorded_places(runs: Iterable[str], live: List[dict]) -> List[Tuple[dict, Optional[dict], List[Dict[str, Any]]]]:
     """Asked runs: custody's place and delivery fact, separately from its bound permission and waiting files.
-    Read waiting files before the receipt, which collection writes before clearing debt."""
+    Read waiting files before the receipt, which collection writes before clearing debt. Reuse the addressed
+    permission observation in the listing's live census as well, including a read that leaves its end unknown."""
     from ouroboros import config, delegate_custody, remote_deadline, remote_returns
     from ouroboros.delegate_custody_current import runs as custody_runs
-    from ouroboros.execution_domain import is_remote_ref, recorded_ref
+    from ouroboros.execution_domain import engine_key, is_remote_ref, recorded_ref
 
     ids = [run for run in dict.fromkeys(str(run).strip()[:200] for run in runs) if run][:RUNS_ASKED_MAX]
     if not ids:
@@ -60,6 +61,7 @@ def _recorded_places(runs: Iterable[str]) -> List[Tuple[dict, Optional[dict], Li
         log.warning("Custody could not be read for the places of %d run(s)", len(ids), exc_info=True)
         rows = {}
     out = []
+    positions = {str(item["invocation_id"]): i for i, item in enumerate(live)}
     for run_id in ids:
         row = rows.get(run_id)
         ref = recorded_ref(row) if row is not None else {}
@@ -70,7 +72,8 @@ def _recorded_places(runs: Iterable[str]) -> List[Tuple[dict, Optional[dict], Li
         place = {"run_id": run_id, "computer": str(ref["connection"])}
         waiting = _waiting(invocation) if invocation else []
         record = remote_deadline.read(invocation) if invocation else None
-        bound = (record is not None and str(record.get("run_id") or "") in ("", run_id)
+        bound = (record is not None and str(record.get("invocation_id")) == invocation
+                 and str(record.get("run_id") or "") in ("", run_id)
                  and remote_deadline.bound_to(record, ref))
         if invocation and row.task_id:
             cap = delegate_custody.delegated_capture_dir(config.DATA_DIR, row.task_id, delegate_custody.capture_key(row))
@@ -78,6 +81,18 @@ def _recorded_places(runs: Iterable[str]) -> List[Tuple[dict, Optional[dict], Li
             place.update(invocation_id=invocation, returned=returned)
             if bound:
                 record = {**record, "returned": returned}
+        if invocation:
+            index = positions.get(invocation)
+            earlier = live[index] if index is not None else None
+            current = record if bound else remote_deadline.unknown_session(invocation, engine_ref=ref)
+            current = {**current, "run_id": run_id, "settled": row.settled}
+            if (earlier is not None and str(earlier.get("run_id") or "") in ("", run_id)
+                    and (engine_key(earlier) == engine_key(ref)
+                         or (earlier.get("unreadable") and not recorded_ref(earlier)))):
+                # A matching legacy/unknown row only deduplicates the census; it grants no permission.
+                live[index] = current
+            elif remote_deadline.maybe_running(current):
+                live.append(current)  # a newly observed session, or a different binding that must not replace one
         out.append((place, record if bound else None, waiting if bound else []))
     return out
 
@@ -105,7 +120,8 @@ def _listing(runs: Iterable[str] = ()) -> Dict[str, Any]:
         return {"invocation_id": str(record["invocation_id"]), "run_id": run_id, **remote_deadline.view(record),
                 "started_here": record.get("installation_id") == here, "files_waiting": waiting}
 
-    live, asked = _live_records(), _recorded_places(runs)
+    live = _live_records()
+    asked = _recorded_places(runs, live)
     # Custody's place supersedes the live listing for this run. Another invocation beside a bound one still
     # makes the id ambiguous; without a bound permission none of the live rows speak for that id.
     shadowed = {place["run_id"]: str(record["invocation_id"]) if record is not None else ""
@@ -953,6 +969,8 @@ async def api_engine_connection_catalog(request: Request) -> JSONResponse:
 
 
 def engine_connection_routes() -> List[Route]:
+    from ouroboros.gateway.owner_settings import api_engine_silent_period  # a settings write: the writer's own seam
+
     return [
         Route("/api/engine-connections", endpoint=api_engine_connections, methods=["GET"]),
         Route("/api/engine-connections/ssh-hosts", endpoint=api_engine_connection_ssh_hosts, methods=["GET"]),
@@ -964,6 +982,7 @@ def engine_connection_routes() -> List[Route]:
               methods=["POST"]),
         Route("/api/engine-connections/{name}/preflight", endpoint=api_engine_connection_preflight, methods=["POST"]),
         Route("/api/engine-connections/{name}/install", endpoint=api_engine_connection_install, methods=["POST"]),
+        Route("/api/engine-connections/{name}/silent-period", endpoint=api_engine_silent_period, methods=["POST"]),
         Route("/api/remote-sessions/{invocation}/permission", endpoint=api_remote_session_permission,
               methods=["POST"]),
         Route("/api/remote-sessions/{invocation}/release-copy", endpoint=api_remote_session_release,

@@ -254,10 +254,16 @@ def test_the_exemption_sets_are_exactly_the_declared_ones():
          "OUROBOROS_ONBOARDING_CONSCIOUSNESS",
          "OUROBOROS_ONBOARDING_RESET_STARTERS",
          # The Main chat's own model and tier for new work: the composer's two writers alone, never a generic save.
-         "OUROBOROS_MAIN_CHAT_MODEL", "OUROBOROS_MAIN_CHAT_PROCESSING"})
-    # One writer, but an ordinary runtime setting otherwise: exported to the environment like the rest.
-    assert cfg.ENDPOINT_WRITTEN_SETTINGS == frozenset({"OUROBOROS_UI_LANGUAGE"})
+         "OUROBOROS_MAIN_CHAT_MODEL", "OUROBOROS_MAIN_CHAT_PROCESSING",
+         # Each trusted engine's silent period, bound to the subject trusted then: its own endpoint alone.
+         "OUROBOROS_ENGINE_SILENT_PERIODS"})
+    # One writer each, named in a generic save's `ignored_keys`. The language is an ordinary runtime setting
+    # otherwise, exported to the environment like the rest; the silent periods stay disk-only (the set above).
+    assert cfg.ENDPOINT_WRITTEN_SETTINGS == frozenset({"OUROBOROS_UI_LANGUAGE", "OUROBOROS_ENGINE_SILENT_PERIODS"})
+    writer = cfg.ENDPOINT_WRITERS["OUROBOROS_ENGINE_SILENT_PERIODS"]
+    assert writer == "POST /api/engine-connections/{name}/silent-period"
     assert "OUROBOROS_UI_LANGUAGE" not in cfg.SETTINGS_KEYS_NOT_EXPORTED_TO_ENV
+    assert "OUROBOROS_ENGINE_SILENT_PERIODS" in cfg.SETTINGS_KEYS_NOT_EXPORTED_TO_ENV
     assert cfg.ENDPOINT_AUTHORED_SETTINGS <= cfg.SETTINGS_KEYS_NOT_EXPORTED_TO_ENV
     # The exported set is DERIVED, never hand-kept: a new key exports by default and
     # an exclusion is a decision written into the one list.

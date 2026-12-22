@@ -422,7 +422,7 @@ def _delegate_start(ctx: ToolContext, prompt: str, max_seconds: Optional[int] = 
         ctx, text, selector_root, retry_token, bucket, skill_name, continue_from or "", continue_carrier, mode, override_plan_readiness)
     if argument_refusal:
         return _replace_tool_result(argument_refusal, meta_updates={"operation_outcome": "completed_no_effect"})
-    recovering, seconds_basis = bool(retry_token), ""
+    recovering, seconds_basis, bound_at = bool(retry_token), "", None  # a retry's first bound stays in its permission
     if not recovering and (bound := bounded_max_seconds(ctx, max_seconds)).refusal_code:
         return _fail("delegate_start", bound.refusal_code, bound.refusal_detail, definitely_unrun=True)
     drive = custody.custody_root(ctx)
@@ -596,7 +596,7 @@ def _delegate_start(ctx: ToolContext, prompt: str, max_seconds: Optional[int] = 
             continuation = bind_start(gateway, request_body, route, invocation_id, continuation, authority,
                                       ceiling_authority, actor_facts, target_root, root if snapshot else "")
             ttl_info = _prompt_cache_ttl_request(request_body, route, catalog, drive, continuation_token)
-            seconds, seconds_basis = freeze_start_cap(ctx, gateway, request_body, max_seconds, bound)
+            seconds, seconds_basis, bound_at = freeze_start_cap(ctx, gateway, request_body, max_seconds, bound)
             history_facts["access"] = request_body["access"]
             key = custody.idempotency_key(getattr(ctx, "task_id", ""), route.route_id,
                                           authority.access, authority.mode, authority.isolation,
@@ -643,7 +643,7 @@ def _delegate_start(ctx: ToolContext, prompt: str, max_seconds: Optional[int] = 
                 if not recovering and "creditApproval" in request_body:
                     admit_fresh_credit_claim(ctx, invocation_id, request_body, max_seconds, seconds, claimed=claimed)
                 start_attempted = True  # The durable request is not physical submission.
-                return submit_start(ctx, drive, gateway, invocation_id, request_body, recovering=recovering,
+                return submit_start(ctx, drive, gateway, invocation_id, request_body, recovering=recovering, bound_at=bound_at,
                     evidence=replay_evidence, held=held, linked=linked_sources, workspace=root if snapshot_id else "")
             handle = run_operation(ctx, checked_start(drive, str(ctx.task_id), invocation_id, submit, first=not recovering,
                                                        claimed=claimed, history=history_facts, ordinary=sender))

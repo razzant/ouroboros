@@ -162,13 +162,14 @@ def _task_exception_terminal(env: Any, task: Dict[str, Any], exc: Exception, dri
 
 
 def _settle_start_origin(task: Dict[str, Any]) -> float:
-    """This start's clock origin: a continuation's preserved original start, else now; the
-    carried pre-origin offset follows the same decision assignment made (#939)."""
+    """Keep a continuation's original origin, else the pool's dispatch wall sample (direct starts use now).
+    The pre-origin offset follows the same decision assignment made (#939)."""
     from ouroboros.model_wait import settle_execution_carry
 
     continuation = task.get("_owner_wait_resume") or task.get("_budget_pause_resume") or task.get("_working_recovery") or {}
     settle_execution_carry(task, origin_preserved=bool(continuation.get("started_at")))
-    return float(continuation.get("started_at") or time.time())
+    dispatched_at = task.pop("_execution_dispatched_at", None)
+    return float(continuation.get("started_at") or dispatched_at or time.time())
 
 
 def _load_start_continuation(ctx: Any, task: Dict[str, Any]) -> dict:
