@@ -65,7 +65,7 @@ test('a delivery gap marks pre-gap and live cards, not cards born from post-gap 
     let writes = 0;
     const notes = [];
     const gaps = roomToolGaps(ws, cards, (card, order) => notes.push([card, order]) > 0,
-        mutate => { writes++; mutate(); });
+        mutate => { writes++; mutate(); }, () => false, () => new Map());
     gaps.open(false);
     gaps.mark();  // losses known before retained frames paint
     ws.replayingGap = true;
@@ -75,11 +75,13 @@ test('a delivery gap marks pre-gap and live cards, not cards born from post-gap 
     gaps.created('from replay', null);
     ws.replayingGap = false;
     gaps.created('from covering response', null, order + 1);
-    gaps.covered(order - 1);  // a late response cannot close this episode
+    gaps.covered({ readOrder: order - 1 });  // a late response cannot close this episode
     assert.equal(gaps.recovering(), true);
     gaps.created('from late pre-gap response', null, order - 1);
     gaps.created('live while retrying', null);
-    gaps.covered(order + 1);
+    gaps.covered({ readOrder: order + 1, window: { truncated_by: ['chat_source_unavailable'] } });
+    assert.equal(gaps.recovering(), true, 'nor can a page that left rows out');
+    gaps.covered({ readOrder: order + 1 });
     assert.equal(gaps.recovering(), false);
     gaps.created('after recovery', null);
     assert.equal(writes, 1);
@@ -88,20 +90,23 @@ test('a delivery gap marks pre-gap and live cards, not cards born from post-gap 
 });
 
 // A first connection that failed while the room stayed (createRoomHistoryReturn): its opening over HTTP goes on alone, and
-// one newest read follows it only for a card whose count still waits for proof (settled_card.js owesToolProof).
-test('after a failed first connection only a card still waiting for proof asks for a newest read, and once', async () => {
+// one newest read follows it only for calls that still wait for proof: a card's (settled_card.js owesToolProof), or those
+// the census counts for running work the room has no card of.
+test('after a failed first connection only calls still waiting for proof ask for a newest read, and once', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
     const tick = () => new Promise(setImmediate);
-    // The opening's read goes out between the failure and the socket (`sent`) and answers with `painted`.
-    const entry = ({ sent = true } = {}) => {
-        const cards = new Map(), reads = [], catchUp = createCatchUp(() => {});
+    // The opening's read goes out between the failure and the socket (`sent`) and answers with `painted`. A room mounted
+    // after the failure never `heard` it.
+    const entry = ({ sent = true, heard = true, open = {}, census = [] } = {}) => {
+        const cards = new Map(), active = new Map(census), reads = [], catchUp = createCatchUp(() => {});
         const ws = { replayingGap: false, previouslyConnected: () => false };
-        const toolGaps = roomToolGaps(ws, cards, noteCardGap, write => write(), owesToolProof);
+        const toolGaps = roomToolGaps(ws, cards, noteCardGap, write => write(), owesToolProof, () => active);
         let up = false, answer;
         const opening = new Promise(resolve => { answer = resolve; });
-        const e = { reads, here: true, catchUp,
-            draw() {
+        const e = { reads, here: true, catchUp, toolGaps, active,
+            draw(id = cards.size) {
                 const card = { root: { dataset: {} } };
-                cards.set(cards.size, card);
+                cards.set(id, card);
                 toolGaps.created(card);
                 return card;
             },
@@ -109,11 +114,15 @@ test('after a failed first connection only a card still waiting for proof asks f
         e.room = createRoomHistoryReturn({ ws, connected: () => up, isHidden: () => false, catchUp, toolGaps,
             profile: { refreshPreferences() {}, waitForHydrationWindow: async () => {}, awaitInitialHydration: () => opening },
             visit: () => () => e.here, inFlight: () => null, whenIdle: async () => {},
-            read: async ({ whole, reason }) => { catchUp.stampRead(true); reads.push([whole, reason]); } });
-        assert.equal(e.room.disconnected(), false, 'no connection was lost');
+            read: async ({ whole, reason }) => {
+                catchUp.stampRead(true);
+                t.mock.timers.tick(300);  // a recovery still out by now says Updating…; the covering read never does
+                reads.push([whole, reason, ...(catchUp.active ? ['Updating…'] : [])]);
+            } });
+        if (heard) assert.equal(e.room.disconnected(), false, 'no connection was lost');
         if (sent) catchUp.stampRead(true);
         up = true;
-        e.room.open({ previouslyConnected: false }, false);
+        e.room.open({ previouslyConnected: false, ...open }, false);
         return e;
     };
     const asked = async (arrange, options) => {
@@ -129,19 +138,59 @@ test('after a failed first connection only a card still waiting for proof asks f
     assert.deepEqual(await asked(e => { e.draw(); e.draw(); }), once, 'cards share the read');
     assert.deepEqual(await asked(e => { e.draw().finished = true; }), once, 'an ending is no proof');
     assert.deepEqual(await asked(e => { e.draw().root.dataset.portal = '1'; }), [], 'a portal says its census\'s count');
-    assert.deepEqual(await asked(e => { e.draw(); e.catchUp.stampRead(true); }), [], 'a newer request already covers the opening');
+    assert.deepEqual(await asked(e => { e.draw(); e.catchUp.stampRead(true); }), once,
+        'a newer read only asked for proves nothing: the reader may have dropped it (↓, then a scroll)');
+    const landed = window => e => { e.draw(); e.toolGaps.covered({ readOrder: Infinity, window }); };
+    assert.deepEqual(await asked(landed()), [], 'a newer page that landed covers the opening');
+    assert.deepEqual(await asked(landed({ truncated_by: ['progress_source_unavailable'] })), once, 'one that left rows out does not');
     assert.deepEqual(await asked(e => { e.draw(); e.here = false; }), [], 'a room that was left reads on its return');
     assert.deepEqual(await asked(e => { e.draw(); }, { sent: false }), [], 'with no read before the socket nothing was missed');
+    assert.deepEqual(await asked(e => { e.draw(); }, { heard: false, open: { failedSetup: true } }), once,
+        'a room mounted after the failure hears of it from the open');
+    const running = tool_calls => ({ census: [['root', { tool_calls }]] });
+    assert.deepEqual(await asked(() => {}, running(2)), once, 'calls of running work without a card were missed');
+    assert.deepEqual(await asked(() => {}, running(0)), [], 'running work without calls missed none');
+    assert.deepEqual(await asked(e => { e.draw('root').root.dataset.portal = '1'; }, running(2)), [], 'a portal of it says them');
 
-    // Work that shows after the opening asks then. With no covering answer, the next card does not ask again.
-    const late = entry();
-    await late.painted();
-    assert.deepEqual(late.reads, []);
-    late.draw(); late.draw();
+    // Work that shows after the opening, drawn or only listed by the census, asks then. With no covering answer, the next
+    // card does not ask again: the read stays owed to ↓ Retry.
+    for (const show of [e => { e.draw(); e.draw(); }, e => { e.active.set('root', { tool_calls: 1 }); e.toolGaps.listed(); }]) {
+        const late = entry();
+        await late.painted();
+        assert.deepEqual(late.reads, []);
+        show(late);
+        await tick();
+        late.draw();
+        await tick();
+        assert.deepEqual(late.reads, once);
+        assert.equal(late.catchUp.retry, true);
+    }
+
+    // Main left before that read went out asks on its return, as quietly, and still owes it: a healthy return's check
+    // owes nothing.
+    const away = entry();
+    away.draw();
+    away.here = false;
+    away.room.left(true);
+    await away.painted();
+    assert.deepEqual(away.reads, []);
+    away.here = true;
+    away.room.back();
     await tick();
-    late.draw();
+    assert.deepEqual(away.reads, once);
+    assert.equal(away.catchUp.retry, true);
+
+    // A kept Project's return reads for itself: the work its frames show first does not replace that read, nor does later
+    // work ask beside its Retry.
+    const kept = entry();
+    await kept.painted();
+    kept.draw();
+    kept.room.open({ previouslyConnected: true, resumed: true, deliveryGap: false }, false);
     await tick();
-    assert.deepEqual(late.reads, once);
+    kept.draw();
+    await tick();
+    assert.deepEqual(kept.reads, [[true, 'resume', 'Updating…']]);
+    assert.equal(kept.catchUp.retry, true);
 
     // A connection lost before that asks through its own reconnect.
     const lost = entry();
@@ -149,7 +198,7 @@ test('after a failed first connection only a card still waiting for proof asks f
     lost.room.disconnected();
     lost.room.open({ previouslyConnected: true }, false);
     await lost.painted();
-    assert.deepEqual(lost.reads, once);
+    assert.deepEqual(lost.reads, [[true, 'reconnect', 'Updating…']]);
 });
 
 test('a room merely suspended (Main behind another place, a hidden window) keeps its reader and its playback', () => {

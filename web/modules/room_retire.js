@@ -239,34 +239,42 @@ const degradedWindow = (data = {}) => cutWindow(data)
     || Boolean(data.window?.truncated_by?.some?.(cause => String(cause).endsWith('_source_unavailable')));
 
 /** The transport owns the occurrence of a gap; the card owns what that means for its count (`note`) and whether it still
- * waits for proof (`owes`). `cover` comes from an open that sends no covering read of its own (createRoomHistoryReturn):
- * it is called with the mark and again for each card marked later in the same episode. */
-export function roomToolGaps(ws, cards, note, write, owes) {
-    let order, covering = null;
-    const mark = (cover = null) => {
+ * waits for proof (`owes`). Running work with calls in the census (`active`: id → its row) and no card here waits for it
+ * too: the census shows that its frames were missed, only the journal counts them. `cover` comes from an open that sends
+ * no covering read of its own (createRoomHistoryReturn). It asks for the episode's one quiet read, again for each later
+ * card or census with something to prove, until `claim` takes it. */
+export function roomToolGaps(ws, cards, note, write, owes, active) {
+    let order, cover = null;
+    const unseen = () => [...active()].some(([id, work]) => work.tool_calls > 0 && !cards.has(id));
+    const owing = () => Boolean(cover) && ([...cards.values()].some(card => owes(card, order)) || unseen());
+    const mark = (read = null) => {
         order = nextRevisionOrder();
-        covering = cover;
+        cover = read;
         write(() => {
             let changed = false;
             for (const card of cards.values()) changed = note(card, order) || changed;
             return changed;
         });
-        covering?.();
     };
-    return { mark, recovering: () => Boolean(order),
-        owes: () => {
-            for (const card of cards.values()) if (owes(card, order)) return true;
-            return false;
+    return { mark, recovering: () => Boolean(order), owing,
+        // Taken as the read is sent, not when another is asked for: a ↓ the reader dropped proved nothing.
+        claim() {
+            const due = owing();
+            if (due) cover = null;
+            return due;
         },
-        open(deliveryGap, cover) { if (deliveryGap && !ws.replayingGap) mark(cover); },
+        // An open that reads for itself (no `read`) takes the place of an attempt not yet spent.
+        open(deliveryGap, read) { if (deliveryGap && !ws.replayingGap) mark(read); else cover &&= read; },
         // Existing cards keep their own debt. A cold card drawn from post-gap bytes does not inherit it.
         created(card, terminal, readOrder) {
             if (!order || terminal || (readOrder ?? 0) > order) return;
             note(card, order);
-            covering?.();
+            cover?.();
         },
-        // The admitted newest page closes this delivery episode for future cards, not their journal proofs.
-        covered(readOrder) { if (readOrder > order) order = covering = undefined; },
+        listed() { if (cover && unseen()) cover(); },
+        // The admitted newest page closes this delivery episode for future cards, not their journal proofs. A page that
+        // left rows out closes nothing.
+        covered(data) { if (data.readOrder > order && !degradedWindow(data)) order = cover = undefined; },
     };
 }
 
@@ -438,6 +446,26 @@ export function createRoomHistoryReturn({ ws, connected, isHidden, catchUp, tool
         else catchUp.track(pending);
         return pending;
     };
+    // The quiet read is owed like a reconnect's from the moment it is sent: one that fails, leaves rows out or is
+    // abandoned waits for ↓ Retry or the next return, never for a second read by itself.
+    const claim = () => {
+        const due = toolGaps.claim();
+        if (due) catchUp.owe(undefined, true);
+        return due;
+    };
+    // A newest page already on its way may bring the proof first.
+    const prove = (wanted) => toolGaps.owing() && Promise.resolve(inFlight() || whenIdle())
+        .then(() => wanted() && claim() && check('reconnect', wanted));
+    // One look for a batch of cards or census rows, once the read under way ends and cards have their roles (portals too).
+    let looking = false;
+    const cover = async () => {
+        if (looking) return;
+        looking = true;
+        const here = visit();
+        await catchUp.settled(here);
+        looking = false;
+        if (here() && canRead() && toolGaps.owing()) start(prove, here);
+    };
     return {
         unopened, canRead,
         left(kept) {
@@ -457,31 +485,22 @@ export function createRoomHistoryReturn({ ws, connected, isHidden, catchUp, tool
             const reason = reopened || catchUp.reconnectOwed ? 'reconnect' : 'resume';
             const deliveryGap = (event?.deliveryGap ?? reconnect) || missedBeforeOpen || closed;
             const recover = deliveryGap || reconnect || catchUp.reconnectOwed || replaying && before > 0;
-            // Weighed at the open: the opening's first read may begin only after that failure.
-            const uncounted = setupFailed && before > 0;
+            // Weighed at the open: the opening's first read may begin only after that failure. A room mounted after it
+            // hears of it only now (ws.js).
+            const uncounted = (setupFailed || event?.failedSetup === true) && before > 0;
             closed = missedBeforeOpen = setupFailed = false;
             heardOpen = seenSocket = true;
             // Begin the independent preferences read in this turn; only history waits for the frame batch.
             void profile.refreshPreferences();
             const flight = start(wanted => {
                 if (deferredOpen === flight) deferredOpen = null;
-                if (!recover) return profile.waitForHydrationWindow().then(() => wanted() && profile.awaitInitialHydration());
+                // The proof belongs to this flight: a jump waiting for the opening waits for it too.
+                if (!recover) return profile.waitForHydrationWindow().then(() => wanted() && profile.awaitInitialHydration())
+                    .then(() => prove(wanted));
                 if (reason === 'resume' && catchUp.newestAfter(before)) return inFlight() || whenIdle();
                 return check(reason, wanted);
             }, current, recover || replaying ? reason : '', true);
             deferredOpen = recover ? flight : null;
-            // Share one check across a batch. Let hydration finish and cards acquire their roles (including portals).
-            // Any newer request takes this check's place, even if it fails: Retry owns the next attempt.
-            let checking = false;
-            const cover = async () => {
-                if (checking || catchUp.newestRequest !== before) return;
-                checking = true;
-                await catchUp.settled(current);
-                checking = false;
-                if (current() && canRead() && catchUp.newestRequest === before && toolGaps.owes()) {
-                    start(wanted => read({ whole: true, reason: 'reconnect', current: wanted }), current);
-                }
-            };
             // Before any frame of this socket is heard.
             toolGaps.open(deliveryGap || uncounted, recover ? null : cover);
             return { first, reconnect, reopened, flight, current };
@@ -493,7 +512,9 @@ export function createRoomHistoryReturn({ ws, connected, isHidden, catchUp, tool
             if (unopened()) { missedBeforeOpen = true; return; }
             if (deferredOpen && catchUp.reading === deferredOpen) return catchUp.owe();
             if (!canRead()) return;
-            const gap = catchUp.owed, reason = catchUp.reconnectOwed ? 'reconnect' : 'resume';
+            const gap = catchUp.owed;
+            claim();  // a quiet read not yet sent goes as this one, and stays quiet
+            const reason = catchUp.reconnectOwed ? 'reconnect' : 'resume';
             // Older physical work may finish painting, but only its successor can pay for this return.
             start(current => check(reason, current), visit(), gap ? reason : '');
         },

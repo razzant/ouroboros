@@ -278,7 +278,7 @@ export function createChatInstance({
     });
     const liveCardRecords = new Map();
     let historyEndings;
-    const toolGaps = roomToolGaps(ws, liveCardRecords, noteCardGap, withStableViewport, owesToolProof);
+    const toolGaps = roomToolGaps(ws, liveCardRecords, noteCardGap, withStableViewport, owesToolProof, () => activeDirectActivities);
     // A text row as its bubble and doors (chat_text_bubble.js); addMessage keeps its identity and its place.
     const drawTextBubble = createTextBubbles({ chatMedia, replies, feed: messagesDiv, isMain, ownProjectId: projectId,
         onDomWrite: withStableViewport, enhanceMarkdown: enhanceMountedMarkdown, cards: liveCardRecords, cardShown: blockVisible,
@@ -2643,7 +2643,7 @@ export function createChatInstance({
         if (data.recentVersion <= recentApplied) return false;
         recentApplied = data.recentVersion;
         const whole = catchUp.confirmWindow(data, messages);
-        if (whole) toolGaps.covered(data.readOrder);
+        if (whole) toolGaps.covered(data);
         preview.save(messages, data);
         historyControls.endRecent(whole ? null : new Error('Some saved history could not be loaded.'), Boolean(data.page_cursor), data);
         recentCoverage = data.coverage ?? null;
@@ -2971,6 +2971,7 @@ export function createChatInstance({
             markReviewAnchor(record);
             if (v.kind === 'managed_task') missingManagedTaskIds.delete(k);
         }
+        toolGaps.listed();
         for (const taskId of globallyActiveActivityIds) {
             if (!isPortal(liveCardRecords.get(taskId))) missingManagedTaskIds.delete(taskId);
         }
