@@ -671,13 +671,13 @@ def _submit_review_wire(gateway, thread_id, request, token, replay, transfer, de
         try:
             return gateway.start_run(request, idempotency_key=token, **options)
         except ClaudexorUnavailable as exc:
-            if exc is fence:  # only our own pre-POST refusal, after the gateway recorded the permission's fate
+            if exc is fence or (exc.code == "remote_start_stopped" and hasattr(exc, "_remote_posted")):
                 from ouroboros.remote_deadline import start_proven_unrun
 
-                if not start_proven_unrun(exc, recovering=replay):
-                    raise ReviewRouteUnavailable(str(exc), code=REVIEW_START_LOOKUP_ONLY) from exc
-                refusal = ReviewRouteUnavailable(str(exc), code=exc.code)
-                refusal.unsent = True  # first wire send, including a successor whose START was recorded earlier
+                claim = getattr(exc, "engine_claim", "")
+                proven = not claim and start_proven_unrun(exc, recovering=replay)
+                refusal = ReviewRouteUnavailable(str(exc), code=exc.code if claim or proven else REVIEW_START_LOOKUP_ONLY)
+                refusal.engine_claim, refusal.unsent = claim, proven
                 raise refusal from exc
             if before_posting is not None and getattr(exc, "claim_create_skipped", False):
                 # A prepared body was measured, but this call did not create the accepted run.
@@ -687,8 +687,8 @@ def _submit_review_wire(gateway, thread_id, request, token, replay, transfer, de
     return send_review_start(gateway, thread_id, request, token, replay)
 
 
-def _fresh_stop(exc, recovering, claimed):
-    return (not recovering and not claimed and isinstance(exc, ReviewRouteUnavailable)
+def _fresh_stop(exc, recovering):
+    return (not recovering and isinstance(exc, ReviewRouteUnavailable)
             and exc.code in {"stopped", "stop_unreadable", "panic", "owner_restart"})
 
 
@@ -882,7 +882,7 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
                     start_attempted = True  # Admission and preparation are not a POST.
                     return _submit_review_wire(gateway, thread_id if use_thread else None, run_request, invocation_id,
                         recovering and not first_handoff, transfer, delivery_facts,
-                        author_check=None if claimed else lambda: require_review_start_current(
+                        author_check=lambda: require_review_start_current(
                             launch_source, continuing=author is not None, replay_source=replay_source),
                         scope=(custody_drive, checking.get("custody", {}).get("execution_root")))
 
@@ -982,7 +982,7 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
             owned = project_id if not existing_project and getattr(exc, "code", "") != "registration_replaced" else ""
             staged_stop = isinstance(exc, ReviewRouteUnavailable) and getattr(exc, "unsent", False) is True
             remote_unrun = remote_unrun or staged_stop
-            prove_unsent = staged_stop or (not start_attempted and (fresh_credit or _fresh_stop(exc, recovering, claimed)))
+            prove_unsent = staged_stop or (not start_attempted and (fresh_credit or _fresh_stop(exc, recovering)))
             closed = settle_unbound_review_start(  # a sent refusal says so; its token and copy follow its own fate
                 custody, custody_drive, state, invocation_id, definite=remote_unrun or not (recovering or start_attempted),
                 remote_unrun=remote_unrun, verify_closure=prove_unsent, claim_fate=fate,

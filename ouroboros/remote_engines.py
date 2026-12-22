@@ -992,11 +992,13 @@ class RemoteEngineGateway(FactMirror, ClaudexorGateway):
             prepare_remote_scope_trust(self, super().ensure_full_access, staged, idempotency_key)
             if before_post is not None:
                 before_post()  # staging can outlive the replay's first authority check
+            if claimed:
+                staged["deadline"] = remote_deadline.note_posting(self, idempotency_key)
             self._record_phase(idempotency_key, "posting", **({"expected_phase": "staging"} if indexed else {}))
             phase = "posting"
-            staged["deadline"] = remote_deadline.note_posting(self, idempotency_key)
-            before_create(idempotency_key, lambda: self._claim_create_admitted(
-                idempotency_key, staged["deadline"]["at"], before_post))
+            if not claimed:
+                staged["deadline"] = remote_deadline.note_posting(self, idempotency_key)
+            before_create(idempotency_key, lambda: self._claim_create_admitted(idempotency_key, staged["deadline"]["at"], before_post))
             body = {key: value for key, value in staged.items() if not str(key).startswith("_")}
             if posting is not None:
                 try:
@@ -1029,9 +1031,7 @@ class RemoteEngineGateway(FactMirror, ClaudexorGateway):
             handle = {**{k: v for k, v in handle.items() if k != "runDir"}, "remoteRunDir": handle["runDir"]}
         if isinstance(handle, dict):
             run_id = str(handle.get("runId") or handle.get("jobId") or "")
-            snapshot = None if isinstance(handle.get("deadline"), dict) or not run_id else \
-                remote_deadline.read_after_start(self, run_id)  # a receipt without it: read it once
-            if snapshot:
+            if run_id and not isinstance(handle.get("deadline"), dict) and (snapshot := remote_deadline.read_after_start(self, run_id)):
                 handle = {**handle, "deadline": snapshot}
             try:
                 remote_deadline.note_started(idempotency_key, handle, clock=self.deadline_clock,

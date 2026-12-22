@@ -472,8 +472,11 @@ def _review_author_stop(source, *, replay=False, propagate_busy=False):
 
     if not getattr(source, "task_id", ""):
         return ""
+    from ouroboros.owner_pause import _member_coordinates
+
+    _, tree, task = _member_coordinates(source)
     probe = {"propagate_busy": True} if propagate_busy else {}
-    if cause := review_stop_cause(source, **probe):
+    if cause := review_stop_cause(source, tree_root_id=tree if tree != task else "", **probe):
         return cause
     # A replay can share a wave with another task's decision. Never borrow that operation's cached Stop.
     operation = None if replay else current_review_operation()
@@ -482,23 +485,25 @@ def _review_author_stop(source, *, replay=False, propagate_busy=False):
     return {"cancelled": "stopped", "unknown": "stop_unreadable"}.get(stopped, stopped)
 
 
-def require_replay_author(source, *, interrupted=False):
+def require_replay_author(source, *, interrupted=False, propagate_busy=False):
     """Only this original author's confirmed Stop can explain a cancelled launch wait."""
     from ouroboros.review_execution import ReviewRouteUnavailable
 
-    cause = _review_author_stop(source, replay=True)
+    cause = _review_author_stop(source, replay=True, propagate_busy=propagate_busy)
     if cause and (not interrupted or cause == "stopped"):
         raise ReviewRouteUnavailable("The owning task no longer admits this review start's replay.",
                                      code="review_replay_author_fenced")
 
 
-def require_review_start_current(launch_source, *, continuing=False, replay_source=None, propagate_busy=False):
+def require_review_start_current(launch_source, *, continuing=False, replay_source=None, propagate_busy=False, interrupted=False):
     """At handoff or egress a selected successor uses its deciding task, a replay its original task."""
     from ouroboros.review_execution import ReviewRouteUnavailable
 
     if replay_source is not None:
-        return require_replay_author(replay_source)
-    cause = _review_author_stop(launch_source, propagate_busy=propagate_busy)
+        return require_replay_author(replay_source, interrupted=interrupted, propagate_busy=propagate_busy)
+    cause = _review_author_stop(launch_source, replay=interrupted, propagate_busy=propagate_busy)
+    if interrupted and cause != "stopped":
+        return
     if cause and continuing:
         raise ReviewRouteUnavailable("The deciding task no longer admits this continuation's send.",
                                      code="review_continuation_author_fenced")

@@ -3211,3 +3211,56 @@ def test_owed_remote_stop_does_not_search_a_new_registration(tmp_path, monkeypat
     assert read["action"] == "invocation_retained" and not engine.cancels
     assert read["claim_resolution"]["accepted_as"]["id"] == job
     assert len(engine.creates) == 1 and c_record(tmp_path, "pending")["state"] == "pending"
+
+
+@pytest.mark.parametrize(("target", "scope", "held"), [
+    pytest.param("review-parent", "cascade", True, id="ancestor-cascade"),
+    pytest.param("review-parent", "single", False, id="parent-single"),
+    pytest.param("other-root", "cascade", False, id="other-tree"),
+])
+def test_ancestor_stop_before_child_review_post(tmp_path, monkeypatch, target, scope, held):
+    from ouroboros import execution_domain
+    from ouroboros.cancel_intents import active_intent, cancel_pending, request_cancel
+    from ouroboros.review_execution import ReviewRouteUnavailable, SessionInvocation, run_delegated_review_session
+    from ouroboros.subagents import DelegationRoute
+    from ouroboros.task_results import write_task_result
+    from ouroboros.usage_accounting import UsageScope, usage_scope
+
+    root, parent, child = "review-root", "review-parent", "review-owner"
+    for task, above, tree in [
+        (root, "", root), (parent, root, root), (child, parent, root), ("other-root", "", "other-root"),
+    ]:
+        write_task_result(tmp_path, task, "running", root_task_id=tree, parent_task_id=above, task_attempt=1)
+
+    engine = ClaimEngine(tmp_path)
+    engine.support = False
+    engine.on_accept = lambda job: engine.bind_run(job, "succeeded")
+    monkeypatch.setattr(execution_domain, "seat_gateway", lambda *_a, **_k: ({}, engine.gateway()))
+    state, checkpoints = {}, []
+
+    def stop(token):
+        request_cancel(tmp_path, target, scope=scope, reason="owner Stop", source="owner",
+                       requested_by="owner", requested_stop_policy="immediate")
+        assert active_intent(tmp_path, target, strict=True)["scope"] == scope
+        assert not cancel_pending(tmp_path, child, strict=True)
+        assert not engine.creates
+        checkpoints.append(token)
+
+    invocation = SessionInvocation(child, "scope_review", "seat", 10, operation_id="review-op", retry_state=state,
+                                   session_route=DelegationRoute("some-route"), pending_invocation_checkpoint=stop)
+    launch = dict(prompt="Read this frozen subject", root=str(tmp_path), custody_drive=tmp_path, invocation=invocation)
+    with usage_scope(UsageScope(drive_root=tmp_path, task_id=child, root_task_id=root, parent_task_id=parent)):
+        if held:
+            with pytest.raises(ReviewRouteUnavailable) as refusal:
+                run_delegated_review_session(**launch)
+        else:
+            result = run_delegated_review_session(**launch)
+
+    [token] = checkpoints
+    if held:
+        assert not engine.creates
+        assert refusal.value.code == "stopped"
+        assert c_record(tmp_path, token)["state"] == "failed_definite"
+        assert "pending_invocation_id" not in state
+    else:
+        assert len(engine.creates) == 1 and result["text"] == "the complete answer"
