@@ -1261,7 +1261,7 @@ def note_posting(gateway: Any, invocation_id: str, *, root: Any = None,
             author_check(stamp)  # The sending task may differ from the task awaiting the review.
             stop = stop_wanted(record, root)
     except (StoreError, OSError, UnicodeError) as exc:
-        raise _unsent("remote_start_control_unreadable", "Could not read Stop or Panic; nothing sent.", posted=stamp) from exc
+        raise _unsent("remote_start_control_unreadable", "Could not read Stop or Panic. Nothing was sent to start the run.", posted=stamp) from exc
     if stop:
         raise _unsent("remote_start_stopped", "The session stopped before its POST. Nothing was sent.", posted=stamp)
     return {"at": at}
