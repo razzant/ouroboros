@@ -28,6 +28,7 @@ ends both, and the next pass starts over.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import os
 import pathlib
 import re
@@ -69,14 +70,16 @@ def _packs(repo: pathlib.Path) -> pathlib.Path:
 
 
 def _seen(repo: pathlib.Path) -> Dict[str, Any]:
-    """What a look reads, no process started: the packs no ``.keep`` holds, one fan-out folder's loose objects, a mark."""
+    """What a look reads, no process started: how many packs no ``.keep`` holds and which they are (a digest of their
+    names), one fan-out folder's loose objects, a mark."""
     names = os.listdir(_packs(repo))
     kept = {name[:-5] for name in names if name.endswith(".keep")}
+    packs = sorted(name for name in names if name.endswith(".pack") and name[:-5] not in kept)
     try:
         loose = len(os.listdir(repo / ".git" / "objects" / "17"))
     except FileNotFoundError:
         loose = 0
-    return {"packs": sum(name.endswith(".pack") and name[:-5] not in kept for name in names), "loose": loose,
+    return {"packs": len(packs), "which": hashlib.sha256("".join(packs).encode("utf-8")).hexdigest()[:16], "loose": loose,
             "marked": any(name.endswith(".promisor") for name in names)
             or bool(_MARK.search((repo / ".git" / "config").read_bytes()))}
 
@@ -91,12 +94,12 @@ def backlog(root: Any) -> bool:
 
 
 def due(root: pathlib.Path, row: Dict[str, Any], facts: Dict[str, Any], child: bool) -> bool:
-    """A mark, or more than Git's thresholds since what the last pass left. After a failed pass a mark waits for new
+    """A mark, or more than Git's thresholds since what the last pass left. After a failed pass a mark waits for other
     packs (a store that gains none is not growing, and neither the walk nor the repack is free), never for a clock."""
     if not backlog(root):
         return False
     seen, left = _seen(_managed()[0]), row.get("left") or {}
-    if seen["marked"] and (row.get("state") != "failed" or seen["packs"] != left.get("packs")):
+    if seen["marked"] and (row.get("state") != "failed" or seen["which"] != left.get("which")):
         return True
 
     def came(what: str) -> int:  # fewer than the pass left: someone collected since, so all of them are new
