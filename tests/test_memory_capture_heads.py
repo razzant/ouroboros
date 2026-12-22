@@ -535,8 +535,9 @@ def test_heads_preserve_both_identical_rows_in_interrupted_import_order(tmp_path
     assert [(row["address"], row["pos"], row.get("reader_rank", row["pos"])) for row in lane] == list(
         zip(addresses, positions, sorted(positions)))
     assert all(entry[1]["text"] in row["line"] for entry, row in zip(raw, lane))
-    rendered = mv.render_room(view).splitlines()
-    assert [line for line in rendered if any(address in line for address in addresses)] == [row["line"] for row in lane]
+    rendered, printed = mv.render_room(view).splitlines(), [cc.short_address(entry[0]) for entry in raw]
+    assert len(set(addresses)) == 4 and len(set(printed)) == 5  # each occurrence prints its own number
+    assert [line for line in rendered if any(shown in line for shown in printed)] == [row["line"] for row in lane]
     assert _credited(tmp_path, view) == set(positions)
     # The shared public address opens the first occurrence; beginning at B still includes the second.
     for start, end, expected in ((lane[1]["address"], lane[2]["address"], [first, between]),

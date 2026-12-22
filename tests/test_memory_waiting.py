@@ -450,7 +450,7 @@ def _overheard_view(root, provider="harbor"):
 
 @pytest.mark.parametrize("provider", ["harbor", "kiln", "fern", "kite"])
 def test_overheard_unread_is_per_conversation_only_in_line_forms(tmp_path, provider):
-    from ouroboros import memory_floor as mf, memory_view_conversation_forms as forms
+    from ouroboros import chat_chain, memory_floor as mf, memory_view_conversation_forms as forms
     snapshot = _overheard_view(tmp_path, provider)
     group = _event_group(snapshot, provider)
     snapshot = dataclasses.replace(snapshot, room=None, story=[], conversations=[group])
@@ -467,7 +467,8 @@ def test_overheard_unread_is_per_conversation_only_in_line_forms(tmp_path, provi
         assert "No recorded consideration: 6 words from 1 person, 2026-09-09 → 2026-09-09, in 3 rooms with no recorded word of my human or reply of mine;" in shown
         assert "No recorded consideration: 1 words;" in shown and shown.count("No recorded consideration:") == 2
         counter = next(line for line in shown.splitlines() if "with no recorded word of my human or reply of mine" in line)
-        assert latest["address"] in counter and latest["author"] in counter and "Topic 5 opening." in counter
+        assert f" in chat {latest['address'].partition('@')[0][4:]}; latest by {latest['author']}]" in counter
+        assert chat_chain.short_address(latest["address"], latest["seq"]) in counter and "Topic 5 opening." in counter
         assert all(w["line"] not in shown for w in unread)
     for gone in ({"F6g": {group["key"]}}, {"F6a": {group["key"]}}):
         assert "in 3 rooms with no recorded word of my human or reply of mine" in draw(gone)

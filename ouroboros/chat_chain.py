@@ -28,6 +28,11 @@ from ouroboros.utils import json_dumps_utf8
 _TEXT_ADDRESS = re.compile(r"row:(-?\d+)@(.*)#([0-9a-f]{12,64})")
 _DIGEST = re.compile(r"[0-9a-f]{12,64}")
 _FULL_DIGEST = re.compile(r"[0-9a-f]{64}")
+_SHORT_ID = re.compile(r"r([0-9]{1,18})#([0-9a-f]{4,64})")
+# A short id's number is the row's byte position, so a mistyped one almost never names a row at all; its digest has to
+# catch another row's number. Four hex characters let one such mistake in 65,536 through, and each further character is
+# paid on every row a start shows.
+_SHORT_DIGEST = 4
 _HINT_FIELDS = ("task_id", "client_message_id", "type")
 _ADDRESS_PAGE = 500  # rows whose ordinals and legacy hints one read looks up (``dp.ordinals_of`` pages at 500)
 _FIRST_ROWS = 32  # a filtered read's first page of bodies and of addresses; each next one doubles
@@ -103,10 +108,39 @@ def address_text(address: Any) -> str:
         return "?"
 
 
+def short_address(address: Any, seq: Any = None) -> str:
+    """``r<seq>#<first 4 hex of row_sha256>``: a chat row's short id, as my memory view prints it (``full_address`` reads
+    it back). ``address`` is a stored address, whose ``hint`` names its coordinate, or its text beside the captured
+    ``seq``; without a coordinate (a row imported from the old files) the full text stands. Progress rows are numbered
+    apart, so none is ever printed so."""
+    text = format_address(address) if isinstance(address, dict) else str(address)
+    seq = (address.get("hint") or {}).get("seq") if isinstance(address, dict) else seq
+    return f"r{seq}#{text.rpartition('#')[2][:_SHORT_DIGEST]}" if type(seq) is int else text
+
+
+def full_address(root: Any, text: str) -> str:
+    """The full text address of the chat row a short id names; any other text as it came. ``RowAddressError`` where no
+    row stands at that number (``row_missing``), or one with another digest (``row_mismatch``: another row's number, or
+    words revised since the id was printed); the row found there is never offered in its place."""
+    match = _SHORT_ID.fullmatch(text.strip())
+    if match is None:
+        return text
+    seq = int(match[1])
+    entry = ds.row_at(root, "chat", seq)
+    if entry is None:
+        ds.require_imported(root, "chat", lower=seq, upper=seq + 1)
+        raise RowAddressError({"status": "row_missing", "given": text})
+    address = row_address(entry.row)
+    if not address["row_sha256"].startswith(match[2]):
+        raise RowAddressError({"status": "row_mismatch", "given": text})
+    return format_address(address)
+
+
 def parse_address(text: str) -> Dict[str, Any]:
     match = _TEXT_ADDRESS.fullmatch(str(text or "").strip())
     if match is None:
-        raise ValueError("a chat row address reads row:<chat_id>@<ts>#<first 12 hex of row_sha256>")
+        raise ValueError("a chat row address reads row:<chat_id>@<ts>#<first 12 hex of row_sha256>, or r<number>#<4 hex> "
+                         "alone, as my memory view prints it")
     return {"kind": "chat_row", "chat_id": int(match[1]), "ts": match[2], "row_sha256": match[3], "hint": {}}
 
 

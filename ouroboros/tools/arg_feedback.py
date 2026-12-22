@@ -7,6 +7,7 @@ value that asks for something the call cannot serve is refused ONCE, typed, nami
 the field, the value received and the repair — a refusal that only restates the
 rule is retried unchanged. A reply names a repair call only where this caller may make it
 (``repair_call_available``), read_file's refusal of a file that is not UTF-8 text included (``not_text_refusal``).
+A chat row named by its short id becomes its full address here, before the tool runs (``full_row_arguments``).
 """
 
 from __future__ import annotations
@@ -119,6 +120,58 @@ def repair_call_available(ctx: Any, tool: str) -> bool:
                 and (ceiling is None or len(grants) == 1 and not grants[0].bindings))
     except ValueError:  # an unreadable carrier proves nothing
         return False
+
+
+# The arguments that name chat rows. The mind may give a row by the short id its memory view prints; everything past
+# this point compares, hashes and stores full addresses only, so this is the one place that turns the one into the other.
+ROW_ARGUMENTS = {
+    "memory_read": ("from", "to"),
+    "chronicle_write": ("covers", "over", "quotes"),
+    "memory_mark": ("address",),
+    "tell_task": ("quote",),
+    "start_task": ("owner_source", "owner_quote"),
+    "set_task_retention": ("owner_source",),
+    "set_task_cost_cap": ("owner_source",),
+}
+_ROW_KEYS = frozenset({"from", "to", "address"})  # where an object names rows; its other values (a quote's words) stay
+
+
+def full_row_arguments(ctx: Any, name: str, args: dict[str, Any]) -> ToolResult | None:
+    """Each short row id in this call's row arguments as that row's full address (``chat_chain.full_address``), or a
+    typed refusal of the whole call where one names no such row."""
+    named = [key for key in ROW_ARGUMENTS.get(name, ()) if args.get(key)]
+    if not named:
+        return None
+    from ouroboros.chat_chain import RowAddressError, full_address
+    from ouroboros.store import StoreError
+    from ouroboros.tool_access import canonical_data_root
+
+    root = canonical_data_root(ctx)
+
+    def full(value: Any) -> Any:
+        if isinstance(value, str):
+            return full_address(root, value)
+        if isinstance(value, list):
+            return [full(item) for item in value]
+        return ({key: full(item) if key in _ROW_KEYS else item for key, item in value.items()}
+                if isinstance(value, dict) else value)
+
+    form = "the full address, row:<chat_id>@<ts>#<first 12 hex of row_sha256>" + (
+        ", as memory_read(rows=true) prints it (period narrows that read)" if repair_call_available(ctx, "memory_read") else "")
+    try:
+        args.update({key: full(args[key]) for key in named})
+    except RowAddressError as exc:
+        status = str(exc.resolution["status"])
+        why = ("no row stands at that number" if status == "row_missing" else "the row at that number has another "
+               "digest, so a character was miscopied or the row's words were revised since")
+        return ToolResult(status="error", code="TOOL_ARG_ERROR", meta={"reason_code": status}, text=(
+            f"⚠️ TOOL_ARG_ERROR ({name}): {exc.resolution['given']!r} names no chat row ({status}): {why}. Nothing was "
+            f"done. Copy the id whole from the view that shows the row, or give {form}."))
+    except (OSError, StoreError) as exc:
+        return ToolResult(status="unavailable", code="CAPABILITY_UNAVAILABLE", meta={"reason_code": "row_unreadable"}, text=(
+            f"⚠️ CAPABILITY_UNAVAILABLE ({name}): a row this call names by its short id could not be read now "
+            f"({type(exc).__name__}: {exc}). Nothing was done. Repeat the call later, or give {form}."))
+    return None
 
 
 def not_text_refusal(ctx: Any, shown: str, root: str, path: str, target: Any, exc: UnicodeDecodeError,

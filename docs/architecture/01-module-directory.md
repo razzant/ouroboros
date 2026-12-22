@@ -279,7 +279,7 @@ ouroboros/ — agent core and shared runtime (§6)
   context_mode_compat.py — normalizes/persists `OUROBOROS_CONTEXT_MODE`/`OUROBOROS_CONTEXT_MODE_AUTO_LOW` (§7 Default settings)
   context_layout.py — doc-layout SSOT; reduction relocates (§6.6)
   context_runtime_facts.py, engine_facts.py — runtime-section fact builders
-  memory_view.py, memory_view_job.py, memory_view_marks.py, memory_view_parts.py, memory_view_legacy.py, memory_view_account.py, memory_view_telling.py, memory_view_work.py — captured views of stories, marks and work; shared rendering (§6.5)
+  memory_view.py, memory_view_job.py, memory_view_marks.py, memory_view_parts.py, memory_view_legacy.py, memory_view_account.py, memory_view_telling.py, memory_view_work.py, memory_view_rows.py — captured views of stories, marks and work; shared rendering (§6.5)
   memory_view_events.py, memory_room_activity.py, memory_reading.py, memory_coverage.py, memory_waiting.py, memory_reader.py, text_sentences.py — place/room facts, reading and coverage, waits, extension `read_memory`, sentence leads (§6.5)
   memory_view_conversations.py, memory_view_conversation_forms.py — other conversations: capture and forms (§6)
   ouroboros/gateway/completion_gist.py — short UI projections of whole gists (§6)
@@ -621,7 +621,7 @@ ouroboros/ — agent core and shared runtime (§6)
     control_events.py, control_mind.py, control_models.py, control_relay.py, control_route_options.py, control_routing.py, control_runtime.py, control_scheduling.py, control_storage.py, control_subagent_spec.py, control_task_results.py, control_ui_translation.py, control_update_description.py, task_result_views.py — control leaves: events, mind/models, `tell_task`, route options, routing, runtime, scheduling, Storage Free, subagent spec, child results, UI translation, update text (§3)
     tool_discovery.py — `list_available_tools`/`enable_tools`/`call_tool` (+ legacy hidden `call_mcp_tool`, grants nothing)
     tool_result.py, tool_catalog.py, tool_resolution.py — `ToolResult`, descriptors, arg/target binding
-    arg_feedback.py — ignored-arg disclosures, typed refusals (DEVELOPMENT "LLM-first affordances")
+    arg_feedback.py — ignored-arg disclosures, typed refusals, short row ids (DEVELOPMENT "LLM-first affordances")
     owner_delivery.py — live/sticky `pending_events`, room and stored-file receipts
     recent_tasks.py — read-only context recovery
     query_code.py — `query_code` (Code navigation)

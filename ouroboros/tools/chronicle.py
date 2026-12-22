@@ -1191,7 +1191,7 @@ def _resident_marks(ctx: Any) -> Dict[str, Any]:
 def chronicle_tools() -> List[ToolEntry]:
     string = {"type": "string"}
     room = {"type": "string", "description": "Room address: its chat id as text (1 is Main). Default: this task's own room."}
-    address = {"type": "string", "description": "Chat row address row:<chat_id>@<ts>#<sha12>, as memory_read or owner_quote_handles prints it."}
+    address = {"type": "string", "description": "Chat row address as printed: r<seq>#<hex> in my view, elsewhere row:<chat_id>@<ts>#<sha12>."}
     source = {"type": "object", "description": "A retained source reference exactly as a record or reader returned it."}
     quotes = {"type": "array", "description": "Optional decisive words you cite (telling, page, part or account). Each must be an exact substring of the row at its address, spoken by that class; the host checks and never inserts words itself.",
               "items": {"type": "object", "additionalProperties": False, "required": ["address", "text", "speaker"],

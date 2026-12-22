@@ -303,10 +303,11 @@ def grow_breadth(root: pathlib.Path, n: int) -> Dict[str, Any]:
 
 
 def grow_rows(root: pathlib.Path, n: int) -> Dict[str, Any]:
-    """n more open rows over the rooms already live; Main's newest of them is what its next turn must carry."""
+    """n more open rows over the rooms already live; my human's newest words among Main's are what its next turn must
+    carry at every form: under a window this tight my own replies stand as one address range."""
     rooms = [1] + [3000 + i for i in range(BREADTH)]
     rows = [row for i, chat_id in enumerate(rooms)
             for row in _rows(chat_id, n // len(rooms) + (i < n % len(rooms)), "more")]
     append_rows(root, rows)
-    main = [row["text"] for row in rows if row["chat_id"] == 1]
+    main = [row["text"] for row in rows if row["chat_id"] == 1 and row["direction"] == "in"]
     return {"rows": len(rows), "rooms": len(rooms), "main_newest": main[-1]}
