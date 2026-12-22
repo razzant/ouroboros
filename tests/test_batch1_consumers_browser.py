@@ -50,7 +50,9 @@ pytestmark = [pytest.mark.browser,
 
 REPO = Path(__file__).resolve().parents[1]
 REPEATED_PROVIDER_ID = "call_repeated"
-SERVED_MODULES = ("chat.js", "chat_activity.js", "log_events.js", "evolution.js", "logs.js", "activity.js", "activity_clock.js")
+SERVED_MODULES = (
+    "chat.js", "chat_activity.js", "tool_evidence.js", "log_events.js", "evolution.js", "logs.js", "activity.js", "activity_clock.js",
+)
 
 
 def _launch(pw):
@@ -358,12 +360,12 @@ def _expand(page, task_id):
 
 
 def _fold(view):
-    return next((line for line in (view or {}).get("lines", []) if re.match(r"^\d+ tool calls?\b", line["title"])), None)
+    return next((line for line in (view or {}).get("lines", []) if _TOOL_COUNT.match(line["title"])), None)
 
 
 _PROVISIONAL_WAIT = "Tool wait ended; operation may still settle"
 _ERROR_COUNT = re.compile(r"\b\d+ errors?\b")
-_TOOL_COUNT = re.compile(r"\b\d+ tool calls?\b")
+_TOOL_COUNT = re.compile(r"(?<!\w)≥?\d+ tool calls?\b")
 
 
 def _settled_turn_a(view, *, terminal):
@@ -669,7 +671,12 @@ def test_batch1_unknown_controls_and_tool_history_reach_the_real_spa(batch1_clon
                                            "?.textContent || '').includes('1 tool call · wait ended')", arg=c_id, timeout=30000)
                     c_view = _card_lines(page, c_id)
                     receipt["order_b_card"] = c_view
-                    assert "1 tool call · wait ended" in _fold(c_view)["text"] and "error" not in _fold(c_view)["text"], c_view
+                    c_fold = _fold(c_view)
+                    # Live rows can arrive before a covering read. Both faces must agree, including any minimum marker.
+                    assert c_fold and c_fold["title"] in {"1 tool call · wait ended", "≥1 tool call · wait ended"}, c_view
+                    assert _TOOL_COUNT.findall(c_view["meta"]) == [_TOOL_COUNT.match(c_fold["title"])[0]], c_view
+                    phase = set(c_fold["cls"].split())
+                    assert "result" in phase and not {"calling", "warn", "error"} & phase, c_view
                     _expand(page, c_id)
                     _card(page, c_id).scroll_into_view_if_needed()
                     page.screenshot(path=str(shots / "08-boot1-order-b-settled-before-wait-end.png"), animations="disabled")

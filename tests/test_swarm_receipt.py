@@ -214,6 +214,48 @@ def test_late_settlement_replaces_unknown_cost_of_same_attempt(tmp_path, monkeyp
     assert reads == ["root"] and load_task_result(tmp_path, "root")["swarm_receipt"] == result
 
 
+def test_a_custody_write_revises_the_receipt_only_when_it_changes_the_row(tmp_path, monkeypatch):
+    """Drive settlement writes its custody fields on every attempt. One that changes the row folds the tree once and
+    revises the receipt, a failed earlier publication included; one that finds its fields already there (the same
+    settlement tried again) writes nothing and folds nothing."""
+    from ouroboros import task_custody, task_store
+    from ouroboros.store import StoreBusy
+
+    write_task_result(tmp_path, "root", "running", started_at="2026-10-22T00:00:00Z")
+    write_task_result(tmp_path, "child", "running", root_task_id="root", parent_task_id="root",
+                      started_at="2026-10-22T00:01:00Z")
+    receipt.publish(tmp_path, "root")
+    write_task_result(tmp_path, "root", "completed", _terminal_observed=True)
+    patch, held = task_store.patch_document, [StoreBusy("publication held", reason="contention")]
+
+    def publication(*args, **kwargs):
+        if held:
+            raise held.pop()
+        return patch(*args, **kwargs)
+
+    monkeypatch.setattr(task_store, "patch_document", publication)
+    write_task_result(tmp_path, "child", "completed", _terminal_observed=True)  # its publication is refused
+    stale = load_task_result(tmp_path, "root")["swarm_receipt"]
+    assert stale["state"] == "provisional" and not held
+    reads = _count_tree_reads(monkeypatch)
+    rows = ['{"kind": "owner_text", "text": "words no attempt read"}']
+
+    def settle():
+        row = load_task_result(tmp_path, "child")
+        task_custody._write_custody_fields(tmp_path, "child", row, lambda current: task_custody._mail_fields(current, rows))
+
+    settle()
+    current = load_task_result(tmp_path, "root")["swarm_receipt"]
+    assert reads == ["root"] and load_task_result(tmp_path, "child")["unread_mailbox"]["rows"] == rows
+    assert current["state"] == "closed" and current["revision"] > stale["revision"]
+    reads.clear()
+    before = load_task_result(tmp_path, "child")
+    for _attempt in range(3):
+        settle()
+    assert reads == [], "a covered projection wrote nothing: no fold of the tree for it"
+    assert load_task_result(tmp_path, "child") == before and load_task_result(tmp_path, "root")["swarm_receipt"] == current
+
+
 @pytest.mark.parametrize("fault", ["publish_once", "publish_twice", "usage_read_once", "tree_read_once"])
 def test_usage_refresh_keeps_the_next_alias_and_commit_after_failure(tmp_path, monkeypatch, fault):
     from ouroboros import swarm_rollup, task_store, usage_store

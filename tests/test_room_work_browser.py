@@ -2850,3 +2850,281 @@ def test_shade_geometry_light_dark_and_screenshots(room_ui, width, height, theme
         panel.evaluate("(el, value) => value === null ? el.removeAttribute('style') : el.setAttribute('style', value)", original_style)
     assert_project_backing(page)
     evidence(f"console-{tag}", transport.console)
+
+
+def test_tool_count_tracks_the_open_journal_and_forgets_only_the_old_estimate(room_ui):
+    page = room_ui['page']
+    transport = Transport(page, activities=[activity('calls')], details={'calls': {'task_id': 'calls', 'status': 'running'}})
+    open_app(room_ui, transport)
+
+    def log(kind, attempt=1, **fields):
+        transport.send({'type': 'log', 'chat_id': 1, 'data': {'task_id': 'calls', 'type': kind,
+                        'ts': '2026-10-14T12:00:00Z', 'task_attempt': attempt, **fields}})
+
+    card = page.locator('.chat-live-card[data-task-id="calls"]')
+    meta = card.locator('[data-live-meta]')
+    row = card.locator('[data-live-timeline] .chat-live-line-head').filter(has_text='tool call')
+    log('task_started')
+    log('task_metrics_event', tool_calls=1, tool_call_counts={'read_file': 1})
+    log('tool_call_started', tool='read_file', invocation_id='first', tool_call_id='a')
+    log('tool_call_started', tool='web_search', invocation_id='second', tool_call_id='b')
+    card.locator('[data-live-disclosure]').click()
+    row.filter(has_text='2 tool calls').wait_for()
+    assert '2 tool calls' in meta.inner_text()
+    row.click()
+    assert 'web_search' in card.locator('.chat-live-line-body:visible').inner_text()
+    log('task_metrics_event', tool_calls=7)
+    row.filter(has_text='7 tool calls').wait_for()
+    assert '7 tool calls' in meta.inner_text()
+    partial = card.locator('.chat-live-line-body:visible').inner_text()
+    assert 'web_search' in partial and 'incomplete' in partial, partial
+    transport.set('calls', task_attempt=2)
+    log('task_started', attempt=2)
+    meta.filter(has_text='2 tool calls').wait_for()
+    assert '2 tool calls' in row.inner_text()
+    assert 'web_search' in card.locator('.chat-live-line-body:visible').inner_text()
+
+
+def test_reply_in_the_same_frame_as_a_wheel_at_the_live_edge(room_ui):
+    page = room_ui['page']
+    transport = Transport(page, history={1: reading(10)})
+    open_app(room_ui, transport)
+    feed = page.locator('#chat-messages')
+    gap = 'f => f.scrollHeight - f.clientHeight - f.scrollTop'
+    assert feed.evaluate('f => f.scrollTop') > 0 and abs(feed.evaluate(gap)) <= 2
+    for direction in (1, -1):
+        feed.evaluate('''(f, direction) => {
+            f.dispatchEvent(new WheelEvent('wheel', {deltaY: direction * 80, bubbles: true}));
+            window.__ouroWs.emit('chat', {type: 'chat', chat_id: 1, role: 'assistant',
+                content: `Arrival ${direction}. ` + 'The answer continues. '.repeat(24),
+                ts: direction > 0 ? '2026-10-14T12:01:00Z' : '2026-10-14T12:02:00Z'});
+        }''', direction)
+        reply = feed.locator('.chat-bubble.assistant').filter(has_text=f'Arrival {direction}.')
+        reply.wait_for(state='attached')
+        settle_frames(page)
+        if direction > 0:
+            assert abs(feed.evaluate(gap)) <= 2
+            assert reply.evaluate('''n => n.getBoundingClientRect().bottom <=
+                document.querySelector('.chat-field').getBoundingClientRect().top''')
+        else:
+            assert feed.evaluate(gap) > 48, 'a gesture away keeps the older passage'
+
+
+# One read of the "calls" card's Notes box: its scroll metrics, its single tool-fold toggle with the row around
+# it and, when `needle` names a row by its words, that row's edges relative to the box's top edge.
+# `disclosureFocused` shows where focus went when the toggle no longer holds it.
+_TOOLFOLD_NOTES = r"""(needle) => {
+    const card = document.querySelector('.chat-live-card[data-task-id="calls"]');
+    const box = card?.querySelector('[data-live-timeline]');
+    const toggle = box?.querySelector('[role="button"][aria-expanded]');
+    const controls = toggle?.getAttribute('aria-controls');
+    const body = controls ? document.getElementById(controls) : null;
+    const boxTop = box?.getBoundingClientRect().top ?? 0;
+    const rows = box ? [...box.children] : [];
+    const fold = toggle ? rows.find((node) => node.contains(toggle)) : null;
+    const read = needle ? rows.find((node) => node.textContent.includes(needle)) : null;
+    const edge = (node, side) => (node ? node.getBoundingClientRect()[side] - boxTop : null);
+    return {
+        rows: rows.length, scroll: box?.scrollTop ?? 0, content: box?.scrollHeight ?? 0,
+        toEnd: box ? box.scrollHeight - box.scrollTop - box.clientHeight : 0,
+        view: box?.clientHeight ?? 0, overflowY: box ? getComputedStyle(box).overflowY : '',
+        toggles: box ? box.querySelectorAll('[role="button"][aria-expanded]').length : 0,
+        head: toggle ? toggle.textContent.replace(/\s+/g, ' ').trim() : '',
+        open: toggle?.getAttribute('aria-expanded') === 'true',
+        focused: Boolean(toggle) && document.activeElement === toggle,
+        disclosureFocused: Boolean(card) && document.activeElement === card.querySelector('[data-live-disclosure]'),
+        body: body ? body.textContent : '', bodyHeight: body ? body.getBoundingClientRect().height : 0,
+        lineHeight: body ? parseFloat(getComputedStyle(body).lineHeight) || 16 : 16,
+        foldHeight: fold ? fold.getBoundingClientRect().height : 0, foldBottom: edge(fold, 'bottom'),
+        line: edge(read, 'top'), lineBottom: edge(read, 'bottom'),
+    };
+}"""
+
+# Scrolls that box so the row matching `needle` sits `offset` px under the box's own top edge.
+_READ_AT_NOTE = """([needle, offset]) => {
+    const box = document.querySelector('.chat-live-card[data-task-id="calls"] [data-live-timeline]');
+    const row = [...box.children].find((node) => node.textContent.includes(needle));
+    box.scrollTop += row.getBoundingClientRect().top - box.getBoundingClientRect().top - offset;
+}"""
+
+
+def wait_toolfold_notes(page, needle, predicate, what, timeout=20):
+    deadline = time.monotonic() + timeout
+    current = None
+    while time.monotonic() < deadline:
+        current = page.evaluate(_TOOLFOLD_NOTES, needle)
+        if predicate(current):
+            return current
+        page.wait_for_timeout(100)
+    raise AssertionError(f"timed out waiting for {what}: {json.dumps(current, ensure_ascii=False, indent=1)}")
+
+
+def test_open_calls_row_growing_above_the_read_line_keeps_that_line_in_place(room_ui):
+    """A reader opens the tool-call row in the Notes list, scrolls that list to a later note and stops there. More
+    calls arrive for the open row and make it taller above the note: the note stays where the reader left it and
+    the row stays open (DESIGN principle 6: fresh data holds the reading place)."""
+    page = room_ui['page']
+    transport = Transport(page, activities=[activity('calls')], details={'calls': {'task_id': 'calls', 'status': 'running'}})
+    open_app(room_ui, transport, viewport={'width': 390, 'height': 844})
+
+    def log(kind, **fields):
+        transport.send({'type': 'log', 'chat_id': 1, 'data': {'task_id': 'calls', 'type': kind,
+                        'ts': _ts(9, 0), 'task_attempt': 1, **fields}})
+
+    def say(index):
+        text = f'Note {index}: the delivery kept moving and nothing here needed a decision.'
+        transport.send({'type': 'chat', 'chat_id': 1, 'task_id': 'calls', 'role': 'assistant', 'is_progress': True,
+                        'narration': True, 'text': text, 'content': text, 'ts': _ts(9, index)})
+
+    card = page.locator('.chat-live-card[data-task-id="calls"]')
+    log('task_started')
+    say(0)
+    # The one call a reader will later open and watch grow: made first, so every later note lands below it.
+    log('tool_call_started', tool='inspect_ledger', invocation_id='open-0', tool_call_id='open-0')
+    for index in range(1, 30):
+        say(index)
+    wait_toolfold_notes(page, '', lambda s: s['rows'] == 31, 'all thirty-one rows painted')
+
+    card.locator('[data-live-disclosure]').click()
+    card.locator('[data-live-timeline] [role="button"][aria-expanded]').click()
+    wait_toolfold_notes(page, '', lambda s: s['open'], 'the calls row open')
+    page.evaluate(_READ_AT_NOTE, ['Note 10:', 40])
+    settle_frames(page)
+
+    before = wait_toolfold_notes(page, 'Note 10:', lambda s: s['line'] is not None, 'the read line placed')
+    assert before['overflowY'] in ('auto', 'scroll'), before
+    assert before['scroll'] > 0 and before['toEnd'] >= 100, before
+    assert before['open'] and before['toggles'] == 1, before
+    # The growing row lies wholly above the visible part of the list, the read line wholly inside it.
+    assert before['foldBottom'] <= 0 < before['line'], before
+    assert before['lineBottom'] <= before['view'], before
+
+    # Plain call frames with long names: at 390 px the open row needs several more text lines.
+    names = ['reconcile_vendor_invoices', 'cross_check_shipping_manifests', 'summarize_contract_amendments']
+    for index, name in enumerate(names, start=1):
+        log('tool_call_started', tool=name, invocation_id=f'open-{index}', tool_call_id=f'open-{index}')
+    wait_toolfold_notes(page, 'Note 10:', lambda s: names[-1] in s['body'], 'the new calls named in the open body')
+    settle_frames(page)
+    after = page.evaluate(_TOOLFOLD_NOTES, 'Note 10:')
+
+    assert after['open'] and after['toggles'] == 1 and after['rows'] == before['rows'], (before, after)
+    assert all(name in after['body'] for name in ['inspect_ledger', *names]), after
+    one_line = before['lineHeight'] - 1
+    assert after['bodyHeight'] - before['bodyHeight'] >= one_line, (before, after)
+    assert after['foldHeight'] - before['foldHeight'] >= one_line, (before, after)
+    assert after['content'] - before['content'] >= one_line, (before, after)
+    assert after['foldBottom'] <= 0, after
+    assert abs(after['line'] - before['line']) <= 2, (before, after)
+    assert abs(after['lineBottom'] - before['lineBottom']) <= 2, (before, after)
+
+
+@pytest.mark.parametrize('arrival', ['state-first', 'history-first', 'no-evidence', 'focus-moved'])
+def test_open_calls_row_with_only_a_summary_keeps_focus_through_reconnect_and_a_new_run(room_ui, arrival):
+    """A reader opens the Notes row that so far holds only the host's own total and focuses it from the keyboard.
+    Reconnect reads state and history independently: the new attempt's census ends the old count even while
+    history is still out. Its real calls adopt the open node in either order. If no calls arrive, the row leaves
+    and only a reader who remained on it is focused on its parent (DESIGN principle 6)."""
+    page = room_ui['page']
+    transport = Transport(page, activities=[activity('calls')], details={'calls': {'task_id': 'calls', 'status': 'running'}})
+    open_app(room_ui, transport, viewport={'width': 390, 'height': 844})
+
+    def log(kind, **fields):
+        transport.send({'type': 'log', 'chat_id': 1, 'data': {'task_id': 'calls', 'type': kind,
+                        'ts': _ts(11, 0), 'task_attempt': 1, **fields}})
+
+    note = 'Reading the delivery notes before anything else moved.'
+    card = page.locator('.chat-live-card[data-task-id="calls"]')
+    toggle = card.locator('[data-live-timeline] [role="button"][aria-expanded]')
+    log('task_started')
+    # An independent row, so the card stays visible whatever happens to the tool row.
+    transport.send({'type': 'chat', 'chat_id': 1, 'task_id': 'calls', 'role': 'assistant', 'is_progress': True,
+                    'narration': True, 'text': note, 'content': note, 'ts': _ts(11, 1)})
+    log('task_metrics_event', tool_calls=3, tool_call_counts={'read_file': 2, 'web_search': 1})
+    card.locator('[data-live-disclosure]').click()
+    toggle.wait_for(state='visible')
+    # Keyboard activation, not a click: WebKit does not reliably hand the browser's own focus to a clicked element.
+    toggle.focus()
+    page.keyboard.press('Enter')
+    opened = wait_toolfold_notes(page, '', lambda s: s['open'] and s['focused'], 'the summary row open and focused')
+    assert '3 tool calls' in opened['head'] and 'read_file' in opened['body'] and opened['toggles'] == 1, opened
+    toggle.evaluate('node => { window.__rwOpenCalls = node; }')
+
+    # While the socket is closed the room's history gains the second attempt with its two settled calls.
+    observations = [{'key': f'tool:calls:retry-{index}', 'tool': tool, 'receipt': False, 'fact': 'settled',
+                     'live': False, 'hostError': False, 'ts': _ts(11, 6 + index), 'status': 'ok'}
+                    for index, tool in enumerate(['fetch_ledger', 'notify_owner'])]
+    evidence = {'task_id': 'calls', 'ts': _ts(11, 9), 'role': 'system', 'system_type': 'task_evidence', 'text': '',
+                'is_progress': False, 'narration': False, 'task_attempt': 2, 'tool_calls': 2,
+                'tool_evidence': {
+                    'observations': observations,
+                    'legacy': {'calls': 0, 'errors': 0, 'wait_ended': False, 'unknown': False},
+                    'coverage': {'task_id': 'calls', 'source': 'logs/tools.jsonl', 'shown': 2, 'matched': 2,
+                                 'quota_met': False, 'gaps': [], 'archives_bounded': False, 'archives': 0,
+                                 'archives_available': 0, 'live_size': 2048, 'live_window': 2048}}}
+    has_calls = arrival in ('state-first', 'history-first')
+    count = transport.disconnect(hold_reconnect=True)
+    wait_facts(page, 'main', lambda f: f['tone'] == 'offline', 'the dropped connection')
+    transport.history[1] = [progress('calls', note, 11, ts=_ts(11, 1), narration=True)]
+    if has_calls:
+        transport.history[1].append(evidence)
+    transport.set('calls', task_attempt=2)
+    # The member projection reads its physical attempt from these raw facts. Its Standard badge also proves
+    # the page applied A2; merely seeing the response in Playwright would not establish that order.
+    transport.raw['calls'] = {'task_attempt': 2, 'standard_retry': True}
+
+    def reconnect_history(request):
+        url = urlparse(request.url)
+        return url.path == '/api/chat/history' and parse_qs(url.query).get('reason') == ['reconnect']
+
+    routes = []
+    state_first = arrival != 'history-first'
+    pattern = '**/api/chat/history*' if state_first else '**/api/state*'
+
+    def hold(route):
+        if not state_first or reconnect_history(route.request):
+            routes.append(route)
+        else:
+            route.fallback()
+
+    page.route(pattern, hold)
+    held_request = reconnect_history if state_first else lambda r: urlparse(r.url).path == '/api/state'
+    with page.expect_request(held_request) as requested:
+        transport.await_reconnect(count, release_held=True)
+    held = setup_browser.held_route(page, lambda: routes, requested.value, 'GET')
+
+    new_state = page.locator('.chat-live-card[data-task-id="calls"][data-standard-retry="1"]')
+    if state_first:
+        new_state.wait_for(state='attached')
+        settle_frames(page)
+        pending = page.evaluate(_TOOLFOLD_NOTES, '')
+        assert pending['toggles'] == 1 and pending['open'] and pending['focused'], pending
+        assert '3 tool calls' not in pending['head'] and 'read_file' not in pending['body'], pending
+        assert toggle.evaluate('node => node === window.__rwOpenCalls')
+        if arrival == 'focus-moved':
+            page.locator('#chat-input').focus()
+        page.unroute(pattern, hold)
+        transport._history(held)
+    else:
+        wait_toolfold_notes(page, '', lambda s: '2 tool calls' in s['head'], 'history painted before the census')
+        assert new_state.count() == 0
+        assert toggle.evaluate('node => node === window.__rwOpenCalls && document.activeElement === node')
+        page.unroute(pattern, hold)
+        for route in routes:
+            transport._state(route)
+        new_state.wait_for(state='attached')
+
+    if not has_calls:
+        after = wait_toolfold_notes(page, '', lambda s: s['toggles'] == 0, 'the empty calls row retired')
+        assert after['rows'] == opened['rows'] - 1, after
+        if arrival == 'focus-moved':
+            assert page.locator('#chat-input').evaluate('node => node === document.activeElement')
+        else:
+            assert after['disclosureFocused'], after
+        return
+
+    wait_toolfold_notes(page, '', lambda s: '2 tool calls' in s['head'], 'the two calls in the row header')
+    settle_frames(page)
+    after = page.evaluate(_TOOLFOLD_NOTES, '')
+    assert after['toggles'] == 1 and after['open'] and after['focused'], after
+    assert toggle.evaluate('node => node === window.__rwOpenCalls')
+    assert 'fetch_ledger' in after['body'] and 'notify_owner' in after['body'], after

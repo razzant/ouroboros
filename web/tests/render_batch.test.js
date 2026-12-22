@@ -427,14 +427,15 @@ test('chat.js hands the armed flag to the scheduler', () => {
 
 test('chat.js wires the replay flag around the replay and keeps live callsites intact', () => {
     // scheduleHistorySync delegates to the scheduler, whose replay gate reads
-    // _historyReplayActive; the flag wraps the whole replay dispatch (both the
-    // rebuildAll batch and the routine branch) and drops in a finally.
-    assert.match(chatSource, /const isReplayActive = \(\) => _historyReplayActive;/);
+    // the dispatch order, with 0 for an unstamped replay. It covers both
+    // replay passes and must be cleared even if one of them throws.
+    assert.match(chatSource, /const isReplayActive = \(\) => replayOrder != null;/);
     assert.match(chatSource, /createHistoryResyncScheduler\(\{\s*isReplayActive,/);
-    const flagUp = chatSource.indexOf('_historyReplayActive = true;');
-    assert.ok(flagUp !== -1);
-    // (search from flagUp: the earlier `let … = false;` declaration also matches)
-    const replaySection = chatSource.slice(flagUp, chatSource.indexOf('_historyReplayActive = false;', flagUp));
+    const replayStart = chatSource.indexOf('replayOrder = readOrder ?? 0;');
+    const replayEnd = chatSource.indexOf('replayOrder = undefined;', replayStart);
+    assert.ok(replayStart >= 0 && replayEnd > replayStart);
+    const replaySection = chatSource.slice(replayStart, replayEnd);
+    assert.match(chatSource.slice(replayEnd), /finally \{[^{}]*replayOrder = undefined;/);
     assert.match(replaySection, /batch\(\(\) => \{/);
     // The viewport now wraps both the replay batch and its final typing geometry.
     const status = readFileSync(new URL('../modules/chat_status.js', import.meta.url), 'utf8');

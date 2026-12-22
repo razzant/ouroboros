@@ -727,7 +727,7 @@ def _gate_container(root, identity):
 
 def record_kept_scratch(ctx, root, kept, tokens, *, identity=None) -> None:
     """One session-scratch record (``workspace_preflight``'s shape, with what is kept and why) for a
-    run's task: the custody pass over finished tasks then holds and releases a kept root like any
+    run's task: the scratch release over finished tasks then holds and releases a kept root like any
     task's scratch, with no reader, sweeper or age of its own. New identity comes from the fresh
     allocator's per-run carrier, not the contents of an unknown directory. Existing records are read
     and re-noted unchanged, v1 included. A run with no task or with an outer owner records nothing."""

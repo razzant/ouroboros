@@ -1686,9 +1686,10 @@ Refresh and other reads' Retry preserve place. New reading gestures,
 even in bounded boxes, or navigation supersede pending ↓ or questions.
 Failed full-output reads keep capped previews; collapse and expand to retry,
 with no Retry control.
-Wheels, swipes and keys scroll bounded boxes until their edge. Following starts
-when scrolling ends at the live edge (for drags, on release), not when a desktop
-resize clamps the passage. Replies stay below without moving the passage shown at their arrival.
+Wheels, swipes and keys scroll bounded boxes first. At the live edge, scrolling
+down follows replies even within the same frame (on release for drags). Scrolling
+up or revealing an earlier control holds that place. A resize alone never starts
+following; replies stay below the passage shown at arrival.
 Returning to the earlier desktop size before a reply, or bringing back the phone keyboard, restores the held place.
 Expansion or full output preserves place; only a newer line moves a card timeline to its end. Pictures grow up above the
 passage or down in it.
@@ -2111,8 +2112,8 @@ Unavailable canonical refresh retains text, references and drafts but disables a
 latest line (two lines, cut on a word), the meta line (tool calls · money ·
 updated), one action row: the Project reference, then `[Resume] [Stop…]`
 with one primary (owner 26.10, B); Reply is the row menu’s. Timeline, Reviews and children live
-in the room; the summary is reading content, not a disclosure. The room’s census supplies
-last line, tool calls and `in background` for detached work; missing facts change nothing.
+in the room; the portal summary has no disclosure. Its line, tool calls and `in background`
+come from the work census. The last reported count stays through a retry until replaced.
 At the end, show the closing sentence unless it repeats the title; a held cause
 wins, else nothing. The chip reads typed final outcome
 or durable detail. An undurable Main receipt keeps
@@ -2815,17 +2816,19 @@ end and operation settlement are independent: settlement retires the
 provisional notice; either the journal or the host can attest “wait ended” on
 the evidence row. A late failure keeps its error in either arrival order. A historical start
 alone means outcome unknown, never Running or Failed.
-`web/modules/chat_activity.js::toolEvidenceView` builds the row live and on
-replay. Host invocation IDs join start/wait/settlement; legacy observations
-without sufficient identity stay separate even with matching names and
-arguments. Host metrics fill absent counts field by field; canonical
-per-invocation evidence reconstructs later settlements on history/reconnect.
-Reads are bounded and carry coverage; absent evidence is no proof of success.
+`toolEvidenceView` gives the card and Details one count for the work, live and
+on replay. Retry drops the old estimate but keeps observed calls. Identify
+lower bounds on both faces; explain gaps and partial sources in Details.
+Invocation IDs join start, wait and settlement. Exclude unstarted calls. Keep
+unidentified legacy observations separate even with matching names and arguments.
+Host metrics fill absent counts field by field. Bounded reads state coverage;
+history and reconnect fold later settlements. Missing evidence never proves success.
 The row and compact line retire a counted wait error on success of the exact
 invocation named in the attempt's `wait_ended_invocation_ids` (inherited calls
 too; `[]` names none). With a complete journal matching the count, all settled,
 the row also discounts superseded host errors and, for older counts without
-that field, successful waits. A numbered attempt's compact line keeps those counts. Typed tool evidence after task
+that field, successful waits. A numbered attempt's line keeps those errors and
+shows at least the observed failures. Typed tool evidence after task
 terminal updates counts and diagnostics on root and child cards, keeping the
 terminal task phase and controls. The row keeps its live position; history
 admits carrier evidence before summaries, progress or references choose their

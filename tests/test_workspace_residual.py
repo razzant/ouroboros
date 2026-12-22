@@ -98,7 +98,8 @@ def test_eleven_unadopted_drives_adopt_across_two_passes(tmp_path, monkeypatch):
 
 def test_a_drive_whose_adoption_the_pass_never_reached_starts_the_next_pass(tmp_path, monkeypatch):
     """A budget wider than the backlog once wrapped the carried cursor past every drive the pass's adoption allowance
-    never reached: with the first publishers busy on every pass, later finished helpers waited forever (review, 18.12)."""
+    never reached: with the first publishers busy on every pass, later finished helpers waited forever (review, 18.12).
+    Such drives are carried in the layout's rest, and the next pass begins with them, while its allowance is whole."""
     monkeypatch.setattr(drive_pruning, "_ADOPT_PER_PASS_LIMIT", 3)
     canonical = tmp_path / "data"
     canonical.mkdir()
@@ -108,28 +109,34 @@ def test_a_drive_whose_adoption_the_pass_never_reached_starts_the_next_pass(tmp_
         drive.mkdir(parents=True)
         seed_result(canonical, tid, {"id": tid, "task_id": tid, "status": "completed", "result": ""})
         seed_result(drive, tid, {"id": tid, "task_id": tid, "status": "completed", "result": f"ANS-{i}", "artifacts": []})
-    real = headless.adopt_child_drive
+    real, begun = headless.adopt_child_drive, []
 
     def busy_publishers(root, drive, task_id, **kwargs):
+        begun.append(task_id)
         if task_id in {"task-wrap-00", "task-wrap-01", "task-wrap-02"}:
             raise task_custody.CustodyBusy("another publisher holds the custody lock")
         return real(root, drive, task_id, **kwargs)
 
     monkeypatch.setattr(headless, "adopt_child_drive", busy_publishers)
-    after, pruned = "", []
-    for _pass in range(3):
+    after, pruned, rest, carried = "", [], {}, []
+    for _pass in range(3):  # the cursor and the rest go from pass to pass, as the server's pass keeps them on its job row
         report = headless.prune_task_drives(canonical, live=lambda _t: False, retention_days=0,
-                                            budget=drive_pruning.DRIVE_SETTLEMENTS_PER_PASS, after=after)
+                                            budget=drive_pruning.DRIVE_SETTLEMENTS_PER_PASS, after=after, rest=rest)
         after = report["cursor"]
         pruned += [row["task_id"] for row in report["pruned"]]
+        carried.append(rest.get("untried_adoptions"))
     assert sorted(pruned) == ["task-wrap-03", "task-wrap-04"]
     assert (load_task_result(canonical, "task-wrap-04") or {}).get("result") == "ANS-4"
+    assert carried == [["task-wrap-03", "task-wrap-04"], ["task-wrap-01", "task-wrap-02"], None]
+    assert begun[3:5] == ["task-wrap-03", "task-wrap-04"], "the second pass begins with the drives the first never reached"
 
 
 def test_a_pass_whose_adoption_allowance_ran_out_before_its_first_settlement_still_moves_on(tmp_path, monkeypatch):
-    """The allowance's clock starts with the pass: spent before the first settlement (slow selection, a prefix of
-    holds), the untried first drive must not pin the cursor where the pass began, or a healthy drive beyond one
-    budget never gets its turn (review, 18.12)."""
+    """An allowance spent before the pass's first settlement (here every adoption finds it so) must not pin the pass
+    to one window, or a healthy drive beyond one budget never gets its turn (review, 18.12). The drives it cannot try
+    are carried, within one budget of names; a carried turn that finds the allowance spent costs one attempt, and the
+    walk moves on with the rest of the budget: it reaches the healthy drive in the third pass (the cursor that stepped
+    back to the untried drive reached it in the fourth)."""
     monkeypatch.setattr(drive_pruning, "_ADOPT_PER_PASS_LIMIT", 0)  # every adoption finds the allowance spent
     canonical = tmp_path / "data"
     canonical.mkdir()
@@ -142,12 +149,123 @@ def test_a_pass_whose_adoption_allowance_ran_out_before_its_first_settlement_sti
     tail = "task-spent-05"  # its answer is already in the canonical store: it needs no adoption
     (canonical / "task_drives" / tail).mkdir(parents=True)
     seed_result(canonical, tail, {"id": tail, "task_id": tail, "status": "completed", "result": "ANS-5"})
-    after, pruned = "", []
-    for _pass in range(6):
-        report = headless.prune_task_drives(canonical, live=lambda _t: False, retention_days=0, budget=3, after=after)
+    after, pruned, rest, reached = "", [], {}, []
+    for number in range(1, 7):
+        report = headless.prune_task_drives(canonical, live=lambda _t: False, retention_days=0, budget=3, after=after,
+                                            rest=rest)
         after = report["cursor"]
         pruned += [row["task_id"] for row in report["pruned"]]
-    assert pruned == [tail]
+        reached += [number] * len(report["pruned"])
+        assert rest["untried_adoptions"][0] == "task-spent-00" and len(rest["untried_adoptions"]) <= 3, rest
+    assert pruned == [tail] and reached == [3]
+
+
+def test_slow_selection_spends_no_adoption_allowance_and_a_spent_allowance_still_ends_the_adoptions(tmp_path, monkeypatch):
+    """The allowance is charged from the first adoption a pass begins. Selection that outlasts it (the listing takes
+    31 s on the gate's clock) leaves the first drive's adoption begun: charged from the start of the pass, a layout
+    slow to select had every adoption of every pass refused untried. The bound stands: once a settlement has outlasted
+    the allowance the pass begins no further adoption, and the drives it left untried begin the next passes."""
+    canonical = tmp_path / "data"
+    canonical.mkdir()
+    for i in range(3):
+        tid = f"task-slow-{i:02d}"
+        drive = canonical / "task_drives" / tid
+        drive.mkdir(parents=True)
+        seed_result(canonical, tid, {"id": tid, "task_id": tid, "status": "completed", "result": ""})
+        seed_result(drive, tid, {"id": tid, "task_id": tid, "status": "completed", "result": f"ANS-{i}", "artifacts": []})
+    ahead = [0.0]  # the seconds the adoption gate's clock runs ahead of the real one
+    monkeypatch.setattr(wr, "time", SimpleNamespace(monotonic=lambda: time.monotonic() + ahead[0]))
+    listing, settle, adopt, begun = drive_pruning._drive_names, task_custody.settle_child_drive, headless.adopt_child_drive, []
+
+    def slow_listing(base):
+        ahead[0] += 31.0
+        return listing(base)
+
+    def slow_settlement(*args, **kwargs):
+        outcome = settle(*args, **kwargs)
+        ahead[0] += 31.0
+        return outcome
+
+    def counted_adoption(root, drive, task_id, **kwargs):
+        begun.append(task_id)
+        return adopt(root, drive, task_id, **kwargs)
+
+    monkeypatch.setattr(drive_pruning, "_drive_names", slow_listing)
+    monkeypatch.setattr(task_custody, "settle_child_drive", slow_settlement)
+    monkeypatch.setattr(headless, "adopt_child_drive", counted_adoption)
+    after, rest, passes = "", {}, []
+    for _pass in range(3):
+        report = headless.prune_task_drives(canonical, live=lambda _t: False, retention_days=0,
+                                            budget=drive_pruning.DRIVE_SETTLEMENTS_PER_PASS, after=after, rest=rest)
+        after = report["cursor"]
+        passes.append((list(begun), [row["task_id"] for row in report["pruned"]], rest.get("untried_adoptions")))
+    first, second, third = "task-slow-00", "task-slow-01", "task-slow-02"
+    assert passes[0] == ([first], [first], [second, third]), "slow selection cost the first adoption, or the bound is gone"
+    assert passes[1] == ([first, second], [second], [third]) and passes[2] == ([first, second, third], [third], None)
+    assert (load_task_result(canonical, third) or {}).get("result") == "ANS-2"
+
+
+def test_a_carried_drive_leaves_with_its_folder_its_try_or_its_eligibility(tmp_path, monkeypatch):
+    """What a pass carries is the drives whose adoption it did not try, one budget of names at most. A carried drive
+    whose folder is gone, whose row is at work again or young again, or whose adoption the next pass tries (here it
+    meets a busy publisher: the outcome does not matter) is carried no longer; one the pass again cannot try is.
+    A generation that closes inside a carried drive's settlement leaves it its place only while its adoption was not
+    begun: a begun one was tried, whatever cut it off. The drives behind it stay carried either way."""
+    import shutil
+
+    monkeypatch.setattr(drive_pruning, "_ADOPT_PER_PASS_LIMIT", 0)  # the first pass can try no adoption
+    canonical = tmp_path / "data"
+    canonical.mkdir()
+    names = [f"task-carried-{i:02d}" for i in range(6)]
+    for tid in names:
+        drive = canonical / "task_drives" / tid
+        drive.mkdir(parents=True)
+        seed_result(canonical, tid, {"id": tid, "task_id": tid, "status": "completed", "result": ""})
+        seed_result(drive, tid, {"id": tid, "task_id": tid, "status": "completed", "result": "ANS", "artifacts": []})
+    rest: dict = {}
+
+    def one_pass(after, **stopping):
+        return headless.prune_task_drives(canonical, live=lambda _t: False, retention_days=0, budget=4, after=after,
+                                          rest=rest, **stopping)
+
+    first = one_pass("")
+    assert rest["untried_adoptions"] == names[:4] and first["cursor"] == names[3], "four attempts, four names: one budget"
+    gone, at_work, young, tried = names[:4]
+    shutil.rmtree(canonical / "task_drives" / gone)
+    seed_result(canonical, at_work, {"id": at_work, "task_id": at_work, "status": "running"})
+    seed_result(canonical, young, {"id": young, "task_id": young, "status": "completed", "result": "",
+                                   "ts": "2099-01-01T00:00:00+00:00"})
+    begun, closed = [], []
+
+    def busy_publisher(_root, _drive, task_id, **_kwargs):
+        begun.append(task_id)
+        closed.extend([True] * (task_id == names[4]))  # the generation closes while this drive's adoption runs
+        raise task_custody.CustodyBusy("another publisher holds the custody lock")
+
+    monkeypatch.setattr(headless, "adopt_child_drive", busy_publisher)
+    monkeypatch.setattr(drive_pruning, "_ADOPT_PER_PASS_LIMIT", 1)  # the next pass can try one
+    second = one_pass(first["cursor"])
+    assert begun == [tried] and (canonical / "task_drives" / tried).is_dir(), "tried first, and still unadopted"
+    assert rest["untried_adoptions"] == names[4:], "only the drives this pass could not try are carried on"
+    assert {row["task_id"]: row["reason"] for row in second["skipped"] if row["task_id"] in (at_work, young)} == {
+        at_work: "task_not_terminal", young: "younger_than_retention"}
+    assert second["cursor"] == names[5] and not second["pruned"]
+    gate, cut_off = wr.try_adopt_unadopted_drive, [{"task_id": names[4], "reason": "generation_closed"}]
+
+    def closing_gate(*args, **kwargs):
+        closed.append(True)  # the generation closes inside this drive's settlement, before its adoption is begun
+        return gate(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(wr, "try_adopt_unadopted_drive", closing_gate)
+        third = one_pass(second["cursor"], stop=lambda: bool(closed))
+    assert begun == [tried] and third["custody_pending"] == cut_off and names[5] in third["deferred"]
+    assert rest["untried_adoptions"] == names[4:], "stopped before its adoption began: it keeps its place"
+    closed.clear()  # the next generation, which closes while the same drive's adoption runs
+    fourth = one_pass(third["cursor"], stop=lambda: bool(closed))
+    assert begun == [tried, names[4]] and fourth["custody_pending"] == cut_off and names[5] in fourth["deferred"]
+    assert rest["untried_adoptions"] == names[5:], "stopped after its adoption began: the drive behind it is first now"
+    assert fourth["cursor"] == third["cursor"] == second["cursor"]
 
 
 def test_maintenance_job_order_and_one_promotion_run_attempts_every_member(tmp_path, monkeypatch):
