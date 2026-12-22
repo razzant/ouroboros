@@ -1088,8 +1088,9 @@ def utility_io(*, thread: bool = False) -> Optional[Callable[[], None]]:
     """macOS: the disk policy of this process, or with THREAD of the calling thread alone, becomes
     IOPOL_UTILITY and it never materializes dataless (cloud-evicted) files, so a mass read or rewrite
     never starves the Mac's foreground IO. Returns what puts back the two policies it replaced, None when
-    nothing took; a no-op elsewhere. The count child keeps the process scope for its life; the
-    ``record_compression`` job takes the thread scope around its own run and restores it after."""
+    nothing took; a no-op elsewhere. The count child keeps the process scope for its life; around their own
+    runs ``record_compression`` takes the thread scope and ``body_git_store`` the process scope (Git's
+    processes inherit it), and both restore it after."""
     if sys.platform != "darwin":
         return None
     try:

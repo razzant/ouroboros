@@ -476,6 +476,16 @@ def test_a_damaged_checkout_inside_another_repository_never_reaches_that_one(wor
     assert len(world.row()["errors"]) == 2, "both halves of the pass say what stopped them"
 
 
+def test_a_pass_reads_the_store_at_the_quiet_disk_tier_and_gives_it_back(world, monkeypatch):
+    from ouroboros import storage
+
+    order, run = [], body_git_store._git
+    monkeypatch.setattr(storage, "utility_io", lambda: order.append("taken") or (lambda: order.append("back")))
+    monkeypatch.setattr(body_git_store, "_git", lambda *args, **kw: order.append("git") or run(*args, **kw))
+    git(world.body, "config", "remote.x.promisor", "true")
+    assert world.pass_() == "done" and order[0] == "taken" and order[-1] == "back" and "git" in order[1:-1]
+
+
 def test_gits_words_are_kept_without_a_credential_in_an_address(world):
     said = body_git_store._git(world.body, "-C", "https://me:secret@host.invalid/x", "gc")[2]
     assert "https://***@host.invalid/x" in said and "secret" not in said
