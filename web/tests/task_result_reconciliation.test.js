@@ -3,6 +3,7 @@ import test from 'node:test';
 import { createChatInstance } from '../modules/chat.js';
 import { formatMsgTime } from '../modules/chat_activity.js';
 import { ElementStub, PREVIEW_SCOPE, installDom, restoreDom, walkCard } from './chat_dom_fixture.js';
+import { socketListeners } from './helpers/socket_listeners.js';
 import { projection, room, work } from './work_fixture.js';
 // Preserve the production test fixture, adding actual descendant lookup for
 // lazily inserted controls, which the original flat fixture does not model.
@@ -20,9 +21,9 @@ function makeInstance(rows, details = {}, onDom = () => {}) {
         : { ok: true, json: async () => String(url).startsWith('/api/chat/history')
             ? {profile_scope: PREVIEW_SCOPE, messages: rows} : {active_direct_turns: []} });
     onDom(env);
-    const handlers = new Map();
+    const handlers = socketListeners();
     const instance = createChatInstance({
-        ws: {on(type, fn) { handlers.set(type, fn); return () => handlers.delete(type); }, isConnected: () => true, send() {}},
+        ws: {on: handlers.on, isConnected: () => true, send() {}},
         state: {activePage: 'chat', projectChatIds: new Set(), unreadCount: 0}, updateUnreadBadge() {},
         stateSnapshots: {begin: () => ({generation: 1, requestedAt: Date.now()}), gate() { return Promise.resolve(this.begin()); }, isCurrent: () => true, apply() {}},
         chatId: 1, idPrefix: 'chat', mountEl: env.mount,
@@ -746,9 +747,9 @@ function childFixture(details) {
             json: async () => ({queue: fx.queue ?? {pending: [], running: []}})};
         return {ok: true, json: async () => (url.startsWith('/api/chat/history') ? {profile_scope: PREVIEW_SCOPE, messages: fx.history || []} : census())};
     });
-    const handlers = new Map();
+    const handlers = socketListeners();
     const instance = createChatInstance({
-        ws: {on(type, fn) { handlers.set(type, fn); return () => handlers.delete(type); }, isConnected: () => fx.connected, send() {}},
+        ws: {on: handlers.on, isConnected: () => fx.connected, send() {}},
         state: {activePage: 'chat', projectChatIds: new Set(), unreadCount: 0}, updateUnreadBadge() {},
         stateSnapshots: {begin: () => ({generation: 1, requestedAt: Date.now()}), gate() { return Promise.resolve(this.begin()); }, isCurrent: () => true, apply() {}},
         chatId: 1, idPrefix: 'chat', mountEl: env.mount,

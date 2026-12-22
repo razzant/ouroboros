@@ -10,6 +10,7 @@ import { createChatInstance } from '../modules/chat.js';
 import { applyPayload, pendingMisses, SCOPE_SEPARATOR } from '../modules/i18n.js';
 import { createRoomRetirement, roomSocket } from '../modules/room_retire.js';
 import { ElementStub, PREVIEW_SCOPE, installDom, modelChromeOverlay, nextFrame, restoreDom, toastMessages, walkCard } from './chat_dom_fixture.js';
+import { socketListeners } from './helpers/socket_listeners.js';
 import { projection, room, SERVER_CASES, work } from './work_fixture.js';
 import { resumeAttemptWords, workLine } from '../modules/work_status.js';
 
@@ -56,13 +57,13 @@ function makeInstance({ details = {}, calls = [], state = { census: null }, chat
         }
         return { ok: true, json: async () => state.census || { active_direct_turns: [] } };
     }, { windowEvents });
-    const handlers = new Map();
+    const handlers = socketListeners();
     let generation = 0;
     let statusReads = 0;
     let connected = initiallyConnected;
     let inst = null;
     const socket = {
-        on(type, fn) { handlers.set(type, fn); return () => handlers.delete(type); },
+        on: handlers.on,
         isConnected: () => connected,
         // On an open socket only the header status derivation reads this input.
         serverAnswersWhileDown: () => { statusReads += 1; return state.serverAnswers === true; },
