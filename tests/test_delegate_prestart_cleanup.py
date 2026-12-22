@@ -402,7 +402,8 @@ def _deciding_operation(**facts):
     """The bound review operation of a selected continuation: the deciding task owns its controls."""
     author = SimpleNamespace(task_id="deciding-task", root_task_id="deciding-task", drive_root=facts.pop("root"))
     return SimpleNamespace(continuation_author=author, continuation_pause_seen=facts.get("paused", False),
-                           control_state=facts.get("state", ""), control=lambda: facts.get("control"))
+                           control_state=facts.get("state", ""),
+                           control=lambda *, strict_current=False, propagate_busy=False: facts.get("control"))
 
 
 @pytest.mark.parametrize("case", ["budget_pause", "owner_pause_at_launch", "pause_and_stop", "wave_task_fenced"])

@@ -61,7 +61,7 @@ from ouroboros.deadline_utils import (
 from ouroboros.config import get_finalization_grace_sec
 from ouroboros.review_session_custody import (
     REVIEW_START_LOOKUP_ONLY, bind_review_session_run, checkpoint_pending_invocation, failed_start_seat_evidence,
-    fresh_credit_close_error, full_session_answer, join_recorded_review_continuation, pin_credit_review_launch,
+    fresh_unsent_close_error, full_session_answer, join_recorded_review_continuation, pin_credit_review_launch,
     continuation_send_source, recorded_review_shape, recover_review_start, refuse_budget_pausing_send,
     rejoin_recorded_review, review_prepaid_start, review_recovery_facts, review_start_after_refusal, review_start_failure,
     review_start_submission, send_review_start, settle_unbound_review_start, stopped_review_failure,
@@ -70,7 +70,7 @@ from ouroboros.review_session_custody import (
 from ouroboros.review_session_preparation import (
     effective_route_carries_schema, prepare_review_session_request, prepare_review_transfer,
     render_review_session_prompt, review_poll_window, review_rejoin_prompt, review_route_capabilities,
-    sent_review_output_schema, staged_start_options,
+    require_review_start_current, sent_review_output_schema, staged_start_options,
 )
 from ouroboros.review_seat_outcome import contract_parts
 from ouroboros.review_session_usage import (pending_custody_facts, review_event_identity, session_custody_attribution,
@@ -642,7 +642,8 @@ def _complete_review_observation(gateway: Any, run_id: str, detail: Dict[str, An
     return late, complete_terminal_facts(gateway, run_id, detail)
 
 
-def _submit_review_wire(gateway, thread_id, request, token, replay, transfer, delivery_facts, *, scope=None):
+def _submit_review_wire(gateway, thread_id, request, token, replay, transfer, delivery_facts, *, scope=None,
+                        author_check=None):
     """Keep a remote result's prepared transfer and wire measurement on its own non-thread start."""
     from copy import deepcopy
     from functools import partial
@@ -654,18 +655,41 @@ def _submit_review_wire(gateway, thread_id, request, token, replay, transfer, de
     if scope is not None and request.get("access") == "full" and not getattr(gateway, "stages_workspace", False):
         drive, workspace = scope
         before_create(token, create_check=partial(read_review_scope_trust, gateway, drive, request, workspace))
-    if thread_id is None and (options := staged_start_options(
-            gateway, delivery_facts, recovering=replay, prepared_transfer=transfer)):
+    if thread_id is None and getattr(gateway, "stages_workspace", False):
+        options = staged_start_options(gateway, delivery_facts, recovering=replay, prepared_transfer=transfer)
+        fence = None
+        if author_check is not None:
+            def after_staging():
+                nonlocal fence
+                try:
+                    author_check()
+                except ReviewRouteUnavailable as exc:  # the remote gateway must account for the staged folder
+                    fence = ClaudexorUnavailable(exc.code, str(exc))
+                    raise fence from exc
+            options["before_post"] = after_staging
         before_posting = deepcopy(delivery_facts) if "posting" in options else None
         try:
             return gateway.start_run(request, idempotency_key=token, **options)
         except ClaudexorUnavailable as exc:
+            if exc is fence:  # only our own pre-POST refusal, after the gateway recorded the permission's fate
+                from ouroboros.remote_deadline import start_proven_unrun
+
+                if not start_proven_unrun(exc, recovering=replay):
+                    raise ReviewRouteUnavailable(str(exc), code=REVIEW_START_LOOKUP_ONLY) from exc
+                refusal = ReviewRouteUnavailable(str(exc), code=exc.code)
+                refusal.unsent = True  # first wire send, including a successor whose START was recorded earlier
+                raise refusal from exc
             if before_posting is not None and getattr(exc, "claim_create_skipped", False):
                 # A prepared body was measured, but this call did not create the accepted run.
                 delivery_facts.clear()
                 delivery_facts.update(before_posting)
             raise
     return send_review_start(gateway, thread_id, request, token, replay)
+
+
+def _fresh_stop(exc, recovering, claimed):
+    return (not recovering and not claimed and isinstance(exc, ReviewRouteUnavailable)
+            and exc.code in {"stopped", "stop_unreadable", "panic", "owner_restart"})
 
 
 def _read_continuation_denial(invocation, data_root, gateway, record, run_id):
@@ -851,16 +875,21 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
                     checkpoint=invocation.pending_invocation_checkpoint, invocation_id=invocation_id,
                     state=state, on_failure=lambda: None)  # The outer boundary owns cleanup.
 
+                replay_source = launch_source if recovering and author is None else None
+
                 def submit(first_handoff=False):
                     nonlocal start_attempted
                     start_attempted = True  # Admission and preparation are not a POST.
                     return _submit_review_wire(gateway, thread_id if use_thread else None, run_request, invocation_id,
-                        recovering and not first_handoff, transfer, delivery_facts, scope=(custody_drive, checking.get("custody", {}).get("execution_root")))
+                        recovering and not first_handoff, transfer, delivery_facts,
+                        author_check=None if claimed else lambda: require_review_start_current(
+                            launch_source, continuing=author is not None, replay_source=replay_source),
+                        scope=(custody_drive, checking.get("custody", {}).get("execution_root")))
 
                 try:
                     handle = run_operation(launch_source, review_start_submission(invocation, generation_end, custody_drive,
                         launch_source, submit, request=run_request, start=record, token=invocation_id, claimed=claimed,
-                        first=not recovering, fresh_credit=fresh_credit, replay_source=launch_source if recovering and author is None else None,
+                        first=not recovering, fresh_credit=fresh_credit, replay_source=replay_source,
                         submit_first=lambda: submit(True), sender=sender, gateway=gateway))
                 except ClaudexorUnavailable as exc:
                     remote_unrun = start_proven_unrun(exc, recovering=recovering, staged=getattr(gateway, "stages_workspace", False))
@@ -948,24 +977,22 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
     except BaseException as failure:
         registry_preparation.close()
         exc, fate = review_start_failure(failure, custody_drive, invocation, generation_end, recovering=recovering,
-                                         claimed=claimed, attempted=start_attempted, run_id=run_id)
-        if start_attempted:
-            exc.delegated_start_attempted = True
-        if unrequested:  # fresh preparation only: no paid stamp or START_REQUESTED write
-            exc.delegated_start_unrequested = True
+                                         claimed=claimed, attempted=start_attempted, run_id=run_id, unrequested=unrequested)
         if fate in {"refused", "unsent"} or (gateway is not None and not run_id and (project_id or invocation_id)):
             owned = project_id if not existing_project and getattr(exc, "code", "") != "registration_replaced" else ""
-            unsent_credit = fresh_credit and not start_attempted
+            staged_stop = isinstance(exc, ReviewRouteUnavailable) and getattr(exc, "unsent", False) is True
+            remote_unrun = remote_unrun or staged_stop
+            prove_unsent = staged_stop or (not start_attempted and (fresh_credit or _fresh_stop(exc, recovering, claimed)))
             closed = settle_unbound_review_start(  # a sent refusal says so; its token and copy follow its own fate
                 custody, custody_drive, state, invocation_id, definite=remote_unrun or not (recovering or start_attempted),
-                remote_unrun=remote_unrun, verify_closure=unsent_credit, claim_fate=fate,
+                remote_unrun=remote_unrun, verify_closure=prove_unsent, claim_fate=fate,
                 retire=lambda **k: _retire_orphaned_review_registration(custody, gateway, custody_drive, owned, **k),
                 reason=str(getattr(exc, "code", type(exc).__name__)), resolution=registration_resolution, surface=surface,
                 slot_id=slot_id, task_id=task_id, root_task_id=root_task_id, parent_task_id=parent_task_id,
                 **({"start_sent": True} if remote_unrun and getattr(exc, "unsent", None) is not True else {}))
             remote_unrun = closed and (remote_unrun or fate in {"refused", "unsent"})
-            if unsent_credit and not fate:
-                exc = fresh_credit_close_error(exc, closed=closed)
+            if prove_unsent and not fate:
+                exc = fresh_unsent_close_error(exc, closed=closed)
         if gateway is not None and shape.investigation and not checking.get("evidence"):
             checking["evidence"] = failed_start_seat_evidence(custody_drive, task_id, str(invocation.operation_id or ""),
                 exc, checking, invocation_id, unrequested=unrequested, posted=start_attempted, remote_unrun=remote_unrun)

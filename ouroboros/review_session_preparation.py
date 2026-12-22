@@ -464,6 +464,48 @@ def prepare_review_session_request(invocation: Any, route: Any, *,
     return run_request
 
 
+def _review_author_stop(source, *, replay=False, propagate_busy=False):
+    """Live intent (including retry aliases) and terminal cancellation on the actual sender's task."""
+    from ouroboros.review_custody import review_stop_cause
+    from ouroboros.review_operation import current_review_operation, operation_stop_state
+    from ouroboros.tool_access_paths import canonical_data_root
+
+    if not getattr(source, "task_id", ""):
+        return ""
+    probe = {"propagate_busy": True} if propagate_busy else {}
+    if cause := review_stop_cause(source, **probe):
+        return cause
+    # A replay can share a wave with another task's decision. Never borrow that operation's cached Stop.
+    operation = None if replay else current_review_operation()
+    stopped = (operation.control(strict_current=True, **probe) if operation is not None
+               else operation_stop_state(canonical_data_root(source), source.task_id, **probe))
+    return {"cancelled": "stopped", "unknown": "stop_unreadable"}.get(stopped, stopped)
+
+
+def require_replay_author(source, *, interrupted=False):
+    """Only this original author's confirmed Stop can explain a cancelled launch wait."""
+    from ouroboros.review_execution import ReviewRouteUnavailable
+
+    cause = _review_author_stop(source, replay=True)
+    if cause and (not interrupted or cause == "stopped"):
+        raise ReviewRouteUnavailable("The owning task no longer admits this review start's replay.",
+                                     code="review_replay_author_fenced")
+
+
+def require_review_start_current(launch_source, *, continuing=False, replay_source=None, propagate_busy=False):
+    """At handoff or egress a selected successor uses its deciding task, a replay its original task."""
+    from ouroboros.review_execution import ReviewRouteUnavailable
+
+    if replay_source is not None:
+        return require_replay_author(replay_source)
+    cause = _review_author_stop(launch_source, propagate_busy=propagate_busy)
+    if cause and continuing:
+        raise ReviewRouteUnavailable("The deciding task no longer admits this continuation's send.",
+                                     code="review_continuation_author_fenced")
+    if cause:
+        raise ReviewRouteUnavailable(f"The owning task does not admit this review start ({cause}).", code=cause)
+
+
 def fresh_review_seconds(*, frozen: Optional[int] = None) -> Optional[int]:
     """Check the fresh slot's live window without rewriting a frozen request."""
     from ouroboros.review_execution import _deadline_exhausted_error

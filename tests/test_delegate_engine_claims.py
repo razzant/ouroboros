@@ -2476,6 +2476,100 @@ def test_fresh_review_sender_returns_its_exact_start_even_before_claim_entry(tmp
     assert not engine.claim_requests and not engine.creates and not engine.cancels
 
 
+@pytest.mark.parametrize("arrival", [
+    "ordinary-after-start-row", "claimed-issue-wait-exit", "claimed-after-issue", "claimed-create-wait",
+])
+def test_a_stop_before_a_fresh_reviews_next_engine_effect_prevents_it(tmp_path, monkeypatch, arrival):
+    from ouroboros import execution_domain, owner_pause, review_operation
+    from ouroboros.cancel_intents import cancel_pending, request_cancel
+    from ouroboros.review_execution import ReviewRouteUnavailable, SessionInvocation, run_delegated_review_session
+    from ouroboros.subagents import DelegationRoute
+    from ouroboros.task_results import write_task_result
+
+    task = "review-owner"
+    write_task_result(tmp_path, task, "running", root_task_id=task, task_attempt=1)
+    engine = ClaimEngine(tmp_path)
+    engine.support = arrival.startswith("claimed")
+    monkeypatch.setattr(execution_domain, "seat_gateway", lambda *_a, **_k: ({}, engine.gateway()))
+    stops = []
+
+    def stop(*_args):
+        assert not stops
+        intent = request_cancel(tmp_path, task, reason="owner Stop", source="owner", requested_by="owner",
+                                requested_stop_policy="immediate")
+        assert intent["request_id"] and cancel_pending(tmp_path, task, strict=True)
+        stops.append(intent["request_id"])
+
+    if arrival == "claimed-issue-wait-exit":
+        admit = owner_pause.admitted_again
+
+        def admit_then_stop(**kwargs):
+            admit(**kwargs)
+            if not kwargs.get("create"):
+                stop()
+
+        monkeypatch.setattr(owner_pause, "admitted_again", admit_then_stop)
+    elif arrival == "claimed-after-issue":
+        engine.after_issue = stop
+    elif arrival == "claimed-create-wait":
+        start = owner_pause.operation_start
+
+        @contextmanager
+        def stop_on_create_admission(*args, **kwargs):
+            with start(*args, **kwargs):
+                # admitted_again passes both explicitly, including on its plain create path.
+                if kwargs.get("arm_review") is True and "wait" in kwargs:
+                    stop()
+                yield
+
+        monkeypatch.setattr(owner_pause, "operation_start", stop_on_create_admission)
+
+    state = {}
+    invocation = SessionInvocation(
+        task, "scope_review", "seat", 10, operation_id="review-op", retry_state=state,
+        session_route=DelegationRoute("some-route"),
+        pending_invocation_checkpoint=stop if arrival == "ordinary-after-start-row" else None,
+    )
+    operation = review_operation.ReviewOperation(
+        parent=SimpleNamespace(task_id=task, task={"root_task_id": task}, tool_context=None, canonical_root=tmp_path),
+        request=invocation, task_id=task, result_root=tmp_path, wait_only=True)
+    operation.continuation_author = None
+    refusal = None
+    with review_operation.bind_review_operation(operation):
+        try:
+            run_delegated_review_session(prompt="Read this frozen subject", root=str(tmp_path), custody_drive=tmp_path,
+                                         invocation=invocation)
+        except ReviewRouteUnavailable as exc:
+            refusal = exc
+
+    issued = arrival in {"claimed-after-issue", "claimed-create-wait"}
+    assert len(stops) == 1
+    assert not engine.creates and not engine.settle_requests, (engine.creates, engine.settle_requests)
+    assert engine.claim_requests == ([BASE + "/runs"] if issued else [])
+    code = "review_claim_author_fenced" if arrival == "claimed-after-issue" else "stopped"
+    assert refusal is not None and refusal.code == code, refusal
+    [request] = transport._rows(tmp_path, custody.START_REQUESTED)
+    key = request["invocation_id"]
+    record = c_record(tmp_path, key)
+    assert not record.get("run_id") and not transport._rows(tmp_path, custody.STARTED, key)
+    if issued:
+        assert refusal.engine_claim == "unknown" and state["pending_invocation_id"] == key
+        assert record["state"] == "pending" and record[inv.CLAIM]["store_id"] == engine.store
+        assert record[inv.CLAIM_RETURNED] is True
+        assert not transport._rows(tmp_path, custody.START_UNSENT, key)
+        assert not transport._rows(tmp_path, custody.START_FAILED, key)
+    else:
+        assert record["state"] == "failed_definite" and "pending_invocation_id" not in state
+        closing = custody.START_UNSENT if engine.support else custody.START_FAILED
+        [closed] = transport._rows(tmp_path, closing, key)
+        assert closed["reason"] == code and closed["definite"] is True
+        if engine.support:
+            assert refusal.engine_claim == "unsent" and record[inv.CLAIM] is None
+        else:
+            from ouroboros.review_custody import _worker_exception_operation_state
+            assert _worker_exception_operation_state(refusal, state) == "not_dispatched"
+
+
 @pytest.mark.parametrize("other_run_id", ["run-1", "different-run"])
 def test_review_claim_immediate_acceptance_requires_local_binding(tmp_path, monkeypatch, other_run_id):
     from ouroboros import execution_domain, usage_store
