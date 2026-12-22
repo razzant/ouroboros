@@ -75,7 +75,7 @@ from ouroboros.utils import (
     sanitize_tool_result_for_log,
     utc_now_iso,
 )
-from ouroboros.zai_chat import private_batch_diagnostic
+from ouroboros.zai_chat import interrupted_batch_classification_source, private_batch_diagnostic
 
 log = logging.getLogger(__name__)
 HOST_DISPATCH_WITHHELD = "host_dispatch_withheld"
@@ -537,6 +537,8 @@ def _exception_provider_message(exc: Exception, safe_error: str = "") -> str:
 
 def classify_llm_exception(exc: Exception, safe_error: str = "") -> LlmErrorClassification:
     """Classify provider errors without changing model/request semantics."""
+    if (source := interrupted_batch_classification_source(exc)) is not None:
+        return classify_llm_exception(source)
 
     safe = safe_error or sanitize_tool_result_for_log(repr(exc))
     if getattr(exc, "processing_refusal_conflict", False):
@@ -828,7 +830,9 @@ def _record_llm_call_error(
     else:
         ctx.accumulated_usage.pop("_last_llm_reset_at", None)
     from ouroboros.size_refusal import stamp_failure
-    stamp_failure(ctx.accumulated_usage, {} if policy_words or private_batch else error, classification)
+    # A private frame's classification can itself carry the provider's quoted sentence.
+    stamp_failure(ctx.accumulated_usage, {} if policy_words or private_batch else error,
+                  None if private_batch else classification)
     for key, value in (("_last_llm_status_code", classification.status_code),
                        ("_last_llm_provider_code", public_code)):
         if value:

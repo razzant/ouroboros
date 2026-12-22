@@ -40,7 +40,7 @@ from ouroboros._usage_response import (
 from ouroboros.credit_admission_evidence import HOST_USAGE_FIELDS, OPERATION, raw_fields
 from ouroboros.manual_pricing import pinned, stream_tier
 from ouroboros.provider_models import aimlapi_reply_meta
-from ouroboros.zai_chat import interrupted_usage, private_batch_diagnostic
+from ouroboros.zai_chat import interrupted_stream_bill, interrupted_usage, private_batch_diagnostic
 
 
 @dataclass(frozen=True)
@@ -671,9 +671,12 @@ def priced_failure_usage(error: BaseException, payload: Any, provider: str, *, f
     if direct_counts is not None and facts is not None:
         facts.clear()
         facts.update(direct_counts)
-    routing = getattr(error, "openrouter_metadata", None)
-    bill = _reconcile_failure_price(reports, terminal_count, routing=(routing,) if isinstance(routing, dict) else (),
-                                    provider=provider, prefer_standard=aimlapi_finish and not end_of_envelopes)
+    metadata = getattr(error, "openrouter_metadata", None)
+    routing = (metadata,) if isinstance(metadata, dict) else ()
+    bill = (interrupted_stream_bill(reports, terminal_count, routing)
+            if provider == "zai" and prior is not None else
+            _reconcile_failure_price(reports, terminal_count, routing=routing, provider=provider,
+                                     prefer_standard=aimlapi_finish and not end_of_envelopes))
     if (provider in {"aimlapi", "zai"} or interrupted) and facts is not None and bill.invalid:
         facts["cost_invalid"] = True
         if bill.disputed:

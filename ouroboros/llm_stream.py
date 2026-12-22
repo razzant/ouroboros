@@ -367,7 +367,7 @@ class ChatAccumulator(_Accumulator):
         self.token_receipt.observe_frame(chunk, len(self.usage_reports))
         self.token_receipt.tiers.observe(chunk)  # Chat alone states its tier per frame; elsewhere the envelope does
         choices = chunk.get("choices")
-        mixed = self.zai_batches is not None and self.zai_batches.observe(choices)
+        mixed = self.zai_batches.observe(choices) if self.zai_batches is not None else ()
         if isinstance(chunk.get("error"), dict):
             # Keep the frame's own bill in error.body; the cumulative usage is fallback evidence only.
             error = ProviderStreamError(chunk, usage=merge_usage_reports(self.body.get("usage"), chunk.get("usage")),
@@ -375,12 +375,13 @@ class ChatAccumulator(_Accumulator):
                                         private_batch=bool(self.zai_batches and self.zai_batches.private_batch))
             if error.explicit_timeout or not mixed:
                 if self.zai_batches is not None:
-                    self.zai_batches.observe_raised_frame(choices, self.choices, self.token_receipt,
-                                                          len(self.usage_reports), _chat_tool_calls)
+                    self.zai_batches.observe_raised_work(choices, self.choices, self.token_receipt,
+                                                         len(self.usage_reports), _chat_tool_calls)
                 _snapshot(self.body, {key: value for key, value in chunk.items()
                                       if key not in {"choices", "usage", "object", "total_cost_usd"}})
                 raise error
             # The mixed frame's error stays on the private wire and in the ordered billing reports.
+            self.zai_batches.defer_numeric_error(mixed, error)
         report = {key: chunk[key] for key in self.report_keys if chunk.get(key) is not None}
         for key, value in chunk.items():
             if key == "service_tier":
@@ -444,8 +445,8 @@ class ChatAccumulator(_Accumulator):
                 self._note(f"choice {index}: finish_reason {finish!r} is not a non-empty string; ignored")
             elif finish == "error":
                 if self.zai_batches is not None:
-                    self.zai_batches.observe_raised_frame(chunk.get("choices"), self.choices, self.token_receipt,
-                                                          len(self.usage_reports), _chat_tool_calls)
+                    self.zai_batches.observe_raised_work(chunk.get("choices"), self.choices, self.token_receipt,
+                                                         len(self.usage_reports), _chat_tool_calls)
                 raise ProviderStreamError({**chunk, "error": {"type": "stream_finish_error"}},
                                           usage=self.body.get("usage"), prior_usage=self.usage_reports,
                                           private_batch=bool(self.zai_batches and self.zai_batches.private_batch))
@@ -481,7 +482,8 @@ class ChatAccumulator(_Accumulator):
             message = choice["message"]
             calls = message.get("tool_calls")
             if self.zai_batches is not None and (failure := self.zai_batches.interrupted_batch(choice["index"])):
-                self._reject(f"{path}: interrupted tool batch ({failure})", interrupted=True)
+                self._reject(f"{path}: interrupted tool batch ({failure})", interrupted=True,
+                             source=self.zai_batches.classification_source(choice["index"]))
             if calls is not None and not isinstance(calls, list):
                 self._reject(f"{path}: tool_calls is {type(calls).__name__}, not a list")
             for position, call in enumerate(calls or []):
@@ -493,14 +495,15 @@ class ChatAccumulator(_Accumulator):
                 self._reject(f"{path} function_call: name or arguments incomplete")
         return body
 
-    def _reject(self, detail: str, *, interrupted: bool = False) -> None:
+    def _reject(self, detail: str, *, interrupted: bool = False, source: BaseException | None = None) -> None:
         error = RejectedProviderStream(f"Stream rejected after terminal framing: {detail}",
                                        usage=self.body.get("usage"), anomalies=self.anomalies)
         error.interrupted_tool_batch = interrupted
+        error._zai_interruption_classification = source
         raise error
 
     def output_received(self) -> bool:
-        return bool(self.zai_batches and self.zai_batches.raised_output) or any(
+        return bool(self.zai_batches and self.zai_batches.wire_output_received) or any(
             chat_output_received(choice["message"]) for choice in self.choices.values())
 
     def partial(self) -> dict:

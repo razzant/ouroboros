@@ -54,31 +54,45 @@ class ZaiStreamBatches:
         self.expected_choices = expected_choices
         self._calls_seen: set[int] = set()
         self._interruptions: dict[int, str] = {}
+        self._classification_sources: dict[int, BaseException] = {}
         self._declared_tools = False
-        self.raised_output = False
+        self.wire_output_received = False
 
     def observe(self, choices):
-        """Whether this frame itself interrupts a choice with call data, new or previously seen."""
+        """Choices this frame interrupts with call data, new or previously seen."""
+        from ouroboros.llm_observability import chat_output_received
+
         if not isinstance(choices, list):
-            return False
+            return set()
         interrupted = set()
         for position, choice in enumerate(choices):
             if not isinstance(choice, dict):
                 continue
             index = choice_index(position, choice, self.expected_choices)
-            if has_calls(choice.get("delta")) or has_calls(choice.get("message")):
+            delta, message = choice.get("delta"), choice.get("message")
+            if has_calls(delta) or has_calls(message):
                 self._calls_seen.add(index)
+            # A full message can replace the delta before the assembled choice is inspected.
+            if not self.wire_output_received:
+                self.wire_output_received = chat_output_received(delta) or chat_output_received(message)
             label = _finish_label(choice)
             self._declared_tools |= label in TOOL_CALL_FINISH_REASONS
             if label in ZAI_INTERRUPTED_FINISHES:
                 self._interruptions.setdefault(index, label)
                 interrupted.add(index)
-        return not self._calls_seen.isdisjoint(interrupted)
+        return self._calls_seen & interrupted
 
-    def observe_raised_frame(self, choices, assembled, receipt, report_index, calls_view):
-        """Observe work in a frame we must not merge into the deliverable reply."""
-        from ouroboros.llm_observability import chat_output_received
+    def defer_numeric_error(self, interrupted, error):
+        """Remember the first HTTP-shaped error for each choice without ending the wire read."""
+        if not error.stream_rejected:
+            for index in interrupted:
+                self._classification_sources.setdefault(index, error)
 
+    def classification_source(self, index):
+        return self._classification_sources.get(index)
+
+    def observe_raised_work(self, choices, assembled, receipt, report_index, calls_view):
+        """Date billable work in a frame we must not merge into the deliverable reply."""
         if not isinstance(choices, list):
             return
         for position, choice in enumerate(choices):
@@ -88,7 +102,6 @@ class ZaiStreamBatches:
             delta, message = choice.get("delta"), choice.get("message")
             if message_has_work(delta, {}, calls_view) or message_has_work(message, prior, calls_view):
                 receipt.last_work_report = report_index
-            self.raised_output |= chat_output_received(delta) or chat_output_received(message)
 
     @property
     def requires_done(self):
@@ -117,6 +130,14 @@ def private_batch_diagnostic(error):
     return ""
 
 
+def interrupted_batch_classification_source(error):
+    """The closed numeric error keeps its own classifier inputs and the outer attempt's binding."""
+    if (source := getattr(error, "_zai_interruption_classification", None)) is not None:
+        source.stream_receipt = getattr(error, "stream_receipt", None)
+        source.physical_attempt_capture = getattr(error, "physical_attempt_capture", None)
+    return source
+
+
 def message_has_work(update, prior, calls_view):
     """A snapshot may restate fields already assembled from deltas; a delta itself adds work."""
     return isinstance(update, dict) and any(
@@ -139,6 +160,25 @@ def interrupted_usage(reports, tiers):
     if partial or (nontext and not any(count != 0 for count in nontext_counts(usage))):
         usage["cost_coverage"] = "partial"  # A later summary cannot erase a reported non-text or wallet qualifier.
     return stream_tier(usage, None, tiers)
+
+
+def interrupted_stream_bill(reports, terminal_count, routing):
+    """Only a newer whole bill covering the current work can supersede a disputed frame."""
+    from itertools import pairwise
+
+    from ouroboros._usage_response import _FailureBill, _reconcile_failure_price, _refusal_price
+
+    bill = _reconcile_failure_price(reports, terminal_count, routing=routing, provider="zai")
+    if bill.chosen is None or bill.chosen[1] < terminal_count:
+        return bill
+    for outer, inner in pairwise(reports):
+        if outer[0].get("error") is inner[0]:  # _billing_reports keeps the two source objects adjacent.
+            # The attempt's wallet qualification matters only for reports with a fee or upstream amount.
+            totals = [_refusal_price(raw, body.get("total_cost_usd"), sdk_total, byok_known=bill.partial_wallet).total
+                      for body, sdk_total, raw in (outer, inner)]
+            if None not in totals and totals[0] != totals[1]:
+                return _FailureBill(invalid=True, disputed=True, partial_wallet=bill.partial_wallet)
+    return bill
 
 
 def interrupted_batch_end(error, attempt_id):

@@ -15,6 +15,7 @@ import pytest
 from ouroboros import provider_models
 from ouroboros.llm import LLMClient
 from tests._openrouter_wire import WireResponse, chunk, completion, isolated as isolated, payload, rows, run_driver, sse
+from tests.test_stream_timeout_repeat import CHILD, WireLLM, sleeps as sleeps, wire_env as wire_env
 from ouroboros.provider_models import (
     DIRECT_PROVIDER_DEFAULTS,
     DIRECT_PROVIDER_REVIEW_ROLES,
@@ -623,6 +624,43 @@ def test_zai_timeout_observes_output_before_rejecting_the_frame(isolated, shape)
         assert row['cost_invalid'] and row['reservation_upper_bound_usd'] == 1.0
 
 
+@pytest.mark.parametrize('shape', ['arguments', 'content', 'name-only'])
+def test_zai_later_timeout_repeats_the_erased_output_once(wire_env, monkeypatch, sleeps, shape):
+    from ouroboros.loop_llm_call import TIMEOUT_REPEAT_KEY, call_llm_with_retry
+
+    tool = {'index': 0, 'id': 'one', 'type': 'function', 'function': {'name': 'capture'}}
+    delta = {'role': 'assistant', 'tool_calls': [tool]}
+    if shape == 'arguments':
+        tool['function']['arguments'] = '{}'
+    elif shape == 'content':
+        delta['content'] = 'Fixture output'
+    interrupted = chunk(delta, finish='network_error', error={'code': 503})
+    interrupted['choices'][0]['message'] = {'role': 'assistant', 'content': '', 'tool_calls': []}
+    timeout = {'error': {'code': 408, 'message': 'Fixture quota exceeded', 'usage': {'cost': 0.25}}}
+
+    def wire(generation_id):
+        return WireResponse(sse(dict(interrupted, id=generation_id), timeout))
+
+    first, second = wire('header-generation'), wire('retry-generation')
+    second.headers['x-generation-id'] = 'retry-generation'
+    llm = WireLLM(first, second)
+    monkeypatch.setattr(llm, '_resolve_remote_target', lambda *_a, **_kw: _zai_target())
+    usage = {}
+    answer, _ = call_llm_with_retry(llm, [{'role': 'user', 'content': 'Read'}], 'zai::glm-5.3', None,
+        'low', 3, wire_env / 'logs', CHILD, 1, None, usage, 'task', configured_api_child=True)
+
+    assert answer is None  # The fixture's tool-call bytes are never dispatched as a tool.
+    if shape == 'name-only':
+        assert len(llm.sent) == 1 and TIMEOUT_REPEAT_KEY not in usage
+    else:
+        assert len(llm.sent) == 2
+        first_payload, repeat_payload = ({key: value for key, value in send.items() if key != 'timeout'} for send in llm.sent)
+        assert first_payload == repeat_payload
+        record = usage[TIMEOUT_REPEAT_KEY]
+        assert record['first']['model_output_received'] and record['first']['explicit_timeout']
+        assert record['state'] == 'spent'
+
+
 @pytest.mark.parametrize(('earlier_bill', 'later_work', 'expected'), [(0.25, False, None), (0.5, False, 0.5), (0.25, True, 0.5)])
 def test_zai_trailing_error_reconciles_every_terminal_bill(isolated, earlier_bill, later_work, expected):
     from ouroboros.llm_stream import ProviderStreamError
@@ -649,12 +687,41 @@ def test_zai_trailing_error_reconciles_every_terminal_bill(isolated, earlier_bil
         assert row['cost_invalid'] and row['reservation_upper_bound_usd'] == 1.0
 
 
-@pytest.mark.parametrize('case', ['mixed', 'trailing', 'standalone', 'compatible'])
+@pytest.mark.parametrize(('outer', 'inner', 'later'), [
+    (0.5, 0.25, 'unpriced'), (0.25, 0.5, 'unpriced'),
+    (0.5, 0.25, 'current'), (0.25, 0.5, 'current'), (0.5, 0.25, 'provisional'),
+], ids=['descending-unpriced', 'ascending-unpriced', 'descending-current', 'ascending-current', 'later-provisional'])
+def test_zai_same_frame_conflict_survives_counter_growth(isolated, outer, inner, later):
+    from ouroboros.llm_stream import ProviderStreamError
+
+    counts = {'prompt_tokens': 10, 'completion_tokens': 2}
+    call = {'index': 0, 'id': 'one', 'type': 'function', 'function': {'name': 'capture', 'arguments': '{}'}}
+    first = chunk({'tool_calls': [call]}, usage=counts)
+    mixed = chunk(finish='network_error', usage={**counts, 'cost': outer}, error={'usage': {**counts, 'cost': inner}})
+    tail = {'usage': {'completion_tokens': 4}}
+    final = {'error': {'code': 408, 'usage': {'completion_tokens': 6}}}
+    if later == 'current':
+        final['error']['usage']['cost'] = 0.75
+    elif later == 'provisional':
+        tail['usage']['cost'] = 0.75
+    with pytest.raises(ProviderStreamError):
+        run_driver(lambda **_: WireResponse(sse(first, mixed, tail, final)), payload(stream=True), _zai_target())
+
+    row, = rows(isolated)
+    assert row['provider_token_receipt'] == {**counts, 'completion_tokens': 6}
+    if later == 'current':
+        assert (row['state'], row['cost_usd'], row['cost_final']) == ('settled', 0.75, True)
+    else:
+        assert (row['state'], row.get('cost_usd'), bool(row.get('cost_final'))) == ('unresolved', None, False)
+        assert row['cost_invalid'] and row['reservation_upper_bound_usd'] == 1.0
+
+
+@pytest.mark.parametrize('case', ['mixed', 'trailing', 'standalone', 'compatible', 'overflow', 'ordinary-overflow'])
 @pytest.mark.parametrize('configured_api_child', [False, True], ids=['primary', 'api-child'])
 def test_zai_private_interruption_projects_only_host_diagnostics(isolated, monkeypatch, case, configured_api_child):
     from ouroboros import loop_llm_call
     from ouroboros.llm_stream import ProviderStreamError
-    from ouroboros.loop_transport import owner_provider_answer
+    from ouroboros.loop_transport import _provider_terminal_text, owner_provider_answer
     from ouroboros.observability import read_blob_ref
     from ouroboros.primary_route_observation import failed_attempt_facts
     from ouroboros.route_health import active_connection_refusal
@@ -671,10 +738,14 @@ def test_zai_private_interruption_projects_only_host_diagnostics(isolated, monke
     vendor_type, vendor_words, upstream = 'fixture_vendor_type', 'Fixture vendor sentence', 'fixture_upstream_label'
     if case == 'trailing':
         vendor_words = 'Fixture echoed text: quota exceeded'  # The original ladder files this 408 as non-retryable quota.
-    reported = {'code': 408, 'type': vendor_type, 'message': vendor_words, 'provider': upstream, 'usage': {'cost': 0.25}}
-    final = {'error': reported, 'openrouter_metadata': {'attempts': [{'provider': upstream, 'status': 408}]}}
+    overflow = case.endswith('overflow')
+    status = 400 if overflow else 408
+    if overflow:
+        vendor_type = 'context_length_exceeded'
+    reported = {'code': status, 'type': vendor_type, 'message': vendor_words, 'provider': upstream, 'usage': {'cost': 0.25}}
+    final = {'error': reported, 'openrouter_metadata': {'attempts': [{'provider': upstream, 'status': status}]}}
     prefix = [chunk({'tool_calls': [call]})]
-    if case == 'trailing':
+    if case in {'trailing', 'overflow'}:
         prefix.append(chunk(finish='sensitive', error={'code': 503, 'message': 'Fixture earlier interruption'}))
     elif case in {'mixed', 'compatible'}:
         final['choices'] = chunk(finish='sensitive')['choices']
@@ -685,12 +756,13 @@ def test_zai_private_interruption_projects_only_host_diagnostics(isolated, monke
     failure = caught.value
     ordinary = loop_llm_call.classify_llm_exception(ProviderStreamError(failure.body))
     classified = loop_llm_call.classify_llm_exception(failure)
-    expected = ('quota_exhausted', False) if case == 'trailing' else ('provider_transient', True)
+    expected = (('context_overflow', False) if overflow else
+                ('quota_exhausted', False) if case == 'trailing' else ('provider_transient', True))
     assert (ordinary.kind, ordinary.retry_same_request) == expected
     assert (classified.kind, classified.retry_same_request) == expected
     row, = rows(isolated)
     public = row['physical_failure']
-    assert public['provider_status_code'] == 408 and not public['stream_rejected']
+    assert public['provider_status_code'] == status and not public['stream_rejected']
     assert row['cost_usd'] == 0.25 and row['cost_final']
     assert read_blob_ref(isolated, public['evidence_ref'])['body'] == final
     assert active_connection_refusal(isolated, 'zai', connection, current_revision=revision) is None
@@ -705,14 +777,20 @@ def test_zai_private_interruption_projects_only_host_diagnostics(isolated, monke
         event_queue=None, accumulated_usage=usage, configured_api_child=configured_api_child))
     api, = (event for event in events if event['type'] == 'llm_api_error')
     # A child with received output keeps its separate typed timeout repeat; primary has no such exception.
-    will_retry = ordinary.retry_same_request or configured_api_child
+    will_retry = ordinary.retry_same_request or (configured_api_child and not overflow)
     assert api['error_kind'] == ordinary.kind and api['retry_same_request'] is will_retry
     assert stop is (not will_retry)
     assert api['physical_attempt_id'] == row['attempt_id']
-    assert api['status_code'] == 408 and api['explicit_timeout'] and api['model_output_received']
+    assert api['status_code'] == status and bool(api.get('explicit_timeout')) is not overflow and api['model_output_received']
     attempt_facts = failed_attempt_facts(usage, model, False)
-    assert 'HTTP 408' in attempt_facts
-    if case in {'mixed', 'trailing'}:
+    if overflow:
+        terminal = _provider_terminal_text(usage, failure=usage['_last_llm_failure'], unknown=False,
+            is_context_overflow=True, is_transport_wait=False, waited_sec=0, is_deadline_exhausted=False, round_idx=2)
+        assert 'Context-size recovery ended' in terminal
+        assert (vendor_words in terminal) is (case == 'ordinary-overflow')
+    else:
+        assert 'HTTP 408' in attempt_facts
+    if case in {'mixed', 'trailing', 'overflow'}:
         capture = failure.physical_attempt_capture
         assert not capture.provider_error_type and not capture.provider_code
         assert 'provider_error_type' not in attempt_custody_event_fields(failure)
@@ -724,7 +802,7 @@ def test_zai_private_interruption_projects_only_host_diagnostics(isolated, monke
     else:
         assert vendor_words in public['words'] and vendor_words in attempt_facts
         assert api['provider_code'] == api['provider_error_type'] == vendor_type
-        assert public['upstream'] == [[upstream, 408]]
+        assert public['upstream'] == [[upstream, status]]
 
 
 @pytest.mark.parametrize(('addon', 'tier', 'expected_reason'), [
@@ -758,6 +836,38 @@ def test_interrupted_json_preserves_nested_tariff_facts(isolated, monkeypatch, a
     failure = row['physical_failure']
     assert failure['provider_code'] is None and 'private test note' not in failure['words']
     assert read_blob_ref(isolated, failure['evidence_ref'])['body']['error']['code'] == 1113
+
+
+@pytest.mark.parametrize(('status', 'vendor_type', 'done', 'kind'), [
+    (429, 'rate_limit_error', True, 'provider_transient'), (503, 'api_error', True, 'provider_transient'),
+    (429, 'quota_exhausted', True, 'quota_exhausted'), (400, 'invalid_request_error', True, 'bad_request'),
+    (429, 'rate_limit_error', False, 'provider_outcome_unknown'),
+], ids=['429', '503', 'quota-before-429', 'ordinary-400', '429-before-eof'])
+def test_zai_completed_mixed_numeric_error_keeps_its_classifier(isolated, status, vendor_type, done, kind):
+    from ouroboros.llm_stream import IncompleteProviderStream, ProviderStreamError, RejectedProviderStream
+    from ouroboros.loop_llm_call import classify_llm_exception
+    from ouroboros.loop_transport import owner_provider_answer
+    from ouroboros.transport_custody import attempt_end_known
+
+    call = {'index': 0, 'id': 'one', 'type': 'function', 'function': {'name': 'capture', 'arguments': '{}'}}
+    private = 'Fixture provider detail'
+    mixed = chunk({'tool_calls': [call]}, finish='network_error', error={
+        'code': status, 'type': vendor_type, 'message': private})
+    late_bill = {'choices': [], 'usage': {'prompt_tokens': 10, 'completion_tokens': 2, 'cost': 0.25}}
+    with pytest.raises(RejectedProviderStream if done else IncompleteProviderStream) as caught:
+        run_driver(lambda **_: WireResponse(sse(mixed, late_bill, done=done)), payload(stream=True), _zai_target())
+
+    error = caught.value
+    classification = classify_llm_exception(error)
+    assert (classification.kind, classification.retry_same_request) == (kind, kind == 'provider_transient')
+    if done:
+        assert classification == classify_llm_exception(ProviderStreamError(mixed, private_batch=True))
+    row, = rows(isolated)
+    assert row['cost_usd'] == 0.25
+    assert row['physical_failure']['stream_rejected'] is done
+    assert attempt_end_known(error.physical_attempt_capture, error) is done
+    assert not owner_provider_answer(error, classification)
+    assert private not in json.dumps(row['physical_failure']) and private not in str(error)
 
 
 @pytest.mark.parametrize('ending', ['prior', 'same-frame', 'eof', 'timeout', 'timeout-504', 'timeout-typed', 'standalone'])
