@@ -3,15 +3,15 @@
 A finished copy (plain copy, body candidate or review seat) is read with plain, isolated Git (one inventory of what is
 unsaved in it); past retention its diffs, commits, modes and non-ignored untracked files are captured into its task's
 ``sources.sqlite`` (SHA-256 verified), and it goes with its Git-ignored content, listed with sizes in the residual
-receipt (a review seat no receipt describes also has its ignored ``.review-evidence/`` saved); an interrupted removal of
-a plain copy or of such a seat finishes from that save. What cannot be captured is held; a plain copy is then offered to
-the owner. Preview inspections write zero persistent task bytes (safe for ``storage_free`` previews). Also: the bounded
-adopt-first recovery of a finished child's drive.
+receipt (a review seat no receipt describes also has its ``.review-evidence/`` kept in its home); an interrupted removal
+of a plain copy or of such a seat finishes from that save. What cannot be captured is held; a plain copy is then offered
+to the owner. Preview inspections write zero persistent task bytes (safe for ``storage_free`` previews). Also: the
+bounded adopt-first recovery of a finished child's drive.
 """
 
 from __future__ import annotations
 
-import contextlib, errno, hashlib, json, logging, os, pathlib, re, sqlite3, stat, subprocess, tempfile, time
+import contextlib, errno, hashlib, json, logging, os, pathlib, re, sqlite3, stat, subprocess, tempfile, time, uuid
 from typing import Any, Callable, Dict, List, Mapping, NamedTuple, Optional, Tuple
 
 from ouroboros import utils
@@ -920,18 +920,22 @@ def prepare_review_seat_release(
     the receipt names. For such a seat it is best effort: its callers release the copy whatever this returns, as
     before this capture existed, and a refusal of the whole capture (an ignored repository, commits over the size
     limit, a write the store refuses) can leave even ordinary sibling files unsaved.
-    A seat without a receipt has this capture as its only one and keeps its copy when it refuses. It therefore also saves
-    the reviewer's evidence folder where the repository ignores it, and its receipt is written, in HOME, only after the
-    whole save was read back from the container (``saved_capture``): no receipt ever stands for an unread save, and a
-    later try reuses the rows that are there. A copy its removal left half way goes on that receipt: its remnant is
-    never captured over the save. Run by terminal release and pruning, never by a live thread's next turn, which
-    replaces its predecessor's copy directly."""
-    from ouroboros.delegate_named_evidence import EVIDENCE_DIRNAME, INSTALLATION_SETTINGS_GAP
+    A seat without a receipt has this capture as its only one and keeps its copy when it refuses. It therefore also keeps
+    the reviewer's evidence folder, as the seat's own capture does (``retain_named_evidence``: what it cannot take and
+    installation settings are gaps the receipt names). The whole container save is read back (``saved_capture``) before
+    its receipt is written in HOME: a generation of its own beside whatever an earlier attempt left there, which the
+    marker names last. An attempt that ends without a receipt leaves none, only rows its next try reuses: this save has
+    one address per copy made, never that of a second capture (an older body, after a Restore, would capture a remnant
+    there). A copy its removal left half way goes on that receipt. Run by terminal release and pruning, never by a live
+    thread's next turn, which replaces its predecessor's copy directly."""
+    from ouroboros.delegate_named_evidence import EVIDENCE_DIRNAME, INSTALLATION_SETTINGS_GAP, retain_named_evidence
     from ouroboros.review_checking import CheckingAreaUnavailable, _capture_directory
+    from ouroboros.subagent_worktrees import _force_rmtree
     from ouroboros.utils import atomic_write_json
 
     if receipt is not None and receipt.get("auto_captured"):
         return {"ok": True, "receipt": receipt}
+    generation: Optional[pathlib.Path] = None  # this attempt's own, until its receipt stands
     try:  # an I/O error, its first look at the copy included, refuses (a receipted seat's callers release anyway)
         if area.is_symlink():
             return {"ok": False, "reason": CAPTURE_UNPROVEN}
@@ -946,14 +950,6 @@ def prepare_review_seat_release(
         if (area / ".git").is_symlink() and not (git_meta and git_meta.get("objects")):
             return {"ok": False, "reason": CAPTURE_UNPROVEN}
         work = safe_checkout_work(area, git_meta)
-        if receipt is not None:  # installation settings its own receipt names are never copied
-            private = {str(row.get("path") or "") for row in receipt.get("gaps") or ()
-                       if isinstance(row, dict) and row.get("reason") == INSTALLATION_SETTINGS_GAP}
-            work = {**work, **{key: [rel for rel in work[key] if rel not in private] for key in ("tracked", "untracked")}}
-        else:  # no other receipt keeps the folder the host promised to retain: an ignore rule must not release it
-            named = {rel for rel in work["ignored"] if rel.split("/", 1)[0] == EVIDENCE_DIRNAME}
-            work = {**work, "untracked": [*work["untracked"], *sorted(named)],
-                    "ignored": [rel for rel in work["ignored"] if rel not in named]}
         if not work.get("tip"):
             return {"ok": False, "reason": CAPTURE_UNPROVEN}
         commit_base = _seat_commit_base(area, work, marker)
@@ -962,11 +958,27 @@ def prepare_review_seat_release(
         if any(is_nested_repository_entry(area, rel) for rel in work["ignored"]):
             return {"ok": False, "reason": "nested_repository"}
         ignored = list(work["ignored"])
+        gaps = [] if receipt is None else receipt.get("gaps") or ()
+        if receipt is None:
+            evidence = _capture_directory(home, marker)
+            if evidence.exists():  # an earlier attempt's files and summary stay as they are
+                marker = {**marker, "capture_id": uuid.uuid4().hex}
+                evidence = _capture_directory(home, marker)
+            evidence.mkdir(parents=True)
+            generation = evidence
+            named = retain_named_evidence(area, evidence / "files", gaps)
+            ignored = [rel for rel in ignored if rel.split("/", 1)[0] != EVIDENCE_DIRNAME]
+            prefix, slot = "sole-", f"{home.name}:{area}:{marker.get('created_at')}"
+        else:
+            cap_id = str(marker.get("capture_id") or "")
+            prefix, slot = "seat-", f"seat:{home.name}:{area}:{cap_id}" if cap_id else f"seat:{home.name}:{area}"
+        private = {str(row.get("path") or "") for row in gaps  # installation settings its receipt names are never copied
+                   if isinstance(row, dict) and row.get("reason") == INSTALLATION_SETTINGS_GAP}
+        work = {**work, **{key: [rel for rel in work[key] if rel not in private] for key in ("tracked", "untracked")}}
         capture: Optional[Dict[str, Any]] = None
         saved: Dict[str, List[Any]] = {}
-        cap_id = str(marker.get("capture_id") or "")
         if work["tracked"] or work["untracked"] or ignored or commit_base:
-            tag = "seat-" + hashlib.sha256(os.fsencode(f"seat:{home.name}:{area}:{cap_id}" if cap_id else f"seat:{home.name}:{area}")).hexdigest()[:12]
+            tag = prefix + hashlib.sha256(os.fsencode(slot)).hexdigest()[:12]
             capture = capture_workspace_to_container(
                 pathlib.Path(data_root), task_id, area, work, ignored, source_tag=tag, commit_base=commit_base, git=git_meta,
                 skip_untakeable=receipt is not None, saved=saved,
@@ -975,13 +987,14 @@ def prepare_review_seat_release(
             return {"ok": True, "receipt": receipt}
         if capture:
             saved_capture(pathlib.Path(data_root), {"task_id": task_id, "path": str(area)}, {"source_tag": tag, "saved": saved})
-        evidence_dir = _capture_directory(home, marker)
         receipt = {
-            "status": "retained", "auto_captured": True, "evidence_dir": str(evidence_dir),
-            "source": dict(marker.get("source") or {}), **({"residual_capture": capture} if capture else {}),
-            "cleanup_error": "",
+            "status": "partial" if gaps else "retained", "auto_captured": True, "evidence_dir": str(evidence),
+            "source": dict(marker.get("source") or {}), "gaps": gaps, "named_evidence": named,
+            **({"residual_capture": capture} if capture else {}), "cleanup_error": "",
         }
-        atomic_write_json(evidence_dir / "summary.json", receipt)
+        atomic_write_json(evidence / "summary.json", receipt)
+        atomic_write_json(home / "checking.json", marker)
+        generation = None
         return {"ok": True, "receipt": receipt}
     except ResidualCaptureRefused as exc:
         log.debug("Seat %s release preparation refused (%s)", home, exc.reason, exc_info=True)
@@ -989,6 +1002,11 @@ def prepare_review_seat_release(
     except (OSError, sqlite3.Error, subprocess.SubprocessError, ValueError, CheckingAreaUnavailable):
         log.debug("Seat %s release preparation refused", home, exc_info=True)
         return {"ok": False, "reason": CAPTURE_UNPROVEN}
+    finally:
+        if generation is not None:
+            _force_rmtree(generation)
+            with contextlib.suppress(OSError):
+                home.rmdir()  # one a cleanup had removed, made here for this generation alone
 
 
 def _is_transient_adopt_error(exc: BaseException) -> bool:

@@ -220,27 +220,24 @@ def _save_unreceipted(data_root: Any, home: pathlib.Path, area: pathlib.Path, ma
     """``(receipt, hold)`` of a copy no receipt describes: its residual capture, the only save it gets, and why the copy
     stays (``""``: it may go). The receipt goes where ``_receipt`` reads it: the home of the OPERATION that holds the
     copy, which for a thread's turn and an explicit successor is not HOME, whose own receipt may be the predecessor's.
-    When a cleanup removed that home, its marker is made again from HOME's, which records the same basis (as a thread's
-    next turn makes it), once the save stands. While that home keeps a copy of its own, a receipt there would stand for
-    that copy, so this one waits."""
-    from ouroboros.utils import atomic_write_json
+    When a cleanup removed that home, its marker is made again with the receipt from HOME's, which records the same basis
+    (as a thread's next turn makes it). While that home keeps a copy of its own, a receipt there would stand for that
+    copy, so this one waits; so does a copy that names no operation, whose save would have no address."""
     from ouroboros.workspace_residual import CAPTURE_UNPROVEN, prepare_review_seat_release
 
     task_id = str(marker.get("task_id") or "")
     reader = seat_dir(data_root, task_id, operation)
-    if reader.name != home.name and _copy_present(reader):
+    if not operation or reader.name != home.name and _copy_present(reader):
         return {}, CAPTURE_UNPROVEN
     try:
-        named, gone = json.loads((reader / "checking.json").read_text(encoding="utf-8")), False
+        named = json.loads((reader / "checking.json").read_text(encoding="utf-8"))
     except FileNotFoundError:
         kept = ("schema", "created_at", "task_id", "source", "area", "thread_seat", "thread_id", "git")
-        named, gone = {**{key: marker[key] for key in kept if key in marker}, "operation_id": operation,
-                       **({} if marker.get("thread_seat") else {"held_home": str(marker.get("operation_id") or "")})}, True
+        named = {**{key: marker[key] for key in kept if key in marker}, "operation_id": operation,
+                 **({} if marker.get("thread_seat") else {"held_home": str(marker.get("operation_id") or "")})}
     auto = prepare_review_seat_release(pathlib.Path(data_root), task_id, area, reader, marker=named)
     if not auto.get("ok"):
         return {}, str(auto.get("reason") or CAPTURE_UNPROVEN)
-    if gone:
-        atomic_write_json(reader / "checking.json", named)
     receipt = _receipt(data_root, task_id, operation)  # only what the pass itself will read counts
     return receipt, "" if receipt.get("status") in _RECEIPTED else CAPTURE_UNPROVEN
 

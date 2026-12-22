@@ -909,18 +909,29 @@ def _kept_copy(tmp_path, layout="one_shot", *, seat="plan_review:seat"):
 
 
 def _saved(root, receipt):
-    """What RECEIPT's residual capture holds, through the container's own reader: ``(each saved file's bytes by path,
-    the ignored entries it only lists, the commit bundle)``."""
+    """What RECEIPT's save holds, through its readers: ``(each saved file's bytes by path, from the task's container and
+    the reviewer's evidence from the receipt's own folder; the ignored entries it only lists; the commit bundle)``."""
     from ouroboros import task_source_store as tss
 
     capture, read = receipt["residual_capture"], lambda rel: tss.get_source_bytes(root, TASK, rel)
     files = {rel: read(entry["blob"]) for rel, entry in json.loads(read(capture["manifest"]))["files"].items()
              if entry["type"] == "file"}
+    files.update((row["path"], (Path(receipt["evidence_dir"]) / "files" / row["path"]).read_bytes())
+                 for row in receipt["named_evidence"])
     return files, [row["path"] for row in json.loads(read(capture["receipt"]))["released_ignored"]], read(capture["bundle"])
 
 
 def _held(report):
     return [row["class"] for row in report["holds"]]
+
+
+def _half_removed(monkeypatch, area, gone=("f.txt", "note.txt")):
+    """A removal of AREA that stops after some of its files went (a file a process still holds)."""
+    from ouroboros import subagent_worktrees as sw
+
+    real = sw._force_rmtree
+    monkeypatch.setattr(sw, "_force_rmtree", lambda path: [(area / name).unlink() for name in gone]
+                        if Path(path) == area else real(path))
 
 
 def _over(monkeypatch, root, area, proof):
@@ -939,9 +950,9 @@ def _over(monkeypatch, root, area, proof):
     *(("ended_task", layout) for layout in ("one_shot", "thread", "thread_home_gone", "successor_home_gone"))])
 def test_a_copy_without_a_receipt_goes_once_everything_it_holds_reads_back(tmp_path, monkeypatch, layout, proof):
     """A copy without a receipt has one save left, whichever proof says nobody uses it any more. It holds what the
-    reviewer changed, added and committed and the evidence folder the host promises to keep, though the repository
-    ignores it; other ignored outputs are listed. Its receipt stands where the pass reads it, in the home of the
-    operation that holds the copy (made again when a cleanup removed it), never on the predecessor's receipt."""
+    reviewer changed, added and committed and, whole, the evidence folder the host promises to keep, though the
+    repository ignores it; other ignored outputs are listed. Its receipt stands where the pass reads it, in the home of
+    the operation that holds the copy (made again when a cleanup removed it), never on the predecessor's receipt."""
     root, area, operation = _kept_copy(tmp_path, layout)
     predecessor, tip = rc._receipt(root, TASK, "op-1"), _git(area, "rev-parse", "HEAD")
     source = json.loads((area.parent / "checking.json").read_text(encoding="utf-8"))["source"]
@@ -950,7 +961,7 @@ def test_a_copy_without_a_receipt_goes_once_everything_it_holds_reads_back(tmp_p
     report = rp.prune_review_checkouts(root, set(), now=time.time() + LATER)
     assert (report["released"], report["errors"]) == (1, []) and not area.exists()
     receipt = rc._receipt(root, TASK, operation)
-    assert (receipt["status"], receipt["auto_captured"], receipt["source"]) == ("retained", True, source)
+    assert (receipt["status"], receipt["auto_captured"], receipt["source"], receipt["gaps"]) == ("retained", True, source, [])
     files, listed, bundle = _saved(root, receipt)
     assert (files["f.txt"], files["note.txt"]) == (b"edited\n", b"a new file\n")
     assert files[f"{rc.EVIDENCE_DIRNAME}/finding.txt"] == FINDING and listed == ["run.log"]
@@ -968,13 +979,13 @@ def test_a_copy_without_a_receipt_goes_once_everything_it_holds_reads_back(tmp_p
 def test_a_save_that_does_not_read_back_keeps_the_copy_and_is_never_overwritten(tmp_path, monkeypatch, lost, proof):
     """The save answered, yet what it wrote is not there when it is read back: a file's row in the container (each row
     was verified as it was written), or the receipt itself. Nothing is left that a later pass could release the copy on,
-    and the copy and its marker stay as they were. The next pass saves the copy and lets it go; every row that survived
-    stands as first saved."""
+    a home made for that receipt included, and the copy stays as it was. The next pass saves the copy and lets it go: it
+    adds what was lost and nothing else, and every row that survived stands as first saved."""
     from ouroboros import task_source_store as tss
     from ouroboros import workspace_residual as wr
 
-    root, area, operation = _kept_copy(tmp_path)
-    marker, gone = (area.parent / "checking.json").read_bytes(), set()
+    root, area, operation = _kept_copy(tmp_path, "thread_home_gone" if lost == "a_saved_file" else "one_shot")
+    gone, home = set(), rc.seat_dir(root, TASK, operation)
     _over(monkeypatch, root, area, proof)
     name = "capture_workspace_to_container" if lost == "a_saved_file" else "prepare_review_seat_release"
     real = getattr(wr, name)
@@ -996,14 +1007,14 @@ def test_a_save_that_does_not_read_back_keeps_the_copy_and_is_never_overwritten(
         fault.setattr(wr, name, loses)
         report = rp.prune_review_checkouts(root, set(), now=time.time() + LATER)
     assert (report["released"], _held(report)) == (0, ["capture_unproven"])
-    assert rc._receipt(root, TASK, operation).get("status") not in rc._RECEIPTED
-    assert (area / "note.txt").read_bytes() == b"a new file\n" and (area.parent / "checking.json").read_bytes() == marker
+    assert rc._receipt(root, TASK, operation) == {} and home.exists() == (lost == "the_receipt")
+    assert (area / "note.txt").read_bytes() == b"a new file\n" and (area / rc.EVIDENCE_DIRNAME / "finding.txt").is_file()
     first = rows()
 
     assert rp.prune_review_checkouts(root, set(), now=time.time() + LATER)["released"] == 1 and not area.exists()
     assert _saved(root, rc._receipt(root, TASK, operation))[0]["note.txt"] == b"a new file\n"
     again = rows()
-    assert first and {path: again[path] for path in first} == first and gone <= set(again)
+    assert first and {path: again[path] for path in first} == first and set(again) - set(first) == gone
 
 
 @pytest.mark.parametrize("obstacle, reason", [
@@ -1137,48 +1148,168 @@ def test_an_ended_tasks_copy_its_capture_refuses_stays_whole(tmp_path, monkeypat
     assert _saved(root, rc._receipt(root, TASK, operation))[0]["note.txt"] == b"a new file\n"
 
 
-def test_an_interrupted_removal_never_lands_on_the_save_that_allowed_it(tmp_path, monkeypatch):
-    """A removal that stops half way leaves a remnant under the receipt its save wrote. Its release at a later pass
-    saves nothing again: a second capture would put "missing" over the reviewer's files."""
-    from ouroboros import subagent_worktrees as sw
+@pytest.mark.parametrize("body", ["this", "older"])
+def test_an_interrupted_removal_never_lands_on_the_save_that_allowed_it(tmp_path, monkeypatch, body):
+    """A removal that stops half way leaves a remnant under the receipt its save wrote. Its release at a later pass saves
+    nothing again: a second capture would put "missing" over the reviewer's files. An older body, after a Restore, does
+    capture such a remnant a second time, under the address its own seats have always had: never this save's."""
+    import hashlib
+
+    from ouroboros import workspace_residual as wr
 
     root, area, operation = _kept_copy(tmp_path)
     monkeypatch.setattr(rc, "_git_delta", _boom)
     _custody(monkeypatch, settled=[area])
-
-    def half(path):
-        for name in ("f.txt", "note.txt") if Path(path) == area else ():
-            (area / name).unlink()
-
     with monkeypatch.context() as stopped:
-        stopped.setattr(sw, "_force_rmtree", half)
+        _half_removed(stopped, area)
         report = rp.prune_review_checkouts(root, set(), now=time.time() + LATER)
     assert _held(report) == ["removal_failed"] and area.is_dir() and not (area / "note.txt").exists()
     first = _saved(root, rc._receipt(root, TASK, operation))
     assert (first[0]["f.txt"], first[0]["note.txt"]) == (b"edited\n", b"a new file\n")
-    assert rp.prune_review_checkouts(root, set(), now=time.time() + LATER)["released"] == 1 and not area.exists()
+    if body == "older":  # the second capture of 35ff88b6: its key, its writer
+        marker = json.loads((area.parent / "checking.json").read_text(encoding="utf-8"))
+        slot = ":".join(filter(None, ("seat", area.parent.name, str(area), marker.get("capture_id"))))
+        for key in (slot, f"seat:{area.parent.name}:{area}"):
+            work = wr.safe_checkout_work(area, marker["git"])
+            wr.capture_workspace_to_container(
+                root, TASK, area, work, work["ignored"], commit_base=wr._seat_commit_base(area, work, marker),
+                source_tag="seat-" + hashlib.sha256(key.encode()).hexdigest()[:12], git=marker["git"], skip_untakeable=True)
+    else:
+        assert rp.prune_review_checkouts(root, set(), now=time.time() + LATER)["released"] == 1 and not area.exists()
     assert _saved(root, rc._receipt(root, TASK, operation)) == first
+
+
+def test_a_failed_attempt_keeps_its_record_beside_the_save_that_let_the_copy_go(tmp_path, monkeypatch):
+    """What a seat's own capture could not do, and what it kept, is history: its folder and summary stay byte for byte.
+    The save that follows is a generation of its own, named by the marker only once its receipt stands; an attempt that
+    ends without a receipt leaves none."""
+    from ouroboros import delegate_named_evidence
+
+    root, area, operation = _kept_copy(tmp_path)
+    monkeypatch.setattr(rc, "_git_delta", _boom)
+    _custody(monkeypatch, settled=[area])
+    home = area.parent
+    assert _held(rp.prune_review_checkouts(root, set())) == ["younger_than_retention"]  # its own capture failed first
+    failed = {path: path.read_bytes() for path in (home / "evidence").rglob("*") if path.is_file()}
+    assert rc._receipt(root, TASK, operation)["status"] == "capture_failed" and len(failed) == 2
+    marker = (home / "checking.json").read_bytes()
+
+    real, calls = delegate_named_evidence.retain_named_evidence, []
+
+    def second_copier_fails(*args, **kwargs):  # the seat's own capture runs first in every pass
+        calls.append(args)
+        kept = real(*args, **kwargs)
+        return _boom() if len(calls) == 2 else kept
+
+    with monkeypatch.context() as fault:
+        fault.setattr(delegate_named_evidence, "retain_named_evidence", second_copier_fails)
+        assert _held(rp.prune_review_checkouts(root, set(), now=time.time() + LATER)) == ["capture_unproven"]
+    assert len(calls) == 2 and [path.name for path in home.glob("evidence*")] == ["evidence"]
+    assert (home / "checking.json").read_bytes() == marker
+
+    assert rp.prune_review_checkouts(root, set(), now=time.time() + LATER)["released"] == 1 and not area.exists()
+    receipt = rc._receipt(root, TASK, operation)
+    assert receipt["auto_captured"] is True and Path(receipt["evidence_dir"]) != home / "evidence"
+    assert {path: path.read_bytes() for path in failed} == failed
+
+
+@pytest.mark.parametrize("fixture", ["bare_repository", "file_named_head", "repository_beside_a_staged_file", "link",
+                                     "settings_value", "other_spelling"])
+def test_what_a_reviewer_keeps_in_the_evidence_folder_is_saved_whole_or_holds_the_copy(tmp_path, monkeypatch, fixture):
+    """The folder is kept by its ordinary owner, which walks it itself, however a case-insensitive disk spells its name.
+    A repository Git lists as one, a bare one too, holds the copy as it does anywhere among ignored entries; a file that
+    is only named HEAD does not. A repository Git does not list, since the outer index holds a file beside it, is kept
+    with its objects. A link and a file with this installation's settings are gaps the receipt names, and the container
+    does not take that file either where the repository does not ignore the folder."""
+    from ouroboros import secret_masking
+    from ouroboros import task_source_store as tss
+
+    root, area, operation = _kept_copy(tmp_path)
+    folder, value = area / rc.EVIDENCE_DIRNAME, b"a-key-of-this-installation"
+    lab = folder / "lab"
+    if fixture == "other_spelling":
+        folder.rename(folder.with_name(folder.name.upper()))
+    elif fixture == "settings_value":
+        monkeypatch.setattr(secret_masking, "installation_secret_bytes", lambda: (value,))
+        (area / ".gitignore").write_text("*.log\n", encoding="utf-8")
+        lab.write_bytes(b"settings: " + value)
+    elif fixture == "link":
+        if os.name == "nt":
+            pytest.skip("symlinks need privileges on Windows")
+        lab.symlink_to(area / "f.txt")
+    elif fixture == "file_named_head":
+        lab.mkdir()
+        (lab / "HEAD").write_bytes(b"where the measurement started\n")
+    else:
+        tip = _own_repository(tmp_path / "measured")
+        if fixture == "bare_repository":
+            _git(tmp_path, "clone", "-q", "--bare", str(tmp_path / "measured"), str(lab))
+        else:
+            lab.mkdir()
+            (lab / "outer.txt").write_bytes(b"a file of the outer index\n")
+            _git(area, "add", "-f", f"{rc.EVIDENCE_DIRNAME}/lab/outer.txt")
+            shutil.copytree(tmp_path / "measured", lab, dirs_exist_ok=True)
+    monkeypatch.setattr(rc, "_git_delta", _boom)
+    _custody(monkeypatch, settled=[area])
+
+    report = rp.prune_review_checkouts(root, set(), now=time.time() + LATER)
+    receipt = rc._receipt(root, TASK, operation)
+    if fixture == "bare_repository":
+        assert (report["released"], _held(report)) == (0, ["nested_repository"]) and (lab / "HEAD").is_file()
+        assert receipt["status"] == "capture_failed"
+        return
+    files = _saved(root, receipt)[0]
+    assert report["released"] == 1 and not area.exists() and FINDING in files.values()
+    if fixture == "file_named_head":
+        assert files[f"{rc.EVIDENCE_DIRNAME}/lab/HEAD"] == b"where the measurement started\n"
+    elif fixture == "repository_beside_a_staged_file":
+        kept = Path(receipt["evidence_dir"]) / "files" / rc.EVIDENCE_DIRNAME / "lab"
+        assert _git(kept, "rev-parse", "HEAD") == tip and _git(kept, "show", "HEAD:sample.tsv") == "136.20"
+    reason = {"link": "evidence_symlink", "settings_value": "installation_settings"}.get(fixture)
+    assert [(gap["path"], gap["reason"]) for gap in receipt["gaps"]] == (
+        [(f"{rc.EVIDENCE_DIRNAME}/lab", reason)] if reason else [])
+    assert receipt["status"] == ("partial" if reason else "retained")
+    assert not any(value in tss.get_source_bytes(root, TASK, row["path"]) for row in tss.list_sources(root, TASK))
 
 
 @pytest.mark.parametrize("layout", ["thread_home_gone", "successor_home_gone"])
 def test_a_home_made_again_for_its_receipt_is_held_by_the_copy_and_finished_after_it(tmp_path, monkeypatch, layout):
     """The home a cleanup removed comes back with the receipt of the copy's only save. While that copy still stands (its
     removal stopped), Storage -> Free holds the home as any home a copy names, so the receipt is not taken from under
-    the copy again. With the copy gone it is an ordinary finished home: offered, and removed whole."""
-    from ouroboros import subagent_worktrees as sw
-
+    the copy again, and no successor is given a copy on its way out. With the copy gone it is an ordinary finished home:
+    offered, and removed whole."""
     root, area, operation = _kept_copy(tmp_path, layout)
     home = rc.seat_dir(root, TASK, operation)
-    _over(monkeypatch, root, area, "ended_task")
+    seed_result(root, TASK, {"status": "completed"})
+    _custody(monkeypatch, settled=[area])
+    released = (False, "the copy was already released; its saved receipt is evidence, not a restored copy")
     with monkeypatch.context() as stopped:
-        stopped.setattr(sw, "_force_rmtree", lambda _path: None)
+        _half_removed(stopped, area)
         assert _held(rp.prune_review_checkouts(root, set(), now=time.time() + LATER)) == ["removal_failed"]
     assert area.is_dir() and rc._receipt(root, TASK, operation)["status"] == "retained"
     assert _listed(root)[home.name] == ("in_use", "seat_checking")
     assert rp.retire_seat_home(root, home, OVER, {}) == "in_use" and home.is_dir()
+    assert review_continuation.checking_copy_holder(root, TASK, operation) == released
     assert rp.prune_review_checkouts(root, set(), now=time.time() + LATER)["released"] == 1 and not area.exists()
+    assert review_continuation.checking_copy_holder(root, TASK, operation) == released
     assert _listed(root)[home.name] == ("offer", "")
     assert rp.retire_seat_home(root, home, OVER, {}) == "" and not home.exists()
+
+
+def test_a_copy_that_names_no_operation_waits(tmp_path, monkeypatch):
+    """Its save would have no address the pass can read back, and two such copies of one task would share it: the copy
+    stays, nothing is written, and no home is made for the empty name. With its operation named again it goes."""
+    root, area, operation = _kept_copy(tmp_path)
+    path = area.parent / "checking.json"
+    recorded = path.read_text(encoding="utf-8")
+    path.write_text(json.dumps({**json.loads(recorded), "operation_id": ""}), encoding="utf-8")
+    monkeypatch.setattr(rc, "_git_delta", _boom)
+    _custody(monkeypatch, settled=[area])
+    report = rp.prune_review_checkouts(root, set(), now=time.time() + LATER)
+    assert (report["released"], _held(report)) == (0, ["capture_unproven"]) and (area / "note.txt").is_file()
+    assert not rc.seat_dir(root, TASK, "").exists()
+    path.write_text(recorded, encoding="utf-8")
+    assert rp.prune_review_checkouts(root, set(), now=time.time() + LATER)["released"] == 1 and not area.exists()
 
 
 def test_a_copy_never_takes_the_receipt_of_the_copy_its_operation_keeps(tmp_path, monkeypatch):
