@@ -40,7 +40,10 @@ from ouroboros.skill_token import SkillToken
 #      payload is refused it. A payload relying on it declares 2.6, so an older host refuses it before import.
 # 2.7: no method changes; a place-bound finish is a record wherever its connector declares a message door (owner 21.11,
 #      1A). A connector that stops following work for finals declares 2.7, so an older host refuses it before import.
-PLUGIN_API_VERSION = "2.7"
+# 2.8: model routing and host model/source calls: ``register_model_router``
+#      (``model_router``) and, inside a bound tool or router call, ``ask_model`` (``ask_model``) and ``read_source``
+#      (``read_sources``) through the host, which keeps the keys, the payment, Stop and the recipient check.
+PLUGIN_API_VERSION = "2.8"
 # The generation an extension WITHOUT the manifest field binds against —
 # "absent ≡ 1.3 by construction" (owner-ratified §6.1-Δ; deliberately NOT 1.4).
 LEGACY_PLUGIN_API_GENERATION = "1.3"
@@ -88,7 +91,7 @@ MATRIX_CAPABILITIES: frozenset[str] = frozenset({
     "register_tool", "register_route", "register_ws_handler", "register_ui_tab",
     "register_settings_section", "send_ws_message", "register_companion_process",
     "register_supervised_task", "subscribe_event", "on_unload", "register_realtime_provider", "register_live_conversation",
-    "refresh_companion_process",
+    "refresh_companion_process", "register_model_router",
 })
 
 # Runtime-access/introspection methods always available in every execution mode
@@ -96,6 +99,7 @@ MATRIX_CAPABILITIES: frozenset[str] = frozenset({
 ALWAYS_AVAILABLE_CAPABILITIES: frozenset[str] = frozenset({
     "log", "get_settings", "get_state_dir", "skill_job_dir",
     "get_skill_token", "get_runtime_info", "read_memory", "get_settings_state", "get_stop_state",
+    "ask_model", "read_source",
 })
 
 # Capabilities a short-lived OUT_OF_PROCESS child cannot use directly: a persistent
@@ -215,6 +219,7 @@ def plugin_api_surface_fingerprint() -> str:
 # change without a version bump) refuses negotiation until the version is
 # bumped and the new fingerprint recorded here.
 PLUGIN_API_SURFACE_FINGERPRINTS: Dict[str, str] = {
+    "2.8": "84fb3f85982f4a166880bafd485ae6ecb29d2072374b0e58939376746bf2bcde",
     "2.7": "6c8caf340396e1e1f091a54a401c846c19635cc45156c8d20a91712f667996cc",
     "2.6": "0f47e50817ed993991d5cf163af8bbc4de737d454fdb8f09eb962ed6bf2cf8fa",
     "2.5": "b1539cbdb03a6b4d05111f645c94f9de32c3113b36be68d21fd6cc8d809a5a52",
@@ -387,6 +392,22 @@ class PluginAPI(Protocol):
         names ordinary permitted schemas the feature's frame needs from its first send.
         Residency grants no additional authority. No serializable
         request grants the port.
+        """
+        ...
+
+    def register_model_router(self, name: str, handler: Callable[[Dict[str, Any]], Optional[Dict[str, Any]]], *,
+                              title: str, description: str = "", timeout_sec: int = 30) -> None:
+        """Register a model router as ``<skill>:<name>`` (2.8). Requires ``model_router``; both execution modes.
+
+        ``handler(request)`` is synchronous. It answers the host's ``ouroboros.model_route/1`` request
+        (``contracts/model_routing.py``: the work, its conversation, decisions, the offered ``options`` and the
+        ``default``, as far as the owner's routing policy lets the router read) with ``{"option": <offered id>,
+        "reason": <short text>}``, or ``None`` to abstain. It runs only while the owner's routing policy names this
+        router, inside that work's admission and Stop, for at most ``timeout_sec`` (1-300 s) and never past the
+        work's own deadline. Inside it ``ask_model`` asks the policy's evaluator model, ``read_source`` reads
+        further pages of the request's refs and ``read_memory`` is ``unavailable``. ``None`` lets the host take the
+        request's ``default``. An option that is not offered and available, an exception or a late answer is refused,
+        and which model runs then is the host's decision. ``title`` and ``description`` name the router in Settings.
         """
         ...
 
@@ -569,8 +590,9 @@ class PluginAPI(Protocol):
         ...
 
     def get_stop_state(self) -> Dict[str, Any]:
-        """Whether the tool call running in this context may start a further action (2.6): a host read with no
-        argument, permission or grant. The host names the call and its task; the extension never does.
+        """Whether the tool call (2.6) or model router call (2.8) running in this context may start a further
+        action: a host read with no argument, permission or grant. The host names the call and its task; the
+        extension never does.
 
         Ask as the last step before each new independent action of a call, after its preparation (the first one
         included: the next request of a message sent in parts, the next key chord). The answer is exactly
@@ -582,8 +604,8 @@ class PluginAPI(Protocol):
         be read; unknown is never "no Stop"). ``unbound`` (``reason`` ``unbound``): no call of this skill is bound
         where it asks; it permits nothing either. In process the binding is the call's context (its thread, its async
         task and contexts copied from them), so a thread started without it, a route, a WebSocket handler or a
-        companion is unbound; out of process a tool call's child binds that one call for all its threads until
-        it returns. Graceful Stop (Wrap up), Pause, deadlines and the call's own end are not read.
+        companion is unbound; out of process a tool or router call's child binds that one call for all its threads
+        until it returns. Graceful Stop (Wrap up), Pause, deadlines and the call's own end are not read.
         The first ``stop`` holds for the rest of the call. The host preserves any independent error or timeout,
         annotating it with the refusal; only a non-error completion is typed as a refusal. A returned report
         stays the extension's data. On anything but ``continue`` start nothing more, return what ran with its
@@ -611,8 +633,40 @@ class PluginAPI(Protocol):
         ``documents``, ``history``, ``relations``) by an opaque ``cursor``; ``document`` reads one ``address``
         (``record``, ``note``, ``file``, ``entry``) by code-point ``start``/``length`` bound to a ``revision``;
         ``changes`` returns chronicle records after a ``position``. The host names the data root; no memory
-        source is written, activated or created, though the chronicle's derived index may catch up. Synchronous
+        source is written, activated or created, though the chronicle's derived index may catch up. Inside a model
+        router's call it is ``unavailable``: a router reads its work only through ``read_source``. Synchronous
         I/O: call it off the event loop (a sync handler or ``asyncio.to_thread``). A refusal raises ``MemoryReadError``.
+        """
+        ...
+
+    def ask_model(self, messages: Sequence[Mapping[str, str]], *, max_tokens: Optional[int] = None,
+                  timeout_sec: Optional[float] = None) -> Dict[str, Any]:
+        """Ask the model the owner bound to this extension (2.8), without tools.
+
+        ``messages`` is a list of ``{"role": "system" | "user" | "assistant", "content": str}``. Requires
+        ``ask_model`` and a bound call: a router's call, or a tool call of this skill made for a task; a route, a
+        WebSocket handler, a companion or a thread started without the call's context is ``unbound``. The owner's
+        routing policy names the model (its evaluator inside a router, the skill's tool model otherwise); the host
+        checks the recipient, pays from the calling task's budget and keeps the call's Stop and deadline, and the
+        provider key never reaches the extension. Returns ``{"text", "model", "truncated", "usage"}``: ``truncated``
+        is true when the model stopped at its output limit, ``usage`` holds ``input_tokens``, ``output_tokens`` and
+        ``cost_usd`` (``None`` when unknown). Synchronous: call it off the event loop. A refusal raises
+        ``HostCallError``; ``context_overflow`` means the request did not fit the bound model's context window.
+        """
+        ...
+
+    def read_source(self, ref: str, *, start: int = 0, limit: Optional[int] = None) -> Dict[str, Any]:
+        """Read one source of the calling work by ``ref`` (2.8).
+
+        A ref comes from the router request or an earlier page (``refs``; ``"work"`` is the work itself). Requires
+        ``read_sources`` and a bound call: a router reads what its request offered, a tool what the owner's routing
+        policy lets this skill read (``reads``). Returns ``{"ref", "kind", "author", "ts", "text", "complete", "next",
+        "refs"}`` and the kind's further fields: ``text`` from code point ``start``, at most ``limit`` code points,
+        and ``next`` the start of the rest (``None`` once ``complete``); a conversation page's ``text`` is its rows as
+        JSON and its ``previous`` the ref of the page before it. It reads no path, no memory address and no other
+        work's source;
+        ``read_memory`` stays the separate whole-memory read. Synchronous: call it off the event loop. A refusal
+        raises ``HostCallError``.
         """
         ...
 
@@ -628,6 +682,22 @@ class MemoryReadError(Exception):
     def __init__(self, code: str, message: str, *, current_revision: Optional[str] = None) -> None:
         super().__init__(f"{code}: {message}")
         self.code, self.message, self.current_revision = code, message, current_revision
+
+
+HOST_CALL_CODES: frozenset[str] = frozenset({
+    "not_permitted", "unbound", "not_found", "too_large", "stopped", "budget", "deadline",
+    "model_unavailable", "recipient_unconfirmed", "context_overflow", "failed", "invalid",
+})
+
+
+class HostCallError(Exception):
+    """A refused host call (2.8): ``ask_model``, ``read_source`` or a model router's dispatch. ``code`` is one of
+    ``HOST_CALL_CODES`` (``invalid``: malformed arguments or answer; an unknown code reads ``failed``)."""
+
+    def __init__(self, code: str, message: str = "") -> None:
+        code = code if code in HOST_CALL_CODES else "failed"
+        super().__init__(f"{code}: {message}" if message else code)
+        self.code, self.message = code, message
 
 
 def normalize_extension_route_methods(methods: Any, *, subject: str) -> tuple[str, ...]:
@@ -655,7 +725,8 @@ def normalize_extension_route_methods(methods: Any, *, subject: str) -> tuple[st
 
 
 __all__ = [
-    "PluginAPI", "ExtensionRegistrationError", "MemoryReadError", "FORBIDDEN_SKILL_SETTINGS",
+    "PluginAPI", "ExtensionRegistrationError", "MemoryReadError", "HostCallError", "HOST_CALL_CODES",
+    "FORBIDDEN_SKILL_SETTINGS",
     "PLUGIN_API_VERSION", "LEGACY_PLUGIN_API_GENERATION",
     "PLUGIN_API_SURFACE_FINGERPRINTS", "PluginAPINegotiation", "RuntimeInfo",
     "VALID_EXTENSION_PERMISSIONS", "VALID_EXTENSION_ROUTE_METHODS",

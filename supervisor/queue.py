@@ -500,7 +500,7 @@ def enqueue_task(
     t = dict(task)
     task_id = str(t.get("id") or "").strip()
     readmitted = (_HOST_READMISSION.get() or ("",))[0] == task_id != ""
-    from ouroboros.consciousness_authority import work_kind
+    from ouroboros.consciousness_authority import is_own_work, work_kind
     from ouroboros.server_restart import agent_restart_pending
     from ouroboros.route_choice import capture_lead, start_refusal
     metadata = t.get("metadata") if isinstance(t.get("metadata"), dict) else {}
@@ -561,29 +561,25 @@ def enqueue_task(
             return t
         if require_unique_id and task_id:
             # Exact-id ownership wins over malformed-depth replay.
-            live_duplicate = task_id in RUNNING or any(
+            if task_id in RUNNING or any(
                 isinstance(row, dict) and str(row.get("id") or "") == task_id
                 for row in PENDING
-            )
-            if live_duplicate:
-                if ADMISSION_RESERVATIONS.get(task_id) == admission_token:
-                    ADMISSION_RESERVATIONS.pop(task_id, None)
-                t["_admission_blocked"] = "duplicate_task_id"
-                return t
-            try:
-                from ouroboros.routing_wait import is_own_admission_stub
-                from ouroboros.task_results import load_task_result
-                stored = load_task_result(DRIVE_ROOT, task_id, strict=True)
-                # The emitted promote stub (#1160) belongs to THIS admission token:
-                # its own enqueue reads around it, any other row still owns the id.
-                if stored and not is_own_admission_stub(stored, admission_token):
-                    if ADMISSION_RESERVATIONS.get(task_id) == admission_token:
-                        ADMISSION_RESERVATIONS.pop(task_id, None)
-                    t["_admission_blocked"] = "duplicate_task_id"
-                    return t
-            except Exception:
-                log.warning("Fresh task-id lookup failed for %s", task_id, exc_info=True)
-                t["_admission_blocked"] = "task_id_lookup_failed"
+            ):
+                id_refusal = "duplicate_task_id"
+            else:
+                try:
+                    from ouroboros.routing_wait import is_own_admission_stub
+                    from ouroboros.task_results import load_task_result
+
+                    stored = load_task_result(DRIVE_ROOT, task_id, strict=True)
+                    # The emitted promote stub (#1160) belongs to THIS admission token:
+                    # its own enqueue reads around it, any other row still owns the id.
+                    id_refusal = "duplicate_task_id" if stored and not is_own_admission_stub(stored, admission_token) else ""
+                except Exception:
+                    log.warning("Fresh task-id lookup failed for %s", task_id, exc_info=True)
+                    id_refusal = "task_id_lookup_failed"
+            if id_refusal:
+                t["_admission_blocked"] = id_refusal
                 if ADMISSION_RESERVATIONS.get(task_id) == admission_token:
                     ADMISSION_RESERVATIONS.pop(task_id, None)
                 return t
@@ -742,10 +738,14 @@ def enqueue_task(
                         # An uncited start meets my human's choice for its room as committed now, whenever they made
                         # it (``start_refusal``; the Main chat's is judged at the start alone). A refusal admits
                         # nothing; the room and binding its promotion registered stay.
-                        if require_unique_id and t.get("source") == "promote_chat_to_task" and (
-                                refusal := start_refusal(t, project)):
+                        promoted = require_unique_id and t.get("source") == "promote_chat_to_task"
+                        if promoted and (refusal := start_refusal(t, project)):
                             raise ProjectAdmissionError("project_routing_fence_changed", refusal)
                         capture_lead(t, DRIVE_ROOT, project=project, admitted=True, settings=lead_settings)
+                        if promoted and is_own_work(t["metadata"]):  # old event or ruled room, same host-stamped origin
+                            from ouroboros.route_rules import INTENT_KEY
+
+                            t["metadata"].pop(INTENT_KEY, None)
                     PENDING.append(t)
                     _record_admitted_closure(task_id, project_id, project, fresh=not (restoring_snapshot or readmitted))
         except (OSError, ValueError, TypeError, RuntimeError) as exc:

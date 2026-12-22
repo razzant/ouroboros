@@ -130,6 +130,8 @@ SETTINGS_DEFAULTS = {**UPDATE_SETTINGS_DEFAULTS,
     # Blank follows Main / is Default. Never a role's key: no role's model, account, window or tier moves with them.
     "OUROBOROS_MAIN_CHAT_MODEL": "",
     "OUROBOROS_MAIN_CHAT_PROCESSING": "",
+    "OUROBOROS_MAIN_CHAT_RULES": False,
+    "OUROBOROS_MODEL_ROUTING": None,
     # Worker lanes; empty means "use OUROBOROS_MODEL" (one model by default, per-lane
     # override optional). HEAVY = mutative first-level subagents; LIGHT = auto/deep bulk.
     "OUROBOROS_MODEL_HEAVY": OPENROUTER_DEFAULTS["heavy"],
@@ -588,13 +590,14 @@ _DISK_AUTHORED_SETTINGS = ("OUROBOROS_CONTEXT_MODE", "OUROBOROS_CONTEXT_MODE_AUT
                           "OUROBOROS_DESKTOP_KEEP_RUNNING")
 
 # ENDPOINT-AUTHORED, DISK-ONLY: install-time facts POST /api/onboarding/complete alone writes, and the Main chat's own
-# model and tier, which its composer's writers alone save. The ratchets above are
+# model and tier (composer), plus the routing profile (model-routing). The ratchets above are
 # disk-authored yet DO project once the file carries them; these never leave disk in EITHER direction — an env timestamp alone closed the onboarding window on a fresh install, and an env marker was then persisted by a save.
 # Each trusted engine's silent period is one too: its own endpoint alone writes it (remote_session_policy).
 ENDPOINT_AUTHORED_SETTINGS = frozenset({"OUROBOROS_SUBSCRIPTION_PRESET_VERSION", "OUROBOROS_SUBAGENT_PRESET_RECEIPT",
                                         "OUROBOROS_ONBOARDING_COMPLETED_AT", "OUROBOROS_ONBOARDING_ATTEMPT_ID",
                                         "OUROBOROS_ONBOARDING_CONSCIOUSNESS", "OUROBOROS_ONBOARDING_RESET_STARTERS",
                                         "OUROBOROS_MAIN_CHAT_MODEL", "OUROBOROS_MAIN_CHAT_PROCESSING",
+                                        "OUROBOROS_MAIN_CHAT_RULES", "OUROBOROS_MODEL_ROUTING",
                                         "OUROBOROS_ENGINE_SILENT_PERIODS"})
 # ENDPOINT-WRITTEN, PROJECTED: one endpoint owns the write (the generic save skips the key and names the writer in
 # `ignored_keys`, so a language change always creates the memory header, fires the hooks and broadcasts), yet the value

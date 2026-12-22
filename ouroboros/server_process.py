@@ -227,8 +227,8 @@ def _windows_service_creation_time(pid: int) -> str:
 
 
 def record_service_binding(drive_root: pathlib.Path, service: str, host: str, port: int,
-                           *, pid: int) -> dict:
-    """Publish a service owner's observed endpoint; grants and process custody are untouched."""
+                           *, pid: int, model_launch: dict | None = None) -> dict:
+    """Publish the observed endpoint and, for the built-in model, its optional exact launch evidence."""
     from ouroboros.platform_layer import process_start_time
     from ouroboros.process_custody import _live_cmd_sha256
 
@@ -243,6 +243,8 @@ def record_service_binding(drive_root: pathlib.Path, service: str, host: str, po
         fingerprint = {"source": "process_start_time", "start_time": started,
                        "cmd_sha256": _live_cmd_sha256(pid)}
     binding = {"pid": int(pid), "host": str(host), "port": int(port), "fingerprint": fingerprint}
+    if service == "local_model" and model_launch is not None:
+        binding["model_launch"] = model_launch
 
     def publish(current: dict) -> dict:
         current[service] = binding

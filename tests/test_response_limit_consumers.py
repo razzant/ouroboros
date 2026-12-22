@@ -456,17 +456,28 @@ def test_local_basename_identity_uses_resolution_and_never_guesses_a_subfolder(m
 
 @pytest.mark.parametrize('in_worker', [False, True])
 def test_the_serving_artifact_is_the_live_launch_not_the_saved_settings(monkeypatch, in_worker):
-    from ouroboros import local_model, platform_layer
-    manager = local_model.LocalModelManager.__new__(local_model.LocalModelManager)
-    manager._proc, manager._status, manager._model_path, manager._port = None, 'offline', '/models/a b.gguf', 8766
+    from ouroboros import local_model, platform_layer, server_process
+
+    manager = local_model.LocalModelManager()
+    actual = {'model_path': '/models/a b.gguf', 'port': 8766}
+    launch = {'selection': ['a b.gguf', actual['model_path'], ''], 'artifact': actual['model_path']}
+    published = {}
+    monkeypatch.setenv('LOCAL_MODEL_PORT', '8766')
     monkeypatch.setenv('OUROBOROS_IN_WORKER', '1') if in_worker else monkeypatch.delenv('OUROBOROS_IN_WORKER', raising=False)
-    monkeypatch.setattr(manager, '_published_serving_evidence', lambda: {'confirmed': False})
-    assert manager.serving_artifact() == {}
-    manager._proc, manager._status = SimpleNamespace(poll=lambda: None, pid=42), 'ready'
-    monkeypatch.setattr(manager, '_published_serving_evidence', lambda: {'confirmed': True, 'process_id': 42, 'port': 8766})
+    monkeypatch.setattr(server_process, 'read_service_bindings', lambda root: published)
+    monkeypatch.setattr(server_process, 'service_binding_is_live', lambda binding: binding['pid'] == 42)
     monkeypatch.setattr(platform_layer, 'process_command', lambda pid: (
         'python -m ouroboros.local_model_server --model /models/a b.gguf --port 8766 --n_gpu_layers 0 --n_ctx 4096'))
-    assert manager.serving_artifact() == {'model_path': '/models/a b.gguf', 'port': 8766}
+    assert manager.serving_artifact() == {}
+    manager._proc, manager._status = SimpleNamespace(poll=lambda: None, pid=42), 'ready'
+    manager._model_path = actual['model_path']
+    published['local_model'] = {'pid': 42, 'host': '127.0.0.1', 'port': 8766}
+    assert manager.serving_artifact() == actual  # legacy record still describes the serving window's artifact
+    assert manager.serving_artifact(for_routing=True) == {}  # no evidence of the actual owner's selection
+    manager._model_launch = published['local_model']['model_launch'] = launch
+    assert manager.serving_artifact(for_routing=True) == {**actual, 'selection': launch['selection']}
+    launch['artifact'] = '/models/another.gguf'
+    assert manager.serving_artifact(for_routing=True) == {} and manager.serving_artifact() == actual
 
 
 @pytest.mark.parametrize(("account", "expires_at"), [("", "preview"), ("", "apply"), ("", None), ("account-b", None)])

@@ -23,9 +23,23 @@ class ModelActRefused(ValueError):
         self.code, self.status = code, status
 
 
+_PRIMARY_CHOICES = {"set", "follow", "keep"}
 _MODEL_METADATA_KEYS = ("lead", "started_recipient")
 _ADDITIVE_IDENTITY_KEYS = ("model_role", "model", "use_local_model")
 _PROCESSING_METADATA_KEYS = (route_choice.PROCESSING_KEY,)
+
+
+def primary_choice_id(control: Mapping) -> str:
+    """Address the primary's explicit choice receipt, which Return/Wait leave intact."""
+    action = control.get("action")
+    if action in _PRIMARY_CHOICES:
+        request_id = control.get("request_id")
+    elif action in ("return", "wait"):
+        request_id = control.get("primary_request_id")
+    else:
+        return ""
+    receipts = control.get("receipts")
+    return request_id if isinstance(request_id, str) and isinstance(receipts, Mapping) and request_id in receipts else ""
 
 
 def _mirror_route_metadata(task: dict, stored: Mapping, keys: tuple[str, ...] = _MODEL_METADATA_KEYS,
@@ -183,6 +197,7 @@ def admit(task_id: str, body: dict, *, source: str = "owner") -> tuple[dict, dic
     if source != "owner" and source not in route_choice.CITED_LEAD_SOURCES:
         raise ValueError("A work model act requires an owner source")
     from ouroboros.lead_fact import project_lead
+    from ouroboros.route_rules import APPROVAL_KEY, INTENT_KEY, LOCAL_KEY, owner_chose
     from ouroboros.task_store import patch_document
     from supervisor import queue as q
     from supervisor.queue_transitions import settled_status_of
@@ -197,7 +212,8 @@ def admit(task_id: str, body: dict, *, source: str = "owner") -> tuple[dict, dic
             nonlocal duplicate
             if not row or settled_status_of(row):
                 raise ModelActRefused("task_not_live", 404)
-            receipts = (row.get("owner_model") or {}).get("receipts") or {}
+            control = row.get("owner_model") or {}
+            receipts = control.get("receipts") or {}
             if request_id in receipts:
                 duplicate = True
                 return None
@@ -217,7 +233,7 @@ def admit(task_id: str, body: dict, *, source: str = "owner") -> tuple[dict, dic
                 primary = recorded_primary(row)
                 if refusal := recipients.work_choice_refusal(
                         root, task_id, primary["model"], primary["use_local"], category,
-                        own=True, role=primary["role"], task=row, durable=True):
+                        own=True, role=primary["role"], task=row, durable=True, use_rules=True):
                     raise recipients.RecipientsUnconfirmed({"needed": True, "recipients": [], "fingerprint": ""}, refusal)
                 if carrier and verified:
                     carrier = {**carrier, ("recipient" if carrier["source"] == "owner" else recipients.OWNER_RECIPIENT_KEY): verified}  # where the owner's card was kept
@@ -256,6 +272,11 @@ def admit(task_id: str, body: dict, *, source: str = "owner") -> tuple[dict, dic
             metadata = {**(row.get("metadata") or {}), **({"lead": carrier} if carrier else {})}
             if action == "follow" or (action in {"set", "keep"} and not kept):
                 metadata.pop(recipients.STARTED_KEY, None)
+            prior_choice = "" if action in _PRIMARY_CHOICES else primary_choice_id(control)
+            if action in _PRIMARY_CHOICES:
+                owner_chose(metadata)
+                metadata.pop(APPROVAL_KEY, None)
+                row = {key: value for key, value in row.items() if key != LOCAL_KEY}
             projected = project_lead(fact, {"metadata": metadata, "owner_model": {"request_id": request_id, "action": action}}, queued=not running)
             if not projected:
                 projected = project_lead(task={"metadata": metadata}, queued=True)
@@ -264,10 +285,13 @@ def admit(task_id: str, body: dict, *, source: str = "owner") -> tuple[dict, dic
                        "lead": projected}
             return {**row, "metadata": metadata, "owner_model": {
                 "request_id": request_id, "action": action, "recent_recorded": action not in {"set", "keep"},
+                **({"primary_request_id": prior_choice} if prior_choice else {}),
                 "receipts": {**receipts, request_id: receipt}}}
 
         stored = patch_document(root, task_id, mutate)
-        _mirror_route_metadata(task, stored, _MODEL_METADATA_KEYS, additive=_ADDITIVE_IDENTITY_KEYS)
+        _mirror_route_metadata(task, stored, (*_MODEL_METADATA_KEYS, APPROVAL_KEY, INTENT_KEY), additive=_ADDITIVE_IDENTITY_KEYS)
+        if LOCAL_KEY not in stored:
+            task.pop(LOCAL_KEY, None)
         task["owner_model"] = copy.deepcopy(stored["owner_model"])
         result = copy.deepcopy(stored["owner_model"]["receipts"][request_id])
         current = copy.deepcopy(task)
@@ -313,13 +337,22 @@ def request(task_id: str, body: Mapping, *, source: str = "owner") -> dict:
 
 
 def preserve_carrier(existing: Mapping, fields: dict) -> dict:
-    """A worker's older task copy cannot replace a host-owned primary or tier decision."""
+    """A worker's older task copy cannot replace a host-owned primary or tier decision. The approval a lead the routing
+    rules chose runs on (``route_rules.APPROVAL_KEY``) goes with the document's lead. When creating the document, use
+    the incoming pair (a Continue carries it from its predecessor); later writes cannot replace or restore the proof."""
     from ouroboros.route_choice import PROCESSING_KEY
+    from ouroboros.route_rules import APPROVAL_KEY, LOCAL_KEY, SOURCE, owner_chose
 
-    carrier = (existing.get("metadata") or {}).get("lead")
+    held = existing.get("metadata") or {}
+    carrier = held.get("lead")
     if carrier is not None and isinstance(fields.get("metadata"), dict):
         fields = {**fields, "metadata": {**fields["metadata"], "lead": copy.deepcopy(carrier)}}
-    held = existing.get("metadata") or {}
+    if isinstance(fields.get("metadata"), dict):
+        authoritative = held if existing else fields["metadata"]
+        proof, lead = authoritative.get(APPROVAL_KEY), route_choice.lead_snapshot(authoritative.get("lead"))
+        fields = {**fields, "metadata": {key: value for key, value in fields["metadata"].items() if key != APPROVAL_KEY}}
+        if lead and lead["source"] == SOURCE and isinstance(proof, str) and proof:
+            fields["metadata"][APPROVAL_KEY] = proof
     if (existing.get("owner_model") or "started_recipient" in held) and isinstance(fields.get("metadata"), dict):
         fields = {**fields, "metadata": {key: value for key, value in fields["metadata"].items() if key != "started_recipient"}}
         if "started_recipient" in held:
@@ -333,8 +366,14 @@ def preserve_carrier(existing: Mapping, fields: dict) -> dict:
     if existing.get("owner_model") and isinstance(fields.get("metadata"), dict) and (
             role := (existing.get("metadata") or {}).get("model_role")):
         fields = {**fields, "metadata": {**fields["metadata"], "model_role": role}}
-    if existing.get("owner_model"):
-        fields = {**fields, "owner_model": copy.deepcopy(existing["owner_model"])}
+    if control := existing.get("owner_model"):
+        fields = {**fields, "owner_model": copy.deepcopy(control)}
+        if primary_choice_id(control):
+            fields.pop(LOCAL_KEY, None)
+            if isinstance(fields.get("metadata"), dict):
+                metadata = dict(fields["metadata"])
+                owner_chose(metadata)
+                fields["metadata"] = metadata
     return fields
 
 
@@ -407,6 +446,8 @@ def apply_current(ctx: Any) -> bool:
     Prepares the ordinary round handover. Its successful rebind marks the request
     applied, so a checkpoint cannot acknowledge a handover that never happened.
     """
+    from ouroboros.route_rules import APPROVAL_KEY, SOURCE, owner_chose
+
     row = read_current(ctx)
     tier_words = _apply_processing(ctx, row)
     control = row.get("owner_model") or {}
@@ -436,6 +477,11 @@ def apply_current(ctx: Any) -> bool:
         ctx.task_metadata["lead"] = carrier
     else:
         ctx.task_metadata.pop("lead", None)
+    ctx.task_metadata.pop(APPROVAL_KEY, None)
+    if carrier and carrier["source"] == SOURCE and APPROVAL_KEY in row_meta:
+        ctx.task_metadata[APPROVAL_KEY] = row_meta[APPROVAL_KEY]
+    if primary_choice_id(control):
+        owner_chose(ctx.task_metadata)  # Return/Wait still keep the owner's preceding choice over the rules
     if "started_recipient" in row_meta:
         ctx.task_metadata["started_recipient"] = copy.deepcopy(row_meta["started_recipient"])
     else:
@@ -449,7 +495,7 @@ def apply_current(ctx: Any) -> bool:
         ctx._owner_model_request_id, ctx._owner_model_primary_changed = None, False
         return False
     action = control["action"]
-    changed_primary = action in {"set", "follow", "keep"}
+    changed_primary = action in _PRIMARY_CHOICES
     if changed_primary:
         waiter = getattr(ctx, "model_wait_context", None)
         if waiter is not None:

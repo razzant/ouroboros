@@ -115,7 +115,7 @@ def test_a_fresh_file_in_an_addressed_reply_reaches_only_the_addressed_work(chat
     _catalog(_ALL)
     _path, ref = store_upload(MP4, "clip.mp4", data_dir=chat.data)
     row = {"role": "user", "source": "web", "text": "Look at this", "attachments": [ref]}
-    pin = addressed_media_route({"id": "work-a"}, "work-a", row["attachments"])
+    pin = addressed_media_route({"id": "work-a"}, "work-a", row["attachments"], root=chat.data)
     assert pin["model"] == GEMINI and pin["task_id"] == "work-a"
     entry = {"relay_canonical_root": str(chat.data), "_attachment_route": pin,
              **({} if reader == "a passive copy" else {"work_reply": True})}
@@ -125,11 +125,81 @@ def test_a_fresh_file_in_an_addressed_reply_reaches_only_the_addressed_work(chat
     assert originals(body) == ([MP4] if reader == "the addressed work" else [])
 
 
-def test_a_reply_without_an_original_pins_nothing():
+def test_a_reply_without_an_original_pins_nothing(tmp_path, monkeypatch):
+    from ouroboros import task_store
     from ouroboros.tools.vision_media import addressed_media_route
 
+    monkeypatch.setattr(task_store, "read_document", lambda *_a: pytest.fail("no original needs a recipient read"))
     assert addressed_media_route({"id": "work-a"}, "work-a", [{"upload": "x_note.txt", "kind": "file",
-                                                                "mime": "text/plain"}]) is None
+                                                                "mime": "text/plain"}], root=tmp_path) is None
+
+
+@pytest.mark.parametrize(("decision", "recipient"), [
+    ("selected", OTHER), ("still choosing", None), ("recipient replaced", None),
+    ("owner chose", OTHER), ("router unavailable", GEMINI), ("ordinary choice moved off this computer", None),
+])
+def test_a_reply_to_running_rules_work_pins_only_its_confirmed_primary(chat, monkeypatch, decision, recipient):
+    from ouroboros import owner_relay, route_choice, route_rules, routing_policy, task_store, work_reply
+    from ouroboros.chat_uploads import store_upload
+    from ouroboros.conversation_lease import open_author_intake
+    from ouroboros.owner_mailbox import _mailbox_path
+    from ouroboros.task_results import write_task_result
+
+    _catalog(_ALL, "google/gemini-fixture", "google/gemini-fallback-fixture")
+    monkeypatch.setenv("OUROBOROS_MODEL", GEMINI)
+    task_id, root = "work-a", chat.data
+    ordinary = {"source": "room", "model": GEMINI, "use_local": False}
+    admitted = {route_choice.LEAD_KEY: ordinary, route_rules.INTENT_KEY: {"revision": "r1", "room": ""}}
+    write_task_result(root, task_id, "running", chat_id=1, delegation_role="root", root_task_id=task_id,
+                      metadata=admitted)
+
+    def settle(row):
+        if decision in ("selected", "recipient replaced"):
+            lead = {**ordinary, "source": "rules", "model": OTHER}
+            return {**row, "metadata": {**admitted, route_choice.LEAD_KEY: lead, route_rules.APPROVAL_KEY: "a1"},
+                    route_rules.RESULT_KEY: {"status": "selected", "model": OTHER, "reason": "Fixture decision"}}
+        if decision == "owner chose":
+            lead = {**ordinary, "source": "owner", "model": OTHER}
+            return {**row, "metadata": {**admitted, route_choice.LEAD_KEY: lead},
+                    "owner_model": {"request_id": "owner1", "action": "set", "receipts": {"owner1": {"ok": True}}}}
+        if decision == "router unavailable":
+            return {**row, route_rules.RESULT_KEY: {"status": "unavailable", "model": GEMINI, "reason": "Fixture"}}
+        if decision == "ordinary choice moved off this computer":
+            return {**row, "metadata": {**admitted, route_choice.LEAD_KEY: {"source": "main"}},
+                    route_rules.LOCAL_KEY: True,
+                    route_rules.RESULT_KEY: {"status": "unavailable", "model": "fixture.gguf", "reason": "Fixture"}}
+        return None
+
+    task_store.patch_document(root, task_id, settle)
+    approvals = []
+
+    def lead_approval(route):
+        approvals.append(route["model"])
+        return "a2" if decision == "recipient replaced" else "a1"
+
+    monkeypatch.setattr(routing_policy, "lead_approval", lead_approval)
+    _path, ref = store_upload(MP4, "clip.mp4", data_dir=root)
+    owner = {"role": "user", "source": "web", "text": "Look at this", "attachments": [ref], "chat_id": 1}
+    source = {"address": "row:1@2026-12-10T10:00:00Z#222222222222", "chat_id": 1, "ts": "2026-12-10T10:00:00Z"}
+    monkeypatch.setattr(work_reply, "_host_quote", lambda *_a: {"source": source, "owner_row": owner,
+                                                               "text": owner["text"], "attachments": [ref]})
+    running = {"id": task_id, "chat_id": 1, "delegation_role": "root", "root_task_id": task_id, "metadata": admitted}
+    # A display frame can lag or show the current fallback; the admitted carrier never learned the durable choice.
+    host = SimpleNamespace(DRIVE_ROOT=root, PENDING=[], RUNNING={task_id: {"task": running, "attempt": 1,
+                                                                         "lead": ordinary}})
+    assert open_author_intake(root, task_id, f"work:{task_id}", attempt=1)
+    done = work_reply.route_work_reply(host, {"work_task_id": task_id, "address": f"task:{task_id}"},
+                                      {"chat_id": 1, "row_sha256": "2" * 64}, None)
+    assert (done.outcome, done.target) == ("delivered", task_id)
+    [entry] = [json.loads(line) for line in _mailbox_path(root, task_id).read_text(encoding="utf-8").splitlines()]
+    [row] = entry["owner_rows"]
+    content = owner_relay.quote_content(SimpleNamespace(task_id=task_id, drive_root=root), entry, row, row["text"])
+    assert approvals == ([OTHER] if decision in ("selected", "recipient replaced") else [])
+    for model in (GEMINI, OTHER):
+        _request, body = chat.wire(chat.send(content, model=model), model=model)
+        assert originals(body) == ([MP4] if model == recipient else [])
+        assert "Look at this" in json.dumps(body)
+        assert ("original omitted" in json.dumps(body)) is (model != recipient)
 
 
 # --- vlm_query: the destination chosen for that one call -------------------------------------------------------------

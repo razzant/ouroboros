@@ -36,6 +36,7 @@ class _ExtensionRegistrations:
     settings_sections: List[str] = field(default_factory=list)
     realtime_providers: List[str] = field(default_factory=list)
     conversation_features: List[str] = field(default_factory=list)
+    model_routers: List[str] = field(default_factory=list)
     unload_callbacks: List[Callable[[], Any]] = field(default_factory=list)
     event_subscriptions: List[str] = field(default_factory=list)
     companion_names: List[str] = field(default_factory=list)
@@ -145,6 +146,7 @@ class _StagedRegistrations:
     settings_sections: Dict[str, Any] = field(default_factory=dict)
     realtime_providers: Dict[str, Any] = field(default_factory=dict)
     conversation_features: Dict[str, Any] = field(default_factory=dict)
+    model_routers: Dict[str, Any] = field(default_factory=dict)
     unload_callbacks: List[Callable[[], Any]] = field(default_factory=list)
     event_subscriptions: List["_StagedEventSubscription"] = field(default_factory=list)
     companion_names: List[str] = field(default_factory=list)
@@ -207,6 +209,7 @@ _ui_tabs: Dict[str, Any] = {}          # {"<skill>:<tab_id>": tab_spec}
 _settings_sections: Dict[str, Any] = {}
 _realtime_providers: Dict[str, Any] = {}
 _conversation_features: Dict[str, Any] = {}
+_model_routers: Dict[str, Any] = {}    # {"<skill>:<name>": router_spec} (PluginAPI 2.8)
 
 # The surface kinds, each naming the field that carries it on a staged
 # snapshot AND on a published bundle, its live registry, and the word used in
@@ -221,12 +224,14 @@ SURFACE_KINDS: Sequence[tuple[str, Dict[str, Any], str]] = (
     ("settings_sections", _settings_sections, "settings section"),
     ("realtime_providers", _realtime_providers, "realtime provider"),
     ("conversation_features", _conversation_features, "conversation feature"),
+    ("model_routers", _model_routers, "model router"),
 )
 
 # Dispatch surfaces: a physical call arrives on these, so each descriptor is
 # stamped with the publication that owns it. UI kinds are read as a snapshot
 # and carry no per-surface provenance.
-DISPATCH_SURFACE_KINDS = frozenset({"tools", "routes", "ws_handlers", "realtime_providers", "conversation_features"})
+DISPATCH_SURFACE_KINDS = frozenset({"tools", "routes", "ws_handlers", "realtime_providers", "conversation_features",
+                                    "model_routers"})
 
 
 def record_load_failure(name: str, skill: Any, error: str) -> None:
@@ -692,6 +697,7 @@ def snapshot() -> Dict[str, Any]:
             "ws_handlers": sorted(_ws_handlers.keys()),
             "realtime_providers": sorted(_realtime_providers.keys()),
             "conversation_features": sorted(_conversation_features.keys()),
+            "model_routers": sorted(_model_routers.keys()),
             "ui_tabs": [
                 dict(copy.deepcopy(value), key=key)
                 for key, value in sorted(_ui_tabs.items())

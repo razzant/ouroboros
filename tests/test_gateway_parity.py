@@ -351,22 +351,30 @@ def test_gateway_contract_endpoint_index_matches_router_and_types(tmp_path):
         "timeout_retry_from", "original_task_id", "finalization_recovery", "terminal_origin",
         "finishing_reviews", "late_work", "can_resume", "close_expired", "cancelable", "presence_pause",
         "run_title", "last_line", "last_line_at", "tool_calls", "detached", "place_origin", "project_name", "lead", "processing",
-    }, "ActiveChatActivity adds optional outcome/retry/review evidence without changing required activity facts"
+        "model_routing_result",
+    }, "ActiveChatActivity adds optional outcome, routing, retry and review evidence without changing required activity facts"
     from ouroboros.physical_attempt_context import ContextAttemptFact
 
     activity_fields = get_type_hints(ActiveChatActivity, include_extras=True)
-    question_keys = {"required_question", "required_question_unavailable", "project_admission_hold", "pause_cause", "owner_wait"}
-    question_keys |= {"status", "outcome_axes", "reason_code", "cancel_origin", "delegated_runs_unreconciled", "root_phase_checkpoint",
-                      "timeout_retry_from", "original_task_id", "finalization_recovery", "terminal_origin"}
-    question_keys |= {"finishing_reviews", "late_work", "can_resume", "close_expired", "cancelable", "presence_pause"}
-    question_keys |= {"run_title", "last_line", "last_line_at", "tool_calls", "detached", "place_origin", "project_name"}
-    assert {key: value for key, value in activity_fields.items() if key not in question_keys} == get_type_hints(ActiveDirectTurn, include_extras=True), (
+    census_only = {"required_question", "required_question_unavailable", "project_admission_hold", "pause_cause", "owner_wait"}
+    census_only |= {"status", "outcome_axes", "reason_code", "cancel_origin", "delegated_runs_unreconciled", "root_phase_checkpoint",
+                    "timeout_retry_from", "original_task_id", "finalization_recovery", "terminal_origin"}
+    census_only |= {"finishing_reviews", "late_work", "can_resume", "close_expired", "cancelable", "presence_pause"}
+    census_only |= {"run_title", "last_line", "last_line_at", "tool_calls", "detached", "place_origin", "project_name", "model_routing_result"}
+    assert {key: value for key, value in activity_fields.items() if key not in census_only} == get_type_hints(ActiveDirectTurn, include_extras=True), (
         "ActiveChatActivity must mirror ActiveDirectTurn's field shape so one client reducer hydrates both"
     )
     from ouroboros.gateway.schema import json_schema_for
+    from ouroboros.gateway.work_contracts import ModelRoutingResult, Work
 
     activity_schema = json_schema_for(ActiveChatActivity).copy()
     activity_schema["properties"] = activity_schema["properties"].copy()
+    routing_result = activity_schema["properties"].pop("model_routing_result")
+    assert routing_result == json_schema_for(ModelRoutingResult)
+    for shape in (Work, TaskDetailResponse):
+        schema = json_schema_for(shape)
+        assert schema["properties"]["model_routing_result"] == routing_result
+        assert "model_routing_result" not in schema.get("required", ())
     context_schema = activity_schema["properties"]["context_attempt"]
     assert set(context_schema["properties"]["previous"]["properties"]) == set(ContextAttemptFact.__annotations__) - {"previous"}
     assert activity_schema["properties"].pop("required_question")["type"] == "object"
@@ -393,7 +401,7 @@ def test_gateway_contract_endpoint_index_matches_router_and_types(tmp_path):
         "own_time_title": {"enum": [True]},  # Optional stamp of host origin, not the spelling of the title.
     }
     assert run_title["properties"]["own_time_title"]["enum"][0] is True
-    assert not question_keys & set(activity_schema["required"])
+    assert not census_only & set(activity_schema["required"])
     assert activity_schema == json_schema_for(ActiveDirectTurn), (
         "the shared activity shape must preserve flat keys, types and requiredness"
     )

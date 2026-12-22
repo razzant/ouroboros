@@ -35,6 +35,8 @@ mid-production makes the next probe differ: one more production, never a stale b
 ``live``     the in-memory census inputs no revision covers: the direct turns (``_direct_turns_source``,
              the one seam for their source), the post-task owners still running, the resolved budget limit
              (``settings.json``'s stamp covers a save, not an environment or run-cap answer);
+``model_routing_catalog`` the live extension model routers and tools, using one detached catalog for the key and
+             body rather than reloading extensions or rereading routing settings on a warm poll;
 ``presence`` the live Presence authors' witnesses (``conversation_lease.live_presence_roots``, observed once per
              refresh for the key and the body alike): who holds one, and whether every held one could be read (a
              released unreadable one makes the census whole again), and the cancel intents
@@ -357,10 +359,11 @@ def checkout_identities(builtin_dir: Any) -> Tuple[Any, Any]:
 
 def probe(drive_root: str, roots=frozenset(), *, direct: Optional[Tuple[list, bool]] = None,
           builtin_dir: Any = None, checkout: Optional[Tuple[Any, Any]] = None, authors: Any = None,
-          folder_waits: Optional[dict] = None) -> Tuple[Any, ...]:
+          folder_waits: Optional[dict] = None, model_catalog: Optional[tuple] = None) -> Tuple[Any, ...]:
     """The revision of everything the body reads (module docstring), read before the production; ``checkout`` and
     ``authors`` are a refresh's observations (``checkout_identities``, ``live_presence_roots``), read here if absent."""
     from ouroboros.cancel_intents import _intents_path_read
+    from ouroboros.extension_routing import model_routing_catalog
     from ouroboros.settings_setup_contract import resolve_total_budget_usd
     from supervisor.consciousness_carriers import observed_stop_here
 
@@ -376,6 +379,7 @@ def probe(drive_root: str, roots=frozenset(), *, direct: Optional[Tuple[list, bo
         ("checkout", *(checkout if checkout is not None else checkout_identities(builtin_dir))),
         ("live", json.dumps(direct_rows, sort_keys=True, default=str), complete, _post_task_owners(str(drive_root)),
          resolve_total_budget_usd()),
+        ("model_routing_catalog", model_routing_catalog() if model_catalog is None else model_catalog),
         ("presence", _presence_authors(str(drive_root), authors), _file_stamps([_intents_path_read(drive_root)])),
     )
 
@@ -434,17 +438,19 @@ class Publisher:
     def refresh(self, produce: Callable[..., Dict[str, Any]], *, tasks_ready: bool = False,
                 supervisor_failed: bool = False, builtin_dir: Any = None) -> Publication:
         """On the executor, probe and reuse or produce. Both key and body share one observation of direct turns,
-        checkout identities, Presence authors and live folder waits (including their absence)."""
+        checkout identities, Presence authors, live folder waits and the extension model catalog."""
         from ouroboros.conversation_lease import live_presence_roots
+        from ouroboros.extension_routing import model_routing_catalog
 
         with self._lock:
             held, settings_revision = self.held, self._settings_revision
         panic_queue = _panic_queue_state(self.drive_root, tasks_ready)
         direct, checkout = _direct_turns_source(), checkout_identities(builtin_dir)
         authors = live_presence_roots(self.drive_root)
+        model_catalog = model_routing_catalog()
         folder_waits: dict = {}
         key = (*probe(self.drive_root, held.roots if held else frozenset(), direct=direct, checkout=checkout,
-                      authors=authors, folder_waits=folder_waits),
+                      authors=authors, folder_waits=folder_waits, model_catalog=model_catalog),
                ("panic_recovery_ready", panic_queue), ("supervisor_start", tasks_ready, supervisor_failed))
         probed = ("stores", None) not in key and ("usage", None) not in key
         if (held is not None and probed and held.census_reusable and held.key == key
@@ -455,7 +461,7 @@ class Publisher:
 
             if held.member_run_activity == current_activities(self.drive_root, held.member_run_activity):
                 return held
-        produced = produce(direct, checkout, authors, folder_waits)
+        produced = produce(direct, checkout, authors, folder_waits, model_catalog)
         bindings = produced.pop("task_bindings") or {}
         roots, verified = _owned_dependencies(produced.get("roots") or (), self.drive_root)
         with self._lock:
@@ -669,6 +675,7 @@ def produced_fields(snap: Dict[str, Any]) -> Dict[str, Any]:
         "computers": snap.get("computers"),  # None: unread (remote_placement.state_view)
         "processing_tiers": snap.get("processing_tiers") or {"main": "", "default": ""},
         "main_chat": snap.get("main_chat") or {"model_choice": {"kind": "main"}, "processing_choice": ""},
+        "model_routing": snap["model_routing"],
         "media_recipients": snap.get("media_recipients") or {},
         "github_token_configured": snap["github_token_configured"],
         "accounting": _accounting_block(snap["accounting"], available, limit),

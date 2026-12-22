@@ -297,8 +297,8 @@ def route_work_reply(ctx, reply, source_ref, accepted):
     relay_id = f"work-reply:{source_ref['row_sha256']}"
     from ouroboros.tools.vision_media import addressed_media_route
 
-    # The proven addressed work's route receives a fresh original; the context copy below carries none.
-    pin = addressed_media_route(task, tid, (quote.get("owner_row") or {}).get("attachments"))
+    # A fresh original uses the addressed work's durable primary, not its queue display; a context copy carries none.
+    pin = addressed_media_route(task, tid, (quote.get("owner_row") or {}).get("attachments"), root=ctx.DRIVE_ROOT)
     try:
         entry, fresh = write_relay(drive, tid, relay_id=relay_id, work_reply=True, admit=still_reading,
                                    attachment_route=pin, **args)

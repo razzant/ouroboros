@@ -317,6 +317,90 @@ def test_resume_of_a_never_started_owner_paused_root_reopens_both_fences(tmp_pat
     assert budget_pause_fact(workers.PENDING[0]) is None
 
 
+@pytest.mark.parametrize("resumed", ["helper", "tree"])
+def test_a_pause_pressed_after_a_helper_of_an_answered_root_was_resumed_holds_it_again(tmp_path, monkeypatch, resumed):
+    """The helper's own Resume let it work under the Pause that still holds the rest, so a new press is a Pause of its
+    own. One Resume lifts it: the helper's, or the tree's, after which a sibling the first Pause stopped before it
+    ever started, its record still naming that one, starts by its own Resume as well."""
+    from ouroboros import budget_pause, owner_pause
+    from ouroboros.task_results import STATUS_COMPLETED, write_task_result
+    from supervisor.events_budget import install_exact_budget_pause
+    from supervisor.owner_pause_control import request_owner_pause
+    from tests import test_budget_pause_lineage as lineage
+    from tests.test_budget_pause_holds import _fenced_member
+
+    queue, _state, workers = lineage._live_tree(tmp_path, monkeypatch)
+    _fast_hold(monkeypatch, budget_pause)
+    lineage._mock_pause_observation(monkeypatch, budget_pause, [])
+    ctx, limit = lineage._member_ctx(tmp_path)
+    sent = lineage._workers(workers)
+
+    def park():
+        row = lineage._park(limit)
+        install_exact_budget_pause(lineage._sup(tmp_path, queue, workers), lineage.CHILD,
+                                   budget_pause.exact_pause_marker(row)["checkpoint"])
+
+    def start(*tasks):
+        sent.clear()
+        for worker in workers.WORKERS.values():
+            worker.busy_task_id = None
+        workers.assign_tasks()
+        assert sorted(task["id"] for task in sent) == sorted(tasks)
+        helper = next(task for task in sent if task["id"] == lineage.CHILD)
+        lineage._consume(monkeypatch, ctx, limit, helper["_budget_pause_resume"])
+        assert owner_pause.member_fence(ctx) == {}, "it works"
+
+    park()
+    workers.RUNNING.pop(lineage.ROOT)
+    write_task_result(tmp_path, lineage.ROOT, STATUS_COMPLETED, chat_id=0, root_task_id=lineage.ROOT)
+    first = dict(queue.BUDGET_ROOT_FENCES[lineage.ROOT])
+    sibling = _fenced_member(workers, "sibling", lineage.ROOT)
+    sibling["_budget_pause"] = {**first, "status": "paused_before_dispatch", "replay_safe": True, "physical_calls": 0}
+    assert queue.resume_budget_paused_task(lineage.CHILD)["ok"]
+    start(lineage.CHILD)
+
+    later = request_owner_pause(lineage.ROOT, request_id="later")
+    assert later["ok"] and owner_pause.fence_closed(owner_pause.member_fence(ctx)), "the accepted Pause holds it again"
+    assert not later["duplicate"] and later["members"] == [lineage.CHILD]
+    assert later["fence_id"] == queue.BUDGET_ROOT_FENCES[lineage.ROOT]["fence_id"] != first["fence_id"]
+    again = request_owner_pause(lineage.ROOT, request_id="once-more")
+    assert again["fence_id"] == later["fence_id"], "nothing works under this one yet: the next press joins it"
+    park()
+    assert queue.resume_budget_paused_task("sibling")["error"] == "selection_owner_held"
+    if resumed == "helper":
+        assert queue.resume_budget_paused_task(lineage.CHILD)["ok"]
+        start(lineage.CHILD)
+        assert owner_pause.fence_closed(owner_pause.read_fence(tmp_path, lineage.ROOT)), "the rest stays paused"
+        return
+    assert queue.resume_budget_paused_task(lineage.ROOT)["tree_only"]
+    assert not owner_pause.fence_closed(owner_pause.read_fence(tmp_path, lineage.ROOT))
+    assert sibling["_budget_pause"]["fence_id"] == first["fence_id"] and lineage.ROOT not in queue.BUDGET_ROOT_FENCES
+    for member in ("sibling", lineage.CHILD):
+        answer = queue.resume_budget_paused_task(member)
+        assert answer["ok"], answer
+    start("sibling", lineage.CHILD)
+
+
+def test_a_pause_pressed_after_a_warm_helper_was_resumed_holds_it_again(tmp_path, monkeypatch):
+    from ouroboros import owner_pause, owner_wait
+    from ouroboros.task_results import write_task_result
+    from supervisor.owner_pause_control import request_owner_pause
+
+    queue, state, workers = _install_queue(tmp_path, monkeypatch)
+    monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_k: 5.0)
+    _live_tree(tmp_path, workers)
+    workers.RUNNING.pop("root-1")
+    write_task_result(tmp_path, "root-1", "completed")
+    ctx = SimpleNamespace(task_id="child-run", root_task_id="root-1", budget_drive_root=tmp_path, task_attempt=1)
+    for press in ("first", "later"):  # each Pause holds the helper, and one Resume of it lifts that hold
+        assert request_owner_pause("root-1", request_id=press)["ok"]
+        assert owner_pause.fence_closed(owner_pause.member_fence(ctx)), press
+        workers.RUNNING["child-run"]["owner_wait"] = {"state": "waiting", "reason": "owner_pause"}
+        assert queue.resume_budget_paused_task("child-run")["ok"] and owner_wait.consume_warm_resume(ctx) is True
+        workers.RUNNING["child-run"].pop("owner_wait")
+        assert owner_pause.member_fence(ctx) == {}
+
+
 def test_the_wake_control_is_never_dialogue_and_wakes_a_warm_owner_wait(tmp_path):
     from ouroboros.loop_round_limits import _drain_incoming_messages
     from ouroboros.owner_mailbox import KIND_OWNER_PAUSE, write_owner_message

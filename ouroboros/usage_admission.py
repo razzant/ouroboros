@@ -1322,6 +1322,8 @@ def global_limit_refusals(works: Mapping[Any, Any], *, root: Any = None, read: s
             reached = deciding(root, lambda _txn, exact: exact)
         if not reached:
             return dict.fromkeys(works, False)
+    from ouroboros.route_rules import door_paths, door_refuses
+
     evidence: Dict[Any, Any] = {}
     routes: Dict[tuple, tuple] = {}  # each distinct route is priced once
     for key, work in works.items():
@@ -1336,13 +1338,28 @@ def global_limit_refusals(works: Mapping[Any, Any], *, root: Any = None, read: s
                 _UNRESOLVED_LOGGED.add(seen)
                 log.warning("The route of %s is unresolved; at the reached limit it pays", key, exc_info=True)
             evidence[key] = None
+        if paths := door_paths(work, read):  # undecided routing rules: the router's model, then each option
+            evidence[key] = [[evidence[key]], *([_priced(routes, route, read) for route in path] for path in paths)]
 
     def decide(txn: Any, reached: bool) -> Dict[Any, Optional[bool]]:
-        return {key: reached and (True if evidence[key] is None else None if evidence[key][1] is _READING
-                                  else ua._paid_at_limit(txn, evidence[key][0].provider, evidence[key][1],
-                                                         evidence[key][0].model)) for key in works}
+        def paid(found: Any) -> Optional[bool]:
+            return True if found is None else None if found[1] is _READING else ua._paid_at_limit(
+                txn, found[0].provider, found[1], found[0].model)
+
+        return {key: reached and (door_refuses(evidence[key], paid) if isinstance(evidence[key], list)
+                                  else paid(evidence[key])) for key in works}
 
     return (_display_read if read == "cache" else deciding)(root, decide)
+
+
+def _priced(routes: Dict[tuple, tuple], route: tuple, read: str) -> Any:
+    """A door path's route evidence, priced once per pass; one that does not resolve pays."""
+    try:
+        routes[route] = routes.get(route) or _route_evidence(route, read)
+        return routes[route]
+    except Exception:
+        log.debug("A routing-rules door path does not resolve; it pays", exc_info=True)
+        return None
 
 
 def global_limit_refuses(work: Any, *, root: Any = None, read: str = "cache") -> Optional[bool]:

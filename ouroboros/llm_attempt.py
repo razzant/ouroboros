@@ -206,6 +206,38 @@ class ConnectionUnavailable(ProviderPolicyRefusal):
                          "it is not sent on another connection's key")
 
 
+def recipient_refused(exc: BaseException, *roles: str) -> bool:
+    """A typed recipient refusal of this pinned send, on the error or its explicit transport cause."""
+    from ouroboros.remote_recipients import SEND_REFUSAL
+    from ouroboros.transport_custody import transport_exception_cause
+
+    seen: set[int] = set()
+    while isinstance(exc, BaseException) and id(exc) not in seen:
+        seen.add(id(exc))
+        if not roles or getattr(exc, "model_role", roles[0]) in roles:
+            if ((isinstance(exc, ConnectionUnavailable) and exc.reason == "changed")
+                    or getattr(exc, "code", "") in ("recipient_unconfirmed", SEND_REFUSAL)):
+                return True
+        exc = transport_exception_cause(exc)
+    return False
+
+
+ROUTING_WITHHELD = "model_routing_withheld"  # the routing rules' consent is lost: this round asks no other model
+ROUTING_REFUSED = "model_routing_refused"  # the routing rules refuse this route alone
+
+
+class RoutingRefusal(ProviderPolicyRefusal, ProviderNotDispatched):
+    """A send the routing rules of its work do not admit (``route_rules.lead_send``), refused before any provider is
+    asked ($0). ``code``: ``ROUTING_WITHHELD`` when a recipient they need is unconfirmed, they are unreadable, or the
+    consent the lead they chose stood on is gone (the host's veto: no other model is asked), else ``ROUTING_REFUSED``
+    (this route alone); ``presend_guidance`` is what my human reads. A server engine states the same codes on its own
+    not-dispatched error (``llm_claudexor``)."""
+
+    def __init__(self, code: str, words: str) -> None:
+        super().__init__(f"{code}: {words}")
+        self.code, self.presend_guidance = code, words
+
+
 def _is_provider_policy_refusal(exc: BaseException) -> bool:
     """Structural test: a typed refusal, by class or by the declared ``code``."""
     return isinstance(exc, ProviderPolicyRefusal) or (

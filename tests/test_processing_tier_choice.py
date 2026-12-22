@@ -1085,6 +1085,65 @@ def test_a_room_takes_ultrafast_without_writing_main(room):
     assert _saved() == settings, "a room's Ultrafast never reaches the settings document"
 
 
+@pytest.mark.parametrize("project_id", ["", "alpha"], ids=["main-chat", "project"])
+@pytest.mark.parametrize("tier, expected", [("ultrafast", ""), ("fast", "fast")])
+def test_choosing_rules_replies_with_the_ordinary_tier_for_new_work(room, monkeypatch, project_id, tier, expected):
+    from ouroboros.composer_cognition import new_work_choice
+
+    root, client = room
+    # This case exercises the locked settings/registry writers, not routing policy confirmation.
+    monkeypatch.setattr("ouroboros.routing_policy.require_room_rules", lambda *_args: None)
+    scope = {"project_id": project_id} if project_id else MAIN_CHAT
+    confirmation = {"confirmed": _asked()} if tier == "ultrafast" and not project_id else {}
+    saved = client.post(CHAT_PROCESSING, json={**scope, "processing": tier, **confirmation})
+    assert saved.status_code == 200, saved.text
+    old = {"id": "before-rules", "project_id": project_id}
+    route_choice.capture_lead(old, root)
+    answer = client.post(CHAT_MODEL, json={**scope, "kind": "rules"})
+    assert answer.status_code == 200 and answer.json()["processing_choice"] == expected, answer.text
+    assert old["metadata"]["processing"]["tier"] == tier
+    if project_id:
+        chat_id = _row(root, project_id)["chat_id"]
+        if not expected:
+            assert "processing_choice" not in _row(root, project_id)
+    else:
+        chat_id = 1
+        assert _state(client)["main_chat"]["processing_choice"] == expected
+
+    before = (_saved(), _registry(root))
+    requested = client.post(CHAT_PROCESSING, json={**scope, "processing": "ultrafast",
+                                                    **({"confirmed": _asked()} if not project_id else {})})
+    assert (requested.status_code, requested.json()["code"], requested.json()["saved"]) == (
+        409, "settings_changed_elsewhere", False)
+    assert (_saved(), _registry(root)) == before
+    assigned = new_work_choice(root, chat_id, "Route my new work", None, answer.json()["choice_token"])
+    assert assigned["processing_choice"] == expected
+    assert route_choice.new_work_carriers(assigned)["processing"] == (
+        {"source": "room", "tier": expected} if expected else DEFAULT)
+
+
+def test_legacy_ultrafast_on_a_rules_project_cannot_leak_into_new_work_or_return_on_exit(room):
+    from ouroboros.composer_cognition import _update_room, new_work_choice, saved_choice
+
+    root, client = room
+    _update_room(root, "alpha", lambda row: row.update(model_choice={"kind": "rules"}, processing_choice="ultrafast"))
+    before = _registry(root)
+    row = next(row for row in _state(client)["projects"] if row["id"] == "alpha")
+    assert row["model_choice"]["kind"] == "rules" and row["processing_choice"] == ""
+    direct = new_work_choice(root, row["chat_id"], "A new task", None, saved_choice(root, "alpha")["choice_token"])
+    assert route_choice.new_work_carriers(direct)["processing"] == DEFAULT
+    root_task = {"id": "new-root", "project_id": "alpha"}
+    route_choice.capture_lead(root_task, root)
+    assert root_task["metadata"]["processing"] == DEFAULT and _registry(root) == before
+
+    model = {"project_id": "alpha", "kind": "model", **R1}
+    reply = client.post(CHAT_MODEL, json=model)
+    assert reply.status_code == 200 and reply.json()["processing_choice"] == "", reply.text
+    assert "processing_choice" not in _row(root, "alpha")
+    explicit = client.post(CHAT_PROCESSING, json={"project_id": "alpha", "processing": "ultrafast"})
+    assert explicit.status_code == 200 and explicit.json()["processing_choice"] == "ultrafast", explicit.text
+
+
 MAIN_TIER_KEYS = ("OUROBOROS_MODEL", "USE_LOCAL_MAIN", MODEL_ACCOUNTS_KEY, ROLES)
 
 

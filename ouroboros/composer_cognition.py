@@ -40,6 +40,7 @@ import json
 import logging
 import os
 import re
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -51,9 +52,10 @@ log = logging.getLogger(__name__)
 COGNITION_KEYS = ("OUROBOROS_CONTEXT_MODE", *EFFORT_RANGE_KEYS, "OUROBOROS_SUBAGENTS_MODE")
 # The Main chat's own model (a route label, blank: follows Main) and tier (blank: Default) for new work there.
 MAIN_CHAT_MODEL_KEY, MAIN_CHAT_PROCESSING_KEY = "OUROBOROS_MAIN_CHAT_MODEL", "OUROBOROS_MAIN_CHAT_PROCESSING"
+MAIN_CHAT_RULES_KEY = "OUROBOROS_MAIN_CHAT_RULES"
 # A room follows Main (its owner's choice, and a row without one) or has one route; a reference is never a pin.
 MAIN_REFERENCE = {"kind": "main"}
-MODEL_CHOICE_KINDS = ("main", "model")
+MODEL_CHOICE_KINDS = ("main", "model", "rules")
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 
 
@@ -77,8 +79,14 @@ def normalize_model_choice(raw: Any) -> dict:
     kind = raw.get("kind")
     if kind == "main":
         return {"kind": kind}
+    if kind == "rules":
+        fallback = raw.get("fallback")
+        if isinstance(fallback, Mapping) and fallback.get("kind") == "model":
+            return {"kind": kind, "fallback": normalize_model_choice(fallback),
+                    **({"fallback_copied": True} if raw.get("fallback_copied") is True else {})}
+        return {"kind": kind, "fallback": dict(MAIN_REFERENCE)}
     if kind != "model":
-        raise ValueError("The model choice kind must be main or model")
+        raise ValueError("The model choice kind must be main, model or rules")
     from ouroboros.provider_models import parse_claudexor_model, parse_model_route
 
     model, use_local = raw.get("model"), raw.get("use_local", False)
@@ -129,9 +137,28 @@ def project_model_choice(project: Mapping[str, Any]) -> dict:
     return _tolerant_choice(project.get("model_choice"), f"Project {project.get('id')!r}")
 
 
-def project_processing_choice(project: Mapping[str, Any]) -> str:
-    """A Project's own processing tier, or ``""`` (Default) for a row without a readable one."""
+def ordinary_model_choice(choice: Mapping[str, Any]) -> dict:
+    """The room route that remains available when its routing policy does not choose a lead."""
+    if choice.get("kind") == "rules":
+        return dict(choice.get("fallback") or MAIN_REFERENCE)
+    return dict(choice)
+
+
+def _project_saved_tier(project: Mapping[str, Any]) -> str:
     return _tolerant_tier(project.get("processing_choice"), f"Project {project.get('id')!r}")
+
+
+def project_processing_choice(project: Mapping[str, Any]) -> str:
+    """The Project's own tier for new work. A legacy Ultrafast beside Rules names no recipient."""
+    tier = _project_saved_tier(project)
+    return "" if tier == "ultrafast" and project_model_choice(project)["kind"] == "rules" else tier
+
+
+RULES_ULTRAFAST_REFUSAL = "Ultrafast requires a concrete recipient. Choose a model before confirming it."
+
+
+class ChatRouteUnconfirmed(ValueError):
+    """The chat's Ultrafast was not confirmed for the recipient of new work; nothing was saved."""
 
 
 def main_chat_saved(settings: Mapping[str, Any]) -> tuple[dict, str, str]:
@@ -142,6 +169,8 @@ def main_chat_saved(settings: Mapping[str, Any]) -> tuple[dict, str, str]:
     local = route.endswith(" (local)")
     choice = (_tolerant_choice({"kind": "model", "model": route.removesuffix(" (local)"), "use_local": local},
                                "the Main chat") if route else dict(MAIN_REFERENCE))
+    if settings.get(MAIN_CHAT_RULES_KEY) is True:
+        choice = {"kind": "rules", "fallback": choice}
     saved = settings.get(MAIN_CHAT_PROCESSING_KEY)
     word, _, consent = saved.partition("@") if isinstance(saved, str) else (saved, "", "")
     tier = _tolerant_tier(word, "the Main chat")
@@ -217,7 +246,7 @@ def new_room_choice(settings: Mapping[str, Any] | None = None, assigned: Mapping
         settings = config.load_settings()
     chat_choice, tier, _consent = main_chat_saved(settings)
     # Any ordinary tier copied from Main Chat (or Main) at room creation is a seed until the room's owner chooses there.
-    choice, tier_copied = chat_choice, bool(tier and tier != "ultrafast")
+    choice, tier_copied = ordinary_model_choice(chat_choice), bool(tier and tier != "ultrafast")
     given = assigned if isinstance(assigned, Mapping) else {}
     named, copied = _tolerant_choice(given.get("model_choice"), "a new room's start"), True
     from ouroboros.gateway.models import _local_model_entry
@@ -243,7 +272,7 @@ def new_room_choice(settings: Mapping[str, Any] | None = None, assigned: Mapping
     copy_main_tier = False
     if named["kind"] == "model":
         choice, copied = named, given.get("model_choice_copied") is True
-        copy_main_tier = chat_choice["kind"] == "main" and not tier and _matches_main_route(named)
+        copy_main_tier = ordinary_model_choice(chat_choice)["kind"] == "main" and not tier and _matches_main_route(named)
     elif choice["kind"] != "model":
         choice = _main_start_choice()
         copy_main_tier = not tier
@@ -272,6 +301,8 @@ def model_choice_token(project_id: str, choice: Mapping[str, Any]) -> str:
     """A saved model choice as one opaque word: its writer answers with it, and a message sent as new work names
     it as the condition its acceptance compares (``saved_choice``). It says nothing of the tier."""
     said = [str(project_id or ""), choice.get("kind"), choice.get("model", ""), bool(choice.get("use_local"))]
+    if choice.get("kind") == "rules":
+        said.extend((ordinary_model_choice(choice), choice.get("fallback_copied") is True))
     return hashlib.sha256(json.dumps(said, ensure_ascii=False, separators=(",", ":")).encode("utf-8")).hexdigest()[:24]
 
 
@@ -320,7 +351,8 @@ def _room_saved_choice(root, chat_id: int, *, settings=None) -> dict:
     project = reserved_project_for_chat(root, chat_id) if chat_id != 1 else None
     if project is not None and not project:
         raise ValueError(f"Chat {chat_id!r} is not a room")
-    return saved_choice(root, str(project["id"]) if project else "", project=project, settings=settings)
+    project_id = str(project["id"]) if project else ""  # the destination it read, for a rules choice's intent
+    return {**saved_choice(root, project_id, project=project, settings=settings), "project_id": project_id}
 
 
 def new_work_choice(root, chat_id: int, text: str, reply: Any, token: Any, *, settings=None) -> dict | None:
@@ -338,7 +370,18 @@ def new_work_choice(root, chat_id: int, text: str, reply: Any, token: Any, *, se
     if saved["choice_token"] != token:
         raise ModelChoiceChanged(MODEL_CHOICE_NOTICE_TEMPLATES["ws_model_choice_changed"])
     # An Ultrafast confirmed for one destination is assigned with it, so the work asks it of that one alone.
-    return {"model_choice": saved["model_choice"], "processing_choice": saved["processing_choice"],
+    extra = {}
+    if saved["model_choice"]["kind"] == "rules":  # what the rules' intent keeps of this acceptance (``route_rules``)
+        from ouroboros.route_choice import live_route_scope
+        from ouroboros.route_rules import saved_local_only, saved_routing_absent
+        from ouroboros.routing_policy import policy_revision
+
+        # An empty revision alone cannot distinguish no policy from an unreadable one. Keep the three facts from one view.
+        with live_route_scope() if settings is None else nullcontext():
+            extra = {"routing_revision": policy_revision(settings), "routing_room": str(saved.get("project_id") or ""),
+                     **({"routing_local_only": True} if saved_local_only(settings) else {}),
+                     **({"routing_policy_absent": True} if saved_routing_absent(settings) else {})}
+    return {"model_choice": saved["model_choice"], "processing_choice": saved["processing_choice"], **extra,
             **{key: saved[key] for key in ("model_choice_copied", "processing_route", "processing_connection") if key in saved}}
 
 
@@ -361,6 +404,8 @@ def accepted_web_choices(root, chat_id, text, reply, token, attachments, shown=N
             return assigned, None  # no current route was confirmed from an unreadable Settings document
         try:
             saved = assigned or _room_saved_choice(root, chat_id, settings=settings)
+            if saved["model_choice"]["kind"] == "rules":
+                return assigned, {"none": "no model was picked by name in the chat; pick one to send the original"}
             return assigned, _as_shown(chosen_media_route(saved["model_choice"], read=read), shown)
         except (OSError, ValueError, RuntimeError):
             return assigned, None  # unavailable route means no native original, not a lost message
@@ -424,12 +469,21 @@ def _update_room(drive_root: Any, project_id: str, change) -> Any:
 def _apply_project_model_choice(project: dict, current: dict) -> tuple[dict, dict, str, bool]:
     from ouroboros.remote_recipients import judge_room_choice
 
-    judge_room_choice(project, current)  # refuses before anything changes
     previous = project_model_choice(project)
+    if current["kind"] == "rules":
+        current = {"kind": "rules", "fallback": ordinary_model_choice(previous),
+                   **({"fallback_copied": True} if project.get("model_choice_copied") is True
+                      or previous.get("fallback_copied") is True else {})}
+    else:
+        judge_room_choice(project, current)  # refuses before anything changes
     project.pop("model_choice_copied", None)  # every write here is a choice made for this room
     if current != previous and project.pop("processing_choice_copied", None) is True:
         # A tier copied once from Main drops when the room rejoins Main or moves to another model.
         project.pop("processing_choice", None)
+    if "rules" in (previous["kind"], current["kind"]) and _project_saved_tier(project) == "ultrafast":
+        # No recipient is bound by the rules. A legacy tier left on a ruled room must not come back on exit either.
+        project.pop("processing_choice", None)
+        project.pop("processing_choice_copied", None)
     if current == MAIN_REFERENCE:
         project.pop("model_choice", None)
     else:
@@ -529,6 +583,8 @@ def _room_choice_matches(previous: Mapping[str, Any], match_model: str) -> bool:
 
 
 def _choice_label(choice: Mapping[str, Any]) -> str:
+    if choice.get("kind") == "rules":
+        return "rules"
     if choice.get("kind") != "model":
         return "main"
     model = str(choice.get("model") or "").strip()
@@ -555,6 +611,8 @@ def update_projects_model_choice(
     from ouroboros.remote_recipients import judge_room_choice
 
     current = normalize_model_choice(choice)
+    if current["kind"] == "rules":
+        raise ValueError("Choose Rules separately for each room.")
     match_clean = str(match_model or "").strip()
     wildcard = project_ids == "*"
     explicit_ids: list[str] = []
@@ -649,6 +707,8 @@ def update_project_processing_choice(drive_root: Any, project_id: str, tier: Any
     current = normalize_call_tier(tier)
 
     def change(project: dict) -> tuple[str, str]:
+        if current == "ultrafast" and project_model_choice(project)["kind"] == "rules":
+            raise ChatRouteUnconfirmed(RULES_ULTRAFAST_REFUSAL)
         previous = project_processing_choice(project)
         project.pop("processing_choice_copied", None)
         if current:

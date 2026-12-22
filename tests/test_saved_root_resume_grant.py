@@ -698,10 +698,13 @@ def test_a_spent_budget_parks_children_selected_under_the_unstarted_roots_grant(
     assert eb.SELECTION_KEY in rows[CHOSEN] and eb.SELECTION_KEY in rows[OTHER]
 
 
-@pytest.mark.parametrize("failure", ["snapshot", "fence"])
+@pytest.mark.parametrize("failure", ["snapshot", "fence", "last-look"])
 def test_a_failed_root_resume_write_lends_no_grant_and_a_retry_mints_its_own(tmp_path, monkeypatch, failure):
+    """``last-look``: the store does not answer the fence's last reading, so nothing is written at all."""
     from ouroboros import owner_pause
+    from ouroboros.store import StoreBusy
     from supervisor import events_budget as eb
+    from tests._work_stop_helpers import act_at
 
     q, _workers, rows = _root_ran_children_queued_tree(tmp_path, monkeypatch)
     paused, basis = _pause(q, tmp_path, ROOT)
@@ -716,14 +719,27 @@ def test_a_failed_root_resume_write_lends_no_grant_and_a_retry_mints_its_own(tmp
             raise OSError("fence write failed")
         return real_fence(*args, **kwargs)
 
+    real_read, launching = owner_pause.read_fence, []
+
+    def last_look(*args, **kwargs):
+        if launching:
+            raise StoreBusy("held")
+        return real_read(*args, **kwargs)
+
+    latch = dict(q.BUDGET_ROOT_FENCES[ROOT])
     with monkeypatch.context() as fault:
         if failure == "snapshot":
             fault.setattr(q, "persist_queue_snapshot", snapshot)
-        else:
+        elif failure == "fence":
             fault.setattr(owner_pause, "set_fence_state", fence)
+        else:
+            fault.setattr(owner_pause, "read_fence", last_look)
+            act_at(fault, owner_pause, "launch_lock", lambda: launching.append(1))
         refused = q.resume_budget_paused_task(ROOT)
     assert refused["ok"] is False and refused["error"] == {
-        "snapshot": "snapshot_not_persisted", "fence": "owner_pause_fence_unwritable"}[failure], refused
+        "snapshot": "snapshot_not_persisted", "fence": "owner_pause_fence_unwritable",
+        "last-look": "owner_pause_custody_unreadable"}[failure], refused
+    assert q.BUDGET_ROOT_FENCES[ROOT] == latch
     assert owner_pause.read_fence(tmp_path, ROOT) == paused, "the fence stays closed, with no grant"
     assert rows == before and q.BUDGET_ROOT_FENCES[ROOT]["fence_id"] == paused["fence_id"]
     assert eb.live_root_resume_grant(q, ROOT, tmp_path) == {}

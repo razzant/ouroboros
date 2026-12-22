@@ -19,6 +19,7 @@ import { READ_EPOCH, syncContinueAction } from './task_continue.js';
 import { noteOrigin } from './task_origin.js';
 import { addsOnlyRetry, attestedOutcome, bindStandardRetry, noteStandardRetry, saysStandardRetry } from './standard_retry.js';
 import { measure } from './layout_batch.js';
+import { noteRouting } from './model_routing.js';
 import { captureLiveCardPhaseState, observeChildStart, restoreLiveCardPhaseState, setLiveCardPhase, updateLiveCardCount } from './task_phase_chip.js';
 import { apiFetch, fetchTaskDetailStrict, withinRequestLifetime } from './api_client.js';
 import { tr } from './i18n.js';
@@ -355,7 +356,7 @@ export function closingLine(record, title = record?.titleEl?.textContent || reco
 }
 
 /** @param {{write?: Function, stored?: boolean}=} options `stored`: the detail is the task's stored record (the hydrator's read)
- *  @returns {boolean} whether the card's timeline items (the Files row) or its handover row changed */
+ *  @returns {boolean} whether the card's timeline items (the Files row), its handover row or what its model rules did changed */
 export function syncSettledItems(record, detail, options) {
     // A late offer read joins the card's one detail read, or is not needed once its settled detail is in; it writes
     // through the caller's viewport seam.
@@ -363,7 +364,8 @@ export function syncSettledItems(record, detail, options) {
         : () => readCardDetail(record, { satisfied: isTerminalTaskDetail }) });
     const gate = syncReviewGateItem(record, detail);
     const handover = syncModelHandover(record, detail, options?.stored);
-    return syncResultFilesItem(record, detail) || gate || handover;
+    const routed = noteRouting(record, detail);
+    return syncResultFilesItem(record, detail) || gate || handover || routed;
 }
 
 /** Absence is meaningful on the task's own ending, not on a status stamp or late review. */

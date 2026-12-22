@@ -3,7 +3,8 @@
 First import builds a FULL-synchronous sibling, publishes by rename and directory
 fsync, then stamps the generation. Reads never import; a missing stamped store is
 lost. Only a completed export permits a full rebuild. Boot reads metadata and the
-NULL-flag index; child headers trigger only required WAL handoffs, without frozen-result reads. A
+NULL-flag index; child headers, read where they are due (``store_journal.prepare_children_once``),
+trigger only required WAL handoffs, without frozen-result reads. A
 changed/unknown previous body schedules ``legacy_reconcile`` once per observation; the maintenance job
 or ``python -m ouroboros.store_import --reconcile-legacy [--root PATH]`` runs it.
 
@@ -168,7 +169,7 @@ def ensure_current_store(root: Any, *, with_children: bool = True, rederive: boo
     if initialize_journal:
         store_journal.prepare_archive(root)
         if with_children:
-            store_journal.prepare_children(root)
+            report["children_walked"] = store_journal.prepare_children_once(root)
     emit_quarantine_event(root, quarantined)
     report["drives"] = {}
     importing = report.pop("_import_job", {}) or {}

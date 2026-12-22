@@ -253,8 +253,9 @@ def test_the_exemption_sets_are_exactly_the_declared_ones():
          "OUROBOROS_ONBOARDING_COMPLETED_AT", "OUROBOROS_ONBOARDING_ATTEMPT_ID",
          "OUROBOROS_ONBOARDING_CONSCIOUSNESS",
          "OUROBOROS_ONBOARDING_RESET_STARTERS",
-         # The Main chat's own model and tier for new work: the composer's two writers alone, never a generic save.
+         # The Main chat's choice and tier belong to the composer writers; the routing profile has its own writer.
          "OUROBOROS_MAIN_CHAT_MODEL", "OUROBOROS_MAIN_CHAT_PROCESSING",
+         "OUROBOROS_MAIN_CHAT_RULES", "OUROBOROS_MODEL_ROUTING",
          # Each trusted engine's silent period, bound to the subject trusted then: its own endpoint alone.
          "OUROBOROS_ENGINE_SILENT_PERIODS"})
     # One writer each, named in a generic save's `ignored_keys`. The language is an ordinary runtime setting

@@ -68,6 +68,116 @@ def test_text_counts_come_from_the_running_instance_in_one_call(monkeypatch):
     assert len(calls) == 2 and calls[0] == ["note index", "zxqwv"]
 
 
+@pytest.mark.parametrize("case, posts, complete", [
+    ("matched", 1, True), ("different-artifact", 0, False), ("different-port", 0, False),
+    ("withdrawn", 0, False), ("changed-between-batches", 1, False), ("matched-batches", 2, True),
+    ("rules-edit-between-batches", 2, True), ("rules-off-between-batches", 1, False),
+    ("rules-off-keeps-other-prices", 1, False),
+])
+def test_ruled_nano_fragment_prices_require_approval_before_post(monkeypatch, scene, tmp_path, case, posts, complete):
+    import requests
+
+    from ouroboros import local_model, local_model_server, route_choice, route_rules, routing_policy
+    from ouroboros.context_measurement import start_local_lead
+
+    core, params, parts, schemas, texts = scene
+    route = {"model": MODEL, "use_local": True}
+    selected = [MODEL, "approved/example", MODEL]
+    recipient = {"local": routing_policy._sha(selected)}
+    metadata = {route_choice.LEAD_KEY: {"source": route_rules.SOURCE, **route},
+                route_rules.APPROVAL_KEY: routing_policy._approval(route, recipient)}
+    launch = {"port": 1, "selection": selected}
+    profile = {"policy_version": "initial", "policy": {"router": "fixture:route", "rules": "Choose a model.",
+        "evaluator": route, "options": [{"id": "lead", "name": "Lead", **route}], "default": "lead", "reads": []},
+        "approvals": {"lead:lead": {"binding": route, "recipient": recipient}}}
+    settings = {"LOCAL_MODEL_SOURCE": selected[1], "LOCAL_MODEL_FILENAME": selected[2],
+                routing_policy.SETTINGS_KEY: profile}
+    calls, slot = [], []
+    manager(monkeypatch)  # retain the pricing fixture's calibration, slot cap and queue identity
+    reuse = case == "rules-off-keeps-other-prices"
+    new_texts = texts
+    if reuse:
+        previous = lif.StartIndexForms.for_start(core, **params)
+        previous.measure(parts, schemas, [({}, texts)], 50_000, (70_800, 50_000, schemas, texts))
+        ce.record_token_density(tmp_path, MODEL, prompt_chars=200_000, prompt_tokens=70_800, route_fp=ROUTE,
+                                basis=ce.MAIN_DENSITY_BASIS, view_kind=VIEW,
+                                local_start=previous.price(parts, {}, texts, 50_000).witness())
+        new_texts = {"room": "New synthetic room", "work": "New synthetic work"}
+
+    def current_settings():
+        assert slot == ["acquired"]
+        return settings, {}
+
+    monkeypatch.setattr(route_choice, "route_settings_view", current_settings)
+
+    def acquire(_model, queue):
+        assert queue["base_url"] == "http://127.0.0.1:1/v1"
+        slot.append("acquired")
+        if case == "different-artifact":
+            launch["selection"] = [MODEL, "previous/example", MODEL]
+        elif case == "different-port":
+            launch["port"] = 2
+        elif case == "withdrawn":
+            profile["approvals"].clear()
+        return SimpleNamespace(close=lambda: slot.append("closed"))
+
+    monkeypatch.setattr("ouroboros.model_concurrency._attempt_measurement_slot", acquire)
+    monkeypatch.setattr(local_model, "local_dispatch_port", lambda: 2)  # transport must keep the slot's port
+
+    def count(batch, *, expected_port=None):
+        assert expected_port == 1
+        return local_model_server.request_text_counts(owned, batch, expected_port=expected_port)
+
+    owned = SimpleNamespace(count_text_tokens=count, serving_artifact=lambda *, for_routing: launch,
+                            serving_context_evidence=lambda *, bind_endpoint: {
+                                "confirmed": True, "source": "published_server_arguments", "port": 1,
+                                "process_id": 7, "context_window": 80_000})
+    monkeypatch.setattr(local_model, "get_manager", lambda: owned)
+
+    class Session:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+        def post(self, url, *, json, timeout, allow_redirects):
+            assert slot == ["acquired"] and url == f"http://127.0.0.1:1{local_model_server.COUNT_TEXT_PATH}"
+            payload = json["texts"]
+            calls.append(payload)
+            if len(calls) == 1:
+                if case == "changed-between-batches":
+                    launch["selection"] = [MODEL, "previous/example", MODEL]
+                elif case.startswith("rules-off"):
+                    profile["policy"] = None  # same running server, artifact, PID, port and prior approval bytes
+                elif case == "rules-edit-between-batches":
+                    profile["policy_version"] = "edited"
+                    profile["policy"]["rules"] = "Use the revised rules."
+            return SimpleNamespace(status_code=200, json=lambda: {
+                "supported": True, "input_is_exact": True, "counts": [vocabulary(text) for text in payload],
+                "native_input_sha256": text_fingerprint(payload), "process_id": 7, "context_window": 80_000,
+                "calibration_identity": CALIBRATION})
+
+    monkeypatch.setattr(requests, "Session", Session)
+    if "batches" in case or reuse:
+        monkeypatch.setattr(local_model_server, "count_text_batches", lambda batch: (batch[:1], batch[1:]))
+    fit = lif.StartIndexForms.for_start(core, **params, local_lead=start_local_lead(SimpleNamespace(task_metadata=metadata)))
+    fit.measure(parts, schemas, [({}, texts), ({}, new_texts)] if reuse else [({}, texts)], 50_000)
+    offered = fit.price(parts, {}, new_texts, 50_000)
+    assert slot == ["acquired", "closed"]
+    assert len(calls) == posts and all(calls)
+    if complete:
+        assert offered is not None and offered.parts["work"][2] == vocabulary(texts["work"])
+    else:
+        assert offered is None
+        assert fit.index_fits(offered, 71_808) is None
+    if reuse:
+        assert calls == [["\n\n" + new_texts["room"]]]
+        provisional = fit.price(parts, {}, new_texts, 50_000, partial=True)
+        assert provisional.parts["room"][2] is None  # even the accepted first-batch price is discarded
+        assert fit.total(fit.price(parts, {}, texts, 50_000)) == 70_800
+
+
 @pytest.mark.parametrize("case", ["busy", "disabled", "unsupported", "wrong_bytes", "wrong_instance"])
 def test_unavailable_fragment_count_does_not_make_up_an_index_price(monkeypatch, scene, case):
     calls = manager(monkeypatch, busy=case == "busy", disabled=case == "disabled",

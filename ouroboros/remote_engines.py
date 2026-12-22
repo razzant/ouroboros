@@ -956,7 +956,7 @@ class RemoteEngineGateway(FactMirror, ClaudexorGateway):
                               settings=live_session_settings()[0] if fresh else settings)
 
     def start_run(self, request: Dict[str, Any], *, idempotency_key: str = "", recovering: bool = False,
-                  before_post=None, posting=None, prepared_transfer=None, bound_at=None) -> Dict[str, Any]:
+                  before_post=None, posting=None, prepared_transfer=None, author_check=None, bound_at=None) -> Dict[str, Any]:
         """Stage once, measure the outgoing body, then hand off; retire a new copy only on proven non-start.
         ``bound_at`` (epoch seconds): an absolute end the caller measured before admission, never part of the body."""
         from ouroboros import remote_deadline
@@ -983,9 +983,12 @@ class RemoteEngineGateway(FactMirror, ClaudexorGateway):
                 before_post()  # staging can outlive the replay's first authority check
             if claimed:
                 self.admit_new(fresh=True)  # while custody can still close an unissued claim
+                staged["deadline"] = remote_deadline.note_posting(self, idempotency_key, author_check=author_check)
             self._record_phase(idempotency_key, "posting", **({"expected_phase": "staging"} if indexed else {}))
             phase = "posting"
-            staged["deadline"] = remote_deadline.note_posting(self, idempotency_key, admit=None if claimed else self.admit_new)
+            if not claimed:
+                staged["deadline"] = remote_deadline.note_posting(
+                    self, idempotency_key, admit=self.admit_new, author_check=author_check)
             before_create(idempotency_key, lambda: self._claim_create_admitted(
                 idempotency_key, staged["deadline"]["at"], before_post))
             body = {key: value for key, value in staged.items() if not str(key).startswith("_")}
@@ -1327,10 +1330,11 @@ def downgrade_report(next_reads: Optional[frozenset] = None, settings: Optional[
     """The one comparison of the bindings this installation uses with those the next body reads (``next_reads``;
     ``None``: no guarantee, every binding in use is named), as ``{"lines": [...], "kinds": [...], ...facts}``, from
     settings and local records only: a remote Main (every possible outcome of its next turn is named only when the next
-    body cannot be read), rooms with a model on another engine (they follow Main's model), placements (Settings and
-    agents: they start on this Mac) and the remote sessions still running (stopped first, those allowed to finish counted).
+    body cannot be read), rooms whose ordinary model is on another engine (they follow Main's model), placements
+    (Settings and agents start on this Mac) and running remote sessions (stopped first, those allowed to finish counted).
     The dialogs before confirmation and the line in Main both come from here."""
     from ouroboros import config, remote_deadline, remote_placement
+    from ouroboros.composer_cognition import ordinary_model_choice, project_model_choice
     from ouroboros.provider_models import claudexor_engine
     from ouroboros.route_choice import box_checked
 
@@ -1353,20 +1357,19 @@ def downgrade_report(next_reads: Optional[frozenset] = None, settings: Optional[
                      + ("" if guaranteed else f", or still runs on {main_engine} if that version reads such a route "
                         "itself") + ", until you choose Main again.")
     try:
-        from ouroboros import projects_registry as registry
-
-        projects = registry._load(root, strict=True)["projects"]
+        from ouroboros import projects_registry
+        projects = projects_registry._load(root, strict=True)["projects"]
     except Exception:
         projects = []
         if "remote_room_model" in missing:
             lines.append("The room list could not be confirmed. Which rooms may switch to Main's model is unknown.")
-    rooms = [{"id": str(row.get("id")), "name": str(row.get("name") or row.get("id")),
-              "model": str((row.get("model_choice") or {}).get("model") or "")}
-             for row in projects if isinstance(row.get("model_choice"), Mapping)
-             and claudexor_engine(str(row["model_choice"].get("model") or ""))]
+    rooms = [{"id": str(row.get("id")), "name": str(row.get("name") or row.get("id")), "model": choice["model"]}
+             for row in projects if (choice := ordinary_model_choice(project_model_choice(row)))["kind"] == "model"
+             and claudexor_engine(choice["model"], use_local=choice["use_local"])]
     if rooms and "remote_room_model" in missing:
         used.append("remote_room_model")
-        lines.append(f"{len(rooms)} room(s) with a model on another computer ({', '.join(r['name'] for r in rooms)}) "
+        lines.append(f"For their ordinary route, {len(rooms)} room(s) with a saved model on another computer "
+                     f"({', '.join(r['name'] for r in rooms)}) {'will' if guaranteed else 'may'} "
                      f"follow Main's model ({main or 'unset'}).")
     off_mac = lambda name: name not in ("", remote_placement.LOCAL)  # noqa: E731
     agents = {agent: name for agent, name in remote_placement.subagent_computers(settings).items() if off_mac(name)}

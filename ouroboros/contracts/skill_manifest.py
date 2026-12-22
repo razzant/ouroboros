@@ -52,6 +52,12 @@ VALID_SKILL_PERMISSIONS = frozenset(
         "realtime_provider",
         "live_conversation",
         "call_peer",
+        # Model routing (PluginAPI 2.8): register a router; ask the bound model; read the calling work's sources.
+        # The owner's routing policy binds each (a router it names, a skill's tool model and reads), so a
+        # declaration alone reaches no model and no source.
+        "model_router",
+        "ask_model",
+        "read_sources",
     }
 )
 _EVENT_TOPIC_RE = re.compile(r"^[a-z][a-z0-9_]*\.[a-z][a-z0-9_]*$")

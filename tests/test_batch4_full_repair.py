@@ -93,3 +93,120 @@ def test_exact_resume_never_opens_a_replacement_owner_fence(tmp_path, monkeypatc
                                                 budget_remaining_usd=5.0)
             assert usage["budget_pause_hold"]["error"] == "ValueError: owner_pause_fence_changed"
     assert owner_pause.read_fence(tmp_path, "root") == replacement[0]
+
+
+@pytest.mark.parametrize("crossing", ["before-door", "before-reading", "repeat-before-reading", "after-first-look",
+                                      "repeat-after-first-look", "after-failed-look", "reopened-after-failed-look",
+                                      "after-list-look"])
+def test_exact_resume_leaves_a_pause_pressed_after_the_request_began(tmp_path, monkeypatch, crossing):
+    """The Resume lifts only the Pause its first look at the tree saw. A look that failed saw none, so the Pause that
+    is closed by the time the door opens is not lifted either, nor is the stop left behind one that opened again
+    meanwhile; a general (list) Resume looks before it asks."""
+    from ouroboros import budget_pause, delegate_resume, owner_pause
+    from ouroboros.gateway.task_pause import api_task_pause
+    from ouroboros.gateway.tasks import api_task_resume
+    from supervisor import budget_resume, events_mind_controls
+    from tests._budget_pause_exact_helpers import _idle_worker, _parked
+    from tests._work_stop_helpers import act_at
+    from tests.test_continue_blocker_diagnostics import _http
+
+    queue, state, workers = _install_queue(tmp_path, monkeypatch)
+    monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_kw: 5.0)
+    repeat, moment = crossing.startswith("repeat-"), crossing.removeprefix("repeat-").removeprefix("reopened-")
+    reopened = crossing.startswith("reopened-")
+    if repeat:
+        _running(tmp_path, workers)
+        _park(tmp_path, monkeypatch, queue, workers)
+    else:
+        _parked(tmp_path, monkeypatch, task_id="root")
+    [row] = workers.PENDING
+    assert row["_budget_pause"]["exact_continuation"]
+    prior = owner_pause.read_fence(tmp_path, "root") or {}
+    presses = []
+
+    def press():
+        assert not queue._queue_lock._is_owned()
+        presses.append(_http(api_task_pause, "root", {"request_id": "newer-owner-pause", "actor": "owner"}))
+        if reopened:
+            owner_pause.release_fence(tmp_path, "root", reason="owner_resume")
+            queue.BUDGET_ROOT_FENCES.pop("root", None)
+
+    if moment == "after-failed-look":
+        look = owner_pause.asked_pause
+
+        def unanswered(*_args, **_kwargs):
+            raise OSError("the store did not answer")
+
+        def failed_look(*args, **kwargs):
+            with monkeypatch.context() as busy:
+                busy.setattr(owner_pause, "read_fence", unanswered)
+                return look(*args, **kwargs)
+
+        monkeypatch.setattr(owner_pause, "asked_pause", failed_look)
+    act_at(monkeypatch, *{
+        # resume_asked has returned; the addressed Resume has not entered its door.
+        "before-door": (delegate_resume, "with_resume_decisions"),
+        "after-failed-look": (delegate_resume, "with_resume_decisions"),
+        "before-reading": (budget_resume, "observe_exact_resume"),
+        "after-first-look": (owner_pause, "read_fence"),
+        "after-list-look": (events_mind_controls, "_kept_pause")}[moment],
+        press, after=moment in {"after-first-look", "after-list-look"})
+    if moment == "after-list-look":
+        response = events_mind_controls._apply({"action": "resume_task", "task_id": "root", "actor_task_id": "coordinator",
+                                                "action_nonce": "resume-all", "general": True, "list_call": "resume-all"})
+    else:
+        status, response = _http(api_task_resume, "root")
+        assert status == (503 if moment == "after-failed-look" else 409), response
+    [(pause_status, pause)] = presses
+    assert pause_status in {200, 202} and pause["ok"], pause
+    fence = owner_pause.read_fence(tmp_path, "root")
+    if repeat:
+        assert pause["fence_id"] == prior["fence_id"] and pause["duplicate"]
+    assert (response["error"], response["message"]) == (
+        ("owner_pause_custody_unreadable",
+         "Resume refused: The current stop or permission to resume could not be verified. Try again later.")
+        if moment == "after-failed-look" else
+        ("selection_authority_changed", "Resume refused: This request could not be verified against the task's current "
+         "state. Check the task again and use the options it shows now.")), response
+    assert owner_pause.fence_closed(fence) is not reopened
+    assert fence["fence_id"] == pause["fence_id"] and not fence.get("resume_grant")
+    assert "newer-owner-pause" in fence["requests"]
+    assert budget_pause.budget_pause_row(tmp_path, "root")["state"] == budget_pause.STATE_PAUSED
+    assert "_budget_pause_resume" not in row
+    sent = []
+    _idle_worker(workers, sent)
+    workers.assign_tasks()
+    assert not sent
+
+
+def test_a_press_that_joins_a_pause_while_its_resume_is_granted_outlives_that_resume(tmp_path, monkeypatch):
+    """The durable half of a second press (``install_fence``, which waits for no queue lock) lands between the grant's
+    last look at the Pause and its record. The grant names the presses it answers, so its use lifts no later one."""
+    from ouroboros import owner_pause
+    from supervisor import budget_resume
+    from tests._budget_pause_exact_helpers import _idle_worker, _loop_ctx
+    from tests._work_stop_helpers import act_at
+    from tests.test_budget_pause_lineage_restore import _consume
+
+    queue, state, workers = _install_queue(tmp_path, monkeypatch)
+    monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_kw: 5.0)
+    _running(tmp_path, workers)
+    _park(tmp_path, monkeypatch, queue, workers)
+    paused = owner_pause.read_fence(tmp_path, "root")
+
+    def join():
+        assert queue._queue_lock._is_owned()
+        fence, created = owner_pause.install_fence(tmp_path, "root", request_id="joins")
+        assert not created and fence["fence_id"] == paused["fence_id"]
+
+    act_at(monkeypatch, budget_resume, "_exact_custody_refusal", join, after=True)
+    assert queue.resume_budget_paused_task("root")["ok"]
+    sent = []
+    _idle_worker(workers, sent)
+    workers.assign_tasks()
+    [started] = sent
+    ctx, limit = _loop_ctx(tmp_path, "root", attempt=started["_attempt"])
+    _consume(monkeypatch, ctx, limit, started["_budget_pause_resume"])
+    fence = owner_pause.read_fence(tmp_path, "root")
+    assert set(fence["requests"]) == {*paused["requests"], "joins"} and fence["fence_id"] == paused["fence_id"]
+    assert owner_pause.fence_closed(owner_pause.member_fence(ctx)), "the resumed root parks at its next safe boundary"

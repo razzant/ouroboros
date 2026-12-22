@@ -67,10 +67,11 @@ def resume_writers(q, tree, *, drive_root, owner_pause_fence_id, gaps, selected=
     return action_writers(q, tree, drive_root=drive_root, owner_pause_fence_id=owner_pause_fence_id, gaps=gaps)
 
 
-def resume_terminal_tree(task_id: str, *, gaps: list | None = None) -> dict | None:
-    """``gaps`` receives the damaged rows this Resume's tree census ties to no tree."""
+def resume_terminal_tree(task_id: str, *, gaps: list | None = None, asked: dict | None = None) -> dict | None:
+    """``gaps`` receives the damaged rows this Resume's tree census ties to no tree; ``asked``: see ``later_pause``."""
     from ouroboros.delegate_resume import decisions_in_use, names_start
-    from ouroboros.owner_pause import FENCE_RELEASED, fence_closed, launch_lock, read_fence, set_fence_state
+    from ouroboros.owner_pause import (
+        FENCE_RELEASED, fence_closed, later_pause, launch_lock, read_fence, same_pause, set_fence_state)
     from ouroboros.task_results import _TRULY_TERMINAL_STATUSES, load_task_result
     from supervisor import queue as q
     from supervisor.budget_resume import _late_phase_refusal
@@ -104,8 +105,8 @@ def resume_terminal_tree(task_id: str, *, gaps: list | None = None) -> dict | No
             # that same tree Resume rather than acknowledging an unusable grant.
         else:
             return None
-    if refusal := release_refusal(observed_control_stop(root, row, budget=q.BUDGET_ROOT_FENCES,
-                                                       owner=fence), resume_author()):
+    if refusal := later_pause(asked, root, task_id, fence) or release_refusal(observed_control_stop(
+            root, row, budget=q.BUDGET_ROOT_FENCES, owner=fence), resume_author()):
         return refusal
     if refusal := _late_phase_refusal(q, root, task_id, row, fence, gaps=gaps):
         return refusal
@@ -130,7 +131,7 @@ def resume_terminal_tree(task_id: str, *, gaps: list | None = None) -> dict | No
                  "tree_only": True, **({"accepted_start_risks": risks} if (risks := decisions_in_use(task_id)) else {})}
         try:
             with launch_lock(root, task_id, wait=False):
-                if read_fence(root, task_id) != fence:
+                if not same_pause(fence, current := read_fence(root, task_id)):
                     return {"ok": False, "error": "selection_authority_changed"}
                 complete_owner_pause_latch(task_id, fence)
                 latch = q.BUDGET_ROOT_FENCES.pop(task_id, None) or {}
@@ -146,7 +147,7 @@ def resume_terminal_tree(task_id: str, *, gaps: list | None = None) -> dict | No
                     return {"ok": False, "error": "snapshot_not_persisted"}
                 try:
                     set_fence_state(root, task_id, fence_id=fence["fence_id"], state=FENCE_RELEASED,
-                                    expected_state=fence["state"], release_reason="owner_resume_tree", resume_grant=grant,
+                                    expected_state=current["state"], release_reason="owner_resume_tree", resume_grant=grant,
                                     warm_members=[tid for tid, meta in q.RUNNING.items() if warm_paused_member(meta)
                                                   and (meta.get("task") or {}).get("root_task_id") == task_id])
                 except Exception:

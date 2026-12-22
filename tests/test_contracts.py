@@ -1341,6 +1341,7 @@ def test_plugin_api_surface_is_frozen():
         "get_skill_token", "register_realtime_provider", "register_live_conversation",  # 2.1: additive, in-process only
         "get_settings_state", "refresh_companion_process",  # 2.4: served to every 2.x declaration, refused to legacy 1.3
         "get_stop_state",  # 2.6: the running call's Stop, read-only in both modes, refused to legacy 1.3
+        "register_model_router", "ask_model", "read_source",  # 2.8: plugin-first routing, both modes, not legacy
     }
     members = {
         m for m in dir(PluginAPI)
@@ -1354,8 +1355,10 @@ def test_plugin_api_surface_is_frozen():
 def test_plugin_api_version_matches_documented_surface():
     from ouroboros.contracts.plugin_api import PLUGIN_API_VERSION, VALID_EXTENSION_PERMISSIONS
 
-    assert PLUGIN_API_VERSION == "2.7"
+    assert PLUGIN_API_VERSION == "2.8"
     assert "presence" in VALID_EXTENSION_PERMISSIONS
+    # A router, and a bound call asking its model or reading its work.
+    assert {"model_router", "ask_model", "read_sources"} <= VALID_EXTENSION_PERMISSIONS
     # Additive (owner A4=A, 2026-10-03): a granted skill may leave the owner a signed System row.
     assert "notify_owner" in VALID_EXTENSION_PERMISSIONS
     # ABI-1: absent manifest field binds the LEGACY generation by construction
@@ -1369,6 +1372,23 @@ def test_plugin_api_version_matches_documented_surface():
 
     assert LEGACY_PLUGIN_API_GENERATION == "1.3"
     assert PLUGIN_API_SURFACE_FINGERPRINTS[PLUGIN_API_VERSION] == plugin_api_surface_fingerprint()
+
+
+def test_model_routing_wire_is_additive_and_closed():
+    """``contracts/model_routing.py`` (PluginAPI 2.8): the router request's schema name, its bounds and the closed set
+    of host-call refusal codes an extension can branch on; fields are additive, codes are not."""
+    from ouroboros.contracts import model_routing as wire
+    from ouroboros.contracts.plugin_api import HOST_CALL_CODES, HostCallError
+
+    assert wire.MODEL_ROUTE_SCHEMA == "ouroboros.model_route/1"
+    assert (wire.ROUTER_TIMEOUT_MAX_SEC, wire.REASON_MAX_CHARS, wire.HOST_CALL_MAX_BYTES) == (300, 1000, 16 * 1024 * 1024)
+    assert wire.MESSAGE_ROLES == {"system", "user", "assistant"}
+    assert HOST_CALL_CODES == {"not_permitted", "unbound", "not_found", "too_large", "stopped", "budget", "deadline",
+                               "model_unavailable", "recipient_unconfirmed", "context_overflow", "failed", "invalid"}
+    assert HostCallError("unknown_code").code == "failed"
+    assert set(wire.SourcePage.__annotations__) == {"ref", "kind", "author", "ts", "text", "complete", "next", "refs"}
+    assert set(wire.AskModelResult.__annotations__) == {"text", "model", "truncated", "usage"}
+    assert set(wire.RouteOption.__annotations__) == {"id", "name", "model", "local", "available", "reason"}
 
 
 def test_extension_route_methods_contract_matches_server_dispatch():

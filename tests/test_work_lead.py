@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from ouroboros import lead_fact as leads, route_choice
+from ouroboros import lead_fact as leads, route_choice, route_rules
 from ouroboros.primary_route_observation import record_round_route_result, route_facts_text
 from tests._task_settings_helpers import isolated_runtime, save_owner  # noqa: F401
 from tests.test_place_focus import focus as focus
@@ -227,6 +227,28 @@ def test_queue_fact_reads_the_carrier_and_only_a_follow_reads_main(carrier):
     assert leads.project_lead(task={"metadata": {"model": C}}, queued=True) == {}
 
 
+@pytest.mark.parametrize("intent,source,model,basis", [
+    ({"revision": ""}, "room", B, "room"),  # no confirmed rules to ask
+    ({"revision": "", "policy_absent": True}, "room", B, "room"),  # rules removed before admission
+    ({"revision": "r", "inherited": True}, "room", B, "room"),  # destination has its own model
+    ({"revision": "r"}, "owner", B, "owner"),  # explicit model outranks the old intent
+    ({"decided": "selected", "carried": {"status": "selected", "model": C}}, "rules", C, "rules"),
+    ({"decided": "unavailable", "carried": {"status": "unavailable", "model": B}}, "room", B, "room"),
+], ids=["unbound", "absent", "destination-model", "owner", "continue-selected", "continue-ordinary"])
+def test_queued_rules_do_not_hide_an_already_named_lead(intent, source, model, basis):
+    task = {"metadata": {"lead": {"source": source, "model": model, "use_local": False},
+                         route_rules.INTENT_KEY: intent}}
+    assert leads.project_lead(task=task, queued=True) == {"model": model, "use_local": False, "basis": basis}
+
+
+def test_a_queued_owner_follow_is_not_a_choice_left_to_the_router():
+    save_owner({"OUROBOROS_MODEL": A})
+    task = {"metadata": {"lead": {"source": "main"}, route_rules.INTENT_KEY: {"revision": "r"}}}
+    assert leads.project_lead(task=task, queued=True)["model"] == ""
+    task["owner_model"] = {"action": "follow", "request_id": "follow", "receipts": {"follow": {}}}
+    assert leads.project_lead(task=task, queued=True) == {"model": A, "use_local": False, "basis": "main"}
+
+
 def test_owner_lead_facts_name_the_chooser_and_keep_the_primary_return_affordances():
     ctx = context("owner_words", role="lead")
     assert leads.model_fact_words(ctx, A) == f"model {A} — set by my human's words"
@@ -266,7 +288,7 @@ def test_only_the_cited_primary_publishes_its_bounded_words_and_keeps_them_when_
     assert ctx.task_metadata["lead"]["cited"] == span  # publication never truncates the record
 
 
-@pytest.mark.parametrize("carrier", ["worker", "lane", "queued"])
+@pytest.mark.parametrize("carrier", ["worker", "lane", "queued", "queued_rules", "preparing_rules", "selected_rules"])
 def test_fact_crosses_the_event_census_work_and_manifest_boundaries(tmp_path, monkeypatch, carrier):
     from ouroboros.gateway.state import _chat_activities_snapshot_safe
     from ouroboros.gateway.work_projection import works_snapshot
@@ -279,29 +301,43 @@ def test_fact_crosses_the_event_census_work_and_manifest_boundaries(tmp_path, mo
     save_owner({"OUROBOROS_MODEL": A})
     task = {"id": "work", "type": "task", "chat_id": 7, "root_task_id": "work",
             "metadata": {"lead": {"source": "room", "model": B, "use_local": False}}}
-    write_task_result(tmp_path, "work", "pending" if carrier == "queued" else "running", **{k: v for k, v in task.items() if k != "id"})
+    queued, ruled = carrier.startswith("queued"), carrier.endswith("_rules")
+    undecided = ruled and carrier != "selected_rules"
+    if ruled:
+        task["metadata"].update({route_rules.INTENT_KEY: {"revision": "admitted-revision"},
+                                 route_choice.PROCESSING_KEY: {"source": "owner", "tier": "economy"}})
+    write_task_result(tmp_path, "work", "pending" if queued else "running", **{k: v for k, v in task.items() if k != "id"})
     meta = {"task": task, "attempt": 1, "started_at": 100.0}
-    if carrier == "queued":
+    if queued:
         workers.PENDING.append(task)
-        expected = {"model": B, "use_local": False, "basis": "room"}
     else:
         if carrier == "lane":
             from supervisor.conversation_lane import LANE_CONVERSATION
             task["_is_direct_chat"] = True
             meta.update(lane=LANE_CONVERSATION, worker_id=3)
         workers.RUNNING["work"] = meta
-        ctx = context("owner", model=C, role="lead")
+    if undecided:
+        expected = {"model": "", "use_local": False, "basis": "rules"}
+    elif queued:
+        expected = {"model": B, "use_local": False, "basis": "room"}
+    else:
+        ctx = context("rules" if ruled else "owner", model=C, role="lead")
         leads.publish_lead(ctx)
         evt = ctx.event_queue.get()
         _handle_work_lead({**evt, "task_attempt": 2}, q)
         assert "lead" not in meta
         _handle_work_lead(evt, q)
-        expected = evt["lead"]
+        expected = {"model": C, "use_local": False, "basis": "rules" if ruled else "owner"}
     raw, owners = {}, []
     [activity] = _chat_activities_snapshot_safe(tmp_path, work_facts=raw, decision_owners=owners)
     [work] = works_snapshot(tmp_path, owners, raw)["works"]
     [root] = addressable_roots(q).rows()
     assert activity["lead"] == work["lead"] == root["lead"] == expected
+    if undecided:
+        expected_processing = {"choice": "economy", "source": "owner"}
+        if not queued:  # the preparing worker has a physical attempt before its lead is known
+            expected_processing["task_attempt"] = meta["attempt"]
+        assert activity["processing"] == work["processing"] == expected_processing
 
 
 def test_direct_turn_folds_only_its_live_attempt(tmp_path, monkeypatch):

@@ -774,6 +774,9 @@ def test_fixed_queue_boot_and_inline_sends_and_resume_vocabulary_regenerate(chat
         *(({"error": error}, text) for error, text in RESUME_REFUSAL_WORDS.items()),
         ({"error": "update_in_progress"}, "An update is in progress; press Resume after the restart."),
         ({"error": "selection_owner_held"}, "A separate stop still holds this task. This selection does not release it."),
+        ({"error": "root_still_paused"},
+         "Waiting for Ouroboros or you to resume it. If the main task is paused, use Resume on it first; "
+         "if it is already starting, try again once it works."),
         ({"error": "root_resume_grant_missing"}, "The helper is still paused."),
         ({"error": "root_resume_grant_missing", "action": "resume_root_first"},
          "The helper is still paused. Use Resume on the main task first."),

@@ -29,6 +29,7 @@ import { computerMarkHtml } from './computers.js';
 import { fmt, tr, translateString } from './i18n.js';
 import { isCoarsePointer, isStackLayout } from './layout.js';
 import { modelCatalog } from './model_catalog_store.js';
+import { RULES_MARK } from './model_list.js';
 import { closeModelSheet, openModelSheet } from './model_sheet.js';
 import { sourceMark } from './model_source_mark.js';
 import { receiptWords, resolvedTier, routeTiers, tierNamed, tierWord } from './processing_choice.js';
@@ -37,6 +38,7 @@ import { controlIcon } from './page_icons.js';
 import { bindScrollFade } from './scroll_fade.js';
 import { writeTextInPlace } from './selection_lifecycle.js';
 import { modalNotice, showToast } from './toast.js';
+import { routingFact, rulesUnapplied } from './model_routing.js';
 import { bindPopoverPosition } from './ui_interactions.js';
 import { cardFaceSourcePrefix, describeRoute, normalizeRoute, routeKey, routeSource, sameRoute, shortName, shortSourceLabel } from './chat_model_routes.js';
 import { CONFIRMATION_FIELD, confirmRecipients, withRecipients } from './recipient_disclosure.js';
@@ -59,11 +61,12 @@ const BASIS_WORDS = Object.freeze({
     place: ['model.basis.place', 'its place\'s model'],
     circle: ['model.basis.circle', 'its circle\'s model'],
     presence: ['model.basis.presence', 'started on Light'],
+    rules: ['model.basis.rules', 'by your rules'],
 });
-// The bases a card's face names: a model somebody chose for this work. An inherited one (Main, its room, place or
-// circle, a role it follows, Presence's Light) is the routine case, so its words stay in the sheet, the fact's
-// accessible name and Details.
-const FACE_BASES = new Set(['owner', 'owner_words', 'owner_press', 'mind']);
+// The bases a card's face names: a model somebody, or the owner's model rules, chose for this work. An inherited one
+// (Main, its room, place or circle, a role it follows, Presence's Light) is the routine case, so its words stay in
+// the sheet, the fact's accessible name and Details.
+const FACE_BASES = new Set(['owner', 'owner_words', 'owner_press', 'mind', 'rules']);
 // A fallback's cause is the failed call's code (lead_fact.fallback_cause). The codes whose condition the wait card
 // already names are said in its words (model_wait.js), an API key's own refusal in its card's title. No card waits for
 // a server engine this computer may not send to yet, nor for a model that declined the request under its content
@@ -95,7 +98,7 @@ const REFUSAL_WORDS = Object.freeze({
 // How many recent models the sheet offers under Main and the pinned ones.
 const RECENT_ROWS = 3;
 // These admitted leads use Auto. A wait-card move is not such a lead, even though it says `owner`.
-const EXPLICIT_LEADS = new Set(['room', 'owner', 'owner_words', 'owner_press', 'place', 'circle']);
+const EXPLICIT_LEADS = new Set(['room', 'owner', 'owner_words', 'owner_press', 'place', 'circle', 'rules']);
 let serial = 0;
 let openPopover = null;  // one sheet in the window: opening another closes it
 
@@ -147,19 +150,26 @@ export function basisWords(basis) {
     return basis ? fmt('follows {role}', { role: modelWaitRoleLabel(String(basis)) }) : '';
 }
 
+const rulesPending = (lead) => lead?.basis === 'rules' && lead.model === '';
+
 /**
  * One published fact in the words the card and the Main sheet say. `since` is the fact's `since` already in the
- * viewer's clock ('' when it has none). Null for a fact that names no model.
+ * viewer's clock ('' when it has none), `routing` what the owner's model rules did for the work (model_routing.js).
+ * An undecided rules fact names the choice of rules without a route; other absent models return null.
  *   name     what the fact shows: the source and the model, or the amber line of a fallback; `parts` is the same
  *            line as the fact lays it out (what leads, the model, what trails), joined by its real separators
  *   why      why this model, or what a fallback left; '' for a work that follows Main (the sheet's head)
- *   faceWhy  the part of `why` the card's face says: a choice (FACE_BASES) and what a fallback left, never an
- *            inherited basis
+ *   faceWhy  the part of `why` the card's face says: a choice (FACE_BASES), rules that could not choose and what a
+ *            fallback left, never an inherited basis
  *   pending  the route the next step uses when it differs, with when the change lands
  */
-export function leadView(lead, { index = null, since = '', queued = false } = {}) {
+export function leadView(lead, { index = null, since = '', queued = false, routing = null } = {}) {
     const said = describeRoute(index, lead);
-    if (!said) return null;
+    if (!said) {
+        if (!rulesPending(lead)) return null;
+        const name = tr('model.row.rules', 'By my rules');
+        return { said: null, basis: 'rules', name, parts: ['', name, ''], faceWhy: '', pending: '' };
+    }
     const basis = String(lead.basis || '');
     const fallback = basis === 'fallback';
     const primary = normalizeRoute(lead.primary);
@@ -201,11 +211,13 @@ export function leadView(lead, { index = null, since = '', queued = false } = {}
     const parts = [fallback ? origin : facePrefix, modelWord, fallback && since ? fmt('since {time}', { time: since }) : ''];
     // The basis the words name: a room's model nobody chose there is its initial one (`lead.copied`).
     const basisKey = basis === 'room' && lead.copied === true ? 'copied' : basis;
+    // The chat's own model opened a work its rules could not choose for; a model picked since is said as that choice.
+    const unruled = rulesUnapplied(routing) && ['main', 'room'].includes(basis) ? tr('model.basis.unruled', 'your model rules were not applied') : '';
     return {
         said, basis, basisKey, fallback, primary, awaitingPrimary, leftMain, leftName, since, parts, cited,
         name: parts.filter(Boolean).join(' · '),
-        why: fallback ? left : [basis === 'main' ? '' : basisWords(basisKey), left].filter(Boolean).join(' · '),
-        faceWhy: fallback ? left : [FACE_BASES.has(basisKey) ? basisWords(basisKey) : '', left].filter(Boolean).join(' · '),
+        why: fallback ? left : [basis === 'main' ? '' : basisWords(basisKey), unruled, left].filter(Boolean).join(' · '),
+        faceWhy: fallback ? left : [FACE_BASES.has(basisKey) ? basisWords(basisKey) : unruled, left].filter(Boolean).join(' · '),
         pending: hasPending
             ? fmt(queued ? '→ {model} when it starts' : '→ {model} at the next step', { model: qualifyShort(pendingSaid, pendingCollides, said) }) : '',
         cause: causeWords(lead.cause),
@@ -356,8 +368,9 @@ export function followCardCatalogue({ store = modelCatalog, records, viewport = 
  * primary's resolution: own choice, then Main's while following Main, else the default.
  */
 export function workTier(view) {
-    if (typeof view?.processing?.resolved === 'string') return view.processing.resolved;
     const own = String(view?.processing?.choice || '');
+    if (rulesPending(view?.lead)) return own;
+    if (typeof view?.processing?.resolved === 'string') return view.processing.resolved;
     const follows = view?.said?.basis === 'main' || Boolean(view?.said?.fallback && view?.said?.leftMain);
     return resolvedTier({ choice: own, follows, tiers: view?.tiers || null });
 }
@@ -367,30 +380,30 @@ function nextChoice({ lead, said, main }) {
     const pending = normalizeRoute(lead.pending);
     const basis = pending ? lead.pending.basis : said.basis;
     const follows = basis === 'main';
-    return { route: pending || (follows && main) || said.said.route, follows, pending,
+    return { route: pending || (follows && main) || said.said?.route || null, follows, pending,
         explicit: EXPLICIT_LEADS.has(basis) && Boolean(pending || lead.cause !== 'wait_card') };
 }
 
-function cardLeadView(lead, view, index) {
-    return leadView(lead, { index, since: clockTime(view.sinceMs), queued: Boolean(view.queued) });
+function cardLeadView(record, lead, view, index) {
+    return leadView(lead, { index, since: clockTime(view.sinceMs), queued: Boolean(view.queued), routing: record.routingResult });
 }
 
 /**
  * Paints one card's model fact. `view` is `{ lead, target, canWait, main, queued, sinceMs, processing, tiers }`: the published
  * fact, the task id the server's `model` control acts on ('' when it offers none), whether the turn's surface allows
  * `Wait`, Main's route, whether the work has not started, the fact's `since` in epoch milliseconds, the work's tier fact
- * (`works[].processing`) and the tiers Main and a lead take (`processing_tiers`); null (or a fact without a model) takes
- * the fact away. Returns whether a fact stands on the card.
+ * (`works[].processing`) and the tiers Main and a lead take (`processing_tiers`); null takes the fact away.
+ * Returns whether a fact stands on the card.
  */
 export function paintCardModel(record, view, deps = {}) {
     if (!record?.modelEl && !record?.metaEl) return false;
-    const lead = normalizeRoute(view?.lead) ? view.lead : null;
-    if (!lead) { removeFact(record); return false; }
+    const lead = view?.lead;
+    if (!normalizeRoute(lead) && !rulesPending(lead)) { removeFact(record); return false; }
     const fresh = !record.cardModel;
     const state = record.cardModel || buildFact(record, { store: modelCatalog, act: taskModel, toast: showToast,
         rerender: renderLiveCardMeta, coarse: isCoarsePointer, stack: isStackLayout,
         place: (popup, anchor) => bindPopoverPosition(popup, { anchor, align: 'start' }), ...deps });
-    const said = cardLeadView(lead, view, state.deps.store.index());
+    const said = cardLeadView(record, lead, view, state.deps.store.index());
     // A repaint of the view a card already holds brings no new tiers, so it adopts none; only a view from the server does.
     const replay = view === state.view;
     const nextTarget = String(view.target || '');
@@ -404,20 +417,22 @@ export function paintCardModel(record, view, deps = {}) {
     shapeFact(record, state, pressable);
     // The mark itself is the identity: what it is drawn from (a subscription's `credentialHarness`) can arrive
     // after the words it stands beside, and a key of hand-picked fields would hide that change.
-    const mark = sourceMark(said.said);
+    const route = said.said;
+    const mark = route ? sourceMark(route) : RULES_MARK;
     if (mark !== state.markKey) { state.markKey = mark; state.mark.innerHTML = mark; }
-    if (said.said.lane === 'subscription' || said.said.lane === 'remote' || said.said.kind === 'openai') {
+    if (route && (route.lane === 'subscription' || route.lane === 'remote' || route.kind === 'openai')) {
         askCatalog(state.deps.store);
     }
-    const where = said.said.computer ? (said.said.computerLabel || said.said.computer) : '';
-    const computerKey = said.said.computer ? `${said.said.computer}\0${where}` : '';
+    const computer = route?.computer;
+    const where = computer ? (route.computerLabel || computer) : '';
+    const computerKey = computer ? `${computer}\0${where}` : '';
     if (computerKey !== state.computerKey) {
         state.computerKey = computerKey;
-        state.computer.innerHTML = said.said.computer
-            ? `·${computerMarkHtml(said.said.computer, { engines: [{ name: said.said.computer, label: where }] }, { size: 12 })}`
+        state.computer.innerHTML = computer
+            ? `·${computerMarkHtml(computer, { engines: [{ name: computer, label: where }] }, { size: 12 })}`
             : '';
     }
-    state.computer.hidden = !said.said.computer;
+    state.computer.hidden = !computer;
     // Whose model this is rides the node as its look: the default is quiet, a choice stronger, a fallback amber.
     state.part.dataset.basis = said.fallback ? 'fallback' : said.basis === 'main' ? 'main' : 'own';
     state.fact.classList.toggle('model-fallback', said.fallback);
@@ -435,14 +450,15 @@ export function paintCardModel(record, view, deps = {}) {
 export function resayCardModel(record, retained) {
     const state = record?.cardModel, view = state?.view;
     if (!view) return;
-    const said = cardLeadView(view.lead, view, state.deps.store.index());
+    const said = cardLeadView(record, view.lead, view, state.deps.store.index());
     if (!said) return;
     state.view = { ...view, said };  // an in-flight press can still hold the prior snapshot
-    sayCardModel(record, state, said.said.computer ? (said.said.computerLabel || said.said.computer) : '', retained);
+    sayCardModel(record, state, said.said?.computer ? (said.said.computerLabel || said.said.computer) : '', retained);
 }
 
 function sayCardModel(record, state, where, retained) {
     const { said } = state.view;
+    const route = said.said;
     const say = (node, words) => writeTextInPlace(node, words, retained);
     const [leads, id, tail] = state.name.children;
     // The amber line wraps; ordinary source and model words are kept together.
@@ -453,7 +469,7 @@ function sayCardModel(record, state, where, retained) {
     tail.hidden = !said.parts[2];
     const tier = workTier(state.view);
     const namedTier = tierNamed(tier) ? tierWord(tier) : '';
-    const inPillTier = !said.fallback ? namedTier : '';
+    const inPillTier = route && !said.fallback ? namedTier : '';
     say(state.pillTier, inPillTier ? ` ·\u00a0${inPillTier}` : '');
     state.pillTier.hidden = !inPillTier;
     say(state.whyWords, said.faceWhy);
@@ -465,13 +481,16 @@ function sayCardModel(record, state, where, retained) {
     const outsideTier = said.fallback ? namedTier : '';
     say(state.tierWords, outsideTier);
     state.tier.hidden = !outsideTier;
-    // Full model/source/basis provenance rides into the existing Agent model row in Details; receipt rides in Processing.
-    const leadDetail = [
-        said.said.sourceLabel,
-        said.said.id,
+    // Full model/source/basis provenance rides into the existing Agent model row in Details, with what the owner's model
+    // rules did for the work, which says their own basis (model_routing.js); receipt rides in Processing.
+    const routed = routingFact(record.routingResult);
+    const leadDetail = route ? [
+        route.sourceLabel,
+        route.id,
         where ? fmt('on {where}', { where }) : '',
-        basisWords(said.basisKey),
-    ].filter(Boolean).join(' · ');
+        routed && said.basisKey === 'rules' ? '' : basisWords(said.basisKey),
+        routed,
+    ].filter(Boolean).join(' · ') : said.name;
     const leadDetailChanged = (record.leadModelDetail || '') !== leadDetail;
     record.leadModelDetail = leadDetail;
     const receipt = receiptWords(state.view.processing?.last);
@@ -482,10 +501,10 @@ function sayCardModel(record, state, where, retained) {
     if (state.pressable) {
         // WCAG 2.5.3 Label in Name: begin with every visible word inside the pill in order, then full route, basis & role.
         const visible = [said.fallback ? said.parts.filter(Boolean).join(' ') : said.name, inPillTier, where].filter(Boolean).join(' · ');
-        const fullId = said.said.id && said.said.id !== said.said.short && !visible.includes(said.said.id) ? said.said.id : '';
-        const extraSource = said.said.sourceLabel && said.parts[0] !== said.said.sourceLabel
-            && !said.parts[1].startsWith(`${said.said.sourceLabel} · `) ? said.said.sourceLabel : '';
-        const extraBasis = said.fallback ? '' : basisWords(said.basisKey);
+        const fullId = route?.id && route.id !== route.short && !visible.includes(route.id) ? route.id : '';
+        const extraSource = route?.sourceLabel && said.parts[0] !== route.sourceLabel
+            && !said.parts[1].startsWith(`${route.sourceLabel} · `) ? route.sourceLabel : '';
+        const extraBasis = !route || said.fallback ? '' : basisWords(said.basisKey);
         const label = [visible, fullId, extraSource, extraBasis, tr('model.card.aria_role', "this work's model")].filter(Boolean).join(', ');
         if (state.fact.getAttribute('aria-label') !== label) state.fact.setAttribute('aria-label', label);
     }
@@ -597,6 +616,7 @@ export function openCardModel(record) {
     const next = () => nextChoice(view());
     function readTierDetail() {
         const { route } = next();
+        if (!route) return;
         const asking = `${routeKey(route)}|${store.detailEpoch?.() ?? ''}`;  // again after another connection's drop
         if (asking === detailAsked) return;
         detailAsked = asking;
@@ -621,7 +641,7 @@ export function openCardModel(record) {
                 ...(route ? { model: route.model, use_local: route.use_local } : {}),
                 ...(action === 'processing' ? { processing: tier } : {}) }, deps.confirm ? { ask: deps.confirm } : {});
             if (state.actSeq !== mySeq) return;
-            const kept = origin.said.said.short;
+            const kept = origin.said.said?.short;
             if (action === 'processing') {
                 const words = tier ? fmt('{tier} for this work.', { tier: tierWord(tier) }) : tr('model.tier.default_work', 'Default tier for this work.');
                 say(`${words} ${APPLIED_WORDS[reply?.applied] || ''}`.trim(), 'ok');
@@ -674,7 +694,7 @@ export function openCardModel(record) {
             ? [said.awaitingPrimary ? [said.name, said.pending].filter(Boolean).join(' · ')
                 : said.leftName ? fmt(said.since ? 'Left {model} at {time}' : 'Left {model}', { model: said.leftName, time: said.since })
                     : said.name, said.cause].filter(Boolean).join(' · ')
-            : [tr('model.popover.title', 'Model for this work'), said.why || basisWords(said.basis),
+            : [tr('model.popover.title', 'Model for this work'), said.said ? (said.why || basisWords(said.basis)) : said.name,
                 said.pending].filter(Boolean).join(' · ');
         if (said.cited && said.primary) heading += ` · ${basisWords(now.lead.primary.basis)}`;
         const nextHead = JSON.stringify([heading, said.cited]);
@@ -757,7 +777,7 @@ export function openCardModel(record) {
         const account = follows ? store.mainAccount?.(route) ?? null : explicit ? '' : null;
         const index = store.index();
         const here = routeTiers({ index, route, account,
-            detail: store.detail?.(route) || null, sourceLabel: describeRoute(index, route).sourceLabel });
+            detail: store.detail?.(route) || null, sourceLabel: describeRoute(index, route)?.sourceLabel });
         return { choice: own, resolved: tier, busy, scope: `${stated} · ${scope}`, ...here };
     };
 

@@ -280,15 +280,19 @@ def test_the_repaired_member_grant_still_goes_stale_when_the_root_moves_on(tmp_p
     assert revoked["state"] == budget_pause.STATE_PAUSED and revoked["grant"]["revoke_reason"] == reason
 
 
-def test_a_selected_member_of_a_terminal_root_consumes_the_closed_fence_from_its_metadata(tmp_path, monkeypatch):
+@pytest.mark.parametrize("later_press", [False, True])
+def test_a_selected_member_of_a_terminal_root_consumes_the_closed_fence_from_its_metadata(
+        tmp_path, monkeypatch, later_press):
     """The grant names the still-closed owner fence; consumption must select this
     member on the ROOT's fence (its own record has none) and keep siblings fenced,
-    through the FIRST send: reservation, launch handoff and dispatch, unstubbed."""
+    through the FIRST send: reservation, launch handoff and dispatch, unstubbed.
+    A ``later_press`` joins that fence before the member starts: its earlier Resume does not lift it."""
     from ouroboros import budget_pause, owner_pause
     from ouroboros.llm_attempt import _PhysicalSendNotStarted, require_physical_dispatch_window
     from ouroboros.task_results import STATUS_COMPLETED, write_task_result
     from ouroboros.usage_accounting import AttemptRequest, UsageScope, mark_dispatched, reserve_attempt, usage_scope
     from supervisor.events_budget import install_exact_budget_pause
+    from supervisor.owner_pause_control import request_owner_pause
 
     queue, _state, workers = _live_tree(tmp_path, monkeypatch)
     _fast_hold(monkeypatch, budget_pause)
@@ -312,6 +316,8 @@ def test_a_selected_member_of_a_terminal_root_consumes_the_closed_fence_from_its
     granted = queue.resume_budget_paused_task(CHILD)
     assert granted["ok"] is True, granted
     assert heard == [(True,)], "the custody wait hears the closed owner fence this grant verified"
+    if later_press:
+        assert request_owner_pause(ROOT, request_id="later")["fence_id"] == fence["fence_id"]
     workers.assign_tasks()
     assert [task["id"] for task in sent] == [CHILD]
     handoff = sent[0]["_budget_pause_resume"]
@@ -320,6 +326,10 @@ def test_a_selected_member_of_a_terminal_root_consumes_the_closed_fence_from_its
     _consume(monkeypatch, ctx, limit_ctx, handoff)
     after = owner_pause.read_fence(tmp_path, ROOT)
     assert owner_pause.fence_closed(after) and after["fence_id"] == fence["fence_id"]
+    if later_press:
+        assert "later" in after["requests"] and not after.get("selected_members")
+        assert owner_pause.fence_closed(owner_pause.member_fence(ctx)), "it parks again at its next safe boundary"
+        return
     assert after["selected_members"][CHILD]["grant_id"] == handoff["grant_id"]
     assert owner_pause.member_fence(ctx) == {}
     sibling, _limit = _member_ctx(tmp_path, "lineage-sibling")

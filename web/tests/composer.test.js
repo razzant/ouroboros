@@ -91,7 +91,7 @@ const COGNITION = { context_mode: 'max', subagents_mode: 'auto', effort_range: {
 
 /* A Project room whose Model capsule can be worked: its saves wait in `saves` to be answered (`reply`), the recent
    models are the rows its sheet offers, and `pick(model)` presses one of them as a pointer would (null: Main's row). */
-function modelRoom({ recents = [SOL, KIMI], own = { kind: 'model', model: ASTRA, use_local: false }, staged = null } = {}) {
+function modelRoom({ recents = [SOL, KIMI], own = { kind: 'model', model: ASTRA, use_local: false }, staged = null, routing } = {}) {
     const saves = [];
     const history = [];  // the rows the room's next history read answers with
     const env = installDom(async (url, init = {}) => {
@@ -105,6 +105,7 @@ function modelRoom({ recents = [SOL, KIMI], own = { kind: 'model', model: ASTRA,
     const handlers = {};
     const instance = mount(env, { ...PROJECT, frames, handlers });
     const state = (choice = own) => ({ main_route: { model: SOL, use_local: false },
+        ...(routing ? { model_routing: routing } : {}),
         projects: [{ id: 'p7', chat_id: 7, model_choice: choice, cognition: COGNITION }] });
     instance.hydrateStateSnapshot(state());
     document.defaultView = window;  // the sheet's place reads the page's window, as a browser's document has one
@@ -116,7 +117,8 @@ function modelRoom({ recents = [SOL, KIMI], own = { kind: 'model', model: ASTRA,
         for (const fn of capsule.querySelector('.chat-model-head').listeners.get('click')) fn({ detail: 1 });
         await tick(); await tick();  // the sheet's own read of the recent models
         const list = document.body.children.find((made) => made.classList.contains('model-sheet')).querySelector('.model-sheet-list');
-        const row = list.querySelectorAll('.chat-model-row').find((made) => made.dataset.row === (model ? `route|${model}` : 'main'));
+        const key = model === 'rules' ? 'rules' : model ? `route|${model}` : 'main';
+        const row = list.querySelectorAll('.chat-model-row').find((made) => made.dataset.row === key);
         assert.ok(row, `a row for ${model || 'Main'}`);
         for (const fn of list.listeners.get('click')) fn({ target: { closest: (selector) => (selector === '.chat-model-row' ? row : null) } });
     };
@@ -540,6 +542,34 @@ test('a Reply to a work\'s card is its work\'s like a Reply to a row inside it',
         r.press('stop after this file');
         await tick();
         assert.deepEqual(r.frames.map((frame) => [frame.content, frame.reply_to, frame.new_work]), [['stop after this file', 'task:work-a', undefined]]);
+    } finally { r.close(); }
+});
+
+test('a confirmed Rules pick waits through a work Reply and a slash command, then is spent on one plain message', async () => {
+    const model = { model: SOL, use_local: false };
+    const r = modelRoom({ staged: WORK_CARD, routing: { revision: 'r2', routers: [{ id: 'tide:choose', title: 'Tide' }],
+        policy: { router: 'tide:choose', default: 'sol', options: [{ id: 'sol', ...model }] } } });
+    try {
+        await r.pick('rules');
+        assert.deepEqual(r.saves[0].body, { kind: 'rules', routing_revision: 'r2', project_id: 'p7' });
+        r.reply(0, { ok: true, project_id: 'p7', choice_token: 'token-rules',
+            model_choice: { kind: 'rules', fallback: { kind: 'model', ...model } } });
+        await tick(); await tick();
+        assert.equal(r.send.textContent, 'Send');
+        r.press('Keep working on this.');
+        await tick();
+        r.press('/status');
+        await tick();
+        assert.equal(r.send.title, 'Send as a new task under your model rules');
+        r.press('A new request');
+        await tick();
+        r.echo(3, { newWork: true });
+        r.press('The following message');
+        await tick();
+        assert.deepEqual(r.frames.map(({ content, reply_to, new_work }) => [content, reply_to, new_work]), [
+            ['Keep working on this.', 'task:work-a', undefined], ['/status', undefined, undefined],
+            ['A new request', undefined, 'token-rules'], ['The following message', undefined, undefined],
+        ]);
     } finally { r.close(); }
 });
 

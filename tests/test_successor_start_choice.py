@@ -1086,8 +1086,8 @@ def test_any_other_or_changed_obstacle_keeps_the_saved_continues_earlier_answer(
     elif case == "late_activity":
         observe = events_budget.observe_held_budget_selection
 
-        def observed_then_bound(q, task_id):
-            observation = observe(q, task_id)
+        def observed_then_bound(q, task_id, *picked):
+            observation = observe(q, task_id, *picked)
             assert observation.get("chosen_starts") == {LOST: PRED}, observation
             assert _bind_late(tmp_path).durable, "the old request is bound and seen running before the release"
             return observation
@@ -1141,7 +1141,7 @@ def test_the_app_stop_exception_never_chooses_for_or_lifts_a_later_owner_pause(t
     assert owner_pause.fence_closed(owner_pause.read_fence(tmp_path, successor)), "nothing lifted it by itself"
     observe, observed = events_budget.observe_held_budget_selection, []
     monkeypatch.setattr(events_budget, "observe_held_budget_selection",
-                        lambda q, task_id: observed.append(observe(q, task_id)) or observed[-1])
+                        lambda *args: observed.append(observe(*args)) or observed[-1])
     _resume("owner", selected=successor)  # its answer belongs to that open question, not to this exception
     assert observed and not any("chosen_starts" in observation for observation in observed), observed
     assert _decisions(tmp_path) == decisions and len(_rows(tmp_path, dc.START_RISK_ACCEPTED)) == risks

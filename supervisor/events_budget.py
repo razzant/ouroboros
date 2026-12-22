@@ -27,10 +27,10 @@ from ouroboros.budget_pause import BUDGET_HOLD_KEY, budget_fence_selected  # noq
 from ouroboros.delegate_recovery import owner_restart_in_progress
 from ouroboros.utils import append_jsonl, utc_now_iso
 from ouroboros.task_results import STATUS_SCHEDULED, write_task_result
-from ouroboros.work_stop import hold_fact as budget_hold_fact  # noqa: F401
 from ouroboros.work_stop import (
-    SELECTION_KEY, app_stop_child_hold, clear_refusal, continuation_refusal, declare_stop, direct_selection, pause_marker,
-    record_policy, release_refusal, resume_selection, saved_warm_sleep, selection_record, stop_record, writer_wait,
+    SELECTION_KEY, app_stop_child_hold, clear_refusal, continuation_refusal, declare_stop, direct_selection,
+    hold_fact as budget_hold_fact, pause_marker, record_policy, release_refusal, resume_selection,
+    same_selection, saved_warm_sleep, selection_record, stop_record, writer_wait,
 )
 
 log = logging.getLogger(__name__)
@@ -864,9 +864,10 @@ def budget_resume_dispatch_allowed(q: Any, task: Dict[str, Any], *, actor_id: Op
             basis = {**basis, 'budget': state['basis']['budget']}
         if basis != state['basis']:
             return False
-        # A current queue selection still supersedes an older choice. With no
-        # lender, unchanged durable identities preserve the choice already made.
-        return asleep or not live or matches(live)
+        # A current queue selection still supersedes an older choice, except an owner choice on the latch that still
+        # stands: the root was chosen on it too, and its next park mints a new one. With no lender, unchanged durable
+        # identities preserve the choice already made.
+        return asleep or not live or matches(live) or bool(owner_unbound and fence_id)
 
     # Legacy rows: accept matching evidence and the no-history case. Conflicting
     # history takes the existing selectable-hold path, never a timestamp guess.
@@ -1067,13 +1068,13 @@ def _held_selection_authority(q: Any, task: Dict[str, Any]) -> Dict[str, Any]:
     from ouroboros.control_actor import child_request_dispatch
     from ouroboros.owner_pause import consumed_member_resume, member_fence, root_actor
     from supervisor.queue_snapshot import without_app_stop_resume_notice
+    from supervisor.queue_transitions import queued_admitted_dispatch
     from supervisor.worker_owner_wait import child_resume_dispatch_matches
 
     task_id = str(task.get("id") or "")
     root_id = str(task.get("root_task_id") or task_id)
     result_root = pathlib.Path(task.get("budget_drive_root") or q.DRIVE_ROOT)
     predecessor = str(((task.get("metadata") or {}).get("continuation") or {}).get("predecessor_task_id") or "")
-    roots = {root_id, predecessor} - {""}
     actor = root_actor(result_root, root_id, task_id, strict=True)
     root_state = _root_resume_state(q, root_id, result_root,
                                     actor_id=task_id if actor else None)
@@ -1085,19 +1086,20 @@ def _held_selection_authority(q: Any, task: Dict[str, Any]) -> Dict[str, Any]:
                              and not (grant and requester in (root_id, task.get("parent_task_id")))
                              and _current_app_stop_requester(q, root_state, requester, root_id))
     retry = requester if request_from_root and requester != root_id else ""
+    owner_fence = member_fence(SimpleNamespace(task_id=task_id, root_task_id=root_id, drive_root=result_root))
+    own_tree = bool(actor and owner_fence.get("fence_id") and queued_admitted_dispatch(task))
+    # Other works' rows count only where the Resume censuses their writers off Q; another member's stop is its own.
+    censused = {predecessor, root_id if own_tree else ""} - {""}
     return copy.deepcopy({
-        "task": without_app_stop_resume_notice(task), "root_actor": actor,
-        "fences": {root: q.BUDGET_ROOT_FENCES.get(root) for root in roots},
-        "pending": [without_app_stop_resume_notice(row) for row in q.PENDING
-                    if str(row.get("root_task_id") or row.get("id") or "") in roots],
-        "running": {tid: without_app_stop_resume_notice(meta.get("task")) for tid, meta in q.RUNNING.items()
-                    if str((meta.get("task") or {}).get("root_task_id") or tid) in roots},
+        "task": without_app_stop_resume_notice(task), "root_actor": actor, "predecessor": predecessor,
+        "fences": {root: q.BUDGET_ROOT_FENCES[root] for root in (root_id, predecessor) if root in q.BUDGET_ROOT_FENCES},
+        "rows": [] if not censused else [[without_app_stop_resume_notice(row) for row in rows
+                  if str(row.get("root_task_id") or row.get("id") or "") in censused]
+                 for rows in (q.PENDING, [{"id": tid, **(meta.get("task") or {})} for tid, meta in q.RUNNING.items()])],
         'root_grant': grant,
         'root_resume_basis': root_state['basis'],
         'app_stop_root_request': request_from_root, 'app_stop_child': app_stop_child,
-        'app_stop_request_stale': stale,
-        "owner_fence": member_fence(SimpleNamespace(task_id=task_id, root_task_id=root_id,
-                                                     drive_root=result_root)),
+        'app_stop_request_stale': stale, "owner_fence": owner_fence, "own_tree_censused": own_tree,
         "consumed_resume": consumed_member_resume(result_root, root_id, task_id, attempt=int(
             task["_working_recovery"].get("from_attempt") or 0)) if task.get("_working_recovery") else {},
         "cancel_pending": (cancel_pending(result_root, task_id, strict=True, also_intent_for=retry)
@@ -1106,7 +1108,7 @@ def _held_selection_authority(q: Any, task: Dict[str, Any]) -> Dict[str, Any]:
     })
 
 
-def observe_held_budget_selection(q: Any, task_id: str) -> Dict[str, Any]:
+def observe_held_budget_selection(q: Any, task_id: str, picked: Optional[tuple] = None) -> Dict[str, Any]:
     """Read writer custody and money off Q; selection revalidates the exact row and control snapshot."""
     from contextlib import nullcontext
     from ouroboros.control_actor import accepting_unknown
@@ -1114,13 +1116,14 @@ def observe_held_budget_selection(q: Any, task_id: str) -> Dict[str, Any]:
     from supervisor.continuation_admission import CONTINUE_PURPOSE, action_writers
 
     try:
-        with q._queue_lock:
-            task = next((row for row in q.PENDING if str(row.get("id") or "") == task_id), None)
-            if task is None:
-                return {"error": "task_not_pending"}
-            authority = _held_selection_authority(q, task)
-        candidate = authority["task"]
-        predecessor = str(((candidate.get("metadata") or {}).get("continuation") or {}).get("predecessor_task_id") or "")
+        task, authority = picked or (None, None)  # a Resume's row and its reading, from the hold that picked it
+        if task is None:
+            with q._queue_lock:
+                task = next((row for row in q.PENDING if str(row.get("id") or "") == task_id), None)
+                if task is None:
+                    return {"error": "task_not_pending"}
+                authority = _held_selection_authority(q, task)
+        candidate, predecessor = authority["task"], authority["predecessor"]
         own_saved_pause = (authority["owner_fence"] and authority["root_actor"]
                            and queued_admitted_dispatch(candidate) and "_working_recovery" in candidate)
         # Only the earlier writer-held selection answers for the predecessor.
@@ -1182,7 +1185,7 @@ def select_held_budget_row(q: Any, task: Dict[str, Any], hold: Dict[str, Any], *
     except Exception:
         return {"ok": False, "error": "selection_authority_unavailable"}
     if (task is not observation.get("candidate") or not any(row is task for row in q.PENDING)
-            or current != observation.get("authority")
+            or not same_selection(observation.get("authority"), current, selected_by)
             or selection_record(task) != hold):
         return {"ok": False, "error": "selection_authority_changed"}
     from ouroboros.control_actor import observed_control_stop, resume_author
@@ -1205,14 +1208,12 @@ def select_held_budget_row(q: Any, task: Dict[str, Any], hold: Dict[str, Any], *
                     else "selection_owner_held"}
     if current["cancel_pending"] or current["owner_fence"] and not completing or current["owner_restart"]:
         return {"ok": False, "error": "selection_owner_held"}
-    continuation = ((task.get("metadata") or {}).get("continuation") or {}) if isinstance(
-        task.get("metadata"), dict) else {}
     # A Continue never releases over its predecessor's unsettled writers, whichever hold (its own, or a later
     # Restart's) is being released. An explicit Resume over writers that all observably run returns it to its own
     # writer hold once every check below passed (owner, 1 Nov); its reconciliation, a wait it is already in and a fact
     # no wait settles (an unknown outcome, unreadable custody) keep the refusal, except the unknown starts its own
     # addressed Resume names (``predecessor_starts``) or, once it has worked, already chose (``chosen_starts``).
-    writers = list(observation["blockers"] or ()) if continuation.get("predecessor_task_id") else []
+    writers = list(observation["blockers"] or ()) if current["predecessor"] else []
     carried = writers and not selected_by and observation.get("predecessor_starts")
     chosen = writers and not selected_by and observation.get("chosen_starts")  # money is its grant's fresh check
     if carried or chosen:  # its choice, named now or kept, over proven read-only starts; no fence is closed here
@@ -1255,7 +1256,7 @@ def select_held_budget_row(q: Any, task: Dict[str, Any], hold: Dict[str, Any], *
     if current["app_stop_child"] and (refusal := confirm_app_stop_resume(task, observation)):
         return refusal
     if writers:
-        return resume_into_writer_wait(q, task, writers, predecessor=str(continuation["predecessor_task_id"]),
+        return resume_into_writer_wait(q, task, writers, predecessor=current["predecessor"],
                                        result_root=result_root, root_task_id=root_task_id)
     selection = resume_selection(hold, by=resume_author(), selected_at=utc_now_iso(),
                                  selected_by=str(selected_by or "owner"))
@@ -1363,11 +1364,11 @@ def select_held_budget_row(q: Any, task: Dict[str, Any], hold: Dict[str, Any], *
 
     from ouroboros.owner_pause import complete_consumed_member_resume
     refused = (complete_consumed_member_resume(result_root, root_task_id, task_id, completing, publish, withdraw,
-                                               locked_tree=locked_tree)
+                                               fence=current["owner_fence"], locked_tree=locked_tree)
                if completing else "" if publish() else "snapshot_not_persisted")
     if refused:
         withdraw()
-        return {"ok": False, "error": "snapshot_not_persisted" if refused == "snapshot_not_persisted"
+        return {"ok": False, "error": refused if refused in {"snapshot_not_persisted", "owner_pause_custody_unreadable"}
                 else "selection_owner_held", **({"detail": refused} if completing else {})}
     try:
         from supervisor.task_admission import PRESTART_PROOF

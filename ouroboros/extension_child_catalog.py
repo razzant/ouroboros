@@ -83,6 +83,7 @@ def _stage_out_of_process_surfaces(
         "ws_handlers": (_validate_child_ws_descriptor, "type"),
         "ui_tabs": (_validate_child_ui_descriptor, None),
         "settings_sections": (_validate_child_settings_descriptor, None),
+        "model_routers": (_validate_child_router_descriptor, "id"),
     }
     with _lock:
         for kind, live, label in SURFACE_KINDS:
@@ -114,7 +115,7 @@ def _validate_child_catalog_namespace(skill_name: str, surface_kind: str, value:
         expected = extension_name_prefix(skill_name)
     elif surface_kind == "route":
         expected = f"/api/extensions/{skill_name}/"
-    elif surface_kind in {"ui tab", "settings section"}:
+    elif surface_kind in {"ui tab", "settings section", "model router"}:
         expected = f"{skill_name}:"
     else:
         expected = ""
@@ -155,6 +156,18 @@ def _validate_child_ws_descriptor(skill_name: str, item: Dict[str, Any]) -> Dict
     if not _EXTENSION_NAME_RE.match(msg_type):
         raise ExtensionRegistrationError(f"out-of-process ws handler {msg_type!r} is not provider-safe")
     return item
+
+
+def _validate_child_router_descriptor(skill_name: str, item: Dict[str, Any]) -> Dict[str, Any]:
+    from ouroboros.extension_routing import router_descriptor
+
+    router_id = str(item.get("id") or "")
+    _validate_child_catalog_namespace(skill_name, "model router", router_id)
+    spec = router_descriptor(skill_name, item.get("name"), title=item.get("title"),
+                             description=item.get("description", ""), timeout_sec=item.get("timeout_sec", 30))
+    if spec["id"] != router_id:
+        raise ExtensionRegistrationError(f"out-of-process model router {router_id!r} does not match its name")
+    return spec
 
 
 def _validate_child_ui_descriptor(skill_name: str, item: Dict[str, Any]) -> Dict[str, Any]:

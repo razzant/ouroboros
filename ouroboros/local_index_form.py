@@ -282,7 +282,7 @@ def _frame_price(actual, witness):
 class StartIndexForms:
     """One batch for the mutable sections and the forms this fit may need; no per-trial vocabulary calls."""
 
-    def __init__(self, core, route_fp, model, view_kind, instance, template):
+    def __init__(self, core, route_fp, model, view_kind, instance, template, *, local_lead=None):
         self.core, self.route_fp, self.model, self.view_kind = core, route_fp, model, view_kind
         self.prices = None
         self.reference = None
@@ -290,6 +290,7 @@ class StartIndexForms:
         self.schema = ""
         self.instance = instance
         self.template = template
+        self.local_lead = local_lead
         self.calibration = ""
         self.unpriced_overflow = False
         self.refused_index_forms = set()
@@ -310,7 +311,7 @@ class StartIndexForms:
 
     @classmethod
     def for_start(cls, core, *, provider, known_window, kept, route_fp, model, view_kind, preferred, instance,
-                  reasoning_effort="", model_role="main"):
+                  reasoning_effort="", model_role="main", local_lead=None):
         if (kept is None and provider == "local" and known_window and route_fp and preferred == "nano"
                 and instance and view_kind != "own_wake" and not core.development_required and core.held_note_resume is None):
             from ouroboros.llm_local import MAIN_WORK_ROLES, carry_template_effort
@@ -318,7 +319,7 @@ class StartIndexForms:
 
             payload = {}
             carry_template_effort(payload, reasoning_effort, keeps_reasoning=model_role in MAIN_WORK_ROLES)
-            return cls(core, route_fp, model, view_kind, instance, template_arguments(payload))
+            return cls(core, route_fp, model, view_kind, instance, template_arguments(payload), local_lead=local_lead)
         return None
 
     def measure(self, parts, schemas, provisional, estimate, cold=None):
@@ -330,6 +331,8 @@ class StartIndexForms:
         if self.prices is not None:
             return
         self.prices, self.schema = {}, _schema_key(schemas)
+        if self.local_lead is not None and self.local_lead[0] != self.model:
+            return
         identity = local_calibration_identity(self.instance)
         if cold and _schema_key(cold[2]) != self.schema:
             cold = None
@@ -378,7 +381,7 @@ class StartIndexForms:
                 else:
                     pending[key] = text
         values = local_text_token_counts(["\n\n" + text for text in pending.values()], instance=self.instance,
-                                         calibration=identity) if pending else []
+                                         calibration=identity, local_lead=self.local_lead) if pending else []
         if values is not None:
             self.prices.update((k, (text, k[1], n, view_tokens(text))) for (k, text), n in zip(pending.items(), values))
         if self.reference is None and cold:

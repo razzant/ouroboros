@@ -917,7 +917,7 @@ def _settings_get_response(request: Request) -> JSONResponse:
                 window_from=request.query_params.get("window_from", ""), window_account=request.query_params.get("window_account", "")))
         except ValueError as exc:
             return json_error(str(exc), 400)
-    safe = {k: v for k, v in settings.items()}
+    safe = {k: v for k, v in settings.items() if k != "OUROBOROS_MODEL_ROUTING"}  # private routing approval record
     for key in SECRET_SETTING_KEYS:
         if safe.get(key):
             safe[key] = mask_settings_secret(key, safe[key])

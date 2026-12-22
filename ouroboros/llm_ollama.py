@@ -27,6 +27,7 @@ import httpx
 
 from ouroboros import llm_ollama_guard as guard
 from ouroboros.deadline_utils import llm_transport_timeout_sec
+from ouroboros.llm_attempt import ConnectionUnavailable
 from ouroboros.llm_ollama_policy import (
     completed_load as _completed, contradicted_density, density_statement_key, explicit_load_window, fits_load,
     load_frontier, load_observation, load_statement,
@@ -42,7 +43,9 @@ from ouroboros.local_role_order import (
     template_caution,
 )
 from ouroboros.net_transport import send_cut_scope
+from ouroboros.physical_attempt_context import waited_admission
 from ouroboros.server_window import ollama_load, ollama_model_maximum, ollama_proxy_evidence, private_host, server_root
+from ouroboros.transport_custody import ProviderNotDispatched
 
 
 def _client_options(target, no_proxy, timeout, *, async_client=False):
@@ -78,6 +81,11 @@ log = logging.getLogger(__name__)
 class OllamaProgramChanged(OllamaRouteUnsettledError):
     """A saved Ollama address now serves another program; its native route is retired."""
     code = "ollama_program_changed"
+
+
+class PreparedConnectionUnavailable(ConnectionUnavailable, ProviderNotDispatched):
+    """The connection of a prepared send, unavailable when read again for it (``_restate_consent``): the same refusal,
+    with the receipt that releases an attempt its ledger already holds as dispatched."""
 
 
 def _remember(target, record):
@@ -247,6 +255,8 @@ class OllamaUpgradeRequired(OllamaRouteUnsettledError):
 def _metadata(target, path, body=None):
     from ouroboros.transport_custody import is_loopback_base_url
     method = "POST" if body is not None else "GET"
+    if admit := waited_admission():
+        admit()  # after a wait, the caller's word comes before every read; the sender asks again before the chat
     try:
         response = yield method, path, body
     except httpx.HTTPError as cause:
@@ -772,7 +782,8 @@ def limit_compatible_send(target, send, resolve=None, *, request=None):
 
     The read its call made just before preparing it (``_admit``) decides its first send; a retry and a send whose
     slot waited read again (``_read_verdict``), with the consent its connection holds then: ``resolve``, the
-    route's own resolver, reads it again, so a consent withdrawn meanwhile admits nothing. A send whose
+    route's own resolver, reads it again first, so a consent withdrawn meanwhile admits nothing and a connection
+    that no longer serves this send refuses it before the address it was prepared for is asked anything. A send whose
     accounting waited (ledger contention, ``_usage_wait``) after the verdict's read re-reads too: the verdict
     expires with the wait it did not survive. A smaller or first-known replacement buffer must still hold the
     sealed above-Auto ``request``; an incompatible copy is withheld, never resized here. A Settings Test keeps
@@ -853,11 +864,15 @@ def _admitted(target, verdict):
 
 
 def _restate_consent(target, resolve):
-    """The connection's consent as Settings hold it now; one removed or disabled meanwhile holds none."""
-    from ouroboros.provider_models import connection_id
+    """The connection's consent as Settings hold it now, read by the name the send was made for: a routing pin
+    admits that spelling only, ``@default`` included. A connection removed or disabled meanwhile, or no longer the
+    pin's recipient, refuses the send; a resolver that fails otherwise states no consent."""
     try:
-        consent = resolve(f"{connection_id('openai-compatible', target.get('connection') or '')}::"
-                          f"{target['resolved_model']}").get(guard.CONSENT_FIELD)
+        consent = resolve(target["capability_route"]["model"]).get(guard.CONSENT_FIELD)
+    except ProviderNotDispatched:  # ``credential_refusal.CredentialMissing`` carries its own receipt
+        raise
+    except ConnectionUnavailable as refused:
+        raise PreparedConnectionUnavailable(refused.connection, refused.reason) from refused
     except Exception:
         consent = None
     if consent:
@@ -963,6 +978,8 @@ def _confirm_catalogue(target, leave, withheld):
     digest = shown_manifest(shown) if recognized and tools_from_show(shown, target["resolved_model"]) is False else None
     if digest is None or digest != withheld["digest"]:
         raise _WithheldCatalogueExpired("Ollama tool support changed or could not be confirmed; prepared request not sent")
+    if admit := waited_admission():
+        admit()  # its caller's word after this last read too; the POST reads Stop again (``physical_dispatch_timeout``)
 
 
 def _build_copy(target, args, requested, leave, *, alternating=None, full=False):

@@ -1069,30 +1069,187 @@ def _behind_a_holder(isolated_queue, route, local, work):
     return outcome.get("value"), outcome.get("error")
 
 
-def test_a_send_that_waited_rereads_then_is_admitted_again_and_a_refusal_sends_nothing(monkeypatch, isolated_queue,
-                                                                                       no_controls):
-    """After a wait that actually waited, an adapter's own re-read (Ollama's ``after_wait``) keeps its place and its
-    caller's queue-wait admission of the prepared request follows it; a refusal sends nothing. A free slot runs
-    neither."""
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("reader", ["after_wait", "prepare_send"])
+def test_a_send_that_waited_is_admitted_before_its_own_reread_and_again_after_it(monkeypatch, isolated_queue, no_controls,
+                                                                                 reader, asynchronous):
+    """After a wait that actually waited, a sender's own read of its server (native Ollama's ``after_wait``, a private
+    compatible ``prepare_send``) stands between two queue-wait admissions of the prepared request by its caller: a
+    consent gone while the send stood in line leaves that server unasked, one that goes during the read sends nothing
+    either. A free slot asks for no admission."""
+    from types import SimpleNamespace
+
     from ouroboros.physical_attempt_context import LinkedRowsWithheld, with_queue_wait_admission
 
     monkeypatch.setenv(KEY, "1")
-    order, sends = [], []
+    order, sends, consent = [], [], SimpleNamespace(gone=False, goes=False)
 
     def admission():
         order.append("admission")
-        raise LinkedRowsWithheld("withheld")
+        if consent.gone:
+            raise LinkedRowsWithheld("withheld")
 
-    send = mc.limit_physical_send(ROUTE, lambda: sends.append(True), after_wait=lambda: order.append("reread"))
+    def send():
+        sends.append(True)
 
-    def admitted_send():
+    async def send_async():
+        send()
+
+    def reread(*_waited):
+        order.append("reread")
+        consent.gone = consent.gone or consent.goes
+        return send_async if asynchronous else send
+
+    async def reread_async(waited):
+        return reread(waited)
+
+    own = {reader: reread_async if asynchronous and reader == "prepare_send" else reread}
+
+    def call():
+        sender = mc.limit_physical_send(ROUTE, send_async if asynchronous else send, **own)
         with with_queue_wait_admission(admission):
-            return send()
+            asyncio.run(sender()) if asynchronous else sender()
 
-    _value, error = _behind_a_holder(isolated_queue, ROUTE, False, admitted_send)
-    assert isinstance(error, LinkedRowsWithheld) and order == ["reread", "admission"] and sends == []
-    admitted_send()
-    assert order == ["reread", "admission"] and sends == [True]
+    def behind_a_holder(gone=False, goes=False):
+        order.clear()
+        consent.gone, consent.goes = gone, goes
+        _value, error = _behind_a_holder(isolated_queue, ROUTE, False, call)
+        return order[:], type(error), len(sends)
+
+    assert behind_a_holder(gone=True) == (["admission"], LinkedRowsWithheld, 0)
+    assert behind_a_holder(goes=True) == (["admission", "reread", "admission"], LinkedRowsWithheld, 0)
+    assert behind_a_holder() == (["admission", "reread", "admission"], type(None), 1), "what was approved still stands"
+    order.clear()
+    consent.gone = True
+    call()
+    assert order == (["reread"] if reader == "prepare_send" else []) and len(sends) == 2, "it waited for nothing"
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("waited_on", ["slot", "accounting", "count"])
+def test_a_wait_of_one_call_counts_for_the_sender_it_prepares_next(monkeypatch, isolated_queue, no_controls, waited_on,
+                                                                   asynchronous):
+    """A call may go on after its wait with a sender made later: another protocol once its server named another program,
+    its request sealed again by the catalogue its reservation read, the generation after the built-in server's count.
+    That sender finds its slot free while the consent may have gone since: it is admitted before its own read and
+    before it leaves. Another call starts unwaited."""
+    from ouroboros import _usage_wait
+    from ouroboros.physical_attempt_context import LinkedRowsWithheld, with_queue_wait_admission
+
+    class Rerouted(Exception):
+        """The first sender's own read found another program (``llm_ollama.OllamaProgramChanged``)."""
+
+    monkeypatch.setenv(KEY, "1")
+    route = BUILTIN if waited_on == "count" else ROUTE
+    order, sends, gone = [], [], []
+
+    def admission():
+        order.append("admission")
+        if gone:
+            raise LinkedRowsWithheld("withheld")
+
+    def send():
+        sends.append(True)
+
+    async def send_async():
+        send()
+
+    def reread(_waited):
+        order.append("reread")
+        return send
+
+    async def reread_async(waited):
+        reread(waited)
+        return send_async
+
+    def leave(**own):
+        sender = mc.limit_physical_send(route, send_async if asynchronous else send, **own)
+        asyncio.run(sender()) if asynchronous else sender()
+
+    def reroute():
+        raise Rerouted
+
+    def wait():
+        if waited_on == "accounting":
+            _usage_wait._note_presend_wait()  # as on contention, without a competing writer
+        elif waited_on == "count":
+            with mc.measurement_slot(route):
+                pass
+        else:
+            with pytest.raises(Rerouted):
+                leave(after_wait=reroute)
+
+    def call(*, waits=True, goes=False):
+        with with_queue_wait_admission(admission):
+            if waits:
+                wait()
+            gone.extend([True] * goes)
+            order.clear()
+            leave(prepare_send=reread_async if asynchronous else reread)
+
+    def delayed(**options):
+        if waited_on == "accounting":
+            return call(**options)
+        _value, error = _behind_a_holder(isolated_queue, route, waited_on == "count", lambda: call(**options))
+        if error is not None:
+            raise error
+
+    delayed()
+    assert order == ["admission", "reread", "admission"] and sends == [True], "what was approved still stands"
+    with pytest.raises(LinkedRowsWithheld):
+        delayed(goes=True)
+    assert order == ["admission"] and sends == [True], "nothing is read and nothing leaves"
+    call(waits=False)
+    assert order == ["reread"] and sends == [True, True], "another call waited for nothing"
+
+
+@pytest.mark.parametrize("cap", ["1", "0"], ids=["free-slot", "no-queue"])
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_a_send_whose_accounting_waited_is_admitted_again_though_its_slot_was_free(monkeypatch, no_controls,
+                                                                                   asynchronous, cap):
+    """Ledger contention between a request's preparation and its sender is a wait of that request too: its caller's
+    admission runs again with the slot free at once, or with no queue, while the adapter's re-read stays a slot
+    wait's own. A wait that ended before the request was prepared, and a send that waited for nothing, ask nothing."""
+    from ouroboros import _usage_wait
+    from ouroboros.physical_attempt_context import LinkedRowsWithheld, with_queue_wait_admission
+
+    monkeypatch.setenv(KEY, cap)
+    asked, sends, refuse = [], [], []
+
+    def admission():
+        asked.append(True)
+        if refuse:
+            raise LinkedRowsWithheld("withheld")
+
+    def prepared():
+        def send():
+            sends.append(True)
+
+        async def send_async():
+            send()
+
+        return mc.limit_physical_send(ROUTE, send_async if asynchronous else send,
+                                      after_wait=lambda: pytest.fail("no slot was waited for"))
+
+    def dispatch(sender, admit=admission):
+        with with_queue_wait_admission(admit):
+            return asyncio.run(sender()) if asynchronous else sender()
+
+    _usage_wait._note_presend_wait()
+    dispatch(prepared())
+    assert asked == [] and sends == [True], "an earlier wait is not this request's"
+    delayed = prepared()
+    _usage_wait._note_presend_wait()
+    dispatch(delayed)
+    assert asked == [True] and sends == [True, True], "what was approved still stands"
+    refuse.append(True)
+    withdrawn = prepared()
+    _usage_wait._note_presend_wait()
+    with pytest.raises(LinkedRowsWithheld):
+        dispatch(withdrawn)
+    assert asked == [True, True] and sends == [True, True], "nothing was sent"
+    dispatch(withdrawn, None)
+    assert len(asked) == 2 and len(sends) == 3, "a caller that bound no admission is asked nothing"
 
 
 def test_a_count_that_waited_is_admitted_then_meets_the_controls_before_its_connection(monkeypatch, isolated_queue):

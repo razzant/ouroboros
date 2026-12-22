@@ -33,9 +33,10 @@ the boot's one dialogue call included, and a child the door ended is journaled `
 (a refusal before any child writes no row); ``stop`` remains the terminal, one-way door of Close, Restart, Quit,
 Panic and Fault.
 
-Lanes: trash, WAL checkpoint and child-ref promotion each have one child of their own (``OWN_LANES``);
-a long promotion backlog cannot hold the ordinary jobs, and they cannot hold it. Only manual runs without a lane
-use the whole catalog. The promotion lane reads the promotion inventory, the other own lanes no store facts.
+Lanes: trash, WAL checkpoint, child-ref promotion and the body's Git store each have one child of their own
+(``OWN_LANES``); a long promotion backlog or repack cannot hold the ordinary jobs, and they cannot hold it. Only
+manual runs without a lane use the whole catalog. The promotion lane reads the promotion inventory, the other own
+lanes no store facts.
 
 Child half: ``main`` (``python -m ouroboros.maintenance [--lane LANE]``) lowers its priority and runs its lane's ``JOBS``
 in order, each asking its own facts again, and prints one bounded JSON report.
@@ -54,7 +55,7 @@ import threading
 import time
 from typing import Any, Callable, Dict, List, Optional
 
-from ouroboros import (delegate_capture_job, delegate_pending, delegate_result_taken, dialogue_word_index,
+from ouroboros import (body_git_store, delegate_capture_job, delegate_pending, delegate_result_taken, dialogue_word_index,
                        evidence_index_retry, historical_retirement, maintenance_jobs, maintenance_retirement,
                        plan_collection_job, record_compression, room_appearances, room_messages, store,
                        store_checkpoint, subagent_metrics)
@@ -391,15 +392,17 @@ JOBS: Dict[str, tuple] = {
     # The frozen evidence archives' owed index, on the root and its recorded retained drives (markers, never a walk).
     "evidence_index": (evidence_index_retry.due, evidence_index_retry.run),
     "wal_checkpoint": (store_checkpoint.due, store_checkpoint.run),  # the WAL logs' backlog (its own lane)
+    "body_git": (body_git_store.due, body_git_store.run),  # the managed checkout's object store (its own lane)
 }
 JOB_NAMES = tuple(JOBS)
 # The lanes beside the ordinary one, each with a child of its own; only the promotion lane reads store facts (the
 # promotion inventory, ``_store_facts``).
-OWN_LANES = {"trash": ("custody_trash",), "checkpoint": (store_checkpoint.NAME,), "promotion": ("child_ref_promotion",)}
+OWN_LANES = {"trash": ("custody_trash",), "checkpoint": (store_checkpoint.NAME,), "promotion": ("child_ref_promotion",),
+             "body_git": (body_git_store.NAME,)}
 LANES = ("ordinary", *OWN_LANES)
 # A job whose physical fact can show, before its row is read, that it has no work: while that fact says so, the
 # dispatcher's look reads no row for it, so a quiet install, or one whose stores keep no WAL log, opens no store.
-FACT_FIRST = {store_checkpoint.NAME: store_checkpoint.backlog}
+FACT_FIRST = {store_checkpoint.NAME: store_checkpoint.backlog, body_git_store.NAME: body_git_store.backlog}
 
 
 def lane_of(name: str) -> str:
@@ -415,8 +418,8 @@ def lane_jobs(lane: Optional[str] = None) -> tuple:
 
 
 def _lane_facts(root: pathlib.Path, lane: Optional[str]) -> Dict[str, Any]:
-    """The store facts a look at LANE reads: none for the trash and checkpoint lanes, the promotion inventory and
-    revision (``_store_facts``) for the promotion lane and every other."""
+    """The store facts a look at LANE reads: none for the trash, checkpoint and body-Git lanes, the promotion inventory
+    and revision (``_store_facts``) for the promotion lane and every other."""
     return {} if lane in OWN_LANES and lane != "promotion" else _store_facts(root)
 
 
@@ -799,7 +802,9 @@ class MaintenanceChild:
                 self._look_refusal = self._report_refusal(data_root, observed, record, self._look_refusal) if observed else {}
                 if not names or not self._admit_launch():
                     return
-                args = {} if lane is None else {"args": ("--lane", lane)}
+                args: Dict[str, Any] = {} if lane is None else {"args": ("--lane", lane)}
+                if lane == body_git_store.NAME:
+                    args["extra_env"] = body_git_store.child_env()
                 process = self._spawn(data_root, repo_dir, **args)
                 fields = finish_maintenance_job(self, process, data_root, started, _report_fields, record, self._ending)
                 if self._stopped.is_set():  # nothing more after Stop or Panic
@@ -830,13 +835,13 @@ class MaintenanceChildren:
         self.ordinary, self.trash = MaintenanceChild("ordinary"), MaintenanceChild("trash")
         self.checkpoint = MaintenanceChild("checkpoint")
         self.ordinary.sibling, self.trash.sibling = self.trash, self.ordinary
-        self.promotion = MaintenanceChild("promotion")
-        self._lanes = (self.ordinary, self.trash, self.checkpoint, self.promotion)
+        self.promotion, self.body_git = MaintenanceChild("promotion"), MaintenanceChild("body_git")
+        self._lanes = (self.ordinary, self.trash, self.checkpoint, self.promotion, self.body_git)
 
     def request(self, *, retry: bool = False, lane: Optional[str] = None) -> None:
-        """Ask the ordinary, trash and promotion lanes to look (RETRY also rechecks trash), or LANE's alone:
+        """Ask every lane but the checkpoint's to look (RETRY also rechecks trash), or LANE's alone:
         the checkpoint lane looks when the server's 20 s duty names it (``store_checkpoint``)."""
-        for unit in (self._lanes if lane is not None else (self.ordinary, self.trash, self.promotion)):
+        for unit in (self._lanes if lane is not None else [unit for unit in self._lanes if unit is not self.checkpoint]):
             unit.request(retry=retry, lane=lane)
 
     def owed(self) -> bool:

@@ -38,23 +38,30 @@ def test_call_delegation_keeps_speech_parent_and_text_supervisor(tmp_path, monke
 
 
 @pytest.mark.parametrize('room', ['project-own', 'main-chat-own', 'project-follows-main', 'presence-in-main',
-                                  'unmapped-chat'])
+                                  'unmapped-chat', 'project-rules-own', 'main-chat-rules-own', 'project-rules-main'])
 def test_call_supervisor_takes_the_rooms_own_model_not_mains(tmp_path, monkeypatch, room):
     """A real owner call carries its speech model and no ``lead`` (``inline_carrier`` seeds ``task['model']`` and
     ``capture_lead`` skips such a task). Its supervisor still takes the model ordinary work in that room starts
     on as saved: the Project's or the Main chat's own, as a text turn there hands down, never Main's."""
-    from ouroboros.composer_cognition import MAIN_CHAT_MODEL_KEY, MAIN_REFERENCE, update_project_model_choice
+    from ouroboros.composer_cognition import MAIN_CHAT_MODEL_KEY, MAIN_CHAT_RULES_KEY, MAIN_REFERENCE, _update_room, update_project_model_choice
     from ouroboros.projects_registry import create_project
     from ouroboros.subagent_runtime import subagent_supervision_fact_line
 
-    own = room in ('project-own', 'main-chat-own')
+    rules = '-rules-' in room
+    own = room.endswith('-own')
+    local = rules and own
+    room_model = 'qwen-local' if local else 'openai::room-own'
     settings = {**_settings(_session_row(), cognition_row()), 'OUROBOROS_MODEL': 'openai::main-text',
-                **({MAIN_CHAT_MODEL_KEY: 'openai::room-own'} if room != 'project-own' else {})}
+                **({MAIN_CHAT_MODEL_KEY: room_model + (' (local)' if local else '')} if not room.startswith('project') else {}),
+                **({MAIN_CHAT_RULES_KEY: True} if room == 'main-chat-rules-own' else {})}
     ctx = root_context(tmp_path, settings, monkeypatch)
     if room.startswith('project'):
         create_project(tmp_path, 'alpha', origin='owner_ui')
-        update_project_model_choice(tmp_path, 'alpha', {'kind': 'model', 'model': 'openai::room-own',
-                                                        'use_local': False} if own else MAIN_REFERENCE)
+        ordinary = {'kind': 'model', 'model': room_model, 'use_local': local} if own else MAIN_REFERENCE
+        if rules:  # saved before rules were removed from Settings, so the fallback remains on the room row
+            _update_room(tmp_path, 'alpha', lambda project: project.update(model_choice={'kind': 'rules', 'fallback': ordinary}))
+        else:
+            update_project_model_choice(tmp_path, 'alpha', ordinary)
         ctx.project_id = 'alpha'
     ctx.current_chat_id = 4242 if room == 'unmapped-chat' else 1
     if room == 'presence-in-main':
@@ -65,8 +72,8 @@ def test_call_supervisor_takes_the_rooms_own_model_not_mains(tmp_path, monkeypat
     assert 'lead' not in ctx.task_metadata
     assert schedule(ctx).startswith('Subagent request queued')
     route = next(e for e in ctx.pending_events if e['type'] == 'schedule_subagent')['parent_cognitive_route']
-    expected = 'openai::room-own' if own else 'openai::main-text'
-    assert (route['model'], route['use_local_model']) == (expected, False), route
+    expected = room_model if own else 'openai::main-text'
+    assert (route['model'], route['use_local_model']) == (expected, local), route
     if own:
         assert route['source_role'] == 'lead' and route['chosen_by'] == 'parent_switch'
         assert route['credential_profile_id'] == ''  # Auto, never Main's pin

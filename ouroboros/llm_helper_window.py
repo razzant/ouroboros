@@ -31,27 +31,21 @@ def helper_context_for(target: Dict[str, Any], payload: Dict[str, Any]):
     return context
 
 
-def _helper_attempt_context(target: Dict[str, Any], payload: Dict[str, Any]):
-    """Known API-route capacity for a call without a Main view; reads cached evidence only.
+def cached_helper_window(target: Dict[str, Any], *, publish: bool = True):
+    """Confirmed cached window, its evidence, root, model and scope for a resolved helper target, or None.
 
-    The helper's own usage calibrates the helper view, never Main's memory view.
-    A missing/stale window keeps the existing unknown-window behavior. Subscription
-    dispatch and its account binding remain owned by the native lane. A body is read
-    as every estimator reads it (``context_fit.payload_prompt_rows``: ``messages`` or a
-    Responses ``input``). A connection's API is no part of the capability identity: the
-    window belongs to the model behind the endpoint, and each density witness compares
-    the provider's count with the estimator's count of that same physical body.
+    A connection's API is no part of its capability identity. Subscription dispatch and its account binding remain
+    owned by the native lane. ``publish=False`` is a passive display of the window alone, without recording a new fact
+    or looking up the output limit. Neither path fetches evidence over the network.
     """
     from dataclasses import replace
-    from ouroboros import capability_evidence as ce
-    from ouroboros.context_fit import bounded_prompt_tokens_for_payload, payload_prompt_rows
-    from ouroboros.context_window import resolve_window, route_observation_scope
-    from ouroboros.density_identity import target_scope
-    from ouroboros.physical_attempt_context import PhysicalAttemptContext
 
-    provider = target.get("provider", "")
-    if target.get("settings_test") or provider in {"", "claudexor"} or payload_prompt_rows(payload) is None:
-        return None  # no inspectable input rows: an engine's opaque body
+    from ouroboros import capability_evidence as ce
+    from ouroboros.context_window import resolve_window, route_observation_scope
+
+    provider = str(target.get("provider") or "")
+    if target.get("settings_test") or provider in {"", "claudexor"}:
+        return None
     # Production targets carry the original route from resolution. Literal legacy
     # targets keep only their own supplied identity; never reconstruct it or read Settings.
     identity = target.get("capability_route") or target
@@ -68,14 +62,26 @@ def _helper_attempt_context(target: Dict[str, Any], payload: Dict[str, Any]):
             model, provider, ts=ce.utc_now_iso(), window_instance_id=str(target.get("window_instance_id") or ""))
     else:
         evidence = ce.probe(root, provider=provider, model=model, base_url=route["base_url"], allow_fetch=False,
-                            target=target, api_key=target.get("api_key", ""))
+                            include_response_limit=publish, target=target, api_key=target.get("api_key", ""))
     scope = route_observation_scope(route, None, target=target)
-    record = resolve_window(evidence, 0, root=root, observation_fp=scope)
+    record = resolve_window(evidence, 0, root=root, observation_fp=scope, publish=publish)
     # An accepted input is a lower bound, never proof of room for the reply.
     if record.input and record.input.source == "accepted":
         record = replace(record, input=None)
-    if record.usable is None:
+    return (record, evidence, root, model, scope) if record.usable is not None else None
+
+
+def _helper_attempt_context(target: Dict[str, Any], payload: Dict[str, Any]):
+    """Calibrate the helper view against the estimator of its physical body (``messages`` or Responses ``input``),
+    never Main's view. Without inspectable rows or a known window the helper's context stays unbound."""
+    from ouroboros import capability_evidence as ce
+    from ouroboros.context_fit import bounded_prompt_tokens_for_payload, payload_prompt_rows
+    from ouroboros.density_identity import target_scope
+    from ouroboros.physical_attempt_context import PhysicalAttemptContext
+
+    if payload_prompt_rows(payload) is None or (held := cached_helper_window(target)) is None:
         return None
+    record, evidence, root, model, scope = held
     raw = bounded_prompt_tokens_for_payload(payload, 0)
     density, basis = ce.resolve_main_token_density(root, evidence.route_fp, model, estimate_tokens=raw,
                                                    view_kind="helper", tokenizer=target_scope(target))

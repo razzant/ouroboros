@@ -414,7 +414,9 @@ def promote_chat_to_task(evt: dict, ctx: Any) -> dict:
         "promotion_admission_token": admission_token,
     }
     model_metadata = evt.get("metadata") or {}
-    task["metadata"] = {"lead": model_metadata["lead"]} if "lead" in model_metadata else {}
+    from ouroboros.route_rules import INTENT_KEY  # a ruled starter's intent, for this work alone (``start_intent``)
+
+    task["metadata"] = {key: model_metadata[key] for key in ("lead", INTENT_KEY) if key in model_metadata}
     origin = consciousness_origin_metadata({"origin_message_ref": evt.get("source_ref"), **evt})
     if origin:
         # A root consciousness started keeps its origin/category/level by value (В9':
