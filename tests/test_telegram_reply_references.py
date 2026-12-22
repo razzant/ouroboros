@@ -2079,7 +2079,7 @@ def test_received_owner_panic_bypasses_pending_reply_lookup_and_retires_earlier_
 
     chain = owner_bot
     _row, target = _mirror_pending(chain, 1)
-    post, sent, spooled = chain.plugin._inject, [], []
+    post, sent, spooled, logged_before_panic = chain.plugin._inject, [], [], []
     path = chain.api.state_dir / "reply_test_cursor.json"
     when = 2_000_000_000
     monkeypatch.setattr(chain.plugin, "_POLL_GENERATION_STARTED", when)
@@ -2090,6 +2090,7 @@ def test_received_owner_panic_bypasses_pending_reply_lookup_and_retires_earlier_
     async def inject(api, payload):
         sent.append(payload["text"])
         if payload["text"] == "/panic":
+            logged_before_panic.append(list(chain.api.logs))  # asserted outside the batch, which absorbs failures
             assert not path.exists(), "Panic runs before any cursor write"
             assert not spooled and len(chain.calls) == 1, "Panic waits for neither the group writer nor a Bot API reply"
             if hard_exit:
@@ -2119,14 +2120,17 @@ def test_received_owner_panic_bypasses_pending_reply_lookup_and_retires_earlier_
 
     group = {**_owner(58, "A group message"), "chat": {"id": -1001500, "type": "supergroup"}}
     batch = [update(msg, when) for msg in (group, *messages)]
+    waiting = ("info", "A Telegram update is waiting to be delivered again.")
+    chain.api.logs.clear()
     if hard_exit:
         with pytest.raises(ImmediateExit):
             asyncio.run(_deliver_reply_batch(chain, path, *batch, on_group=on_group))
-        assert sent == ["/panic"] and not path.exists()
+        assert sent == ["/panic"] and not path.exists() and logged_before_panic == [[]]
         monkeypatch.setattr(chain.plugin, "_POLL_GENERATION_STARTED", when + 1)
     else:
         deferred, cursor = asyncio.run(_deliver_reply_batch(chain, path, *batch, on_group=on_group))
         assert deferred and sent == ["/panic"] and cursor.offset == 0
+        assert logged_before_panic == [[]] and chain.api.logs.count(waiting) == 1
     deferred, cursor = asyncio.run(_deliver_reply_batch(chain, path, *batch, on_group=on_group))
     assert not deferred and sent == ["/panic", "Read the earlier note"] and cursor.offset == 67 and spooled == [58]
     asyncio.run(_deliver_reply_batch(chain, path, update(_owner(67, "/bg start"), when + 1)))

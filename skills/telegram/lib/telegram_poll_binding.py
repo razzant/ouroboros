@@ -278,8 +278,9 @@ async def handle_poll_batch(api, client, updates, cursor, binding, generation, p
     Panic is a replay there, which never holds a batch again. Groups held by the write limit, the ordinary limit or
     that priority keep their first observed period in the normal cursor save, with no write ahead of Panic.
 
-    A failure before its update's sender is known leaves only its class name, logged after this batch's commands and
-    cursor save: ``api.log`` is a synchronous write, and the owner's Panic may be waiting behind it."""
+    A failure before its update's sender is known leaves only its class name. That line, and the line for an update
+    left for redelivery, are logged after this batch's commands and cursor save: ``api.log`` is a synchronous write,
+    and the owner's Panic may be waiting behind it."""
     from .telegram_api import TelegramBindingChanged, _LOCALIZED_TEXTS
     from .telegram_group_feed import group_chat
 
@@ -291,10 +292,10 @@ async def handle_poll_batch(api, client, updates, cursor, binding, generation, p
     group_writes, group_deferred = 0, False
     panic_seen = False
     mind_cancelled_for = None
-    unowned_failures = []
+    late_logs = []
 
-    def report_failure(name):
-        api.log("warning", f"Telegram update processing failed ({name}).")
+    def failure_log(name):
+        return "warning", f"Telegram update processing failed ({name})."
 
     async def owner_panic_ahead(index, owner, language, *, retiring=False):
         # The same unconfirmed batch can come back after immediate exit, with no cursor save. A retained Panic
@@ -401,7 +402,7 @@ async def handle_poll_batch(api, client, updates, cursor, binding, generation, p
                     deferred = True  # save even if rotation interrupted the only update of the batch
                 if not changed:
                     deferred = True
-                    api.log("info", "A Telegram update is waiting to be delivered again.")
+                    late_logs.append(("info", "A Telegram update is waiting to be delivered again."))
                     continue
                 api.log("info", "Telegram bot token changed while an update was handled; it stays unconfirmed.")
             elif changed:
@@ -413,9 +414,9 @@ async def handle_poll_batch(api, client, updates, cursor, binding, generation, p
                 break
         except Exception as exc:
             if not authorized_chat:
-                unowned_failures.append(type(exc).__name__)
+                late_logs.append(failure_log(type(exc).__name__))
             else:
-                report_failure(type(exc).__name__)
+                api.log(*failure_log(type(exc).__name__))
                 try:
                     await client.send_message(int(authorized_chat), _LOCALIZED_TEXTS[lang]["update_failed"])
                 except Exception:
@@ -429,6 +430,6 @@ async def handle_poll_batch(api, client, updates, cursor, binding, generation, p
         cursor.settle_cancelled_callbacks(updates, handled, lambda row: is_mind_switch(row, mind_cancelled_for))
     if updates and (handled or deferred or offset != cursor.offset or group_deferred):
         cursor.save(offset, handled)
-    for name in unowned_failures:
-        report_failure(name)
+    for line in late_logs:
+        api.log(*line)
     return deferred, lang
