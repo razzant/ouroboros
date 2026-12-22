@@ -75,7 +75,7 @@ def test_fit_refusal_does_not_publish_schemas_or_replace_source(tmp_path, monkey
 
 def test_receipt_itself_is_included_in_final_fit_before_publication(tmp_path, monkeypatch):
     ctx = SimpleNamespace(active_context_mode="low")
-    messages, schemas = _source(), []
+    messages, schemas = [*_source()[:2], *_long_read("read")], []
     record_context_view(ctx, messages, schemas)
     seen = json.loads(_compact_context(ctx, inspect=True))
     _compact_context(ctx, expected_view_revision=seen["view_revision"], working_note="A note", keep_unit_ids=[])
@@ -85,13 +85,13 @@ def test_receipt_itself_is_included_in_final_fit_before_publication(tmp_path, mo
         return {"accepted": not candidate[-1].get("content", "").startswith("[Context view receipt]")
                 if isinstance(candidate[-1].get("content"), str) else True}
     result = _run_round_compaction(messages, _context(tmp_path, ctx, schemas, monkeypatch, fit))
-    # The candidate, then with its receipt, whose lists already stand behind its address as counts, then without its
-    # sample of the removed turns, the one detail a fit drops: a receipt that fits no window undoes the view.
+    # The candidate, then with its receipt, whose lists already stand behind its address as counts, then without the
+    # names of the sources that left, the one detail a fit drops: a receipt that fits no window undoes the view.
     assert len(calls) == 3 and result is messages
     at_source = '"at_source": {"bodies_removed": 1, "tool_turns": 1, "tool_calls": 1, "notes_kept": 1}'
-    assert at_source in calls[1][-1]["content"] and '"sample": ["unit:' in calls[1][-1]["content"]
-    assert at_source in calls[2][-1]["content"] and '"sample_omitted": 1' in calls[2][-1]["content"]
-    assert '"sample": [' not in calls[2][-1]["content"]
+    assert at_source in calls[1][-1]["content"] and '"folded_sources": ["read_file read.py"]' in calls[1][-1]["content"]
+    assert at_source in calls[2][-1]["content"] and '"folded_sources_omitted": 1' in calls[2][-1]["content"]
+    assert '"folded_sources": [' not in calls[2][-1]["content"]
     assert ctx._context_view_receipt["status"] == "fit_rejected"
 
 
@@ -533,16 +533,16 @@ def test_a_note_is_dated_by_its_compact_context_call_even_when_a_pause_applies_i
 
 def test_a_fold_receipt_counts_its_notes_and_bodies_and_keeps_their_lists_at_its_address(tmp_path, monkeypatch):
     """Both directions: an applied fold's receipt row counts the notes in view and the bodies that left, with the tool
-    turns and calls among them (``at_source``), beside the exact address of the full receipt, samples the removed turns
-    without arguments, and lists neither; the stored receipt there lists every note (id, write time or "not
-    recorded", first line) and every body that left (what it was, its address), and that address restores the body;
-    a restore that removes nothing counts no body and samples nothing."""
+    turns and calls among them (``at_source``), beside the exact address of the full receipt, names the sources that
+    left, and lists neither; the stored receipt there lists every note (id, write time or "not recorded", first line)
+    and every body that left (what it was, its address), and that address restores the body; a restore that removes
+    nothing counts no body and names no source."""
     from ouroboros.artifacts import read_actor_source_bytes
     from ouroboros.context_compaction import context_units
     from tests._working_notes import _note, _undated
 
     older = _undated(_note(tmp_path, "Goal: keep the owner's exact wording.", "older"))
-    messages = [*_source(), older]
+    messages = [*_source()[:2], *_long_read("read"), older]
     ctx = SimpleNamespace(active_context_mode="low")
     record_context_view(ctx, messages, [])
     _compact_context(ctx, working_note="The read confirms the goal.", keep_unit_ids=[])
@@ -550,7 +550,7 @@ def test_a_fold_receipt_counts_its_notes_and_bodies_and_keeps_their_lists_at_its
     notice, view = _receipt(folded)
     assert notice["at_source"] == {"bodies_removed": 1, "tool_turns": 1, "tool_calls": 1, "notes_kept": 2}
     assert not {"bodies_removed", "notes_kept", "restore_checkpoint"} & set(notice)
-    assert notice["sample"] == [f"{context_units(messages, scope='dialogue')[0].unit_id}: read_file×1"]
+    assert notice["folded_sources"] == ["read_file read.py"]
     stored = json.loads(read_actor_source_bytes(tmp_path, "view-task", notice["receipt_source"]))["receipt"]
     capsule_ids = [unit.unit_id for unit in context_units(view) if unit.start >= 2]
     assert [set(note) for note in stored["notes_kept"]] == [{"id", "written", "first_line"}] * 2
@@ -559,7 +559,7 @@ def test_a_fold_receipt_counts_its_notes_and_bodies_and_keeps_their_lists_at_its
                                                                      "Goal: keep the owner's exact wording."]
     assert stored["notes_kept"][1]["written"] == "not recorded" and stored["notes_kept"][0]["written"].endswith(" UTC")
     read = context_units(messages, scope="dialogue")[0]
-    assert stored["bodies_removed"] == [{"source": "tool read_file {}",
+    assert stored["bodies_removed"] == [{"source": 'tool read_file {"path": "read.py"}',
                                          "address": {"unit_id": read.unit_id, "raw_sha256": read.raw_sha256}}]
     assert set(stored["restore_checkpoint"]) == {"kind", "root", "path", "size", "sha256"}
 
@@ -570,7 +570,7 @@ def test_a_fold_receipt_counts_its_notes_and_bodies_and_keeps_their_lists_at_its
     again, _ = _receipt(restored)
     assert ctx._context_view_receipt["status"] == "applied" and "Long exact evidence" in json.dumps(restored)
     assert again["at_source"] == {"notes_kept": 2} and len(ctx._context_view_receipt["notes_kept"]) == 2
-    assert "sample" not in again
+    assert "folded_sources" not in again
 
     from ouroboros import artifacts  # other direction: the receipt cannot be stored, so its row carries the lists
     store = artifacts.store_actor_source_bytes
@@ -584,17 +584,17 @@ def test_a_fold_receipt_counts_its_notes_and_bodies_and_keeps_their_lists_at_its
     record_context_view(ctx, messages, [])
     _compact_context(ctx, working_note="The read confirms the goal.", keep_unit_ids=[])
     inline, _ = _receipt(_run_round_compaction(copy.deepcopy(messages), _context(tmp_path, ctx, [], monkeypatch)))
-    assert inline["receipt_source"] == "unavailable" and not {"at_source", "sample"} & set(inline)
+    assert inline["receipt_source"] == "unavailable" and not {"at_source", "folded_sources"} & set(inline)
     assert inline["bodies_removed"] == stored["bodies_removed"] and len(inline["notes_kept"]) == 2
     assert inline["tool_turns"] == inline["tool_calls"] == 1
     assert set(inline["restore_checkpoint"]) == {"kind", "root", "path", "size", "sha256"}
 
 
 def test_a_full_folds_receipt_row_is_one_size_class_for_five_bodies_and_a_hundred(tmp_path, monkeypatch):
-    """The scale invariant: the receipt row of a full fold that removed 100 bodies is the size of one that removed 5
-    (only its counts and the addresses in its four-line sample differ), and with one note in view it stays within
-    about 350 tokens (1,050 characters at three characters a token; N6 measured 4.9k tokens at the median while it
-    listed every body)."""
+    """The scale invariant: the sources a receipt row names take at most 2,400 characters, the latest ones first and the
+    rest counted, and beside them the row of a full fold that removed 100 bodies is the size of one that removed 5
+    (only its counts differ): with one note in view within about 350 tokens (1,050 characters at three characters a
+    token; N6 measured 4.9k tokens at the median while it listed every body)."""
     rows = {}
     for count in (5, 100):
         messages = [*_source()[:2]]
@@ -607,11 +607,14 @@ def test_a_full_folds_receipt_row_is_one_size_class_for_five_bodies_and_a_hundre
         _compact_context(ctx, working_note="One note over every read.", keep_unit_ids=[])
         folded = _run_round_compaction(messages, _context(tmp_path / str(count), ctx, [], monkeypatch))
         row = next(row["content"] for row in folded if str(row.get("content")).startswith("[Context view receipt]"))
-        rows[count] = row
         facts = json.loads(row.split("\n", 1)[1])
         assert facts["at_source"] == {"bodies_removed": count, "tool_turns": count, "tool_calls": count, "notes_kept": 1}
-        assert len(facts["sample"]) == 4 and all(line.endswith(": read_file×1") for line in facts["sample"])
-        assert facts["sample"][0].startswith("unit:2:3:") and facts["sample"][-1].startswith(f"unit:{2 * count}:")
+        names = facts["folded_sources"]
+        assert names == [f"read_file src/module_{n}.py" for n in range(count - 1, count - 1 - len(names), -1)]
+        assert len(names) + facts.get("older_folded_sources", 0) == count
+        named = json.dumps(names, ensure_ascii=False)
+        assert len(named) <= 2_400 and (len(names) == count or len(named) > 2_360)
+        rows[count] = row.replace(named, "")
         assert len(ctx._context_view_receipt["bodies_removed"]) == count  # the stored receipt lists them all
     assert abs(len(rows[100]) - len(rows[5])) <= 40, rows
     assert len(rows[100]) <= 1_050, rows[100]

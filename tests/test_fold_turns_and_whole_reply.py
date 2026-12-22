@@ -3,8 +3,8 @@
 ``fold_last_n`` counts tool turns, one model turn with all its calls and results. A count meant as calls, clamped to
 the turns there were, would fold them all, the read of a row my human had answered among them, while the receipt
 said only how many bodies left; a row known by its Reply's one-line preview alone could then only be recalled, never
-checked. So a count above the turns is refused (``tests/test_context_view_tool.py``), the receipt counts and samples
-what left, and every Reply brings the row it answers through one reading (``reply_source``): whole up to 8,192
+checked. So a count above the turns is refused (``tests/test_context_view_tool.py``), the receipt counts what left and
+names its sources, and every Reply brings the row it answers through one reading (``reply_source``): whole up to 8,192
 characters, else its two ends and its exact read, once, then a short reference bound to it. My human's stand through
 folds beside their words; the Safety check reads their corpus, never these rows.
 """
@@ -25,7 +25,7 @@ from ouroboros.context_budget import (
 )
 from ouroboros.reply_source import append_opening_reply, append_reply_source, reply_source_text, source_reader
 from ouroboros.tools.compact_context import _compact_context, get_tools, record_context_view
-from tests._context_view_fold import _calls, _context, _fold, _receipt, _source, _tool_units, _turn
+from tests._context_view_fold import _calls, _context, _fold, _own_call, _receipt, _source, _tool_units, _turn
 
 # A programme note longer than a Reply's 160-character preview, with a non-ASCII letter in it.
 NOTE = ("The winter calendar lists the night tour of the East Gallery on Thursday at 19:00; the guides propose "
@@ -221,78 +221,139 @@ def test_round_facts_exclude_standing_fold_turns_and_distinguish_observed_tool_r
     assert "observed tool results 5 (0 errored)" in line
 
 
-def test_inline_receipt_counts_turns_calls_other_rows_bounds_sample_and_drops_sample_first(tmp_path, monkeypatch):
-    """Inline receipt reports tool_turns/tool_calls/other_rows under at_source, bounds sample with no arguments,
-    excludes the lone compact_context call from residue, drops sample first under fit pressure, stays O(1) for
-    5 vs 100 turns, and shares the same compact view with native review."""
+def _called(call_id, *calls):
+    """One model turn of ``(tool, arguments)`` calls with their results."""
+    return [{"role": "assistant", "content": "", "tool_calls": [
+        {"id": f"{call_id}-{n}", "type": "function", "function": {
+            "name": name, "arguments": arguments if isinstance(arguments, str) else json.dumps(arguments)}}
+        for n, (name, arguments) in enumerate(calls)]},
+        *({"role": "tool", "tool_call_id": f"{call_id}-{n}", "content": f"body {n} " * 30} for n in range(len(calls)))]
+
+
+def test_a_receipt_row_counts_what_left_and_names_each_source_once_the_latest_first(tmp_path, monkeypatch):
+    """The receipt row counts the folded turns, calls and other rows (``at_source``) and names every folded call by its
+    tool and argument values, the latest first: equal calls once, calls that differ in their root or in a nested
+    argument each, a gateway's or an unknown tool's call too, and one without values, or whose arguments are no JSON,
+    by its tool alone. The lone fold call is no kept turn. Native review writes the same facts; a receipt that could
+    not be stored carries its lists instead; a tight fit drops the names first and says how many."""
     from ouroboros.loop_round_limits import _run_round_compaction
     from ouroboros.tools.compact_context import fold_facts_view
 
-    secret_call = [
-        {"role": "assistant", "content": "", "tool_calls": [
-            {"id": f"s-{i}", "type": "function",
-             "function": {"name": "call_tool", "arguments": json.dumps({
-                 "name": "memory_read", "arguments": {"room_id": "1", "token": f"SECRET_ARG_{i}"}})}}
-            for i in range(4)]},
-        *({"role": "tool", "tool_call_id": f"s-{i}", "content": f"body {i} " * 30} for i in range(4)),
-    ]
-    prose = [{"role": "assistant", "content": f"Interim note {i}."} for i in range(3)]
-    view = [*_source()[:2], *secret_call, *_turn("second", "read_file", "search_code", "read_file", "read_file"), *prose]
+    long = "/data/" + "x" * 200
+    view = [*_source()[:2],
+            *_called("one", ("read_file", {"root": "system_repo", "path": "src/a.py"}), ("tree_read", {}),
+                     ("run_command", {"cwd": "/work", "cmd": ["git", "log", "--oneline"]})),
+            *_called("two", ("call_tool", {"name": "ext_5_board_read", "arguments": {"board": "B-7", "limit": 5}}),
+                     ("read_file", {"root": "active_workspace", "path": "src/a.py"}), ("search_code", "{not json"),
+                     ("read_file", {"path": long})),
+            *_called("three", ("edit_batch", {"edits": [{"path": "src/c.py", "old_str": "x"}], "root": "active_workspace"}),
+                     ("read_file", {"root": "system_repo", "path": "src/a.py"})),
+            *({"role": "assistant", "content": f"Interim note {i}."} for i in range(3))]
+
+    def fold(name, fit=lambda rows, schemas: {"accepted": True}):
+        ctx = SimpleNamespace(active_context_mode="low")
+        record_context_view(ctx, view, [])
+        arguments = {"working_note": "Three turns and three remarks.", "keep_unit_ids": []}
+        current = [*copy.deepcopy(view), _own_call("cc", arguments),
+                   {"role": "tool", "tool_call_id": "cc", "content": _compact_context(ctx, **arguments)}]
+        folded = _run_round_compaction(current, _context(tmp_path / name, ctx, [], monkeypatch, fit))
+        assert ctx._context_view_receipt["status"] == "applied"
+        return ctx._context_view_receipt, _receipt(folded)[0]
+
+    receipt, notice = fold("normal")
+    assert notice["at_source"] == {"bodies_removed": 6, "tool_turns": 3, "tool_calls": 9, "other_rows": 3, "notes_kept": 1}
+    assert notice["folded_sources"] == [
+        "read_file system_repo src/a.py", "edit_batch src/c.py x active_workspace", f"read_file {long[:160]}…",
+        "search_code", "read_file active_workspace src/a.py", "ext_5_board_read B-7 5",
+        "run_command /work git log --oneline", "tree_read"]
+    assert "older_folded_sources" not in notice and notice["receipt_source"] != "unavailable"
+    assert not {"restore_checkpoint", "bodies_removed"} & set(notice) and "tool" not in notice["residue"]
+
+    native = fold_facts_view(receipt, view, stored=True)
+    assert (native["at_source"], native["folded_sources"]) == (notice["at_source"], notice["folded_sources"])
+    unstored = fold_facts_view(receipt, view, stored=False)
+    assert (unstored["tool_turns"], unstored["tool_calls"], unstored["other_rows"]) == (3, 9, 3)
+    assert {"bodies_removed", "restore_checkpoint"} <= set(unstored) and "folded_sources" not in unstored
+
+    _, tight = fold("tight", lambda rows, schemas: {"accepted": '"folded_sources"' not in str(rows[-1].get("content"))})
+    assert "folded_sources" not in tight and tight["folded_sources_omitted"] == 8
+    assert tight["at_source"] == notice["at_source"]
+
+
+@pytest.mark.parametrize("name", ["search_code", "call_tool"])
+def test_a_folded_call_that_escaped_half_a_surrogate_pair_leaves_a_view_that_encodes(tmp_path, monkeypatch, name):
+    """A model may escape half a surrogate pair in an argument, called directly or through the gateway. Its fold applies
+    like any other and its name reads "?" there: a row or a stored receipt that cannot encode ended the work."""
+    from ouroboros.context_compaction import context_reclaim_transcript_sha256
+
+    arguments = '{"query": "broken \\ud83d escape"}'
+    if name == "call_tool":
+        arguments = f'{{"name": "search_code", "arguments": {arguments}}}'
     ctx = SimpleNamespace(active_context_mode="low")
+    folded = _fold(tmp_path, monkeypatch, ctx, [*_source()[:2], *_called("odd", (name, arguments))], "fold", keep_unit_ids=[])
+    assert _receipt(folded)[0]["folded_sources"] == ["search_code broken ? escape"]
+    assert context_reclaim_transcript_sha256(folded)
+
+
+def _noted(tmp_path, monkeypatch, ctx):
+    """A full fold's note with its standing rows, then two reads: the view, its units, the id that fold's receipt row
+    printed for the note and the note's unit id."""
+    from ouroboros.context_compaction import context_units, unit_kind
+
+    first = _fold(tmp_path, monkeypatch, ctx, [*_source()[:2], *_called("a", ("read_file", {"path": "first.py"}))],
+                  "fold-1", keep_unit_ids=[])
+    view = [*first, *_called("b", ("read_file", {"path": "shown.py"})), *_called("c", ("read_file", {"path": "unshown.py"}))]
+    units = context_units(view, scope="dialogue")
+    return view, units, _receipt(first)[0]["note"], next(u.unit_id for u in units if unit_kind(view, u) == "capsule")
+
+
+def _note_texts(rows):
+    from ouroboros.context_compaction import _capsule_metadata
+
+    return [row["content"][0]["text"].partition("\n")[2] for row in rows if _capsule_metadata(row)[1]]
+
+
+def test_a_receipt_names_only_what_left_beside_standing_rows_an_earlier_note_and_a_read_not_shown(tmp_path, monkeypatch):
+    """A fold of every turn in a view that holds an earlier note, that fold's standing call and a read its send did not
+    show whole takes the shown read alone, and its receipt names that one: never the call that stands, the note or the
+    read that stayed."""
+    from ouroboros.loop_round_limits import _run_round_compaction
+
+    ctx = SimpleNamespace(active_context_mode="low")
+    view, units, _printed, _note = _noted(tmp_path, monkeypatch, ctx)
     record_context_view(ctx, view, [])
-    reply = _compact_context(ctx, working_note="Folded two turns and three notes.", keep_unit_ids=[])
-    current = [*copy.deepcopy(view),
-               {"role": "assistant", "tool_calls": [{"id": "cc-1", "function": {"name": "compact_context", "arguments": "{}"}}]},
-               {"role": "tool", "tool_call_id": "cc-1", "content": reply}]
-    folded = _run_round_compaction(current, _context(tmp_path / "normal", ctx, [], monkeypatch))
-    notice, _ = _receipt(folded)
-    assert notice["at_source"] == {"bodies_removed": 5, "tool_turns": 2, "tool_calls": 8, "other_rows": 3, "notes_kept": 1}
-    assert "restore_checkpoint" not in notice and notice["receipt_source"] != "unavailable"
-    assert "tool" not in notice["residue"]
-    assert len(notice["sample"]) == 2 and sum(len(s) for s in notice["sample"]) <= 240
-    assert all(len(s) <= 60 and "SECRET_ARG_" not in s for s in notice["sample"])
-    assert notice["sample"][0].endswith(": memory_read×4")
-    assert notice["sample"][1].endswith(": read_file×3, search_code×1")
-    # Same compact form for native review receipt.
-    native = fold_facts_view(ctx._context_view_receipt, view, stored=True)
-    assert native["at_source"] == notice["at_source"] and native["sample"] == notice["sample"]
-    unstored = fold_facts_view(ctx._context_view_receipt, view, stored=False)
-    assert unstored["tool_turns"] == 2 and unstored["tool_calls"] == 8 and unstored["other_rows"] == 3
-    assert "bodies_removed" in unstored and "restore_checkpoint" in unstored
+    ctx._last_context_observation["exposed_units"] = [
+        {"unit_id": unit.unit_id, "raw_sha256": unit.raw_sha256} for unit in units[:-1]]
+    assert "requested" in _compact_context(ctx, working_note="The shown read is understood.", keep_last_n=0)
+    folded = _run_round_compaction(copy.deepcopy(view), _context(tmp_path, ctx, [], monkeypatch))
+    notice = json.loads([row["content"] for row in folded if str(row.get("content")).startswith(
+        "[Context view receipt]")][-1].split("\n", 1)[1])
+    assert notice["folded_sources"] == ["read_file shown.py"]
+    assert notice["at_source"] == {"bodies_removed": 1, "tool_turns": 1, "tool_calls": 1, "notes_kept": 2}
+    assert _calls(folded) == {"fold-1", "c-0"}
+    assert _note_texts(folded) == ["Note written by fold-1.", "The shown read is understood."]
 
-    # Under fit pressure, sample is dropped first (sample_omitted) while the fold still applies.
-    def reject_while_sample_present(candidate_rows, _schemas):
-        if any(isinstance(r.get("content"), str) and '"sample"' in r["content"] for r in candidate_rows):
-            return {"accepted": False, "reason": "tight"}
-        return {"accepted": True}
 
-    ctx2 = SimpleNamespace(active_context_mode="low")
-    record_context_view(ctx2, view, [])
-    reply2 = _compact_context(ctx2, working_note="Tight fit fold.", keep_unit_ids=[])
-    current2 = [*copy.deepcopy(view),
-                {"role": "assistant", "tool_calls": [{"id": "cc-2", "function": {"name": "compact_context", "arguments": "{}"}}]},
-                {"role": "tool", "tool_call_id": "cc-2", "content": reply2}]
-    tight = _run_round_compaction(current2, _context(tmp_path / "tight", ctx2, [], monkeypatch, fit=reject_while_sample_present))
-    assert ctx2._context_view_receipt["status"] == "applied"
-    tight_notice, _ = _receipt(tight)
-    assert "sample" not in tight_notice and tight_notice["sample_omitted"] == 2
-    assert tight_notice["at_source"] == notice["at_source"]
-
-    # 5 vs 100 folded turns stay O(1) with oldest-2 + newest-2 sample and no arguments.
-    sizes = {}
-    for count in (5, 100):
-        many = [*_source()[:2], *(row for i in range(count) for row in _turn(f"m{i}", "read_file", "call_tool:memory_read"))]
-        c = SimpleNamespace(active_context_mode="low")
-        record_context_view(c, many, [])
-        _compact_context(c, working_note="All turns folded.", keep_unit_ids=[])
-        out = _run_round_compaction(many, _context(tmp_path / f"o1-{count}", c, [], monkeypatch))
-        raw = next(r["content"] for r in out if str(r.get("content")).startswith("[Context view receipt]"))
-        parsed = json.loads(raw.split("\n", 1)[1])
-        assert parsed["at_source"] == {"bodies_removed": count, "tool_turns": count, "tool_calls": 2 * count, "notes_kept": 1}
-        assert len(parsed["sample"]) == 4 and sum(len(s) for s in parsed["sample"]) <= 240
-        assert all(len(s) <= 60 and ".py" not in s for s in parsed["sample"])
-        sizes[count] = len(raw)
-    assert abs(sizes[100] - sizes[5]) <= 40 and sizes[100] <= 1_050
+def test_a_note_is_replaced_by_the_id_its_receipt_printed(tmp_path, monkeypatch):
+    """``view:``, the one id a fold's receipt row prints for its note, replaces that note as its unit id does: the note
+    leaves with its own fold's standing rows, whose ``compact_context`` call is no source that left. Both ids together
+    name one note. A note both kept and replaced, whichever ids name it, and a ``view:`` id of no note in view are
+    refused and queue nothing."""
+    ctx = SimpleNamespace(active_context_mode="low", _active_builtin_tool_result=None)
+    view, _units, printed, note = _noted(tmp_path, monkeypatch, ctx)
+    assert printed.startswith("view:") and note.startswith("unit:")
+    record_context_view(ctx, view, [])
+    for words, selector in (("both name", {"keep_unit_ids": [note], "replace_note_ids": [printed]}),
+                            ("both name", {"keep_unit_ids": [printed], "replace_note_ids": [printed]}),
+                            ("these are not: ['view:0000", {"replace_note_ids": ["view:" + "0" * 64]})):
+        assert words in _compact_context(ctx, working_note="Merged.", **selector)
+        assert ctx._active_builtin_tool_result.code == "TOOL_ARG_ERROR" and ctx._pending_compaction is None
+    for n, ids in enumerate(([note], [printed], [printed, note])):
+        merged = _fold(tmp_path, monkeypatch, ctx, view, f"merge-{n}", keep_last_n=0, replace_note_ids=ids)
+        receipt = ctx._context_view_receipt
+        assert [replaced["unit_id"] for replaced in receipt["replaced_notes"]["notes"]] == [note]
+        assert _calls(merged) == {f"merge-{n}"} and _note_texts(merged) == [f"Note written by merge-{n}."]
+        assert _receipt(merged)[0]["folded_sources"] == ["read_file unshown.py", "read_file shown.py"]
 
 
 def test_the_residue_counts_no_lone_fold_call_as_a_kept_turn():
