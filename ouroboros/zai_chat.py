@@ -82,11 +82,18 @@ class ZaiStreamBatches:
                 interrupted.add(index)
         return self._calls_seen & interrupted
 
-    def defer_numeric_error(self, interrupted, error):
-        """Remember the first HTTP-shaped error for each choice without ending the wire read."""
-        if not error.stream_rejected:
-            for index in interrupted:
-                self._classification_sources.setdefault(index, error)
+    def defer_error(self, interrupted, error):
+        """Prefer the first HTTP-shaped error; retain a typed vendor billing code if no such frame follows."""
+        if error.stream_rejected:
+            from ouroboros.llm_probe import BILLING_CREDIT_CODES
+
+            code = error.body["error"].get("code")
+            if type(code) not in (int, str) or str(code).strip().lower() not in BILLING_CREDIT_CODES:
+                return
+        for index in interrupted:
+            prior = self._classification_sources.get(index)
+            if prior is None or (prior.stream_rejected and not error.stream_rejected):
+                self._classification_sources[index] = error
 
     def classification_source(self, index):
         return self._classification_sources.get(index)
@@ -131,7 +138,7 @@ def private_batch_diagnostic(error):
 
 
 def interrupted_batch_classification_source(error):
-    """The closed numeric error keeps its own classifier inputs and the outer attempt's binding."""
+    """The deferred error keeps its own classifier inputs and the outer attempt's binding."""
     if (source := getattr(error, "_zai_interruption_classification", None)) is not None:
         source.stream_receipt = getattr(error, "stream_receipt", None)
         source.physical_attempt_capture = getattr(error, "physical_attempt_capture", None)

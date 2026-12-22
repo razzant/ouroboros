@@ -913,13 +913,11 @@ def raised_refusal_conflicts(error: BaseException, status: Optional[int], *, pay
 
 def declared_wait_reason(error: Exception) -> str:
     """A declared primary Wait keeps legacy sign-in/quota classes, never a wire refusal contradicted by work."""
-    from ouroboros.llm_stream import ProviderStreamError
     from ouroboros.loop_llm_call import classify_llm_exception
-    from ouroboros.transport_custody import http_response_on_chain
+    from ouroboros.route_health import connection_refusal_conflict
 
     reason = PRIMARY_ACCESS_WAIT_REASONS.get(classify_llm_exception(error).kind, "")
-    if reason and (isinstance(error, ProviderStreamError) or http_response_on_chain(error)) and raised_refusal_conflicts(
-            error, exception_status_code(error)):
+    if reason and connection_refusal_conflict(error, exception_status_code(error)):
         return ""
     return reason
 

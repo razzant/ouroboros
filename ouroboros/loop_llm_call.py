@@ -501,7 +501,7 @@ from ouroboros.failure_classification import (
     exception_status_code as _exception_status_code,
     is_rate_limit_text as _is_rate_limit_text,
     provider_code_kind as _fc_provider_code_kind,
-    classify_claudexor_failure_fact, extract_retry_after_sec, raised_refusal_conflicts,
+    classify_claudexor_failure_fact, extract_retry_after_sec,
 )
 
 is_rate_limit_text = _is_rate_limit_text  # public SSOT aliases for the safety lane
@@ -762,7 +762,7 @@ def _record_llm_call_error(
         or ""
     ).strip()
     from ouroboros.provider_connections import PROVIDER_KINDS, refused_dispatch_account
-    from ouroboros.route_health import observe_connection_unavailable
+    from ouroboros.route_health import connection_refusal_conflict, observe_connection_unavailable
     parsed_route = None if ctx.use_local else _resolver_route(ctx.model)
     err_provider = "local" if ctx.use_local else parsed_route.kind
     err_connection = "" if ctx.use_local else (parsed_route.connection or ("default" if err_provider in PROVIDER_KINDS else ""))
@@ -797,8 +797,10 @@ def _record_llm_call_error(
             if key in ("physical_attempt_id", "attempt_custody_state", "attempt_end_known", "generation_id", "explicit_timeout", "model_output_received")}}
     if err_provider in PROVIDER_KINDS and custody_fields.get("physical_attempt_id"):
         failure["connection_revision"] = refused_dispatch_account(error, ctx.model, ctx.use_local)
-        if isinstance(error, ProviderStreamError) or http_response_on_chain(error):
-            failure["connection_refusal_unproven"] = raised_refusal_conflicts(error, classification.status_code)
+        if (conflict := connection_refusal_conflict(error, classification.status_code)) is not None:
+            failure["connection_refusal_unproven"] = conflict
+    if private_batch and getattr(error, "interrupted_tool_batch", False):
+        failure["interrupted_tool_batch"] = True
     capture = _own_capture(_capture_on_chain(error), ctx.prior_attempt_id)
     if getattr(capture, "state", None) in OBSERVED and (reply := sent_reply_tokens(capture)) > 0:
         failure["physical_reply_allowance"] = reply

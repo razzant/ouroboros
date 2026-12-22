@@ -838,12 +838,47 @@ def test_interrupted_json_preserves_nested_tariff_facts(isolated, monkeypatch, a
     assert read_blob_ref(isolated, failure['evidence_ref'])['body']['error']['code'] == 1113
 
 
+def _assert_zai_quota_access_outcome(isolated, monkeypatch, error, *, after_output):
+    from ouroboros import loop_llm_call
+    from ouroboros.failure_classification import declared_wait_reason
+    from ouroboros.loop_transport import provider_recovery_hint
+    from ouroboros.route_health import terminal_connection_refusal_fact
+
+    model = 'zai::glm-5.3'
+    events, usage = [], {}
+    monkeypatch.setattr(loop_llm_call, 'append_jsonl', lambda _path, event, **kw: events.append(event) or True)
+    monkeypatch.setattr(loop_llm_call, 'has_log_sink', lambda: True)
+    monkeypatch.setattr(loop_llm_call, 'canonical_owner_root', lambda _root: isolated)
+    assert declared_wait_reason(error) == ('' if after_output else 'quota')
+    assert loop_llm_call._record_llm_call_error(error, loop_llm_call._LlmErrorContext(
+        task_id='attr-task', task_type='task', execution_id='exec', round_id='round', llm_call_id='call',
+        round_idx=2, attempt=0, model=model, use_local=False, request_ref=None, drive_logs=isolated / 'logs',
+        event_queue=None, accumulated_usage=usage))
+    api, = (event for event in events if event['type'] == 'llm_api_error')
+    failure = usage['_last_llm_failure']
+    assert api['error_kind'] == failure['failure_code'] == 'quota_exhausted'
+    assert api['retry_same_request'] is False
+    assert failure['connection_refusal_unproven'] is after_output
+    assert failure.get('interrupted_tool_batch') is (True if after_output else None)
+    notice = terminal_connection_refusal_fact(None, model, failure)
+    hint = provider_recovery_hint(usage)
+    assert ('Connection:' in hint) is not after_output
+    if after_output:
+        assert 'until the key/account limit changes' not in hint
+        assert api['model_output_received'] and api['provider_message'] == str(error)
+        assert not api['provider_code'] and 'provider_error_type' not in api
+        assert not failure['provider_code'] and notice is None
+    else:
+        assert notice is not None and notice['status_code'] == 429
+
+
 @pytest.mark.parametrize(('status', 'vendor_type', 'done', 'kind'), [
     (429, 'rate_limit_error', True, 'provider_transient'), (503, 'api_error', True, 'provider_transient'),
     (429, 'quota_exhausted', True, 'quota_exhausted'), (400, 'invalid_request_error', True, 'bad_request'),
+    (1113, 'api_error', True, 'quota_exhausted'), (1113, 'api_error', False, 'provider_outcome_unknown'),
     (429, 'rate_limit_error', False, 'provider_outcome_unknown'),
-], ids=['429', '503', 'quota-before-429', 'ordinary-400', '429-before-eof'])
-def test_zai_completed_mixed_numeric_error_keeps_its_classifier(isolated, status, vendor_type, done, kind):
+], ids=['429', '503', 'quota-before-429', 'ordinary-400', 'vendor-1113', 'vendor-1113-before-eof', '429-before-eof'])
+def test_zai_completed_mixed_numeric_error_keeps_its_classifier(isolated, monkeypatch, status, vendor_type, done, kind):
     from ouroboros.llm_stream import IncompleteProviderStream, ProviderStreamError, RejectedProviderStream
     from ouroboros.loop_llm_call import classify_llm_exception
     from ouroboros.loop_transport import owner_provider_answer
@@ -861,13 +896,34 @@ def test_zai_completed_mixed_numeric_error_keeps_its_classifier(isolated, status
     classification = classify_llm_exception(error)
     assert (classification.kind, classification.retry_same_request) == (kind, kind == 'provider_transient')
     if done:
-        assert classification == classify_llm_exception(ProviderStreamError(mixed, private_batch=True))
+        source = ProviderStreamError(mixed, private_batch=True)
+        source.physical_attempt_capture = error.physical_attempt_capture
+        assert classification == classify_llm_exception(source)
     row, = rows(isolated)
     assert row['cost_usd'] == 0.25
     assert row['physical_failure']['stream_rejected'] is done
     assert attempt_end_known(error.physical_attempt_capture, error) is done
     assert not owner_provider_answer(error, classification)
     assert private not in json.dumps(row['physical_failure']) and private not in str(error)
+    if kind == 'quota_exhausted':
+        _assert_zai_quota_access_outcome(isolated, monkeypatch, error, after_output=True)
+
+
+def test_zai_early_quota_refusal_still_opens_wait_and_connection_notice(isolated, monkeypatch):
+    import httpx
+    from openai import RateLimitError
+
+    route = _zai_target()
+    error = {'code': 1113, 'message': 'Insufficient balance'}
+    response = httpx.Response(429, json={'error': error}, request=httpx.Request(
+        'POST', route['base_url'].rstrip('/') + '/chat/completions'))
+
+    def refuse(**_kwargs):
+        raise RateLimitError(error['message'], response=response, body=error)
+
+    with pytest.raises(RateLimitError) as caught:
+        run_driver(refuse, payload(stream=True), route)
+    _assert_zai_quota_access_outcome(isolated, monkeypatch, caught.value, after_output=False)
 
 
 @pytest.mark.parametrize('ending', ['prior', 'same-frame', 'eof', 'timeout', 'timeout-504', 'timeout-typed', 'standalone'])

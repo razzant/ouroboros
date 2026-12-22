@@ -755,6 +755,19 @@ def announce_api_key_wait(waiter: Any, error: Exception, model: str, reason: str
     )
 
 
+def connection_refusal_conflict(error: BaseException, status: int | None) -> bool | None:
+    """Whether work contradicts a raised connection refusal; None leaves legacy non-wire errors unchanged."""
+    from ouroboros.failure_classification import raised_refusal_conflicts
+    from ouroboros.llm_stream import ProviderStreamError
+    from ouroboros.transport_custody import http_response_on_chain
+
+    if private_batch_diagnostic(error):  # an interrupted direct tool batch is evidence of work
+        return True
+    if isinstance(error, ProviderStreamError) or http_response_on_chain(error):
+        return raised_refusal_conflicts(error, status)
+    return None
+
+
 def failure_health(drive_root: Any, route: Any, failure: Mapping[str, Any]) -> tuple[bool, Optional[dict]]:
     """May this failure speak about the connection now, and which episode can it cite? Unknown binding can cite
     only the request itself; an earlier key or a contradicted refusal cannot open a connection notice."""

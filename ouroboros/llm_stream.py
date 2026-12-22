@@ -381,7 +381,7 @@ class ChatAccumulator(_Accumulator):
                                       if key not in {"choices", "usage", "object", "total_cost_usd"}})
                 raise error
             # The mixed frame's error stays on the private wire and in the ordered billing reports.
-            self.zai_batches.defer_numeric_error(mixed, error)
+            self.zai_batches.defer_error(mixed, error)
         report = {key: chunk[key] for key in self.report_keys if chunk.get(key) is not None}
         for key, value in chunk.items():
             if key == "service_tier":
