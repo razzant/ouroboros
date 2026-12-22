@@ -19,6 +19,7 @@ export const PAGES = Object.freeze([
     Object.freeze({ id: 'files', label: 'Files', icon: 'files', zone: 'rail', group: 'sections', init: 'initFiles' }),
     Object.freeze({ id: 'skills', label: 'Extensions', icon: 'skills', zone: 'door', door: 'settings', init: 'initSkills' }),
     Object.freeze({ id: 'widgets', label: 'Widgets', icon: 'widgets', zone: 'rail', group: 'sections', init: 'initWidgets' }),
+    Object.freeze({ id: 'context', label: 'Context', icon: 'context', zone: 'rail', group: 'sections', init: 'initContext' }),
     Object.freeze({ id: 'dashboard', label: 'Dashboard', icon: 'dashboard', zone: 'rail', group: 'system', init: 'initDashboard' }),
     Object.freeze({ id: 'settings', label: 'Settings', icon: 'settings', zone: 'rail', group: 'system', init: 'initSettings' }),
 ]);

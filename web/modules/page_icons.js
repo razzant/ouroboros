@@ -38,6 +38,7 @@ const PAGE_BODIES = {
     files: filled('folder'),
     skills: filled('hat-graduation'),
     widgets: filled('grid'),
+    context: filled('history'),
     dashboard: filled('data-histogram'),
     settings: filled('settings'),
 };

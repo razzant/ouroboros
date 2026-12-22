@@ -85,6 +85,7 @@ def _room_reading_routes(data_dir: pathlib.Path) -> list[BaseRoute]:
     from ouroboros.gateway.chat_search import make_chat_search_endpoint
     from ouroboros.gateway.history import make_chat_history_endpoint
     from ouroboros.gateway.history_attribution import recorded
+    from ouroboros.gateway.library import make_library_endpoint
     from ouroboros.gateway.recall import make_recall_endpoint
 
     # Each history GET is counted with why its client made it (history_attribution: in memory, telemetry only).
@@ -92,6 +93,7 @@ def _room_reading_routes(data_dir: pathlib.Path) -> list[BaseRoute]:
             Route("/api/chat/search", endpoint=make_chat_search_endpoint(data_dir)),
             Route("/api/chat/receipts", endpoint=make_chat_receipts_endpoint(data_dir), methods=["GET"]),
             Route("/api/recall", endpoint=make_recall_endpoint(data_dir), methods=["GET"]),
+            Route("/api/library", endpoint=make_library_endpoint(data_dir), methods=["POST"]),
             Route("/api/chat/archive", endpoint=make_chat_archive_endpoint(data_dir))]
 
 

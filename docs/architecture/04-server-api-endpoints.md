@@ -250,6 +250,7 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | GET | `/api/chat/archive` | |
 | GET | `/api/chat/search` | |
 | GET | `/api/recall` | neighbour door (CLIENT_CONTRACT §5) |
+| POST | `/api/library` | direct local read of Context after acknowledgement (CLIENT_CONTRACT §5); no-store |
 | GET | `/api/logs/{name}` | |
 | GET | `/api/logs/{name}/raw` | |
 | POST | `/api/chat/upload` | |

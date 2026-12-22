@@ -261,9 +261,9 @@ RAIL_BOX = """() => { const rail = document.querySelector('.nav-rail');
 ACTIONABLE = """() => { const check = document.getElementById('nav-version-check'), v = document.getElementById('nav-version');
     return Boolean(check && !check.hidden && check.contains(v)); }"""
 
-# The rail's one place per destination, in registry order (pages.js): the three sections, then the two system rows;
+# The rail's one place per destination, in registry order (pages.js): the sections, then the two system rows;
 # Extensions opens through Settings (owner 24.11).
-DESTINATIONS = ["circles", "files", "widgets", "dashboard", "settings"]
+DESTINATIONS = ["circles", "files", "widgets", "context", "dashboard", "settings"]
 
 # The same set on the entire sidebar, not only the rail: the rail (with the drawer's × first) leads in DOM order ahead
 # of Main's row and the Projects, with no duplicate destination left standing in the old rows (v7.7.0's Utilities
@@ -332,7 +332,7 @@ def test_a_retained_document_gets_the_same_rail_as_a_fresh_one(gate_ui, width, h
     fresh = feet["fresh"]
     for shape, rail in feet.items():
         assert rail["versions"] == 1 and rail["rows"] == 1 and rail["inColumn"] and not rail["inRail"], feet
-        assert rail["destinations"] == DESTINATIONS and len(set(rail["destinations"])) == 5, feet
+        assert rail["destinations"] == DESTINATIONS and len(set(rail["destinations"])) == len(DESTINATIONS), feet
         assert rail["version"] == "v7.12.0", feet
         assert rail["sidebar"] == DESTINATIONS + ["chat"], ("one set of destinations on the entire sidebar, rail first", feet)
         assert rail["utilities"] == 0 and rail["leftovers"] == 0 and rail["wrapper"] == (shape in ("v7.7.0", "wrapped")), feet
