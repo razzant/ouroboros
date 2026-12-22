@@ -25,7 +25,7 @@ from ouroboros.contracts.realtime import RealtimeControl, RealtimeSetupError, ca
 from ouroboros.realtime_credentials import (credential_apis, granted_credential_values, provider_endpoint,
                                             require_credential_source)
 from ouroboros.realtime_setup import (CALL_ENDED_UNSTARTED, _LoopWork, call_ending, loaded_provider, rows_for_engine,
-                                      ending_notice)
+                                      ending_notice, sheet_notice, sheet_sentence)
 from ouroboros.realtime_session import joined
 from ouroboros.realtime_turn import RealtimeTurn
 
@@ -34,14 +34,18 @@ GENERATED_SPEECH = "[Generated speech; "  # the host's own label on an answer no
 
 _active_hosts = weakref.WeakSet()
 _active_hosts_lock = threading.Lock()
+CALLS_OFF = "Calls (beta) are off."
+SPENDING_LIMIT = "The shared spending limit has been reached."
 
 
-def end_feature_calls(feature_key, *, reason="calls_disabled", detail="Calls (beta) are off."):
+def end_feature_calls(feature_key, *, reason="calls_disabled", detail=None):
     """Stop this feature's live calls after a confirmed settings write, on every surface."""
+    # Only the default host wording is a phrase. A caller's own detail is still literal.
+    notice = RealtimeControl.closed(reason, CALLS_OFF).notice if detail is None and reason == "calls_disabled" else None
     with _active_hosts_lock:
         for host in tuple(_active_hosts):
             if host.turn.feature["key"] == feature_key:
-                host._end_reason = (reason, detail)
+                host._end_reason = (reason, CALLS_OFF if detail is None else detail, notice)
 
 
 def loaded_feature(key):
@@ -77,7 +81,7 @@ def call_offer(config: LiveConfig) -> dict:
     if not isinstance(config, LiveConfig):
         raise RealtimeSetupError("configuration", "the feature must return LiveConfig")
     if not config.enabled:
-        return {"offered": False, "reason": "calls_disabled", "detail": "Calls (beta) are off."}
+        return _refused_offer(RealtimeSetupError.closed("calls_disabled", CALLS_OFF))
     try:
         provider = loaded_provider(config.provider)
         provider["catalog"].model(config.model)
@@ -86,10 +90,17 @@ def call_offer(config: LiveConfig) -> dict:
         available = any(all(values.get(key) for key in required) for values in (
             granted_credential_values(api, required, endpoint) for api in credential_apis(provider)))
     except RealtimeSetupError as exc:
-        return {"offered": False, "reason": exc.code, "detail": str(exc).removeprefix(exc.code + ": ")}
+        return _refused_offer(exc)
     if not available:
-        return {"offered": False, "reason": "credential", "detail": "Grant this engine its credential in Skills."}
+        return _refused_offer(RealtimeSetupError.closed("credential", "Grant this engine its credential in Skills."))
     return {"offered": True, "reason": "", "detail": ""}
+
+
+def _refused_offer(exc: RealtimeSetupError) -> dict:
+    """The offer's refusal with what raising it again needs: a saved model the engine no longer offers keeps its model
+    (so it carries the same typed phrase as the catalog's own); another refusal keeps its producer's phrase."""
+    kept = {"model_id": exc.model_id} if exc.model_id else {"notice": exc.notice} if exc.notice else {}
+    return {"offered": False, "reason": exc.code, "detail": str(exc).removeprefix(exc.code + ": "), **kept}
 
 
 class LiveConversationTurn(RealtimeTurn):
@@ -100,7 +111,8 @@ class LiveConversationTurn(RealtimeTurn):
             raise RealtimeSetupError("configuration", "the feature must return LiveConfig")
         offer = call_offer(config)
         if not offer["offered"]:
-            raise RealtimeSetupError(offer["reason"], offer["detail"])
+            raise RealtimeSetupError(offer["reason"], offer["detail"], model_id=offer.get("model_id", ""),
+                                     notice=offer.get("notice"))
         self.feature, self.config, self.publish = feature, config, publish
         self.provider = config.provider
         provider = loaded_provider(self.provider)
@@ -114,10 +126,14 @@ class LiveConversationTurn(RealtimeTurn):
         # The call's first owner-visible chat row: the cue plus one owner-facing "Engine:" sentence that the
         # room's call card shows as its engine line (owner's choice 27.10). The model's own senses reach it
         # through the call instructions (skills/live_conversation/call_setup.py).
+        # The same engine, model and sense as typed facts for the opening row's host fact (gateway/call_ws.py): the call card
+        # says them in the reader's language; the English sentence stays the row's words and the model's.
+        self.opening_fact = {"engine": self.engine, "model": self.catalog_model.label or self.native_model,
+                             "vision": bool(self.catalog_model.vision)}
         self.opening = (("This call is now live: the other side can hear you." if spec.opened_by == "skill"
                          else "The owner has just opened this call and can hear you now.")
-                        + f" Engine: {self.engine}, {self.catalog_model.label or self.native_model}; "
-                        + ("sees the shared screen." if self.catalog_model.vision else "no screen vision."))
+                        + f" Engine: {self.opening_fact['engine']}, {self.opening_fact['model']}; "
+                        + ("sees the shared screen." if self.opening_fact["vision"] else "no screen vision."))
         self.request = {"kind": "live_conversation", "feature": feature["key"], "provider": self.provider,
                         "model": self.native_model, "call_id": spec.call_id}
         self.admitted_at = time.time()  # the turn is built at admission, before the task is queued and prepared
@@ -170,7 +186,7 @@ class LiveConversationTurn(RealtimeTurn):
                     except Exception:
                         current_config = self.config  # failed reads preserve the admitted snapshot
                     if isinstance(current_config, LiveConfig) and not current_config.enabled:
-                        raise RealtimeSetupError("calls_disabled", "Calls (beta) are off.")
+                        raise RealtimeSetupError.closed("calls_disabled", CALLS_OFF)
                     try:
                         await host.check_opening()
                     except OpeningEnded:
@@ -201,7 +217,7 @@ class LiveConversationTurn(RealtimeTurn):
                         # A typed stop or failure already unwinding remains the primary reason.
 
         reason, status, detail = "finished", "ok", ""
-        failure = notice = None
+        failure = notice = spoken = None  # spoken: a refusal's own typed phrase for its ``detail``
         marks = {}  # this call's own Standard retry, its built-in web_search's (``search``), kept in its ended usage
         try:
             presence = (task.get("metadata") or {}).get("presence") or {}
@@ -235,6 +251,7 @@ class LiveConversationTurn(RealtimeTurn):
                 status = ("cancelled" if reason in {"cancelled", "finalize_requested", "owner_stop", "not_connected"}
                           else "infra_failed")
                 detail = str(exc).removeprefix(reason + ": ") if isinstance(exc, RealtimeSetupError) else ""
+                spoken = exc.notice if isinstance(exc, RealtimeSetupError) else None
             if reason == "call_failed":
                 import traceback
                 from ouroboros.observability import redact_projection
@@ -267,8 +284,14 @@ class LiveConversationTurn(RealtimeTurn):
                     self._closed = True
                 opened = host is not None and (host._session_opened or 'session_open_at' in host.timing)
                 try:  # an End before any session opened has no transcript: every sheet reads it as unstarted
-                    close_hub(self.spec.call_id, reason, detail=CALL_ENDED_UNSTARTED if reason == "finished" and not opened
-                              else detail, **({"action": "settings"} if notice else {}))
+                    # A host sentence's typed phrase rides beside its English, so the sheet says it in the reader's
+                    # language; a refused input's step and Details (the engine's raw close) stay in the room's row.
+                    if reason == "finished" and not opened:
+                        sheet = sheet_sentence("call_ended", CALL_ENDED_UNSTARTED)
+                    else:
+                        said = notice if reason == "input_refused" else {"notice": spoken} if spoken and not notice else None
+                        sheet = {"detail": detail, **({"notice": sheet_notice(said)} if said else {})}
+                    close_hub(self.spec.call_id, reason, **sheet, **({"action": "settings"} if notice else {}))
                     if host is not None:
                         host.observe("host", canonical_json({"type": "call.input_audio",
                             **hub.input_audio_evidence()}))
@@ -277,7 +300,7 @@ class LiveConversationTurn(RealtimeTurn):
                         host.wire.close()  # the call's last records are on disk before it reports finished
                     self.publish({"type": "conversation_finished", "chat_id": self.spec.chat_id,
                                   "call_id": self.spec.call_id, "task_id": ctx.task_id, "reason": reason})
-        words, usage = call_ending(reason, status, detail, notice, opened=opened)
+        words, usage = call_ending(reason, status, detail, notice, opened=opened, refusal=spoken)
         return words, {**usage, **marks, **({"failure": failure} if failure is not None else {})}, (
             host.trace if host is not None else {"reasoning_notes": [], "tool_calls": []})
 
@@ -578,13 +601,14 @@ class ConversationHost:
         try:
             self._require_live_authority()
         except OSError as exc:
-            raise RealtimeSetupError('accounting_unavailable', 'Could not record call spending.') from exc
+            raise RealtimeSetupError.closed('accounting_unavailable', 'Could not record call spending.') from exc
         if self.hub.opening_ended:
             raise OpeningEnded()
 
     def _require_live_authority(self):
         if self._end_reason is not None:
-            raise RealtimeControl(*self._end_reason)
+            reason, detail, *notice = self._end_reason
+            raise RealtimeControl(reason, detail, notice=notice[0] if notice else None)
         if self._connection_ledger.failure is not None:
             raise self._connection_ledger.failure  # failed connected-time accounting ends the call
 
@@ -649,7 +673,7 @@ class ConversationHost:
             except OSError as exc:
                 if opening is None and incumbent_expiry is None:
                     raise
-                raise RealtimeSetupError('accounting_unavailable', 'Could not read call spending.') from exc
+                raise RealtimeSetupError.closed('accounting_unavailable', 'Could not read call spending.') from exc
             return control_gap, money_gap
 
         while True:
@@ -662,7 +686,7 @@ class ConversationHost:
                     await joined(reading)
                 raise
             except BudgetExceeded as exc:
-                raise RealtimeControl("budget_exhausted", "The shared spending limit has been reached.") from exc
+                raise RealtimeControl.closed("budget_exhausted", SPENDING_LIMIT) from exc
             local()
             if wait is not None:
                 wait.check_time()  # even a clean result cannot admit a successor after its window
@@ -774,7 +798,7 @@ class ConversationHost:
         except BudgetExceeded as exc:
             self.responses[key] = record_refused_live_response(**self._response_args(response_id), reason="budget_exhausted",
                 usage={}, raw_usage={}, status="interrupted", pending=True)
-            raise RealtimeSetupError("budget_exhausted", "The shared spending limit has been reached.") from exc
+            raise RealtimeSetupError.closed("budget_exhausted", SPENDING_LIMIT) from exc
 
     def response_done(self, response_id, *, usage, raw_usage, status):
         from ouroboros.live_connections import connection_for, publish

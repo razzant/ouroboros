@@ -160,10 +160,13 @@ def terminal_write_page(root: Any, since: int, through: int, limit: int) -> List
     return sorted(page.tuples(), key=lambda row: row[1], reverse=True)
 
 
-def delete_document(root: Any, task_id: str) -> bool:
-    """Remove one task's row and body (a scheduling refusal undoing its own requested row)."""
+def delete_document(root: Any, task_id: str, *, when: Optional[Callable[[Dict[str, Any]], bool]] = None) -> bool:
+    """Remove one task's row and body (a scheduling refusal undoing its own requested row); with ``when``, only a
+    row whose current document satisfies it, decided inside the same write."""
     with open_store(root, write=True) as txn:
         present = txn.row(str(task_id), "task_id") is not None
+        if present and when is not None and not when(store.materialize(str(task_id), *txn.raw(str(task_id))) or {}):
+            return False
         txn.delete_task(str(task_id))
         return present
 
@@ -460,6 +463,35 @@ def task_facts(root: Any, *, where: str = "", params: Iterable[Any] = ()) -> Dic
         row["presence_authority_recorded"] = bool(record["presence_authority_recorded"])
         facts[row["task_id"]] = row
     return facts
+
+
+def presence_task_rows(root: Any, queue_ids: Iterable[str], *, binding: Optional[str] = None) -> Dict[str, dict]:
+    """Capture the binding's result candidates and exact queue keys, newest write first, without bodies.
+
+    A queue key must see its canonical row even when that row records a different or empty binding.
+    Without a binding, the running header only needs the addressed queue keys.
+    """
+    columns = ("task_id", "status", "delegation_role", "parent_task_id", "presence_binding_id",
+               "presence_authority_recorded", "write_seq", "updated_at")
+    select = "SELECT " + ",".join(f"t.{name}" for name in columns)
+    ids = sorted(set(queue_ids))
+    if binding is None and not ids:
+        return {}
+    # Make the small queue the outer loop even on stores with planner statistics.
+    by_id = f"{select} FROM json_each(?) AS q CROSS JOIN tasks AS t ON t.task_id=q.value"
+    with open_store(root, write=False) as txn:
+        sql, params = by_id, (json.dumps(ids),)
+        if binding is not None:
+            # The partial index covers settled rows too. Before the additive schema upgrade the same
+            # query still gives the exact result, without write-on-read; boot prepares the index.
+            index = (" INDEXED BY tasks_presence_binding"
+                     if int(txn.meta("schema_version") or 1) >= store.PRESENCE_BINDING_VERSION else "")
+            sql = (f"{select} FROM tasks AS t{index} WHERE t.presence_binding_id=? UNION ALL "
+                   f"{by_id} WHERE t.presence_binding_id IS NOT ?")
+            params = (binding, *params, binding)
+        captured = capture(txn.conn, sql, params, columns)
+    return {row["task_id"]: row for row in captured.rows(key=_newest("updated_at") if binding is not None else None,
+                                                        reverse=True)}
 
 
 def newest_ids(root: Any, limit: Optional[int] = None, *, where: str = "", params: Iterable[Any] = ()) -> List[str]:

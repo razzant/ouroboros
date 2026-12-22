@@ -841,7 +841,7 @@ def _retire_orphaned_registration(ctx: ToolContext, gateway: Any, project_id: st
     presents the same key and lands on whatever the daemon really has. Written even
     with no registration to retire, because the invocation's fate is its own fact.
     A registration another start or run on its engine still uses stays, its retirement
-    owed to the custody sweep (``delegate_registration_policy.retire_unstarted``).
+    owed to the registration duty (``delegate_registration_policy.retire_unstarted``).
     """
     if snapshot_id and definite_refusal and not any(  # a continuation's predecessor snapshot stays its run's
             run.snapshot_id == snapshot_id for run in custody.replay(custody.custody_root(ctx)).values()):

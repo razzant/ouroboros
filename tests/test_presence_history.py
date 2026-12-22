@@ -65,7 +65,7 @@ def room(tmp_path, monkeypatch, lone_host_world):  # its Hosts serve alone over 
                         lambda _root: {"status": "available", "remaining_usd": 2})
     monkeypatch.setattr("ouroboros.presence_context._own_work_section", lambda *_args: "")
 
-    async def authenticated(*_args, allow_watch_sign_in=False):
+    async def authenticated(*_args, allow_watch_sign_in=False, intake=False):
         return "bridge", {}
     monkeypatch.setattr(host_service, "_authenticated", authenticated)
     runs = []
@@ -182,7 +182,7 @@ def test_history_leaves_import_pending_and_retry_of_a_heard_dm_stays_silent(tmp_
     monkeypatch.setattr("ouroboros.extension_registry_state.live_contribution_projection", lambda: published)
     monkeypatch.setattr("ouroboros.presence_admission.focus_enabled", lambda _root: True)
 
-    async def authenticated(*_args):
+    async def authenticated(*_args, intake=False):
         return place.connector, {}
 
     focused = []
@@ -935,7 +935,7 @@ def test_a_live_capture_under_an_earlier_binding_is_judged_by_its_frozen_identit
     migrated, = p.load_places(tmp_path)
     assert (migrated.place_id, migrated.legacy_binding_ids) == (binding, (binding,))
 
-    async def authenticated(*_args):
+    async def authenticated(*_args, intake=False):
         return "bridge", {}
     monkeypatch.setattr(host_service, "_authenticated", authenticated)
     monkeypatch.setattr("ouroboros.presence_admission.focus_enabled", lambda _root: True)

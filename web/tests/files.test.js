@@ -4,7 +4,9 @@ import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import { createLayerStack } from '../modules/layers.js';
 import { filesPageTemplate } from '../modules/files.js';
+import { factText, markNote, say, sizeLine } from '../modules/files_say.js';
 import { SHELL_ICONS } from '../modules/page_icons.js';
+import { escapeHtmlAttr } from '../modules/utils.js';
 import { Stub } from './helpers/settings_dom.js';
 import { toneOf } from './helpers/button_html.js';
 
@@ -77,7 +79,7 @@ test('Files lists a folder\'s own entries first and its hidden ones after them; 
     const state = { entries: [entry('.cache', 'dir'), entry('Desktop', 'dir'), entry('.zshrc'), entry('notes.txt')],
         filter: '', showHidden: true, path: '.', parentPath: '.', selectedPath: '', editorIsNew: false, listing: { filter: '', cut: false } };
     const context = vm.createContext({ state, listEl, document: { createElement: (tag) => new Stub(tag) },
-        escapeHtml: String, formatBytes: String, entryIcon: () => '', SHELL_ICONS: { chevron: '' }, unsavedPath: () => '' });
+        escapeHtml: String, words: { sizes() {} }, entryIcon: () => '', SHELL_ICONS: { chevron: '' }, unsavedPath: () => '' });
     vm.runInContext(source.match(/^const hiddenEntry = .+$/m)[0], context);
     for (const name of ['filteredEntries', 'renderList']) vm.runInContext(source.match(new RegExp(`    function ${name}\\([\\s\\S]+?\\n    \\}`))[0], context);
     const shown = () => {
@@ -172,7 +174,7 @@ test('a file read only in part reads as the chat reader\'s Source; a whole text 
         URLSearchParams, fileIcon: () => '', PAGE_ICONS: {}, viewRequest: 0, draftRevision: 0, previewEl: null,
         document: { createElement: (tag) => new Stub(tag), createTextNode: (text) => ({ nodeType: 3, textContent: text }) },
         state: { selectedPath: '', editorPath: '', rootPath: '/home/me' }, fetchJson: async () => reply,
-        canLeaveEditor: async () => true, formatBytes: (size) => `${size} B`, renderEditor: (text) => ({ editor: text }),
+        canLeaveEditor: async () => true, say, markNote, sizeLine, escapeHtmlAttr, renderEditor: (text) => ({ editor: text }),
         setPreview: (preview) => shown.push(preview), hideContextMenu() {}, renderList() {}, resetEditorState() {},
         updateEditorActions() {}, showPane() {},
     });
@@ -195,12 +197,16 @@ test('a file read only in part reads as the chat reader\'s Source; a whole text 
         assert.equal(preview.node.textContent, text, 'the prefix as it is (markup literal, white space kept), an empty or blank one too');
         assert.equal(preview.node.dataset.i18nAuthored, '', 'the file\'s words are never interface text');
         assert.equal(preview.readOnly, true, 'the preview itself stays the keyboard region while the text overflows');
-        assert.equal(preview.meta, '9 B · preview truncated · read-only');
+        assert.equal(factText(preview.meta), '9 bytes · preview truncated · read-only');
     }
     const whole = await open({ truncated: false, content: 'notes' });
-    assert.deepEqual([whole.node, whole.readOnly, whole.meta], [{ editor: 'notes' }, false, '9 B · editable'], 'editing keeps its own role');
+    assert.deepEqual([whole.node, whole.readOnly, factText(whole.meta)], [{ editor: 'notes' }, false, '9 bytes · editable'], 'editing keeps its own role');
     const binary = await open({ is_text: false });
     assert.equal(binary.node.className, 'ui-empty', 'a kind with no preview says so in the page\'s own sentence');
+    assert.equal(factText(binary.meta), '9 bytes');
+    // Every other kind says its meta the same way: facts for the fixed words, the media type as the host sent it.
+    assert.equal(factText((await open({ is_text: false, is_image: true, content_url: '/image', media_type: 'image/x-{n}', size: 2048 })).meta), '2.0 KB · image/x-{n}');
+    assert.equal(factText((await open({ is_text: false, is_pdf: true, content_url: '/paper', size: 12 })).meta), '12 bytes · PDF preview');
 });
 
 test('a file shown alone names its folder in the shell layer; beside the list it owes no level Back', () => {
@@ -212,12 +218,16 @@ test('a file shown alone names its folder in the shell layer; beside the list it
     vm.runInContext(source.match(/    function syncLayer\(open\) \{[\s\S]+?\n    \}/)[0], context);
     context.syncLayer(true);
     assert.equal(layers.page().back.label, 'Files');
-    assert.equal(layers.page().back.title, 'Files', 'the root is "Back to Files", never "Files › ."');
+    const steps = () => JSON.parse(JSON.stringify(layers.page().back.steps));  // the vm's arrays are another realm's
+    assert.deepEqual(steps(), ['Files'], 'the root is "Back to Files", never "Files › ."');
     layers.back(); assert.equal(closed, 1); assert.equal(layers.size(), 0);
     state.path = 'notes/work';
     context.syncLayer(true);
     assert.equal(layers.page().back.label, 'work');
-    assert.equal(layers.page().back.title, 'Files › notes/work');
+    assert.deepEqual(steps(), ['Files', { literal: 'notes/work' }], 'the product\'s word, then the path as one name');
+    state.path = 'Settings › Files';
+    context.syncLayer(true);
+    assert.deepEqual(steps(), ['Files', { literal: 'Settings › Files' }], 'a name that holds the delimiter is still one name');
     context.syncLayer(false);
     assert.equal(layers.size(), 0); assert.equal(closed, 1, 'wide layout takes no Back step');
     state.path = '/';

@@ -619,25 +619,27 @@ def live_call_work_lease(*specs: Dict[str, Any]):
     from ouroboros.contracts.realtime import RealtimeSetupError
     from ouroboros.skill_grant_follow import installation_token
 
+    changed = "{skill} changed before the call could start. Try again."
     publications = {}
     with _lock:
         for spec in specs:
             name, generation = spec["skill"], spec["extension_generation"]
             bundle = _extensions.get(name)
             if bundle is None or name in _unloading or bundle.generation_digest != generation:
-                raise RealtimeSetupError("skill_changed", f"{name} changed before the call could start. Try again.")
+                raise RealtimeSetupError.closed("skill_changed", changed, skill=name)
             if not bundle.api_instances:
-                raise RealtimeSetupError("live_coordination_unavailable", f"Cannot identify {name}'s installation.")
+                raise RealtimeSetupError.closed("live_coordination_unavailable", "Cannot identify {skill}'s installation.",
+                                                skill=name)
             publications[name] = (bundle.api_instances[0]._drive_root, bundle.skill_dir, bundle.installation)
     with ExitStack() as leases:
         for name, (drive, directory, installation) in publications.items():
             if refusal := leases.enter_context(skill_use_lease(drive, name)):
-                detail = (f"{name} is being replaced. Try again when the replacement finishes."
-                          if refusal == "skill_replacement_in_progress" else f"Cannot coordinate live work for {name}.")
-                raise RealtimeSetupError(refusal, detail)
+                template = ("{skill} is being replaced. Try again when the replacement finishes."
+                            if refusal == "skill_replacement_in_progress" else "Cannot coordinate live work for {skill}.")
+                raise RealtimeSetupError.closed(refusal, template, skill=name)
             # A worker may already have landed the new folder before the server sees its reconcile request.
             if installation and installation_token(drive, name, directory) != installation:
-                raise RealtimeSetupError("skill_changed", f"{name} changed before the call could start. Try again.")
+                raise RealtimeSetupError.closed("skill_changed", changed, skill=name)
         yield
 
 

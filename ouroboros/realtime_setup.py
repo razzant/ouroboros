@@ -259,15 +259,49 @@ def ending_notice(host, reason, detail, refused_fit=None):
     return {"text": text, "record": f"{text} {STEPS['open_calls']}", **said}
 
 
-def call_ending(reason, status, detail="", notice=None, *, opened=True):
+def sheet_notice(notice):
+    """A refusal's words for the live sheet (``ending_notice``'s typed notice): its code and translatable phrase only.
+
+    Its step, instruction and Details (the engine's raw close among them) stay in the room's row; the sheet keeps the
+    English ``detail`` beside these words, and an older page reads only that."""
+    said = (notice or {}).get("notice") or {}
+    return {key: said[key] for key in ("code", "template", "values", "terms", "parts") if key in said}
+
+
+def sheet_sentence(code, sentence):
+    """The live sheet's words for a sentence the host wrote: the English with its typed phrase (``code`` the reason)."""
+    from ouroboros.host_notice import phrase
+
+    detail, said = phrase(code, sentence)
+    return {"detail": detail, "notice": sheet_notice(said)}
+
+
+def _refusal_ending(code, words, refusal, lead, *tail):
+    """``words`` said as clauses around a refusal's own typed phrase, so the room row and history read that sentence
+    in the reader's language (under the live sheet's own key when the producer's template ends in a period).
+    ``None`` when there is no such phrase, or when the clauses would not spell exactly the stored English."""
+    if not (refusal and refusal.get("template")):
+        return None
+    from ouroboros.host_notice import composed
+
+    english, said = composed(code, [
+        {"template": lead},
+        {**refusal, "template": refusal["template"].rstrip(".") + "."},
+        *({"template": clause} for clause in tail)])
+    return said if english == words else None
+
+
+def call_ending(reason, status, detail="", notice=None, *, opened=True, refusal=None):
     """A call's terminal words and usage: one home for the ending every refusal and End share.
 
-    ``opened`` is false when no session ever opened (the End came during preparation)."""
+    ``opened`` is false when no session ever opened (the End came during preparation). ``refusal`` is the typed
+    phrase of the refusal ``detail`` quotes (``RealtimeSetupError.notice``); a provider's own words have none."""
     if notice is None:
         from ouroboros.host_notice import phrase
 
         if reason == "not_connected":  # nobody joined: no transcript to point at
             words, said = phrase("call_not_connected", "The call did not start: {detail}.", detail=detail.rstrip('.'))
+            said = _refusal_ending("call_not_connected", words, refusal, "The call did not start:") or said
         elif reason == "finished" and not opened:
             words, said = phrase("call_ended", CALL_ENDED_UNSTARTED)
         elif status in ("ok", "cancelled") or not detail:
@@ -275,6 +309,7 @@ def call_ending(reason, status, detail="", notice=None, *, opened=True):
         else:
             words, said = phrase("call_ended_detail", "Call ended: {detail}. Its transcript is in this room.",
                                  detail=detail.rstrip('.'))
+            said = _refusal_ending("call_ended_detail", words, refusal, "Call ended:", "Its transcript is in this room.") or said
         notice = {"text": words, "record": words, **said}
     return notice["record"], {"terminal_origin": "host_notice", "execution_status": status, "reason_code": reason,
                               "host_notice_row": notice}

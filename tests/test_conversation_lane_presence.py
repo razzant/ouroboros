@@ -11,6 +11,7 @@ author's mailbox lock against its durable intake fact.
 import json
 import pathlib
 import queue as stdqueue
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -20,6 +21,7 @@ from ouroboros.presence_carrier import (
     PRESENCE_RUN_KEY, carry_presence_turn, dispatch_presence_turn, handle_presence_turn_settled, presence_seed_task,
 )
 from ouroboros.presence_events import PresenceTurnError
+from ouroboros.presence_executions import PresenceTurnExecution
 from ouroboros.presence_runner import PresenceTurnEvent, PresenceTurnExecutions, PresenceTurnResult
 from ouroboros.task_carrier import EXECUTOR_WORKER, LANE_CONVERSATION
 from supervisor import conversation_lane, workers
@@ -47,7 +49,25 @@ def lane(pool, monkeypatch):
     affirm_ready(spare)
     workers.WORKERS[5] = spare
     pool.spare = spare
-    return pool
+    yield pool
+    _join_refill()  # a pass still under way ends on this test's table and stand-ins, never on what follows them
+
+
+def _join_refill():
+    refill = conversation_lane._REFILL["thread"]  # None: no request is being served
+    if refill is not None:
+        refill.join(30)
+        assert not refill.is_alive(), "the lane's refill thread did not end"
+
+
+def _hand_over(lane, source_event_id):
+    """One Host turn through the real dispatch; its row as the handoff left it."""
+    admission, event = _admission(), replace(_event(), source_event_id=source_event_id)
+    turn_id = presence_runner.presence_turn_task_id(admission.binding_id, source_event_id)
+    dispatch_presence_turn(PresenceTurnExecution(turn_id), drive_root=lane.root, skill_name="telegram-bot",
+                           admission=admission, event=event, event_payload=_payload(event), staged_files=[],
+                           gate_wait=True)
+    return workers.RUNNING[turn_id]
 
 
 def test_the_host_dispatches_the_body_as_a_presence_lane_row(lane):
@@ -73,6 +93,7 @@ def test_the_host_dispatches_the_body_as_a_presence_lane_row(lane):
     assert not workers.PENDING
     # The settlement frame resolves the waiter and releases the row and the slot.
     handle_presence_turn_settled({"turn_id": tid, "physical_id": tid, "error": None,
+                                  **presence_carrier._frame_identity(dispatched, lane.spare.wid), "pid": lane.spare.proc.pid,
                                   "result": presence_carrier._result_payload(
                                       PresenceTurnResult(outcome="message", text="Hi", task_id=tid))},
                                  SimpleNamespace(RUNNING=workers.RUNNING, WORKERS=workers.WORKERS))
@@ -221,7 +242,7 @@ def test_a_host_serving_alone_runs_the_turn_on_the_disclosed_degraded_executor(p
                 event_payload=_payload(event), staged_files=[], gate_wait=True))
         assert started
         assert execution.result.result(timeout=10).text == "Hi"  # settled by the executor's own frame
-        # The frame resolves the waiter before releasing its lane row; join the actual carrier before
+        # The frame releases its lane row before resolving the waiter; still join the actual carrier before
         # asserting teardown, rather than racing the rest of handle_presence_turn_settled.
         for slot in list(workers.WORKERS.values()):
             if slot.proc.pid is None:
@@ -273,7 +294,7 @@ def test_a_server_before_its_pool_arms_refuses_the_turn_typed_and_touches_no_sav
     registry = PresenceTurnExecutions()
     turn_id = presence_runner.presence_turn_task_id(admission.binding_id, event.source_event_id)
     with pytest.raises(presence_runner.PresenceTurnNotStarted):
-        dispatch_presence_turn(SimpleNamespace(turn_id=turn_id), drive_root=pool.root, skill_name="telegram-bot",
+        dispatch_presence_turn(PresenceTurnExecution(turn_id), drive_root=pool.root, skill_name="telegram-bot",
                                admission=admission, event=event, event_payload=_payload(event), staged_files=[],
                                gate_wait=True, managed_queue=True)
     assert turn_id not in workers.RUNNING and registry.find(turn_id) is None
@@ -302,7 +323,7 @@ def test_an_embedded_host_without_a_retrying_lane_refuses_unconfirmed_admission(
     monkeypatch.setattr(presence_admission, "admit_presence_turn", lambda **kw: admission)
     turn_id = presence_runner.presence_turn_task_id(admission.binding_id, event.source_event_id)
     with pytest.raises(presence_runner.PresenceTurnNotStarted, match="turn did not start"):
-        dispatch_presence_turn(SimpleNamespace(turn_id=turn_id), drive_root=pool.root, skill_name="telegram-bot",
+        dispatch_presence_turn(PresenceTurnExecution(turn_id), drive_root=pool.root, skill_name="telegram-bot",
                                admission=admission, event=event, event_payload=_payload(event), staged_files=[],
                                gate_wait=True, managed_queue=True)
     assert turn_id not in workers.RUNNING

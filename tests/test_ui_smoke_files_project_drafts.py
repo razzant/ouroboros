@@ -42,7 +42,7 @@ def _capture(page, name):
         page.screenshot(path=str(destination / f"{name}.png"))
 
 
-def _files_gateway(page):
+def _files_gateway(page, extra=()):
     page.on("pageerror", lambda error: print(f"Files browser error: {error}"))
     fixture = {
         "writes": [], "pending": [], "hold_write": False,
@@ -51,10 +51,14 @@ def _files_gateway(page):
         "hold_navigation": False, "pending_navigation": [],
         "hold_operation": "", "pending_operations": [], "transfers": [], "list_paths": [], "upload_paths": [],
         "content": {},  # a file's text as another client saved it meanwhile
+        "sizes": {},  # explicit byte counts for cases that exercise units
+        "folders": {"docs": []},
+        "truncated": False,  # the folder listed holds only part of its entries
         "breadcrumb": [{"name": "Workspace", "path": "."}],  # the location every folder's reply carries
+        "conflict": None,  # the 409 body a writer (mkdir, upload, transfer) answers with instead of its work
     }
     root = "/workspace/" + "long-project-name-" * 5
-    names = ["sample.txt", "other.txt", "unreadable.txt", "picture.png", "paper.pdf", "archive.bin", "large.txt"]
+    names = ["sample.txt", "other.txt", "unreadable.txt", "picture.png", "paper.pdf", "archive.bin", "large.txt", *extra]
 
     def reply(route):
         url = urlparse(route.request.url)
@@ -64,13 +68,16 @@ def _files_gateway(page):
             if fixture["list_error"]:
                 route.fulfill(status=503, json={"error": fixture["list_error"]})
                 return
-            entries = ([{"name": name, "path": name, "type": "file", "size": 31} for name in names]
-                       + [{"name": "docs", "path": "docs", "type": "dir"}]) if path == "." else []
+            entries = ([{"name": name, "path": name, "type": "file", "size": fixture["sizes"].get(name, 31)} for name in names]
+                       + [{"name": name, "path": name, "type": "dir"} for name in fixture["folders"]]
+                       ) if path == "." else fixture["folders"].get(path, [])
             data = {
                 "path": path, "parent_path": ".", "root_path": root,
                 "display_path": root if path == "." else f"{root}/{path}",
                 "breadcrumb": fixture["breadcrumb"], "entries": entries,
             }
+            if fixture["truncated"]:
+                data["truncated"] = True
             if fixture["hold_navigation"] and path == "docs":
                 fixture["pending_navigation"].append((route, data))
             else:
@@ -79,7 +86,7 @@ def _files_gateway(page):
             if path == "unreadable.txt":
                 route.fulfill(status=403, json={"error": "File is unavailable."})
                 return
-            payload = {"path": path, "name": path, "size": 31, "root_path": root,
+            payload = {"path": path, "name": path, "size": fixture["sizes"].get(path, 31), "root_path": root,
                        "display_path": f"{root}/{path}", "is_text": True,
                        "content": fixture["content"].get(path, "Original file contents\nSecond line\n")}
             if path in {"picture.png", "paper.pdf", "archive.bin"}:
@@ -106,12 +113,17 @@ def _files_gateway(page):
                                     "display_path": f'{root}/{payload["path"]}', "size": len(payload["content"])})
         elif url.path.endswith("/mkdir"):
             fixture["directories"].append(route.request.post_data_json)
-            route.fulfill(json={"path": "created-dir", "name": "created-dir", "type": "dir"})
+            if fixture["conflict"]:
+                route.fulfill(status=409, json=fixture["conflict"])
+            else:
+                route.fulfill(json={"path": "created-dir", "name": "created-dir", "type": "dir"})
         elif url.path.endswith("/upload"):
             fixture["uploads"] += 1
             body = route.request.post_data_buffer.decode("utf-8")
             fixture["upload_paths"].append(re.search(r'name="path"\r\n\r\n([^\r]*)', body).group(1))
-            if fixture["upload_error"]:
+            if fixture["conflict"]:
+                route.fulfill(status=409, json=fixture["conflict"])
+            elif fixture["upload_error"]:
                 route.fulfill(status=400, json={"error": fixture["upload_error"]})
             else:
                 names.append("upload.txt")
@@ -123,7 +135,9 @@ def _files_gateway(page):
         elif url.path.endswith("/transfer"):
             fixture["transfers"].append(route.request.post_data_json)
             data = {"path": "other-copy.txt", "name": "other-copy.txt", "type": "file"}
-            if fixture["hold_operation"] == "transfer":
+            if fixture["conflict"]:
+                route.fulfill(status=409, json=fixture["conflict"])
+            elif fixture["hold_operation"] == "transfer":
                 fixture["pending_operations"].append((route, data))
             else:
                 route.fulfill(json=data)
@@ -157,14 +171,106 @@ def _same_draft(page, value, selection=None):
         assert page.locator(".files-editor").evaluate("el => [el.selectionStart, el.selectionEnd]") == selection
 
 
-def _drop_file(page):
-    page.evaluate("""() => {
+def _files_requests(page):
+    """Every request the page makes to the Files API, as `METHOD path`, in order: a language change asks for none."""
+    asked = []
+
+    def take(request):
+        path = urlparse(request.url).path
+        if path.startswith("/api/files/"):
+            asked.append(f"{request.method} {path}")
+
+    page.on("request", take)
+    return asked
+
+
+def _drop_file(page, name="upload.txt"):
+    page.evaluate("""(name) => {
         const transfer = new DataTransfer();
-        transfer.items.add(new File(['upload body'], 'upload.txt', {type:'text/plain'}));
+        transfer.items.add(new File(['upload body'], name, {type:'text/plain'}));
         document.querySelector('.files-layout').dispatchEvent(new DragEvent('drop', {
             bubbles:true, cancelable:true, dataTransfer:transfer,
         }));
-    }""")
+    }""", name)
+
+
+# What a person can name a file: markup, a placeholder of ours, a replacement pattern, another language's words.
+MARKED = "Отчёт <b>x {name} {detail} $& $1.txt"
+LEAKS = ("Отчёт", "<b>", "$&", "$1")  # in no key and no context a page reports: a report names a template, never a name
+SENTINEL = "ПЕРЕПИСАНО ОВЕРЛЕЕМ"
+# Words of Files an install in Russian knows. Left out on purpose: "File already exists: {name}",
+# "Uploading {name} into {path}…" and "Opened {name} externally." (templates its memory lacks).
+RU = {
+    "Request failed: {detail}": "Запрос не выполнен: {detail}",
+    "Path already exists: {name}": "Путь уже существует: {name}",
+    "Upload complete: {names} in {path}.": "Загружено: {names} в {path}.",
+    'Delete "{name}"? This cannot be undone.': "Удалить «{name}»? Это нельзя отменить.",
+    "File deleted: {name}.": "Файл удалён: {name}.",
+    "{name} saved to {path}.": "{name} сохранён в {path}.",
+    "Downloads": "Загрузки",
+    "{count} bytes": "{count} байт",
+    "editable": "можно править",
+}
+
+
+def _language_over(page):
+    """The gateway's reading of the interface language answers what the returned dict holds when it is asked, so a read
+    after a socket opens (app.js) never takes a choice back; `_say_in` writes the dict and has the page read it."""
+    interface = {"language": "en", "english": True, "entries": {}}
+    page.route(lambda url: urlparse(url).path == "/api/ui/i18n", lambda route: route.fulfill(json=interface))
+    return interface
+
+
+def _say_in(page, interface, tag, final_lines=(), scoped=None):
+    """The language changes under the open page, which is not read again. The memory holds RU and, for each line as it
+    is finally said, a sentinel: an overlay that read such a line again would paint the sentinel over it. `scoped` adds
+    pins the memory keeps for one element (`word + "\\x1f" + selector`), as an import saved them."""
+    entries = {**RU, **dict.fromkeys(final_lines, SENTINEL)} if tag != "en" else {}
+    interface.clear()
+    interface.update(language=tag, english=tag == "en", entries={key: {"text": text} for key, text in entries.items()})
+    if tag != "en":
+        interface["entries"].update({key: {"text": text, "provenance": "imported"} for key, text in (scoped or {}).items()})
+    page.evaluate("() => import('/static/modules/i18n.js').then((i18n) => i18n.refreshDictionary())")
+    page.wait_for_function("(tag) => document.documentElement.lang === tag", arg=tag)
+    page.evaluate("() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)))")
+
+
+def _watch_misses(page):
+    """The reports the page sends about words its translation memory lacks (POST /api/ui/i18n/missing), as posted."""
+    posted = []
+
+    def take(route):
+        posted.append(route.request.post_data_json)
+        route.fulfill(json={"ok": True})
+
+    page.route("**/api/ui/i18n/missing", take)
+    return posted
+
+
+def _reported(page, posted):
+    """Everything reported so far, after the page sends what it holds: (language, key, context) for each template."""
+    page.evaluate("() => import('/static/modules/i18n.js').then((i18n) => i18n.flushMisses())")
+    return [(sent["language"], item["key"], item["context"]) for sent in posted for item in sent["items"]]
+
+
+def _asked_for(reported, *, leaks):
+    """{template: its context without the page} — and no report of a template the memory knows or that holds a name."""
+    asked = {key: {name: value for name, value in context.items() if name != "page"} for _, key, context in reported}
+    assert not set(RU) & set(asked), "a template the memory knows was asked for again"
+    assert not [row for row in reported if any(mark in json.dumps(row, ensure_ascii=False) for mark in leaks)]
+    return asked
+
+
+# The sample file's row as drawn, kept to see that a language change says its size where the row stands.
+SAMPLE_ROW = "document.querySelector('#files-list [data-path=\"sample.txt\"]')"
+MARK_SAMPLE_ROW = f"() => {{ window.sampleRow = {SAMPLE_ROW}; }}"
+SAMPLE_ROW_KEPT = f"() => {SAMPLE_ROW} === window.sampleRow"
+# What the page shows at this moment as the status line, the preview's meta line and the sample row's size, read from the
+# document itself, which also answers while Files is put away.
+FILES_WORDS = f"""() => [document.querySelector('#files-preview-status').textContent,
+    document.querySelector('#files-preview-meta').textContent, {SAMPLE_ROW}.querySelector('.files-entry-size').textContent]"""
+# An owner's or an import's pin for the status line alone: the sentence is fixed, the memory scopes its words to the line.
+SAVED_ON_ITS_LINE = 'Saved.\x1f#files-preview-status[data-tone="ok"]'
 
 
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
@@ -464,6 +570,425 @@ def test_files_preview_modes_keep_write_capability_honest(direct_server_with_dat
             browser.close()
 
 
+def test_files_collisions_are_said_from_their_code_and_name_in_either_language(files_ui):
+    from playwright.sync_api import expect
+
+    page = files_ui["new_page"](viewport={"width": 1280, "height": 800})
+    fixture = _files_gateway(page, extra=[MARKED])
+    files_asked = _files_requests(page)
+    interface, posted = _language_over(page), _watch_misses(page)
+    page.goto(files_ui["url"] + "/", wait_until="domcontentloaded")
+    page.locator('[data-nav-page="files"]').click()
+    status, meta, rows = page.locator("#files-preview-status"), page.locator("#files-preview-meta"), page.locator(".files-entry")
+    expect(rows.filter(has_text=MARKED)).to_be_visible()
+
+    def new_folder():
+        page.locator("#files-new-dir").click()
+        page.locator("[data-confirm-input]").fill(MARKED)
+        page.get_by_role("button", name="Create", exact=True).click()
+
+    def copy_and_paste():
+        rows.filter(has_text=MARKED).click(button="right")
+        page.locator('#files-context-menu [data-action="copy"]').click()
+        page.locator("#files-paste").click()
+
+    def collision(sentence):
+        fixture["conflict"] = {"error": f"{sentence}: {MARKED}", "code": "path_already_exists", "name": MARKED}
+
+    # English: each writer answers 409 with its code and the name it met; the line is the sentence it always was.
+    for sentence, act in (("Path already exists", new_folder), ("Path already exists", copy_and_paste),
+                          ("File already exists", lambda: _drop_file(page, MARKED))):
+        collision(sentence)
+        act()
+        expect(status).to_have_text(f"Request failed: {sentence}: {MARKED}")
+        assert status.locator("*").count() == 0, "markup in a name is text"
+    assert (len(fixture["directories"]), len(fixture["transfers"]), fixture["uploads"]) == (1, 1, 1)
+
+    # A draft open while the language changes: the lines are said again where they stand, nothing is read again,
+    # and the draft keeps its words, selection and focus.
+    draft = "Draft kept\nacross the language change."
+    rows.filter(has_text="sample.txt").click()
+    editor = page.get_by_role("textbox", name="File contents", exact=True)
+    editor.fill(draft)
+    collision("Path already exists")
+    new_folder()
+    expect(status).to_have_text(f"Request failed: Path already exists: {MARKED}")
+    expect(meta).to_have_text("31 bytes · editable")
+    editor.evaluate("el => { window.filesEditor = el; el.focus(); el.setSelectionRange(2, 8); }")
+    page.evaluate(MARK_SAMPLE_ROW)
+    sample_size = rows.filter(has_text="sample.txt").locator(".files-entry-size")
+    expect(sample_size).to_have_text("31 bytes")
+    held = (len(fixture["list_paths"]), len(fixture["directories"]), len(fixture["writes"]))
+    reads = list(files_asked)
+    typed, nested = f"Запрос не выполнен: Путь уже существует: {MARKED}", f"Запрос не выполнен: File already exists: {MARKED}"
+    # "31 байт" is a size cell's words too: an overlay that read a row's size again would paint the sentinel over it.
+    finals = [typed, nested, "31 байт · можно править", "31 байт"]
+
+    def stands_as_drawn():
+        """A language change drew no row again and asked the Files API for nothing; the draft keeps its words, selection and focus."""
+        assert page.evaluate(SAMPLE_ROW_KEPT), "the row is the one drawn before: nothing was drawn again"
+        _same_draft(page, draft, [2, 8])
+        expect(editor).to_be_focused()
+        expect(page.locator("#files-save")).to_be_enabled()
+        assert (len(fixture["list_paths"]), len(fixture["directories"]), len(fixture["writes"])) == held
+        assert files_asked == reads, "no request to the Files API followed the language change"
+
+    _say_in(page, interface, "ru", finals)
+    expect(status).to_have_text(typed)
+    expect(meta).to_have_text("31 байт · можно править")
+    expect(sample_size).to_have_text("31 байт")  # the list's size is said again where the row stands
+    _capture(page, f"files-{files_ui['engine']}-localized-collision")
+    stands_as_drawn()
+    # English and Russian again, each time over the same open draft: the same facts, said where they stand.
+    _say_in(page, interface, "en")
+    expect(status).to_have_text(f"Request failed: Path already exists: {MARKED}")
+    expect(meta).to_have_text("31 bytes · editable")
+    expect(sample_size).to_have_text("31 bytes")
+    stands_as_drawn()
+    _say_in(page, interface, "ru", finals)
+    expect(status).to_have_text(typed)
+    expect(meta).to_have_text("31 байт · можно править")
+    expect(sample_size).to_have_text("31 байт")
+    stands_as_drawn()
+
+    # An older core and an unknown code: the answer reads as it came inside the static wrapper, never parsed.
+    for body in ({"error": f"Path already exists: {MARKED}"},
+                 {"error": f"Entry present: {MARKED}", "code": "something_new", "name": MARKED}):
+        fixture["conflict"] = body
+        new_folder()
+        expect(status).to_have_text(f"Запрос не выполнен: {body['error']}")
+        assert status.locator("*").count() == 0
+
+    # The upload's template is one this memory lacks: its sentence stays English around the name as given, and
+    # the template (never the name) is what the page reports.
+    collision("File already exists")
+    _drop_file(page, MARKED)
+    page.get_by_role("button", name="Discard", exact=True).click()
+    expect(status).to_have_text(nested)
+    reported = _reported(page, posted)
+    asked = _asked_for(reported, leaks=LEAKS)
+    assert {tag for tag, _, _ in reported} == {"ru"}
+    assert asked["File already exists: {name}"] == {"source": "File already exists: {name}", "params": ["name"]}
+
+    # Back in English the same facts read as they did, and nothing more is reported.
+    _say_in(page, interface, "en")
+    expect(status).to_have_text(f"Request failed: File already exists: {MARKED}")
+    expect(sample_size).to_have_text("31 bytes")
+    collision("Path already exists")
+    new_folder()
+    expect(status).to_have_text(f"Request failed: Path already exists: {MARKED}")
+    assert _reported(page, posted) == reported
+
+
+
+def test_files_results_and_native_downloads_are_said_again_from_the_facts_they_hold(files_ui):
+    from playwright.sync_api import expect
+
+    page = files_ui["new_page"](viewport={"width": 1280, "height": 800})
+    fixture = _files_gateway(page, extra=[MARKED])
+    fixture["upload_error"] = ""
+    interface, posted = _language_over(page), _watch_misses(page)
+    page.goto(files_ui["url"] + "/", wait_until="domcontentloaded")
+    page.locator('[data-nav-page="files"]').click()
+    status, meta, rows = page.locator("#files-preview-status"), page.locator("#files-preview-meta"), page.locator(".files-entry")
+    marked = rows.filter(has_text=MARKED)
+    expect(marked).to_be_visible()
+    done, ru_done = f"Upload complete: {MARKED} in ..", f"Загружено: {MARKED} в .."
+    ru_body, ru_deleted = f"Удалить «{MARKED}»? Это нельзя отменить.", f"Файл удалён: {MARKED}."
+    where = "/Users/me/Мои файлы {name} $& $1/sample copy.txt"  # the host's path: no part of it is the file's name
+    saved = f"sample.txt сохранён в {where}."
+    finals = [ru_done, ru_body, ru_deleted, saved, "sample.txt сохранён в Загрузки."]
+
+    # A finished upload is one fact said on the status line and on the preview's meta line, and both are said again.
+    _drop_file(page, MARKED)
+    expect(rows.filter(has_text="upload.txt")).to_be_visible()
+    for line in (status, meta):
+        expect(line).to_have_text(done)
+    held = len(fixture["list_paths"])
+    _say_in(page, interface, "ru", finals)
+    for line in (status, meta):
+        expect(line).to_have_text(ru_done)
+    expect(page.locator(".files-entry.selected")).to_contain_text("upload.txt")
+    _say_in(page, interface, "en")
+    for line in (status, meta):
+        expect(line).to_have_text(done)
+    assert len(fixture["list_paths"]) == held
+
+    # Delete, opened as a person opens it: its question says the name as given, is said again while it is open
+    # with its focus where it was, and deletes nothing until it is answered.
+    marked.click()
+    expect(page.locator("#files-preview-path")).to_contain_text(MARKED)
+    marked.focus()
+    marked.press("Delete")
+    body, confirm = page.locator("[data-confirm-body]"), page.locator("[data-confirm-ok]")
+    expect(body).to_have_text(f'Delete "{MARKED}"? This cannot be undone.')
+    expect(confirm).to_be_focused()
+    _say_in(page, interface, "ru", finals)
+    expect(body).to_have_text(ru_body)
+    _capture(page, f"files-{files_ui['engine']}-localized-delete")
+    expect(confirm).to_be_focused()
+    assert fixture["deleted"] == []
+    confirm.click()
+    expect(marked).to_have_count(0)
+    expect(status).to_have_text(ru_deleted)
+    assert fixture["deleted"] == [MARKED]
+    # The listing after a delete leaves no file chosen: the meta line is empty, and a language change leaves it so.
+    expect(meta).to_have_text("")
+    expect(page.locator(".files-preview-header")).to_be_hidden()
+    held = len(fixture["list_paths"])
+    _say_in(page, interface, "en")
+    expect(status).to_have_text(f"File deleted: {MARKED}.")
+    expect(meta).to_have_text("")
+    assert len(fixture["list_paths"]) == held and fixture["deleted"] == [MARKED]
+
+    # The desktop shell's download bridge (a stub) answers the real handler: the file's name and the host's path are
+    # two values, so a swapped or unfilled one cannot pass; a bridge that names no path says the fixed fallback.
+    rows.filter(has_text="sample.txt").click()
+    expect(page.locator("#files-download")).to_be_visible()
+    page.evaluate("""(path) => {
+        window.hostReply = {ok: true, path};
+        window.pywebview = {api: {download_file_to_downloads: async () => window.hostReply}};
+    }""", where)
+    _say_in(page, interface, "ru", finals)
+    page.locator("#files-download").click()
+    expect(status).to_have_text(saved)
+    _say_in(page, interface, "en")
+    expect(status).to_have_text(f"sample.txt saved to {where}.")
+    _say_in(page, interface, "ru", finals)
+    page.evaluate("() => { window.hostReply = {ok: true}; }")
+    page.locator("#files-download").click()
+    expect(status).to_have_text("sample.txt сохранён в Загрузки.")
+    page.locator("#files-open-external").click()
+    expect(status).to_have_text("Opened sample.txt externally.")
+    asked = _asked_for(_reported(page, posted), leaks=LEAKS + ("Мои файлы", "sample copy"))
+    assert asked["Opened {name} externally."] == {"source": "Opened {name} externally.", "params": ["name"]}
+
+
+def test_files_refresh_says_the_mounted_note_and_mobile_back_preserves_the_folder_name(files_ui):
+    from playwright.sync_api import expect
+
+    page = files_ui["new_page"](viewport={"width": 390, "height": 800}, has_touch=True)
+    page.set_default_timeout(7000)
+    fixture = _files_gateway(page)
+    folder = 'Settings › Files'
+    fixture['folders'][folder] = [{'name': 'sample.txt', 'path': f'{folder}/sample.txt', 'type': 'file', 'size': 31}]
+    interface, posted = _language_over(page), _watch_misses(page)
+    page.goto(files_ui['url'] + '/', wait_until='domcontentloaded')
+    # Open Files through the same shell navigation event as the other phone fixtures.
+    page.evaluate("() => document.querySelector('[data-nav-page=\"files\"]').click()")
+    folder_row = page.locator('.files-entry').filter(has_text=folder)
+    expect(folder_row).to_be_visible()
+    fixture['breadcrumb'] = _crumbs(['Workspace', folder])
+    folder_row.click()
+    sample = page.locator('.files-entry').filter(has_text='sample.txt').and_(page.locator('[data-path^="Settings"]'))
+    expect(sample).to_be_visible()
+    sentence = 'Choose a file to preview it.'
+    note = page.locator('#files-preview-content .files-choose')
+    _say_in(page, interface, 'ru', scoped={sentence + '\x1f#files-preview-content .files-choose': 'Выберите файл здесь.',
+             'Files': 'Файлы', 'Settings': 'Настройки', 'Back to {place}': 'Назад: {place}'})
+    expect(note).to_have_text('Выберите файл здесь.')
+    note.evaluate('el => { window.beforeFilesNote = el; }')
+    page.locator('#files-refresh').click()
+    page.wait_for_function('() => !window.beforeFilesNote.isConnected')
+    expect(note).to_have_text('Выберите файл здесь.')
+    assert sentence not in {key for _, key, _ in _reported(page, posted)}
+    sample.click()
+    back = page.locator('#page-files [data-shell-back]')
+    expect(back).to_have_attribute('aria-label', f'Назад: Файлы › {folder}')
+    expect(back).to_have_attribute('title', f'Назад: Файлы › {folder}')
+    back.click()
+    expect(sample).to_be_visible()
+
+
+def test_files_put_away_keeps_its_words_and_says_them_once_on_return_in_the_language_then_in_force(files_ui):
+    """The status line, the preview's meta line and each row's size are said from facts the page holds. A pin the memory
+    scopes to the status line answers at a real save and at a language change; with Files put away a language change
+    writes none of its words, and Files shown again says them once, as they stand now, asking the Files API for nothing."""
+    from playwright.sync_api import expect
+
+    page = files_ui["new_page"](viewport={"width": 1280, "height": 800})
+    fixture = _files_gateway(page)
+    fixture["sizes"]["other.txt"] = 2048
+    files_asked = _files_requests(page)
+    interface, posted = _language_over(page), _watch_misses(page)
+    page.goto(files_ui["url"] + "/", wait_until="domcontentloaded")
+    page.locator('[data-nav-page="files"]').click()
+    status, meta = page.locator("#files-preview-status"), page.locator("#files-preview-meta")
+    sample = page.locator(".files-entry").filter(has_text="sample.txt")
+    sample_size = sample.locator(".files-entry-size")
+    expect(sample).to_be_visible()
+    first = "Saved draft\nacross the visits."
+    second = first + "\nAnd once more."
+    # What an install in Russian holds: no plain "Saved.", and one entry the status line alone owns (an import's pin).
+    pin = {SAVED_ON_ITS_LINE: "Записано."}
+    finals = ["Записано.", f"{len(first)} байт · можно править", f"{len(second)} байт · можно править", "31 байт"]
+
+    def go(name):
+        page.locator(f'[data-nav-page="{name}"]').click()
+        expect(page.locator(f"#page-{name}")).to_have_class(re.compile(r"\bactive\b"))
+
+    def save(text):
+        """A real save through the Save button; done once the folder is listed again, which draws its rows anew."""
+        editor.fill(text)
+        page.evaluate(MARK_SAMPLE_ROW)
+        page.locator("#files-save").click()
+        page.wait_for_function(f"() => {SAMPLE_ROW} !== window.sampleRow")
+        page.evaluate(MARK_SAMPLE_ROW)
+        page.evaluate(FRAMES)
+
+    sample.click()
+    editor = page.get_by_role("textbox", name="File contents", exact=True)
+    save(first)
+    expect(status).to_have_text("Saved.")
+    expect(meta).to_have_text(f"{len(first)} bytes · editable")
+    expect(sample_size).to_have_text("31 bytes")
+
+    # The language changes under the page: the saved sentence reads the entry scoped to its line, there being no plain one.
+    _say_in(page, interface, "ru", finals, scoped=pin)
+    expect(status).to_have_text("Записано.")
+    expect(meta).to_have_text(f"{len(first)} байт · можно править")
+    expect(sample_size).to_have_text("31 байт")
+    assert page.evaluate(SAMPLE_ROW_KEPT), "the row is the one drawn before: nothing was drawn again"
+    # A real save in that language paints the scoped entry as well, and the plain sentence is never asked for.
+    save(second)
+    expect(status).to_have_text("Записано.")
+    expect(meta).to_have_text(f"{len(second)} байт · можно править")
+    expect(sample_size).to_have_text("31 байт")
+    assert "Saved." not in _asked_for(_reported(page, posted), leaks=LEAKS), "the line's own entry answered: the plain sentence was never asked for"
+
+    # Put away, Files writes none of its words whatever the language does: they stay as it last said them.
+    in_russian = ["Записано.", f"{len(second)} байт · можно править", "31 байт"]
+    assert page.evaluate(FILES_WORDS) == in_russian
+    editor.evaluate("el => { window.filesEditor = el; }")
+    held = (len(fixture["list_paths"]), len(fixture["writes"]))
+    away = list(files_asked)
+    go("chat")
+    for tag in ("en", "ru", "en"):
+        _say_in(page, interface, tag, finals, scoped=pin)
+        assert page.evaluate(FILES_WORDS) == in_russian, f"put away, after the change to {tag}"
+    assert files_asked == away
+
+    # Shown again, it says them once, in the language now in force, from what it holds: the draft was saved, so nothing is read.
+    go("files")
+    expect(status).to_have_text("Saved.")
+    expect(meta).to_have_text(f"{len(second)} bytes · editable")
+    expect(sample_size).to_have_text("31 bytes")
+    page.evaluate(FRAMES)
+    assert page.evaluate(SAMPLE_ROW_KEPT), "the row is the one drawn before: nothing was drawn again"
+    _same_draft(page, second)
+    assert files_asked == away, "shown again, Files asked its API for nothing"
+    assert (len(fixture["list_paths"]), len(fixture["writes"])) == held
+    # The old memory's number-aware fallback and the row's more specific exact pin both still answer.
+    other = page.locator('.files-entry[data-path="other.txt"]')
+    other_size = other.locator('.files-entry-size')
+    other.click()
+    expect(meta).to_have_text('2.0 KB · editable')
+    expect(other_size).to_have_text('2.0 KB')
+    sizes = {'{n} KB': '{n} кБ', '2.0 KB\x1f.files-entry-size': '2,0 кБ'}
+    reads = list(files_asked)
+    _say_in(page, interface, 'ru', scoped=sizes)
+    expect(meta).to_have_text('2.0 кБ · можно править')
+    expect(other_size).to_have_text('2,0 кБ')
+    _say_in(page, interface, 'en')
+    expect(meta).to_have_text('2.0 KB · editable')
+    expect(other_size).to_have_text('2.0 KB')
+    assert files_asked == reads
+
+
+def test_files_asks_a_larger_sizes_unit_once_and_translates_only_a_nameless_drafts_placeholder(files_ui):
+    """A size of a thousand bytes or more is asked for as `{n} KB` by the paint that draws it under a language, never by a
+    language change's repaint. The nameless draft's `New file` and a partly listed folder's sentence follow the language;
+    a file or a typed draft really named `New file` keeps its name."""
+    from playwright.sync_api import expect
+
+    page = files_ui["new_page"](viewport={"width": 1280, "height": 800})
+    fixture = _files_gateway(page, extra=["New file"])
+    fixture["sizes"]["other.txt"] = 2048
+    interface, posted = _language_over(page), _watch_misses(page)
+    page.goto(files_ui["url"] + "/", wait_until="domcontentloaded")
+    page.locator('[data-nav-page="files"]').click()
+    size = page.locator('.files-entry[data-path="other.txt"] .files-entry-size')
+    path, meta = page.locator("#files-preview-path"), page.locator("#files-preview-meta")
+    expect(size).to_have_text("2.0 KB")
+    words = {"New file": "Новый файл", "Not saved yet": "Ещё не сохранено",
+             "Only part of this folder is listed.": "Показана только часть папки."}
+
+    def units_asked():
+        return [key for _, key, _ in _reported(page, posted) if key == "{n} KB"]
+
+    # The change repaints the row already drawn and asks for nothing; the folder listed again under it asks once.
+    _say_in(page, interface, "ru", scoped=words)
+    assert units_asked() == []
+    fixture["truncated"] = True
+    page.evaluate(MARK_SAMPLE_ROW)
+    page.locator("#files-refresh").click()
+    page.wait_for_function(f"() => {SAMPLE_ROW} !== window.sampleRow")
+    expect(size).to_have_text("2.0 KB")
+    expect(meta).to_have_text("Показана только часть папки.")
+    assert units_asked() == ["{n} KB"]
+    _say_in(page, interface, "en")
+    _say_in(page, interface, "ru", scoped=words)
+    assert units_asked() == ["{n} KB"]
+
+    page.locator('.files-entry[data-path="New file"]').click()
+    expect(path).to_have_text(re.compile(r"/New file$"))
+    page.locator("#files-new-file").click()
+    name = page.locator(".files-editor-name")
+    expect(path).to_have_text("Новый файл")
+    expect(meta).to_have_text("Ещё не сохранено")
+    name.fill("New file")
+    expect(path).to_have_text("New file")
+    _say_in(page, interface, "en")
+    _say_in(page, interface, "ru", scoped=words)
+    expect(path).to_have_text("New file")
+    name.fill("   ")
+    expect(path).to_have_text("Новый файл")
+    _say_in(page, interface, "en")
+    expect(path).to_have_text("New file")
+    expect(meta).to_have_text("Not saved yet")
+    _say_in(page, interface, "ru", scoped=words)
+    expect(path).to_have_text("Новый файл")
+
+
+def test_files_says_the_editors_labels_again_and_a_stronger_size_pin_is_not_hidden_by_an_older_entry(files_ui):
+    """A nameless draft's fixed labels and placeholder follow the language where the controls stand: nothing is read, and
+    the typed text, selection, focus and the name's example stay. An import's `{count} bytes` also outranks a `{n} bytes`
+    entry of no recorded source, as an earlier generation left it."""
+    from playwright.sync_api import expect
+
+    page = files_ui["new_page"](viewport={"width": 1280, "height": 800})
+    _files_gateway(page)
+    files_asked = _files_requests(page)
+    interface, _ = _language_over(page), _watch_misses(page)
+    page.goto(files_ui["url"] + "/", wait_until="domcontentloaded")
+    page.locator('[data-nav-page="files"]').click()
+    size = page.locator('.files-entry[data-path="sample.txt"] .files-entry-size')
+    expect(size).to_have_text("31 bytes")
+    page.locator("#files-new-file").click()
+    name, editor = page.locator(".files-editor-name"), page.locator(".files-editor")
+    editor.fill("synthetic draft")
+    editor.evaluate("el => { window.filesEditor = el; el.focus(); el.setSelectionRange(2, 7); }")
+    reads = list(files_asked)
+    words = {"File name": "Имя файла", "File contents": "Содержимое файла", "Start typing file contents...": "Начните вводить..."}
+
+    _say_in(page, interface, "ru", final_lines=["{n} bytes"], scoped={**words, "{count} bytes": "{count} байт(а)"})
+    expect(size).to_have_text("31 байт(а)")
+    expect(name).to_have_attribute("aria-label", "Имя файла")
+    expect(editor).to_have_attribute("aria-label", "Содержимое файла")
+    expect(editor).to_have_attribute("placeholder", "Начните вводить...")
+    expect(name).to_have_attribute("placeholder", "new-file.txt")
+    _same_draft(page, "synthetic draft", [2, 7])
+    assert page.evaluate("document.activeElement === window.filesEditor")
+    _capture(page, f"files-{os.environ['OUROBOROS_UI_BROWSER_ENGINE']}-localized-editor")
+    _say_in(page, interface, "en")
+    expect(name).to_have_attribute("aria-label", "File name")
+    expect(editor).to_have_attribute("aria-label", "File contents")
+    expect(editor).to_have_attribute("placeholder", "Start typing file contents...")
+    expect(size).to_have_text("31 bytes")
+    _same_draft(page, "synthetic draft", [2, 7])
+    assert files_asked == reads, "a language change reads and saves nothing"
+
+
 @pytest.fixture(params=["webkit", "chromium"])
 def files_ui(request, monkeypatch):
     monkeypatch.setenv("OUROBOROS_UI_BROWSER_ENGINE", request.param)
@@ -687,6 +1212,56 @@ def test_a_page_really_going_releases_the_preview_binding_the_last_file_left(fil
     seen, _ = probe("after-scroll")
     assert not seen["above"] and not seen["below"], ("a released binding no longer publishes edges", seen)
     assert fixture["writes"] == []
+
+
+# The live Resize/Mutation observers FADE_PROBE_INIT recorded on the boxes Files watches for as long as its page lives.
+FILES_OBSERVERS = """() => {
+    const ids = ['.files-layout', '.files-band', '#files-breadcrumb', '.app-page-header', '.app-page-toolbar', '#files-preview-content']
+        .map((selector) => document.querySelector(`#page-files ${selector}`).__fadeProbeId);
+    const live = window.__fadeProbe.records.map((r, i) => ({i, targets: r.targets, disconnected: r.disconnected}))
+        .filter((r) => !r.disconnected);
+    return {boxes: ids.map((id) => live.filter((r) => r.targets.includes(id)).map((r) => r.i)),
+            live: live.filter((r) => r.targets.some((target) => ids.includes(target))).map((r) => r.i)};
+}"""
+
+
+def test_a_page_really_going_releases_what_files_holds_outside_itself_and_a_kept_page_keeps_it(files_ui):
+    """A page kept for its return (bfcache) keeps the dirty draft's unload guard, the header following the layout, the
+    words' repaint and every observer on Files' boxes; a page really going releases each through the shell's `pagehide`.
+    Synthetic events go to the running app, and the observers are recorded as they are made."""
+    from playwright.sync_api import expect
+
+    page = files_ui["new_page"](viewport={"width": 1280, "height": 800})
+    page.add_init_script(FADE_PROBE_INIT)
+    _files_gateway(page)
+    interface = _language_over(page)
+    page.goto(files_ui["url"] + "/", wait_until="domcontentloaded")
+    page.locator('[data-nav-page="files"]').click()
+    page.locator(".files-entry").filter(has_text="sample.txt").click()
+    page.get_by_role("textbox", name="File contents", exact=True).fill("Unsaved words")
+    meta = page.locator("#files-preview-meta")
+    expect(meta).to_have_text("31 bytes · editable")
+    page.evaluate(FRAMES)
+
+    guarded = "() => !window.dispatchEvent(new Event('beforeunload', {cancelable: true}))"
+    follows = """(layout) => { window.dispatchEvent(new CustomEvent('ouro:layout-changed', {detail: {layout}}));
+        return document.querySelector('#page-files .app-page-header').hasAttribute('data-lead'); }"""
+    held = page.evaluate(FILES_OBSERVERS)
+    assert all(held["boxes"]), ("each box Files watches has a live observer", held)
+
+    page.evaluate("window.dispatchEvent(new PageTransitionEvent('pagehide', {persisted: true}))")
+    assert page.evaluate(FILES_OBSERVERS)["live"] == held["live"]
+    assert page.evaluate(guarded)
+    assert page.evaluate(follows, "stack") is False and page.evaluate(follows, "docked") is True
+    _say_in(page, interface, "ru")
+    expect(meta).to_have_text("31 байт · можно править")
+
+    page.evaluate("window.dispatchEvent(new PageTransitionEvent('pagehide', {persisted: false}))")
+    assert page.evaluate(FILES_OBSERVERS)["live"] == []
+    assert not page.evaluate(guarded)
+    assert page.evaluate(follows, "stack") is True, "a released header no longer follows the layout"
+    _say_in(page, interface, "en")
+    expect(meta).to_have_text("31 байт · можно править")
 
 
 # The rows as listed, their marks and ink against the theme's own two inks, the type size, the switch, the list's note,

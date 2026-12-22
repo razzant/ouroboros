@@ -88,9 +88,13 @@ def test_same_binding_work_from_other_threads_is_paged_and_nothing_else(tmp_path
     # the queue's own task metadata; a queue claim never overrides another binding.
     write_task_result(tmp_path, "legacy-queued", "scheduled", delegation_role="root")
     _work(tmp_path, "conflict", "scheduled", binding=OTHER)
+    write_task_result(tmp_path, "empty-carrier", "scheduled", delegation_role="root", metadata={"presence": {}})
+    write_task_result(tmp_path, "lost-carrier", "running", delegation_role="root",
+                      task_contract={"capability_ceiling": {}})
     queue_rows = [
         {"id": "legacy-queued", "delegation_role": "root", "metadata": {"presence": _presence(key=ROOM)}},
         {"id": "conflict", "delegation_role": "root", "metadata": {"presence": _presence()}},
+        {"id": "empty-carrier", "delegation_role": "root", "metadata": {"presence": _presence()}},
         {"id": "queue-only", "delegation_role": "root", "description": "not yet recorded",
          "metadata": {"presence": _presence(key=THREAD)}},
     ]
@@ -98,6 +102,7 @@ def test_same_binding_work_from_other_threads_is_paged_and_nothing_else(tmp_path
         {"id": "running-thread", "delegation_role": "root", "description": "thread work",
          "metadata": {"presence": _presence(key=THREAD)}},
         {"id": "foreign", "delegation_role": "root", "metadata": {"presence": _presence(OTHER)}},
+        {"id": "lost-carrier", "delegation_role": "root", "metadata": {"presence": _presence()}},
     ]
     _queue(tmp_path, pending=queue_rows, running=running_rows)
     registry, _ctx = _registry(tmp_path)
@@ -120,9 +125,59 @@ def test_same_binding_work_from_other_threads_is_paged_and_nothing_else(tmp_path
 
     # A changed inventory never continues an old cursor into a mixed page.
     stale = json.loads(registry.execute("recent_tasks", {"limit": 2}))
+    _work(tmp_path, "other-history", "completed", binding=OTHER)
+    following = json.loads(registry.execute("recent_tasks", stale["next"]))
+    assert "error" not in following and following["snapshot"] == stale["snapshot"]
     _work(tmp_path, "new-work", "scheduled", key=ROOM)
     moved = json.loads(registry.execute("recent_tasks", stale["next"]))
     assert moved["error"]["code"] == "RECENT_TASKS_SNAPSHOT_CHANGED" and moved["tasks"] == []
+
+
+def test_presence_work_context_reads_cost_the_binding_and_queue_even_after_a_schema_upgrade(tmp_path, monkeypatch):
+    """Real context consumer: growing old unrelated results, bound and unbound, must cost no extra VM work."""
+    from ouroboros import store, task_store
+    from ouroboros.presence_context import _started_work_section
+    from ouroboros.store_import import ensure_current_store
+
+    _work(tmp_path, "done", "completed", result="Finished this place's work.")
+    _work(tmp_path, "running", "running")
+    _queue(tmp_path, running=[{"id": "running", "metadata": {"presence": _presence()}}])
+    with store.open_store(tmp_path, write=True) as txn:
+        txn.conn.execute("DROP INDEX tasks_presence_binding")
+        txn.set_meta("schema_version", store.PRESENCE_BINDING_VERSION - 1)
+    before = _started_work_section(tmp_path, _presence(), "my-turn", BINDING)
+    with store.open_store(tmp_path, write=False) as txn:
+        assert txn.meta("schema_version") == store.PRESENCE_BINDING_VERSION - 1  # passive old-store compatibility
+    stamps = task_store.signatures(tmp_path, ["done", "running"])
+    assert ensure_current_store(tmp_path)["status"] == "unchanged"
+    assert task_store.signatures(tmp_path, stamps) == stamps
+
+    real_capture, work = task_store.capture, []
+
+    def observe(conn, *args, **kwargs):
+        def stepped():
+            work[-1] += 1
+            return 0
+
+        work.append(0)
+        conn.set_progress_handler(stepped, 1)
+        try:
+            return real_capture(conn, *args, **kwargs)
+        finally:
+            conn.set_progress_handler(None, 0)
+
+    monkeypatch.setattr(task_store, "capture", observe)
+    assert "Finished this place's work." in before and "- running [running]" in before
+    assert _started_work_section(tmp_path, _presence(), "my-turn", BINDING) == before
+    expected = work[:]
+    with store.open_store(tmp_path, write=True) as txn:
+        txn.conn.executemany("INSERT INTO tasks(task_id,status,presence_binding_id) VALUES (?,'completed',?)",
+                             ((f"other-{i}", OTHER if i % 2 else None) for i in range(1024)))
+        txn.conn.execute("ANALYZE tasks")
+    work.clear()
+    assert _started_work_section(tmp_path, _presence(), "my-turn", BINDING) == before
+    # ANALYZE may add a few fixed opcodes (e.g. Bloom filters on the queue join).
+    assert 0 < sum(work) <= sum(expected) + 32  # a scan of the 1,024 new rows is far above this margin
 
 
 def test_running_work_is_listed_by_its_canonical_binding_not_its_queue_claim(tmp_path):

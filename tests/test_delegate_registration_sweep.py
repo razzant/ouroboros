@@ -10,6 +10,7 @@ from tests._bound_registration import ROOT, BoundRegistry, binding, owner_facts
 from ouroboros import delegate_custody as custody
 from ouroboros import delegate_custody_current as current
 from ouroboros import delegate_registration_policy as policy
+from ouroboros.delegate_custody_reconcile import retire_registrations
 from tests._store_shared import seed_result
 
 
@@ -197,6 +198,7 @@ def test_exact_project_has_threads_with_every_run_settled_discharges_exactly_onc
         raise AssertionError("an idle sweep must not spawn or wait for the daemon")
 
     assert custody.reconcile_orphaned_runs(tmp_path, set(), gateway_factory=_no_gateway) == []
+    retire_registrations(tmp_path, lambda: (set(), ()), gateway_factory=_no_gateway)  # the duty has none due either
     # A second explicit sweep appends nothing and asks the daemon nothing.
     custody._CUSTODY.clear()
     before = len(_rows(tmp_path))

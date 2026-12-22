@@ -1,4 +1,4 @@
-import { fmtInto, tr } from './i18n.js';
+import { fmtInto, tr, withPassiveLookups } from './i18n.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
 import { bindDialogFocus } from './ui_interactions.js';
 import { bindScrollFade } from './scroll_fade.js';
@@ -110,6 +110,8 @@ export function openConfirmDialog({
         // never reads them, since they hold what someone named. Another interface language or dictionary says them
         // again in place from the template and its values: only their text is written, so a field's words, its
         // selection and the keyboard stay, and the translation memory is asked for the template, never the name.
+        // The template is asked for once, when the dialog opens (`fill`); saying it again reports nothing to the
+        // generator, as every mounted surface says its words again (`withPassiveLookups`).
         const filled = new Map();  // element → [template, params]
         const fill = (element, key, params) => { filled.set(element, [key, params]); fmtInto(element, key, params); };
         const sayAgain = (copy) => {
@@ -122,10 +124,10 @@ export function openConfirmDialog({
             });
             if (typeof copy?.confirmLabel === 'string') backdrop.querySelector('[data-confirm-ok]').textContent = copy.confirmLabel;
         };
-        const resay = () => {
+        const resay = () => withPassiveLookups(() => {
             for (const [element, [key, params]] of filled) fmtInto(element, key, params);
             if (composed && typeof recompose === 'function') sayAgain(recompose());
-        };
+        });
         if (bodyParams) fill(backdrop.querySelector('[data-confirm-body]'), body, bodyParams);
         if (titleParams) fill(backdrop.querySelector('#confirm-dialog-title'), title, titleParams);
         if (details?.summaryParams && detailRows(details).length) fill(backdrop.querySelector('.confirm-dialog-details summary'), details.summary, details.summaryParams);

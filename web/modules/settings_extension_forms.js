@@ -16,6 +16,8 @@
 import { apiClient, apiFetch, cleanExtensionRoute, extensionRoutePath } from './api_client.js';
 import { getContributions } from './contributions.js';
 import { extensionActionStatus } from './extension_status_text.js';
+import { callModelRefusal } from './host_notice_text.js';
+import { fmt } from './i18n.js';
 import { bindSettingRows, settingsRow } from './settings_controls.js';
 import { registerSettingsPage } from './settings_pages.js';
 import { rowsOf } from './settings_rows.js';
@@ -60,6 +62,57 @@ export function isStatusForm(component = {}) {
 }
 
 const submitLabel = (spec, check) => spec.submit_label || spec.label || (check ? 'Check status' : 'Save');
+
+/** A result whose words are partly a skill's own: `lead` is the host's framing, read by the overlay in the interface
+ *  language; `said` is what the skill answered (its message, the states it reports), which can name an account or an
+ *  address, so it stands as written beside the lead and never becomes a lookup. */
+function setOutcome(node, { lead = '', said = '', tone = 'muted', ends = false }) {
+    if (!said) { setResult(node, { text: lead, tone, ends }); return; }
+    if (!lead) { setResult(node, { text: said, tone, ends, authored: true }); return; }
+    setResult(node, { text: lead, tone, ends });
+    const words = node.ownerDocument.createElement('span');
+    words.dataset.i18nAuthored = '';
+    words.textContent = ` ${said}`;
+    node.append(words);
+}
+
+// The refusals a Save says in the interface language besides a missing model: the constant sentences the bundled Calls
+// Save and its core checks write. Any other answer stays its own words, so no reply ever becomes a dictionary key.
+const SAVE_REFUSALS = [  // [template, the code its `error` opens with, the phrase's own code when that differs]
+    ['instructions must be text up to 8000 characters', 'configuration', 'call_instructions_invalid'],
+    ['Choose an engine.', 'configuration'],
+    ['The selected engine is not loaded.', 'provider_unavailable'],
+    ["Choose a voice from the selected model's catalog.", 'voice_unavailable'],
+    ["Choose a thinking level from the selected model's catalog.", 'configuration'],
+];
+
+function settingsRefusal(body) {
+    const model = callModelRefusal(body);
+    if (model) return model;
+    const notice = body?.notice, values = notice?.values;
+    const known = SAVE_REFUSALS.find(([template, code, said = code]) => notice?.template === template
+        && notice.code === said && body.error === `${code}: ${template}`);
+    if (!known || body.ok !== false || Object.keys(notice).length !== 3
+        || !values || typeof values !== 'object' || Array.isArray(values) || Object.keys(values).length !== 0) return null;
+    return { code: notice.code, template: notice.template, values: {} };
+}
+
+/** A refused Save whose phrase the host owns: that phrase composed in the interface language (its template is the only
+ *  key, its values stand as written), the answer's English behind Details. */
+const SAVED_REFUSALS = new WeakMap();  // the live result node owns the values; replacing it releases them
+// An empty stored translation still says the English: the line keeps a phrase, and a later language says it again.
+const phraseWords = ({ template, values }, passive = false) => fmt(template, values, template, { passive })
+    || template.replace(/\{([A-Za-z_][A-Za-z0-9_]*)\}/g, (slot, name) => (name in values ? String(values[name]) : slot));
+function setHostRefusal(node, err, refusal) {
+    setResult(node, { ...errorWords(err), text: phraseWords(refusal), authored: true });
+    // The overlay leaves composed words alone (`data-i18n-fmt`), as it leaves authored ones.
+    const words = [...(node.children || [])].find((child) => child?.dataset && 'i18nAuthored' in child.dataset);
+    if (words) {
+        delete words.dataset.i18nAuthored;
+        words.dataset.i18nFmt = refusal.template;
+        SAVED_REFUSALS.set(words, refusal);
+    }
+}
 
 export async function renderExtensionSettingsSections(root, sections, {
     isCurrent = () => true, edits = new Map(), nextEdit = () => Symbol(), scrollFades,
@@ -220,17 +273,21 @@ export async function renderExtensionSettingsSections(root, sections, {
                     if (input.type === 'checkbox') input.checked = Boolean(data[name]);
                     else input.value = String(data[name] ?? '');
                 }
+                const { text: said, tone } = extensionActionStatus(data, '');
                 if (data.ok === false) {
-                    setResult(status, { ...extensionActionStatus(data, 'Request failed.'), tone: 'danger' });
+                    setOutcome(status, { lead: said ? '' : 'Request failed.', said, tone: 'danger' });
                     return;
                 }
-                const outcome = extensionActionStatus(data, check ? 'Status checked.' : 'Saved.');
+                const fallback = check ? 'Status checked.' : 'Saved.';
+                // A status check can echo its fixed acknowledgement. Other answers stand as written.
+                const reply = check && said === fallback ? '' : said;
                 const stillSent = edits.get(form) === sentRevision;
                 if (!check && !stillSent) {
-                    const note = 'Earlier changes saved. Your latest edits are unsaved.';
-                    setResult(status, { text: outcome.text === 'Saved.' ? note : `${note} ${outcome.text}`, tone: 'warn' });
+                    // The lead already says the earlier changes were saved: a bare "Saved." adds nothing to it.
+                    setOutcome(status, { lead: 'Earlier changes saved. Your latest edits are unsaved.',
+                        said: said === fallback ? '' : said, tone: 'warn' });
                 } else {
-                    setResult(status, { ...outcome, ends: outcome.tone === 'ok' });
+                    setOutcome(status, { lead: reply ? '' : fallback, said: reply, tone, ends: tone === 'ok' });
                 }
                 // A check saves nothing, so it announces no settings change to other pages.
                 if (!check) {
@@ -240,7 +297,11 @@ export async function renderExtensionSettingsSections(root, sections, {
                     }));
                 }
             } catch (err) {
-                setResult(status, errorWords(err));
+                // The extension's reason can quote a saved field. It belongs to this result, not the dictionary, unless
+                // it is a refusal the host words itself.
+                const refusal = settingsRefusal(err?.body);
+                if (refusal) setHostRefusal(status, err, refusal);
+                else setResult(status, errorWords(err, { authored: true }));
             } finally {
                 pendingExtensionSettings.delete(requestKey);
                 if (button) {
@@ -364,14 +425,25 @@ function mountSkillForm(container, { path, ctx }) {
             isCurrent: current, edits, nextEdit: () => ++serial, scrollFades,
         });
     })().finally(() => { filling = null; }));
-    const onShown = (event) => { if (event.detail?.path === path) void fill(); };
+    const sayRefusals = () => {
+        if (!host.isConnected || !stillShown(ctx, path)) return;
+        for (const words of host.querySelectorAll('[data-extension-settings-status] > [data-i18n-fmt]')) {
+            const notice = SAVED_REFUSALS.get(words);
+            if (!notice) continue;
+            const text = phraseWords(notice, true);
+            if (words.textContent !== text) words.textContent = text;
+        }
+    };
+    const onShown = (event) => { if (event.detail?.path === path) { sayRefusals(); void fill(); } };
     window.addEventListener('ouro:settings-page-shown', onShown);
+    window.addEventListener('ouro:language-changed', sayRefusals);
     const offLifecycle = getContributions().onLifecycle(() => { if (onScreen(ctx, path)) void fill(); });  // as the list above
     return Promise.resolve(fill()).then(() => ({
         unsaved: () => edits.size > 0,
         unmount() {
             alive = false;
             window.removeEventListener('ouro:settings-page-shown', onShown);
+            window.removeEventListener('ouro:language-changed', sayRefusals);
             offLifecycle();
             scrollFades.dispose();
             window.dispatchEvent(new CustomEvent('ouro:extension-settings-unmounted', { detail: { root: host } }));

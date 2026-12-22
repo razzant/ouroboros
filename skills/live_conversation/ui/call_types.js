@@ -19,6 +19,7 @@
  * @property {false} ok
  * @property {string} code
  * @property {string} error
+ * @property {CallNotice=} notice
  */
 /**
  * @typedef {Object} HostCallOpenRequest
@@ -77,6 +78,11 @@
  * @property {string=} reason
  */
 /**
+ * A call's typed phrase. Its shape is `CallNotice` in ouroboros/gateway/call_contracts.py (not repeated here); this
+ * page reads it only through the checks in call.js.
+ * @typedef {Object<string, unknown>} CallNotice
+ */
+/**
  * A call's state; a closed one carries its reason's words (detail) and one next step (action).
  * @typedef {Object} CallState
  * @property {'state'} type
@@ -86,6 +92,7 @@
  * @property {string=} phase
  * @property {string=} detail
  * @property {'settings'|'retry'=} action
+ * @property {CallNotice=} notice
  */
 /**
  * What a slow upload leaves of a peer's shared picture: reduced, paused, or whole again (a joining surface

@@ -1,12 +1,18 @@
 """Feature configuration checks credential availability without returning or logging values."""
 import asyncio
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from ouroboros.contracts.realtime import CatalogModel, CatalogVoice, ProviderCatalog, RouteFacts
+from ouroboros.contracts.realtime import (
+    MODEL_UNAVAILABLE, CatalogModel, CatalogVoice, ProviderCatalog, RealtimeSetupError, RouteFacts,
+)
 from skills.live_conversation import plugin
+
+ROOT = Path(__file__).resolve().parents[1]
+REFUSALS = json.loads((ROOT / 'web/tests/fixtures/call_refusals.json').read_text(encoding='utf-8'))
 
 
 class API:
@@ -47,6 +53,116 @@ def request(api, value=None):
     async def body(): return value
     response = asyncio.run(api.routes['config'](SimpleNamespace(method='GET' if value is None else 'POST', json=body)))
     return response.status_code, json.loads(response.body)
+
+
+def test_catalog_and_offer_keep_the_model_as_a_literal_value(config_api):
+    from ouroboros import live_conversation
+    from ouroboros.contracts.live_conversation import LiveConfig
+
+    _, _, providers, _ = config_api
+    provider = 'fixture-engine:voice'
+    catalog = providers[provider]['catalog']
+    source = Path(__file__).resolve().parents[1] / 'web/tests/fixtures/model_unavailable_refusal.json'
+    fixture = json.loads(source.read_text(encoding='utf-8'))
+    model = fixture['model']
+    with pytest.raises(RealtimeSetupError) as caught:
+        catalog.model(model)
+    refusal = caught.value
+    assert refusal.code == 'model_unavailable'
+    assert str(refusal) == f"model_unavailable: {model!r} is not in this engine's catalog"
+    assert refusal.notice == fixture['talk']['body']['notice']
+    assert MODEL_UNAVAILABLE.format(**refusal.notice['values']) == fixture['talk']['body']['error']
+    with pytest.raises(RealtimeSetupError) as braced:
+        catalog.model('{engine}')
+    assert braced.value.notice == {'code': 'model_unavailable', 'template': MODEL_UNAVAILABLE,
+                                  'values': {'model': "'{engine}'"}}
+    offer = live_conversation.call_offer(LiveConfig(enabled=True, provider=provider, model=model))
+    assert offer == {'offered': False, 'reason': 'model_unavailable', 'detail': fixture['talk']['body']['error'],
+                     'model_id': model}
+    assert 'model_id' not in live_conversation.call_offer(LiveConfig(enabled=False, provider=provider, model=model))
+
+
+@pytest.mark.parametrize('refusal', [
+    RealtimeSetupError('voice_unavailable', "Choose a voice from the selected model's catalog."),
+    RealtimeSetupError('configuration', 'unknown call configuration'),
+    RealtimeSetupError('model_unavailable', 'an older caller without the model'),
+])
+def test_other_configuration_refusals_without_typed_words_keep_only_their_original_text(refusal):
+    assert refusal.notice is None
+    assert refusal.model_id == ''
+
+
+def test_settings_save_refuses_a_missing_model_with_its_english_and_typed_phrase(config_api):
+    api, _, _, credentials = config_api
+    source = Path(__file__).resolve().parents[1] / 'web/tests/fixtures/model_unavailable_refusal.json'
+    fixture = json.loads(source.read_text(encoding='utf-8'))
+    status, body = request(api, {'enabled': True, 'provider': 'fixture-engine:voice', 'model': fixture['model']})
+    assert (status, body) == (fixture['settings']['status'], fixture['settings']['body'])
+    assert credentials['TEST_CREDENTIAL'] not in json.dumps(body)
+
+
+@pytest.mark.parametrize('name,value', [
+    ('engine_missing', {'enabled': False, 'provider': ''}),
+    ('provider_unavailable', {'enabled': True, 'provider': 'missing:voice'}),
+    ('voice_unavailable', {'enabled': True, 'provider': 'fixture-engine:voice', 'voice': 'invented'}),
+    ('thinking', {'enabled': True, 'provider': 'fixture-engine:thinking', 'thinking': 'invented'}),
+    ('instructions', {'provider': 'fixture-engine:voice', 'instructions': 'x' * 8001}),
+])
+def test_settings_save_refusals_carry_their_sentence_as_a_typed_phrase(config_api, name, value):
+    api, _, providers, _ = config_api
+    providers['fixture-engine:thinking'] = {'skill': 'fixture-engine', 'catalog': ProviderCatalog('Thinking voice', (
+        CatalogModel('thinking-model', 'Thinking model', default=True, thinking_levels=('low',),
+                     honours=frozenset({'thinking'})),), ('TEST_CREDENTIAL',))}
+    assert request(api, value) == (400, REFUSALS['settings'][name])
+
+
+def test_the_capsule_sentences_for_an_earlier_core_are_the_producers_own(config_api, monkeypatch):
+    """An earlier core sends these sentences without a typed phrase. web/tests/call_language.test.js drives the
+    capsule with the same fixture, so every sentence there comes from its producer here."""
+    from ouroboros import call_peers, live_conversation, provider_models, realtime_credentials
+    from ouroboros.contracts.live_conversation import LiveConfig
+    from ouroboros.presence_recovery import CALL_START_FAILED, CALL_START_FAILED_DETAIL
+    from ouroboros.realtime_setup import CALL_ENDED_UNSTARTED
+    from ouroboros.store import StoreBusy
+    from supervisor import inline_carrier
+
+    _, _, _, credentials = config_api
+    offered = live_conversation.call_offer(LiveConfig(provider='fixture-engine:voice'))
+    assert offered['detail'] == REFUSALS['admission']['calls_disabled']['error']
+    credentials.clear()
+    offered = live_conversation.call_offer(LiveConfig(enabled=True, provider='fixture-engine:voice'))
+    assert offered['detail'] == REFUSALS['admission']['credential']['error']
+    monkeypatch.setattr(provider_models, 'runtime_setting', {'OPENAI_BASE_URL': 'synthetic-compatible-source'}.get)
+    with pytest.raises(RealtimeSetupError) as source:
+        realtime_credentials.require_credential_source(('OPENAI_API_KEY',))
+    closed = []
+    monkeypatch.setattr(call_peers, 'close_hub',
+                        lambda _call, reason, **words: closed.append({'code': reason, 'detail': words['detail']}))
+    turn = object.__new__(live_conversation.LiveConversationTurn)
+    turn.spec = SimpleNamespace(call_id='synthetic-call')
+    inline_carrier._close_failed_call({'realtime_turn': turn}, RuntimeError('synthetic failure'))
+    inline_carrier._close_failed_call({'realtime_turn': turn}, StoreBusy('synthetic', reason='contention'))
+
+    assert REFUSALS['bare'] == {
+        'credential_source': {'code': source.value.code, 'words': source.value.notice['template']},
+        'unstarted': {'code': 'finished', 'detail': CALL_ENDED_UNSTARTED},
+        'presence_start_failed': {'code': CALL_START_FAILED, 'detail': CALL_START_FAILED_DETAIL},
+        'start_failed': closed[0],
+        'store_busy': closed[1],
+    }
+
+
+def test_settings_refuses_invalid_instructions_before_saving(config_api):
+    api, _, _, _ = config_api
+    # A disabled Calls form still saves the draft without needing a credential.
+    kept = 'x' * 8000
+    assert request(api, {'provider': 'fixture-engine:voice', 'enabled': False, 'instructions': kept})[0] == 200
+    template = 'instructions must be text up to 8000 characters'
+    assert request(api, {'instructions': kept + 'x'}) == (400, {
+        'ok': False, 'error': f'configuration: {template}',
+        'notice': {'code': 'call_instructions_invalid', 'template': template, 'values': {}},
+    })
+    assert request(api)[1]['instructions'] == kept
 
 
 def test_offer_requires_a_granted_value_and_never_returns_or_logs_a_secret(config_api, caplog, capsys):

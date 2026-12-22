@@ -106,6 +106,7 @@ class _TelemetryConsumer:
         try:
             from ouroboros.store_bindings import one_read
             from supervisor import events, loop_load
+            from supervisor.event_observation import PresenceReadyHint
 
             while not self._leaving():
                 batch = self.event_q.drain_telemetry(SUPERVISOR_EVENT_TAKE_MAX_EVENTS, timeout=None)
@@ -121,6 +122,12 @@ class _TelemetryConsumer:
                     for index, (evt, _put_at, waited) in enumerate(batch):
                         if self._leaving():
                             return
+                        if isinstance(evt, PresenceReadyHint):
+                            try:
+                                events.handle_presence_turn_initial(evt.frame, self.ctx, ready_hint=True)
+                            except Exception:
+                                log.warning("Presence readiness hint failed; the ordered frame remains", exc_info=True)
+                            continue  # the one real event is measured when control handles it
                         handler_at = time.monotonic()
                         with loop_load.CONSUMER.telemetry_handler(str(evt.get("type") or ""), handler_at,
                                                                   waited + handler_at - taken_at,

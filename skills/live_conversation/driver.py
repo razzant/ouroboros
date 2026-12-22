@@ -1425,7 +1425,7 @@ class _Call:
             elif time.monotonic() - self.empty_since >= EMPTY_CALL_GRACE_S:
                 if self.ever_attached:
                     raise RealtimeSetupError("peers_left", "no peer is attached")
-                raise RealtimeSetupError("not_connected", "no one joined the call")
+                raise RealtimeSetupError.closed("not_connected", "no one joined the call")
             if self.hub.ended_by_ouroboros:
                 if not self.unheard():
                     # Do not wait for extended thinking, more input, or another

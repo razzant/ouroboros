@@ -668,6 +668,29 @@ def owed_row(event: Dict[str, Any]) -> Dict[str, Any]:
     return row
 
 
+def stop_as_owed(root: Any, event: Dict[str, Any]) -> Dict[str, Any]:
+    """A Stop receipt built again under its id is sent as first owed: that row's time, room, words, notice and
+    Wrap up row. Its replay then repeats the send it follows and finds that send's chat row, never stores a second one.
+    With nothing owed, or an unreadable registry, the event stays as built: a live send never waits on this read."""
+    if event.get("system_type") != "cancel_receipt":
+        return event
+    from ouroboros.owner_stop_receipt import EVENT_FIELD
+
+    try:
+        registry = _read_registry(root)
+    except (OSError, ValueError):
+        return event
+    did = event.get("delivery_id")
+    owed = _mapping_rows(registry, "pending").get(did) or _mapping_rows(registry, "exhausted").get(did)
+    if not isinstance(owed, dict):
+        return event
+    sent = ("ts", "chat_id", "text", "progress_meta", EVENT_FIELD)  # what the sender reads of a Stop's own build
+    projected = {**event, **{key: owed[key] for key in sent if key in owed}}
+    if "progress_meta" not in owed and projected.get("text") != event.get("text"):
+        projected.pop("progress_meta", None)  # a rebuild can name only the same English, never different owed words
+    return projected
+
+
 def evict_over_cap(pending: Dict[str, Any], exhausted: Dict[str, Any]) -> List[Dict[str, Any]]:
     """Move the oldest owed rows beyond the cap to the Done card's exhausted record.
 

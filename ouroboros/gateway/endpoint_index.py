@@ -303,6 +303,7 @@ class Shape(NamedTuple):
 
 _TASK_ERRORS = "400,404,409,503:ErrorResponse"
 _FILE_ERRORS = "400,403,404,409,500:ErrorResponse"
+_FILE_TARGET_ERRORS = "400,403,404,500:ErrorResponse 409:FilePathExistsResponse|ErrorResponse"
 _SETTINGS_REFUSAL = "400,409,503:SettingsWriteRefusal"
 _SKILL_REFUSAL = "400,404,409:SkillActionRefusal"
 _LOGIN_JOB = "200:ClaudexorLoginJobResponse 400:ErrorResponse 404,410:ClaudexorLoginJobProblem 503:ErrorResponse"
@@ -620,12 +621,12 @@ HTTP_SHAPES: dict[str, Shape] = {
     "GET /api/files/content": Shape(f"200:file {_FILE_ERRORS}", query="path"),
     "GET /api/files/download": Shape(f"200,206:file {_FILE_ERRORS} 503:ErrorResponse", query="path upload",
                                      headers="Range", note="?upload=<stored id> reads a chat attachment, never a path"),
-    "POST /api/files/upload": Shape(f"200:FileChangeResponse {_FILE_ERRORS} 413:ErrorResponse", "multipart",
+    "POST /api/files/upload": Shape(f"200:FileChangeResponse {_FILE_TARGET_ERRORS} 413:ErrorResponse", "multipart",
                                     note="form fields file and path (target directory); an existing name answers 409"),
-    "POST /api/files/mkdir": Shape(f"200:FileChangeResponse {_FILE_ERRORS}", "FileMkdirRequest"),
+    "POST /api/files/mkdir": Shape(f"200:FileChangeResponse {_FILE_TARGET_ERRORS}", "FileMkdirRequest"),
     "POST /api/files/write": Shape(f"200:FileChangeResponse {_FILE_ERRORS}", "FileWriteRequest"),
     "POST /api/files/delete": Shape(f"200:FileChangeResponse {_FILE_ERRORS}", "FilePathRequest"),
-    "POST /api/files/transfer": Shape(f"200:FileChangeResponse {_FILE_ERRORS}", "FileTransferRequest"),
+    "POST /api/files/transfer": Shape(f"200:FileChangeResponse {_FILE_TARGET_ERRORS}", "FileTransferRequest"),
     "GET /api/logs/{name}": Shape("200:LogTailResponse|CompactLogTailResponse 400,404,503:ErrorResponse", query="limit task_id view",
                                   note="default/full preserves complete public rows; compact file rows carry _raw: LogRawReference"),
     "GET /api/logs/{name}/raw": Shape("200:LogRawResponse|file 400,404,409,416,503:ErrorResponse",

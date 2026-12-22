@@ -24,7 +24,7 @@ from ouroboros.call_peers import CallPeerError, get_hub
 from ouroboros.contracts.realtime import RealtimeSetupError
 from ouroboros.gateway.call_contracts import HostCallOpenRequest
 from ouroboros.gateway.call_ws import read_call_body, refusal, serve_peer
-from ouroboros.gateway.host_service import HostServiceAuthError, _authenticated, _bounded_host_read
+from ouroboros.gateway.host_service import HostServiceAuthError, _authenticated, _bounded_host_read, _bounded_wake
 from ouroboros.gateway.schema import validate_ingress
 from ouroboros.places import PlaceError
 
@@ -66,11 +66,13 @@ async def _admit_presence_call(ctx, skill: str, binding_id: str, payload: dict) 
 
     The place's connector is authenticated again inside the admission, which
     returns once the call's turn has started; a refusal raises its typed reason.
+    The admission reads the allowance, so it takes a wake's permit and thread: a
+    slow ledger never holds the permits that authenticate every Host request.
     """
     from ouroboros.presence_call import open_presence_call
     from supervisor.workers import REPO_DIR, get_event_q
 
-    opened = await _bounded_host_read(ctx, lambda: open_presence_call(
+    opened = await _bounded_wake(ctx, lambda: open_presence_call(
         drive_root=ctx.data_dir, repo_dir=pathlib.Path(REPO_DIR), skill_name=skill, binding_id=binding_id,
         event=payload.get("event") or {}, label=str(payload.get("label") or ""), event_queue=get_event_q()))
     return opened.call_id

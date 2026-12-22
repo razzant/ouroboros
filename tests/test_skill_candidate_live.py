@@ -154,6 +154,76 @@ def test_replacement_fences_new_configuration_and_provider_work(publications):
     assert not seen.work and _worker(root, FEATURE, PROVIDER) == ['', '']
 
 
+def test_a_typed_refusal_reaches_the_room_row_typed_and_bare_words_stay_literal(publications, monkeypatch):
+    from ouroboros import dialogue_store, i18n_memory
+    from ouroboros.host_notice import notice_line
+    from ouroboros.realtime_setup import call_ending
+    from ouroboros.task_finalization import prepare_terminal_send_event
+    from supervisor.message_ingress import _chat_record
+    from tests._dialogue import confirm_first_use
+    from tests.test_chat_history_paging import request
+
+    # A producer template without a period (a missing model) still spells today's English exactly.
+    gone = RealtimeSetupError('model_unavailable', "'gone' is not in this engine's catalog", model_id='gone')
+    words, usage = call_ending('model_unavailable', 'infra_failed', "'gone' is not in this engine's catalog",
+                               refusal=gone.notice)
+    assert words == "Call ended: 'gone' is not in this engine's catalog. Its transcript is in this room."
+    assert usage['host_notice_row']['notice']['parts'][1] == {
+        'template': "{model} is not in this engine's catalog.", 'values': {'model': "'gone'"}}
+
+    root, _path, seen = publications
+    with registry.live_skill_replacement_guard(root, PROVIDER) as refusal:
+        assert refusal == ''
+        result = _call(root)
+    template = '{skill} is being replaced. Try again when the replacement finishes.'
+    sentence = template.format(skill=PROVIDER)
+    words = f'Call ended: {sentence} Its transcript is in this room.'
+    reason, closed = seen.ending[-1]
+    assert closed == {'detail': sentence, 'notice': {'code': reason, 'template': template, 'values': {'skill': PROVIDER}}}
+    row = result['host_notice_row']
+    assert row == {'text': words, 'record': words, 'notice': {'code': 'call_ended_detail', 'parts': [
+        {'template': 'Call ended:', 'values': {}}, {'template': template, 'values': {'skill': PROVIDER}},
+        {'template': 'Its transcript is in this room.', 'values': {}}]}}
+
+    # Drive the real terminal-event, chat-record and history projections. No engine label becomes a lookup key.
+    confirm_first_use(root)
+    task = {'id': 'test-call', 'chat_id': 1, 'root_task_id': 'test-call'}
+    frame = prepare_terminal_send_event(root, task, words, result, {'text': words}, presence=False, custody_audit={})
+    assert frame['role'] == 'system' and frame['text'] == frame['terminal_record'] == words
+    _, record = _chat_record('out', 1, 0, frame['text'], task_id=task['id'],
+                             message_meta={**frame['progress_meta'], 'role': frame['role']}, drive_root=root)
+    dialogue_store.append(root, 'chat', record)
+    status, page = request(root, chat_id='1')
+    assert status == 200
+    [said] = [message for message in page['messages'] if message['text'] == words]
+    assert said['role'] == 'system' and said['notice']['parts'] == row['notice']['parts']
+    ru = {'Call ended:': 'Звонок завершён:', template: '{skill} заменяется. Повторите, когда замена закончится.',
+          'Its transcript is in this room.': 'Расшифровка в этой комнате.'}
+    monkeypatch.setattr(i18n_memory, 'cached_memory', lambda *_: {'entries': {
+        i18n_memory.key_text(key): {'text': text} for key, text in ru.items()}})
+    assert notice_line(said, 'ru', drive_root=root) == (
+        f'Звонок завершён: {PROVIDER} заменяется. Повторите, когда замена закончится. Расшифровка в этой комнате.')
+    assert notice_line(said, 'en', drive_root=root) == words
+
+    # A refusal with no typed phrase (an engine's own words, braces and all) stays the literal value it always was.
+    made = live.ConversationHost
+
+    async def bare_refusal():
+        raise RealtimeSetupError('provider_closed', 'Quota {left} is spent.')
+
+    def refusing_host(*args):
+        host = made(*args)
+        host.check_opening = bare_refusal
+        return host
+
+    monkeypatch.setattr(live, 'ConversationHost', refusing_host)
+    result = _call(root)
+    assert seen.ending[-1] == ('provider_closed', {'detail': 'Quota {left} is spent.'})
+    assert result['host_notice_row']['notice'] == {
+        'code': 'call_ended_detail', 'template': 'Call ended: {detail}. Its transcript is in this room.',
+        'values': {'detail': 'Quota {left} is spent'}}
+
+
 def test_call_reports_failed_coordination_without_running_configure(publications):
     root, _path, seen = publications
     (root / 'state').mkdir(exist_ok=True)

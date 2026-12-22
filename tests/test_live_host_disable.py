@@ -13,6 +13,19 @@ from ouroboros.contracts.live_conversation import LiveOptions
 from tests._live_world import host_world as host_world
 
 
+def assert_calls_off(host, result):
+    detail = 'Calls (beta) are off.'
+    assert host.hub._state['detail'] == detail
+    assert host.hub._state['notice'] == {'code': 'calls_disabled', 'template': detail, 'values': {}}
+    english = f'Call ended: {detail} Its transcript is in this room.'
+    row = result[1]['host_notice_row']
+    assert result[0] == row['text'] == row['record'] == english
+    assert row['notice'] == {'code': 'call_ended_detail', 'parts': [
+        {'template': template, 'values': {}}
+        for template in ('Call ended:', detail, 'Its transcript is in this room.')
+    ]}
+
+
 @pytest.mark.parametrize(("configuration", "presence"), [
     ('disabled', False),
     ('enabled', True),
@@ -68,7 +81,7 @@ def test_disable_during_preparation_prevents_later_provider_open(
     assert len(reads) == 1  # admission-to-host check, never per-frame polling
     if disabled:
         assert not host_world.sessions
-        assert host.hub._state['detail'] == 'Calls (beta) are off.'
+        assert_calls_off(host, result)
 
 
 @pytest.mark.parametrize('presence', [False, True])
@@ -129,4 +142,4 @@ def test_settings_disable_ends_background_and_presence_calls(host_world, monkeyp
     assert sessions[-1].closed
     assert host.hub._state['state'] == 'closed'
     assert host.hub._state['reason'] == 'calls_disabled'
-    assert host.hub._state['detail'] == 'Calls (beta) are off.'
+    assert_calls_off(host, result)

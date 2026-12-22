@@ -435,6 +435,7 @@ def test_an_absent_run_closes_now_and_its_registration_survives_for_the_sweep(tm
             return ROOT if self.remove_fails else None
         def close(self): pass
 
+    from ouroboros.delegate_custody_reconcile import retire_registrations
     from ouroboros.task_results import write_task_result
     for task_id in ('t-a', 't-b'):
         write_task_result(tmp_path, task_id, 'completed')
@@ -444,8 +445,13 @@ def test_an_absent_run_closes_now_and_its_registration_survives_for_the_sweep(tm
         project_id="prj-owned", project_owned=True, ledger_root=str(tmp_path), **owner_facts("store-a")))
     dc._CUSTODY.clear()
 
+    def sweep(engine):  # the settlement pass, then the registration duty
+        outcomes = dc.reconcile_orphaned_runs(tmp_path, set(), gateway_factory=lambda: engine)
+        retire_registrations(tmp_path, lambda: (set(), ()), gateway_factory=lambda: engine)
+        return outcomes
+
     # 1. Retire unreachable: the run FACT lands now; the debt survives.
-    out = dc.reconcile_orphaned_runs(tmp_path, set(), gateway_factory=lambda: gateway)
+    out = sweep(gateway)
     assert [o["action"] for o in out] == ["absent"]
     kinds = _event_types(tmp_path)
     assert "delegate_run_project_retire_failed" in kinds, "the failure is disclosed"
@@ -457,7 +463,7 @@ def test_an_absent_run_closes_now_and_its_registration_survives_for_the_sweep(tm
     # 2. Daemon recovers: the sweep discharges the obligation.
     gateway.remove_fails = False
     dc._CUSTODY.clear()
-    dc.reconcile_orphaned_runs(tmp_path, set(), gateway_factory=lambda: gateway)
+    sweep(gateway)
     kinds = _event_types(tmp_path)
     assert "delegate_run_project_retired" in kinds
     assert dc.owned_project_registrations(tmp_path) == []
@@ -473,7 +479,7 @@ def test_an_absent_run_closes_now_and_its_registration_survives_for_the_sweep(tm
         run_id="run-gone-2", task_id="t-b", route_id="r", model="m",
         project_id="prj-2", project_owned=True, ledger_root=str(tmp_path), **owner_facts("store-a")))
     dc._CUSTODY.clear()
-    out = dc.reconcile_orphaned_runs(tmp_path, set(), gateway_factory=lambda: _AllGone())
+    out = sweep(_AllGone())
     assert [o["action"] for o in out] == ["absent"]
     assert dc.open_runs(tmp_path) == []
     dc._CUSTODY.clear()

@@ -12,9 +12,14 @@ one typed ``notice`` beside it in the row's ``progress_meta`` (``fields``):
 * ``template`` and ``values`` — constant English with optional ``{name}`` slots (``phrase``). Values stay literal,
   except for explicit ``terms`` naming slots whose values are closed English UI labels, with the text and optional
   scope or code of their selector independent of the stored English. ``parts`` can carry several
-  such clauses in one row (for example, one save changes multiple settings).
+  such clauses in one row (for example, one save changes multiple settings);
+* ``lines`` — instead, a projection of the stored Stop receipt: each line is a literal string, said as written in
+  every language (a blank, the agent's own words), or a list of such clauses joined by one space. The row's ``text``
+  is exactly their English (``lines_text``); a reader that cannot say every clause says that text, never a lookup
+  of it whole.
 
-The row keeps it through persistence, history and live delivery (``message_ingress``, ``gateway.history``). The window
+The canonical dialogue keeps one-line notices; a Stop's separate receipt and pending send keep its lines so a prior
+host replays the same canonical row. History and live delivery project the lines, not a localized identity. The window
 can repaint it when translations arrive; Copy reads the displayed line. Older rows without a notice keep the prefix
 table in ``web/modules/host_notice_text.js``. Telegram takes ``notice_line`` and, since it has no Details, shows
 the ``instruction`` below that line and never the raw details (``with_instruction``). The mind
@@ -321,6 +326,65 @@ def _english_part(part: Mapping[str, Any]) -> str:
     return str(part.get("template") or "").format_map(_Slots(part.get("values") or {}))
 
 
+def clause(template: str, *, terms: TermRefs | None = None, **values: Any) -> Dict[str, Any]:
+    """One clause of a notice line: constant English, its literal values and any closed terms. A clause without
+    words (a mark, ``{lead}`` holding a sentence as written) is never looked up nor offered for translation."""
+    return _part({"template": template, "values": values, "terms": terms})
+
+
+def _lines(raw: Any) -> Optional[list]:
+    """The notice's lines, normalized; ``None`` for any other shape (the row's stored English then stands)."""
+    if not isinstance(raw, list) or not raw:
+        return None
+    lines: list = []
+    for line in raw:
+        if isinstance(line, str):
+            lines.append(line)
+        elif isinstance(line, list) and line and all(
+                isinstance(part, Mapping) and isinstance(part.get("template"), str) and part["template"]
+                and host_slot_fields(part["template"]) is not None for part in line):
+            lines.append([_part(part) for part in line])
+        else:
+            return None
+    return lines
+
+
+def lines_text(lines: list) -> str:
+    """The English of a notice's lines: one space between a line's clauses, a newline between lines."""
+    return "\n".join(line if isinstance(line, str) else " ".join(_english_part(part) for part in line)
+                     for line in lines)
+
+
+def lines_fields(code: str, lines: list) -> Dict[str, Any]:
+    """A lines-only notice beside its exact English; ``code`` names the producer in diagnostics only.
+
+    Older readers ignore this projection without a code. Its typed lines belong to the producing
+    receipt and outbox; the shared dialogue append stays identical on either side of Restore."""
+    if (made := _lines(lines)) is None:
+        log.warning("host notice %s: malformed lines dropped; the row's English stands", code)
+        return {}
+    return {"notice": {"lines": made}}
+
+
+def _said_clause(part: Mapping[str, Any], localized) -> str | None:
+    """A clause of a notice's lines in the reader's language. One without words (a mark, a slot holding a sentence or
+    a raw code as written) is never looked up, so no imported entry can reword, repeat or prefix it: its values stand
+    as written and only its closed terms are read."""
+    if _WORD.search(_SLOT_TOKEN.sub("", part["template"])):
+        return _localized_part(part, localized)
+    terms = {key: localized(ref["text"], code=ref.get("code", ""), scope=ref.get("scope", ""))
+             for key, ref in (part.get("terms") or {}).items()}
+    return None if None in terms.values() else part["template"].format_map(_Slots({**part["values"], **terms}))
+
+
+def _localized_lines(lines: list, localized) -> str | None:
+    """Every clause in the reader's language and every literal line as written; ``None`` if any clause lacks words."""
+    said = [line if isinstance(line, str) else [_said_clause(part, localized) for part in line] for line in lines]
+    if any(not isinstance(line, str) and None in line for line in said):
+        return None
+    return "\n".join(line if isinstance(line, str) else " ".join(line) for line in said)
+
+
 def composed(code: str, parts: list[dict]) -> Tuple[str, Dict[str, Any]]:
     """Several independent clauses in one English row and one structured notice."""
     meta = fields(code, parts=parts)
@@ -358,12 +422,14 @@ def carried(kwargs: Mapping[str, Any], said: Optional[Mapping[str, Any]]) -> Dic
 def notice_of(row: Mapping[str, Any]) -> Dict[str, Any]:
     """The row's typed notice, or ``{}`` for every row written without one."""
     notice = row.get("notice") if isinstance(row, Mapping) else None
-    return dict(notice) if isinstance(notice, Mapping) and str(notice.get("code") or "") else {}
+    return dict(notice) if isinstance(notice, Mapping) and ("lines" in notice or str(notice.get("code") or "")) else {}
 
 
 def stored(row: Mapping[str, Any]) -> Dict[str, Any]:
     """Stored fields only; reader language and step fallback are projections."""
     notice = notice_of(row)
+    if "lines" in notice:
+        return {}  # older generations omit this projection when replaying the same canonical append
     kept: Dict[str, Any] = {key: str(notice[key]) for key in ("code", "step", "details", "instruction")
                             if notice.get(key)}
     parts = notice.get("parts")
@@ -413,9 +479,12 @@ def line_parts(row: Mapping[str, Any], lang: Optional[str] = None, *, drive_root
              and row.get("pause_reason") == "authority")
     if not (notice or pause):
         return text, ""
-    step = str(notice.get("step") or "")
+    lines = _lines(notice["lines"]) if "lines" in notice else None
+    if "lines" in notice and (lines is None or lines_text(lines) != text):
+        return text, ""  # not exactly these words: they stand as written, never looked up whole
+    step = "" if lines else str(notice.get("step") or "")
     step_text = STEPS.get(step, "")
-    parts = notice.get("parts") or ([notice] if notice.get("template") else [])
+    parts = [] if lines else notice.get("parts") or ([notice] if notice.get("template") else [])
     english_text = " ".join(_english_part(part) for part in parts) if parts else text
     from ouroboros import i18n_memory as memory
     from ouroboros.ui_language import is_english, normalize_language_tag
@@ -444,8 +513,9 @@ def line_parts(row: Mapping[str, Any], lang: Optional[str] = None, *, drive_root
             missing[key] = source
         return None
 
-    trusted = record_misses and not parts and text in _fixed_phrases().get(notice.get("code"), ())
-    said = ([_localized_part(part, localized) for part in parts] if parts else [localized(text, offer=trusted) if text else ""])
+    trusted = record_misses and not parts and not lines and text in _fixed_phrases().get(notice.get("code"), ())
+    said = ([_localized_lines(lines, localized)] if lines else [_localized_part(part, localized) for part in parts]
+            if parts else [localized(text, offer=trusted) if text else ""])
     next_step = localized(step_text, code="notice.step." + step) if step_text else ""
     if missing:
         _offer_misses(missing, root, tag, int(doc.get("revision") or 0), host_template=True)
@@ -507,13 +577,33 @@ def with_instruction(row: Mapping[str, Any], line: str) -> str:
 
 
 def view(row: Mapping[str, Any], *, drive_root: Optional[pathlib.Path] = None, record_misses: bool = False,
-         lang: Optional[str] = None) -> Dict[str, Any]:
+         lang: Optional[str] = None, stop_notices: Optional[Mapping[tuple, dict]] = None) -> Dict[str, Any]:
     """The notice a reader is sent with a row (its live frame, a history read): the stored fields plus ``line``, the
     assembled phrase and step in the install's language, and ``phrase``, that line's phrase alone (a reader that sets
     the step under the phrase). ``{}`` for a row without a notice. Only the send passes ``record_misses``; a read
     (history, search, an operation) neither writes nor wakes the generator."""
-    notice = {} if _authored(row) else stored(row)
-    if not notice:
+    if _authored(row):
+        return {}
+    raw = notice_of(row)
+    if not raw and stop_notices:
+        from ouroboros.owner_stop_receipt import saved_notice_key
+
+        raw = stop_notices.get(saved_notice_key(row), {})
+    if "lines" in raw:
+        # The reader assembles the lines itself and gets no ``line``: an older window takes a notice's line for the
+        # row's words and looks that text up whole, where an imported entry could replace the agent's own words.
+        text = row.get("text") if row.get("text") is not None else row.get("content")
+        lines = _lines(raw["lines"])
+        if lines is None or lines_text(lines) != str(text or ""):
+            return {}
+        notice = {"lines": lines}
+        if record_misses:
+            try:
+                line_parts({**row, "notice": notice}, lang, drive_root=drive_root, record_misses=True)
+            except Exception:  # offering words never holds the row
+                log.debug("host notice lines not offered", exc_info=True)
+        return {"notice": notice}
+    if not (notice := stored(row)):
         return {}
     try:
         parts = line_parts({**row, "notice": notice}, lang, drive_root=drive_root, record_misses=record_misses)
@@ -649,7 +739,7 @@ def is_coalescible_machine_notice(row: Mapping[str, Any], author: Mapping[str, A
     if kind in SIGNED_HOST_TYPES:
         return False
     notice = notice_of(row)
-    if not notice or any(notice.get(key) for key in ("template", "values", "parts")):
+    if not notice or any(notice.get(key) for key in ("template", "values", "parts", "lines")):
         return False
     return True
 

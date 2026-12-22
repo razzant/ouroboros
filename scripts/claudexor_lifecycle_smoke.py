@@ -383,6 +383,7 @@ def lifecycle(seconds):
     from ouroboros.claudexor_daemon import ensure_owned_gateway, get_owned_daemon, owned_config_dir
     from ouroboros.claudexor_runtime import managed_runtime_root
     from ouroboros.config import DATA_DIR
+    from ouroboros.delegate_custody_reconcile import retire_registrations
     from ouroboros.owner_continue import continuation_offer
     from ouroboros.platform_layer import request_process_tree_kill
     from ouroboros.task_status import load_effective_task_result
@@ -434,10 +435,12 @@ def lifecycle(seconds):
         require(b2.daemon_store_id == facts['absent_run_store'], 'start_store_unbound', bound=b2.daemon_store_id)
         settle(second, gateway, b2, seconds, 'succeeded')
 
-        # Deferred registrations must be swept even when no orphan run remains.
+        # Deferred registrations must be retired even when no orphan run remains: the server's own duty does it, and
+        # this fixture, which has no server, runs that duty once over its whole and idle census.
         owner_result(DATA_DIR, first.task_id, status='completed')
         owner_result(DATA_DIR, second.task_id, status='failed', reason_code='worker_crash_signal')
         custody.reconcile_orphaned_runs(DATA_DIR, set())
+        retire_registrations(DATA_DIR, lambda: (set(), ()))
         after = custody.replay(DATA_DIR)
         finished, retained = after[a.run_id], after[b.run_id]
         require(finished.project_id == a.project_id, 'finished_registration_changed')
