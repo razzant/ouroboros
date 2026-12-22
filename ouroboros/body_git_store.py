@@ -13,12 +13,15 @@ pinned there is left to ``git gc`` (``subagent_worktrees``). Two ordinary events
 So a pass does two things. First ``git gc --auto`` in the foreground of this child: its own lock (``gc.pid``) has a stale
 check, and when to pack, what to prune and how long an unreachable object lives stay Git's rules and the repository's
 configuration. One abandoned lock on any ref makes Git before 2.53 refuse as a whole: it then runs again without its
-steps on refs and reflogs, and the row names the lock, which stays, since nobody knows its owner is gone. Then a marked store is made whole: what any commit it holds needs and it lacks is brought from the remotes
-that promised it, and only when nothing in use is missing does the mark go. In that order, since ``git gc`` in an unmarked
-store fails on the first missing object, and a commit that lost its promise could not be read: not even an explicit fetch
-brings the rest once a ref names it. A pack Git marked (``.promisor``) counts as a mark, so what a filtered fetch still
-under way leaves behind is completed by the next pass, from the app's update source. So is an unmarked store in which
-the collection failed on a missing object (a mark taken off by hand).
+steps on refs and reflogs, and the row names the lock, which stays, since nobody knows its owner is gone.
+
+Then a marked store is made whole: what any commit it holds needs and it lacks is brought from the remotes that promised
+it, and the mark goes once nothing is missing but what nothing in use needs and every remote said it does not have. In
+that order, since ``git gc`` in an unmarked store fails on the first missing object, and a commit that lost its promise
+could not be read: not even an explicit fetch brings the rest once a ref names it. A pack Git marked (``.promisor``)
+counts as a mark, so what a filtered fetch still under way leaves behind is completed by the next pass, from the app's
+update source. So is an unmarked store in which the collection failed on a missing object (a mark taken off by hand).
+After objects came Git decides about a collection once more.
 
 A store that cannot be completed keeps its mark, is still collected, and its row says so (Storage, beside the program).
 Only a checkout the app manages (``ouroboros-managed.json``) is looked at: a developer's own clone, partial by choice
