@@ -508,10 +508,8 @@ async def _authorized_owner(api, client, update, pinned_chat: str, lang: str) ->
     message = update.get("message") or {}
     chat = ((callback.get("message") or {}).get("chat") or (message.get("chat") or {}))
     sender = callback.get("from") or message.get("from") or {}
-    try:
-        chat_id, user_id = int(chat.get("id") or 0), int(sender.get("id") or 0)
-    except (AttributeError, TypeError, ValueError, OverflowError):
-        return None
+    # Ids that cannot be read raise: the update's own turn reports them, a lookahead counts nobody (_from_owner).
+    chat_id, user_id = int(chat.get("id") or 0), int(sender.get("id") or 0)
     if chat_id <= 0 or user_id <= 0:
         return None
     if not pinned_chat:
