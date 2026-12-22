@@ -829,32 +829,41 @@ def _home(owner, waiter):
     return list(_prepared_binding(owner, primary["model"], primary["use_local"], primary["role"], waiter))
 
 
-def carry_overload_return(owner, choice, failure, role, answer):
-    """Only on adoption. A second spare inherits the same deadline, never one of its own trial failures."""
+def primary_overload(owner, failure):
+    """Origin shared by first-spare admission and adoption. Only adoption needs a date."""
     from ouroboros.loop_transport import ended_provider_failure
     from ouroboros.model_wait import current_model_wait
     from ouroboros.route_choice import opening_choice
 
+    primary = getattr(owner, "primary_route", None)
+    if (failure.get("failure_cause") != "overload" or not primary or not _overload_enabled(owner)
+            or getattr(owner, "route_choice", None) != opening_choice(owner) or getattr(owner, "_lead_return_from", None)
+            or failure.get("overload_role") != primary["role"] or not failure.get("llm_call_id")
+            or failure.get("failure_code") != "provider_transient" or not ended_provider_failure(failure)
+            or failure.get("failure_generation") not in ("not_started", "unknown") or failure.get("model_output_received")):
+        return None
+    binding = _request_binding(failure)
+    return binding if binding == _home(owner, current_model_wait()) else None
+
+
+def carry_overload_return(owner, choice, failure, role, answer):
+    """Only on adoption. A second spare inherits the same deadline, never one of its own trial failures."""
+    from ouroboros.model_wait import current_model_wait
+
     previous = getattr(owner, "route_choice", None) or {}
     pending = previous.get("overload_return")
-    if not pending and failure.get("failure_cause") != "overload":
-        return
-    if not _overload_enabled(owner) or not getattr(owner, "primary_route", None):
-        return
-    home, spare = _home(owner, current_model_wait()), _request_binding(answer)
-    if not spare or spare == home or not answer.get("llm_call_id"):
-        return
-    if not pending:
-        # A terminal SSE refusal may leave generation unknown. overload_role is stamped only on received
-        # failed operations with neither answer nor usage/cost evidence of work, never on a lost reply.
-        if (previous != opening_choice(owner) or getattr(owner, "_lead_return_from", None)
-                or failure.get("overload_role") != owner.primary_route["role"] or _request_binding(failure) != home
-                or failure.get("failure_code") != "provider_transient" or not ended_provider_failure(failure)
-                or failure.get("failure_generation") not in ("not_started", "unknown") or failure.get("model_output_received")
-                or not failure.get("retry_after_until_ts") or not failure.get("llm_call_id")):
+    if pending:
+        if not _overload_enabled(owner) or not getattr(owner, "primary_route", None):
+            return
+        home = _home(owner, current_model_wait())
+    else:
+        if not failure.get("retry_after_until_ts") or not (home := primary_overload(owner, failure)):
             return
         pending = {"primary": home, "role": owner.primary_route["role"], "until": failure["retry_after_until_ts"],
                    "refusal": failure["llm_call_id"]}
+    spare = _request_binding(answer)
+    if not spare or spare == home or not answer.get("llm_call_id"):
+        return
     if pending["primary"] == home and pending["role"] == owner.primary_route["role"]:
         choice["overload_return"] = {**pending, "spare": spare, "spare_role": role}
         if answer.get("awaiting_answer"):

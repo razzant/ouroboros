@@ -979,7 +979,8 @@ def test_replacement_spare_needs_a_whole_reply_before_the_due_trial(main_call, m
 @pytest.mark.parametrize("delay,repeat,third", [(None, False, False), (337000, False, False),
                                                (None, True, False), (None, True, True), (None, "length", True),
                                                (None, "empty_first", True), (None, "empty_second", True),
-                                               (None, "limit_first", True)])
+                                               (None, "limit_first", True), (337000, "prose_first", True),
+                                               (337000, "prose_second", True)])
 def test_incomplete_first_spare_cannot_supply_a_solve_or_switch(main_call, monkeypatch, clock, delay, repeat, third):
     row, state = _cut()
     row["problem"]["context"] = {}
@@ -999,6 +1000,10 @@ def test_incomplete_first_spare_cannot_supply_a_solve_or_switch(main_call, monke
                                       bound_host_row(CONTEXT_FACTS_NAME, "current")])
         monkeypatch.setattr(recovery, "_smaller_request", lambda *a: pytest.fail("overload episode tried to reclaim"))
         spare.insert(0 if repeat == "empty_first" else 1, _cut)
+    elif repeat in ("prose_first", "prose_second"):
+        limited, _ = _cut()
+        limited["message"]["content"] = "limited prose"
+        spare.insert(0 if repeat == "prose_first" else 1, (limited, state))
     elif repeat in ("length", "limit_first"):
         limited, _ = _cut()
         limited["message"] = row["message"]
@@ -1014,7 +1019,8 @@ def test_incomplete_first_spare_cannot_supply_a_solve_or_switch(main_call, monke
     rejected = run.usage["llm_call_refs"][first:first + (2 if repeat else 1)]
     assert len(rejected) == (2 if repeat else 1) and not any(ref.get("usable_solve_response") for ref in rejected)
     informed = str(run.uploads[first + 1][0]["messages"])
-    if repeat != "empty_first":
+    assert "limited prose" not in informed and "limited prose" not in run.text
+    if repeat not in ("empty_first", "prose_first"):
         assert "NOT STARTED" in informed
     assert not run.usage.get("primary_return_results")
     assert "during the return trial" not in informed
@@ -1024,6 +1030,28 @@ def test_incomplete_first_spare_cannot_supply_a_solve_or_switch(main_call, monke
         assert run.text == "alternative"
     else:
         assert "unfinished" not in run.text
+
+
+def test_established_spare_keeps_ordinary_output_recovery_before_deadline(main_call, monkeypatch, clock):
+    from ouroboros.context_budget import bound_host_row
+    from ouroboros.loop_messages import CONTEXT_FACTS_NAME
+
+    main_call[0].messages.extend([bound_host_row(CONTEXT_FACTS_NAME, "old " * 10000),
+                                  bound_host_row(CONTEXT_FACTS_NAME, "current")])
+    run = _scripted_round(main_call, monkeypatch, [SIBLING], {
+        A: [_overload()], B: [_step(clock, 10), _cut, _cut, _says("smaller")]})
+    assert run.models == [A, B, B, B, B] and run.text == "smaller"
+    assert len(str(run.uploads[-1][0]["messages"])) < len(str(run.uploads[-2][0]["messages"]))
+
+
+def test_spare_overload_alone_preserves_ordinary_length_progress(main_call, monkeypatch, clock):
+    limited, state = _cut()
+    limited["message"]["content"] = "kept progress"
+    run = _scripted_round(main_call, monkeypatch, [SIBLING, THIRD], {
+        A: [_BAD], B: [_step(clock, 10), _overload(None)], C: [(limited, state), _says("whole")]})
+    assert run.models[-2:] == [C, C] and run.text == "whole"
+    assert "kept progress" in str(run.uploads[-1][0]["messages"])
+    assert not run.usage.get("primary_return_results")
 
 
 @pytest.mark.parametrize("reason", ["content_filter", None, "max_output_tokens"])
@@ -1056,7 +1084,8 @@ def test_responses_spare_keeps_incomplete_evidence_out_of_salvage(main_call, mon
     run = _scripted_round(main_call, monkeypatch, [SIBLING], {A: [_overload(), _BAD], B: [_says("stub")]})
     assert replies
     if reason == "max_output_tokens":
-        assert run.text == "whole" and "spare fragment" in str(replies[1])
+        assert run.text == "whole" and "spare fragment" not in str(replies[1])
+        assert "partial reply was not accepted" in str(replies[1])
     else:
         assert latest_llm_response_text(ctx.drive_root, "task-one") == "spare fragment"
         assert latest_llm_response_text(ctx.drive_root, "task-one", for_answer=True) == ""

@@ -639,28 +639,27 @@ def returning(ctx):
     return (getattr(ctx.tools._ctx, "route_choice", None) or {}).get("overload_trial")
 
 
-def _overload_entry(ctx):
-    from ouroboros.primary_route_observation import _overload_enabled
+def _overload_origin(ctx):
+    """Only the handover, not later ordinary work on the established spare."""
+    from ouroboros.primary_route_observation import primary_overload
 
-    entry = getattr(ctx, "fallback_entry_failure", None) or {}
-    return entry if entry.get("overload_role") and _overload_enabled(ctx.tools._ctx) else {}
+    owner = ctx.tools._ctx
+    pending = (getattr(owner, "route_choice", None) or {}).get("overload_return")
+    if pending and (pending.get("awaiting_answer") or getattr(ctx, "fallback_is_primary", None) is False):
+        return pending["primary"]
+    return primary_overload(owner, getattr(ctx, "fallback_entry_failure", None) or {})
 
 
 def requires_whole_reply(ctx):
     """The return and the recovery of an already rejected spare both need a whole reply.
     The latter carries no permission to try the primary, even when the next cut changes type.
     """
-    if returning(ctx) or (ctx.accumulated_usage.get(KEY) or {}).get("overload_recovery"):
-        return True
-    # A dated choice keeps the rejection scope across ordinary length recovery.
-    # Without a date there will be no such choice, so keep cuts in the episode from the start.
-    entry = _overload_entry(ctx)
-    return bool(entry and not entry.get("retry_after_until_ts"))
+    return bool(returning(ctx) or (ctx.accumulated_usage.get(KEY) or {}).get("overload_recovery") or _overload_origin(ctx))
 
 
 def return_context(ctx):
     """The response writer runs before adoption, including on the very first spare."""
-    if _overload_entry(ctx) or requires_whole_reply(ctx) or (getattr(ctx.tools._ctx, "route_choice", None) or {}).get("overload_return"):
+    if requires_whole_reply(ctx) or (getattr(ctx.tools._ctx, "route_choice", None) or {}).get("overload_return"):
         return ctx
     return None
 
@@ -765,13 +764,11 @@ def call(ctx: Any, ordinary_call: Any) -> tuple:
         usage[KEY] = {"stage": stage, "owner_revision": _owner_revision(ctx),
                       "tried": [trial["primary"] if trial else binding(ctx)], "first": dict(usage.get("_last_llm_output_exhausted") or {}),
                       "first_call": {name: first_call.get(name) for name in ("llm_call_id", "physical_attempt_id")}}
-        if not trial and return_context(ctx) is not None:
-            from ouroboros.primary_route_observation import _request_binding
-
+        if not trial and ((overloaded := _overload_origin(ctx)) or usage[KEY]["first"].get("trial_cut")):
             # Remember the origin, not the shape of the first reply. Even an
             # empty length cut can start recovery after an undated overload.
             usage[KEY]["overload_recovery"] = True
-            if overloaded := _request_binding(_overload_entry(ctx)):
+            if overloaded:
                 usage[KEY]["tried"].append(overloaded)
         if stage != "fallback":  # a return saves the answering spare's projection in save_return_walk
             _loop()._append_or_merge_user_message(ctx.messages, _loop()._output_exhausted_notice(usage[KEY]["first"]))
