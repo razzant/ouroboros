@@ -290,6 +290,12 @@ def late_receipt_eligible(row: Optional[Dict[str, Any]]) -> bool:
         row.get("state") == "unresolved" or is_abandoned_settlement(row))
 
 
+def known_model_outcome(row: Dict[str, Any]) -> bool:
+    """Whether ``model_response`` says how the reply ended; an absent or ``unknown`` one does not."""
+    response = row.get("model_response")
+    return isinstance(response, dict) and response.get("outcome") in ("accepted", "failed")
+
+
 def provider_price_refinable(row: Optional[Dict[str, Any]]) -> bool:
     """Exact attempt price refinement is independent of physical ownership."""
     return bool(row) and row.get("kind", "attempt") == "attempt" and (

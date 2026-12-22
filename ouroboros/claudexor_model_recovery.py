@@ -143,7 +143,8 @@ def operation_receipt(result: dict, operation_state: str | None, *, dispatch_sta
     context = context if isinstance(context, dict) else {}
     failure = context.get("failure")
     typed_cause = failure.get("cause") if isinstance(failure, dict) else None
-    if outcome == "failed" and isinstance(typed_cause, str) and typed_cause in CLAUDEXOR_FAILURE_CAUSES:
+    if (outcome == "failed" and isinstance(typed_cause, str) and typed_cause in CLAUDEXOR_FAILURE_CAUSES
+            and not (cause and typed_cause == "unknown")):  # an unknown cause explains less than the refusal's code
         cause = typed_cause
     receipt = {"outcome": "failed"}
     if cause:
@@ -233,6 +234,19 @@ def _retained_lookup_identity(request: dict) -> dict:
         return {}
     return {"idempotency_key": request["invocation_id"], "credit_approval": request["creditApproval"],
             **{flag: request[flag] for flag in _CAPTURE_FLAGS}}
+
+
+def _keep_unpriced_outcome(drive_root, response: ModelResponse, evidence: dict) -> None:
+    """A bill that cannot be read stays owed: the row keeps its state and late receipt and gains the known reply."""
+    from ouroboros import usage_store
+
+    attempt_id, outcome = response.model_observation
+    try:
+        with usage_store.hold(drive_root) as txn:
+            if current := txn.attempt(attempt_id):
+                txn.keep_model_response(current, {"model_response": outcome, **evidence})
+    except Exception:
+        log.exception("Failed to keep the outcome of an unpriced model receipt: %s", attempt_id)
 
 
 def recover_model_attempt(drive_root, row: dict, *, gateway_factory=None, owned=None, credit_only=False):
@@ -370,12 +384,12 @@ def recover_model_attempt(drive_root, row: dict, *, gateway_factory=None, owned=
             return "abandoned", evidence, None, False
         response = observed_model_result(result, attempt_id, operation_state, image=image, dispatch_state=dispatch_state)
         kind = request.get("request_kind", "chat")
-        usage, cost, final = model_operation_usage(response, row.get("effort"), request_kind=kind)
-        _, outcome = response.model_observation
-        prior = row.get("model_response")
-        if outcome["outcome"] == "unknown" and isinstance(prior, dict) and prior.get("outcome") in ("accepted", "failed"):
-            outcome = prior  # the row's revision also fences this earlier observation
-        reported = ModelResponse({**usage, **evidence}, attempt_id, outcome)
+        try:
+            usage, cost, final = model_operation_usage(response, row.get("effort"), request_kind=kind)
+        except Exception:
+            _keep_unpriced_outcome(drive_root, response, evidence)
+            raise
+        reported = ModelResponse({**usage, **evidence}, *response.model_observation)
         if image:
             reported.verified_image_source = raw, response.verified_images
         return "settled", reported, cost, final

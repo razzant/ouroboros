@@ -145,7 +145,9 @@ types match its encoding. No network work runs in the transaction.
   keeps its remedy even if another observed margin is smaller. An exhausted original cap with
   an unverified exported decision calls for verifying that record, not another raise.
 - `Txn.record_evidence` CAS-writes physical failure, its transport fact, account-credit
-  selection and opaque provider bindings in `extra`, without changing money. Before retry, private CAS
+  selection and opaque provider bindings in `extra`, without changing money. A Claudexor receipt
+  whose bill lost the race or cannot be read leaves its known outcome on the open row the same way
+  (`Txn.keep_model_response`); `unknown` never replaces it. Before retry, private CAS
   retains the failure source, including HTTP-200 errors. Administrative closure,
   answer completeness and final money are separate. Only bound host timings
   (`physical_timing_fields`) supply `duration_ms`/`ttft_ms`; late receipts keep them.
@@ -328,7 +330,9 @@ Claudexor's per-attempt `extra.model_response` holds `outcome` (`accepted`,
 chat counts as accepted; usable answers exclude whitespace-only text without
 tool calls. Substitutions and rejected replies (including images with a problem
 or no images) count as failed. A refused attempt can have an open bill. Recovery
-records the same operation's outcome, retaining `physical_failure`. Reports use
+records the same operation's outcome, retaining `physical_failure`. A dispatched
+attempt with a proven reply counts under that outcome instead of `open_calls`,
+even if recovery could not read the bill. Reports use
 only the ledger, never legacy call manifests (file I/O per call, and an engine's
 completion cannot prove host acceptance), so unconfirmed legacy outcomes remain
 unresolved. A live duration spans create to the accepted reply, including

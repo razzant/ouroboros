@@ -169,6 +169,18 @@ def test_route_reports_keep_usable_messages_and_typed_processing_refusals_distin
                                           {"status": 429, "words": "rate_limit", "count": 1}]
 
 
+@pytest.mark.parametrize("code,typed,cause", [
+    ("response_rejected", "unknown", "response_rejected"),
+    ("processing_unavailable", "unknown", "processing_unavailable"),
+    ("processing_unavailable", "rate_limit", "rate_limit"),
+])
+def test_unknown_typed_cause_never_replaces_a_named_refusal_code(code, typed, cause):
+    from ouroboros.claudexor_model_recovery import operation_receipt
+
+    refused = {"outcome": "failed", "problem": {"code": code, "context": {"failure": {"cause": typed}}}}
+    assert operation_receipt(refused, "failed") == {"outcome": "failed", "cause": cause}
+
+
 def test_inspect_route_counts_received_failure_even_when_settlement_fails(setup, monkeypatch):
     root, gateway, client = setup
     case = _load_fixture_cases()["sse_error_server_is_overloaded"]
@@ -231,6 +243,41 @@ def test_received_503_survives_cash_extraction_failure(setup, monkeypatch, persi
         assert (stats["failed_calls"], stats["accepted_calls"], stats["unresolved_calls"]) == (1, 0, 0)
         assert stats["settled_calls"] == stats["duration_samples"] == 0 and stats["cost"] is None
         assert stats["failure_causes"] == [{"status": 503, "words": "overload", "count": 1}]
+
+
+def test_recovery_keeps_a_received_refusal_when_price_extraction_fails(setup, monkeypatch):
+    from ouroboros import claudexor_model_recovery, usage_accounting as ua
+    from ouroboros.observability import persist_call
+
+    root, gateway, _ = setup
+    reservation = ua.reserve_attempt(ua.AttemptRequest(model=MODEL, provider="claudexor", drive_root=root))
+    ua.mark_dispatched(reservation)
+    before, = ledger_rows(root)
+    persist_call(root, task_id=before["task_id"], call_id=f"{reservation.attempt_id}_model_request",
+                 call_type="llm_claudexor_request", payload={"messages": []}, keep_raw=True,
+                 manifest={"invocation_id": reservation.attempt_id, "operation_id": "op-0"})
+    case = _load_fixture_cases()["http_503_overload_retry_after"]
+    gateway.results = [result(outcome="failed", problem=case["problem"], cash=0.25, knowledge="exact")]
+
+    def unreadable(_value):
+        raise OSError("cash extraction failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(claudexor_model_recovery, "provider_cost_value", unreadable)
+        with pytest.raises(OSError, match="cash extraction failed"):
+            llm_claudexor.recover_model_attempt(root, before, gateway_factory=lambda: gateway)
+    kept, = ledger_rows(root)
+    assert kept == {**before, "revision": before["revision"] + 1,
+                    "model_response": {"outcome": "failed", "cause": "overload", "status": 503}}
+    assert kept["state"] == "dispatched" and kept.get("cost_usd") is None
+    for stats in (_inspect(root, monkeypatch, route=MODEL), observe_route(root, monkeypatch, MODEL)):
+        assert (stats["calls"], stats["open_calls"], stats["failed_calls"]) == (1, 0, 1)
+        assert stats["settled_calls"] == 0 and stats["cost"] is None
+        assert stats["failure_causes"] == [{"status": 503, "words": "overload", "count": 1}]
+    disposition, usage, cost, final = llm_claudexor.recover_model_attempt(root, kept, gateway_factory=lambda: gateway)
+    assert disposition == "settled" and gateway.reads == ["op-0"] and len(gateway.acks) == 1 and not gateway.creates
+    stored = ua.settle_attempt(reservation, usage, cost_usd=cost, cost_final=final, expected_revision=kept["revision"])
+    assert stored["cost_usd"] == 0.25 and stored["model_response"] == kept["model_response"]
 
 
 def test_claudexor_duration_spans_create_through_result_read(setup, monkeypatch):

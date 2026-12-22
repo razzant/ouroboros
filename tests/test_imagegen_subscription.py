@@ -99,6 +99,29 @@ def invoke(ctx, **kwargs):
     return registry.execute_result("generate_image", {"prompt": "paint", "model": "claudexor::codex=requested-image", **kwargs})
 
 
+def rate_limited(wire):
+    """The engine's terminal answer is an HTTP 429 image refusal with an exact cash receipt."""
+    wire.lifecycle = "failed"
+    wire.native["cost"].update(cashUsd=0.01, knowledge="exact")
+    wire.native.update(outcome="failed", images=[],
+                       problem={"code": "provider_failed", "message": "Limited", "retryable": True,
+                                "context": {"httpStatus": 429, "failure": {"cause": "rate_limit"}}})
+    wire.result = _bytes(wire.native)
+
+
+def route_reports(root, monkeypatch, route):
+    """The ``empirical`` section as ``inspect_route`` and ``GET /api/route-observation`` each show it."""
+    from types import SimpleNamespace
+
+    from ouroboros.route_inspection import inspect_route_tool
+    from tests._openrouter_wire import observe_route
+
+    with monkeypatch.context() as patch:
+        patch.setattr("ouroboros.llm_claudexor.metadata_gateway", lambda *a, **kw: None)
+        tool = inspect_route_tool(SimpleNamespace(drive_root=root), route=route, request_kind="image")
+        return json.loads(tool)["empirical"], observe_route(root, patch, route)
+
+
 def test_subscription_edit_whole_result_ack_after_durable_retention(engine, ctx):
     from ouroboros.artifacts import task_artifact_dir_path
     from ouroboros.usage_accounting import read_usage_records
@@ -279,19 +302,10 @@ def test_explicit_delivery_consumes_generated_artifact_without_regeneration(engi
 
 @pytest.mark.parametrize("retain_fails", [False, True], ids=["retained", "private-write-failed"])
 def test_terminal_refusal_preserves_engine_cash_receipt_and_text_quota(engine, ctx, monkeypatch, retain_fails):
-    from types import SimpleNamespace
-
-    from ouroboros.route_inspection import inspect_route_tool
     from ouroboros.usage_accounting import read_usage_records
-    from tests._openrouter_wire import observe_route
 
     wire = ImageWire()
-    wire.lifecycle = "failed"
-    wire.native["cost"].update(cashUsd=0.01, knowledge="exact")
-    wire.native.update(outcome="failed", images=[],
-                       problem={"code": "provider_failed", "message": "Limited", "retryable": True,
-                                "context": {"httpStatus": 429, "failure": {"cause": "rate_limit"}}})
-    wire.result = _bytes(wire.native)
+    rate_limited(wire)
     engine(wire)
 
     def wire_count(method, suffix):
@@ -314,10 +328,7 @@ def test_terminal_refusal_preserves_engine_cash_receipt_and_text_quota(engine, c
         [pending] = read_usage_records(ctx.drive_root)
         assert pending["state"] == "unresolved" and pending.get("cost_usd") is None
         assert pending["model_response"] == {"outcome": "failed", "cause": "rate_limit", "status": 429}
-        monkeypatch.setattr("ouroboros.llm_claudexor.metadata_gateway", lambda *a, **kw: None)
-        tool = json.loads(inspect_route_tool(SimpleNamespace(drive_root=ctx.drive_root),
-                                          route=pending["model"], request_kind="image"))["empirical"]
-        for stats in (tool, observe_route(ctx.drive_root, monkeypatch, pending["model"])):
+        for stats in route_reports(ctx.drive_root, monkeypatch, pending["model"]):
             assert (stats["accepted_calls"], stats["failed_calls"], stats["unresolved_calls"]) == (0, 1, 0)
             assert stats["settled_calls"] == stats["duration_samples"] == 0 and stats["cost"] is None
             assert stats["failure_causes"] == [{"status": 429, "words": "rate_limit", "count": 1}]
@@ -412,19 +423,42 @@ def test_late_receipt_replaces_administrative_unknown_on_original_budget_drive(e
 
 
 def test_private_custody_failure_withholds_whole_ack_and_preserves_recovery_id(engine, ctx, monkeypatch):
+    from types import SimpleNamespace
+
+    from ouroboros.usage_accounting import read_usage_records
+
     wire = engine(ImageWire())
-    retain = ig._retain_call
+    retain, respond, now = ig._retain_call, wire.respond, 10.0
+    def timed(request):  # on the host's clock the engine result takes half a second to arrive
+        nonlocal now
+        response = respond(request)
+        if request.url.path.endswith("/op-one/result"):
+            now += 0.5
+        return response
     def fail(ctx, request_id, model, stage, payload, **facts):
         if "result_json_utf8" in payload:
             raise OSError("fixture disk full")
         return retain(ctx, request_id, model, stage, payload, **facts)
+    monkeypatch.setattr(ig, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(wire, "respond", timed)
     monkeypatch.setattr(ig, "_retain_call", fail)
     result = invoke(ctx)
     assert result.code == "IMAGE_OUTCOME_UNKNOWN", result
     assert _summary(result.text)["operation_id"] == "op-one"
     assert not any(call.url.path.endswith("/ack") for call in wire.calls)
+    # The reply was usable and timed although nothing could be retained or billed yet.
+    [pending] = read_usage_records(ctx.drive_root)
+    assert (pending["state"], pending.get("cost_usd")) == ("unresolved", None)
+    assert (pending.get("model_response"), pending.get("duration_ms")) == ({"outcome": "accepted"}, 500)
+    for stats in route_reports(ctx.drive_root, monkeypatch, pending["model"]):
+        assert (stats["accepted_calls"], stats["failed_calls"], stats["unresolved_calls"]) == (1, 0, 0)
+        assert stats["settled_calls"] == 0 and stats["cost"] is None
+        assert (stats["duration_samples"], stats["duration_ms_p50"]) == (1, 500)
     monkeypatch.setattr(ig, "_retain_call", retain)
     assert _summary(ig._recover_image(ctx, wire.operation[0]))["generated"] == 2
+    [row] = read_usage_records(ctx.drive_root)
+    assert (row["state"], row.get("model_response"), row.get("duration_ms")) == (
+        "settled", {"outcome": "accepted"}, 500)
     assert wire.generation_count == 1
 
 
@@ -588,10 +622,11 @@ def test_accounting_failure_retains_outputs_but_withholds_ack_until_reconciled(e
     assert wire.upload_count == wire.generation_count == 1
 
 
-@pytest.mark.parametrize("receipt", ["settled", "released"])
-@pytest.mark.parametrize("racing_state", ["unresolved", "abandoned", "terminal"])
+@pytest.mark.parametrize(("racing_state", "receipt"), [
+    *((state, receipt) for state in ("unresolved", "abandoned", "terminal") for receipt in ("settled", "released")),
+    ("unresolved", "refused"), ("abandoned", "refused")])
 def test_recovery_cas_loser_requires_durable_accounting_before_whole_ack(
-        engine, ctx, tmp_path, monkeypatch, receipt, racing_state):
+        engine, ctx, tmp_path, monkeypatch, racing_state, receipt):
     import threading
 
     from ouroboros import usage_accounting as usage, usage_store
@@ -607,8 +642,15 @@ def test_recovery_cas_loser_requires_durable_accounting_before_whole_ack(
             "code": "quota_unavailable", "message": "Image quota", "retryable": True,
             "context": {"requestKind": "image"}})
         wire.result = _bytes(wire.native)
+    elif receipt == "refused":
+        rate_limited(wire)
     engine(wire)
     ctx.budget_drive_root = tmp_path / "original-budget"
+    # A refusal the engine answered is a settled attempt; only a never-started one is released.
+    final = "released" if receipt == "released" else "settled"
+    # What the receipt proves about the answer, whatever happens to its bill; a never-started call has none.
+    answered = {"settled": {"outcome": "accepted"},
+                "refused": {"outcome": "failed", "cause": "rate_limit", "status": 429}}.get(receipt)
 
     def original_row():
         with usage_store.read(ctx.budget_drive_root) as txn:
@@ -627,7 +669,7 @@ def test_recovery_cas_loser_requires_durable_accounting_before_whole_ack(
 
     def late_worker_then_transition(reservation, state, **fields):
         transitions.append((state, threading.current_thread().name))
-        if state == "unresolved":
+        if state == "unresolved" and not worker_waiting.is_set():  # the original sender's, parked before recovery
             worker_waiting.set()
             parked.set()
             checked(release_worker.wait(5), "recovery did not release the late worker")
@@ -716,14 +758,27 @@ def test_recovery_cas_loser_requires_durable_accounting_before_whole_ack(
         assert facts["acknowledgement"] == "pending" and facts["warnings"]
         assert "accounting" in " ".join(facts["warnings"]).lower()
         assert not any(call.url.path.endswith("/ack") for call in wire.calls)
-        assert result.code == ("IMAGE_RESULT_INCOMPLETE" if receipt == "settled" else "IMAGE_NOT_DISPATCHED")
+        assert result.code == {"settled": "IMAGE_RESULT_INCOMPLETE", "released": "IMAGE_NOT_DISPATCHED",
+                               "refused": "IMAGE_RATE_LIMITED"}[receipt]
+        if answered:  # the lost bill race keeps the proven answer: no money, no new terminal state
+            lost = original_row()
+            assert lost.get("model_response") == answered and lost.get("cost_usd") is None
+            for stats in route_reports(ctx.budget_drive_root, monkeypatch, lost["model"]):
+                assert (stats["accepted_calls"], stats["failed_calls"], stats["unresolved_calls"]) == (
+                    (1, 0, 0) if receipt == "settled" else (0, 1, 0))
+                assert stats["settled_calls"] == stats["duration_samples"] == 0 and stats["cost"] is None
+                assert stats["failure_causes"] == ([] if receipt == "settled" else
+                                                   [{"status": 429, "words": "rate_limit", "count": 1}])
         # A later explicit recovery reuses this attempt/receipt and can now ACK.
         retry = registry.execute_result("recover_image", {"request_id": request_id})
         assert _summary(retry.text)["acknowledgement"] == "acknowledged"
-    assert original_row()["state"] == receipt and not is_abandoned_settlement(original_row())
+        assert original_row().get("model_response") == answered
+        if receipt == "refused":
+            assert original_row()["cost_usd"] == 0.01
+    assert original_row()["state"] == final and not is_abandoned_settlement(original_row())
     assert wire.generation_count == wire.upload_count == 1
     assert sum(call.url.path.endswith("/ack") for call in wire.calls) == 1
-    assert len(ack_rows) == 1 and ack_rows[0]["state"] == receipt and not is_abandoned_settlement(ack_rows[0])
+    assert len(ack_rows) == 1 and ack_rows[0]["state"] == final and not is_abandoned_settlement(ack_rows[0])
     assert sum(call.method == "POST" and call.url.path == "/v2/model-operations" for call in wire.calls) == 1
     monkeypatch.setattr(usage_store.Txn, "attempts", attempts)
     assert len(usage.read_usage_records(ctx.budget_drive_root)) == 1

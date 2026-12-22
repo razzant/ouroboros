@@ -717,9 +717,11 @@ def stream_shows_work(receipt: dict) -> bool:
 
 
 def physical_timing_fields(source: Any, attempt_id: str) -> dict:
-    """Timing bound to this attempt: its stream receipt, then its dispatch timer."""
+    """Timing bound to this attempt: its stream receipt, then its dispatch timer. A send that raised may hold the
+    timer on its response, or on the model result the adapter had already received."""
     receipt = stream_attempt_receipt(source)
-    for item in (source, getattr(source, "response", None)) if isinstance(source, BaseException) else (source,):
+    slots = ("response", "_model_response") if isinstance(source, BaseException) else ()
+    for item in (source, *(getattr(source, slot, None) for slot in slots)):
         timer = (item.get("_physical_timing") if isinstance(item, dict) and not isinstance(item, ModelResponse)
                  else getattr(item, "_physical_timing", None))
         for carrier in (receipt, timer if isinstance(timer, PhysicalTiming) else None):

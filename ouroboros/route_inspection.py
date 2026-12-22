@@ -166,9 +166,11 @@ def _empirical_route_stats(
         if expected_conn and row_conn and row_conn != expected_conn:
             continue
         if state in ("reserved", "dispatched"):
-            open_calls += 1
-            continue  # still in flight: neither settled nor unresolved
-        if state not in ("settled", "unresolved"):
+            # A recovery can prove the reply while its bill is still at dispatch.
+            if state == "reserved" or provider != "claudexor" or row.get("model_outcome") not in ("accepted", "failed"):
+                open_calls += 1
+                continue
+        elif state not in ("settled", "unresolved"):
             continue
         if expected_conn and not row_conn:
             unattributed_legacy_calls += 1
