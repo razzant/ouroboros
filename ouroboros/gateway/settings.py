@@ -1160,7 +1160,7 @@ def _network_settings_error(request: Request, current: dict, old_settings: dict,
 
         trust_unauth = (_trust_nonlocal_bind_without_password_enabled()
                         or runtime_mode_at_least(get_runtime_mode(), "cyber_pro"))
-        allowed_saved_hosts = {"", "127.0.0.1", "localhost", "::1", "[::1]", "0.0.0.0", "::", "[::]"}
+        allowed_saved_hosts = {"", "127.0.0.1", "localhost", "0.0.0.0"}  # the main listener is IPv4: no other opens
         # A launch password can protect the running process without protecting a newly saved bind on a later boot.
         for before, after, written in ((document, proposed, True), (old_settings, current, False)):
             host = str(after.get(host_key) or "").strip()
