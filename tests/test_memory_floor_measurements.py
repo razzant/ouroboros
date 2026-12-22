@@ -316,7 +316,8 @@ def _hosts(plan):
 
 
 @pytest.mark.parametrize('window,shape,hosts,probes_count,walk_forms', [
-    # Version 2's receipt and physical forms move the old break-even windows.
+    # Version 2's receipt and physical forms move the old break-even windows. The receipt names no readers now: a list of
+    # the two page addresses saves nothing beside it, so the walk leaves them and takes the note's count instead.
     (4765, {}, [('runtime', False), ('installed_skills', False)], 4, 1),
     (5002, {}, [('runtime', False), ('installed_skills', True)], 3, 1),
     # The resident Body Map (26.11.2026) renders this core's '# Architecture' shorter than the old book block did: the
@@ -343,7 +344,7 @@ def test_each_host_address_walks_its_own_shortest_forms(tmp_path, monkeypatch, w
     settled = _near_even_plan(tmp_path / 'settled', monkeypatch, window, **shape)
     assert _hosts(settled) == hosts
     assert settled.projection(settled.initial_mode).memory_facts['floor']['steps'] == {
-        'F2': 2, 'F5': 2, 'F5a': 1}
+        'F2': 2, 'F5': 2, 'F8': 1, 'F8a': 1}
     walks = {str(forms) for kind, _mode, forms, _room in probes if kind == 'walk'}
     assert [kind for kind, *_ in probes] == (['walk', 're-price', 'walk', 're-price'] if probes_count == 4
                                             else ['walk', 're-price', 're-price'])
@@ -890,18 +891,15 @@ def test_holding_receipt_prices_partial_unread_conversation_as_drawn(monkeypatch
         # Two 104-character escaped lines cost 53 together; rounding separately or appending LF costs 54.
         assert mf.view_tokens("\n".join(emitted["conversation_row"])) == whole_tokens
         assert len(emitted["conversation_unread"]) == bool(folded)
-        totals, readers = {}, {}
+        totals = {}
         for kind, members, drawn in ((whole_kind, whole, "conversation_row"),
                                      (folded_kind, folded, "conversation_unread")):
             assert addresses[drawn] == [word["address"] for word in members]
             if members:
-                reader = (f"memory_read(room_id='{remote['room_id']}', rows=true, "
-                          f"from='{members[0]['address']}', to='{members[-1]['address']}')")
                 text = "\n".join(emitted[drawn])
                 assert text in room
                 totals[kind] = mf.view_tokens(text)
-                readers[f"{kind}, {group['label']}: {reader}"] = totals[kind]
-        oracle[cut] = level, totals, readers
+        oracle[cut] = level, totals
 
     escaped, json_chars = Counter(), mv.json_chars
     row_lines = [word["line"] for word in words]
@@ -914,11 +912,8 @@ def test_holding_receipt_prices_partial_unread_conversation_as_drawn(monkeypatch
     monkeypatch.setattr(mv, "json_chars", counted)
     # Price only the two survivors first; the all-folded view adds no raw scans, and the full view adds one.
     for step, cut in enumerate((1, 3, 0, 1)):
-        level, totals, readers = oracle[cut]
-        held = holding_room(snapshot, level)
-        assert held["tokens"] == totals
-        assert len(held["largest"]) == len(readers)
-        assert {reader: tokens for tokens, reader in held["largest"]} == readers
+        level, totals = oracle[cut]
+        assert holding_room(snapshot, level)["tokens"] == totals
         assert escaped == Counter(row_lines[1:] if step < 2 else row_lines)
     assert mv.snapshot_json(snapshot) == before
 
@@ -940,8 +935,6 @@ def test_holding_receipt_reuses_whole_untold_lengths_across_conversation_forms(m
             text = line.removeprefix(word["head"] + " ")
             word.update(rank=1, line=line, text=text, chars=len(text))
             assert mv.json_chars(line) == size
-    # A receipt's bounds are by captured position even when presentation order differs.
-    primary["words"].reverse()
     snapshot = syn.snapshot(conversations=[group])
     before = mv.snapshot_json(snapshot)
     priced_rooms = (primary, secondary, newline_only)
@@ -950,11 +943,6 @@ def test_holding_receipt_reuses_whole_untold_lengths_across_conversation_forms(m
     # 231, 348, 352 escaped chars: dropping LFs or rounding each room alone gives different prices.
     assert prefixes == [59, 88, 89]
     kind = "untold in other conversations"
-    largest = []
-    for room, price, previous in zip(priced_rooms, prefixes, (0, *prefixes[:-1])):
-        ordered = sorted(room["words"], key=lambda w: w["pos"])
-        largest.append([price - previous, f"{kind}, {group['label']}: memory_read(room_id='{room['room_id']}', "
-                        f"rows=true, from='{ordered[0]['address']}', to='{ordered[-1]['address']}')"])
 
     json_chars, scans = mv.json_chars, []
 
@@ -968,7 +956,7 @@ def test_holding_receipt_reuses_whole_untold_lengths_across_conversation_forms(m
               mv.FloorLevel((("F6a", (group["key"],)),))]
     for current in (first, (first + 1) % 3, (first + 2) % 3, first):
         held = holding_room(snapshot, levels[current])
-        assert held == {"tokens": {kind: prefixes[-1]}, "without_lead": {}, "largest": largest,
+        assert held == {"tokens": {kind: prefixes[-1]}, "without_lead": {},
                         "counts": {kind: {"conversations": 1, "counted_rows": 7 if current else 0}}}
         assert scans == joined  # The former path re-escapes all three pieces on the next form.
     assert mv.snapshot_json(snapshot) == before
@@ -1006,13 +994,8 @@ def test_holding_receipt_reuses_whole_host_and_owner_lengths_but_prices_f7_point
         mv.render_room(snapshot, level, part=part)
         assert shown == [(line, word["address"], "address" if line == pointer else "whole")
                          for line, word in zip(lines, words)]
-        totals, readers = {}, {}
-        for kind, left in ((host_kind, 0), (owner_kind, 2)):
-            totals[kind] = mf.view_tokens("\n".join(lines[left:left + 2]))
-            reader = (f"memory_read(room_id='{room['room_id']}', rows=true, "
-                      f"from='{words[left]['address']}', to='{words[left + 1]['address']}')")
-            readers[f"{kind}, {group['label']}: {reader}"] = totals[kind]
-        oracle.append((totals, readers))
+        oracle.append({kind: mf.view_tokens("\n".join(lines[left:left + 2]))
+                       for kind, left in ((host_kind, 0), (owner_kind, 2))})
 
     joined = ["\n".join(full[:2]), "\n".join(full[2:]), "\n".join((pointer, full[3]))]
     json_chars, scans = mv.json_chars, []
@@ -1023,12 +1006,10 @@ def test_holding_receipt_reuses_whole_host_and_owner_lengths_but_prices_f7_point
         return json_chars(text)
 
     monkeypatch.setattr(mv, "json_chars", counted)
-    for i, (level, (totals, readers)) in enumerate(zip(levels, oracle)):
+    for i, (level, totals) in enumerate(zip(levels, oracle)):
         held = holding_room(snapshot, level)
         assert held["tokens"] == totals
         assert held["counts"] == {owner_kind: {"conversations": 1}}
-        assert len(held["largest"]) == len(readers)
-        assert {reader: tokens for tokens, reader in held["largest"]} == readers
         assert scans == (joined[:2] if i < 2 else joined)
     assert mv.snapshot_json(snapshot) == before
 

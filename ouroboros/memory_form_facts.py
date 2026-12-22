@@ -590,67 +590,52 @@ def _holding_room(snapshot, level):
     from ouroboros.section_floor import tokens_of
 
     gone = {step: set(ids) for step, ids in level.addressed}
-    totals, ready, without_lead, counts = {}, {}, {}, {}
+    totals, without_lead, counts = {}, {}, {}
     def price(text):
         return tokens_of(mv.json_chars(text or ""))
-    def hold(kind, text, reader, *, label="", unmarked=0, tokens=None):
-        tokens = price(text) if tokens is None else tokens
+    def hold(kind, tokens, unmarked=0):
         if tokens:
             totals[kind] = totals.get(kind, 0) + tokens
             if unmarked:
                 without_lead[kind] = without_lead.get(kind, 0) + int(unmarked)
-            unit = ready.setdefault(reader, [0, {}, {}])
-            unit[0] += tokens
-            unit[1][kind] = unit[1].get(kind, 0) + tokens
-            unit[2][label] = None
     def held(key, make):  # a source's tokens in one form, priced once per snapshot (``_kept``)
         return _kept(snapshot, ("holding", *key), lambda: price(make()))
     seen = _hold_story(snapshot, gone, hold, held, tokens_of)
     room, listed = snapshot.room or {}, snapshot_works(snapshot)
-    own_reader, own_label = _rows_reader(room.get("room_id"), room.get("lane1", ())), room.get("label", "this room")
     for entry in [*room.get("legacy", ()), *room.get("under_parts", ())]:
         if entry["id"] in seen:
             continue
         seen.add(entry["id"])
         short = entry["id"] in gone.get("F4", ()) or entry.get("standing", False)
-        hold("room records", "", f"memory_read(node_id='{entry['id']}')", label=entry["id"],
-             unmarked=not entry.get("standing") and "lead_rule" not in entry,
-             tokens=held(("room record", id(entry), short), lambda: mv._retold(entry, short)))
+        hold("room records", held(("room record", id(entry), short), lambda: mv._retold(entry, short)),
+             not entry.get("standing") and "lead_rule" not in entry)
     notes = room.get("notes", ())
     aggregate_notes = [e for e in notes if e["id"] in gone.get("F8", ())] if gone.get("F8a") else []
     grouped_notes = {e["id"] for e in aggregate_notes}
     if aggregate_notes:
-        hold("notes", "", f"memory_read(room_id='{room['room_id']}')", label=own_label,
-             unmarked=sum("lead_rule" not in e for e in aggregate_notes),
-             tokens=held(("notes", tuple(map(id, aggregate_notes))), lambda: mv._notes_line(aggregate_notes)))
+        hold("notes", held(("notes", tuple(map(id, aggregate_notes))), lambda: mv._notes_line(aggregate_notes)),
+             sum("lead_rule" not in e for e in aggregate_notes))
     for note in notes:
         if note["id"] not in grouped_notes:
             short = note["id"] in gone.get("F8", ())
-            hold("notes", "", f"memory_read(node_id='{note['id']}')", label=note["id"], unmarked="lead_rule" not in note,
-                 tokens=held(("note", id(note), short), lambda: mv._note_pointer(note) if short else
-                             "\n".join(mv._note_lines([note]))))
+            hold("notes", held(("note", id(note), short), lambda: mv._note_pointer(note) if short else
+                               "\n".join(mv._note_lines([note]))), "lead_rule" not in note)
     hidden, shown = work_folds(listed, gone)
     addressed = hidden | {i.removeprefix("bare:") for step in ("F2", "F7p", "F7") for i in gone.get(step, ())}
     aggregate = [r for r in room.get("lane1", ()) if r["address"] in addressed and not r.get("immune")] if gone.get("F7a") else []
     if aggregate:
-        hold("room ranges", "", _rows_reader(room["room_id"], aggregate), label=own_label,
-             tokens=held(("room range", mv.rows_span(aggregate)), lambda: mv._rows_line(room, aggregate)))
+        hold("room ranges", held(("room range", mv.rows_span(aggregate)), lambda: mv._rows_line(room, aggregate)))
     else:
-        by_address = _kept(snapshot, ("work rows",), lambda: {r["address"]: (key, rows) for key, rows in listed for r in rows})
-        for address, (fold, final, taken) in shown.items():
-            key, rows = by_address[address]
-            hold("work gists", "", _rows_reader(room["room_id"], [r for r in rows if r["address"] in hidden]),
-                 label="work " + key, tokens=held(("work", fold, final), lambda: work_line(taken)))
+        for fold, final, taken in shown.values():
+            hold("work gists", held(("work", fold, final), lambda: work_line(taken)))
     folded = {key for key, _rows in listed if any("work:" + key + suffix in gone.get("F2", ())
                                                 for suffix in (":progress", ":final"))} if not aggregate else set()
     only_gists = {t["first"] for t in task_gists_before_work_lines(room, gone, listed)}
     for task in room.get("lane2", ()):
         if task.get("gist") and (task["first"] not in gone.get("F1", ()) or task["first"] in only_gists) and task.get("task") not in folded:
-            gist, alone = task["gist"], task["first"] in only_gists
-            hold("task gists", "", f"memory_read(room_id='{gist['room_id']}', rows=true, "
-                 f"from='{gist['address']}', to='{gist['address']}')", label="work " + task["task"],
-                 tokens=held(("task gist", id(task), alone), lambda: task_gist_line(task, room["room_id"]) if alone
-                             else task_line(task)))
+            alone = task["first"] in only_gists
+            hold("task gists", held(("task gist", id(task), alone), lambda: task_gist_line(task, room["room_id"]) if alone
+                                    else task_line(task)))
     grouped_rows = {r["address"] for r in aggregate}
     for row in room.get("lane1", ()):
         if row["address"] in grouped_rows or row["address"] in hidden:
@@ -659,24 +644,18 @@ def _holding_room(snapshot, level):
         label = "my reply" if step == "F2" else "words"
         form = ("pointer" if "bare:" + row["address"] in gone.get(step, ()) or step == "F7" and row["address"] in
                 gone.get(step, ()) else "opening" if row["address"] in gone.get(step, ()) else "line")
-        hold("replies of completed works" if row.get("gist") else "untold in this room", "", own_reader, label=own_label,
-             tokens=held(("row", id(row), form), lambda: mv._row_pointer(row, label) if form == "pointer" else
-                         mv._row_opening(row, label) if form == "opening" else row["line"]))
+        hold("replies of completed works" if row.get("gist") else "untold in this room",
+             held(("row", id(row), form), lambda: mv._row_pointer(row, label) if form == "pointer" else
+                  mv._row_opening(row, label) if form == "opening" else row["line"]))
     for item in room.get("origins", ()):
-        hold("work origins", "", "memory_read(owner_words=true)", label=own_label,
-             tokens=held(("origin", id(item)), lambda: item.get("text", "")))
+        hold("work origins", held(("origin", id(item)), lambda: item.get("text", "")))
     for item in room.get("project_words") or ():
         short = item.get("address") in gone.get("F7", ())
-        hold("untold in this room", "", _rows_reader(room.get("room_id"), [item]), label=own_label,
-             tokens=held(("project words", id(item), short), lambda: item.get("short") if short else item.get("line", "")))
+        hold("untold in this room",
+             held(("project words", id(item), short), lambda: item.get("short") if short else item.get("line", "")))
     _hold_conversations(snapshot, gone, hold, price, counts)
-    units = []
-    for reader, (tokens, kinds, labels) in sorted(ready.items(), key=lambda pair: (-pair[1][0], pair[0]))[:3]:
-        names = "; ".join(sorted(kinds, key=lambda kind: (-kinds[kind], kind)))
-        units.append([tokens, f"{names}, {' / '.join(labels)}: {reader}"])
     return {"tokens": dict(sorted(totals.items(), key=lambda pair: (-pair[1], pair[0]))),
-            "without_lead": without_lead, "counts": counts,
-            "largest": units}
+            "without_lead": without_lead, "counts": counts}
 
 
 def _hold_story(snapshot, gone, hold, held, tokens_of):
@@ -687,15 +666,13 @@ def _hold_story(snapshot, gone, hold, held, tokens_of):
     aggregated = [e for e in pages if e["id"] in addressed] if gone.get("F5a") else []
     grouped = {e["id"] for e in aggregated}
     if aggregated:
-        name = mv.tellings.counted(aggregated)
-        key = ("holding story list", len(aggregated), id(aggregated[0]), id(aggregated[-1]), name)
+        key = ("holding story list", len(aggregated), id(aggregated[0]), id(aggregated[-1]), mv.tellings.counted(aggregated))
         padded = prices.lines(key, lambda: [mv._story_line(aggregated)])
         padded += sum(prices.quotes(e, quotes, short=True) for e in aggregated)
-        hold("story lists", "", "memory_read(story=true, start=0)", label="older " + name,
-             unmarked=sum("lead_rule" not in e for e in aggregated), tokens=tokens_of(padded - 2))
+        hold("story lists", tokens_of(padded - 2), sum("lead_rule" not in e for e in aggregated))
     for entry in pages:
-        ident, kind = entry["id"], entry.get("kind")
-        if ident in grouped:
+        kind = entry.get("kind")
+        if entry["id"] in grouped:
             continue
         form = story_record_form(entry, addressed, leads)
         if kind == "account" and form == "whole":  # accounts' whole lines ignore F7; no teller line in this receipt
@@ -705,51 +682,19 @@ def _hold_story(snapshot, gone, hold, held, tokens_of):
             padded = prices.quoted_lines(("story record", id(entry), form), lambda omit, quote_sink=None: story_record_lines(
                 entry, form, omit, mv._page_lines, mv._page_short, quote_sink=quote_sink), entry, quotes, short=short)
             tokens = tokens_of(padded - (4 if short else 2))  # remove the trailing LF and, when short, the opening LF
-        hold({"account": "accounts", "part": "parts", "telling": "tellings"}.get(kind, "pages without part"), "",
-             f"memory_read(node_id='{ident}')", label=f"{entry.get('label', kind)} {ident}",
-             unmarked=kind != "account" and "lead_rule" not in entry, tokens=tokens)
+        hold({"account": "accounts", "part": "parts", "telling": "tellings"}.get(kind, "pages without part"), tokens,
+             kind != "account" and "lead_rule" not in entry)
     for key, records in _kept(snapshot, ("pointer rooms",), lambda: legacy.pointer_rooms(snapshot.story)).items():
         pointer = key in gone.get("F3", ())
-        hold("old story", "", f"memory_read(room_id='{key}')", label=records[0].get("label", key), unmarked=len(records),
-             tokens=held(("old story", key, pointer), lambda: legacy.room_pointer(records) if pointer else
-                         "\n".join(legacy.retold_record(e) for e in records)))
+        hold("old story", held(("old story", key, pointer), lambda: legacy.room_pointer(records) if pointer else
+                               "\n".join(legacy.retold_record(e) for e in records)), len(records))
     return {e["id"] for e in pages}
 
 
-def _rows_reader(room_id, rows=(), *, bounds=None):
-    """Read captured stored bounds; a legacy multi-row view without positions names only the room."""
-    reader = f"memory_read(room_id='{room_id}', rows=true"
-    if bounds is None:
-        rows = [row for row in rows if row.get("address")]
-        if rows and all(type(row.get("pos")) is int for row in rows):
-            first, last = mv.stored_row_extents(rows)
-            bounds = (first[1], last[1])
-        elif len(rows) == 1:
-            row = rows[0]
-            bounds = row.get("stored_bounds") or (row["address"], row["address"])
-    return f"{reader}, from='{bounds[0]}', to='{bounds[1]}')" if bounds else reader + ")"
-
-
-def _holding_pieces(entries, kind, pieces, label, tokens_of):
-    """Price escaped lengths as one joined form, including newlines and rounding, while naming its source readers.
-
-    A shared count or gist can cover several rooms. Its existing price is divided
-    among those readers; the category total never grows from splitting the unit.
-    """
-    chars, priced = 0, 0
-    for size, readers in pieces:
-        if not size:
-            continue
-        chars += size + (2 if chars else 0)
-        total = tokens_of(chars)
-        tokens, priced = total - priced, total
-        weight = sum(n for _reader, n in readers)
-        used, through = 0, 0
-        for reader, n in readers:
-            through += n
-            share = tokens * through // weight
-            entries.append((kind, share - used, reader, label, 0))
-            used = share
+def _joined(sizes):
+    """Escaped lengths as one text joined by newlines (two escaped characters each); an empty piece joins nothing."""
+    sizes = [size for size in sizes if size]
+    return sum(sizes) + 2 * max(0, len(sizes) - 1)
 
 
 def _holding_unread(snapshot, words, tokens_of):
@@ -772,10 +717,11 @@ def _hold_conversations(snapshot, gone, hold, price, counts):
         key = (*state, aggregate_unread)
         if key not in cache:
             entries = []
-            def add(kind, tokens, source, label=group["label"], unmarked=0):
-                entries.append((kind, tokens, source, label, unmarked))
+            def add(kind, tokens, unmarked=0):
+                if tokens:
+                    entries.append((kind, tokens, unmarked))
             def rows(kind, source_kind, render=None, include=None):
-                pieces = []
+                sizes = []
                 for remote in group["rooms"]:
                     room_id = remote["room_id"]
                     source = data["rooms"][room_id][source_kind]
@@ -785,10 +731,9 @@ def _hold_conversations(snapshot, gone, hold, price, counts):
                             return mv.json_chars("\n".join(render(w) if render is not None else w["line"] for w in kept))
                         # Unfiltered whole lines have the same escaped size in every form. Rounding still belongs to
                         # the ordered group, so keep each room's numeric length, not its tokens or joined text.
-                        size = (_kept(snapshot, ("holding whole rows", group["key"], room_id, source_kind), joined_chars)
-                                if render is None and include is None else joined_chars())
-                        pieces.append((size, [(_rows_reader(room_id, kept), 1)]))
-                _holding_pieces(entries, kind, pieces, group["label"], tokens_of)
+                        sizes.append(_kept(snapshot, ("holding whole rows", group["key"], room_id, source_kind), joined_chars)
+                                     if render is None and include is None else joined_chars())
+                add(kind, tokens_of(_joined(sizes)))
             rows("untold in other conversations", "untold")
             if not form:
                 rows("replies of completed works", "told", lambda w: w["line"], lambda w: w["id"] not in words)
@@ -799,8 +744,7 @@ def _hold_conversations(snapshot, gone, hold, price, counts):
                     if host_words := data["rooms"][remote["room_id"]]["host"]:
                         host_n = sum(int(w.get("occurrences", 1)) for w in host_words)
                         add("host notices in other conversations",
-                            price(f"{host_n} host notice{'' if host_n == 1 else 's'}; memory_read(room_id='{remote['room_id']}', rows=true)"),
-                            _rows_reader(remote["room_id"], host_words))
+                            price(f"{host_n} host notice{'' if host_n == 1 else 's'}; memory_read(room_id='{remote['room_id']}', rows=true)"))
             # The source index already read every row id; only an F7 selection needs to test it again here.
             owner_form = (lambda w: conv.owner_pointer(w) if w["id"] in owners else w["line"]) if owners else None
             rows("owner words in other rooms", "owner", owner_form)
@@ -808,52 +752,36 @@ def _hold_conversations(snapshot, gone, hold, price, counts):
                 rows("reactions in other conversations", "fixed", lambda w: w["line"], lambda w: w.get("kind") == "place_fact")
             for remote in group["rooms"]:
                 for note in remote["notes"] if form < 2 else ():
-                    tokens = _kept(snapshot, ("holding remote note", id(note), bool(form)), lambda: price(
-                        mv._note_pointer(note) if form else "\n".join(mv._note_lines([note]))))
-                    add("notes", tokens, f"memory_read(node_id='{note['id']}')", note["id"], int("lead_rule" not in note))
+                    add("notes", _kept(snapshot, ("holding remote note", id(note), bool(form)), lambda: price(
+                        mv._note_pointer(note) if form else "\n".join(mv._note_lines([note])))), int("lead_rule" not in note))
                 unread = data["rooms"][remote["room_id"]]["unread"]
                 if not aggregate_unread:
                     if form and not remote.get("overheard") and unread:
-                        add("unread host facts", price(conv._unread_line(unread)), _rows_reader(remote["room_id"], unread))
+                        add("unread host facts", price(conv._unread_line(unread)))
                     elif not form:
                         whole = [w for w in unread if w["id"] not in words]
                         folded = [w for w in unread if w["id"] in words]
-                        add("unread words in other conversations", _holding_unread(snapshot, whole, tokens_of),
-                            _rows_reader(remote["room_id"], whole))
+                        add("unread words in other conversations", _holding_unread(snapshot, whole, tokens_of))
                         if folded:
-                            add("unread host facts", price(conv._unread_line(folded)), _rows_reader(remote["room_id"], folded))
+                            add("unread host facts", price(conv._unread_line(folded)))
                 if form < 4:
-                    priced_folds = _kept(snapshot, ("holding remote folds", id(remote)), lambda: tuple(
-                        (price(line), bounds) for line, bounds in conv.fold_drawn(remote)))
-                    for tokens, bounds in priced_folds:
-                        add("read and folded", tokens, _rows_reader(remote["room_id"], bounds=bounds))
+                    for tokens in _kept(snapshot, ("holding remote folds", id(remote)), lambda: tuple(
+                            map(price, conv._fold_lines(remote)))):
+                        add("read and folded", tokens)
             if form and not aggregate_unread:
-                readers = [(_rows_reader(r["room_id"], data["rooms"][r["room_id"]]["unread"]),
-                            len(data["rooms"][r["room_id"]]["unread"])) for r in group["rooms"]
-                           if r.get("overheard") and data["rooms"][r["room_id"]]["unread"]]
-                if line := conv._overheard_line(group, data):
-                    _holding_pieces(entries, "unread host facts", [(mv.json_chars(line), readers)], group["label"], tokens_of)
+                add("unread host facts", price(conv._overheard_line(group, data)))
             if form < 4:
                 gists = (data["gists"][-1:] if form == 3 else data["gists"]) if form else conv._visible_gists(group, data, words)
                 lines = conv._gist_lines(group, gists=gists, replies=data["replies"] if form else None)
-                pieces = []
-                for (work, gist), line in zip(gists, lines):
-                    # Each room showing its replies here reads its part; else the telling's own row reads in the room
-                    # the capture found it in (the chat in its address only where a view recorded no room).
-                    own = gist.get("room_id") or gist["address"].partition("@")[0].removeprefix("row:")
-                    spans = (form and data["reply_rooms"].get(work)) or [(own, gist["address"], gist["address"])]
-                    pieces.append((mv.json_chars(line), [(_rows_reader(room, bounds=(first, last)), 1)
-                                                        for room, first, last in spans]))
-                _holding_pieces(entries, "work gists", pieces, group["label"], tokens_of)
+                add("work gists", tokens_of(_joined(map(mv.json_chars, lines))))
             if not form:
                 for remote in group["rooms"]:
                     for task in remote["tasks"]:
-                        if gist := task.get("gist"):
-                            tokens = _kept(snapshot, ("holding remote task gist", id(task)), lambda: price(task_line(task)))
-                            add("task gists", tokens, _rows_reader(gist["room_id"], [gist]))
+                        if task.get("gist"):
+                            add("task gists", _kept(snapshot, ("holding remote task gist", id(task)), lambda: price(task_line(task))))
             cache[key] = tuple(entries)
-        for kind, tokens, reader, label, unmarked in cache[key]:
-            hold(kind, "", reader, tokens=tokens, label=label, unmarked=unmarked)
+        for kind, tokens, unmarked in cache[key]:
+            hold(kind, tokens, unmarked)
         if data["untold"]:
             entry = counts.setdefault("untold in other conversations", {"conversations": 0, "counted_rows": 0})
             entry["conversations"] += 1
@@ -891,32 +819,24 @@ def physical_floor(snapshot, level, mode):
 HOLDING = "Holding the room (tokens)"  # the floor note's heading for ``holding_room``'s kinds
 
 
-def whole_text(kind):
-    """Remote untold words are priced whole, what folding them would have to tell, though most stand by count."""
-    return " at whole-text size" if kind == "untold in other conversations" else ""
-
-
 def holding_lines(held, *, short=False):
-    """Host facts only: kinds, their source counts and the largest addressable units. A full receipt merges kinds at a
-    reader and names up to three largest distinct readers, rooms and ranges holding counted rows; ``short`` (Nano and
-    retained ``physical_floor`` stages) shows only the totals by kind."""
-    kinds = []
+    """Host facts only: kinds with their source counts, and apart the one kind the gate weighs by count: remote untold
+    words, priced whole, what folding them would have to tell. ``short`` (Nano and retained ``physical_floor`` stages)
+    shows the totals alone."""
+    kinds, counted = [], ""
     for kind, tokens in held["tokens"].items():
-        whole = whole_text(kind)
-        if short:
-            kinds.append(f"{kind} {tokens:,}{whole}")
-            continue
-        detail = []
+        detail, counts = [], held["counts"].get(kind, {})
         if n := held["without_lead"].get(kind):
             detail.append(f"{n} records without lead")
-        counts = held["counts"].get(kind, {})
         if "conversations" in counts:
             detail.append(f"{counts['conversations']} conversations")
         if counts.get("counted_rows"):  # a zero names no omission
             detail.append(f"{counts['counted_rows']} rows by count")
         if kind == "owner words in other rooms":
-            detail.append("whole until I close their conversation with a page")
-        kinds.append(f"{kind} {tokens:,}{whole}" + (" (" + "; ".join(detail) + ")" if detail else ""))
-    line = HOLDING + ": " + ", ".join(kinds) + "."
-    return [line] if short else [line, *(
-        f"{tokens:,} tokens, {description}" for tokens, description in held["largest"])]
+            detail.append("whole until a telling or page holds them")
+        said = " (" + "; ".join(detail) + ")" if detail and not short else ""
+        if kind == "untold in other conversations":
+            counted = f" By count at the gate, so not held there: {kind} {tokens:,} at whole-text size{said}."
+        else:
+            kinds.append(f"{kind} {tokens:,}{said}")
+    return [f"{HOLDING}: {', '.join(kinds) or 'none'}.{counted}"]

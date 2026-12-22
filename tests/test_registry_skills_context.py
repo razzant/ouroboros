@@ -281,8 +281,11 @@ def test_an_owner_scale_start_outlines_registry_and_index_only_where_its_folded_
     held = _owner_scale_plan(tmp_path, monkeypatch, 1_000_000)
     assert held.initial_mode == "max" and "Holding the room (tokens):" not in _text(held)
     assert "F7" not in roomy.projection(roomy.initial_mode).memory_facts["floor"]["steps"]
-    sent = roomy.projection(roomy.initial_mode).estimated_tokens + fit.tool_schema_tokens(tools())
-    assert sent + 10_000 + math.ceil(310_000 / 8) <= 310_000
+    # The request and its schemas are one count, as the start's bound takes them: apart, each rounds up by itself.
+    shown = roomy.projection(roomy.initial_mode)
+    sent = fit._request_tokens(json.loads(shown.system_content_json), roomy.core.user_content_json, room_data=shown.room_data,
+                               supplementary_messages_json=roomy.core.supplementary_messages_json, tools=tools())
+    assert shown.estimated_tokens < sent and sent + 10_000 + math.ceil(310_000 / 8) <= 310_000
     # At 92K even memory's shortest forms leave the window short: both outlines are physical, and they cost fewer
     # owner rows than keeping both whole would.
     tight = _owner_scale_plan(tmp_path, monkeypatch, 92_000)
@@ -297,7 +300,7 @@ def _lowered_start(tmp_path, *, immune, extra=0):
     authored registry at a known 240K window (density 1, reply reserve 8,192); fixed resident bytes put this shape's
     edge there, and ``extra`` more resident tokens move it toward Nano. The resident Body Map (26.11.2026) changed
     this core's governance bytes: the fixed part moved from 24,352 to 24,252 (scanned: the registry outline starts at
-    ``extra`` -24, Nano at 6,254, the refusal at 6,470)."""
+    ``extra`` -24, Nano at 6,254, the refusal at 6,470; a receipt that names no readers moves Nano 13 tokens on)."""
     _sources(tmp_path, "# Registry\n\n## Source\n" + "authored caveat. " * 1500)
     part = _build_registry_section(SimpleNamespace(drive_path=lambda rel: tmp_path / rel))
     owner = dict(syn.spoken(1, "human", 36_000), owner_side=True, carried=False, immune=immune)
@@ -330,9 +333,9 @@ def test_a_start_lowered_from_max_pays_its_whole_receipt_with_the_registry_outli
     assert "F7" not in roomier.projection(roomier.initial_mode).memory_facts["floor"]["steps"]
 
 
-@pytest.mark.parametrize("extra", [6_260, 6_300])
+@pytest.mark.parametrize("extra", [6_280, 6_310])
 def test_a_start_whose_own_low_view_cannot_fit_takes_the_ordinary_nano_its_own_view_holds(tmp_path, extra):
-    """More resident bytes: the completed Low view, route receipt included, overflows by 6-46 tokens, while the
+    """More resident bytes: the completed Low view, route receipt included, overflows by 13-43 tokens, while the
     start's own lowered Nano view fits with the protected owner row whole. Before, Low's shortest view priced with a
     generic Nano note seemed to fit, so the start never reached Nano and refused."""
     core, owner, _part = _lowered_start(tmp_path, immune=True, extra=extra)
