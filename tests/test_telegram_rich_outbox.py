@@ -177,6 +177,32 @@ def test_unrepresentable_fallback_attaches_exact_markdown_privately(tmp_path, mo
     _run(scenario)
 
 
+@pytest.mark.parametrize("padding", ["start" + " " * 9000 + "end", "y" * 33000], ids=["wrapping", "oversized"])
+def test_attachment_keeps_row_link_labels_without_app_destinations(tmp_path, monkeypatch, padding):
+    async def scenario():
+        wire = Wire(monkeypatch)
+        bridge = _Bridge(tmp_path / "state", _BASE)
+        wire.attach(bridge)
+        row = "row:42@2026-12-22T00:00:00Z#0123456789ab"
+        cell = f"and [Public][pub] and `literal [code]({row})`"
+        example = f"~~~markdown\n[note]({row})\n~~~\n"
+        table = f"| Name | Details |\n| --- | --- |\n| A | [Earlier [note]]({row}) {cell} |\n"
+        ref = f'[prior]: <{row}> "Prior message"\n'
+        public = "[pub]: https://example.org\n"
+        source = (table + f"\nSee [this note][prior] and [prior].\n\n{ref}{public}\n{example}"
+                  + f"\n[```]({row})\n\n[Public](https://example.org)\n\n{padding}\n")
+        expected = (table.replace(f"[Earlier [note]]({row})", "Earlier [note]")
+                    + f"\nSee this note and prior.\n\n\n{public}\n{example}"
+                    + f"\n\\```\n\n[Public](https://example.org)\n\n{padding}\n")
+        await bridge.publish("chat.outbound", {"text": source, "transport": _exact(77)})
+        assert wire.methods() == ["sendDocument"]
+        _, data, files = wire.calls[0]
+        assert files["document"] == ("reply.md", expected.encode("utf-8"), "text/markdown")
+        assert data["reply_to_message_id"] == 77
+        assert bridge.records() == []
+    _run(scenario)
+
+
 @pytest.mark.parametrize("event,chat_id", [
     ({"role": "system"}, "42"), ({"is_progress": True}, "42"),
     ({"markdown": False}, "42"), ({}, "-42"),

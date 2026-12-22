@@ -1,7 +1,7 @@
 ---
 name: telegram
 description: Owner-only Telegram text bridge and Mini App gateway for the existing Ouroboros interface.
-version: 1.6.14
+version: 1.6.15
 type: extension
 entry: plugin.py
 plugin_api: "2.4"
@@ -147,7 +147,7 @@ label, reply anchor and Silent Mode still apply. Raw HTML, Markdown media,
 app-local row links and surplus table cells take the compatibility path, as
 does a reply the server explicitly rejects as incompatible. Tables wrap as header and value
 pairs. Oversized replies and replies whose padding cannot travel in messages
-are attached privately as the original Markdown. The outbox resumes safe
+are attached privately as Markdown. Links to saved Ouroboros messages keep their visible text outside the app. The outbox resumes safe
 retries and leaves an unconfirmed rich send alone.
 
 Mirrored messages, files, cards and their updates leave through one outbox that

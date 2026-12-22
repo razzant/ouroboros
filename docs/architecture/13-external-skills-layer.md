@@ -31,8 +31,11 @@ The notifier reads bounded `state/dialog.sqlite` windows (seen IDs kept on read 
 Private authored Markdown tables and long replies from `chat.outbound` use the
 journaled `sendRichMessage` request, keeping the bot, literal source label, silence
 and native reply anchor. Local eligibility and definite compatibility refusals
-select wrapping HTML rows or an exact Markdown attachment. The journal saves the
-refusal and its replacement parts so safe retries resume where they stopped;
+select wrapping HTML rows or a Markdown attachment. Like wrapped HTML, the
+attachment preserves the labels of app-local row links, which cannot be
+followed outside the app. It uses `markdown_source.flatten_markdown_links`
+so reference definitions and code are distinguished without reformatting the file. The journal saves the refusal and its replacement
+parts so safe retries resume where they stopped;
 an unknown rich outcome never triggers a compatibility send.
 
 `skill_catalogue.py` backs `list_skills` (paged compact records from shared `skill_status` under snapshot membership, disabled/unreviewed/broken/colliding included with omission counts and cut-bound pages), named reads (diagnostics + bodyless `SKILL.md`/`skill.json` `manifest.read` addresses; readable unique manifests survive unreadable payloads, unparsed/colliding have no address) and finish diagnostics (following named subjects and observed digest diffs via `skill_status`, never full scans or authorship); `model_experience` enters bounded context and `SkillManifestError.fix_hint` guides repair. Delegate index: §6.

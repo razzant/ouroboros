@@ -1153,8 +1153,12 @@ class TelegramClient:
     async def _send_authored_fallback(self, data: dict, blocks: list[str], source: bytes) -> int:
         parts = _authored_fallback_parts(blocks, self.text_limit) if b"\x00" not in source else []
         if not parts:
-            payload = await self.call("sendDocument", data={**data, "caption": "Complete reply (original Markdown)."},
-                                      files={"document": ("reply.md", source, "text/markdown")}, timeout=60)
+            from ouroboros.markdown_source import flatten_markdown_links
+
+            markdown = flatten_markdown_links(source, lambda target: re.fullmatch(_ROW, target) is not None)
+            caption = "Complete reply (original Markdown)." if markdown == source else "Complete reply (Markdown)."
+            payload = await self.call("sendDocument", data={**data, "caption": caption},
+                                      files={"document": ("reply.md", markdown, "text/markdown")}, timeout=60)
             return _authored_message_id(payload)
         data = {**data, "link_preview_options": json.dumps({"is_disabled": True})}
         return await self._send_message_parts(data, parts, "HTML", require_message_id=True)

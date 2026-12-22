@@ -14,7 +14,7 @@ import re
 import string
 import unicodedata
 from dataclasses import dataclass
-from typing import Any, Callable, Iterator, Mapping, Sequence
+from typing import Any, Callable, Collection, Iterable, Iterator, Mapping, Sequence
 
 import yaml
 
@@ -270,13 +270,8 @@ def _parse_markdown_source(raw: bytes, source_path: str) -> MarkdownSource:
         return _range(newlines, body_start + node.start_byte, body_start + node.end_byte)
 
     definitions: dict[str, str] = {}
-    for node in nodes:
-        if node.type != "link_reference_definition":
-            continue
-        children = {child.type: child for child in node.named_children}
-        if "link_label" in children and "link_destination" in children:
-            definitions.setdefault(_link_label(children["link_label"].text),
-                                   _destination(children["link_destination"].text.decode("utf-8")))
+    for _, label, target in _link_definitions(nodes):
+        definitions.setdefault(label, target)
 
     headings: list[MarkdownHeading] = []
     links: list[MarkdownLink] = []
@@ -320,6 +315,67 @@ def _parse_markdown_source(raw: bytes, source_path: str) -> MarkdownSource:
         tuple(span(n) for n in nodes if n.type == "list_item"), tuple(links),
         tuple(span(n) for n in nodes if n.type == "code_fence_content"),
     )
+
+
+def _link_definitions(nodes: Iterable[Any]) -> Iterator[tuple[Any, str, str]]:
+    for node in nodes:
+        if node.type == "link_reference_definition":
+            parts = {child.type: child for child in node.named_children}
+            if "link_label" in parts and "link_destination" in parts:
+                yield node, _link_label(parts["link_label"].text), _destination(parts["link_destination"].text.decode())
+
+
+def flatten_markdown_links(raw: bytes, matches: Callable[[str], bool]) -> bytes:
+    """Keep the labels of selected destinations and remove their reference definitions, in source bytes.
+
+    This is a document rewrite, not a rendering: public links, literal code, layout and line endings stay.
+    Look at table cells as well as paragraphs; a definition can be used from either.
+    """
+    nodes = list(_nodes(_markdown_parser("markdown", "exported Markdown").parse(raw).root_node))
+    parser = _markdown_parser("markdown_inline", "exported Markdown")
+    definitions: dict[str, str] = {}
+    edits: list[tuple[int, int, bytes]] = []
+    for definition, label, target in _link_definitions(nodes):
+        definitions.setdefault(label, target)
+        if matches(target):
+            # Keep line boundaries even when the definition owns the terminating newline.
+            ending = re.findall(rb"\r?\n", definition.text)
+            edits.append((definition.start_byte, definition.end_byte, b"".join(ending)))
+    for node in nodes:
+        if node.type not in ("inline", "pipe_table_cell"):
+            continue
+        for link in _inline_parts(node.text, bytearray(node.text), parser, definitions.keys()):
+            if link.type not in _LINKS or link.type == "image":
+                continue
+            parts = {child.type: child for child in link.named_children}
+            text = parts.get("link_text")
+            if text is None:
+                continue
+            name = parts.get("link_label") or text
+            dest = parts.get("link_destination")
+            original = node.text
+            target = (_destination(original[dest.start_byte:dest.end_byte].decode()) if dest else
+                      definitions.get(_link_label(original[name.start_byte:name.end_byte]), ""))
+            if target and matches(target):
+                # Drop the delimiters rather than replacing the entire range, retaining nested label markup.
+                base = node.start_byte
+                lead = base + link.start_byte
+                label = original[text.start_byte:text.end_byte]
+                prefix = raw[raw.rfind(b"\n", 0, lead) + 1:lead]
+                # Exposing a literal label at a block start must not open a fence or alter the following block.
+                fence = re.match(rb"^ {0,3}(`{3,}(?!`)[^`\r\n]*|~{3,}(?!~)[^~\r\n]*)$", prefix + label)
+                if fence:
+                    mark = fence.start(1)
+                    edits.append((base + text.start_byte + mark - len(prefix),
+                                  base + text.start_byte + mark - len(prefix), b"\\"))
+                edits.extend(((lead, base + text.start_byte, b""),
+                              (base + text.end_byte, base + link.end_byte, b"")))
+    output, at = [], 0
+    for start, end, replacement in sorted(edits):
+        if start >= at:
+            output.extend((raw[at:start], replacement))
+            at = end
+    return b"".join((*output, raw[at:]))
 
 
 # What the grammars call a mark: its own characters are not drawn, what it marks is.
@@ -400,31 +456,37 @@ def _character(entity: bytes) -> bytes:
     return html.unescape(entity.decode("utf-8")).encode("utf-8")
 
 
-def _inline_marks(text: bytes, parser: Any, defined: set[str]) -> list[tuple]:
-    """The ranges of one paragraph that are not drawn, an entity's with the character drawn instead. The inline
-    grammar takes a lone ``$`` for a formula's mark and, knowing no definitions, every ``[x]`` for a reference, which
-    breaks a link whose label holds one. The card does neither, so the grammar reads a copy of the same length with dots
-    in their place; its ranges cut ``text`` itself."""
-    def undefined(part: Any) -> bool:
-        parts = {child.type: child for child in part.children}
-        name = parts.get("link_label") or parts.get("link_text") or parts.get("image_description")
-        return part.type in _LINKS and "(" not in parts and not (
-            name and _link_label(text[name.start_byte:name.end_byte]) in defined)
+def _undefined_reference(part: Any, text: bytes, defined: Collection[str]) -> bool:
+    if part.type not in _LINKS:
+        return False
+    parts = {child.type: child for child in part.children}
+    name = parts.get("link_label") or parts.get("link_text") or parts.get("image_description")
+    return "(" not in parts and not (name and _link_label(text[name.start_byte:name.end_byte]) in defined)
 
-    copy = bytearray(_punctuated(re.sub(rb"(?<!\$)\$(?!\$)", b".", text)))
+
+def _inline_parts(text: bytes, copy: bytearray, parser: Any, defined: Collection[str]) -> list[Any]:
+    """Read past literal brackets in link labels without changing physical byte positions."""
     parts = list(_nodes(parser.parse(bytes(copy)).root_node))
-    brackets = [child for part in parts if undefined(part) for child in part.children
+    brackets = [child for part in parts if _undefined_reference(part, text, defined) for child in part.children
                 if child.type in ("[", "]", "link_label")]
-    if brackets:  # read once more without them: the card's parser, too, takes brackets in a label one level deep
+    if brackets:
         for child in brackets:
             copy[child.start_byte:child.end_byte] = child.text.translate(bytes.maketrans(b"[]", b".."))
         parts = list(_nodes(parser.parse(bytes(copy)).root_node))
+    return parts
+
+
+def _inline_marks(text: bytes, parser: Any, defined: set[str]) -> list[tuple]:
+    """The ranges of one paragraph that are not drawn, an entity's with the character drawn instead."""
+    # The grammar takes a lone dollar as a formula mark; the card does not.
+    copy = bytearray(_punctuated(re.sub(rb"(?<!\$)\$(?!\$)", b".", text)))
+    parts = _inline_parts(text, copy, parser, defined)
     unpaired = {mark.start_byte for part in parts if part.type in _PAIRS
                 for mark in _unflanked(part, text)}
     cuts, written = [], 0  # up to ``written`` a formula's TeX stands as it is
     for part in parts:
         start, end = part.start_byte, part.end_byte
-        if start < written or undefined(part) or start in unpaired:
+        if start < written or _undefined_reference(part, text, defined) or start in unpaired:
             continue
         close = _FORMULAS.get(text[start:start + 2]) if part.type in ("latex_block", "backslash_escape") else None
         if close and (at := text.find(close, start + 2)) >= 0:
