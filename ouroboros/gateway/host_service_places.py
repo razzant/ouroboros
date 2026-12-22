@@ -222,6 +222,8 @@ def _after_money(root, admission, event, captured, decision, allowance, routed):
         if allowance.get("reason") == COST_ACCOUNTING_UNAVAILABLE:
             raise PresenceIntakeRefused("Cost accounting cannot be read now; retry this event.", 503,
                                         COST_ACCOUNTING_UNAVAILABLE, retry_after=allowance["retry_after"])
+        # One wire code for a spent allowance and for one no read could tell: only this line says which.
+        log.info("Presence wake %s (%s) waits: allowance %s", captured.get("id"), event.provider, allowance.get("status"))
         raise PresenceIntakeRefused("Consciousness allowance is unavailable; retry this event.", 429,
                                     "consciousness_allowance_exhausted", retry_after=allowance["retry_after"])
     route = {ROUTE_TO_MIND: True} if handed == ROUTE_TO_MIND else {}
@@ -315,6 +317,10 @@ def _presence_error(message: str, status: int, code: str, disposition: str, **fa
     The producer chooses semantics, not the status class: a stale token is blocked,
     an origin mismatch rejected, and a failed history write retryable.
     """
+    # The sender asks again later: the only trace of why, with no word of the event. Its own busy conversation asks
+    # again every second until that turn ends: no silence to explain.
+    if disposition == "retry" and facts.get("field") != "conversation":
+        log.info("Presence door: %s (%s), retry after %s s", code, status, facts.get("retry_after"))
     return JSONResponse({"ok": False, "error": message, "code": code,
                          "disposition": disposition, **facts}, status_code=status)
 
