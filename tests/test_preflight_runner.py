@@ -165,10 +165,12 @@ def test_two_pass_specs_mirror_ci(monkeypatch):
     # pytest-timeout picks its own method: SIGALRM fails one test; the thread method (Windows) stops a worker.
     assert not any(arg.startswith("--timeout-method") for arg in parallel.args)
 
-    # The serial pass carries the same per-test hang bound like CI, and no xdist flag. It forces the timeout
+    # The serial pass carries the same per-test hang bound like CI, and no xdist flag; one process would stop at a
+    # module that does not import, where xdist runs the rest. It forces the timeout
     # plugin against a candidate `-p no:timeout`, as the parallel pass does, and loads the gate's own plugin
     # for its reading of `serial("exclusive")`.
     assert serial.args == ["tests/", "-m", f"exclusive and {pr.LANE_EXCLUSION_EXPR}", "--timeout=300",
+                           "--continue-on-collection-errors",
                            "-p", "timeout", "-p", pr.WORKER_PROBE_MODULE, "-q", "--tb=line", "--no-header"]
 
     # `parallel` is read off the argv, not the label: it gates the xdist-only
@@ -1561,7 +1563,7 @@ def test_the_full_suite_has_no_total_budget_and_a_warm_takes_none_of_a_callers(t
     The proof's identity names the same budget the run had, tier by tier."""
     from types import SimpleNamespace
 
-    from ouroboros import commit_admission, preflight_runner as pr
+    from ouroboros import commit_admission, preflight_lanes, preflight_runner as pr
 
     skew, warm_budgets = [0.0], []
 
@@ -1582,7 +1584,8 @@ def test_the_full_suite_has_no_total_budget_and_a_warm_takes_none_of_a_callers(t
                      if line.startswith("PREFLIGHT_EVIDENCE "))
         return json.loads((pathlib.Path(named) / "result.json").read_text(encoding="utf-8"))
 
-    monkeypatch.setattr(pr, "time", Clock())
+    for module in (pr, preflight_lanes):
+        monkeypatch.setattr(module, "time", Clock())
     monkeypatch.setattr(pr, "_warm_bytecode", warm)
     repo = _make_repo(tmp_path, {"tests/test_plain.py": "def test_ok():\n    assert True\n"})
 
@@ -1609,8 +1612,9 @@ def test_the_full_suite_has_no_total_budget_and_a_warm_takes_none_of_a_callers(t
 
     workload = commit_admission.preflight_test_workload
     assert workload(repo)[1] is None and workload(repo, timeout=60)[1] == 60
-    assert workload(repo, pytest_args=["tests/test_plain.py"])[1] == pr._DEFAULT_PREFLIGHT_TIMEOUT_SEC == 1800
-    assert workload(repo, selection=SimpleNamespace(tier="selected", files=("tests/test_plain.py",)))[1] == 1800
+    monkeypatch.setenv("OUROBOROS_PREFLIGHT_TIMEOUT_SEC", "45")
+    assert workload(repo, pytest_args=["tests/test_plain.py"])[1] == 45
+    assert workload(repo, selection=SimpleNamespace(tier="selected", files=("tests/test_plain.py",)))[1] == 45
     assert workload(repo, selection=SimpleNamespace(tier="full", files=()))[1] is None
 
 
@@ -3238,8 +3242,8 @@ def test_hermetic_pytest_reaps_owned_children_and_preserves_unrelated_process(
 
 @requires_preflight_plugins
 def test_worker_crash_is_hard_block(tmp_path, two_pass_env):
-    """A dead xdist worker is a HARD BLOCK whose unrecorded cause is to be diagnosed,
-    never an ordinary failure and never a retryable flake. Fail-fast: no pass 2."""
+    """A dead xdist worker whose test kills it again on its own is a HARD BLOCK whose unrecorded cause is to be
+    diagnosed, never an ordinary failure. The other lane still runs: its reds belong to the same answer."""
     from ouroboros.preflight_runner import run_hermetic_pytest
 
     marker_serial = tmp_path / "ran_serial.txt"
@@ -3258,7 +3262,7 @@ def test_worker_crash_is_hard_block(tmp_path, two_pass_env):
 
 
                 @pytest.mark.serial("exclusive")
-                def test_should_never_run():
+                def test_runs_too():
                     open(r'{marker_serial}', "w").write("serial")
             """,
         },
@@ -3267,10 +3271,10 @@ def test_worker_crash_is_hard_block(tmp_path, two_pass_env):
     result = run_hermetic_pytest(repo, timeout=120)
 
     assert result is not None, "a crashed worker must block the commit"
+    assert "tests/test_crash_probe.py::test_kills_its_worker (crash, worker lost)" in result, result
     assert "PARALLEL_WORKER_CRASH" in result, result
     assert "nothing recorded why" in result, result
-    assert "never a flake/retry" in result, result
-    assert not marker_serial.exists(), "fail-fast broken: the serial pass ran after a red pass 1"
+    assert marker_serial.exists(), "a red pass must not hide the other one"
 
 
 def _gate_pass(tmp_path, monkeypatch, source):
@@ -4093,15 +4097,15 @@ def test_a_windows_job_teardown_that_does_not_confirm_itself_is_a_containment_fa
 
 def test_resolve_preflight_timeout_env_override(monkeypatch):
     """`OUROBOROS_PREFLIGHT_TIMEOUT_SEC` overrides the TOTAL budget of a bounded run; without it a caller's own
-    budget stands, and without that 1,800 s. The whole suite has no total budget unless its caller names one: the
-    override (the Android entry sets one by default) never puts a deadline on it."""
+    budget stands, and without that there is none: how long a selection honestly takes is each computer's. The whole
+    suite has no total budget unless its caller names one: the override never puts a deadline on it."""
     from types import SimpleNamespace
 
     from ouroboros.preflight_runner import _full_tier, _resolve_preflight_timeout
 
     monkeypatch.delenv("OUROBOROS_PREFLIGHT_TIMEOUT_SEC", raising=False)
     assert _resolve_preflight_timeout(300) == 300 == _resolve_preflight_timeout(300, full=True)
-    assert _resolve_preflight_timeout() == 1800 and _resolve_preflight_timeout(full=True) is None
+    assert _resolve_preflight_timeout() is None is _resolve_preflight_timeout(full=True)
     assert [_full_tier(None, None), _full_tier(None, ["tests/test_a.py"]), _full_tier(SimpleNamespace(tier="full"), None),
             _full_tier(SimpleNamespace(tier="selected"), None)] == [True, False, True, False]
     monkeypatch.setenv("OUROBOROS_PREFLIGHT_TIMEOUT_SEC", "450")

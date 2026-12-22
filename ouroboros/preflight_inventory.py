@@ -22,19 +22,29 @@ SELECT = "--select-test"
 # per collecting process that way, 4.6-5.0 from one walk). Every process loads the
 # plugin with `-p`, so the scope needs no command line of its own (see launch_args).
 SOURCE = '''import json
+import os
 from pathlib import Path
 import pytest
 
 _path = Path(__RESULT_PATH__)
 _scope = __SCOPE__
+_only = __ONLY__  # None, or the exact tests, tests with every parameter and whole modules this session owes
+_root = ""
 _worker = False
 _selected = None
 _reached = set()
+_collected = None
 
 def _emit(event, **fields):
     if not _worker:
         with _path.open("a", encoding="utf-8") as stream:
             stream.write(json.dumps(dict(event=event, **fields)) + "\\n")
+
+def _emit_collection(ids):
+    # Every xdist worker reports the whole collection: it is written once, and again only where a worker's differs.
+    global _collected
+    known, _collected = _collected, _collected or ids
+    _emit("collection", ids=None if ids == known else ids)
 
 def _selection(config):
     global _selected
@@ -52,9 +62,60 @@ def pytest_ignore_collect(collection_path, config):
     return True
 
 def pytest_configure(config):
-    global _worker
-    _worker = hasattr(config, "workerinput")
+    global _worker, _root
+    _worker, _root = hasattr(config, "workerinput"), os.path.realpath(config.invocation_params.dir)
     _emit("start")
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_collection_modifyitems(config, items):
+    # The modules of a repeat are collected whole and only what it owes is kept: a test this tree lacks stops no other.
+    if _only is not None:
+        items[:] = [item for item in items if not _only.isdisjoint(
+            (_plain(item.nodeid), item.nodeid.split("[", 1)[0], item.nodeid.split("::", 1)[0]))]
+
+def _source_of(path):
+    path = os.path.realpath(str(path))
+    return os.path.relpath(path, _root).replace(os.sep, "/") if path.startswith(_root + os.sep) else ""
+
+def _cause(error):
+    """What failed, as source: the exception's type and the statements of this tree that led to it.
+
+    No line number (an edit above moves it) and no value (it varies): preflight_whose.py compares these. A module
+    that does not import is the exception behind pytest's CollectError; a syntax error is also its own line. A test
+    pytest-timeout ended was interrupted wherever it happened to wait, so its place says nothing.
+    """
+    if type(error).__name__ == "CollectError" and error.__cause__ is not None:
+        error = error.__cause__
+    info = pytest.ExceptionInfo.from_exc_info((type(error), error, error.__traceback__))
+    if any(Path(str(entry.path)).name == "pytest_timeout.py" for entry in info.traceback):
+        return ["Timeout"], info.exconly(tryshort=True)
+    chain = [f"{source}::{entry.name}: " + " ".join(str(entry.statement).split())
+             for entry in info.traceback if (source := _source_of(entry.path))]
+    if isinstance(error, SyntaxError):
+        chain.append(f"{_source_of(error.filename) or error.filename}: {(error.text or '').strip()}")
+    return [type(error).__name__, *chain], info.exconly(tryshort=True)
+
+def _explain(report, call):
+    try:
+        found = _cause(call.excinfo.value) if call is not None and call.excinfo else (["no exception"], str(report.longrepr))
+    except Exception as failure:  # an exception that cannot be read stays a failure, one that matches no other
+        found = (["unreadable: " + type(failure).__name__], "")
+    report.gate_cause, report.gate_text = found
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item, call):
+    report = (yield).get_result()
+    if report.failed:
+        _explain(report, call)
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_make_collect_report(collector):
+    report = (yield).get_result()
+    if report.failed:
+        _explain(report, getattr(report, "call", None))
+
+def _failure(report):
+    return dict(cause=getattr(report, "gate_cause", ["worker lost"]), text=getattr(report, "gate_text", "")) if report.failed else {}
 
 def pytest_sessionstart(session):
     identity = getattr(session.config, "_ci_evidence_session", None)
@@ -67,7 +128,7 @@ def pytest_collection_finish(session):
         raise pytest.UsageError("selected test modules the collection never reached: " + ", ".join(missing))
     # A local collector can report an empty pass. An xdist controller gets its collections from workers.
     if not _worker and (session.items or not session.config.getoption("numprocesses", default=0)):
-        _emit("collection", ids=[item.nodeid for item in session.items])
+        _emit_collection([item.nodeid for item in session.items])
 
 def _plain(nodeid):
     # `--dist loadgroup` schedules by a group at the end of an id (`id@group`); a test's name is the id without it.
@@ -76,15 +137,15 @@ def _plain(nodeid):
 
 @pytest.hookimpl(optionalhook=True)
 def pytest_xdist_node_collection_finished(node, ids):
-    _emit("collection", ids=[_plain(nodeid) for nodeid in ids])
+    _emit_collection([_plain(nodeid) for nodeid in ids])
 
 def pytest_runtest_logreport(report):
     if report.when == "teardown" or report.skipped or report.failed:
-        _emit("report", nodeid=_plain(report.nodeid), when=report.when, outcome=report.outcome)
+        _emit("report", nodeid=_plain(report.nodeid), when=report.when, outcome=report.outcome, **_failure(report))
 
 def pytest_collectreport(report):
     if report.failed or report.skipped:
-        _emit("collector", outcome=report.outcome)
+        _emit("collector", nodeid=report.nodeid, outcome=report.outcome, **_failure(report))
 
 @pytest.hookimpl(hookwrapper=True, tryfirst=True)
 def pytest_sessionfinish(session, exitstatus):
@@ -93,35 +154,57 @@ def pytest_sessionfinish(session, exitstatus):
 '''
 
 
+def _placed(args, names, only, *, temp_root, inventory_dir, label) -> list:
+    """``args`` with an inventory plugin of their own: written to scratch for a run (``temp_root``), named by its stem
+    where only the workload is described."""
+    from ouroboros import preflight_probe
+
+    module = MODULE
+    if temp_root is not None:
+        module += "_" + uuid.uuid4().hex
+        probe = preflight_probe.probe_dir(Path(temp_root))
+        probe.mkdir(parents=True, exist_ok=True)
+        result = Path(inventory_dir or temp_root) / f"inventory-{label}.jsonl"
+        result.write_text("", encoding="utf-8")
+        # ``repr`` escapes whatever a path holds, so the source stays one literal; one pass fills the
+        # template's own fields, so a value that spells another field (a results directory or a module
+        # named ``__SCOPE__``) is never read as one.
+        fields = {"__RESULT_PATH__": repr(str(result)), "__SCOPE__": repr(names),
+                  "__ONLY__": "None" if only is None else f"frozenset({only!r})"}
+        (probe / f"{module}.py").write_text(re.sub("|".join(fields), lambda match: fields[match[0]], SOURCE),
+                                            encoding="utf-8")
+    return [*(f"{SELECT}={path}" for path in names), "tests/", *args, "-p", module]
+
+
 def selection_passes(selection, *, probe_module="", temp_root=None, inventory_dir=None):
-    """Probe modules live in scratch; ``inventory_dir`` (default temp_root) keeps the full JSONL.
+    """Probe modules live in scratch; ``inventory_dir`` (default temp_root) keeps the full JSONL. ``selection=None``:
+    the whole default suite, recorded the same way.
 
     The argv names every selected module (it is the workload a proof binds) and never
     begins with ``tests/`` for a selected scope, so no reader takes it for the full one.
     ``launch_args`` is what a process is started with: the plugin written here carries the scope.
     """
-    from ouroboros import preflight_probe, preflight_runner as pr
+    from ouroboros import preflight_runner as pr
 
-    names = [] if selection.tier == "full" else list(selection.files)
-    scope = [*(f"{SELECT}={path}" for path in names), "tests/"]
-    passes = []
-    for spec in pr._preflight_pass_specs(probe_module=probe_module):
-        module = MODULE
-        if temp_root is not None:
-            module += "_" + uuid.uuid4().hex
-            probe = preflight_probe.probe_dir(Path(temp_root))
-            probe.mkdir(parents=True, exist_ok=True)
-            result = Path(inventory_dir or temp_root) / f"inventory-{spec.label}.jsonl"
-            result.write_text("", encoding="utf-8")
-            # ``repr`` escapes whatever a path holds, so the source stays one literal; one pass fills the
-            # template's own fields, so a value that spells another field (a results directory or a module
-            # named ``__SCOPE__``) is never read as one.
-            fields = {"__RESULT_PATH__": repr(str(result)), "__SCOPE__": repr(names)}
-            (probe / f"{module}.py").write_text(re.sub("|".join(fields), lambda match: fields[match[0]], SOURCE),
-                                                encoding="utf-8")
-        args = [arg for arg in spec.args if arg != "tests/"]
-        passes.append(pr._make_pass(spec.label, [*scope, *args, "-p", module]))
-    return passes
+    names = [] if selection is None or selection.tier == "full" else list(selection.files)
+    return [pr._make_pass(spec.label, _placed([arg for arg in spec.args if arg != "tests/"], names, None,
+                                              temp_root=temp_root, inventory_dir=inventory_dir, label=spec.label))
+            for spec in pr._preflight_pass_specs(probe_module=probe_module)]
+
+
+def repeat_pass(spec, ids, label, *, alone, temp_root, inventory_dir):
+    """``spec`` again over exactly ``ids`` (tests, and modules that did not collect). ``alone``: one test at a time on
+    one xdist worker, whichever pass a test belongs to, so neither load nor a neighbour decides and a dead worker costs
+    one round, not the session; a pass that never used xdist repeats as it is."""
+    from ouroboros import preflight_runner as pr
+
+    args = spec.args[spec.args.index("tests/") + 1:-2]  # what ``_placed`` put around it goes
+    if alone and spec.parallel:
+        args[args.index("-n") + 1] = "1"
+        args[args.index("-m") + 1] = pr.LANE_EXCLUSION_EXPR
+    modules = sorted({node.split("::", 1)[0] for node in ids})
+    return pr._make_pass(label, _placed(args, modules, sorted(ids), temp_root=temp_root,
+                                        inventory_dir=inventory_dir, label=label))
 
 
 def launch_args(args):
@@ -135,17 +218,23 @@ def launch_args(args):
     return [arg for arg in args if not arg.startswith(SELECT + "=")]
 
 
-def read_inventory(temp_root, label, *, diagnostics=False):
+def collections(rows) -> list:
+    """Every collection a session's journal recorded, whole: one a worker shared with the first is written as ``None``."""
+    found = [row["ids"] for row in rows if row["event"] == "collection"]
+    return [found[0] if ids is None else ids for ids in found]
+
+
+def read_inventory(temp_root, label):
     """Return the inventory and its error. Only damage to the inventory itself stays in the record.
 
     ``failed_phases[i]`` is the phase of the report behind ``failed[i]`` when present."""
     try:
         rows = [json.loads(line) for line in
                 (Path(temp_root) / f"inventory-{label}.jsonl").read_text(encoding="utf-8").splitlines()]
-        collections = [row["ids"] for row in rows if row["event"] == "collection"]
+        collected = collections(rows)
         reports = [row for row in rows if row["event"] == "report"]
         failures = [r for r in reports if r["outcome"] == "failed"]
-        result = {"expected": collections[0] if collections else [], "collection_reports": len(collections),
+        result = {"expected": collected[0] if collected else [], "collection_reports": len(collected),
                   "executed": [r["nodeid"] for r in reports if r["when"] == "teardown"],
                   "skipped": [r["nodeid"] for r in reports if r["outcome"] == "skipped"],
                   "failed": [r["nodeid"] for r in failures],
@@ -164,16 +253,13 @@ def read_inventory(temp_root, label, *, diagnostics=False):
                    for value in (expected, executed, result["skipped"], result["failed"])):
             raise ValueError("invalid node inventory")
         problem = ""
-        agreed = all(ids == expected for ids in collections)
-        if diagnostics:
-            result["assignment"] = "unobserved" if not collections else "known" if agreed else "disagreed"
-        if not agreed:
+        if any(ids != expected for ids in collected):
             problem = "worker collections disagree"
         elif len(set(expected)) != len(expected) or Counter(executed) != Counter(expected):
             problem = "expected and executed test ids differ (missing or duplicate execution)"
         elif type(result["exitcode"]) is not int:
             problem = "test inventory has no terminal exit code"
-        elif not collections:
+        elif not collected:
             problem = "test inventory recorded no collection"
     except (OSError, ValueError, KeyError, TypeError) as exc:
         result, problem = {}, f"test inventory unavailable: {exc}"
@@ -243,11 +329,13 @@ def scope_record(proof, inventory=None):
             **({"inventory": compact_inventory(inventory)} if inventory is not None else {})}
 
 
-def inventory_problem(selection, inventory):
-    """Every floor module must collect; opt-in-only affected modules may be excluded."""
+def inventory_problem(selection, inventory, settled=None):
+    """Every floor module must collect; opt-in-only affected modules may be excluded. One that did not import and is
+    not the change's (``settled``, ``preflight_whose``: neither without it, or it did when asked again) is already named."""
     from ouroboros.test_selection import FLOOR_TESTS
 
     collected = {node.split("::", 1)[0] for row in inventory.values() for node in row.get("expected", [])}
+    collected.update(row["id"] for key in ("before", "flaky") for row in (settled or {}).get(key, ()))
     missing = sorted(set(FLOOR_TESTS) - collected)
     return "floor modules collected no tests: " + ", ".join(missing) if missing else ""
 

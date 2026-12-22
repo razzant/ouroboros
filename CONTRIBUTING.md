@@ -141,8 +141,10 @@ forwards a focused run. Inside Ouroboros a reviewed commit (`commit_reviewed` /
 is set: the Python floor, changed tests, direct importers of changed code, a
 changed `web/` file's static tests, a changed book's named witnesses and your
 `extra_tests`, with the six-file Node floor (all web tests after a `web/` or
-other Node-input change). Verifier changes and `full_tests` run the whole
-battery (a selected pass is not); post-merge CI selects per commit.
+other Node-input change). A test that is red the same way without your change is
+named and does not count against it; what your change broke stops it. Verifier
+changes and `full_tests` run the whole battery (a selected pass is not);
+post-merge CI selects per commit.
 Ordinary PR/branch cloud CI is disabled: local verification and independent
 review remain.
 Maintainers may dispatch CI for a reviewed candidate; review outside code before
@@ -308,9 +310,9 @@ test attachment, with the actual gap named. Writing the ZIP precedes readiness;
 packet publication failure gives exit 3 without replacing the judgment.
 `full-output.txt` carries the seat records and retained answers. Before any
 reviewer is paid the lane runs the proposal's hermetic test suite in an
-isolated checkout of the same frozen `base..head` subject: a failure is the
-typed `tests_preflight_blocked` refusal (exit 3, nothing dispatched, no
-record). A pass records `tests.proof: candidate_bound` on that tree and
+isolated checkout of the same frozen `base..head` subject: a test the proposal
+broke is the typed `tests_preflight_blocked` refusal (exit 3, nothing dispatched,
+no record). A pass records `tests.proof: candidate_bound` on that tree and
 `tests.tested`: the proposal's base HEAD, working Git tree and checkout index.
 The review runs no tests, so a record without that attachment
 says `NOT_RUN`; the verification of section 4 is still yours to run and

@@ -1362,7 +1362,7 @@ def _handle_new_review_change(
                 goal=goal, scope=scope, author_questions=author_questions, reviewers=reviewers, reason=reason,
                 coupling_only=coupling_only, reviewer_effort=reviewer_effort, review_rebuttal=review_rebuttal,
                 treat_as_body=treat_as_body, answer=answer, since_review=since_review, frames_manifest=frames_manifest,
-                _resolved_binding=_resolved_binding, _preflight_execution=exhibit if exhibit.get("status") == "passed" or exhibit.get("observed") else None,
+                _resolved_binding=_resolved_binding, _preflight_execution=exhibit if exhibit.get("status") != "not_run" or exhibit.get("observed") else None,
                 _public_execution=True)
     except ContinuationRefused as exc:  # a choice recorded on this round that could not be sent now
         if str(subject or "").strip() == "result":  # a typed $0 refusal of this result review (#3304)

@@ -63,7 +63,9 @@ def _managed_post_commit_tests_gate(
 ) -> Optional[str]:
     """BLOCKING post-commit test gate for managed-update merges only: a failed
     suite rolls the assisted merge back instead of shipping a warning (ordinary
-    commits keep the warning-only contract later in the flow). The gate is
+    commits keep the warning-only contract later in the flow, and so does a merge
+    under Cyber Pro, whose author decides). A test red on the person's own HEAD or in
+    the official version is not the merge's and fails nothing (``preflight_whose``). The gate is
     MANDATORY: neither the caller's skip_tests nor OUROBOROS_PRE_PUSH_TESTS=0
     can wave a managed merge through untested. The shared runner reuses a
     process-held proof, or the unsigned receipt of a complete run that only a
@@ -89,7 +91,7 @@ def _managed_post_commit_tests_gate(
     except OwnerPauseRefused as exc:
         return _managed_commit_paused(ctx, managed_tx, commit_message, commit_start, exc)
 
-    if not post_test_error:
+    if not post_test_error or _git().cyber_review_authority():  # its warning stays in the commit's own result
         return None
     failure = test_warning_ref[0].strip() or post_test_error
     failure = _git()._managed_commit_gate_failure("assisted_post_commit_tests_failed", failure)

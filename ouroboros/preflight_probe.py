@@ -160,24 +160,12 @@ def recorded_collection(temp_root: pathlib.Path) -> Optional[int]:
     return count if count >= 0 else None
 
 
-def recorded_session(temp_root: pathlib.Path, *, root=None, seen=None, expected_directory=None) -> Optional[dict]:
-    """Read the controller's export; pre-commit accepts each retained directory at most once."""
+def recorded_session(temp_root: pathlib.Path) -> Optional[dict]:
+    """This pass's own results.json, as its controller located it; None when absent or unreadable."""
     try:
-        pointer = _results_pointer(temp_root)
-        if root is not None and (pointer.is_symlink() or not pointer.is_file()):
-            return None
-        directory = pathlib.Path(pointer.read_text(encoding="utf-8"))
-        if not directory.is_absolute() or expected_directory is not None and directory != expected_directory:
-            return None
-        final = directory / "results.json"
-        if root is not None:
-            if not directory.is_relative_to(root) or directory == root or final.resolve() != final or directory in seen:
-                return None
-            seen.add(directory)
-            if not final.is_file():
-                return None
-        recorded = json.loads(final.read_text(encoding="utf-8"))
-    except (OSError, ValueError, RuntimeError):
+        directory = pathlib.Path(_results_pointer(temp_root).read_text(encoding="utf-8"))
+        recorded = json.loads((directory / "results.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
         return None
     return recorded if isinstance(recorded, dict) else None
 

@@ -344,7 +344,7 @@ ouroboros/ — agent core and shared runtime (§6)
   review.py, code_shape_facts.py — shrink-only size ceilings, diff pulse (§6 Structural gates, Commit preflight)
   size_ratchet_manifest.py — data-only size-debt manifest (`scripts/regenerate_size_ratchet.py`)
   review_execution_projection.py — `api` | `harness` | `native` distinguishes packet/retrieving review on one model
-  preflight_runner.py, preflight_probe.py, preflight_packages.py, preflight_diagnosis.py, preflight_reading.py, preflight_case_facts.py, preflight_node.py, preflight_receipts.py, test_evidence.py — Gate and proof (§6)
+  preflight_runner.py, preflight_probe.py, preflight_packages.py, preflight_diagnosis.py, preflight_lanes.py, preflight_whose.py, preflight_case_facts.py, preflight_node.py, preflight_receipts.py, test_evidence.py — Gate and proof (§6)
   test_selection.py, preflight_inventory.py, preflight_qualification.py, test_parallelism.py, test_environment.py, test_bytecode.py, safe_test_supervisor.py — scope, inventory, adoption, slots, warm, teardown (§6; §8)
   review_substrate.py — seat coordinator (transport, parse, verdict, coverage and quorum distinct; §6.4)
   review_custody.py, review_source_closure.py, review_operation.py, review_live_join.py — no-resend custody, retained inputs, waits and live joins (§6.4)

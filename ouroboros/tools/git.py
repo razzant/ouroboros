@@ -350,23 +350,16 @@ def _reconcile_and_clear_review_roster(ctx: ToolContext) -> None:
 def _tests_preflight_block_message(managed_needs_proof: bool, test_err: str) -> str:
     """The red-preflight block text: what blocked, and what follows in this mode (outside
     Cyber Pro the candidate is neither reviewed nor committed; Cyber Pro's panel goes on
-    with this text as its warning and override record). Managed merges get the mandate wording: skip_tests and
-    OUROBOROS_PRE_PUSH_TESTS do NOT lift the managed requirement — they only defer the
-    same mandatory suite to the post-commit gate, which would commit and then roll the
-    merge back on red."""
-    if managed_needs_proof:
-        return (
-            "⚠️ TESTS_PREFLIGHT_BLOCKED: The full hermetic suite is MANDATORY for a "
-            "managed update resolution and must be green BEFORE review and commit.\n"
-            "skip_tests and OUROBOROS_PRE_PUSH_TESTS are not honored for managed "
-            "merges: an unproven candidate pays the same suite at the commit gate "
-            "and a red result rolls the merge back. Fix the failures below, then "
-            "re-run commit_reviewed.\n\n"
-            f"{test_err}"
-        )
-    outcome = ("Cyber Pro continues to the review panel with this warning" if cyber_review_authority()
+    with this text as its warning and override record). A managed merge also hears that
+    skip_tests and OUROBOROS_PRE_PUSH_TESTS only defer the same tests to the post-commit
+    gate, which outside Cyber Pro rolls a red merge back."""
+    cyber = cyber_review_authority()
+    outcome = ("Cyber Pro continues to the review panel with this warning" if cyber
                else "so this candidate was neither reviewed nor committed")
-    return f"⚠️ TESTS_PREFLIGHT_BLOCKED: The tests preflight did not pass; {outcome}. What blocked it:\n\n{test_err}"
+    managed = "" if not managed_needs_proof else (
+        " skip_tests and OUROBOROS_PRE_PUSH_TESTS do not lift the tests of an official update's resolution: they run "
+        "again after its commit" + ("." if cyber else ", where the same red rolls the merge back."))
+    return f"⚠️ TESTS_PREFLIGHT_BLOCKED: The tests preflight did not pass; {outcome}.{managed} What blocked it:\n\n{test_err}"
 
 
 def _managed_candidate_needs_proof(ctx: ToolContext) -> bool:
@@ -631,7 +624,7 @@ def _run_pre_push_tests(ctx: ToolContext, force: bool = False) -> Optional[str]:
     try:
         from ouroboros.preflight_runner import run_hermetic_pytest
 
-        # Budget: run_hermetic_pytest's; none for the full suite (5A), else OUROBOROS_PREFLIGHT_TIMEOUT_SEC or default.
+        # Budget: run_hermetic_pytest's; none unless the owner set OUROBOROS_PREFLIGHT_TIMEOUT_SEC for a selected run.
         return run_hermetic_pytest(
             pathlib.Path(ctx.repo_dir),
             max_output=MAX_TEST_OUTPUT,
@@ -860,9 +853,9 @@ def _publish_post_commit_test_fact(ctx, result: str, test_warning: str) -> str:
 
 
 def _format_commit_result(ctx, commit_message, push_status, test_warning):
-    result = f"OK: committed to {ctx.branch_dev}: {commit_message}{push_status}"
-    if test_warning:
-        result += test_warning
+    from ouroboros.preflight_receipts import reds_note
+
+    result = f"OK: committed to {ctx.branch_dev}: {commit_message}{push_status}" + (test_warning or reds_note(ctx))
     if ctx._review_advisory:
         result += "\n\n⚠️ Advisory warnings:\n" + "\n".join(
             f"  - {format_review_history_entry(w)}" for w in ctx._review_advisory
