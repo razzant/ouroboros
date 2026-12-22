@@ -4,6 +4,8 @@ Real Git over a local ``file://`` server that serves filtered fetches and single
 """
 from __future__ import annotations
 
+import hashlib
+import itertools
 import json
 import os
 import pathlib
@@ -61,6 +63,14 @@ class World(NamedTuple):
     def crowd(self, word: str = "object") -> None:
         for n in range(body_git_store.PACKS + 1):
             self.one_more_pack(f"{word} {n}\n")
+
+    def crowd_loose(self) -> None:
+        """More loose objects than Git's threshold in the one fan-out folder it counts."""
+        texts, made = (f"loose {n}\n" for n in itertools.count()), 0
+        while made <= body_git_store.LOOSE_IN_ONE_FOLDER:
+            text = next(texts)
+            if hashlib.sha1(f"blob {len(text)}\0{text}".encode("ascii")).hexdigest().startswith("17"):
+                made += bool(git(self.body, "hash-object", "-w", "--stdin", data=text))
 
     def one_more_pack(self, text: str) -> str:
         name = git(self.body, "hash-object", "-w", "--stdin", data=text).stdout.strip()
@@ -497,9 +507,11 @@ def test_without_room_for_the_new_packs_the_collection_waits_for_it(world, disk,
     world.crowd()
     left, run, started = world.packs(), body_git_store._git, []
     monkeypatch.setattr(body_git_store, "_git", lambda repo, *args, **kw: started.append(args) or run(repo, *args, **kw))
-    disk[0] = needs = sum(map(int, git(world.body, "cat-file", "--batch-all-objects", "--batch-check=%(objectsize:disk)").stdout.split()))
+    disk[0] = needs = body_git_store._writes(world.body)
+    sizes = git(world.body, "cat-file", "--batch-all-objects", "--batch-check=%(objectsize:disk)").stdout.split()
+    assert needs == sum(map(int, sizes)) + 40 * len(sizes) and started.clear() is None
     assert world.pass_() == "failed" and world.packs() == left and not world.due()
-    assert world.row()["errors"][0].startswith("not collected: that writes up to ")
+    assert world.row()["errors"][0].startswith("not collected: that writes about ")
     assert [args[0] for args in started] == ["cat-file"], "neither packed nor walked: a whole store lacks nothing"
     disk[0] = needs + 1
     assert world.due() and world.pass_() == "done" and len(world.packs()) <= 2 and not world.due()
@@ -515,22 +527,44 @@ def test_a_marked_store_is_completed_though_there_is_no_room_to_collect_it(world
     assert world.due() and world.pass_() == "done" and len(world.packs()) <= 3
 
 
-@pytest.mark.parametrize("said, goes", [("fatal: sha1 file 'x' write error. Out of diskspace\nfatal: failed to run repack", True),
-                                        ("fatal: unable to add cruft objects\nfatal: failed to run repack", False)])
-def test_the_pack_a_collection_was_writing_goes_at_once_when_it_filled_the_disk(world, monkeypatch, said, goes):
+def test_the_file_a_collection_could_not_write_on_goes_at_once(world, monkeypatch):
+    """Git names it as it gives up; the one a task's own command is writing at that moment stays."""
     pack, run = world.body / ".git" / "objects" / "pack", body_git_store._git
-    ours, theirs = pack / "tmp_pack_ours", pack / "tmp_pack_theirs"
-    theirs.touch()
+    ours, theirs = pack / "tmp_pack_0urs", pack / "tmp_pack_theirs"
 
     def filled(repo, *args, **kw):
         if "gc" not in args:
             return run(repo, *args, **kw)
-        ours.write_bytes(b"half a pack")
-        return 128, "", said
+        for path in (ours, theirs):
+            path.write_bytes(b"half a pack")
+        return 128, "", f"fatal: sha1 file '{ours.as_posix()}' write error. Out of diskspace\nfatal: failed to run repack"
 
     monkeypatch.setattr(body_git_store, "_git", filled)
     world.crowd()
-    assert world.pass_() == "failed" and theirs.exists() and ours.exists() is not goes and "repack" in world.row()["errors"][0]
+    assert world.pass_() == "failed" and theirs.exists() and not ours.exists() and "diskspace" in world.row()["errors"][0]
+
+
+def test_loose_objects_alone_need_room_for_themselves_only(world, disk):
+    """Git packs them into one more pack then and leaves the others where they are."""
+    big = world.root / "big"
+    big.write_bytes(os.urandom(4 << 20))
+    name = git(world.body, "hash-object", "-w", str(big)).stdout.strip()
+    git(world.body, "pack-objects", "-q", str(world.body / ".git" / "objects" / "pack" / "pack"), data=f"{name}\n")
+    git(world.body, "prune-packed")
+    world.crowd_loose()
+    disk[0] = 1 << 20  # less than the store takes, more than its loose objects
+    assert world.due() and world.pass_() == "done" and not world.row()["errors"] and not world.due()
+    disk[0] = 1
+    assert body_git_store._collect(world.body)[0] is False, "not even for those"
+
+
+def test_what_came_with_the_repair_is_not_collected_without_room(world, disk):
+    named = world.foreign("named")
+    world.filtered(f"{named}:refs/remotes/x/named")
+    while len(world.packs()) < body_git_store.PACKS:
+        world.one_more_pack(f"object {len(world.packs())}\n")
+    assert world.pass_() == "failed" and not world.marked() and world.reads(named, "named")
+    assert len(world.packs()) > body_git_store.PACKS and world.row()["errors"][0].startswith("not collected: ")
 
 
 def test_what_a_killed_repack_left_goes_and_a_running_ones_files_stay(world):
