@@ -774,6 +774,9 @@ def test_fixed_queue_boot_and_inline_sends_and_resume_vocabulary_regenerate(chat
         *(({"error": error}, text) for error, text in RESUME_REFUSAL_WORDS.items()),
         ({"error": "update_in_progress"}, "An update is in progress; press Resume after the restart."),
         ({"error": "selection_owner_held"}, "A separate stop still holds this task. This selection does not release it."),
+        ({"error": "root_still_paused"},
+         "Waiting for Ouroboros or you to resume it. If the main task is paused, use Resume on it first; "
+         "if it is already starting, try again once it works."),
         ({"error": "root_resume_grant_missing"}, "The helper is still paused."),
         ({"error": "root_resume_grant_missing", "action": "resume_root_first"},
          "The helper is still paused. Use Resume on the main task first."),
@@ -849,6 +852,27 @@ def test_a_split_custody_row_never_inherits_the_answers_notice():
                                  "progress_meta": host_notice.fields("budget_exhausted", step="raise_total_budget")})
     assert answer["progress_meta"]["notice"]["code"] == "budget_exhausted"
     assert rows and "notice" not in rows[0]["progress_meta"]
+
+
+def test_only_a_retained_row_with_a_typed_notice_carries_one():
+    from copy import deepcopy
+
+    from supervisor.events_chat_delivery import RETAINED_WORK_FIELD, bundled_rows
+
+    typed = host_notice.lines_fields("retained_work", [[host_notice.clause("Work was kept.")]])["notice"]
+    for extra in ({}, {"notice": "words"}, {"notice": typed}):
+        event = {"type": "send_message", "chat_id": 7, "task_id": "t-k", "delivery_id": "final:task:t-k",
+                 "text": "Done.", "progress_meta": host_notice.fields("answer_notice"),
+                 RETAINED_WORK_FIELD: {"id": "retained-work:turn:one", "text": "Work was kept.", **extra}}
+        before = deepcopy(event)
+        answer, (row,) = bundled_rows(event)
+        meta = row["progress_meta"]
+        assert meta["terminal_receipt"] == "retained_work"
+        if extra.get("notice") == typed:
+            assert meta["notice"] == typed
+        else:
+            assert "notice" not in meta
+        assert answer["progress_meta"] == before["progress_meta"] and event == before
 
 
 def test_a_version_switch_chooses_its_words_by_its_typed_cause_and_its_step_by_who_pressed(tmp_path, monkeypatch):

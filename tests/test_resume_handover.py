@@ -456,22 +456,27 @@ def test_member_resume_completion_needs_its_own_consumed_grant_and_fence(tmp_pat
     assert read_fence(tmp_path, ROOT) == before, "a read never changes the fence"
 
 
-@pytest.mark.parametrize(("refusal", "returning"), [("stop", False), ("restart_no_resume", True)])
+@pytest.mark.parametrize(("refusal", "returning"), [
+    ("stop", False), ("restart_no_resume", True), ("paused_again", False)])
 def test_a_refused_owner_resume_never_completes_the_member_fence(tmp_path, monkeypatch, refusal, returning):
+    from ouroboros import owner_pause
     from ouroboros.cancel_intents import request_cancel
     from ouroboros.owner_pause import read_fence
+    from tests._work_stop_helpers import act_at, live_restart
     from tests.test_budget_pause_lineage import CHILD, ROOT, _workers
 
     _member_resumed_until(tmp_path, monkeypatch, "after_cas")
     assert _stop_boot(monkeypatch, returning=returning) == 1
     if refusal == "stop":
         request_cancel(tmp_path, CHILD, reason="owner stop", source="owner", requested_by="owner")
+    elif refusal == "paused_again":  # a press that joins the same closed fence once this Resume has read it
+        act_at(monkeypatch, owner_pause, "complete_consumed_member_resume",
+               lambda: owner_pause.install_fence(tmp_path, ROOT, request_id="again", late_work=True))
     else:
-        from tests._work_stop_helpers import live_restart
         live_restart(tmp_path, monkeypatch)
     before = read_fence(tmp_path, ROOT)
     answer = queue.resume_budget_paused_task(CHILD)
-    assert not answer["ok"] and read_fence(tmp_path, ROOT) == before, answer
+    assert not answer["ok"] and {**read_fence(tmp_path, ROOT), "requests": before["requests"]} == before, answer
     sent = _workers(workers)
     workers.assign_tasks()
     assert not sent
@@ -481,8 +486,16 @@ def test_a_refused_owner_resume_never_completes_the_member_fence(tmp_path, monke
 def test_an_unpublished_member_selection_leaves_the_fence_and_the_next_resume_completes_it(
     tmp_path, monkeypatch, returning,
 ):
+    from ouroboros import owner_pause
     from ouroboros.owner_pause import launch_lock, read_fence
+    from ouroboros.store import StoreBusy
+    from tests._work_stop_helpers import act_at
     from tests.test_budget_pause_lineage import CHILD, ROOT, _workers
+
+    def _raise(error):
+        def unanswered(*_args, **_kwargs):
+            raise error
+        return unanswered
 
     _member_resumed_until(tmp_path, monkeypatch, "after_cas")
     assert _stop_boot(monkeypatch, returning=returning) == 1
@@ -493,8 +506,13 @@ def test_an_unpublished_member_selection_leaves_the_fence_and_the_next_resume_co
     assert read_fence(tmp_path, ROOT) == before, "an unpublished selection leaves the fence exactly as it was"
     with launch_lock(tmp_path, ROOT):  # another launch decision of the tree: never awaited under the queue lock
         started = time.monotonic()
-        assert not queue.resume_budget_paused_task(CHILD)["ok"]
+        assert queue.resume_budget_paused_task(CHILD)["error"] == "selection_owner_held"
         assert time.monotonic() - started < 2.0
+    with monkeypatch.context() as fault:  # the completion's own read of the fence is not answered
+        act_at(fault, owner_pause, "complete_consumed_member_resume",
+               lambda: fault.setattr(owner_pause, "read_fence", _raise(StoreBusy("held"))))
+        unread = queue.resume_budget_paused_task(CHILD)
+    assert unread["error"] == "owner_pause_custody_unreadable", unread
     assert read_fence(tmp_path, ROOT) == before
     sent = _workers(workers)
     workers.assign_tasks()

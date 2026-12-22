@@ -7,7 +7,8 @@ boot admissions no document derives (drives present on disk, the one-time upgrad
 receipts) join the owner-held rows, and legacy questions bind their publication
 address once (a closed one whose card no room shows retires its closure note). ``state/migrations.json``
 keeps the watermarks: store, cancel-latch, question-publication, question-flag, closures-owed-nowhere,
-retired-set and prior-compatible-route generations. Every start also retires prior compatible routes
+retired-set and prior-compatible-route generations, and what the child drives were last walked for
+(``store_journal.prepare_children_once``). Every start also retires prior compatible routes
 it no longer serves (``retire_unserved_prior_routes``).
 ``python -m ouroboros.startup_migrations`` is the explicit rebuild job, including
 its historical seal audit (no audit watermark). An owner-held obligation set whose producer

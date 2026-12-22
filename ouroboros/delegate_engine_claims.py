@@ -37,6 +37,7 @@ class _Submission:
     create_checks: list = field(default_factory=list)
     prepare_create: Callable[[], None] | None = None  # one-time work, e.g. consent and the review stamp
     check_payment: Callable[[], None] | None = None  # a fresh read before each final admission attempt
+    before_issue: Callable[[], None] | None = None  # issue only, never the outcome read after create
     before_arm: Callable[[], None] | None = None  # nonwaiting controls and clocks only
     on_create: Callable[[], None] | None = None  # accounting only, after the final admission
     issue_entered: bool = False
@@ -277,12 +278,13 @@ def _record_return(root, key, task_id, request_event_id, sender, state):
             return
         except Exception:
             continue
-    state = replace(state, checks=[], create_checks=[], prepare_create=None, check_payment=None, before_arm=None, on_create=None)
+    state = replace(state, checks=[], create_checks=[], prepare_create=None, check_payment=None,
+                    before_issue=None, before_arm=None, on_create=None)
     custody_owed.owe(("engine_claim_return", realpath(root), key, request_event_id), publish, label=key)
 
 
 def before_create(key: str, check=None, *, on_create=None, create_check=None, prepare_create=None,
-                  check_payment=None, before_arm=None) -> None:
+                  check_payment=None, before_arm=None, before_issue=None) -> None:
     """Bind egress checks and open-slot-only work to the exact submission.
 
     The scope read and payment gate follow the saved claim. Neither authorizes or prevents reading its outcome.
@@ -297,6 +299,8 @@ def before_create(key: str, check=None, *, on_create=None, create_check=None, pr
             current[1].prepare_create = prepare_create
         if check_payment is not None:
             current[1].check_payment = check_payment
+        if before_issue is not None:
+            current[1].before_issue = before_issue
         if before_arm is not None:
             current[1].before_arm = before_arm
         if on_create is not None:
@@ -338,6 +342,8 @@ def _send(root, key, task_id, state, history, gateway, operation, thread_id, bod
     from ouroboros.subscription_census import note_limit_failure
 
     raw = _admit(root, key, task_id, None, gateway, state.checks)
+    if state.before_issue is not None:
+        state.before_issue()
     state.issue_entered = True
     try:
         issued = wire.issue(gateway, operation, thread_id, body, key)

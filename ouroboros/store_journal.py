@@ -28,6 +28,8 @@ than attempting a competing journal conversion.
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import logging
 import os
 import pathlib
@@ -38,6 +40,7 @@ from typing import Optional
 from ouroboros import store
 
 log = logging.getLogger(__name__)
+CHILDREN_MARK = "child_drives_prepared"  # in ``state/migrations.json``: what the last whole ``prepare_children`` was for
 
 
 def configure_journal(path: pathlib.Path, tier: str, *, wait_sec: float = store.STORE_WAIT_SEC) -> bool:
@@ -97,7 +100,6 @@ def prepare_evidence_index(root: pathlib.Path, *, handoff: bool = False, tier: O
     filesystem), whatever its journal: readers refuse it (``tier_mismatch``) and never mark it, so the boot, its
     canonical writer, owes the rebuild. Only this cache's expected failures (I/O, SQLite, the store's lock) are
     caught, each logged with its trace."""
-    import contextlib
     from ouroboros import evidence_packs as packs
 
     path = packs.packs_dir(root) / packs.INDEX_NAME
@@ -131,11 +133,12 @@ def prepare_evidence_index(root: pathlib.Path, *, handoff: bool = False, tier: O
                     exc_info=True)
 
 
-def prepare_archive(root: pathlib.Path, *, tier: Optional[str] = None) -> None:
+def prepare_archive(root: pathlib.Path, *, tier: Optional[str] = None) -> bool:
     """Boot's step for one root's evidence archive: its index's journal and lock tier (``tier``: the one the root's
     store was just opened with), then the two companion files of an archive already there
     (``evidence_packs.write_unpacker``). A switch runs under the older body before the checkout moves,
-    so only the body that came up can install its own; a failed refresh never fails a boot and is tried at the next."""
+    so only the body that came up can install its own; a failed refresh never fails a boot and is tried at the next
+    (``False``)."""
     from ouroboros import evidence_packs as packs
 
     prepare_evidence_index(root, tier=tier)
@@ -143,6 +146,8 @@ def prepare_archive(root: pathlib.Path, *, tier: Optional[str] = None) -> None:
         packs.write_unpacker(root, create=False)
     except OSError:
         log.warning("Could not refresh the archive's unpacker at boot: %s", root, exc_info=True)
+        return False
+    return True
 
 
 def _device(path: pathlib.Path) -> Optional[int]:
@@ -152,25 +157,50 @@ def _device(path: pathlib.Path) -> Optional[int]:
         return None
 
 
-def prepare_children(root: pathlib.Path) -> None:
-    """Boot compatibility for existing child stores; no SQL or import for compatible/absent files.
+def prepare_children_once(root: pathlib.Path) -> bool:
+    """The boot's ``prepare_children``, done once where it is due once; whether this start walked.
+
+    Every whole walk is marked with the lock tier and the unpacker's text it was for. Where this runtime may share WAL no
+    child's journal is ever in the way: a walk only owes the rebuild of an index from another tier and brings an archive
+    its unpacker, so an equal mark stands for it. Any other runtime walks at every start: a child in WAL is unreadable there."""
+    from ouroboros import evidence_packs as packs
+    from ouroboros.startup_migrations import stamp, watermarks
+
+    tier, text = packs.index_tier(root), hashlib.sha256()
+    with contextlib.suppress(OSError):  # an incomplete checkout: the walk logs it beside the archive that needs it
+        for name in (packs._UNPACKER_SOURCE, packs._README_SOURCE):
+            text.update(pathlib.Path(packs.__file__).with_name(name).read_bytes())
+    known, now = watermarks(root).get(CHILDREN_MARK), {"tier": tier, "unpacker": text.hexdigest()}
+    if known == now and store._journal_mode(store.store_path(root), tier) == "WAL":
+        return False
+    done = now if prepare_children(root) else None
+    if done != known:
+        with contextlib.suppress(OSError):  # a full disk fails no start: the next one walks again
+            stamp(root, **{CHILDREN_MARK: done})
+    return True
+
+
+def prepare_children(root: pathlib.Path) -> bool:
+    """Boot compatibility for existing child stores; no SQL or import for compatible/absent files. ``False``: a step of
+    one drive failed and is logged.
 
     The custody walk uses drive directories only, without frozen result files. Only incompatible WAL
     is handed off; a lazy first build owns its journal, and ordinary opens gain no lifecycle authority.
     """
-    import contextlib
     from ouroboros import evidence_index_retry, evidence_packs as packs, store_import
 
-    root_tier, device = packs.index_tier(root), _device(root)
+    root_tier, device, whole = packs.index_tier(root), _device(root), True
     for drive in store_import.descendant_drives(root, scan_results=False):
         # A drive on the root's filesystem has the root's tier (no probe file is made in a drive without ``state/``),
         # never the header tier a store of an earlier drive was read with below.
-        prepare_archive(drive, tier=root_tier if device is not None and _device(drive) == device else None)
+        if prepare_archive(drive, tier=root_tier if device is not None and _device(drive) == device else None) is False:
+            whole = False
         try:
             if packs.index_owed(drive):  # a child has no maintenance of its own: the root's job, at this address
                 evidence_index_retry.owe_child_index(root, drive)
         except (OSError, store.StoreError):  # the child's own mark stays the debt; the next boot records it again
             log.warning("Could not record the owed evidence index of %s", drive, exc_info=True)
+            whole = False
         for path, read_tier, lock in root_stores(drive):
             if not store.wal_file(path):
                 continue
@@ -179,3 +209,4 @@ def prepare_children(root: pathlib.Path) -> None:
                 with store.process_lock(path), (store.name_lock(drive, lock, timeout_sec=store.STORE_WAIT_SEC)
                         if tier == store.TIER_NAME else contextlib.nullcontext()):
                     configure_journal(path, tier)
+    return whole

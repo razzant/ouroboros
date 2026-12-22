@@ -1204,7 +1204,7 @@ _START_REFUSALS = {
 
 
 def note_posting(gateway: Any, invocation_id: str, *, root: Any = None,
-                 now: Optional[float] = None, admit=None) -> Dict[str, Any]:
+                 now: Optional[float] = None, admit=None, author_check=None) -> Dict[str, Any]:
     """Mark the first POST and its deadline together; the period only shrinks. Legacy admission shares its settings read."""
     from ouroboros.model_wait import current_model_wait
     from ouroboros.remote_session_policy import posting_period_sec, silent_period_sec
@@ -1235,6 +1235,9 @@ def note_posting(gateway: Any, invocation_id: str, *, root: Any = None,
     owner = current_model_wait()  # copied into the start worker; the staging handoff was not the POST
     try:  # a stop state that cannot be read now is unknown, never a stop or a Panic: nothing goes out meanwhile
         stop = owner and (owner.control_reason(strict_current=True) or owner.pre_dispatch_pause()) or stop_wanted(record, root)
+        if not stop and author_check is not None:
+            author_check(stamp)  # The sending task may differ from the task awaiting the review.
+            stop = stop_wanted(record, root)
     except (StoreError, OSError, UnicodeError) as exc:
         raise _unsent("remote_start_control_unreadable", "A stop state (the task's, or the installation's Panic input) "
                       "could not be read.", posted=stamp) from exc

@@ -317,33 +317,53 @@ def test_legacy_choice_is_matching_or_explicitly_reselectable(tmp_path, monkeypa
     assert eb.budget_hold_fact(_row(q, OTHER))
 
 
-@pytest.mark.parametrize('park', ['sleep', 'money'])
-def test_a_roots_cold_sleep_supersedes_no_choice_a_money_pause_does(tmp_path, monkeypatch, park):
+@pytest.mark.parametrize('choice', ['before', 'across', 'across_a_models'])
+@pytest.mark.parametrize('park', ['sleep', 'money', 'technical'])
+def test_a_roots_cold_sleep_supersedes_no_choice_a_money_pause_does(tmp_path, monkeypatch, park, choice):
     """The root's own cold sleep is its wait: a child it selected stays dispatchable while it sleeps
-    (``events_budget.budget_resume_dispatch_allowed``); the same park on a money rail holds the child."""
+    (``events_budget.budget_resume_dispatch_allowed``); a park on the installation's money or on an unreadable record
+    holds the child chosen under its grant. A person's own Resume of the child borrows nothing from the root: when the
+    root parks ``across`` its reading, for any of these, the child is chosen and starts once. A model's request goes
+    by its root's grant and Resume, both compared whole, and is refused."""
     from ouroboros import model_sleep
+    from supervisor import queue_transitions
+    from tests._work_stop_helpers import act_at
 
     q, workers, sent = _world(tmp_path, monkeypatch, 'exact')
-    child = _select(tmp_path, monkeypatch, q)
+    child = _select(tmp_path, monkeypatch, q) if choice == 'before' else _row(q, CHILD)
     ctx, limit = _loop_ctx(tmp_path, ROOT, attempt=workers.RUNNING[ROOT]['attempt'])
     _fast_hold(monkeypatch, bp)
     _mock_pause_observation(monkeypatch, bp, [])
     monkeypatch.setattr(model_sleep, 'cold_blockers', lambda *_a, **_k: [])  # the census: test_sleep_tree_lease
     ctx._model_sleep = {'sleep_id': 's1', 'mode': 'cold', **model_sleep.selectors(ctx, wake_after_sec=3600)}
-    with pytest.raises(bp.BudgetPauseRequested) as paused:
-        if park == 'sleep':
-            bp.enter_cold_sleep(limit)
-        else:
-            bp.request_pause(limit, rail=bp.RAIL_GLOBAL_EXHAUSTED, scope='global', reason_text='money')
-    bp.end_dispatch_fence(ROOT)
-    sup = SimpleNamespace(DRIVE_ROOT=tmp_path, RUNNING=workers.RUNNING, PENDING=workers.PENDING, WORKERS=workers.WORKERS,
-                          sort_pending=q.sort_pending, persist_queue_snapshot=q.persist_queue_snapshot, bridge=None)
-    eb.install_exact_budget_pause(sup, ROOT, bp.exact_pause_marker(paused.value.pause)['checkpoint'])
-    assert _row(q, ROOT)['_budget_pause']['reason'] == ('sleep' if park == 'sleep' else 'budget')
-    assert eb.budget_resume_dispatch_allowed(q, child) is (park == 'sleep')
-    workers.assign_tasks()
-    assert ([row['id'] for row in sent].count(CHILD) == 1) is (park == 'sleep')
-    assert (eb.budget_hold_fact(child) is None) is (park == 'sleep'), 'only the money pause holds it again'
+
+    def park_root():
+        with pytest.raises(bp.BudgetPauseRequested) as paused:
+            if park == 'sleep':
+                bp.enter_cold_sleep(limit)
+            elif park == 'money':
+                bp.request_pause(limit, rail=bp.RAIL_GLOBAL_EXHAUSTED, scope='global', reason_text='money')
+            else:
+                bp.request_pause(limit, rail=bp.RAIL_CONTROL_AUTHORITY, scope='task', reason_text='unreadable')
+        bp.end_dispatch_fence(ROOT)
+        sup = SimpleNamespace(DRIVE_ROOT=tmp_path, RUNNING=workers.RUNNING, PENDING=workers.PENDING, WORKERS=workers.WORKERS,
+                              sort_pending=q.sort_pending, persist_queue_snapshot=q.persist_queue_snapshot, bridge=None)
+        eb.install_exact_budget_pause(sup, ROOT, bp.exact_pause_marker(paused.value.pause)['checkpoint'])
+
+    starts = choice == 'across' or (choice, park) == ('before', 'sleep')
+    if choice == 'before':
+        park_root()
+        assert eb.budget_resume_dispatch_allowed(q, child) is starts
+    else:
+        act_at(monkeypatch, queue_transitions, 'pending_member_replay_safe', park_root, after=True)
+        answer = q.resume_budget_paused_task(CHILD, **({'selected_by': ROOT} if choice == 'across_a_models' else {}))
+        assert answer.get('error') == (None if starts else 'selection_authority_changed'), answer
+    assert _row(q, ROOT)['_budget_pause']['reason'] == {'sleep': 'sleep', 'money': 'budget'}.get(park, 'authority')
+    for _ in range(2):
+        workers.WORKERS[0].busy_task_id = None
+        workers.assign_tasks()
+    assert [row['id'] for row in sent].count(CHILD) == int(starts)
+    assert (eb.budget_hold_fact(child) is None) is starts
 
 
 def test_owner_unbound_choice_is_rebound_and_survives_root_completion(tmp_path, monkeypatch):

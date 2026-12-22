@@ -1416,7 +1416,7 @@ RESUME_STRUCTURAL_REFUSALS = frozenset({
     "pause_record_unreadable", "owner_pause_custody_unreadable", "owner_pause_fence_unwritable",
     "accounting_unavailable", "root_accounting_unavailable",
     "cancellation_authority_unavailable", "monetary_authority_unavailable", "selection_authority_unavailable",
-    "control_authority_unreadable"})
+    "selection_observation_unavailable", "control_authority_unreadable"})
 
 
 async def api_task_resume(request: Request) -> JSONResponse:

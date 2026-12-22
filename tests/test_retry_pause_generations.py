@@ -228,7 +228,7 @@ def test_physical_retry_resume_survives_fence_publication_contention(
     assert effect
 
 
-@pytest.mark.parametrize("change", ["pause", "stop_root", "lineage"])
+@pytest.mark.parametrize("change", ["pause", "joined_pause", "stop_root", "lineage"])
 def test_retry_fence_publication_rechecks_controls_after_rollback(
         host, monkeypatch, clock, reaper, change):  # noqa: F811
     from ouroboros import cancel_intents
@@ -258,6 +258,9 @@ def test_retry_fence_publication_rechecks_controls_after_rollback(
         waits.append(True)
         if change == "pause":
             owner_pause.install_fence(host.root, "held", request_id="new", actor_id=running["id"])
+        elif change == "joined_pause":  # pressed on the logical root, whose own row names no grant
+            joined = request_owner_pause("held", request_id="new")
+            assert joined["ok"] and joined["fence_id"] == first["fence_id"], joined
         elif change.startswith("stop_"):
             cancel_intents.request_cancel(host.root, "held" if change == "stop_root" else running["id"],
                                          source="http_single", reason="owner Stop")
@@ -276,7 +279,7 @@ def test_retry_fence_publication_rechecks_controls_after_rollback(
         owner_pause.reopen_for_resume(host.root, "held", running["id"],
                                      fence_id=first["fence_id"], grant_id=pause["grant"]["grant_id"])
 
-    if change == "pause":
+    if change in {"pause", "joined_pause"}:
         resume()
     else:
         refusal = (cancel_intents.CancelIntentLineageIndeterminate if change == "lineage"

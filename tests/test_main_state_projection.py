@@ -549,10 +549,10 @@ def test_an_interrupted_owner_resume_of_a_project_member_offers_its_existing_res
     assert sent[0]["_project_admission"] == basis, "with the Project basis its admission froze"
 
 
-@pytest.mark.parametrize("change", ["newer_pause", "revoked", "owner_pause"])
+@pytest.mark.parametrize("change", ["newer_pause", "repeated_pause", "revoked", "owner_pause"])
 def test_main_offers_no_member_resume_beyond_its_own_interrupted_grant(host, tmp_path, monkeypatch, change):  # noqa: F811
     from ouroboros import budget_pause
-    from ouroboros.owner_pause import read_fence
+    from ouroboros.owner_pause import install_fence, read_fence
     from supervisor import workers
     from tests.test_project_hold_recovery import worker
     from tests.test_resume_handover import _stop_boot
@@ -565,6 +565,8 @@ def test_main_offers_no_member_resume_beyond_its_own_interrupted_grant(host, tmp
     if change == "newer_pause":  # the closed fence is not the one the consumed grant names
         budget_pause.set_budget_pause(host.root, CHILD, {**row, "grant": {**row["grant"],
                                                                           "owner_pause_fence_id": "older-fence"}})
+    elif change == "repeated_pause":  # the owner pressed Pause again on the fence it names, after that Resume
+        assert install_fence(host.root, ROOT, request_id="again", late_work=True)[1] is False
     elif change == "other_attempt":  # the restored attempt does not resume the grant's saved work
         workers.PENDING[0]["_working_recovery"]["from_attempt"] = 2
     elif change == "revoked":
@@ -573,7 +575,7 @@ def test_main_offers_no_member_resume_beyond_its_own_interrupted_grant(host, tmp
     payload = _member_state(client)
     assert not _attention_rows(payload, CHILD), "Main stays quiet"
     assert _main_consumer([payload], CHILD)["card"] is False, "its consumer shows nothing"
-    if change == "owner_pause":
+    if change in {"owner_pause", "repeated_pause"}:
         return
     before = read_fence(host.root, ROOT)
     sent = worker(host, monkeypatch)

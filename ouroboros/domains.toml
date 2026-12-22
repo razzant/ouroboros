@@ -1413,6 +1413,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "supervisor/update_merge_plan.py" = "D10"
 "supervisor/update_merge_policy.py" = "D10"
 "supervisor/update_recovery.py" = "D10"
+"ouroboros/body_git_store.py" = "D10"  # the managed checkout's object store: whole after a filtered fetch, collected by Git
 "supervisor/update_source.py" = "D10"
 "supervisor/workers.py" = "D08"
 "supervisor/worker_assignment.py" = "D08"

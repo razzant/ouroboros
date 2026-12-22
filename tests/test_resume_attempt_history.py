@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import threading
+from collections import Counter
 from types import SimpleNamespace
 from unittest import mock
 
@@ -193,8 +194,8 @@ def test_a_newer_pause_landing_while_a_refused_resume_works_is_never_said_beside
     observe = events_budget.observe_held_budget_selection
     pressed = {}
 
-    def observe_while_the_owner_pauses(q, task_id):
-        observation = observe(q, task_id)
+    def observe_while_the_owner_pauses(q, task_id, *picked):
+        observation = observe(q, task_id, *picked)
         if task_id == successor and not pressed:  # the Pause door runs on its own thread, as a second request would
             thread = threading.Thread(target=lambda: pressed.update(answer=_http(
                 api_task_pause, successor, {"request_id": "pause-during-resume", "actor": "owner"})))
@@ -217,6 +218,135 @@ def test_a_newer_pause_landing_while_a_refused_resume_works_is_never_said_beside
     # The same answer stays the record's history, bound to the Restart's hold it answered about.
     [event] = _events(tmp_path, "task_resume_outcome")
     assert event["outcome"]["error"] == "selection_authority_changed" and event["control"] == stored["control"]
+
+
+@pytest.mark.parametrize("crossing", ["pause-before-read", "pause-after-first-look", "pause-repeated", "pause-other-payer",
+                                      "same-row", "gone", "stop", "cancel-intent", "restart", "read-error"])
+def test_held_resume_keeps_a_newer_control_or_failed_observation(tmp_path, monkeypatch, crossing):
+    from ouroboros import cancel_intents, delegate_resume, owner_pause
+    from ouroboros.gateway.tasks import api_task_cancel, api_task_resume
+    from supervisor import events_budget as eb, queue_transitions
+    from supervisor.owner_pause_control import request_owner_pause
+    from tests._work_stop_helpers import act_at, live_restart
+    from tests.test_current_stop_readers import _app_stop_tree, _press_resume, _resume_selections
+
+    tree = _app_stop_tree(tmp_path, monkeypatch, keep_root_held=True)
+    [row] = [item for item in tree.workers.PENDING if item["id"] == "root-1"]
+    before = len(tree.sent)
+    pausing = crossing.startswith("pause-")
+    if crossing == "pause-repeated":  # the Resume is asked over a Pause, a second press joins that one
+        assert request_owner_pause("root-1", request_id="pause-already-there")["ok"]
+    elif crossing == "pause-other-payer":  # a payer only the metadata names: no door lifts this tree's Pause there
+        row.pop("budget_drive_root", None)
+        row["metadata"] = {**(row.get("metadata") or {}), "budget_drive_root": str(tmp_path / "payer")}
+    competed = []
+    replay = queue_transitions.pending_member_replay_safe
+
+    def pause():
+        competed.append(request_owner_pause("root-1", request_id="pause-during-held-resume"))
+
+    def during_read(q, candidate, *args, **kwargs):
+        result = replay(q, candidate, *args, **kwargs)
+        if competed:
+            return result
+        assert result[0] and not q._queue_lock._is_owned(), result
+        competed.append(crossing)
+        if crossing == "same-row":
+            competed.append(_press_resume(q, "root-1"))
+        elif crossing == "gone":
+            with q._queue_lock:
+                q.PENDING.remove(row)
+        elif crossing == "stop":
+            competed.append(_http(api_task_cancel, "root-1", {"cascade": True}))
+        elif crossing == "cancel-intent":
+            competed.append(cancel_intents.request_cancel(tmp_path, "root-1", reason="owner Stop"))
+        elif crossing == "restart":
+            live_restart(tmp_path, monkeypatch)
+        else:
+            raise OSError("fixture's saved selection read failed")
+        return result
+
+    if pausing:
+        act_at(monkeypatch, *{"pause-before-read": (eb, "observe_held_budget_selection"),
+                              "pause-after-first-look": (owner_pause, "read_fence")}.get(
+            crossing, (delegate_resume, "with_resume_decisions")), pause, after=crossing == "pause-after-first-look")
+    else:
+        monkeypatch.setattr(queue_transitions, "pending_member_replay_safe", during_read)
+    status, answer = _http(api_task_resume, "root-1")
+    assert competed and status >= 400 and answer["error"], answer
+    if pausing:
+        [paused] = competed
+        fence = owner_pause.read_fence(tmp_path, "root-1")
+        assert paused["ok"] and owner_pause.fence_closed(fence) and fence["fence_id"] == paused["fence_id"], (paused, fence)
+        assert paused["duplicate"] is (crossing == "pause-repeated") and "pause-during-held-resume" in fence["requests"]
+        assert (status, answer["error"]) == (409, "selection_authority_changed") and not fence.get("resume_grant"), answer
+        # Only the Pause this Resume was pressed on carries its answer, never one accepted after the press looked.
+        said, kept = _work(tmp_path, "root-1").get("last_resume"), _stored(tmp_path, "root-1")
+        assert kept["answer"]["error"] == answer["error"] and bool(said) is (crossing == "pause-repeated"), (said, kept)
+        assert (kept["control"].get("fence_id") == fence["fence_id"]) is (crossing == "pause-repeated"), kept
+    if crossing == "read-error":
+        assert (status, answer["error"], answer["resume_refused"]) == (503, "selection_observation_unavailable", True)
+        assert answer["message"] == ("Resume refused: The current stop or permission to resume could not be verified. "
+                                     "Try again later.")
+    elif crossing == "stop":
+        status, stopped = competed[1]
+        assert status in {200, 202} and stopped["ok"], (status, stopped)
+    elif crossing == "cancel-intent":
+        assert cancel_intents.has_active_intent(tmp_path, "root-1", strict=True)
+    elif crossing == "same-row":
+        assert competed[1]["ok"]
+    if not pausing and crossing not in {"stop", "gone", "same-row"}:
+        assert eb.budget_hold_fact(row) and eb.SELECTION_KEY not in row
+    tree.workers.assign_tasks()
+    tree.workers.assign_tasks()
+    launched = [packet["id"] for packet in tree.sent[before:]]
+    assert launched == (["root-1"] if crossing == "same-row" else [])
+    assert _resume_selections(tmp_path) == Counter(launched)
+
+
+@pytest.mark.parametrize("moment", ["before-door", "during-read"])
+@pytest.mark.parametrize("exact", [False, True], ids=["held", "exact"])
+def test_a_new_root_pause_and_resume_win_over_an_older_helper_press(tmp_path, monkeypatch, exact, moment):
+    from ouroboros import delegate_resume, owner_pause
+    from ouroboros.work_stop import hold_fact
+    from supervisor import budget_resume, queue_transitions
+    from supervisor.owner_pause_control import request_owner_pause
+    from tests._budget_pause_exact_helpers import _loop_ctx
+    from tests._work_stop_helpers import act_at
+    from tests.test_budget_pause_lineage_restore import _consume
+    from tests.test_current_stop_readers import _app_stop_tree, _press_resume, _resume_selections, _worker
+
+    tree = _app_stop_tree(tmp_path, monkeypatch, already_asleep=True, warm_child=exact)
+    before = len(tree.sent)
+    [child] = [row for row in tree.workers.PENDING if row["id"] == "helper-a"]
+    hold = dict(hold_fact(child))
+    reading = (budget_resume, "observe_exact_resume") if exact else (queue_transitions, "pending_member_replay_safe")
+    competed = []
+
+    def pause_and_resume_the_root():
+        assert not tree.queue._queue_lock._is_owned()
+        competed.append(request_owner_pause("root-1", request_id="root-paused-during-helper-resume"))
+        competed.append(_press_resume(tree.queue, "root-1"))
+        # The root's exact grant can release its fence only when the dispatched loop consumes it.
+        tree.workers.assign_tasks()
+        [root] = tree.sent[before:]
+        assert root["id"] == "root-1"
+        ctx, limit = _loop_ctx(tmp_path, "root-1", attempt=root["_attempt"])
+        _consume(monkeypatch, ctx, limit, root["_budget_pause_resume"])
+
+    act_at(monkeypatch, *(reading if moment == "during-read" else (delegate_resume, "with_resume_decisions")),
+           pause_and_resume_the_root, after=moment == "during-read")
+    answer = _press_resume(tree.queue, "helper-a")
+    pause, resumed = competed
+    assert pause["ok"] and resumed["ok"], competed
+    assert not owner_pause.fence_closed(owner_pause.read_fence(tmp_path, "root-1"))
+    assert answer["error"] == "selection_authority_changed" and hold_fact(child) == hold, answer
+    assert not child.get("_budget_pause_resume")
+    _worker(tree, 1)
+    tree.workers.assign_tasks()
+    tree.workers.assign_tasks()
+    assert [row["id"] for row in tree.sent[before:]] == ["root-1"]
+    assert _resume_selections(tmp_path) == Counter({"root-1": 1})
 
 
 def _attempts_unwritable(monkeypatch):
@@ -457,6 +587,9 @@ def test_an_unknown_task_gets_its_refusal_and_no_record(tmp_path, monkeypatch):
     _install_queue(tmp_path, monkeypatch)
     status, refusal = _http(api_task_resume, "ghost-task-1")
     assert status == 404 and refusal["error"] == "task_not_pending", refusal
+    # An answered task can also be gone from the queue: Continue is named only where its card offers it.
+    assert refusal["message"] == ("Resume refused: it is not in the queue now. Check its current state, and use "
+                                  "Continue if its card offers it."), refusal
     assert not task_store.exists(tmp_path, "ghost-task-1"), "no phantom task for an unknown id"
 
 
