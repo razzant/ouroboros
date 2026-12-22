@@ -228,6 +228,105 @@ def test_retries_join_turns_whose_waiters_were_cancelled_even_at_full_budget(tmp
     assert ctx.presence_turns.live() == [] and not any(ctx._inflight.values())
 
 
+@pytest.mark.parametrize("seen", ["before_money", "after_money", "gone_before_the_join"])
+def test_a_retry_that_saw_a_live_turn_joins_it_and_never_starts_another_unadmitted(tmp_path, monkeypatch, seen):
+    """Two copies of one direct message, no wake, left to the mind while its author is preparing. The first registers,
+    then meets that author's busy conversation; the second sees it live, before or after its own money question. The
+    first is refused before the second could reserve: the second shares that typed refusal. It starts nothing without
+    an admission of its own, which would record the message as heard, so a resend still starts it, once. When the first
+    has gone before the second could join it, the second asks its own money and starts."""
+    from ouroboros import place_arrivals, place_intake, places, presence_carrier, usage_admission
+    from ouroboros.gateway import host_service_places as intake
+    from ouroboros.presence_events import parse_event_wire
+
+    routes, refusals, here = [], [], threading.current_thread()
+    registered, refuse = threading.Event(), threading.Event()
+
+    def runner(**kwargs):
+        routes.append((kwargs["admission"].allowance or {}).get(place_intake.ROUTE_TO_MIND))
+        return _answer(**kwargs)
+
+    _app, binding, ctx = _presence_app(tmp_path, runner, account_wide=True)
+    place, = places.load_places(tmp_path)
+    places.edit_place(tmp_path, place.place_id, "set_wakes", author="owner", wakes=["mention"])
+    wire = {**_event("twice"), "thread_id": "", "facts": ["direct_message"]}
+    event = parse_event_wire(wire, continuing=2)
+    admission = host_service._admit_presence(
+        ctx, "telegram-bot", binding, provider=event.provider, account_id=event.account_id,
+        conversation_id=event.conversation_id, thread_id=event.thread_id)
+    captured = presence_runner.capture_presence_event(admission, event, drive_root=tmp_path)
+    gate = presence_carrier._configured_gate(tmp_path)
+    lease = gate.acquire(event.conversation_key)
+    lease.bind_author("abcdef0123456789")
+    try_admit, rate, find = gate.try_admit, intake._rate, ctx.presence_turns.find
+
+    def probe(key):
+        admitted, busy = try_admit(key)
+        if admitted is None:
+            registered.set()  # the first copy is live, and its refusal is on its way
+            assert refuse.wait(20)
+        return admitted, busy
+
+    def first_copy():
+        try:
+            intake.presence_intake(ctx, "telegram-bot", admission, event, wire, captured, continuing=2)
+        except PresenceTurnError as exc:
+            refusals.append(exc.code)
+
+    first = threading.Thread(target=first_copy)
+
+    def register_first():
+        first.start()
+        assert registered.wait(20)
+
+    def money(*_args, **_kwargs):
+        if threading.current_thread() is here and first.ident is None:
+            register_first()
+        return False
+
+    def refuse_first():
+        if threading.current_thread() is here:
+            refuse.set()
+            first.join(20)
+            lease.release()
+
+    def refused_before_a_reservation(*args):
+        refuse_first()
+        return rate(*args)
+
+    def refused_before_the_join(turn_id):
+        live = find(turn_id)
+        if live is not None:
+            refuse_first()
+        return live
+
+    monkeypatch.setattr(gate, "try_admit", probe)
+    monkeypatch.setattr(usage_admission, "global_limit_refuses", money)
+    if seen == "gone_before_the_join":
+        monkeypatch.setattr(ctx.presence_turns, "find", refused_before_the_join)
+    else:
+        monkeypatch.setattr(intake, "_rate", refused_before_a_reservation)
+    try:
+        result, execution, heard, *facts = intake.presence_hearing(
+            ctx, "telegram-bot", admission, event, captured, continuing=2)
+        assert result is None and execution is None and facts[-1] is True  # left to the mind
+        if seen != "after_money":
+            register_first()
+        _, second = intake.presence_wake(ctx, "telegram-bot", heard, event, wire, captured, continuing=2, routed=True)
+        if seen != "gone_before_the_join":
+            refusal = second.initial.exception(timeout=20)
+            assert getattr(refusal, "code", "") == "presence_capacity_full" and refusal.disposition == "retry"
+            assert routes == [] and place_arrivals.heard_replay(tmp_path, captured["id"]) is None
+            _, second = intake.presence_intake(ctx, "telegram-bot", admission, event, wire, captured, continuing=2)
+        assert second.result.result(timeout=20).text == "answer twice" and routes == [True]
+        assert refusals == ["presence_capacity_full"]
+    finally:
+        refuse.set()
+        if first.ident is not None:
+            first.join(20)
+        lease.release()
+
+
 def test_two_wakes_held_in_their_money_question_hold_no_hearing_outbox_join_or_shared_worker(tmp_path, monkeypatch):
     """#5597 over HTTP, on the smallest default executor a loop has (``min(32, cpus + 4)``: five workers). Two waking
     events whose total-budget question (the real ``global_limit_refuses``) is held in its ledger read occupy only the
@@ -386,8 +485,8 @@ def test_a_closing_loop_waits_for_a_started_wake_and_never_starts_a_queued_one()
 
 def test_a_new_event_reads_its_row_once_and_the_live_set_after_it(tmp_path, monkeypatch):
     """Each pass of the intake reads its facts fresh (#5597); a new event's cost one strict row read. An execution
-    reserved during that read has no row yet, so the live set asked after it says the event is started, and so does a
-    retry's validated link while its successor is unclaimed."""
+    reserved during that read has no row yet, so the live set asked after it gives that execution to join: never
+    ``started``, which lets a retry reserve again, as its validated link does while its successor is unclaimed."""
     from ouroboros.gateway import host_service_places
     from ouroboros.presence_events import parse_event_wire
     from ouroboros.task_results import write_task_result
@@ -408,16 +507,18 @@ def test_a_new_event_reads_its_row_once_and_the_live_set_after_it(tmp_path, monk
         reads.clear()
         return host_service_places._intake_facts(ctx, SimpleNamespace(binding_id="b"), event, 2)
 
-    turn_id, identity, replayed, started = facts()
-    assert (replayed, started, reads) == (None, False, [turn_id])
+    turn_id, identity, replayed, live, started = facts()
+    assert (replayed, live, started, reads) == (None, None, False, [turn_id])
     meanwhile.append(lambda: ctx.presence_turns.start_or_dispatch(
         turn_id, identity=identity, reserve=lambda: True, release=lambda: None, dispatch=lambda _execution: None))
-    assert facts() == (turn_id, identity, None, True) and reads == [turn_id]
+    joined = facts()
+    assert joined == (turn_id, identity, None, ctx.presence_turns.find(turn_id), False) and reads == [turn_id]
+    assert joined[3] is not None
     ctx.presence_turns = presence_runner.PresenceTurnExecutions()
     write_task_result(tmp_path, turn_id, "failed", chat_id=1, reason_code="resource_refusal_no_resend",
                       metadata={"presence_event_identity": identity},
                       presence_retry_next=presence_runner._successor_id(turn_id))
-    assert facts() == (turn_id, identity, None, True)
+    assert facts() == (turn_id, identity, None, None, True)
 
 
 def test_a_strictly_empty_v2_envelope_never_waits_behind_a_capture(tmp_path, monkeypatch):

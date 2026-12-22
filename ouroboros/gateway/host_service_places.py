@@ -99,22 +99,21 @@ def presence_intake(ctx: Any, skill_name: str, admission: Any, event: Any, event
     ``on_dispatch(execution)`` runs only when a new ``PresenceTurnExecution`` is reserved and about to dispatch.
     Its two parts in this order: ``presence_hearing``, then for a wake ``presence_wake``; the Host's door runs the
     second under permits and threads of its own (``host_service._bounded_wake``): a slow ledger holds no hearing."""
-    result, execution, admission, rated, routed = presence_hearing(ctx, skill_name, admission, event, captured,
-                                                                   continuing=continuing)
+    result, execution, admission, routed = presence_hearing(ctx, skill_name, admission, event, captured,
+                                                            continuing=continuing)
     if result is not None or execution is not None:
         return result, execution
     return presence_wake(ctx, skill_name, admission, event, event_payload, captured, staged_files=staged_files,
-                         continuing=continuing, on_dispatch=on_dispatch, rated=rated, routed=routed)
+                         continuing=continuing, on_dispatch=on_dispatch, routed=routed)
 
 
 def presence_hearing(ctx: Any, skill_name: str, admission: Any, event: Any, captured: dict, *,
-                     continuing: int = 0) -> tuple[Any, Any, Any, bool, bool]:
+                     continuing: int = 0) -> tuple[Any, Any, Any, bool]:
     """The intake an arrival needs before any money: replay, custody, captured wakes, a live turn's join (no new
     reservation, so no wake bound) and, for a place's new event, its one attention decision without the money
     (``decide_attention(money=False)``), its live author's or sole reader's offer and a settled heard or handed
-    answer. ``(result, execution, admission, rated, routed)``; both None leave the money and the dispatch to
-    ``presence_wake``: ``rated`` when the rate is spent, ``routed`` when the offer chose the mind for a follow-up
-    no wake matched."""
+    answer. ``(result, execution, admission, routed)``; both None leave the money and the dispatch to
+    ``presence_wake``: ``routed`` when the offer chose the mind for a follow-up no wake matched."""
     from ouroboros.place_intake import (
         ROUTE_TO_MIND,
         WAKE_IMPORT_PENDING,
@@ -126,38 +125,35 @@ def presence_hearing(ctx: Any, skill_name: str, admission: Any, event: Any, capt
     from ouroboros.presence_admission import WakeImportPending, admit_captured_wakes
 
     root = ctx.data_dir
-    turn_id, identity, result, started = _intake_facts(ctx, admission, event, continuing)
+    _, _, result, execution, started = _intake_facts(ctx, admission, event, continuing)
+    if execution is not None:  # a retry joins its live turn here: it reserves nothing, so it never waits on money
+        _rate(ctx, skill_name)
+        return None, execution, admission, False
     # A captured resend may finish an owed legacy import even when its answer is already settled.
     # Keep the admitted binding of any execution that already owns the turn.
     if not started:
         admission = admit_captured_wakes(root, admission, event)
-    if result is not None:
-        return result, None, admission, False, False
-    if turn_id in ctx.presence_turns.live():
-        _rate(ctx, skill_name)
-        # A retry of a live turn joins it here: it reserves nothing, so it never waits on a wake's money. One
-        # that ended since joins nothing; its replay or a fresh dispatch follows, its rate already spent.
-        execution, _ = ctx.presence_turns.start_or_dispatch(turn_id, identity=identity, reserve=lambda: False,
-                                                            release=lambda: None, dispatch=lambda _execution: None)
-        return None, execution, admission, True, False
-    if admission.place is None or started:
-        return None, None, admission, False, False
+    if result is not None or admission.place is None or started:
+        return result, None, admission, False
     decision, details = decide_attention(root, admission, event, money=False)
     wake = author_hears(decision, details, event)
     handed, recipient = "", ""
     if wake is not None or details.get("reason") == WAKE_IMPORT_PENDING:
         handed, recipient = offer_arrival(root, captured, event, wake=wake)
     if handed and handed != ROUTE_TO_MIND:
-        return settle_heard(root, captured, event, handed, recipient=recipient), None, admission, False, False
+        return settle_heard(root, captured, event, handed, recipient=recipient), None, admission, False
     if decision == "retry":  # the only retry before money: the wake list's import is still pending
         raise WakeImportPending()
     if decision == "silent" and handed != ROUTE_TO_MIND:
-        return settle_heard(root, captured, event, details["reason"]), None, admission, False, False
-    return None, None, admission, False, decision == "silent"
+        return settle_heard(root, captured, event, details["reason"]), None, admission, False
+    return None, None, admission, decision == "silent"
 
 
-def _intake_facts(ctx: Any, admission: Any, event: Any, continuing: int) -> tuple[str, str, Any, bool]:
-    """``(turn_id, identity, replayed result, started)`` read now, the same for both intake parts."""
+def _intake_facts(ctx: Any, admission: Any, event: Any, continuing: int) -> tuple[str, str, Any, Any, bool]:
+    """``(turn_id, identity, replayed result, live execution, started)`` read now, the same for both intake parts.
+    A live execution is joined here, so its futures answer even when it ends next; one that ended before the join
+    counts for nothing. ``started`` is custody that outlives the registry: it alone lets a retry reserve again
+    without an admission of its own."""
     from ouroboros.conversation_lease import live_author
     from ouroboros.place_arrivals import heard_replay
     from ouroboros.presence_runner import (
@@ -172,21 +168,24 @@ def _intake_facts(ctx: Any, admission: Any, event: Any, continuing: int) -> tupl
     identity = presence_event_identity(admission.binding_id, event)
     # A settled turn answers from its durable row without queueing behind its conversation.
     result = heard_replay(root, turn_id, identity, continuing)
-    if result is not None:
-        return turn_id, identity, result, False
     # One strict read of the event's own row: a new event has none, so no replay, retry link or custody to walk.
-    if _stored_turn(root, turn_id, identity):
+    stored = result is None and _stored_turn(root, turn_id, identity)
+    if stored:
         result = presence_turn_replay(root, turn_id, event.conversation_key, identity, continuing)
-        if result is None and turn_id not in ctx.presence_turns.live():
-            # Saved work the queue keeps (a moved turn's park, Resume or restart return), or that no read yet
-            # confirms: answered from that custody before any intake, reservation, admission or author.
-            _queue_custody_refusal(root, turn_id, identity)
-        # A retry of work already admitted belongs to its frozen custody, even if the
-        # owner has since switched Off. Never certify a running/unknown attempt silent.
-        return turn_id, identity, result, result is None
+    if result is not None:
+        return turn_id, identity, result, None, False
     # Asked after that read: an execution reserved meanwhile has no row yet.
-    started = turn_id in ctx.presence_turns.live() or live_author(event.conversation_key, drive_root=root) == turn_id
-    return turn_id, identity, None, started
+    if (execution := ctx.presence_turns.find(turn_id)) is not None:
+        execution, _ = ctx.presence_turns.start_or_dispatch(turn_id, identity=identity, reserve=lambda: False,
+                                                            release=lambda: None, dispatch=lambda _execution: None)
+    if stored and execution is None:
+        # Saved work the queue keeps (a moved turn's park, Resume or restart return), or that no read yet
+        # confirms: answered from that custody before any intake, reservation, admission or author.
+        _queue_custody_refusal(root, turn_id, identity)
+    # A retry of work already admitted belongs to its frozen custody, even if the
+    # owner has since switched Off. Never certify a running/unknown attempt silent.
+    started = execution is None and (bool(stored) or live_author(event.conversation_key, drive_root=root) == turn_id)
+    return turn_id, identity, None, execution, started
 
 
 def _rate(ctx: Any, skill_name: str) -> None:
@@ -230,25 +229,26 @@ def _after_money(root, admission, event, captured, decision, allowance, routed):
 
 
 def presence_wake(ctx: Any, skill_name: str, admission: Any, event: Any, event_payload: Any, captured: dict, *,
-                  staged_files: Any = (), continuing: int = 0, on_dispatch: Any = None, rated: bool = False,
+                  staged_files: Any = (), continuing: int = 0, on_dispatch: Any = None,
                   routed: bool = False) -> tuple[Any, Any]:
     """After hearing: replay or join admitted work, else ask money, recheck attention, reserve and dispatch."""
     from ouroboros.place_intake import allowance_attention
     from ouroboros.presence_carrier import dispatch_presence_turn
 
     root = ctx.data_dir
-    turn_id, identity, result, started = _intake_facts(ctx, admission, event, continuing)
-    if result is None and admission.place is not None and not started:
+    turn_id, identity, result, execution, started = _intake_facts(ctx, admission, event, continuing)
+    if result is None and execution is None and admission.place is not None and not started:
         # ``captured`` is the focus a wake would start: the total budget is asked for its route.
         decision, allowance = allowance_attention(root, task=captured)
         # Another retry may have delivered, or the owner may have changed the place during the ledger read.
-        _, _, result, started = _intake_facts(ctx, admission, event, continuing)
-        if result is None and not started:
+        _, _, result, execution, started = _intake_facts(ctx, admission, event, continuing)
+        if result is None and execution is None and not started:
             result, admission = _after_money(root, admission, event, captured, decision, allowance, routed)
     if result is not None:
         return result, None
-    if not rated:
-        _rate(ctx, skill_name)
+    _rate(ctx, skill_name)
+    if execution is not None:  # joined at that look: one that ended since still answers, and starts nothing new
+        return None, execution
     budget = f"{skill_name}:presence"
     # The body runs in a conversation-lane carrier (owner decision 1A): the Host keeps
     # authentication, capture, dedup and this reservation; the carrier takes the gate
@@ -572,12 +572,12 @@ async def _api_presence_turn(request: Request) -> JSONResponse:
                                                                identity, continuing)
         if saved is not None:
             return JSONResponse(await _turn_body(ctx, saved, continuing, attending))
-        result, execution, admission, rated, routed = await host._bounded_intake(ctx, functools.partial(
+        result, execution, admission, routed = await host._bounded_intake(ctx, functools.partial(
             presence_hearing, ctx, skill_name, admission, event, captured, continuing=continuing))
         if result is None and execution is None:  # a wake: its money, late holder and dispatch (#5597)
             result, execution = await host._bounded_wake(ctx, functools.partial(
                 presence_wake, ctx, skill_name, admission, event, event_payload, captured,
-                staged_files=staged_files, continuing=continuing, rated=rated, routed=routed))
+                staged_files=staged_files, continuing=continuing, routed=routed))
         if execution is not None:
             # Versions 1 and 2 take a continuing author's initial envelope; v0 waits for its terminal.
             result = await asyncio.wrap_future(execution.initial if continuing else execution.result)
