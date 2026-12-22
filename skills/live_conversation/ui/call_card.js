@@ -75,6 +75,26 @@ function setWords(node, words) {
     if (node && node.textContent !== words) node.textContent = words;
 }
 
+/** The engine and model a typed opening row names (`data-call-engine`, from the row's `call_engine`), or null: an
+ * older opening, or a value that is not exactly that shape, stays the English sentence its words say. */
+function engineFactOf(node) {
+    try {
+        const fact = JSON.parse(node?.dataset?.callEngine || 'null');
+        const named = fact && [fact.engine, fact.model].every(name => typeof name === 'string' && name.trim());
+        return named && typeof fact.vision === 'boolean' ? { engine: fact.engine, model: fact.model, vision: fact.vision } : null;
+    } catch {
+        return null;
+    }
+}
+
+/** The engine line in the reader's language: the names are values, only the sentence around them is translated. */
+function engineWords(card, options) {
+    const fact = card.engineFact;
+    if (!fact) return card.engine;
+    const template = fact.vision ? '{engine}, {model}; sees the shared screen' : '{engine}, {model}; no screen vision';
+    return fmt(template, { engine: fact.engine, model: fact.model }, template, options);
+}
+
 // The default author word every chat surface shares (chat_reply_quote.js `authorOf`): the reader's pin of this
 // exact English, else the shared `chat.sender.*` code.
 const who = (owner, options) => owner ? tx('You', 'chat.sender.you', options)
@@ -113,7 +133,7 @@ export function createCallCards({ feed, ws = null, doc = feed?.ownerDocument, li
         const title = element('span', 'call-card-title');
         // A card that is one notice line reads its phrase as the title and the notice's next step under it.
         const step = element('span', 'call-card-step');
-        // The engine line (from the opening row's "Engine:" sentence) reads under the title.
+        // The engine line (from the opening row) reads under the title.
         const engineLine = element('span', 'call-card-engine');
         // Its search ran again on Standard: said here while the work card that carries the mark is folded.
         const retry = element('span', 'call-card-retry');
@@ -124,7 +144,7 @@ export function createCallCards({ feed, ws = null, doc = feed?.ownerDocument, li
         const details = element('div', 'call-card-details');
         node.append(head, details, lines);
         const card = { id, task: '', call: '', node, head, title, facts, retry, step, engineLine, lines, details, copies: new Map(),
-            open: null, count: 0, span: 0, engine: '', silent: '', silentStep: '', notices: [], retried: false };
+            open: null, count: 0, span: 0, engine: '', engineFact: null, silent: '', silentStep: '', notices: [], retried: false };
         head.addEventListener?.('click', () => {
             if (card.silent) return;  // one notice line has nothing to open
             const was = following();
@@ -150,14 +170,14 @@ export function createCallCards({ feed, ws = null, doc = feed?.ownerDocument, li
         card.node.dataset.callOpen = isOpen(card) ? '1' : '0';
         card.head.setAttribute?.('aria-expanded', isOpen(card) ? 'true' : 'false');
         card.retry.hidden = !card.retried;
-        setWords(card.engineLine, card.engine);
-        card.engineLine.hidden = !card.engine;
         paintWords(card);
     }
 
     function paintWords(card, options) {
         setWords(card.title, card.silent || tx('Call', '', options));
         setWords(card.retry, tx('Web search retried on Standard', '', options));
+        setWords(card.engineLine, engineWords(card, options));
+        card.engineLine.hidden = !card.engineLine.textContent;
         if (card.silent) setWords(card.facts, '');
         else {
             const word = card.count === 1 ? '{n} line' : '{n} lines';
@@ -255,8 +275,13 @@ export function createCallCards({ feed, ws = null, doc = feed?.ownerDocument, li
         for (const member of members) {
             member.node.classList.add('call-folded');
             if (member.kind === 'opening') {
-                const engine = /Engine: ([^]+?)\.?$/u.exec(spokenText(member.node));
-                if (engine) card.engine = engine[1];
+                // The typed engine fact says it in the reader's language; an opening without one keeps its English sentence.
+                const fact = engineFactOf(member.node);
+                if (fact) card.engineFact = fact;
+                else {
+                    const engine = /Engine: ([^]+?)\.?$/u.exec(spokenText(member.node));
+                    if (engine) { card.engine = engine[1]; card.engineFact = null; }
+                }
                 continue;
             }
             if (member.kind === 'work') {
@@ -437,6 +462,17 @@ export function createCallCards({ feed, ws = null, doc = feed?.ownerDocument, li
     }
     scan();
     return {
+        // The opening can reach the room before POST names this call. If it did, reveal that call's card
+        // as soon as the page holds the call, without waiting for a caption or rescanning the feed.
+        admit(callId) {
+            // The card of this call under whatever key it holds now: its pending address, or its task's once a row or
+            // another window adopted it.
+            const card = [...cards.values()].find(entry => entry.call === callId);
+            if (!card || !isLive(card)) return;
+            const was = following();
+            paint(card);
+            follow(was);
+        },
         update,
         settle,
         finish,

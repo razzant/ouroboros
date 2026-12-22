@@ -63,13 +63,16 @@ EXCEPTIONS = {
 
 # --- #5639: a host row the reader can see in its language ---------------------------------------
 # Recognize the existing carrier shapes rather than require one spelling of a send.
-META_CALLS = {"fields", "notice_meta", "evolution_light_notice", "owner_evolution_start"}
+META_CALLS = {"fields", "notice_meta", "evolution_light_notice", "owner_evolution_start", "lines_fields"}
 KWARG_CALLS = {"with_notice", "boot_outcome_notice"}
 NOTICE_PAIRS = {"phrase", "composed", "owed_notice_parts", "_hold_notice", "settings_change_notice", "lifecycle_progress_notice",
                 "routing_refusal_notice", "_restart_intake_refusal", "environment_review_notice", "boot_notice",
                 "restart_notice"}
 TEMPLATE_CARRIERS = {"notice": None, "fields": None, "notice_meta": None, "with_notice": None,
-                     "phrase": 1, "command_line": 3, "ConversationRefusal": 1, "composed": None}
+                     "phrase": 1, "command_line": 3, "ConversationRefusal": 1, "composed": None, "clause": 0}
+# A clause of a notice's lines (host_notice.clause) is checked like a composed part: a mark or a slot holding a
+# sentence as written may stand alone, an unresolved computed fragment may not.
+PART_CARRIERS = {"clause"}
 NOTICE_MODULE = "ouroboros.host_notice"
 REFUSAL_MODULE = "supervisor.worker_chat_lane"
 # (path, qualified function, unresolved fragment): (number of template sites, source of fixed words)
@@ -84,6 +87,11 @@ TEMPLATE_FRAGMENTS = {
         1, "Static fallback for the same closed causes when the model slot has no value."),
     ("ouroboros/gateway/owner_settings.py", "settings_change_notice", "actor"): (
         1, "The fixed _ROW_ACTORS entry or the outside-the-app fallback, never the declared actor itself."),
+    ("ouroboros/owner_stop_receipt.py", "_facts", "words"): (
+        1, "A closed fact of a stopped run; its count, task, path or amount is a slot."),
+    ("ouroboros/owner_stop_receipt.py", "_owner_run", "prefix"): (1, "The fixed lead of the task's own or a subtask's run."),
+    ("ouroboros/owner_stop_receipt.py", "_owner_run", "_RUN_WORDS.get(run.get('state'), 'ended')"): (
+        1, "Closed run endings; an unlisted state only ended."),
     ("ouroboros/pause_notices.py", "authority_interruption_notice", "failed"): (
         1, "Fixed Safety and authority clauses; an unfamiliar subject is a slot."),
     ("ouroboros/pause_notices.py", "_pause_notice", "head"): (1, "Fixed Pause actor and head variants; the actor's words remain a slot."),
@@ -123,7 +131,6 @@ AUTHORED_HOST_TEXT = {
     ("supervisor/events_runtime_controls.py", "_handle_free_storage.notify", "call"): (1, "storage_free_notice: the str-only aggregate receipt built by storage_free_receipts.request_sentence."),
     ("supervisor/events_runtime_controls.py", "_handle_toggle_consciousness", "call"): (1, "consciousness_notice: the str-only start/stop result over compound shared state."),
     ("ouroboros/gateway/control.py", "api_command", "envelope"): (1, "skill_repair receipt: visible_text arrives in the request body with the owner's Repair press, not host prose."),
-    ("supervisor/terminal_delivery.py", "build_unreviewed_salvage_event", "envelope"): (1, "cancel_receipt salvage: preserves the task's own answer bytes and structured receipt lines; never templated."),
 }
 
 # Stamped rows whose progress_meta the scan cannot tie to a notice here: forwarders. The
@@ -603,7 +610,7 @@ def scan_file(source):
                     parts = self.local_choices.get(parts.id)
                 clauses = [(item, True) for item in _part_templates(parts)]
                 if template is not None:
-                    clauses.append((template, False))
+                    clauses.append((template, carrier in PART_CARRIERS))
                 if clauses:
                     locals_ = self.local_choices if self.scope else {}
                     choices = {**constants, **{key: _local_choices(value) for key, value in locals_.items()}}
@@ -1015,6 +1022,24 @@ def test_default_finalization_toast_and_exception_report_are_callee_owned():
     assert _fixture_notices(source) == []
 
 
+def test_the_stop_receipt_carries_its_lines_and_is_bare_without_them():
+    """The cancel_receipt producer is no counted exception: its envelope carries the receipt's lines
+    (``lines_fields``), and the same live source without them, or with a literal ``progress_meta``, is red."""
+    path, function = "supervisor/terminal_delivery.py", "build_unreviewed_salvage_event"
+    assert not any((path, function, "envelope") in table for table in (
+        EXCEPTIONS, AUTHORED_HOST_TEXT, DYNAMIC_META_CARRIERS, TYPED_ROW_CARRIERS))
+    source = (REPO / path).read_text(encoding="utf-8")
+    carrier = '"progress_meta": lines_fields("cancel_receipt", lines)'
+    assert source.count(carrier) == 1
+    own = {name: {key: value for key, value in table.items() if key[0] == path} for name, table in (
+        ("authored", AUTHORED_HOST_TEXT), ("dynamic", DYNAMIC_META_CARRIERS), ("typed", TYPED_ROW_CARRIERS),
+        ("exceptions", EXCEPTIONS))}
+    assert _fixture_notices(source, path=path, **own) == []
+    for bare in ('"progress_meta": {}', '"progress_meta": {"initiator": "owner"}', ""):
+        found = _fixture_notices(source.replace(carrier, bare), path=path, **own)
+        assert len(found) == 1 and f" {function} (envelope) ['cancel_receipt']: bare host prose" in found[0], found
+
+
 def test_a_direct_frame_loses_its_notice_if_the_row_update_is_removed():
     source = ('def emit():\n    text, said = phrase("init", "Waiting")\n'
               '    row: dict = {"type": "chat", "role": "system", "system_type": "initialization_notice"}\n')
@@ -1059,6 +1084,12 @@ def test_no_live_template_uses_unclassified_computation_or_only_slots():
     ('phrase("c", f"Saved {{n}} row{\'s\' if many else \'\'}.", n=3)', False),
     ('notice("c", template="{n} saved", n=3)', False),
     ('host_notice.phrase("c", "Done.", )', False),
+    # A clause of a notice's lines: fixed words with literal values; a mark or a sentence-holding slot may stand alone.
+    ('clause(f"Task {tid} was stopped.")', True),
+    ('clause("Stopped: " + str(exc))', True),
+    ('clause("Task {task} was stopped.", task=tid)', False),
+    ('clause("⚠️")', False),
+    ('clause("{lead}", lead=sentence)', False),
 ])
 def test_only_fixed_host_words_with_values_outside_the_key(call, red):
     assert bool(scan_file("def emit():\n    x = " + call + "\n")[3]) is red

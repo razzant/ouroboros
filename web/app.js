@@ -704,7 +704,7 @@ bindChatSearchKeys({ room: () => {
     if (navState.mobileDrawerOpen) return null;
     return main?.page.contains(document.activeElement) && !main.page.closest('[inert]') ? main : project || main;
 } });
-initFiles({ ...ctx, layers });
+const disposeFiles = initFiles({ ...ctx, layers });
 // Skills' contributions (CLIENT_CONTRACT §11): one store, read now and on every lifecycle change; their message
 // actions join the row registry, and their page modules mount unless this start skips them (host_modules.js). Voice
 // (voice_controls.js) reads their speech engines: the dictation mic, "+" → Add dictation… and Read aloud.
@@ -1533,6 +1533,7 @@ window.addEventListener('pagehide', (event) => {
     updateStatus.dispose();
     costs.destroy();
     disposeStorage?.destroy();
+    disposeFiles?.();
     fadedScrollers.forEach((el) => replaceScrollFade(el));  // what is live on each, not the binding made at start (Files swaps its preview's)
     telegramHost.dispose();
     releaseMobileKeyboardForDrawer.dispose?.();

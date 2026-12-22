@@ -186,6 +186,18 @@ def delivery_facts(row: dict, chat_id: int, *, drive_root=None) -> dict:
     return {}
 
 
+def call_engine_fact(role: Any, system_type: Any, host_fact: Any) -> dict:
+    """A call's opening row (system, ``call_open``, its own typed host fact) as its echo and history row name the
+    engine and model: ``{"call_engine": {engine, model, vision}}``, so the call card says them in the reader's
+    language. Nothing for any other row, an opening written before the fact carried them, or a malformed value."""
+    if not (role == "system" and system_type == "call_open" and isinstance(host_fact, dict) and host_fact.get("kind") == "call_open"):
+        return {}
+    engine, model, vision = host_fact.get("engine"), host_fact.get("model"), host_fact.get("vision")
+    if not isinstance(vision, bool) or not all(isinstance(name, str) and name.strip() for name in (engine, model)):
+        return {}
+    return {"call_engine": {"engine": engine, "model": model, "vision": vision}}
+
+
 # --- a pressed control: the press is my human's, the command it composed is not -----------------
 
 def ui_control_fact(raw: Any, *, pressed_at: str = "", command: str = "", owner_text: bool = True) -> Optional[Dict[str, str]]:
@@ -1028,6 +1040,7 @@ def handle_web_message(
                 echo["text_placeholder"] = True
             if row.get("system_type"):
                 echo["system_type"] = row["system_type"]
+                echo.update(call_engine_fact(echo["role"], row["system_type"], row.get("host_fact")))
             # Positive call-entry evidence, never the acceptance stamp alone; a deferred dispatch is still pending.
             echo.update(delivery_facts(row, thread_id))
             echo.update(projection_fields(row, bus.DATA_DIR), **frame_rooms(bus.DATA_DIR, row))  # a Reply a Project also shows

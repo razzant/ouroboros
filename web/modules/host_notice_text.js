@@ -11,6 +11,28 @@
 // here. A producer that moves to a notice moves its prefixes to RETIRED_HOST_NOTICE_PREFIXES for the rows it wrote.
 import { fmt, isEnglish, sentence, tr } from './i18n.js';
 
+/** The typed refusal shared by Talk and Calls Save (RealtimeSetupError.notice). These HTTP responses
+ * can also carry arbitrary diagnostic text: only the exact host template gets offered to the dictionary. */
+export function callModelRefusal(body) {
+    const notice = body?.notice, values = notice?.values;
+    const template = "{model} is not in this engine's catalog";
+    if (body?.ok !== false || (body.code !== undefined && body.code !== 'model_unavailable')
+        || notice?.code !== 'model_unavailable' || notice.template !== template || notice.parts || notice.terms
+        || typeof values?.model !== 'string' || Object.keys(values).length !== 1) return null;
+    return { code: notice.code, template, values: { model: values.model } };
+}
+
+/** A refused call admission's typed phrase (call_contracts.py ``CallRefusal``), or null: the door's code with one
+ * template and string values whose filled English is the refusal's own ``error``. The values stand as written, so only
+ * that constant template is ever asked of the dictionary; anything else is the ``error`` text alone. */
+export function callAdmissionRefusal(body) {
+    const notice = body?.notice, template = notice?.template, values = notice?.values;
+    if (body?.ok !== false || typeof template !== 'string' || !template || notice.code !== body.code || notice.parts
+        || notice.terms || !values || typeof values !== 'object' || Array.isArray(values)
+        || !Object.values(values).every((value) => typeof value === 'string') || fill(template, values) !== body.error) return null;
+    return { code: notice.code, template, values: { ...values } };
+}
+
 export const HOST_NOTICE_PREFIXES = new Map(Object.entries({
     startup_notice: ['♻️ Restored pending queue: ', '♻️ Settling ', '♻️ The server restarted itself after ',
         '♻️ Ouroboros did not start its recovery turn '],
@@ -209,9 +231,45 @@ function noticeClause({ template, values = {}, terms = {} }) {
         : translatedFill(template, translated, { ...values, ...Object.fromEntries(pairs) });
 }
 
-/** Passive, single-language projection over host_notice.py's parts, terms and step. */
+const isTerm = (ref) => Boolean(ref) && typeof ref === 'object' && typeof ref.text === 'string' && ref.text !== '';
+const isClause = (part) => Boolean(part) && typeof part === 'object' && typeof part.template === 'string'
+    && part.template !== '' && (part.values === undefined || (Boolean(part.values) && typeof part.values === 'object'))
+    && (part.terms === undefined || (Boolean(part.terms) && typeof part.terms === 'object'
+        && Object.values(part.terms).every(isTerm)));
+const joinLines = (said) => said.map((line) => (typeof line === 'string' ? line : line.join(' '))).join('\n');
+// A clause of the lines without words (a mark, a slot holding a sentence or a raw code as written) is never looked up,
+// so no imported entry can reword, repeat or prefix it: its values stand as written, only its closed terms are read.
+function lineClause(part) {
+    if (/\p{L}/u.test(part.template.replace(SLOT_TOKEN, ''))) return noticeClause(part);
+    const pairs = Object.entries(part.terms || {}).map(([key, ref]) => [key, sentence(ref.text, ref)]);
+    return pairs.some(([, value]) => value === null) ? null
+        : fill(part.template, { ...(part.values || {}), ...Object.fromEntries(pairs) });
+}
+
+// A Stop's receipt (`notice.lines`, host_notice.py): a literal line is said as written (a blank, the agent's own words)
+// and a line of clauses joins them with one space. The row says it whole in the interface language, else as its stored
+// English, which no lookup of that text whole ever replaces; any other shape keeps the stored words (null).
+function noticeLinesWords(text, lines) {
+    if (!Array.isArray(lines) || !lines.length || !lines.every((line) => typeof line === 'string'
+        || (Array.isArray(line) && line.length && line.every(isClause)))) return null;
+    const say = (source, clause) => source.map((line) => (typeof line === 'string' ? line : line.map(clause)));
+    const literal = ({ template, values = {} }) => fill(template, values);
+    if (joinLines(say(lines, literal)) !== text) return null;
+    // The stored English keeps its marks. Hide only a leading, typed mark clause; a quoted line is never examined.
+    const visible = lines.map((line) => Array.isArray(line) && line.length > 1
+        && (line[0].template === '⚠️' || line[0].template === '✅') ? line.slice(1) : line);
+    const english = joinLines(say(visible, literal));
+    const said = isEnglish() ? null : say(visible, lineClause);
+    const shown = !said || said.some((line) => typeof line !== 'string' && line.includes(null)) ? english : joinLines(said);
+    return { phrase: shown, line: shown };
+}
+
+/** Passive, single-language projection over host_notice.py's parts, terms, lines and step. */
 export function noticeWords(row) {
     const notice = row?.notice;
+    if (hostWords(row) && notice?.lines !== undefined) {
+        return noticeLinesWords(String(row.text ?? row.content ?? ''), notice.lines);
+    }
     if (!hostWords(row) || !notice?.code || !(notice.parts?.length || notice.template || notice.line)) return null;
     const text = String(row.text ?? row.content ?? '');
     const clauses = notice.parts?.length ? notice.parts : notice.template ? [notice] : [];

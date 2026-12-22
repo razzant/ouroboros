@@ -163,7 +163,7 @@ def deliver_cascade_summary(
             return _td().record_chatless_handoff(root, task_id, outcome=summary["outcome"], settled_status=root_status,
                                                  ensure_record_boundary=True)
         # GR4-1: register the owed row FIRST so the accounting result is
-        # observable; deliver_unreviewed_salvage re-registers idempotently.
+        # observable; deliver_unreviewed_salvage then sends that owed row.
         owed = event is None or _td().register_pending_delivery(root, event)
         _td().deliver_unreviewed_salvage(*target, **summary)
         return owed

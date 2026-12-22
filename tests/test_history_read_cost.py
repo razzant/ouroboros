@@ -142,6 +142,46 @@ def test_hidden_endings_share_the_pages_visible_result_batch(tmp_path, monkeypat
         assert by_id[tid]["historical_terminal"]["status"] == "completed" and "current_outcome" not in by_id[tid]
 
 
+@pytest.mark.parametrize("stored", ["whole", "busy", "L1", "R1"])
+def test_wrap_up_rows_of_retried_roots_share_the_pages_result_reads(tmp_path, monkeypatch, stored):
+    """A Wrap up row keeps no notice: the page takes it from the receipt on the attempt that ran, found through the
+    row's logical task. The rest of the page reads the same documents, so each is read once, a batch a hop. A document
+    that does not decode (``L1``, ``R1``) leaves its own row in its stored English, a store that cannot answer leaves
+    them all, and no row asks alone."""
+    from ouroboros import store, task_store
+    from ouroboros.owner_stop_receipt import saved_notices
+    from ouroboros.task_reads import TaskReads
+    from tests.test_owner_stop_retained_work import LISTED, _saved_row
+
+    rows, notices = [], {}
+    for n in range(3):
+        saved, notice = _saved_row(tmp_path, LISTED, f"L{n}", f"R{n}")
+        rows += [row(n, chat_id=17, direction="out", text=f"answer {n}", task_id=f"L{n}"),
+                 {**saved, "card_row": "timeline", "card_row_id": saved["delivery_id"]}]
+        notices[saved["delivery_id"]] = notice
+    write(tmp_path / "logs" / "chat.jsonl", rows)
+    batches, fetch = [], task_store.display_documents
+
+    def counted(root, ids, versions=None):
+        batches.append(sorted(ids))
+        if stored == "busy":
+            raise store.StoreBusy("the display view cannot be read now")
+        return {tid: "{" if tid == stored else text for tid, text in fetch(root, ids, versions).items()}
+
+    monkeypatch.setattr(task_store, "display_documents", counted)
+    status, page = request(tmp_path, chat_id="17")
+    shown = {r["card_row_id"]: r.get("notice") for r in page["messages"] if r.get("card_row_id")}
+    assert status == 200 and set(shown) == set(notices)
+    if stored == "whole":
+        assert shown == notices and batches == [["L0", "L1", "L2"], ["R0", "R1", "R2"]], batches
+    elif stored == "busy":
+        batches.clear()
+        assert not any(shown.values()) and saved_notices(tmp_path, rows, TaskReads(tmp_path)) == {}
+        assert batches == [["L0", "L1", "L2"]]
+    else:
+        assert shown == {**notices, "cascade:L1:press-1:retained_work": None}
+
+
 def test_remembered_bound_children_read_their_parents_lineage_in_one_batch(tmp_path, monkeypatch):
     """A legacy child row names no parent: the anchor pass takes it from the task's lineage and then asks the
     parent's room. The room rule stops at the child's binding, so the warm before the rows reads no parent;

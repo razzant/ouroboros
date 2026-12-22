@@ -595,6 +595,7 @@ def test_end_pressed_before_the_engine_opened_is_the_ordinary_ending(host_world,
     assert (words, usage) == call_ending('finished', 'ok', opened=False) and state['reason'] == 'finished'
     assert words == 'Call ended before it started.'
     assert state['detail'] == words and not state.get('action')  # every connected sheet reads the same ending
+    assert state['notice'] == {'code': 'call_ended', 'template': words, 'values': {}}  # said in the reader's language
     assert not host._session_opened and not host_world.sessions
 
 

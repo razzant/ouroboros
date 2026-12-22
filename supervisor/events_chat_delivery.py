@@ -449,7 +449,8 @@ def bundled_rows(evt: Dict[str, Any]) -> tuple:
         # Typed as a terminal receipt: a transport that leaves card rows to
         # its progress toggle still sends this one (Telegram).
         rows.append(_row(str(retained["text"]), str(retained.get("id") or "")
-                         or (base_id and base_id + ":retained_work"), terminal_receipt="retained_work"))
+                         or (base_id and base_id + ":retained_work"), terminal_receipt="retained_work",
+                         **({"notice": retained["notice"]} if isinstance(retained.get("notice"), dict) else {})))
     return answer, rows
 
 

@@ -5,10 +5,13 @@ or runtime is used. Run with the unchanged safe_test launcher and UI opt-in.
 """
 from __future__ import annotations
 
-import json
+import asyncio
 import importlib
+import json
 import os
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import urlparse
 
 import pytest
@@ -41,7 +44,7 @@ def visible_call_ui(monkeypatch):
     yield from browser.subscription_ui.__wrapped__()
 
 FAKES = r"""(() => {
-    window.__callFixture = { microphones: 0, stopped: 0, sent: [], sockets: [], tracks: [], contexts: [] };
+    window.__callFixture = { microphones: 0, enumerations: 0, stopped: 0, sent: [], sockets: [], tracks: [], contexts: [] };
     const fixture = window.__callFixture;
     class Track extends EventTarget {
         constructor() { super(); this.kind = 'audio'; this.enabled = true; this.readyState = 'live'; }
@@ -55,7 +58,7 @@ FAKES = r"""(() => {
             fixture.tracks.push(track);
             return { getTracks: () => [track], getAudioTracks: () => [track], getVideoTracks: () => [] };
         },
-        async enumerateDevices() { return [
+        async enumerateDevices() { fixture.enumerations++; return [
             {kind:'audioinput',deviceId:'test-mic',label:'Synthetic microphone'},
             {kind:'audiooutput',deviceId:'test-speaker',label:'Synthetic speaker'},
             {kind:'videoinput',deviceId:'test-camera',label:'Synthetic camera'},
@@ -103,7 +106,7 @@ FAKES = r"""(() => {
 
 
 def open_call_ui(ui, monkeypatch, *, width, scheme, engine="openai", enabled=True, offered=True, projects=(), refusal="",
-                 registered=None):
+                 registered=None, config_state_dir=None):
     state = {"whisper": True, "voice": {"stt": "whisper-voice:stt", "tts": "", "tts_voice": ""}}
     projection = voice.projection
     include_call = False
@@ -132,9 +135,10 @@ def open_call_ui(ui, monkeypatch, *, width, scheme, engine="openai", enabled=Tru
     ui["call_reads"] = []
     ui['call_saves'] = []
     sections = []
+    routes = {}
     class API:
-        def get_state_dir(self): return '/tmp/synthetic-call-state-unused'
-        def register_route(self, *_args, **_kwargs): pass
+        def get_state_dir(self): return str(config_state_dir) if config_state_dir is not None else '/tmp/synthetic-call-state-unused'
+        def register_route(self, name, handler, **_kwargs): routes[name] = handler
         def register_live_conversation(self, *_args, **_kwargs): pass
         def register_settings_section(self, section_id, title, *, schema):
             sections.append({'skill':'live_conversation','section_id':section_id,'title':title,'render':schema})
@@ -153,11 +157,25 @@ def open_call_ui(ui, monkeypatch, *, width, scheme, engine="openai", enabled=Tru
         elif path == "/api/extensions/live_conversation/config":
             ui["call_reads"].append(route.request.method)
             if route.request.method == 'POST':
-                ui['call_saves'].append(route.request.post_data_json)
-                if ui.get('call_save_error'):
-                    route.fulfill(status=500,content_type='application/json',body=json.dumps({'error':'Synthetic save failed'}))
+                payload = route.request.post_data_json
+                ui['call_saves'].append(payload)
+                if config_state_dir is not None:
+                    def validate():
+                        async def body():
+                            return payload
+                        return asyncio.run(routes['config'](SimpleNamespace(method='POST', json=body)))
+                    # Playwright runs its sync route callback on its own event loop.
+                    with ThreadPoolExecutor(max_workers=1) as server:
+                        response = server.submit(validate).result(timeout=5)
+                    route.fulfill(status=response.status_code, content_type='application/json', body=response.body)
                     return
-                config.update(route.request.post_data_json)
+                if error := ui.get('call_save_error'):
+                    if isinstance(error, dict):
+                        route.fulfill(status=error['status'], json=error['body'])
+                    else:
+                        route.fulfill(status=500, json={'error': error})
+                    return
+                config.update(payload)
                 selected = next(item for item in catalogs if item['id'] == config['provider'])
                 config['selected_model'] = next(model for model in selected['models']
                     if (model['id'] == config['model'] if config['model'] else model['default']))
@@ -503,6 +521,340 @@ def navigate(page, name):
     target.click()
 
 
+def _call_locale(page):
+    missing = []
+
+    def collect(route):
+        missing.extend(route.request.post_data_json['items'])
+        route.fulfill(json={'accepted': 0, 'dropped': 0})
+
+    page.route('**/api/ui/i18n/missing', collect)
+
+    def change(tag, entries=None):
+        page.evaluate("""async value => {
+            const i18n = await import('/static/modules/i18n.js');
+            await i18n.pendingBootRead();
+            i18n.setLanguage(value.language, value);
+            await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)));
+        }""", {'language': tag, 'english': tag == 'en',
+                'entries': {key: {'text': value, 'provenance': 'owner'} for key, value in (entries or {}).items()}})
+
+    def posted():
+        page.evaluate("""async () => {
+            const { pendingMisses, flushMisses } = await import('/static/modules/i18n.js');
+            for (let i=0; i<16 && pendingMisses().length; i++) await flushMisses();
+        }""")
+        return missing
+
+    return change, posted
+
+
+def _missing_model_fixture():
+    # The catalog and both real POST producers are checked against these same bodies by the Python tests.
+    return json.loads((ROOT / 'web/tests/fixtures/model_unavailable_refusal.json').read_text(encoding='utf-8'))
+
+
+def test_stale_talk_offer_says_the_missing_model_as_a_literal(subscription_ui, monkeypatch):
+    from playwright.sync_api import expect
+
+    page, posts = open_call_ui(subscription_ui, monkeypatch, width=360, scheme='dark')
+    change, posted = _call_locale(page)
+    answer = _missing_model_fixture()['talk']
+
+    def refuse(route):
+        posts.append(route.request.post_data_json)
+        route.fulfill(status=answer['status'], json=answer['body'])
+
+    page.route('**/api/call/open', refuse)
+    key = answer['body']['notice']['template']
+    value = answer['body']['notice']['values']['model']
+    state = page.locator('#page-chat .call-state')
+    change('de')
+    page.locator('#page-chat [data-call-entry="talk"]').click()
+    expect(state).to_have_text(answer['body']['error'])
+    assert any(item['key'] == key and item['context'].get('params') == ['model'] for item in posted())
+    assert page.evaluate('''() => {
+        const f = __callFixture;
+        return f.sockets.length === 0 && f.microphones === 1 && f.tracks.length > 0
+            && f.tracks.every(track => track.readyState === 'ended');
+    }'''), 'the refused call released its capture before language changes'
+    counters = '[__callFixture.sockets.length, __callFixture.microphones, __callFixture.stopped]'
+    before = page.evaluate(counters)
+    ru = 'В каталоге движка нет модели {model}'
+    for tag in ('ru', 'en', 'ru'):
+        change(tag, {key: ru} if tag == 'ru' else {})
+        words = ru.format(model=value) if tag == 'ru' else answer['body']['error']
+        expect(state).to_have_text(words)
+        expect(state).to_have_attribute('title', words)
+    # The refusal keeps the step it always had: Try again, which only the owner's press runs. The locale changes above
+    # started nothing; the press starts exactly one more admission, a fresh synthetic POST.
+    retry = page.locator('#page-chat .call-action:visible')
+    expect(retry).to_have_text('Try again')
+    assert len(posts) == 1
+    assert page.evaluate(counters) == before
+    retry.click()
+    expect(state).to_have_text(ru.format(model=value))
+    assert len(posts) == 2
+    assert value.strip("'") not in json.dumps(posted())
+    browser.capture(page, 'call-admission-refusal-localized-360')
+
+
+@pytest.mark.parametrize('width,scheme', [(360, 'dark'), (1280, 'light')])
+def test_open_call_changes_language_without_restart(subscription_ui, tmp_path, monkeypatch, width, scheme):
+    from playwright.sync_api import expect
+
+    from ouroboros import dialogue_store
+    from supervisor.message_ingress import _chat_record
+    from tests._room_browser_shared import recording_chat_bridge, serve_chat_history
+
+    vision = width == 360
+    page = subscription_ui['page']
+    sockets = []
+
+    def connect(socket):
+        sockets.append(socket)
+        socket.send(browser.PROFILE_FRAME)
+        socket.send(json.dumps({'type': 'heartbeat'}))
+
+    page.route_web_socket('**/ws', connect)
+    bridge, frames = recording_chat_bridge(tmp_path, monkeypatch)
+    page, posts = open_call_ui(subscription_ui, monkeypatch, width=width, scheme=scheme, engine='gemini' if vision else 'grok')
+    change, posted = _call_locale(page)
+    page.wait_for_function('scope => window.__ouroWs?.servingProfileScope() === scope', arg=browser.PREVIEW_SCOPE)
+    engine, model = 'CallZebra engine', 'CallZebra model {engine} $&'
+    opening_fact = {'engine': engine, 'model': model, 'vision': vision}
+    sense = 'sees the shared screen' if vision else 'no screen vision'
+    label = f'{engine}, {model}; {sense}'
+    opening = f'The owner has just opened this call and can hear you now. Engine: {label}.'
+    opening_id = f'call:{CALL_ID}:open'
+    row = page.locator(f'#page-chat [data-client-message-id="{opening_id}"]')
+    line = page.locator('#page-chat .call-card-engine')
+
+    def admit_after_echo(route):
+        posts.append(route.request.post_data_json)
+        bridge.ui_send(opening, client_message_id=opening_id, task_metadata={'host_fact': {
+            'kind': 'call_open', 'call_id': CALL_ID, **opening_fact,
+        }})
+        [frame] = frames
+        assert frame['call_engine'] == opening_fact
+        assert frame['row_client_message_id'] == opening_id
+        sockets[-1].send(json.dumps(frame))
+        expect(row).to_have_attribute('data-system-type', 'call_open')
+        expect(line).to_have_text(label)
+        expect(line).to_be_hidden()  # folded before this page knows the ID; the test emits no caption yet
+        route.fulfill(json={'call_id': CALL_ID, 'ws_path': f'/ws/call/{CALL_ID}', 'vision': vision})
+
+    page.route('**/api/call/open', admit_after_echo)
+    start_call(page)
+    expect(line).to_be_visible()
+    expect(line).to_have_text(label)
+    line.evaluate('node => { node.testSameEngine = true; }')
+    page.evaluate("""() => {
+        const socket = __callFixture.sockets[0];
+        socket.emit({type:'caption',speaker:'owner',text:'CallZebra spoken sample',final:true,item_id:'synthetic'});
+        socket.emit({type:'activity',activity:'working',label:'Searching CallZebra tool'});
+    }""")
+    state = page.locator('#page-chat .call-state')
+    sub = page.locator('#page-chat .call-sub')
+    expect(state).to_have_text('Working')
+    page.locator('#page-chat .call-keyboard').click()
+    draft = page.locator('#page-chat #chat-input')
+    draft.fill('CallZebra unsent draft')
+    draft.focus()
+    state.evaluate('node => { node.testSameState = true; }')
+    change('de')
+    offered = posted()
+    assert any(item['key'] == 'Working' for item in offered), offered
+    assert 'CallZebra' not in json.dumps(offered)
+    statement = ("The call could not start on {engine}: the engine accepted the call's setup, then refused its input "
+                 'before its first answer.')
+    refusal = 'Движок {engine} принял настройки звонка, затем отказался от ввода.'
+    button = page.locator('#page-chat .call-action:visible')
+    translated = 'видит общий экран' if vision else 'не видит экран'
+    ru = {'Working': 'Работаю', statement: refusal, 'Open Calls': 'Открыть настройки звонков',
+          f'{{engine}}, {{model}}; {sense}': f'{{engine}}, {{model}}; {translated}'}
+    for tag in ('ru', 'en', 'ru'):
+        change(tag, ru if tag == 'ru' else {})
+        words = 'Работаю' if tag == 'ru' else 'Working'
+        expect(state).to_have_text(words)
+        expect(state).to_have_attribute('title', words)
+        expect(sub).to_have_text('Searching CallZebra tool')
+        expect(draft).to_be_focused()
+        expect(draft).to_have_value('CallZebra unsent draft')
+        assert state.evaluate('node => node.testSameState === true')
+        expect(line).to_have_text(f'{engine}, {model}; {translated}' if tag == 'ru' else label)
+        assert line.evaluate('node => node.testSameEngine === true')
+        assert row.locator('.message').text_content() == opening
+        assert_live(page)
+    assert len(posts) == 1
+    assert page.evaluate("[__callFixture.sockets.length, __callFixture.microphones, __callFixture.sent.filter(x => x.type === 'hello').length]") == [1, 1, 1]
+    browser.capture(page, f'call-active-localized-{width}')
+    english = statement.format(engine=engine)
+    page.evaluate('frame => __callFixture.sockets[0].emit(frame)', {'type': 'state', 'state': 'closed',
+        'reason': 'input_refused', 'detail': english, 'action': 'settings',
+        'notice': {'code': 'input_refused', 'template': statement, 'values': {'engine': engine}}})
+    for tag in ('ru', 'en', 'ru'):
+        change(tag, ru if tag == 'ru' else {})
+        words = refusal.format(engine=engine) if tag == 'ru' else english
+        expect(state).to_have_text(words)
+        expect(state).to_have_attribute('title', words)
+        expect(button).to_have_text('Открыть настройки звонков' if tag == 'ru' else 'Open Calls')
+    assert len(posts) == 1 and page.evaluate('__callFixture.sockets.length') == 1
+    assert 'CallZebra' not in json.dumps(posted())
+    browser.capture(page, f'call-refused-localized-{width}')
+
+    # An ended call has a durable line; the same opening and its unlocalized names are restored by the real reader.
+    _, spoken = _chat_record('in', 1, 0, 'A saved spoken line.', client_message_id=f'call:{CALL_ID}:item1',
+                            task_id='spoken-call-fixture', drive_root=tmp_path, message_meta={'role': 'user'})
+    dialogue_store.append(tmp_path, 'chat', spoken)
+    serve_chat_history(page, tmp_path, browser.PREVIEW_SCOPE)
+    with page.expect_response(lambda response: '/api/chat/history' in response.url) as loaded:
+        page.reload()
+    [saved] = [item for item in loaded.value.json()['messages'] if item.get('client_message_id') == opening_id]
+    assert saved['call_engine'] == opening_fact and saved['text'] == opening
+    assert saved['row_address'] == frames[0]['row_address']
+    change('ru', ru)
+    expect(line).to_have_text(f'{engine}, {model}; {translated}')
+    expect(row.locator('.message')).to_have_text(opening)
+    assert len(posts) == 1 and page.evaluate('__callFixture.sockets.length') == 0
+
+
+def test_device_test_and_busy_reason_survive_a_language_change(subscription_ui, monkeypatch):
+    from playwright.sync_api import expect
+
+    page, _ = open_call_ui(subscription_ui, monkeypatch, width=1280, scheme='light', engine='gemini')
+    open_calls_settings(page)
+    change, posted = _call_locale(page)
+    form = page.locator('[data-extension-settings-form][data-skill="live_conversation"]')
+    mic = form.locator('[data-call-device="mic"]')
+    button = form.locator('[data-call-test="mic"]')
+    meter = form.locator('[data-call-meter]')
+    status = form.locator('[data-call-device-status]')
+    expect(mic.locator('option')).to_have_count(2)
+    mic.select_option('test-mic')
+    change('de')
+    page.evaluate("""async () => {
+        const {acquire} = await import('/static/modules/media_capture.js');
+        window.heldMic = acquire({kind:'audio',owner:{},label:'CallZebra hardware {label} $&',capture:false});
+        if (heldMic.code) throw new Error('synthetic microphone not reserved');
+    }""")
+    button.click()
+    expect(status).to_have_text('The microphone is in use by CallZebra hardware {label} $&.')
+    offered = posted()
+    assert any(item['key'] == 'The microphone is in use by {label}.' for item in offered), offered
+    assert 'CallZebra' not in json.dumps(offered)
+    ru = {'The microphone is in use by {label}.': 'Микрофон занят: {label}.',
+          'Stop the test': 'Остановить проверку', 'System default': 'Системное устройство',
+          'Speak: the meter follows your microphone.': 'Говори: индикатор показывает сигнал микрофона.'}
+    change('ru', ru)
+    expect(status).to_have_text('Микрофон занят: CallZebra hardware {label} $&.')
+    page.evaluate('heldMic.release()')
+    button.click()
+    expect(meter).to_be_visible()
+    expect(status).to_have_text(ru['Speak: the meter follows your microphone.'])
+    counters = '[__callFixture.microphones,__callFixture.stopped,__callFixture.contexts.length,__callFixture.enumerations]'
+    before = page.evaluate(counters)
+    reads = list(subscription_ui['call_reads'])
+    for tag in ('en', 'ru'):
+        change(tag, ru if tag == 'ru' else {})
+        expect(button).to_have_text('Остановить проверку' if tag == 'ru' else 'Stop the test')
+        expect(meter).to_be_visible()
+        expect(mic).to_have_value('test-mic')
+        expect(mic.locator('option[value="test-mic"]')).to_have_text('Synthetic microphone')
+        expect(mic.locator('option[value=""]')).to_have_text('Системное устройство' if tag == 'ru' else 'System default')
+        assert page.evaluate(counters) == before
+    assert subscription_ui['call_reads'] == reads and 'CallZebra' not in json.dumps(posted())
+    browser.capture(page, 'device-test-localized')
+    button.click()
+    expect(meter).to_be_hidden()
+
+
+def _check_failed_call_save(ui, page, form):
+    from playwright.sync_api import expect
+
+    missing = []
+
+    def read_miss(route):
+        missing.append(route.request.post_data_json)
+        route.fulfill(json={"ok": True})
+
+    page.route('**/api/ui/i18n/missing', read_miss)
+    language = """async value => (await import('/static/modules/i18n.js')).setLanguage(value.language, value)"""
+    page.evaluate(language, {"language": "de", "english": False, "revision": 110, "entries": {}})
+    page.evaluate("window.__settingsSignals=[]; window.addEventListener('ouro:settings-updated', e => __settingsSignals.push(e.detail))")
+    reason = 'Unknown model CALL_PRIVATE_MARIGOLD.'
+    ui['call_save_error'] = reason
+    saves = len(ui['call_saves'])
+    toggle = form.locator('[name="enabled"]')
+    toggle.uncheck()  # the real form auto-saves on change
+    result = form.locator('[data-extension-settings-status]')
+    expect(result).to_contain_text(reason)
+    assert len(ui['call_saves']) == saves + 1
+    toggle.focus()
+    reads = list(ui['call_reads'])
+    page.evaluate("""async () => {
+        const {pendingMisses, flushMisses} = await import('/static/modules/i18n.js');
+        await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)));
+        while (pendingMisses().length) await flushMisses();
+    }""")
+    assert any(item['key'].startswith('Details') for batch in missing for item in batch['items']), missing
+    assert 'CALL_PRIVATE_MARIGOLD' not in json.dumps(missing, ensure_ascii=False)
+    details = result.locator('summary')
+    for revision, tag in enumerate(('ru', 'en', 'ru', 'en'), 111):
+        entries = {"Details": {"text": "Подробности о сохранении"}} if tag == 'ru' else {}
+        page.evaluate(language, {"language": tag, "english": tag == 'en', "revision": revision, "entries": entries})
+        expect(details).to_have_text("Подробности о сохранении" if tag == 'ru' else 'Details')
+        expect(result.locator('[data-i18n-authored]')).to_have_text(reason)
+        expect(result.locator('pre')).to_contain_text('CALL_PRIVATE_MARIGOLD')
+        expect(form.locator('[name="instructions"]')).to_have_value('Speak briefly in this synthetic call.')
+        expect(toggle).not_to_be_checked()
+        expect(toggle).to_be_focused()
+    assert ui['call_reads'] == reads and page.evaluate('__settingsSignals.length') == 0
+    ui['call_save_error'] = False
+
+
+def test_calls_over_limit_autosave_keeps_draft_while_localizing_host_refusal(subscription_ui, monkeypatch, tmp_path):
+    from playwright.sync_api import expect
+
+    page, posts = open_call_ui(subscription_ui, monkeypatch, width=390, scheme='light', config_state_dir=tmp_path)
+    open_calls_settings(page)
+    change, posted = _call_locale(page)
+    change('de')
+    form = page.locator('[data-extension-settings-form][data-skill="live_conversation"]')
+    instructions = form.locator('[name="instructions"]')
+    marker = 'PrivateWren draft '
+    draft = marker.ljust(8001, 'x')
+    english = 'instructions must be text up to 8000 characters'
+    message = 'В инструкциях к звонку должно быть не больше 8000 знаков.'
+    with page.expect_response(lambda reply: reply.request.method == 'POST'
+                              and reply.url.endswith('/live_conversation/config')) as refused:
+        instructions.fill(draft)
+        instructions.press('Tab')
+    assert refused.value.status == 400
+    body = refused.value.json()
+    assert body == {'ok': False, 'error': f'configuration: {english}',
+                    'notice': {'code': 'call_instructions_invalid', 'template': english, 'values': {}}}
+    assert subscription_ui['call_saves'][-1]['instructions'] == draft
+    assert not (tmp_path / 'conversation.json').exists()
+
+    result = form.locator('[data-extension-settings-status]')
+    expect(result).to_contain_text(english)
+    instructions.focus()
+    counters = '() => [__callFixture.microphones, __callFixture.enumerations, __callFixture.sockets.length]'
+    before = (list(subscription_ui['call_reads']), len(subscription_ui['call_saves']), page.evaluate(counters))
+    for locale in ('ru', 'en', 'ru'):
+        change(locale, {english: message, 'Details': 'Подробности'} if locale == 'ru' else {})
+        expect(result).to_contain_text(message if locale == 'ru' else english)
+        expect(result.locator('summary')).to_have_text('Подробности' if locale == 'ru' else 'Details')
+        expect(result.locator('pre')).to_contain_text(english)
+        assert instructions.input_value() == draft
+        expect(instructions).to_be_focused()
+    assert (subscription_ui['call_reads'], len(subscription_ui['call_saves']), page.evaluate(counters)) == before
+    assert not posts and marker not in json.dumps(posted(), ensure_ascii=False)
+    result.scroll_into_view_if_needed()
+    browser.capture(page, 'call-instruction-limit-localized')
+
+
 @pytest.mark.parametrize('width', [360, 1280])
 def test_catalog_settings_save_and_client_devices(subscription_ui, monkeypatch, width):
     from playwright.sync_api import expect
@@ -582,13 +934,7 @@ def test_catalog_settings_save_and_client_devices(subscription_ui, monkeypatch, 
     assert subscription_ui['call_saves'][-1]['provider'] == 'openai_realtime:openai'
     assert subscription_ui['call_saves'][-1]['instructions'] == 'Speak briefly in this synthetic call.'
     expect(form.locator('[data-extension-settings-status]')).not_to_contain_text('Saving')
-    page.evaluate("window.__settingsSignals=[]; window.addEventListener('ouro:settings-updated', e => __settingsSignals.push(e.detail))")
-    subscription_ui['call_save_error'] = True
-    saves = len(subscription_ui['call_saves'])
-    form.locator('[name="enabled"]').uncheck()   # no Save click: the change itself saves
-    expect(form.locator('[data-extension-settings-status]')).to_contain_text('Synthetic save failed')
-    assert len(subscription_ui['call_saves']) == saves + 1 and page.evaluate('__settingsSignals.length') == 0
-    subscription_ui['call_save_error'] = False
+    _check_failed_call_save(subscription_ui, page, form)
     form.locator('button[type="submit"]').click()   # the form's own Save still works
     page.wait_for_function('__settingsSignals.length === 1')
     assert subscription_ui['call_saves'][-1]['instructions'] == 'Speak briefly in this synthetic call.'
@@ -740,7 +1086,7 @@ def test_leaving_calls_settings_stops_the_preview_and_keeps_the_draft(subscripti
     subscription_ui['call_read_error'] = False
     open_calls_settings(page)
     expect(form.locator('[data-call-device="mic"]')).to_be_visible()
-    subscription_ui['call_save_error'] = True
+    subscription_ui['call_save_error'] = 'Synthetic save failed'
     words.fill('Keep this draft when I change pages.')
     form.locator('[name="provider"]').focus()
     expect(form.locator('[data-extension-settings-status]')).to_contain_text('Synthetic save failed')
@@ -769,16 +1115,37 @@ def test_retained_calls_form_keeps_autosave_and_devices_after_another_skill_moun
     form = page.locator('[data-extension-settings-form][data-skill="live_conversation"]')
     expect(form.locator('[data-call-device="mic"]')).to_have_count(1)
     # A failed autosave keeps the existing typed words. It does not turn Calls into an explicit-Save form.
-    subscription_ui['call_save_error'] = True
+    answer = _missing_model_fixture()['settings']
+    values = answer['body']['notice']['values']
+    key = answer['body']['notice']['template']
+    subscription_ui['call_save_error'] = answer
+    change, posted = _call_locale(page)
+    change('de')
     form.locator('[name="instructions"]').fill('Keep these words for my return.')
     form.locator('[name="provider"]').focus()
-    expect(form.locator('[data-extension-settings-status]')).to_contain_text('Synthetic save failed')
+    result = form.locator('[data-extension-settings-status]')
+    phrase = result.locator('[data-i18n-fmt]')
+    expect(phrase).to_have_text(key.format(**values))
+    expect(result.locator('pre')).to_have_text(answer['body']['error'])
+    assert any(item['key'] == key for item in posted())
+    ru = 'В каталоге движка нет модели {model}'
+    change('ru', {'Details': 'Подробности отказа', 'Save': 'Сохранить', 'Microphone': 'Микрофон',
+                  'System default': 'Устройство по умолчанию', key: ru})
+    details = form.locator('[data-extension-settings-status] summary')
+    save_button = form.locator('button[type="submit"]')
+    expect(phrase).to_have_text(ru.format(**values))
+    expect(details).to_have_text('Подробности отказа')
+    expect(save_button).to_have_text('Сохранить')
+    expect(form.get_by_text('Микрофон', exact=True)).to_be_visible()
+    browser.capture(page, f'call-settings-refusal-localized-{start_width}')
+    saves_before_back = len(subscription_ui['call_saves'])
     page.evaluate("window.__retainedCalls = document.querySelector('[data-extension-settings-form][data-skill=\"live_conversation\"]')")
     page.evaluate("window.__ouroSettings.open('accounts')")
     settings_page(page, 'accounts').wait_for(state='visible')
     page.evaluate("window.__ouroSettings.open('skill/without_settings')")
     expect(settings_page(page, 'skill/without_settings')).to_contain_text('No extension settings registered.')
     assert page.evaluate('!window.__retainedCalls.isConnected')
+    change('en')
     page.set_viewport_size({'width': end_width, 'height': 844})
     page.locator('#page-skills [data-extensions-rail]').wait_for(state='visible' if end_width == 1087 else 'hidden')
     header_back(page).click()
@@ -788,6 +1155,35 @@ def test_retained_calls_form_keeps_autosave_and_devices_after_another_skill_moun
     assert form.evaluate('node => node === window.__retainedCalls'), 'Back retains the actual enhanced form'
     expect(form.locator('[name="instructions"]')).to_have_value('Keep these words for my return.')
     expect(form.locator('[data-call-device="mic"]')).to_have_count(1)
+    expect(phrase).to_have_text(key.format(**values))
+    expect(result.locator('pre')).to_have_text(answer['body']['error'])
+    expect(details).to_have_text('Details')
+    expect(save_button).to_have_text('Save')
+    expect(form.get_by_text('Microphone', exact=True)).to_be_visible()
+    expect(form.locator('[data-call-device="mic"] option[value=""]')).to_have_text('System default')
+    assert len(subscription_ui['call_saves']) == saves_before_back
+    assert _missing_model_fixture()['model'] not in json.dumps(posted())
+    browser.capture(page, f'call-settings-return-from-{start_width}-to-{end_width}')
+    # A word scoped to this page's own mic select cannot answer on a select kept outside the page: a language chosen
+    # while the form is away is said there when Back shows the page, over the same generic word on the other selects.
+    page.evaluate("window.__ouroSettings.open('accounts')")
+    settings_page(page, 'accounts').wait_for(state='visible')
+    page.evaluate("window.__ouroSettings.open('skill/without_settings')")
+    expect(settings_page(page, 'skill/without_settings')).to_contain_text('No extension settings registered.')
+    assert page.evaluate('!window.__retainedCalls.isConnected')
+    change('ru', {'System default': 'Устройство по умолчанию',
+                  'System default\x1f#page-skills [data-call-device="mic"]': 'Микрофон системы'})
+    header_back(page).click()
+    settings_page(page, 'accounts').wait_for(state='visible')
+    header_back(page).click()
+    expect(form).to_be_visible()
+    assert form.evaluate('node => node === window.__retainedCalls'), 'Back retains the actual enhanced form'
+    expect(form.locator('[data-call-device="mic"] option[value=""]')).to_have_text('Микрофон системы')
+    expect(form.locator('[data-call-device="camera"] option[value=""]')).to_have_text('Устройство по умолчанию')
+    assert len(subscription_ui['call_saves']) == saves_before_back
+    form.locator('[data-call-device="mic"]').scroll_into_view_if_needed()
+    browser.capture(page, f'call-scoped-options-after-back-{end_width}')
+    change('en')
     subscription_ui['call_save_error'] = False
     saves = len(subscription_ui['call_saves'])
     form.locator('[name="instructions"]').fill('Save once after the return.')
@@ -803,7 +1199,6 @@ def test_retained_calls_form_keeps_autosave_and_devices_after_another_skill_moun
 @pytest.mark.parametrize('provider', ['gemini_live:gemini', 'grok_realtime:grok'])
 def test_settings_engine_switch_saves_through_config_and_survives_reload(subscription_ui, monkeypatch, tmp_path, provider):
     """Real Settings DOM and config persistence; media and credential availability are synthetic."""
-    from concurrent.futures import ThreadPoolExecutor
     from playwright.sync_api import expect
     from skills.live_conversation import plugin
     from tests.test_live_conversation_config import API, request

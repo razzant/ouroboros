@@ -649,10 +649,12 @@ class LiveCallHub(cp.CallHub):
             self._send(peer, text)
 
     def send_state(self, state: str, reason: str = "", *, phase: str = "", detail: str = "",
-                   action: str = "") -> None:
+                   action: str = "", notice: dict | None = None) -> None:
         if state not in cp.CALL_STATES:
             raise ValueError("unknown call state")
         extra = {key: value for key, value in (("phase", phase), ("detail", detail), ("action", action)) if value}
+        if notice:
+            extra["notice"] = dict(notice)
         with self._condition:
             self._state = dict(type="state", state=state, reason=reason, engine=self.spec.engine, **extra)
             self._broadcast(self._state)
@@ -699,7 +701,7 @@ class LiveCallHub(cp.CallHub):
         with self._condition:
             return tuple(peer.info for peer in self._peers.values())
 
-    def close(self, reason: str, *, detail: str = "", action: str = "") -> bool:
+    def close(self, reason: str, *, detail: str = "", action: str = "", notice: dict | None = None) -> bool:
         with self._condition:
             if self._closed:
                 return False
@@ -711,7 +713,7 @@ class LiveCallHub(cp.CallHub):
             self._draining_peers.clear()
             self.flush()
             if self._state.get("state") != cp.STATE_CLOSED:  # the driver's own closed state (and words) stands
-                self.send_state(cp.STATE_CLOSED, reason, detail=detail, action=action)
+                self.send_state(cp.STATE_CLOSED, reason, detail=detail, action=action, notice=notice)
             self._condition.notify_all()
             return True
 
@@ -755,8 +757,8 @@ def open_owner_hub(spec: cp.CallSpec) -> tuple[LiveCallHub, bool]:
         return hub, True
 
 
-def close_hub(call_id: str, reason: str = "finished", **words: str) -> bool:
-    """Close and forget a hub; return whether this call supplied the first close."""
+def close_hub(call_id: str, reason: str = "finished", **words: Any) -> bool:
+    """Close and forget a hub; return whether this call supplied the first close. ``words`` are ``LiveCallHub.close``'s."""
     with _REGISTRY_LOCK:
         hub = _HUBS.pop(call_id, None)
     return hub is not None and hub.close(reason, **words)

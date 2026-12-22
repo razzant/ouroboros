@@ -186,7 +186,7 @@ function matchesScope(element, scope) {
     return Boolean(element && typeof element.closest === 'function' && element.closest(scope));
 }
 
-const NUMBER_RE = /^([\s\S]*?)(-?\d+(?:[.,]\d+)?)([\s\S]*)$/;
+const NUMBER_RE = /^(\D*?)(-?\d+(?:[.,]\d+)?)(\D*)$/;
 
 /**
  * Translate one rendered string, or return it unchanged. Leading/trailing whitespace is
@@ -211,6 +211,7 @@ const unsigned = (text, english) => (typeof text === 'string' && TYPED_SIGN_RE.t
     ? text.replace(TYPED_SIGN_RE, '') : text);
 // The owner's and an import's words outrank a generated translation (i18n_memory.py _PRECEDENCE).
 const PINNED = { owner: 3, imported: 2 };
+const pinned = (entry) => PINNED[entry?.provenance] || 0;
 
 /** A pinned entry saved under a door label's earlier form (its English and a typed ›) also answers the label without
  *  the mark, unless the memory holds that label from a source as strong; a generated one is left to go stale, so the
@@ -218,9 +219,9 @@ const PINNED = { owner: 3, imported: 2 };
 function withEarlierDoorLabels(entries) {
     for (const [key, entry] of Object.entries(entries)) {
         const [core, ...scope] = key.split(SCOPE_SEPARATOR);
-        if (key.startsWith(CODE_PREFIX) || !TYPED_SIGN_RE.test(core) || !PINNED[entry?.provenance]) continue;
+        if (key.startsWith(CODE_PREFIX) || !TYPED_SIGN_RE.test(core) || !pinned(entry)) continue;
         const bare = [keyText(core.replace(TYPED_SIGN_RE, '')), ...scope].join(SCOPE_SEPARATOR);
-        if ((PINNED[entries[bare]?.provenance] || 0) >= PINNED[entry.provenance]) continue;
+        if (pinned(entries[bare]) >= pinned(entry)) continue;
         const forms = entry.forms && typeof entry.forms === 'object'
             ? Object.fromEntries(Object.entries(entry.forms).map(([name, form]) => [name, unsigned(form, bare)])) : entry.forms;
         entries[bare] = { ...entry, ...(typeof entry.text === 'string' ? { text: unsigned(entry.text, bare) } : {}), ...(forms ? { forms } : {}) };
@@ -233,23 +234,21 @@ function withEarlierDoorLabels(entries) {
 export function missKeyFor(text) {
     const core = keyText(text);
     const numbered = NUMBER_RE.exec(core);
-    if (numbered && !/\d/.test(numbered[1] + numbered[3]) && /\p{L}/u.test(numbered[1] + numbered[3])) {
-        return `${numbered[1]}{n}${numbered[3]}`;
-    }
-    return core;
+    return numbered && /\p{L}/u.test(numbered[1] + numbered[3]) ? `${numbered[1]}{n}${numbered[3]}` : core;
 }
 
-/** `{text, found}`: the translation (or the input) and whether the memory HAD an entry — an
- *  entry whose text equals its source ("Ouroboros") is found, not missing. */
-export function lookupString(text, element = null, entries = state.entries) {
-    return lookupRenderedString(text, element, entries);
+/** An entry equal to its source is still found. A usable pin on a preferred fixed template can
+ *  suppress weaker unscoped renderings; the caller then fills that template. Scoped matches stand. */
+export function lookupString(text, element = null, entries = state.entries, preferred = null) {
+    const entry = preferred && entries[preferred.key], rank = pinned(entry);
+    return lookupRenderedString(text, element, entries, '', null, rank && entryText(entry, preferred.n) !== null ? rank : 0);
 }
 
 function textForKeys(current, earlier, n) {
     const text = entryText(current, n);
     if (!earlier) return text;
     const previous = entryText(earlier, n);
-    return previous !== null && (text === null || (PINNED[earlier.provenance] || 0) > (PINNED[current?.provenance] || 0))
+    return previous !== null && (text === null || pinned(earlier) > pinned(current))
         ? previous : text;
 }
 
@@ -268,7 +267,8 @@ function contextModeScopedEntry(entries, core, option) {
 
 // An earlier rendering of the same chrome competes within each scope, never across
 // scopes. Within that pair, provenance wins; equal sources keep the current key.
-function lookupRenderedString(text, element, entries = state.entries, earlier = '', catalog = null) {
+const atLeast = (entry, floor) => !floor || pinned(entry) >= floor ? entry : undefined;
+function lookupRenderedString(text, element, entries = state.entries, earlier = '', catalog = null, floor = 0) {
     if (typeof text !== 'string') return { text, found: false };
     const parts = /^(\s*)([\s\S]*?)(\s*)$/.exec(text);
     const core = keyText(parts[2]);
@@ -287,13 +287,13 @@ function lookupRenderedString(text, element, entries = state.entries, earlier = 
             if (typeof scoped === 'string') return { text: parts[1] + unsigned(scoped, core) + parts[3], found: true };
         }
     }
-    const exact = catalog ? textForKeys(catalog, entries[core]) : textForKeys(entries[core], earlier && entries[earlier]);
+    const exact = catalog ? textForKeys(catalog, entries[core]) : textForKeys(atLeast(entries[core], floor), earlier && entries[earlier]);
     if (typeof exact === 'string') return { text: parts[1] + unsigned(exact, core) + parts[3], found: true };
     const numbered = NUMBER_RE.exec(core);
-    if (numbered && !/\d/.test(numbered[1] + numbered[3])) {
+    if (numbered) {
         const key = `${numbered[1]}{n}${numbered[3]}`;
         const value = Number(numbered[2].replace(',', '.'));
-        const templated = textForKeys(entries[key], earlier && entries[earlier.replace(numbered[2], '{n}')], value);
+        const templated = textForKeys(atLeast(entries[key], floor), earlier && entries[earlier.replace(numbered[2], '{n}')], value);
         if (typeof templated === 'string') return { text: parts[1] + unsigned(templated, key).split('{n}').join(numbered[2]) + parts[3], found: true };
     }
     return { text, found: false };

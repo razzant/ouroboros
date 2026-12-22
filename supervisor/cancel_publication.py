@@ -400,8 +400,8 @@ def _register_owed_terminal_delivery(
 ) -> bool:
     """GR2-4: durably register the terminal answer as OWED before the settle.
 
-    Builds the exact event the publish step will enqueue (the build is
-    deterministic, so both carry the same content-hash ``delivery_id``) and
+    Builds the event under the publish step's own ``delivery_id`` (a Stop
+    built again there is sent as this row, ``terminal_outbox.stop_as_owed``) and
     registers it in the durable outbox. When a delivery is expected but cannot
     be routed (no lineage chat), a typed handoff row records that decision —
     the crash-order evidence must show the answer was consciously not owed,
@@ -526,8 +526,8 @@ def _publish_cancelled_task(
     # on disk 30 seconds from the owner. Non-subagent tasks only (a child's
     # result flows to its parent through the ordinary handoff); a completed
     # natural result is delivered as itself. Fail-soft, idempotent (the owed
-    # row was registered BEFORE the intent settled — GR2-4 — and the shared
-    # delivery_id dedupes the enqueue here).
+    # row was registered BEFORE the intent settled — GR2-4 — and is what the
+    # enqueue here sends, once per delivery_id).
     if deliver and str(task.get("delegation_role") or "") != "subagent":
         try:
             from supervisor.terminal_delivery import deliver_unreviewed_salvage

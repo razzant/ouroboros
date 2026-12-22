@@ -1246,16 +1246,16 @@ def _listed_file_count(task_id: str, store: pathlib.Path) -> int:
     return len(collect_task_artifact_records(drive, task_id, measure=False, strict=True))
 
 
-def rescued_files_sentence(fact: Dict[str, Any]) -> str:
-    """ONE owner sentence for the stop receipt: the count, its state, and that no hash was computed."""
+def rescued_files_sentence(fact: Dict[str, Any], *, typed: bool = False) -> Any:
+    """Say the file count and its state in English or as a template with a literal count; no hashes are computed."""
     state, count = str(fact.get("state") or "unknown"), int(fact.get("count") or 0)
     noun = "store" if len(fact.get("stores") or []) <= 1 else "stores"
-    if state == "positive":
-        return f"Files rescued: {count} listed in the task's artifact {noun} (hashes not computed)."
-    if state == "zero":
-        return f"Files rescued: none — listing the task's artifact {noun} found no files (hashes not computed)."
-    seen = f"; {count} listed before the failure" if count else ""
-    return f"Files rescued: unknown — a task artifact store could not be listed{seen} (hashes not computed)."
+    summary = {
+        "positive": f"{{n}} listed in the task's artifact {noun}",
+        "zero": f"none — listing the task's artifact {noun} found no files",
+    }.get(state, "unknown — a task artifact store could not be listed" + ("; {n} listed before the failure" if count else ""))
+    said = f"Files rescued: {summary} (hashes not computed)."
+    return {"template": said, "values": {"n": str(count)} if "{n}" in summary else {}} if typed else said.format(n=count)
 
 
 def _quota_effect_address(tool: str | None, meta: Any) -> str | tuple | None:

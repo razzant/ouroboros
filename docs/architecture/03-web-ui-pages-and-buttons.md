@@ -136,7 +136,7 @@ An inert room `task_evidence` preserves terminal results on reload even as the o
 
 ### Files
 
-Files browses, previews (image, sandboxed PDF, text; binary/unsupported said), edits, creates, uploads, downloads (one desktop/web contract), OS-opens, copies/moves and deletes recursively; a narrow page's lone file is a layer. Save needs writable complete text, guarding unsaved edits across selection, folder change and unload (kept across pages; CLIENT_CONTRACT §10). Backend root/symlink policy (§4) is sole authority; UI state grants no path access.
+Files browses, previews (image, sandboxed PDF, text; binary/unsupported said), edits, creates, uploads, downloads (one desktop/web contract), OS-opens, copies/moves and deletes recursively; a narrow page's lone file is a layer. Save needs complete writable text, guarding edits across selection, folder change and unload. They survive navigation. `files_say.js` repaints status and preview words from fixed templates and literal names and diagnostics (CLIENT_CONTRACT §10). Backend root/symlink policy (§4) alone grants path access.
 
 ### Extensions and Widgets
 

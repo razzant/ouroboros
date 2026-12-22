@@ -1041,6 +1041,14 @@ class FileChangeResponse(TypedDict, total=False):
     created: bool
 
 
+class FilePathExistsResponse(TypedDict):
+    """A 409 from mkdir, transfer or upload; the original error stays available to legacy readers."""
+
+    error: str
+    code: Literal["path_already_exists"]
+    name: str  # literal destination leaf
+
+
 class ScheduleTriggerRequest(TypedDict):
     """A watch request edits an existing watch: a new label, longer interval or fewer runs.
 
@@ -1176,7 +1184,7 @@ __all__ = [
     "ProjectListResponse", "ProjectCreateResponse", "ProjectUpdateRequest", "ProjectUpdateResponse",
     "ProjectFromTaskRequest", "ProjectTaskBinding", "ProjectFromTaskResponse",
     "FileBrowserEntry", "FileBrowserListResponse", "FileBrowserReadResponse", "FileMkdirRequest", "FileWriteRequest", "FilePathRequest",
-    "FileTransferRequest", "FileChangeResponse",
+    "FileTransferRequest", "FileChangeResponse", "FilePathExistsResponse",
     "ScheduleTriggerRequest", "ScheduleTaskTemplate", "ScheduleUpsertRequest", "ScheduleActionRequest",
     "TaskResumeRequest", "TaskResumeResponse",
 ]

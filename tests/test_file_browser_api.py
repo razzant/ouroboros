@@ -259,3 +259,52 @@ def test_upload_limit_returns_413(monkeypatch: pytest.MonkeyPatch, tmp_path: pat
     assert response.status_code == 413
     payload = json.loads(response.body.decode("utf-8"))
     assert "upload exceeds" in payload["error"].lower()
+
+
+# --- The target exists: one 409 for mkdir, transfer and upload (CLIENT_CONTRACT §10) ----------------------------------
+
+# Names a person gave, as they can stand on any disk: other scripts, braces and the client's placeholders, an ampersand, a
+# regex replacement pattern, the page's own delimiter. (Markup only ever reaches the client in a synthetic body.)
+_COLLIDING_NAMES = ["report.pdf", "Отчёт {detail} {name} & $& $1", "Папка {n} › Files"]
+_LEGACY = {"mkdir": "Path already exists: {}", "copy": "Path already exists: {}", "move": "Path already exists: {}",
+           "upload": "File already exists: {}"}
+
+
+def _snapshot(root: pathlib.Path) -> dict[str, bytes | None]:
+    return {str(p.relative_to(root)): (p.read_bytes() if p.is_file() else None) for p in sorted(root.rglob("*"))}
+
+
+def _collide(client: TestClient, root: pathlib.Path, action: str, name: str) -> tuple[object, dict[str, bytes | None], dict[str, bytes | None]]:
+    """Make `name` exist where the action lands, run the action, and return its answer with the tree before and after."""
+    here = root / "here"
+    here.mkdir(exist_ok=True)
+    (here / name).write_bytes(b"theirs")
+    if action in {"copy", "move"}:
+        (root / "src").mkdir(exist_ok=True)
+        (root / "src" / name).write_bytes(b"mine")
+    before = _snapshot(root)
+    if action == "mkdir":
+        response = client.post("/api/files/mkdir", json={"path": "here", "name": name})
+    elif action == "upload":
+        response = client.post("/api/files/upload", data={"path": "here"}, files={"file": (name, b"mine")})
+    else:
+        response = client.post("/api/files/transfer", json={"source_path": f"src/{name}", "destination_dir": "here", "mode": action})
+    return response, before, _snapshot(root)
+
+
+@pytest.mark.parametrize("action", ["mkdir", "copy", "move", "upload"])
+@pytest.mark.parametrize("name", _COLLIDING_NAMES)
+def test_an_existing_target_answers_409_with_its_code_and_name_beside_the_legacy_sentence(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, action: str, name: str
+):
+    root = tmp_path / "root"
+    root.mkdir()
+    response, before, after = _collide(_make_client(root, monkeypatch), root, action, name)
+
+    assert response.status_code == 409
+    assert response.headers["content-type"] == "application/json"
+    # Additive: the sentence older clients read is byte for byte the one this route always sent.
+    assert response.json() == {"error": _LEGACY[action].format(name), "code": "path_already_exists", "name": name}
+    assert file_browser_api.PATH_ALREADY_EXISTS == "path_already_exists"
+    # Nothing moved: not the target, not the source, no temporary file left by an upload.
+    assert after == before

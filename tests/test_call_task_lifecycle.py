@@ -125,6 +125,8 @@ def test_pre_run_failure_closes_only_its_admitted_call(direct_call, monkeypatch,
                     "store_busy" if case in {"store_busy", "agent_creation"} else "call_start_failed")
         assert closed["reason"] == expected and closed["detail"]
         assert "synthetic" not in closed["detail"]
+        if expected != "finished":  # the host's own sentence carries its typed phrase
+            assert closed["notice"] == {"code": expected, "template": closed["detail"], "values": {}}
     # A failure is recorded exactly once: the refused admission's error row, or the carrier's own terminal.
     if case == "agent_creation":
         assert [row["type"] for row in recorded] == ["direct_chat_error"]
@@ -170,6 +172,7 @@ def test_pre_live_failure_closes_before_busy_result_recovery(direct_call, monkey
         assert world.hub.closed and get_hub(world.turn.spec.call_id) is None
         assert world.hub._state['reason'] == ('store_busy' if failure == 'store_busy' else 'call_start_failed')
         assert world.hub._state['detail']
+        assert world.hub._state['notice']['template'] == world.hub._state['detail']
     else:
         assert not recovery_closed
         assert not world.hub.closed and get_hub(world.turn.spec.call_id) is world.hub

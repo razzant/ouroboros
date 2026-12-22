@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { bindHeaderControlPlacement, bindPageBack, bindPageHeader, renderBackControl, renderMobileNavToggle, renderPageHeader } from '../modules/page_header.js';
 import { NodeStub, setup } from './dashboard_dom_fixture.js';
-import { applyPayload } from '../modules/i18n.js';
+import { applyPayload, pendingMisses } from '../modules/i18n.js';
+import { createLayerStack } from '../modules/layers.js';
 import { createRoomHeader } from '../modules/chat_header.js';
 import { ClassList, installDom, restoreDom } from './chat_dom_fixture.js';
 
@@ -640,6 +641,16 @@ test('outside a section column a file or room level above a jump keeps its own B
     assert.equal(header.querySelector('[data-shell-back]').getAttribute('aria-label'), 'Back to Settings');
 });
 
+// The dictionary alone (the stub DOM has no overlay walker); the shell's own language event repaints the control.
+function loadDictionary(payload) {
+    const doc = globalThis.document;
+    if (!doc) return applyPayload(payload);
+    const { body } = doc;
+    doc.body = null;
+    try { return applyPayload(payload); } finally { doc.body = body; }
+}
+const ENGLISH = { language: '', english: true, entries: {} };
+
 test('the capsule\'s words, its accessible name and its tooltip come from one localized destination', (t) => {
     const { mount, window } = setup(t), page = new NodeStub();
     page.innerHTML = renderPageHeader({ page: 'circles', named: false });
@@ -647,15 +658,8 @@ test('the capsule\'s words, its accessible name and its tooltip come from one lo
     const header = page.querySelector('.app-page-header');
     let top = { id: 'jump', page: true, destination: 'circles', returnTo: { key: 'settings:' }, back: { label: 'Settings', title: 'Settings' } };
     t.after(bindPageBack({ layers: { page: () => top, onChange: () => () => {}, back: () => {} }, currentHeader: () => header }));
-    // The dictionary alone (the stub DOM has no overlay walker); the shell's own language event repaints the control.
-    const load = (payload) => {
-        const doc = globalThis.document;
-        if (!doc) return applyPayload(payload);
-        const { body } = doc;
-        doc.body = null;
-        try { return applyPayload(payload); } finally { doc.body = body; }
-    };
-    t.after(() => load({ language: '', english: true, entries: {} }));
+    const load = loadDictionary;
+    t.after(() => load(ENGLISH));
     const button = header.querySelector('[data-shell-back]');
     load({ language: 'fr', english: false, revision: 1, entries: { Settings: { text: 'Réglages' }, Files: { text: 'Fichiers' },
         'Back to {place}': { text: 'Retour à {place}' }, 'Back to Settings': { text: 'Retour à Réglages' } } });
@@ -673,4 +677,42 @@ test('the capsule\'s words, its accessible name and its tooltip come from one lo
     window.dispatchEvent({ type: 'ouro:language-changed' });
     assert.equal(button.getAttribute('aria-label'), 'Retour à Fichiers › Settings');
     assert.equal(button.title, 'Retour à Fichiers › Settings');
+});
+
+test('Files\' Back says the product\'s word and then its folder as one name, whatever the folder\'s name holds', (t) => {
+    const { mount, window } = setup(t), page = new NodeStub();
+    page.innerHTML = renderPageHeader({ page: 'files' });
+    mount.append(page);
+    const header = page.querySelector('.app-page-header');
+    // The real Back consumes the layer's public structured label, including one literal path component.
+    const layers = createLayerStack({ win: null, doc: null });
+    let closed = 0;
+    t.after(() => { layers.destroy(); loadDictionary(ENGLISH); });
+    t.after(bindPageBack({ layers, currentHeader: () => header }));
+    const seen = new Set(pendingMisses());
+    const asked = () => pendingMisses().filter((key) => !seen.has(key));
+    layers.push({ id: 'files-file', page: true, modal: false, focus: false, back: {
+        label: 'Settings › Files', steps: ['Files', { literal: 'Settings › Files' }],
+    }, onClose: () => { closed++; } });
+    const button = header.querySelector('[data-shell-back]');
+    assert.equal(button.getAttribute('aria-label'), 'Back to Files › Settings › Files');
+    loadDictionary({ language: 'fr', english: false, revision: 1, entries: { Files: { text: 'Fichiers' }, Settings: { text: 'Réglages' },
+        'Back to {place}': { text: 'Retour à {place}' } } });
+    window.dispatchEvent({ type: 'ouro:language-changed' });
+    for (const said of [button.getAttribute('aria-label'), button.title]) {
+        assert.equal(said, 'Retour à Fichiers › Settings › Files', 'Files is the product\'s word; the folder is its name, never split or looked up');
+    }
+    assert.ok(button.hasAttribute('data-i18n-authored'), 'the page overlay never rewrites the composed control');
+    assert.equal(button.querySelector('.shell-back-label'), null, 'a level\'s Back stays the circle');
+    assert.deepEqual(asked(), []);
+    // A language that lacks the template reports that alone, never a fragment of the path.
+    loadDictionary({ language: 'fr', english: false, revision: 2, entries: { Files: { text: 'Fichiers' } } });
+    window.dispatchEvent({ type: 'ouro:language-changed' });
+    assert.equal(button.getAttribute('aria-label'), 'Back to Fichiers › Settings › Files');
+    assert.deepEqual(asked(), ['Back to {place}']);
+    // The control is still the layer's own Back: one press ends the layer through Files' own close, and the control goes.
+    button.dispatchEvent({ type: 'click' });
+    assert.equal(closed, 1);
+    assert.equal(layers.size(), 0);
+    assert.equal(header.querySelector('[data-shell-back]'), null);
 });

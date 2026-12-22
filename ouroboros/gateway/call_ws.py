@@ -22,8 +22,10 @@ SOCKET_POLL_SECONDS = max(.01, 1.05 * time.get_clock_info("monotonic").resolutio
 INPUT_RETRY_SECONDS = .04
 SOCKET_SEND_TIMEOUT_SECONDS = 5.0
 
-def refusal(code: str, status: int = 400, error: str = "") -> JSONResponse:
-    return JSONResponse({"ok": False, "code": code, "error": error or code}, status_code=status)
+def refusal(code: str, status: int = 400, error: str = "", notice: dict | None = None) -> JSONResponse:
+    # ``notice``: the refusal's typed phrase beside its unchanged English ``error`` (``RealtimeSetupError.notice``).
+    return JSONResponse({"ok": False, "code": code, "error": error or code, **({"notice": notice} if notice else {})},
+                        status_code=status)
 
 
 async def read_call_body(request) -> dict:
@@ -202,7 +204,8 @@ def _admit_owner_call(payload):
         from ouroboros.live_conversation import call_offer
         offer = call_offer(config)
         if not offer["offered"]:
-            raise RealtimeSetupError(offer["reason"], offer["detail"])
+            raise RealtimeSetupError(offer["reason"], offer["detail"], model_id=offer.get("model_id", ""),
+                                     notice=offer.get("notice"))
         from ouroboros.realtime_setup import loaded_provider
         model = loaded_provider(config.provider)["catalog"].model(config.model)
         call_id = uuid.uuid4().hex
@@ -211,14 +214,14 @@ def _admit_owner_call(payload):
         bridge = try_get_bridge()
         if bridge is None:
             # No supervisor in this server generation (still starting, or no model is set up): nothing can run the turn.
-            raise RealtimeSetupError("calls_unavailable", "Ouroboros isn’t ready to take calls yet. "
-                                     "Try again in a moment, or connect a model in Settings.")
+            raise RealtimeSetupError.closed("calls_unavailable", "Ouroboros isn’t ready to take calls yet. "
+                                            "Try again in a moment, or connect a model in Settings.")
         turn = LiveConversationTurn(feature, config, spec, publish=bridge.broadcast)
         hub, created = open_owner_hub(spec)
         if not created:
             return {"call_id": hub.call_id, "ws_path": f"/ws/call/{hub.call_id}", "joined": True,
                     "vision": turn.supports_images}
-        metadata = {"execution_transport": turn.request, "host_fact": {"kind": "call_open", "call_id": spec.call_id}}
+        metadata = {"execution_transport": turn.request, "host_fact": {"kind": "call_open", "call_id": spec.call_id, **turn.opening_fact}}
 
         def accepted(text, **message):
             extra = dict(message.get("task_metadata") or {})
@@ -247,7 +250,7 @@ async def api_call_open(request):
         return JSONResponse(await run_sync_to_completion(_admit_owner_call, payload))
     except (RealtimeSetupError, CallPeerError) as exc:
         # `error` is the owner's sentence; the code travels in its own field.
-        return refusal(exc.code, 409, str(exc).removeprefix(f"{exc.code}: "))
+        return refusal(exc.code, 409, str(exc).removeprefix(f"{exc.code}: "), getattr(exc, "notice", None))
 
 
 async def ws_call(websocket):

@@ -230,6 +230,15 @@ def _managed_extension_error(*targets: Any) -> "JSONResponse | None":
     return None
 
 
+# The one 409 of the writers whose target exists (mkdir, transfer, upload). ``error`` keeps each route's own sentence
+# for clients that read only it; ``code`` and ``name`` let a client say its own words around the name (CLIENT_CONTRACT §10).
+PATH_ALREADY_EXISTS = "path_already_exists"
+
+
+def _path_exists_error(message: str, name: str) -> JSONResponse:
+    return JSONResponse({"error": message, "code": PATH_ALREADY_EXISTS, "name": name}, status_code=409)
+
+
 # Match tools/core.py guard wording across mutation surfaces.
 _OWNER_ONLY_FILES_API_ERROR = JSONResponse(
     {
@@ -664,7 +673,7 @@ async def api_files_mkdir(request: Request) -> JSONResponse:
         if (managed := _managed_extension_error(destination)) is not None:
             return managed
         if destination.exists():
-            return JSONResponse({"error": f"Path already exists: {name}"}, status_code=409)
+            return _path_exists_error(f"Path already exists: {name}", name)
         destination.mkdir(parents=False, exist_ok=False)
 
         rel = _relative_path(root_dir, destination)
@@ -789,7 +798,7 @@ async def api_files_transfer(request: Request) -> JSONResponse:
 
         destination = dest_dir / source.name
         if destination.exists():
-            return JSONResponse({"error": f"Path already exists: {destination.name}"}, status_code=409)
+            return _path_exists_error(f"Path already exists: {destination.name}", destination.name)
         try:
             destination.relative_to(root_dir)
         except ValueError:
@@ -849,7 +858,7 @@ async def api_files_upload(request: Request) -> JSONResponse:
         if (managed := _managed_extension_error(destination)) is not None:
             return managed
         if destination.exists():
-            return JSONResponse({"error": f"File already exists: {filename}"}, status_code=409)
+            return _path_exists_error(f"File already exists: {filename}", filename)
 
         tmp_destination = destination.with_name(f".{destination.name}.uploading")
         bytes_written = 0

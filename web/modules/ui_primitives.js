@@ -59,7 +59,7 @@ export function renderSafeField(field = {}, savedValues = {}, options = {}) {
         // text as `.value`, so collecting the form and refreshing the field in place work as for the control.
         // The field's box keeps its border, fill and ring whole; the value's own body inside is the scrollport the
         // shared fade masks, so a waiting edge fades text only, never the chrome around it.
-        return `<label class="${fieldClass}${spanClass}"><span>${label}</span><span class="ui-control ui-control-readonly"><output class="ui-readonly-body scroll-fade-y" name="${name}"${accessible} tabindex="0">${value}</output></span>${help}</label>`;
+        return `<label class="${fieldClass}${spanClass}"><span>${label}</span><span class="ui-control ui-control-readonly"><output class="ui-readonly-body scroll-fade-y" name="${name}"${accessible} tabindex="0" data-i18n-skip>${value}</output></span>${help}</label>`;
     }
     if (type === 'textarea') {
         return `<label class="${fieldClass}${spanClass}"><span>${label}</span><textarea class="ui-control" name="${name}"${accessible}${placeholder}${required}${disabled}>${value}</textarea>${help}</label>`;
