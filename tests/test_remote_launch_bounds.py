@@ -582,7 +582,8 @@ def test_an_ordinary_panel_passes_the_earlier_end_to_the_remote_start(
         assert record is None and engine == "vps"
         return {}, gateway
 
-    def observe_start(body, *, idempotency_key, **options):
+    def observe_start(body, *, idempotency_key, before_post, **options):
+        before_post()  # the staging gateway checks the sending author before using the measured window
         row = delegate_custody.invocation_record(tmp_path, idempotency_key)
         sends.append((dict(body), options, row))
         return start(body, idempotency_key=idempotency_key)
@@ -681,7 +682,8 @@ def test_a_panel_in_its_own_review_operation_keeps_its_authors_remaining_executi
         assert record is None and engine == "vps"
         return {}, gateway
 
-    def observe_start(body, *, idempotency_key, **options):
+    def observe_start(body, *, idempotency_key, before_post, **options):
+        before_post()  # the staging gateway checks the sending author before using the measured window
         sends.append((dict(body), options, delegate_custody.invocation_record(tmp_path, idempotency_key)))
         return start(body, idempotency_key=idempotency_key)
 

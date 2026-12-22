@@ -902,6 +902,61 @@ def test_result_inputs_survive_a_proven_staging_retry_but_not_a_second_post(host
         client.close()
 
 
+def test_stop_after_staging_never_posts_an_unclaimed_remote_review(host, tmp_path, monkeypatch):
+    from ouroboros import remote_deadline, subagents
+    from ouroboros.cancel_intents import request_cancel
+    from ouroboros.delegate_engine_claims import opted_in
+    from ouroboros.review_custody import _review_exception_projection, _ReviewAttemptHistory, review_stop_cause
+    from ouroboros.review_execution import ReviewRouteUnavailable, SessionInvocation, run_delegated_review_session
+    from ouroboros.task_results import write_task_result
+
+    data, task = tmp_path / "data", "t-stop-staging"
+    data.mkdir()
+    write_task_result(data, task, "running", root_task_id=task, task_attempt=1)
+    owner = SimpleNamespace(drive_root=data, task_id=task, root_task_id=task)
+    host.state.update(start_bytes=[], run_state="succeeded",
+                      primary_output={"text": "[]", "truncated": False})
+    monkeypatch.setattr(subagents, "route_health", lambda *_a, **_kw: ("", ""))
+    prepare = remote_engines.RemoteEngineGateway._prepare_start
+    keys, state = [], {}
+
+    def stop_after_upload(self, request, key, **kwargs):
+        staged = prepare(self, request, key, **kwargs)
+        assert (host.remote_root / key / "work" / "f.txt").read_bytes() == b"v0\n"
+        record = custody.invocation_record(data, key)
+        assert record and not opted_in(record)
+        request_cancel(data, task, reason="owner Stop", source="owner",
+                       requested_by="owner", requested_stop_policy="immediate")
+        assert review_stop_cause(owner) == "stopped"
+        keys.append(key)
+        return staged
+
+    monkeypatch.setattr(remote_engines.RemoteEngineGateway, "_prepare_start", stop_after_upload)
+    route = dataclasses.replace(subagents.parse_subagent_harness("codex=gpt-6"), engine="vps")
+    refusal = None
+    try:
+        run_delegated_review_session(
+            prompt="review", root=str(_author(tmp_path)), custody_drive=data,
+            invocation=SessionInvocation(task_id=task, surface="multi_model_review",
+                                         slot_id="remote-reviewer", timeout_sec=600,
+                                         session_route=route, operation_id="op-stop-staging",
+                                         access="readonly", retry_state=state))
+    except Exception as exc:
+        refusal = exc
+
+    assert len(keys) == 1, refusal
+    key = keys[0]
+    assert not host.state["start_bytes"], _posts(host, key)
+    assert isinstance(refusal, ReviewRouteUnavailable), refusal
+    assert isinstance(refusal.__cause__, ClaudexorUnavailable) and refusal.__cause__.unsent
+    facts, _, _, outcome, code = _review_exception_projection(refusal, state, _ReviewAttemptHistory(), {})
+    assert (code, outcome, facts["review_failure_phase"]) == ("stopped", "not_dispatched", "authority")
+    assert custody.invocation_record(data, key)["state"] == "failed_definite"
+    assert "pending_invocation_id" not in state
+    assert remote_deadline.read(key)["state"] == "terminal"
+    assert not (host.remote_root / key).exists()
+
+
 def test_a_folderless_result_seat_on_another_engine_reads_exactly_its_subject_and_copies(host, tmp_path, monkeypatch):
     """#5066: a read-only seat of a result that changed no workspace starts in an empty folder on the engine's host;
     the retained subject text and the inventory's copies travel byte-exact, each once, under their own names, mapped
