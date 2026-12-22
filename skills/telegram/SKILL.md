@@ -1,7 +1,7 @@
 ---
 name: telegram
 description: Owner-only Telegram text bridge and Mini App gateway for the existing Ouroboros interface.
-version: 1.6.13
+version: 1.6.14
 type: extension
 entry: plugin.py
 plugin_api: "2.4"
@@ -140,6 +140,15 @@ note between works that quotes none of his words stays in its room.
 Quiz buttons and replies keep their decision path; earlier parts of a long
 question carry ordinary references. A late answer's own turn replies through the
 bot and chat the answer came from.
+
+In the private bot chat, authored Markdown tables and replies longer than an
+ordinary message use Telegram's native rich messages when eligible. The source
+label, reply anchor and Silent Mode still apply. Raw HTML, Markdown media,
+app-local row links and surplus table cells take the compatibility path, as
+does a reply the server explicitly rejects as incompatible. Tables wrap as header and value
+pairs. Oversized replies and replies whose padding cannot travel in messages
+are attached privately as the original Markdown. The outbox resumes safe
+retries and leaves an unconfirmed rich send alone.
 
 Mirrored messages, files, cards and their updates leave through one outbox that
 survives restarts (`outbox/` in this skill's state): each is saved before it is sent

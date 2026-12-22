@@ -381,13 +381,14 @@ def test_version_reads_through_the_shared_parser(tmp_path, text, expected):
     assert _version(tmp_path / "missing") == ""
 
 
-def test_bundled_telegram_reseed_delivers_the_current_version(env):
+@pytest.mark.parametrize("old_version", ["1.4.4", "1.6.13"], ids=["local-rich", "upstream"])
+def test_bundled_telegram_reseed_delivers_the_current_version(env, old_version):
     """Replace the old Telegram payload while preserving the owner's recorded Off."""
     from ouroboros.skill_loader import compute_content_hash, save_enabled, skill_state_dir_path
 
     old_seeds, drive_root = env
     bundled = pathlib.Path(__file__).resolve().parents[1] / "skills" / "telegram"
-    old_quiz = _write_skill(old_seeds, "telegram", version="1.4.24") / "lib" / "telegram_quiz.py"
+    old_quiz = _write_skill(old_seeds, "telegram", version=old_version) / "lib" / "telegram_quiz.py"
     old_quiz.parent.mkdir()
     old_quiz.write_bytes(b"# Synthetic previous quiz payload.\n")
     assert _install("telegram", old_seeds, drive_root, turn_on_when_ready=True)["ok"]

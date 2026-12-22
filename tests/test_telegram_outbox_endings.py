@@ -38,7 +38,7 @@ def _took(bridge, count: int, size: int) -> str:
 
 def _change_before_retry(bridge, record) -> None:
     """The saved event no longer matches the part already sent: its retry stops (``changed``)."""
-    bridge.outbox._payload_path(record).write_text(json.dumps({**_ONLY, "text": "other words " + _LONG}),
+    bridge.outbox._payload_path(record).write_text(json.dumps({**_ONLY, "text": "other words " + _LONG, "markdown": False}),
                                                    encoding="utf-8")
 
 
@@ -95,7 +95,7 @@ def test_a_stopped_operations_copy_outlives_the_bound_while_its_stop_is_saved(tm
     async def scenario():
         async with _Origin(close_after=1) as first, _Origin() as second:
             bridge = _bridge(data, first.base)
-            await bridge.publish("chat.outbound", {**_ONLY, "text": _LONG})  # part 1 arrives; part 2 waits
+            await bridge.publish("chat.outbound", {**_ONLY, "text": _LONG, "markdown": False})  # part 1 arrives; part 2 waits
             [record] = bridge.records()
             _change_before_retry(bridge, record)
             module = bridge.module("telegram_outbox")
@@ -142,7 +142,7 @@ def test_an_end_the_process_never_decided_is_decided_at_the_next_start(tmp_path,
     async def scenario():
         async with _Origin(close_after=1) as first, _Origin() as second:
             bridge = _bridge(data, first.base)
-            await bridge.publish("chat.outbound", {**_ONLY, "text": _LONG})
+            await bridge.publish("chat.outbound", {**_ONLY, "text": _LONG, "markdown": False})
             [record] = bridge.records()
             _change_before_retry(bridge, record)
             module = bridge.module("telegram_outbox")

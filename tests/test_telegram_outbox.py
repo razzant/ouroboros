@@ -23,7 +23,8 @@ import pytest
 from tests.test_telegram_proxy import _Api, _TOKEN, _load
 
 _REPO = Path(__file__).resolve().parents[1]
-_MESSAGE_METHODS = frozenset({"sendMessage", "sendPhoto", "sendVideo", "sendDocument", "sendAudio", "editMessageText"})
+_MESSAGE_METHODS = frozenset({"sendMessage", "sendRichMessage", "sendPhoto", "sendVideo",
+                              "sendDocument", "sendAudio", "editMessageText"})
 _BOT = _TOKEN.split(":", 1)[0]
 _LONG = " ".join(f"word{index}" for index in range(1200))  # three Telegram messages
 
@@ -288,12 +289,12 @@ def test_a_long_reply_resumes_at_its_first_unsent_part(tmp_path):
     async def scenario():
         async with _Origin(close_after=1) as first, _Origin() as second:
             bridge = _Bridge(tmp_path / "state", first.base)
-            await bridge.publish("chat.outbound", {"text": _LONG, "transport": {}})
+            await bridge.publish("chat.outbound", {"text": _LONG, "markdown": False, "transport": {}})
             [record] = bridge.records()
             assert [part["state"] for part in record["parts"]] == ["confirmed", "retry_wait"]
             bridge.serve(second.base)
             await bridge.drain()
-        chunks = bridge.telegram_api.message_chunks(_LONG, "HTML")
+        chunks = bridge.telegram_api.message_chunks(_LONG, "")
         assert len(chunks) == 3
         assert [form["text"] for form in first.sent()] == chunks[:1]  # the delivered part is never resent
         assert [form["text"] for form in second.sent()] == chunks[1:]
@@ -484,7 +485,7 @@ from pathlib import Path
 
 async def main():
     bridge = _Bridge(Path(sys.argv[2]), sys.argv[3])
-    await bridge.publish("chat.outbound", {"text": _LONG, "transport": {}})
+    await bridge.publish("chat.outbound", {"text": _LONG, "markdown": False, "transport": {}})
 
 asyncio.run(main())
 """
@@ -558,7 +559,7 @@ def test_a_part_in_flight_when_the_process_is_killed_is_unknown_and_the_rest_arr
             bridge.start()
             await _until(lambda: len(origin.sent()) == 3)
             await _until(lambda: not bridge.waiting())
-        chunks = bridge.telegram_api.message_chunks(_LONG, "HTML")
+        chunks = bridge.telegram_api.message_chunks(_LONG, "")
         assert [form["text"] for form in origin.sent()] == chunks  # each part reached Telegram exactly once
         [record] = bridge.records()
         assert [(part["state"], part.get("reason")) for part in record["parts"]] == [
@@ -679,10 +680,10 @@ def test_refused_expired_and_changed_operations_are_never_sent(tmp_path):
 
         async with _Origin(close_after=1) as first, _Origin() as second:
             changed = _Bridge(tmp_path / "changed", first.base)
-            await changed.publish("chat.outbound", {"text": _LONG, "transport": {}})
+            await changed.publish("chat.outbound", {"text": _LONG, "markdown": False, "transport": {}})
             [record] = changed.records()
             saved = changed.state / "outbox" / f"{record['id']}.event.json"
-            saved.write_text(json.dumps({"text": "other words " + _LONG, "transport": {}}), encoding="utf-8")
+            saved.write_text(json.dumps({"text": "other words " + _LONG, "markdown": False, "transport": {}}), encoding="utf-8")
             changed.serve(second.base)
             await changed.drain()
         assert second.requests == []  # the saved part no longer matches: nothing else is sent
@@ -695,7 +696,7 @@ def test_refused_expired_and_changed_operations_are_never_sent(tmp_path):
 def test_what_no_bot_took_yet_goes_out_whole_through_the_token_in_force(tmp_path):
     async def scenario():
         bridge = _Bridge(tmp_path / "state", _closed_base())
-        await bridge.publish("chat.outbound", {"text": _LONG, "transport": {}})
+        await bridge.publish("chat.outbound", {"text": _LONG, "markdown": False, "transport": {}})
         bridge.api.granted["TELEGRAM_BOT_TOKEN"] = "654321:OTHER-BOT-TOKEN"
         assert bridge.plugin.binding_for(bridge.api).read_now(bridge.api)
         async with _Origin(close_after=1) as first, _Origin() as second:
@@ -706,7 +707,7 @@ def test_what_no_bot_took_yet_goes_out_whole_through_the_token_in_force(tmp_path
             await _until(lambda: len(first.sent()) == 1 and bridge.waiting() and not bridge.outbox._fifo().locked())
             bridge.serve(second.base)
             await bridge.drain()
-        chunks = bridge.telegram_api.message_chunks(_LONG, "HTML")
+        chunks = bridge.telegram_api.message_chunks(_LONG, "")
         assert [form["text"] for form in first.sent() + second.sent()] == chunks
         assert {path.split("/")[1] for _method, path, _form, _body in first.requests + second.requests} == {
             "bot654321:OTHER-BOT-TOKEN"}
@@ -728,7 +729,7 @@ def test_an_exact_replys_parts_keep_their_first_anchor_and_a_delivered_part_is_n
             bridge = _Bridge(tmp_path / "state", first.base)
             state = bridge.module("telegram_state")
             state._set_subagent_msg(bridge.api, _BOT, 42, "helper", 77)  # the helper's card as the answer leaves
-            await bridge.publish("chat.outbound", {"text": _LONG, "transport": _exact(), "row_address": "row:answer"})
+            await bridge.publish("chat.outbound", {"text": _LONG, "markdown": False, "transport": _exact(), "row_address": "row:answer"})
             [record] = bridge.records()
             assert [part["state"] for part in record["parts"]] == ["confirmed", "retry_wait"]
             assert (record["native_reply_id"], record["reply_fallback_id"]) == (77, 10)
@@ -751,7 +752,7 @@ def test_a_missing_helper_card_gives_way_to_the_owners_message_only_before_any_p
         async with _Origin(script) as origin:
             bridge = _Bridge(tmp_path / "state", origin.base)
             text = "Short answer." if len(script) == 1 else _LONG
-            await bridge.publish("chat.outbound", {"text": text, "transport": _exact(77), "row_address": "row:answer"})
+            await bridge.publish("chat.outbound", {"text": text, "markdown": False, "transport": _exact(77), "row_address": "row:answer"})
             await bridge.drain()
         assert [(form["reply_to_message_id"], form["allow_sending_without_reply"]) for form in origin.sent()] == expected
         if len(script) == 1:
@@ -787,7 +788,7 @@ def test_a_message_whose_handler_ends_before_its_next_part_is_never_confirmed_wh
     async def scenario():
         async with _Origin(close_after=1) as origin:
             bridge = _Bridge(tmp_path / "state", origin.base)
-            await bridge.publish("chat.outbound", {"text": _LONG, "transport": _exact(), "row_address": "row:answer"})
+            await bridge.publish("chat.outbound", {"text": _LONG, "markdown": False, "transport": _exact(), "row_address": "row:answer"})
             [record] = bridge.records()
             await bridge.stop()
         path = tmp_path / "state" / "outbox" / f"{record['id']}.json"
@@ -811,7 +812,7 @@ def test_a_replaced_bot_never_continues_what_the_old_one_started(tmp_path):
     async def scenario():
         async with _Origin(close_after=1) as first, _Origin() as second:
             bridge = _Bridge(tmp_path / "state", first.base)
-            await bridge.publish("chat.outbound", {"text": _LONG, "transport": {}})
+            await bridge.publish("chat.outbound", {"text": _LONG, "markdown": False, "transport": {}})
             bridge.api.granted["TELEGRAM_BOT_TOKEN"] = "654321:OTHER-BOT-TOKEN"
             assert bridge.plugin.binding_for(bridge.api).read_now(bridge.api)  # the new token is accepted
             bridge.serve(second.base)

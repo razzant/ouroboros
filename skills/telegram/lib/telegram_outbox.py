@@ -76,6 +76,7 @@ from .telegram_api import (
     TelegramRequestRejected,
     TelegramTokenMissing,
     TelegramTransportError,
+    needs_rich_message,
     next_telegram_retry_delay,
 )
 from .telegram_state import _data_dir
@@ -177,6 +178,20 @@ def _unknown_answer(method: str) -> Dict[str, Any]:
     return {"ok": True, "result": True if method == "editMessageText" else {}}
 
 
+async def send_outbound_text(client, chat_id: int, event: dict, text: str, parse_mode: str, *, quiet: bool) -> int:
+    """Use the authored format for new eligible sends and keep the wire format of legacy replays."""
+    source = event.get("text") if event.get("text") is not None else event.get("content")
+    rich = (chat_id > 0 and parse_mode == "HTML" and event.get("role") in (None, "", "assistant")
+            and event.get("system_type") in (None, "", "proactive_message")
+            and not any(event.get(key) for key in ("notice", "annotation_type", "is_progress",
+                                                   "card_row", "terminal_receipt"))
+            and isinstance(source, str) and source == text and needs_rich_message(source)
+            and getattr(OUTBOUND_JOURNAL.get(), "uses_authored_markdown", True))
+    if rich:
+        return await client.send_authored_message(chat_id, text, disable_notification=quiet)
+    return await client.send_message(chat_id, text, parse_mode=parse_mode,
+                                     **({"disable_notification": True} if quiet else {}))
+
 class _Operation:
     """One event's run: the journal hook its handler's requests pass through (``TelegramClient.call``)."""
 
@@ -191,6 +206,11 @@ class _Operation:
         self.paused = False
         self.stopped = False
         self.failure: Optional[BaseException] = None
+
+    @property
+    def uses_authored_markdown(self) -> bool:
+        # Requests already recorded by the old formatter keep their original fingerprints.
+        return not self.record or not self.record["parts"] or self.record.get("authored_markdown") is True
 
     def failed(self, exc: BaseException) -> None:
         """The handler ended in ``exc`` (its ``_report_failure``): unreached waiting parts are not superseded."""
@@ -229,6 +249,8 @@ class _Operation:
                 record = self.record
             elif record.get("bot") and client.bot_id != record["bot"] and _delivered(record):
                 await self._token_changed(None)
+            if self.topic == "outbound" and not record["parts"]:
+                record["authored_markdown"] = True
             part = {"n": index, "method": method, "fingerprint": fingerprint, "state": "pending", "attempts": 0}
             if self.replacing is not None:
                 part["replaces"] = self.replacing
@@ -249,7 +271,8 @@ class _Operation:
         if state == "refused":
             raise TelegramRequestRejected(str(part.get("error") or "Telegram API rejected the request."),
                                           status_code=int(part.get("status") or 0),
-                                          plain_retry_safe=bool(part.get("plain_retry_safe")))
+                                          plain_retry_safe=bool(part.get("plain_retry_safe")),
+                                          rich_fallback_safe=bool(part.get("rich_fallback_safe")))
         if state == "unknown":
             return _unknown_answer(part["method"])
         raise TelegramTransportError(f"Telegram API delivery of part {part['n'] + 1} is {state}.")
@@ -307,6 +330,8 @@ class _Operation:
             else:
                 part.update(state="refused", status=exc.status_code, plain_retry_safe=exc.plain_retry_safe,
                             error=str(exc))
+                if exc.rich_fallback_safe:
+                    part["rich_fallback_safe"] = True
             await self.outbox._save(self)
             raise
         except Exception as exc:  # an unexpected failure mid-request may follow delivery too

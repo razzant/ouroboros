@@ -161,7 +161,7 @@ def test_reply_to_mirrored_work_goes_through_normal_ingress_as_reference(bridge,
     from supervisor import message_bus
 
     b = bridge
-    event = {"text": "Explanation " * 1000, "task_id": "work-1", "chat_id": 1,
+    event = {"text": "Explanation " * 1000, "markdown": False, "task_id": "work-1", "chat_id": 1,
              "kind": kind, "row_address": address}
     asyncio.run(b.plugin._make_outbound(b.api)(event))
     assert len(b.calls) > 1
@@ -211,8 +211,9 @@ def _accept_owner(b, mid, *, text="Same owner words", chat=42):
             "author_label": "You", "kind": "message", "snippet": text, "ts": row["ts"], "task_id": ""}
 
 
-@pytest.mark.parametrize("target", ["earlier", "other_chat", "unresolved"])
-def test_native_reply_only_for_nonlatest_owner_from_same_telegram_chat(bridge, target):
+@pytest.mark.parametrize("target", ["earlier", "latest", "other_chat", "unresolved"])
+@pytest.mark.parametrize("rich", [False, True], ids=["ordinary", "rich"])
+def test_native_reply_only_for_nonlatest_owner_from_same_telegram_chat(bridge, target, rich):
     b = bridge
     earlier = _accept_owner(b, 10)
     latest = _accept_owner(b, 11)  # deliberately identical text; identity decides
@@ -223,11 +224,20 @@ def test_native_reply_only_for_nonlatest_owner_from_same_telegram_chat(bridge, t
                  "unresolved": {**earlier, "unresolved": True}}[target]
     # Reload before the first answer: pending ingress associations also survive restart.
     b.plugin, _ = _load_skill()
-    asyncio.run(b.plugin._make_outbound(b.api)({"chat_id": 1, "text": "Answer " * 1000,
+    source = "Answer " * 1000
+    asyncio.run(b.plugin._make_outbound(b.api)({"chat_id": 1, "text": source, "markdown": rich,
                 "row_address": "answer-row", "reply_to": reference}))
-    assert len(b.calls) > 1
-    for _, data in b.calls:
-        assert data.get("reply_to_message_id") == (10 if target == "earlier" else None)
+    if rich:
+        [(method, data)] = b.calls
+        assert method == "sendRichMessage" and json.loads(data["rich_message"]) == {"markdown": source}
+        assert json.loads(data.get("reply_parameters", "null")) == (
+            {"message_id": 10, "allow_sending_without_reply": True} if target == "earlier" else None
+        )
+    else:
+        assert len(b.calls) > 1
+        for method, data in b.calls:
+            assert method == "sendMessage"
+            assert data.get("reply_to_message_id") == (10 if target == "earlier" else None)
     assert b.api.logs == []
     if target == "earlier":
         assert _state(b.plugin)._message_ref(b.api, "", 42, 10)["row_address"] == earlier["address"]

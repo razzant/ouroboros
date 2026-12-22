@@ -28,6 +28,13 @@ The notifier reads bounded `state/dialog.sqlite` windows (seen IDs kept on read 
 
 `skills/telegram/` owns the bridge and companion (sidecar, 429-paced tunnel, menu rollback, heartbeat, singleton); `skill_builtin.py` requires grants; Colab enables it once executable, auto-granting eligible items if allowed. `data/state/skills/telegram/` keeps binding, companion, rollback, cursors (deferred group consent and Reply targets across same-bot token changes), tunnel cache, bot refs, `outbox/` (`telegram_outbox.py`), `quiz_state.json`, `group_feed.*` (poll acceptance distinct from consent; offers follow the place, not the offset). Owner file ingress: CREATING_SKILLS `inject_chat`. Oversized media point in-app or to a live Mini App (no new tunnel/URL). `telegram_i18n.py` follows `OUROBOROS_UI_LANGUAGE` (§7; `/language` → `/ui/language`) except host lines; Status and Tasks ask only for shown words they lack (`ui_translation.request_words`); a phone press writes the shared dictionary without waking the window. `ui_translation.announce` orders refresh signals by accepted revision; runs announce otherwise silent writes; `telegram_token.py` applies token saves/clears to clients and companion (a missing one waits); `telegram_connection.py` shows status; events wake a `TypingCue` (`gateway/reply_preparation.py`, DESIGN §9); `TELEGRAM_PROXY` uses locked `httpx[socks]`; `SKILL.md` owns replies, notices, completion toggle, native quotes, Silent Mode, limits, proxy forms, self-hosted Bot API (`TELEGRAM_API_BASE`, `TELEGRAM_API_FILES_DIR`) and groups.
 
+Private authored Markdown tables and long replies from `chat.outbound` use the
+journaled `sendRichMessage` request, keeping the bot, literal source label, silence
+and native reply anchor. Local eligibility and definite compatibility refusals
+select wrapping HTML rows or an exact Markdown attachment. The journal saves the
+refusal and its replacement parts so safe retries resume where they stopped;
+an unknown rich outcome never triggers a compatibility send.
+
 `skill_catalogue.py` backs `list_skills` (paged compact records from shared `skill_status` under snapshot membership, disabled/unreviewed/broken/colliding included with omission counts and cut-bound pages), named reads (diagnostics + bodyless `SKILL.md`/`skill.json` `manifest.read` addresses; readable unique manifests survive unreadable payloads, unparsed/colliding have no address) and finish diagnostics (following named subjects and observed digest diffs via `skill_status`, never full scans or authorship); `model_experience` enters bounded context and `SkillManifestError.fix_hint` guides repair. Delegate index: §6.
 
 ### Sources, installs and dependencies

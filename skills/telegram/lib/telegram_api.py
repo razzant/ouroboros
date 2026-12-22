@@ -11,7 +11,7 @@ import pathlib
 import re
 import stat
 from contextlib import nullcontext
-from typing import Any, BinaryIO, Dict, Optional
+from typing import Any, BinaryIO, Dict, Iterable, Optional
 
 import httpx
 
@@ -25,6 +25,11 @@ from .telegram_poll_binding import bot_id
 
 # Telegram hard-caps a single sendMessage at 4096 UTF-16 code units.
 _TELEGRAM_TEXT_LIMIT = 4096
+_RICH_TEXT_LIMIT = 32_768  # Unicode characters in Telegram rich text
+_AUTHORED_FALLBACK_HTML_MAX_BYTES = 32_768  # bound the expanded ordinary fallback
+_RICH_BLOCK_LIMIT = 500
+_RICH_TABLE_COLUMNS = 20
+_RICH_REJECTION_CODES = {400, 404, 405, 413, 415, 422}
 _TABLE_MAX_ROWS = 30
 _TABLE_MAX_COLUMNS = 6
 _TABLE_MAX_CELL_CHARS = 24
@@ -45,7 +50,9 @@ def _too_large(limit: int) -> str:
 
 # The requests that create or change a message in the owner's chat. Inside an outbound operation
 # (lib/telegram_outbox.py, which sets OUTBOUND_JOURNAL around one mirrored event) each is one journaled part.
-JOURNALED_METHODS = frozenset({"sendMessage", "sendPhoto", "sendVideo", "sendDocument", "sendAudio", "editMessageText"})
+JOURNALED_METHODS = frozenset({
+    "sendMessage", "sendRichMessage", "sendPhoto", "sendVideo", "sendDocument", "sendAudio", "editMessageText",
+})
 OUTBOUND_JOURNAL: contextvars.ContextVar = contextvars.ContextVar("telegram_outbound_journal", default=None)
 
 
@@ -85,12 +92,14 @@ class TelegramRequestRejected(RuntimeError):
         plain_retry_safe: bool = False,
         retry_after: int = 0,
         missing_reply: bool = False,
+        rich_fallback_safe: bool = False,
     ) -> None:
         super().__init__(message)
         self.status_code = int(status_code or 0)
         self.plain_retry_safe = bool(plain_retry_safe)
         self.retry_after = max(0, int(retry_after or 0))
         self.missing_reply = bool(missing_reply)
+        self.rich_fallback_safe = bool(rich_fallback_safe)
 
     @property
     def transient(self) -> bool:
@@ -379,7 +388,7 @@ def row_link_words(text: str) -> str:
     return "".join(out) + text[kept:]
 
 
-def markdown_to_telegram_html(text: str) -> str:
+def markdown_to_telegram_html(text: str, *, convert_tables: bool = True) -> str:
     """Convert standard rich Markdown text into Telegram-compliant HTML syntax."""
     if not text:
         return text
@@ -414,10 +423,10 @@ def markdown_to_telegram_html(text: str) -> str:
     text = re.sub(r"\\\((.+?)\\\)", replace_literal, text, flags=re.DOTALL)
     text = re.sub(r"\\\[(.+?)\\\]", replace_literal, text, flags=re.DOTALL)
 
-    # 3. A link to a saved chat row opens only in the app: here it reads as its words, in a table's cell too.
-    # Then convert GFM pipe tables to bounded monospace grids, and escape all remaining literal HTML.
+    # Saved chat links are app-local; keep their labels before rendering tables.
     text = row_link_words(text)
-    text = _replace_gfm_tables(text, pre_placeholder_map)
+    if convert_tables:
+        text = _replace_gfm_tables(text, pre_placeholder_map)
     text = _escape_html(text)
 
     # 4. Extract inline code blocks.
@@ -498,7 +507,16 @@ def markdown_to_telegram_html(text: str) -> str:
     return text
 
 
-def _markdown_blocks(text: str) -> list[str]:
+_FENCE_OPEN = re.compile(r"^ {0,3}(?:(`{3,})(?!`)[^`]*$|(~{3,}))")
+_TABLE_ROW_BREAK = re.compile(r"^ {0,3}(?:>|#{1,6}(?:\s|$)|(?:[-+*]|\d{1,9}[.)])\s)")
+_MARKDOWN_PUNCTUATION = re.compile(r"([!-/:-@\[-`{-~])")
+
+
+def _fence_close(marker: str) -> re.Pattern:
+    return re.compile(r"^ {0,3}" + marker[0] + "{" + str(len(marker)) + r",}[ \t]*$")
+
+
+def _markdown_blocks(text: str, *, authored: bool = False) -> list[str]:
     """Split markdown without bisecting fenced, table, or quote blocks."""
     lines = text.splitlines(keepends=True)
     blocks: list[str] = []
@@ -507,29 +525,32 @@ def _markdown_blocks(text: str) -> list[str]:
     def body(at: int) -> str:
         return lines[at].rstrip("\r\n")
 
+    def fence(line: str):
+        return _FENCE_OPEN.match(line) if authored else re.match(r"^\s*```", line)
+
+    def starts_table(at: int) -> bool:
+        return (at + 1 < len(lines) and _is_table_start(body(at), body(at + 1))
+                and not (authored and _TABLE_ROW_BREAK.match(body(at))))
+
     def starts_special(at: int) -> bool:
-        if re.match(r"^\s*```", body(at)) or re.match(r"^\s*>", body(at)):
-            return True
-        return (
-            at + 1 < len(lines)
-            and _is_table_start(body(at), body(at + 1))
-        )
+        return bool(fence(body(at)) or re.match(r"^\s*>", body(at)) or starts_table(at))
 
     while index < len(lines):
         start = index
-        if re.match(r"^\s*```", body(index)):
+        opening = fence(body(index))
+        if opening:
+            close = _fence_close(opening[1] or opening[2]) if authored else re.compile(r"^\s*```\s*$")
             index += 1
             while index < len(lines):
-                closing = bool(re.match(r"^\s*```\s*$", body(index)))
+                closing = close.match(body(index))
                 index += 1
                 if closing:
                     break
-        elif (
-            index + 1 < len(lines)
-            and _is_table_start(body(index), body(index + 1))
-        ):
+        elif starts_table(index):
             index += 2
             while index < len(lines) and body(index).strip() and "|" in body(index):
+                if authored and (fence(body(index)) or _TABLE_ROW_BREAK.match(body(index))):
+                    break
                 index += 1
         elif re.match(r"^\s*>", body(index)):
             index += 1
@@ -545,6 +566,81 @@ def _markdown_blocks(text: str) -> list[str]:
                 index += 1
         blocks.append("".join(lines[start:index]))
     return blocks or [""]
+
+
+def _authored_table(block: str) -> list[str]:
+    lines = block.splitlines()
+    if (len(lines) >= 2 and not (_FENCE_OPEN.match(lines[0]) or _TABLE_ROW_BREAK.match(lines[0]))
+            and _is_table_start(*lines[:2])):
+        return lines
+    return []
+
+
+def needs_rich_message(text: str) -> bool:
+    """An authored table or a reply longer than sendMessage's text limit."""
+    return _u16len(text) > _TELEGRAM_TEXT_LIMIT or any(
+        _authored_table(block) for block in _markdown_blocks(text, authored=True)
+    )
+
+
+def _rich_markdown_fits(text: str, blocks: list[str], character_count: int) -> bool:
+    # Raw HTML (including buttons) and image Markdown may activate media or controls.
+    if (character_count > _RICH_TEXT_LIMIT or "<" in text or "![" in text or "\x00" in text
+            or _ROW_TARGET.search(text)):
+        return False
+    if sum(bool(line.strip()) for line in text.splitlines()) > _RICH_BLOCK_LIMIT:
+        return False
+    for block in blocks:
+        table = _authored_table(block)
+        if table:
+            columns = len(_split_table_row(table[0]))
+            # GFM drops surplus cells. Use the wrapping fallback to show them.
+            if columns > _RICH_TABLE_COLUMNS or any(len(_split_table_row(row)) > columns for row in table[2:]):
+                return False
+    return True
+
+
+def _authored_html_blocks(block: str) -> Iterable[str]:
+    table = _authored_table(block)
+    if table:
+        headings = _split_table_row(table[0])
+        if len(table) == 2:
+            yield _escape_html(row_link_words(block))
+            return
+        ending = block[len(block.rstrip("\r\n")):]
+        for index, row in enumerate(table[2:], start=2):
+            cells = _split_table_row(row)
+            fields = [
+                f"{(headings[index] if index < len(headings) else '') or f'[{index + 1}]'}: "
+                f"{cells[index] if index < len(cells) else ''}"
+                for index in range(max(len(headings), len(cells)))
+            ]
+            separator = ending if index == len(table) - 1 else "\n\n"
+            yield markdown_to_telegram_html("\n".join(fields), convert_tables=False) + separator
+        return
+    lines = block.splitlines(keepends=True)
+    opening = _FENCE_OPEN.match(lines[0].rstrip("\r\n")) if lines else None
+    if opening:
+        close = len(lines) > 1 and _fence_close(opening[1] or opening[2]).match(lines[-1].rstrip("\r\n"))
+        code = "".join(lines[1:-1] if close else lines[1:])
+        ending = lines[-1][len(lines[-1].rstrip("\r\n")):] if close else ""
+        yield f"<pre>{_escape_html(code)}</pre>{ending}"
+        return
+    yield markdown_to_telegram_html(block, convert_tables=False)
+
+
+def _authored_fallback_parts(blocks: list[str], limit: int) -> list[str]:
+    """Pack every visible part, or signal an exact attachment if padding cannot be sent."""
+    rendered = []
+    size = 0
+    for block in blocks:
+        for html in _authored_html_blocks(block):
+            size += len(html.encode("utf-8"))
+            if size > _AUTHORED_FALLBACK_HTML_MAX_BYTES:
+                return []
+            rendered.append(html)
+    parts = _split_html_balanced("".join(rendered), limit)
+    return parts if all(_telegram_html_to_plain(part).strip() for part in parts) else []
 
 
 _HTML_TOKEN_RE = re.compile(r"<[^>]+>|&(?:#[0-9]+|#x[0-9A-Fa-f]+|[A-Za-z]+);|\s|[^\s<&]+|[<&]")
@@ -716,6 +812,19 @@ def message_chunks(text: str, parse_mode: str = "HTML", *, limit: int = _TELEGRA
     return [chunk for chunk in markdown_to_telegram_chunks(source, limit) if _telegram_html_to_plain(chunk).strip()]
 
 
+def _confirmed_message_id(result: Any) -> int:
+    message_id = result.get("message_id") if isinstance(result, dict) else None
+    return message_id if type(message_id) is int and message_id > 0 else 0
+
+
+def _authored_message_id(payload: dict) -> int:
+    message_id = _confirmed_message_id(payload.get("result"))
+    if not message_id:
+        # The outbox returns an id-less answer for a part whose delivery is unknown.
+        raise TelegramTransportError("Telegram did not confirm delivery of this reply part.")
+    return message_id
+
+
 class TelegramClient:
     def __init__(self, token: str, *, trust_env: bool = False, proxy: Optional[str] = None,
                  on_message=None, reply_to_message_id: int = 0, strict_reply: bool = False,
@@ -806,7 +915,19 @@ class TelegramClient:
             field = "text" if method_text in {"sendMessage", "editMessageText"} else "caption"
             body = str(data.get(field) or "")
             data[field] = prefix.rstrip() if not body else prefix + body
-        if self.reply_to_message_id and method_text in {"sendMessage", "sendPhoto", "sendVideo", "sendDocument", "sendAudio"}:
+        if method_text == "sendRichMessage":
+            if self.origin_label:
+                data = dict(data or {})
+                rich = json.loads(data["rich_message"])
+                label = _MARKDOWN_PUNCTUATION.sub(r"\\\1", self.origin_label)
+                rich["markdown"] = f"*{label}*\n\n{rich['markdown']}"
+                data["rich_message"] = json.dumps(rich, ensure_ascii=False)
+            if self.reply_to_message_id:
+                data = {**(data or {}), "reply_parameters": json.dumps({
+                    "message_id": self.reply_to_message_id,
+                    "allow_sending_without_reply": not self.strict_reply,
+                })}
+        elif self.reply_to_message_id and method_text in {"sendMessage", "sendPhoto", "sendVideo", "sendDocument", "sendAudio"}:
             data = {**(data or {}), "reply_to_message_id": self.reply_to_message_id,
                     "allow_sending_without_reply": not self.strict_reply}
         response = await self._post(method_text, safe_method, data, files, timeout)
@@ -827,6 +948,16 @@ class TelegramClient:
         description = str(payload.get("description") or "").strip()
         missing_reply = api_status == 400 and description.casefold() in {
             "bad request: message to be replied not found", "bad request: reply message not found"}
+        rich_fallback_safe = False
+        if safe_method == "sendRichMessage":
+            explicit_refusal = (payload.get("ok") is False and 400 <= api_status < 500
+                                and (response.is_success or response.status_code == api_status))
+            server_error = response.status_code >= 500 or (
+                response.is_success and payload.get("ok") is False and api_status >= 500
+            )
+            if not (explicit_refusal or server_error or (response.is_success and payload.get("ok") is True)):
+                raise self._failed(TelegramTransportError("Telegram did not confirm the rich message outcome."))
+            rich_fallback_safe = explicit_refusal and not missing_reply and api_status in _RICH_REJECTION_CODES
         if safe_method == "editMessageText" and description.casefold().startswith(_NOT_MODIFIED_PREFIX):
             self._observe_message(data, data)
             # Preserve the one benign signal callers rely on without forwarding
@@ -835,22 +966,30 @@ class TelegramClient:
                 "Telegram API editMessageText: message is not modified.",
                 status_code=response.status_code,
             )
+        # Only an explicit refusal permits changing the format and sending this part again.
+        plain_retry_safe = (safe_method == "sendMessage" and payload.get("ok") is False
+                            and api_status == 400 and not missing_reply)
         if response.status_code >= 400:
             raise self._failed(TelegramRequestRejected(
                 f"Telegram API {safe_method} returned HTTP {response.status_code}.",
                 status_code=response.status_code,
-                plain_retry_safe=(safe_method == "sendMessage" and response.status_code == 400 and not missing_reply),
+                plain_retry_safe=plain_retry_safe and response.status_code == 400,
                 retry_after=_retry_after(payload), missing_reply=missing_reply,
+                rich_fallback_safe=rich_fallback_safe,
             ))
         if not payload.get("ok"):
             raise self._failed(TelegramRequestRejected(
                 f"Telegram API rejected {safe_method}.",
                 status_code=api_status,
-                plain_retry_safe=(safe_method == "sendMessage" and api_status == 400 and not missing_reply),
+                plain_retry_safe=plain_retry_safe,
                 retry_after=_retry_after(payload), missing_reply=missing_reply,
+                rich_fallback_safe=rich_fallback_safe,
             ))
+        result = payload.get("result")
+        if safe_method in {"sendRichMessage", "sendMessage", "sendDocument"} and not _confirmed_message_id(result):
+            raise self._failed(TelegramTransportError(f"Telegram did not confirm a message ID during {safe_method}."))
         self.accepted += 1
-        self._observe_message(data, payload.get("result"))
+        self._observe_message(data, result)
         return payload
 
     async def _post(self, method_text: str, safe_method: str, data, files, timeout) -> httpx.Response:
@@ -990,6 +1129,36 @@ class TelegramClient:
         payload = await self.call("getUpdates", data=data, timeout=25)
         return list(payload.get("result") or [])
 
+    async def send_authored_message(self, chat_id: int, text: str, *, disable_notification: bool = False) -> int:
+        """Deliver an authored private Markdown reply, with a fallback after a definite refusal."""
+        source = text.encode("utf-8")
+        options = {"disable_notification": True} if disable_notification else {}
+        data = {"chat_id": str(chat_id), **options}
+        label_chars = len(_MARKDOWN_PUNCTUATION.sub(r"\\\1", self.origin_label)) + 4 if self.origin_label else 0
+        character_count = len(text) + label_chars
+        blocks = _markdown_blocks(text, authored=True) if len(text) <= _RICH_TEXT_LIMIT else []
+        if blocks and _rich_markdown_fits(text, blocks, character_count):
+            try:
+                payload = await self.call("sendRichMessage", data={
+                    **data, "rich_message": json.dumps({"markdown": text}, ensure_ascii=False),
+                }, timeout=20)
+            except TelegramRequestRejected as exc:
+                if not exc.rich_fallback_safe:
+                    raise
+                with replacing_request():
+                    return await self._send_authored_fallback(data, blocks, source)
+            return _authored_message_id(payload)
+        return await self._send_authored_fallback(data, blocks, source)
+
+    async def _send_authored_fallback(self, data: dict, blocks: list[str], source: bytes) -> int:
+        parts = _authored_fallback_parts(blocks, self.text_limit) if b"\x00" not in source else []
+        if not parts:
+            payload = await self.call("sendDocument", data={**data, "caption": "Complete reply (original Markdown)."},
+                                      files={"document": ("reply.md", source, "text/markdown")}, timeout=60)
+            return _authored_message_id(payload)
+        data = {**data, "link_preview_options": json.dumps({"is_disabled": True})}
+        return await self._send_message_parts(data, parts, "HTML", require_message_id=True)
+
     async def send_message(self, chat_id: int, text: str, parse_mode: str = "HTML", *,
                            disable_notification: bool = False) -> int:
         """Send a text message, chunking past Telegram's 4096-unit limit.
@@ -1003,9 +1172,14 @@ class TelegramClient:
         the owner still gets a notification, a silent one.
         """
         muted = {"disable_notification": True} if disable_notification else {}
+        parts = message_chunks(text, parse_mode, limit=self.text_limit)
+        return await self._send_message_parts({"chat_id": str(chat_id), **muted}, parts, parse_mode)
+
+    async def _send_message_parts(self, options: dict, parts: list[str], parse_mode: str, *,
+                                  require_message_id: bool = False) -> int:
         last_message_id = 0
-        for formatted in message_chunks(text, parse_mode, limit=self.text_limit):
-            data = {"chat_id": str(chat_id), "text": formatted, **muted}
+        for formatted in parts:
+            data = {**options, "text": formatted}
             if parse_mode:
                 data["parse_mode"] = parse_mode
             try:
@@ -1016,9 +1190,12 @@ class TelegramClient:
                 with replacing_request():
                     payload = await self.call(
                         "sendMessage",
-                        data={"chat_id": str(chat_id), "text": _telegram_html_to_plain(formatted), **muted},
+                        data={**options, "text": _telegram_html_to_plain(formatted)},
                         timeout=20,
                     )
+            if require_message_id:
+                last_message_id = _authored_message_id(payload)
+                continue
             try:
                 last_message_id = int((payload.get("result") or {}).get("message_id") or 0)
             except (TypeError, ValueError):

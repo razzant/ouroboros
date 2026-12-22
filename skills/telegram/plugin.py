@@ -45,7 +45,7 @@ from .lib import telegram_i18n, telegram_inbound, telegram_mind, telegram_pairin
 from .lib.telegram_origin import origin_label
 from .lib.telegram_health import _collect_health, _build_menu_tasks
 from .lib.telegram_notifier import _make_notifier, _notify_enabled, _completion_text, _relay_text, _routing_notice_text
-from .lib.telegram_outbox import outbox_for
+from .lib.telegram_outbox import outbox_for, send_outbound_text
 from .lib import telegram_group_wiring as group_wiring
 from .lib.telegram_share import make_prepare_share
 from .lib.telegram_typing import TypingCue, host_reply_preparation
@@ -1138,7 +1138,7 @@ def _make_outbound(api, cue: TypingCue | None = None):
                                 _set_silent_msg(api, client.bot_id, chat_id, tracked_msg_id,
                                                 episode=episode, positions=positions, editing=True)
                             return
-                    msg_id = await client.send_message(chat_id, text, parse_mode=parse_mode, **({"disable_notification": True} if quiet else {}))
+                    msg_id = await send_outbound_text(client, chat_id, event, text, parse_mode, quiet=quiet)
                     if msg_id:
                         delivered()
 

@@ -397,15 +397,20 @@ def test_label_is_literal_and_multipart_body_and_references_survive(wired):
     w = wired
     title = "<b>😀 *R&D*</b>"
     project = create_project(w.data, "literal", name=title)
-    body = "**α & β** 😀\n" * 700
+    body = ("**α & β** 😀 " * 2 + "\n") * 400
+    w.replies.append((404, {"ok": False, "error_code": 404}))
     w.bus.send_message(project["chat_id"], body, parse_mode="Markdown", task_id="missing")
-    assert len(w.calls) > 2
+    (method, rich), *parts = w.calls
+    assert method == "sendRichMessage"
+    escaped_label = r"\<b\>😀 \*R\&D\*\<\/b\>"
+    assert json.loads(rich["rich_message"]) == {"markdown": f"*{escaped_label}*\n\n{body}"}
+    assert len(parts) > 2
     stripped = []
-    for method, data in w.calls:
+    for method, data in parts:
         assert method == "sendMessage" and w.transport._u16len(data["text"]) <= 4096
         assert data["text"].startswith("<i>&lt;b&gt;😀 *R&amp;D*&lt;/b&gt;</i>\n")
         stripped.append(data["text"].split("</i>\n", 1)[1])
-        mid = 100 + len(stripped)
+        mid = 101 + len(stripped)
         assert _state(w.plugin)._reply_reference(w.api, "", 42, mid) == "task:missing"
     expected = w.transport.markdown_to_telegram_html(body)
     assert "".join(w.transport._telegram_html_to_plain(part) for part in stripped) == w.transport._telegram_html_to_plain(expected)
@@ -638,10 +643,16 @@ def test_labelled_multipart_keeps_the_native_owner_reply(wired):
     _accept_owner(w, 11)
     event = {"chat_id": 1, "task_id": "root-work", "reply_to": ref, "text": "Reply " * 2000,
              "message_origin": {"label": "Export"}}
+    w.replies.append((404, {"ok": False, "error_code": 404}))
     asyncio.run(w.subscribers["chat.outbound"](event))
-    assert len(w.calls) > 2
-    assert all(data.get("reply_to_message_id") == 10 for _, data in w.calls)
-    assert all(data["text"].startswith("<i>Export</i>\n") for _, data in w.calls)
+    (method, rich), *parts = w.calls
+    assert method == "sendRichMessage" and json.loads(rich["rich_message"]) == {
+        "markdown": "*Export*\n\n" + event["text"],
+    }
+    assert len(parts) > 2
+    assert all(data.get("reply_to_message_id") == 10 for _, data in parts)
+    assert all(data["text"].startswith("<i>Export</i>\n") for _, data in parts)
+    assert "".join(data["text"].removeprefix("<i>Export</i>\n") for _, data in parts) == event["text"]
     assert w.api.logs == []
 
 
