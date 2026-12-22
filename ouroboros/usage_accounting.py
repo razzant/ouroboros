@@ -19,7 +19,7 @@ from typing import Any, Callable, Dict, Iterator, Literal, Optional, Tuple, get_
 
 from ouroboros._usage_settlement import ProviderJob, failure_settlement_price, openrouter_free_rejection, openrouter_http_400, unresolved_fields
 from ouroboros.manual_pricing import pinned_bound
-from ouroboros.physical_attempt_context import PhysicalAttemptContext, dispatched as _observe_dispatched, with_dispatch_stamp
+from ouroboros.physical_attempt_context import PhysicalAttemptContext, dispatched as _observe_dispatched, waited_admission, with_dispatch_stamp
 from ouroboros.pricing import (cloudru_cost, cloudru_request_tariff, estimate_cost_optional, ordinary_reservation_second_look,
                               pin_cloudru_request)
 from ouroboros._usage_response import (
@@ -671,6 +671,8 @@ def reserve_attempt(request: AttemptRequest) -> AttemptReservation:
 
     _check_dispatch_fences(scope, root)
     acquire = send_acquisition(lambda: _check_dispatch_fences(scope, root))
+    if admit := waited_admission():
+        admit()  # before a tariff is read over the network, here and at the second look below
     request = pin_cloudru_request(request)  # price this candidate outside the money transaction
     bound, attempt_id = _reservation_cost(request), uuid.uuid4().hex
 
@@ -769,6 +771,8 @@ def reserve_attempt(request: AttemptRequest) -> AttemptReservation:
         if refused.limit_scope != "global" or bound is not None or not (
                 request.estimate_ordinary_pool and request.allow_live_fetch):
             raise
+        if admit := waited_admission():
+            admit()
         bound = _reservation_cost(ordinary_reservation_second_look(request), allow_ordinary_lookup=True)
         retry_presend(reserve, check=False)
     if (bucket := _ATTEMPT_COLLECTOR.get()) is not None:

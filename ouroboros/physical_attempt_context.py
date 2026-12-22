@@ -222,16 +222,27 @@ class LinkedRowsWithheld(ProviderNotDispatched):
     code = "linked_rows_withheld"
 
 
+@dataclass
+class _BoundAdmission:
+    """One logical call's check, and whether that call has waited since it bound it. Its threads and tasks run in
+    copies of its context and share this object, so a wait one sender met still counts for the next one the call
+    prepares: another protocol, its request sealed or built again."""
+    check: Any
+    waited: bool = False
+
+
 _QUEUE_WAIT_ADMISSION = contextvars.ContextVar("physical_queue_wait_admission", default=None)
 
 
 @contextlib.contextmanager
 def with_queue_wait_admission(check):
-    """The same caller's admission of its prepared request once more after a wait that actually waited
-    (``model_concurrency``: the sender's slot or its accounting, the built-in server's count before it); read-only, it
-    raises a typed not-dispatched error on refusal. Claudexor's plugin call also reads it at the upload and first-create
-    gates, which follow engine preparation rather than the install's model slot."""
-    token = _QUEUE_WAIT_ADMISSION.set(check)
+    """The same caller's admission of its prepared request once more after a wait that actually waited: its accounting
+    (``_usage_wait``), the sender's slot or the built-in server's count before it (``model_concurrency``). It runs
+    before the first network read that preparation makes after the wait and before every send from then on
+    (``waited_admission``); read-only, it raises a typed not-dispatched error on refusal. Claudexor's plugin call also
+    reads it at the upload and first-create gates, which follow engine preparation rather than the install's model
+    slot."""
+    token = _QUEUE_WAIT_ADMISSION.set(_BoundAdmission(check))
     try:
         yield
     finally:
@@ -240,15 +251,28 @@ def with_queue_wait_admission(check):
 
 def queue_wait_admission():
     """The check bound for this logical call, or ``None``: a sender keeps it across its execution handoff."""
-    return _QUEUE_WAIT_ADMISSION.get()
+    bound = _QUEUE_WAIT_ADMISSION.get()
+    return bound.check if bound is not None else None
+
+
+def note_admission_wait() -> None:
+    """This logical call waited; only a new binding starts unwaited again."""
+    if (bound := _QUEUE_WAIT_ADMISSION.get()) is not None:
+        bound.waited = True
+
+
+def waited_admission():
+    """The check bound for this logical call once it has waited, else ``None``."""
+    bound = _QUEUE_WAIT_ADMISSION.get()
+    return bound.check if bound is not None and bound.waited else None
 
 
 def rebind_queue_wait_admission(sent) -> None:
     """A request prepared anew inside the same attempt (``loop_model_call._reprepare_waiting_main``) is admitted by
     what it holds; a sender already handed off keeps the check its context carried when it was handed off."""
-    current = _QUEUE_WAIT_ADMISSION.get()
-    if callable(getattr(current, "for_send", None)):
-        _QUEUE_WAIT_ADMISSION.set(current.for_send(sent))  # the enclosing scope's reset ends it with the attempt
+    current = queue_wait_admission()
+    if callable(getattr(current, "for_send", None)):  # the enclosing scope's reset ends it with the attempt
+        _QUEUE_WAIT_ADMISSION.set(_BoundAdmission(current.for_send(sent)))
 
 
 def with_dispatch_stamp(request: Any, stamp: Tuple[int, str]) -> Any:

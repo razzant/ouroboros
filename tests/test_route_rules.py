@@ -950,9 +950,12 @@ def test_a_queue_wait_and_an_engines_gates_ask_the_rules_again_and_a_helper_keep
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
-def test_a_lead_whose_accounting_waited_asks_the_rules_again_with_its_slot_free(world, monkeypatch, asynchronous):
+@pytest.mark.parametrize("prepared_anew", [False, True])
+def test_a_lead_whose_accounting_waited_asks_the_rules_again_with_its_slot_free(
+        world, monkeypatch, asynchronous, prepared_anew):
     """Ledger contention after the lead's send was prepared is a wait too: its physical sender asks the rules again
-    before anything leaves, though no slot was waited for. An edit that leaves the lead its approval still sends."""
+    before anything leaves, though no slot was waited for, and so does a sender prepared anew after that wait. An edit
+    that leaves the lead its approval still sends."""
     from ouroboros import _usage_wait, llm_attempt, model_concurrency, routing_policy
 
     monkeypatch.setattr(routing_policy, "lead_dispatch", lambda *_a: nullcontext(), raising=False)
@@ -973,6 +976,8 @@ def test_a_lead_whose_accounting_waited_asks_the_rules_again_with_its_slot_free(
             _usage_wait._note_presend_wait()
             for key, value in change.items():  # while its dispatch waited for the ledger
                 setattr(world, key, value)
+            if prepared_anew:  # another protocol, or its request sealed again: a new sender with nothing to wait for
+                sender = model_concurrency.limit_physical_send(route, send_async if asynchronous else send)
             asyncio.run(sender()) if asynchronous else sender()
 
     leave()

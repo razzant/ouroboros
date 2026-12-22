@@ -31,9 +31,13 @@ _PRESEND_WAIT_LOCK = threading.Lock()
 
 
 def _note_presend_wait():
+    """A real wait began: it expires prepared decisions process-wide and marks the logical call it holds up."""
+    from ouroboros.physical_attempt_context import note_admission_wait
+
     global _PRESEND_WAIT_GENERATION
     with _PRESEND_WAIT_LOCK:
         _PRESEND_WAIT_GENERATION += 1
+    note_admission_wait()
 
 
 def presend_wait_generation() -> int:

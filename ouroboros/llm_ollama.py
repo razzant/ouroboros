@@ -43,6 +43,7 @@ from ouroboros.local_role_order import (
     template_caution,
 )
 from ouroboros.net_transport import send_cut_scope
+from ouroboros.physical_attempt_context import waited_admission
 from ouroboros.server_window import ollama_load, ollama_model_maximum, ollama_proxy_evidence, private_host, server_root
 from ouroboros.transport_custody import ProviderNotDispatched
 
@@ -975,9 +976,13 @@ def _confirm_catalogue(target, leave, withheld):
     digest = shown_manifest(shown) if recognized and tools_from_show(shown, target["resolved_model"]) is False else None
     if digest is None or digest != withheld["digest"]:
         raise _WithheldCatalogueExpired("Ollama tool support changed or could not be confirmed; prepared request not sent")
+    if admit := waited_admission():
+        admit()  # its caller's word after this last read too; the POST reads Stop again (``physical_dispatch_timeout``)
 
 
 def _build_copy(target, args, requested, leave, *, alternating=None, full=False):
+    if admit := waited_admission():
+        admit()  # a copy built after a wait: its caller's word before the server is read for it
     window, load = yield from _load_window(target, requested, leave=leave, refresh_locality=full)
     if alternating and names_go_template(target):
         raise OllamaRouteUnsettledError("Ollama's template changed before the alternating repair; request not sent")

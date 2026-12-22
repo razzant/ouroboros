@@ -117,6 +117,21 @@ def _queue_once(monkeypatch, tmp_path, during):
     return queued
 
 
+def _accounting_waits(monkeypatch, during):
+    """The next send's slot is free: only the accounting of its dispatch waits, and ``during`` runs then."""
+    from ouroboros import _usage_wait, model_concurrency, usage_accounting as ua
+
+    monkeypatch.setattr(model_concurrency, "_cap", lambda _local: 0)
+    mark = ua.mark_dispatched
+
+    def mark_after_wait(*args, **kwargs):
+        _usage_wait._note_presend_wait()  # as on contention, without a real wait or competing writer
+        during()
+        return mark(*args, **kwargs)
+
+    monkeypatch.setattr(ua, "mark_dispatched", mark_after_wait)
+
+
 @pytest.mark.parametrize("expired", [False, True], ids=["sent", "deadline-during-reread"])
 def test_a_settings_test_reports_the_decision_its_physical_send_was_made_by(
         install_http, monkeypatch, tmp_path, expired):
@@ -638,7 +653,7 @@ def test_a_connection_lost_while_its_send_waited_is_asked_nothing_more(
     released."""
     from contextlib import nullcontext
 
-    from ouroboros import _usage_wait, model_concurrency, routing_policy, usage_accounting as ua
+    from ouroboros import routing_policy, usage_accounting as ua
     from ouroboros.llm_attempt import ConnectionUnavailable
     from ouroboros.llm_routing import resolve_target, target_connection_identity
 
@@ -665,16 +680,8 @@ def test_a_connection_lost_while_its_send_waited_is_asked_nothing_more(
 
     if wait == "slot":
         _queue_once(monkeypatch, root, change)
-    else:  # its slot is free: only the accounting of its dispatch waited
-        monkeypatch.setattr(model_concurrency, "_cap", lambda _local: 0)
-        mark = ua.mark_dispatched
-
-        def mark_after_wait(*args, **kwargs):
-            _usage_wait._note_presend_wait()  # as on contention, without a real wait or competing writer
-            change()
-            return mark(*args, **kwargs)
-
-        monkeypatch.setattr(ua, "mark_dispatched", mark_after_wait)
+    else:
+        _accounting_waits(monkeypatch, change)
 
     with ua.usage_scope(ua.UsageScope(drive_root=root, task_id="lost", root_task_id="lost")), pin, \
             pytest.raises(ConnectionUnavailable) as refused:
@@ -683,6 +690,59 @@ def test_a_connection_lost_while_its_send_waited_is_asked_nothing_more(
     assert asked == [len(server.paths)] and server.chats == [], "nothing was asked after the wait"
     [row] = attempt_rows_in_start_order(root)
     assert row["state"] == "released" and row.get("cost_usd") is None
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("wait,before,after,withdrawn", [
+    pytest.param("slot", OllamaHTTP, OllamaHTTP, "", id="native"),
+    pytest.param("slot", OllamaHTTP, OllamaHTTP, "waiting", id="native-withdrawn"),
+    pytest.param("slot", GatewayHTTP, GatewayHTTP, "", id="compatible"),
+    pytest.param("slot", GatewayHTTP, GatewayHTTP, "waiting", id="compatible-withdrawn"),
+    pytest.param("accounting", GatewayHTTP, GatewayHTTP, "", id="accounting"),
+    pytest.param("accounting", GatewayHTTP, GatewayHTTP, "waiting", id="accounting-withdrawn"),
+    pytest.param("slot", OllamaHTTP, LlamaCppHTTP, "", id="replaced"),
+    pytest.param("slot", OllamaHTTP, LlamaCppHTTP, "reading", id="replaced-withdrawn"),
+])
+def test_a_send_that_waited_asks_its_caller_before_its_server_and_again_before_the_chat(
+        install_http, world, root, monkeypatch, asynchronous, wait, before, after, withdrawn):
+    """A caller that withdrew while its send waited leaves the server unasked. When the read after the wait finds
+    llama.cpp in Ollama's place, the request goes on over ``/v1`` with that read's verdict and a slot free at once;
+    its call has waited all the same, so a consent withdrawn during that read withholds this chat too."""
+    from ouroboros import usage_accounting as ua
+    from ouroboros.physical_attempt_context import LinkedRowsWithheld, with_queue_wait_admission
+
+    world.settings["OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED"] = GATEWAY
+    servers, paths, waited, asked = (before(), after()), [], [], []
+
+    def handle(request):
+        paths.append(request.url.path)
+        return servers[bool(waited)](request)
+
+    def admission():
+        asked.append(len(paths))
+        if withdrawn == "waiting" or withdrawn == "reading" and len(paths) > waited[0]:
+            raise LinkedRowsWithheld("withdrawn")
+
+    install_http(handle)
+    if wait == "slot":
+        _queue_once(monkeypatch, root, lambda: waited.append(len(paths)))
+    else:
+        _accounting_waits(monkeypatch, lambda: waited.append(len(paths)))
+    with ua.usage_scope(ua.UsageScope(drive_root=root, task_id="waited", root_task_id="waited")), \
+            with_queue_wait_admission(admission):
+        if withdrawn:
+            with pytest.raises(LinkedRowsWithheld):
+                world(asynchronous=asynchronous)
+        else:
+            assert world(asynchronous=asynchronous)[0]["content"] == {
+                OllamaHTTP: "391", GatewayHTTP: "from the gateway", LlamaCppHTTP: "from llama.cpp"}[after]
+    chats = [index for index, path in enumerate(paths) if path in ("/api/chat", "/v1/chat/completions")]
+    assert len(chats) == (0 if withdrawn else 1)
+    reached = chats[0] if chats else len(paths)  # the requests made when the chat was sent or withheld
+    assert (reached > waited[0]) is (withdrawn != "waiting"), "read again only under a consent that stands"
+    assert sorted(set(asked)) == sorted({waited[0], reached}), "asked where the wait ended and where the chat goes"
+    *_, last = attempt_rows_in_start_order(root)
+    assert last["state"] == ("released" if withdrawn else "settled")
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
