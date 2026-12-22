@@ -550,6 +550,345 @@ def test_a_forget_of_a_pending_registration_does_not_resurrect_it(tmp_path):
     assert "gone" not in _by_id(data) and not list(pending_dir.glob("*.json"))
 
 
+# --------------------------------------------------------------------------- removals that meet a held lock
+# A removal that cannot take the custody lock waits as one ``*.forget`` file beside the pending registrations: every
+# read applies it after them, under the guards a locked removal has, and the next locked update folds it.
+
+
+def _impatient(monkeypatch):
+    """A held custody lock gives up quickly."""
+    from ouroboros import owned_shutdown
+
+    monkeypatch.setattr(owned_shutdown, "_update", lambda root, change, *, timeout_sec=2.0, _real=owned_shutdown._update:
+                        _real(root, change, timeout_sec=min(timeout_sec, 0.2)))
+
+
+def _waiting(root, pattern="*"):
+    from ouroboros import owned_shutdown
+
+    return sorted((root / "state" / owned_shutdown.PENDING_DIRNAME).glob(pattern))
+
+
+def _stored(root):
+    """The document as a locked update last wrote it, without what still waits beside it."""
+    from ouroboros import owned_shutdown
+
+    path = owned_shutdown.owned_processes_path(root)
+    return json.loads(path.read_text(encoding="utf-8"))["records"] if path.exists() else {}
+
+
+@pytest.mark.parametrize("registered", ["in the document", "as a pending file"])
+def test_a_removal_under_a_held_custody_lock_is_never_lost(tmp_path, monkeypatch, registered):
+    """A finished command's forget meets a held lock, its registration stored or itself still waiting: the removal
+    lands as one lock-free file, every read leaves the entry out at once, the next locked update of anyone folds it
+    and nothing stays waiting. With the lock free a removal writes no file, as before."""
+    from ouroboros import launch_custody, owned_shutdown
+    from ouroboros import workspace_executor as executor
+
+    _impatient(monkeypatch)
+    data = tmp_path / "data"
+    other = _docker_service(data)
+    path = _docker_service(data) if registered == "in the document" else None
+    release = _held_custody_lock(data)
+    try:
+        if path is None:
+            path = _docker_service(data)  # contended: its registration waits as a pending file
+        executor._forget_process(path)  # the lock is held: its removal cannot be written into the document
+        assert not path.exists()
+        [removal] = _waiting(data, "*.forget")
+        assert removal.name.startswith(path.stem + ".")
+        assert len(_waiting(data, "*.json")) == (0 if registered == "in the document" else 1)
+        assert (path.stem in _stored(data)) is (registered == "in the document"), "the document itself is not written yet"
+        assert set(_by_id(data)) == {other.stem}
+        assert [entry["record_id"] for entry in owned_shutdown.owned_records(data, strict=True)] == [other.stem]
+        assert [entry["record_id"] for entry in launch_custody.read_custody(data).records] == [other.stem]
+        assert owned_shutdown.executor_record_paths(data, "service") == [other]
+    finally:
+        release()
+    assert owned_shutdown._update(data, lambda document: False)  # any locked update folds what waits
+    assert set(_stored(data)) == {other.stem} and _waiting(data) == []
+    executor._forget_process(other)  # the lock is free: as before, no file
+    assert _stored(data) == {} and _waiting(data) == []
+
+
+def _ledger_row(pid, birth):
+    return {"pid": pid, "pgid": 0, "fingerprint": {"start_time": birth, "cmd_sha256": "c"}, "purpose": "worker:0",
+            "scope": "session", "owner_task": "", "session_id": "s"}
+
+
+def _waiting_by_kind(root, new):
+    """The waiting files of one reused id: its ``removal``, the ``new`` row's registration, the ``old`` row's."""
+    files = {}
+    for path in _waiting(root):
+        content = json.loads(path.read_text(encoding="utf-8"))
+        files["removal" if path.suffix == ".forget" else "new" if content["ledger_entry"] == new else "old"] = path
+    return files
+
+
+@pytest.mark.parametrize(("newer", "waits"), [
+    ("stored", ["removal"]),
+    ("waiting", ["new", "removal"]),
+    ("waiting", ["removal", "new"]),
+    ("stored, beside a waiting copy of the old row", ["removal", "old"]),
+    ("waiting beside the old row's waiting registration", ["new", "removal", "old"]),
+    ("waiting beside the old row's waiting registration", ["old", "removal", "new"]),
+], ids=["stored", "waiting, its name first", "waiting, the removal's name first", "stored beside a waiting old copy",
+        "all three waiting, its name first", "all three waiting, the old one's name first"])
+def test_a_pending_removal_of_a_reused_pid_never_takes_the_newer_registration(tmp_path, monkeypatch, newer, waits):
+    """A ``pid-<n>`` id is reused when the PID is. The old row's removal waits as a pending file while a newer row
+    holds the same id: stored before that removal could be written, or itself waiting. The old row may wait beside
+    them too, as its own contended registration or as a stop's late stamped copy. ``waits``: the waiting files in
+    the order their names sort (random in use, fixed here). In every order, every read and the fold drop the old row
+    and keep the newer one, and no copy of the old row is a version of the PID."""
+    from ouroboros import owned_shutdown
+
+    _impatient(monkeypatch)
+    data = tmp_path / "data"
+    pid = 4_000_077  # above any pid a host hands out: nothing here reads or signals a process
+    old, new, record_id = _ledger_row(pid, "old birth"), _ledger_row(pid, "new birth"), f"pid-{pid}"
+    release = _held_custody_lock(data) if "old row's waiting registration" in newer else None
+    assert owned_shutdown.record_ledgered_process(data, old)  # stored, or contended when the lock is held already
+    old_copy = _by_id(data)[record_id]
+    if newer.startswith("stored"):
+        assert owned_shutdown.record_ledgered_process(data, new)
+    release = release or _held_custody_lock(data)
+    try:
+        if "copy of the old row" in newer:
+            assert owned_shutdown._write_pending(data, {**old_copy, "stop_requested_at": "t"})  # a stop's late stamp
+        assert owned_shutdown.forget_ledgered_rows(data, [old])  # the compaction dropped the old row; the lock is held
+        if not newer.startswith("stored"):
+            assert record_id not in _by_id(data), "the old row is gone for every reader at once"
+            assert owned_shutdown.record_ledgered_process(data, new)  # contended too
+        files = _waiting_by_kind(data, new)
+        assert sorted(files) == sorted(waits)
+        for position, kind in enumerate(waits):
+            files[kind].rename(files[kind].with_name(f"{record_id}.{format(position, 'x') * 32}{files[kind].suffix}"))
+        versions: list = []
+        records = owned_shutdown.owned_records(data, strict=True, pid_versions=versions)
+        assert [entry["ledger_entry"] for entry in records] == [new]
+        assert old not in [copy["ledger_entry"] for copy in versions], "no copy of the old row is a version of the PID"
+        assert _by_id(data)[record_id]["ledger_entry"] == new
+    finally:
+        release()
+    assert owned_shutdown._update(data, lambda document: False)
+    assert _stored(data)[record_id]["ledger_entry"] == new and _waiting(data) == []
+
+
+def test_a_pending_removal_of_one_drive_spares_another_drives_record_under_the_same_id(tmp_path, monkeypatch):
+    """The set keeps one record under a ``pid-<n>`` id, whichever drive ledgered it. The removal one drive's compaction
+    asked for waits as a pending file: it never takes a record of another drive, even one whose row is identical;
+    the removal that drive asks for does."""
+    from ouroboros import owned_shutdown
+
+    _impatient(monkeypatch)
+    data, drive = tmp_path / "data", tmp_path / "data" / "task_drives" / "t1"
+    drive.mkdir(parents=True)
+    row, record_id = _ledger_row(4_000_078, "one birth"), "pid-4000078"
+    assert owned_shutdown.record_ledgered_process(drive, row)
+    release = _held_custody_lock(data)
+    try:
+        assert owned_shutdown.forget_ledgered_rows(data, [row])  # the installation drive's own ledger dropped such a row
+        assert _by_id(data)[record_id]["drive_root"] == str(drive.resolve())
+        assert owned_shutdown.forget_ledgered_rows(drive, [row])
+        assert record_id not in _by_id(data)
+    finally:
+        release()
+    assert owned_shutdown._update(data, lambda document: False)
+    assert _stored(data) == {} and _waiting(data) == []
+
+
+def test_a_fold_keeps_the_removal_of_a_registration_it_could_not_read(tmp_path, monkeypatch):
+    """One open of a waiting registration is refused during a fold (another process holds the file). The fold cannot
+    fold that registration, so the removal that names its id waits on with it: folded alone, the registration would
+    be put again, here over the newer row of the reused id. Once the file reads again the pair is folded together,
+    the old row is gone and the newer one stays; with nothing unread a fold unlinks the removal, as before."""
+    from ouroboros import owned_shutdown
+
+    _impatient(monkeypatch)
+    data = tmp_path / "data"
+    pid = 4_000_079
+    old, new, record_id = _ledger_row(pid, "old birth"), _ledger_row(pid, "new birth"), f"pid-{pid}"
+    release = _held_custody_lock(data)
+    try:
+        assert owned_shutdown.record_ledgered_process(data, old)
+        assert owned_shutdown.forget_ledgered_rows(data, [old])
+        assert owned_shutdown.record_ledgered_process(data, new)
+        files = _waiting_by_kind(data, new)
+    finally:
+        release()
+    real_read, refused = pathlib.Path.read_text, [files["old"]]
+
+    def read_text(path, *args, **kwargs):
+        if refused and path == refused[0]:
+            refused.pop()
+            raise PermissionError("another process holds this file")
+        return real_read(path, *args, **kwargs)
+
+    monkeypatch.setattr(pathlib.Path, "read_text", read_text)
+    assert owned_shutdown._update(data, lambda document: False) and not refused
+    assert set(_waiting(data)) == {files["old"], files["removal"]}, "the pair waits; the newer row was folded"
+    assert _by_id(data)[record_id]["ledger_entry"] == new, "the old registration reads again and is still taken"
+    assert owned_shutdown._update(data, lambda document: False)
+    assert _stored(data)[record_id]["ledger_entry"] == new and _waiting(data) == []
+
+
+@pytest.mark.parametrize("record_file", ["exists and cannot be read", "is gone"])
+def test_a_stop_that_cannot_load_a_record_confirms_it_only_when_its_file_is_gone(tmp_path, monkeypatch, record_file):
+    """A stop that cannot load a record knows nothing about its command. Only a file that is positively gone leaves
+    nothing to stop by, and that entry leaves. A file that exists and cannot be read keeps its entry named and its
+    stop unconfirmed, also after a fold, while the command it names still runs: the next start retries it."""
+    from ouroboros import owned_shutdown
+    from ouroboros import workspace_executor as executor
+
+    _budget(monkeypatch, 60.0)
+    data = tmp_path / "data"
+    proc = _sleeper()
+    try:
+        path = executor._register_process(data, {"record_type": "foreground", "executor_type": "local",
+                                                  "executor_id": "host", "host_pid": proc.pid})
+        entry = _by_id(data)[path.stem]
+        if record_file == "is gone":
+            path.unlink()
+        else:
+            path.write_text("{torn", encoding="utf-8")
+        confirmed = owned_shutdown._stop_entry(data, entry, time.monotonic() + 60, set())
+        assert confirmed is (record_file == "is gone") and proc.poll() is None, "nothing is signalled either way"
+        assert owned_shutdown._update(data, lambda document: False)
+        assert set(_stored(data)) == (set() if record_file == "is gone" else {path.stem}) and _waiting(data) == []
+        if record_file != "is gone":
+            outcome = owned_shutdown.stop_owned_work(data)
+            assert outcome["state"] == "unconfirmed" and outcome["unconfirmed"] == [path.stem], outcome
+            assert _by_id(data)[path.stem]["unconfirmed_since"] and proc.poll() is None
+    finally:
+        _reap(proc)
+
+
+@pytest.mark.parametrize("cut", ["a reader between its two reads", "a fold between its two unlinks"])
+def test_no_reader_meets_a_pending_registration_without_the_removal_that_followed_it(tmp_path, monkeypatch, cut):
+    """A registration and its removal both wait. A lock-free reader has read one of the two files when another
+    process folds and deletes both; or a fold is cut after its first unlink. Removals are read first and unlinked
+    last, so neither reader names the entry."""
+    from ouroboros import owned_shutdown
+
+    data = tmp_path / "data"
+    entry = {"record_id": "x", "kind": "foreground", "host_pid": 0, "birth": "b", "drive_root": str(data),
+             "record_path": str(data / "x.json"), "stop_requested_at": None, "unconfirmed_since": None}
+    assert owned_shutdown._update(data, lambda document: True)  # an existing, empty document
+    assert owned_shutdown._write_pending(data, entry)
+    assert owned_shutdown._write_pending(data, {"forget": {"x": None}, "drive_root": ""})
+    [registration], [removal] = _waiting(data, "*.json"), _waiting(data, "*.forget")
+    registration.rename(registration.with_name(f"x.{'0' * 32}.json"))  # by name it sorts first: only its kind decides
+    removal.rename(removal.with_name(f"x.{'f' * 32}.forget"))
+    waiting = owned_shutdown.PENDING_DIRNAME
+    if cut == "a reader between its two reads":
+        real_read, folded = pathlib.Path.read_text, []
+
+        def read_then_fold(path, *args, **kwargs):
+            text = real_read(path, *args, **kwargs)
+            if path.parent.name == waiting and not folded:
+                folded.append(path.name)
+                assert owned_shutdown._update(data, lambda document: False)  # the other process folds and deletes both
+            return text
+
+        monkeypatch.setattr(pathlib.Path, "read_text", read_then_fold)
+    else:
+        real_unlink, unlinked = pathlib.Path.unlink, []
+
+        def unlink_one(path, *args, **kwargs):
+            if path.parent.name == waiting:
+                if unlinked:
+                    raise OSError("the fold is cut here")
+                unlinked.append(path.name)
+            return real_unlink(path, *args, **kwargs)
+
+        with monkeypatch.context() as cut_fold:
+            cut_fold.setattr(pathlib.Path, "unlink", unlink_one)
+            assert owned_shutdown._update(data, lambda document: False) is False
+        assert len(_waiting(data)) == 1
+    assert "x" not in _by_id(data)
+    assert owned_shutdown.owned_records(data, strict=True) == []
+
+
+@pytest.mark.parametrize("damage", ["torn bytes", "no map of records", "a guard that is no list of rows"])
+def test_a_pending_removal_that_cannot_be_read_removes_nothing_and_makes_nothing_unknown(tmp_path, damage):
+    """A removal file that cannot be read, or that has no removal's shape, names no process: it removes nothing, no
+    strict reader raises over it, ``damaged`` does not name it, and no fold deletes it (it may read again). The same
+    bytes under a registration's name are an unknown registration, as before."""
+    from ouroboros import owned_shutdown
+
+    data = tmp_path / "data"
+    path = _docker_service(data)
+    content = {"torn bytes": "{torn", "no map of records": json.dumps({"forget": [path.stem]}),
+               "a guard that is no list of rows": json.dumps({"forget": {path.stem: 7}})}[damage]
+    unread = data / "state" / owned_shutdown.PENDING_DIRNAME / f"{path.stem}.unread.forget"
+    unread.parent.mkdir(parents=True, exist_ok=True)
+    unread.write_text(content, encoding="utf-8")
+
+    assert set(_by_id(data)) == {path.stem}
+    named: set = set()
+    records = owned_shutdown.owned_records(data, strict=True, damaged=named)
+    assert [entry["record_id"] for entry in records] == [path.stem] and named == set()
+    assert owned_shutdown._update(data, lambda document: False)
+    assert set(_stored(data)) == {path.stem} and _waiting(data) == [unread]
+    unread.rename(unread.with_suffix(".json"))
+    with pytest.raises(ValueError):
+        owned_shutdown.owned_records(data, strict=True)
+    assert owned_shutdown.owned_records(data, strict=True, only=set(), damaged=named) and named == {path.stem}
+
+
+@pytest.mark.parametrize("door", ["the next start", "the exit"])
+def test_records_whose_file_is_gone_leave_in_one_write_before_any_per_record_stop(tmp_path, monkeypatch, door):
+    """A thousand executor entries whose record files are gone (finished commands whose removal was lost) beside one
+    live command, every stop already requested. The stop forgets the thousand in ONE write of the set before its first
+    per-record step, starts a step for the live record alone, and still ends that one as before."""
+    from ouroboros import owned_shutdown
+    from ouroboros import workspace_executor as executor
+
+    _budget(monkeypatch, 120.0)
+    data = tmp_path / "data"
+    proc = _sleeper()
+    try:
+        live = executor._register_process(data, {"record_type": "foreground", "executor_type": "local",
+                                                  "executor_id": "host", "host_pid": proc.pid})
+        left = {}
+        for index in range(1000):
+            path = live.with_name(f"foreground-left{index}.json")  # unlinked when its command ended
+            left[path.stem] = owned_shutdown._executor_entry(path, {
+                "id": path.stem, "record_type": "foreground", "executor_type": "local", "host_pid": 4_000_000 + index,
+                "created_at": "t", "task_id": "t1"})
+        assert owned_shutdown._update(data, lambda document: document["records"].update(left) or True)
+        owned_shutdown._stamp(data, "stop_requested_at", owned_shutdown._is_stop_target)  # the first door's stamp
+        writes, steps, at_first_step = [], [], []
+        real_write, real_start = owned_shutdown.atomic_write_json, owned_shutdown._start
+
+        def write(path, *args, **kwargs):
+            if pathlib.Path(path).name == owned_shutdown.OWNED_PROCESSES_FILENAME:
+                writes.append(path)
+            return real_write(path, *args, **kwargs)
+
+        def start(name, fn, results=None):
+            if results is None and name != "owned-stop-services":  # a per-record step; the owners publish results
+                if not steps:
+                    at_first_step.append((len(writes), set(_stored(data))))
+                steps.append(name)
+            return real_start(name, fn, results)
+
+        monkeypatch.setattr(owned_shutdown, "atomic_write_json", write)
+        monkeypatch.setattr(owned_shutdown, "_start", start)
+        if door == "the next start":
+            counts = owned_shutdown.finish_unconfirmed_stops(data)
+            assert (counts["retried"], counts["confirmed"], counts["unconfirmed"]) == (1001, 1001, 0)
+        else:
+            outcome = owned_shutdown.stop_owned_work(data)
+            assert outcome["state"] == "completed" and outcome["targets"] == outcome["confirmed"] == 1001, outcome
+        proc.wait(timeout=30)
+        assert steps == [f"owned-stop-{live.stem}"], "a step for the record that still has its file, and no other"
+        assert at_first_step == [(1, {live.stem})], "the thousand left in one write, before that step"
+        assert _by_id(data) == {} and not live.exists() and _waiting(data) == []
+    finally:
+        _reap(proc)
+
+
 def test_a_contended_registration_during_the_grace_is_retried_by_the_next_start(tmp_path, monkeypatch):
     """A launch registers after the shutdown door opened, while the custody lock is held: its pending file
     is born stamped, so the next start (a new process with no deadline) still stops it."""
