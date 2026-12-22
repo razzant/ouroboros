@@ -85,7 +85,7 @@ contributes:
   - id: look
     placement: composer.plus
     label: My look
-    action: {verb: notice, text: "My look is on. Turn it off in Extensions, Skills, my-look."}
+    action: {verb: notice, text: "My look is a skill: turn it off or on in Extensions, Skills, my-look."}
     render: {kind: host, entry: ui/look.js}
 ---
 My look. Off returns the shipped one at once.
@@ -113,14 +113,16 @@ export const mount = (ctx) => ctx.style('./look.css');
 Find the element's own rule in `web/style.css` or `web/ui.css` and change what it reads:
 a token set on the element, as above, carries to every state and both themes. Touch only
 what was asked, and never hide or cover Panic, Stop, a question or a warning. Then the
-lifecycle above; every open window shows it within seconds, without a reload. Look at it
-in light and dark (`ui_look`). Should a look make the page unusable, turn the skill off in
+lifecycle above; once the skill is on (and has its `page_module` grant, where the owner
+gives grants themselves) every open window shows it within seconds. Look at the changed
+place in light and dark (`ui_look`). Should a look make the page unusable, turn the skill off in
 Extensions › Skills, with `ouroboros skills toggle my-look --no-enabled`, or open the page
 with `?hold=all`.
 
 # Your own words
 
 To rename something the interface says, find its key with `search_ui_translations` and keep
-the owner's words for it with `pin_ui_translation`: they show at once, in the language the
-interface is in, and updates keep them; `unpin` returns the shipped ones. A label of the
+the owner's words for it with `pin_ui_translation`: open windows show them in the language
+the interface is in, updates keep them, and `unpin` takes them off. Look that the place the
+owner meant did change (`ui_look`). A label of the
 owner's own skill changes in that skill's manifest.

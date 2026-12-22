@@ -493,7 +493,7 @@ def line_parts(row: Mapping[str, Any], lang: Optional[str] = None, *, drive_root
     english = is_english(tag)
     root = memory._drive_root(drive_root)
     doc = tag and memory.cached_memory(root, tag) or {}
-    if english and not doc:
+    if english and not doc.get("entries"):
         return english_text, step_text
     entries = doc.get("entries", {})
     missing = {}
@@ -612,7 +612,8 @@ def view(row: Mapping[str, Any], *, drive_root: Optional[pathlib.Path] = None, r
         parts = line_parts({**row, "notice": notice}, lang, drive_root=drive_root, record_misses=record_misses)
     except Exception:  # a translation fault never holds the row: the English it was written in stays its line
         log.debug("host notice line not assembled; the stored words stand", exc_info=True)
-        parts = line_parts({**row, "notice": {"code": notice["code"], "step": notice.get("step")}}, "")
+        text = row.get("text") if row.get("text") is not None else row.get("content")
+        parts = str(text or ""), STEPS.get(str(notice.get("step") or ""), "")
     notice["line"], notice["phrase"] = " ".join(part for part in parts if part), parts[0]
     if step_text := STEPS.get(notice.get("step", "")):
         notice["step_text"] = step_text

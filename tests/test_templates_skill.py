@@ -45,7 +45,10 @@ def test_the_look_recipe_is_a_skill_the_host_takes_and_its_css_names_what_the_pa
     assert manifest.validate() == [] and list(manifest.permissions) == ["page_module"]
     entries, problems = validate_contributions(manifest, skill_dir=tmp_path)
     assert problems == [] and [entry["render"]["kind"] for entry in entries] == ["host"]
+    assert entries[0]["render"]["entry"] == names[2] and "ctx.style('./look.css')" in bodies[2]
     [selector, declarations] = re.fullmatch(r"(\S+) \{(.*)\}\n", bodies[3]).groups()
     page = (root / "web/style.css").read_text(encoding="utf-8")
     rules = "".join(rule for rule in re.findall(r"[^{}]+\{[^{}]*\}", page) if selector in rule)
-    assert all(f"var({token})" in rules for token in re.findall(r"--[\w-]+", declarations)), "the button reads these tokens"
+    tokens = re.findall(r"--[\w-]+", declarations)
+    assert selector == ".chat-send-inline" and tokens == ["--tone-crimson", "--tone-crimson-hover"]
+    assert all(f"background: var({token})" in rules for token in tokens), "the button is painted with these tokens"

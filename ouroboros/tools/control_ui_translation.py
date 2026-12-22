@@ -58,6 +58,7 @@ _SLOT_TAG_RE = re.compile(r"</?\d+>")
 # Under English no window reports what it cannot translate, so most labels are in no list.
 _ENGLISH_KEYS = ("under English a label's key is its own text exactly as the window shows it, listed here or not; "
                  "a pin under any other text shows nowhere.")
+_ENGLISH_PLURALS = {"plural_categories": ["one", "other"], "plural_select": {"map": {"1": "one"}}}
 
 
 class _Refused(Exception):
@@ -201,7 +202,7 @@ def _search_ui_translations(ctx: ToolContext, query: str = "", language: str = "
         return _refusal(ctx, "unavailable", "CAPABILITY_UNAVAILABLE", "memory_invalid",
                         f"the {tag} translation memory is unreadable and is left as it is: {exc}")
     if doc is None and is_english(tag):
-        doc = memory.new_memory(tag)  # nothing pinned yet; the host catalog is still searched
+        doc = memory.new_memory(tag, **_ENGLISH_PLURALS)  # nothing pinned yet; the host catalog is still searched
     if doc is None:
         return _refusal(ctx, "unavailable", "CAPABILITY_UNAVAILABLE", "no_memory",
                         f"no translation memory exists for {tag}.")
@@ -299,7 +300,7 @@ def _pin_ui_translation(ctx: ToolContext, action: str = "", key: str = "", scope
 
     try:
         written = memory.update_memory(root, tag, _mutate, create=is_english(tag) and operation == "pin",
-                                       plural_categories=["one", "other"] if is_english(tag) else None)
+                                       **(_ENGLISH_PLURALS if is_english(tag) else {}))
     except _Refused as exc:
         return _refusal(ctx, "error", "TOOL_ARG_ERROR", exc.reason_code, str(exc))
     except FileNotFoundError:

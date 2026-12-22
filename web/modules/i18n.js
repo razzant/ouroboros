@@ -106,8 +106,7 @@ export function englishTag(tag) {
 }
 
 export function currentLanguage() { return state.language; }
-/** English with nothing pinned: every seam says its source. With an owner's pins English is a dictionary of those alone. */
-export function isEnglish() { return state.plain; }
+export function isEnglish() { return state.plain; }  // with nothing pinned: an owner's pins make English a dictionary of those alone
 export function dictionaryRevision() { return state.revision; }
 export function languageProfile() { return state.profile; }
 export function languageStats() { return state.stats; }
@@ -367,11 +366,12 @@ export function pendingMisses() { return Array.from(misses.keys()); }
 
 const staleCatalog = (entry, english) => entry?.provenance === 'generated' && typeof entry.source === 'string'
     && keyText(entry.source) !== keyText(english);
+const codeEntry = (code, english) => state.entries[CODE_PREFIX + code] || (state.english ? state.entries[keyText(english)] : undefined);
 
-/** A catalog sentence by stable code. `missing` may distinguish a miss from a pin equal to `english`. */
+/** A catalog sentence by stable code; under English a pin of its words is its pin too. `missing` may distinguish a miss from a pin equal to `english`. */
 export function tr(code, english = '', missing = english, { passive = false } = {}) {
     if (state.plain) return english;
-    const entry = state.entries[CODE_PREFIX + code];
+    const entry = codeEntry(code, english);
     const text = entryText(entry);
     // A generated entry remembers the English it translated; a reworded source is a stale
     // miss and the English shows until the generator catches up. An owner's or an import's
@@ -579,7 +579,7 @@ export function chromeTextSource(el) {
 export function catalogLabel(el, code, source, sign = '') {
     if (state.plain) return source + sign;
     const words = tr(code, source, null);
-    const catalog = words === null ? null : { text: words + sign, provenance: state.entries[CODE_PREFIX + code].provenance };
+    const catalog = words === null ? null : { text: words + sign, provenance: codeEntry(code, source).provenance };
     return lookupRenderedString(source + sign, el, state.entries, '', catalog).text;
 }
 
@@ -908,7 +908,7 @@ export function applyPayload(payload) {
         else if (entry && entry.forms && typeof entry.forms === 'object') for (const form of Object.values(entry.forms)) if (typeof form === 'string') known(form);
     }
     const stored = data.plural_select;
-    state.pluralMap = !state.english && stored && typeof stored === 'object' && stored.map && typeof stored.map === 'object' ? stored : null;
+    state.pluralMap = !state.plain && stored && typeof stored === 'object' && stored.map && typeof stored.map === 'object' ? stored : null;
     state.plural = state.plain ? null : makePluralRules(state.language || 'en');
     state.profile = data.profile && typeof data.profile === 'object' ? data.profile : null;
     state.stats = data.stats && typeof data.stats === 'object' ? data.stats : null;
@@ -927,16 +927,14 @@ export function applyPayload(payload) {
             translator.disconnect();
             translator.restore(document.body);
         }
-        document.documentElement.lang = 'en';
-        document.documentElement.removeAttribute('dir');
     } else {
         translator = translator || createTranslator();
         translator.applyTo(document.body);
         translator.observe(document.body);
-        document.documentElement.lang = state.english ? 'en' : state.language;
-        if (state.profile?.direction === 'rtl') document.documentElement.dir = 'rtl';
-        else document.documentElement.removeAttribute('dir');
     }
+    document.documentElement.lang = state.english ? 'en' : state.language;
+    if (state.profile?.direction === 'rtl') document.documentElement.dir = 'rtl';
+    else document.documentElement.removeAttribute('dir');
     if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
         window.dispatchEvent(new CustomEvent('ouro:language-changed', {
             detail: { language: state.language, english: state.english, revision: state.revision },

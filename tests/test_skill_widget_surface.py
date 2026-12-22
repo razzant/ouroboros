@@ -88,6 +88,20 @@ def test_explicit_esm_preflight_parses_native_grammar_and_checks_declared_resour
     assert not result['ok']
 
 
+def test_a_contributed_page_module_is_checked_in_the_grammar_the_page_imports_it_in(tmp_path, monkeypatch, pinned_path_node):
+    """A plain ``node --check`` of an older Node refuses ``export`` in a .js file, though the page imports exactly that."""
+    from ouroboros.tools import skill_preflight as sp
+
+    look = ("contributes:\n  - {id: look, placement: composer.plus, label: Look, action: {verb: notice, text: On},"
+            " render: {kind: host, entry: ui/look.js}}\n")
+    skill_dir = _make_skill(tmp_path, monkeypatch, _extension_manifest(ui_tab=look).replace("[widget]", "[page_module]"), _TRIVIAL_PLUGIN)
+    (skill_dir / "ui").mkdir()
+    (skill_dir / "ui" / "look.js").write_text("export const mount = (ctx) => ctx.style('./look.css');\n", encoding="utf-8")
+    result = json.loads(sp._handle_skill_preflight(_make_ctx(tmp_path), skill="alpha"))
+    [row] = [row for row in result["files"] if row["path"].endswith("look.js")]
+    assert row["grammar"] == "module" and row["ok"], row
+
+
 # --------------------------------------------------------------------------- F12
 
 

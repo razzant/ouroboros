@@ -180,10 +180,14 @@ def test_pin_replaces_a_generated_wording_and_hands_on_a_refresh(tmp_path, monke
 def test_an_english_label_takes_the_owners_words_and_gives_them_back(tmp_path, monkeypatch, frames, chosen):
     """English chosen in any region or not at all has one memory, of the owner's pins alone (owner 22.12.2026): made by the
     first of them, read by the windows and the host's own sentences, no work for the generator, no language to choose."""
+    from ouroboros import host_notice
     from ouroboros.gateway.ui_i18n import memory_payload
 
     drive, reg = _drive(tmp_path), _registry(tmp_path)
     monkeypatch.setenv("OUROBOROS_UI_LANGUAGE", chosen)
+    text, said = host_notice.phrase("project_closed", "Ouroboros closed this project. {note}", step="reopen_project", note="Done.")
+    shown = host_notice.line_parts({"text": text, **said}, chosen, drive_root=drive)
+    assert shown == ("Ouroboros closed this project. Done.", host_notice.STEPS["reopen_project"])
     assert memory_payload(drive, chosen)["entries"] == {} and not (drive / "state" / "i18n").exists()
     # No window reports an English label, so the search says how its key is spelled; the host's catalog is still searched.
     found = _json(reg.execute_result("search_ui_translations", {"query": "Done"}))
@@ -196,6 +200,14 @@ def test_an_english_label_takes_the_owners_words_and_gives_them_back(tmp_path, m
         "Send": "Go", "code:task.headline.done": "Finished"}
     assert [memory.tr(key, chosen, key, drive_root=drive) for key in ("Send", "Files")] == ["Go", "Files"]
     assert memory.fmt("{n} files", {"n": 2}, chosen, drive_root=drive) == "2 files"
+    # A counted phrase keeps its two English forms, and a host line takes the pinned clause beside the step nobody pinned.
+    for pin in ({"key": "{n} files", "forms": {"one": "{n} paper", "other": "{n} papers"}},
+                {"key": "Ouroboros closed this project. {note}", "text": "This room is closed. {note}"}):
+        assert _json(reg.execute_result("pin_ui_translation", {"action": "pin", **pin}))["changed"] is True
+    assert [memory.fmt("{n} files", {"n": n}, chosen, drive_root=drive) for n in (1, 2, 21)] == ["1 paper", "2 papers", "21 papers"]
+    assert host_notice.line_parts({"text": text, **said}, chosen, drive_root=drive) == ("This room is closed. Done.", shown[1])
+    for key in ("{n} files", "Ouroboros closed this project. {note}"):
+        _json(reg.execute_result("pin_ui_translation", {"action": "unpin", "key": key}))
     assert memory.pending_count(drive, "en") == 0 and memory.list_languages(drive) == []
     unknown = reg.execute_result("pin_ui_translation", {"action": "pin", "key": "code:no.such", "text": "x"})
     assert unknown.meta["reason_code"] == "key_unknown", "a code no catalog has is a guess in English too"

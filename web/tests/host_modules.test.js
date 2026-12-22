@@ -131,13 +131,15 @@ test('a live page module mounts with exactly the versioned context and is let go
 // A look is a skill's own stylesheet (owner 22.12.2026): no edit of the core, and nothing left behind.
 test('a page module\'s stylesheet is on the page with it and gone with it; only a file of its own that loads goes there', async () => {
     const own = 'http://127.0.0.1:8765/api/extensions/my-look/ui/r1/ui/look.css';
-    const look = async (path, { loads = true, leave = null } = {}) => {
+    const look = async (path, { loads = true, leave = null, before = null } = {}) => {
         const item = hostItem('my-look:look'), sheets = [], seen = [];
         const h = await setup({ items: [item], start: false, modules: { [item.render.url]: { async mount(ctx) {
-            await ctx.style(path); seen.push(sheets.map((node) => [node.rel, node.href]));
+            await before?.(h);
+            await ctx.style(path).catch((error) => { seen.push(error.message); throw error; });
+            seen.push(sheets.map((node) => [node.rel, node.href]));
         } } } });
         Object.assign(h.doc, { createElement: () => { const node = { remove: () => sheets.splice(sheets.indexOf(node), 1) }; return node; },
-            head: { append(node) { sheets.push(node); setTimeout(() => (loads ? node.onload() : node.onerror())); } } });
+            head: { append(node) { sheets.push(node); if (loads !== null) setTimeout(() => (loads ? node.onload() : node.onerror())); } } });
         h.runtime.start();
         await tick(5);
         await leave?.(h);
@@ -147,10 +149,14 @@ test('a page module\'s stylesheet is on the page with it and gone with it; only 
         assert.deepEqual(await look('./look.css', { leave }), { seen: [[['stylesheet', own]]], left: 0, notices: [] });
     }
     assert.equal((await look('./look.css')).left, 1, 'it stays while the module does');
-    for (const [path, loads, reason] of [['./look.css', false, 'did not load'], ['../../../../other/ui/r1/ui/x.css', true, 'is not a file of this skill'],
-        ['https://example.com/x.css', true, 'is not a file of this skill']]) {
-        const { seen, left, notices } = await look(path, { loads });
-        assert.deepEqual([seen, left, notices.length], [[], 0, 1], path);
+    // Off while the sheet loads or before it is asked for: the module's start ends, with no sheet and no fault of the skill.
+    for (const when of ['leave', 'before']) {
+        assert.deepEqual(await look('./look.css', { loads: null, [when]: (h) => h.publish([]) }), { seen: ['the module was let go'], left: 0, notices: [] }, when);
+    }
+    for (const [path, loads, reason] of [['./look.css', false, 'did not load'], ['../plugin.css', true, 'is not a file of this skill'],
+        ['../../r0/ui/look.css', true, 'is not a file of this skill'], ['https://example.com/x.css', true, 'is not a file of this skill']]) {
+        const { left, notices } = await look(path, { loads });
+        assert.deepEqual([left, notices.length], [0, 1], path);
         assert.ok(notices[0].includes(reason), notices[0]);
     }
 });

@@ -155,7 +155,11 @@ export function languageOptions({ payload = null, navigatorLanguages = [], curre
 /** The status line under the control, pure. */
 export function describeStatus(payload) {
     if (!payload) return '';
-    if (payload.english) return payload.chosen ? 'English, the source text.' : 'English, the source text; no language chosen yet.';
+    if (payload.english) {
+        const own = Object.keys(payload.entries || {}).length;
+        return [payload.chosen ? 'English, the source text.' : 'English, the source text; no language chosen yet.', own && fmt('Your own words: {n}.', { n: own }),
+            payload.memory_error && tr('language.status.unreadable', 'stored file unreadable, English shown')].filter(Boolean).join(' ');
+    }
     const label = payload.profile?.label && payload.profile.label !== payload.language
         ? payload.profile.label : displayName(payload.language, payload.language);
     const stats = payload.stats || {};

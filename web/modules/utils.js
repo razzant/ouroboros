@@ -2,7 +2,7 @@
 
 import { apiClient } from './api_client.js';
 import { EXTERNAL_LINK_MARK } from './page_icons.js';
-import { currentLanguage, englishTag, fmt, isEnglish, tr } from './i18n.js';
+import { currentLanguage, englishTag, fmt, tr } from './i18n.js';
 export { fetchJson } from './api_client.js';
 
 export function escapeHtmlText(text) {

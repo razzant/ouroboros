@@ -376,7 +376,7 @@ capability a later version adds is absent from an older context, never a stub.
 | `providers.register(kind, impl)` | Registers the client provider this contribution declares (`provides` equal to `kind`, `runtime: client`) and returns its unregister. Any other kind throws. |
 | `notice(text)` | One line in the page, prefixed with the skill's name. |
 | `draft.insert(text)` | Puts words into the visible room's draft at the caret, never sends; answers false when there is no draft. |
-| `style(path)` | Puts a stylesheet of the skill's own `ui/` folder on the page until the module is disposed; `path` is relative to the module, as an import's. Resolves once it applies, rejects when it cannot load, throws for a file outside the folder. |
+| `style(path)` | Puts a stylesheet of the skill's own `ui/` folder on the page until the module is disposed; `path` is relative to the module, as an import's. Resolves once it applies, rejects when it cannot load or the module is let go first, throws for a file outside the folder. |
 | `theme.dark`, `theme.reducedMotion` | The painted theme and the motion preference, read when asked. |
 | `origin.secure`, `origin.loopback` | The page is a secure context; it is served from this computer. |
 

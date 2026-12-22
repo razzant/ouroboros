@@ -167,12 +167,14 @@ export function createHostModules({ store, draft = null, win = globalThis.window
             // The skill's own stylesheet, named beside the module as an import is: on the page with it, gone with it.
             style(path) {
                 const module = new URL(item.render.url, win.location.href).href, href = new URL(String(path), module).href;
-                if (!href.startsWith(module.slice(0, module.indexOf('/ui/') + 4))) throw new Error(`${path} is not a file of this skill's ui folder`);
+                const folder = module.match(/^.*?\/ui\/[^/]+\/ui\//)?.[0];  // this revision's own: …/<skill>/ui/<revision>/ui/
+                if (!folder || !href.startsWith(folder)) throw new Error(`${path} is not a file of this skill's ui folder`);
                 return new Promise((resolve, reject) => {
                     const link = Object.assign(doc.createElement('link'), { rel: 'stylesheet', href, onload: () => resolve(),
                         onerror: () => reject(new Error(`${path} did not load`)) });
-                    if (!live(rec)) return resolve();
-                    controller.signal.addEventListener('abort', () => link.remove(), { once: true });
+                    const gone = () => { link.remove(); reject(new Error('the module was let go')); };  // its start still ends
+                    if (!live(rec)) { gone(); return; }
+                    controller.signal.addEventListener('abort', gone, { once: true });
                     doc.head.append(link);
                 });
             },
