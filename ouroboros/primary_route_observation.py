@@ -898,6 +898,38 @@ def request_due_return(limit, transport_wait) -> bool:
     return True
 
 
+def save_return_point(limit, *, ordinary=False, model_call=None):
+    """Require the same write before spare and trial sends. Never park inside a reservation."""
+    import logging
+
+    from ouroboros import working_checkpoint
+    from ouroboros.llm_attempt import PhysicalDispatchInterrupted
+    from ouroboros.model_wait import ModelWaitInterrupted, owner_control_reason
+    from ouroboros.owner_model import apply_current, pending_choice
+
+    ctx = limit.tools._ctx
+    for retry in (False, True):
+        try:
+            if not working_checkpoint.save_round(limit, "ready", force=True, model_call=model_call):
+                raise OSError("No working checkpoint root for the pending overload return")
+        except OSError:
+            if reason := owner_control_reason():
+                # The physical sender must record release before the loop acts on a control.
+                if limit.accumulated_usage.get("_return_claim") or getattr(model_call, "physical_send_claim", None):
+                    raise PhysicalDispatchInterrupted(reason) from None
+                raise ModelWaitInterrupted(reason) from None
+            if retry:
+                raise
+            logging.getLogger(__name__).warning("Retrying the overload return checkpoint", exc_info=True)
+        else:
+            break
+    if ordinary:
+        working_checkpoint.flush_content_acks(ctx)
+        if retry and pending_choice(ctx):
+            apply_current(ctx)
+            raise ModelWaitInterrupted("owner_model")
+
+
 def claim_return(call, reservation):
     """The primary trial owns one reservation. Save before dispatch even if the request itself did not change."""
     from ouroboros.llm_attempt import PhysicalDispatchInterrupted
@@ -914,7 +946,7 @@ def claim_return(call, reservation):
     usage["_return_claim"] = {"attempt_id": reservation.attempt_id, "ledger_root": str(reservation.drive_root),
                               "task_id": task_id, "model": model}
     save_model_call(require_scope=True)
-    # The checkpoint can wait for storage. Arbitrate at the end of the claim, not before that wait.
+    # Arbitrate after the checkpoint write, including any retry.
     if pending_choice(call.tools._ctx):
         raise PhysicalDispatchInterrupted("owner_model")
     if overload_account(call, role, waiter) is None:

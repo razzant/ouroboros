@@ -1478,6 +1478,8 @@ def call_llm_with_retry(
                 _replace_response_meta(response_meta_out, usage, msg, later_output_limit=later_output_limit)
                 accumulated_usage["_presence_pre_dispatch_only"] = False
             if excluded or (rejected and usage_reply_usability(usage, msg) == "usable" and (content or tool_calls)):
+                if rejected and response_meta_out is not None:
+                    response_meta_out["rejected_return_cut"] = True
                 attempts.close(None, accumulated_usage)
                 _emit_main_llm_call_state(event_queue, call_identity, "failed", capture=physical,
                                           processing_last=answered_receipt(usage), response_received_at=response_received_at)

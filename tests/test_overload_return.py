@@ -788,6 +788,35 @@ def test_trial_claim_is_durable_before_the_engine_receives_it(main_call, monkeyp
     assert not observation.return_interrupted(frozen[0]["usage"], {})
 
 
+@pytest.mark.parametrize("stage", ["primary", "alternative"])
+def test_wrap_up_at_return_claim_is_not_a_cancellation(main_call, monkeypatch, clock, stage):
+    from ouroboros import working_checkpoint
+    from ouroboros.cancel_intents import STOP_POLICY_FINALIZE, request_cancel
+    from ouroboros.outcomes import REASON_OWNER_REQUESTED_FINALIZATION
+    from ouroboros.owner_mailbox import KIND_FINALIZE_NOW, write_owner_message
+    from supervisor.owner_stop import owner_stop_control_id
+
+    write = working_checkpoint._write
+    attempts = []
+
+    def interrupt(ctx, limit, boundary, **kwargs):
+        usage = limit.accumulated_usage
+        claim = usage.get("_return_claim") if stage == "primary" else usage.get("_output_exhaustion_recovery")
+        if not attempts and claim and claim.get("attempt_id"):
+            attempts.append(claim["attempt_id"])
+            intent = request_cancel(ctx.drive_root, ctx.task_id, requested_stop_policy=STOP_POLICY_FINALIZE)
+            write_owner_message(ctx.drive_root, REASON_OWNER_REQUESTED_FINALIZATION, ctx.task_id,
+                                msg_id=owner_stop_control_id(intent), kind=KIND_FINALIZE_NOW)
+            raise OSError("temporary write failure at claim")
+        return write(ctx, limit, boundary, **kwargs)
+
+    monkeypatch.setattr(working_checkpoint, "_write", interrupt)
+    run = _scripted_round(main_call, monkeypatch, [SIBLING], {
+        A: [_overload(), _overload(), _says("wrap")], B: [_step(clock, 400), _says("wrap")]})
+    assert attempts and run.usage["reason_code"] == REASON_OWNER_REQUESTED_FINALIZATION
+    assert run.models[:2] == [A, B] and len(run.models) <= (3 if stage == "primary" else 4)
+
+
 @pytest.mark.parametrize("write_failure", [False, True, "switch", "wrap", "persistent"])
 def test_ready_spare_round_cannot_become_a_return_after_restart(main_call, monkeypatch, clock, write_failure):
     from ouroboros import owner_model, working_checkpoint
@@ -933,8 +962,24 @@ def test_replacement_spare_needs_a_whole_reply_before_the_due_trial(main_call, m
     # The returning author's first final still goes through the ordinary handover check.
     assert run.models == [A, B, B, C, C, A, A] and "NOT STARTED" in str(run.uploads[4][0]["messages"])
     assert "incomplete replacement" not in str(run.uploads[4][0]["messages"])
+    if not limit:
+        assert not run.usage["llm_call_refs"][3].get("usable_solve_response")
     returned, = run.usage["primary_return_results"]
     assert returned["status"] == "accepted_response" and returned["reason"] == "overload_return"
+
+
+@pytest.mark.parametrize("delay", [None, 337000])
+def test_incomplete_first_spare_cannot_supply_a_solve_or_switch(main_call, monkeypatch, clock, delay):
+    row, state = _cut()
+    row["problem"]["context"] = {}
+    row["message"].update(content="unfinished", tool_calls=_step(clock, 10, arguments='{"primary":"return"}')()[0]["message"]["tool_calls"])
+    run = _scripted_round(main_call, monkeypatch, [SIBLING], {
+        A: [_overload(delay)], B: [(row, state), _says("finished")]})
+    # Without a date the existing transient burst can try the primary before the spare.
+    first = run.models.index(B)
+    assert first >= 1 and run.models == [A] * first + [B, B] and run.text == "finished"
+    assert not run.usage["llm_call_refs"][first].get("usable_solve_response")
+    assert "NOT STARTED" in str(run.uploads[-1][0]["messages"]) and not run.usage.get("primary_return_results")
 
 
 def test_return_settles_against_sent_engine_even_after_main_moved(monkeypatch, clock):

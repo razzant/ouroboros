@@ -932,33 +932,11 @@ def _seal_decision_input(limit: _RoundLimitContext, messages: list, *, opening: 
     prepare_acceptance_observation(ctx, limit.llm_trace, limit.incoming_messages, messages)
     seal_task_transcript(messages)
     if (getattr(ctx, "route_choice", None) or {}).get("overload_return"):
-        _reserve_spare_round(limit)
+        from ouroboros.primary_route_observation import save_return_point
+
+        save_return_point(limit, ordinary=True)
     else:
         working_checkpoint.save_ready(limit)  # then the content mail it holds is ACKed
-
-
-def _reserve_spare_round(limit):
-    """A stale post_batch could promote this round after a crash. Retry the write once, never wait on storage."""
-    from ouroboros.model_wait import owner_control_reason
-    from ouroboros.owner_model import pending_choice
-
-    ctx = limit.tools._ctx
-    for retry in (False, True):
-        try:
-            if not working_checkpoint.save_round(limit, "ready", force=True):
-                raise OSError("No working checkpoint root for the pending overload return")
-        except OSError:
-            if reason := owner_control_reason():
-                raise ModelWaitInterrupted(reason) from None
-            if retry:
-                raise
-            log.warning("Retrying the spare's ready checkpoint before dispatch", exc_info=True)
-        else:
-            working_checkpoint.flush_content_acks(ctx)
-            break
-    if retry and pending_choice(ctx):
-        apply_current(ctx)
-        raise ModelWaitInterrupted("owner_model")
 
 
 def _ordinary_call(limit, plan, mode, preferred, episode):
@@ -1031,7 +1009,7 @@ def _send_ordinary_call(limit, call):
     except PhysicalDispatchInterrupted as exc:
         from ouroboros.model_wait import propagate_model_control
 
-        if spare and exc.control_reason in {"owner_model", "route_moved"}:
+        if spare:
             propagate_model_control(exc, role=ctx.route_choice["overload_trial"]["role"])
         raise
     finally:

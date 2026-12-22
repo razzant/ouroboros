@@ -94,7 +94,7 @@ def _signature(limit_ctx: Any) -> tuple:
             len(limit_ctx.owner_msg_seen or ()), getattr(getattr(ctx, "_delivery_candidate", None), "revision", None), recovery)
 
 
-def save_round(limit_ctx: Any, boundary: str, *, force: bool = False) -> bool:
+def save_round(limit_ctx: Any, boundary: str, *, force: bool = False, **projection: Any) -> bool:
     """Replace this attempt's checkpoint; return False for an unchanged ``ready``
     state or no durable root. Write failures propagate to the caller."""
     if boundary not in BOUNDARIES:
@@ -108,7 +108,7 @@ def save_round(limit_ctx: Any, boundary: str, *, force: bool = False) -> bool:
         return False  # no durable root was available and this attempt has never saved
     if not force and boundary == "ready" and getattr(ctx, "_working_checkpoint_signature", None) == _signature(limit_ctx):
         return False
-    _write(ctx, limit_ctx, boundary)
+    _write(ctx, limit_ctx, boundary, **projection)
     return True
 
 
@@ -238,7 +238,7 @@ def model_call_scope(limit_ctx: Any):
 
 
 def save_model_call(*, model_call: Any = None, trial_only: bool = False, require_scope: bool = False) -> None:
-    """Persist usage regardless of ready's cognition signature; hold on write failure. Until an accepted-response checkpoint
+    """Persist usage; overload returns use bounded writes, others hold on failure. Until an accepted-response checkpoint
     replaces it the dispatch is unconfirmed. ``trial_only`` writes only for a checkpoint trial; ``require_scope`` needs a loop writer."""
     from ouroboros.budget_pause import _hold_until
 
@@ -246,6 +246,9 @@ def save_model_call(*, model_call: Any = None, trial_only: bool = False, require
     if require_scope and limit is None:
         raise RuntimeError("legacy Resume has no working checkpoint scope")
     if limit is not None and (not trial_only or getattr(limit.tools._ctx, "_working_checkpoint_trial", False)):
+        if (getattr(limit.tools._ctx, "route_choice", None) or {}).get("overload_trial"):
+            from ouroboros.primary_route_observation import save_return_point
+            return save_return_point(limit, model_call=model_call)
         _hold_until(limit.tools._ctx, limit.accumulated_usage, HOLD_UNWRITABLE,
                     lambda: _write(limit.tools._ctx, limit, "ready", model_call=model_call), rail="working_checkpoint")
 

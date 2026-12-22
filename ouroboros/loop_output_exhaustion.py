@@ -113,8 +113,7 @@ def reply_cut(finish: Any, later: Any, msg: Mapping[str, Any]) -> str:
 
 def _reply_cut(tool_ctx: Any, msg: dict) -> str:
     facts = getattr(tool_ctx, "_round_response_facts", None) or {}
-    classify = return_cut if (getattr(tool_ctx, "route_choice", None) or {}).get("overload_return") else reply_cut
-    return classify(_finish(tool_ctx), facts.get("later_output_limit"), msg)
+    return reply_cut(_finish(tool_ctx), facts.get("later_output_limit"), msg)
 
 
 def unfinished_finish(tool_ctx: Any, msg: dict) -> str:
@@ -259,9 +258,6 @@ def admit_calls(tool_ctx: Any, msg: dict, drive_logs: Any) -> tuple:
     from ouroboros.anthropic_native_custody import custody_private_key
     from ouroboros.utils import append_jsonl, utc_now_iso
     calls = msg.get("tool_calls")
-    if _finish(tool_ctx) == "incomplete" and (getattr(tool_ctx, "route_choice", None) or {}).get("overload_return"):
-        # Keep whole call ids for NOT STARTED, never the incomplete prose as a salvageable draft.
-        return {**msg, "content": ""}, []
     if not calls:
         return msg, []
     if _cut_call_finish(tool_ctx, msg):
@@ -659,7 +655,10 @@ def trial_result(ctx, result):
     """No cut tool batch or prose transfers authorship during a return, including the walk if refused."""
     msg, cost = result
     choice = getattr(ctx.tools._ctx, "route_choice", None) or {}
-    if not returning(ctx):
+    # The response writer's rejection must precede route acceptance and tool admission,
+    # including when the preceding overload has no date and cannot arm a return.
+    facts = getattr(ctx.tools._ctx, "_round_response_facts", None) or {}
+    if not returning(ctx) and not facts.get("rejected_return_cut"):
         pending = choice.get("overload_return") or {}
         if (pending.get("awaiting_answer") and getattr(ctx, "fallback_is_primary", None) is None
                 and msg and not _return_cut(ctx.tools._ctx, msg) and not _intermediate(ctx.tools._ctx, msg)):
@@ -784,7 +783,7 @@ def trial_call(call: Any, leave: Any) -> tuple:
                 leave()
             except Exception:
                 logging.getLogger(__name__).warning("A trial's return to the acting view was not saved", exc_info=True)
-        if isinstance(exc, PhysicalDispatchInterrupted) and exc.control_reason == "owner_model":
+        if isinstance(exc, PhysicalDispatchInterrupted) and (returning(call) or exc.control_reason == "owner_model"):
             propagate_model_control(exc, role=call.model_role)
         raise
 
