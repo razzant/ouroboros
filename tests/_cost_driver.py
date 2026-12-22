@@ -983,6 +983,19 @@ def _companions(srv: Any, root: pathlib.Path, facts: Dict[str, Any], ctx: Any = 
             txn.put_row(OWED_SET, "late-review-naming-nothing", {"after_end": True})
         return "an owed late-review row that names nothing it can owe"
 
+    def owned_registration() -> str:
+        """An ended task's settled run still owns the engine registration it made: the duty asks for the engine."""
+        from ouroboros import delegate_custody as custody
+        from tests._bound_registration import owner_facts
+        from tests._scale_root import _settled_task
+
+        run = custody.RunCustody(run_id="cur-run-registered", task_id="cur-registration-done", route_id="route", model="model",
+                                 project_id="cur-project", project_owned=True, ledger_root=str(root), **owner_facts())
+        assert custody.record_started(root, run, shape={"access": "readonly", "mode": "ask"})
+        _settled_task(root, "cur-registration-done")
+        assert custody.emit(root, custody.SETTLED, {"run_id": run.run_id, "task_id": run.task_id, "state": "cancelled"})
+        return "an owned registration of an ended task"
+
     def wal_backlog() -> str:
         """One commit leaves more frames in the current store's log than SQLite's own threshold (the row then goes)."""
         from ouroboros.store_checkpoint import inline_frames
@@ -1064,6 +1077,7 @@ def _companions(srv: Any, root: pathlib.Path, facts: Dict[str, Any], ctx: Any = 
 
     return {"delegated-body": body, "abandoned_usage_reconciliation": late_body, "custody-maintenance": owed_projection,
             "display-projections": usage_event, "copy-retirement": finished_copy, "review-copy-retirement": unowned_checkout,
+            "registration-retirement": owned_registration,
             "reconcile-maintenance": owed_mark, "maintenance-child": child_job, "question_delivery_replay": question,
             "terminal_delivery_replay": delivery, "cancel_intent_sweep": cancel, "subscription-census": census_file,
             "wal_checkpoint_look": wal_backlog, **live_set_companions(root)}

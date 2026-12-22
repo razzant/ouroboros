@@ -975,12 +975,12 @@ def owe_registration(drive_root: Any, project_id: str, engine: Dict[str, Any], *
 
 
 def retire_owed(drive_root: Any, gateway: Any, *, live_task_ids=None, recoverable_handles=(),
-                examined=frozenset()) -> None:
-    """The custody sweep's pass over the owed retirements of ``gateway``'s engine: each as the duty of a run that
+                examined=frozenset(), projects=None, look=None) -> None:
+    """The registration pass over the owed retirements of ``gateway``'s engine: each as the duty of a run that
     owns its registration (``delegate_custody.retire_project``: removed or kept once nothing uses it, else left
     owed for the next pass), minus the ids in ``examined`` — this sweep's settled-owner pass just checked them
     on this engine, so their answer belongs to that pass this tick while their duty stays for the next one.
-    Fail-soft, like the sweep."""
+    ``projects`` and ``look`` as in ``delegate_custody.retire_settled_registrations``. Fail-soft, like it."""
     from ouroboros import delegate_custody as custody
     from ouroboros.delegate_custody_current import owed_registrations
     from ouroboros.execution_domain import registration_engine
@@ -988,17 +988,19 @@ def retire_owed(drive_root: Any, gateway: Any, *, live_task_ids=None, recoverabl
     for owed in owed_registrations(drive_root):
         if registration_engine(engine_facts(gateway)) != registration_engine(owed):
             continue  # another engine's registration: that engine's pass retires it
-        if str(owed.get("project_id") or "") in examined:
-            continue  # the settled-owner pass above just examined this id on this engine
+        project_id = str(owed.get("project_id") or "")
+        if project_id in examined or projects is not None and project_id not in projects:
+            continue  # the settled-owner pass above just examined this id on this engine, or nobody asked for it
+        if (now := look() if look else (live_task_ids, recoverable_handles)) is None:
+            return
         duty = custody.RunCustody(task_id=str(owed.get("task_id") or ""), project_owned=True,
                                   invocation_id=str(owed.get("invocation_id") or ""),
-                                  project_id=str(owed.get("project_id") or ""),
+                                  project_id=project_id,
                                   project_resolution={**engine_facts(owed), **registration_proof(owed)},
                                   daemon_store_id=str(owed.get("daemon_store_id") or ""),
                                   engine_ref=dict(owed.get("engine_ref") or {}))
         try:
-            custody.retire_project(drive_root, gateway, duty, live_task_ids=live_task_ids,
-                                   recoverable_handles=recoverable_handles)
+            custody.retire_project(drive_root, gateway, duty, live_task_ids=now[0], recoverable_handles=now[1])
         except Exception:
             log.warning("Registration sweep failed for owed project %s", duty.project_id, exc_info=True)
 

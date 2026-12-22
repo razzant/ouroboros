@@ -194,6 +194,7 @@ def reconcile_task_runs(drive_root: Any, task_id: str, *,
     mine = str(task_id or "")
     if not mine:
         return []
+    from ouroboros.delegate_continuation import still_continuable
     from ouroboros.delegate_custody_current import open_held_runs, task_snapshot
     from ouroboros.execution_domain import registration_engine
 
@@ -203,18 +204,17 @@ def reconcile_task_runs(drive_root: Any, task_id: str, *,
     held = [c for c in view["runs"].values() if not c.settled]
     named = [_retain_panel_invocation(drive_root, record) for record in view["pending"]
              if _custody().review_owned_source(record.get("source"))]
-    # Also the registration retry lane for the task's OWN settled-but-owned
-    # runs in retire-eligible projects (a one-shot process may never see a
-    # sweep tick); deferred registrations stay with the periodic sweep. A
-    # registration with ANY unsettled run on its engine is live; unsettled runs are held rows.
-    owned = [r for r in view["runs"].values() if r.project_owned and r.project_id and r.settled]
-    live = ({(registration_engine(r), r.project_id) for r in open_held_runs(drive_root).values()
-             if r.project_id and r.run_id and not r.settled} if owned else set())
-    owed = [r for r in owned if (registration_engine(r), r.project_id) not in live]
-    if not held and not owed:
+    # Also the task's OWN registrations no later run may continue, once settled (a one-shot process may never see
+    # the ``registration-retirement`` duty's tick); every other one of the installation is that duty's (#5845).
+    # A registration with ANY other unsettled run on its engine is live; unsettled runs are held rows.
+    owned = {(registration_engine(r), r.project_id) for r in view["runs"].values() if r.project_owned and r.project_id
+             and (not r.settled or not still_continuable(drive_root, r, None))}
+    owned -= ({(registration_engine(r), r.project_id) for r in open_held_runs(drive_root).values()
+               if r.project_id and r.run_id and not r.settled and r.run_id not in view["runs"]} if owned else set())
+    if not held and not owned:
         return named  # pending invocations alone open no transport: the sweep or their panel owns them
     return [*named, *_reconcile_each(drive_root, held, gateway_factory or attach_only_gateway,
-                                     deliberate_terminal=deliberate_terminal, attach_remote=False)]
+                                     deliberate_terminal=deliberate_terminal, attach_remote=False, retiring=owned)]
 
 
 def prepare_periodic_pause_claim_guard(drive_root, task_id, tree, fence_id, member, *, admitted):
@@ -416,7 +416,8 @@ def _reconcile_each(drive_root: Any, runs: List[RunCustody],
                     watched: Optional[List[Dict[str, Any]]] = None,
                     observe_pending: Optional[Callable[[], bool]] = None, owner_stop=None,
                     attach_remote: bool | Callable[[], bool] = True, pause_claim_guard=None,
-                    observe_only_runs=(), report_transport_failure: bool = False) -> List[Dict[str, Any]]:
+                    observe_only_runs=(), report_transport_failure: bool = False,
+                    retiring=frozenset()) -> List[Dict[str, Any]]:
     """One settle-or-cancel pass, one transport per engine. Shared by every reconcile surface.
 
     ``gateway_factory`` has NO default: the caller names whether this pass may ensure
@@ -426,63 +427,107 @@ def _reconcile_each(drive_root: Any, runs: List[RunCustody],
     ``reconcile_task_runs`` leaves them to the sweep. Asked again before each row,
     ``observe_pending()`` admits reading a row's accepted work and ``replay_pending()`` a
     miss's replay; a row neither admits is retained. ``watched`` rows, whose owner holds
-    them, are only read and bound. The registration pass at the end is
-    the third duty: settlement no longer discharges project ownership, and the
-    periodic sweep surface is where settled-but-owned registrations get
-    their retry lane (the task-scoped surface can exit early with none open).
+    them, are only read and bound. ``retiring``: the registrations (engine, project id) the caller's own
+    task made, retired after its runs settled. The installation's other owned registrations are never
+    walked here: that reads history, and a Stop, a Restart or a finish would wait for it (``retire_registrations``).
     Each engine (``execution_domain.engine_groups``) sees only its own rows: a lost create is re-POSTed
     only where it was bound and one engine's answer never settles another's work.
     """
     if gateway_factory is None:
         raise ValueError("delegated-run reconciliation needs an explicit gateway factory: "
                          "ensure_owned_gateway for the admitted sweep, attach_only_gateway otherwise")
-    # Registration duty is real work only for a retire-ELIGIBLE project:
-    # a deferred one must not spin the daemon up.
     from ouroboros.delegate_collection import retry_retained_review_bills
-    from ouroboros.delegate_continuation import still_continuable
-    from ouroboros.delegate_custody_current import held_runs, owed_registrations
+    from ouroboros.delegate_custody_current import held_runs
     from ouroboros.execution_domain import engine_factory, engine_groups, registration_engine
 
     outcomes = []
     if pending is not None:  # orphan maintenance, not Stop or a task's terminal-release boundary
         runs, outcomes = retry_retained_review_bills(drive_root, runs, on_settlement=_mark_root_cost)
-    # Owned registrations and unsettled runs are HELD rows: one indexed read. A registration is a
-    # project id on one engine: the same id on another engine is another registration.
-    snapshot = list(held_runs(drive_root).values())
-    owed_rows = owed_registrations(drive_root)  # creations no run row owns, retired like an owned one
-    owed_keys = {(registration_engine(row), str(row.get("project_id") or "")) for row in owed_rows}
-    # Only a still-owned registration can be retired, so only its rows are asked
-    # (each ask reads task results); one continuable row keeps the whole project.
-    owned = {(registration_engine(row), row.project_id) for row in snapshot if row.project_owned and row.project_id} | owed_keys
-    unsettled_projects: set = set()
-    for row in snapshot:
-        key = (registration_engine(row), row.project_id)
-        if (key in owned and key not in unsettled_projects and row.run_id
-                and (not row.settled or still_continuable(
-                    drive_root, row, live_task_ids, recoverable_handles=recoverable_handles))):
-            unsettled_projects.add(key)
     from ouroboros.remote_retirement import copy_due, disposal_owed, owns_remote_copy, room_owed
 
-    registrations = [*(row for row in snapshot
-                       if (row.project_owned and row.project_id
-                           and (registration_engine(row), row.project_id) not in unsettled_projects)
-                       # a remote run's host folder whose retention has ended and removal is due: its engine's pass
-                       or (owns_remote_copy(row) and not copy_due(drive_root, row, live_task_ids=live_task_ids,
-                                                                   recoverable_handles=recoverable_handles))
-                       # or what waits there for room may come or its discard Let them go freed: the durable sweep alone
-                       or (pending is not None and (room_owed(drive_root, row) or disposal_owed(drive_root, row)))),
-                     *(row for row in owed_rows
-                       if (registration_engine(row), str(row.get("project_id") or "")) not in unsettled_projects)]
-    for ref, (bound_runs, bound_pending, bound_registrations, bound_watched) in engine_groups(
-            runs, pending or [], registrations, watched or []):
+    snapshot = list(held_runs(drive_root).values())  # one indexed read: owned registrations and copies are HELD rows
+    registrations = [row for row in snapshot if row.project_owned and (registration_engine(row), row.project_id) in retiring]
+    copies = [row for row in snapshot
+              # a remote run's host folder whose retention has ended and removal is due: its engine's pass
+              if (owns_remote_copy(row) and not copy_due(drive_root, row, live_task_ids=live_task_ids,
+                                                         recoverable_handles=recoverable_handles))
+              # or what waits there for room may come or its discard Let them go freed: the durable sweep alone
+              or (pending is not None and (room_owed(drive_root, row) or disposal_owed(drive_root, row)))]
+    for ref, (bound_runs, bound_pending, bound_registrations, bound_watched, bound_copies) in engine_groups(
+            runs, pending or [], registrations, watched or [], copies):
         outcomes.extend(_reconcile_engine(
             drive_root, bound_runs, engine_factory(ref, gateway_factory, attach=attach_remote), bound_pending if pending is not None else None,
             bound_registrations, deliberate_terminal=deliberate_terminal, live_task_ids=live_task_ids,
             recoverable_handles=recoverable_handles, replay_pending=replay_pending, watched=bound_watched,
             observe_pending=observe_pending, owner_stop=owner_stop, attach_remote=attach_remote,
             pause_claim_guard=pause_claim_guard, observe_only_runs=observe_only_runs,
-            report_transport_failure=report_transport_failure))
+            report_transport_failure=report_transport_failure, copies=bound_copies))
     return outcomes
+
+
+def delegate_wait_custody(drive_root: Any) -> Tuple[set, set]:
+    """Protection and exclusions for the current sweep's already-read custody rows."""
+    from itertools import chain
+
+    from ouroboros.delegate_recovery import continuation_handles, owner_restart_in_progress, recoverable_handles
+    from ouroboros.delegate_restart_records import RestartLook
+    from ouroboros.owner_wait import restore_owner_wait_allowed
+    from supervisor.queue import PENDING, RUNNING, _queue_lock
+
+    with _queue_lock:
+        pending_waits = [dict(task) for task in PENDING if task.get("_owner_wait_resume")]
+        # The worker cannot act before the warm grant removes this exact handoff under Q, before
+        # put(resume_granted). Since the sweep read its candidates first, new starts after the grant
+        # cannot be in this selection. Never subtract these ids from the physical live census.
+        detached = {str(task["id"]) for task in chain(pending_waits, (m.get("task") or {} for m in RUNNING.values()))
+                    if task.get("id") and isinstance(wait := task.get("_owner_wait_resume"), dict)
+                    and wait.get("without_delegates") is True and wait.get("state") == "waiting"
+                    and wait.get("wait_id") and wait.get("source_ref") and wait.get("task_attempt") == task.get("_attempt", 1)}
+    # Share only the receipt look, not the boot's bypass of the live owner-Restart latch.
+    look = RestartLook(drive_root)
+    continued = {str(task["id"]) for task in pending_waits
+                 if not owner_restart_in_progress(drive_root) and restore_owner_wait_allowed(
+                     drive_root, task, protect_delegates=True, boot_look=look)}
+    return recoverable_handles(drive_root, look=look) | continuation_handles(drive_root, continued), detached
+
+
+def retire_registrations(drive_root: Any, look: Callable[[], Optional[Tuple[Any, Any]]], *,
+                         gateway_factory: Optional[Callable[[], Any]] = None) -> None:
+    """The ``registration-retirement`` duty: every registration this installation still owns, engine by engine (#5845).
+
+    Each one asked reads its project's custody history, so the pass lasts as long as that history is; no settlement,
+    finish, Stop or Restart waits for it. ``look()`` gives the current ``(live task ids, protected handles)``, asked
+    again before each duty, and None once this generation stops serving: the rest stays owed for a later pass.
+    Attach-only."""
+    from ouroboros.delegate_continuation import still_continuable
+    from ouroboros.delegate_custody_current import held_runs, owed_registrations
+    from ouroboros.execution_domain import engine_factory, engine_groups, registration_engine
+
+    def current():  # an unknown live set is no answer: nothing is asked or retired on it
+        facts = look()
+        return None if facts is None or facts[0] is None else facts
+
+    if (facts := current()) is None:
+        return
+    # A registration is a project id on one engine: the same id on another engine is another registration.
+    snapshot, owed_rows = list(held_runs(drive_root).values()), owed_registrations(drive_root)
+    owned = {(registration_engine(row), row.project_id) for row in snapshot if row.project_owned and row.project_id}
+    owned |= {(registration_engine(row), str(row.get("project_id") or "")) for row in owed_rows}
+    in_use: set = set()  # asked before any history: one unsettled or continuable row keeps the whole project
+    for row in snapshot:
+        key = (registration_engine(row), row.project_id)
+        if (key in owned and key not in in_use and row.run_id
+                and (not row.settled or still_continuable(drive_root, row, facts[0], recoverable_handles=facts[1]))):
+            in_use.add(key)
+    due = [*(row for row in snapshot if row.project_owned and row.project_id
+             and (registration_engine(row), row.project_id) not in in_use),
+           *(row for row in owed_rows if (registration_engine(row), str(row.get("project_id") or "")) not in in_use)]
+    for ref, (rows,) in engine_groups(due):
+        if rows and current() is not None:
+            _reconcile_engine(drive_root, [], engine_factory(ref, gateway_factory or attach_only_gateway,
+                                                             attach=lambda: current() is not None),
+                              None, rows, deliberate_terminal="", live_task_ids=None, recoverable_handles=(),
+                              replay_pending=None, look=current)
 
 
 def _reconcile_engine(drive_root: Any, runs: List[RunCustody], gateway_factory: Callable[[], Any],
@@ -491,8 +536,9 @@ def _reconcile_engine(drive_root: Any, runs: List[RunCustody], gateway_factory: 
                       replay_pending: Optional[Callable[[], bool]], watched=(),
                       observe_pending: Optional[Callable[[], bool]] = None, owner_stop=None, settle_claims: bool = False,
                       attach_remote: bool | Callable[[], bool] = True, pause_claim_guard=None,
-                      observe_only_runs=(), report_transport_failure: bool = False) -> List[Dict[str, Any]]:
-    """``_reconcile_each``'s pass over one engine: its runs, pending invocations and registrations."""
+                      observe_only_runs=(), report_transport_failure: bool = False, copies=(),
+                      look=None) -> List[Dict[str, Any]]:
+    """``_reconcile_each``'s pass over one engine: its runs, pending invocations, named registrations and copies."""
     from ouroboros.delegate_engine_claims import close_stopped_empty, opted_in, paused_sweep_check
     from ouroboros.remote_stops import lookup_due, owed, resolve_owed_start, resolve_unsent_start, unsent
 
@@ -520,7 +566,7 @@ def _reconcile_engine(drive_root: Any, runs: List[RunCustody], gateway_factory: 
          "action": "invocation_retained", "reason": "replay_not_admitted"}
         for record in pending or []]
     watched = list(watched or ()) if reading else []
-    if not runs and not registrations and not watched and not owed_starts and (not pending or retained):
+    if not runs and not registrations and not copies and not watched and not owed_starts and (not pending or retained):
         return closed + retained  # no transport is opened for rows this pass may not read or replay
     pause_checks = {row["invocation_id"]: paused_sweep_check(drive_root, row, pause_claim_guard)
                     for row in (pending or ()) if opted_in(row)} if reading and pause_claim_guard else {}
@@ -535,7 +581,6 @@ def _reconcile_engine(drive_root: Any, runs: List[RunCustody], gateway_factory: 
             intents[row.run_id] = note_remote_stop_intent(row)
     gateway = None
     outcomes: List[Dict[str, Any]] = [*closed, *retained]
-    settlement_pending = any(not row.settled for row in runs)
     try:
         try:
             gateway = gateway_factory()
@@ -580,15 +625,13 @@ def _reconcile_engine(drive_root: Any, runs: List[RunCustody], gateway_factory: 
             observed = _observe_pending_invocation(drive_root, gateway, record, settle=settle_claims)
             if observed["action"] in ("accepted_start_bound", "invocation_closed"):  # in flight or unknown is no news
                 outcomes.append(observed)
-        # A newly settled run may make its project eligible. Collection of an
-        # already-settled run cannot: keep the pre-pass continuation deferral
-        # without reading all of that project's historical sharers again.
-        if registrations or settlement_pending:
-            _custody().retire_settled_registrations(drive_root, gateway, live_task_ids=live_task_ids,
-                                                  recoverable_handles=recoverable_handles)
+        if registrations:
+            _custody().retire_settled_registrations(
+                drive_root, gateway, live_task_ids=live_task_ids, recoverable_handles=recoverable_handles, look=look,
+                projects={str(row["project_id"] if isinstance(row, dict) else row.project_id) for row in registrations})
         from ouroboros.remote_retirement import owns_remote_copy, retire_settled_copies
 
-        copies = [row for row in registrations if owns_remote_copy(row)]
+        copies = [row for row in copies if owns_remote_copy(row)]
         if copies and (attach_remote() if callable(attach_remote) else attach_remote):
             outcomes.extend(retire_settled_copies(drive_root, copies, live_task_ids=live_task_ids,
                                                   recoverable_handles=recoverable_handles, gateway=gateway))

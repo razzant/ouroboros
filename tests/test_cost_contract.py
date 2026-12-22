@@ -831,6 +831,7 @@ COMPANION_COUNTERS = {
     "schedule-watch": ("replace",),  # the schedule table, written once with what one read observed
     "copy-retirement": ("writes",),  # a finished helper's copy released: the retirer's job row
     "review-copy-retirement": ("writes",),  # a checkout folder nothing names: its typed hold on the job row
+    "registration-retirement": ("open",),  # the engine's descriptor, read once a registration is due
 }
 
 
