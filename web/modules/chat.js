@@ -373,7 +373,7 @@ export function createChatInstance({
         updateCount: updateLiveCardCount, withStableViewport, get: id => liveCardRecords.get(id),
         mint: (msg, id) => (learnSubagentLineage(msg), getLiveCardRecord(id)),
         leaveFallback: msg => { const old = childBubbles.fallback(msg); return !old?.isConnected || leaveBubble(msg, old); },
-        show: (record, ts, opts) => { reanchorTaskCard(record, ts, opts); ensureLiveCardVisible(record, opts); },
+        show: (record, ts) => { reanchorTaskCard(record, ts); ensureLiveCardVisible(record); },
         watchPending: (record, key) => rowReceipts?.cardPending(record, key),
         observeCancel: (id, msg) => !isReplayActive() && markTaskCancelable(id, attemptOf(msg)),
         readReviews: hydrateCardReviews, syncHistory: () => scheduleHistorySync('settled') });
@@ -722,15 +722,15 @@ export function createChatInstance({
     function reanchorTaskCard(
         record,
         rawTs,
-        { suppressDomInsert = false, at, predecessor } = {},
+        { at, predecessor } = {},
         seen = new Set(),
     ) {
         if (!record || seen.has(record.groupId)) return false;
         seen.add(record.groupId);
         const parent = record.isSubagent && liveCardRecords.get(record.parentGroupId);  // a child alone: its own rows
-        if (parent) return reanchorTaskCard(parent, rawTs, { suppressDomInsert, at }, seen);
+        if (parent) return reanchorTaskCard(parent, rawTs, { at }, seen);
         if (!anchorCard(record, rawTs, at ?? (_historyRow?.ts === rawTs && _historyRow.history_position), predecessor)) return false;
-        if (suppressDomInsert || _syncPass1Active) {
+        if (_syncPass1Active) {
             record._anchorOrderDirty = true;
             return true;
         }
@@ -778,7 +778,7 @@ export function createChatInstance({
 
     // Keep early lane stamps without creating cards.
     const pendingCardLanes = new Map();
-    function noteToolMetrics(taskId, metrics, rawTs, { suppressDomInsert = false, attempt, recorded = false } = {}) {
+    function noteToolMetrics(taskId, metrics, rawTs, { attempt, recorded = false } = {}) {
         const facts = taskId && cardMetricFacts(metrics, replayOrder);
         if (!facts) return false;
         const record = liveCardRecords.get(taskId);
@@ -804,8 +804,8 @@ export function createChatInstance({
                 && renderLiveCardTimeline(record);
             updateLiveCardCount(record);
             renderLiveCardMeta(record);
-            reanchorTaskCard(record, anchor, { suppressDomInsert });
-            ensureLiveCardVisible(record, { suppressDomInsert });
+            reanchorTaskCard(record, anchor);
+            ensureLiveCardVisible(record);
             return Boolean(changed || liveCardProjectionChanged(before, record));
         });
     }
@@ -1393,11 +1393,8 @@ export function createChatInstance({
         return record;
     }
 
-    function ensureLiveCardVisible(
-        record,
-        { suppressDomInsert = false, reorderExisting = false } = {},
-    ) {
-        if (!record || suppressDomInsert || _syncPass1Active) return;
+    function ensureLiveCardVisible(record, { reorderExisting = false } = {}) {
+        if (!record || _syncPass1Active) return;
         const container = record.isSubagent ? ensureSubagentContainer(record.parentGroupId) : null;
         if (container) {
             replies.syncCard(record, true);
@@ -1527,11 +1524,11 @@ export function createChatInstance({
         }),
     });
 
-    function applyLiveCardState(summary, groupId, rawTs, options) {
-        return withStableViewport(() => applyLiveCardStateMutation(summary, groupId, rawTs, options));
+    function applyLiveCardState(summary, groupId, rawTs) {
+        return withStableViewport(() => applyLiveCardStateMutation(summary, groupId, rawTs));
     }
 
-    function applyLiveCardStateMutation(summary, groupId, rawTs, { suppressDomInsert = false } = {}) {
+    function applyLiveCardStateMutation(summary, groupId, rawTs) {
         const ts = normalizeLogTs(rawTs);
         const nextGroupId = groupId || activeLiveGroupId || 'active';
         const record = getLiveCardRecord(nextGroupId);
@@ -1548,7 +1545,7 @@ export function createChatInstance({
                 && (record.finished || _historyAppending
                     || Date.parse(rawTs) < Date.parse(record.latestSourceTs || ''))) {
             const changed = mergeHistoricalTimelineItem(record, summary, _historyRow, ts);
-            reanchorTaskCard(record, rawTs, { suppressDomInsert });
+            reanchorTaskCard(record, rawTs);
             if (changed) { renderLiveCardTimeline(record); updateLiveCardCount(record); }
             if (newest) syncCardHeadline(record);
             return changed || liveCardProjectionChanged(before, record);
@@ -1569,7 +1566,7 @@ export function createChatInstance({
                 if (!plainError && call.fact === 'settled' && summary.visible && summary.headline) placeToolDiagnostic(record, summary, ts, rawTs);
                 renderLiveCardTimeline(record);
                 updateLiveCardCount(record);
-                if (!record.isSubagent) reanchorTaskCard(record, rawTs, { suppressDomInsert });
+                if (!record.isSubagent) reanchorTaskCard(record, rawTs);
             }
             if (summary.modelExecution) takeExecution(record, summary.modelExecution);
             renderLiveCardMeta(record, summary.costProjection);
@@ -1589,7 +1586,7 @@ export function createChatInstance({
 
         if (!record.isSubagent) {
             if (!closedPhase) activeLiveGroupId = nextGroupId;
-            reanchorTaskCard(record, rawTs, { suppressDomInsert });
+            reanchorTaskCard(record, rawTs);
         }
         record.updates += 1;
         const wasFinished = record.finished;
@@ -1662,7 +1659,7 @@ export function createChatInstance({
         } else if (timelineUpdate === 'patch-at' && patchIndex !== -1) {
             timelineChanged = patchTimelineItemAt(record.items[patchIndex], record);
         }
-        ensureLiveCardVisible(record, { suppressDomInsert });
+        ensureLiveCardVisible(record);
         hideTypingIndicatorOnly();
         // Log task_done bypasses finishLiveCard; settle Cancel and its marker.
         if (record.finished) settleLiveCard(record, wasFinished);
@@ -1718,7 +1715,7 @@ export function createChatInstance({
             || liveCardProjectionChanged(before, record));
     }
 
-    function appendTaskSummaryToLiveCard(msg, { suppressDomInsert = false, currentOutcome = false, drawn = true } = {}) {
+    function appendTaskSummaryToLiveCard(msg, { currentOutcome = false, drawn = true } = {}) {
         const taskId = msg?.task_id || '';
         const rawTs = msg?.ts || msg?.revision || '';
         // Unkeyed summaries keep durable/log evidence but close no card.
@@ -1731,7 +1728,7 @@ export function createChatInstance({
         changed = applySuggestedName(msg) || changed;
         const finalizing = msg?.task_phase === 'finalizing' || msg?.outcome_final === false;
         // `currentOutcome` marks the host's composed selected ending: the count it carries is a record.
-        changed = noteToolMetrics(taskId, msg, rawTs, { suppressDomInsert, recorded: currentOutcome }) || changed;
+        changed = noteToolMetrics(taskId, msg, rawTs, { recorded: currentOutcome }) || changed;
         msg = { quiet_effective: record.quietEffective ?? record.historicalTerminal?.quiet_effective, ...msg };
         const view = portals.summary(record, msg, taskTerminalSummary(msg));
         changed = noteTaskDetails(record, msg) || changed;
@@ -1740,7 +1737,7 @@ export function createChatInstance({
         const visible = drawn && (!finalizing || !isReplayActive() || msg.system_type === 'task_summary');
         changed = applyLiveCardState(
             { ...view, visible, currentOutcome, costProjection: taskCostProjection(msg, rawTs) },
-            taskId, rawTs, { suppressDomInsert },
+            taskId, rawTs,
         ) || changed;
         return (!finalizing && finishLiveCard(taskId, view.phase)) || changed;
     }
@@ -2114,7 +2111,7 @@ export function createChatInstance({
                     }
                     if (admitCardMetadata(msg) !== undefined) continue;
                     if (attachReviewFromRow(msg, msg.ts, false, requestCursor) !== undefined) continue;
-                    if (attachCardRow(msg, msg.ts || '', { suppressDomInsert: true }) !== undefined) {
+                    if (attachCardRow(msg, msg.ts || '') !== undefined) {
                         cardRows.add(msg);  // pass 2 mounts it
                         continue;
                     }
@@ -2141,7 +2138,7 @@ export function createChatInstance({
                     }
                     if (msg.system_type === 'task_summary') {
                         if (endings.has(taskId) || msg.task_phase === 'unfinished') getLiveCardRecord(taskId);
-                        else appendTaskSummaryToLiveCard(msg, { suppressDomInsert: true });
+                        else appendTaskSummaryToLiveCard(msg);
                     }
                 } } finally { _syncPass1Active = false; _historyRow = null; }
 
