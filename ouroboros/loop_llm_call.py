@@ -1150,9 +1150,11 @@ def _rejected_return_cut(call, usage, msg, later_output_limit) -> bool:
     from ouroboros.loop_output_exhaustion import return_cut, returning
 
     finish = response_finish_reason(usage, msg)[1]
-    if not returning(call):  # before the trial, ordinary length cuts still use the ordinary recovery path
-        return finish == "incomplete"
-    return usage_reply_usability(usage, msg) == "unusable" or bool(return_cut(finish, later_output_limit, msg))
+    # A provider terminal can reject visible prose without a finish label. The
+    # existing usability decision leaves ordinary output-limit recovery intact.
+    if usage_reply_usability(usage, msg) == "unusable":
+        return True
+    return bool(return_cut(finish, later_output_limit, msg)) if returning(call) else finish == "incomplete"
 
 
 def _own_capture(capture: Any, prior_attempt_id: Optional[str]) -> Any:

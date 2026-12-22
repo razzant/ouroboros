@@ -953,6 +953,13 @@ def claim_return(call, reservation):
         raise PhysicalDispatchInterrupted("route_moved")
 
 
+def note_unconfirmed_claim(usage, attempt_id, model):
+    """The checkpoint alone proves neither dispatch nor release. Keep stronger evidence if recorded."""
+    if (usage.get("_pending_transport_outcome") or {}).get("physical_attempt_id") != attempt_id:
+        usage["_pending_transport_outcome"] = {"physical_attempt_id": attempt_id, "model": model,
+                                               "outcome": "unknown", "dispatch_unconfirmed": True}
+
+
 def return_interrupted(saved, usage):
     """An interrupted execution cannot grant itself the same trial, even when continued under a new task ID."""
     claim = saved.get("_return_claim")
@@ -965,8 +972,7 @@ def return_interrupted(saved, usage):
         return False
     usage["_return_claim"] = claim
     usage["_last_llm_error_kind"] = "provider_outcome_unknown"
-    usage.setdefault("_pending_transport_outcome", {"physical_attempt_id": claim["attempt_id"], "model": claim["model"],
-                                                    "outcome": "unknown"})
+    note_unconfirmed_claim(usage, claim["attempt_id"], claim["model"])
     return True
 
 

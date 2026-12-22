@@ -803,7 +803,7 @@ def test_wrap_up_at_return_claim_is_not_a_cancellation(main_call, monkeypatch, c
         usage = limit.accumulated_usage
         claim = usage.get("_return_claim") if stage == "primary" else usage.get("_output_exhaustion_recovery")
         if not attempts and claim and claim.get("attempt_id"):
-            attempts.append(claim["attempt_id"])
+            attempts.append(dict(claim))
             intent = request_cancel(ctx.drive_root, ctx.task_id, requested_stop_policy=STOP_POLICY_FINALIZE)
             write_owner_message(ctx.drive_root, REASON_OWNER_REQUESTED_FINALIZATION, ctx.task_id,
                                 msg_id=owner_stop_control_id(intent), kind=KIND_FINALIZE_NOW)
@@ -813,8 +813,16 @@ def test_wrap_up_at_return_claim_is_not_a_cancellation(main_call, monkeypatch, c
     monkeypatch.setattr(working_checkpoint, "_write", interrupt)
     run = _scripted_round(main_call, monkeypatch, [SIBLING], {
         A: [_overload(), _overload(), _says("wrap")], B: [_step(clock, 400), _says("wrap")]})
-    assert attempts and run.usage["reason_code"] == REASON_OWNER_REQUESTED_FINALIZATION
-    assert run.models[:2] == [A, B] and len(run.models) <= (3 if stage == "primary" else 4)
+    from ouroboros.transport_custody import reservation_released
+
+    claim, = attempts
+    assert reservation_released(claim, "task-one")
+    assert run.usage["reason_code"] == REASON_OWNER_REQUESTED_FINALIZATION
+    if stage == "primary":
+        assert run.models == [A, B, B] and "[OWNER_STOP]" in str(run.uploads[-1][0]["messages"])
+        assert run.text == "wrap"
+    else:
+        assert run.models == [A, B, A] and "wrap" not in run.text
 
 
 @pytest.mark.parametrize("write_failure", [False, True, "switch", "wrap", "persistent"])
@@ -968,18 +976,107 @@ def test_replacement_spare_needs_a_whole_reply_before_the_due_trial(main_call, m
     assert returned["status"] == "accepted_response" and returned["reason"] == "overload_return"
 
 
-@pytest.mark.parametrize("delay", [None, 337000])
-def test_incomplete_first_spare_cannot_supply_a_solve_or_switch(main_call, monkeypatch, clock, delay):
+@pytest.mark.parametrize("delay,repeat,third", [(None, False, False), (337000, False, False),
+                                               (None, True, False), (None, True, True)])
+def test_incomplete_first_spare_cannot_supply_a_solve_or_switch(main_call, monkeypatch, clock, delay, repeat, third):
     row, state = _cut()
     row["problem"]["context"] = {}
     row["message"].update(content="unfinished", tool_calls=_step(clock, 10, arguments='{"primary":"return"}')()[0]["message"]["tool_calls"])
-    run = _scripted_round(main_call, monkeypatch, [SIBLING], {
-        A: [_overload(delay)], B: [(row, state), _says("finished")]})
+    monkeypatch.setattr("ouroboros.loop._dispatch_tool_batch", lambda *a, **k: pytest.fail("rejected call reached dispatch"))
+
+    def primary():
+        return _says("unexpected") if any(p["model"] == B for p, _ in main_call[1].uploads) else _overload(delay)
+
+    run = _scripted_round(main_call, monkeypatch, [SIBLING, THIRD] if third else [SIBLING], {
+        A: [primary], B: [(row, state)] * (2 if repeat else 1) + [_says("finished")], C: [_says("alternative")]})
     # Without a date the existing transient burst can try the primary before the spare.
     first = run.models.index(B)
-    assert first >= 1 and run.models == [A] * first + [B, B] and run.text == "finished"
-    assert not run.usage["llm_call_refs"][first].get("usable_solve_response")
-    assert "NOT STARTED" in str(run.uploads[-1][0]["messages"]) and not run.usage.get("primary_return_results")
+    assert first >= 1 and run.models == [A] * first + [B, B] + ([C] if third else [])
+    rejected = run.usage["llm_call_refs"][first:first + (2 if repeat else 1)]
+    assert len(rejected) == (2 if repeat else 1) and not any(ref.get("usable_solve_response") for ref in rejected)
+    informed = str(run.uploads[first + 1][0]["messages"])
+    assert "NOT STARTED" in informed and not run.usage.get("primary_return_results")
+    assert "during the return trial" not in informed
+    if not repeat:
+        assert run.text == "finished"
+    elif third:
+        assert run.text == "alternative"
+    else:
+        assert "unfinished" not in run.text
+
+
+@pytest.mark.parametrize("reason", ["content_filter", None, "max_output_tokens"])
+def test_responses_spare_keeps_incomplete_evidence_out_of_salvage(main_call, monkeypatch, clock, reason):
+    from ouroboros import openai_responses
+    from ouroboros.observability import latest_llm_response_text
+
+    ctx = main_call[0]
+    chat = ctx.llm.chat
+    # Keep the scripted sender's physical receipts; substitute the Responses adapter's
+    # normalized message and terminal facts at the chat boundary, before persistence.
+    replies = []
+
+    def answer(**kwargs):
+        msg, usage = chat(**kwargs)
+        if kwargs["model"] != SIBLING:
+            return msg, usage
+        replies.append(kwargs["messages"][:])
+        body = {"status": "incomplete", "incomplete_details": {"reason": reason}, "output": [
+            {"type": "message", "content": [{"type": "output_text", "text": "spare fragment"}]}]}
+        if len(replies) > 1:
+            body.update(status="completed", output=[{"type": "message", "content": [{"type": "output_text", "text": "whole"}]}])
+        completion, facts = openai_responses.completion_view(body)
+        choice, = completion["choices"]
+        return choice["message"], {**usage, **facts, "response_finish_reason": choice["finish_reason"]}
+
+    monkeypatch.setattr(ctx.llm, "chat", answer)
+    # End the outage at the non-redial terminal rather than waiting out its real clock.
+    monkeypatch.setattr("ouroboros.loop._transport_wait_step", lambda *a, **k: False)
+    run = _scripted_round(main_call, monkeypatch, [SIBLING], {A: [_overload(), _BAD], B: [_says("stub")]})
+    assert replies
+    if reason == "max_output_tokens":
+        assert run.text == "whole" and "spare fragment" in str(replies[1])
+    else:
+        assert latest_llm_response_text(ctx.drive_root, "task-one") == "spare fragment"
+        assert latest_llm_response_text(ctx.drive_root, "task-one", for_answer=True) == ""
+        assert "spare fragment" not in run.text
+
+
+@pytest.mark.parametrize("before_dispatch", [True, False])
+def test_restored_unconfirmed_alternative_reports_its_own_attempt(main_call, monkeypatch, clock, before_dispatch):
+    from ouroboros import loop_output_exhaustion as recovery, working_checkpoint
+
+    ctx, gateway, owner, events, *_ = main_call
+    frozen = []
+
+    original = recovery._StepAttempts.__call__
+
+    def claim(step, reservation):
+        original(step, reservation)
+        if before_dispatch:
+            frozen.append(working_checkpoint.read_working(ctx.drive_root, "task-one", 1)[1])
+
+    monkeypatch.setattr(recovery._StepAttempts, "__call__", claim)
+
+    def alternative():
+        if not before_dispatch:
+            frozen.append(working_checkpoint.read_working(ctx.drive_root, "task-one", 1)[1])
+        return _says("later")
+
+    run = _scripted_round(main_call, monkeypatch, [SIBLING], {A: [_overload(), _overload()], B: [_step(clock, 400), alternative]})
+    assert run.models == [A, B, A, B]
+    saved, = frozen
+    attempt = saved["usage"][recovery.KEY]["attempt_id"]
+    saved["_working_handoff"] = {"source_task_id": "task-one", "from_attempt": 1, "boundary": "ready", "cause": "worker_crash"}
+    tools = _sibling_main(monkeypatch, ctx, owner, [SIBLING])
+    tools._ctx.task_attempt = 2
+    monkeypatch.setattr("ouroboros.loop._load_working_recovery", lambda *_: saved)
+    _, usage, _, trace = _run_sibling_loop(ctx, tools, events)
+    assert len(gateway.uploads) == 4
+    assert usage["terminal_provider_cause"] == "provider_outcome_unknown"
+    assert usage["_pending_transport_outcome"]["physical_attempt_id"] == attempt
+    assert "dispatch" in usage["terminal_provider_notice"].lower() and "unconfirmed" in usage["terminal_provider_notice"]
+    assert trace["forced_finalization"]["source"] == "provider_outcome_unknown_no_resend"
 
 
 def test_return_settles_against_sent_engine_even_after_main_moved(monkeypatch, clock):

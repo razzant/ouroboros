@@ -625,16 +625,13 @@ def _timeout_repeat_handover(limit_ctx: Any, transport_wait: Any, llm_trace: Dic
 
 
 def _output_exhausted_notice(facts: Any) -> str:
-    """The one host fact the next ordinary round reads after a reply that ended on its
-    output limit before any visible text or tool call; no retry, no provider terminal.
-
-    Names only what that attempt's own records carry (``_usage_response.output_exhaustion_facts``):
-    the allowance its receipt shows was sent and the reasoning tokens its provider reported.
-    Byte-stable apart from those numbers; how to continue stays Ouroboros's decision (BIBLE P5).
+    """Describe a rejected reply by its raw reference and unstarted calls, or an empty
+    output cut by its sent allowance and reported reasoning tokens. A fallback can
+    need this notice before any trial. How to continue stays Ouroboros's decision.
     """
     facts = facts if isinstance(facts, dict) else {}
     if facts.get("trial_cut"):
-        return (f"[SYSTEM NOTICE]\nThe reply during the return trial ended {facts['trial_cut']}. Its partial reply was not "
+        return (f"[SYSTEM NOTICE]\nThe provider ended the previous reply {facts['trial_cut']}. Its partial reply was not "
                 f"accepted. Tool calls NOT STARTED: {facts['not_started']}. Raw reply: {facts['raw_reply']}.")
     sent, reasoning = facts.get("sent_allowance_tokens"), facts.get("reasoning_tokens")
     return ("[SYSTEM NOTICE]\nThe provider ended your previous reply on its length limit before any "
