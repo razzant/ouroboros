@@ -1,130 +1,107 @@
-# The desktop window on a real Windows desktop.
-#
-# WHAT A GREEN CHECK HERE SAYS. On a hosted Windows runner, at the display size this
-# job sets and 100 % scale, a real pywebview window asked for more than its screen
-# shows opens outside the screen's working area without the launcher's fit and inside
-# it with the fit (ouroboros/launcher_window_chrome.py `fit_to_work_area`). The job
-# summary prints both measurements. It does NOT say anything about another display
-# scale (a hosted runner cannot change its DPI, so 125 % and 150 % stay unmeasured),
-# and it runs only the fit's resize: a minimum larger than the screen (WinForms
-# itself limits it on a one-screen runner), the move of a form that hangs over an
-# edge and a form Windows opened maximized are covered by the stand-in test alone.
-# A separate job shows the shipped page in a real EdgeChromium window, served by a
-# fixture server with no optional skill installed, and presses Dashboard > Logs
-# "Open recent requests" beside the populated rail and Clear, measuring the band
-# before and after. In the separate Beautiful Context window over an invented
-# local archive it checks the selected project's requests, comparison,
-# token receipt wording and clearing of the comparison on a room switch. Its
-# screenshots and JUnit describe that run, not the installed app or a live provider.
-#
-# WHY ITS OWN WORKFLOW. The test lanes of ci.yml install no desktop packages (the
-# `test` profile of .github/actions/setup-python-env has no `desktop` extra), so the
-# home test's native case skips there on every OS. Installing pywebview into every
-# test job would change what all of them import. Each job here installs the
-# `build` profile, which carries the `desktop` extra, and runs one named case;
-# a skip is a failure here, since a skipped case proves nothing.
-#
-# WHEN. On request and on every `v*` release tag, as the owner chose for cloud tests
-# (2026-10-16, the header of ci.yml): never on a branch push or a pull request. A tag
-# is where a changed pywebview or pythonnet pin is measured again; whoever changes
-# them between tags runs this by hand (`gh workflow run desktop-window.yml --ref
-# <branch>` once the default branch carries the file). Only synthetic local data
-# and test evidence are written, on the runner.
-name: Desktop window (Windows)
-
-on:
-  push:
-    tags: ['v*']
-  workflow_dispatch:
-
+name: Windows review checkout comparison
+on: workflow_dispatch
 permissions:
   contents: read
-
-concurrency:
-  group: desktop-window-${{ github.sha }}
-  cancel-in-progress: true
-
 jobs:
-  native-window:
-    name: native window fits its screen (Windows, 100 %)
+  compare:
+    if: github.repository == 'razzant/ouroboros' && github.ref == 'refs/heads/qa/7147-paths-f3608063'
     runs-on: windows-latest
-    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - sha: 32e94e57c0b4de0933fa679a65ab311f616f24fc
+            tree: a0c4873dd41be9420ad4bc637a6f171236d3006f
+          - sha: f36080639eb3a2f5681c0676b18d352c32674c70
+            tree: e49fafb78fee9871e15964e85abcdab90a0a88b1
+          - sha: 66f58745071288a6d901575d1d8aa1cb71817943
+            tree: 2427c4ee451c5da5eb06f323dc6e7515fcea0631
+    defaults:
+      run:
+        shell: bash
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: ./.github/actions/setup-python-env
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          profile: build
-          interpreter: shipped  # the Python the packaged launcher and its window run on
-      # The laptop of razzant/ouroboros#3204. A runner that refuses the size keeps its
-      # own: the case below measures whatever screen it gets and prints it.
-      - name: Set the display to 1366x768
-        shell: pwsh
-        run: |
-          try { Set-DisplayResolution -Width 1366 -Height 768 -Force } catch { Write-Host "display size kept: $_" }
-          Add-Type -AssemblyName System.Windows.Forms
-          $screen = [System.Windows.Forms.Screen]::PrimaryScreen
-          Write-Host "screen $($screen.Bounds.Width)x$($screen.Bounds.Height), working area $($screen.WorkingArea.Width)x$($screen.WorkingArea.Height)"
-      - name: Open a real oversized window without and with the fit
-        shell: pwsh
-        env:
-          PYTHONUTF8: '1'
-          OUROBOROS_WINDOWS_DESKTOP_QA: '1'  # the case opens real windows: opt-in everywhere else
-        run: |
-          python -m pytest -o addopts="" -o junit_family=xunit1 -q -rs -s -p no:randomly --junitxml=native-window.xml `
-            "tests/test_launcher_window_chrome.py::test_on_windows_a_real_oversized_window_opens_inside_its_screen_only_with_the_fit"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          [xml]$report = Get-Content native-window.xml
-          $suite = $report.SelectSingleNode('//testsuite')
-          $measured = $report.SelectSingleNode('//property[@name="form_and_working_area_ltrb"]')
-          if ([int]$suite.tests -ne 1 -or [int]$suite.skipped -ne 0 -or -not $measured) {
-            Write-Host "::error::the native case did not run: tests=$($suite.tests) skipped=$($suite.skipped)"
-            exit 1
-          }
-          "### A real window on Windows, left/top/right/bottom`n`n``````json`n$($measured.value)`n``````" >> $env:GITHUB_STEP_SUMMARY
-
-  native-context-report:
-    name: Beautiful Context offline window (Windows WebView2)
-    runs-on: windows-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
+          ref: ${{ matrix.sha }}
           persist-credentials: false
+      - name: Identify the subject and prepare the normal CI temp root
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD)" = '${{ matrix.sha }}'
+          test "$(git rev-parse 'HEAD^{tree}')" = '${{ matrix.tree }}'
+          git version
+          python -c 'import tempfile,pathlib,os; p=pathlib.Path(tempfile.gettempdir()).resolve(); print("Original root length",len(str(p))); print("QA_PROFILE="+str(p),file=open(os.environ["GITHUB_ENV"],"a",encoding="utf-8"))'
+          echo "TEMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+          echo "TMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
       - uses: ./.github/actions/setup-python-env
         with:
-          profile: build
           interpreter: shipped
-      - name: Compare two requests and switch rooms in the native viewer
-        shell: pwsh
-        env:
-          PYTHONUTF8: '1'
-          OUROBOROS_WINDOWS_DESKTOP_QA: '1'
-          OUROBOROS_CONTEXT_REPORT_QA_ARTIFACT_DIR: ${{ runner.temp }}/native-context-report
+          install-project: 'false'
+      - name: Measure both temp roots without changing any test
         run: |
-          $evidence = $env:OUROBOROS_CONTEXT_REPORT_QA_ARTIFACT_DIR
-          New-Item -ItemType Directory -Force -Path $evidence | Out-Null
-          $xml = Join-Path $evidence 'native-context-report.xml'
-          python -m pytest -o addopts="" -o junit_family=xunit1 -q -rs -s -p no:randomly "--junitxml=$xml" `
-            'tests/test_context_report_native_window.py::test_native_beautiful_context_switches_to_single_request_project'
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          [xml]$report = Get-Content -Raw -Encoding UTF8 $xml
-          $suite = $report.SelectSingleNode('//testsuite')
-          $measured = $report.SelectSingleNode('//testcase/properties/property[@name="native_context_report"]')
-          if ([int]$suite.tests -ne 1 -or [int]$suite.skipped -ne 0 -or -not $measured) {
-            Write-Host "::error::the native viewer case did not run: tests=$($suite.tests) skipped=$($suite.skipped)"
-            exit 1
-          }
-          foreach ($name in @('logs-entry.png', 'logs-entry-answered.png', 'a-compared.png', 'b-after-switch.png')) {
-            if (-not (Test-Path -LiteralPath (Join-Path $evidence $name) -PathType Leaf)) {
-              Write-Host "::error::missing native screenshot: $name"
-              exit 1
-            }
-          }
-          "### Beautiful Context on Windows WebView2`n`n``````json`n$($measured.value)`n``````" >> $env:GITHUB_STEP_SUMMARY
-      - name: Keep native screenshots and JUnit
-        if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: native-context-report-windows
-          path: ${{ runner.temp }}/native-context-report/
-          if-no-files-found: error
+          python - <<'PY'
+          import os, sys, subprocess as sp, pathlib, tempfile, xml.etree.ElementTree as ET
+          from ouroboros import store
+          P = pathlib.Path
+          assert sys.version_info[:3] == (3, 12, 15), sys.version
+          runner = P(os.environ['RUNNER_TEMP']).resolve()
+          assert P(tempfile.gettempdir()).resolve() == runner
+          profile = P(os.environ['QA_PROFILE']).resolve()
+          assert profile != runner and len(str(profile)) > len(str(runner))
+          probe = runner / 'probe.sqlite'
+          probe.touch(exist_ok=False)
+          assert store._journal_mode(probe, store.TIER_ENFORCED) == 'WAL'
+          ids = ['tests/test_review_explicit_continuation.py::test_a_released_read_only_checkout_is_materialized_again_from_its_record_before_the_successor_start',
+                 'tests/test_review_explicit_continuation.py::test_a_continued_read_only_seat_gets_the_authors_frames_back_with_its_sources',
+                 'tests/test_review_explicit_continuation.py::test_a_continued_read_only_seat_whose_frozen_frame_is_gone_continues_without_it[before_the_choice]',
+                 'tests/test_review_explicit_continuation.py::test_a_continued_read_only_seat_whose_frozen_frame_is_gone_continues_without_it[at_the_restoration]',
+                 'tests/test_review_explicit_continuation.py::test_an_older_collection_of_the_settled_wave_leaves_a_continued_seats_restored_frame',
+                 'tests/test_review_explicit_continuation.py::test_a_released_checkout_whose_sources_are_gone_is_refused_before_any_choice',
+                 'tests/test_review_explicit_continuation.py::test_a_recorded_choice_whose_checkout_cannot_be_rebuilt_stays_decided_unsent_until_repeated',
+                 'tests/test_review_explicit_continuation.py::test_a_carried_successor_start_replayed_after_a_restart_restores_its_pruned_checkout_before_the_post',
+                 'tests/test_review_explicit_continuation.py::test_a_replay_whose_checkout_cannot_be_restored_is_not_posted_and_stays_pending',
+                 'tests/test_review_explicit_continuation.py::test_a_recorded_continue_successor_continues_its_predecessors_released_seat_and_owns_the_checkout',
+                 'tests/test_review_explicit_continuation.py::test_a_pass_that_judged_the_old_checkout_keeps_one_restored_under_the_custody_lock',
+                 'tests/test_review_explicit_continuation.py::test_an_existing_checkout_is_held_for_the_deciding_task_against_a_pass_that_already_judged_it[successor]',
+                 'tests/test_review_explicit_continuation.py::test_an_existing_checkout_is_held_for_the_deciding_task_against_a_pass_that_already_judged_it[same_owner]',
+                 'tests/test_review_explicit_continuation.py::test_a_gate_continuation_on_the_reviewed_bytes_posts_with_every_paged_view[released]',
+                 'tests/test_review_explicit_continuation.py::test_a_partial_checkout_with_unreadable_pinned_source_is_not_sent[offer]',
+                 'tests/test_review_explicit_continuation.py::test_a_partial_checkout_with_unreadable_pinned_source_is_not_sent[start]',
+                 'tests/test_review_explicit_continuation.py::test_two_selected_seats_share_one_restored_checkout[choice-two-sessions]',
+                 'tests/test_review_explicit_continuation.py::test_two_selected_seats_share_one_restored_checkout[interrupted-two-sessions]',
+                 'tests/test_review_explicit_continuation.py::test_two_selected_seats_share_one_restored_checkout[post-two-sessions]',
+                 'tests/test_review_explicit_continuation.py::test_an_exact_gate_continuation_left_unobserved_keeps_its_checkout_until_its_seat_settles',
+                 'tests/test_review_explicit_continuation.py::test_two_selected_seats_share_one_restored_checkout[unknown-reader-two-sessions]']
+          assert len(set(ids)) == len(ids) == 21
+          for key, root in [('official', runner), ('profile', profile)]:
+              xml = runner / (key+'.xml')
+              print('Starting', key, sys.version, 'prefix', len(str(root)), flush=True)
+              rc = sp.call([sys.executable, '-m', 'pytest', '-o', 'addopts=', '-vv', '--tb=short', '-rfs', '--junitxml='+str(xml), *ids], env=dict(os.environ, TEMP=str(root), TMP=str(root), TMPDIR=str(root)))
+              rows = list(ET.parse(xml).iter('testcase'))
+              assert sorted(r.get('name') for r in rows) == sorted(s.split('::')[1] for s in ids)
+              assert not any(r.find('skipped') is not None or r.find('error') is not None for r in rows)
+              failed = [r.get('name') for r in rows if r.find('failure') is not None]
+              print('Outcome', key, rc, len(rows), failed, flush=True)
+              if key == 'official':
+                  official_ok = rc == 0 and not failed
+              else:
+                  assert rc in (0, 1) and bool(failed) == bool(rc)
+          # A fresh throwaway Git worktree in each probe. Only the process option changes.
+          for length, option in [(231, 'false'), (260, 'false'), (260, 'true')]:
+              home = P(tempfile.mkdtemp(dir=runner)).resolve()
+              def git(*args, check=True):
+                  return sp.run(['git', '-c', 'core.longpaths='+option, *args], cwd=home, text=True, stdout=sp.PIPE, stderr=sp.PIPE, check=check)
+              git('init', '-q')
+              git('-c', 'user.name=Probe', '-c', 'user.email=probe@example.invalid', 'commit', '--allow-empty', '-qm', 'probe')
+              rel = P('.review-drive') / 'receptive-author' / ('a'*64+'.txt')
+              wt = home / ('x' * (length-len(str(home))-len(str(rel))-2))
+              git('worktree', 'add', '--detach', str(wt), 'HEAD')
+              target = wt / rel
+              assert len(str(target)) == length
+              target.parent.mkdir(parents=True)
+              target.write_text('synthetic')
+              out = git('worktree', 'remove', '--force', str(wt), check=False)
+              print('Probe', length, option, out.returncode, out.stderr, 'left', target.exists(), 'folder', wt.exists(), 'registered', str(wt).replace(chr(92), '/') in git('worktree', 'list', '--porcelain').stdout, flush=True)
+          assert official_ok, 'official Windows temp failed'
+          PY
