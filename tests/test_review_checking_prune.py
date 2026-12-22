@@ -1123,6 +1123,8 @@ def test_an_ended_tasks_copy_its_capture_refuses_stays_whole(tmp_path, monkeypat
     _custody(monkeypatch)
     path, pointer = area.parent / "checking.json", (area / ".git").read_text(encoding="utf-8")
     if obstacle == "symlinked_git":  # a copy made before its marker recorded where Git keeps it
+        if os.name == "nt":
+            pytest.skip("symlinks need privileges on Windows")
         path.write_text(json.dumps({key: value for key, value in json.loads(path.read_text(encoding="utf-8")).items()
                                     if key != "git"}), encoding="utf-8")
         (area / ".git").unlink()

@@ -8,13 +8,14 @@ the end of its whole task: a real task proven over, with no start pending and no
 a terminal in its custody, whatever folder they name. A copy without a receipt goes only once
 its one save, whole and read back, has a receipt of its own. Age, an empty lookup or another
 operation's receipt releases nothing. Each seat is decided under its cross-process lock, which
-workers also take to prepare, refresh and capture it, so a review that starts or ends during
-a pass is never deleted under itself. Threads live with their task. A held one-shot copy
-stays for a live author or the Skills continuation door, within recorded run limits. Failed
-captures retry; what no proof and no save covers stays regardless of age, with its typed
-reason. Only unmarked materialization leftovers expire; a refresh's staging goes once its
-seat's lock is free, and an older body's staging inside a seat at once (a pristine copy).
-Evidence, markers and the frozen views needed by uncaptured copies stay.
+workers also take to prepare, refresh, hand on and capture it, so a pass never removes a copy
+in the middle of these; the custody row of a review's start is written after them, outside
+that lock. Threads live with their task. A held one-shot copy stays for a live author or the
+Skills continuation door, within recorded run limits. Failed captures retry; what no proof and
+no save covers stays regardless of age, with its typed reason. Only unmarked materialization
+leftovers expire; a refresh's staging goes once its seat's lock is free, and an older body's
+staging inside a seat at once (a pristine copy). Evidence, markers and the frozen views needed
+by uncaptured copies stay.
 
 The views pass runs once per process (``views_since``: when the process began), under the
 lock (``.views.lock`` beside ``views/``) a freeze takes to reuse or publish a view. It removes
