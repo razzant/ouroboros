@@ -21,10 +21,11 @@ and a list of packs (``multi-pack-index``, a cache) that names a half-removed on
 Then a marked store is made whole: what any commit it holds needs and it lacks is brought from the remotes that promised
 it, and the mark goes once nothing is missing but what nothing in use needs and no remote that answers has. In that
 order, since ``git gc`` in an unmarked store fails on the first missing object, and a commit that lost its promise
-could not be read: not even an explicit fetch brings the rest once a ref names it. A pack Git marked (``.promisor``)
-counts as a mark, so what a filtered fetch still under way leaves behind is completed by the next pass, from the app's
-update source. So is an unmarked store in which the collection failed on a missing object (a mark taken off by hand).
-After objects came Git decides about a collection once more.
+could not be read: not even an explicit fetch brings the rest once a ref names it. What wakes a pass is a pack such a
+fetch brought (it has a ``.promisor`` note), not the words in the configuration: Git writes those before the transfer,
+and taken off meanwhile they would leave the task that fetches without its files. What a fetch still under way leaves
+behind is completed by the next pass, from the app's update source. So is an unmarked store in which the collection
+failed on a missing object (a mark taken off by hand). After objects came Git decides about a collection once more.
 
 A store that cannot be completed keeps its mark, is still packed, and its row says so (Storage, beside the program).
 Only a checkout the app manages (``ouroboros-managed.json``) is looked at: a developer's own clone, partial by choice
@@ -48,7 +49,6 @@ NAME = "body_git"
 # this job looks closer; Git then decides by the repository's configuration.
 PACKS, LOOSE_IN_ONE_FOLDER = 50, 27
 _WORDS = 300  # of the reasons Git gave, kept on the row: the last ones, where it stopped
-_MARK = re.compile(rb"^[ \t]*(?:promisor|partialclone(?:filter)?)[ \t]*(?:=|$)", re.IGNORECASE | re.MULTILINE)
 _MARK_KEYS = r"^(remote\..*\.(promisor|partialclonefilter)|extensions\.partialclone|core\.partialclonefilter)$"
 
 
@@ -89,7 +89,7 @@ def _packs(repo: pathlib.Path) -> pathlib.Path:
 
 def _seen(repo: pathlib.Path) -> Dict[str, Any]:
     """What a look reads, no process started: how many packs no ``.keep`` holds and which they are (a digest of their
-    names), one fan-out folder's loose objects, a mark."""
+    names), one fan-out folder's loose objects, and whether a filtered fetch has landed (``marked``)."""
     names = os.listdir(_packs(repo))
     kept = {name[:-5] for name in names if name.endswith(".keep")}
     packs = sorted(name for name in names if name.endswith(".pack") and name[:-5] not in kept)
@@ -98,8 +98,7 @@ def _seen(repo: pathlib.Path) -> Dict[str, Any]:
     except FileNotFoundError:
         loose = 0
     return {"packs": len(packs), "which": hashlib.sha256("".join(packs).encode("utf-8")).hexdigest()[:16], "loose": loose,
-            "marked": any(name.startswith("pack-") and name.endswith(".promisor") for name in names)
-            or bool(_MARK.search((repo / ".git" / "config").read_bytes()))}
+            "marked": any(name.startswith("pack-") and name.endswith(".promisor") for name in names)}
 
 
 def backlog(root: Any) -> bool:

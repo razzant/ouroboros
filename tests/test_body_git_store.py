@@ -85,6 +85,7 @@ def world(tmp_path, monkeypatch):
         f"commit refs/heads/main\ncommitter t <t@example.invalid> {1600000000 + n} +0000\ndata 1\nx\n"
         f"M 100644 inline f{n % 7}.txt\ndata {len(str(n))}\n{n}\n" for n in range(40)))
     git(tmp_path, "clone", "-q", server.as_uri(), str(body))
+    git(body, "config", "maintenance.auto", "false")  # a test's own fetch starts no upkeep in the background
     (body / ".git" / "ouroboros-managed.json").write_text(json.dumps(
         {"managed_repo_dir": str(body), "managed_remote_url": server.as_uri()}), encoding="utf-8")
     (root / "state").mkdir(parents=True)
@@ -332,6 +333,17 @@ def test_each_of_two_remotes_brings_what_only_it_holds(world, tmp_path):
     assert world.reads(here, "here") and world.reads(there, "there")
 
 
+def test_a_filtered_fetch_under_way_keeps_its_promise(world):
+    """Git writes the mark before the pack arrives; a pass in between would leave the fetching task without its files."""
+    named = world.foreign("named")
+    away = world.server.rename(world.server.with_name("away.git"))
+    assert git(world.body, "fetch", "-q", "--filter=blob:none", world.url, named, check=False).returncode != 0
+    assert world.marked() and not world.due(), "marked, and nothing has landed"
+    away.rename(world.server)
+    world.filtered(named)
+    assert world.due() and world.pass_() == "done" and not world.marked() and world.reads(named, "named")
+
+
 @pytest.mark.parametrize("moment", ["while a walk runs", "after its answer", "while the mark goes"])
 def test_a_filtered_fetch_that_lands_during_the_pass_is_completed_too(world, tmp_path, monkeypatch, moment):
     """By this pass, also from an address it did not know, whether its last walk saw what landed or not. After that walk:
@@ -460,7 +472,7 @@ def test_what_a_killed_repack_left_goes_and_a_running_ones_files_stay(world):
     for path in (*dead, *live):
         path.write_bytes(b"a whole copy")
     assert not world.due(), "a running repack's own note is no mark"
-    git(world.body, "config", "remote.x.promisor", "true")
+    world.filtered(world.foreign("named"))
     assert world.pass_() == "done" and not world.marked()
     assert not any(path.exists() for path in dead) and all(path.exists() for path in live)
 
@@ -468,8 +480,8 @@ def test_what_a_killed_repack_left_goes_and_a_running_ones_files_stay(world):
 def test_a_damaged_checkout_inside_another_repository_never_reaches_that_one(world):
     around = world.body.parent
     git(around, "init", "-q")
-    for repo in (around, world.body):
-        git(repo, "config", "remote.x.promisor", "true")
+    git(around, "config", "remote.x.promisor", "true")
+    world.filtered(world.foreign("named"))
     (world.body / ".git" / "HEAD").unlink()
     before = (around / ".git" / "config").read_bytes()
     assert world.due() and world.pass_() == "failed" and (around / ".git" / "config").read_bytes() == before
@@ -482,7 +494,7 @@ def test_a_pass_reads_the_store_at_the_quiet_disk_tier_and_gives_it_back(world, 
     order, run = [], body_git_store._git
     monkeypatch.setattr(storage, "utility_io", lambda: order.append("taken") or (lambda: order.append("back")))
     monkeypatch.setattr(body_git_store, "_git", lambda *args, **kw: order.append("git") or run(*args, **kw))
-    git(world.body, "config", "remote.x.promisor", "true")
+    world.filtered(world.foreign("named"))
     assert world.pass_() == "done" and order[0] == "taken" and order[-1] == "back" and "git" in order[1:-1]
 
 
@@ -504,7 +516,7 @@ def test_a_failed_collection_is_not_repeated_at_every_look(world, monkeypatch):
 
     monkeypatch.setattr(body_git_store, "_missing", lambda repo, **_scope: (_ for _ in ()).throw(
         body_git_store.GitRefused("unreadable")))
-    git(world.body, "config", "remote.x.promisor", "true")
+    world.filtered(world.foreign("named"))
     assert world.pass_() == "failed" and world.row()["errors"][0] == "unreadable" and not world.due()
 
 
