@@ -977,7 +977,7 @@ def test_replacement_spare_needs_a_whole_reply_before_the_due_trial(main_call, m
 
 
 @pytest.mark.parametrize("delay,repeat,third", [(None, False, False), (337000, False, False),
-                                               (None, True, False), (None, True, True)])
+                                               (None, True, False), (None, True, True), (None, "length", True)])
 def test_incomplete_first_spare_cannot_supply_a_solve_or_switch(main_call, monkeypatch, clock, delay, repeat, third):
     row, state = _cut()
     row["problem"]["context"] = {}
@@ -987,8 +987,15 @@ def test_incomplete_first_spare_cannot_supply_a_solve_or_switch(main_call, monke
     def primary():
         return _says("unexpected") if any(p["model"] == B for p, _ in main_call[1].uploads) else _overload(delay)
 
+    spare = [(row, state)]
+    if repeat == "length":
+        limited, _ = _cut()
+        limited["message"] = row["message"]
+        spare.extend([(limited, state), _BAD])
+    elif repeat:
+        spare.append((row, state))
     run = _scripted_round(main_call, monkeypatch, [SIBLING, THIRD] if third else [SIBLING], {
-        A: [primary], B: [(row, state)] * (2 if repeat else 1) + [_says("finished")], C: [_says("alternative")]})
+        A: [primary], B: spare + [_says("finished")], C: [_says("alternative")]})
     # Without a date the existing transient burst can try the primary before the spare.
     first = run.models.index(B)
     assert first >= 1 and run.models == [A] * first + [B, B] + ([C] if third else [])

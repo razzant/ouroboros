@@ -955,7 +955,8 @@ def claim_return(call, reservation):
 
 def note_unconfirmed_claim(usage, attempt_id, model):
     """The checkpoint alone proves neither dispatch nor release. Keep stronger evidence if recorded."""
-    if (usage.get("_pending_transport_outcome") or {}).get("physical_attempt_id") != attempt_id:
+    pending = usage.get("_pending_transport_outcome")
+    if not isinstance(pending, dict) or pending.get("physical_attempt_id") != attempt_id:
         usage["_pending_transport_outcome"] = {"physical_attempt_id": attempt_id, "model": model,
                                                "outcome": "unknown", "dispatch_unconfirmed": True}
 

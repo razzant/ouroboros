@@ -1499,8 +1499,9 @@ def provider_recovery_hint(accumulated_usage: Dict[str, Any], *, kind: str | Non
         return (" An earlier request in this saved round may have been sent and has no terminal provider outcome. "
                 "The saved record does not establish how many requests were sent or what they cost. "
                 "No further retry or paid fallback was sent; either could duplicate work.")
-    if kind == "provider_outcome_unknown" or accumulated_usage.get("_pending_transport_outcome"):
-        if (accumulated_usage.get("_pending_transport_outcome") or {}).get("dispatch_unconfirmed"):
+    pending = accumulated_usage.get("_pending_transport_outcome")
+    if kind == "provider_outcome_unknown" or pending:
+        if isinstance(pending, dict) and pending.get("dispatch_unconfirmed"):
             return " Dispatch and outcome are unconfirmed. The request was not repeated because it may have been sent."
         if accumulated_usage.get("transport_recovery"):
             return (" An earlier dispatched attempt still has no confirmed provider outcome. "

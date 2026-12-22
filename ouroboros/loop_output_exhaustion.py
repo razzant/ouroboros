@@ -639,13 +639,17 @@ def returning(ctx):
     return (getattr(ctx.tools._ctx, "route_choice", None) or {}).get("overload_trial")
 
 
+def requires_whole_reply(ctx):
+    """The return and the recovery of an already rejected spare both need a whole reply.
+    The latter carries no permission to try the primary, even when the next cut changes type.
+    """
+    first = (ctx.accumulated_usage.get(KEY) or {}).get("first") or {}
+    return bool(returning(ctx) or first.get("trial_cut"))
+
+
 def return_context(ctx):
     """The response writer runs before adoption, including on the very first spare."""
-    if returning(ctx) or (getattr(ctx.tools._ctx, "route_choice", None) or {}).get("overload_return"):
-        return ctx
-    # The first rejected reply belongs to this recovery episode even when
-    # there was no date and therefore no permission to try the primary.
-    if ((ctx.accumulated_usage.get(KEY) or {}).get("first") or {}).get("trial_cut"):
+    if requires_whole_reply(ctx) or (getattr(ctx.tools._ctx, "route_choice", None) or {}).get("overload_return"):
         return ctx
     if (getattr(ctx, "fallback_entry_failure", None) or {}).get("overload_role"):
         from ouroboros.primary_route_observation import _overload_enabled

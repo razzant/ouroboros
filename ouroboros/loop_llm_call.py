@@ -1147,14 +1147,14 @@ def _take_response_facts(usage: Dict[str, Any], msg: Dict[str, Any], accumulated
 
 def _rejected_return_cut(call, usage, msg, later_output_limit) -> bool:
     """Stamp this response before persistence, independently of any later model choice."""
-    from ouroboros.loop_output_exhaustion import return_cut, returning
+    from ouroboros.loop_output_exhaustion import requires_whole_reply, return_cut
 
     finish = response_finish_reason(usage, msg)[1]
     # A provider terminal can reject visible prose without a finish label. The
     # existing usability decision leaves ordinary output-limit recovery intact.
     if usage_reply_usability(usage, msg) == "unusable":
         return True
-    return bool(return_cut(finish, later_output_limit, msg)) if returning(call) else finish == "incomplete"
+    return bool(return_cut(finish, later_output_limit, msg)) if requires_whole_reply(call) else finish == "incomplete"
 
 
 def _own_capture(capture: Any, prior_attempt_id: Optional[str]) -> Any:
