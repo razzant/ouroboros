@@ -163,13 +163,14 @@ def _task_exception_terminal(env: Any, task: Dict[str, Any], exc: Exception, dri
 
 
 def _settle_start_origin(task: Dict[str, Any]) -> float:
-    """This start's clock origin: a continuation's preserved original start, else now; the
-    carried pre-origin offset follows the same decision assignment made (#939)."""
+    """Keep a continuation's original origin, else the pool's dispatch wall sample (direct starts use now).
+    The pre-origin offset follows the same decision assignment made (#939)."""
     from ouroboros.model_wait import settle_execution_carry
 
     continuation = task.get("_owner_wait_resume") or task.get("_budget_pause_resume") or task.get("_working_recovery") or {}
     settle_execution_carry(task, origin_preserved=bool(continuation.get("started_at")))
-    return float(continuation.get("started_at") or time.time())
+    dispatched_at = task.pop("_execution_dispatched_at", None)
+    return float(continuation.get("started_at") or dispatched_at or time.time())
 
 
 def _load_start_continuation(ctx: Any, task: Dict[str, Any]) -> dict:
@@ -871,8 +872,7 @@ class OuroborosAgent:
         # A call sends its own Nano base, the selectors and its feature's tools (``live_conversation``): its start is
         # fitted on that set, never on the standing work set an ordinary turn carries.
         nano_base = tuple(turn.feature.get("initial_tools", ())) if turn is not None else None
-        # Fit and dispatch share the opening effort of the settled lead. A saved start can
-        # give the fit a different route and effort; the loop restores those from its checkpoint.
+        # Fit and dispatch share the chosen lead's opening effort unless a checkpoint restores its own route and effort.
         context_task = dict(task, metadata=task_metadata)
         with collector_rests(), measured_sections():  # each section's wall and CPU time rides on the build's context_memory_view receipt
             opening_effort = _initial_effort_for(context_task, str(task.get("type") or "").lower())

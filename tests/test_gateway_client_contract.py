@@ -21,6 +21,7 @@ from starlette.testclient import TestClient
 
 from ouroboros.gateway import client_contracts, endpoint_index
 from ouroboros.gateway.contracts import HTTP_ENDPOINTS, WS_MESSAGE_TYPES
+from ouroboros.gateway.owner_settings import ACTOR_HEADER, SURFACE_HEADER, TASK_HEADER
 from ouroboros.gateway.router import collect_routes
 from ouroboros.gateway.schema import (
     _BODY_MEDIA,
@@ -378,6 +379,9 @@ def test_the_contract_is_served_derived_and_self_consistent(tmp_path):
         "role": {"type": "string"}, "tokens": {"type": "integer"}, "limited_by_account": {"type": "boolean"}}
     assert set(inherited["required"]) == set(inherited["properties"])
     assert by_token["POST /api/settings"]["responses"]["503"]["schemas"] == ["SettingsWriteRefusal"]
+    assert by_token["POST /api/engine-connections/{name}/silent-period"]["headers"] == [
+        SURFACE_HEADER, ACTOR_HEADER, TASK_HEADER,
+    ]
     assert set(by_token["POST /api/decisions"]["responses"]["503"]["schemas"]) == {"DecisionResponse", "ErrorResponse"}
     assert {"decision_id", "state", "error", "reason"} <= document["schemas"]["DecisionResponse"]["properties"].keys()
     assert by_token["GET /api/tasks/{task_id}"]["path_params"] == ["task_id"]
@@ -473,6 +477,39 @@ def test_published_remote_return_receipt_names_an_unlisted_ending_beside_the_ear
     assert [validate_ingress({**read, "outcome": value}, RemoteReturned)
             for value in ("released", "unavailable", "ended", "delivered")] == [
         [], [], [], ["outcome must be one of: released, unavailable, ended"]]
+
+
+def test_published_remote_permission_view_is_shared_without_listing_only_fields(tmp_path):
+    from ouroboros.gateway.engine_connection_contracts import RemotePermissionResponse, RemotePolicyChange
+    from ouroboros.remote_deadline import view
+
+    with TestClient(_contract_app(tmp_path)) as client:
+        reply = client.get("/api/contract")
+    assert reply.status_code == 200
+    schemas = reply.json()["schemas"]
+    listing = schemas["EngineConnectionsResponse"]["properties"]["sessions"]["items"]
+    post = schemas["RemotePermissionResponse"]
+    permission = post["properties"]["view"]
+    listing_only = {"invocation_id", "run_id", "started_here", "files_waiting"}
+    assert set(listing["properties"]) - set(permission["properties"]) == listing_only
+    assert set(listing["required"]) - set(permission["required"]) == listing_only
+    assert all(listing["properties"][name] == prop for name, prop in permission["properties"].items())
+    assert "view" not in post["required"]
+    assert "pending_change" not in permission["required"]
+    assert permission["properties"]["pending_change"]["anyOf"] == [json_schema_for(RemotePolicyChange), {"type": "null"}]
+
+    actual = view({"connection": "vps", "installation_id": "inst-test"})
+    assert not (listing_only & actual.keys())
+    actual.pop("pending_change", None)  # an older host omitted it
+    assert not validate_ingress({"outcome": "record_busy"}, RemotePermissionResponse)
+    assert not validate_ingress({"outcome": "unconfirmed", "view": actual}, RemotePermissionResponse)
+    earlier = {"policy": "finish_until", "finish_until": 1_900_000_000.0, "at": 1_899_999_000.0,
+               "code": "", "state": "unconfirmed"}
+    for pending in (None, earlier):
+        assert not validate_ingress({"outcome": "pending", "view": {**actual, "pending_change": pending}},
+                                    RemotePermissionResponse)
+    assert validate_ingress({"outcome": "pending", "view": {**actual, "pending_change": {"policy": "stop"}}},
+                            RemotePermissionResponse)
 
 
 def test_contract_modules_name_typed_dicts_only():

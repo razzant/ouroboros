@@ -1805,12 +1805,14 @@ recipient, opens another pane or manufactures activity.
 
 **A session on another computer** keeps confirmed engine policy apart from the local return receipt. Without confirmed permission, its file receipt remains visible, without session controls. Once one of a card's runs is
 elsewhere, each delegated row names the computer its recorded run names (never this computer by absence). Each session has
-its own Details, kept once it ended: `Runs on` (the server glyph and the computer, `stops no later than 18:53:07`,
-`deadline not confirmed yet`, an unknown state or refusal by its word), `If MacBook Pro goes silent` (`Stop after 15
-min` | `Finish on its own until 23:30`: the choice its engine confirmed; a press says `Applying…`, then why not or
-`Sent, not confirmed`; none once a Stop is asked), `Started by` and the files there (`size unknown`). `Let them go`
-confirms discard and names the loss of uncopied files. A stop time is conditional on the engine stopping every process; a group line
-promises what each does. While its computer is silent, a stop is unconfirmed or the engine is stopping it, its foot says
+its own Details, kept once it ended: `Runs on` (server glyph and computer, with the confirmed end or its unknown or
+refused state), `If MacBook Pro goes silent` (Stop after the session's period, or Finish on its own). Only the confirmed
+choice is selected. After `Applying…`, show a refusal or an unresolved choice; the selected choice can supersede
+a pending opposite one. Show an inherited end as such. Name earlier limits and warn when switching back can add time.
+No changes during enforcement or after Stop. `Started by` and the files there stay visible (`size unknown`). `Let them go`
+confirms discard and names the loss of uncopied files. A stop time requires enforcement for every process. After a page
+disconnect or a failed read, label the last known deadline as such: the host may still renew. While its computer is
+silent, a stop is unconfirmed or the engine is stopping it, its foot says
 so with the ring and the word (`Stop asked, not confirmed`, `Stopping`) and `Check status`, never colour alone
 (`web/modules/remote_sessions.js`). A Panic press marks only the sessions then known to it; a new session keeps its own controls.
 
@@ -3569,10 +3571,13 @@ a start command. Check before sign-in; unread stays unknown. An interrupted inst
 Then `What a session there receives` with its recipient as Check proved it (user@host and the engine's store), `I
 trust <name> with this`, a test session, and `Add engine` once it answered; the trust is bound to that store and
 covers agents' sessions: their memory can include other rooms', and the card says that Main, a room's or a work's own
-model and the roles that follow Main send there only what is confirmed when they are chosen. An engine's page: `Accepts new
-sessions`, its state with Check, Accounts there, `What goes there` (its `Review what goes there` shows what Main and
-the roles that follow it already route there with no consent, and confirms it), its connection fields, Disconnect and Remove
-(`web/modules/settings_engine_connections.js`, `settings_computers.js`).
+model and following roles send there only with their own confirmation. Its page shows `Accepts new sessions`, state with
+Check, Accounts, `What goes there` (review and confirm already routed, unconfirmed Main and following roles), connection
+fields, Disconnect and Remove. Choose a trusted engine's interval for new sessions (15 min, 1, 2 or 4 h) on press.
+Keep the save across navigation. On timeout warn that it can still land. On conflict, reread; keep edits to a replaced
+destination apart until `Discard changes`.
+Explain that remote work and charges can continue that long from the last renewal, even after a Stop or Panic here
+(`web/modules/settings_engine_connections.js`, `silent_period.js`, `settings_computers.js`).
 
 **What goes to a server engine** (`web/modules/recipient_disclosure.js`; rules: `ouroboros/remote_recipients.py`) is
 said before it is saved, in the server's own words, never a guess of the page, and only what this change starts
@@ -4213,10 +4218,10 @@ the doors `Dashboard`, `Costs` while the allowance is the next step and no held 
 and, during a campaign, `Evolution`
 (`web/modules/consciousness_status.js`). Evolve and Review live in Dashboard › Evolution (`Run review…` opens
 `/review`'s picker).
-**A computer that stops answering** is said under the bar, in flow, its height reserved so nothing is covered, on the
-product's floating surface: the server glyph, `build-box unreachable since 18:38 · its engine promised to stop this
-work by 18:53, in 11 min; not confirmed` and Check; after Panic, a line per computer, `2 sessions on build-box: stop
-asked, not confirmed; 1 allowed to finish on their own; the last stops no later than 23:30:00` (`web/modules/remote_sessions.js`).
+**A computer that stops answering** is said under the bar, in flow on the floating surface, with reserved height, a
+server glyph, the time it stopped answering and Check. Distinguish a Panic press from a recorded stop; a renewal in flight
+can still land. Keep one line per computer with unconfirmed stops, Finish count and last end only as far as known
+(`web/modules/remote_sessions.js`).
 In Main and Project, the bar has no continuous backing strip:
 the title and status share one floating capsule (`--chip-float`, non-shrinking
 mark and caret, or ⋯, with inline inset), and each command is its own floating capsule

@@ -2488,7 +2488,8 @@ def test_owner_safety_model_remote_computer_reaches_remote_delegate_start(row_cl
         def quota_snapshots(self): return []
         def find_project_id(self, root): raise AssertionError(f"must not look up local root {root!r}")
         def register_project(self, root): raise AssertionError(f"must not register local root {root!r}")
-        def start_run(self, request, *, idempotency_key=""):
+        def start_run(self, request, *, idempotency_key="", bound_at=None):
+            assert "bound_at" not in request
             calls.append(request)
             return {"runId": "run-remote-1"}
         def close(self): pass

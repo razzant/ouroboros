@@ -1011,8 +1011,10 @@ def _settings_get_response(request: Request) -> JSONResponse:
             settings, meta["available_subagents"]["candidate"] or {}, live=True)  # this installation's own read
     except Exception:
         log.warning("Could not build the known-spend gaps; Costs says nothing of them", exc_info=True)
-    safe["_meta"] = meta
-    return JSONResponse(safe)
+    from ouroboros.remote_session_policy import shown_silent_periods
+    if (periods := shown_silent_periods(safe, None if unreadable else document, settings)) is not None:
+        meta["engine_silent_periods"] = periods  # {name: seconds}; absent if unreadable
+    return JSONResponse({**safe, "_meta": meta})
 
 
 async def api_onboarding(request: Request) -> Response:

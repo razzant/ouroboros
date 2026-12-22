@@ -7,7 +7,7 @@ import pytest
 from ouroboros import video_order_receipts as receipts
 from ouroboros._usage_response import BYOK_COST_BASIS
 from ouroboros.tools import video_tools
-from tests._video_fixture import ARGS, MP4, OR, context, done, facts, job, offline as offline, openrouter, row
+from tests._video_fixture import ARGS, MP4, context, done, facts, job, offline as offline, openrouter, row
 
 
 @pytest.mark.parametrize("extra,changes,expected", [

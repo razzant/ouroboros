@@ -55,9 +55,10 @@ def engines_ui(real_settings, host, monkeypatch):
             request = route.request
             url = urlparse(request.url)
             body = request.post_data_buffer  # a POST's own body (a test session names its agent and the trust)
+            headers = {key: value for key, value in request.headers.items()
+                       if key in ("content-type", "x-ouroboros-surface", "x-ouroboros-actor")}
             response = client.request(request.method, url.path + (f"?{url.query}" if url.query else ""),
-                                      content=body or None,
-                                      headers={"content-type": "application/json"} if body else None)
+                                      content=body or None, headers=headers)
             answers.append((request.method, url.path, response.status_code, response.text))
             route.fulfill(status=response.status_code, content_type="application/json", body=response.text)
 
@@ -220,6 +221,201 @@ def test_an_engine_that_cannot_keep_a_deadline_is_refused_with_its_update_comman
     engine.locator("[data-computer-trust]").check()
     expect(engine.locator("[data-computer-connect]")).to_be_disabled()
     _frames(page, engine, "computer-old-engine")
+
+
+def test_silent_period_is_saved_and_reread_only_for_a_trusted_engine(engines_ui, monkeypatch):
+    """The owner picks the next sessions' window on this engine's page; the persisted choice survives a reload."""
+    from playwright.sync_api import expect
+
+    from ouroboros.remote_engines import TRUST_KEY
+    from ouroboros.remote_session_policy import period_choices
+
+    ui, host = engines_ui, engines_ui["host"]
+    period_key = "OUROBOROS_ENGINE_SILENT_PERIODS"
+    monkeypatch.delenv(TRUST_KEY, raising=False)  # trust must come from this test's saved Settings, not the stand's env
+    monkeypatch.delenv(period_key, raising=False)
+    row = host.rows[0]
+    untrusted = {KEY: [{**row, "trusted": False}]}
+    main_choice._seed(ui, untrusted)
+    page = main_choice._open(ui, tab="engines/vps")
+    engine = settings_page(page, "engines/vps")
+    expect(engine.locator("[data-engine-lead]")).to_contain_text("needs your trust")
+    expect(engine.locator("[data-silent-period]:enabled")).to_have_count(0)
+    assert "vps" not in main_choice._read(ui)["_meta"]["engine_silent_periods"]
+    assert main_choice._disk(ui) == untrusted
+
+    trusted = {KEY: [row], TRUST_KEY: json.dumps({"vps": {"store": STORE, "principal": PRINCIPAL}})}
+    main_choice._seed(ui, trusted)
+    page = main_choice._open(ui, tab="engines/vps")
+    choices = engine.locator('[data-silent-period][role="radio"]')
+    selected = engine.locator('[data-silent-period][role="radio"][aria-checked="true"]')
+    expect(choices).to_have_count(4)
+    offered = choices.evaluate_all("buttons => buttons.map(button => Number(button.dataset.silentPeriod))")
+    assert tuple(offered) == period_choices() == (900, 3600, 7200, 14400)
+    expect(selected).to_have_attribute("data-silent-period", "900")
+    endpoint = "/api/engine-connections/vps/silent-period"
+    for seconds in (7200, 14400):
+        tokens = main_choice._read(ui)["_meta"]["tokens"]
+        choice = engine.locator(f'[data-silent-period="{seconds}"]')
+        with page.expect_response(lambda r: urlparse(r.url).path == endpoint and r.request.method == "POST") as saved:
+            if seconds == 7200:
+                choice.focus()
+                choice.press("Space")
+            else:
+                choice.click()
+        assert saved.value.status == 200
+        assert saved.value.request.headers["x-ouroboros-surface"] == "app"
+        assert saved.value.request.headers["x-ouroboros-actor"] == "owner"
+        assert saved.value.json()["period_sec"] == seconds
+        expect(selected).to_have_attribute("data-silent-period", str(seconds))
+        if seconds == 7200:
+            expect(choice).to_be_focused()
+        assert saved.value.request.post_data_json == {
+            "period_sec": seconds, "if_unchanged": {key: tokens[key] for key in (KEY, TRUST_KEY, period_key)},
+        }
+        disk = main_choice._disk(ui)
+        assert json.loads(disk[period_key]) == {"vps": {"period_sec": seconds, "subject": {
+            "ssh_host": row["ssh_host"], "engine_home": row["engine_home"], "store": STORE, "principal": PRINCIPAL,
+        }}}
+        assert disk[KEY] == [row]
+        assert json.loads(disk[TRUST_KEY]) == json.loads(trusted[TRUST_KEY])
+        main_choice._open(ui, tab="engines/vps")
+        expect(selected).to_have_attribute("data-silent-period", str(seconds))
+        assert main_choice._read(ui)["_meta"]["engine_silent_periods"] == {"vps": seconds}
+    assert [(method, path) for method, path, *_ in ui["answers"] if path == endpoint] == [("POST", endpoint)] * 2
+    assert not host.ssh_calls(), "changing the saved window must not connect to the engine"
+    _frames(page, selected, "computer-silent-period")
+
+
+def test_silent_period_conflict_keeps_the_old_connection_draft_until_discard(engines_ui, monkeypatch):
+    """The draft cannot act on a replacement; only template prose reaches translations, and Discard retitles the page."""
+    from playwright.sync_api import expect
+
+    from ouroboros.remote_engines import TRUST_KEY
+    from ouroboros.remote_session_policy import SILENT_PERIODS_KEY
+
+    ui, host = engines_ui, engines_ui["host"]
+    for key in (TRUST_KEY, SILENT_PERIODS_KEY):
+        monkeypatch.delenv(key, raising=False)
+    row = {**host.rows[0], "ssh_host": "old-fixture-login@old-fixture-host.invalid",
+           "engine_home": "/fixture/old-engine-home", "label": "Original fixture engine"}
+    replacement = {**row, "ssh_host": "new-fixture-login@new-fixture-host.invalid",
+                   "engine_home": "/fixture/new-engine-home", "label": "Replacement fixture engine"}
+    normal_source = ("{destination}. {label} is an engine on a server over SSH. Its logins live there; "
+                     "{local} sends it work and reads the results.")
+    detached_source = "The saved connection or its trust changed ({destination})."
+    # Include a dictionary entry that would rename either engine if the shell treated its name as UI copy.
+    entries = {item["label"]: {"text": "Подменённое имя", "provenance": "owner"} for item in (row, replacement)}
+    language = {"language": "ru", "english": False, "revision": 1, "entries": entries}
+    misses = []
+
+    def missing(route):
+        misses.extend(route.request.post_data_json["items"])
+        route.fulfill(json={"ok": True})
+
+    def flush_misses():
+        page.evaluate("""async () => {
+            const {flushMisses} = await import('/static/modules/i18n.js');
+            await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)));
+            await flushMisses();
+        }""")
+
+    ui["page"].route("**/api/ui/i18n", lambda route: route.fulfill(json=language))
+    ui["page"].route("**/api/ui/i18n/missing", missing)
+    main_choice._seed(ui, {KEY: [row], TRUST_KEY: json.dumps({"vps": {"store": STORE, "principal": PRINCIPAL}})})
+    page = main_choice._open(ui, tab="engines/vps")
+    engine = settings_page(page, "engines/vps")
+    title = page.locator("#page-settings [data-settings-lead-name]")
+    lead = engine.locator("[data-engine-lead-text]")
+    old_destination = f'{row["ssh_host"]} · {row["engine_home"]}'
+    new_destination = f'{replacement["ssh_host"]} · {replacement["engine_home"]}'
+    expect(page.locator("html")).to_have_attribute("lang", "ru")
+    expect(title).to_be_visible()
+    expect(title).to_have_text(row["label"])
+    expect(engine).to_have_accessible_name(row["label"])
+    expect(lead).to_contain_text(old_destination)
+    flush_misses()
+    assert any(item["key"] == normal_source and item["context"]["source"] == normal_source for item in misses)
+    label = engine.locator('[data-engine-field="label"]')
+    address = engine.locator('[data-engine-field="ssh_host"]')
+    save = engine.locator("[data-editor-save]")
+    discard = engine.get_by_role("button", name="Discard changes", exact=True)
+    first = engine.locator('[data-silent-period="3600"]')
+    next_choice = engine.locator('[data-silent-period="7200"]')
+    selected = engine.locator('[data-silent-period][aria-checked="true"]')
+    label.fill("Unsaved old name")
+    expect(first).to_be_enabled()
+    expect(save).to_be_enabled()
+    expect(selected).to_have_attribute("data-silent-period", "900")
+
+    # Model a second tab's completed save and approval, without refreshing the mounted page.
+    trust = {"vps": {"store": f"{STORE}-replacement", "principal": PRINCIPAL}}
+    replaced = {KEY: [replacement], TRUST_KEY: json.dumps(trust)}
+    main_choice._seed(ui, replaced)
+    endpoint = "/api/engine-connections/vps/silent-period"
+
+    def period_post(response):
+        return urlparse(response.url).path == endpoint and response.request.method == "POST"
+
+    with page.expect_response(period_post) as refused:
+        first.click()
+    assert refused.value.status == 409
+    assert refused.value.json()["code"] == "settings_changed_elsewhere"
+    assert refused.value.json()["saved"] is False
+    expect(discard).to_be_enabled()
+    expect(lead).to_have_text(f"The saved connection or its trust changed ({new_destination}).")
+    expect(title).to_have_text(row["label"])
+    expect(engine).to_have_accessible_name(row["label"])
+    flush_misses()
+    assert any(item["key"] == detached_source and item["context"]["source"] == detached_source for item in misses)
+    # A dictionary update while the draft is still mounted must render its prose without changing the destination.
+    entries[detached_source] = {"text": "Сохранённое подключение изменилось ({destination}).", "provenance": "owner"}
+    entries[normal_source] = {"text": "Серверный движок {label}. {destination}. Задания и результаты: {local}.",
+                              "provenance": "owner"}
+    language["revision"] = 2
+    page.evaluate("async () => { const {refreshDictionary} = await import('/static/modules/i18n.js'); await refreshDictionary(); }")
+    expect(lead).to_have_text(f"Сохранённое подключение изменилось ({new_destination}).")
+    expect(engine.locator("[data-editor-result]")).to_contain_text("Your unsaved edits are still here")
+    expect(label).to_have_value("Unsaved old name")
+    expect(address).to_have_value(row["ssh_host"])
+    expect(save).to_be_disabled()
+    expect(engine.locator("[data-computer-use]")).to_be_hidden()
+    expect(engine.locator("[data-silent-period]:enabled")).to_have_count(0)
+    assert main_choice._disk(ui) == replaced
+    _frames(page, discard, "computer-replaced-stale-draft")
+
+    with page.expect_response(lambda r: urlparse(r.url).path == "/api/settings" and r.request.method == "GET") as reread:
+        discard.click()
+    assert reread.value.status == 200
+    expect(label).to_have_value(replacement["label"])
+    expect(address).to_have_value(replacement["ssh_host"])
+    expect(title).to_have_text(replacement["label"])
+    expect(engine).to_have_accessible_name(replacement["label"])
+    expect(lead).to_contain_text(f'Серверный движок {replacement["label"]}. {new_destination}.')
+    expect(discard).to_be_hidden()
+    expect(selected).to_have_attribute("data-silent-period", "900")
+    expect(next_choice).to_be_enabled()
+    _frames(page, title, "computer-after-discard")  # the retitled page as Discard left it, before the next press
+    with page.expect_response(period_post) as saved:
+        next_choice.click()
+    assert saved.value.status == 200
+    expect(selected).to_have_attribute("data-silent-period", "7200")
+    disk = main_choice._disk(ui)
+    assert disk[KEY] == [replacement]
+    assert json.loads(disk[TRUST_KEY]) == trust
+    assert json.loads(disk[SILENT_PERIODS_KEY]) == {"vps": {"period_sec": 7200, "subject": {
+        "ssh_host": replacement["ssh_host"], "engine_home": replacement["engine_home"], **trust["vps"],
+    }}}
+    assert [(path, status) for method, path, status, _ in ui["answers"] if method == "POST"] == [
+        (endpoint, 409), (endpoint, 200),
+    ]
+    assert not [exchange for exchange in ui["exchanges"] if exchange[0] == "POST"]
+    assert not host.ssh_calls()
+    flush_misses()
+    payload = json.dumps(misses, ensure_ascii=False)
+    for item in (row, replacement):
+        for identifier in (*item["ssh_host"].split("@"), item["engine_home"], item["label"]):
+            assert identifier not in payload, identifier
 
 
 def _items(document):

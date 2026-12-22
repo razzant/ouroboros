@@ -290,7 +290,11 @@ export function initSettings(ctx = {}) {
         const overview = !level && Boolean(overviewEl && !overviewEl.hidden);
         page.dataset.sectionView = level || overview ? 'page' : 'home';
         // Ouroboros's own pane is named by its card: the band over it holds no title.
-        if (leadName) leadName.textContent = level ? settingsTitle(level.path) : '';
+        if (leadName) {
+            const literal = level?.literalTitle;
+            leadName.toggleAttribute('data-i18n-authored', literal !== undefined);
+            leadName.textContent = literal ?? (level ? settingsTitle(level.path) : '');
+        }
         page.dataset.settingsDepth = String(levels.length);
     }
 

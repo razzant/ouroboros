@@ -211,18 +211,70 @@ def effective_route_carries_schema(gateway: Any, route_id: str) -> bool:
     return False
 
 
+def review_calendar_bounds(request: Any, usage_meta: Dict[str, Any]) -> Dict[str, str | int]:
+    """Use the same selected deadline and reserve for the slot clock and the remote first START."""
+    from ouroboros.config import get_finalization_grace_sec
+
+    deadline = str(getattr(request, "deadline_at", "") or "").strip()
+    if not deadline and isinstance(usage_meta, dict):
+        deadline = str(usage_meta.get("deadline_at") or "").strip()
+    return {"deadline_at": deadline, "reserve_sec": get_finalization_grace_sec()}
+
+
+def _author_frame() -> Any:
+    """The task frame a review operation serves (``author_frame``: the owning task's own frame, or a background
+    review's frozen copy with the time it spent); ``None`` outside an operation."""
+    from ouroboros.model_wait import current_model_wait
+
+    return getattr(current_model_wait(), "author_frame", None)
+
+
+def fresh_send_window(slot: Any, window: Optional[float]) -> Optional[float]:
+    """A new remote session's slot window also ends with its author's task execution window (#4917).
+
+    A review operation's own wait has an owner control and no execution clock, so inside it
+    ``task_execution_window_sec`` falls back to the global lifetime, fresh, or to nothing. The operation keeps its
+    author's frame (``author_frame``); a new send reads its live window at its slot's opening or capacity admission. A
+    rejoin, a relay and a collection keep the window of the run they observe. Only a named engine starts a remote
+    session (``execution_domain.seat_gateway``): leave owned, domain and API seats' clocks alone."""
+    author = _author_frame()
+    if author is None or not getattr(slot, "engine", ""):
+        return window
+    left = author.execution_window_remaining()
+    return window if left is None else left if window is None else min(window, left)
+
+
+def first_start_closes_at(calendar: Dict[str, Any]) -> Optional[float]:
+    """The instant a remote first START's recorded end never passes (``closes_at``): the calendar deadline less its
+    reserve, and the task's execution end, measured once, as the review window first opens (#4917).
+
+    ``task_execution_end_at`` reads the review's author frame, including an unbounded author. Measured before
+    the checks and kept through capacity admission, the end moves with neither; pauses recorded after it never
+    widen it. ``None``: no such end."""
+    from ouroboros import deadline_utils as clock
+
+    opened = clock.utc_now().timestamp()  # read first: a remainder read after it never ends past its true end
+    ends = (clock.dispatch_window_end_ts(**calendar), clock.task_execution_end_at(opened))
+    return min((end for end in ends if end is not None and math.isfinite(end)), default=None)
+
+
 # The fresh session's wire window, opened on the same clock that selected it.
 # ``prepare_review_session_request`` projects it onto ``maxSeconds``; replays and
 # reconcile-only sends carry no override of their stored bodies (#3819, #4349).
-_FIRST_START_WINDOW: ContextVar[Optional[tuple[float, float, Callable[[], float]]]] = ContextVar(
+# ``closes_at`` (epoch seconds, ``first_start_closes_at``): the calendar deadline less its reserve and the task's
+# execution end, measured as the window opened, which a remote START's recorded end never passes, even when the
+# calendar ran on while the window's clock stood (a Mac asleep).
+_FIRST_START_WINDOW: ContextVar[Optional[tuple[Optional[float], float, Callable[[], float], Optional[float]]]] = ContextVar(
     "review_first_start_window", default=None,
 )
 
 
 @contextmanager
-def review_first_start_window(window: Optional[float], opened_at: float, now: Callable[[], float]):
-    """Bind the selected duration and its origin for a fresh session's wire clock only."""
-    token = _FIRST_START_WINDOW.set(None if window is None else (window, opened_at, now))
+def review_first_start_window(window: Optional[float], opened_at: float, now: Callable[[], float], *,
+                              closes_at: Optional[float] = None):
+    """Keep the fresh send's absolute end even if admission refreshes its duration to None."""
+    reading = (window, opened_at, now, closes_at)
+    token = _FIRST_START_WINDOW.set(reading if window is not None or closes_at is not None else None)
     try:
         yield
     finally:
@@ -233,7 +285,9 @@ def first_start_remaining() -> Optional[Fraction]:
     reading = _FIRST_START_WINDOW.get()
     if reading is None:
         return None
-    window, opened_at, now = reading
+    window, opened_at, now, _closes_at = reading
+    if window is None:
+        return None
     # Preserve exact boundary arithmetic until converting to whole wire seconds.
     return Fraction(window) - (Fraction(now()) - Fraction(opened_at))
 
@@ -389,17 +443,18 @@ def prepare_review_session_request(invocation: Any, route: Any, *,
             run_request, route=route, capabilities=catalog, capabilities_failed=capabilities_failed)
     facts["prompt_cache_ttl"] = session_prompt_cache_ttl_request(
         run_request, route_id=route.route_id, gateway=gateway, capabilities=catalog)
-    remote = getattr(gateway, "stages_workspace", False) and getattr(invocation, "host_sources", None)
-    if remote:
-        run_request["_host_inputs"] = copy.deepcopy(remote["_host_inputs"])
-        run_request["_result_source"] = dict(remote["_result_source"])
+    remote = bool(getattr(gateway, "stages_workspace", False))
+    remote_sources = getattr(invocation, "host_sources", None) if remote else None
+    if remote_sources:
+        run_request["_host_inputs"] = copy.deepcopy(remote_sources["_host_inputs"])
+        run_request["_result_source"] = dict(remote_sources["_result_source"])
         facts["first_send_basis"] = "remote_body_unobserved"
     limit = input_limit or facts.get("input_limit") or {}
     budget = limit.get("prompt_budget")
     bounded = type(budget) is int and budget >= 0
     if bounded:
         facts["input_limit"] = dict(limit)
-        if remote:
+        if remote_sources:
             run_request["_ordinary_ask_input"] = {"budget": budget, "review_result": True}
             for key in ("prompt_chars", "fits"):
                 facts["input_limit"].pop(key, None)
@@ -411,7 +466,7 @@ def prepare_review_session_request(invocation: Any, route: Any, *,
 
     def set_clock():
         # Charge preparation, including grant reads and paging, before measuring the final body.
-        seconds = fresh_review_seconds()
+        seconds = fresh_review_seconds(remote=remote)
         if seconds is None:
             seconds = invocation.timeout_sec
         elif "creditApproval" in run_request:
@@ -420,7 +475,7 @@ def prepare_review_session_request(invocation: Any, route: Any, *,
         if seconds is not None:  # no logical window: the engine's run clock stays off
             run_request["maxSeconds"] = bounded_seconds(seconds, default=1, maximum=_CLAUDEXOR_MAX_SECONDS)
 
-    if remote:
+    if remote_sources:
         set_clock()
     else:
         # A plan seat's room layout (``plan_dialogue.dialogue_slot_inputs``) inlined only the newest rows its turn held
@@ -464,11 +519,17 @@ def prepare_review_session_request(invocation: Any, route: Any, *,
     return run_request
 
 
-def fresh_review_seconds(*, frozen: Optional[int] = None) -> Optional[int]:
-    """Check the fresh slot's live window without rewriting a frozen request."""
+def fresh_review_seconds(*, frozen: Optional[int] = None, remote: bool = False) -> Optional[int]:
+    """Check the fresh slot's live window; a remote send can derive its cap from the retained end alone."""
     from ouroboros.review_execution import _deadline_exhausted_error
 
     remaining = first_start_remaining()
+    if remaining is None and remote:
+        from ouroboros.deadline_utils import utc_now
+
+        reading = _FIRST_START_WINDOW.get()
+        if reading is not None and reading[3] is not None:
+            remaining = Fraction(reading[3]) - Fraction(utc_now().timestamp())
     if remaining is None:
         return None
     if remaining <= 0:
@@ -624,7 +685,7 @@ def prepare_review_transfer(gateway, request, invocation_id, facts):
 
     with prepare_staged_copy(gateway, request, invocation_id,
                              fit=lambda candidate, render: _fit_remote_result_turn(candidate, request, render, facts)) as transfer:
-        if (seconds := fresh_review_seconds()) is None:
+        if (seconds := fresh_review_seconds(remote=True)) is None:
             yield transfer
         else:  # Charge pre-staging work to the initial window, without changing a replay's saved cap.
             request["maxSeconds"] = bounded_seconds(seconds, default=1, maximum=_CLAUDEXOR_MAX_SECONDS)
@@ -648,8 +709,45 @@ def review_rejoin_prompt(prompt: str, request: Any, facts: Dict[str, Any]) -> st
     return prompt
 
 
-def staged_start_options(gateway: Any, facts: Dict[str, Any], *, recovering: bool, prepared_transfer=None) -> Dict[str, Any]:
-    """Keep remote retry semantics; only a result seat with unobserved size requests wire measurement."""
+def first_start_slot(gateway: Any) -> Dict[str, str]:
+    """A remote first start's exact slot end for its START row (``generation_end_at``): the fresh window's own end,
+    never its whole-second cap counted from a later receipt; the wall clock is read first, so it is never past that
+    end. The end the window opened with (``closes_at``: the calendar deadline less its reserve, the task's execution
+    end) caps it as well: a remainder that stood still while the Mac slept never adds the slept time to either. Its
+    first send's bound (``staged_start_options``) and a continuation's original window
+    (``review_continuation._window_end``) read this recorded instant. ``{}``: a local engine or no window. A lawful
+    huge window (an execution budget of 1e308 s) ends past any date: it records no end of its own, so only a nearer
+    end is recorded, never an overflow before the START. An end that has already come refuses the START here, before
+    its row, its paid stamp or any POST (``deadline_exhausted``), as the remote engine would refuse its bound."""
+    from datetime import datetime, timedelta, timezone
+
+    from ouroboros import deadline_utils as clock
+
+    if not getattr(gateway, "stages_workspace", False) or (reading := _FIRST_START_WINDOW.get()) is None:
+        return {}
+    now, remaining = clock.utc_now(), first_start_remaining()
+    ends, epoch = [], datetime(1970, 1, 1, tzinfo=timezone.utc)
+    for origin, seconds in ((now, remaining), (epoch, reading[3])):
+        try:
+            if seconds is not None:  # floored: a recorded end never passes the true one
+                ends.append(origin + timedelta(microseconds=math.floor(seconds * 1_000_000)))
+        except OverflowError:
+            pass  # past the calendar's last date: any representable end is the earlier one
+    if ends and min(ends) <= now:
+        from ouroboros.review_execution import _deadline_exhausted_error
+
+        raise _deadline_exhausted_error("review window ended before the start")
+    return {"generation_end_at": min(ends).isoformat()} if ends else {}
+
+
+def staged_start_options(gateway: Any, facts: Dict[str, Any], *, recovering: bool, prepared_transfer=None,
+                         start: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Keep remote retry semantics; only a result seat with unobserved size requests wire measurement. A first send
+    names its absolute end beside the body (``bound_at``): the instant its START (``start``) recorded, a remote first
+    start's slot end (``first_start_slot``) or an explicit continuation's narrowed window (``generation_end_at``).
+    A replay names none: the permission its first send saved keeps that bound."""
+    from ouroboros.deadline_utils import parse_deadline_ts
+
     if not getattr(gateway, "stages_workspace", False):
         return {}
     options = {"recovering": True} if recovering else {}
@@ -657,4 +755,6 @@ def staged_start_options(gateway: Any, facts: Dict[str, Any], *, recovering: boo
         options["posting"] = lambda body: measure_first_send(facts, body)
     if prepared_transfer is not None:
         options["prepared_transfer"] = prepared_transfer
+    if not recovering and (closes := parse_deadline_ts(str((start or {}).get("generation_end_at") or ""))) is not None:
+        options["bound_at"] = closes.timestamp()
     return options
