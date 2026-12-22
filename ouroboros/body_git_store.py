@@ -122,19 +122,8 @@ def due(root: pathlib.Path, row: Dict[str, Any], facts: Dict[str, Any], child: b
 
 
 def run(root: pathlib.Path, should_stop: Callable[[], bool]) -> Dict[str, Any]:
-    """One pass at the utility disk tier, which Git's processes take over from this one: a first pass reads all of the
-    store. Put back after, for a manual run of every job."""
-    from ouroboros.storage import utility_io
-
-    restore = utility_io()
-    try:
-        return _pass(root)
-    finally:
-        if restore is not None:
-            restore()
-
-
-def _pass(root: pathlib.Path) -> Dict[str, Any]:
+    """One pass, at the child's low priority but not at macOS's utility disk tier: beside other work that tier read a
+    hundredth as much, and a pass that is ended starts over."""
     from supervisor.git_ops_updates import managed_update_remote_url
 
     repo, record = _managed()
