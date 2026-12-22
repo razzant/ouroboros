@@ -17,7 +17,7 @@ from ouroboros.process_census import INSTALL_SCOPE_PREFIX, mint_marker
 from supervisor import git_ops
 
 LANE = body_git_store.NAME
-OFFLINE = {"GIT_NO_LAZY_FETCH": "1"}
+OFFLINE = {"GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""}
 WHO = {f"GIT_{role}_{field}": value for role in ("AUTHOR", "COMMITTER")
        for field, value in (("NAME", "t"), ("EMAIL", "t@example.invalid"))}
 
@@ -118,11 +118,13 @@ def test_an_object_nobody_can_bring_keeps_the_mark_and_waits_for_new_packs(world
     named = world.foreign("named")
     world.filtered(f"{named}:refs/remotes/x/named")
     away = world.server.rename(world.server.with_name("away.git"))
+    for n in range(body_git_store.PACKS + 1):
+        world.one_more_pack(f"object {n}\n")
 
     assert world.pass_() == "failed" and world.marked()
+    assert len(world.packs()) <= 3, "collected all the same: the mark tells Git what may be missing"
     assert world.row()["errors"][0].startswith("1 objects in use are missing") and not world.due()
     assert world.url not in json.dumps(world.row())  # a remote's address may carry a credential
-    git(world.body, "gc", "-q")  # still collectable: the mark tells Git what may be missing
 
     away.rename(world.server)
     git(world.body, "cat-file", "-e", world.foreign("early"))
@@ -191,10 +193,41 @@ def test_a_mark_taken_off_by_hand_leaves_a_store_the_pass_completes(world):
         note.unlink()
     for n in range(body_git_store.PACKS + 1):
         world.one_more_pack(f"object {n}\n")
-    assert not world.marked() and git(world.body, "gc", "--auto", "--quiet", "--no-detach", check=False).returncode != 0
+    refused = git(world.body, "-c", "gc.autoDetach=false", "gc", "--auto", "--quiet", check=False, env=OFFLINE)
+    assert not world.marked() and "unable to read" in refused.stderr
 
     assert world.due() and world.pass_() == "done" and not world.marked() and not world.row()["errors"]
     assert world.reads(named, "named") and len(world.packs()) <= 2
+
+
+@pytest.mark.parametrize("mark", [("remote.x.promisor", None), ("remote.x.partialclonefilter", "blob:none"),
+                                  ("extensions.partialClone", "x")], ids=["promisor", "filter", "extension"])
+def test_each_key_that_alone_makes_git_fetch_is_a_mark(world, mark):
+    key, value = mark
+    git(world.body, "config", "remote.x.url", world.url)
+    if value is None:  # a key without a value, as a person may write it: true
+        with (world.body / ".git" / "config").open("a", encoding="utf-8") as config:
+            config.write('[remote "x"]\n\tpromisor\n')
+    else:
+        git(world.body, "config", key, value)
+    assert world.marked() and world.due() and world.pass_() == "done" and not world.marked() and not world.due()
+    assert git(world.body, "config", "remote.x.url").stdout.strip() == world.url
+
+
+def test_loose_objects_crowd_a_store_too_and_a_kept_pack_does_not(world):
+    folder, pack = world.body / ".git" / "objects" / "17", world.body / ".git" / "objects" / "pack"
+    for n in range(body_git_store.PACKS + 1):
+        world.one_more_pack(f"object {n}\n")
+    for name in world.packs():
+        (pack / name).with_suffix(".keep").touch()
+    folder.mkdir(exist_ok=True)
+    for entry in folder.iterdir():
+        entry.unlink()
+    for n in range(body_git_store.LOOSE_IN_ONE_FOLDER):
+        (folder / f"{n:038x}").touch()
+    assert not world.due()
+    (folder / ("f" * 38)).touch()
+    assert world.due()
 
 
 def test_a_crowded_store_is_collected_past_an_abandoned_maintenance_lock(world):

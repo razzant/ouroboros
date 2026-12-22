@@ -51,9 +51,10 @@ def child_env() -> Dict[str, str]:
     from ouroboros.git_selection import SELECTED_GIT_ENV, without_repository_overrides
     from ouroboros.process_census import installation_scope_entries
 
+    named = (SELECTED_GIT_ENV, "SSH_AUTH_SOCK", "XDG_CONFIG_HOME", "CURL_CA_BUNDLE", "PROGRAMDATA", "APPDATA", "LOCALAPPDATA")
     return {**{name: value for name, value in without_repository_overrides(os.environ).items()
-               if name in (SELECTED_GIT_ENV, "SSH_AUTH_SOCK", "XDG_CONFIG_HOME") or name.startswith(("GIT_", "SSL_CERT_"))
-               or name.upper().endswith("_PROXY")}, **installation_scope_entries()}
+               if name.upper() in named or name.startswith(("GIT_", "SSL_CERT_")) or name.upper().endswith("_PROXY")},
+            **installation_scope_entries()}
 
 
 class GitRefused(RuntimeError):
@@ -65,6 +66,13 @@ def _managed() -> Tuple[pathlib.Path, Dict[str, Any]]:
     from supervisor.git_ops import _read_managed_repo_meta, current_repo_dir
 
     return pathlib.Path(current_repo_dir()), _read_managed_repo_meta()
+
+
+def _pressing() -> Dict[str, Any]:
+    """What a look sees of a managed store with a mark or more than Git's thresholds; ``{}`` for any other."""
+    repo, record = _managed()
+    seen = _seen(repo) if record else {}
+    return seen if seen and (seen["marked"] or seen["packs"] > PACKS or seen["loose"] > LOOSE_IN_ONE_FOLDER) else {}
 
 
 def _packs(repo: pathlib.Path) -> pathlib.Path:
@@ -88,19 +96,15 @@ def _seen(repo: pathlib.Path) -> Dict[str, Any]:
 
 def backlog(root: Any) -> bool:
     """The physical fact before the row (``maintenance.FACT_FIRST``): a store at rest opens no store of ours."""
-    repo, record = _managed()
-    if not record:
-        return False
-    seen = _seen(repo)
-    return seen["marked"] or seen["packs"] > PACKS or seen["loose"] > LOOSE_IN_ONE_FOLDER
+    return bool(_pressing())
 
 
 def due(root: pathlib.Path, row: Dict[str, Any], facts: Dict[str, Any], child: bool) -> bool:
     """A mark, or more than Git's thresholds since what the last pass left. After a failed pass a mark waits for other
     packs (a store that gains none is not growing, and neither the walk nor the repack is free), never for a clock."""
-    if not backlog(root):
+    seen, left = _pressing(), row.get("left") or {}
+    if not seen:
         return False
-    seen, left = _seen(_managed()[0]), row.get("left") or {}
     if seen["marked"] and (row.get("state") != "failed" or seen["which"] != left.get("which")):
         return True
 
@@ -111,12 +115,14 @@ def due(root: pathlib.Path, row: Dict[str, Any], facts: Dict[str, Any], child: b
 
 
 def run(root: pathlib.Path, should_stop: Callable[[], bool]) -> Dict[str, Any]:
+    from supervisor.git_ops_updates import managed_update_remote_url
+
     repo, record = _managed()
     before, incomplete = _seen(repo)["packs"], ""
     refused = _collect(repo)  # first: completing reads every pack, and most of a marked store's are repeats
     if refused or _seen(repo)["marked"]:
         try:
-            incomplete = _complete(repo, str(record.get("managed_remote_url") or ""))
+            incomplete = _complete(repo, managed_update_remote_url(record))
         except GitRefused as exc:
             incomplete = str(exc)
         if refused and not incomplete:
@@ -205,7 +211,7 @@ def _complete(repo: pathlib.Path, source: str) -> str:
     code, out, said = _git(repo, "config", "--local", "-z", "--get-regexp", _MARK_KEYS)
     if code not in (0, 1):
         raise GitRefused(f"the repository's configuration was not read: {said}")
-    marks = [entry.split("\n", 1) for entry in out.split("\0") if "\n" in entry]
+    marks = [entry.partition("\n")[::2] for entry in out.split("\0") if entry]
     # Each of these keys alone makes Git fetch what it lacks: a remote's names it in the key, the old form in its value.
     promised = dict.fromkeys(key.split(".", 1)[1].rpartition(".")[0] if key.startswith("remote.") else value
                              for key, value in marks if key != "core.partialclonefilter")
@@ -219,7 +225,7 @@ def _complete(repo: pathlib.Path, source: str) -> str:
         if asked and asked <= set(missing):  # no remote has them: only what is in use can hold the mark
             missing = _missing(repo, every=False)
             if missing:
-                return f"{len(missing)} objects in use are missing and no remote gave them, first {missing[0]}"
+                return f"{len(missing)} objects in use are missing and could not be brought, first {missing[0]}"
         if not missing:
             break
         asked = set(missing)

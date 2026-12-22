@@ -9,7 +9,7 @@ Server startup raises descriptor capacity for per-run transports (`server_proces
 | Door | Stops | Keeps | Durable mark |
 |---|---|---|---|
 | Desktop close, keep-running on, live indicator | none: window hides, on macOS only after full screen's DidExit | all tasks, schedules, companions and daemon | none |
-| Close, quit, SIGTERM, launcher gone (pipe EOF, POSIX too) | this generation's workers, maintenance child, services, owned executor/task processes and unfinished reviews | shared daemon/clients unless Quit; saved pauses; saved work held for Resume | `shutdown_entry.json`, then `server_shutdown.cause`: `external_signal`, `launcher_quit` or `launcher_gone` |
+| Close, quit, SIGTERM, launcher gone (pipe EOF, POSIX too) | this generation's workers, maintenance child, services, owned executor/task processes and unfinished reviews | shared daemon/clients unless Quit; saved pauses; saved work held for Resume; a started `git gc` (`body_git_store`) | `shutdown_entry.json`, then `server_shutdown.cause`: `external_signal`, `launcher_quit` or `launcher_gone` |
 | Planned restart (self-restart, update) | same; off-pin daemon unless newer | saved pauses; saved work/cut owner turns/runnable queue/sleeps, returned; same-pin or newer daemon | restart handoff, then `shutdown_entry.json` |
 | Manual Restart (owner) | same; its own delegated runs end | as Planned restart (§3), but sleeps, technical pauses and later-queued rows await Resume; unnamed running work is cancelled | restart transaction `door=owner_restart`, `shutdown_entry.json` |
 | Panic | all owned work | saved work awaits owner; pauses unchanged | `panic_stop.flag` (`panic`), then `panic_ingress_receipt` |

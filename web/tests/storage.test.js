@@ -529,6 +529,8 @@ test('a retirer pass says what it released and what it holds, by typed reason si
     assert.match(removerLine(unknownClass, NOW), /holding 1 since .*: 1 some new reason$/, 'a class this client lacks words for is shown by its name');
     const withErrors = [{ id: 'engine_runtime_prune', state: 'done', at, released: 0, errors: 2, first_error: 'x' }];
     assert.equal(removerLine(withErrors, NOW), `Engine program copies: last change ${whenLabel(at, NOW)} · 0 released · 2 errors`);
+    const upkeep = [{ id: 'body_git', state: 'failed', at, released: 0, errors: 1, first_error: 'x' }];
+    assert.equal(removerLine(upkeep, NOW), `Git upkeep: last change ${whenLabel(at, NOW)} · 0 released · 1 error`);
     // A job that holds without counting what it released (the retirement job's closed gate, compression's log plane):
     // the count is said only where the fact carries it, never as a zero.
     // The gate keeps every task tree and service log unlisted: how many is unknown (`count: null`), said by its reason alone.
