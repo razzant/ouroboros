@@ -260,7 +260,7 @@ def test_a_live_answer_starts_the_owners_private_work_like_a_late_answer_and_lea
     fired = task_queue._task_from_schedule(followup)["metadata"]
     assert fired["presence_binding_relation"] == {"binding_id": binding} and fired["work_kind"] == "owner"
     assert not (SPEAKER_KEYS | FOCUS_KEYS) & set(fired)
-    _exercise_related_root(r, ctx, root, host, monkeypatch, seen["tid"])
+    _exercise_related_root(r, ctx, root, host, monkeypatch)
 
 
 def test_a_presence_start_refuses_a_missing_or_unusable_destination_before_any_effect(contact_runtime, monkeypatch):

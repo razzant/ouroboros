@@ -989,6 +989,9 @@ STALE_ROW_EXEMPTIONS = frozenset({
     # The retired plan-review engine's author snapshots: no writer left (f468e560), while
     # ``tools/plan_author_history.py`` still reads earlier author lineage (the same row).
     "task_results/artifacts/*/source_handles/context_checkpoints/plan-author-*-*.json",
+    # The answers earlier versions kept beside a work's focus: a focus cites nothing now, so no writer is left, while
+    # ``task_finalization.focus_source_projection`` still opens them.
+    "task_results/artifacts/*/source_handles/context_checkpoints/focus_source_*-*.md",
     # The row states no writer in this tree: the automatic post-task reflection and
     # its routed store (``ouroboros/reflection.py``) are gone. The history is still
     # read (``journal_read(source='reflections')``, ``read_file``), and server.py

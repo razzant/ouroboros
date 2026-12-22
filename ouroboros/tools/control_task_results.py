@@ -244,7 +244,9 @@ def _publish_whole_child(ctx: ToolContext, text: str, task_id: str, result_sha25
 
 
 def get_task_result_entry() -> ToolEntry:
-    """The result/source reader schema lives beside its scoped handler."""
+    """The result/source reader schema lives beside its scoped handler. A source an older focus kept still opens by the
+    recipe its row shows, outside the schema."""
+    _get_task_result._hidden_legacy_params = ("include_focus_source", "focus_source_sha256")  # ``tool_resolution``
     return ToolEntry("get_task_result", {
         "name": "get_task_result",
         "description": "Read a task's selected answer, current outcome and evidence (view=answer/summary/evidence/full), or its exact authority/source ranges. Omitted/full returns the complete response; short views do not count as reading authority or sources, except for the fields that authority_fields names.",
@@ -261,13 +263,11 @@ def get_task_result_entry() -> ToolEntry:
             "include_work_order_source": {"type": "boolean", "default": False, "description": "Return the canonical work-order source projection."},
             "include_completion_source": {"type": "boolean", "default": False,
                                           "description": "Read the full stored completion observations for this task, including returns omitted from the summary."},
-            "include_focus_source": {"type": "boolean", "default": False, "description": "Read the exact bytes this task's focus source_ref answered when the focus was authored (the retained_source of an [INDEPENDENT_ROOTS] row)."},
-            "focus_source_sha256": {"type": "string", "default": "", "description": "With include_focus_source: select the retained source by the sha256 the roster row quoted, so a later focus of the same author cannot substitute its evidence."},
             "review_source_sha256": {"type": "string", "default": "", "description": "Root turns: read only the exact acceptance-review source named by a late-evidence digest, pinned to the physical task_id even after a retry. Works across forked/empty drives. Does not include authority."},
             "delegated_output_sha256": {"type": "string", "default": "", "description": "Read a retained full delegated output that this PHYSICAL task_id's own receipts publish, pinned even after a retry: call exactly the source_read of a staged_output/other_staged_outputs or terminal_observation/other_terminal_observations ref (unordered; each says complete; an observation is the exact engine read-back, not proof of full output) named in public summary delegated_custody.terminal_runs or predecessor_terminal_runs (it names the publishing task; the ref's task_id is only the staging store). Works across forked/empty drives and after drive cleanup. Never marks the run's result as read; does not include authority."},
             "presence_reentry_sha256": {"type": "string", "default": "", "description": "Read the exact Presence reentry observation checkpoint named in a resumed-conversation note. Includes full observed messages and transport facts plus coverage gaps. Uses the existing task scope."},
             "presence_reentry_offset": {"type": "integer", "description": "With presence_reentry_sha256, page that conversation's frozen canonical interval beyond its initial scan. Follow history_start then next_offset until interval_exhausted. Small pages keep whole rows and explicit gaps. Oversized pages return complete_chars/hash. Reconstruct their exact JSON at the same offset with source_start_char/source_end_char before advancing."},
-            "source_start_char": {"type": "integer", "description": "Inclusive character offset for the requested canonical source range. With neither bound, a retained call, work-order, completion, focus, review, delegated-output or Presence reentry checkpoint source returns only complete_chars/hash; with both, that exact text."},
+            "source_start_char": {"type": "integer", "description": "Inclusive character offset for the requested canonical source range. With neither bound, a retained call, work-order, completion, review, delegated-output or Presence reentry checkpoint source returns only complete_chars/hash; with both, that exact text."},
             "source_end_char": {"type": "integer", "description": 'Exclusive character offset (receipt sizes are bytes). Past end reads to end. Report requested and delivered ranges. Start at/past end or end <= start returns an argument error with no text, complete_chars and requested range.'},
             "presence_scope": {"type": "string", "enum": ["own_binding"], "description": "Presence tasks only: read just independent work started from this Presence binding (any of its conversations), the owner's work begun by answering one of its questions, or this task's own tree."},
             "view_head_chars": {"type": "integer", "minimum": 0, "description": 'First-view head chars if the complete answer will not fit. Pair with view_tail_chars. Exact answer remains readable and source_start_char/source_end_char selection is independent.'},
