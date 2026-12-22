@@ -2,7 +2,7 @@
 
 Every engine update unpacks a new immutable runtime tree into ``DATA_DIR/state/cx``
 (``claudexor_runtime``) and nothing removed the old ones. ``prune_unpinned_runtimes`` runs on the
-600 s custody pass. It keeps the pinned install (the next-spawn selection), every tree of the
+600 s copy-retirement pass. It keeps the pinned install (the next-spawn selection), every tree of the
 version the owned daemon last proved serving (``claudexor_daemon.owned_engine_version``: a
 lazily loading daemon keeps reading its own tree), the exact tree of the release recorded as
 having served this data (``claudexor_served_runtime``: the copy a cold start under a lower pin

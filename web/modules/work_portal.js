@@ -331,6 +331,8 @@ export function createWorkPortals({ isMain, chatId = MAIN_CHAT_ID, feed, records
             record.portalProof = { source, epoch: record.readEpoch ?? 0, ended: projectedEnding };
         }
         record.portalActivity = record.finished ? null : row;  // scalar count for the attempt fold, not authority
+        // Its last census count outlives a census that omits the work or a lost connection; it grants no control.
+        if (!record.finished && Number.isInteger(row?.tool_calls)) record.portalCalls = row.tool_calls;
         noteControlQueue(record, attempt);
         if (record.finished) {
             if (projectedEnding || censusComplete) missingEnding(record);

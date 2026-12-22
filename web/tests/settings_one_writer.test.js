@@ -32,7 +32,7 @@ const ALLOWED_READS = {
 // reads fails below until it is removed.
 const PENDING = {};
 
-const WRITES = /apiClient\.saveSettings\(|\bowner(RuntimeMode|AutoGrant|ContextMode|SafetyMode)\(|\bsave(SafetyLevel|SafetyRules|CheckerSettings)\(|['"`]\/api\/owner\/(runtime-mode|auto-grant|context-mode|safety-mode|safety-rules|safety-model)\b|['"`]\/api\/settings['"`][^\n]*method:\s*['"]POST|\.engineConnectionSilentPeriod\(|['"`]silent-period['"`]/;
+const WRITES = /apiClient\.saveSettings\(|\bowner(RuntimeMode|AutoGrant|ContextMode|SafetyMode)\(|\bsave(SafetyLevel|SafetyRules|CheckerSettings)\(|['"`]\/api\/owner\/(runtime-mode|auto-grant|context-mode|safety-mode|safety-rules|safety-model)\b|['"`]\/api\/settings['"`][^\n]*method:\s*['"]POST|\.engineConnectionSilentPeriod\(|['"`/]silent-period['"`]/;
 const READS = /\b(immediate_changed|next_task_changed|restart_required)\b/;
 
 /** What a module's source does that only the helper may: `write`, `read`, both, or nothing. Comments do not count. */
@@ -47,6 +47,7 @@ test('the guard fires on a second writer and on a reader of the old answer, and 
     assert.deepEqual(offences("fetchJson('/api/settings', { method: 'POST', body });"), ['write']);
     assert.deepEqual(offences('await api.engineConnectionSilentPeriod(name, { period_sec: 3600, if_unchanged });'), ['write']);
     assert.deepEqual(offences("jsonPost(engineConnectionPath(name, 'silent-period'), body);"), ['write']);
+    assert.deepEqual(offences('jsonPost(`/api/engine-connections/${encodeURIComponent(name)}/silent-period`, body);'), ['write']);
     assert.deepEqual(offences('<button data-silent-period="3600">1 h</button>'), [], 'the strip\'s own attribute writes nothing');
     assert.deepEqual(offences('if (data.next_task_changed) say("applies to new tasks");'), ['read']);
     assert.deepEqual(offences("const outcome = await commitSetting(row, value); // never apiClient.saveSettings(\nconst data = await fetchJson('/api/settings', { cache: 'no-store' });"), []);

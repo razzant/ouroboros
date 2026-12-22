@@ -140,6 +140,7 @@ test('the replay batch no longer bypasses the status reducer', () => {
     assert.match(chatSource, /seedStatus\(\);/);
     // The reducer still runs unconditionally right after the replay dispatch, so
     // a replayed unfinished foreground card reaches the badge through it.
-    const replayEnd = fn.lastIndexOf('_historyReplayActive = false;');
+    const replayEnd = fn.lastIndexOf('replayOrder = undefined;');
+    assert.ok(replayEnd >= 0);
     assert.match(fn.slice(replayEnd), /syncChatStatus\(\);/);
 });

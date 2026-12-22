@@ -588,7 +588,6 @@ function descriptionReply(body, latest) {
     throw Object.assign(new Error('No usable description outcome in the response'), { unreadable: true });
 }
 
-const engineConnectionPath = (name, action) => `/api/engine-connections/${encodeURIComponent(name)}/${action}`;
 export const apiClient = {
     harnessMaintenanceInventory,
     startHarnessMaintenance,
@@ -769,22 +768,22 @@ export const apiClient = {
     engineConnections: ({ runs = [], signal = null } = {}) => fetchJson(`/api/engine-connections${runs.length
         ? `?${new URLSearchParams({ runs: runs.join(',') })}` : ''}`, { cache: 'no-store', ...(signal ? { signal } : {}) }),
     /** Attach-only Check of one saved remote engine; a refusal answers `ok: false` with its typed code. */
-    engineConnectionCheck: (name) => jsonPost(engineConnectionPath(name, 'check')),
+    engineConnectionCheck: (name) => jsonPost(`/api/engine-connections/${encodeURIComponent(name)}/check`, {}),
     /** One tiny read-only session there: the owner's trust goes with it, bound to the store and SSH principal it proved. */
-    engineConnectionTestSession: (name, harness, store, principal) =>
-        jsonPost(engineConnectionPath(name, 'test-session'), { harness, trusted: true, store, principal }),
+    engineConnectionTestSession: (name, harness, store, principal) => jsonPost(`/api/engine-connections/${encodeURIComponent(name)}/test-session`,
+        { harness, trusted: true, store, principal }),
     /** Claudexor's own read of an install there: empty (with what it would install), installed or blocked. */
-    engineConnectionPreflight: (name) => jsonPost(engineConnectionPath(name, 'preflight')),
+    engineConnectionPreflight: (name) => jsonPost(`/api/engine-connections/${encodeURIComponent(name)}/preflight`, {}),
     /** Install Claudexor on an empty server: the owner's explicit press for the preflight shown (its digest). */
-    engineConnectionInstall: (name, digest) =>
-        jsonPost(engineConnectionPath(name, 'install'), { confirm: true, digest }),
+    engineConnectionInstall: (name, digest) => jsonPost(`/api/engine-connections/${encodeURIComponent(name)}/install`,
+        { confirm: true, digest }),
     /** A trusted computer's silence interval for NEW sessions: `{period_sec, if_unchanged: {three settings tokens}}`; answers `{period_sec}`. */
-    engineConnectionSilentPeriod: (name, payload) =>
-        jsonPost(engineConnectionPath(name, 'silent-period'), payload, { headers: APP_SETTINGS_ORIGIN }),
+    engineConnectionSilentPeriod: (name, payload) => jsonPost(`/api/engine-connections/${encodeURIComponent(name)}/silent-period`,
+        payload, { headers: APP_SETTINGS_ORIGIN }),
     /** Request closure of the local tunnel without asking the remote engine or its runs to stop. */
-    engineConnectionDisconnect: (name) => jsonPost(engineConnectionPath(name, 'disconnect')),
+    engineConnectionDisconnect: (name) => jsonPost(`/api/engine-connections/${encodeURIComponent(name)}/disconnect`, {}),
     /** A connected remote engine's sources, models and agent harnesses (`state: offline` while no tunnel is open). */
-    engineConnectionCatalog: (name) => fetchJson(engineConnectionPath(name, 'catalog'), { cache: 'no-store' }),
+    engineConnectionCatalog: (name) => fetchJson(`/api/engine-connections/${encodeURIComponent(name)}/catalog`, { cache: 'no-store' }),
     /** Concrete Host aliases of this computer's ~/.ssh/config, for Add computer's Host field. */
     engineSshHosts: () => fetchJson('/api/engine-connections/ssh-hosts', { cache: 'no-store' }),
     /** "If MacBook Pro goes silent" for one running remote session: `{policy, finish_until?}`, applied at once. */

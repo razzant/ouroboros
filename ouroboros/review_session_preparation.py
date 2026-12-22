@@ -607,7 +607,7 @@ def plan_work_copy(data_root: Any, task_id: str, execution: Any, members: Dict[s
     reaches this computer's task store: each of ``members`` (file name to bytes) in one new folder inside the task's
     ``plan-sources`` session scratch under ``staging_root``, sent in one import, and each name's path there. ``{}``
     unmanaged: the session reads the task's own file. The scratch is the one a delegate's managed inputs use: made
-    apart from ``execution`` (the seat's scope), held by the task's drive, retired with the task by the custody pass.
+    apart from ``execution`` (the seat's scope), held by the task's drive, retired with the task by the scratch release.
     A copy is never rewritten under a reader, and nothing goes into a project or a seat's copy. A start the executor
     refused before it ran (an unproven ``network: none`` among them) is ``WorkDomainRefused``; a Stop
     (``CommandAdmissionClosed``) and any other error pass as they are."""

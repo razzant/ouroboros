@@ -426,10 +426,6 @@ def test_a_periodic_pass_settlement_is_cleared_in_that_same_pass_and_only_once(t
     monkeypatch.setattr(process_custody, "reap_orphaned_processes", lambda *a, **k: [])
     monkeypatch.setattr(process_scope, "settle_task_scopes", lambda *a, **k: None)
     monkeypatch.setattr(claudexor_exit_facts, "refresh_route_health", lambda: None)
-    for name in ("_prune_worktrees", "_prune_delegated_snapshots", "_prune_engine_runtimes",
-                 "_release_finished_scratch", "_record_engine_pass"):
-        monkeypatch.setattr(server_mod, name, lambda: None)
-    monkeypatch.setattr(server_mod, "_prune_review_checkouts", lambda stop_event=None: None)
     passes = []
 
     def fake_reconcile(drive_root, *, running_task_ids, gateway_factory,
