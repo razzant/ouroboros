@@ -168,6 +168,22 @@ def test_a_statement_read_again_after_the_queue_wait_replaces_the_one_to_be_told
     assert paths.count(("GET", "/props")) >= 2 and posts[0]["tools"] and "route_caution" not in usage
 
 
+def test_a_wait_can_also_bring_a_new_template_caution(install_http, monkeypatch, data_root):  # noqa: F811
+    """The opposite transition rules out simply discarding the first warning whenever a send waits."""
+    state = {"tools": True}
+    posts, paths = _llama_cpp(install_http, monkeypatch, lambda: _props(**state))
+
+    def replace_template():
+        assert ("GET", "/props") in paths and not posts
+        state["tools"] = False
+
+    _queued(monkeypatch, replace_template)
+    usage = _send()
+    [post] = posts
+    assert post["tools"] and "does not include tool definitions" in usage["route_caution"]
+    assert _seen(local_role_order.route_notes(_saved_route())) == [("tools", "server", "server")]
+
+
 @pytest.mark.parametrize("after", ["another file and build", "LM Studio"])
 def test_a_statement_read_before_the_queue_wait_says_nothing_of_the_server_after_it(install_http, monkeypatch,
                                                                                    data_root, after):  # noqa: F811
@@ -206,13 +222,17 @@ def test_a_check_after_the_queue_wait_that_reads_another_llama_cpp_tells_nothing
     from ouroboros import llm_ollama
 
     phase, native = ["A"], OllamaHTTP()
+    reads, sends = [], []
 
     def server(request):
         if phase[0] == "ollama":
             return native(request)
         if request.url.path == "/props":
+            reads.append(phase[0])
             return httpx.Response(200, json=_props(tools=phase[0] == "B", model_path=f"/models/{phase[0]}.gguf"))
         if request.url.path == "/v1/chat/completions":
+            assert reads and reads[-1] == "B"
+            sends.append((phase[0], request.method))
             assert json.loads(request.content)["tools"]
             reply = _chat_completion("ok").json()
             reply["choices"][0] = {"index": 0, "finish_reason": "tool_calls", "message": {
@@ -225,11 +245,13 @@ def test_a_check_after_the_queue_wait_that_reads_another_llama_cpp_tells_nothing
     target = _compatible_target(monkeypatch, V1)
 
     def meanwhile():  # an independent caller identified native Ollama at the shared address during the wait
+        assert reads and reads[0] == "A" and not sends
         phase[0] = "ollama"
         assert llm_ollama.is_ollama(dict(target), no_proxy=True, before_send=True)
         phase[0] = "B"
     _queued(monkeypatch, meanwhile)
     usage = _send()
+    assert sends == [("B", "POST")]
     assert "route_caution" not in usage and local_role_order.route_notes(_saved_route()) == []
 
 
@@ -603,17 +625,17 @@ def test_a_statement_that_changes_during_the_queue_wait_holds_the_prepared_reque
 
 
 def _queued(monkeypatch, during):
-    """The physical send waits in the queue; ``during`` runs before the wait's re-read (``after_wait``)."""
+    """Simulate only slot acquisition. The real dispatcher must recheck the server on every attempt."""
+    from contextlib import nullcontext
+
     from ouroboros import model_concurrency
 
-    def after_a_wait(route, send, *, after_wait=None):
-        def dispatch():
-            during()
-            after_wait()
-            return send()
-        return dispatch
+    def waited_slot(*args, **kwargs):
+        during()
+        return nullcontext((True, None))  # waited, no additional slot-specific deadline check
 
-    monkeypatch.setattr(model_concurrency, "limit_physical_send", after_a_wait)
+    monkeypatch.setattr(model_concurrency, "model_call_slot", waited_slot)
+    monkeypatch.setattr(model_concurrency, "model_call_slot_async", waited_slot)
 
 
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
