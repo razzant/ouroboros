@@ -545,7 +545,8 @@ def test_a_settled_resend_keeps_its_answer_after_an_upgrade_retires_its_signal(t
 def test_a_sealed_import_reads_the_place_only_for_its_scope_and_current_choices(tmp_path, monkeypatch):
     """Once the legacy import sealed, an arrival's admission reads the place store for its scope and attention reads
     it for the owner's current choices; nothing reads it again for the migration. A pause made since still holds
-    the event, and the carrier's own re-admission still reads when a focus starts."""
+    the event. A wake reads those choices once more after its money question, which may outlast a pause, and the
+    carrier's own re-admission still reads when a focus starts."""
     from ouroboros import extension_registry_state as registry, place_intake, places, presence_admission
 
     connector = "telegram-bot"
@@ -583,7 +584,8 @@ def test_a_sealed_import_reads_the_place_only_for_its_scope_and_current_choices(
         reads.clear()
         woken = _post_inbox(client, "/presence/turn", binding, _inbox_event("after-pause", "direct_message"))
         assert woken.status_code == 200 and woken.json()["text"] == "Hello back", woken.text
-    assert starts == ["after-pause"] and reads == ["presence_admission", "place_intake", "presence_admission"]
+    assert starts == ["after-pause"]
+    assert reads == ["presence_admission", "place_intake", "place_intake", "presence_admission"]
 
 
 def test_pending_group_message_waits_while_a_previous_mailbox_delivery_replays(tmp_path, monkeypatch):
