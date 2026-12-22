@@ -955,6 +955,81 @@ def test_a_late_author_hears_only_under_current_attention(tmp_path, monkeypatch,
         assert not mailbox.exists() and not place_arrivals.arrival_recipient(tmp_path, turn_id)
 
 
+@pytest.mark.parametrize("resent", [False, True])
+@pytest.mark.parametrize("spent", [False, True])
+def test_a_follow_up_left_to_the_mind_still_reaches_an_author_that_reads_before_the_money_answers(
+        tmp_path, monkeypatch, spent, resent):
+    """No wake matches this direct message and its author is still preparing, so hearing leaves it to the mind. That
+    author reads while the ledger is read: it hears the message once, whatever the budget answers, and no focus starts
+    beside it, also when a resend delivered it meanwhile, has not settled it yet and the author ended since."""
+    from ouroboros import owner_mailbox, place_arrivals, places, usage_admission
+    from ouroboros.conversation_lease import PresenceTurnGate
+
+    started, holder = [], "abcdef0123456789"
+
+    def runner(**kwargs):
+        started.append(kwargs["event"].source_event_id)
+        return _answer(**kwargs)
+
+    app, binding, _ctx = _presence_app(tmp_path, runner, account_wide=True)
+    place, = places.load_places(tmp_path)
+    places.edit_place(tmp_path, place.place_id, "set_wakes", author="owner", wakes=["mention"])
+    body = {"binding_id": binding, "event": {**_event("follow-up"), "thread_id": "", "facts": ["direct_message"]},
+            "continuation_version": 2, "attention_version": 1}
+    turn_id = presence_runner.presence_turn_task_id(binding, "follow-up")
+    asked, answer, delivered, settle = (threading.Event() for _ in range(4))
+    record_heard = place_arrivals.record_heard
+
+    def money(*_args, **_kwargs):
+        asked.set()
+        assert answer.wait(20)
+        return spent
+
+    def held_settlement(root, task, event, reason, **kwargs):
+        if resent and not delivered.is_set():
+            delivered.set()
+            assert settle.wait(20)
+        return record_heard(root, task, event, reason, **kwargs)
+
+    monkeypatch.setattr(usage_admission, "global_limit_refuses", money)
+    monkeypatch.setattr(place_arrivals, "record_heard", held_settlement)
+    lease = PresenceTurnGate(state_root=tmp_path / "state").acquire("telegram:bot-1:room-1:0")
+    lease.bind_author(holder)
+    author = lease.intake_agent = SimpleNamespace(_owner_message_admission_lock=threading.RLock(), _busy=True,
+                                                  _accepting_owner_messages=False, _current_task_id=holder)
+
+    async def scenario():
+        posts = [asyncio.create_task(host_service._api_presence_turn(_request(app, body)))]
+        try:
+            await _until(asked.is_set)
+            assert place_arrivals.arrival_recipient(tmp_path, turn_id)["to"] == "mind"
+            author._accepting_owner_messages = True
+            if resent:
+                posts.append(asyncio.create_task(host_service._api_presence_turn(_request(app, body))))
+                await _until(delivered.is_set)
+                lease.release()
+            answer.set()
+            responses = [await asyncio.wait_for(posts[0], 15)]
+            settle.set()
+            return responses + [await asyncio.wait_for(post, 15) for post in posts[1:]]
+        finally:
+            answer.set()
+            settle.set()
+            await asyncio.gather(*posts, return_exceptions=True)
+
+    try:
+        responses = asyncio.run(scenario())
+    finally:
+        lease.release()
+    assert not started
+    for response in responses:
+        assert response.status_code == 200, response.body
+        assert json.loads(response.body)["attention"] == {"decision": "handed_off"}
+    row, = [json.loads(line) for line in owner_mailbox._mailbox_path(tmp_path, holder).read_text().splitlines()]
+    assert row["place_arrival"]["source_event_id"] == "follow-up" and row["place_arrival"]["wake"] is True
+    assert place_arrivals.heard_replay(tmp_path, turn_id).attention["reason"] == "current_author"
+
+
 @pytest.fixture(autouse=True)
 def _focus_authority_available(monkeypatch):
     monkeypatch.setattr("ouroboros.presence_admission.focus_enabled", lambda _root: True)

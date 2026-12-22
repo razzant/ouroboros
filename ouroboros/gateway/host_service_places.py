@@ -210,8 +210,7 @@ def _after_money(root, admission, event, captured, decision, allowance, routed):
     if routed:  # Hearing already chose the mind; that route survives a no-match, not Paused, Off or disconnect.
         admission = replace(admission, allowance={ROUTE_TO_MIND: True})
     current, details = decide_attention(root, admission, event, money=False)
-    handed, recipient = ((ROUTE_TO_MIND, "") if routed else
-                         offer_arrival(root, captured, event, wake=author_hears(current, details, event)))
+    handed, recipient = offer_arrival(root, captured, event, wake=author_hears(current, details, event))
     if handed and handed != ROUTE_TO_MIND:
         return settle_heard(root, captured, event, handed, recipient=recipient), admission
     if details.get("reason") == WAKE_IMPORT_PENDING:

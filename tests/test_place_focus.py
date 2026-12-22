@@ -621,7 +621,8 @@ def test_at_a_spent_total_budget_a_routed_arrival_is_heard_and_a_live_author_sti
         routed = client.post("/presence/turn", json=body("routed", ["direct_message"]))  # a follow-up, no wake match
         authored = client.post("/presence/turn", json=body("mention", ["mention"]))
     assert routed.json()["outcome"] == authored.json()["outcome"] == "silent", (routed.text, authored.text)
-    assert offers == [("routed", True), ("mention", True)] and not calls
+    # The routed one is offered again after its money: an author may have started reading meanwhile.
+    assert offers == [("routed", True), ("routed", True), ("mention", True)] and not calls
     attention = _place_attention(root)
     assert attention["routed"]["reason"] == "budget_exhausted"
     assert (attention["mention"]["reason"], attention["mention"]["recipient"]) == ("current_author", "author-1")
