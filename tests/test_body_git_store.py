@@ -567,6 +567,27 @@ def test_the_file_a_collection_could_not_write_on_goes_at_once(world, monkeypatc
     assert world.pass_() == "failed" and theirs.exists() and not ours.exists() and "diskspace" in world.row()["errors"][0]
 
 
+def test_a_failed_collection_is_not_tried_again_for_what_it_left(world, monkeypatch):
+    """Git can finish the pack and fail on its index: the pack goes an hour later, and what failed waits for its reason."""
+    pack, run, tried = world.body / ".git" / "objects" / "pack", body_git_store._git, []
+    left = pack / "tmp_pack_finished"
+
+    def no_index(repo, *args, **kw):
+        if "gc" not in args:
+            return run(repo, *args, **kw)
+        tried.append(left.write_bytes(b"a whole pack without an index"))
+        return 128, "", "fatal: sha1 file 'tmp_idx_x' write error. Out of diskspace"
+
+    monkeypatch.setattr(body_git_store, "_git", no_index)
+    world.crowd()
+    assert world.pass_() == "failed" and left.exists() and not world.due()
+    os.utime(left, (time.time() - 3700, time.time() - 3700))
+    assert world.due() and world.pass_() == "failed" and not left.exists() and not world.due()
+    assert len(tried) == 1 and "diskspace" in world.row()["errors"][0], "what failed, and why, is still said"
+    world.crowd("later")
+    assert world.due() and world.pass_() == "failed" and len(tried) == 2
+
+
 def test_loose_objects_alone_need_room_for_themselves_only(world, disk):
     """Git packs them into one more pack then and leaves the others where they are."""
     big = world.root / "big"

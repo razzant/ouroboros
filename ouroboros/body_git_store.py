@@ -129,14 +129,17 @@ def backlog(root: Any) -> bool:
 
 
 def due(root: pathlib.Path, row: Dict[str, Any], facts: Dict[str, Any], child: bool) -> bool:
-    """A mark, a leftover the last pass did not meet, or more than Git's thresholds since what it left. After a failed
-    pass a mark waits for other packs (a store that gains none is not growing, and neither the walk nor the repack is
-    free), never for a clock; a collection that had no room waits for the room."""
-    seen, left = _pressing(), row.get("left") or {}
-    if not seen:
-        return False
-    if seen["abandoned"] and seen["abandoned"] != left.get("abandoned"):
-        return True
+    """What a pass is for (``_owed``), or a leftover the last one did not meet."""
+    seen = _pressing()
+    left_over = seen.get("abandoned") or []
+    return bool(seen) and (left_over not in ([], (row.get("left") or {}).get("abandoned")) or _owed(seen, row))
+
+
+def _owed(seen: Dict[str, Any], row: Dict[str, Any]) -> bool:
+    """A mark, or more than Git's thresholds since what the last pass left. After a failed pass a mark waits for other
+    packs (a store that gains none is not growing, and neither the walk nor the repack is free), never for a clock; a
+    collection that had no room waits for the room."""
+    left = row.get("left") or {}
     if left.get("needs") and shutil.disk_usage(_managed()[0]).free > left["needs"]:
         return True
     if seen["marked"] and (row.get("state") != "failed" or seen["which"] != left.get("which")):
@@ -154,8 +157,12 @@ def run(root: pathlib.Path, should_stop: Callable[[], bool]) -> Dict[str, Any]:
     from supervisor.git_ops_updates import managed_update_remote_url
 
     repo, record = _managed()
-    before, incomplete = _seen(repo)["packs"], ""
+    before, incomplete, row = _seen(repo)["packs"], "", maintenance_jobs.job(root, NAME) or {}
     _sweep(repo)
+    if not _owed(_seen(repo), row):  # only a leftover woke it: the collection that failed and left it is not tried again
+        state = row.get("state") or "done"
+        maintenance_jobs.record(root, NAME, state=state, left={**(row.get("left") or {}), "abandoned": _seen(repo)["abandoned"]})
+        return {"state": state, "items": 0}
     collected, refused, needs = _collect(repo)  # first: completing reads every pack, and most of a marked store's are repeats
     if not (collected or needs) or _seen(repo)["marked"]:
         try:
@@ -222,7 +229,7 @@ def _writes(repo: pathlib.Path) -> int:
         code, out, _ = _git(repo, "cat-file", "--batch-all-objects", "--unordered", "--batch-check=%(objectsize:disk)")
         return 0 if code else sum(int(size) + _INDEX_ROW for size in out.split())
     loose = re.search(r"^size: (\d+)$", _git(repo, "count-objects", "-v")[1], re.MULTILINE) if _crowded(seen) else None
-    return int(loose[1]) * 1024 if loose else 0
+    return (int(loose[1]) + 1) * 1024 if loose else 0  # Git rounds it down
 
 
 def _collect(repo: pathlib.Path) -> Tuple[bool, str, int]:
