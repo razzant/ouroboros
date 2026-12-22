@@ -8759,6 +8759,7 @@
           "role": "assistant",
           "root_task_id": "gallery-task-running",
           "row_address": "row:1@2026-11-20T12:00:13+00:00#22f3af8acbff",
+          "stored_history_id": "progress:1010",
           "system_type": "model_narration",
           "task_id": "gallery-task-running",
           "transport": {},

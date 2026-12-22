@@ -1476,7 +1476,7 @@
           "source": "progress",
           "offset": 0
         },
-        "reply_author_label": "System",
+        "reply_author_label": "Ouroboros",
         "reply_author_default": true,
         "status": "running",
         "initiator": "consciousness",
