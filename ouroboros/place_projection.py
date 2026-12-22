@@ -315,7 +315,8 @@ def place_view(root, place, *, declarations: list[dict] | None = None, allowance
     own = (place_facts(root, [place], full=not brief) if facts is None else facts)[place.place_id]
     rooms = own["rooms"]
     if brief:
-        # Status and launch need labels, notes and open turns: one index pass, counts unknown when it is unavailable.
+        # A wake's map needs labels, notes and open turns: one index pass, counts unknown when it is unavailable. A state
+        # read asks for no rooms (``place_views``).
         counts = [room.get("unanswered_count") for room in rooms or []]
         result.update(label=said_once(place.label or place.provider), rooms=rooms,
                       unanswered=None if rooms is None or any(c is None for c in counts) else sum(counts),

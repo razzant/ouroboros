@@ -63,9 +63,8 @@ test('createChatInstance renders a real assistant bubble without senderLabel sha
         restoreDom(prior);
     }
 });
-// A room's feed carries no fade (DESIGN principle 9): its own mask would make it one stacking context, so a card
-// could not lift over the composer, and Chromium drops the lazy-load margin of the photos inside a masked scroller.
-// A card's own scrollers inside the feed keep the shared fade.
+// A room's feed carries no fade (DESIGN principle 9); a mask would also make Chromium drop the lazy-load margin of the
+// photos inside it. A card's own scrollers inside the feed keep the shared fade.
 for (const [room, options] of [['Main', { chatId: 1, asPanel: false }], ['a Project', { chatId: 2, asPanel: true }]]) {
     test(`${room}'s feed takes no shared fade or room-top switch; its live card's scrollers keep theirs`, async () => {
         const { prior, mount } = installDom(async () => ({ ok: true, json: async () => ({

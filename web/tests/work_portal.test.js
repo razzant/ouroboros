@@ -12,6 +12,7 @@ import { roomSocket } from '../modules/room_retire.js';
 import { closeTaskControlMenu } from '../modules/task_control_menu.js';
 import { clock } from '../modules/work_status.js';
 import { ElementStub, PREVIEW_SCOPE, installDom, restoreDom, walkCard } from './chat_dom_fixture.js';
+import { socketListeners } from './helpers/socket_listeners.js';
 import { projection, room as serverRoom, SERVER_CASES, SERVER_NAMING_REFUSALS, work as fixtureWork } from './work_fixture.js';
 import { CODE_PREFIX, applyPayload, flushMisses, pendingMisses, setMissTransport } from '../modules/i18n.js';
 
@@ -74,12 +75,12 @@ function fixture({ history = [], details = {}, continues = {}, chatId = 1, hold 
             : path.startsWith('/api/tasks/') ? details[path.split('/').pop().split('?')[0]] || { status: 'running' }
                 : { active_direct_turns: [] }) };
     });
-    const handlers = new Map();
+    const handlers = socketListeners();
     let generation = 0, connected = true;
     // `held`: the room's own socket view (room_retire.js) on one page socket, and a window the test hides and shows.
     const visibility = [];
     if (held) globalThis.document.addEventListener = (type, fn) => type === 'visibilitychange' && visibility.push(fn);
-    const socket = { on(type, fn) { handlers.set(type, fn); return () => handlers.delete(type); }, isConnected: () => connected, send() {},
+    const socket = { on: handlers.on, isConnected: () => connected, send() {},
         ws: { id: 1 }, servingProfileScope: () => PREVIEW_SCOPE };
     const instance = createChatInstance({
         ws: held ? roomSocket(socket) : socket,

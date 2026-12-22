@@ -701,7 +701,7 @@ def test_a_set_that_can_no_longer_land_is_settled_by_reads_and_says_only_what_th
 
 
 def test_a_long_limit_needs_the_owners_choice_an_inherited_one_is_its_parents_and_a_finish_time_is_never_outgrown():
-    now = time.time()
+    now = int(time.time())  # exact on the engine's millisecond wire
     engine = Engine()
     engine.hold("run-1", now + 10 * deadline.PERIOD_SEC)  # someone else's far deadline, no choice of the owner
     _record(now=now)

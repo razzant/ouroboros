@@ -2521,6 +2521,10 @@ html[data-layout="stack"] :is(.project-panel, .chat-instance-panel) {
        must respond to this column's width, not to the outer viewport. */
     container-type: inline-size;
     container-name: chatcol;
+    /* A stacking context of its own: its rows paint into its one scrolled layer whatever runs among them. Without it
+       WebKit gives every row after a work card's moving dots a layer apart, asleep or not, and a fling under live work
+       runs into rows not painted yet. */
+    isolation: isolate;
     /* One measure for every object of the left voice (U009): Ouroboros' bubbles, System rows, work and living cards
        end on one right edge — 760px at most, the 80% gutter only while 80% is still 620px or more, the whole column
        from 620px down. Resolved against each object's own column. */

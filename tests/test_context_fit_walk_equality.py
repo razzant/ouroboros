@@ -644,6 +644,53 @@ def test_a_row_range_priced_again_reads_its_new_members():
         assert mv.room_block_chars(snapshot, gone) == mv.json_chars(mv._room_text(snapshot.room, gone)), k
 
 
+def _a_measure_a_row(pairs, taken, current, target, level, measure):
+    """The window's cut of my human's open rows as the walk made it before: take a row, measure, stop when it fits."""
+    for pair in pairs:
+        if current <= target:
+            return
+        taken.add(pair)
+        current = measure(level(taken))
+
+
+@pytest.mark.parametrize("mode, owner, window", [("low", "max", 200_000), ("low", "low", 1_000_000), ("nano", "nano", 200_000)])
+@pytest.mark.parametrize("seed", range(4))
+def test_the_window_takes_by_halves_the_rows_of_my_human_a_measure_a_row_took(seed, mode, owner, window):
+    """Works, visitors, immune, sealed and repeated forms around my human's open rows, at every room the window can leave
+    between "all of them go" and "none does", its exact edges included; from a whole view, from a view already shown and
+    with a form I chose: the same level, floor note, receipt and text."""
+    from ouroboros.context_budget import context_mode_limits
+    from ouroboros.primary_route_observation import FormReplay
+
+    snapshot, reserve, cut = _changing_room(seed), context_mode_limits(mode, owner, 65_536)[1], set()
+    theirs = {row["address"] for row in snapshot.room["lane1"] if row.get("owner_side") and not row.get("immune")}
+
+    def view(room_left, mine=(), **walk):
+        return mf.render_view_for_mode(replace(snapshot), mode=mode, owner_mode=owner, window_tokens=window, known_window=True,
+            output_reserve=65_536, ratio=1.0, non_memory_tokens=window - reserve - room_left, prices={},
+            lowered_from=owner if owner != mode else None, choose_level=FormReplay(mine) if mine else None, **walk)
+
+    def alike(room_left, **walk):
+        now = view(room_left, **walk)
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(mf, "take_shortest_prefix", _a_measure_a_row)
+            then = view(room_left, **walk)
+        assert (now.level, now.note, now.facts) == (then.level, then.note, then.facts), room_left
+        assert (now.story, now.room) == (then.story, then.room), room_left
+        cut.add(len(theirs & set(dict(now.level.addressed).get("F7", ()))))
+        return now
+
+    least, most = mf.memory_tokens(view(0)), mf.memory_tokens(view(0, shortest=True))  # every open row gone; none
+    assert least < most
+    for room_left in (least - 1, *range(least, most, max(1, (most - least) // 3)), most + 500):
+        start = alike(room_left)
+        edge = mf.memory_tokens(start)
+        for walk in (dict(room_left=edge), dict(room_left=edge - 1), dict(room_left=room_left - 40, kept=start.level),
+                     dict(room_left=room_left, mine=(f"F7:{max(theirs)}",))):
+            alike(**walk)
+    assert len(cut) > 1, cut  # windows that took none of my human's open rows and windows that took some
+
+
 def test_a_row_range_ending_at_rows_with_a_recorded_structured_timestamp_is_priced_and_starts(tmp_path, monkeypatch):
     """A reply imported from an older archive can keep its recorded timestamp as an object (``minute`` prints what is
     no date as it is). A row range ending at such rows is priced as its line is drawn, in the room and in the holding

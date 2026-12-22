@@ -490,7 +490,7 @@ def test_last_human_in_main_is_strictly_o1_across_many_rooms_and_excluded_notes(
         ds.transaction = _counted_tx
         ds._row = _counted_row
         try:
-            ts, _ch, _seq, _rev = mrs._last_human_in_main(root, frozenset(), frozenset(), resolver)
+            ts, _ch, _seq, _rev = mrs._last_human_in_main(root, frozenset(), resolver)
         finally:
             ds.transaction = orig_tx
             ds._row = orig_row
@@ -535,7 +535,7 @@ def test_last_human_in_main_is_strictly_o1_across_many_rooms_and_excluded_notes(
 
         ds.transaction = _counted_tx
         try:
-            ts, _ch, _seq, _rev = mrs._last_human_in_main(root, frozenset(), frozenset(), resolver)
+            ts, _ch, _seq, _rev = mrs._last_human_in_main(root, frozenset(), resolver)
         finally:
             ds.transaction = orig_tx
         return ts, ticks[0]
@@ -621,7 +621,7 @@ def test_round1_real_message_ingress_o1_vm_ticks_dm_notes_and_question_pill_pari
 
         ds.transaction = _counted
         try:
-            ts, _ch, _seq, _rev = mrs._last_human_in_main(root, frozenset(), frozenset(), resolver)
+            ts, _ch, _seq, _rev = mrs._last_human_in_main(root, frozenset(), resolver)
         finally:
             ds.transaction = orig_tx
         return ts, ticks[0]
@@ -754,7 +754,7 @@ def test_round2_o1_deep_tail_16_excluded_rooms_and_exact_512_cap(tmp_path, monke
 
         monkeypatch.setattr(ds, "transaction", lambda *a, **kw: _Tx(orig_tx(*a, **kw)))
         try:
-            res = _last_human_in_main(root, frozenset(), frozenset(), RoomResolver(root, strict=True, reserved={}))
+            res = _last_human_in_main(root, frozenset(), RoomResolver(root, strict=True, reserved={}))
         finally:
             monkeypatch.setattr(ds, "transaction", orig_tx)
         return ticks[0], res
@@ -800,7 +800,7 @@ def test_round2_o1_deep_tail_16_excluded_rooms_and_exact_512_cap(tmp_path, monke
             "system_type": "agent_note_received", "declared_author": {"kind": "agent", "name": "Peer"}, "text": "note",
         })
         if i in (14, 15, 16):
-            res_n = _last_human_in_main(r_notes, frozenset(), frozenset(), RoomResolver(r_notes, strict=True, reserved={}))
+            res_n = _last_human_in_main(r_notes, frozenset(), RoomResolver(r_notes, strict=True, reserved={}))
             assert res_n[:2] == ("2026-12-06T10:00:00Z", "web"), (i + 1, res_n)
 
     # 3. R2-06: exact 511 / 512 / 513 row boundary after real Telegram DM -> stale / stale / unknown.

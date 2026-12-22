@@ -196,14 +196,36 @@ def test_receipts_and_amounts_share_one_ledger_transaction(tmp_path, monkeypatch
                 def summary_rows(self, *a, **kw):  # the amounts captured in one step (store_capture)
                     seen.append("amount")
                     return txn.summary_rows(*a, **kw)
-                def attempt(self, *a, **kw):
+                def attempt_rows(self, *a, **kw):
                     seen.append("receipt")
-                    return txn.attempt(*a, **kw)
+                    return txn.attempt_rows(*a, **kw)
             yield View()
             reads.append(seen)
     monkeypatch.setattr(usage_store, "read", counted)
     assert reconstruct_task_cost(entry.task_id, fields=True, drive_root=tmp_path)["cost_final"] is True
     assert len(reads) == 1 and "amount" in reads[0] and "receipt" in reads[0]
+
+
+def test_a_trees_receipts_are_one_statement_and_a_peers_run_asks_none(tmp_path, monkeypatch):
+    from ouroboros import usage_store
+    from ouroboros.delegate_collection import record_terminal_money
+
+    start(tmp_path, run="letter", task="peer", tree="peer",
+          engine_ref={"kind": "peer", "place_id": "place", "link_id": "link"})
+    for spend in range(3):
+        entry = start(tmp_path, run=f"run-{spend}", task="root", tree="root")
+        if spend:  # the first run still owes its receipt
+            record_terminal_money(tmp_path, entry, {"summary": {"state": "succeeded", "spendUsd": spend}})
+    asked = []
+    for name in ("attempt", "attempt_rows"):
+        real = getattr(usage_store.Txn, name)
+        monkeypatch.setattr(usage_store.Txn, name, lambda *a, real=real, **kw: (asked.append(a[1]), real(*a, **kw))[1])
+    tree = usage.usage_breakdown(tmp_path, root_task_id="root", include_custody=True)
+    assert len(asked) == 1, asked
+    assert tree["settled_usd"] == 3 and tree["cost_custody"]["unrecorded_run_ids"] == ["run-0"]
+    asked.clear()
+    peer = usage.usage_breakdown(tmp_path, root_task_id="peer", include_custody=True)
+    assert asked == [] and peer["cost_custody"]["unrecorded_run_ids"] == [], "it is booked on the receiving Ouroboros"
 
 
 def test_own_tree_sibling_and_review_scopes(tmp_path):

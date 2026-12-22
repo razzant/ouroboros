@@ -106,15 +106,13 @@ class _Observations:
         return self._drive_keys[spelling]
 
     @cached_property
-    def conversion_rooms(self) -> Optional[Tuple[frozenset[int], frozenset[int]]]:
-        """The two room sets needed only to disambiguate a non-Web Main candidate. Failure is not absence."""
+    def conversion_rooms(self) -> Optional[frozenset[int]]:
+        """The Project rooms, needed only to disambiguate a non-Web Main candidate. Failure is not absence."""
         try:
-            from ouroboros.place_arrivals import place_room_chats
             from ouroboros.projects_registry import list_reserved_projects
 
             projects = list_reserved_projects(self.drive_root, strict=True)
-            project_chats = frozenset(int(p["chat_id"]) for p in projects if p.get("chat_id") is not None)
-            return project_chats, frozenset(int(chat) for chat in place_room_chats(self.drive_root))
+            return frozenset(int(p["chat_id"]) for p in projects if p.get("chat_id") is not None)
         except Exception:
             return None  # Keep the unconfirmed read for this projection, not an empty membership set.
 
@@ -779,11 +777,10 @@ def _work_convertible(
     raw_entry = raw.get(current_id) if isinstance(raw.get(current_id), Mapping) else None
     conv_src = obs.result(current_id) or (facts if isinstance(facts, Mapping) and facts and facts is not raw_entry else None)
     if room_int != WEB_UI_CHAT_ID:
-        if (room_sets := obs.conversion_rooms) is None:
+        if (project_chat_ids := obs.conversion_rooms) is None:
             return None
-        project_chat_ids, place_chats = room_sets
         room_rec = {**(conv_src or raw_entry or current_row or {}), "chat_id": room_int}
-        if is_main_room_record(room_rec, drive_root=drive_root, project_chat_ids=project_chat_ids, place_chats=place_chats) is not True:
+        if is_main_room_record(room_rec, drive_root=drive_root, project_chat_ids=project_chat_ids) is not True:
             return False
     if first_src:
         return convertible_to_project(first_src, main_room=True)

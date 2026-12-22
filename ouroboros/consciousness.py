@@ -991,7 +991,7 @@ class BackgroundConsciousness:
                 "allowance_room_after": str(window.get("room_after") or ""),
                 "model_route": model_route(),
                 # A linked Ouroboros's row says whether its letters start work here: the switch's words name it.
-                "places_brief": [{**{key: place.get(key) for key in ("place_id", "label", "state", "unanswered")},
+                "places_brief": [{**{key: place.get(key) for key in ("place_id", "label", "state")},
                                   **({"connector": "ouroboros", "letters_start_work": starts_work_here(place)}
                                      if place.get("connector") == "ouroboros" else {})}
                                  for place in places] if places is not None else None}
@@ -1006,7 +1006,7 @@ class BackgroundConsciousness:
         from ouroboros.consciousness_view import cause_views, place_views, root_views
         from supervisor.queue import live_consciousness_roots
         try:
-            places = place_views(self._drive_root, window)
+            places = place_views(self._drive_root, window, rooms=False)
         except Exception:
             places = None
         return {"spend_by_cause": cause_views(window.get("spend_by_cause"), places),

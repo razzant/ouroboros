@@ -690,15 +690,16 @@ def describe_consciousness(clock, *, supervisor_failed: bool = False) -> dict:
     return {**describe_consciousness_state({}, requested, supervisor_failed=supervisor_failed), "recent_wakes": []}
 
 
-def place_views(drive_root, allowance=None) -> list[dict]:
+def place_views(drive_root, allowance=None, *, rooms=True) -> list[dict]:
     """Stored PlaceSummary facts with each place's circle (one store read) and the caller's allowance, no connector
-    discovery and no switch read: a brief view says no quiet cause."""
+    discovery and no switch read: a brief view says no quiet cause. ``rooms=False`` opens no store to count them."""
     from ouroboros.place_arrivals import place_facts
     from ouroboros.place_projection import place_view
     from ouroboros.places import place_records
 
     records = place_records(drive_root, persist_import=False)
-    facts = place_facts(drive_root, records.places.values(), full=False)
+    facts = (place_facts(drive_root, records.places.values(), full=False) if rooms
+             else dict.fromkeys(records.places, {"rooms": None}))
     return [place_view(drive_root, place, allowance=allowance, brief=True, records=records, facts=facts)
             for place in records.places.values()]
 
