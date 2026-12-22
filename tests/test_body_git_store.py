@@ -497,6 +497,19 @@ def test_a_half_written_pack_goes_once_nobody_has_touched_it_for_an_hour(world, 
     os.utime(old, (1700000000, 1700000000))
     assert world.due() and world.pass_() == "done" and not world.due() and new.exists() and not old.exists()
 
+    run, last = body_git_store._git, pack / "tmp_pack_last"
+    last.write_bytes(b"the pass an update ended was writing this")
+
+    def an_hour_later(repo, *args, **kw):
+        if "gc" in args:
+            os.utime(last, (1700000000, 1700000000))
+        return run(repo, *args, **kw)
+
+    world.crowd()
+    with monkeypatch.context() as meanwhile:
+        meanwhile.setattr(body_git_store, "_git", an_hour_later)
+        assert world.pass_() == "done" and not last.exists() and new.exists(), "a long pass takes it at its end"
+
     os.utime(new, (1700000000, 1700000000))
     monkeypatch.setattr(body_git_store, "_remove", lambda _path: False)
     assert world.due() and world.pass_() == "done" and new.exists() and not world.due(), "one that stays is not asked for again"
