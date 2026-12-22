@@ -42,6 +42,7 @@ PLACE_REMOVERS: Dict[str, tuple] = {
     "session_scratch": ("session_scratch_release", "custody_trash"),
     "app_state": ("runtime_retirement", "record_compression", "custody_trash", "review_checkout_prune", "engine_runtime_prune"),
     "data_other": ("runtime_retirement",),
+    "program": ("body_git",),
 }
 ENGINE_RECORD_JOB = "engine_retention"  # the engine's last pass as the copy-retirement pass recorded it (no engine call)
 # The retirer passes (``maintenance_jobs.record_pass`` rows): released count, typed holds since when.
@@ -62,7 +63,7 @@ _recent_lock = threading.Lock()
 class StorageRemover(TypedDict):
     """One remover of a place: a maintenance job's row, a server retirer pass's row or the engine's last retention pass."""
 
-    id: str  # engine | runtime_retirement | saved_states | custody_trash | record_compression | drive_settlement | copy_retirement | review_checkout_prune | session_scratch_release | engine_runtime_prune
+    id: str  # engine | runtime_retirement | saved_states | custody_trash | record_compression | drive_settlement | copy_retirement | review_checkout_prune | session_scratch_release | engine_runtime_prune | body_git
     state: str  # a job: pending | running | done | failed | never | unsupported | unavailable; the engine: completed | held | truncated | failed | none | unavailable | unsupported
     at: Optional[str]  # the job row's last write; the engine pass's end
     last_error: NotRequired[Dict[str, str]]  # a job whose last run threw: {class, at}, until a run returns normally

@@ -16,6 +16,7 @@ const JOB_WORDS = {
     review_checkout_prune: 'Review copy retirement',
     session_scratch_release: 'Scratch release',
     engine_runtime_prune: 'Engine program copies',
+    body_git: 'Git upkeep',
 };
 const JOB_STATES = {
     done: '{job}: done',

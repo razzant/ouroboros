@@ -11,6 +11,7 @@ import io
 import json
 import os
 import pathlib
+import subprocess
 
 import pytest
 
@@ -426,6 +427,15 @@ def _setup_job(name, data, monkeypatch):
             txn.set_meta("filler", "x" * (4096 * store_checkpoint.inline_frames()))
         if not store.wal_file(store.store_path(data)):
             pytest.skip("a rollback-journal store keeps no WAL log: the checkpoint job has no work to show")
+    elif name == "body_git":
+        from supervisor import git_ops
+
+        checkout = data.parent / "managed"  # a filtered fetch's mark on a store that lacks nothing
+        subprocess.run(["git", "init", "-q", str(checkout)], check=True)
+        subprocess.run(["git", "config", "remote.https://example.invalid/x.git.promisor", "true"], cwd=checkout, check=True)
+        (checkout / ".git" / git_ops.MANAGED_REPO_META_NAME).write_text(
+            json.dumps({"managed_repo_dir": str(checkout)}), encoding="utf-8")
+        monkeypatch.setattr(git_ops, "REPO_DIR", checkout)
     elif name == "hot_facts":
         from ouroboros import store
 
@@ -826,10 +836,11 @@ def test_the_arrival_publication_never_waits_for_a_busy_store_and_lands_on_a_fre
 
 def test_the_lanes_partition_the_jobs_and_a_lane_child_runs_only_its_own(data, monkeypatch):
     assert maintenance.OWN_LANES == {"trash": ("custody_trash",), "checkpoint": ("wal_checkpoint",),
-                                     "promotion": ("child_ref_promotion",)}
-    assert maintenance.LANES == ("ordinary", "trash", "checkpoint", "promotion")
+                                     "promotion": ("child_ref_promotion",), "body_git": ("body_git",)}
+    assert maintenance.LANES == ("ordinary", "trash", "checkpoint", "promotion", "body_git")
     assert [maintenance.lane_jobs(lane) for lane in maintenance.OWN_LANES] == list(maintenance.OWN_LANES.values())
-    assert not {"custody_trash", "wal_checkpoint", "child_ref_promotion"} & set(maintenance.lane_jobs("ordinary"))
+    own = {job for jobs in maintenance.OWN_LANES.values() for job in jobs}
+    assert not own & set(maintenance.lane_jobs("ordinary"))
     assert "evidence_index" in maintenance.lane_jobs("ordinary")
     assert sorted(job for lane in maintenance.LANES for job in maintenance.lane_jobs(lane)) == sorted(maintenance.JOB_NAMES)
     assert maintenance.lane_jobs() == maintenance.JOB_NAMES
@@ -855,8 +866,7 @@ def test_the_lanes_partition_the_jobs_and_a_lane_child_runs_only_its_own(data, m
         else:
             assert facts_reads == [], f"a {lane}-only pass read the store facts and would replay ordinary producers"
     ran.clear()
-    assert not {"custody_trash", "wal_checkpoint", "child_ref_promotion"} & {
-        *maintenance.run(data, lane="ordinary")["jobs"], *ran}
+    assert not own & {*maintenance.run(data, lane="ordinary")["jobs"], *ran}
     ran.clear()
     maintenance.run(data)
     assert ran == list(maintenance.JOB_NAMES)

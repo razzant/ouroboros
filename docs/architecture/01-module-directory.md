@@ -135,7 +135,7 @@ ouroboros/ — agent core and shared runtime (§6)
   agent_dispatch.py, post_task_synthesis.py — delegated-child dispatch seam; post-task workers (§6 Post-task work)
   focus.py — authored focus with typed source ref (no dialogue/path escapes)
   startup_historical_audit.py — seal-audit child (own process group; §2; docs/MODEL_SEND_OBSERVABILITY.md); background children stop list
-  maintenance.py, maintenance_jobs.py, maintenance_retirement.py, plan_collection_job.py, record_compression.py, saved_state_retirement.py, temp_sweep.py — `job:<name>` maintenance children (§5)
+  body_git_store.py, maintenance.py, maintenance_jobs.py, maintenance_retirement.py, plan_collection_job.py, record_compression.py, saved_state_retirement.py, temp_sweep.py — `job:<name>` maintenance children (§5)
   task_finalization.py, swarm_rollup.py, swarm_receipt.py, swarm_receipt_sources.py, swarm_wait_facts.py — delivery finalization, fan-out facts, tree receipts (§6)
   mutation_attribution.py — root baseline, predecessor adoption, committed delta (§6 Git and commit review)
   post_task_checkpoint.py — root phase/cost, legacy Pause, replica overlay, owner words (§6)
