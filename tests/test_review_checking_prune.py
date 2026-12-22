@@ -1155,6 +1155,7 @@ def test_an_interrupted_removal_never_lands_on_the_save_that_allowed_it(tmp_path
     capture such a remnant a second time, under the address its own seats have always had: never this save's."""
     import hashlib
 
+    from ouroboros import task_source_store as tss
     from ouroboros import workspace_residual as wr
 
     root, area, operation = _kept_copy(tmp_path)
@@ -1164,7 +1165,7 @@ def test_an_interrupted_removal_never_lands_on_the_save_that_allowed_it(tmp_path
         _half_removed(stopped, area)
         report = rp.prune_review_checkouts(root, set(), now=time.time() + LATER)
     assert _held(report) == ["removal_failed"] and area.is_dir() and not (area / "note.txt").exists()
-    first = _saved(root, rc._receipt(root, TASK, operation))
+    first, rows = _saved(root, rc._receipt(root, TASK, operation)), tss.list_sources(root, TASK)
     assert (first[0]["f.txt"], first[0]["note.txt"]) == (b"edited\n", b"a new file\n")
     if body == "older":  # the second capture of 35ff88b6: its key, its writer
         marker = json.loads((area.parent / "checking.json").read_text(encoding="utf-8"))
@@ -1176,6 +1177,7 @@ def test_an_interrupted_removal_never_lands_on_the_save_that_allowed_it(tmp_path
                 source_tag="seat-" + hashlib.sha256(key.encode()).hexdigest()[:12], git=marker["git"], skip_untakeable=True)
     else:
         assert rp.prune_review_checkouts(root, set(), now=time.time() + LATER)["released"] == 1 and not area.exists()
+        assert tss.list_sources(root, TASK) == rows
     assert _saved(root, rc._receipt(root, TASK, operation)) == first
 
 

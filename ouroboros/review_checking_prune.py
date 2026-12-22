@@ -6,8 +6,8 @@ terminal and none still runs or is pending there; or, past the retention term an
 Git copy that neither describes (a start never sent, a worker that died, a turn moved aside),
 the end of its whole task: a real task proven over, with no start pending and no run without
 a terminal in its custody, whatever folder they name. A copy without a receipt goes only once
-everything it holds is saved and read back. Age, an empty lookup or another operation's
-receipt releases nothing. Each seat is decided under its cross-process lock, which
+its one save, whole and read back, has a receipt of its own. Age, an empty lookup or another
+operation's receipt releases nothing. Each seat is decided under its cross-process lock, which
 workers also take to prepare, refresh and capture it, so a review that starts or ends during
 a pass is never deleted under itself. Threads live with their task. A held one-shot copy
 stays for a live author or the Skills continuation door, within recorded run limits. Failed
@@ -757,7 +757,7 @@ def prune_review_checkouts(data_root: Any, live_task_ids: Any, *, views_since: O
                     holds.note("capture_failed", home.name)
                     return True
             receipted = receipt.get("status") in _RECEIPTED
-            ended = None if receipted or over or not (local_git and operation) else _ended_task_hold(
+            ended = None if receipted or over or not local_git else _ended_task_hold(
                 data_root, home, marker, snapshot, proven, lambda task: task in live())  # "": nobody can use the copy
             if ended:
                 report["kept"] += 1
