@@ -12,13 +12,14 @@ import json
 import logging
 import pathlib
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
-from typing import Any, Dict, TYPE_CHECKING
+from typing import Any, Callable, Dict, TYPE_CHECKING
 
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 from ouroboros import store
-from ouroboros.gateway._helpers import run_sync_to_completion
+from ouroboros.gateway._helpers import run_sync_to_completion, settle_to_completion
 from ouroboros.presence_delivery import PresenceDeliveryConflict, delivery_reporting_version
 
 if TYPE_CHECKING:
@@ -64,6 +65,23 @@ def host_context(data_dir: Any) -> Any:
         return _CONTEXTS[key]
 
 
+async def on_own_thread(operation: Callable[[], Any]) -> Any:
+    """Run one admitted wake on a thread that starts and ends with it: the loop's shared executor keeps its workers
+    for short work, and no idle thread outlives the wake. ``host_service._bounded`` bounds these threads by its
+    permits and shields this task from a leaving caller; only a closing loop cancels it, and then it still waits
+    for the started operation, as the loop does for its shared executor's work (#5597)."""
+    own = ThreadPoolExecutor(1, thread_name_prefix="presence-wake")
+    try:
+        work = asyncio.get_running_loop().run_in_executor(own, operation)
+    finally:
+        own.shutdown(wait=False)  # takes nothing more: its thread ends after this operation
+    try:
+        return await asyncio.shield(work)
+    except asyncio.CancelledError:
+        await settle_to_completion(work)
+        raise
+
+
 class PresenceIntakeRefused(Exception):
     """A typed answer instead of a turn: the Host's own words, status, code and recovery facts."""
 
@@ -80,7 +98,7 @@ def presence_intake(ctx: Any, skill_name: str, admission: Any, event: Any, event
     precedes allowance, wake and capacity; a typed retry raises (``PresenceIntakeRefused``, ``WakeImportPending``).
     ``on_dispatch(execution)`` runs only when a new ``PresenceTurnExecution`` is reserved and about to dispatch.
     Its two parts in this order: ``presence_hearing``, then for a wake ``presence_wake``; the Host's door runs the
-    second under permits of its own (``host_service._bounded_wake``), so a slow ledger never holds hearing (#5597)."""
+    second under permits and threads of its own (``host_service._bounded_wake``): a slow ledger holds no hearing."""
     result, execution, admission, rated, routed = presence_hearing(ctx, skill_name, admission, event, captured,
                                                                    continuing=continuing)
     if result is not None or execution is not None:
@@ -141,6 +159,7 @@ def presence_hearing(ctx: Any, skill_name: str, admission: Any, event: Any, capt
 def _intake_facts(ctx: Any, admission: Any, event: Any, continuing: int) -> tuple[str, str, Any, bool]:
     """``(turn_id, identity, replayed result, started)`` read now, the same for both intake parts."""
     from ouroboros.conversation_lease import live_author
+    from ouroboros.place_arrivals import heard_replay
     from ouroboros.presence_runner import (
         _stored_turn,
         presence_event_identity,
@@ -152,18 +171,21 @@ def _intake_facts(ctx: Any, admission: Any, event: Any, continuing: int) -> tupl
     turn_id = presence_turn_task_id(admission.binding_id, event.source_event_id)
     identity = presence_event_identity(admission.binding_id, event)
     # A settled turn answers from its durable row without queueing behind its conversation.
-    result = presence_turn_replay(root, turn_id, event.conversation_key, identity, continuing)
+    result = heard_replay(root, turn_id, identity, continuing)
     if result is not None:
         return turn_id, identity, result, False
-    if turn_id not in ctx.presence_turns.live():
-        # Saved work the queue keeps (a moved turn's park, Resume or restart return), or that no read yet
-        # confirms: answered from that custody before any intake, reservation, admission or author.
-        _queue_custody_refusal(root, turn_id, identity)
-    # A retry of work already admitted belongs to its frozen custody, even if the
-    # owner has since switched Off. Never certify a running/unknown attempt silent.
-    started = turn_id in ctx.presence_turns.live() or bool(_stored_turn(root, turn_id, identity))
-    if not started:
-        started = live_author(event.conversation_key, drive_root=root) == turn_id
+    # One strict read of the event's own row: a new event has none, so no replay, retry link or custody to walk.
+    if _stored_turn(root, turn_id, identity):
+        result = presence_turn_replay(root, turn_id, event.conversation_key, identity, continuing)
+        if result is None and turn_id not in ctx.presence_turns.live():
+            # Saved work the queue keeps (a moved turn's park, Resume or restart return), or that no read yet
+            # confirms: answered from that custody before any intake, reservation, admission or author.
+            _queue_custody_refusal(root, turn_id, identity)
+        # A retry of work already admitted belongs to its frozen custody, even if the
+        # owner has since switched Off. Never certify a running/unknown attempt silent.
+        return turn_id, identity, result, result is None
+    # Asked after that read: an execution reserved meanwhile has no row yet.
+    started = turn_id in ctx.presence_turns.live() or live_author(event.conversation_key, drive_root=root) == turn_id
     return turn_id, identity, None, started
 
 
@@ -441,19 +463,21 @@ def _admit_presence(ctx: host.HostServiceContext, skill_name: str, binding_id: s
 
 
 async def _turn_body(ctx: Any, result: Any, continuing: int, attending: int) -> dict:
-    """A turn's success body, its row read off the loop (``turn_response``). Only a version-2 author's strictly
-    empty early envelope (no words, work, output or requested attention; its own continuation reference) answers
-    without that read, which could not change it: ``place_reply.reply_hold`` holds no empty text (#5597)."""
+    """A turn's success body, its row read off the loop (``turn_response``). That read cannot change a version-2
+    author's strictly empty early envelope (no words, work or output; its own continuation reference):
+    ``place_reply.reply_hold`` holds no empty text. It answers without the read, or, when the request negotiated
+    attention, takes that one fresh fact as a short Host read: ready, it never waits behind a capture (#5597)."""
     from ouroboros.gateway import host_service as host
     from ouroboros.presence_continuation import EARLY_CONTINUATION_VERSION, turn_response
 
-    if (continuing == EARLY_CONTINUATION_VERSION and not attending and result.outcome == "deferred"
-            and getattr(result, "status", "") == "continuing" and result.task_id
-            and getattr(result, "continuation_ref", "") == result.task_id
-            and not (result.text or result.work_ref or getattr(result, "output_ref", ""))):
+    ready = (continuing == EARLY_CONTINUATION_VERSION and result.outcome == "deferred"
+             and getattr(result, "status", "") == "continuing" and result.task_id
+             and getattr(result, "continuation_ref", "") == result.task_id
+             and not (result.text or result.work_ref or getattr(result, "output_ref", "")))
+    if ready and not attending:
         return turn_response(result, continuing)
-    return await host._bounded_intake(ctx, functools.partial(
-        turn_response, result, continuing, ctx.data_dir, attending))
+    offloop = host._bounded_host_read if ready else host._bounded_intake
+    return await offloop(ctx, functools.partial(turn_response, result, continuing, ctx.data_dir, attending))
 
 
 async def _api_presence_turn(request: Request) -> JSONResponse:

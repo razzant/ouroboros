@@ -208,7 +208,7 @@ def dispatch_presence_turn(execution: PresenceTurnExecution, *, drive_root: Path
         LANE_CONVERSATION, ConversationAdmissionUnconfirmed, _stop_projection_identity,
         admit_turn, armed, dispatch_admitted_turn, withdraw_refused_presence_intake,
     )
-    from supervisor.conversation_lane import replenish_after_claim, spawn_refusal
+    from supervisor.conversation_lane import request_replenish, spawn_refusal
     from supervisor.inline_carrier import InlineExecutorUnavailable
 
     if not gate_wait:
@@ -279,7 +279,8 @@ def dispatch_presence_turn(execution: PresenceTurnExecution, *, drive_root: Path
                 workers.RUNNING.pop(str(task["id"]))
             queue.persist_queue_snapshot(reason="presence_turn_not_started")
         raise PresenceTurnNotStarted("presence turn thread could not start") from exc
-    replenish_after_claim()  # the spare the turn took is replaced now, or its own carrier started now (4A)
+    request_replenish()  # the spare the turn took is replaced now, or its own carrier started now (4A);
+    # the Host's answer waits for neither
 
 
 def _retained_lane_intake(turn_id: str) -> PresenceTurnError:
@@ -458,13 +459,14 @@ def handle_presence_turn_initial(evt: dict[str, Any], ctx: Any, *, ready_hint: b
 
 
 def handle_presence_turn_settled(evt: dict[str, Any], ctx: Any) -> None:
-    """A carrier's turn ended: resolve the Host's waiter, release the lane row and its slot.
+    """A carrier's turn ended: release the lane row and its slot, then resolve the Host's waiter.
 
     A frame naming its sender (``_frame_identity``) acts on that sender's own execution only: its row
-    when RUNNING still binds the same slot, attempt and process, and its slot while that slot is the same
-    live process and no newer row of the id is bound to it. A parked frame's custody already moved to the
-    queue (``events_budget.install_exact_budget_pause``), so it pops no row and closes no intake: a
-    later execution of the same id may own both. A frame naming none keeps the older by-id release.
+    when RUNNING still binds the same registration, handoff, slot, attempt and process, and its slot while
+    that slot is the same live process and no newer row of the id is bound to it. A parked frame's custody
+    already moved to the queue (``events_budget.install_exact_budget_pause``), so it pops no row and closes
+    no intake: a later execution of the same id may own both. A frame naming none still goes by turn id,
+    but reaches only a row and waiter of the same Host registration (``host_execution_id``).
     """
     from supervisor import queue
     from supervisor.queue import _queue_lock

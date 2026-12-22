@@ -228,14 +228,16 @@ def test_retries_join_turns_whose_waiters_were_cancelled_even_at_full_budget(tmp
     assert ctx.presence_turns.live() == [] and not any(ctx._inflight.values())
 
 
-def test_two_wakes_held_in_their_money_question_hold_no_hearing_outbox_or_join(tmp_path, monkeypatch):
-    """#5597 over HTTP: two waking events whose total-budget question (the real ``global_limit_refuses``) is held
-    in its ledger read occupy only the wake's own two permits. Meanwhile an event that wakes nothing is heard,
-    ``GET /presence/place`` answers and a retry of a live turn joins it; a waiter cancelled there keeps its permit
-    until its worker returns, and every event starts once."""
+def test_two_wakes_held_in_their_money_question_hold_no_hearing_outbox_join_or_shared_worker(tmp_path, monkeypatch):
+    """#5597 over HTTP, on the smallest default executor a loop has (``min(32, cpus + 4)``: five workers). Two waking
+    events whose total-budget question (the real ``global_limit_refuses``) is held in its ledger read occupy only the
+    wake's own two permits and threads. Meanwhile an event that wakes nothing is heard, ``GET /presence/place`` answers,
+    a retry of a live turn joins it and, with every intake and Host-read permit taken too, one shared worker still
+    serves the owner. A third wake, already in its room, is not asked about money before a permit returns, and a
+    cancelled waiter's permit returns only with its worker. Every event starts once."""
     import httpx
 
-    from ouroboros import places, usage_admission
+    from ouroboros import dialogue_store, place_arrivals, places, usage_admission
 
     started, finish = [], threading.Event()
 
@@ -252,11 +254,18 @@ def test_two_wakes_held_in_their_money_question_hold_no_hearing_outbox_or_join(t
 
     def held_ledger(root):  # the question's first ledger read, as a loaded store holds it
         if holding.is_set():
-            asked.append(threading.current_thread().name)
+            asked.append((threading.current_thread().name, time.monotonic()))
             assert ledger.wait(30)
         return room(root)
 
     monkeypatch.setattr(usage_admission, "_limit_may_be_reached", held_ledger)
+    offered, bounded_wake = [], host_service._bounded_wake
+
+    async def offering(context, operation):  # a heard wake reached its permit, taken or not
+        offered.append(operation)
+        return await bounded_wake(context, operation)
+
+    monkeypatch.setattr(host_service, "_bounded_wake", offering)
     outcomes, start_or_dispatch = [], ctx.presence_turns.start_or_dispatch
 
     def recording(turn_id, **kwargs):
@@ -270,7 +279,14 @@ def test_two_wakes_held_in_their_money_question_hold_no_hearing_outbox_or_join(t
     def held():  # both money questions still wait in their ledger read, each on a wake permit
         return len(asked) == 2 and not ledger.is_set() and ctx._wake_capacity._value == 0
 
+    def attention(event_id):  # of each room row this arrival has committed: its settled decision, "" while none
+        rows = [found.seq for found in dialogue_store.rows_by_client_id(tmp_path, event_id)
+                if found.row["direction"] == "in"]
+        settled = place_arrivals.heard_attention(tmp_path, rows)
+        return [(settled.get(seq) or {}).get("decision", "") for seq in rows]
+
     async def scenario():
+        asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(5, thread_name_prefix="shared-default"))
         requests = []
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1",
                                      headers={"x-skill-token": TOKEN}) as client:
@@ -287,6 +303,11 @@ def test_two_wakes_held_in_their_money_question_hold_no_hearing_outbox_or_join(t
                 await _until(lambda: len(asked) == 2)
                 assert held() and ctx._auth_capacity._value == 2
                 began = time.monotonic()
+                third = post(_event("wake-3", "room-4"))
+                await _until(lambda: attention("wake-3"))
+                recorded_s = time.monotonic() - began
+                await _until(lambda: len(offered) == 4)  # live, wake-1 and wake-2 before it
+                began = time.monotonic()
                 heard = await asyncio.wait_for(post(quiet), 10)
                 heard_s = time.monotonic() - began
                 began = time.monotonic()
@@ -294,11 +315,10 @@ def test_two_wakes_held_in_their_money_question_hold_no_hearing_outbox_or_join(t
                     "provider": "telegram", "account_id": "bot-1", "conversation_id": "room-3", "thread_id": ""}), 10)
                 outbox_s = time.monotonic() - began
                 # A permit returns only when its worker ends, so both were held while these two answered.
-                assert held() and not any(wake.done() for wake in wakes), "both money questions stayed held"
+                assert held() and not any(wake.done() for wake in (*wakes, third)), "both money questions stayed held"
                 assert heard.status_code == 200 and heard.json()["outcome"] == "silent", heard.text
                 assert outbox.status_code == 200 and outbox.json()["state"] == "active", outbox.text
-                print(f"#5597 two money questions held: no-wake POST {heard_s:.3f} s, "
-                      f"GET /presence/place {outbox_s:.3f} s")
+                assert (attention("quiet"), attention("wake-3")) == (["heard"], [""]), "both are on disk already"
                 retry = post(_event("live", "room-0"))
                 await _until(lambda: len(outcomes) == 2)
                 (turn_id, execution, began_turn), joined = outcomes
@@ -306,56 +326,148 @@ def test_two_wakes_held_in_their_money_question_hold_no_hearing_outbox_or_join(t
                 finish.set()
                 for response in await asyncio.wait_for(asyncio.gather(live, retry), 10):
                     assert response.status_code == 200 and response.json()["text"] == "answer live"
-                assert held() and not any(wake.done() for wake in wakes)
+                requests += [asyncio.ensure_future(permit(ctx, lambda: ledger.wait(30)))
+                             for permit in (host_service._bounded_intake, host_service._bounded_host_read) * 2]
+                await _until(lambda: ctx._intake_capacity._value == ctx._auth_capacity._value == 0)
+                began = time.monotonic()
+                assert await asyncio.wait_for(asyncio.to_thread(lambda: "owner"), 5) == "owner"
+                owner_s = time.monotonic() - began
                 wakes[0].cancel()
                 with pytest.raises(asyncio.CancelledError):
                     await wakes[0]
                 await asyncio.sleep(0.1)
-                assert ctx._wake_capacity._value == 0, "a cancelled waiter's worker keeps its permit while it runs"
+                assert held() and not third.done(), "a cancelled waiter's worker keeps its permit while it runs"
+                released = time.monotonic()
                 ledger.set()
-                answered = await asyncio.wait_for(wakes[1], 10)
-                assert answered.status_code == 200 and answered.json()["text"] == "answer wake-2", answered.text
-                await _until(lambda: len(started) == 3 and not ctx.presence_turns.live())
-                await _until(lambda: (ctx._wake_capacity._value, ctx._auth_capacity._value) == (2, 2))
+                for number, wake in ((2, wakes[1]), (3, third)):
+                    answered = await asyncio.wait_for(wake, 10)
+                    assert (answered.status_code, answered.json().get("text")) == (200, f"answer wake-{number}")
+                await _until(lambda: len(started) == 4 and not ctx.presence_turns.live())
+                await _until(lambda: (ctx._wake_capacity._value, ctx._intake_capacity._value,
+                                      ctx._auth_capacity._value) == (2, 2, 2))
+                assert asked[1][1] < released <= asked[2][1], "the third wake's money waited for a returned permit"
+                print(f"#5597 two money questions held: no-wake POST {heard_s:.3f} s, "
+                      f"GET /presence/place {outbox_s:.3f} s, third wake recorded in {recorded_s:.3f} s and asked "
+                      f"{asked[2][1] - released:.3f} s after the release; to_thread beside six held operations, "
+                      f"five shared workers: {owner_s:.3f} s")
             finally:  # a failed step releases the held workers at once and settles its requests in this loop
                 ledger.set()
                 finish.set()
                 await asyncio.wait_for(asyncio.gather(*requests, return_exceptions=True), 15)
 
     asyncio.run(scenario())
-    assert sorted(started) == ["live", "wake-1", "wake-2"] and len(asked) == 2, "each event started once"
-    assert not any(ctx._inflight.values())
+    assert sorted(started) == ["live", "wake-1", "wake-2", "wake-3"] and len(asked) == 3, "each event started once"
+    assert all(name.startswith("presence-wake") for name, _at in asked) and not any(ctx._inflight.values())
 
 
-def test_only_a_strictly_empty_v2_envelope_answers_without_its_row_read(tmp_path, monkeypatch):
-    """#5597: a turn's body reads its row off the loop (``turn_response``). Only a version-2 author's strictly empty
-    early envelope skips that read and answers the read's own body (an empty text holds nothing); a word, work,
-    output, requested attention, another reference, an older version or a settled answer keeps the read."""
+def test_a_closing_loop_waits_for_a_started_wake_and_never_starts_a_queued_one():
+    """A wake's own thread keeps what the loop's shared executor gave it (#5597): the closing loop ends only after the
+    started operation (a restart's store handoff relies on that), whose permit returns then, not with its waiter."""
+    ctx = SimpleNamespace(_wake_capacity=threading.BoundedSemaphore(1))
+    entered, closing, ran = threading.Event(), threading.Event(), []
+
+    def wake():
+        entered.set()
+        assert closing.wait(10)
+        time.sleep(0.1)  # still running once every waiter is cancelled
+        ran.append((threading.current_thread().name, ctx._wake_capacity._value))
+
+    async def scenario():
+        requests = [asyncio.ensure_future(host_service._bounded_wake(ctx, operation))
+                    for operation in (wake, lambda: ran.append("queued"))]
+        requests[1].add_done_callback(lambda _cancelled: closing.set())
+        await _until(entered.is_set)
+        return requests  # ``asyncio.run`` cancels both and closes the loop
+
+    assert all(request.cancelled() for request in asyncio.run(scenario()))
+    (name, held), = ran
+    assert name.startswith("presence-wake") and (held, ctx._wake_capacity._value) == (0, 1)
+
+
+def test_a_new_event_reads_its_row_once_and_the_live_set_after_it(tmp_path, monkeypatch):
+    """Each pass of the intake reads its facts fresh (#5597); a new event's cost one strict row read. An execution
+    reserved during that read has no row yet, so the live set asked after it says the event is started, and so does a
+    retry's validated link while its successor is unclaimed."""
+    from ouroboros.gateway import host_service_places
+    from ouroboros.presence_events import parse_event_wire
+    from ouroboros.task_results import write_task_result
+
+    ctx = SimpleNamespace(data_dir=tmp_path, presence_turns=presence_runner.PresenceTurnExecutions())
+    event, stored_turn, reads, meanwhile = parse_event_wire(_event("e-1")), presence_runner._stored_turn, [], []
+
+    def read(root, task_id, identity=""):
+        reads.append(task_id)
+        row = stored_turn(root, task_id, identity)
+        while meanwhile:
+            meanwhile.pop()()
+        return row
+
+    monkeypatch.setattr(presence_runner, "_stored_turn", read)
+
+    def facts():
+        reads.clear()
+        return host_service_places._intake_facts(ctx, SimpleNamespace(binding_id="b"), event, 2)
+
+    turn_id, identity, replayed, started = facts()
+    assert (replayed, started, reads) == (None, False, [turn_id])
+    meanwhile.append(lambda: ctx.presence_turns.start_or_dispatch(
+        turn_id, identity=identity, reserve=lambda: True, release=lambda: None, dispatch=lambda _execution: None))
+    assert facts() == (turn_id, identity, None, True) and reads == [turn_id]
+    ctx.presence_turns = presence_runner.PresenceTurnExecutions()
+    write_task_result(tmp_path, turn_id, "failed", chat_id=1, reason_code="resource_refusal_no_resend",
+                      metadata={"presence_event_identity": identity},
+                      presence_retry_next=presence_runner._successor_id(turn_id))
+    assert facts() == (turn_id, identity, None, True)
+
+
+def test_a_strictly_empty_v2_envelope_never_waits_behind_a_capture(tmp_path, monkeypatch):
+    """#5597: a turn's body reads its row off the loop (``turn_response``). That read cannot change a version-2
+    author's strictly empty early envelope (an empty text holds nothing): it answers the read's own body without it
+    or, asked for attention, with that one fresh fact on a short Host read's permit, both intake permits taken. A word,
+    work, output, another reference, an older version or a settled answer keeps the intake's read."""
     from dataclasses import replace
 
     from ouroboros.gateway import host_service_places
     from ouroboros.presence_continuation import turn_response
     from ouroboros.presence_runner import PresenceTurnResult
+    from ouroboros.task_results import write_task_result
 
-    reads = []
-
-    async def read(_ctx, operation):
-        reads.append(operation)
-        return operation()
-
-    monkeypatch.setattr(host_service, "_bounded_intake", read)
-    ctx = SimpleNamespace(data_dir=tmp_path)
+    ctx = SimpleNamespace(data_dir=tmp_path, _auth_capacity=threading.BoundedSemaphore(2),
+                          _intake_capacity=threading.Semaphore(0))  # both held by captures
     early = PresenceTurnResult(outcome="deferred", text="", task_id="t1", status="continuing",
                                continuation_ref="t1", continuation_version=2)
-    assert asyncio.run(host_service_places._turn_body(ctx, early, 2, 0)) == turn_response(early, 2, tmp_path)
-    assert reads == []
+    threads = []
+
+    def reading(*args):
+        threads.append(threading.get_ident())
+        return turn_response(*args)
+
+    monkeypatch.setattr("ouroboros.presence_continuation.turn_response", reading)
+
+    def answer(result, continuing, attending):
+        threads.clear()
+        return asyncio.run(asyncio.wait_for(host_service_places._turn_body(ctx, result, continuing, attending), 5))
+
+    assert answer(early, 2, 0) == turn_response(early, 2, tmp_path) and threads == [threading.get_ident()]
+    assert answer(early, 2, 1)["attention"] == {"decision": "unknown"}
+    write_task_result(tmp_path, "t1", "running", chat_id=1, execution_owner={"kind": "presence"})
+    assert answer(early, 2, 1) == turn_response(early, 2, tmp_path, 1) | {"attention": {"decision": "focus_started"}}
+    assert len(threads) == 1 and threads[0] != threading.get_ident(), "one fresh read, off the loop"
+
+    permits = []
+
+    async def intake(_ctx, operation):
+        permits.append("intake")
+        return operation()
+
+    monkeypatch.setattr(host_service, "_bounded_intake", intake)
     for result, continuing, attending in (
-            (early, 1, 0), (early, 2, 1), (replace(early, text="Hello"), 2, 0), (replace(early, work_ref="w1"), 2, 0),
-            (replace(early, output_ref="o1"), 2, 0), (replace(early, continuation_ref="t0"), 2, 0),
+            (early, 1, 0), (early, 1, 1), (replace(early, text="Hello"), 2, 1), (replace(early, work_ref="w1"), 2, 0),
+            (replace(early, output_ref="o1"), 2, 0), (replace(early, continuation_ref="t0"), 2, 1),
             (replace(early, status="completed"), 2, 0), (replace(early, outcome="message"), 2, 0)):
-        reads.clear()
-        body = asyncio.run(host_service_places._turn_body(ctx, result, continuing, attending))
-        assert len(reads) == 1 and body == turn_response(result, continuing, tmp_path, attending), result
+        permits.clear()
+        assert answer(result, continuing, attending) == turn_response(result, continuing, tmp_path, attending), result
+        assert permits == ["intake"], result
 
 
 def test_the_turn_body_runs_on_its_carrier_outside_the_requests_context(tmp_path):

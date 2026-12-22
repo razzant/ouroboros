@@ -11,6 +11,7 @@ author's mailbox lock against its durable intake fact.
 import json
 import pathlib
 import queue as stdqueue
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -48,7 +49,25 @@ def lane(pool, monkeypatch):
     affirm_ready(spare)
     workers.WORKERS[5] = spare
     pool.spare = spare
-    return pool
+    yield pool
+    _join_refill()  # a pass still under way ends on this test's table and stand-ins, never on what follows them
+
+
+def _join_refill():
+    refill = conversation_lane._REFILL["thread"]  # None: no request is being served
+    if refill is not None:
+        refill.join(30)
+        assert not refill.is_alive(), "the lane's refill thread did not end"
+
+
+def _hand_over(lane, source_event_id):
+    """One Host turn through the real dispatch; its row as the handoff left it."""
+    admission, event = _admission(), replace(_event(), source_event_id=source_event_id)
+    turn_id = presence_runner.presence_turn_task_id(admission.binding_id, source_event_id)
+    dispatch_presence_turn(PresenceTurnExecution(turn_id), drive_root=lane.root, skill_name="telegram-bot",
+                           admission=admission, event=event, event_payload=_payload(event), staged_files=[],
+                           gate_wait=True)
+    return workers.RUNNING[turn_id]
 
 
 def test_the_host_dispatches_the_body_as_a_presence_lane_row(lane):
@@ -223,7 +242,7 @@ def test_a_host_serving_alone_runs_the_turn_on_the_disclosed_degraded_executor(p
                 event_payload=_payload(event), staged_files=[], gate_wait=True))
         assert started
         assert execution.result.result(timeout=10).text == "Hi"  # settled by the executor's own frame
-        # The frame resolves the waiter before releasing its lane row; join the actual carrier before
+        # The frame releases its lane row before resolving the waiter; still join the actual carrier before
         # asserting teardown, rather than racing the rest of handle_presence_turn_settled.
         for slot in list(workers.WORKERS.values()):
             if slot.proc.pid is None:

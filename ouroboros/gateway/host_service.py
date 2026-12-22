@@ -220,12 +220,12 @@ class HostServiceContext:
         self.rate_limiter = _RateLimiter(on_burst_end=self._ws_relay_burst_ended)
         self._inflight: Dict[str, int] = defaultdict(int)
         self._inflight_lock = threading.Lock()
-        # Short Host reads, incoming turns and wake admission each bound their
-        # occupancy of the shared executor. Queued requests hold no thread.
+        # Short Host reads and incoming turns each bound their occupancy of the
+        # shared executor, four workers at most. Queued requests hold no thread.
         self._auth_capacity = threading.BoundedSemaphore(2)
         self._intake_capacity = threading.BoundedSemaphore(2)
-        # A waking arrival's money question, late holder and dispatch take their
-        # own permits: a slow ledger never holds another event's hearing (#5597).
+        # A wake's money question, late holder and dispatch take their own permits
+        # and threads: a slow ledger holds neither hearing nor that executor (#5597).
         self._wake_capacity = threading.BoundedSemaphore(2)
         self._counter_lock = threading.Lock()
         self.presence_deliveries = PresenceDeliveryRecorder(self.data_dir)
@@ -392,15 +392,17 @@ async def _bounded_intake(ctx: HostServiceContext, operation: Callable[[], Any])
 
 
 async def _bounded_wake(ctx: HostServiceContext, operation: Callable[[], Any]) -> Any:
-    """A waking arrival's money question and dispatch, under permits of their own (#5597)."""
-    return await _bounded(ctx._wake_capacity, operation)
+    """A waking arrival's money question and dispatch, or a call's opening: permits and threads of their own,
+    never a worker of the loop's shared executor (``on_own_thread``, #5597)."""
+    return await _bounded(ctx._wake_capacity, operation, own_thread=True)
 
 
-async def _bounded(permits: Any, operation: Callable[[], Any]) -> Any:
+async def _bounded(permits: Any, operation: Callable[[], Any], *, own_thread: bool = False) -> Any:
     while not permits.acquire(blocking=False):
         await asyncio.sleep(0.01)
     try:
-        work = asyncio.get_running_loop().run_in_executor(None, operation)
+        loop = asyncio.get_running_loop()
+        work = loop.create_task(on_own_thread(operation)) if own_thread else loop.run_in_executor(None, operation)
     except BaseException:
         permits.release()
         raise
@@ -953,6 +955,7 @@ from ouroboros.gateway.host_service_places import (  # noqa: E402
     _api_presence_place as _api_presence_place,
     _presence_work_view as _presence_work_view,
     host_service_context,
+    on_own_thread,
 )
 
 

@@ -775,7 +775,8 @@ def focus_metadata(admission: Any, event: Any, task_id: str, chat_id: int, drive
     if linked:  # my human's choices for that link and what is in effect, as this admission reads them
         from ouroboros.peer_links import letter_facts_line
         link_facts = letter_facts_line(drive_root, {"place_id": place.place_id})
-    identity, allowance = deepcopy(event.identity), dict(admission.allowance or {})
+    identity = deepcopy(event.identity)
+    allowance = dict(admission.allowance or {})
     metadata = {
         "initiator": "consciousness", "usage_category": "consciousness", "model_role": "consciousness",
         "consciousness_autonomy": get_consciousness_autonomy(), "wake_cause": "focus",
@@ -906,10 +907,7 @@ def frame_focus_content(task: Mapping[str, Any], content: Any) -> Any:
     allowance = metadata.get("focus_allowance") or {}
     matched = set(focus.get("matched_wakes") or [])
     state = str(place.get("state") or "unknown")
-    try:
-        work = str(metadata.get("focus_work_here") or "")
-    except Exception:
-        work = "Work listing unavailable; use recent_tasks."
+    work = str(metadata.get("focus_work_here") or "")
     previous = presence.get("previous_turn")
     if isinstance(previous, Mapping):
         work = _previous_turn_line(previous) + ("\n" + work if work else "")
