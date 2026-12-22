@@ -215,6 +215,7 @@ class _WorkSources:
     progress_upper: int = 0
     _sources: dict = field(default_factory=dict)
     _keys: dict = field(default_factory=dict)
+    _signed: dict = field(default_factory=dict)  # ref -> author of its first issue, repeated by every later preview
     _gaps: list = field(default_factory=list)
     _decisions: dict = field(default_factory=dict)
     _after_seq: dict[str, int] = field(default_factory=dict)
@@ -366,6 +367,7 @@ class _WorkSources:
         text = self.mask(text)
         author, ts = _author(self.root, row, seq), _text(row.get("ts"))
         ref = self._add(("question", source_row_id(row)), lambda: self._source("question", text, author=author, ts=ts))
+        author = self._signed.setdefault(ref, author)
         return {"ref": ref, "text": text[:_OPENING_CHARS], "author": self.mask(author), "ts": ts,
                 "truncated": len(text) > _OPENING_CHARS}
 
@@ -382,6 +384,7 @@ class _WorkSources:
                                 gaps=self._gaps[offset:], **({"reply_excerpt": excerpt} if excerpt is not None else {}))
 
         ref = self._add(("message", source_row_id(row)), read)
+        author = self._signed.setdefault(ref, author)
         shown = self.mask(text)
         return {"ref": ref, "author": self.mask(author), "ts": ts, "text": shown[:chars], "truncated": len(shown) > chars,
                 **({"has_reply": True} if has_reply else {})}
@@ -398,9 +401,8 @@ class _WorkSources:
             return None
         answered = seq if in_chat else None
         if row.get("card_press"):
-            if row.get("direction") != "in" or not quotable_owner_row(row, self.root):
-                return None
-            return self._card_decision(row, answered, living)
+            proven = row.get("direction") == "in" and quotable_owner_row(row, self.root)
+            return self._card_decision(row, answered, living) if proven else None
         room = self.source_room if room is None else room
         block, asker = self._answer_of(row)
         key = question_key(row) or (asker, block.get("quiz_id"))
@@ -494,8 +496,7 @@ class _WorkSources:
             if seq is not None and self.opening_seq < seq < self.upper:
                 self._after_seq.setdefault(decision["ref"], seq)
             return decision
-        if living is None:
-            living = self._living(row)
+        living = self._living(row) if living is None else living
         target, asker = _mapping(living.get("reply_to")), _text(living.get("source_task_id"))
         question, label = _text(target.get("text")), _text(target.get("pressed_label"))
         if not (asker and target.get("card_id") and question.strip()):
@@ -566,10 +567,9 @@ class _WorkSources:
 
         if not (authority.get("attachment_manifest") or authority.get("attachment_manifest_ref")):
             return []
-        tid = self.task_id
         for drive in roots:
             try:
-                manifest = resolve_attachment_manifest(drive, tid, authority)
+                manifest = resolve_attachment_manifest(drive, self.task_id, authority)
                 break
             except (OSError, ValueError, TypeError):
                 continue

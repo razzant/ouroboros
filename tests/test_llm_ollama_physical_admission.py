@@ -588,12 +588,12 @@ def test_an_accounting_wait_outlives_the_prepared_verdict_and_the_send_reads_aga
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
-@pytest.mark.parametrize("meanwhile", ["unchanged", "consent withdrawn", "endpoint moved"])
+@pytest.mark.parametrize("meanwhile", ["unchanged", "consent withdrawn"])
 def test_a_pinned_send_reads_its_consent_again_by_the_name_it_was_approved_for(
         install_http, world, tmp_path, monkeypatch, asynchronous, meanwhile):
     """A routing pin admits one spelling of its model and one recipient. The read after a slot wait resolves that
-    spelling, so ``@default`` keeps the owner's consent there; a consent withdrawn or a recipient replaced during
-    the wait still withholds the send."""
+    spelling, so ``@default`` keeps the owner's consent there; a consent withdrawn during the wait still withholds
+    the send."""
     from ouroboros import routing_policy
     from ouroboros.llm_ollama_guard import UnidentifiedRouteWithheld
     from ouroboros.llm_routing import resolve_target, target_connection_identity
@@ -609,8 +609,6 @@ def test_a_pinned_send_reads_its_consent_again_by_the_name_it_was_approved_for(
     def change():
         if meanwhile == "consent withdrawn":
             world.settings["OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED"] = ""
-        elif meanwhile == "endpoint moved":
-            world.settings["OPENAI_COMPATIBLE_BASE_URL"] = "http://elsewhere.lan/v1"
 
     queued = _queue_once(monkeypatch, tmp_path, change)
     with routing_policy._dispatch({"model": model, "use_local": False}, recipient, role="lead"):
@@ -622,6 +620,66 @@ def test_a_pinned_send_reads_its_consent_again_by_the_name_it_was_approved_for(
                 world(model, asynchronous=asynchronous)
             assert withheld.value.code == "ollama_guard_consent" and server.chats == []
     assert queued, "the send waited for its slot, so its route was read again"
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("wait,meanwhile,reason", [
+    ("slot", "recipient replaced", "changed"), ("accounting", "recipient replaced", "changed"),
+    ("slot", "disabled", "disabled"), ("accounting", "removed", "missing"),
+])
+def test_a_connection_lost_while_its_send_waited_is_asked_nothing_more(
+        install_http, world, root, monkeypatch, asynchronous, wait, meanwhile, reason):
+    """The read after a wait starts with the connection itself, by the name the send was made for. One that is no
+    longer the recipient a routing pin admits, or that the owner disabled or removed, refuses the send as that: the
+    address it was prepared for gets no metadata read and no chat, and the attempt the ledger held as dispatched is
+    released."""
+    from contextlib import nullcontext
+
+    from ouroboros import _usage_wait, model_concurrency, routing_policy, usage_accounting as ua
+    from ouroboros.llm_attempt import ConnectionUnavailable
+    from ouroboros.llm_routing import resolve_target, target_connection_identity
+
+    for name in ("OPENAI_ORG_ID", "OPENAI_PROJECT_ID", "OPENAI_CUSTOM_HEADERS"):
+        monkeypatch.delenv(name, raising=False)  # the pin refuses an account the SDK would add by itself
+    model = "openai-compatible@lab::mock-model"
+    lab = {"kind": "openai-compatible", "name": "lab", "base_url": GATEWAY, "api_key": "key-one",
+           "continue_unconfirmed": GATEWAY}
+    world.settings["OUROBOROS_CONNECTIONS"] = [lab]
+    server, asked, pin = install_http(GatewayHTTP()), [], nullcontext()
+    if meanwhile == "recipient replaced":
+        recipient = dict(zip(("provider", "connection", "endpoint", "account"),
+                             target_connection_identity(resolve_target(model))), sdk_account={})
+        pin = routing_policy._dispatch({"model": model, "use_local": False}, recipient, role="lead")
+
+    def change():
+        asked.append(len(server.paths))
+        if meanwhile == "recipient replaced":  # consented to there as well: the recipient alone decides
+            lab.update(base_url="http://elsewhere.lan/v1", continue_unconfirmed="http://elsewhere.lan/v1")
+        elif meanwhile == "disabled":
+            lab["enabled"] = False
+        else:
+            world.settings["OUROBOROS_CONNECTIONS"] = []
+
+    if wait == "slot":
+        _queue_once(monkeypatch, root, change)
+    else:  # its slot is free: only the accounting of its dispatch waited
+        monkeypatch.setattr(model_concurrency, "_cap", lambda _local: 0)
+        mark = ua.mark_dispatched
+
+        def mark_after_wait(*args, **kwargs):
+            _usage_wait._note_presend_wait()  # as on contention, without a real wait or competing writer
+            change()
+            return mark(*args, **kwargs)
+
+        monkeypatch.setattr(ua, "mark_dispatched", mark_after_wait)
+
+    with ua.usage_scope(ua.UsageScope(drive_root=root, task_id="lost", root_task_id="lost")), pin, \
+            pytest.raises(ConnectionUnavailable) as refused:
+        world(model, asynchronous=asynchronous)
+    assert (refused.value.code, refused.value.reason) == ("connection_unavailable", reason)
+    assert asked == [len(server.paths)] and server.chats == [], "nothing was asked after the wait"
+    [row] = attempt_rows_in_start_order(root)
+    assert row["state"] == "released" and row.get("cost_usd") is None
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])

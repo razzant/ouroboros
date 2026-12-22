@@ -1095,6 +1095,55 @@ def test_a_send_that_waited_rereads_then_is_admitted_again_and_a_refusal_sends_n
     assert order == ["reread", "admission"] and sends == [True]
 
 
+@pytest.mark.parametrize("cap", ["1", "0"], ids=["free-slot", "no-queue"])
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_a_send_whose_accounting_waited_is_admitted_again_though_its_slot_was_free(monkeypatch, no_controls,
+                                                                                   asynchronous, cap):
+    """Ledger contention between a request's preparation and its sender is a wait of that request too: its caller's
+    admission runs again with the slot free at once, or with no queue, while the adapter's re-read stays a slot
+    wait's own. A wait that ended before the request was prepared, and a send that waited for nothing, ask nothing."""
+    from ouroboros import _usage_wait
+    from ouroboros.physical_attempt_context import LinkedRowsWithheld, with_queue_wait_admission
+
+    monkeypatch.setenv(KEY, cap)
+    asked, sends, refuse = [], [], []
+
+    def admission():
+        asked.append(True)
+        if refuse:
+            raise LinkedRowsWithheld("withheld")
+
+    def prepared():
+        def send():
+            sends.append(True)
+
+        async def send_async():
+            send()
+
+        return mc.limit_physical_send(ROUTE, send_async if asynchronous else send,
+                                      after_wait=lambda: pytest.fail("no slot was waited for"))
+
+    def dispatch(sender, admit=admission):
+        with with_queue_wait_admission(admit):
+            return asyncio.run(sender()) if asynchronous else sender()
+
+    _usage_wait._note_presend_wait()
+    dispatch(prepared())
+    assert asked == [] and sends == [True], "an earlier wait is not this request's"
+    delayed = prepared()
+    _usage_wait._note_presend_wait()
+    dispatch(delayed)
+    assert asked == [True] and sends == [True, True], "what was approved still stands"
+    refuse.append(True)
+    withdrawn = prepared()
+    _usage_wait._note_presend_wait()
+    with pytest.raises(LinkedRowsWithheld):
+        dispatch(withdrawn)
+    assert asked == [True, True] and sends == [True, True], "nothing was sent"
+    dispatch(withdrawn, None)
+    assert len(asked) == 2 and len(sends) == 3, "a caller that bound no admission is asked nothing"
+
+
 def test_a_count_that_waited_is_admitted_then_meets_the_controls_before_its_connection(monkeypatch, isolated_queue):
     """The built-in server's count (``measurement_slot``, waiting) opens a connection with no check of its own
     (``local_model.measure_prepared_input``): after its wait the caller's admission runs, then the Pause, Stop and

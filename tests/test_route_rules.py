@@ -8,6 +8,7 @@ result and a Continue. Only the router (a plugin's) and the work's sources stay 
 """
 from __future__ import annotations
 
+import asyncio
 from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 
@@ -946,6 +947,43 @@ def test_a_queue_wait_and_an_engines_gates_ask_the_rules_again_and_a_helper_keep
             queue_wait_admission()()
             pytest.fail("a send whose consent fell while it waited is not sent")
     assert refused.value.code == llm_attempt.ROUTING_WITHHELD
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_a_lead_whose_accounting_waited_asks_the_rules_again_with_its_slot_free(world, monkeypatch, asynchronous):
+    """Ledger contention after the lead's send was prepared is a wait too: its physical sender asks the rules again
+    before anything leaves, though no slot was waited for. An edit that leaves the lead its approval still sends."""
+    from ouroboros import _usage_wait, llm_attempt, model_concurrency, routing_policy
+
+    monkeypatch.setattr(routing_policy, "lead_dispatch", lambda *_a: nullcontext(), raising=False)
+    monkeypatch.setattr(model_concurrency, "_cap", lambda _local: 0)
+    ctx, task, metadata = _work()
+    route_rules.decide(ctx, task, metadata)  # the rules chose acme/large under r1
+    route, sent = {"provider": "test", "base_url": "https://provider.invalid/v1", "api_key": "fake-secret"}, []
+
+    def send():
+        sent.append(True)
+
+    async def send_async():
+        send()
+
+    def leave(**change):
+        with route_rules.lead_send(ctx, "acme/large", False, nullcontext()):
+            sender = model_concurrency.limit_physical_send(route, send_async if asynchronous else send)
+            _usage_wait._note_presend_wait()
+            for key, value in change.items():  # while its dispatch waited for the ledger
+                setattr(world, key, value)
+            asyncio.run(sender()) if asynchronous else sender()
+
+    leave()
+    leave(revision="r2")
+    assert len(sent) == 2
+    for change, words in ((dict(recipient="replacement"), "routing rules changed"), (dict(policy=None), "are off now")):
+        with pytest.raises(llm_attempt.RoutingRefusal) as refused:
+            leave(**change)
+        assert refused.value.code == llm_attempt.ROUTING_WITHHELD and words in refused.value.presend_guidance
+        world.recipient, world.policy = "confirmed-recipient", POLICY
+    assert len(sent) == 2, "nothing was sent"
 
 
 def test_a_gate_refusal_wrapped_before_dispatch_leaves_as_the_refusal_it_was(world, monkeypatch):

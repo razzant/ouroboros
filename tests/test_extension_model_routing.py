@@ -579,12 +579,17 @@ def test_a_stop_refuses_the_routers_next_call_and_its_answer(tmp_path, monkeypat
     assert model.sent == []
 
 
-@pytest.mark.parametrize("change, refused", [("unchanged", None), ("withdrawn", "recipient_unconfirmed"),
-                                             ("stop", "stopped"), ("disabled", "not_permitted")])
-def test_a_plugin_send_rechecks_consent_after_its_real_model_slot_wait(tmp_path, monkeypatch, policy, change, refused):
+@pytest.mark.parametrize("wait, change, refused", [
+    ("slot", "unchanged", None), ("slot", "withdrawn", "recipient_unconfirmed"),
+    ("slot", "stop", "stopped"), ("slot", "disabled", "not_permitted"),
+    ("accounting", "unchanged", None), ("accounting", "withdrawn", "recipient_unconfirmed"),
+    ("accounting", "stop", "stopped"),
+])
+def test_a_plugin_send_rechecks_consent_after_its_slot_or_accounting_wait(tmp_path, monkeypatch, policy,
+                                                                          wait, change, refused):
     import requests
 
-    from ouroboros import model_concurrency as slots, pricing, request_wire_contract, usage_accounting
+    from ouroboros import _usage_wait, model_concurrency as slots, pricing, request_wire_contract, usage_accounting
     from ouroboros.cancel_intents import request_cancel
     from ouroboros.extension_registry_state import live_publication
     from ouroboros.llm import LLMClient
@@ -620,27 +625,46 @@ def test_a_plugin_send_rechecks_consent_after_its_real_model_slot_wait(tmp_path,
 
     monkeypatch.setattr(requests, "post", post)
     monkeypatch.setattr(requests.Session, "post", lambda _session, url, **kw: post(url, **kw))
-    queued = threading.Event()
-    with ThreadPoolExecutor(max_workers=1) as executor:
-        with slots.model_call_slot(name, route=target):
-            with slots.slot_wait_notes(lambda _elapsed, admitted: None if admitted else queued.set()):
-                future = executor.submit(contextvars.copy_context().run, _route, _ctx(drive), {"calls": [ASK]})
-            assert queued.wait(20), "the provider sender did not reach the actual slot wait"
-            if change == "withdrawn":
-                policy.bindings.pop((ROUTER, True))
-            elif change == "stop":
-                request_cancel(drive, "root", reason="owner Stop", source="test", requested_stop_policy="immediate")
-            elif change == "disabled":
-                # The owner writes Off on the shared drive; this worker's registry has not reconciled.
-                save_enabled(drive, SKILL, False, actor="owner")
-                assert live_publication(SKILL) is not None
-        if change == "unchanged":
-            answer = future.result(timeout=30)
-            assert json.loads(answer["reason"]) == [["ok", "fast", name, False]]
-            assert len(sent) == 1 and [row["state"] for row in ledger_rows(drive)] == ["settled"]
-        else:
-            _refused(refused, future.result, timeout=30)
-            assert sent == [] and [row["state"] for row in ledger_rows(drive)] == ["released"]
+
+    def meanwhile():
+        if change == "withdrawn":
+            policy.bindings.pop((ROUTER, True))
+        elif change == "stop":
+            request_cancel(drive, "root", reason="owner Stop", source="test", requested_stop_policy="immediate")
+        elif change == "disabled":
+            # The owner writes Off on the shared drive; this worker's registry has not reconciled.
+            save_enabled(drive, SKILL, False, actor="owner")
+            assert live_publication(SKILL) is not None
+
+    def behind_a_slot():
+        queued = threading.Event()
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            with slots.model_call_slot(name, route=target):
+                with slots.slot_wait_notes(lambda _elapsed, admitted: None if admitted else queued.set()):
+                    future = executor.submit(contextvars.copy_context().run, _route, _ctx(drive), {"calls": [ASK]})
+                assert queued.wait(20), "the provider sender did not reach the actual slot wait"
+                meanwhile()
+            return future.result(timeout=30)
+
+    def behind_the_ledger():  # its slot is free: only the accounting of its dispatch waited
+        mark = usage_accounting.mark_dispatched
+
+        def mark_after_wait(*args, **kwargs):
+            _usage_wait._note_presend_wait()  # as on contention, without a real wait or competing writer
+            stamp = mark(*args, **kwargs)
+            meanwhile()  # after the ledger's own checks: what refuses is this send's admission
+            return stamp
+
+        monkeypatch.setattr(usage_accounting, "mark_dispatched", mark_after_wait)
+        return _route(_ctx(drive), {"calls": [ASK]})
+
+    call = behind_a_slot if wait == "slot" else behind_the_ledger
+    if change == "unchanged":
+        assert json.loads(call()["reason"]) == [["ok", "fast", name, False]]
+        assert len(sent) == 1 and [row["state"] for row in ledger_rows(drive)] == ["settled"]
+    else:
+        _refused(refused, call)
+        assert sent == [] and [row["state"] for row in ledger_rows(drive)] == ["released"]
 
 
 @pytest.mark.parametrize("change, refusal, uploads, creates", [

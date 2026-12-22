@@ -670,7 +670,7 @@ def reset_for_tests() -> None:
 
 
 def _after_queue(after_wait: Callable | None, admission: Callable | None) -> None:
-    """After a wait that actually waited: the sender's own re-read, then its caller's admission of the prepared
+    """After a wait: the sender's own re-read, when its slot was the wait, then its caller's admission of the prepared
     request (``physical_attempt_context.with_queue_wait_admission``); either raises a typed not-dispatched error."""
     if after_wait:
         after_wait()
@@ -719,10 +719,12 @@ def limit_physical_send(route: dict, send: Callable, *, after_wait: Callable | N
     the turn it gave way to, so each later send of it passes what a send that waited in line passes, the sender's own
     re-read (``after_wait``) and its caller's admission, before its cut, even when its slot is free at once; in a
     worker thread whose caller stopped awaiting it (``_usage_wait.caller_left``) it ends in line, not sent
-    (``ModelSlotCancelled``). ``prepare_send(waited)`` may prepare a per-invocation sender under the held admission;
+    (``ModelSlotCancelled``). A send whose accounting waited since this wrapper was made
+    (``_usage_wait.presend_wait_generation``) passes that admission alone, with its slot free or without a queue.
+    ``prepare_send(waited)`` may prepare a per-invocation sender under the held admission;
     an async sender takes an async preparer. The deadline is rechecked before that sender can observe a dispatch.
     The cut reaches a send only while its route, as that re-read leaves it, is still a local engine's."""
-    from ouroboros._usage_wait import _CANCEL
+    from ouroboros._usage_wait import _CANCEL, presend_wait_generation
     from ouroboros.llm_attempt import require_physical_dispatch_window
     from ouroboros.net_transport import SendCut, send_cut_scope
     from ouroboros.physical_attempt_context import queue_wait_admission
@@ -731,6 +733,10 @@ def limit_physical_send(route: dict, send: Callable, *, after_wait: Callable | N
     model = str(route.get("usage_model") or route.get("resolved_model") or "")
     local = str(route.get("provider") or "") == "local"
     gave_way = []  # an attempt of this prepared request gave its slot to a turn the owner awaits
+    prepared_generation = presend_wait_generation()
+
+    def admission(waited):  # its caller's, for a send that waited since it was prepared
+        return queue_wait_admission() if waited or presend_wait_generation() != prepared_generation else None
 
     def own_cut(cut):  # the send's own facts, read again at its slot: a route that is no local engine's now (a tag
         return cut if cut is not None and _local_engine(local, route) else None  # gone to a cloud model) is never cut
@@ -752,8 +758,7 @@ def limit_physical_send(route: dict, send: Callable, *, after_wait: Callable | N
         with model_call_slot(model, local, route=route, check=require_physical_dispatch_window, cut=cut,
                              waited=bool(gave_way), cancel_event=caller) as (waited, admission_check):
             sender = prepare_send(waited) if prepare_send else send
-            if waited:
-                _after_queue(after_wait, queue_wait_admission())
+            _after_queue(after_wait if waited else None, admission(waited))
             with send_cut_scope(own_cut(cut)):
                 check_send(admission_check)
                 started = time.monotonic()
@@ -770,9 +775,10 @@ def limit_physical_send(route: dict, send: Callable, *, after_wait: Callable | N
         async with model_call_slot_async(model, local, route=route, check=require_physical_dispatch_window,
                                          cut=cut, waited=bool(gave_way), unsent=True) as (waited, admission_check):
             sender = await prepare_send(waited) if prepare_send else send
-            if waited and (after_wait or queue_wait_admission()):
+            reread, admit = after_wait if waited else None, admission(waited)
+            if reread or admit:
                 from ouroboros._usage_wait import presend_read_off_loop
-                await presend_read_off_loop(lambda admission=queue_wait_admission(): _after_queue(after_wait, admission))
+                await presend_read_off_loop(lambda: _after_queue(reread, admit))
             with send_cut_scope(own_cut(cut)):
                 check_send(admission_check)
                 started = time.monotonic()

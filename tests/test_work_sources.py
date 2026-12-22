@@ -218,6 +218,53 @@ def test_an_old_row_is_signed_alike_on_the_page_in_an_exact_reply_and_for_the_le
     assert (tmp_path / "memory" / "chronicle").exists() is (lineage != "not-active")  # reading never creates it
 
 
+@pytest.mark.parametrize("at_open", ["index-current", "index-behind"])
+def test_an_issued_source_keeps_its_author_when_the_lineage_index_changes_between_reads(tmp_path, at_open):
+    """The chronicle index can fall behind its journal, or catch up, while one invocation is still reading. A ref
+    keeps the author it was first issued with in the opening preview, both re-read pages and its own read; the next
+    invocation names the rows as it then finds them."""
+    from ouroboros.chronicle_store import ChronicleStore
+    from tests._store_shared import seed_result
+
+    lead, unread = "Ouroboros (task root0001)", LINEAGE_UNREAD_AUTHOR
+    old = _row(tmp_path, 1, "The old proposal", direction="out", task_id="root0001")
+    for n in range(work_sources._PAGE_ROWS - 1):
+        _row(tmp_path, 2 + n, f"Other discussion {n}")
+    _row(tmp_path, 40, "The near answer", direction="out", task_id="root0001")
+    seed_result(tmp_path, "root0001", {"status": "completed"})
+    chronicle = ChronicleStore(tmp_path)
+    assert chronicle.ensure_activated()["metadata"]["lineage_epoch"]
+
+    def fall_behind():  # the journal holds bytes its index has not projected yet
+        with chronicle.log_path.open("a", encoding="utf-8") as journal:
+            journal.write("\n")
+
+    def opened(stamp):
+        task = _send(tmp_path, _row(tmp_path, stamp, "Go ahead", reply_to=_reply(old)))
+        view = work_sources.open_work_sources(task, ctx=_ctx(tmp_path, task), reads=["conversation"])
+        rows = {row["text"]: row for row in view.request["conversation"]["rows"]}
+        target, near = rows["The old proposal"], rows["The near answer"]
+        assert target["ref"] == view.request["work"]["reply_to"] and target["out_of_page"]
+        return view, target, near
+
+    if at_open == "index-behind":
+        fall_behind()
+    view, target, near = opened(41)
+    if at_open == "index-current":
+        fall_behind()
+    else:
+        assert chronicle.activation()  # a locked read projects the journal, so the index is current again
+    first, second = (lead, unread) if at_open == "index-current" else (unread, lead)
+    assert (target["author"], near["author"]) == (first, first)
+    again = json.loads(_read_all(view, view.read_source("work")["sources"]["conversation"]))
+    older = json.loads(_read_all(view, view.request["conversation"]["next"]))
+    repeated = {row["ref"]: row["author"] for row in [*again, *older]}
+    assert (repeated[target["ref"]], repeated[near["ref"]]) == (first, first)
+    assert [view.read_source(ref)["author"] for ref in (target["ref"], near["ref"])] == [first, first]
+    _later, target, near = opened(42)  # the index did change: a new invocation reads the new state
+    assert (target["author"], near["author"]) == (second, second)
+
+
 STEP = "Halfway: the parser keeps both forms."
 # A step as the message bus records it now, and as an import keeps it from an older log (test_reply_progress_source.py).
 NARRATED = {"type": "send_message", "is_progress": True, "direction": "out", "role": "assistant", "narration": True,
