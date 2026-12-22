@@ -20,8 +20,9 @@ and a list of packs (``multi-pack-index``, a cache) that names a half-removed on
 
 Git writes the new packs whole before the old ones go. Without that much room it would fill the disk and leave it full:
 the pack an ended or failed command was writing (``tmp_pack_*``) stays, up to the size of the store, and Git's own sweep
-takes it after two weeks, in a marked store never. So nothing is collected without room for it, a pass comes when the
-room does, and such a file goes once nobody has written it for an hour.
+takes it after two weeks, in a marked store never. So a collection starts only with about the room it needs, a pass that
+had none comes back once there is (a marked store is completed meanwhile), and such a file goes once nobody has written
+it for an hour.
 
 Then a marked store is made whole: what any commit it holds needs and it lacks is brought from the remotes that promised
 it, and the mark goes once nothing is missing but what nothing in use needs and no remote that answers has. In that

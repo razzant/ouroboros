@@ -11,6 +11,7 @@ import os
 import pathlib
 import shutil
 import subprocess
+import time
 from typing import NamedTuple
 
 import pytest
@@ -493,8 +494,9 @@ def test_a_half_written_pack_goes_once_nobody_has_touched_it_for_an_hour(world, 
     old, new = pack / "tmp_pack_old", pack / "tmp_pack_new"
     for path in (old, new):
         path.write_bytes(b"half a pack")
+    os.utime(new, (time.time() - 3500, time.time() - 3500))
     assert not world.due(), "someone may be writing them"
-    os.utime(old, (1700000000, 1700000000))
+    os.utime(old, (time.time() - 3700, time.time() - 3700))
     assert world.due() and world.pass_() == "done" and not world.due() and new.exists() and not old.exists()
 
     run, last = body_git_store._git, pack / "tmp_pack_last"
