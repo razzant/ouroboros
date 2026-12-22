@@ -40,7 +40,7 @@ from ouroboros._usage_response import (
 from ouroboros.credit_admission_evidence import HOST_USAGE_FIELDS, OPERATION, raw_fields
 from ouroboros.manual_pricing import pinned, stream_tier
 from ouroboros.provider_models import aimlapi_reply_meta
-from ouroboros.zai_chat import interrupted_usage
+from ouroboros.zai_chat import interrupted_usage, private_batch_diagnostic
 
 
 @dataclass(frozen=True)
@@ -484,7 +484,7 @@ def failure_description(exc):
 
     cause = attempt_custody_event_fields(exc).get("transport_cause_type")
     suffix = f" [cause: {cause}]" if cause else ""
-    return f"{type(exc).__name__}{suffix}: {exc}"
+    return f"{type(exc).__name__}{suffix}: {private_batch_diagnostic(exc) or exc}"
 
 
 def response_price_snapshot(body: dict) -> dict:
@@ -637,6 +637,11 @@ def priced_failure_usage(error: BaseException, payload: Any, provider: str, *, f
     reports = _billing_reports(((payload, getattr(response, "total_cost_usd", None)), (alternate, None)))
     end_of_envelopes = len(reports)
     terminal_frames = getattr(error, "stream_terminal_usage", None)
+    prior_terminal = getattr(error, "stream_prior_terminal_count", 0)
+    if provider == "zai" and prior is not None and prior_terminal:
+        # Split on wire-frame positions before expanding each frame's body and nested error into bills.
+        terminal_frames = [*prior[-prior_terminal:], *(terminal_frames or ())]
+        prior, prior_terminal = prior[:-prior_terminal], 0
     aimlapi_error = provider == "aimlapi" and isinstance(error, ProviderStreamError)
     aimlapi_finish = provider == "aimlapi" and not aimlapi_error and terminal_frames is not None
     reports.extend(_phase_reports(terminal_frames or (), cumulative_meta=aimlapi_finish))
@@ -648,7 +653,7 @@ def priced_failure_usage(error: BaseException, payload: Any, provider: str, *, f
     after_work_count = None
     if prior is not None:
         if not aimlapi_error:  # An explicit AI/ML error is a new bill report; preceding frames are provisional.
-            terminal_count += getattr(error, "stream_prior_terminal_count", 0)
+            terminal_count += prior_terminal
             if provider == "aimlapi":
                 last_work_report = _last_counter_work_report(chain(prior, terminal_frames or ()), last_work_report)
         if provider == "zai":
@@ -661,14 +666,15 @@ def priced_failure_usage(error: BaseException, payload: Any, provider: str, *, f
         elif receipt is not None or last_work_report >= 0:
             terminal_count = _terminal_reports_after_work(reports, terminal_count, last_work_report,
                                                           envelopes=end_of_envelopes)
-    direct_counts = interrupted_usage(reports, stated) if interrupted and provider == "zai" else None
+    direct_counts = (interrupted_usage(reports, stated)
+                     if provider == "zai" and (interrupted or private_batch_diagnostic(error)) else None)
     if direct_counts is not None and facts is not None:
         facts.clear()
         facts.update(direct_counts)
     routing = getattr(error, "openrouter_metadata", None)
     bill = _reconcile_failure_price(reports, terminal_count, routing=(routing,) if isinstance(routing, dict) else (),
                                     provider=provider, prefer_standard=aimlapi_finish and not end_of_envelopes)
-    if (provider == "aimlapi" or interrupted) and facts is not None and bill.invalid:
+    if (provider in {"aimlapi", "zai"} or interrupted) and facts is not None and bill.invalid:
         facts["cost_invalid"] = True
         if bill.disputed:
             facts["_failure_price_disputed"] = True

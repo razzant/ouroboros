@@ -33,6 +33,7 @@ from ouroboros.provider_connections import (
 )
 from ouroboros.provider_models import parse_model_route
 from ouroboros.utils import atomic_write_json, json_update_lock, read_json_dict, utc_now_iso
+from ouroboros.zai_chat import private_batch_diagnostic
 
 log = logging.getLogger(__name__)
 
@@ -272,8 +273,8 @@ def extract_provider_words(
     limit: int = _WORDS_LIMIT,
 ) -> str:
     """Bounded provider words or a closed host diagnostic when the rejected body must stay private."""
-    if getattr(exc, "interrupted_tool_batch", False):
-        return str(exc)[:limit]  # Closed host diagnostic, never prose from the rejected envelope.
+    if closed := private_batch_diagnostic(exc):
+        return closed[:limit]
     from ouroboros._usage_response import provider_answer
     from ouroboros.llm_stream import ProviderStreamError
     from ouroboros.observability import redact_projection
@@ -317,7 +318,7 @@ def extract_openrouter_attempts(
     limit: int = _UPSTREAM_LIMIT,
 ) -> List[List[Any]]:
     """Extract bounded ``[provider, status]`` pairs from OpenRouter failure metadata."""
-    if getattr(exc, "interrupted_tool_batch", False):
+    if private_batch_diagnostic(exc):
         return []  # Rejected tool-batch envelopes are private, including provider-shaped sidecars.
     from ouroboros._usage_response import provider_failure_payload
 
@@ -623,7 +624,7 @@ def observe_attempt_outcome(
     """Best-effort hook from physical attempt settlement to ``route_health.json``."""
     try:
         provider = str(getattr(reservation, "provider", "") or "").strip().lower()
-        if provider not in PROVIDER_KINDS or getattr(exc, "interrupted_tool_batch", False):
+        if provider not in PROVIDER_KINDS or private_batch_diagnostic(exc):
             # A rejected generation cannot testify about whether this connection admits requests.
             return
         drive_root = getattr(reservation, "drive_root", None)

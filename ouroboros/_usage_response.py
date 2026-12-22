@@ -1524,6 +1524,7 @@ def physical_failure_evidence(root, attempt_id: str, *, payload, exc=None, respo
     from ouroboros.observability import write_blob
     from ouroboros.openai_responses import body_usability
     from ouroboros.transport_custody import attempt_custody_event_fields, stream_rejected_on_chain
+    from ouroboros.zai_chat import private_batch_diagnostic
 
     if not isinstance(payload, dict) and callable(getattr(response, "json", None)):
         try:
@@ -1536,13 +1537,12 @@ def physical_failure_evidence(root, attempt_id: str, *, payload, exc=None, respo
     status, code, error_type, _ = _provider_exception_facts(exc, payload=payload) if exc is not None else (
         getattr(response, "status_code", None), error.get("code"), error.get("type"), "")
     from ouroboros.route_health import extract_openrouter_attempts, extract_provider_words
-    body_error = exc is None or getattr(exc, "response_body_error", False)
     words = extract_provider_words(exc=exc, payload=payload)
     upstream = extract_openrouter_attempts(exc=exc, payload=payload)
-    facts = {"stage": "response_body_error" if body_error else "raised_exception",
+    facts = {"stage": "response_body_error" if exc is None or getattr(exc, "response_body_error", False) else "raised_exception",
              "exception_type": type(exc).__name__ if exc is not None else None,
              "provider_status_code": status if isinstance(status, int) else None,
-             "provider_code": int(code) if not getattr(exc, "interrupted_tool_batch", False)
+             "provider_code": int(code) if not private_batch_diagnostic(exc)
              and str(code).isascii() and str(code).isdigit() and len(str(code)) < 10 else None,
              "transport_cause_type": attempt_custody_event_fields(exc).get("transport_cause_type") if exc is not None else None,
              "stream_rejected": exc is not None and stream_rejected_on_chain(exc),

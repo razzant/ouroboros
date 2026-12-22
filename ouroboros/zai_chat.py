@@ -55,6 +55,7 @@ class ZaiStreamBatches:
         self._calls_seen: set[int] = set()
         self._interruptions: dict[int, str] = {}
         self._declared_tools = False
+        self.raised_output = False
 
     def observe(self, choices):
         """Whether this frame itself interrupts a choice with call data, new or previously seen."""
@@ -74,12 +75,46 @@ class ZaiStreamBatches:
                 interrupted.add(index)
         return not self._calls_seen.isdisjoint(interrupted)
 
+    def observe_raised_frame(self, choices, assembled, receipt, report_index, calls_view):
+        """Observe work in a frame we must not merge into the deliverable reply."""
+        from ouroboros.llm_observability import chat_output_received
+
+        if not isinstance(choices, list):
+            return
+        for position, choice in enumerate(choices):
+            if not isinstance(choice, dict):
+                continue
+            prior = assembled.get(choice_index(position, choice, self.expected_choices), {}).get("message", {})
+            delta, message = choice.get("delta"), choice.get("message")
+            if message_has_work(delta, {}, calls_view) or message_has_work(message, prior, calls_view):
+                receipt.last_work_report = report_index
+            self.raised_output |= chat_output_received(delta) or chat_output_received(message)
+
     @property
     def requires_done(self):
         return self._declared_tools or bool(self._calls_seen)
 
+    @property
+    def private_batch(self):
+        return not self._calls_seen.isdisjoint(self._interruptions)
+
     def interrupted_batch(self, index):
         return self._interruptions.get(index) if index in self._calls_seen else None
+
+
+def private_batch_diagnostic(error):
+    """Closed words for an interrupted tool reply; its vendor diagnostics remain private."""
+    from ouroboros.transport_custody import transport_exception_cause
+
+    seen = set()
+    while isinstance(error, BaseException) and id(error) not in seen:
+        seen.add(id(error))
+        if getattr(error, "interrupted_tool_batch", False) is True:
+            return str(error)  # The rejection carries only the host's finish label.
+        if getattr(error, "private_batch", False) is True:
+            return getattr(error, "display_message", "") or "The direct Z.ai tool response was interrupted."
+        error = transport_exception_cause(error)
+    return ""
 
 
 def message_has_work(update, prior, calls_view):

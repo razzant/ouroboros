@@ -589,6 +589,134 @@ def test_zai_standalone_stream_error_checks_the_freshness_of_zero(isolated, monk
     assert not estimates
 
 
+@pytest.mark.parametrize('shape', ['delta', 'snapshot', 'repeated-snapshot', 'quiet'])
+def test_zai_timeout_observes_output_before_rejecting_the_frame(isolated, shape):
+    from ouroboros.llm_stream import ProviderStreamError
+    from ouroboros.transport_custody import attempt_custody_event_fields, attempt_end_known
+
+    first = chunk(finish='stop', usage={'total_cost': 0})
+    error = {'code': 408, 'message': 'Fixture timeout'}
+    failed = chunk(finish='sensitive', error=error)
+    if shape == 'delta':
+        failed['choices'][0]['delta'] = {'tool_calls': [{'index': 0, 'function': {'arguments': '{}'}}]}
+        failed['choices'][0]['message'] = {'role': 'assistant'}  # Both carriers can be present.
+    elif shape in {'snapshot', 'repeated-snapshot'}:
+        failed['choices'][0]['message'] = {'role': 'assistant', 'content': 'fixture output'}
+        if shape == 'repeated-snapshot':
+            first['choices'][0]['message'] = failed['choices'][0]['message'].copy()
+    with pytest.raises(ProviderStreamError) as caught:
+        run_driver(lambda **_: WireResponse(sse(first, failed)), payload(stream=True), _zai_target(),
+                   asynchronous=shape == 'snapshot')
+
+    failure = caught.value
+    facts = attempt_custody_event_fields(failure)
+    saw_output = shape != 'quiet'
+    assert failure.status_code == 408 and facts['explicit_timeout']
+    assert failure.stream_receipt['model_output_received'] is saw_output
+    assert ('ttft_ms' in failure.stream_receipt) is saw_output
+    assert not attempt_end_known(failure.physical_attempt_capture, failure)
+    assert not failure.stream_receipt['complete']  # No tool reply escaped the decoder.
+    row, = rows(isolated)
+    bill = (row.get('cost_usd'), bool(row.get('cost_final')), row['state'])
+    assert bill == ((None, False, 'unresolved') if shape in {'delta', 'snapshot'} else (0.0, True, 'settled'))
+    if bill[0] is None:
+        assert row['cost_invalid'] and row['reservation_upper_bound_usd'] == 1.0
+
+
+@pytest.mark.parametrize(('earlier_bill', 'later_work', 'expected'), [(0.25, False, None), (0.5, False, 0.5), (0.25, True, 0.5)])
+def test_zai_trailing_error_reconciles_every_terminal_bill(isolated, earlier_bill, later_work, expected):
+    from ouroboros.llm_stream import ProviderStreamError
+    from ouroboros.transport_custody import attempt_end_known
+
+    counts = {'prompt_tokens': 10, 'completion_tokens': 2}
+    call = {'index': 0, 'id': 'one', 'type': 'function', 'function': {'name': 'capture', 'arguments': '{}'}}
+    first = chunk({'tool_calls': [call]}, usage=counts)
+    # No outer bill: the nested bill is the second report of this first terminal frame.
+    mixed = chunk(finish='network_error', error={'usage': {**counts, 'cost': earlier_bill}})
+    if later_work:
+        counts = {**counts, 'completion_tokens': 4}
+    failed = {'error': {'code': 408, 'usage': {**counts, 'cost': 0.5}}}
+    with pytest.raises(ProviderStreamError) as caught:
+        run_driver(lambda **_: WireResponse(sse(first, mixed, failed)), payload(stream=True), _zai_target())
+
+    row, = rows(isolated)
+    failure = caught.value
+    assert failure.explicit_timeout and not attempt_end_known(failure.physical_attempt_capture, failure)
+    assert row['provider_token_receipt'] == counts
+    assert (row['state'], row.get('cost_usd'), bool(row.get('cost_final'))) == (
+        ('unresolved', None, False) if expected is None else ('settled', expected, True))
+    if expected is None:
+        assert row['cost_invalid'] and row['reservation_upper_bound_usd'] == 1.0
+
+
+@pytest.mark.parametrize('case', ['mixed', 'trailing', 'standalone', 'compatible'])
+def test_zai_private_interruption_projects_only_host_diagnostics(isolated, monkeypatch, case):
+    from ouroboros import loop_llm_call
+    from ouroboros.llm_stream import ProviderStreamError
+    from ouroboros.loop_transport import owner_provider_answer
+    from ouroboros.observability import read_blob_ref
+    from ouroboros.primary_route_observation import failed_attempt_facts
+    from ouroboros.route_health import active_connection_refusal
+    from ouroboros.transport_custody import attempt_custody_event_fields
+
+    route = _zai_target()
+    model, connection = 'zai::glm-5.3', 'fixture-connection'
+    revision = f"api:zai@{connection}#{'a' * 32}"
+    route.update(connection=connection, dispatch_account=revision)
+    if case == 'compatible':
+        route.update(provider='openai-compatible', base_url='https://provider.invalid/v1')
+        model = 'openai-compatible::glm-5.3'
+    call = {'index': 0, 'id': 'one', 'type': 'function', 'function': {'name': 'capture', 'arguments': '{}'}}
+    vendor_type, vendor_words, upstream = 'fixture_vendor_type', 'Fixture vendor sentence', 'fixture_upstream_label'
+    if case == 'trailing':
+        vendor_words = 'Fixture echoed text: quota exceeded'  # The typed 408 remains the failure.
+    reported = {'code': 408, 'type': vendor_type, 'message': vendor_words, 'provider': upstream, 'usage': {'cost': 0.25}}
+    final = {'error': reported, 'openrouter_metadata': {'attempts': [{'provider': upstream, 'status': 408}]}}
+    prefix = [chunk({'tool_calls': [call]})]
+    if case == 'trailing':
+        prefix.append(chunk(finish='sensitive', error={'code': 503, 'message': 'Fixture earlier interruption'}))
+    elif case in {'mixed', 'compatible'}:
+        final['choices'] = chunk(finish='sensitive')['choices']
+    with pytest.raises(ProviderStreamError) as caught:
+        run_driver(lambda **_: WireResponse(sse(*prefix, final)), payload(stream=True), route,
+                   asynchronous=case == 'trailing')
+
+    failure = caught.value
+    row, = rows(isolated)
+    public = row['physical_failure']
+    assert public['provider_status_code'] == 408 and not public['stream_rejected']
+    assert row['cost_usd'] == 0.25 and row['cost_final']
+    assert read_blob_ref(isolated, public['evidence_ref'])['body'] == final
+    assert active_connection_refusal(isolated, 'zai', connection, current_revision=revision) is None
+
+    events, usage = [], {}
+    monkeypatch.setattr(loop_llm_call, 'append_jsonl', lambda _path, event, **kw: events.append(event) or True)
+    monkeypatch.setattr(loop_llm_call, 'has_log_sink', lambda: True)
+    monkeypatch.setattr(loop_llm_call, 'canonical_owner_root', lambda _root: isolated)
+    loop_llm_call._record_llm_call_error(failure, loop_llm_call._LlmErrorContext(
+        task_id='attr-task', task_type='task', execution_id='exec', round_id='round', llm_call_id='call',
+        round_idx=2, attempt=0, model=model, use_local=False, request_ref=None, drive_logs=isolated / 'logs',
+        event_queue=None, accumulated_usage=usage, configured_api_child=True))
+    api, = (event for event in events if event['type'] == 'llm_api_error')
+    assert api['error_kind'] == 'provider_transient' and api['retry_same_request']
+    assert api['status_code'] == 408 and api['explicit_timeout'] and api['model_output_received']
+    attempt_facts = failed_attempt_facts(usage, model, False)
+    assert 'HTTP 408' in attempt_facts
+    if case in {'mixed', 'trailing'}:
+        capture = failure.physical_attempt_capture
+        assert not capture.provider_error_type and not capture.provider_code
+        assert 'provider_error_type' not in attempt_custody_event_fields(failure)
+        assert api['provider_message'] == api['error'] == public['words']
+        assert public['provider_code'] is None and 'upstream' not in public and not owner_provider_answer(failure)
+        assert not row.get('response_provider')
+        assert not any(canary in json.dumps([public, api, usage, attempt_facts])
+                       for canary in (vendor_type, vendor_words, upstream))
+    else:
+        assert vendor_words in public['words'] and vendor_words in attempt_facts
+        assert api['provider_code'] == api['provider_error_type'] == vendor_type
+        assert public['upstream'] == [[upstream, 408]]
+
+
 @pytest.mark.parametrize(('addon', 'tier', 'expected_reason'), [
     (False, None, None), (True, None, 'add_on'), (False, 'priority', 'processing_mode'),
 ])

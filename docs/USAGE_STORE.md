@@ -707,6 +707,7 @@ restart in another process; that cross-process race remains.
 
 An exact price received before a later read, close, rejection or cancellation
 error settles without proving completion. Billing keeps ordered reports across Responses, Chat and Messages.
+On direct Z.ai Chat the bill on a frame and the bill in its error share the same wire position.
 A Messages start count or a zero before later work does not establish a bill. A malformed price cannot confirm
 a zero without another valid final total. A later actual bill can settle; conflicts retain the hold.
 `stream_incomplete` keeps turns' shared unknown-response recovery (Presence included), revoked-control

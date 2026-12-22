@@ -24,7 +24,7 @@ from ouroboros._usage_response import (
     refusal_body_conflicts, reported_price, update_snapshot as _snapshot,
 )
 from ouroboros._usage_settlement import completed_stream_price, held_usage, response_price_snapshot, stated_meta
-from ouroboros.llm_observability import retain_stream
+from ouroboros.llm_observability import chat_output_received, retain_stream
 from ouroboros.manual_pricing import stream_tier
 from ouroboros.zai_chat import ZaiStreamBatches, choice_index, message_has_work
 
@@ -78,7 +78,7 @@ class ProviderStreamError(IncompleteProviderStream):
     def __init__(self, body: dict, *, usage: Any = None, prior_usage: list[dict] | None = None,
                  private_batch: bool = False):
         self.body = copy.deepcopy(body)
-        self._private_batch = private_batch  # Wording only; the timeout/status ladder still owns the outcome.
+        self.private_batch = private_batch  # Projection only: the timeout/status ladder still owns the outcome.
         error = body.get("error")
         error = error if isinstance(error, dict) else {}
         code = error.get("code")
@@ -126,7 +126,7 @@ class ProviderStreamError(IncompleteProviderStream):
     def display_message(self) -> str:
         if self.numeric_stream_403:
             return STREAM_403_WORDS.get(self.stream_403_display_kind, STREAM_403_TIMEOUT_WORDS)
-        return str(self) if self._private_batch else ""
+        return str(self) if self.private_batch else ""
 
 
 # The usage key under which the Chat adapter states its selected choice's label from the receipt's
@@ -371,8 +371,12 @@ class ChatAccumulator(_Accumulator):
         if isinstance(chunk.get("error"), dict):
             # Keep the frame's own bill in error.body; the cumulative usage is fallback evidence only.
             error = ProviderStreamError(chunk, usage=merge_usage_reports(self.body.get("usage"), chunk.get("usage")),
-                                        prior_usage=self.usage_reports, private_batch=mixed)
+                                        prior_usage=self.usage_reports,
+                                        private_batch=bool(self.zai_batches and self.zai_batches.private_batch))
             if error.explicit_timeout or not mixed:
+                if self.zai_batches is not None:
+                    self.zai_batches.observe_raised_frame(choices, self.choices, self.token_receipt,
+                                                          len(self.usage_reports), _chat_tool_calls)
                 _snapshot(self.body, {key: value for key, value in chunk.items()
                                       if key not in {"choices", "usage", "object", "total_cost_usd"}})
                 raise error
@@ -439,8 +443,12 @@ class ChatAccumulator(_Accumulator):
             if not isinstance(finish, str) or not finish:
                 self._note(f"choice {index}: finish_reason {finish!r} is not a non-empty string; ignored")
             elif finish == "error":
+                if self.zai_batches is not None:
+                    self.zai_batches.observe_raised_frame(chunk.get("choices"), self.choices, self.token_receipt,
+                                                          len(self.usage_reports), _chat_tool_calls)
                 raise ProviderStreamError({**chunk, "error": {"type": "stream_finish_error"}},
-                                          usage=self.body.get("usage"), prior_usage=self.usage_reports)
+                                          usage=self.body.get("usage"), prior_usage=self.usage_reports,
+                                          private_batch=bool(self.zai_batches and self.zai_batches.private_batch))
             elif choice.get("finish_reason") not in (None, finish):
                 self._note(f"choice {index}: finish_reason {choice['finish_reason']!r} then {finish!r}; kept first")
                 if (finish.strip().lower() in OUTPUT_LIMIT_FINISH_REASONS
@@ -492,24 +500,8 @@ class ChatAccumulator(_Accumulator):
         raise error
 
     def output_received(self) -> bool:
-        """Whether a typed model-output field carried non-blank text before the stream ended.
-
-        Content, reasoning text or summary, encrypted reasoning data and tool-call argument
-        text count; a role, an id, a name-only call start, usage and keep-alives do not.
-        """
-        for choice in self.choices.values():
-            message = choice["message"]
-            details = message.get("reasoning_details")
-            calls = message.get("tool_calls")
-            payloads = [call.get(kind) for call in (calls if isinstance(calls, list) else [])
-                        if isinstance(call, dict) for kind in ("function", "custom")]
-            if (any(_has_text(message.get(key)) for key in ("content", "reasoning", "reasoning_content"))
-                    or any(isinstance(row, dict) and any(_has_text(row.get(key)) for key in ("text", "summary", "data"))
-                           for row in (details if isinstance(details, list) else []))
-                    or any(isinstance(payload, dict) and (_has_text(payload.get("arguments")) or _has_text(payload.get("input")))
-                           for payload in (*payloads, message.get("function_call")))):
-                return True
-        return False
+        return bool(self.zai_batches and self.zai_batches.raised_output) or any(
+            chat_output_received(choice["message"]) for choice in self.choices.values())
 
     def partial(self) -> dict:
         body = copy.deepcopy(self.body)
@@ -885,22 +877,27 @@ class _StreamAssembly:
         return self.accumulator.done
 
     def retain(self, *, complete: bool, error: BaseException | None = None, assembled: dict | None = None) -> dict:
+        acc = self.accumulator
         if error is not None:
             self.preserve_failure_usage(error)
-            if assembled is not None and isinstance(self.accumulator, ChatAccumulator):
+            if isinstance(acc, ChatAccumulator) and acc.zai_batches and acc.zai_batches.private_batch:
+                error.private_batch = True  # The marker also survives a transport failure after the interruption.
+            if assembled is not None and isinstance(acc, ChatAccumulator):
                 error._assembled_chat_usage = assembled.get("usage")  # Counters only; [DONE] alone does not validate the reply.
         from ouroboros.usage_accounting import last_physical_attempt_capture
         attempt_id = str(getattr(last_physical_attempt_capture(), "attempt_id", "") or "")
+        duration = round(max(0.0, time.monotonic() - self._started_mono) * 1000)
+        zai = isinstance(acc, ChatAccumulator) and acc.zai_batches is not None
+        if zai and self._ttft_ms is None and acc.output_received():
+            self._ttft_ms = duration  # The fault carried the first output; feed did not get to stamp it.
         facts = {"attempt_id": attempt_id, "complete": complete,
-                 "generation_id": self.generation_id or self.accumulator.body.get("id", ""),
-                 "duration_ms": round(max(0.0, time.monotonic() - self._started_mono) * 1000),
+                 "generation_id": self.generation_id or acc.body.get("id", ""), "duration_ms": duration,
                  **({"ttft_ms": self._ttft_ms} if self._ttft_ms is not None else {}),
-                 "anomalies": self.accumulator.anomaly_facts()}
-        if limits := getattr(self.accumulator, "later_output_limits", None):  # Chat: per choice of this attempt
+                 "anomalies": acc.anomaly_facts()}
+        if limits := getattr(acc, "later_output_limits", None):  # Chat: per choice of this attempt
             facts["later_output_limits"] = {str(index): label for index, label in limits.items()}
-        acc = self.accumulator
         if error is not None or isinstance(acc, ResponsesAccumulator):
-            facts["model_output_received"] = acc.output_received()
+            facts["model_output_received"] = self._ttft_ms is not None if zai else acc.output_received()
             if isinstance(acc, ResponsesAccumulator):
                 facts["refusal_prior_work"] = acc.prior_work
             else:
@@ -914,7 +911,7 @@ class _StreamAssembly:
             facts["generation_bound"] = True
         if self.generation_binding_error:
             facts["generation_binding_error"] = self.generation_binding_error
-        return retain_stream(self.raw, self.accumulator.partial(), facts, error)
+        return retain_stream(self.raw, acc.partial(), facts, error)
 
     def result(self) -> dict:
         for event, data in self.frames.feed(b"", final=True):

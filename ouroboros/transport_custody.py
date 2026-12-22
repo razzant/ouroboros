@@ -17,7 +17,7 @@ from typing import Any, Dict, Mapping
 from urllib.parse import urlsplit
 
 from ouroboros.openrouter_attribution import CONTEXT_COMPRESSION_OFF, is_public_openrouter_api
-from ouroboros.zai_chat import captured_interrupted_batch_end
+from ouroboros.zai_chat import captured_interrupted_batch_end, private_batch_diagnostic
 
 log = logging.getLogger(__name__)
 
@@ -414,7 +414,7 @@ def stream_refusal_pre_output(capture: Any, error: Any, *, verdict_body: Any = N
     return bool(attempt_id and isinstance(receipt, dict) and receipt.get("attempt_id") == attempt_id
                 and receipt.get("model_output_received") is False and receipt.get("refusal_prior_work") is False
                 and not any(receipt.get(key) for key in _REFUSAL_STREAM_BINDING_CONFLICTS)
-                and not (getattr(error, "receiver_abandoned", False) or error.explicit_timeout)
+                and not (getattr(error, "receiver_abandoned", False) or error.explicit_timeout or private_batch_diagnostic(error))
                 and not refusal_body_conflicts(error.body if verdict_body is None else verdict_body,
                                                None if error.stream_rejected else error.status_code)
                 and not any(refusal_body_conflicts(report) for report in error.stream_prior_usage or ()))
@@ -733,8 +733,7 @@ def attempt_custody_event_fields(error: BaseException) -> dict:
         fields["attempt_end_known"] = attempt_end_known(capture, error)
         if stream_incomplete_on_chain(error):
             fields["stream_incomplete"] = True
-    provider_error_type = _provider_error_type(error, capture)
-    if provider_error_type:
+    if not private_batch_diagnostic(error) and (provider_error_type := _provider_error_type(error, capture)):
         fields["provider_error_type"] = provider_error_type
     receipt = getattr(error, "stream_receipt", None)
     receipt = receipt if isinstance(receipt, dict) else {}

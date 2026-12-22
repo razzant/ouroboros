@@ -75,6 +75,7 @@ from ouroboros.utils import (
     sanitize_tool_result_for_log,
     utc_now_iso,
 )
+from ouroboros.zai_chat import private_batch_diagnostic
 
 log = logging.getLogger(__name__)
 HOST_DISPATCH_WITHHELD = "host_dispatch_withheld"
@@ -525,6 +526,8 @@ def _exception_provider_message(exc: Exception, safe_error: str = "") -> str:
     a rejected field), so the durable event keeps the words; never the owner row or an input to classification."""
     if codex_content_policy_denial(exc):
         return CODEX_CONTENT_POLICY_DISPLAY
+    if closed := private_batch_diagnostic(exc):
+        return closed
     if isinstance(exc, ProviderStreamError) and (closed := exc.display_message):
         return closed
     engine = getattr(exc, "problem", None)  # an engine-typed problem's own message is its Logs diagnostic
@@ -547,6 +550,10 @@ def classify_llm_exception(exc: Exception, safe_error: str = "") -> LlmErrorClas
     if (exc.stream_403_display_kind == "content_filter" if stream else
             status_code == 403 and http_response_on_chain(exc) and provider_content_refusal(provider_answer(exc), status_code)):
         return LlmErrorClassification("content_filter", False, status_code, "content_filter")
+    if (stream and exc.private_batch and exc.explicit_timeout and status_code is not None
+            and (status_code in (408, 429) or 500 <= status_code <= 599)):
+        # The typed timeout already selects the ordinary transient rail; echoed text cannot choose another one.
+        return LlmErrorClassification("provider_transient", True, status_code, retry_after_sec=extract_retry_after_sec(exc))
     reason = model_wait_reason(exc)
     if not reason and ((stream and not exc.explicit_timeout and refusal_status in {None, 400})
                        or (not stream and refusal_status == 400 and http_response_on_chain(exc))):
@@ -711,10 +718,11 @@ def _record_llm_call_error(
     Return whether the caller must stop retrying the unchanged request."""
     safe_error = sanitize_tool_result_for_log(repr(error))
     classification = classify_llm_exception(error, safe_error)
+    private_batch = private_batch_diagnostic(error)
     policy_words = STREAM_403_WORDS.get(classification.kind)  # a policy refusal's diagnostic may quote the input
     # Shared first-round no-send observation; inline Presence consumes it under its own separate retry policy.
     ctx.accumulated_usage["_presence_pre_dispatch_only"] = bool(ctx.accumulated_usage.get("_presence_pre_dispatch_only", True) and presence_refusal_unstarted(error, ctx.round_idx))
-    provider_message = policy_words or _exception_provider_message(error, safe_error)
+    provider_message = private_batch or policy_words or _exception_provider_message(error, safe_error)
     # Display metadata must not enter the classifier's text heuristics.
     private_frame = isinstance(error, ProviderStreamError) and error.numeric_stream_403
     display_fields = {}
@@ -722,7 +730,7 @@ def _record_llm_call_error(
         display_fields["diagnostic_vendor_type"] = vendor_type
     if isinstance(error, ProviderStreamError) and error.stream_403_display_kind:
         display_fields["stream_403_display_kind"] = error.stream_403_display_kind
-    display_message = policy_words or getattr(error, "display_message", None)
+    display_message = private_batch or policy_words or getattr(error, "display_message", None)
     display_error = sanitize_tool_result_for_log(display_message) if isinstance(display_message, str) and display_message else safe_error
     custody_fields = attempt_custody_event_fields(error)
     public_custody = {key: value for key, value in custody_fields.items() if key != "provider_error_type"} if private_frame else custody_fields
@@ -747,7 +755,8 @@ def _record_llm_call_error(
         "llm_call_id": ctx.llm_call_id, "round": ctx.round_idx, "attempt": ctx.attempt + 1,
         "model": ctx.model,
     }
-    display_code = "403" if private_frame else classification.provider_code
+    public_code = "" if private_batch else classification.provider_code
+    display_code = "403" if private_frame else public_code
     err_resp_provider = str(
         (getattr(error, "usage", None) or {}).get("response_provider")
         or (getattr(error, "route", None) or {}).get("response_provider")
@@ -786,7 +795,7 @@ def _record_llm_call_error(
         "not_dispatched_provider": (getattr(getattr(error, "physical_attempt_capture", None), "provider", "")
                                     if isinstance(error, ClaudexorModelNotDispatched) else ""),
         **{key: error_event[key] for key in ("ts", "llm_call_id", "round", "round_id", "model", "requested_profile", "observed_route", "status_code", "ledger_attempt_ids")},
-        "provider_code": classification.provider_code, "use_local": ctx.use_local, "failure_code": classification.kind, "reset_at": classification.reset_at, **display_fields, **{key: value for key, value in custody_fields.items()
+        "provider_code": public_code, "use_local": ctx.use_local, "failure_code": classification.kind, "reset_at": classification.reset_at, **display_fields, **{key: value for key, value in custody_fields.items()
             if key in ("physical_attempt_id", "attempt_custody_state", "attempt_end_known", "generation_id", "explicit_timeout", "model_output_received")}}
     if err_provider in PROVIDER_KINDS and custody_fields.get("physical_attempt_id"):
         failure["connection_revision"] = refused_dispatch_account(error, ctx.model, ctx.use_local)
@@ -804,7 +813,7 @@ def _record_llm_call_error(
             failure["presend_guidance"] = guidance
     if isinstance(error, ProviderStreamError) and error.explicit_timeout:
         failure["reported_stream_timeout"] = True  # an error frame is not a known attempt end
-    if classification.kind == "bad_request" and classification.status_code in (None, 0, 400, 422):
+    if not private_batch and classification.kind == "bad_request" and classification.status_code in (None, 0, 400, 422):
         code, _ = request_parameter_refusal(error)
         if not code and cited_size_refusal(provider_answer(error)):
             code = "invalid_parameter"  # reuse the current-answer evidence, never the size an earlier response cited
@@ -823,12 +832,12 @@ def _record_llm_call_error(
     else:
         ctx.accumulated_usage.pop("_last_llm_reset_at", None)
     from ouroboros.size_refusal import stamp_failure
-    stamp_failure(ctx.accumulated_usage, {} if policy_words else error, classification)
+    stamp_failure(ctx.accumulated_usage, {} if policy_words or private_batch else error, classification)
     for key, value in (("_last_llm_status_code", classification.status_code),
-                       ("_last_llm_provider_code", classification.provider_code)):
+                       ("_last_llm_provider_code", public_code)):
         if value:
             ctx.accumulated_usage[key] = value
-    if not classification.provider_code:  # an earlier failure's code never words this one (``provider_recovery_hint``)
+    if not public_code:  # an earlier failure's code never words this one (``provider_recovery_hint``)
         ctx.accumulated_usage.pop("_last_llm_provider_code", None)
     stamp_substitutions(ctx.accumulated_usage, error)
     ctx.accumulated_usage.update(execution_status="infra_failed", reason_code="llm_api_error")

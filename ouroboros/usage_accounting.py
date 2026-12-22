@@ -40,6 +40,7 @@ from ouroboros.usage_ledger import (  # noqa: F401 — re-exported substrate
 from ouroboros import _usage_settlement, usage_store
 from ouroboros.usage_origin import UsageScope
 from ouroboros.usage_store import hold as _locked  # noqa: F401 — the money acquisition primitive
+from ouroboros.zai_chat import interrupted_batch_end, private_batch_diagnostic
 from ouroboros._usage_rows import (  # noqa: F401  (re-exported substrate vocabulary)
     BINDING_KEYS, REVIEW_ATTRIBUTION_KEYS, _summary, _with_integrity, _with_limit)
 log = logging.getLogger(__name__)
@@ -1340,7 +1341,6 @@ def _terminalize_failed_attempt(reservation: AttemptReservation, exc: BaseExcept
                     **physical_timing_fields(exc, reservation.attempt_id))
         return "settled"
     interrupted = getattr(exc, "interrupted_tool_batch", False)
-    from ouroboros.zai_chat import interrupted_batch_end
     unpriced = interrupted and interrupted_batch_end(exc, reservation.attempt_id)
     if not tier_conflict and not usage.get("_failure_price_disputed"):
         if not interrupted and isinstance(stream_usage, dict) and stream_usage and not any(
@@ -1369,6 +1369,7 @@ def _record_attempt_capture(
     density_scope: Optional[str] = None,
 ) -> PhysicalAttemptCapture:
     status, code, error_type, error = _provider_exception_facts(exc) if exc is not None else (None, "", "", "")
+    private = private_batch_diagnostic(exc)
     capture = PhysicalAttemptCapture(
         attempt_id=reservation.attempt_id,
         model=reservation.model,
@@ -1386,9 +1387,9 @@ def _record_attempt_capture(
         physical_context=request.physical_context,
         connection_revision=reservation.connection_revision,
         provider_status_code=status,
-        provider_code=code,
-        provider_error_type=error_type,
-        provider_error=error,
+        provider_code="" if private else code,
+        provider_error_type="" if private else error_type,
+        provider_error=private or error,
         route_is_loopback=bool(request.route_is_loopback),
         settled_price=settled_price,
         provider_reported_cost_only=request.provider_reported_cost_only,
@@ -1404,10 +1405,8 @@ def _record_attempt_capture(
     _LAST_PHYSICAL_ATTEMPT.set(capture)
     _PHYSICAL_DRIVE_ROOT.set((reservation.attempt_id, reservation.drive_root))
     if exc is not None:
-        try:
+        with contextlib.suppress(Exception):
             setattr(exc, "physical_attempt_capture", capture)
-        except Exception:
-            pass
     if state == "released":
         _observe_dispatched(capture)
     report_attempt_end(capture, exc, response_payload)

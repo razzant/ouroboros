@@ -43,16 +43,39 @@ def short_error_text(value: Any, limit: int = 220) -> str:
     return text[: limit - 3] + "..."
 
 
+def chat_output_received(message: Any) -> bool:
+    """Chat time-to-output counts typed content, reasoning or argument text, even in a rejected frame.
+
+    Role, IDs and name-only call starts are not output. Neither are usage and keep-alives.
+    """
+    if not isinstance(message, dict):
+        return False
+
+    def has_text(node, keys):
+        return isinstance(node, dict) and any(isinstance(text := node.get(key), str) and text.strip() for key in keys)
+
+    details, calls = message.get("reasoning_details"), message.get("tool_calls")
+    return (has_text(message, ("content", "reasoning", "reasoning_content"))
+            or any(has_text(row, ("text", "summary", "data")) for row in (details if isinstance(details, list) else ()))
+            or any(has_text(call.get(kind), ("arguments", "input"))
+                   for call in (calls if isinstance(calls, list) else ()) if isinstance(call, dict)
+                   for kind in ("function", "custom"))
+            or has_text(message.get("function_call"), ("arguments", "input")))
+
+
 def retain_stream(raw, partial, facts, error=None):
     """Keep exact wire and partial assembly private under this attempt."""
     from ouroboros import config
     from ouroboros.observability import write_blob
     from ouroboros.usage_accounting import current_usage_scope, current_physical_attempt_drive_root
+    from ouroboros.zai_chat import private_batch_diagnostic
 
     scope = current_usage_scope()
     attempt_id = facts["attempt_id"]
     wire = raw if isinstance(raw, (bytes, bytearray)) else b"".join(raw)
     evidence = {"wire_base64": base64.b64encode(wire).decode("ascii"), "partial_assembly": partial, **facts}
+    if "anomalies" in facts and private_batch_diagnostic(error):
+        facts["anomalies"] = {**facts["anomalies"], "first": []}  # Descriptions may quote fields from the frame.
     try:
         if not attempt_id:
             raise RuntimeError("stream has no physical attempt identity")
