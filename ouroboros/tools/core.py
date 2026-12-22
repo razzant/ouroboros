@@ -1392,10 +1392,9 @@ def get_tools() -> List[ToolEntry]:
             "name": "search_code",
             "description": (
                 (
-                'Search literal text (default) or regex under root/path. Returns root:file:line matches with context; '
-                'long lines include a read_file range around the first match. Skips binaries, caches, vendor '
-                'directories and files over 1MB. max_results bounds matches. Use query_code for definitions, callers, '
-                'references or impact.'
+                'Search literal text (default) or regex under root/path. Returns root:file:line matching lines (read_file '
+                'shows neighbours); long lines include a read_file range around the first match. Skips binaries, caches, '
+                'vendor directories and files over 1MB. Use query_code for definitions, callers, references or impact.'
             )
             ),
             "parameters": {"type": "object", "properties": {
