@@ -1186,6 +1186,7 @@ async def lifespan(app):
     def _extensions() -> None:  # reload enabled+reviewed extensions across restarts
         try:
             from ouroboros.config import get_skills_repo_path, load_settings as _load_settings
+            from ouroboros.extension_import_staging import retire_extension_import_trees
             from ouroboros.extension_loader import reload_all as _reload_extensions, set_ws_broadcaster as _set_extension_ws_broadcaster
             _set_extension_ws_broadcaster(broadcast_ws_sync)
             repo_path = get_skills_repo_path()
@@ -1193,6 +1194,7 @@ async def lifespan(app):
                 log.info("Skipping extension reload_all against real DATA_DIR during pytest")
             else:
                 _reload_extensions(lifespan_drive_root, _load_settings, repo_path=repo_path or None)
+                retire_extension_import_trees(lifespan_drive_root)  # before a worker loads any
         finally:
             _extensions_ready.set()  # loaded or not, the subscribers that exist are registered: the supervisor may start
 
