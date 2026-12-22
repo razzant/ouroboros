@@ -50,6 +50,7 @@ from ouroboros.task_results import (
     STATUS_RUNNING,
     is_reconciled_presence_placeholder,
     load_task_result,
+    presence_turn_never_began,
     reopen_reconciled_presence_placeholder,
     write_task_result,
 )
@@ -575,6 +576,47 @@ def test_host_turn_that_never_started_runs_on_its_retry(tmp_path, monkeypatch):
     assert [row["direction"] for row in _chat_rows(tmp_path) if row.get("task_id") == task_id].count("in") == 1
     replay = post()
     assert replay.status_code == 200 and replay.json() == first.json() and len(calls) == 1
+
+
+@pytest.mark.parametrize("swept", [False, True], ids=["before-the-sweep", "after-the-sweep"])
+def test_a_turn_an_update_stopped_before_its_running_write_runs_on_its_retry(tmp_path, lone_host_world, swept):
+    """An update settles a turn that has written nothing yet: its row names no event and no executor. Whether the
+    connector asks again before or after the orphan sweep, the turn never ran, so the retry answers it once; a retry
+    that kept being refused stood first in its conversation for good."""
+    from supervisor.worker_pool_lifecycle import _write_failure_result
+
+    calls: list = []
+    ctx, post, task_id = _host_post(tmp_path, [_answering_agent(calls, "Real answer", tmp_path)])
+    assert _write_failure_result(task_id, reason="Task interrupted by an owner-requested managed update.",
+                                 status=STATUS_INTERRUPTED) == STATUS_INTERRUPTED
+    if swept:
+        write_task_result(tmp_path, task_id, STATUS_FAILED, reason_code="interrupted_retry_lost",
+                          status_reconciled_from=STATUS_INTERRUPTED, outcome_axes=infra_failed_axes("interrupted_retry_lost"))
+    row = load_task_result(tmp_path, task_id)
+    assert presence_turn_never_began(row) and is_reconciled_presence_placeholder(row) is swept
+    first = post()
+    assert first.status_code == 200, first.text
+    assert first.json()["text"] == "Real answer" and len(calls) == 1
+    stored = load_task_result(tmp_path, task_id)
+    assert stored["status"] == STATUS_COMPLETED and stored["metadata"]["presence_event_identity"]
+    assert stored["superseded_placeholder"]["status"] == (STATUS_FAILED if swept else STATUS_INTERRUPTED)
+    replay = post()
+    assert replay.json() == first.json() and len(calls) == 1
+    assert ctx.presence_turns.live() == [] and not any(ctx._inflight.values())
+
+
+@pytest.mark.parametrize("fields", [
+    {"reason_code": "budget_exhausted"},  # a terminal of its own
+    {"reason_code": "interrupted_retry_lost", "status_reconciled_from": STATUS_INTERRUPTED, "_reconstructed_from_store_loss": True},
+    {"reason_code": "interrupted_retry_lost", "status_reconciled_from": STATUS_INTERRUPTED,
+     "execution_owner": {"kind": "presence"}},  # an executor took it: its RUNNING write landed
+])
+def test_a_row_without_its_event_that_may_have_run_is_never_started_again(tmp_path, lone_host_world, fields):
+    calls: list = []
+    _ctx, post, task_id = _host_post(tmp_path, [_answering_agent(calls, "Regenerated answer", tmp_path)])
+    write_task_result(tmp_path, task_id, STATUS_FAILED, result="somebody's words", **fields)
+    refused = post()
+    assert (refused.status_code, refused.json()["code"]) == (409, "presence_event_identity_unproven") and calls == []
 
 
 def _lost_v1_attempt(tmp_path, task_id, *, chat_id):

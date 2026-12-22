@@ -28,6 +28,8 @@ from ouroboros.task_results import (
     STATUS_INTERRUPTED,
     STATUS_RUNNING,
     is_reconciled_presence_placeholder,
+    presence_turn_never_began,
+    reopen_reconciled_presence_placeholder,
     load_task_result,
     task_results_dir,
 )
@@ -1310,9 +1312,10 @@ def run_presence_turn(
             # An owner's Stop is not an absent turn. Never regenerate work after it,
             # nor acknowledge the original transport event as completed/silent.
             raise _refused_turn(Path(drive_root), task_id, stored, "presence_turn_cancelled")
+        unbegun = presence_turn_never_began(stored)  # a stop came before its RUNNING write: this retry starts it
         lost_attempt = is_reconciled_presence_placeholder(stored) or str(stored.get("status") or "") in {
             STATUS_RUNNING, STATUS_INTERRUPTED}
-        if lost_attempt:
+        if lost_attempt and not unbegun:
             # A dead local stack is not evidence the provider or an external tool never acted.
             # In particular a dispatched operation administratively settled as "abandoned"
             # retains an unknown effect. Retain the original event with its transport, and
@@ -1409,9 +1412,11 @@ def run_presence_turn(
                 heard = heard_replay(drive_root, task_id, identity, event.continuation_version)
                 if heard is not None:
                     return heard
+                if unbegun:
+                    reopen_reconciled_presence_placeholder(drive_root, task_id)
                 write_task_result(Path(drive_root), task_id, STATUS_RUNNING,
                                   execution_owner=execution_owner_record(drive_root, task, "presence"),
-                                  create_only=True, strict_existing_dict=True,
+                                  create_only=not unbegun, strict_existing_dict=True,
                                   metadata=task["metadata"], chat_id=chat_id,
                                   _is_direct_chat=True, source=task["source"], result="Task is running.")
                 start = _stored_turn(Path(drive_root), task_id, identity)
