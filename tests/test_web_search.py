@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 import sys
 import types
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
@@ -1653,7 +1653,7 @@ def test_a_searchs_reported_charge_is_one_amount_from_its_row_to_its_event_and_t
     _one_fact(event, row, persisted, 0.031, True)
     paid_leg.catalog["rows"] = {normalize_model_identity(row["model"]): pricing.PricingSchedule((1.0, 0.5, 3.0, 2.0))}
     served = json.loads(asyncio.run(make_cost_breakdown_endpoint(tmp_path)(
-        types.SimpleNamespace(query_params={"period": "24h"}))).body)
+        types.SimpleNamespace(query_params={"period": "24h"}, is_disconnected=AsyncMock(return_value=False)))).body)
     model, = served["period"]["models"]
     assert served["total_cost"] == model["cost"] == 0.031 and (model["model"], model["calls"]) == (row["model"], 1)
     if split:  # 100 prompt tokens at $1 and 20 output tokens at $2 a million weigh 100 : 40
