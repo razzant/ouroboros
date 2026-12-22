@@ -665,7 +665,7 @@ def fit_memory_view(snapshot: mv.MemoryViewSnapshot, allowances: Mapping[str, Op
         if form in taken and not kept_range and ident in open_rows:
             # Under a range this walk chose an open row leaves the view whole, so every further one only shortens it:
             # the oldest rows the window needs are found by halves, never by a measure a row.
-            rest = [(s, i) for s, i, *_ in uncovered if (s, i) not in taken]
+            rest = list(dict.fromkeys((s, i) for s, i, *_ in uncovered if (s, i) not in taken))  # a repeated row is one
             forced.update(rest if floor is not None else ())  # the window's cut, never a floored target's
             take_shortest_prefix(rest, taken, current, physical, level, measure)
             break

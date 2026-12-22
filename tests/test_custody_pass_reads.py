@@ -103,9 +103,11 @@ def test_the_held_listing_answers_from_its_index_alone(tmp_path, entry):
         else:
             store_import.upgrade_current_schema(tmp_path)
     for analyzed in (False, True):
-        assert _listing_plans(tmp_path) and all(covered in plan for plan in _listing_plans(tmp_path)), analyzed
-        with store.open_store(tmp_path, write=True) as txn:
-            txn.conn.execute("ANALYZE")
+        if analyzed:
+            with store.open_store(tmp_path, write=True) as txn:
+                txn.conn.execute("ANALYZE")
+        plans = _listing_plans(tmp_path)
+        assert plans and all(covered in plan for plan in plans), analyzed
     _put(tmp_path, _held("closing"))  # a run held again
     assert set(current.held_runs(tmp_path)) == {"run", "closing"}
 

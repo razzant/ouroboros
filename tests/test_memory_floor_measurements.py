@@ -88,6 +88,23 @@ def test_the_window_takes_my_humans_oldest_open_rows_without_a_measure_a_row(row
     assert measured <= walk + 2 + rows.bit_length(), f"{rows} rows took {measured - walk} measures beyond the walk"
 
 
+def test_a_row_an_import_kept_twice_is_one_choice_of_the_window():
+    """Two equal lines of an imported log share one address. The window takes that row once and no newer row with it."""
+    mine = [syn.spoken(i, "ouroboros", 600) for i in range(12)]
+    twice, newer = ({**syn.spoken(12 + i, "human", size), "owner_side": True} for i, size in enumerate((400, 80)))
+    snapshot = syn.snapshot(room_facts=syn.room(lane1=[*mine, twice, newer, dict(twice)]))
+
+    def price(level):
+        return mf.tokens_of(mv.story_chars(snapshot, level)) + mf.tokens_of(mv.room_chars(snapshot, level))
+
+    everything = mf.fit_memory_view(snapshot, {"margin": 0, "physical": 0}, measure=price)
+    assert set(dict(everything.addressed)["F7"]) == {twice["address"], newer["address"]}
+    one = price(mv.FloorLevel(tuple((step, (twice["address"],) if step == "F7" else ids) for step, ids in everything.addressed)))
+    assert price(everything) < one
+    level = mf.fit_memory_view(snapshot, {"margin": 0, "physical": one}, measure=price)
+    assert dict(level.addressed)["F7"] == (twice["address"],)
+
+
 def test_a_floor_walk_prices_from_pieces_and_chooses_as_a_drawn_view_would():
     """Owner shape under a zero bound: the walk prices every level from the snapshot's pieces, so no form of the view is
     drawn whole (a piece's text is built to be measured), no piece is made twice, and the level is exactly the one a

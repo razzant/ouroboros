@@ -169,7 +169,7 @@ def reply_preparation(drive_root: Any) -> Dict[str, Any]:
     from ouroboros.gateway.state import _task_activity_facts
     from ouroboros.review_pause import local_panel_seats, panel_activity
     from ouroboros.store_bindings import one_read
-    from ouroboros.store_hot_facts import snapshot
+    from ouroboros.store_hot_facts import read_ahead, serving
     from ouroboros.task_status import SETTLED_STATUSES
     from ouroboros.work_stop import owner_fence_state
     from supervisor.log_addressing import resolve_project_chat
@@ -296,10 +296,10 @@ def reply_preparation(drive_root: Any) -> Dict[str, Any]:
     chats: Dict[tuple, Dict[str, Any]] = {}  # per chat and the Telegram conversation and bot it types in
     roots: List[str] = []
     # Each member's own row and its tree root's (the owner's fence) in one read, after the queue copy and outside its
-    # lock; one read of the bindings for every destination.
+    # lock; one read of the bindings for every destination. A row that one read could not give is read by its own root.
     asked = [pair for task_id, row in rows.items() for pair in (
         (drive_root, task_id), (row.get("budget_drive_root") or drive_root, row.get("root_task_id") or task_id))]
-    with snapshot(asked), one_read():
+    with serving({key: row for key, row in read_ahead(asked).items() if not isinstance(row, Exception)}), one_read():
         for task_id, row in rows.items():
             if row.get("parent_task_id") or not (facts.get(task_id) or {}).get("expected"):
                 continue

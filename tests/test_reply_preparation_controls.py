@@ -151,6 +151,31 @@ def test_a_pass_over_many_awaited_roots_reads_the_stores_as_often_as_over_one(wo
     assert one_pass() == ([10, 11, 12, 13, 20], alone)
 
 
+def test_a_batch_the_store_refused_is_read_by_each_root_itself(world, monkeypatch):  # noqa: F811
+    """One busy read must not end every chat's dots: a connector's first look that finds none waits for the next event."""
+    from ouroboros import store_hot_facts
+    from ouroboros.gateway import reply_preparation as preparation
+    from ouroboros.store import StoreBusy
+    from tests.test_reply_preparation import _pooled
+
+    for n in (1, 2):
+        _pooled(world, f"root-{n}", chat_id=10 + n)
+    assert _chats(world) == [11, 12]
+    stopped, real, refused = preparation._stopped, store_hot_facts._read_rows, []
+
+    def after_the_census(root):
+        def once(txn, ids):
+            if not refused:
+                refused.append(sorted(ids))
+                raise StoreBusy("one busy read")
+            return real(txn, ids)
+        monkeypatch.setattr(store_hot_facts, "_read_rows", once)
+        return stopped(root)
+
+    monkeypatch.setattr(preparation, "_stopped", after_the_census)
+    assert _chats(world) == [11, 12] and refused == [["root-1", "root-2"]]
+
+
 def test_a_pause_pressed_after_the_census_still_ends_the_dots_of_that_pass(world, monkeypatch):  # noqa: F811
     """The batch is its own read after the census, never the census's: an accepted press is seen as early as before."""
     from ouroboros.gateway import state as census

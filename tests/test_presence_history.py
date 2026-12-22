@@ -1120,21 +1120,23 @@ def test_a_page_around_work_that_only_narrated_reads_again_and_continues(room):
         assert older.json()["messages"] and "only narration" not in json.dumps(older.json()["messages"])
 
 
-def test_both_doors_store_an_arrival_above_every_room_my_human_reads(room):
-    """Main's history, cards and round facts tell a place room by its number alone (``dialogue_store.OWNER_ROOMS``): a
-    live event and an imported message are both stored above it, so neither door can make a place room count as Main's."""
+def test_both_doors_store_an_arrival_among_the_numbers_of_place_rooms(room):
+    """Main's history, cards and round facts tell a place room by its number alone (``dialogue_store.PLACE_ROOMS``, above
+    every room of ``OWNER_ROOMS``): neither a live event nor an imported message can make a place room count as Main's."""
     assert live(room, 1).status_code == 200
     assert room.http.post("/presence/history", json=body(record(2))).status_code == 200
     arrivals = {row["text"]: row["chat_id"] for row in rows(room.root) if row.get("type") == "place_arrival"}
-    assert set(arrivals) == {"message 1", "message 2"} and min(arrivals.values()) > ds.OWNER_ROOMS[1], arrivals
+    assert set(arrivals) == {"message 1", "message 2"} and ds.PLACE_ROOMS[0] > ds.OWNER_ROOMS[1], arrivals
+    assert all(ds.PLACE_ROOMS[0] <= chat <= ds.PLACE_ROOMS[1] for chat in arrivals.values()), arrivals
 
 
 def test_main_keeps_its_own_newest_page_after_a_bulk_import_into_a_place_room(tmp_path, monkeypatch):
     """DESIGN "History edges": a page counts the room's own messages, never other rooms' traffic. Main never shows
     a place arrival, so its conversation probes leave place rooms out: 11,000 imported rows stored after
     Main's own leave Main's newest page whole, at the cost a 2,000-row import leaves. What Main shows from
-    elsewhere stays: a chat-less legacy row, the row of the highest-numbered room my human can read, a private Main
-    contact and a focus's narration stored under the place room. A place room is known by its number, with no walk of
+    elsewhere stays: a chat-less legacy row, my human's rows in the rooms numbered next to the place rooms on both sides
+    (a connector's own chat numbers can be larger), a private Main contact and a focus's narration stored under the
+    place room. A place room is known by its number, with no walk of
     the arrivals' index, whose length was that of every room a stranger ever wrote in; listing the store's rooms is
     one row, so forty more captured rooms in five more places add no statement and no row handed to Python, where a
     row per room waited for the interpreter lock on the owner's busy server (#3399)."""
@@ -1150,9 +1152,9 @@ def test_main_keeps_its_own_newest_page_after_a_bulk_import_into_a_place_room(tm
         main = [{"ts": f"2026-10-25T09:{n:02d}:00+00:00", "direction": "in", "chat_id": 1, "text": f"main {n}",
                  "client_message_id": f"owner-{n}"} for n in range(30)]
         elsewhere = [{"ts": "2026-10-25T08:00:00+00:00", "direction": "in", "text": "legacy without a room"},
-                     {"ts": "2026-10-25T08:01:00+00:00", "direction": "in", "chat_id": ds.OWNER_ROOMS[1],
-                      "text": "another room's row",
-                      "transport": {"provider": "telegram", "actor": {"display_name": "Ann"}}},
+                     *({"ts": "2026-10-25T08:01:00+00:00", "direction": "in", "chat_id": chat, "text": text,
+                        "transport": {"provider": "telegram", "actor": {"display_name": "Ann"}}}
+                       for chat, text in ((ds.PLACE_ROOMS[0] - 1, "a room below"), (ds.PLACE_ROOMS[1] + 1, "a room above"))),
                      {"ts": "2026-10-25T08:02:00+00:00", "direction": "out", "chat_id": 1, "task_id": "focus",
                       "text": "a private word for the owner", "presence_contact": {
                           "task_id": "focus", "binding_id": "place", "source_event_id": "chat:a:r:0:1"}}]
@@ -1183,7 +1185,7 @@ def test_main_keeps_its_own_newest_page_after_a_bulk_import_into_a_place_room(tm
         assert watch.statements and not any("INDEXED BY dialogue_place_rooms" in sql for sql in watch.statements)
         shown = [str(row.get("text") or row.get("content") or "") for row in page["messages"]]
         assert [text for text in shown if text.startswith("main ")] == [f"main {n}" for n in range(30)], shown[:5]
-        assert {"legacy without a room", "another room's row", "a private word for the owner",
+        assert {"legacy without a room", "a room below", "a room above", "a private word for the owner",
                 "focus narration under the place room"} <= set(shown), shown
         assert not any(text.startswith("old ") for text in shown) and page["has_more"] is False
         measured[size, places] = cost

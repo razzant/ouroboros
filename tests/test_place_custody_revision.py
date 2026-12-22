@@ -578,7 +578,7 @@ def test_v2_never_waits_in_the_gate_and_leaves_nothing_behind(v2, monkeypatch, c
         busy = post(h, 2)
         assert busy.status_code == 429 and busy.json()["field"] == "capacity" and busy.json()["retry_after"] == 5
         leaves_nothing(2)
-        assert "Presence door: presence_capacity_full (429), retry after 5 s" in caplog.text
+        assert "Presence door: presence_capacity_full (429), retry_after=5" in caplog.text
         lease, refused = gate.try_admit(key)  # the refused pass released the conversation it had taken
         assert lease is None and refused == "capacity"
         h.script = [finish_call("Legacy done.")]

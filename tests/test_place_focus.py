@@ -502,7 +502,7 @@ def test_new_host_payload_captures_before_attention(focus, monkeypatch, caplog, 
             assert response.json()["code"] == "consciousness_allowance_exhausted"
             assert response.json()["disposition"] == "retry" and response.json()["retry_after"] > 0
             assert f"waits: allowance {available}" in caplog.text  # one wire code, two causes
-            assert "Presence door: consciousness_allowance_exhausted (429)" in caplog.text and event.text not in caplog.text
+            assert "Presence door" not in caplog.text and event.text not in caplog.text  # one line for each refusal
         else:
             assert "Presence door" not in caplog.text
             assert response.status_code == 200, response.text
