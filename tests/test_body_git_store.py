@@ -205,7 +205,7 @@ def test_a_pass_that_brought_nothing_does_not_repack_twice(world, monkeypatch):
     def refused(repo, *args, **kw):
         if "gc" in args:
             collected.append(args)
-            return 128, "", "fatal: no space"
+            return 128, "", "error: failed to run reflog\nfatal: no space"  # Git 2.53 goes on past an abandoned ref lock
         return run(repo, *args, **kw)
 
     monkeypatch.setattr(body_git_store, "_git", refused)
@@ -276,11 +276,11 @@ def test_a_filtered_fetch_that_lands_during_the_pass_is_completed_too(world, mon
     run, landed = body_git_store._git, []
 
     def at_that_moment(repo, *args, **kw):
-        if moment in args and world.reads(first, "first") and not landed:
-            done = run(repo, *args, **kw) if moment == "rev-list" else None  # the walk has not seen it
-            landed.append(world.filtered(f"{late}:refs/remotes/x/late"))
-            return done or run(repo, *args, **kw)
-        return run(repo, *args, **kw)
+        if landed or moment not in args or (moment == "rev-list" and not kw.get("stdin")):  # the last walk: from every commit
+            return run(repo, *args, **kw)
+        seen = run(repo, *args, **kw) if moment == "rev-list" else None  # what lands now is not in it
+        landed.append(world.filtered(f"{late}:refs/remotes/x/late"))
+        return seen or run(repo, *args, **kw)
 
     monkeypatch.setattr(body_git_store, "_git", at_that_moment)
     assert world.pass_() == "done" and landed and not world.marked()

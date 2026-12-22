@@ -44,7 +44,7 @@ NAME = "body_git"
 # Git's own thresholds for ``gc --auto`` (gc.autoPackLimit; gc.auto spread over the 256 fan-out folders). They say when
 # this job looks closer; Git then decides by the repository's configuration.
 PACKS, LOOSE_IN_ONE_FOLDER = 50, 27
-_WORDS = 300  # of what Git said, from its start, kept on the row
+_WORDS = 300  # of the reasons Git gave, kept on the row: the last ones, where it stopped
 _MARK = re.compile(rb"^[ \t]*(?:promisor|partialclone(?:filter)?)[ \t]*(?:=|$)", re.IGNORECASE | re.MULTILINE)
 _MARK_KEYS = r"^(remote\..*\.(promisor|partialclonefilter)|extensions\.partialclone|core\.partialclonefilter)$"
 
@@ -145,8 +145,8 @@ def _pinned(repo: pathlib.Path) -> str:
 
 
 def _git(repo: pathlib.Path, *args: str, stdin: str = "") -> Tuple[int, str, str]:
-    """One local Git process without a time limit of its own; it never asks the network for an object. Its words are
-    kept without the credential an address in them may carry."""
+    """One local Git process without a time limit of its own; it never asks the network for an object. Returns its code,
+    its output and the last reasons it gave, without the credential an address in them may carry."""
     from ouroboros.git_observation import host_git_env, local_git_objects
     from supervisor.git_ops import _run_git_process_bounded
 
@@ -155,7 +155,8 @@ def _git(repo: pathlib.Path, *args: str, stdin: str = "") -> Tuple[int, str, str
     code, out, error = _run_git_process_bounded(
         ["git", _pinned(repo), *args], timeout=None, cwd=repo, env=env, text=False, input_data=stdin.encode("utf-8"))
     said = re.sub(r"://[^/\s@]+@", "://***@", error.decode("utf-8", "replace").strip())
-    return code, out.decode("utf-8", "surrogateescape"), said or f"exit {code}"
+    reasons = "\n".join(line for line in said.splitlines() if line.startswith(("error:", "fatal:")))
+    return code, out.decode("utf-8", "surrogateescape"), (reasons or said)[-_WORDS:] or f"exit {code}"
 
 
 def _remove(path: pathlib.Path) -> bool:
@@ -179,11 +180,11 @@ def _collect(repo: pathlib.Path) -> Tuple[bool, str]:
             _remove(left)
     collect = ("-c", "gc.autoDetach=false", "gc", "--auto", "--quiet")
     code, _, said = _git(repo, *collect)
-    if code and re.search(r"failed to run (reflog|pack-refs)", said):
-        code = _git(repo, "-c", "gc.packRefs=false", "-c", "gc.reflogExpire=never", "-c", "gc.reflogExpireUnreachable=never",
-                    *collect)[0]
-        return not code, f"git gc: {said[:_WORDS]}"
-    return not code, f"git gc: {said[:_WORDS]}" if code else ""
+    if code and re.search(r"^fatal: failed to run (reflog|pack-refs)", said, re.MULTILINE):  # nothing was packed
+        code, _, then = _git(repo, "-c", "gc.packRefs=false", "-c", "gc.reflogExpire=never",
+                             "-c", "gc.reflogExpireUnreachable=never", *collect)
+        return not code, f"git gc: {said}" + (f"\nand without its steps on refs: {then}" if code else "")
+    return not code, f"git gc: {said}" if code else ""
 
 
 def _missing(repo: pathlib.Path, *, every: bool) -> List[str]:
@@ -193,12 +194,12 @@ def _missing(repo: pathlib.Path, *, every: bool) -> List[str]:
     if every:
         code, out, said = _git(repo, "cat-file", "--batch-all-objects", "--unordered", "--batch-check=%(objecttype) %(objectname)")
         if code:
-            raise GitRefused(f"the objects were not listed: {said[:_WORDS]}")
+            raise GitRefused(f"the objects were not listed: {said}")
         commits = "".join(f"{line[7:]}\n" for line in out.splitlines() if line.startswith("commit "))
     code, out, said = _git(repo, "rev-list", "--objects", "--all", "--reflog", "--indexed-objects", "--missing=print",
                            "--quiet", "--stdin", stdin=commits)
     if code:
-        raise GitRefused(f"the reachability walk did not finish: {said[:_WORDS]}")
+        raise GitRefused(f"the reachability walk did not finish: {said}")
     return [line[1:] for line in out.splitlines() if line.startswith("?")]
 
 
@@ -241,7 +242,7 @@ def _complete(repo: pathlib.Path, source: str) -> Tuple[bool, str]:
 
     code, out, said = _git(repo, "config", "--local", "-z", "--get-regexp", _MARK_KEYS)
     if code not in (0, 1):
-        raise GitRefused(f"the repository's configuration was not read: {said[:_WORDS]}")
+        raise GitRefused(f"the repository's configuration was not read: {said}")
     marks = [entry.partition("\n")[::2] for entry in out.split("\0") if entry]
     # Each of these keys alone makes Git fetch what it lacks: a remote's names it in the key, the old form in its value.
     promised = dict.fromkeys(key.split(".", 1)[1].rpartition(".")[0] if key.startswith("remote.") else value
