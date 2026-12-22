@@ -357,6 +357,20 @@ def _return_counted_prefix(batch, taken, current, target, failed, level, measure
     return current
 
 
+def take_shortest_prefix(pairs, taken, current, target, level, measure):
+    """Take the fewest of ``pairs``, in their order, whose view fits, or all of them when no number does.
+
+    ``current``, the view with none of them, has already failed. Only for pairs each of which shortens the view
+    whatever stands before it: one measure then answers for every shorter or longer prefix, so halves
+    (``_return_counted_prefix``, from all of them back) end exactly where a measure after each pair would.
+    """
+    for pair in pairs:
+        taken.add(pair)
+    least = measure(level(taken))
+    if least <= target:
+        _return_counted_prefix([(pair, 0) for pair in reversed(pairs)], taken, least, target, current, level, measure)
+
+
 def restore(snapshot, table, taken, added, target, current, level, measure, price):
     """Probe a stage's affordable prefix together; unread count batches search prefix lengths on failure.
 

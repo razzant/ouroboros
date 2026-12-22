@@ -28,7 +28,7 @@ from ouroboros import memory_view_conversations as conversations
 from ouroboros import memory_view_legacy as legacy
 from ouroboros.memory_forms import (LADDER, list_elements as _list_elements, ordinary_pairs, normalized, swallowed,
                                     form_counts, holding_room, NormalizedLevels, Selection, supersedes, WorkPrices, restore,
-                                    ORDINARY_STAGES, STAGES, TELLING_STAGES, ROOM_STEPS)
+                                    ORDINARY_STAGES, STAGES, TELLING_STAGES, ROOM_STEPS, take_shortest_prefix)
 from ouroboros.memory_form_facts import forms_text, holding_lines, telling_emergency, physical_floor
 from ouroboros.memory_view_parts import StoryPrices
 from ouroboros.memory_view_work import PROGRAM_HISTORY_HEAD, has_program_history, model_room as model_room
@@ -658,9 +658,16 @@ def fit_memory_view(snapshot: mv.MemoryViewSnapshot, allowances: Mapping[str, Op
     form = ("F7a", str(room.get('room_id')))
     kept_range = form in old
     open_rows = ({row['address'] for row in room.get('lane1') or ()}
-                 if kept_range and physical is not None and current > physical else set())
+                 if physical is not None and current > physical else set())
     for step, ident, _whole, _short in uncovered:
         if physical is None or current <= physical:
+            break
+        if form in taken and not kept_range and ident in open_rows:
+            # Under a range this walk chose an open row leaves the view whole, so every further one only shortens it:
+            # the oldest rows the window needs are found by halves, never by a measure a row.
+            rest = [(s, i) for s, i, *_ in uncovered if (s, i) not in taken]
+            forced.update(rest if floor is not None else ())  # the window's cut, never a floored target's
+            take_shortest_prefix(rest, taken, current, physical, level, measure)
             break
         if (step, ident) not in taken:
             taken.add((step, ident))

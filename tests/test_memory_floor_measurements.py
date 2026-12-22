@@ -63,6 +63,31 @@ def test_returning_from_global_unread_count_does_not_measure_every_conversation(
     assert measured <= 32, f"{groups} conversations needed {measured} complete measurements"
 
 
+@pytest.mark.parametrize("rows", [100, 1000])
+def test_the_window_takes_my_humans_oldest_open_rows_without_a_measure_a_row(rows):
+    """A long-lived Main whose every other form is already taken: this room's range stands and the window still needs
+    some of my human's open words. A whole measure for each row made the start's cost grow with every word they ever
+    left open there."""
+    mine = [syn.spoken(i, "ouroboros", 600) for i in range(12)]
+    theirs = [{**syn.spoken(12 + i, "human", 40 + (i * 271) % 900), "owner_side": True} for i in range(rows)]
+    snapshot, calls = syn.snapshot(room_facts=syn.room(lane1=[*mine, *theirs])), []
+
+    def price(level):
+        calls.append(level)
+        return mf.tokens_of(mv.story_chars(snapshot, level)) + mf.tokens_of(mv.room_chars(snapshot, level))
+
+    held = mf.fit_memory_view(snapshot, {"margin": 0, "physical": 10**9}, measure=price)
+    assert "F7a" in dict(held.steps) and "F7" not in dict(held.steps)  # the range stands, their words are whole
+    walk, bound = len(calls), price(held) * 2 // 3
+    calls.clear()
+    level = mf.fit_memory_view(snapshot, {"margin": 0, "physical": bound}, measure=price)
+    measured, shown = len(calls), dict(level.addressed)["F7"]
+    assert rows // 10 < len(shown) < rows and shown == tuple(row["address"] for row in theirs[:len(shown)])  # oldest first
+    fewer = mv.FloorLevel(tuple((step, ids[:-1] if step == "F7" else ids) for step, ids in level.addressed))
+    assert price(level) <= bound < price(fewer)  # and one row fewer does not fit
+    assert measured <= walk + 2 + rows.bit_length(), f"{rows} rows took {measured - walk} measures beyond the walk"
+
+
 def test_a_floor_walk_prices_from_pieces_and_chooses_as_a_drawn_view_would():
     """Owner shape under a zero bound: the walk prices every level from the snapshot's pieces, so no form of the view is
     drawn whole (a piece's text is built to be measured), no piece is made twice, and the level is exactly the one a
