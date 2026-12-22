@@ -626,6 +626,16 @@ def test_a_refused_tool_marker_drops_only_the_tool_marker(evidence_root, tmp_pat
     assert _learned(evidence_root) == ["tools.cache_control"]
 
 
+def test_a_tool_marker_refusal_with_only_message_markers_does_not_retry(evidence_root):
+    kwargs, _ttl = _payload()
+    for tool in kwargs["tools"]:
+        tool.pop("cache_control", None)
+    assert not _tool_marks(kwargs) and len(_markers(kwargs)) == 3
+    with request_wire_call_scope():
+        prepare_wire_payload_for_send(_target(), kwargs, api_surface="chat.completions")
+        assert plan_wire_retry_from_exception(_Refusal(TOOL_MARKER)) is None
+
+
 def test_an_unrecognized_prompt_cache_key_drops_only_the_key(evidence_root, tmp_path):
     sent, _usage = _send(tmp_path, "key", lambda c: "prompt_cache_key" in c, _Refusal(KEY_UNRECOGNIZED))
     assert len(sent) == 2 and "prompt_cache_key" not in sent[1] and len(_markers(sent[1])) == 4

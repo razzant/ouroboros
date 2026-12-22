@@ -997,6 +997,9 @@ def _named_cache_hint(payload: Mapping[str, Any], evidence: WireRejection, low: 
             field = "cache_control.ttl"
         if unknown and stated_hint != (field, at) and unknown not in {named.rsplit(".", 1)[-1], "ttl" if field.endswith(".ttl") else ""}:
             return "", ""
+        # A learned tool-envelope refusal applies to the catalogue, not the validator's example index.
+        if not exact and field == "tools.cache_control" and re.fullmatch(r"tools(?:\.-?[0-9]{1,9})?", at):
+            at = "tools"
         return (field, at) if cache_hint_holders(payload, field, at=at) else ("", "")
     if exact or (evidence.typed_param or unknown) not in {"", "ttl"}:
         return "", ""
@@ -1020,6 +1023,9 @@ def _field_less_hint_drop(
     the request carries markers or assistant reasoning_content."""
     if evidence.status not in {400, 422} or not any(marker in low for marker in _SCHEMA_VALIDATION_MARKERS):
         return None
+    _, at = cache_hint_address(evidence.typed_param or _unknown_field_path(low) or diagnostic_field_path(low.strip()))
+    if at == "tools" or at.startswith("tools."):
+        return None  # A named tool cache field cannot authorize a blind drop of message markers.
     if _field_is_present(payload, "cache_control") and (not evidence.typed_param or "content" in evidence.typed_param.split(".")):
         return _field_drop("cache_control")
     if (provider == "openai-compatible" and not evidence.typed_param and not UNKNOWN_FIELD.search(low)
