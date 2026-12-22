@@ -241,17 +241,23 @@ const degradedWindow = (data = {}) => cutWindow(data)
 /** The transport owns the occurrence of a gap; the card owns what that means for its count (`note`) and whether it still
  * waits for proof (`owes`). Running work in the census (`active`: id → its row) and no card here waits for it too: its
  * frames may have been missed, and only the journal counts them. The census counts a call once its result is delivered,
- * so work still in its first call says 0 (`working`). Late work alone cannot bring its stored answer onto the newest
- * page. `cover` comes from an open that sends no covering read of its own (createRoomHistoryReturn). It asks for the
- * episode's one quiet read, again for each later card or census with something to prove, until `claim` takes it. */
+ * so work still in its first call says 0, also while a budget pause waits for that result. Late work alone cannot bring
+ * its stored answer onto the newest page. `read` comes from an open that sends no covering read of its own
+ * (createRoomHistoryReturn). It asks for the episode's one quiet read, again for each later card or census with
+ * something to prove, until `claim` takes it. Until then `ran` keeps the id of all such work found at the gap or by a
+ * census since: an ending that no socket brought only takes its row away, and a card drawn for it answers for itself. */
 export function roomToolGaps(ws, cards, note, write, owes, active) {
-    let order, cover = null;
-    const unseen = () => [...active()].some(([id, work]) => !cards.has(id) && !work.late_work
-        && (work.tool_calls > 0 || work.phase === 'working'));
-    const owing = () => Boolean(cover) && ([...cards.values()].some(card => owes(card, order)) || unseen());
+    let order, proof = null;
+    const look = () => {
+        for (const [id, work] of active()) if (!cards.has(id) && !work.late_work
+            && (work.tool_calls > 0 || ['working', 'budget_pausing'].includes(work.phase))) proof.ran.add(id);
+    };
+    const unseen = () => [...proof.ran].some(id => !cards.has(id));
+    const owing = () => Boolean(proof) && ([...cards.values()].some(card => owes(card, order)) || unseen());
     const mark = (read = null) => {
         order = nextRevisionOrder();
-        cover = read;
+        proof = read && { read, ran: new Set() };
+        if (proof) look();
         write(() => {
             let changed = false;
             for (const card of cards.values()) changed = note(card, order) || changed;
@@ -262,25 +268,29 @@ export function roomToolGaps(ws, cards, note, write, owes, active) {
         // Taken as the read is sent, not when another is asked for: a ↓ the reader dropped proved nothing.
         claim() {
             const due = owing();
-            if (due) cover = null;
+            if (due) proof = null;
             return due;
         },
         // An open that reads for itself (no `read`) takes the place of an attempt not yet spent.
-        open(deliveryGap, read) { if (deliveryGap && !ws.replayingGap) mark(read); else cover &&= read; },
+        open(deliveryGap, read) { if (deliveryGap && !ws.replayingGap) mark(read); else if (!read) proof = null; },
         // Existing cards keep their own debt. A cold card drawn from post-gap bytes does not inherit it; whether the read
-        // that drew it (`drawnBy`) brought its journal is known once that page is drawn (`covered`).
+        // that drew it (`drawnBy`) brought its journal is known once that page is drawn (`covered`). One that older bytes
+        // draw already ended keeps its exact count; whether it owes (a wait left open) is weighed once it is whole.
         created(card, terminal, readOrder) {
-            if (terminal) return;
-            if (readOrder > (order ?? 0)) card.drawnBy = readOrder;
-            else if (order) { note(card, order); cover?.(); }
+            if (readOrder > (order ?? 0)) { if (!terminal) card.drawnBy = readOrder; }
+            else if (order) { if (!terminal) note(card, order); proof?.read(); }
         },
-        listed() { if (cover && unseen()) cover(); },
+        listed() {
+            if (!proof) return;
+            look();
+            if (unseen()) proof.read();
+        },
         // The admitted newest page closes this delivery episode for future cards, not their journal proofs. A page that
         // left rows out closes nothing, and a card it drew without its task's journal (`rows`) counts a minimum until a
         // later read or its end proves more. That debt is the card's own, not this episode's: it asks for no read.
         covered(data, rows = []) {
             if (!degradedWindow(data)) {
-                if (data.readOrder > order) order = cover = undefined;
+                if (data.readOrder > order) order = proof = undefined;
                 return;
             }
             const told = new Set(rows.filter(row => row.tool_evidence?.coverage).map(row => row.task_id));

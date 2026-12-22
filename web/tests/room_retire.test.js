@@ -120,7 +120,7 @@ for (const during of [false, true]) test(`a degraded page marks the cards it dre
 
 // A first connection that failed while the room stayed (createRoomHistoryReturn): its opening over HTTP goes on alone, and
 // one newest read follows it only for calls that still wait for proof: a card's (settled_card.js owesToolProof), or those
-// of work the census says is running and the room has no card of.
+// of work a census has listed as running and the room has no card of.
 test('after a failed first connection only calls still waiting for proof ask for a newest read, and once', async t => {
     t.mock.timers.enable({ apis: ['setTimeout'] });
     const tick = () => new Promise(setImmediate);
@@ -133,10 +133,10 @@ test('after a failed first connection only calls still waiting for proof ask for
         let up = false, answer;
         const opening = new Promise(resolve => { answer = resolve; });
         const e = { reads, here: true, catchUp, toolGaps, active,
-            draw(id = cards.size) {
+            draw(id = cards.size, ending) {
                 const card = { root: { dataset: {} } };
                 cards.set(id, card);
-                toolGaps.created(card);
+                toolGaps.created(card, ending);
                 return card;
             },
             async painted() { answer(); await tick(); } };
@@ -177,17 +177,31 @@ test('after a failed first connection only calls still waiting for proof ask for
     const running = (tool_calls, row = {}) => ({ census: [['root', { phase: 'working', tool_calls, ...row }]] });
     assert.deepEqual(await asked(() => {}, running(2)), once, 'calls of running work without a card were missed');
     assert.deepEqual(await asked(() => {}, running(0)), once, 'the census counts delivered results: a first call still out says 0');
-    for (const phase of ['queued', 'preparing', 'finalizing'])
+    assert.deepEqual(await asked(() => {}, running(0, { phase: 'budget_pausing' })), once, 'a pause asked for waits for that first call too');
+    for (const phase of ['queued', 'preparing', 'finalizing', 'budget_paused'])
         assert.deepEqual(await asked(() => {}, running(0, { phase })), [], `${phase} work without calls has none out`);
     assert.deepEqual(await asked(() => {}, running(2, { phase: 'finalizing', late_work: { title: 'Answered' } })), [],
         'late work after a stored answer is on no newest page');
     assert.deepEqual(await asked(e => { e.draw('root').root.dataset.portal = '1'; }, running(2)), [], 'a portal of it says them');
+    // Work seen running, by the open or a census since, may end unheard before that read goes out: the census then drops it
+    // or lists only what followed its answer. Its missed calls stay to be read, unless a page has drawn its card since.
+    const lists = (e, row) => { e.active.clear(); if (row) e.active.set('root', row); e.toolGaps.listed(); };
+    assert.deepEqual(await asked(e => lists(e), running(2)), once, 'running at the gap, gone from the next census');
+    assert.deepEqual(await asked(e => { lists(e, { phase: 'working', tool_calls: 0 }); lists(e); }), once, 'running in one census, gone from the next');
+    assert.deepEqual(await asked(e => lists(e, { phase: 'finalizing', tool_calls: 2, late_work: { title: 'Answered' } }), running(2)), once,
+        'running at the gap, answered since');
+    assert.deepEqual(await asked(e => { e.draw('root', { stamp: {} }).finished = true; lists(e); }, running(2)), [], 'a page brought its ended card');
     // A card that had ended before the gap is not marked by it, but a wait its ending counts as an error may have settled.
-    const waited = fold => e => Object.assign(e.draw(), { finished: true, toolsGap: undefined,
+    const waited = (fold, ending) => e => Object.assign(e.draw(undefined, ending), { finished: true, toolsGap: undefined,
         toolFold: { calls: new Map(), host: { waits: new Set(['w']) }, ...fold } });
     assert.deepEqual(await asked(waited()), once, 'the late result of a counted wait was missed');
     assert.deepEqual(await asked(waited({ calls: new Map([['w', { settlement: { status: 'error' } }]]) })), [], 'a settled one has none left');
     assert.deepEqual(await asked(waited({ coverageOrder: Infinity })), [], 'a read sent since has looked for it');
+    // Without the ending's own list (an older count, or metrics that failed) the journal says which waits ended.
+    const journal = settlement => ({ host: { errors: 1 }, calls: new Map([['w', { waitEnded: true, settlement }]]) });
+    assert.deepEqual(await asked(waited(journal())), once, 'the late result of a wait only the journal names was missed');
+    assert.deepEqual(await asked(waited(journal({ status: 'ok' }))), [], 'the journal has settled it');
+    assert.deepEqual(await asked(waited({ ...journal(), host: { waits: new Set() } })), [], 'an ending that counted no wait says so');
 
     // A room that had read nothing by the open (Main covered from the start) lost those calls as well: its live card is a
     // minimum at once. Its first page is still to come and closes the gap, so nothing more is asked.
@@ -206,14 +220,16 @@ test('after a failed first connection only calls still waiting for proof ask for
         assert.deepEqual([plain.toolGaps.recovering(), card.toolsGap, plain.reads], [false, undefined, []]);
     }
 
-    // Work that shows after the opening, drawn or only listed by the census, asks then. With no covering answer, the next
-    // card does not ask again: the read stays owed to ↓ Retry.
-    for (const show of [e => { e.draw(); e.draw(); }, e => { e.active.set('root', { tool_calls: 1 }); e.toolGaps.listed(); }]) {
+    // Work that shows after the opening, drawn, only listed by the census, or drawn already ended by an older read with a
+    // wait left open, asks then. With no covering answer, the next card does not ask again: the read stays owed to ↓ Retry.
+    for (const show of [e => { e.draw(); e.draw(); }, e => { e.active.set('root', { tool_calls: 1 }); e.toolGaps.listed(); },
+        waited({}, { stamp: {} })]) {
         const late = entry();
         await late.painted();
         assert.deepEqual(late.reads, []);
         show(late);
         await tick();
+        assert.deepEqual(late.reads, once);
         late.draw();
         await tick();
         assert.deepEqual(late.reads, once);

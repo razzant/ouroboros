@@ -3028,6 +3028,8 @@ const bothSay = (r, count, task = 'agg') => {
     assert.match(cardMeta(r, task), count);
 };
 const askedFor = r => r.reads.map(({ mode, reason }) => [mode, reason]);
+const censusOf = (r, chat_id = 2) => (...rows) => r.instance.hydrateStateSnapshot({ supervisor_ready: true, active_chat_activities_complete: true,
+    active_chat_activities: rows.map(row => ({ chat_id, kind: 'managed_task', phase: 'working', task_attempt: 1, ...row })) });
 
 // The opening's first read can still be out when the handshake fails and the next one opens. The calls heard before it
 // paints and those its page brings are a minimum alike, on both faces, until the one newest read sent after it.
@@ -3129,18 +3131,19 @@ for (const painted of [true, false]) test(`work that ended before a failed first
 
 // An ending counts a wait it gave up as an error until that call's own late result retires it. One told to no socket is
 // looked for once, by the covering read; the ended card's count was proven before the failure and stays exact meanwhile.
+const ended = settled => {
+    const row = evidenceRow(2, { system_type: 'task_summary', text: 'Done', content: 'Done', task_terminal_status: 'completed',
+        tool_calls: 2, tool_errors: 1, tool_call_counts: { read_file: 2 }, wait_ended_invocation_ids: ['host-a2'] });
+    const [first, late] = row.tool_evidence.observations;
+    row.tool_evidence.observations = [first, { ...late, fact: 'started', status: 'unknown' },
+        { ...late, fact: 'wait_ended', status: 'unknown' }, ...(settled ? [late] : [])];
+    return row;
+};
+const counted = /(?<!≥)2 tool calls · 1 error · wait ended/, retired = /(?<!≥)2 tool calls · wait ended/;
 for (const pending of [true, false]) test(`a finished card with ${pending ? 'a counted wait still open asks once' : 'every counted wait settled asks for nothing'} after a failed first handshake`, async t => {
-    const ended = settled => {
-        const row = evidenceRow(2, { system_type: 'task_summary', text: 'Done', content: 'Done', task_terminal_status: 'completed',
-            tool_calls: 2, tool_errors: 1, tool_call_counts: { read_file: 2 }, wait_ended_invocation_ids: ['host-a2'] });
-        const [first, late] = row.tool_evidence.observations;
-        row.tool_evidence.observations = [first, { ...late, fact: 'started', status: 'unknown' },
-            { ...late, fact: 'wait_ended', status: 'unknown' }, ...(settled ? [late] : [])];
-        return row;
-    };
     const r = makeReconnectRoom(t, { firstOpen: true, timelineText: true, initialRows: [ended(!pending)] });
     await until(() => r.instance.hasPaintedHistory());
-    const card = walkCard(r.messages, 'agg'), counted = /(?<!≥)2 tool calls · 1 error · wait ended/, retired = /(?<!≥)2 tool calls · wait ended/;
+    const card = walkCard(r.messages, 'agg');
     const says = title => {
         assert.match(rowTitle(toolRow(r)), title);
         assert.match(cardMeta(r), /(?<!≥)2 tool calls\b/);
@@ -3156,6 +3159,36 @@ for (const pending of [true, false]) test(`a finished card with ${pending ? 'a c
     await quiet();
     says(retired);
     assert.deepEqual(askedFor(r), [['newest', 'open'], ...(pending ? [['newest', 'reconnect']] : [])]);
+});
+
+// An arrivals read sent before that failure can land after the open, and after a census that lists nothing, and draw a card
+// that had already ended. Its open wait is owed the same one read, and its count is as exact.
+for (const pending of [true, false]) test(`a finished card first drawn by an arrivals read held across a failed first handshake asks ${pending ? 'once for its open wait' : 'for nothing when settled'}`, async t => {
+    const r = makeReconnectRoom(t, { firstOpen: true, timelineText: true });
+    await until(() => r.instance.hasPaintedHistory());
+    r.rows.push(ended(!pending));
+    const land = r.hold('after'); t.after(land);
+    void r.instance.refreshHistory({ revision: 2 });
+    await until(() => r.reads.length === 2);
+    r.disconnect();
+    r.rows[1] = ended(true);  // the late result reached the journal after that read, and no socket
+    r.firstConnect();
+    censusOf(r)();
+    await quiet();
+    assert.deepEqual(askedFor(r), [['newest', 'open'], ['after', 'read_receipt']], 'text alone asks for nothing');
+    const cover = r.hold('newest'); t.after(cover);
+    land();
+    await until(() => toolRow(r));
+    await quiet();
+    const says = title => {
+        assert.match(rowTitle(toolRow(r)), title);
+        assert.match(cardMeta(r), /(?<!≥)2 tool calls\b/);
+        assert.deepEqual(askedFor(r).slice(2), pending ? [['newest', 'reconnect']] : []);
+    };
+    says(pending ? counted : retired);
+    cover();
+    await quiet();
+    says(retired);
 });
 
 // A ↓ the reader drops before its page lands proves nothing: the next live work still gets the one covering read.
@@ -3186,13 +3219,12 @@ test('after a failed first handshake a dropped ↓ leaves the covering read to t
 
 // Work already running through the failure can stay silent after it. The census lists it, which tells the room that it may
 // have missed calls; how many there are is the journal's to say. The census counts a call once its result is delivered, so
-// work still in its first call says 0 there, while its saved start is one call.
-for (const [when, delivered] of [['before', 3], ['after', 3], ['after', 0]]) test(`running work only the census lists gets its card and count from one covering read (listed ${when} the open, ${delivered} delivered)`, async t => {
+// work still in its first call says 0 there, a pause asked for meanwhile included, while its saved start is one call.
+for (const [when, delivered, phase] of [['before', 3], ['after', 3], ['after', 0], ['after', 0, 'budget_pausing']]) test(`running work only the census lists gets its card and count from one covering read (listed ${when} the open, ${delivered} delivered${phase ? `, ${phase}` : ''})`, async t => {
     const r = makeReconnectRoom(t, { firstOpen: true, timelineText: true });
     await until(() => r.instance.hasPaintedHistory());
-    const census = (...rows) => r.instance.hydrateStateSnapshot({ supervisor_ready: true, active_chat_activities_complete: true,
-        active_chat_activities: rows.map(row => ({ chat_id: 2, kind: 'managed_task', phase: 'working', task_attempt: 1, ...row })) });
-    const job = { activity_id: 'job', tool_calls: delivered };
+    const census = censusOf(r);
+    const job = { activity_id: 'job', tool_calls: delivered, ...(phase && { phase }) };
     // A task still in the queue, another room's work, and a root whose answer is stored with only late work running.
     const others = [{ activity_id: 'idle', phase: 'queued', tool_calls: 0 }, { activity_id: 'elsewhere', chat_id: 7, tool_calls: 4 },
         { activity_id: 'answered', phase: 'finalizing', tool_calls: 4, late_work: { title: 'Answered', answered_at: ts(1) } }];
@@ -3211,6 +3243,29 @@ for (const [when, delivered] of [['before', 3], ['after', 3], ['after', 0]]) tes
     await until(() => r.reads.length === 2);
     await quiet();
     bothSay(r, delivered ? /(?<!≥)2 tool calls\b/ : /(?<!≥)1 tool call\b/, 'job');
+    assert.deepEqual(askedFor(r), [['newest', 'open'], ['newest', 'reconnect']]);
+});
+
+// That work can also end, with no socket to say so, while the opening read sent before it is still out. The next whole
+// census drops it before the page paints, and the page knows nothing of it: a census that saw it run is what asks.
+for (const when of ['before', 'after']) test(`Main: work listed ${when} the open and gone before a held opening read painted gets its ended card from one covering read`, async t => {
+    const r = makeReconnectRoom(t, { chatId: 1, firstOpen: true, timelineText: true });
+    const paint = r.hold('newest'); t.after(paint);
+    await until(() => r.reads.length === 1);
+    const census = censusOf(r, 1), job = { activity_id: 'job', tool_calls: 1 };
+    r.disconnect();
+    if (when === 'before') census(job);
+    r.rows.push(evidenceRow(2, { chat_id: 1, task: 'job', prefix: 'j', system_type: 'task_summary', text: 'Done', content: 'Done',
+        task_terminal_status: 'completed', tool_calls: 2 }));
+    r.firstConnect();
+    if (when === 'after') census(job);
+    census();
+    await quiet();
+    assert.deepEqual(askedFor(r), [['newest', 'open']], 'the opening read goes first');
+    paint();
+    await until(() => r.reads.length === 2);
+    await quiet();
+    bothSay(r, /(?<!≥)2 tool calls\b/, 'job');
     assert.deepEqual(askedFor(r), [['newest', 'open'], ['newest', 'reconnect']]);
 });
 

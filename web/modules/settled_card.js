@@ -487,8 +487,8 @@ export function noteCardGap(record, order) {
 }
 
 /** Whether a card marked by such a gap still waits for that proof, however many calls it has shown (none included) and
- *  even if it has ended since. One that had ended before the gap keeps its count unmarked, but a wait its ending counts as
- *  an error may have settled unheard, so it asks too. One that became a portal after the mark says its census's count. */
+ *  even if it has ended since. One that had ended before the gap keeps its count unmarked, but a wait it left open may
+ *  have settled unheard, so it asks too. One that became a portal after the mark says its census's count. */
 export const owesToolProof = (record, order) => order != null && !portalCard(record)
     && (record.toolsGap === order || record.finished && awaitsNamedWait(record.toolFold, order));
 
