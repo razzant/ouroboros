@@ -327,6 +327,9 @@ def test_a_retirer_pass_row_is_read_as_its_place_remover_with_its_holds_since_wh
         assert any(name in removers for removers in storage_removers.PLACE_REMOVERS.values()), name
     by_remover = storage_removers.holds_by_remover(storage_removers.place_removers(data, engine=False))
     assert by_remover == {"copy_retirement": {"released": 3, "at": copies["at"], "holds": row["holds"]}}
+    maintenance_jobs.record(data, "body_git", state="failed", **pass_report(0, (), ["3 objects in use are missing"]))
+    [upkeep] = storage_removers.place_removers(data, engine=False)["program"]
+    assert (upkeep["state"], upkeep["errors"], upkeep["first_error"]) == ("failed", 1, "3 objects in use are missing")
 
 
 def test_a_closed_recovery_gate_is_the_retirement_job_hold_and_an_open_one_leaves_the_plain_job_line(data):
