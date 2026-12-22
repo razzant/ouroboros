@@ -3269,6 +3269,32 @@ for (const when of ['before', 'after']) test(`Main: work listed ${when} the open
     assert.deepEqual(askedFor(r), [['newest', 'open'], ['newest', 'reconnect']]);
 });
 
+// Main on screen without focus reads nothing by itself, and with no socket no census is whole: its next answer only
+// replaces the rows it lists. So work it showed running during the setup can be late work alone by the open, its answer
+// saved. What was seen running still gets the one covering read; late work alone, or a healthy setup, asks for nothing.
+for (const [listed, failed] of [['running, then as late work', true], ['as late work alone', true], ['running, then as late work', false]]) {
+    const asks = failed && listed.startsWith('running');
+    test(`Main without focus: work listed ${listed} before its first open ${asks ? 'gets its saved ending from one covering read'
+        : 'asks for nothing'} (${failed ? 'failed' : 'healthy'} setup)`, async t => {
+        const r = makeReconnectRoom(t, { chatId: 1, firstOpen: true, timelineText: true });
+        await until(() => r.instance.hasPaintedHistory());
+        r.setFocused(false);
+        if (failed) r.disconnect();
+        const census = censusOf(r, 1), job = { activity_id: 'job', tool_calls: 2 };
+        if (listed.startsWith('running')) census(job);
+        r.rows.push(evidenceRow(2, { chat_id: 1, task: 'job', prefix: 'j', system_type: 'task_summary', text: 'Done', content: 'Done',
+            task_terminal_status: 'completed', tool_calls: 2 }));
+        census({ ...job, phase: 'finalizing', late_work: { title: 'Checking', answered_at: ts(2) } });
+        await quiet();
+        assert.deepEqual(askedFor(r), [['newest', 'open']], 'nothing is read before the open');
+        r.firstConnect();
+        if (asks) await until(() => r.reads.length === 2);
+        await quiet();
+        assert.deepEqual(askedFor(r), [['newest', 'open'], ...(asks ? [['newest', 'reconnect']] : [])]);
+        if (asks) bothSay(r, /(?<!≥)2 tool calls\b/, 'job');
+    });
+}
+
 test('Main: a jump asked during a failed first handshake waits for the covering read that draws its card', async t => {
     const r = makeReconnectRoom(t, { chatId: 1, firstOpen: true, timelineText: true, initialRows: [evidenceRow(2, { chat_id: 1 })] });
     const paint = r.hold('newest'); t.after(paint);
@@ -3604,6 +3630,47 @@ for (const gap of [false, true]) test(`a cut ${gap ? 'reconnect' : 'opening'} pa
     await until(() => r.reads.length > asked.length);
     await quiet();
     bothSay(r, /(?<!≥)2 tool calls\b/, 'bare');
+});
+
+// Not only a newest page can be cut. An older one, or one around a task, can be the first to draw running work, its
+// narration without its journal: the next call heard is a minimum there too, and it asks for nothing. A whole page keeps
+// that count exact. Neither closes the room's gap: the next live work still gets the one covering read.
+for (const from of ['older', 'around']) for (const cut of [true, false]) test(`after a failed first handshake a ${cut ? 'cut' : 'whole'} ${from} page ${cut
+    ? 'leaves a minimum on the work it drew without its journal' : 'keeps the work it drew exact'} and the gap open`, async t => {
+    const narration = { role: 'assistant', chat_id: 2, task_id: 'job', is_progress: true, narration: true,
+        text: 'Working on it', content: 'Working on it', ts: ts(2), history_id: 'progress:2',
+        history_position: { source: 'progress', offset: 2 }, ...(!cut && { tool_evidence: evidenceRow(2, { calls: 0 }).tool_evidence }) };
+    const limits = { complete: false, truncated_by: ['page', ...(cut ? ['chat_projection_failed', 'progress_projection_failed'] : [])] };
+    const r = makeReconnectRoom(t, { firstOpen: true, timelineText: true, hasMore: true, initialRows: [{ role: 'assistant', chat_id: 2,
+        text: 'Later', content: 'Later', ts: ts(4), history_id: 'chat:4', history_position: { source: 'chat', offset: 4 } }],
+        around: () => ({ ok: true, status: 200, json: async () => ({ profile_scope: PREVIEW_SCOPE, messages: [narration], progress: [],
+            has_more: false, page_cursor: 'around:1', next_cursor: null, after_cursor: null, window: limits, coverage: null,
+            anchor: { state: 'found', history_id: narration.history_id } }) }) });
+    await until(() => r.instance.hasPaintedHistory());
+    r.disconnect();
+    r.firstConnect();
+    await quiet();
+    if (from === 'older') {
+        r.rows.unshift(narration);
+        r.setWindow(limits);
+        r.messages.querySelector('.chat-load-older').querySelector('.chat-load-older-btn').click();
+    } else await r.instance.revealSource('task:job');
+    await until(() => walkCard(r.messages, 'job'));
+    await quiet();
+    const asked = [['newest', 'open'], ...(from === 'older' ? [['older', 'navigate']] : [])];
+    taskLog(r, 'tool_call_started', 'job', 5, 'j1');
+    bothSay(r, cut ? /≥1 tool call\b/ : /(?<!≥)1 tool call\b/, 'job');
+    await quiet();
+    assert.deepEqual(askedFor(r), asked, 'neither the page nor its minimum asks for a read');
+
+    r.setWindow(null);
+    r.rows.push(evidenceRow(6, { task: 'next', prefix: 'n', calls: 1 }));  // a call the room never heard
+    taskLog(r, 'tool_call_started', 'next', 7, 'n2');
+    bothSay(r, /≥1 tool call\b/, 'next');
+    await until(() => r.reads.length > asked.length);
+    await quiet();
+    bothSay(r, /(?<!≥)2 tool calls\b/, 'next');
+    assert.deepEqual(askedFor(r), [...asked, ['newest', 'reconnect']]);
 });
 
 test('an unrelated cut after covering a delivery gap does not stamp it on a later live card', async t => {

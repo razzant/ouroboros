@@ -2741,6 +2741,7 @@ export function createChatInstance({
             const admitted = withHistoryRoomUpdate(() => {
                 landing = applyHistoryMessages(messages, { ...descriptor, archived: !isRecent });
                 const admitted = isRecent && acceptRecentWindow(descriptor, messages);
+                if (!admitted) toolGaps.covered(descriptor, messages, false);
                 pageHistoryIds.set(descriptor.id, ids);
                 if (isRecent) pagerRecent = descriptor;
                 if (!isRecent) {

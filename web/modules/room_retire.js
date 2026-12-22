@@ -238,26 +238,36 @@ const cutWindow = ({ reason_code: refused, window } = {}) => Boolean(refused)
 const degradedWindow = (data = {}) => cutWindow(data)
     || Boolean(data.window?.truncated_by?.some?.(cause => String(cause).endsWith('_source_unavailable')));
 
+// Keep individual ids up to this bound. One more is enough to owe the shared read even if every retained card arrives:
+// forgetting the oldest id instead could hide the only work still missing when a long outage ends.
+const UNSEEN_WORK_MAX = 200;
+
 /** The transport owns the occurrence of a gap; the card owns what that means for its count (`note`) and whether it still
  * waits for proof (`owes`). Running work in the census (`active`: id → its row) and no card here waits for it too: its
  * frames may have been missed, and only the journal counts them. The census counts a call once its result is delivered,
- * so work still in its first call says 0, also while a budget pause waits for that result. Late work alone cannot bring
- * its stored answer onto the newest page. `read` comes from an open that sends no covering read of its own
- * (createRoomHistoryReturn). It asks for the episode's one quiet read, again for each later card or census with
- * something to prove, until `claim` takes it. Until then `ran` keeps the id of all such work found at the gap or by a
- * census since: an ending that no socket brought only takes its row away, and a card drawn for it answers for itself. */
+ * so work still in its first call says 0, also while a budget pause waits for that result. A row of late work alone does
+ * not establish that its stored answer is on the newest page, so it asks for nothing; the fresh final of work seen
+ * running before can still be there, among its own transcript rows. `read` comes from an open that sends no covering
+ * read of its own (createRoomHistoryReturn). It asks for the episode's one quiet read, again for each later card or
+ * census with something to prove, until `claim` takes it. `ran` keeps the id of all such work until then: with no socket
+ * to say so, the next census can drop its row or list only late work, and a card drawn for it answers for itself. A
+ * census before the page's first open is kept as well, for the one that names a failed setup; any other lets it go. */
 export function roomToolGaps(ws, cards, note, write, owes, active) {
+    const ran = new Set();
     let order, proof = null;
+    const drop = () => { proof = null; ran.clear(); };
     const look = () => {
-        for (const [id, work] of active()) if (!cards.has(id) && !work.late_work
-            && (work.tool_calls > 0 || ['working', 'budget_pausing'].includes(work.phase))) proof.ran.add(id);
+        for (const [id, work] of active()) {
+            if (ran.size > UNSEEN_WORK_MAX) break;
+            if (!cards.has(id) && !work.late_work
+                && (work.tool_calls > 0 || ['working', 'budget_pausing'].includes(work.phase))) ran.add(id);
+        }
     };
-    const unseen = () => [...proof.ran].some(id => !cards.has(id));
+    const unseen = () => ran.size > UNSEEN_WORK_MAX || [...ran].some(id => !cards.has(id));
     const owing = () => Boolean(proof) && ([...cards.values()].some(card => owes(card, order)) || unseen());
     const mark = (read = null) => {
         order = nextRevisionOrder();
-        proof = read && { read, ran: new Set() };
-        if (proof) look();
+        if (read) { proof = read; look(); } else drop();
         write(() => {
             let changed = false;
             for (const card of cards.values()) changed = note(card, order) || changed;
@@ -268,29 +278,31 @@ export function roomToolGaps(ws, cards, note, write, owes, active) {
         // Taken as the read is sent, not when another is asked for: a ↓ the reader dropped proved nothing.
         claim() {
             const due = owing();
-            if (due) proof = null;
+            if (due) drop();
             return due;
         },
-        // An open that reads for itself (no `read`) takes the place of an attempt not yet spent.
-        open(deliveryGap, read) { if (deliveryGap && !ws.replayingGap) mark(read); else if (!read) proof = null; },
+        // An open that reads for itself (no `read`) takes the place of an attempt not yet spent, and one that missed
+        // nothing has nothing to prove.
+        open(deliveryGap, read) { if (deliveryGap && !ws.replayingGap) mark(read); else drop(); },
         // Existing cards keep their own debt. A cold card drawn from post-gap bytes does not inherit it; whether the read
         // that drew it (`drawnBy`) brought its journal is known once that page is drawn (`covered`). One that older bytes
         // draw already ended keeps its exact count; whether it owes (a wait left open) is weighed once it is whole.
         created(card, terminal, readOrder) {
             if (readOrder > (order ?? 0)) { if (!terminal) card.drawnBy = readOrder; }
-            else if (order) { if (!terminal) note(card, order); proof?.read(); }
+            else if (order) { if (!terminal) note(card, order); proof?.(); }
         },
         listed() {
-            if (!proof) return;
+            if (!proof && ws.previouslyConnected?.() !== false) return;
             look();
-            if (unseen()) proof.read();
+            if (proof && unseen()) proof();
         },
-        // The admitted newest page closes this delivery episode for future cards, not their journal proofs. A page that
-        // left rows out closes nothing, and a card it drew without its task's journal (`rows`) counts a minimum until a
-        // later read or its end proves more. That debt is the card's own, not this episode's: it asks for no read.
-        covered(data, rows = []) {
+        // The admitted newest page (`newest`) closes this delivery episode for future cards, not their journal proofs; no
+        // other page does. One that left rows out closes nothing, and a card any page drew without its task's journal
+        // (`rows`) counts a minimum until a later read or its end proves more. That debt is the card's own, not this
+        // episode's: it asks for no read.
+        covered(data, rows = [], newest = true) {
             if (!degradedWindow(data)) {
-                if (data.readOrder > order) order = proof = undefined;
+                if (newest && data.readOrder > order) { order = undefined; drop(); }
                 return;
             }
             const told = new Set(rows.filter(row => row.tool_evidence?.coverage).map(row => row.task_id));
