@@ -125,12 +125,6 @@ def test_an_object_nobody_can_bring_keeps_the_mark_and_waits_for_new_packs(world
     assert len(world.packs()) <= 3, "collected all the same: the mark tells Git what may be missing"
     assert world.row()["errors"][0].startswith("1 objects are missing") and not world.due()
     assert world.url not in json.dumps(world.row())  # a remote's address may carry a credential
-    left, pack = world.packs(), world.body / ".git" / "objects" / "pack"
-    world.one_more_pack("one came")
-    [young] = pack.glob("*.mtimes")
-    for path in pack.glob(f"{young.stem}.*"):  # and one went: as many as the pass left, but not the same
-        path.unlink()
-    assert len(world.packs()) == len(left) and world.packs() != left and world.due()
 
     away.rename(world.server)
     git(world.body, "cat-file", "-e", world.foreign("early"))
@@ -157,6 +151,50 @@ def test_a_broken_commit_nothing_refers_to_does_not_hold_the_mark(world):
     broken = f"tree {'1' * 40}\nauthor t <t@example.invalid> 1 +0000\ncommitter t <t@example.invalid> 1 +0000\n\nx\n"
     git(world.body, "hash-object", "-t", "commit", "-w", "--stdin", "--literally", data=broken)
     assert world.pass_() == "done" and not world.marked() and world.reads(named, "named")
+
+
+def test_as_many_packs_as_a_failed_pass_left_but_other_ones_wake_it(world):
+    world.filtered(f"{world.foreign('named')}:refs/remotes/x/named")
+    world.server.rename(world.server.with_name("away.git"))
+    others, pack = world.packs(), world.body / ".git" / "objects" / "pack"
+    world.one_more_pack("goes")
+    [goes] = world.packs() - others
+    left = world.packs()
+    assert world.pass_() == "failed" and world.packs() == left and not world.due()
+    world.one_more_pack("comes")
+    for path in pack.glob(f"{pathlib.Path(goes).stem}.*"):
+        path.unlink()
+    assert len(world.packs()) == len(left) and world.due()
+
+
+def test_a_pass_that_brought_nothing_does_not_repack_twice(world, monkeypatch):
+    run, collected = body_git_store._git, []
+
+    def refused(repo, *args, **kw):
+        if "gc" in args:
+            collected.append(args)
+            return 128, "", "fatal: no space"
+        return run(repo, *args, **kw)
+
+    monkeypatch.setattr(body_git_store, "_git", refused)
+    for n in range(body_git_store.PACKS + 1):
+        world.one_more_pack(f"object {n}\n")
+    assert world.pass_() == "failed" and len(collected) == 1
+    world.filtered(f"{world.foreign('named')}:refs/remotes/x/named")
+    assert world.pass_() == "failed" and len(collected) == 3, "what was missing may be why Git refused"
+
+
+def test_a_note_that_cannot_be_removed_is_said_and_not_walked_for_at_every_look(world, monkeypatch):
+    world.filtered(f"{world.foreign('named')}:refs/remotes/x/named")
+    unlink = pathlib.Path.unlink
+
+    def held(path, **kw):
+        if path.suffix == ".promisor":
+            raise PermissionError("held")
+        return unlink(path, **kw)
+
+    monkeypatch.setattr(pathlib.Path, "unlink", held)
+    assert world.pass_() == "failed" and "note could not be removed" in world.row()["errors"][0] and not world.due()
 
 
 def test_a_remote_that_gave_no_answer_keeps_its_promise_for_what_nothing_refers_to(world):

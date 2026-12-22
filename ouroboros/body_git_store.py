@@ -24,7 +24,7 @@ A store that cannot be completed keeps its mark, is still collected, and its row
 Only a checkout the app manages (``ouroboros-managed.json``) is looked at: a developer's own clone, partial by choice
 or not, is theirs. The job has a lane of its own: a first pass over a neglected store reads all of it. A stop ends
 this child, not the Git it started, which finishes on its own while its lock keeps a second one away; the update door
-ends both, and the next pass starts over.
+asks both to end, and the next pass starts over.
 """
 from __future__ import annotations
 
@@ -124,10 +124,10 @@ def run(root: pathlib.Path, should_stop: Callable[[], bool]) -> Dict[str, Any]:
     collected, refused = _collect(repo)  # first: completing reads every pack, and most of a marked store's are repeats
     if not collected or _seen(repo)["marked"]:
         try:
-            incomplete = _complete(repo, managed_update_remote_url(record))
+            brought, incomplete = _complete(repo, managed_update_remote_url(record))
         except GitRefused as exc:
-            incomplete = str(exc)
-        if not collected and not incomplete:
+            brought, incomplete = False, str(exc)
+        if brought:  # an object it lacked may be why Git refused, and what came may crowd the store: Git decides again
             collected, refused = _collect(repo)
     left, problems = _seen(repo), [problem for problem in (incomplete, refused) if problem]
     state, released = "done" if collected and not incomplete else "failed", max(0, before - left["packs"])
@@ -216,9 +216,9 @@ def _ask(repo: pathlib.Path, names: List[str], remotes: List[Tuple[str, str]]) -
     return answered
 
 
-def _complete(repo: pathlib.Path, source: str) -> str:
-    """Bring what the store lacks and take its mark off; "" for a whole, unmarked store, else why it is not one. The
-    answer names no remote: its address may carry a credential."""
+def _complete(repo: pathlib.Path, source: str) -> Tuple[bool, str]:
+    """Bring what the store lacks and take its mark off: whether anything was asked for, and "" for a whole, unmarked
+    store, else why it is not one. The answer names no remote: its address may carry a credential."""
     from ouroboros.repo_remotes import github_url_slug
 
     code, out, said = _git(repo, "config", "--local", "-z", "--get-regexp", _MARK_KEYS)
@@ -242,14 +242,16 @@ def _complete(repo: pathlib.Path, source: str) -> str:
         if asked and asked <= set(missing):  # what no remote has can hold the mark only if it is in use
             missing = _missing(repo, every=False) if answered else missing
             if missing:
-                return f"{len(missing)} objects are missing and could not be brought, first {missing[0]}"
+                return True, f"{len(missing)} objects are missing and could not be brought, first {missing[0]}"
         if not missing:
             break
         asked, answered = set(missing), _ask(repo, missing, remotes)
     for key in keys:
         if _git(repo, "config", "--local", "--unset-all", key)[0] not in (0, 5):  # 5: there is no such key
-            return "the repository's configuration could not be written"
+            return bool(asked), "the repository's configuration could not be written"
     for note in notes:  # without a mark it means nothing, and each repack would keep a second full pack for it
-        with contextlib.suppress(OSError):
-            note.unlink()
-    return ""
+        try:
+            note.unlink(missing_ok=True)
+        except OSError:
+            return bool(asked), f"a pack's note could not be removed: {note.name}"
+    return bool(asked), ""
