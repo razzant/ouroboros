@@ -56,7 +56,8 @@ from ouroboros.store_access import published_usage_reads
 from ouroboros.usage_ledger import (
     HTTP_REFUSED, LEDGER_REL, LOCK_REL, QUARANTINE_REL, USAGE_LOCK_TIMEOUT_SEC, UsageAccountingError, UsageExportInProgress,
     UsageLedgerCorrupt, UsageLockUnavailable,
-    _named_lock, _number, is_one_shot_kind, late_receipt_eligible, validate_row_fields, validate_transition,
+    _named_lock, _number, is_one_shot_kind, known_model_outcome, late_receipt_eligible, validate_row_fields,
+    validate_transition,
 )
 from ouroboros.usage_period_reads import ATTEMPT_ROW as ATTEMPT_ROW, PeriodReads
 from ouroboros.utils import append_jsonl, utc_now_iso
@@ -601,7 +602,8 @@ class Txn(PeriodReads):
         if not self.writable or self.committed:
             raise UsageAccountingError("usage store transaction is not writable")
         credit_pair = {"credit_admissions", "credit_operation_id"}
-        if not fields or set(fields) - ({"physical_failure", "provider_receipt_binding", "transport_outcome"} | credit_pair):
+        supported = {"physical_failure", "provider_receipt_binding", "transport_outcome", "model_response"} | credit_pair
+        if not fields or set(fields) - supported:
             raise ValueError("unsupported physical evidence fields")
         if "transport_outcome" in fields and (fields["transport_outcome"] != HTTP_REFUSED or "physical_failure" not in fields):
             raise ValueError("transport refusal requires its physical failure evidence")
@@ -615,6 +617,8 @@ class Txn(PeriodReads):
             immutable.update(("physical_failure", "transport_outcome"))
         if credit_pair & extra.keys():
             immutable.update(credit_pair)
+        if known_model_outcome(extra):
+            immutable.add("model_response")
         fields = {key: value for key, value in fields.items() if key not in immutable}
         if not fields or all(extra.get(key) == value for key, value in fields.items()):
             return True
@@ -622,6 +626,18 @@ class Txn(PeriodReads):
         stamp = _open_sets.closed_assignment(self.conn, extra.get("recovery"))
         return self.conn.execute(f"UPDATE attempts SET extra=?, revision=revision+1{stamp} WHERE attempt_id=? AND revision=?",
                                  (_json(extra), str(attempt_id), expected_revision)).rowcount == 1
+
+    def keep_model_response(self, current: Dict[str, Any], fields: Dict[str, Any]) -> Dict[str, Any]:
+        """The row after a Claudexor receipt that settled no bill. While the attempt is open or can still take its
+        late receipt, the receipt's known outcome joins it and nothing else changes. A row that names a credit
+        operation accepts only a receipt naming the same one."""
+        if (current.get("provider") != "claudexor" or not known_model_outcome(fields)
+                or not (current.get("state") == "dispatched" or late_receipt_eligible(current))
+                or current.get("credit_operation_id") not in (None, fields.get("credit_operation_id"))):
+            return current
+        self.record_evidence(current["attempt_id"], {"model_response": fields["model_response"]},
+                             expected_revision=current["revision"])
+        return self.attempt(current["attempt_id"])
 
     def set_work_cap(self, group_id: str, record: Dict[str, Any]) -> None:
         """Replace one work's cap (``WORK_CAP_SCOPE``), the binding a later record replaces; rows, money and

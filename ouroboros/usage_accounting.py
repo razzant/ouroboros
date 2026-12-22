@@ -950,11 +950,10 @@ def _transition(reservation: AttemptReservation, state: str, **fields: Any) -> D
 
 
 def _transition_once(reservation: AttemptReservation, state: str, **fields: Any) -> Dict[str, Any]:
-    """One transaction checks legality, dispatch authority and money, then writes summary deltas.
-    A losing seq/revision or source-state check returns the current row."""
+    """Atomically check state, dispatch authority and money and apply deltas. A lost CAS returns the current row."""
     from ouroboros._usage_wait import transition_acquisition
     from ouroboros.usage_admission import row_accounting_stash
-    from ouroboros.usage_ledger import is_abandoned_settlement
+    from ouroboros.usage_ledger import is_abandoned_settlement, known_model_outcome
 
     def check_fences():
         _check_dispatch_fences(reservation.scope or current_usage_scope() or UsageScope(), reservation.drive_root)
@@ -970,12 +969,12 @@ def _transition_once(reservation: AttemptReservation, state: str, **fields: Any)
             if abandon_reason:
                 return {"state": "unknown"}
             raise UsageAccountingError(f"unknown usage attempt {reservation.attempt_id}")
+        abandoned = is_abandoned_settlement(current)
         if ((expected_seq is not None and current.get("seq") != expected_seq)
                 or (expected_revision is not None and current.get("revision") != expected_revision)
                 or ((from_states := fields.pop("_from_states", None)) is not None and current["state"] not in from_states)
-                or state == current["state"] == "released"):
-            return copy.deepcopy(current)
-        abandoned = is_abandoned_settlement(current)
+                or state == current["state"] == "released" or (state == "unresolved" and abandoned)):
+            return copy.deepcopy(view.keep_model_response(current, fields))  # A lost write leaves only its known reply.
         if abandon_reason:
             if current["state"] == "released" or (current["state"] == "settled" and not abandoned):
                 return copy.deepcopy(current)  # A real receipt that won the race remains authoritative.
@@ -987,11 +986,12 @@ def _transition_once(reservation: AttemptReservation, state: str, **fields: Any)
                 fields["reason"] = abandon_reason
                 if current.get("reason") and not current.get("unresolved_reason"):
                     fields["unresolved_reason"] = current["reason"]
-        if state == "unresolved" and abandoned:
-            return copy.deepcopy(current)
+        if known_model_outcome(current) and not known_model_outcome(fields):
+            fields.pop("model_response", None)  # A later unknown never displaces the reply already known.
         if state == "settled" and current["state"] == "settled" and not abandoned:
-            if all(current.get(key) == value for key, value in fields.items()):
-                return copy.deepcopy(current)
+            untimed = reservation.provider == "claudexor" and "model_response" in fields and "duration_ms" not in current
+            if all(current.get(k) == v or (untimed and k == "duration_ms") for k, v in fields.items()):
+                return copy.deepcopy(current)  # Recovery may lack a timer; the first receipt stays intact.
             raise UsageAccountingError(f"conflicting usage settlement: {reservation.attempt_id}")
         if state == "settled" and (abandoned or current["state"] == "unresolved") and fields.get("settle_reason") != "abandoned":
             fields["settle_reason"] = "late_receipt"

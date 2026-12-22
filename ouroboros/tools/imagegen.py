@@ -302,6 +302,7 @@ def _list_image_attempts(ctx: ToolContext, after_request_id: str) -> str:
 def _recover_image(ctx: ToolContext, request_id: str = "", after_request_id: str = "") -> str:
     """Observe one recorded request, or list them without one; never upload, create, reserve or generate."""
     from ouroboros import usage_accounting as usage, usage_store
+    from ouroboros.claudexor_model_recovery import keep_model_outcome
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
     from ouroboros.llm_claudexor import recover_model_attempt
     from ouroboros.observability import read_call_payload
@@ -320,11 +321,13 @@ def _recover_image(ctx: ToolContext, request_id: str = "", after_request_id: str
         return _result(ctx, "TOOL_ARG_ERROR", "request_id must name an image attempt owned by this task.")
     model = row["model"]
     subscription = row["provider"] == "claudexor"
+    unsettled = None  # the reply just read, until its row is settled
     try:
         recovered = recover_model_attempt(root, row) if subscription else None
         if subscription and recovered is None:
             return _result(ctx, "IMAGE_OUTCOME_UNKNOWN", "The recorded operation has no observable terminal result. No generation was submitted.",
                            details={"request_id": request_id, "automatic_retry": False})
+        unsettled = recovered[1] if recovered else None
         reservation = usage.AttemptReservation(request_id, root, model, row["provider"], row.get("reservation_upper_bound_usd"))
         eligible = row["state"] in {"dispatched", "unresolved"} or is_abandoned_settlement(row)
         if recovered and recovered[0] == "released":
@@ -338,13 +341,15 @@ def _recover_image(ctx: ToolContext, request_id: str = "", after_request_id: str
             raise ValueError("Image response identity mismatch")
         if recovered and recovered[0] == "released" and not payload.get("result_json_utf8"):
             return _result(ctx, "IMAGE_NOT_DISPATCHED", "Engine confirmed the original image attempt never started.", details={"request_id": request_id})
-        result = json.loads(payload["result_json_utf8"])
+        raw_result = payload["result_json_utf8"]
+        result = json.loads(raw_result)
         if recovered and recovered[0] not in {"settled", "released"}:
             return _result(ctx, "IMAGE_OUTCOME_UNKNOWN", "The retained response does not prove a completed generation; no request was repeated.",
                            details={"request_id": request_id})
         counters, cost, final = recovered[1:] if recovered else image_api.image_usage(result)
         if eligible:
             usage.settle_attempt(reservation, counters, cost_usd=cost, cost_final=final, expected_revision=row["revision"])
+        unsettled = None
         if subscription:
             # A late worker can win the revision CAS without either writer raising.
             # ACK needs the durable original row, not a successful function return.
@@ -352,12 +357,14 @@ def _recover_image(ctx: ToolContext, request_id: str = "", after_request_id: str
                 current = txn.attempt(request_id)
             expected_state = "released" if recovered[0] == "released" else "settled"
             accounted = bool(current and current["state"] == expected_state and not is_abandoned_settlement(current))
-            return _retain_subscription_result(ctx, result, payload["result_json_utf8"].encode("utf-8"),
+            verified = getattr(counters, "verified_image_source", None)
+            return _retain_subscription_result(ctx, result, raw_result.encode("utf-8"),
                 model=model, request_id=request_id,
                 facts={"operation_id": manifest.get("operation_id"), "recovered": True,
                        "dispatch_state": manifest.get("dispatch_state"), "acknowledgement": "pending",
                        "warnings": None if accounted else ["Original accounting is pending; use recover_image before acknowledging custody."]},
-                acknowledge=(lambda: _acknowledge_image(manifest["operation_id"], manifest["response_ref"])) if accounted else None)
+                acknowledge=(lambda: _acknowledge_image(manifest["operation_id"], manifest["response_ref"])) if accounted else None,
+                verified_images=verified[1] if verified is not None and verified[0] == raw_result else None)
         return _retain_images(ctx, result, model=model, request_id=request_id, facts={"recovered": True})
     except (ClaudexorUnavailable, FileNotFoundError, ValueError, KeyError) as exc:
         if isinstance(exc, FileNotFoundError) and row["state"] in {"reserved", "dispatched"}:
@@ -365,6 +372,8 @@ def _recover_image(ctx: ToolContext, request_id: str = "", after_request_id: str
                            details={"request_id": request_id, "ledger_state": row["state"], "automatic_retry": False})
         return _result(ctx, "IMAGE_OUTCOME_UNKNOWN", f"Image observation unavailable ({type(exc).__name__}); no generation was submitted.",
                        details={"request_id": request_id, "automatic_retry": False})
+    finally:
+        keep_model_outcome(root, unsettled)
 
 
 def _retain_images(ctx: ToolContext, result: dict, *, model: str, request_id: str,
@@ -518,11 +527,12 @@ def _acknowledge_image(operation_id: str, response_ref: dict, gateway=None) -> d
 
 
 def _retain_subscription_result(ctx: ToolContext, result: dict, raw: bytes, *,
-                                model: str, request_id: str, facts: dict, acknowledge=None) -> str:
-    from ouroboros.gateways import claudexor_images
-    from ouroboros.llm_claudexor import _usage
+                                model: str, request_id: str, facts: dict, acknowledge=None,
+                                verified_images=None) -> str:
+    from ouroboros.claudexor_model_recovery import model_operation_usage
+    from ouroboros.gateways.claudexor_images import image_result_data
 
-    _counters, cost, final = _usage(result, request_kind="image")
+    _counters, cost, final = model_operation_usage(result, request_kind="image")
     facts = {**facts, "route": result.get("route"), "requested_model": result.get("requestedModel"),
              "actual_cost_usd": cost if final else None, "estimated_cost_usd": cost if not final else None,
              "cost_final": final, "cost_evidence": result.get("cost"), "usage": result.get("usage"),
@@ -534,7 +544,7 @@ def _retain_subscription_result(ctx: ToolContext, result: dict, raw: bytes, *,
     except OSError:
         return _result(ctx, "IMAGE_RESULT_INCOMPLETE", "Image result received; ordinary artifact retention failed. Use recover_image with this request_id; never repeat generation.",
                        details={**facts, "request_id": request_id})
-    rows, failures = claudexor_images.image_result_data(result)
+    rows, failures = verified_images if verified_images is not None else image_result_data(result)
     facts["failures"] = failures
     if result.get("outcome") == "failed" and not rows:
         problem = result.get("problem") or {}
@@ -556,10 +566,11 @@ def _generate_subscription_image(ctx: ToolContext, model: str, payload: dict) ->
     """One create; persist observed identity and whole receipt in existing CAS."""
     from ouroboros import config
     from ouroboros.claudexor_daemon import ensure_owned_gateway
+    from ouroboros.claudexor_model_recovery import model_operation_usage, observed_model_result
     from ouroboros.deadline_utils import llm_transport_timeout_sec
     from ouroboros.gateways import claudexor_images
     from ouroboros.gateways.claudexor import ClaudexorUnavailable, _READ_TIMEOUT_SEC
-    from ouroboros.llm_claudexor import ClaudexorModelNotDispatched, _usage
+    from ouroboros.llm_claudexor import ClaudexorModelNotDispatched
     from ouroboros.model_wait import ModelWaitInterrupted, current_model_wait
     from ouroboros.observability import call_manifest_path, write_call_manifest
     from ouroboros.usage_accounting import last_physical_attempt_capture
@@ -625,7 +636,9 @@ def _generate_subscription_image(ctx: ToolContext, model: str, payload: dict) ->
         def receive():
             nonlocal operation_id, raw_result
             control()
-            deadline = time.monotonic() + timeout
+            started_mono = time.monotonic()
+            deadline = started_mono + timeout
+            observed = None
             try:
                 detail = claudexor_images.create_image_operation(gateway, request_ref, idempotency_key=request_id)
                 operation_id = detail["id"]
@@ -649,7 +662,12 @@ def _generate_subscription_image(ctx: ToolContext, model: str, payload: dict) ->
                 recovery["response_ref"] = response["ref"]
                 raw_result = gateway.get_model_result(operation_id, expected_ref=response["ref"],
                                                       timeout_sec=min(timeout, _READ_TIMEOUT_SEC), raw_bytes=True)
+                received_mono = time.monotonic()
                 result = json.loads(raw_result)
+                if (dispatch != "not_started" and isinstance(result, dict)
+                        and result.get("outcome") in ("completed", "unknown", "failed")):
+                    observed = observed_model_result(result, request_id, detail.get("state"), image=True,
+                        dispatch_state=dispatch, started_mono=started_mono, received_mono=received_mono)
                 # Exact receipt survives a crash before accounting/artifact custody.
                 _retain_call(ctx, request_id, model, "response", {"result_json_utf8": raw_result.decode("utf-8")},
                              operation_id=operation_id, operation_state=detail.get("state"),
@@ -657,22 +675,29 @@ def _generate_subscription_image(ctx: ToolContext, model: str, payload: dict) ->
                 recovery["acknowledgement"] = "pending"
                 if dispatch == "not_started":
                     raise ClaudexorModelNotDispatched(detail.get("problem") or {}, operation_id=operation_id)
-                if not isinstance(result, dict) or result.get("outcome") not in {"completed", "unknown", "failed"}:
+                if observed is None:
                     raise image_api.ImageBackendError("IMAGE_OUTCOME_UNKNOWN", "Engine outcome remains unknown; observe this operation only.")
-                return result
+                return observed
             except ClaudexorUnavailable as exc:
                 if not operation_id and exc.code == "model_request_invalid":
                     raise ClaudexorModelNotDispatched({"code": exc.code}, operation_id=operation_id) from None
                 # After acceptance, failed control I/O is not an unsent call.
                 raise image_api.ImageBackendError("IMAGE_OUTCOME_UNKNOWN", "Engine observation unavailable; use recover_image for this request_id.") from None
             except OSError:
-                raise image_api.ImageBackendError("IMAGE_OUTCOME_UNKNOWN", "Local operation custody failed after create; the request_id still identifies this attempt. No generation was repeated.") from None
+                error = image_api.ImageBackendError("IMAGE_OUTCOME_UNKNOWN", "Local operation custody failed after create; the request_id still identifies this attempt. No generation was repeated.")
+                if observed is not None:
+                    error._model_response = observed
+                raise error from None
+            except BaseException as exc:
+                if observed is not None:  # whatever ends this call after the reply, its row keeps the outcome
+                    exc._model_response = observed
+                raise
 
         request = AttemptRequest(model=model, provider="claudexor", force_unknown_reservation=True,
             drive_root=getattr(ctx, "budget_drive_root", None) or ctx.drive_root,
             task_id=task_id_for_artifacts(ctx), category="image_generation", source="imagegen")
         result = execute_physical_attempt(request, receive, before_dispatch=prepare,
-                                          extractor=lambda result: _usage(result, request_kind="image"))
+                                          extractor=lambda result: model_operation_usage(result, request_kind="image"))
         # The shared accounting wrapper preserves a useful response even if its
         # ledger write fails. Such a response may be retained, but cannot be ACKed.
         capture = last_physical_attempt_capture()
@@ -680,7 +705,8 @@ def _generate_subscription_image(ctx: ToolContext, model: str, payload: dict) ->
         if not accounted:
             recovery["warnings"] = ["Original accounting is pending; use recover_image before acknowledging custody."]
         return _retain_subscription_result(ctx, result, raw_result, model=model, request_id=request_id, facts=recovery,
-            acknowledge=(lambda: _acknowledge_image(operation_id, recovery["response_ref"], gateway)) if accounted else None)
+            acknowledge=(lambda: _acknowledge_image(operation_id, recovery["response_ref"], gateway)) if accounted else None,
+            verified_images=result.verified_images)
     except ClaudexorModelNotDispatched:
         if raw_result:
             capture = last_physical_attempt_capture()

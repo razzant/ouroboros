@@ -30,8 +30,8 @@ from ouroboros._usage_response import (
     _METADATA_CARRIER_KEYS, _PRICE_AMOUNTS, _billing_reports, _confirmed_zero_bill, _reconcile_failure_price,
     _reported_token_count, _reported_token_usage, _reported_usage_empty, _response_failed, _valid_count,
     _work_counter_items, cache_write_split, cache_write_total,
-    chat_usage_fields, chat_usage_receipt, failed_chat_completion, merge_usage_reports, nontext_counts, observed_processing_mode,
-    physical_failure_evidence,
+    chat_usage_fields, chat_usage_receipt, failed_chat_completion, merge_usage_reports, model_response_fields,
+    nontext_counts, observed_processing_mode, physical_failure_evidence,
     physical_timing_fields, processing_receipt, provider_cost_value, provider_failure_payload, provider_token_counts,
     provider_tool_work, refusal_body_conflicts, refusal_conflicts, reply_upstream, reported_price,
     stream_attempt_receipt, stream_shows_work, text_token_counts, update_snapshot, usage_from_response,
@@ -478,6 +478,7 @@ def unresolved_fields(reservation, reason, token_source):
     except Exception:
         safe_reason = "provider_outcome_unknown:redaction_failed"
     return dict(reason=safe_reason[:500], **chat_usage_fields(token_source, reservation.attempt_id),
+                **model_response_fields(token_source, reservation),
                 **physical_timing_fields(token_source, reservation.attempt_id))
 
 
@@ -857,12 +858,10 @@ def settlement_fields(reservation, usage, cost_usd, cost_final, *, estimate_cost
     """Normalize reported usage before the monetary transaction; no live pricing I/O."""
     normalized = dict(usage or {})
     credit = raw_fields(normalized, normalized.get(OPERATION)) if reservation.provider == "claudexor" else {}
-    for key in HOST_USAGE_FIELDS:
-        normalized.pop(key, None)  # only the engine adapter supplies validated raw admission evidence
+    for key in (*HOST_USAGE_FIELDS, "duration_ms", "ttft_ms"):
+        normalized.pop(key, None)  # Host admission and measurement cannot come from provider usage.
     # Only this attempt's own host measurement (its reply or raised send) is timing; a usage dict's is no evidence.
     # Without a carrier there is nothing to bind, so the reservation's id is never read (as for a token witness).
-    normalized.pop("duration_ms", None)
-    normalized.pop("ttft_ms", None)
     if token_source is not None:
         normalized.update(physical_timing_fields(token_source, reservation.attempt_id))
     evidence = copy.deepcopy(normalized.get("cost_evidence") or {})
@@ -996,5 +995,6 @@ def settlement_fields(reservation, usage, cost_usd, cost_final, *, estimate_cost
             "price_source", "cost_invalid", "response_provider", "duration_ms", "ttft_ms",
             "cache_write_tokens_by_ttl", "cache_write_tokens_invalid")
            if key in normalized},
+        **model_response_fields(token_source if token_source is not None else usage, reservation),
         **credit,
     )

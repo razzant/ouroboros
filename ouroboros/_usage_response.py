@@ -663,15 +663,36 @@ class PhysicalTiming(dict):
     same name is a plain dict, never read as timing. A dict, so a reply carrying it stays JSON."""
 
 
-def stamp_physical_timing(carrier: Any, started_mono: float) -> None:
+class ModelResponse(dict):
+    """An adapter's attempt-local result or recovered usage, with evidence outside the wire keys."""
+
+    def __init__(self, body: dict, attempt_id: str, observation: dict) -> None:
+        super().__init__(body)
+        self.model_observation = attempt_id, observation
+
+
+def model_response_fields(source: Any, reservation: Any) -> dict:
+    if isinstance(source, BaseException):
+        source = getattr(source, "_model_response", None)
+    if isinstance(source, ModelResponse):
+        attempt_id, observation = source.model_observation
+        if attempt_id and attempt_id == reservation.attempt_id:
+            return {"model_response": observation}
+    return {}
+
+
+def stamp_physical_timing(carrier: Any, started_mono: float, *, ended_mono: float | None = None) -> None:
     """Bind the time since ``started_mono`` to the attempt now sending, on its reply or the error it raised.
     A carrier taking neither the dict slot nor an attribute keeps its time unknown."""
     from ouroboros.usage_accounting import last_physical_attempt_capture
 
-    timing = PhysicalTiming(attempt_id=str(getattr(last_physical_attempt_capture(), "attempt_id", "") or ""),
-                            duration_ms=round(max(0.0, time.monotonic() - started_mono) * 1000))
+    end = time.monotonic() if ended_mono is None else ended_mono
+    attempt_id = (carrier.model_observation[0] if isinstance(carrier, ModelResponse)
+                  else str(getattr(last_physical_attempt_capture(), "attempt_id", "") or ""))
+    timing = PhysicalTiming(attempt_id=attempt_id,
+                            duration_ms=round(max(0.0, end - started_mono) * 1000))
     try:
-        if isinstance(carrier, dict):
+        if isinstance(carrier, dict) and not isinstance(carrier, ModelResponse):
             carrier["_physical_timing"] = timing
         else:
             object.__setattr__(carrier, "_physical_timing", timing)
@@ -696,10 +717,13 @@ def stream_shows_work(receipt: dict) -> bool:
 
 
 def physical_timing_fields(source: Any, attempt_id: str) -> dict:
-    """Timing bound to this attempt: its stream receipt, then its dispatch timer."""
+    """Timing bound to this attempt: its stream receipt, then its dispatch timer. A send that raised may hold the
+    timer on its response, or on the model result the adapter had already received."""
     receipt = stream_attempt_receipt(source)
-    for item in (source, getattr(source, "response", None)) if isinstance(source, BaseException) else (source,):
-        timer = item.get("_physical_timing") if isinstance(item, dict) else getattr(item, "_physical_timing", None)
+    slots = ("response", "_model_response") if isinstance(source, BaseException) else ()
+    for item in (source, *(getattr(source, slot, None) for slot in slots)):
+        timer = (item.get("_physical_timing") if isinstance(item, dict) and not isinstance(item, ModelResponse)
+                 else getattr(item, "_physical_timing", None))
         for carrier in (receipt, timer if isinstance(timer, PhysicalTiming) else None):
             if isinstance(carrier, dict) and attempt_id and carrier.get("attempt_id") == attempt_id:
                 fields = {key: int(value) for key in ("duration_ms", "ttft_ms")
@@ -1566,35 +1590,3 @@ def physical_failure_evidence(root, attempt_id: str, *, payload, exc=None, respo
     except Exception as failure:
         facts["retention_gap"] = type(failure).__name__
     return facts
-
-
-def model_operation_usage(result: dict, effort: dict | None = None, *, request_kind: str = "chat") -> tuple[dict, float | None, bool]:
-    """Normalize explicit model usage; never run the generic body-error/free branch."""
-    from ouroboros.effort_evidence import model_effort_usage
-
-    counters = result.get("usage") or {}
-    cost_evidence = result.get("cost") or {}
-    cash = provider_cost_value(cost_evidence.get("cashUsd"))
-    knowledge = cost_evidence.get("knowledge")
-    cost = cash if knowledge in {"exact", "estimated"} else None
-    if knowledge == "estimated" and cost is None:
-        cost = provider_cost_value(cost_evidence.get("estimatedUsd"))
-    if request_kind == "image":
-        # Image units are not text tokens; preserve evidence without invoking
-        # the ledger's text tariff estimator when cash knowledge is unknown.
-        return {"cost_basis": "image_generation", "cost_evidence": {
-            "usage": copy.deepcopy(counters), "cost": copy.deepcopy(cost_evidence)}}, cost, cost is not None and knowledge == "exact"
-    usage = {key: counters.get(native) for key, native in (
-        ("prompt_tokens", "input_tokens"), ("completion_tokens", "output_tokens"),
-        ("cached_tokens", "cached_input_tokens"), ("cache_write_tokens", "cache_write_tokens"),
-        ("reasoning_tokens", "reasoning_tokens"))}
-    usage.update(model_effort_usage(result, effort))
-    if isinstance(result.get("processing"), dict):
-        usage["processing"] = copy.deepcopy(result["processing"])
-    if cost_evidence:
-        usage["cost_evidence"] = copy.deepcopy(cost_evidence)
-    usage["total_tokens"] = (
-        int(usage["prompt_tokens"] or 0) + int(usage["completion_tokens"] or 0)
-        if all(usage[key] is not None for key in ("prompt_tokens", "completion_tokens")) else None
-    )
-    return usage, cost, cost is not None and knowledge == "exact"
