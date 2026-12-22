@@ -26,10 +26,11 @@ from ouroboros.answer_facts import (
 )
 from ouroboros.chat_chain import resolve_row, room_keys, row_address, source_row_id
 from ouroboros.chat_references import (
-    excerpt_source_text, project_answer_text, published_question, question_key, reply_identity, resolve_history_row,
-    saved_decisions, telegram_chat_row, visible_source_reply,
+    _legacy_progress_text, excerpt_source_text, project_answer_text, published_question, question_key, reply_identity,
+    reply_role, reply_target, resolve_history_row, saved_decisions, telegram_chat_row, visible_source_reply,
 )
 from ouroboros.chat_uploads import answer_evidence
+from ouroboros.contracts.chat_id_policy import HIDDEN_CHAT_ID
 from ouroboros.dialogue_provenance import presence_metadata_binding, row_author, row_provenance
 from ouroboros.owner_relay import KIND_RELAY, owner_row_source, owner_text, quotable_owner_row
 from ouroboros.project_dialogue import owner_message_entry, owner_message_ref_is_valid
@@ -259,8 +260,9 @@ class _WorkSources:
         return {**deepcopy(value), "ref": ref, "text": text[start:end],
                 "complete": end == len(text), "next": end if end < len(text) else None}
 
-    def _visible(self, row: dict, chat: int) -> bool:
-        if not chat or not _shareable(row):
+    def _visible(self, row: dict, chat: int, *, step: bool = False) -> bool:
+        # A step stored in the hidden partition has no room of its own: membership below finds the one that shows it.
+        if not chat or not _shareable({**row, "chat_id": chat} if step and _chat(row) == HIDDEN_CHAT_ID else row):
             return False
         if chat == _chat(row) == 1 and not any(row.get(key) for key in ("task_id", "root_task_id", "parent_task_id")):
             return True
@@ -278,15 +280,15 @@ class _WorkSources:
         in_chat = facts["source"] == "chat"
         return (row, seq, in_chat) if seq < (self.upper if in_chat else self.progress_upper) else None
 
-    def _reply_room(self, message: dict, target: dict, *, main_answer: bool = False) -> int | None:
+    def _reply_room(self, message: dict, target: dict, *, main_answer: bool = False, step: bool = False) -> int | None:
         # Only an independently admitted correction may borrow its current Project's
         # visibility for this exact hop. A target's own Reply earns no such scope.
         if main_answer:
             return 1 if self.source_room == 1 else None
-        if self.source_room and self._visible(target, self.source_room):
+        if self.source_room and self._visible(target, self.source_room, step=step):
             return self.source_room
         room = self._correction_rooms.get(source_row_id(message)) if self._correction_rooms else None
-        return room if room is not None and self._visible(target, room) else None
+        return room if room is not None and self._visible(target, room, step=step) else None
 
     def _reply(self, message: dict, owner: str | None = None) -> tuple[dict | None, str | None]:
         """The exact target of a Reply and its recorded selection; ``owner``: the later message's ref its gaps name."""
@@ -297,12 +299,14 @@ class _WorkSources:
             self._gap("reply", "not_permitted", owner)
             return None, None
         try:
+            room = None
             if (resolved := self._resolve_link(ref)) is not None:
                 row, seq, in_chat = resolved
                 main_answer = _main_project_reply(row) if in_chat else ""
-                room = self._reply_room(message, row, main_answer=bool(main_answer))
-            else:
-                room = None
+                # A public step, by its stream, kind and role: never a private draft, a host line or a checkpoint.
+                step = ((not in_chat or row.get("is_progress")) and row.get("type") in {None, "", "send_message"}
+                        and reply_role(row, progress=not in_chat) == "assistant")
+                room = self._reply_room(message, row, main_answer=bool(main_answer), step=step and not in_chat)
             if room is not None:
                 if _is_decision(row):
                     if "decisions" not in self.reads:
@@ -315,13 +319,12 @@ class _WorkSources:
                     if question_key(row) and row.get("direction") == "out":
                         return self._question_reply(row, _question_terms(row)[0]), None
                 elif "conversation" in self.reads:
-                    text = main_answer or _dialogue_text(row, self.root)
-                    if text:
+                    if in_chat and (text := main_answer or _dialogue_text(row, self.root)):
                         return (self._row(row, text, chars=_OPENING_CHARS, author="Ouroboros" if main_answer else ""),
                                 self._reply_excerpt(ref, row))
-                    # An explicit Reply may point to recorded public progress, not a private draft.
-                    if row.get("direction") == "out" and row.get("role") != "system" and row.get("is_progress"):
-                        return self._row(row, excerpt_source_text(row), chars=_OPENING_CHARS), None
+                    if step and (author := reply_target(self.root, {"address": ref["address"], "row_sha256": source_row_id(row)})["author"]):
+                        text = _legacy_progress_text(row) or excerpt_source_text(row)
+                        return self._row(row, text, chars=_OPENING_CHARS, author=author), None
                 else:
                     self._gap("reply", "not_permitted", owner)
                     return None, None

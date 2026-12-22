@@ -11,6 +11,8 @@ import pytest
 from ouroboros import dialogue_store, work_sources
 from ouroboros.artifacts import attachment_manifest_projection, stage_task_attachments, task_artifact_dir_path
 from ouroboros.chat_chain import format_address, row_address
+from ouroboros.chat_references import LINEAGE_UNREAD_AUTHOR
+from ouroboros.contracts.chat_id_policy import HIDDEN_CHAT_ID
 from ouroboros.owner_mailbox import _mailbox_path, drain_owner_entries, write_owner_message
 from ouroboros.owner_relay import owner_row_source
 from ouroboros.projects_registry import create_project
@@ -137,6 +139,105 @@ def test_exact_reply_to_main_project_answer_uses_its_author_not_the_host_notice(
     assert hidden.request["work"]["reply_to"] is None and hidden.request["work"]["reply_excerpt"] is None
     assert {"kind": "reply", "code": "not_found"} in hidden.request["gaps"]
     assert passage not in json.dumps(hidden.request)
+
+
+STEP = "Halfway: the parser keeps both forms."
+# A step as the message bus records it now, and as an import keeps it from an older log (test_reply_progress_source.py).
+NARRATED = {"type": "send_message", "is_progress": True, "direction": "out", "role": "assistant",
+            "system_type": "model_narration", "format": "markdown", "text": STEP, "content": STEP}
+IMPORTED = {"type": "send_message", "content": STEP}
+CHILD = "child survey (mapper) of atlas"
+
+
+def _step(root, stamp, fields, *, chat, stream="progress"):
+    record = {"chat_id": chat, "ts": _stamp(stamp), "task_id": "survey", **fields}
+    return dialogue_store.append(root, stream, record, emit_live=False).row
+
+
+@pytest.mark.parametrize("home", ["main", "project", "hidden"])
+@pytest.mark.parametrize(("fields", "author"), [
+    (NARRATED, LINEAGE_UNREAD_AUTHOR),
+    ({**NARRATED, "delegation_role": "subagent", "parent_task_id": "atlas", "root_task_id": "atlas",
+      "subagent_role": "mapper"}, CHILD),
+    (IMPORTED, LINEAGE_UNREAD_AUTHOR),
+    ({**IMPORTED, "parent_task_id": "atlas", "subagent_task_id": "survey", "subagent_role": "mapper"}, CHILD),
+], ids=["current", "current-child", "imported", "imported-child"])
+def test_a_reply_to_a_public_step_gives_the_words_and_author_the_lead_reads(tmp_path, home, fields, author):
+    from ouroboros.chat_references import ingress_reply, reply_target, stored_reply
+    from ouroboros.projects_registry import bind_task_to_project
+
+    project = create_project(tmp_path, "survey-room", settings={})
+    room = 1 if home == "main" else project["chat_id"]
+    chat, neighbour = HIDDEN_CHAT_ID if home == "hidden" else room, "Unselected step of the same work"
+    step = _step(tmp_path, 1, fields, chat=chat)
+    _step(tmp_path, 2, {key: neighbour if value == STEP else value for key, value in fields.items()}, chat=chat)
+    if home == "hidden":  # a step of the hidden partition shows only in the Project its work is bound to
+        bind_task_to_project(tmp_path, fields.get("parent_task_id", "survey"), project["id"], room,
+                             origin={"absent": "system"})
+    reply = stored_reply(ingress_reply(tmp_path, {"reply_to": _reply(step)["address"]}))
+    lead = reply_target(tmp_path, reply)
+    # Acceptance attests a passage of chat speech alone, so one recorded on a step is not passed on.
+    owner = _row(tmp_path, 3, "Go on from this step", chat=room,
+                 reply_to={**reply, "excerpt": {"text": "Halfway", "start_utf16": 0}})
+    task = _send(tmp_path, owner)
+    ctx = _ctx(tmp_path, task, project="" if home == "main" else project["id"])
+    view = work_sources.open_work_sources(task, ctx=ctx, reads=["conversation"])
+    work, gaps = view.request["work"], view.request["gaps"]
+    assert work["reply_to"], gaps
+    shown = next(row for row in view.request["conversation"]["rows"] if row["ref"] == work["reply_to"])
+    for read in (lead, shown, view.read_source(work["reply_to"])):
+        assert (read["text"], read["author"]) == (STEP, author)
+    assert work["reply_excerpt"] is None and all(gap["kind"] != "reply" for gap in gaps)
+    assert neighbour not in json.dumps(view.request)
+    for reads in (["decisions"], []):
+        closed = work_sources.open_work_sources(task, ctx=ctx, reads=reads).request
+        assert closed["work"]["reply_to"] is None and {"kind": "reply", "code": "not_permitted"} in closed["gaps"]
+        assert STEP not in json.dumps(closed)
+
+
+@pytest.mark.parametrize(("home", "bound", "stream", "fields"), [
+    ("own", "", "progress", {**NARRATED, "role": "system", "system_type": "host_progress"}),
+    ("own", "", "progress", {**IMPORTED, "role": "system"}),
+    ("own", "", "progress", {"type": "task_checkpoint", "system_type": "task_checkpoint", "text": STEP, "content": STEP}),
+    ("hidden", "", "progress", NARRATED),
+    ("hidden", "other", "progress", NARRATED),
+    ("other", "", "progress", NARRATED),
+    ("hidden", "own", "chat", {"direction": "out", "role": "assistant", "text": STEP}),
+    ("hidden", "own", "chat", NARRATED),
+], ids=["host-line", "imported-host-line", "checkpoint", "hidden-without-a-project", "hidden-in-another-project",
+        "step-of-another-project", "hidden-chat-row", "hidden-chat-with-progress-flag"])
+def test_a_reply_opens_neither_a_host_line_nor_a_step_its_room_does_not_show(tmp_path, home, bound, stream, fields):
+    from ouroboros.projects_registry import bind_task_to_project
+
+    projects = {name: create_project(tmp_path, name, settings={}) for name in ("own", "other")}
+    rooms = {"hidden": HIDDEN_CHAT_ID, **{name: project["chat_id"] for name, project in projects.items()}}
+    row = _step(tmp_path, 1, fields, chat=rooms[home], stream=stream)
+    if bound:
+        bind_task_to_project(tmp_path, "survey", projects[bound]["id"], rooms[bound], origin={"absent": "system"})
+    task = _send(tmp_path, _row(tmp_path, 2, "Go on from this step", chat=rooms["own"], reply_to=_reply(row)))
+    ctx = _ctx(tmp_path, task, project=projects["own"]["id"])
+    request = work_sources.open_work_sources(task, ctx=ctx, reads=["conversation"]).request
+    assert request["work"]["reply_to"] is None and {"kind": "reply", "code": "not_found"} in request["gaps"]
+    assert STEP not in json.dumps(request)
+
+
+def test_a_later_message_to_a_moved_work_links_the_step_its_project_shows(tmp_path):
+    from ouroboros.projects_registry import bind_task_to_project
+
+    project = create_project(tmp_path, "survey-room", settings={})
+    chat, opening = project["chat_id"], _row(tmp_path, 1, "Start the survey")
+    task = _send(tmp_path, opening)
+    step = _step(tmp_path, 2, {**NARRATED, "task_id": task["id"]}, chat=HIDDEN_CHAT_ID)
+    ref, text = owner_row_source(opening)
+    bind_task_to_project(tmp_path, task["id"], project["id"], chat, origin={"ref": ref, "text": text})
+    task.update(chat_id=chat, project_id=project["id"])
+    later = _row(tmp_path, 3, "Keep both forms", chat=chat, reply_to=_reply(step))
+    task["metadata"]["owner_corpus"] = [{**owner_row_source(later)[0], "source": "direct_incoming"}]
+    view = work_sources.open_work_sources(task, ctx=_ctx(tmp_path, task, project=project["id"]), reads=["conversation"])
+    correction, = view.request["corrections"]
+    assert correction["reply_to"], view.request["gaps"]
+    target = view.read_source(correction["reply_to"])
+    assert (target["text"], target["author"]) == (STEP, LINEAGE_UNREAD_AUTHOR)
 
 
 @pytest.mark.parametrize("stamps", [(32, 21, 33), (23, 23, 23)], ids=["out-of-time-order", "equal-times"])
