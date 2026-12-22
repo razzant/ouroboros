@@ -1,4 +1,4 @@
-"""The Context destination, real local gateway and retained requests in a disposable install."""
+"""The two rail destinations, real local gateway and retained requests in a disposable install."""
 from __future__ import annotations
 
 import pytest
@@ -29,6 +29,10 @@ def _seed(root):
             text = story if task != 'observatory' else story + ('A quiet hour of observation. ' * 42000) + '\n\nЗвездочёт'
             payload['messages'][0]['content'][0]['text'] = text
             _dispatch(root, task, payload=payload, category=category)
+    notes = root / 'memory' / 'knowledge' / 'people'
+    notes.mkdir(parents=True, exist_ok=True)
+    (notes / 'observer.md').write_text('---\ntype: person\ntitle: Mira\nsummary: Night observer\n---\n\n' + story,
+                                      encoding='utf-8')
 
 
 def _visit(page, kind):
@@ -45,13 +49,13 @@ def _journey(page, url, *, long_read):
             images.append(r.url) if 'library-image' in r.url else None)
     page.goto(url, wait_until='domcontentloaded')
     page.locator('#chat-input').wait_for()
-    _visit(page, 'context')
+    _visit(page, 'memory')
     page.locator('[data-library-cancel]').click()
     page.locator('#page-chat.active').wait_for()
     assert not calls
-    _visit(page, 'context')
+    _visit(page, 'memory')
     page.locator('[data-library-continue]').click()
-    page.locator('[data-library-item]').first.click()
+    page.locator('[data-library-item]').filter(has_text='Mira').first.click()
     page.locator('.library-article h1').filter(has_text='winter observatory').wait_for()
     page.locator('.library-article .md-table').wait_for()
 
@@ -86,6 +90,10 @@ def _journey(page, url, *, long_read):
     if page.viewport_size['width'] < 720:
         page.keyboard.press('Escape')
         page.locator('[data-library-search]').wait_for()
+    _visit(page, 'context')
+    assert not page.locator('#page-memory .library-article').count()
+    assert all(call['kind'] == 'memory' for call in calls)
+    page.locator('[data-library-continue]').click()
     page.locator('[data-library-item]').first.wait_for()
     assert len(set(page.locator('[data-library-item]').all_inner_texts())) >= 3
     page.locator('[data-library-search]').fill('observatory' if long_read else 'catalogue')

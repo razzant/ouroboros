@@ -25,12 +25,12 @@ function pending() {
     return { calls, send };
 }
 
-test('Context: Cancel never requests even the private list', t => {
+for (const kind of ['memory', 'context']) test(`${kind}: Cancel never requests even the private list`, t => {
     const { root, get } = fixture(t);
     let cancelled = 0;
     const service = pending();
-    const dispose = mountLibraryReader(root, 'context', { list: service.send, read: service.send, onCancel: () => { cancelled++; } });
-    assert.match(root.textContent, /private conversations/);
+    const dispose = mountLibraryReader(root, kind, { list: service.send, read: service.send, onCancel: () => { cancelled++; } });
+    assert.match(root.textContent, kind === 'memory' ? /incomplete or mistaken/ : /private conversations/);
     get('[data-library-cancel]').onclick();
     dispose();
     assert.equal(cancelled, 1);
@@ -41,7 +41,7 @@ test('Context: Cancel never requests even the private list', t => {
 test('paging crosses empty pages, preserves a notice, and stale searches cannot replace the list', async t => {
     const { root, get } = fixture(t);
     const { calls, send } = pending();
-    const dispose = mountLibraryReader(root, 'context', { list: send, read: assert.fail });
+    const dispose = mountLibraryReader(root, 'memory', { list: send, read: assert.fail });
     get('[data-library-continue]').onclick();
     calls[0].resolve({ items: [], next_cursor: 'after', notice: 'Some records unavailable.' });
     await tick();
@@ -99,7 +99,7 @@ test('a previous selection, or a request that outlives the page, can never paint
 test('selecting a refreshed row with the same id rereads the document', async t => {
     const { root, get } = fixture(t);
     let reads = 0;
-    const dispose = mountLibraryReader(root, 'context', {
+    const dispose = mountLibraryReader(root, 'memory', {
         list: async () => ({ items: [{ id: 'm', title: 'Note' }] }),
         read: async () => ({ text: ++reads === 1 ? 'First' : 'Corrected' }),
     });

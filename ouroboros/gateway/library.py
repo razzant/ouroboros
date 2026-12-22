@@ -22,7 +22,7 @@ def _problem(status: int, code: str, message: str) -> JSONResponse:
 def _selection(body: dict) -> bool:
     if not isinstance(body, dict) or body.get('acknowledged') is not True:
         return False
-    if body.get('kind') != 'context':
+    if body.get('kind') not in ('context', 'memory'):
         return False
     fields = body.keys() - {'kind', 'acknowledged'}
     if 'id' in fields:
@@ -32,8 +32,9 @@ def _selection(body: dict) -> bool:
 
 
 def _read(drive: Path, body: dict) -> JSONResponse:
-    from ouroboros import reader_context as source
+    from ouroboros import reader_context, reader_memory
 
+    source = reader_context if body['kind'] == 'context' else reader_memory
     try:
         result = (source.read_item(drive, body['id']) if 'id' in body else
                   source.list_items(drive, query=body.get('query', ''), cursor=body.get('cursor', '')))

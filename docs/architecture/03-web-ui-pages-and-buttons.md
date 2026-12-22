@@ -1,6 +1,6 @@
 # 3. Web UI Pages & Buttons
 
-One SPA (no build): desktop, browser, Docker, Telegram, phone, Linux fallback. Rooms, composer, cards, widgets, dashboard, logs, costs, files, extensions, settings; local only: Context request history. [DESIGN](../DESIGN.md): visuals; [CLIENT_CONTRACT](../CLIENT_CONTRACT.md): meaning. The host stamps placement, outcome, receipts and liveness; text, timing and lists confer no authority.
+One SPA (no build): desktop, browser, Docker, Telegram, phone, Linux fallback. Rooms, composer, cards, widgets, dashboard, logs, costs, files, extensions, settings; local only: Context and Memory. [DESIGN](../DESIGN.md): visuals; [CLIENT_CONTRACT](../CLIENT_CONTRACT.md): meaning. The host stamps placement, outcome, receipts and liveness; text, timing and lists confer no authority.
 
 ### SPA shape and host bridges
 
@@ -134,9 +134,9 @@ Unread is the room's revision (`visible_revision`; Main `main_visible_revision`,
 
 An inert room `task_evidence` preserves terminal results on reload even as the only terminal row visible; no chat quota, row identity or liveness. Quiz-bound `owner_wait` and Project question details project separately; one recorded answer ends both waits. Confirmed pauses leave task-keyed System rows (`pause_notices`, §5).
 
-### Context
+### Context and Memory
 
-`library_pages.js` mounts `library_reader.js` only on a visit. Leaving discards the private view. The warning precedes even list reads. `gateway/library.py` admits direct local reads only (§4), offloads selection and serialization, and keeps search terms and IDs out of URLs. `reader_context.py` lists physical attempts from the usage store and opens the retained redacted request, not the model's answer. No model calls, indexer or history export.
+`library_pages.js` mounts `library_reader.js` only on a visit. Leaving discards the private view. The warning precedes even list reads. `gateway/library.py` admits direct local reads only (§4), offloads selection and serialization, and keeps search terms and IDs out of URLs. `reader_context.py` lists physical attempts from the usage store and opens the retained redacted request, not the model's answer. `reader_memory.py` lists current documents, global notes and Chronicle records independently of the optional widgets. On name-only locking filesystems a Chronicle read takes the normal store lock and may catch up the derived index; it never edits the journal. No model calls, indexer or history export.
 
 ### Files
 

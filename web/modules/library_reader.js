@@ -1,4 +1,4 @@
-/** A private Context visit. The interstitial comes before even a
+/** Context and Memory share one session. The interstitial comes before even a
  * catalogue read. No private query, text, item id or consent goes to storage. */
 import { bindDocumentFind, presentText } from './library_reader_text.js';
 import { compactModel } from './harness_presentation.js';
@@ -240,7 +240,7 @@ function createReader(pane, kind, read) {
         tools.hidden = false;
         draw('formatted');
     }
-    status.textContent = 'Choose a call to read its request.';
+    status.textContent = kind === 'context' ? 'Choose a call to read its request.' : 'Choose a document to read it here.';
     return { show, destroy() {
         doc.removeEventListener('keydown', shortcut);
         request?.abort();
@@ -257,7 +257,7 @@ function dateOf(ts) {
     return Number.isNaN(date.getTime()) ? null : date;
 }
 
-function rowFor(doc, item) {
+function rowFor(doc, item, calls) {
     const button = doc.createElement('button');
     button.className = 'section-row';
     button.type = 'button';
@@ -266,13 +266,13 @@ function rowFor(doc, item) {
         <span class="library-line"><span class="section-row-title" dir="auto"></span><time class="section-row-answer"></time></span>
         <span class="section-row-answer library-sub" dir="auto"></span><span class="section-row-answer library-detail" dir="auto"></span>
         </span><span class="section-row-end" aria-hidden="true">${SHELL_ICONS.chevron}</span>`;
-    button.querySelector('.section-row-title').textContent = compactModel(item.title);
-    button.title = `${item.title}\n${item.id}`;
+    button.querySelector('.section-row-title').textContent = calls ? compactModel(item.title) : item.title;
+    if (calls) button.title = `${item.title}\n${item.id}`;
     const date = dateOf(item.ts);
     if (date) {
         const time = button.querySelector('time');
         time.dateTime = item.ts;
-        time.textContent = date.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+        time.textContent = date.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', second: calls ? '2-digit' : undefined });
         time.title = date.toLocaleString();
     }
     button.querySelector('.library-sub').textContent = item.subtitle || '';
@@ -282,7 +282,7 @@ function rowFor(doc, item) {
 
 /** Each cursor appends to this query only. A changed search retires even an
  * uncooperative pending page before the debounce starts. */
-function bindCatalogue(shell, list, select) {
+function bindCatalogue(shell, kind, list, select) {
     const doc = shell.ownerDocument;
     const search = shell.querySelector('[data-library-search]');
     const groups = shell.querySelector('.section-list');
@@ -310,7 +310,7 @@ function bindCatalogue(shell, list, select) {
             groups.append(section);
             group = key;
         }
-        const row = rowFor(doc, item);
+        const row = rowFor(doc, item, kind === 'context');
         if (item.id === chosenId) row.setAttribute('aria-current', 'page');
         row.onclick = () => {
             groups.querySelector('[aria-current="page"]')?.removeAttribute('aria-current');
@@ -345,7 +345,7 @@ function bindCatalogue(shell, list, select) {
         if (page.notice) notice.textContent = page.notice;
         cursor = page.next_cursor || '';
         status.textContent = rows || cursor ? '' : search.value.trim() ? 'No matches.'
-            : 'No saved calls.';
+            : kind === 'context' ? 'No saved calls.' : 'No documents available.';
         more.textContent = 'Show more';
         more.disabled = false;
         more.hidden = !cursor;
@@ -378,9 +378,10 @@ function bindCatalogue(shell, list, select) {
 }
 
 function openLibrary(root, kind, { list, read }) {
+    const calls = kind === 'context';
     root.innerHTML = `<div class="section-shell" data-section-view="auto">
         <div class="section-rail scroll-fade-y library-list">
-            ${searchField('Model, task or call ID', 'search')}
+            ${searchField(calls ? 'Model, task or call ID' : 'Search memory', 'search')}
             <p class="library-note" role="note" data-i18n-authored></p>
             <div class="section-list" data-i18n-authored></div>
             <div class="library-list-status" role="status"></div>
@@ -408,12 +409,12 @@ function openLibrary(root, kind, { list, read }) {
         const alone = shell.dataset.sectionView === 'page' && !sectionHoldsTwoPanes(root);
         if (alone && !layers?.has(id)) {
             layers?.push({ id, el: pane, page: true, focus: false, modal: false, opener: null,
-                back: { label: 'Context' }, onClose: back });
+                back: { label: calls ? 'Context' : 'Memory' }, onClose: back });
         } else if (!alone) layers?.remove(id);
     }
     const observer = new ResizeObserver(resize);
     observer.observe(root);
-    const offList = bindCatalogue(shell, list, (item, button) => {
+    const offList = bindCatalogue(shell, kind, list, (item, button) => {
         listTop = rail.scrollTop;
         const reopen = shell.dataset.sectionView === 'auto' && chosen === button;
         chosen = button;
@@ -434,10 +435,12 @@ function openLibrary(root, kind, { list, read }) {
 
 /** Mount only while this place is shown. Leaving drops the entire private view. */
 export function mountLibraryReader(root, kind, options) {
+    const memory = kind === 'memory';
     root.innerHTML = `<div class="library-gate scroll-fade-y">
         <section class="ui-card library-permission">
-            <h2>These are private requests</h2>
-            <p>Saved model requests may contain private conversations, files and personal information. Only continue if you can read them privately.</p>
+            <h2>${memory ? 'This is private memory' : 'These are private requests'}</h2>
+            <p>${memory ? 'These records may contain personal information, private conversations and Ouroboros’s own interpretations of people and events. Some observations may be incomplete or mistaken.'
+        : 'Saved model requests may contain private conversations, files and personal information. Only continue if you can read them privately.'}</p>
             <div class="ui-section-actions">
                 <button type="button" class="btn btn-default" data-library-cancel>Cancel</button>
                 <button type="button" class="btn btn-default" data-primary data-library-continue>Continue</button>

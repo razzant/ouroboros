@@ -21,7 +21,7 @@ except ImportError:  # pragma: no cover - Python 3.10 compatibility.
 
 
 class LibraryRequest(TypedDict):
-    kind: Literal['context']
+    kind: Literal['context', 'memory']
     acknowledged: bool
     query: NotRequired[str]
     cursor: NotRequired[str]

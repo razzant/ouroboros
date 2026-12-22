@@ -7,6 +7,10 @@ export function initContext(ctx) {
     return libraryPage(ctx, 'page-context', { page: 'context', named: false });
 }
 
+export function initMemory(ctx) {
+    return libraryPage(ctx, 'page-memory', { page: 'memory', named: false });
+}
+
 function libraryPage({ state, showPage }, id, header) {
     const section = document.createElement('div');
     section.id = id;

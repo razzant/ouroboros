@@ -263,7 +263,7 @@ ACTIONABLE = """() => { const check = document.getElementById('nav-version-check
 
 # The rail's one place per destination, in registry order (pages.js): the sections, then the two system rows;
 # Extensions opens through Settings (owner 24.11).
-DESTINATIONS = ["circles", "files", "widgets", "context", "dashboard", "settings"]
+DESTINATIONS = ["circles", "files", "widgets", "context", "memory", "dashboard", "settings"]
 
 # The same set on the entire sidebar, not only the rail: the rail (with the drawer's × first) leads in DOM order ahead
 # of Main's row and the Projects, with no duplicate destination left standing in the old rows (v7.7.0's Utilities

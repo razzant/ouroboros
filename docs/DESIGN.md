@@ -1575,9 +1575,9 @@ an older Failed remains that task's result even after a different task succeeds.
 
 **Private reading.**
 
-On a desk the document, Source and toolbar share a wider measure than a chat attachment. Text size changes the reading text alone, in both views and full screen. The setting stores only the size, never a document, title, query or consent.
+On a desk the document, Source and toolbar share a wider measure than a chat attachment. Text size changes the reading text alone, in both views and full screen. Both libraries share that choice on this device. The setting stores only the size, never a document, title, query or consent.
 
-A visit starts with a privacy notice and Cancel or Continue before any names appear. Context lists attempts, including failed ones. Search the list, open one continuous document, find words in it, or read its source. Full screen clears both rails and centres the text; returning keeps the passage. On a narrow surface Back restores the list at the selected row. Leaving the page clears private content. These pages are local; a small screen does not imply remote access.
+Context and Memory share one reader. A visit starts with a privacy notice and Cancel or Continue before any names appear. Memory explains that observations about people may be mistaken. Context lists attempts, including failed ones; Memory offers a library, including People. Search the list, open one continuous document, find words in it, or read its source. Full screen clears both rails and centres the text; returning keeps the passage. On a narrow surface Back restores the list at the selected row. Leaving the page clears private content. These pages are local; a small screen does not imply remote access.
 
 **Chat attachments.**
 
@@ -3909,7 +3909,7 @@ on a narrow card the work takes `Main Chat`'s place, keeping that label for read
 Ouroboros voice: the strong crimson while Main is where you are, else the voice's calm note tint; then the Projects,
 the column's only scroller, down to the version
 (no heading, collapse or unread total). Outside the column, at its start, the rail (the room or the drawer's column
-gives its width): Circles, Files, Widgets and Context at its top, Dashboard and Settings at its foot, each a glyph whose word
+gives its width): Circles, Files, Widgets, Context and Memory at its top, Dashboard and Settings at its foot, each a glyph whose word
 is its accessible name, chosen in the strong crimson. The version is the column's foot line under the Projects, a
 rail row tall so its centre is Settings', in the meta ink, the number on the Project names' line, the
 Update indicator (ยง4) ending it, and the update check (no Check button): beside it the check's
@@ -4089,7 +4089,7 @@ place shows that destination after the arrow on a desk, in the same capsule (`โ€
 follows it. The page's name and controls win the row: the return yields first, its words ending in an ellipsis, and a
 narrow row keeps the round arrow, as do a level's Back, a move inside one place and the stack layout. Two panes put it over the page column; one
 column replaces the leading picture. A model role names its destination (Consciousness model), distinct from its
-return. Docked, a place the rail names by a glyph alone says its name: Circles, Widgets and Context at the band's start, the
+return. Docked, a place the rail names by a glyph alone says its name: Circles, Widgets, Context and Memory at the band's start, the
 Dashboard over its list; Files keeps its location, Settings its search.
 Tabs or Files' location lead its band, actions end it, at one height and shape. Outside chat, controls share the content's leading inset, centred in native chrome or
 18px below a browser's top. Rails use the shared fade;

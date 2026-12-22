@@ -1,4 +1,4 @@
-/* Context: the shell's list, then a single reading measure shared
+/* Context and Memory: the shell's list, then a single reading measure shared
    by the page and its expanded window. No archive data in the surrounding UI. */
 .library-body,
 .library-panel {
