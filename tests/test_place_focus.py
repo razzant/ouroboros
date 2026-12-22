@@ -99,6 +99,37 @@ def test_capture_before_attention_and_replay(focus, monkeypatch, state, facts, e
         assert replay == result
 
 
+def test_capture_and_its_replay_leave_the_prompt_only_reads_to_the_run(focus, monkeypatch):
+    """#5597: capturing an event, and capturing it again on replay, reads only what hearing, the money question and
+    the room row use. The turn's own run still reads its previous turn, the work here and the speaker's pages."""
+    from ouroboros import dialogue_store, knowledge, place_intake, presence_context, presence_runner
+    root, _place, admission, event = focus
+    reads = []
+
+    def spy(owner, name):
+        real = getattr(owner, name)
+
+        def read(*args, **kwargs):
+            reads.append(name)
+            return real(*args, **kwargs)
+        monkeypatch.setattr(owner, name, read)
+
+    for owner, name in ((presence_runner, "current_previous_turn"), (presence_context, "_own_work_section"),
+                        (place_intake, "conversation_work_section"), (knowledge, "speaker_pages")):
+        spy(owner, name)
+    captured = capture_presence_event(admission, event, drive_root=root)
+    replayed = capture_presence_event(admission, event, drive_root=root)
+    assert reads == [] and len(list(dialogue_store.iter_rows(root, "chat"))) == 1
+    run = _build_task(admission, event, drive_root=root, staged_files=())
+    assert sorted(set(reads)) == ["_own_work_section", "conversation_work_section", "current_previous_turn",
+                                  "speaker_pages"]
+    assert run["metadata"]["focus_work_here"] == "Already started: task1" and "key" in run["metadata"]["focus"]["actor"]
+    for task in (captured, replayed):
+        assert "focus_work_here" not in task["metadata"] and "key" not in task["metadata"]["focus"]["actor"]
+    del run["metadata"]["focus_work_here"], run["metadata"]["focus"]["actor"]["key"]
+    assert run == captured == replayed  # everything else a capture holds is its run's own
+
+
 def test_identity_conflict_and_legacy_facts(focus):
     root, place, admission, event = focus
     capture_presence_event(admission, event, drive_root=root)
@@ -451,7 +482,7 @@ def test_new_host_payload_captures_before_attention(focus, monkeypatch, state, f
     monkeypatch.setattr("ouroboros.presence_admission.focus_enabled", lambda _r: enabled)
     monkeypatch.setattr("ouroboros.presence_admission.focus_allowance", lambda _r: {
         "status": "available" if available else "exhausted", "remaining_usd": 2 if available else 0})
-    async def authenticated(*_args):
+    async def authenticated(*_args, intake=False):
         return "bridge", {}
     monkeypatch.setattr(host_service, "_authenticated", authenticated)
     calls = []
@@ -529,7 +560,7 @@ def test_a_spent_total_budget_hears_a_paid_wake_and_starts_a_free_one(focus, mon
     from ouroboros.task_results import load_task_result
     root, _place, admission, event = focus
     tariffs = _spend(monkeypatch, model, spent, local)
-    async def authenticated(*_args):
+    async def authenticated(*_args, intake=False):
         return "bridge", {}
     monkeypatch.setattr(host_service, "_authenticated", authenticated)
     calls = []
@@ -575,7 +606,7 @@ def test_at_a_spent_total_budget_a_routed_arrival_is_heard_and_a_live_author_sti
             return place_intake.ROUTE_TO_MIND, ""
         return place_intake.HANDED_TO_AUTHOR, "author-1"
     monkeypatch.setattr(place_intake, "offer_arrival", offer)
-    async def authenticated(*_args):
+    async def authenticated(*_args, intake=False):
         return "bridge", {}
     monkeypatch.setattr(host_service, "_authenticated", authenticated)
     calls = []
@@ -590,7 +621,8 @@ def test_at_a_spent_total_budget_a_routed_arrival_is_heard_and_a_live_author_sti
         routed = client.post("/presence/turn", json=body("routed", ["direct_message"]))  # a follow-up, no wake match
         authored = client.post("/presence/turn", json=body("mention", ["mention"]))
     assert routed.json()["outcome"] == authored.json()["outcome"] == "silent", (routed.text, authored.text)
-    assert offers == [("routed", True), ("mention", True)] and not calls
+    # The routed one is offered again after its money: an author may have started reading meanwhile.
+    assert offers == [("routed", True), ("routed", True), ("mention", True)] and not calls
     attention = _place_attention(root)
     assert attention["routed"]["reason"] == "budget_exhausted"
     assert (attention["mention"]["reason"], attention["mention"]["recipient"]) == ("current_author", "author-1")
@@ -650,7 +682,7 @@ def test_off_retry_keeps_unknown_attempt_custody(focus, monkeypatch):
     task = capture_presence_event(admission, event, drive_root=root)
     write_task_result(root, task["id"], "running", metadata=task["metadata"])
     monkeypatch.setattr("ouroboros.presence_admission.focus_enabled", lambda _r: False)
-    async def authenticated(*_args):
+    async def authenticated(*_args, intake=False):
         return "bridge", {}
     monkeypatch.setattr(host_service, "_authenticated", authenticated)
     calls = []

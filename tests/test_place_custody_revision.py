@@ -12,6 +12,9 @@ import pytest
 from ouroboros import conversation_lease as leases
 from ouroboros.place_intake import offer_to_author, settle_heard, decide_attention
 from ouroboros.presence_runner import capture_presence_event, presence_turn_replay
+from supervisor import conversation_lane, worker_pool_lifecycle, workers
+from tests.test_conversation_lane_presence import _hand_over, _join_refill, lane as lane  # noqa: F401 -- fixture
+from tests.test_owner_wait_pool import Process, pool as pool  # noqa: F401 -- fixture
 from tests.test_place_focus import focus as focus, task_for
 
 
@@ -840,23 +843,30 @@ def test_a_carried_version_2_author_answers_early_from_its_carrier(v2, monkeypat
     Here the v2 event is admitted to a READY conversation-lane carrier (executor ``worker``), never the degraded
     executor a TestClient Host otherwise uses; this test is that carrier: it runs the real worker body, which
     re-admits the turn and runs the production agent, and hands its frames to the server's handlers. The Host
-    answers ``continuing`` before the author's first model call finishes. As in a booted server, the
-    process owns this root's live queue before its pool arms (``queue.init`` precedes ``spawn_workers``), so the
-    admitted row really lands in this root's snapshot before the carrier takes it."""
+    answers ``continuing`` before the author's first model call finishes and while the spare's replacement is still
+    starting (#5597). As in a booted server, the process owns this root's live queue before its pool arms
+    (``queue.init`` precedes ``spawn_workers``), so the admitted row really lands in this root's snapshot before
+    the carrier takes it."""
     import os
 
     from ouroboros.presence_carrier import handle_presence_turn_initial, handle_presence_turn_settled
-    from supervisor import conversation_lane, queue as supervisor_queue, workers
+    from supervisor import queue as supervisor_queue
     from supervisor.worker_process import run_worker_task
     from tests.conversation_carrier_support import isolate_lane_pool
+    from tests.worker_pool_support import affirm_ready
 
     h = v2
     slot, = isolate_lane_pool(monkeypatch, h.root, spares=1)
+    slot.proc.pid = os.getpid()  # this thread emits frames with the test process's PID
+    affirm_ready(slot)  # readiness is bound to (pid, birth), not the slot alone
     monkeypatch.setattr(supervisor_queue, "INITIALIZED", True)  # undoes host_lane's queueless Host
     monkeypatch.setattr(supervisor_queue, "OWNER_PID", os.getpid())
     monkeypatch.setattr(supervisor_queue, "QUEUE_PUBLICATION", None)  # no other test's last write; restored after
     monkeypatch.setattr(conversation_lane, "_ARMED_TABLE", id(workers.WORKERS))  # a started pool generation
-    monkeypatch.setattr(conversation_lane, "replenish_after_claim", lambda: None)  # this test is the only carrier
+    replacing, answered = threading.Event(), threading.Event()
+    # The spare's replacement takes as long as the answer is late, and starts nothing: this test is the only carrier.
+    monkeypatch.setattr(conversation_lane, "replenish_after_claim",
+                        lambda _arming: (replacing.set(), answered.wait(2 * BARRIER)))
 
     class ServerBus:
         """The server's consumer of the carrier's frames (the Host's waiter is settled from them)."""
@@ -890,16 +900,71 @@ def test_a_carried_version_2_author_answers_early_from_its_carrier(v2, monkeypat
             request.join(BARRIER)
             assert "response" in box and not release.is_set(), "no early answer while the carried author was working"
             assert box["response"].status_code == 200 and box["response"].json()["status"] == "continuing"
+            assert replacing.wait(BARRIER) and not answered.is_set()  # asked for at once, waited for by nobody
             assert carried and carried[0]["_execution_owner"]["executor"] == "worker"  # a carrier, not degraded
             wait_until(lambda: len(h.calls) == 1, "the carried author's first model call")
         finally:
             release.set()
+            answered.set()
             request.join(BARRIER)
         assert settled(h, turn_ref(h, 1))["text"] == "Carried answer."
         wait_until(lambda: not h.host.presence_turns.live(), "the carried author's settlement")
     finally:
         stop.set()
         thread.join(BARRIER)
+        _join_refill()
+
+
+def test_a_handoff_waits_for_no_carrier_start_and_one_refill_thread_serves_every_claim(lane, monkeypatch):
+    """#5597: the replacement starts at once, on the lane's own thread. Claims made during a start share that thread:
+    one more pass starts exactly the carriers still missing, a waiting turn's first one included; no turn goes twice."""
+    under_way, release, starters, start = threading.Event(), threading.Event(), [], Process.start
+
+    def held_start(process):
+        start(process)  # asserts that Q is not held
+        starters.append(threading.current_thread())
+        under_way.set()
+        assert release.wait(10), "the handoff waited for a carrier's process start"
+
+    monkeypatch.setattr(Process, "start", held_start)
+    try:
+        assert _hand_over(lane, "takes-the-spare")["worker_id"] == lane.spare.wid
+        assert under_way.wait(10) and starters[0] is not threading.current_thread()
+        assert not worker_pool_lifecycle._WORKER_LIFECYCLE_LOCK.acquire(blocking=False)  # a stop waits, as for any start
+        waiting = [_hand_over(lane, source) for source in ("awaits-a-carrier", "awaits-another")]
+    finally:
+        release.set()
+    _join_refill()
+    assert len(lane.created) == 3 and len(set(starters)) == 1  # the spare's successor, then the two still missing
+    assert lane.spare.in_q.qsize() == 1 and [row["worker_id"] for row in waiting] == [None, None]  # none is ready yet
+
+
+def test_a_refill_starts_nothing_beside_a_tick_or_behind_a_stop(lane, monkeypatch):
+    """It takes the lifecycle serializer without waiting, and a request from before a stop is dropped: ``WORKERS`` is
+    one dict across generations, so its id cannot tell the next one's lane from the one the request was made for."""
+    serializer = worker_pool_lifecycle._WORKER_LIFECYCLE_LOCK
+    with serializer:
+        _hand_over(lane, "during-a-tick")
+        _join_refill()
+
+    def after_a_restart(blocking=True):
+        conversation_lane.arm(None)
+        conversation_lane.arm(workers.WORKERS)
+        return serializer.acquire(blocking=blocking)
+
+    monkeypatch.setattr(worker_pool_lifecycle, "_WORKER_LIFECYCLE_LOCK",
+                        SimpleNamespace(acquire=after_a_restart, release=serializer.release))
+    _hand_over(lane, "before-the-stop")
+    _join_refill()
+    assert conversation_lane.armed() and not lane.created
+
+
+def test_a_refused_refill_thread_refills_in_place_and_fails_no_handoff(lane, monkeypatch):
+    def refused(_thread):
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(threading.Thread, "start", refused)
+    assert _hand_over(lane, "no-thread")["worker_id"] == lane.spare.wid and len(lane.created) == 1
 
 
 def test_the_authors_durable_intake_closes_with_its_final_drain_before_the_turn_returns(v2):

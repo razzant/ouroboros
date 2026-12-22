@@ -27,6 +27,8 @@ BUDGET_EXHAUSTED = "budget_exhausted"
 # A retry reason: the cost ledger cannot be read now, so whether the total budget is spent is unknown (the word the
 # own wake's refusal uses, ``supervisor.worker_chat_lane``).
 COST_ACCOUNTING_UNAVAILABLE = "cost_accounting_unavailable"
+# ``decide_attention(money=False)``'s answer for a wake whose money questions (``allowance_attention``) come later.
+WAKE = "wake"
 # Every reason a heard settlement records (``settle_heard``): one vocabulary for the room's words
 # (``web/modules/place_history.js``). Connector answers project these to neutral facts, not reasons.
 HEARD_REASONS = ("disconnected", "paused", "silent", "off", BUDGET_EXHAUSTED, "own_account", "reaction_context_only",
@@ -153,16 +155,18 @@ def unattributed_change(event) -> bool:
 
 
 def decide_attention(root: Path, admission, event, task: Mapping | None = None, *, active_only: bool = False,
-                     call: bool = False) -> tuple[str, dict]:
+                     call: bool = False, money: bool = True) -> tuple[str, dict]:
     """Return silent / retry / focus, consulting current owner choices each time. A ``call`` is speech: a bot's event
     needs the explicit ``from_bot`` item at its door and again where its turn rereads choices before it starts, while
     ordinary text wakes on a bot as on a person. ``active_only``: the door takes only a place Active in this read
     (a Silent place still wakes text). ``task``: the built focus a waking decision would start; with it a wake also
     asks whether the total budget is spent for that focus's route (``allowance_attention``), without it no
-    total-budget question is asked."""
+    total-budget question is asked. ``money=False`` asks no money question: a wake answers ``(WAKE, {})``, which a
+    live author hears whatever its money then answers (``author_hears``), so the offer never waits on that read."""
     records = place_records(root)
     place = records.places.get(admission.place.place_id)
-    if place is None:
+    # Connect may reuse a place id; an in-flight arrival still belongs to the old connection.
+    if place is None or place.connected_revision != admission.place.connected_revision:
         return "silent", {"reason": "disconnected"}
     facts = observed_facts(event)
     if place.state == "paused":
@@ -189,7 +193,7 @@ def decide_attention(root: Path, admission, event, task: Mapping | None = None, 
         if wake_import_declarations_pending(root, records, place, facts, require_bot_opt_in=call):
             return "retry", {"reason": WAKE_IMPORT_PENDING, "retry_after": presence_admission.WakeImportPending.retry_after}
         return "silent", {"reason": "no_wake_match"}
-    return allowance_attention(root, task)
+    return allowance_attention(root, task) if money else (WAKE, {})
 
 
 def allowance_attention(root: Path, task: Mapping | None = None) -> tuple[str, dict]:
@@ -286,7 +290,7 @@ def author_hears(decision: str, details: dict, event) -> bool | None:
     if decision == "retry" and details.get("reason") == WAKE_IMPORT_PENDING:
         # Only the ongoing exchange already has a reason to hear this. A background offer would settle the retry.
         return True if _followup_in_scope(event) else None
-    if decision in {"focus", "retry"} or details.get("reason") == BUDGET_EXHAUSTED:
+    if decision in {"focus", "retry", WAKE} or details.get("reason") == BUDGET_EXHAUSTED:
         return True
     if details.get("reason") in {"reaction_context_only", CHANGE_ACTOR_UNKNOWN}:
         return False if details.get("background") else None

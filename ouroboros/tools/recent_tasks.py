@@ -226,10 +226,11 @@ def _running_tasks(drive_root: pathlib.Path, binding: str | None = None) -> List
         return []
     facts: Dict[str, Dict[str, Any]] = {}
     if binding is not None:
-        from ouroboros.task_store import task_facts
+        from ouroboros.task_store import presence_task_rows
 
         try:
-            facts = task_facts(drive_root)
+            facts = presence_task_rows(drive_root, (str(item.get("id") or item.get("task_id") or "")
+                                                   for item in running if isinstance(item, dict)))
         except StoreError:
             pass  # no result row is readable: the queue rows decide, as on the scoped task list
     rows: List[Dict[str, Any]] = []
@@ -268,14 +269,9 @@ def _presence_scope_inventory(
     cannot be listed, not absent.
     """
     from ouroboros.store import StoreError
-    from ouroboros.task_store import task_facts
+    from ouroboros.task_store import presence_task_rows
 
     gap: Dict[str, Any] = {}
-    try:
-        facts = task_facts(drive_root)
-    except StoreError:
-        facts = {}
-        gap["result_root"] = "unreadable"  # queued rows remain; no result row could be read
     snapshot, snapshot_unreadable = _queue_snapshot(drive_root)
     if snapshot_unreadable:
         gap["queue_snapshot"] = "unreadable"  # its queued work cannot be listed; that is not absence
@@ -286,7 +282,12 @@ def _presence_scope_inventory(
             task_id = str(item.get("id") or task.get("id") or "") if isinstance(item, dict) else ""
             if task_id and task_id not in queued:
                 queued[task_id] = (status, task)
-    selected: set[str] = set()
+    try:
+        facts = presence_task_rows(drive_root, queued, binding=binding)
+    except StoreError:
+        facts = {}
+        gap["result_root"] = "unreadable"  # queued rows remain; no result row could be read
+    selected: List[Dict[str, Any]] = []
     for task_id, row in facts.items():
         if (task_id != exclude and row.get("presence_binding_id") == binding
                 and not row.get("delegation_role") and not row.get("parent_task_id")
@@ -294,7 +295,8 @@ def _presence_scope_inventory(
             gap["settled_kind_unclassified"] = gap.get("settled_kind_unclassified", 0) + 1
         try:
             if task_id != exclude and _scoped_work(drive_root, binding, row, queued.get(task_id, ("", {}))[1]):
-                selected.add(task_id)
+                selected.append({"name": task_id, "write_seq": int(row["write_seq"] or 0),
+                                 "updated_at": str(row["updated_at"] or "")})
         except StoreError:
             gap["result_root"] = "unreadable"  # this row's body could not be read: that is not absence
     queue_only = [
@@ -303,7 +305,7 @@ def _presence_scope_inventory(
         for task_id, (status, task) in queued.items()
         if task_id not in facts and task_id != exclude and presence_related_work(binding, task)
     ]
-    return queue_only + [row for row in _task_inventory(drive_root) if row["name"] in selected], gap
+    return queue_only + selected, gap
 
 
 def _task_inventory(drive_root: pathlib.Path) -> List[Dict[str, Any]]:

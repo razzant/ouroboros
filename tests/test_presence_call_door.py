@@ -288,6 +288,43 @@ def test_the_skill_door_answers_reactions_and_identities_as_the_turn_door_does(t
     assert (malformed.status_code, malformed.json()["code"]) == (400, "presence_identity_invalid")
 
 
+def test_openings_held_in_their_allowance_leave_the_host_reads_free(tmp_path, place, opened, monkeypatch):
+    """#5597 at this door: an opening reads the allowance, so it takes a wake's permit and thread. Two held there keep
+    none of the permits that authenticate every Host request, and each opens its call once the ledger answers."""
+    import asyncio
+    import threading
+
+    from ouroboros.gateway import host_call, host_service
+
+    ctx = host_service.create_host_service_app(tmp_path).state.host_service_context
+    ledger, both, asked = threading.Event(), threading.Event(), []
+
+    def held_allowance(_root):
+        asked.append(threading.current_thread().name)
+        if len(asked) == 2:
+            both.set()
+        assert ledger.wait(20)
+        return {"status": "available", "remaining_usd": 2}
+
+    monkeypatch.setattr("ouroboros.presence_admission.focus_allowance", held_allowance)
+
+    async def scenario():
+        openings = [asyncio.ensure_future(host_call._admit_presence_call(
+            ctx, "meet_bridge", "", {"event": _event(source_event_id=f"e{number}", facts=["mention"])}))
+            for number in (1, 2)]
+        try:
+            assert await asyncio.to_thread(both.wait, 10)
+            assert (ctx._auth_capacity._value, ctx._wake_capacity._value) == (2, 0)
+            assert await asyncio.wait_for(host_service._bounded_host_read(ctx, lambda: "identity"), 5) == "identity"
+            assert not opened["hubs"] and not any(opening.done() for opening in openings)
+        finally:
+            ledger.set()
+        return await asyncio.wait_for(asyncio.gather(*openings), 10)
+
+    assert sorted(asyncio.run(scenario())) == sorted(spec.call_id for spec in opened["hubs"])
+    assert len(asked) == 2 and all(name.startswith("presence-wake") for name in asked)
+
+
 # One event parser for both connector doors (#2867): the same wire event through ``/presence/turn`` and
 # ``/call/open`` of one Host Service app. Real: routing, admission, places.json, capture, attention, the
 # own-account and owner rules, the text door's carrier re-admission and ``focus_metadata``. Doubles: skill-token
@@ -317,7 +354,7 @@ def doors(focus, opened, monkeypatch, lone_host_world):  # its Host serves alone
 
     root, place, _admission, _event = focus
 
-    async def authenticated(*_args):
+    async def authenticated(*_args, intake=False):
         return "bridge", {}
     monkeypatch.setattr(host_service, "_authenticated", authenticated)
     monkeypatch.setattr(host_call, "_authenticated", authenticated)

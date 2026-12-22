@@ -45,7 +45,8 @@ LOCK_NAME = "current.lock"  # the name-tier lock around every access
 IMPORT_LOCK_NAME = "current_import.lock"
 GENERATION = 8  # the lifecycle generation that owns the store
 GENERATION_KEY = "current_store_generation"  # in state/migrations.json
-SCHEMA_VERSION = 18  # 17: measurement producers by task; 18: closed claim cost coverage indexes
+PRESENCE_BINDING_VERSION = 19  # indexed scoped task history, including settled results
+SCHEMA_VERSION = PRESENCE_BINDING_VERSION
 STORE_WAIT_SEC = 10.0
 TIER_ENFORCED, TIER_NAME = "enforced", "name"
 PUBLISHED, EXPORTING, RETIRED = "published", "exporting", "retired"
@@ -70,6 +71,8 @@ REVIEW_COLLECTION_INDEX = ("CREATE INDEX IF NOT EXISTS tasks_review_collection O
                            "WHERE review_collection_pending IS NULL OR review_collection_pending=1;")
 PLAN_COLLECTION_INDEX = ("CREATE INDEX IF NOT EXISTS tasks_plan_collection ON tasks(plan_collection_pending, task_id) "
                          "WHERE plan_collection_pending IS NULL OR plan_collection_pending=1;")
+PRESENCE_BINDING_INDEX = ("CREATE INDEX IF NOT EXISTS tasks_presence_binding ON tasks(presence_binding_id) "
+                          "WHERE presence_binding_id IS NOT NULL;")
 ROOT_RESULT_WHERE = "parent_task_id IS NULL AND (delegation_role IS NULL OR delegation_role != 'subagent')"
 ROOT_WINDOWS = tuple(f"CREATE INDEX IF NOT EXISTS {name} ON tasks({key}) WHERE {ROOT_RESULT_WHERE};\n" for name, key in
                      (("tasks_root_ts", "ts, task_id"), ("tasks_project_root_ts", "project_id, ts, task_id")))
@@ -100,8 +103,9 @@ CREATE INDEX custody_project ON custody_runs(project_id) WHERE project_id<>'';
 CREATE INDEX custody_invocation ON custody_runs(invocation_id) WHERE invocation_id<>'';
 CREATE TABLE custody_outbox (event_id TEXT PRIMARY KEY, run_id TEXT, task_id TEXT, event TEXT NOT NULL, created_at TEXT);
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-""" + REVIEW_COLLECTION_INDEX + PLAN_COLLECTION_INDEX + TERMINAL_SEQ_INDEX + "".join(f"CREATE INDEX tasks_{column} ON tasks({column}) WHERE {column}=1;\n"
-    for column in FLAG_COLUMNS.values()) + "".join(ROOT_WINDOWS) + store_task_cards.SCHEMA + store_bindings.SCHEMA + store_hot_facts.SCHEMA
+""" + REVIEW_COLLECTION_INDEX + PLAN_COLLECTION_INDEX + TERMINAL_SEQ_INDEX + PRESENCE_BINDING_INDEX + "".join(
+    f"CREATE INDEX tasks_{column} ON tasks({column}) WHERE {column}=1;\n" for column in FLAG_COLUMNS.values()
+) + "".join(ROOT_WINDOWS) + store_task_cards.SCHEMA + store_bindings.SCHEMA + store_hot_facts.SCHEMA
 
 
 class StoreMigrating(StoreError):
@@ -1327,6 +1331,8 @@ class Txn:
             store_hot_facts.upgrade(self, held, int(value))
             store_task_cards.upgrade(self, held, int(value))
             store_bindings.upgrade(self, held, int(value))
+            if held < PRESENCE_BINDING_VERSION <= int(value):
+                self.conn.execute(PRESENCE_BINDING_INDEX)
         self.conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", (key, machine_json(value)))
         if (key == "phase" and value in (EXPORTING, RETIRED)) or key == "export_manifest":
             self._handoff = self._seam = True
