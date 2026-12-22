@@ -442,7 +442,8 @@ def test_fresh_claim_create_checks_stop_after_its_registered_handoff(tmp_path, m
     monkeypatch.setattr(budget_pause, "dispatch_fenced", lambda *_: False)
     callbacks = []
 
-    def before_create(key, check, *, on_create):
+    def before_create(key, check, *, on_create, before_issue, before_arm):
+        assert callable(before_issue) and callable(before_arm)
         callbacks.append((key, check, on_create))
 
     monkeypatch.setattr(claims, "before_create", before_create)
@@ -502,6 +503,35 @@ def test_remote_continuation_only_first_handoff_enters_remote_staging(tmp_path, 
     assert custody.invocation_record(tmp_path, "seat") == entered
     assert sum(row["type"] == custody.START_HANDOFF and row.get("invocation_id") == "seat"
                for row in custody.custody_rows(tmp_path)) == 1
+
+
+@pytest.mark.parametrize("replay, closed", [(True, True), (False, False), (False, True)])
+def test_staging_stop_proves_only_a_first_send_with_a_closed_permission(replay, closed):
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+    from ouroboros.review_execution import ReviewRouteUnavailable, _submit_review_wire
+
+    class Gateway:
+        stages_workspace = True
+
+        def start_run(self, request, *, idempotency_key, before_post, author_check, recovering=False):
+            assert recovering is replay
+            try:
+                before_post()
+            except ClaudexorUnavailable as exc:
+                exc.unsent = closed
+                raise
+            pytest.fail("the send was not stopped")
+
+    def stop():
+        raise ReviewRouteUnavailable("stopped", code="review_continuation_author_fenced")
+
+    with pytest.raises(ReviewRouteUnavailable) as denied:
+        _submit_review_wire(Gateway(), None, {}, "seat", replay, None, {}, author_check=stop)
+    if replay or not closed:
+        assert denied.value.code == review_session_custody.REVIEW_START_LOOKUP_ONLY
+        assert not getattr(denied.value, "unsent", False)
+    else:
+        assert denied.value.code == "review_continuation_author_fenced" and denied.value.unsent
 
 
 def test_start_held_wrapper_keeps_claim_and_original_failure_distinct(tmp_path):
