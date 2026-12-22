@@ -524,25 +524,11 @@ def test_one_head_and_short_reactions_through_capture_render_and_memory_read(tmp
         ctx, room_id=rooms["t1"], rows=True, **{"from": answered, "to": answered})
 
     # What the view carries is what its holding prices: each room's shown reaction lines, once, never as words.
-    priced, counts = [], {}
-    def hold(kind, _text, reader, **held):
-        if kind == "reactions in other conversations":
-            priced.append((held["tokens"], reader))
-
-    form_facts._hold_conversations(snapshot, {}, hold, len, counts)
+    held = form_facts.holding_room(snapshot, mv.FULL_VIEW)
     shown = ["\n".join(line[name] for name in names) for names in (("no excerpt", "added", "removed"), ("counted",))]
     chars = sum(mv.json_chars(piece) for piece in shown) + 2 * (len(shown) - 1)
-    assert sum(tokens for tokens, _reader in priced) == (chars + 5) // 4
-    assert counts["reactions in other conversations"] == {"conversations": 1}
-
-    # Follow the holding's actual recipe. It encloses the selected rows in stored order; other rows may lie inside.
-    readers = [_READER.fullmatch(reader) for _tokens, reader in priced]
-    assert all(readers)
-    [(room, first, last)] = [match.groups() for match in readers if match.group(1) == rooms["t1"]]
-    stored = _ROWS.findall(_memory_read(ctx, room_id=room, rows=True, **{"from": first, "to": last}))
-    expected = [_addr(rows[name]) for name in ("added", "removed", "no excerpt")]
-    assert [address for address in stored if address in expected] == expected
-    assert (first, last) == (expected[0], expected[-1])
+    assert held["tokens"]["reactions in other conversations"] == (chars + 5) // 4
+    assert held["counts"]["reactions in other conversations"] == {"conversations": 1}
 
     # A view captured before words kept their author still names one: the label its head prints, in either head's
     # shape, a provenance bracket's ";" included (the older head led with the time).
@@ -1359,42 +1345,6 @@ def test_a_moved_works_rows_read_where_its_project_shows_them_by_the_readers_pri
         assert found and found[0] == first and found[-1] == last, match.group(0)
 
 
-def test_a_moved_works_holding_units_read_where_its_project_shows_it(tmp_path):
-    """The floor note names what holds Main's room by readers. A unit for the moved work's telling in Main's other
-    conversations reads the Project that shows the work's rows, never the chat inside their ``row:1@…`` addresses:
-    each line form's gist reads its replies there, and the whole form's own gist line (no task line carries it here)
-    its terminal row where the capture found it. Every printed reader, executed literally, returns exactly its rows;
-    Main, the chat in the address, returns none of them."""
-    from ouroboros import memory_floor as mf
-    from ouroboros import memory_view_conversation_forms as forms
-    from tests.test_memory_low_start import _room
-
-    root, rooms, moved, registry = _moved_work(tmp_path)
-    alpha = str(rooms["alpha"])
-    main, _text = _view(root, MAIN_TASK)
-    group = next(group for group in main.conversations if group["key"] == f"project:{alpha}")
-    (_work, gist), = forms.source_index(main)[group["key"]]["gists"]
-
-    def printed(snapshot, level):  # the work-gist unit of a Low start's note, memory having lowered it from Max
-        note = mf.floor_note(level, snapshot=snapshot, window_tokens=1_000_000, mode="low", lowered_from="max",
-                             max_room=_room("crowded"))
-        units = [line for line in note.splitlines() if re.match(r"[\d,]+ tokens, work gists, ", line)]
-        assert len(units) == 1 and units[0].count("memory_read(") == 1, note
-        return _READER.search(units[0]).groups()
-
-    for line in (group["key"], "all:" + group["key"], "last:" + group["key"]):
-        reader = printed(main, mv.FloorLevel((("F6g", (line,)),)))
-        assert reader == (alpha, moved[0], moved[-1]) and _returned(registry, *reader)[0] == moved
-    rooms_alone = [{**room, "tasks": []} for room in group["rooms"]]  # no task line carries the telling
-    alone = dataclasses.replace(main, conversations=[{**group, "rooms": rooms_alone}])
-    told = tuple(word["id"] for room in group["rooms"] for word in room["words"] if word.get("gist"))
-    reader = printed(alone, mv.FloorLevel((("F6w", told),)))
-    assert gist["room_id"] == alpha and reader == (alpha, gist["address"], gist["address"])
-    assert _returned(registry, *reader)[0] == [gist["address"]]
-    for first, last in ((moved[0], moved[-1]), (gist["address"], gist["address"])):
-        assert first.startswith("row:1@") and _returned(registry, "1", first, last)[0] == []
-
-
 def test_a_telling_another_room_holds_reads_there_by_the_reader_its_gist_line_prints(tmp_path):
     """A Main work that spoke into a place room and finished in Main, seen from a Project root: the place's
     conversation shows its reply, while its telling stands in Main, a room that conversation does not have. Each
@@ -1657,8 +1607,7 @@ def test_standalone_host_notices_survive_f1_coalesce_interleaved_other_rooms_and
     assert comp_src["read"]["arguments"]["to"] == drift_a_item["address"]
     f7p_counts = mff.form_counts(snap, mv.FloorLevel((("F7p", (drift_a_item["address"],)),)))
     assert f7p_counts["emergency"]["room openings"]["sources"] == 3
-    # W2-02 / W2-2: _rows_reader and holding_room["largest"] cover full stored_bounds (first..last, incl. imported order):
-    assert f"from='{drift_a_item['first']}', to='{drift_a_item['last']}'" in mff._rows_reader("1", [drift_a_item])
+    # W2-02 / W2-2: a row range covers full stored_bounds (first..last, incl. imported order):
     imported_item = {
         **drift_a_item,
         "pos": 10, "first_pos": 10, "last_pos": 40,
@@ -1669,7 +1618,6 @@ def test_standalone_host_notices_survive_f1_coalesce_interleaved_other_rooms_and
         "occurrences": 2,
     }
     assert "from='row:1@2026-09-05T10:10:00+00:00#aaaaaaaaaaaa', to='row:1@2026-09-05T10:40:00+00:00#bbbbbbbbbbbb'" in mv._rows_line(snap.room, [imported_item])
-    assert "from='row:1@2026-09-05T10:10:00+00:00#aaaaaaaaaaaa', to='row:1@2026-09-05T10:40:00+00:00#bbbbbbbbbbbb'" in mff._rows_reader("1", [imported_item])
     assert "repeated ×2, row:1@2026-09-05T10:10:00+00:00#aaaaaaaaaaaa..row:1@2026-09-05T10:40:00+00:00#bbbbbbbbbbbb" in mv._row_pointer(imported_item, "words")
     # W2-04: folded_rooms still preserves an engaged room holding owed folds + unread even without owner/told/untold words:
     folded_only_group = {

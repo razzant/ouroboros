@@ -1085,7 +1085,7 @@ def test_the_texts_a_model_reads_about_the_kinds_say_what_the_writers_and_reader
     may target, and the name of the story's counted list. Each description is no longer than it was."""
     import json
 
-    from ouroboros import memory_floor as mf, memory_form_facts as forms
+    from ouroboros import memory_floor as mf
     from ouroboros.tools.chronicle import _chronicle_write, _memory_read, chronicle_tools
     from tests.test_memory_reading_follows_delivery import read
 
@@ -1117,10 +1117,9 @@ def test_the_texts_a_model_reads_about_the_kinds_say_what_the_writers_and_reader
     # The counted list is named for what it counts.
     snapshot, _text, _room = story_of(tmp_path)
     level = mf._elements(snapshot).level({("F5", told), ("F5", page), ("F5a", "story")})
-    assert "story lists, older pages, parts and tellings: " in json.dumps(forms.holding_room(snapshot, level))
+    assert "### My older pages, parts and tellings, by address" in mv.render_story(snapshot, level).split("\n")
     only_pages = mf._elements(snapshot).level({("F5", page), ("F5a", "story")})
-    held = json.dumps(forms.holding_room(snapshot, only_pages))
-    assert "story lists, older pages and parts: " in held and "older pages, parts and tellings" not in held
+    assert "### My older pages and parts, by address" in mv.render_story(snapshot, only_pages).split("\n")
 
 
 def test_the_storys_line_of_counts_counts_every_acting_telling_and_none_once_they_are_withdrawn(tmp_path):

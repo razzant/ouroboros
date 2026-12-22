@@ -103,12 +103,14 @@ def _rename(root, rooms):
 
 
 @pytest.mark.parametrize("change", [
-    "chat_row", "correction", "legacy_binding", "route"])
+    "chat_row", "correction", "legacy_binding", "route", "switch"])
 def test_every_source_change_is_seen_and_the_reuse_equals_a_fresh_capture(tmp_path, captures, monkeypatch, change):
     """A change of each source moves the story (it differs from before), and the capture after it equals a fresh
     full capture byte for byte, story and whole view: a reuse never serves a state that no longer holds."""
     route = [("light-one", False)]  # the folding helper's route as the one rule gives it: model and lane
     monkeypatch.setattr("ouroboros.route_choice.following_route", lambda _role, **_read: route[0])
+    switch = {"bg_consciousness_enabled": False}
+    monkeypatch.setattr("supervisor.state.load_state", lambda: dict(switch))
     rooms = shared.world(tmp_path)
     page = _page(tmp_path, "1", 10, 12, author=WRITER)
     alpha = _page(tmp_path, str(rooms["alpha"]), 13, 13)
@@ -136,6 +138,8 @@ def test_every_source_change_is_seen_and_the_reuse_equals_a_fresh_capture(tmp_pa
         _rename(tmp_path, rooms)
     elif change == "route":  # the same model, now on the local runtime (Light's box ticked): the line names the lane
         route[0] = ("light-one", True)
+    elif change == "switch":  # consciousness turned on: from now on the helper folds nothing, and the line says so
+        switch["bg_consciousness_enabled"] = True
     elif change == "binding":
         from ouroboros.projects_registry import bind_task_to_project
 
@@ -147,6 +151,7 @@ def test_every_source_change_is_seen_and_the_reuse_equals_a_fresh_capture(tmp_pa
     after = _story_bytes(tmp_path)
     assert (len(captures) == held) is (change == "chat_row")  # reused only while nothing the story reads moved
     assert after == _fresh(_story_bytes, tmp_path)
+    assert ("no helper folds them while my consciousness is on" in after[1]) is (change == "switch")
     assert _view(tmp_path) == _fresh(_view, tmp_path)
     assert (after == before) is (change == "chat_row")
 

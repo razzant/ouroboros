@@ -31,6 +31,8 @@ MIND = shared.MIND
 LIGHT = {"kind": "helper", "writer": "fallback_page", "route": {"model": "configured-light"},
          "attribution": "helper draft, not lived"}
 # section name -> the first 20 hex of the sha256 of its canonical JSON, taken before the view knew a telling
+# (the fits re-derived when the floor receipt stopped naming readers and said that a telling holds words as a page does:
+# equal to the earlier ones in everything else; every other section stands)
 DAY0 = {
     "main.snapshot": "c201ec2b25868b316a2a", "main.story": "b883e480420a4fe14e02",
     "main.room": "322396e1799e59cb6668", "alpha.snapshot": "2edad7eb3efd05454d23",
@@ -44,19 +46,19 @@ DAY0 = {
     "main.at.work_progress": "f649d5480dd887ca3a60", "main.at.story_ordinary": "62c06ee0384c7f70e613",
     "main.at.story_openings": "a054f2e7e59c342a7dd6", "main.at.protected_replies": "c660b816ccd28d8b6a27",
     "main.at.story_count": "23169a9df237cad1b2b4", "main.at.room_ranges": "855617f258a0470bc425",
-    "main.at.owner": "3e6688dffdf6a886a647", "main.fit.max.max": "bd1f6fc342710c15bfb6",
-    "main.fit.low.max": "e42d422bddf0af191e2d", "main.fit.low.low": "a40d97f9f5e269339ca5",
-    "main.fit.nano.nano": "05588943dbe6bb87f5ea", "alpha.elements": "4ec4efa71ddfd9421304",
+    "main.at.owner": "3e6688dffdf6a886a647", "main.fit.max.max": "e7a90dbd07946266d243",
+    "main.fit.low.max": "fea0702493f10cc51c0a", "main.fit.low.low": "b03ebb490876b6639d8e",
+    "main.fit.nano.nano": "0ae52f2833809bfcffaa", "alpha.elements": "4ec4efa71ddfd9421304",
     "alpha.at.remote_told": "242010961b86880a1439", "alpha.at.remote_gists": "1587cfe054a74a5d60d4",
     "alpha.at.remote_all": "2cb4bc7233a30290dc72", "alpha.at.remote_last": "fc98fd3b1367278953fc",
     "alpha.at.story_openings": "72ca300c6e3deadb55b1", "alpha.at.remote_count": "9315cc095490e1d1f470",
     "alpha.at.story_count": "ff6c0d0b7f2684650737", "alpha.at.owner": "94e9cb0119392d68fdc5",
-    "alpha.fit.max.max": "b1370b2b61bbc12c9a87", "alpha.fit.low.max": "a67649c0806d3ac92770",
-    "alpha.fit.low.low": "00ffaccfabcce05f818f", "alpha.fit.nano.nano": "45c2efb22c1d97f904f7",
+    "alpha.fit.max.max": "65a7b5b56192a11ee542", "alpha.fit.low.max": "20e42dcd9a7a8d3d1ea9",
+    "alpha.fit.low.low": "cbee4f8a908ac71c62eb", "alpha.fit.nano.nano": "02e64d6fafefb6968e0c",
     "child.elements": "3fb2ec740dff4239bd5c", "child.at.story_ordinary": "03c30bea90dd12d024ae",
     "child.at.story_openings": "e0ba550042dbce9dcf27", "child.at.story_count": "d8c071b1617c2459ecf5",
-    "child.fit.max.max": "46229d4e76bc535ae9cb", "child.fit.low.max": "e79e695e476e18b6f9db",
-    "child.fit.low.low": "dba488f8b880ac84d8f6", "child.fit.nano.nano": "84f0cbbe0f672e820fe9",
+    "child.fit.max.max": "3aa6e8f9959529b3be5c", "child.fit.low.max": "88a6181ea58701fc024a",
+    "child.fit.low.low": "7889358ff4e46ffd2faa", "child.fit.nano.nano": "df6e26f79250bc1a4c19",
     "inventory": "4632f45f81ec07324cde", "read.story": "d6e6cd137a5bd5ad34e3", "read.rooms": "697888990b08f1ae6920",
     "read.members": "6301e440c1c012a5a6b8", "read.nodes": "2bad9ee16a9a12588f77", "reader": "15dc8a801f28264fca1f",
     "fallback": "acc607121f29c5c89ddc",

@@ -392,10 +392,11 @@ def test_a_list_of_tool_names_prices_as_its_tuple(tmp_path):
 # Nano view of the list test's snapshot whose tool names come as a one-shot iterator or generator: the first level's
 # note reads the names and every later note sees none, so the final note says memory_read was absent. Taken by loading
 # that file as ouroboros.memory_floor and running this same render (level, note, facts and room by SHA-256).
-# UTC minutes carry Z (#4036); the facts use the upstream forms version. Re-derived together.
+# UTC minutes carry Z (#4036); the facts use the upstream forms version. Re-derived together. The facts name no
+# readers of the holding room: re-derived, equal to the earlier facts without them.
 ONE_SHOT_RENDER = {"steps": {"F1": 163, "F5l": 35, "F6g": 221}, "by_budget": 419,
                    "note": "d35bbcdec7e16b4f64a7faef998d5e8c0533c864059b32421876d9ec93cdd05d",
-                   "facts": "bfc7226b6e18c77b4ab9b776c29ee5a9b7a8ce78965a500884b2d2af71e21755",
+                   "facts": "3b607f7e04ac360d7588e88eb7d3deca2dddcdb9a9e234f1a3f8522575a55fe1",
                    "room": "525f296c3cfac6146826686af4a9a3bc6dc8c1ff76ab887fc0dd1c9876d9b3d4"}
 
 
@@ -818,43 +819,45 @@ def _room_digests(snap, level):
 # UTC minutes carry Z (#4036); the facts use the upstream forms version. Re-derived together.
 # The story list line names every current id (#5102): two tokens more in the holding room of the eight levels that list
 # story pages, so their fourth digests are re-derived on that change; room bytes, send form and form counts stand.
+# The holding room keeps its totals alone: the fourth digests are the ones the tree before that change gives without its
+# ``largest`` key, so every total stands.
 PINNED_ROOMS = {
     'room-0': [
-        ["b2f24b9cb8ecd1b4", "3563b592737111f2", "a8962d74f576d549", "11b53028cbe0f00b"],
-        ["cef0318b8e434835", "aafb84621a1bba7d", "4d476a7cfdd8f3d9", "3c0473f905665724"],
-        ["bd05a5f4a994ab8e", "9e76667fcb28a46b", "0951b0c98756b99f", "47e5a193facbe137"],
-        ["1332901b921b4986", "a3c0efa4bb60d5e1", "41c99f5d1c67b856", "df208918de0d7f90"],
-        ["98223a1145cc7b4e", "727c64b09e2b63e1", "cd13c1a1b0ef0141", "12d72bc29e2d3e57"],
-        ["4a16ce66711381af", "cbefd7340ae47213", "ee10ec2e50bd31f8", "0d554c0685866fc4"],
+        ["b2f24b9cb8ecd1b4", "3563b592737111f2", "a8962d74f576d549", "adf62a3ceaad6226"],
+        ["cef0318b8e434835", "aafb84621a1bba7d", "4d476a7cfdd8f3d9", "8a43db059faeaaa2"],
+        ["bd05a5f4a994ab8e", "9e76667fcb28a46b", "0951b0c98756b99f", "266522d6c720262e"],
+        ["1332901b921b4986", "a3c0efa4bb60d5e1", "41c99f5d1c67b856", "70093c8f4880dd2c"],
+        ["98223a1145cc7b4e", "727c64b09e2b63e1", "cd13c1a1b0ef0141", "323ec6c2ff3fb333"],
+        ["4a16ce66711381af", "cbefd7340ae47213", "ee10ec2e50bd31f8", "201c36b9ddae37da"],
     ],
     'room-1': [
-        ["192d9db288a776bc", "c83da0b878bebc35", "a8962d74f576d549", "c8a12b3cb1605a92"],
-        ["136fa1b3821d84e3", "44d32badc71aa4bc", "1188db0b0bf900c6", "383b14fe13654987"],
-        ["0e79c456768966f4", "028b1afbce10f75e", "d2e973ea64b7010d", "156fbdbd3e6f0f1a"],
-        ["3cdbbc753ac377fb", "4ac17c0eb7d68de7", "1c18ed9329800745", "d04dc74469b5db33"],
-        ["e673adac4acce4bd", "808b068b399295ff", "498d7d94589f6d0c", "87333274cef5427b"],
-        ["233e45d54b95490e", "d4e129892264d4b9", "ca5ca8509152151c", "694ad492baffe3b6"],
+        ["192d9db288a776bc", "c83da0b878bebc35", "a8962d74f576d549", "e10407453c3d68ae"],
+        ["136fa1b3821d84e3", "44d32badc71aa4bc", "1188db0b0bf900c6", "431bd0c7dde7599e"],
+        ["0e79c456768966f4", "028b1afbce10f75e", "d2e973ea64b7010d", "e2756faf1ac09f65"],
+        ["3cdbbc753ac377fb", "4ac17c0eb7d68de7", "1c18ed9329800745", "73ed2bb6909366a3"],
+        ["e673adac4acce4bd", "808b068b399295ff", "498d7d94589f6d0c", "78b473d84984a018"],
+        ["233e45d54b95490e", "d4e129892264d4b9", "ca5ca8509152151c", "ce38328e4335f583"],
     ],
     'room-3': [
-        ["248fee2d45f8d67e", "81a8290b6b7c868a", "a8962d74f576d549", "0e2d025081bd4491"],
-        ["48bd48c6796cb04e", "05876397991d2200", "eee0b93057125ed4", "87af7a8288f6e4a1"],
-        ["759277c97af099a4", "b94c99f0e8d5c7a0", "e1eb16c37a20e79b", "ea531aa35aad2217"],
-        ["c18433f123a8f737", "7ed91bcc1cdf5076", "1b93c06f619f1bc3", "9a2553d466176e71"],
-        ["8496eb84c3eff749", "dff290115684fbc0", "111b11ffe9611d64", "557bd9dbe9edfc1f"],
-        ["908e2eef24e05587", "d931cf34490f8d71", "f595be5017e5f83c", "4b9ab10636052f70"],
+        ["248fee2d45f8d67e", "81a8290b6b7c868a", "a8962d74f576d549", "b4bd17dddb6fca4c"],
+        ["48bd48c6796cb04e", "05876397991d2200", "eee0b93057125ed4", "8930d7d89436e622"],
+        ["759277c97af099a4", "b94c99f0e8d5c7a0", "e1eb16c37a20e79b", "0f6322bf8b60f19e"],
+        ["c18433f123a8f737", "7ed91bcc1cdf5076", "1b93c06f619f1bc3", "c3bb32fef686c623"],
+        ["8496eb84c3eff749", "dff290115684fbc0", "111b11ffe9611d64", "b6360682b62f0e2b"],
+        ["908e2eef24e05587", "d931cf34490f8d71", "f595be5017e5f83c", "b5c3432361df5832"],
     ],
     'colliding-works': [
-        ["70f98227f8564423", "3985d5e925caa67a", "a8962d74f576d549", "f2ec029436850e0a"],
-        ["19a1c27953c486f0", "9c6bbebadee3f9de", "45d422a513dde13c", "f3f07a01a38eabc5"],
-        ["407db18d3a21eebb", "b957d351527621b2", "fb53a5c73952079e", "31d645573a059d97"],
-        ["5b32bb53254406d8", "6efc298c4196042b", "9bec456aff9b4c26", "7415233473e4d305"],
-        ["407db18d3a21eebb", "b957d351527621b2", "fb53a5c73952079e", "31d645573a059d97"],
-        ["407db18d3a21eebb", "b957d351527621b2", "fb53a5c73952079e", "31d645573a059d97"],
+        ["70f98227f8564423", "3985d5e925caa67a", "a8962d74f576d549", "9f1d1f28f1dd2335"],
+        ["19a1c27953c486f0", "9c6bbebadee3f9de", "45d422a513dde13c", "f847e2971e0bf1c7"],
+        ["407db18d3a21eebb", "b957d351527621b2", "fb53a5c73952079e", "e6b74823fce2fc8b"],
+        ["5b32bb53254406d8", "6efc298c4196042b", "9bec456aff9b4c26", "1005ab31a15e2f46"],
+        ["407db18d3a21eebb", "b957d351527621b2", "fb53a5c73952079e", "e6b74823fce2fc8b"],
+        ["407db18d3a21eebb", "b957d351527621b2", "fb53a5c73952079e", "e6b74823fce2fc8b"],
     ],
     'empty': [
-        ["fe02d11742d31e88", "a75b29cd313c0fce", "a8962d74f576d549", "9b5256476fc0ddb0"],
-        ["fe02d11742d31e88", "a75b29cd313c0fce", "a8962d74f576d549", "9b5256476fc0ddb0"],
-        ["fe02d11742d31e88", "a75b29cd313c0fce", "a8962d74f576d549", "9b5256476fc0ddb0"],
+        ["fe02d11742d31e88", "a75b29cd313c0fce", "a8962d74f576d549", "c3e1abf94d4df9ce"],
+        ["fe02d11742d31e88", "a75b29cd313c0fce", "a8962d74f576d549", "c3e1abf94d4df9ce"],
+        ["fe02d11742d31e88", "a75b29cd313c0fce", "a8962d74f576d549", "c3e1abf94d4df9ce"],
     ],
 }
 

@@ -481,11 +481,10 @@ class _StorySources:
 
 
 def _light_route_label() -> str:
-    """The route the folding helper runs on, as its lane labels it (``route_choice.following_route``)."""
-    from ouroboros.model_slots import local_lane_label
-    from ouroboros.route_choice import following_route
+    """The folding helper's route, as its lane labels it; "" while my consciousness is on and that helper folds nothing."""
+    from ouroboros import memory_fallback, model_slots, route_choice
 
-    return local_lane_label(*following_route("light"))
+    return model_slots.local_lane_label(*route_choice.following_route("light")) if memory_fallback.fallback_active() else ""
 
 
 # The last story of each chronicle index with what it read: (journal size, legacy units, sources, story); a few
