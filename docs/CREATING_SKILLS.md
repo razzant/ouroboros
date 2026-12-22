@@ -1502,8 +1502,8 @@ Use the connector's ordinary content-hash-bound skill token for:
   is their words by provenance (said where others can hear) at a turn's opening, mid-turn and when a focus hands it
   on, whole and citable after a Continue; a forward of it is not, though its sender stays their confirmed account
   (history, the Safety occasion). Whom words address and whether they ask for work is the mind's reading: an order
-  exists only where the mind cites their exact words (`owner_words` of `start_task`, `schedule_followup`,
-  `manage_schedules` update) and the host verifies the bytes inside a message of theirs that reached that run.
+  exists only where the mind cites it (`owner_words` of `start_task`, `schedule_followup`, `manage_schedules` update)
+  and the host verifies the bytes inside a message of theirs that reached that run, or opens that message by its address.
   An `actor` the connector marks `origin: "machine"` (a program it authenticated, such as a named A2A peer) is never
   my human's, even from an account they confirmed, at the turn and on every later read: the fact can only lower
   authority. The room and focus show the recorded program as such, and people counts and owner-account suggestions

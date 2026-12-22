@@ -21,6 +21,7 @@ import json
 import logging
 from typing import Any, Dict, List, Mapping, Optional, TYPE_CHECKING
 
+from ouroboros.owner_citation import OWNER_EVIDENCE, evidence_refusal
 from ouroboros.tools.registry import ToolContext, ToolEntry
 from ouroboros.tools.tool_result import ToolResult, _publish_tool_result, publish_no_effect
 from ouroboros.tool_capabilities import (
@@ -571,7 +572,7 @@ def gateway_target(name: str, args: Any) -> tuple:
     gateway's own call, which refuses it."""
     if name not in GATEWAY_TOOL_NAMES or not isinstance(args, dict) or not isinstance(args.get("name"), str):
         return name, args
-    if set(args) - {"name", "arguments"}:
+    if set(args) - {"name", "arguments", *((OWNER_EVIDENCE,) if name == TOOL_GATEWAY_NAME else ())}:
         return name, args
     target = args["name"].strip()
     if not target or target in _GATEWAY_FORBIDDEN_TARGETS:
@@ -669,7 +670,8 @@ def resolve_gateway_call(
         return call
     resolved = {**function, "name": name, "arguments": json.dumps(inner, ensure_ascii=False)}
     sent = args["name"] if isinstance(args.get("name"), str) else name  # as the model wrote it, before any binding
-    return {**call, "function": resolved, "via": outer, **({"raw_tool": sent} if sent != name else {})}
+    return {**call, "function": resolved, "via": outer, **({"raw_tool": sent} if sent != name else {}),
+            **{key: bound_args[key] for key in (OWNER_EVIDENCE,) if bound_args.get(key)}}  # never an argument of the target
 
 
 def with_gateway_schema(registry: "ToolRegistry", name: str, result: Any, *, via: Optional[str] = None,
@@ -751,10 +753,10 @@ def _invalid_gateway_args_result(registry: "ToolRegistry", ctx: Any, door: str, 
             "number, a boolean or doubly encoded JSON is refused, never guessed at.")), via=door, argument_error=duplicate))
 
 
-def call_tool(registry: "ToolRegistry", ctx: Any, name: str = "", arguments: Any = None) -> Any:
+def call_tool(registry: "ToolRegistry", ctx: Any, name: str = "", arguments: Any = None, owner_evidence: Any = None) -> Any:
     """Call any permitted catalog tool (built-in, skill extension, or MCP) through ordinary dispatch:
-    its own admission, safety, timeout and result. Refuses nested doors, protocol/floor tools, and
-    non-object arguments before anything runs."""
+    its own admission, safety, timeout and result. Refuses nested doors, protocol/floor tools, non-object
+    arguments and an ``owner_evidence`` that opens no row of my human's before anything runs."""
     name = str(name or "").strip()
     if not name:
         return publish_no_effect(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=(
@@ -767,8 +769,8 @@ def call_tool(registry: "ToolRegistry", ctx: Any, name: str = "", arguments: Any
     inner = mcp_gateway_arguments(arguments)
     if inner is None:
         return _invalid_gateway_args_result(registry, ctx, TOOL_GATEWAY_NAME, name, arguments)
-    return with_gateway_schema(registry, name, registry.execute_result(name, dict(inner)),
-                               via=TOOL_GATEWAY_NAME, args=inner)
+    return evidence_refusal(ctx, owner_evidence) or with_gateway_schema(
+        registry, name, registry.execute_result(name, dict(inner)), via=TOOL_GATEWAY_NAME, args=inner)
 
 
 def call_mcp_tool(registry: "ToolRegistry", ctx: Any, name: str = "", arguments: Any = None) -> Any:
@@ -852,7 +854,8 @@ def bind_resident_schemas(registry: "ToolRegistry", resident: List[Dict[str, Any
         resident[:] = mark_text_schemas(registry, resident)
         registry._ctx._custom_schema_reads = {}
     registry.override_handler(
-        TOOL_GATEWAY_NAME, lambda ctx=None, name="", arguments=None, **_kwargs: call_tool(registry, ctx, name, arguments))
+        TOOL_GATEWAY_NAME, lambda ctx=None, name="", arguments=None, owner_evidence=None, **_kwargs: call_tool(
+            registry, ctx, name, arguments, owner_evidence))
     registry.override_handler(
         GATEWAY_TOOL, lambda ctx=None, name="", arguments=None, **_kwargs: call_mcp_tool(registry, ctx, name, arguments))
     return enabled_late
@@ -872,11 +875,11 @@ def _enable_tools(ctx: ToolContext, tools: str = "", schema_only: bool = False, 
     return enable_tools(_registry, ctx, tools, None, schema_only=schema_only)
 
 
-def _call_tool(ctx: ToolContext, name: str = "", arguments: Any = None, **kwargs) -> Any:
+def _call_tool(ctx: ToolContext, name: str = "", arguments: Any = None, owner_evidence: Any = None, **kwargs) -> Any:
     if _registry is None:
         return _publish_tool_result(ctx, ToolResult(
             status="unavailable", code="LEGACY_UNAVAILABLE", text="Tool gateway not available in this context."))
-    return call_tool(_registry, ctx, name, arguments)
+    return call_tool(_registry, ctx, name, arguments, owner_evidence)
 
 
 def _call_mcp_tool(ctx: ToolContext, name: str = "", arguments: Any = None, **kwargs) -> Any:
@@ -962,6 +965,9 @@ def get_tools() -> List[ToolEntry]:
                             "type": "object",
                             "description": "The tool's arguments as a JSON object, or omitted when it takes none.",
                         },
+                        "owner_evidence": {"type": "string", "description": (
+                            "The row: address of your human's message or press that bears on this call, wherever they said it. "
+                            "Safety reads it with this call, your later ones and your final reply; it grants nothing.")},
                     },
                     "required": ["name"],
                 },

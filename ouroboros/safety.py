@@ -38,7 +38,7 @@ from ouroboros.safety_evidence import (
 from ouroboros.safety_records import (  # the return's words (``returned_head``) and the sources it copies
     CARD_CHECK as _CARD_CHECK, MIND_DECIDES as _MIND_DECIDES, SafetyNote, card_holding as _card, closed_exits as _closed,
     let_through_unread as _let_through, reasons as _reasons, returned_head as _returned_head, returned_sources,
-    lent as _lent, returned_elsewhere as _returned_elsewhere, unread as _unread, waits_for_owner as _waits, OwnerView)
+    lent as _lent, returned_elsewhere as _returned_elsewhere, unread as _unread, waits_for_owner as _waits, SHOWN, OwnerView)
 from ouroboros.peer_letters import check_peer_assignment, letter_evidence  # noqa: F401 - the letter seam is bound here
 from ouroboros.remote_recipients import SEND_REFUSAL, checking  # what a check may send to a server engine
 from ouroboros.safety_gates import (
@@ -593,7 +593,7 @@ def _build_check_prompt(tool_name, arguments, messages=None, *, args_json=None, 
     from ouroboros.tool_effects import mcp_sends_as
     from ouroboros import presence_message_facts, safety_evidence
 
-    owners = OwnerView(ctx) if ctx is not None else None  # my human's rows as this bundle reads them, one snapshot
+    owners = OwnerView(ctx, arguments) if ctx is not None else None  # my human's rows as this bundle reads them, one snapshot
     metadata = getattr(owners, "task_metadata", None) or {}
     kind = work_kind(metadata)
     focus = metadata.get("focus") or {}
@@ -1491,7 +1491,7 @@ def _assess_call(tool_name, arguments, messages, ctx, python_resolution, resolve
     prior_seen = _owner_seen(kept_rows)
     card = next((row for row, ids in reversed(cards) if not (ids & prior_seen)), cards[-1][0] if cards else None)
     card_ids = set().union(*(ids for _, ids in cards)) if cards else set()
-    listed = [ids for _, ids in owner_pairs] if owner_pairs is not None else None
+    listed = [ids for row, ids in owner_pairs if not (card and row["source"] == SHOWN)] if owner_pairs is not None else None  # their card stands
     seen = prior_seen | card_ids  # the releasing answers are no later words
     reread = any(not ids & seen for ids in listed or ())
     mine = bool(flag) and not waits

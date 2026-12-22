@@ -784,6 +784,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/start_lease.py" = "D01"  # what a chosen cold sleep that ends in time keeps of its answered start
 "ouroboros/continuation_tools.py" = "D01"
 "ouroboros/owner_words.py" = "D17"  # my human's words for a work: one set, by value, verbatim and dated
+"ouroboros/owner_citation.py" = "D17"  # one word of theirs opened by its address: cited, filed in a place, shown to Safety
 "ouroboros/packaged_cli.py" = "D18"
 "ouroboros/packaged_cli_install.py" = "D18"
 "ouroboros/git_selection.py" = "D18"  # which Git the launcher and packaged CLI hand to their processes

@@ -65,15 +65,17 @@ def paused_tree_members(root_task_id: str, *, fence_id=None) -> list[tuple[str, 
                 and (fence_id is None or fence_id and pause.get("fence_id") == fence_id)]
 
 
-def _cited_quote(corpus) -> str:
-    """The span a run cited from my human's place words (``cited``; older rows hold only the span as ``content``)."""
-    return next((str(row.get("cited") or row.get("content") or "") for row in corpus or []
-                 if isinstance(row, dict) and row.get("source") == "place_owner" and row.get("basis") == "cited"), "")
+def _cited_quote(corpus, origin) -> str:
+    """The span or label a run cited from my human (``cited``; older rows hold only the span as ``content``): their place
+    words, or any word or press of theirs that a wake or a place's turn cited for the work it began (``origin``)."""
+    woken = isinstance(origin, dict) and bool(origin.get("origin_wake_task_id"))
+    return next((str(row.get("cited") or row.get("content") or "") for row in corpus or [] if isinstance(row, dict)
+                 and row.get("basis") == "cited" and (woken or row.get("source") == "place_owner")), "")
 
 
 def cited_owner_roots() -> list[tuple[str, str]]:
     """Live roots the switch does not stop because they run on my human's cited words: ``(task_id, quote)`` for every
-    pending or running owner-kind task whose corpus holds a ``place_owner`` row with ``basis: cited``."""
+    pending or running owner-kind task whose corpus holds such a cited row (``_cited_quote``)."""
     from supervisor import queue as q
 
     with q._queue_lock:
@@ -83,7 +85,7 @@ def cited_owner_roots() -> list[tuple[str, str]]:
         metadata = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
         if not task.get("id") or work_kind(metadata) != "owner":
             continue
-        quote = _cited_quote(metadata.get("owner_corpus"))
+        quote = _cited_quote(metadata.get("owner_corpus"), metadata)
         if quote:
             found.setdefault(str(task["id"]), quote)
     return list(found.items())
@@ -100,7 +102,7 @@ def cited_owner_schedules(drive_root) -> list[tuple[str, str]]:
     for record in list_scheduled_tasks(drive_root).get("tasks") or []:
         if not isinstance(record, dict) or not record.get("id") or record.get("enabled") is False or record.get("writer_kind") != "owner":
             continue
-        quote = _cited_quote(schedule_owner_corpus(record)) if words_came_with_text(record) else ""
+        quote = _cited_quote(schedule_owner_corpus(record), record.get("writer_origin")) if words_came_with_text(record) else ""
         if quote:
             found.append((str(record["id"]), quote))
     return found

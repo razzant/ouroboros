@@ -253,7 +253,7 @@ def continuation_state(ctx: Any, messages: list, trace: dict, usage: dict,
                                  if (value := getattr(ctx, key, None)) is not None},
         "round_idx": round_idx, "tool_schemas": tool_schemas,
         **capture_schema_choices(ctx),
-        "seen": sorted(seen), "owner_directives": getattr(ctx, "_owner_directives", []),
+        "seen": sorted(seen), "owner_directives": getattr(ctx, "_owner_directives", []), "owner_evidence": list(getattr(ctx, "_owner_evidence", None) or ()),
         "sleep_interaction_seen": dict(getattr(ctx, "_sleep_interaction_seen", None) or {}),
         "held_dependencies_seen": dict(getattr(ctx, "_held_dependencies_seen", None) or {}),
         "held_dependencies_order": dict(getattr(ctx, "_held_dependencies_order", None) or {}),
@@ -1275,7 +1275,7 @@ def restore_continuation_state(tools: Any, state: dict, messages: list, trace: d
     restore_read_coverage(str(ctx.task_id), state.get("read_coverage"))
     ctx._pending_task_wait = dict(state.get("pending_task_wait") or {}) or None  # a legacy state owes none
     ctx._wait_attention_cursors = cursors_json(state.get("wait_attention_cursors"))
-    ctx._owner_directives = state["owner_directives"]
+    ctx._owner_directives, ctx._owner_evidence = state["owner_directives"], list(state.get("owner_evidence") or ())
     ctx._open_relays = dict(state.get("open_relays") or {})
     restore_held_rows(ctx, state)
     ctx.unconfirmed_routing_acts = [dict(act) for act in state.get("unconfirmed_routing_acts") or [] if isinstance(act, dict)]

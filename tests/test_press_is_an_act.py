@@ -171,7 +171,8 @@ def test_a_live_answer_stays_an_owner_input_and_only_words_are_their_words(tmp_p
         basis, error = ow.cited_owner_basis(ctx, "Publish it")
         assert not error and basis["source"] == "owner_press" and basis["basis"] == "cited"
         assert basis["cited"] == "Publish it" and basis["msg_id"] == row["msg_id"] and basis["reply_to"] == row["reply_to"]
-        for other in ("Publish", "Not now", "Sends it now", "1. Publish it"):
+        assert ow.cited_owner_basis(ctx, "1. Publish it") == (basis, "")  # the label as its bubble shows it, with its number
+        for other in ("Publish", "Not now", "Sends it now", "2. Publish it"):
             assert ow.cited_owner_basis(ctx, other)[0] is None
         assert not ow.owner_words_contain(SimpleNamespace(_owner_directives=[basis]), "Publish it")
 
