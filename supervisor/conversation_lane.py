@@ -897,7 +897,7 @@ def request_replenish() -> None:
         else:
             _REFILL["thread"] = thread
             return
-    replenish_after_claim()
+    replenish_after_claim(asked)
 
 
 def _serve_refills() -> None:
