@@ -192,6 +192,33 @@ def _proven(data_root: Any, proven: Dict[Any, Any], task_id: str, home: pathlib.
     return proven[key]
 
 
+def _save_unreceipted(data_root: Any, home: pathlib.Path, area: pathlib.Path, marker: Mapping[str, Any],
+                      operation: str) -> tuple:
+    """``(receipt, hold)`` of a copy no receipt describes: its residual capture, the only save it gets, and why the copy
+    stays (``""``: it may go). The receipt goes where ``_receipt`` reads it: the home of the OPERATION that holds the
+    copy, which for a thread's turn and an explicit successor is not HOME, whose own receipt may be the predecessor's.
+    When a cleanup removed that home, its marker is made again with the receipt from HOME's, which records the same basis
+    (as a thread's next turn makes it). While that home keeps a copy of its own, a receipt there would stand for that
+    copy, so this one waits; so does a copy that names no operation, whose save would have no address."""
+    from ouroboros.workspace_residual import CAPTURE_UNPROVEN, prepare_review_seat_release
+
+    task_id = str(marker.get("task_id") or "")
+    reader = seat_dir(data_root, task_id, operation)
+    if not operation or reader.name != home.name and _copy_present(reader):
+        return {}, CAPTURE_UNPROVEN
+    try:
+        named = json.loads((reader / "checking.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        kept = ("schema", "created_at", "task_id", "source", "area", "thread_seat", "thread_id", "git")
+        named = {**{key: marker[key] for key in kept if key in marker}, "operation_id": operation,
+                 **({} if marker.get("thread_seat") else {"held_home": str(marker.get("operation_id") or "")})}
+    auto = prepare_review_seat_release(pathlib.Path(data_root), task_id, area, reader, marker=named)
+    if not auto.get("ok"):
+        return {}, str(auto.get("reason") or CAPTURE_UNPROVEN)
+    receipt = _receipt(data_root, task_id, operation)  # only what the pass itself will read counts
+    return receipt, "" if receipt.get("status") in _RECEIPTED else CAPTURE_UNPROVEN
+
+
 def _checkout_entries(base: pathlib.Path) -> list:
     """The ``<token>/`` folders ``review_subject.isolated_checkout`` makes (not ``seats/``, ``views/`` or dot names)."""
     try:
@@ -714,16 +741,16 @@ def prune_review_checkouts(data_root: Any, live_task_ids: Any, *, views_since: O
                         report["kept"] += 1
                         holds.note(held, home.name)
                         return True
-                    if local_git:  # its residual capture first: what its own receipt's patch rules left out, or all
+                    if not receipted:  # its residual capture is its only one: the copy goes on that save alone
+                        receipt, why = _save_unreceipted(data_root, home, area, marker, operation)
+                        if why:
+                            report["kept"] += 1
+                            holds.note(why, home.name)
+                            return True
+                    elif local_git:  # what its own receipt's patch rules left out: it goes whatever this saves
                         from ouroboros.workspace_residual import prepare_review_seat_release
 
-                        auto = prepare_review_seat_release(pathlib.Path(data_root), task_id, area, home, marker=marker,
-                                                           receipt=receipt if receipted else None)
-                        if not (receipted or auto.get("ok")):  # an unreceipted seat's capture is its only one
-                            report["kept"] += 1
-                            holds.note(str(auto.get("reason") or "capture_unproven"), home.name)
-                            return True
-                        receipt = auto.get("receipt") or receipt  # a receipted seat goes whatever its second capture saved
+                        prepare_review_seat_release(pathlib.Path(data_root), task_id, area, home, marker=marker, receipt=receipt)
                     receipt = _release_area(area, receipt, marker.get("git"))
                     if not receipt.get("cleanup_error"):
                         from ouroboros.review_checking import _clear_kept_summary

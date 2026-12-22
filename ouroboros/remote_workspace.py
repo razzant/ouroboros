@@ -1590,7 +1590,7 @@ def remove_unstarted_folder(facts: Mapping[str, Any], staged: Mapping[str, Any])
         run_ssh(facts, f"rm -rf {shlex.quote(str(record['folder']))}",
                 timeout_sec=REMOTE_ENGINE_SSH_COMMAND_SEC, what=f"Removing the unstarted copy on {facts['connection']}")
     except ClaudexorUnavailable:
-        return f" The copy staged for it at {record['folder']} on that host could not be removed and stays there."
+        return f" Removal of the staged copy at {record['folder']} could not be confirmed."
     return f" The copy staged for it at {record['folder']} was removed again."
 
 

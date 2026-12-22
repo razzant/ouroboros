@@ -77,6 +77,50 @@ def test_gateway_queue_wait_before_dispatch_is_not_execution(host, tmp_path, mon
     assert queue.PENDING == []
 
 
+def test_remote_execution_bound_uses_dispatch_even_when_worker_initialization_is_delayed(host, tmp_path, monkeypatch):  # noqa: F811
+    from ouroboros.delegate_start_claims import bounded_max_seconds
+    from ouroboros.model_wait import operation_wait_scope
+    from supervisor import workers
+    from tests.test_project_hold_recovery import worker
+
+    app = Starlette(routes=[Route("/api/tasks", api_tasks_create, methods=["POST"])])
+    app.state.drive_root = host.root
+    app.state.repo_dir = tmp_path / "isolated-repo"
+    with TestClient(app) as client:
+        response = client.post("/api/tasks", json={"description": "Inspect work", "execution_timeout_sec": 600})
+    assert response.status_code == 200, response.text
+    task_id = response.json()["task_id"]
+    sent = worker(host, monkeypatch)
+    wall = _fake_clock(monkeypatch)
+    monotonic = [time.monotonic()]
+    monkeypatch.setattr(time, "monotonic", lambda: monotonic[0])
+    dispatched = wall[0]
+    inbox = workers.WORKERS[0].in_q
+    put = inbox.put
+
+    def delayed_put(packet):
+        put(packet)
+        wall[0] += 2  # establish that binding the RUNNING row can see a later wall reading
+        monotonic[0] += 2
+
+    inbox.put = delayed_put
+    workers.assign_tasks()
+    [packet] = sent
+    wall[0] = dispatched + 120  # suspend before the wait owner is constructed
+    waiter = _agent_start(packet, host.root, monkeypatch)
+    wall[0] += 30
+    monotonic[0] += 30
+    with operation_wait_scope(waiter):
+        bound = bounded_max_seconds(waiter.tool_context, requested=None)
+
+    assert bound.until is not None and bound.until - dispatched == pytest.approx(600)
+    assert bound.seconds == 570  # the live relative execution window still uses the local clock
+    meta = workers.RUNNING[task_id]
+    assert waiter.tool_context.task_started_at == meta["started_at"] == dispatched
+    assert meta["last_heartbeat_at"] == meta["last_progress_at"] == dispatched + 2
+    assert execution_elapsed_seconds(meta, wall[0]) == pytest.approx(150)
+
+
 def test_exact_resume_capacity_delay_is_excluded_once_on_both_clocks(tmp_path, monkeypatch):
     from ouroboros import budget_pause, owner_wait
     from supervisor.events_budget import _handle_budget_pause

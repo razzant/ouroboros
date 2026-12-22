@@ -11,12 +11,14 @@ from __future__ import annotations
 import time
 from pathlib import Path
 
+import pytest
+
 from ouroboros import review_checking as rc
 from ouroboros import review_checking_prune as rp
 from ouroboros.review_continuation import checking_copy_holder, transfer_checking_copy
 from tests._review_session_route_shared import _owned_gateway_uses_each_test_transport  # noqa: F401 - no real engine
-from tests.test_review_checking_prune import LATER, _custody
-from tests.test_review_checkout_lifecycle import EDIT, TASK, _frozen, _seat, _thread, _work
+from tests.test_review_checking_prune import LATER, _custody, _half_removed, _held, _kept_copy
+from tests.test_review_checkout_lifecycle import EDIT, TASK, _boom, _frozen, _seat, _thread, _work
 
 TERMINAL = {"summary": {"state": "failed"}}
 SUCCEEDED = {"summary": {"state": "succeeded"}}
@@ -73,6 +75,30 @@ def test_a_released_copy_is_a_named_gap_never_a_rebuilt_one(tmp_path):
     held, why = checking_copy_holder(root, TASK, "op-1")
     assert held is False and "released" in why
     assert checking_copy_holder(root, TASK, "op-unknown") == (False, "no checking copy was recorded for this operation")
+
+
+@pytest.mark.parametrize("layout", ["one_shot", "thread"])
+def test_a_copy_whose_only_save_was_written_is_not_handed_on(tmp_path, monkeypatch, layout):
+    """That save is written to let the copy go, so from then on its files may be half gone. Neither the offer nor the
+    hand-on under the copy's lock gives it to a new successor, whose reviewer would judge an incomplete subject. A
+    hand-on made before stays idempotent, and a copy kept on its own receipt is handed on as ever."""
+    root, area, operation = _kept_copy(tmp_path, layout)
+    rc.terminal_seat_evidence(root, TASK, operation, TERMINAL, hold=True)
+    assert checking_copy_holder(root, TASK, operation) == (True, "")
+    transfer_checking_copy(root, TASK, operation, "op-next")  # kept on its own receipt
+    monkeypatch.setattr(rc, "_git_delta", _boom)
+    _custody(monkeypatch, settled=[area])
+    with monkeypatch.context() as stopped:
+        _half_removed(stopped, area)
+        assert _held(rp.prune_review_checkouts(root, set(), now=time.time() + LATER)) == ["removal_failed"]
+    assert area.is_dir() and rc._receipt(root, TASK, "op-next")["auto_captured"] is True
+    markers = {path: path.read_bytes() for path in area.parent.parent.glob("*/checking.json")}
+    assert checking_copy_holder(root, TASK, "op-next") == (
+        False, "the copy was already released; its saved receipt is evidence, not a restored copy")
+    with pytest.raises(rc.CheckingAreaUnavailable):
+        transfer_checking_copy(root, TASK, "op-next", "op-last")
+    transfer_checking_copy(root, TASK, operation, "op-next")  # the same hand-on again
+    assert {path: path.read_bytes() for path in area.parent.parent.glob("*/checking.json")} == markers
 
 
 def test_a_thread_seat_moves_to_its_successor_turn_without_rematerializing(tmp_path):

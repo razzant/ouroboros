@@ -10,7 +10,7 @@ import { sendModelWaitDecision } from '../modules/model_wait.js';
 import { forgetSettingRows, writeConsent } from '../modules/settings_controls.js';
 import { setup } from './dashboard_dom_fixture.js';
 
-test('context, model and tier writes declare the owner app while effort, subagents and generic saves carry only JSON headers', async () => {
+test('context, model, tier and silent-period writes declare the owner app while effort, subagents and generic saves carry only JSON headers', async () => {
     const seen = [];
     const previous = globalThis.fetch;
     globalThis.fetch = async (url, init) => {
@@ -21,6 +21,7 @@ test('context, model and tier writes declare the owner app while effort, subagen
         await apiClient.ownerContextMode('low');
         await apiClient.ownerChatModel({ kind: 'main', project_id: 'fixture' });
         await apiClient.ownerChatProcessing({ processing: 'fast' });
+        await apiClient.engineConnectionSilentPeriod('build box', { period_sec: 3600, if_unchanged: {} });
         await apiClient.ownerEffortRange({ min: 'low', recommended: 'high', max: 'high' });
         await apiClient.ownerSubagentsMode({ mode: 'auto' });
         await apiClient.saveSettings({ TOTAL_BUDGET: 25 });
@@ -31,6 +32,7 @@ test('context, model and tier writes declare the owner app while effort, subagen
         ['/api/owner/context-mode', appHeaders],
         ['/api/owner/chat-model', appHeaders],
         ['/api/owner/chat-processing', appHeaders],
+        ['/api/engine-connections/build%20box/silent-period', appHeaders],
         ['/api/owner/effort-range', jsonHeaders],
         ['/api/owner/subagents-mode', jsonHeaders],
         ['/api/settings', jsonHeaders],

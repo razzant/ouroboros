@@ -158,12 +158,8 @@ export async function fetchJson(url, init = {}, options = {}) {
         data = { error: `non-json response (HTTP ${response.status})` };
     }
     if (!response.ok || (options.rejectOkFalse && data && data.ok === false)) {
-        const message = errorText(data) || `HTTP ${response.status}`;
-        const error = new Error(message);
-        error.status = response.status;
-        error.body = data;
-        error.payload = data;
-        throw error;
+        throw Object.assign(new Error(errorText(data) || `HTTP ${response.status}`),
+            { status: response.status, body: data, payload: data });
     }
     return data;
 }
@@ -781,6 +777,9 @@ export const apiClient = {
     /** Install Claudexor on an empty server: the owner's explicit press for the preflight shown (its digest). */
     engineConnectionInstall: (name, digest) => jsonPost(`/api/engine-connections/${encodeURIComponent(name)}/install`,
         { confirm: true, digest }),
+    /** A trusted computer's silence interval for NEW sessions: `{period_sec, if_unchanged: {three settings tokens}}`; answers `{period_sec}`. */
+    engineConnectionSilentPeriod: (name, payload) => jsonPost(`/api/engine-connections/${encodeURIComponent(name)}/silent-period`,
+        payload, { headers: APP_SETTINGS_ORIGIN }),
     /** Request closure of the local tunnel without asking the remote engine or its runs to stop. */
     engineConnectionDisconnect: (name) => jsonPost(`/api/engine-connections/${encodeURIComponent(name)}/disconnect`, {}),
     /** A connected remote engine's sources, models and agent harnesses (`state: offline` while no tunnel is open). */

@@ -275,6 +275,9 @@ class ReviewOperation:
         self.wait.canonical_root = str(root)
         self.wait.credit_cost_policy = review_credit_cost_authority(parent.tool_context, self.task_id)
         self.wait.overrides.update(copy.deepcopy(parent.overrides))
+        # Owner-controlled, this wait has no execution clock: new sends and a remote START read the author's own frame,
+        # its window and its origin on the wall clock (``fresh_send_window``, ``first_start_closes_at``).
+        self.wait.author_frame = getattr(parent, "author_frame", None) or parent
         self.wait.row_facts = {"review_operation": self.public()}
 
     def public(self) -> Dict[str, Any]:
