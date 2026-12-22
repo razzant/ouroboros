@@ -197,7 +197,8 @@ def gists(by_room, format_address, *other_sources):
                 proofs["written", task, attempt] = min(pos, proofs.get(("written", task, attempt), pos))
             if pos >= found.get(task, {}).get("pos", -1):
                 found[task] = {"summary": str(meta["wake_summary"]), "ts": meta.get("ts") or "",
-                               "room_id": room, "address": format_address(address), "pos": pos}
+                               "room_id": room, "address": format_address(address), "pos": pos,
+                               **({"finish_attempt": attempt} if type(attempt) is int else {})}
                 proofs["told", task] = attempt
     return found, proofs
 
