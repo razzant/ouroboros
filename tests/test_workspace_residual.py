@@ -36,7 +36,7 @@ from ouroboros import (
 )
 from ouroboros.store import open_store
 from ouroboros.task_results import load_task_result
-from tests._store_shared import seed_result
+from tests._store_shared import remove_store_tree, seed_result
 from tests.test_storage_free import _init_repo
 
 
@@ -211,8 +211,6 @@ def test_a_carried_drive_leaves_with_its_folder_its_try_or_its_eligibility(tmp_p
     meets a busy publisher: the outcome does not matter) is carried no longer; one the pass again cannot try is.
     A generation that closes inside a carried drive's settlement leaves it its place only while its adoption was not
     begun: a begun one was tried, whatever cut it off. The drives behind it stay carried either way."""
-    import shutil
-
     monkeypatch.setattr(drive_pruning, "_ADOPT_PER_PASS_LIMIT", 0)  # the first pass can try no adoption
     canonical = tmp_path / "data"
     canonical.mkdir()
@@ -231,7 +229,7 @@ def test_a_carried_drive_leaves_with_its_folder_its_try_or_its_eligibility(tmp_p
     first = one_pass("")
     assert rest["untried_adoptions"] == names[:4] and first["cursor"] == names[3], "four attempts, four names: one budget"
     gone, at_work, young, tried = names[:4]
-    shutil.rmtree(canonical / "task_drives" / gone)
+    remove_store_tree(canonical / "task_drives" / gone)
     seed_result(canonical, at_work, {"id": at_work, "task_id": at_work, "status": "running"})
     seed_result(canonical, young, {"id": young, "task_id": young, "status": "completed", "result": "",
                                    "ts": "2099-01-01T00:00:00+00:00"})
