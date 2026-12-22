@@ -17,6 +17,7 @@ from typing import Any, Dict, Mapping
 from urllib.parse import urlsplit
 
 from ouroboros.openrouter_attribution import CONTEXT_COMPRESSION_OFF, is_public_openrouter_api
+from ouroboros.zai_chat import captured_interrupted_batch_end, private_batch_diagnostic
 
 log = logging.getLogger(__name__)
 
@@ -322,22 +323,14 @@ def transport_exception_cause(error: BaseException) -> Any:
 
 
 def _capture_on_chain(error: BaseException) -> Any:
-    """The physical-attempt capture riding ``error`` or its explicit causes.
-
-    Deliberately read off the exception chain, NOT the contextvar helper
-    (physical_attempt_capture_from_exception's fallback): a custody fact must
-    never bind a stale attempt from an unrelated call. Wrappers
-    (LocalContextTooLargeError, recovery RuntimeError) carry the capture only
-    on their explicit cause — walk it the same way.
-    """
-    capture = getattr(error, "physical_attempt_capture", None)
+    """Read the explicit chain, never the contextvar's possibly unrelated last capture."""
     seen: set = set()
-    walker = transport_exception_cause(error)
-    while capture is None and isinstance(walker, BaseException) and id(walker) not in seen:
-        seen.add(id(walker))
-        capture = getattr(walker, "physical_attempt_capture", None)
-        walker = transport_exception_cause(walker)
-    return capture
+    while isinstance(error, BaseException) and id(error) not in seen:
+        if (capture := getattr(error, "physical_attempt_capture", None)) is not None:
+            return capture
+        seen.add(id(error))
+        error = transport_exception_cause(error)
+    return None
 
 
 def stream_incomplete_on_chain(error: BaseException, *, exclude_rejected: bool = False) -> bool:
@@ -365,8 +358,11 @@ def outcome_unknown_on_chain(error: BaseException) -> bool:
     cause carries the capture, reads exactly like the typed Claudexor error.
     A received price can settle money while the response remains incomplete.
     """
+    capture = _capture_on_chain(error)
+    if (ended := captured_interrupted_batch_end(capture, error)) is not None:
+        return not ended
     return (stream_incomplete_on_chain(error, exclude_rejected=True)
-            or getattr(_capture_on_chain(error), "state", None) in {"dispatched", "unresolved"})
+            or getattr(capture, "state", None) in {"dispatched", "unresolved"})
 
 
 def attempt_end_known(capture: Any, error: BaseException | None) -> bool:
@@ -381,6 +377,8 @@ def attempt_end_known(capture: Any, error: BaseException | None) -> bool:
         return False
     if capture.state == "released" or error is None:
         return True
+    if (ended := captured_interrupted_batch_end(capture, error)) is not None:
+        return ended
     receipt = getattr(error, "stream_receipt", None)
     quiet = isinstance(receipt, dict) and receipt.get("model_output_received") is False
     if (getattr(error, "receiver_abandoned", False) or getattr(error, "explicit_timeout", False)
@@ -416,7 +414,7 @@ def stream_refusal_pre_output(capture: Any, error: Any, *, verdict_body: Any = N
     return bool(attempt_id and isinstance(receipt, dict) and receipt.get("attempt_id") == attempt_id
                 and receipt.get("model_output_received") is False and receipt.get("refusal_prior_work") is False
                 and not any(receipt.get(key) for key in _REFUSAL_STREAM_BINDING_CONFLICTS)
-                and not (getattr(error, "receiver_abandoned", False) or error.explicit_timeout)
+                and not (getattr(error, "receiver_abandoned", False) or error.explicit_timeout or private_batch_diagnostic(error))
                 and not refusal_body_conflicts(error.body if verdict_body is None else verdict_body,
                                                None if error.stream_rejected else error.status_code, provider=provider)
                 and not any(refusal_body_conflicts(report, provider=provider) for report in error.stream_prior_usage or ()))
@@ -735,8 +733,7 @@ def attempt_custody_event_fields(error: BaseException) -> dict:
         fields["attempt_end_known"] = attempt_end_known(capture, error)
         if stream_incomplete_on_chain(error):
             fields["stream_incomplete"] = True
-    provider_error_type = _provider_error_type(error, capture)
-    if provider_error_type:
+    if not private_batch_diagnostic(error) and (provider_error_type := _provider_error_type(error, capture)):
         fields["provider_error_type"] = provider_error_type
     receipt = getattr(error, "stream_receipt", None)
     receipt = receipt if isinstance(receipt, dict) else {}

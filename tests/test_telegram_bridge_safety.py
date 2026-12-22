@@ -5,6 +5,8 @@ import sys
 import types
 from pathlib import Path
 
+import pytest
+
 
 def _park_stops(plugin, monkeypatch):
     """A permanent refusal parks the poller; the parked wait here ends the test run."""
@@ -304,6 +306,74 @@ def test_poller_isolates_updates_notifies_only_authorized_owner_and_saves_highes
     assert any("ValueError" in message for _, message, _ in api.logs)
     assert any("RuntimeError" in message for _, message, _ in api.logs)
     assert all("sensitive provider detail" not in message for _, message, _ in api.logs)
+
+
+def _private_or_group(plugin, uid, text, sender=42, chat=42, kind="private"):
+    return {"update_id": uid, "message": {
+        "message_id": uid, "date": int(plugin._POLL_GENERATION_STARTED) + 1, "text": text,
+        "chat": {"id": chat, "type": kind}, "from": {"id": sender}}}
+
+
+def _deliver(plugin, api, client, updates, on_group, *, authorize=None, limit=3):
+    """One Telegram batch through the shipped handler and the bridge's own rules; its position is read from the file,
+    as a restarted poller reads it."""
+    cursor = plugin.PollCursor(Path(api.get_state_dir()) / "poll_offset.json", "https://api.telegram.org")
+    asyncio.run(plugin.handle_poll_batch(
+        api, client, updates, cursor, types.SimpleNamespace(current=lambda _generation: True), 1, "42", limit,
+        "full_access", "en", authorize=authorize or plugin._authorized_owner, is_panic=plugin._panic_update,
+        panic_is_current=plugin._panic_is_current, starts_work=plugin._starts_owner_work, on_group=on_group,
+        on_message=plugin._handle_owner_message, on_callback=plugin._handle_poll_callback))
+    return cursor
+
+
+def test_an_unreadable_sender_is_logged_by_class_once_and_only_after_the_owners_panic(tmp_path, monkeypatch):
+    """A /panic whose sender id is no number neither hides the owner's own nor puts a log line before it. A start
+    from such an id, held past the limit, does not stop the batch and is settled only on its own turn."""
+    plugin = _load_plugin(tmp_path)
+    api, client = FakeApi(tmp_path), FakeTelegramClient("token")
+    events = api.logs  # one order for the host's commands, the group's turn and the log
+
+    async def inject(_api, payload):
+        events.append(("host", payload["text"], {}))
+
+    async def on_group(update):
+        events.append(("group", update["update_id"], {}))
+
+    monkeypatch.setattr(plugin, "_inject", inject)
+    batch = [_private_or_group(plugin, 11, "group words", 77, -1001500, "supergroup"),
+             _private_or_group(plugin, 12, "/bg start"),
+             _private_or_group(plugin, 13, "/panic", "synthetic-sender"),
+             _private_or_group(plugin, 14, "/evolve start", "synthetic-sender"),
+             _private_or_group(plugin, 15, "/panic")]
+    report = ("warning", "Telegram update processing failed (ValueError).", {})
+
+    cursor = _deliver(plugin, api, client, batch, on_group)
+    assert events == [("host", "/panic", {}), report]  # the owner's Panic also retired the start before it
+    assert cursor.offset == 0 and not cursor.is_replay(batch[3])
+    cursor = _deliver(plugin, api, client, batch, on_group)  # given again for the group that waited
+    assert events[2:] == [("group", 11, {})]
+    assert cursor.offset == 14 and not cursor.is_replay(batch[3])
+    cursor = _deliver(plugin, api, client, batch[3:], on_group)
+    assert events[3:] == [report] and cursor.offset == 16
+    assert client.sent == []  # nobody is told: neither the owner nor the unreadable sender
+
+
+def test_a_panic_lookahead_never_takes_a_token_change_or_a_cancellation_for_nobody(tmp_path):
+    plugin = _load_plugin(tmp_path)
+    api, client, spooled = FakeApi(tmp_path), FakeTelegramClient("token"), []
+    batch = [_private_or_group(plugin, 21, "group words", 77, -1001500, "supergroup"),
+             _private_or_group(plugin, 22, "/panic")]
+
+    async def on_group(update):
+        spooled.append(update["update_id"])
+
+    for stop in (plugin.TelegramBindingChanged, plugin.TelegramTokenMissing, asyncio.CancelledError):
+        async def authorize(*_args, stop=stop):
+            raise stop()
+
+        with pytest.raises(stop):
+            _deliver(plugin, api, client, batch, on_group, authorize=authorize)
+    assert spooled == [] and api.logs == [] and not (tmp_path / "poll_offset.json").exists()
 
 
 def test_poller_surfaces_permanent_telegram_rejection_and_records_failure(tmp_path, monkeypatch):

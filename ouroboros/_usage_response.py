@@ -616,7 +616,7 @@ def _work_counter_items(reported: dict, wire: dict | None = None):
 
 
 class ChatUsageReceipt:
-    """Attempt-bound counters of one Chat or native Messages SSE stream. None means no actual usage object arrived."""
+    """Attempt-bound Chat or native Messages counters. None means no usage object arrived."""
 
     def __init__(self, attempt_id: str, provider: str = ""):
         self.attempt_id = attempt_id
@@ -628,15 +628,15 @@ class ChatUsageReceipt:
         """Read error detail before the frame's own usage, and mark later work on the same report axis."""
         if not isinstance(frame, dict):
             return
-        aimlapi = self.tiers.provider == "aimlapi"
+        ordered_counters = self.tiers.provider in {"aimlapi", "zai"}
         previous_completion = (self.counts or {}).get("completion_tokens", 0)
         for source in (frame.get("error"), frame):
             if isinstance(source, dict) and isinstance(usage := source.get("usage"), dict):
                 if self.counts is None:
                     self.counts = {}
                 self.counts.update(provider_token_counts(_reported_token_usage(usage)))
-        # AI/ML settlement reads its original report positions, separately from this public projection.
-        if not aimlapi and (self.counts or {}).get("completion_tokens", 0) > previous_completion:
+        # Ordered settlement reads each stream's high-water counters instead of this public snapshot.
+        if not ordered_counters and (self.counts or {}).get("completion_tokens", 0) > previous_completion:
             self.last_work_report = report_index
 
     def for_attempt(self, attempt_id: str) -> dict | None:
@@ -834,7 +834,7 @@ def usage_from_response(response: Any, *, payload=_UNREAD_PAYLOAD, provider: str
     # reach the ledger at settlement (``physical_timing_fields``), native session receipts enter through
     # ``model_operation_usage`` and only ``stream_tier`` observes a send's disagreeing tiers.
     for host_fact in (*HOST_USAGE_FIELDS, "effort", "effort_resolution", "response_provider", "duration_ms", "ttft_ms", "processing",
-                      "service_tier_reports", "provider_reported_cost_only", "cache_write_tokens_invalid", "_failure_price_disputed"):
+                      "service_tier_reports", "provider_reported_cost_only", "cache_write_tokens_invalid", "_failure_price_disputed", "interrupted_batch_end_attempt_id"):
         normalized.pop(host_fact, None)
     if invalid_write:
         normalized["cache_write_tokens_invalid"] = True
@@ -1192,6 +1192,7 @@ class _FailureBill(NamedTuple):
     invalid: bool = False
     confirmed_zero: bool = False
     disputed: bool = False
+    partial_wallet: bool = False
 
 
 def _reconcile_failure_price(reports, terminal_count, *, routing=(), provider="", prefer_standard=False, strict_wallet=False):
@@ -1237,7 +1238,8 @@ def _reconcile_failure_price(reports, terminal_count, *, routing=(), provider=""
             return _FailureBill(invalid=True, disputed=partial_wallet)
         return bill
     disputed = (chosen is None and (partial_wallet or minimum > 0)) or (strict_wallet and has_byok and not basis)
-    return _FailureBill(None if disputed else chosen, basis, malformed or disputed, confirmed_zero or meta_amounts == {0.0}, disputed)
+    return _FailureBill(None if disputed else chosen, basis, malformed or disputed,
+                        confirmed_zero or meta_amounts == {0.0}, disputed, partial_wallet)
 
 
 def _confirmed_zero_bill(payload: Any, cost: Optional[float], final: bool) -> bool:
@@ -1548,6 +1550,7 @@ def physical_failure_evidence(root, attempt_id: str, *, payload, exc=None, respo
     from ouroboros.observability import write_blob
     from ouroboros.openai_responses import body_usability
     from ouroboros.transport_custody import attempt_custody_event_fields, stream_rejected_on_chain
+    from ouroboros.zai_chat import private_batch_diagnostic
 
     if not isinstance(payload, dict) and callable(getattr(response, "json", None)):
         try:
@@ -1559,15 +1562,14 @@ def physical_failure_evidence(root, attempt_id: str, *, payload, exc=None, respo
     error = payload.get("error") if isinstance(payload, dict) and isinstance(payload.get("error"), dict) else {}
     status, code, error_type, _ = _provider_exception_facts(exc, payload=payload) if exc is not None else (
         getattr(response, "status_code", None), error.get("code"), error.get("type"), "")
-    # Complete raw source stays in private CAS (evidence_ref); ``words`` is redacted and bounded.
     from ouroboros.route_health import extract_openrouter_attempts, extract_provider_words
-    body_error = exc is None or getattr(exc, "response_body_error", False)
     words = extract_provider_words(exc=exc, payload=payload)
     upstream = extract_openrouter_attempts(exc=exc, payload=payload)
-    facts = {"stage": "response_body_error" if body_error else "raised_exception",
+    facts = {"stage": "response_body_error" if exc is None or getattr(exc, "response_body_error", False) else "raised_exception",
              "exception_type": type(exc).__name__ if exc is not None else None,
              "provider_status_code": status if isinstance(status, int) else None,
-             "provider_code": int(code) if str(code).isascii() and str(code).isdigit() and len(str(code)) < 10 else None,
+             "provider_code": int(code) if not private_batch_diagnostic(exc)
+             and str(code).isascii() and str(code).isdigit() and len(str(code)) < 10 else None,
              "transport_cause_type": attempt_custody_event_fields(exc).get("transport_cause_type") if exc is not None else None,
              "stream_rejected": exc is not None and stream_rejected_on_chain(exc),
              **({"words": words} if words else {}), **({"upstream": upstream} if upstream else {})}

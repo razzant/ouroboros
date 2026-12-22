@@ -220,11 +220,11 @@ ouroboros/ — agent core and shared runtime (§6)
   local_request_pages.py — local prefix cache: user message per closed room page, turn changes in the last; frames cost no memory/reply room (§6 Streams and transport waits)
   local_role_order.py — strict local templates: one alternating-role resend on refusal, 10-min route record; dated route and server-declared tools in Settings › Models (§6 Prompt caching)
   server_window.py, size_refusal.py, window_learning.py — limits, refusals, retry schemas (§6)
-  llm_stream.py — SSE assembly per attempt (§6 Streams and transport waits)
+  llm_stream.py, zai_chat.py — SSE assembly, Z.ai rejection (§6.2)
   send_clock.py — Main prep clocks, candidate binding
   transport_custody.py — attempt facts, strict one-send scope, write-ahead timeout-repeat/exact unresolved-round Resume claims (§6.2)
   openrouter_attribution.py — endpoint and app identity (§7)
-  llm_observability.py — public call/round events without private sidecars
+  llm_observability.py — public call/round events and private wire custody
   llm_probe.py — Provider Test can bill a short generation (§3); metadata reachability sends none (§6.2)
   net_transport.py — shared httpx transport: TCP keepalive, `OUROBOROS_EXTRA_CA_BUNDLE` (§7)
   model_wait.py — task/phase-bound quota/auth waits (§6 Quota and auth waits)
