@@ -254,6 +254,10 @@ const toolObservation = (evt, groupId, status) => ({
         : ['tool_call_timeout', 'tool_timeout'].includes(evt.type || evt.event) ? 'wait_ended' : 'settled',
     hostError: evt.status === 'host_error', live: evt._live_tool_frame === true,
     ...(evt.invocation_id && evt.invocation_not_started === true ? {notStarted: true} : {}),
+    // An invocation without an ordinal does not borrow its carrier's. The host's lane fact can still say where it began.
+    ...(Number.isSafeInteger(evt.task_attempt) && evt.task_attempt >= 0
+        ? { attempt: evt.task_attempt } : {}),
+    ...(evt._is_direct_chat === true ? { direct: true } : {}),
 });
 
 function describeStartupChecks(checks) {

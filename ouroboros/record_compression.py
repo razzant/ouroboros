@@ -12,8 +12,10 @@ also requiring a task proven over. Compression preserves its age. Three planes (
   digest: a reader's ref keeps its path, size and sha256) and a live call's ``conversation-wire.jsonl``,
   its row read again right before each replace; a terminal task not proven over yet waits and is asked
   again on later passes;
-- ``seats``: reviewer seat homes ``review_checking_prune.finished_seat_homes`` offers (copy gone, task
-  proven over the same way): their ``evidence*`` and ``.test-evidence`` folders, under the seat lock held
+- ``seats``: reviewer seat homes ``review_checking_prune.finished_seat_homes`` offers ``in_place`` (copy gone,
+  task proven over the same way; a home another home's copy still names is kept from removal, never from this
+  job: its receipt is read by the same paths and bytes): their ``evidence*`` and ``.test-evidence`` folders,
+  under the seat lock that serializes the home's copy (its thread's, a handed-on home's, else its own), held
   through each replace;
 - ``logs``: the closed segments of the rotated logs, ``archive/<log>_<UTC>[_<n>].jsonl`` (the rotator's
   names alone: never a live ``logs/*.jsonl``, a subfolder of ``archive/`` or another file there). A reader
@@ -367,8 +369,8 @@ class _Run:
         if key in present and present[key] >= since:
             resume["path"] = []  # changed since the pass that stopped in it: walked from its start
         names = sorted(name for name in wanted if start is None or name >= start)
-        verdicts = {home.name: verdict for home, verdict, _task in
-                    finished_seat_homes(self.root, self.live, self.should_stop, self.proven, only=set(names))}
+        verdicts = {home.name: verdict for home, verdict, _task in finished_seat_homes(
+            self.root, self.live, self.should_stop, self.proven, only=set(names), in_place=True)}
         waiting &= set(present)
         for index, name in enumerate(names):
             if self.should_stop():
@@ -380,7 +382,7 @@ class _Run:
                 continue
             home = seats / name
             try:
-                with finished_home_held(self.root, home, self.live, self.proven) as why:
+                with finished_home_held(self.root, home, self.live, self.proven, in_place=True) as why:
                     if why:
                         waiting.add(name)
                         continue

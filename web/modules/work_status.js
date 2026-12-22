@@ -89,7 +89,7 @@ const unconfirmedWork = (work) => ({ ...work, activity: 'unknown', transition: '
  * without the projection, or a failed read (null), keeps the room but cannot confirm a member's last phase once a body
  * spoke the per-member contract, an empty map included (`memberReadFailed`: no live frame outranks that).
  */
-export function reconcileWorkState(prior, data, chatId, connected = true, requestedAt = Infinity) {
+export function reconcileWorkState(prior, data, chatId, connected = true, requestedAt = Infinity, readOrder = undefined) {
     const before = prior || emptyWorkState();
     const current = connected && data?.supervisor_ready !== false;
     const rows = list(data?.active_chat_activities).filter((row) => row?.activity_id);
@@ -146,7 +146,7 @@ export function reconcileWorkState(prior, data, chatId, connected = true, reques
         if (said) questions.set(questionKey(item), said);
     }
     return { room, works: [...listed, ...kept], episodes, members, memberStates, memberReadAt: requestedAt,
-        memberReadFailed: false, attempts, complete, main, tiers, leads, processings, questions, runTitles };
+        memberReadFailed: false, attempts, complete, main, tiers, leads, processings, questions, runTitles, readOrder };
 }
 
 /** Whether the server says a parked state's hard deadline has passed: its own boolean or reason, never a clock here.
@@ -653,10 +653,11 @@ export function applyCardWorkViews(records, state) {
         const own = state?.memberStates?.get(id);
         let repaint = false;
         for (const live of child ? [own] : [processing, own]) {
-            let moved = !record.finished && record.cardAttempt == null && adoptCardAttempt(record, live?.task_attempt);
+            // The body's dispatch (`readOrder`) is when its attempt was known, for a card made after it too.
+            let moved = !record.finished && record.cardAttempt == null && adoptCardAttempt(record, live?.task_attempt, state.readOrder);
             if (!moved && !record.finished && record.cardAttempt != null && Number.isSafeInteger(live?.task_attempt)
                     && live.task_attempt > record.cardAttempt) {
-                selectCardAttempt(record, live.task_attempt);
+                selectCardAttempt(record, live.task_attempt, state.readOrder);
                 moved = true;
             }
             repaint = syncStandardRetry(record, live) || moved || repaint;
