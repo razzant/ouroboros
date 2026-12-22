@@ -85,7 +85,7 @@ def registered_credential_issue(key, required, settings=None):
 def require_credential_source(required, settings=None, endpoint=''):
     issue = credential_source_issue(required, settings, endpoint)
     if issue:
-        raise RealtimeSetupError(**issue)
+        raise RealtimeSetupError.closed(issue["code"], issue["detail"])  # a constant sentence, no values
 
 
 def credential_apis(provider):

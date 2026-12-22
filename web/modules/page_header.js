@@ -208,11 +208,16 @@ export function bindPageBack({ layers, currentHeader, doc = document, win = wind
         }
         button.dataset.pageLayer = primary.id;
         // One localized destination for the words, the accessible name and the tooltip, composed here once: the product's
-        // words translated, the names a person gave (a Project's name, a Files path: the layer's `literal`) as written.
+        // words translated, the names a person gave (a Project's name, a Files path) as written. A producer that knows
+        // its steps passes `back.steps` — a string is the product's word, `{ literal }` a name that may itself hold a ›
+        // and is never split or looked up; the others pass a ›-joined `title`/`label` (`literal` lists names in it).
         // The page overlay never enters the control (data-i18n-authored), so nothing rewrites it afterwards.
         const own = String(from).startsWith('project:');
         const literal = new Set(back.literal || []);
-        const steps = String(back.title || back.label).split(' › ').map((part) => (own || literal.has(part) ? part : translateString(part)));
+        const word = (part) => (own || literal.has(part) ? part : translateString(part));
+        const steps = Array.isArray(back.steps) && back.steps.length
+            ? back.steps.map((step) => (typeof step === 'string' ? word(step) : String(step?.literal ?? '')))
+            : String(back.title || back.label).split(' › ').map(word);
         const name = fmt('Back to {place}', { place: steps.join(' › ') });
         button.setAttribute('data-i18n-authored', '');
         button.setAttribute('aria-label', name);

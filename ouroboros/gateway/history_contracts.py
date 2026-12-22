@@ -58,6 +58,19 @@ class PresenceContact(TypedDict, total=False):
     url: str
 
 
+class CallEngine(TypedDict):
+    """A call's opening row names its engine and model as typed facts, so the room's call card says them in the
+    reader's language; the names stay as the catalogue gave them. Only a typed ``call_open`` row carries it."""
+
+    engine: str
+    model: str
+    vision: bool
+
+
+class CallEngineField(TypedDict, total=False):
+    call_engine: CallEngine  # the same call-opening fact on a live echo and a history row
+
+
 class ChatHistoryQuiz(TypedDict, total=False):
     """The question card of a ``msg_type: "quiz"`` row (the question itself is the row's ``text``).
     ``state`` is the durable lifecycle merged at read time: open, answered, closed,
@@ -251,7 +264,7 @@ class PeerLetterCardFact(TypedDict, total=False):
     answer_chars: int
 
 
-class ChatHistoryMessage(HostNoticeField, AgentNoteFields, CompletionLineFields, total=False):
+class ChatHistoryMessage(HostNoticeField, AgentNoteFields, CompletionLineFields, CallEngineField, total=False):
     """One ``GET /api/chat/history`` row. Every row has the six required keys; a stored row also
     has ``history_id`` and ``history_position``. Live frames call ``text`` ``content``.
 
@@ -727,7 +740,7 @@ class ChatReceiptsResponse(TypedDict):
 
 
 __all__ = [
-    "ChatHistoryPosition", "PresenceContact", "PlaceHistoryAttention", "PlaceHistoryImport", "PlaceHistoryReaction", "PlaceHistoryFacts",
+    "ChatHistoryPosition", "PresenceContact", "CallEngine", "PlaceHistoryAttention", "PlaceHistoryImport", "PlaceHistoryReaction", "PlaceHistoryFacts",
     "ChatHistoryQuiz", "ChatHistoryCard", "HistoricalTerminal", "ChatHistoryMessage",
     "ChatHistoryCoverage", "ChatHistoryWindow", "ChatHistoryAnchor", "ChatHistoryResponse",
     "ChatSearchAttachment", "ChatSearchLink", "ChatSearchQuestion", "ChatSearchCandidate", "ChatSearchSpan",

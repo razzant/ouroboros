@@ -2,6 +2,7 @@
 
 import sqlite3
 from collections import OrderedDict, deque
+from itertools import count
 from pathlib import Path
 from threading import Event, Thread
 from types import SimpleNamespace
@@ -95,6 +96,17 @@ def _deliver_bundle(host, companions):
         (row["delivery_id"], row["text"], "system") for row in companions]
     assert [[row["text"] for row in _chat(host, companion)] for companion in companions] == [
         [companion["text"]] for companion in companions]
+
+
+def _wrapped_answer(host, tid):
+    """A completed answer carrying the Wrap up receipt derived from its saved audit."""
+    from ouroboros import owner_stop_receipt
+
+    audit = {owner_stop_receipt.FIELD: {"task_id": tid, "stop": {"task_id": tid, "request_id": "press-1"},
+                                        "children": [{"task_id": "child-1", "status": "failed",
+                                                      "terminal_host_notice": "Synthetic host fact {x}."}]}}
+    stored = write_task_result(host.root, tid, "completed", chat_id=1, delegate_terminal_reconciliation=audit)
+    return {**_answer(host, tid), **owner_stop_receipt.retained_work_fields(stored)}, audit
 
 
 def test_unnamed_progress_does_not_enter_named_delivery_lock(host, monkeypatch):
@@ -887,6 +899,281 @@ def test_known_transport_refusal_at_the_first_send_keeps_registered_retry_clock(
     clock[0] += 1
     assert _sweep(host) == [did] and entries == [True, True]
     assert len(_chat(host, event)) == len(_chat(host, companion)) == 1 and td.already_delivered(host.root, did)
+
+
+def _prior_stop_stored(row):
+    """Only the reachable branch of a2b4b6d::host_notice.stored for a Stop (code-less notice)."""
+    assert not (row.get("notice") or {}).get("code")
+    return {}
+
+
+def _prior_stop_view(row, **_kwargs):
+    """Only the reachable old view: no notice when there is no code."""
+    assert not (row.get("notice") or {}).get("code")
+    return {}
+
+
+def test_stop_receipt_replays_through_prior_ingress_without_another_history_row(host, monkeypatch):
+    from ouroboros import host_notice, owner_stop_receipt, task_store
+    from ouroboros.chat_references import projection_fields
+    from supervisor import message_ingress
+
+    tid, preview = "stop-replay", "Synthetic author's saved words.\n\n⚠️ A literal mark in the saved paragraph."
+    write_task_result(host.root, tid, "cancelled", chat_id=1, result=preview)
+    event = td.build_unreviewed_salvage_event(host.root, {"chat_id": 1}, tid, outcome="stopped",
+                                             settled_status="cancelled", salvaged_text=preview)
+    did = event["delivery_id"]
+    assert td.register_pending_delivery(host.root, event)
+    bridge = message_bus.get_bridge()
+    send = bridge.send_message
+    attempts = []
+
+    def refuse_after_append(*args, **kwargs):
+        if (kwargs.get("progress_meta") or {}).get("delivery_id") == did:
+            attempts.append(kwargs["ts"])
+            if len(attempts) == 1:
+                assert len(_chat(host, event)) == 1
+                return False, "known transport refusal after the chat append"
+        return send(*args, **kwargs)
+
+    monkeypatch.setattr(bridge, "send_message", refuse_after_append)
+    delivery._handle_send_message(dict(event), host.ctx)
+    first, = _chat(host, event)
+    owed, = td.pending_deliveries(host.root)
+    assert attempts == [event["ts"]] and not host.frames and owed["transport_failed"] is True
+    assert first["text"] == event["text"] and preview in first["text"]
+    assert "notice" not in first
+    calls, display = [], task_store.display_documents
+
+    def read_page(root, ids):
+        calls.append(set(ids))
+        return display(root, ids)
+
+    wrong_room = {**first, "chat_id": 2}
+    wrong_id = {**first, "delivery_id": "a-different-delivery"}
+    with monkeypatch.context() as page:
+        page.setattr(task_store, "display_documents", read_page)
+        saved = owner_stop_receipt.saved_notices(host.root, [first, first, wrong_id, wrong_room])
+    assert calls == [{tid}]
+    projected = host_notice.view(first, drive_root=host.root, lang="en", stop_notices=saved)
+    assert projected == event["progress_meta"]
+    for other in (wrong_id, wrong_room, {**first, "text": first["text"] + " "}):
+        assert host_notice.view(other, drive_root=host.root, lang="en", stop_notices=saved) == {}
+
+    # An archived dialogue can outlive the result. An absent or unreadable result
+    # supplies no projection and never makes the English row or its address unavailable.
+    with monkeypatch.context() as page:
+        page.setattr(task_store, "display_documents", lambda *_a: {})
+        assert owner_stop_receipt.saved_notices(host.root, [first]) == {}
+        def unavailable(*_a):
+            raise store.StoreBusy("display view unavailable")
+        page.setattr(task_store, "display_documents", unavailable)
+        assert owner_stop_receipt.saved_notices(host.root, [first]) == {}
+    assert owner_stop_receipt.saved_notices(host.root, [first]) == saved, "a later readable page recovers its notice"
+    addr = projection_fields(first)["row_address"]
+    assert addr.startswith("row:1@")
+
+    delivery._DELIVERED_MESSAGE_IDS.clear()
+    delivery._DEFERRED_DELIVERIES.clear()
+    progress_delivery._fences.clear()
+    monkeypatch.setattr(td, "time", SimpleNamespace(time=lambda: td._instant(owed["registered_at"]) + 3601))
+    with monkeypatch.context() as previous_generation:
+        # The old normalization/projection replace the two generation-sensitive functions only;
+        # the sender, outbox replay and indexed append path execute their real implementations.
+        previous_generation.setattr(message_ingress.host_notice, "stored", _prior_stop_stored)
+        previous_generation.setattr(host_notice, "view", _prior_stop_view)
+        assert _sweep(host) == [did]
+        if not td.already_delivered(host.root, did):
+            queued = host.wire.get_nowait()
+            assert queued["delivery_id"] == did and queued["_delivery_replay"] is True
+            assert delivery._handle_send_message(queued, host.ctx)
+            host.wire.release_delivery(did)
+
+    assert attempts == [event["ts"], event["ts"]] and td.already_delivered(host.root, did)
+    after, = _chat(host, event)
+    assert after == first, "one canonical row and all original fields, including any unread stamp"
+    assert projection_fields(after)["row_address"] == addr
+    [frame] = host.frames
+    assert frame["content"] == event["text"] and frame["row_address"] == addr and "notice" not in frame
+    td.record_cancel_receipt_delivery(host.root, tid, did, 2, strict=True)
+    assert owner_stop_receipt.saved_notices(host.root, [after, wrong_room]) == {
+        owner_stop_receipt.saved_notice_key(wrong_room): projected["notice"]}
+
+
+@pytest.mark.parametrize(("lane", "later_session"), [("cascade", "first"), ("miss", "first"), ("cascade", "next")],
+                         ids=["cascade", "miss", "cascade-after-a-planned-restart"])
+def test_a_rebuilt_stop_is_sent_and_replayed_as_the_row_it_owes(host, monkeypatch, lane, later_session):
+    """Each real caller owes one build of a Stop and queues another, and a watchdog pass builds two more. Every build
+    here has its own time and words, so sending any but the owed one leaves the replay a second chat row to store."""
+    from ouroboros import host_notice, owner_stop_receipt
+    from ouroboros.cancel_intents import SCOPE_CASCADE, request_cancel
+    from supervisor import workers
+
+    tid, state = "stop-built-twice", {"owner_id": 1, "session_id": "first"}
+    write_task_result(host.root, tid, "running", chat_id=1, result="Working.")
+    request = request_cancel(host.root, tid, scope=SCOPE_CASCADE)["request_id"]
+    stored = write_task_result(host.root, tid, "cancelled", chat_id=1, result="Stopped.")
+    did = f"{'cascade' if lane == 'cascade' else 'cancel'}:{tid}:{request}"
+    ticks, kept = count(), count(1)
+    monkeypatch.setattr(td, "utc_now_iso", lambda: f"2026-01-01T00:00:01.{next(ticks):06}Z")
+    monkeypatch.setattr(td, "rescued_files_fact", lambda *_a: {"state": "positive", "count": next(kept)})
+    monkeypatch.setattr(message_bus, "load_state", lambda: dict(state))
+    monkeypatch.setattr(workers, "get_event_q", lambda **_kw: host.wire)
+    bridge = message_bus.get_bridge()
+    send, sent = bridge.send_message, []
+
+    def refuse_first(chat_id, text, **kwargs):
+        if (kwargs.get("progress_meta") or {}).get("delivery_id") == did:
+            sent.append((chat_id, text, kwargs["ts"]))
+            if len(sent) == 1:
+                return False, "known transport refusal after the chat append"
+        return send(chat_id, text, **kwargs)
+
+    monkeypatch.setattr(bridge, "send_message", refuse_first)
+
+    def deliver():
+        if lane == "cascade":
+            return td.deliver_cascade_summary(host.root, tid, {"chat_id": 1}, {})
+        return td.deliver_miss_lane_outcome(host.root, host.root, stored, tid, "cancelled", event_queue=host.wire)
+
+    def shown(row):
+        saved = owner_stop_receipt.saved_notices(host.root, [row])
+        return host_notice.view(row, drive_root=host.root, lang="en", stop_notices=saved)
+
+    for _pass in range(2):  # the watchdog's pass finds the refused Stop still owed; its copy waits for the retry clock
+        assert deliver()
+        delivery._handle_send_message(host.wire.get_nowait(), host.ctx)
+        host.wire.release_delivery(did)
+    (owed,), (row,) = td.pending_deliveries(host.root), _chat(host, {"delivery_id": did})
+    assert owed["transport_failed"] is True and row["session_id"] == "first" and host.frames == []
+
+    delivery._DELIVERED_MESSAGE_IDS.clear()
+    delivery._DEFERRED_DELIVERIES.clear()
+    progress_delivery._fences.clear()
+    state["session_id"] = later_session
+    monkeypatch.setattr(td, "time", SimpleNamespace(time=lambda: td._instant(owed["registered_at"]) + 3601))
+    assert _sweep(host) == [did] and td.already_delivered(host.root, did)
+    assert _chat(host, owed) == [row], "the replay finds the row its first send stored"
+    assert sent == [(1, owed["text"], owed["ts"])] * 2 and [frame["content"] for frame in host.frames] == [row["text"]]
+    assert shown(row) == owed["progress_meta"]
+    assert deliver() and host.wire.qsize() == 0  # a later pass says nothing and keeps the sent row's notice
+    assert shown(row) == owed["progress_meta"]
+
+
+def test_a_run_disclosure_built_again_is_queued_as_the_row_it_owes(host):
+    """A later pass over a failed task names fewer open runs under the same id; its copy is the row already owed."""
+    tid, queued = "runs-still-open", []
+    stored = write_task_result(host.root, tid, "failed", chat_id=1, result="Synthetic failure.")
+    for runs in (["run-a", "run-b"], ["run-b"]):
+        assert td.deliver_miss_lane_outcome(host.root, host.root, stored, tid, "failed", event_queue=host.wire,
+                                            unreconciled_runs=runs)
+        queued.append(host.wire.get_nowait())
+    assert queued[1] == queued[0] and "run-a" in queued[1]["progress_meta"]["notice"]["details"]
+
+
+def test_rebuilt_stop_does_not_attach_new_words_to_an_earlier_owed_receipt(host):
+    from ouroboros.task_results import load_task_result
+
+    tid, did = "stop-previous-words", "cancel:stop-previous-words:press-specimen"
+    write_task_result(host.root, tid, "cancelled", chat_id=1, result="Stopped.")
+    owed = {"type": "send_message", "chat_id": 1, "task_id": tid, "system_type": "cancel_receipt", "role": "system",
+            "text": "A previously owed English stop receipt.", "delivery_id": did, "ts": "2026-01-01T00:00:03Z"}
+    assert td.register_pending_delivery(host.root, owed)
+    rebuilt = td.build_unreviewed_salvage_event(host.root, {"chat_id": 1}, tid, outcome="stopped", delivery_id=did)
+    assert (rebuilt["text"], rebuilt["ts"]) == (owed["text"], owed["ts"])
+    assert "progress_meta" not in rebuilt
+    assert "presentation" not in load_task_result(host.root, tid)["cancel_receipt"]
+
+
+def test_only_a_named_stop_or_wrap_up_answers_as_stored_from_another_session(host):
+    """A planned Restart starts a new session before it replays what it owes; every other row still compares its own."""
+    stop = {"chat_id": 1, "direction": "system", "type": "cancel_receipt", "task_id": "root", "text": "Stopped.",
+            "delivery_id": "cancel:root:one", "session_id": "first"}
+    unnamed = {key: value for key, value in stop.items() if key != "delivery_id"}
+    final = {**stop, "direction": "out", "type": "", "delivery_id": "final:root:one"}
+    wrap_up = {**stop, "type": "custody_notice", "text": "Work saved at Wrap up:", "card_row": "timeline",
+               "delivery_id": "cascade:root:one:retained_work"}
+    unnamed_wrap_up = {key: value for key, value in wrap_up.items() if key != "delivery_id"}
+    cases = [(stop, {}, True), (unnamed, {}, False), (final, {}, False),
+             (stop, {"text": "Other words."}, False), (stop, {"delivery_id": "cancel:root:two"}, False),
+             (wrap_up, {}, True), (unnamed_wrap_up, {}, False), (wrap_up, {"text": "Other work saved:"}, False),
+             (wrap_up, {"delivery_id": "cascade:root:two:retained_work"}, False),
+             ({**wrap_up, "delivery_id": "final:root:one:custody_notice"}, {}, False),
+             ({**wrap_up, "type": "evolution_cleanup"}, {}, False), ({**wrap_up, "direction": "out"}, {}, False)]
+    for index, (row, change, same) in enumerate(cases):
+        row = {**row, "ts": f"2026-01-01T00:00:{10 + index}Z"}
+        first = dialogue_store.append(host.root, "chat", row, idempotent=True)
+        again = dialogue_store.append(host.root, "chat", {**row, "session_id": "next", **change}, idempotent=True)
+        assert (again.duplicate, again.seq == first.seq) == (same, same), index
+        assert again.row["session_id"] == ("first" if same else "next"), index
+
+
+@pytest.mark.parametrize("later_session", ["first", "next"], ids=["same-session", "after-a-planned-restart"])
+def test_a_refused_wrap_up_row_is_replayed_as_the_row_its_first_send_stored(host, monkeypatch, later_session):
+    """After storing the separate Wrap up row, the transport refuses it; the next send finds that same stored row."""
+    from ouroboros.chat_references import projection_fields
+
+    tid, state = "wrap-refused", {"owner_id": 1, "session_id": "first"}
+    monkeypatch.setattr(message_bus, "load_state", lambda: dict(state))
+    event, _audit = _wrapped_answer(host, tid)
+    event["terminal_custody_notice"] = "A delegated run remains open."
+    answer, (custody, companion) = delivery.bundled_rows(event)
+    did = companion["delivery_id"]
+    assert td.register_pending_delivery(host.root, event)
+    bridge = message_bus.get_bridge()
+    send, refused = bridge.send_message, []
+
+    def refuse_first(*args, **kwargs):
+        if (kwargs.get("progress_meta") or {}).get("delivery_id") == did and not refused:
+            (stored,) = _chat(host, companion)  # required history is already on disk at this boundary
+            refused.append(stored)
+            return False, "known transport refusal after the chat append"
+        return send(*args, **kwargs)
+
+    monkeypatch.setattr(bridge, "send_message", refuse_first)
+    assert delivery._handle_send_message(dict(event), host.ctx)
+    (owed,), (row,) = td.pending_deliveries(host.root), refused
+    assert owed["delivery_id"] == did and owed["transport_failed"] is True
+    assert owed["progress_meta"]["terminal_receipt"] == "retained_work" and "terminal_receipt" not in row
+    assert (row["session_id"], row["type"], row["card_row"], row["card_row_id"]) == ("first", "custody_notice", "timeline", did)
+
+    delivery._DELIVERED_MESSAGE_IDS.clear()
+    delivery._DEFERRED_DELIVERIES.clear()
+    progress_delivery._fences.clear()
+    state["session_id"] = later_session
+    monkeypatch.setattr(td, "time", SimpleNamespace(time=lambda: td._instant(owed["registered_at"]) + 3601))
+    assert _sweep(host) == [did] and td.already_delivered(host.root, did)
+    assert _chat(host, companion) == [row], "the replay finds the row its first send stored"
+    assert [len(_chat(host, sent)) for sent in (answer, custody)] == [1, 1]
+    assert [frame["delivery_id"] for frame in host.frames] == [sent["delivery_id"] for sent in (answer, custody, companion)]
+    assert host.frames[-1]["row_address"] == projection_fields(row)["row_address"]
+
+    # The same words, room and time under a later Stop's id are that Stop's own row.
+    later = {**companion, "delivery_id": f"cascade:{tid}:press-2:retained_work"}
+    later["progress_meta"] = {**companion["progress_meta"], "card_row_id": later["delivery_id"]}
+    assert delivery._handle_send_message(later, host.ctx)
+    assert [kept["session_id"] for kept in _chat(host, later)] == [later_session] and _chat(host, companion) == [row]
+
+
+def test_wrap_up_has_its_own_projection_without_changing_the_card_row(host):
+    from ouroboros import host_notice, owner_stop_receipt
+
+    tid = "wrap-replay"
+    event, audit = _wrapped_answer(host, tid)
+    event["progress_meta"] = host_notice.fields("answer_notice")
+    answer, (companion,) = delivery.bundled_rows(event)
+    assert answer["progress_meta"] == event["progress_meta"]
+    assert companion["delivery_id"] == companion["progress_meta"]["card_row_id"] == f"cascade:{tid}:press-1:retained_work"
+    assert companion["system_type"] == "custody_notice" and companion["progress_meta"]["card_row"] == "timeline"
+    assert companion["text"] == owner_stop_receipt.receipt_text(audit, owner_row=True)
+    notice = companion["progress_meta"]["notice"]
+    assert host_notice.lines_text(notice["lines"]) == companion["text"]
+    assert any(part.get("template") == "{note}" and part.get("values") == {"note": "Synthetic host fact {x}."}
+               for line in notice["lines"] if isinstance(line, list) for part in line)
+    assert host_notice.stored(companion["progress_meta"]) == {}
+    canonical = {**companion, "direction": "system"}
+    saved = owner_stop_receipt.saved_notices(host.root, [canonical])
+    assert host_notice.view(canonical, drive_root=host.root, lang="en", stop_notices=saved) == {"notice": notice}
 
 
 def test_child_ending_retries_after_registry_read_and_publication_errors(host, monkeypatch):

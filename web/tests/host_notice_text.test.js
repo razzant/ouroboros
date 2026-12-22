@@ -7,8 +7,8 @@ import { readdirSync, readFileSync, statSync } from 'node:fs';
 import test from 'node:test';
 
 import { createChatInstance } from '../modules/chat.js';
-import { applyPayload, currentPayload } from '../modules/i18n.js';
-import { HOST_NOTICE_PREFIXES, RETIRED_HOST_NOTICE_PREFIXES, hostNoticeDisplayText, hostRowDisplayText, noticeLine, toolErrorDisplayText } from '../modules/host_notice_text.js';
+import { applyPayload, currentPayload, pendingMisses, sentence, setMissTransport } from '../modules/i18n.js';
+import { HOST_NOTICE_PREFIXES, RETIRED_HOST_NOTICE_PREFIXES, hostNoticeDisplayText, hostRowDisplayText, noticeLine, noticeWords, toolErrorDisplayText } from '../modules/host_notice_text.js';
 import { summarizeChatLiveEvent } from '../modules/log_events.js';
 import { cardRowSummary } from '../modules/chat_row_placement.js';
 import { loadSkillReviewDetail, renderSkillReviewDisclosure, summarizeSkillReviewMessage } from '../modules/skill_review_card.js';
@@ -213,6 +213,75 @@ test('a host notice says its one line wherever it is drawn; any other row keeps 
         assert.equal(line.headline, 'Нет носителя разговора.', 'a card line says the notice line too');
     } finally { applyPayload(prior); }
 });
+
+// Cross-language parity from the actual producer (tests/test_stop_receipt_lines.py), including literal paragraphs.
+const RECEIPTS = JSON.parse(readFileSync(new URL('./fixtures/stop_receipt_parity.json', import.meta.url), 'utf8'));
+const RECEIPTS_SAID = { language: RECEIPTS.language, english: false, entries: RECEIPTS.entries };
+const receiptRow = ({ text, notice }, extra = {}) => ({ role: 'system', system_type: 'cancel_receipt', text, notice, ...extra });
+const receiptLiterals = ({ notice }) => notice.lines.filter((line) => typeof line === 'string' && line);
+// In this producer fixture, pictographs at the start of a line occur only on host framing.
+const paintedStop = (words) => words.replace(/^(?:⚠️|✅) /gmu, '');
+function withReceiptDictionary(payload, check) {
+    const prior = currentPayload();
+    try { applyPayload(payload); check(); } finally { applyPayload(prior); }
+}
+
+test('the window says each Stop as the server says it, omitting host pictographs, and reports no miss', () => {
+    const reported = [];
+    setMissTransport((payload) => { reported.push(payload); return null; });
+    try {
+        withReceiptDictionary(RECEIPTS_SAID, () => {
+            assert.ok(RECEIPTS.cases.length >= 8);
+            for (const item of RECEIPTS.cases) {
+                const shown = paintedStop(item.expected);
+                assert.deepEqual(noticeWords(receiptRow(item)), { phrase: shown, line: shown }, item.name);
+                assert.equal(hostRowDisplayText(receiptRow(item)), shown, item.name);
+            }
+            assert.deepEqual(pendingMisses(), []);
+        });
+    } finally { setMissTransport(null); }
+    assert.equal(reported.length, 0);
+});
+
+test('English paints each structured Stop; a changed, malformed or signed receipt keeps its stored words', () => {
+    withReceiptDictionary({ language: 'en', english: true, entries: {} }, () => {
+        for (const item of RECEIPTS.cases) assert.equal(noticeLine(receiptRow(item)), paintedStop(item.text), item.name);
+        const literal = '⚠️ DELEGATED RUNS NOT RECONCILED: part of the author’s excerpt.\n✅ A second literal line.';
+        const text = `⚠️ The task stopped.\n\n${literal}`;
+        const row = receiptRow({ text, notice: { lines: [[{ template: '⚠️' }, { template: 'The task stopped.' }], '', literal] } });
+        assert.equal(noticeLine(row), `The task stopped.\n\n${literal}`);
+        assert.equal(row.text, text);
+    });
+    withReceiptDictionary(RECEIPTS_SAID, () => {
+        const [item] = RECEIPTS.cases;
+        const edited = receiptRow({ ...item, text: `${item.text} ` });
+        assert.equal(noticeWords(edited), null, 'words that are not its lines stand');
+        assert.equal(hostRowDisplayText(edited), edited.text);
+        for (const lines of [[], 'text', null, [[]], [7], [[{ template: '' }]], [[{ template: 'Task {task} was stopped.', values: 3 }]],
+            [[{ template: '{cause}.', values: { cause: 'x' }, terms: { cause: {} } }]]]) {
+            assert.equal(noticeWords(receiptRow({ ...item, notice: { lines } })), null, JSON.stringify(lines));
+        }
+        assert.equal(hostRowDisplayText(receiptRow({ ...item, notice: undefined })), item.text, 'an older row keeps its bytes');
+        assert.equal(noticeLine(receiptRow(item, { narration: true })), '');
+    });
+});
+
+test('entries keyed by an entire Stop receipt, the agent\'s words, a mark or a slot never replace them', () => withReceiptDictionary(RECEIPTS_SAID, () => {
+    const agent = RECEIPTS.cases.filter((item) => receiptLiterals(item).length);
+    assert.ok(agent.length >= 3);
+    for (const item of RECEIPTS.cases) {
+        assert.match(sentence(item.text), /^SUBSTITUTED/, item.name); // positive control for the imported key
+        assert.doesNotMatch(noticeLine(receiptRow(item)), /SUBSTITUTED|PREFIX/, item.name);
+    }
+    for (const item of agent) {
+        for (const literal of receiptLiterals(item)) {
+            assert.ok(noticeLine(receiptRow(item)).includes(literal), item.name);
+            for (const words of [literal, ...literal.split('\n').filter(Boolean)]) assert.match(sentence(words), /^SUBSTITUTED/);
+        }
+    }
+    for (const mark of ['⚠️', '✅', '{lead}', '{cause}.']) assert.notEqual(sentence(mark), null, mark);
+    assert.ok(RECEIPTS.cases.every((item) => /^(⚠️|✅) /.test(item.text) && !/^(⚠️|✅) /m.test(noticeLine(receiptRow(item)))));
+}));
 
 test('a live notice row says its line, Copy keeps that line and its raw details open from Details', async () => {
     const f = chatFixture();

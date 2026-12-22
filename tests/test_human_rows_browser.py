@@ -505,3 +505,290 @@ def test_initialization_notice_kept_send_controls_are_room_and_message_scoped(su
     page.screenshot(path=str(_evidence(tmp_path) / "main-kept-sends.png"), animations="disabled")
     assert len([frame for frame in sent if frame.get("type") == "chat"]) == 5, "no automatic resend"
     assert subscription_ui["errors"] == []
+
+
+def test_stop_receipt_localizes_words_but_keeps_the_saved_preview(engine_ui, tmp_path, monkeypatch):
+    from playwright.sync_api import expect
+    from starlette.applications import Starlette
+    from starlette.routing import Route
+    from starlette.testclient import TestClient
+
+    from ouroboros.gateway.chat_search import make_chat_search_endpoint
+    from ouroboros.headless import task_artifacts_dir
+    from ouroboros.task_results import write_task_result
+    from supervisor import events_chat_delivery, message_bus
+    from supervisor.terminal_delivery import build_unreviewed_salvage_event
+    from tests._room_browser_shared import history_client
+
+    ui, page = engine_ui, engine_ui['page']
+    engine = page.context.browser.browser_type.name
+    width = 390 if engine == 'webkit' else 1280
+    _bridge, frames = _host(tmp_path, monkeypatch)
+    monkeypatch.setattr(events_chat_delivery, '_DELIVERED_MESSAGE_IDS', deque(maxlen=256))
+    _serve_history(page, tmp_path, setup.PREVIEW_SCOPE)
+    search_api = TestClient(Starlette(routes=[Route('/api/chat/search', make_chat_search_endpoint(tmp_path))]))
+
+    def serve_search(route):
+        source = urlsplit(route.request.url)
+        result = search_api.get(source.path + '?' + source.query)
+        route.fulfill(status=result.status_code, content_type='application/json', body=result.content)
+
+    dictionary = {'language': 'de', 'english': False, 'entries': {}, 'revision': 1}
+    missing = []
+
+    def retain_missing(route):
+        missing.append(route.request.post_data_json)
+        route.fulfill(json={'ok': True})
+
+    page.route('**/api/chat/search**', serve_search)
+    page.route('**/api/ui/i18n', lambda route: route.fulfill(json=dictionary))
+    page.route('**/api/ui/i18n/missing', retain_missing)
+    page.add_init_script("""Object.defineProperty(navigator, 'clipboard', {configurable: true,
+        value: {writeText: async text => { window.stopReceiptCopied = text; }}});""")
+    with page.expect_response(lambda response: '/api/chat/history' in response.url) as loaded:
+        mounted = mount_sidebar(ui, width, 'dark', False, ROOM, [])
+    if width < 700:
+        page.locator('#primary-sidebar [data-nav-page="chat"]').click()
+        wait_drawer_closed(page)
+    page.evaluate("async () => (await import('/static/modules/i18n.js')).pendingBootRead()")
+
+    tid = 'stop-receipt-specimen'
+    preview = 'PRIVATE_RIVER_SAMPLE with **its own words** and {notes}.\n⚠️ Next line of my report.'
+    assert all(row.get('task_id') != tid for row in loaded.value.json()['messages'])
+    sender = SimpleNamespace(DRIVE_ROOT=tmp_path, task_registry={}, RUNNING={},
+                             send_with_budget=message_bus.send_with_budget, append_jsonl=lambda *_a: None,
+                             load_state=lambda: {'owner_chat_id': 1})
+    write_task_result(tmp_path, tid, 'cancelled', chat_id=1, result='stopped')
+    event = build_unreviewed_salvage_event(tmp_path, {'chat_id': 1}, tid, outcome='stopped', settled_status='cancelled',
+                                          salvaged_text=preview)
+    original = event['text']
+    assert f'Task {tid} was stopped.' in original and f'\n\n{preview}\n\n' in original
+    events_chat_delivery._handle_send_message(event, sender)
+    events_chat_delivery._handle_send_message(event, sender)  # same owed delivery is harmless
+    frame, = [frame for frame in frames if frame.get('system_type') == 'cancel_receipt']
+    assert frame['content'] == original and original.startswith('⚠️ ')
+
+    no_output = 'stop-without-output'
+    unknown = 'stop-with-unreadable-store'
+    unknown_preview = 'PRIVATE_UNREADABLE_TEXT remains verbatim.'
+    for name, excerpt in ((no_output, ''), (unknown, unknown_preview)):
+        write_task_result(tmp_path, name, 'cancelled', chat_id=1, result='stopped')
+        if name == unknown:
+            task_artifacts_dir(tmp_path, name, create=False).write_text('not a directory', encoding='utf-8')
+        receipt = build_unreviewed_salvage_event(tmp_path, {'chat_id': 1}, name, outcome='stopped',
+                                               settled_status='cancelled', salvaged_text=excerpt)
+        events_chat_delivery._handle_send_message(receipt, sender)
+    live = {row['task_id']: row for row in frames if row.get('system_type') == 'cancel_receipt'}
+    assert 'no salvageable agent output' in live[no_output]['content']
+    assert 'Files rescued: unknown' in live[unknown]['content']
+    _push(mounted, list(live.values()))
+    bubble = page.locator(f'#page-chat .chat-bubble.system[data-task-id="{tid}"]')
+    message = bubble.locator('.message')
+    expect(message).to_be_visible(timeout=5000)
+    assert message.text_content() == original.removeprefix('⚠️ ')
+    page.evaluate("""async () => {
+        const {tr, flushMisses, pendingMisses} = await import('/static/modules/i18n.js');
+        await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)));
+        tr('fixture.stop.chrome', 'Stop receipt fixture label');
+        for (let i = 0; i < 12 && pendingMisses().length; i++) await flushMisses();
+    }""")
+    assert any(item['key'] == 'code:fixture.stop.chrome' for batch in missing for item in batch['items'])
+    posted = json.dumps(missing, ensure_ascii=False)
+    assert 'PRIVATE_RIVER_SAMPLE' not in posted and 'PRIVATE_UNREADABLE_TEXT' not in posted
+
+    # This specimen's service sentences come from a synthetic dictionary; the mixed legacy key must never win.
+    notice = frame['notice']
+    assert set(notice) == {'lines'}
+    entries = {key: {'text': value} for key, value in {
+        ' '.join(original.split()): 'This must never replace the saved report.',
+        '⚠️': '⚠️',
+        'Task {task} was stopped.': 'Задача {task} остановлена.',
+        ('Below is the last persisted intermediate model message, preserved WITHOUT review (salvaged '
+         'best-effort; NOT a final answer).'): 'Ниже последнее сохранённое промежуточное сообщение. Оно не прошло ревью.',
+        'This saved task text may come from an earlier attempt.': 'Сообщение могло остаться от предыдущей попытки.',
+        ('[nothing omitted — this is the whole salvaged text; NO durable full copy was preserved for this task '
+         '(preservation did not run or found nothing)]'): '[Показан весь найденный текст. Отдельной копии нет.]',
+        ("Files rescued: none — listing the task's artifact store found no files (hashes not computed)."):
+            'В хранилище задачи файлов не было. Контрольные суммы не считались.',
+    }.items()}
+    assert {part['template'] for group in notice['lines'] if isinstance(group, list) for part in group} == (
+        entries.keys() - {' '.join(original.split())})
+    empty_status = '(Фрагмента ответа для показа нет.)'
+    unknown_status = 'Содержимое хранилища проверить не удалось. Контрольные суммы не считались.'
+    entries['(no salvageable agent output was found for this task)'] = {'text': empty_status}
+    entries['Files rescued: unknown — a task artifact store could not be listed (hashes not computed).'] = {
+        'text': unknown_status}
+    dictionary.update(language='ru', entries=entries, revision=2)
+    set_language = "async value => (await import('/static/modules/i18n.js')).setLanguage(value.language, value)"
+    page.evaluate(set_language, dictionary)
+    expect(message).to_contain_text(f'Задача {tid}', timeout=5000)
+    localized = message.text_content()
+    assert localized.split('\n\n') == [
+        f'Задача {tid} остановлена. Ниже последнее сохранённое промежуточное сообщение. Оно не прошло ревью. '
+        'Сообщение могло остаться от предыдущей попытки.',
+        preview, '[Показан весь найденный текст. Отдельной копии нет.]',
+        'В хранилище задачи файлов не было. Контрольные суммы не считались.',
+    ]
+    def message_for(name):
+        return page.locator(f'#page-chat .chat-bubble.system[data-task-id="{name}"] .message')
+
+    def assert_later_receipts():
+        expect(message_for(no_output)).to_contain_text(empty_status, timeout=5000)
+        expect(message_for(unknown)).to_contain_text(unknown_status, timeout=5000)
+        assert f'\n\n{unknown_preview}\n\n' in message_for(unknown).text_content()
+
+    assert_later_receipts()
+    bubble.hover()
+    bubble.locator('.chat-message-copy').click(timeout=5000)
+    page.wait_for_function("() => typeof window.stopReceiptCopied === 'string'", timeout=5000)
+    assert page.evaluate('window.stopReceiptCopied') == localized
+
+    with page.expect_response(lambda response: '/api/chat/history' in response.url) as replay:
+        page.reload(wait_until='domcontentloaded')
+    history = {row['task_id']: row for row in replay.value.json()['messages'] if row.get('system_type') == 'cancel_receipt'}
+    for name, delivered in live.items():
+        row = history[name]
+        assert row['text'] == delivered['content'] and row['notice'] == delivered['notice']
+        assert row['history_id'] == delivered['stored_history_id'] and row['row_address'] == delivered['row_address']
+    expect(message).to_contain_text(f'Задача {tid}', timeout=5000)
+    assert message.text_content() == localized and bubble.count() == 1
+    assert_later_receipts()
+    page.keyboard.press('ControlOrMeta+f')
+    search = page.locator('#page-chat .chat-find-input')
+    for word, source_task in (('остановлена', tid), ('PRIVATE_RIVER_SAMPLE', tid),
+                              ('Фрагмента', no_output), ('Содержимое', unknown)):
+        with page.expect_response(lambda response: '/api/chat/search' in response.url, timeout=8000) as found:
+            search.fill(word)
+        stored, = [row for row in found.value.json()['candidates'] if row.get('task_id') == source_task]
+        assert stored['text'] == live[source_task]['content'] and stored['notice'] == live[source_task]['notice']
+        marks = page.locator('#page-chat .chat-find-result mark').filter(has_text=word)
+        expect(marks.first).to_have_text(word, timeout=5000)
+    page.keyboard.press('Escape')
+    bubble.screenshot(path=str(_evidence(tmp_path) / f'localized-stop-receipt-{engine}.png'), animations='disabled')
+    page.evaluate(set_language, {'language': 'en', 'english': True, 'entries': {}, 'revision': 3})
+    assert message.text_content() == original.removeprefix('⚠️ ')
+    assert all(message_for(name).text_content() == live[name]['content'].removeprefix('⚠️ ')
+               for name in (no_output, unknown))
+
+    project_tid = 'stop-in-project'
+    write_task_result(tmp_path, project_tid, 'cancelled', chat_id=42, result='stopped')
+    project_event = build_unreviewed_salvage_event(
+        tmp_path, {'chat_id': 42}, project_tid, outcome='stopped', settled_status='cancelled', salvaged_text=preview)
+    events_chat_delivery._handle_send_message(project_event, sender)
+    project_frame, = [row for row in frames if row.get('system_type') == 'cancel_receipt' and row.get('chat_id') == 42]
+    project_history = history_client(tmp_path, setup.PREVIEW_SCOPE).get('/api/chat/history?chat_id=42').json()['messages']
+    project_row, = [row for row in project_history if row.get('system_type') == 'cancel_receipt']
+    assert project_row['text'] == project_event['text'] and project_row['notice'] == project_frame['notice']
+    assert project_row['history_id'] == project_frame['stored_history_id']
+    assert ui['errors'] == []
+
+
+def test_wrap_up_localizes_card_facts_and_names_its_files_link(engine_ui, tmp_path, monkeypatch):
+    from playwright.sync_api import expect
+    from starlette.applications import Starlette
+    from starlette.routing import Route
+    from starlette.testclient import TestClient
+
+    from ouroboros import owner_stop_receipt
+    from ouroboros.gateway.tasks import api_task_get
+    from ouroboros.task_results import write_task_result
+    from supervisor import events_chat_delivery, message_bus
+
+    ui, page = engine_ui, engine_ui['page']
+    engine = page.context.browser.browser_type.name
+    width = 390 if engine == 'webkit' else 1280
+    tid, kid = 'wrap-browser-specimen', 'child-literal-specimen'
+    diagnostic = 'Specimen {detail}: stayed literal.'
+    missing_facts = "This task's delegated runs could not be checked."
+    link_name = 'Работа, сохранённая при завершении'
+    _bridge, frames = _host(tmp_path, monkeypatch)
+    monkeypatch.setattr(events_chat_delivery, '_DELIVERED_MESSAGE_IDS', deque(maxlen=256))
+    _serve_history(page, tmp_path, setup.PREVIEW_SCOPE)
+    app = Starlette(routes=[Route('/api/tasks/{task_id}', api_task_get)])
+    app.state.drive_root = tmp_path
+    api = TestClient(app)
+
+    def task_detail(route):
+        result = api.get(urlsplit(route.request.url).path)
+        route.fulfill(status=result.status_code, content_type='application/json', body=result.content)
+
+    dictionary = {'language': 'en', 'english': True, 'entries': {}, 'revision': 1}
+    page.route(f'**/api/tasks/{tid}', task_detail)
+    page.route('**/api/ui/i18n', lambda route: route.fulfill(json=dictionary))
+    with page.expect_response(lambda response: '/api/chat/history' in response.url):
+        mounted = mount_sidebar(ui, width, 'light', False, ROOM, [])
+    if width < 700:
+        page.locator('#primary-sidebar [data-nav-page="chat"]').click()
+        wait_drawer_closed(page)
+    audit = {owner_stop_receipt.FIELD: {'task_id': tid, 'stop': {'task_id': tid, 'request_id': 'press-specimen'},
+             'gap': 'root_custody_unavailable', 'children': [{'task_id': kid, 'status': 'cancelled',
+             'result_state': 'answer', 'terminal_host_notice': diagnostic}]}}
+    stored = write_task_result(tmp_path, tid, 'completed', chat_id=1, result='A saved result.',
+                               delegate_terminal_reconciliation=audit)
+    assert api.get(f'/api/tasks/{tid}').json()['wrap_up_document']['request_id'] == 'press-specimen'
+    message_bus.send_with_budget(1, 'Checking the draft.', role='assistant', is_progress=True,
+                                 narration=True, task_id=tid)
+    ctx = SimpleNamespace(DRIVE_ROOT=tmp_path, task_registry={}, RUNNING={}, send_with_budget=message_bus.send_with_budget,
+                          append_jsonl=lambda *_a: None, load_state=lambda: {'owner_chat_id': 1})
+    events_chat_delivery._handle_send_message({'type': 'send_message', 'chat_id': 1, 'task_id': tid,
+        'text': 'A saved result.', 'role': 'assistant', **owner_stop_receipt.retained_work_fields(stored)}, ctx)
+    frame, = [row for row in frames if row.get('terminal_receipt') == 'retained_work']
+    assert missing_facts in frame['content'] and diagnostic in frame['content']
+    _push(mounted, frames)
+    card = page.locator(f'#page-chat .chat-live-card[data-task-id="{tid}"]')
+    expect(card).to_be_visible(timeout=5000)
+    if card.get_attribute('data-expanded') != '1':
+        card.locator(':scope > [data-live-summary-button] [data-live-toggle]').click()
+    original_label = 'Work saved at Wrap up'
+    original_line = card.locator('.chat-live-line', has_text=original_label + ':').first
+    expect(original_line).to_contain_text(f'Download “{original_label}”')
+    expect(original_line).to_contain_text(diagnostic)
+    expect(card.locator('[data-result-files] a[download$=".md"]')).to_have_text(original_label)
+
+    # The fixture says every template the producer actually used. Leave the specimen's values alone.
+    words = {
+        'Work saved at Wrap up': link_name,
+        missing_facts: 'Не удалось проверить делегированные запуски.',
+        'Subtask {task} ({state}):': 'Подзадача {task} ({state}):',
+        'Subtask {task}:': 'Подзадача {task}:',
+        'Stopped': 'остановлена',
+        'its answer is saved': 'ответ сохранён',
+        'Host note:': 'Заметка хоста:',
+        'Its delegated runs could not be checked.': 'Не удалось проверить её делегированные запуски.',
+        "Download “{name}” from this task's Files for the full list and every saved text.":
+            'В файлах этой задачи скачай «{name}»: там полный список и сохранённые тексты.',
+        "Each subtask's card shows what it saved.": 'В карточке каждой подзадачи видно, что она сохранила.',
+    }
+
+    entries = {'Work saved at Wrap up': {'text': link_name}}
+    for line in frame['notice']['lines']:
+        for part in line if isinstance(line, list) else ():
+            template = part['template']
+            entries[template] = {'text': words.get(template, template)}
+            for term in part.get('terms', {}).values():
+                english = term['text']
+                key = f"code:{term['code']}" if term.get('code') else english
+                entries[key] = {'text': words.get(english, english)}
+    dictionary.update(language='ru', english=False, entries=entries, revision=2)
+    page.evaluate("async value => (await import('/static/modules/i18n.js')).setLanguage(value.language, value)", dictionary)
+
+    def check_visible_card():
+        if card.get_attribute('data-expanded') != '1':
+            card.locator(':scope > [data-live-summary-button] [data-live-toggle]').click()
+        line = card.locator('.chat-live-line', has_text=link_name + ':').first
+        expect(line).to_contain_text('Не удалось проверить делегированные запуски.')
+        expect(line).to_contain_text(f'Подзадача {kid} (остановлена): ответ сохранён')
+        expect(line).to_contain_text(diagnostic)
+        link = card.locator('[data-result-files] a[download$=".md"]')
+        expect(link).to_have_text(link_name)
+        expect(line).to_contain_text(link.inner_text())
+
+    check_visible_card()
+    with page.expect_response(lambda response: '/api/chat/history' in response.url) as replay:
+        page.reload(wait_until='domcontentloaded')
+    row, = [r for r in replay.value.json()['messages'] if r.get('card_row_id') == frame['card_row_id']]
+    assert row['text'] == frame['content'] and row['row_address'] == frame['row_address']
+    assert row['notice'] == frame['notice']
+    check_visible_card()
+    card.screenshot(path=str(_evidence(tmp_path) / f'localized-wrap-up-{engine}.png'), animations='disabled')
+    assert ui['errors'] == []

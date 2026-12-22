@@ -540,7 +540,7 @@ ROW_SHA_KEY = "$row_sha256"
 
 def _unstamped(row: Dict[str, Any], *also: str) -> Dict[str, Any]:
     """A row's content identity without its in-transaction revision stamp (``room_revisions``), a stored row's
-    own identity (``ROW_SHA_KEY``) and the keys ``also`` names (the idempotent append: ``reply_attempt``)."""
+    own identity (``ROW_SHA_KEY``) and the keys ``also`` names (those the idempotent append sets aside)."""
     return {key: value for key, value in row.items() if key not in ("room_revisions", ROW_SHA_KEY, *also)}
 
 
@@ -688,7 +688,8 @@ def append(root: Any, stream: str, row: Dict[str, Any], *, dispatch: Optional[Di
            appearances: Optional[Iterable[str]] = (), shown_in: Iterable[int] = (), _placed: Optional[list] = None) -> Receipt:
     """Atomically store dialogue and its room facts. Named inbound rows replay their unique receipt; dispatch JSON marks them pending.
     A named Project notice replays only identical text, else ``ProjectNoticeConflict``. Other idempotent writes compare content by
-    room/time without revision stamps and the reply's attempt; a delivery's row stored without its ``task_attempt`` answers as stored.
+    room/time without revision stamps and the reply's attempt; a delivery's row stored without its ``task_attempt`` answers as stored,
+    and a named Stop or Wrap up receipt answers as stored across Restart's session change.
     Feed advances each shown unread revision (``also_feed``); ``room_revisions`` records those on the row.
     ``appearances`` are index keys (None delegates to maintenance); ``shown_in`` dates other rooms.
     Provider threads share storage; identity stays whole. ``append_quietly`` owns best-effort fallback.
@@ -719,12 +720,20 @@ def append(root: Any, stream: str, row: Dict[str, Any], *, dispatch: Optional[Di
         if idempotent:
             from ouroboros.chat_chain import source_row_id
 
-            digest = source_row_id(_unstamped(row, "reply_attempt"))  # one row, written with it or without it
-            same = {digest, source_row_id(_unstamped(row, "reply_attempt", "task_attempt"))} if row.get("delivery_id") else {digest}
+            aside = ("reply_attempt",)  # one row, written with it or without it
+            if row.get("delivery_id") and (
+                columns["kind"] == "cancel_receipt" or (
+                    columns["kind"] == "custody_notice" and columns["direction"] == "system"
+                    and str(row["delivery_id"]).endswith(":retained_work")
+                )
+            ):
+                aside += ("session_id",)
+            digest = source_row_id(_unstamped(row, *aside))
+            same = {digest, source_row_id(_unstamped(row, *aside, "task_attempt"))} if row.get("delivery_id") else {digest}
             for existing in conn.execute(
                 f"{_SELECT} INDEXED BY dialogue_room_ts WHERE stream=? AND chat_id IS ? AND ts=?",
                 (stream, columns["chat_id"], columns["ts"])):
-                if source_row_id(_unstamped(whole_body(conn, body_text(existing)), "reply_attempt")) in same:
+                if source_row_id(_unstamped(whole_body(conn, body_text(existing)), *aside)) in same:
                     return _receipt(conn, existing)
         if named or notice:
             notice_scope = (columns["direction"], "project_notice") if notice else ()

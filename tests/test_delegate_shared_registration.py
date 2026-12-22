@@ -175,7 +175,12 @@ def _owed(root):
 
 
 def _sweep(root, gateway, live=()):
-    return custody.reconcile_orphaned_runs(root, set(live), gateway_factory=lambda: gateway)
+    """The periodic settlement pass, then the duty that retires registrations (#5845)."""
+    from ouroboros.delegate_custody_reconcile import retire_registrations
+
+    outcomes = custody.reconcile_orphaned_runs(root, set(live), gateway_factory=lambda: gateway)
+    retire_registrations(root, lambda: (set(live), ()), gateway_factory=lambda: gateway)
+    return outcomes
 
 
 def _finish(root, *tasks):

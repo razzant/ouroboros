@@ -139,3 +139,91 @@ test('a mounted call says the repainted notice and keeps its line nodes across a
     assert.equal(spoken.textContent, owner.querySelector('.message').textContent);
     assert.equal(title.textContent, 'Call');
 });
+
+test('admitting a call reveals the card its task already adopted, without scanning the room again', (t) => {
+    const { cards, card, row, doc, setLive } = feedFixture({ live: () => '' });
+    t.after(() => cards.destroy());
+    // The opening already names its task: the card is held under the task, not under its pending address.
+    row('system', 'The owner has just opened this call and can hear you now. Engine: Grok; no screen vision.',
+        { clientMessageId: 'call:c1:open', taskId: 't1', systemType: 'call_open', rowAddress: 'row:1@t#1' });
+    cards.scan();
+    assert.equal(card().hidden, true);
+    // A row that reached the room after the scan stays where it is: admitting adds no fold.
+    const later = row('system', 'Heard in the call: Hello.', { taskId: 't1', systemType: 'call_heard' });
+    setLive(() => 'c1');
+    cards.admit('some-other-id');
+    assert.equal(card().hidden, true);
+    cards.admit('c1');
+    assert.equal(card().hidden, false);
+    assert.equal(card().dataset.callCard, 'live');
+    assert.equal(later.classList.contains('call-folded'), false, 'no rescan');
+    assert.equal(doc.feed.children.filter(node => node.className === 'call-card').length, 1);
+    cards.admit('c1');  // a second window joining the same call, or a repeat, adds no card
+    assert.equal(doc.feed.children.filter(node => node.className === 'call-card').length, 1);
+});
+
+test('the engine line of an admitted opening updates in place before any caption, without translating names', async (t) => {
+    const { cards, card, row, doc, setLive } = feedFixture({ live: () => '' });
+    t.after(() => { cards.destroy(); applyPayload({ language: 'en' }); });
+    const engine = 'Example engine', model = 'The model {engine} $&';
+    const template = '{engine}, {model}; no screen vision';
+    const label = `${engine}, ${model}; no screen vision`;
+    const sentence = `The owner has just opened this call and can hear you now. Engine: ${label}.`;
+    const identity = { clientMessageId: 'call:c1:open', rowAddress: 'row:1@t#1' };
+    const opening = row('system', sentence, { ...identity, systemType: 'call_open',
+        callEngine: JSON.stringify({ engine, model, vision: false }) });
+    cards.scan();
+    const engineLine = card().querySelector('.call-card-engine');
+    assert.equal(card().hidden, true);
+    assert.equal(engineLine.textContent, label);
+    setLive(() => 'c1');
+    cards.admit('some-other-id');
+    assert.equal(card().hidden, true);
+    cards.admit('c1');
+    assert.equal(card().hidden, false);
+    assert.equal(card().dataset.callCard, 'live');
+    assert.equal(card().querySelector('.call-card-lines').children.length, 0);
+
+    applyPayload({ language: 'ru', entries: { [template]: { text: '{engine}, {model}; без экрана' } } });
+    doc.defaultView.dispatchEvent(new Event('ouro:language-changed'));
+    await Promise.resolve();
+    assert.equal(card().querySelector('.call-card-engine'), engineLine);
+    assert.equal(engineLine.textContent, `${engine}, ${model}; без экрана`);
+    assert.equal(opening.querySelector('.message').textContent, sentence);
+    assert.deepEqual([opening.dataset.clientMessageId, opening.dataset.rowAddress], Object.values(identity));
+
+    applyPayload({ language: 'en' });
+    doc.defaultView.dispatchEvent(new Event('ouro:language-changed'));
+    await Promise.resolve();
+    assert.equal(card().querySelector('.call-card-engine'), engineLine);
+    assert.equal(engineLine.textContent, label);
+});
+
+test('a call with vision uses the other template; legacy and malformed openings keep their words', async (t) => {
+    const { cards, card, row, doc } = feedFixture();
+    t.after(() => { cards.destroy(); applyPayload({ language: 'en' }); });
+    const base = { clientMessageId: 'call:c1:open', systemType: 'call_open' };
+    const sentence = 'The owner opened the call. Engine: Example voice, v2; sees the shared screen.';
+    const opening = row('system', sentence, { ...base,
+        callEngine: JSON.stringify({ engine: 'Example voice', model: 'v2', vision: true }) });
+    cards.scan();
+    const engine = card().querySelector('.call-card-engine');
+    const english = 'Example voice, v2; sees the shared screen';
+    const change = async entries => {
+        applyPayload({ language: 'ru', entries });
+        doc.defaultView.dispatchEvent(new Event('ouro:language-changed'));
+        await Promise.resolve();
+    };
+    const translation = { '{engine}, {model}; sees the shared screen': { text: '{engine}, {model}; с экраном' } };
+    await change({});
+    assert.equal(engine.textContent, english);
+    await change(translation);
+    assert.equal(engine.textContent, 'Example voice, v2; с экраном');
+    for (const value of [undefined, '{"engine":"Example voice","model":"","vision":true}',
+        '{"engine":"Example voice","model":"v2","vision":"yes"}', 'not json']) {
+        if (value === undefined) delete opening.dataset.callEngine;
+        else opening.dataset.callEngine = value;
+        cards.scan();
+        assert.equal(engine.textContent, english);
+    }
+});

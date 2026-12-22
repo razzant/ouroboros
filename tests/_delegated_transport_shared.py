@@ -646,9 +646,14 @@ def _held(root, invocation_id):
 
 
 def _sweep(root, engine, live=(), *, observe=lambda: True, replay=lambda: True, factory=None):
-    """The admitted startup/periodic sweep's shape: one not-stopping predicate admits the read and the replay."""
-    return c.reconcile_orphaned_runs(root, set(live), gateway_factory=factory or engine.gateway,
-                                     replay_pending=replay, observe_pending=observe)
+    """The server's two periodic passes: the admitted settlement (one not-stopping predicate admits the read and the
+    replay), then the duty that retires the registrations nothing uses any more."""
+    from ouroboros.delegate_custody_reconcile import retire_registrations
+
+    outcomes = c.reconcile_orphaned_runs(root, set(live), gateway_factory=factory or engine.gateway,
+                                         replay_pending=replay, observe_pending=observe)
+    retire_registrations(root, lambda: (set(live), ()), gateway_factory=factory or engine.gateway)
+    return outcomes
 
 
 class StoreEngine:

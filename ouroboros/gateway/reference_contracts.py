@@ -1,5 +1,5 @@
 """Additive stored-row identity shared by live chat and attachment frames."""
-from typing import Any, Literal
+from typing import Any, Literal, Union
 
 try:
     from typing import NotRequired, TypedDict
@@ -131,6 +131,10 @@ class HostNotice(TypedDict, total=False):
     values: dict[str, str]  # literal values for template slots (n is a decimal string for plural selection)
     terms: dict[str, HostNoticeTerm]  # only these named slots use a translated selector label
     parts: list[HostNoticePart]  # multiple clauses in one row, instead of top-level template/values/terms
+    # A row of several lines instead (a Stop's receipt; then no other notice fields, including code): a literal
+    # string said as written ("" a blank line, the agent's own words) or clauses joined by one space; the row's
+    # ``text`` is exactly their English joined by newlines, which a reader that cannot say every clause shows.
+    lines: list[Union[str, list[HostNoticePart]]]
     step_text: str  # English fallback from host_notice.STEPS, never stored
     line: str  # host projection for this language; the window re-renders on dictionary changes
     phrase: str  # that line's phrase alone, sent beside it; a reader that sets the step under the phrase reads it

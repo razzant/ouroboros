@@ -264,13 +264,24 @@ def observed_cancel_axes(axes: Any, **observations: str) -> dict:
     return {**axes, "execution": {**(execution if isinstance(execution, dict) else {}), **observations}}
 
 
+def _orphan_marked(row: Dict[str, Any]) -> bool:
+    return (row.get("status") == STATUS_FAILED and not row.get("terminal_origin")
+            and row.get("status_reconciled_from") in {STATUS_RUNNING, STATUS_INTERRUPTED}
+            and row.get("reason_code") in {"orphaned_running_after_worker_restart", "interrupted_retry_lost"})
+
+
 def is_reconciled_presence_placeholder(row: Dict[str, Any]) -> bool:
     """The orphan reconciler's failed mark on a lost presence turn: no terminal of its own ever ran."""
     meta = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
-    return (row.get("status") == STATUS_FAILED and not row.get("terminal_origin")
-            and row.get("status_reconciled_from") in {STATUS_RUNNING, STATUS_INTERRUPTED}
-            and row.get("reason_code") in {"orphaned_running_after_worker_restart", "interrupted_retry_lost"}
-            and (meta.get("source") == "presence" or isinstance(meta.get("presence"), dict)))
+    return _orphan_marked(row) and (meta.get("source") == "presence" or isinstance(meta.get("presence"), dict))
+
+
+def presence_turn_never_began(row: Dict[str, Any]) -> bool:
+    """A stop's mark alone under a presence turn's id: an update or a dead worker ended the turn before its RUNNING
+    write. That write carries the event and its executor and precedes every model and tool effect, so nothing of the
+    turn ran, and the mark says nothing its event's next delivery needs."""
+    return (str(row.get("task_id") or "").startswith("presence-") and not row.get("metadata")
+            and not row.get("execution_owner") and (row.get("status") == STATUS_INTERRUPTED or _orphan_marked(row)))
 
 
 def reopen_reconciled_presence_placeholder(drive_root: Any, task_id: str) -> bool:

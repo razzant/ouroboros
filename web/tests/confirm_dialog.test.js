@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { openConfirmDialog } from '../modules/confirm_dialog.js';
-import { EXCLUDE_SELECTOR, SKIP_ROOTS, applyPayload, pendingMisses, setMissTransport } from '../modules/i18n.js';
+import { EXCLUDE_SELECTOR, SKIP_ROOTS, applyPayload, fmt, pendingMisses, setMissTransport } from '../modules/i18n.js';
 import { createLayerStack } from '../modules/layers.js';
 import { setup } from './dashboard_dom_fixture.js';
 
@@ -129,6 +129,91 @@ test('an open dialog says its filled body again in a new language, keeping the f
     assert.deepEqual(await answer, { confirmed: true, value: 'Garden notes, winter' });
     take({ language: 'art-x-test', english: false, revision: 3, entries: { [template]: { text: '«{name}»' } } });
     assert.equal(body.textContent, 'New name for “Garden notes”:', 'a closed dialog listens no more');
+});
+
+// The dialog offers its fixed templates to the translation memory once, when it says them first (a body or title filled
+// from a template, a label its content renames with values). Another language or dictionary says them again in place from
+// the template it holds and reports nothing, as every mounted surface says its words again: a re-say that asked again
+// would queue the same templates for the generator at each change for as long as the dialog stays open.
+test('an open dialog offers its fixed templates once, as it says them first; each new language says them again and asks for nothing', async (t) => {
+    const { window } = setup(t);
+    setMissTransport(() => Promise.resolve(null));
+    const take = (payload) => {
+        const page = globalThis.document;
+        globalThis.document = undefined;  // the producer alone: no overlay walks this stub
+        try { applyPayload(payload); } finally { globalThis.document = page; }
+        window.dispatchEvent({ type: 'ouro:language-changed' });  // what applyPayload says where a page is
+    };
+    t.after(() => take({ language: '', english: true, entries: {} }));
+    const body = 'Remove “{name}” from the list?', title = 'Remove {kind}', label = 'Remove {n} items';
+    const templates = [body, title, label].sort();
+    const offered = () => pendingMisses().filter((key) => templates.includes(key)).sort();
+    const memory = (revision, entries = {}) => ({ language: 'art-x-test', english: false, revision, entries });
+    const translated = { [body]: { text: 'Ŕëṁöṿë «{name}»?' }, [title]: { text: 'Ŕëṁöṿë {kind}' }, [label]: { text: 'Ŕëṁöṿë {n} ïţëṁš' } };
+    take(memory(1));
+    let sheet = null;
+    const answer = openConfirmDialog({ title, titleParams: { kind: 'item' }, body, bodyParams: { name: 'Garden notes' },
+        input: true, initialValue: 'Garden notes', confirmLabel: 'Remove',
+        content: { label: 'Items', mount(container, dialog) { sheet = dialog; container.textContent = 'What goes'; } } });
+    sheet.setConfirmLabel(label, { n: 3 });
+    const dialog = opened(), heading = dialog.querySelector('h3'), words = dialog.querySelector('[data-confirm-body]');
+    const ok = dialog.querySelector('[data-confirm-ok]'), field = dialog.querySelector('[data-confirm-input]');
+    const said = () => [heading.textContent, words.textContent, ok.textContent];
+    const asWritten = ['Remove item', 'Remove “Garden notes” from the list?', 'Remove 3 items'];
+    const translatedWords = ['Ŕëṁöṿë item', 'Ŕëṁöṿë «Garden notes»?', 'Ŕëṁöṿë 3 ïţëṁš'];
+    assert.deepEqual(said(), asWritten);
+    assert.deepEqual(offered(), templates, 'each template is offered once, as the dialog says it first');
+    field.value = 'Garden notes, winter';
+    field.focus();
+    const kept = () => [field.value, globalThis.document.activeElement];
+    const quiet = () => [offered(), pendingMisses().filter((key) => key.includes('Garden'))];
+    take(memory(2));  // a dictionary that lacks them: the templates as written, nothing asked for again
+    assert.deepEqual([said(), quiet(), kept()], [asWritten, [[], []], ['Garden notes, winter', field]]);
+    take(memory(3, translated));
+    assert.deepEqual([said(), quiet(), kept()], [translatedWords, [[], []], ['Garden notes, winter', field]]);
+    assert.deepEqual([opened(), ok.dataset.i18nFmt], [dialog, label], 'the same dialog; the filled label keeps its mark');
+    take({ language: '', english: true, entries: {} });
+    assert.deepEqual([said(), quiet()], [asWritten, [[], []]], 'English again');
+    take(memory(4, translated));  // the same change repeated
+    assert.deepEqual([said(), quiet(), kept()], [translatedWords, [[], []], ['Garden notes, winter', field]]);
+    sheet.setConfirmLabel('Remove all');  // plain words again: the overlay's, so no language change says them
+    take(memory(5, translated));
+    assert.deepEqual([ok.textContent, ok.dataset.i18nFmt, quiet()], ['Remove all', undefined, [[], []]]);
+    assert.deepEqual(said().slice(0, 2), translatedWords.slice(0, 2), 'the filled title and body still follow');
+    await press(dialog, '[data-confirm-ok]');
+    assert.deepEqual(await answer, { confirmed: true, value: 'Garden notes, winter' });
+});
+
+// Words the caller composed from templates with counts in them are said again through `recompose`, in place from its own
+// facts; that pass reports nothing to the generator either.
+test('composed words said again through recompose land in place and ask for nothing', async (t) => {
+    const { window } = setup(t);
+    setMissTransport(() => Promise.resolve(null));
+    const take = (payload) => {
+        const page = globalThis.document;
+        globalThis.document = undefined;  // the producer alone: no overlay walks this stub
+        try { applyPayload(payload); } finally { globalThis.document = page; }
+        window.dispatchEvent({ type: 'ouro:language-changed' });
+    };
+    t.after(() => take({ language: '', english: true, entries: {} }));
+    const sentence = 'This deletes {n} files for good.', action = 'Release {n} files';
+    const templates = [sentence, action].sort();
+    const offered = () => pendingMisses().filter((key) => templates.includes(key)).sort();
+    const memory = (revision, entries = {}) => ({ language: 'art-x-test', english: false, revision, entries });
+    const compose = () => ({ body: fmt(sentence, { n: 3 }), confirmLabel: fmt(action, { n: 3 }) });
+    take(memory(1));
+    const first = compose();
+    const answer = openConfirmDialog({ title: 'Release these files?', body: first.body, confirmLabel: first.confirmLabel,
+        composed: true, recompose: compose });
+    const dialog = opened(), words = dialog.querySelector('[data-confirm-body]'), ok = dialog.querySelector('[data-confirm-ok]');
+    assert.deepEqual([words.textContent, ok.textContent], ['This deletes 3 files for good.', 'Release 3 files']);
+    assert.deepEqual(offered(), templates, 'the caller offered them when it said them first');
+    take(memory(2));
+    assert.deepEqual([words.textContent, ok.textContent, offered()], ['This deletes 3 files for good.', 'Release 3 files', []]);
+    take(memory(3, { [sentence]: { text: 'Ðëłëţëš {n} ƒïłëš ƒöř ĝööđ.' }, [action]: { text: 'Ŕëłëäšë {n} ƒïłëš' } }));
+    assert.deepEqual([words.textContent, ok.textContent, offered()], ['Ðëłëţëš 3 ƒïłëš ƒöř ĝööđ.', 'Ŕëłëäšë 3 ƒïłëš', []]);
+    await press(dialog, '[data-confirm-cancel]');
+    assert.equal(await answer, false);
 });
 
 // Words a caller put together from several templates with counts and sizes in them (Storage's release of proposals) are

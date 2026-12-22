@@ -5,6 +5,7 @@
  * the sibling call_* modules; this one owns the session and puts them together for a room.
  */
 import { openLiveConversation, liveConversationSocket } from '/static/modules/api_client.js';
+import * as noticeText from '/static/modules/host_notice_text.js';
 import { acquire } from '/static/modules/media_capture.js';
 import { openExternalViaHostBridge, shellBridgeApi } from '/static/modules/ui_helpers.js';
 import { decodeFrame, encodeFrame, levelFromRms, newerEpoch } from './call_worklet.js';
@@ -62,6 +63,34 @@ export function leaseFailure(lease) {
         no_api: 'no_microphone_api', insecure_origin: 'insecure' }[lease.code] || lease.code;
 }
 
+/** The typed phrase of a refused admission, or null. The checker belongs to a host that has it; web assets of an earlier
+ * core can still be mounted while this skill's revision is the newer one, and there the refusal keeps its English, shown
+ * as sent and never looked up (a namespace import, so a missing export is no link error). */
+const refusalNotice = body => (typeof noticeText.callAdmissionRefusal === 'function'
+    ? noticeText.callAdmissionRefusal(body) : null);
+
+// A plain object of strings: a notice's values, or one term's text, scope and code.
+const strings = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+    && Object.values(value).every(item => typeof item === 'string');
+function clause(part) {
+    const values = part?.values ?? {}, terms = part?.terms;
+    if (typeof part?.template !== 'string' || !part.template || !strings(values)) return null;
+    if (terms !== undefined && !(Boolean(terms) && typeof terms === 'object' && Object.values(terms).every(strings))) return null;
+    return { template: part.template, values: { ...values }, ...(terms ? { terms } : {}) };
+}
+
+/** A closed state's detail as its typed phrase (host_notice.py's code with a template and string values, or parts),
+ *  kept only to say the sheet's line in the reader's language; anything else is no notice and `detail` says it. */
+function endingNotice(notice) {
+    if (!notice || typeof notice !== 'object' || typeof notice.code !== 'string' || !notice.code) return null;
+    if (Array.isArray(notice.parts) && notice.parts.length) {
+        const parts = notice.parts.map(clause);
+        return parts.every(Boolean) ? { code: notice.code, parts } : null;
+    }
+    const one = clause(notice);
+    return one && { code: notice.code, ...one };
+}
+
 function outputLatency(context) {
     const seconds = Number(context?.outputLatency) || Number(context?.baseLatency) || 0;
     return seconds > 0 ? seconds : 0;
@@ -70,7 +99,7 @@ function outputLatency(context) {
 export class CallSession {
     constructor({ chatId, env = globalThis, open = openLiveConversation, model = () => null,
         socket = path => liveConversationSocket(path), changed = () => {}, caption = () => {},
-        level = () => {}, settled = () => {}, notice = () => {} }) {
+        level = () => {}, settled = () => {}, notice = () => {}, admitted = () => {} }) {
         this.chatId = chatId;
         this.env = env;
         this.open = open;
@@ -81,6 +110,7 @@ export class CallSession {
         this.level = level;
         this.settled = settled;
         this.notice = notice;
+        this.admitted = admitted;
         this.state = 'idle';
         this.generation = 0;
         this.captureGeneration = 0;
@@ -96,15 +126,15 @@ export class CallSession {
     /** Facts of the current attempt; a new attempt starts from none. */
     clear() {
         this.finishesDuringAdmission = null;
-        Object.assign(this, { callId: '', code: '', detail: '', action: '', words: '', phase: '',
+        Object.assign(this, { callId: '', code: '', detail: '', action: '', words: '', phase: '', endingNotice: null,
             activity: { working: false, label: '' }, turn: 'idle', video: null, liveSince: 0, supportsVision: false });
     }
 
     get active() { return ACTIVE.has(this.state); }
 
     view() {
-        const { state, code, detail, action, words, phase, muted, callId, liveSince } = this;
-        return { state, code, detail, action, words, phase, muted, callId, liveSince, turn: this.turn,
+        const { state, code, detail, action, words, phase, muted, callId, liveSince, endingNotice } = this;
+        return { state, code, detail, action, words, phase, muted, callId, liveSince, endingNotice, turn: this.turn,
             sharing: this.vision.kind, visionError: this.vision.error,
             video: this.video ? { ...this.video } : null, activity: { ...this.activity }, active: this.active };
     }
@@ -186,6 +216,7 @@ export class CallSession {
             this.callId = String(result.call_id);
             if (this.finishesDuringAdmission.has(this.callId)) { this.closeUnattached(); return; }
             this.finishesDuringAdmission.clear();
+            this.admitted(this.callId);
             const socket = this.makeSocket(result.ws_path);
             this.socket = socket;
             socket.binaryType = 'arraybuffer';
@@ -219,9 +250,10 @@ export class CallSession {
             };
         } catch (error) {
             if (!current()) return;
-            // An admission refusal carries the server's code and the owner's words; any other answer carries neither.
+            // An admission refusal carries the server's code and the owner's words, and for a sentence the host wrote
+            // its typed phrase; any other answer carries neither.
             if (error?.body?.ok === false) this.fail(String(error.body.code || 'call_not_started'),
-                { words: String(error.body.error || '') });
+                { words: String(error.body.error || ''), endingNotice: refusalNotice(error.body) });
             else this.fail(error?.status ? 'call_failed' : mediaFailure(error));
         }
     }
@@ -369,7 +401,7 @@ export class CallSession {
         if (!SERVER_STATES.has(msg.state)) return;  // a newer server's phase; the next known one follows
         const facts = { code: String(msg.reason || '') };
         for (const key of ['phase', 'detail', 'action']) if (typeof msg[key] === 'string') facts[key] = msg[key];
-        if (msg.state === 'closed') { this.stop('closed', facts); return; }
+        if (msg.state === 'closed') { this.stop('closed', { ...facts, endingNotice: endingNotice(msg.notice) }); return; }
         if (msg.state === 'live') Object.assign(facts, { phase: facts.phase || '', detail: facts.detail || '' });
         this.setState(msg.state, facts);
         this.capture();
@@ -475,6 +507,7 @@ export function mountCall({ page, chatId, env = globalThis, ws = null, label = (
             light.setActive(view.active); capsule.render(); entry?.changed();
         },
         caption(msg) { cards.update(msg); capsule.caption(msg); },
+        admitted(callId) { if (!destroyed) cards.admit(callId); },
         level(levels) { light.level(levels); },
         settled(view) { cards.finish(); onSettled(view); },
         notice(message) { if (!destroyed) showToast(message, 'warning'); },

@@ -1,0 +1,21 @@
+{
+  "comment": "The host's refusal for a saved model the engine no longer offers. The Talk and Calls config Python tests pin both real bodies to these fixtures; the JS and mounted browser tests read them.",
+  "model": "zebra-gone-4417",
+  "talk": {
+    "status": 409,
+    "body": {
+      "ok": false,
+      "code": "model_unavailable",
+      "error": "'zebra-gone-4417' is not in this engine's catalog",
+      "notice": {"code": "model_unavailable", "template": "{model} is not in this engine's catalog", "values": {"model": "'zebra-gone-4417'"}}
+    }
+  },
+  "settings": {
+    "status": 400,
+    "body": {
+      "ok": false,
+      "error": "model_unavailable: 'zebra-gone-4417' is not in this engine's catalog",
+      "notice": {"code": "model_unavailable", "template": "{model} is not in this engine's catalog", "values": {"model": "'zebra-gone-4417'"}}
+    }
+  }
+}

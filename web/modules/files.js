@@ -4,21 +4,21 @@ import { bindScrollFade } from './scroll_fade.js';
 import { escapeHtmlAttr, escapeHtmlText as escapeHtml } from './utils.js';
 import { fetchJson, jsonPost } from './api_client.js';
 import { openConfirmDialog } from './confirm_dialog.js';
-import { downloadViaHostBridge, setInlineStatus } from './ui_helpers.js';
+import { downloadViaHostBridge } from './ui_helpers.js';
 import { bindMenu } from './ui_interactions.js';
-import { formatBytes } from './storage_format.js';
+import { bindFilesWords, markField, markNote, refreshFailed, requestFailed, say, sizeLine } from './files_say.js';
 
 // A row is its folder or file glyph in the secondary ink (the folder is the Files page's own icon, the file the one
 // every attachment wears), the name, a file's size, and a folder's quiet chevron: what a row does is the row itself.
 const entryIcon = (type) => `<span class="files-entry-icon" aria-hidden="true">${type === 'dir' ? PAGE_ICONS.files : fileIcon(16)}</span>`;
-const metaLine = (...parts) => parts.filter(Boolean).join(' · ');
 const CHOOSE_A_FILE = 'Choose a file to preview it.';
 // A hidden (dot) entry follows the folder's own ones, in the meta ink (style.css), and Hidden files off leaves it out.
 const hiddenEntry = (entry) => entry.name.startsWith('.');
 
 // The page's own sentences are the shared empty state (ui.css), the empty pane's one standing in its middle, where no
 // notice covers it; a file read only in part reads as Source does in the chat reader (style.css).
-const previewNote = (text) => Object.assign(document.createElement('p'), { className: 'ui-empty', textContent: text });
+// The preview is not read by the overlay: a sentence of the page's own is said from the English it carries (files_say.js).
+const previewNote = (text) => markNote(Object.assign(document.createElement('p'), { className: 'ui-empty' }), text);
 const chooseNote = () => Object.assign(previewNote(CHOOSE_A_FILE), { className: 'ui-empty files-choose' });
 function sourceText(text) {
     const source = Object.assign(document.createElement('pre'), { className: 'document-reader-source', textContent: text });
@@ -61,7 +61,7 @@ export function filesPageTemplate() {
                     </div>
                 </div>
                 <div id="files-preview-status" class="ui-status files-preview-status" role="status" aria-live="polite" hidden></div>
-                <div id="files-preview-content" class="files-preview-content scroll-fade-y"><p class="ui-empty files-choose">${CHOOSE_A_FILE}</p></div>
+                <div id="files-preview-content" class="files-preview-content scroll-fade-y"><p class="ui-empty files-choose" data-files-note="${CHOOSE_A_FILE}">${CHOOSE_A_FILE}</p></div>
             </section>
             <div class="files-drop-overlay" aria-hidden="true">
                 <div class="files-drop-card">Drop files to upload into the current folder</div>
@@ -83,6 +83,11 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
     page.className = 'page app-page-glass';
     page.innerHTML = filesPageTemplate();
     document.getElementById('content').appendChild(page);
+    // What outlives this page's elements (window and document listeners, observers) is released by the returned disposer,
+    // which the shell runs when the document is really leaving (app.js `pagehide`, not a bfcache one); it paints nothing.
+    const disposers = [];
+    const listen = (target, type, handler) => { target.addEventListener(type, handler); disposers.push(() => target.removeEventListener(type, handler)); };
+    const observe = (observer) => { disposers.push(() => observer.disconnect()); return observer; };
 
     const layoutEl = page.querySelector('.files-layout');
     const listEl = page.querySelector('#files-list');
@@ -95,6 +100,9 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
     // it is a named region (the shared binder). The editor is its own stop; an image, a PDF and a note keep theirs.
     let previewFade = bindScrollFade(previewContentEl);
     const previewStatusEl = page.querySelector('#files-preview-status');
+    const words = bindFilesWords({ page, statusEl: previewStatusEl, pathEl: previewPathEl, metaEl: previewMetaEl, listEl, notesEl: previewContentEl, entries: () => state.entries });  // facts and row sizes: a language change says them again in place
+    listen(window, 'ouro:language-changed', words.repaint);
+    words.preview();
     const contextMenuEl = page.querySelector('#files-context-menu');
     let contextMenuBinding = null;
     let contextAnchor = null;
@@ -115,19 +123,19 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
     // A desk's bar starts with the location and ends with the actions; the filter and Hidden files head the list. On a
     // phone the actions and the switch end the header's row (scrolling sideways), the location and the filter share the
     // band (owner decision 27.11.2026). The same nodes move, keeping listeners, words and focus; a location shows its end.
-    bindPageHeader(header, { lead: breadcrumbEl, stack: [[folderFilters[0], breadcrumbEl.parentElement], [folderFilters[1], toolbar]] });
-    bindScrollFade(toolbar, { axis: 'x', sideways: true });  // a drawer's drag leaves it only while it scrolls
+    disposers.push(bindPageHeader(header, { lead: breadcrumbEl, stack: [[folderFilters[0], breadcrumbEl.parentElement], [folderFilters[1], toolbar]] }));
+    disposers.push(bindScrollFade(toolbar, { axis: 'x', sideways: true }));  // a drawer's drag leaves it only while it scrolls
     const revealFolder = (crumb) => revealStripChoice(breadcrumbEl, crumb);
     const revealCurrentFolder = () => {
         page.style.setProperty('--files-band-h', `${header.offsetHeight + band.offsetHeight}px`);
         revealFolder(breadcrumbEl.lastElementChild);
     };
-    bindScrollFade(breadcrumbEl, { axis: 'x', sideways: true });
+    disposers.push(bindScrollFade(breadcrumbEl, { axis: 'x', sideways: true }));
     if (typeof ResizeObserver === 'function') {
-        const bandSize = new ResizeObserver(revealCurrentFolder);
+        const bandSize = observe(new ResizeObserver(revealCurrentFolder));
         for (const node of [breadcrumbEl, header, band]) bandSize.observe(node);
     }
-    window.addEventListener('ouro:language-changed', revealCurrentFolder);  // another direction puts its end elsewhere
+    listen(window, 'ouro:language-changed', revealCurrentFolder);  // another direction puts its end elsewhere
     breadcrumbEl.addEventListener('focusin', (event) => revealFolder(event.target.closest?.('.files-crumb')));
 
     const state = {
@@ -259,13 +267,14 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         previewFade();
         previewFade = bindScrollFade(previewContentEl, readOnly ? { region: 'File contents' } : undefined);
         if (!keepStatus) showStatus('');
-        previewPathEl.textContent = path || '';
-        previewMetaEl.textContent = meta || '';
+        words.path(path || '');
+        words.meta(meta || '');
         // Nothing chosen: the header has nothing to say and takes no room.
         previewHeaderEl.hidden = !path && !meta;
         if (node) previewContentEl.replaceChildren(node);
         else if (typeof html === 'string') previewContentEl.innerHTML = html;
         else previewContentEl.replaceChildren();
+        words.preview();
     }
 
     function renderEditor(content, options = {}) {
@@ -277,7 +286,7 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
             nameInput.className = 'files-editor-name ui-control';
             nameInput.type = 'text';
             nameInput.name = 'filename';
-            nameInput.setAttribute('aria-label', 'File name');
+            markField(nameInput, 'aria-label', 'File name');
             nameInput.placeholder = 'new-file.txt';
             nameInput.value = state.editorFilename || '';
             nameInput.autocomplete = 'off';
@@ -286,7 +295,7 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
                 draftRevision += 1;
                 state.editorFilename = nameInput.value;
                 state.editorDirty = state.editorValue !== state.editorOriginal || state.editorFilename !== state.editorOriginalFilename;
-                previewPathEl.textContent = nameInput.value.trim() || 'New file';
+                words.path(nameInput.value.trim() || say('New file'));
                 showStatus('');
                 updateEditorActions();
             });
@@ -296,11 +305,11 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         const textarea = document.createElement('textarea');
         textarea.className = 'files-editor ui-control ui-control-code';
         textarea.name = 'file-content';
-        textarea.setAttribute('aria-label', 'File contents');
+        markField(textarea, 'aria-label', 'File contents');
         textarea.setAttribute('aria-describedby', 'files-preview-path files-preview-meta');
         textarea.value = content || '';
         textarea.spellcheck = false;
-        textarea.placeholder = options.isNew ? 'Start typing file contents...' : '';
+        markField(textarea, 'placeholder', options.isNew ? 'Start typing file contents...' : '');
         textarea.addEventListener('input', () => {
             draftRevision += 1;
             state.editorValue = textarea.value;
@@ -312,10 +321,11 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         return wrapper;
     }
 
-    async function showModal({ title, message, input = false, initialValue = '', confirmLabel, cancelLabel = 'Cancel', danger = false }) {
+    async function showModal({ title, message, messageParams = null, input = false, initialValue = '', confirmLabel, cancelLabel = 'Cancel', danger = false }) {
         const result = await openConfirmDialog({
             title,
             body: message,
+            bodyParams: messageParams,
             input,
             initialValue,
             confirmLabel,
@@ -444,7 +454,7 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
             button.innerHTML = `
                 ${entryIcon(entry.type)}
                 <span class="files-entry-name">${escapeHtml(entry.name)}</span>
-                <span class="files-entry-meta"><span class="files-entry-size">${file ? escapeHtml(formatBytes(entry.size)) : ''}</span>${file ? '<span class="files-entry-unsaved">unsaved</span>' : ''}</span>
+                <span class="files-entry-meta"><span class="files-entry-size" data-i18n-fmt="files.size"></span>${file ? '<span class="files-entry-unsaved">unsaved</span>' : ''}</span>
                 ${chevron}
             `;
             button.addEventListener('contextmenu', (event) => {
@@ -474,6 +484,7 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
             });
             listEl.appendChild(button);
         });
+        words.sizes();  // each file's size, said now that its cell stands in the list (a scoped entry reads the cell where it is)
         // Nothing to list, under the way up when there is one: what Hidden files leaves out is said, never an empty folder.
         // Before any folder was listed (its first read failed, which the status says) the list concludes nothing.
         if (entries.length || !state.listing) return;
@@ -501,7 +512,7 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         if (!layers) return;
         if (open) layers.push({ id: FILE_LAYER, el: previewEl, page: true, modal: false, focus: false, opener: null,
             back: { label: state.path === '.' ? 'Files' : state.path.split('/').filter(Boolean).at(-1) || 'Files',
-                title: state.path === '.' ? 'Files' : `Files › ${state.path}`, literal: [state.path] }, onClose: closeFile });
+                steps: state.path === '.' ? ['Files'] : ['Files', { literal: state.path }] }, onClose: closeFile });
         else layers.remove(FILE_LAYER);
     }
 
@@ -509,15 +520,16 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
     // beside what it is about. The watch lives while Files is the page shown (app.js `showPage`, `ouro:page-shown`):
     // put away, the page drops its watch and its layer; shown again, the first observation re-reads its panes.
     let panes = 0;
-    const panesWatch = typeof ResizeObserver === 'function' ? new ResizeObserver(() => {
+    const panesWatch = typeof ResizeObserver === 'function' ? observe(new ResizeObserver(() => {
         const shown = panesShown();
         if (shown === panes) return;
         panes = shown;
         if (shown) showPane(layoutEl.dataset.filesView);
         else syncLayer(false);
-    }) : null;
+    })) : null;
     function watchPanes(shown) {
         if (shown) {
+            words.returned();  // a language that changed while the page was away: its words, said once from the facts it holds
             panesWatch?.observe(layoutEl);
             void noticeChangedElsewhere();
             return;
@@ -526,7 +538,7 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         panes = 0;
         syncLayer(false);
     }
-    window.addEventListener('ouro:page-shown', (event) => watchPanes(event?.detail?.page === 'files'));
+    listen(window, 'ouro:page-shown', (event) => watchPanes(event?.detail?.page === 'files'));
     if (appState?.activePage === 'files') watchPanes(true);
 
     // A draft kept (owner 2026-11-03) began from `editorOriginal`: shown again, Files says if the file changed meanwhile.
@@ -538,14 +550,12 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         if (!data.is_text || data.truncated || (data.content || '') !== original) showStatus('This file changed after this draft began; Save replaces those changes.', 'warn');
     }
 
-    function showStatus(text, tone = 'muted') {
-        setInlineStatus(previewStatusEl, text, tone);
-        previewStatusEl.hidden = !text;
-    }
+    // `text` is an English template (or a fact, or several) and `params` its values: names, paths and diagnostics stay as given.
+    function showStatus(text, tone = 'muted', params = {}) { words.status(text, tone, params); }
 
-    function showError(err) {
-        showStatus(`Request failed: ${err instanceof Error ? err.message : String(err)}`, 'error');
-    }
+    const showError = (err, collision = '') => words.status(requestFailed(err, collision), 'error');  // collision: the 409 template (upload's differs)
+    const showPathError = (err) => showError(err, 'Path already exists: {name}');
+    const showUploadError = (err) => showError(err, 'File already exists: {name}');
 
     async function loadDirectory(path = '.', options = {}) {
         const request = ++viewRequest;
@@ -584,11 +594,7 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         renderList();
 
         if (!preserveEditor || (!state.selectedPath && !state.editorWritable)) {
-            setPreview({
-                path: '',
-                meta: data.truncated ? 'Only part of this folder is listed.' : '',
-                node: chooseNote(), keepStatus: options.keepStatus,
-            });
+            setPreview({ path: '', meta: data.truncated ? say('Only part of this folder is listed.') : '', node: chooseNote(), keepStatus: options.keepStatus });
         }
     }
 
@@ -618,7 +624,7 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
             resetEditorState();
             setPreview({
                 path: data.display_path || state.rootPath || 'Files',
-                meta: metaLine(formatBytes(data.size), data.media_type || 'image'),
+                meta: sizeLine(data.size, data.media_type || say('image')),
                 html: `<img class="files-preview-image" src="${escapeHtmlAttr(data.content_url)}" alt="${escapeHtmlAttr(data.name || data.path || 'image')}">`,
             });
         } else if (data.is_pdf && data.content_url) {
@@ -626,14 +632,14 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
             const safeUrl = escapeHtmlAttr(data.content_url);
             setPreview({
                 path: data.display_path || state.rootPath || 'Files',
-                meta: metaLine(formatBytes(data.size), 'PDF preview'),
+                meta: sizeLine(data.size, say('PDF preview')),
                 html: `<iframe class="files-preview-frame" sandbox="allow-same-origin" src="${safeUrl}" title="${escapeHtmlAttr(data.name || 'PDF preview')}"></iframe>`,
             });
         } else if (!data.is_text) {
             resetEditorState();
             setPreview({
                 path: data.display_path || state.rootPath || 'Files',
-                meta: formatBytes(data.size),
+                meta: sizeLine(data.size),
                 node: previewNote('This kind of file has no preview here. Download it or open it externally.'),
             });
         } else {
@@ -649,7 +655,7 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
             updateEditorActions();
             setPreview({
                 path: data.display_path || state.rootPath || 'Files',
-                meta: metaLine(formatBytes(data.size), ...(editable ? ['editable'] : ['preview truncated', 'read-only'])),
+                meta: sizeLine(data.size, ...(editable ? [say('editable')] : [say('preview truncated'), say('read-only')])),
                 node: editable ? renderEditor(data.content || '', { isNew: false }) : sourceText(data.content || ''),
                 readOnly: !editable,
             });
@@ -662,7 +668,9 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         const url = `/api/files/download?${new URLSearchParams({ path })}`;
         const filename = path.split('/').filter(Boolean).pop() || 'download';
         const result = await downloadViaHostBridge(url, filename, { openExternal });
-        if (result.native) showStatus(openExternal ? `Opened ${filename} externally.` : `${filename} saved to ${result.path || 'Downloads'}.`, 'success');
+        if (!result.native) return;
+        if (openExternal) showStatus('Opened {name} externally.', 'success', { name: filename });
+        else showStatus('{name} saved to {path}.', 'success', { name: filename, path: result.path || say('Downloads') });  // the host's real path as it came
     }
 
     async function createDirectory() {
@@ -677,7 +685,7 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         if (!result?.confirmed || !name) return;
         await jsonPost('/api/files/mkdir', { path: state.path || '.', name });
         await loadDirectory(state.path || '.');
-        showStatus(`Folder ${name} created.`, 'success');
+        showStatus('Folder {name} created.', 'success', { name });
     }
 
     async function finishFileOperation(view, { directory, path = '', type = 'dir', message }) {
@@ -700,7 +708,7 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
             await loadDirectory(directory, { skipLeaveCheck: true, skipEditorReset: true, keepStatus: true });
             showStatus(message, 'success');
         } catch (err) {
-            showStatus(`${message} Folder refresh failed: ${err instanceof Error ? err.message : String(err)}`, 'error');
+            showStatus(refreshFailed(message, err), 'error');
         }
     }
 
@@ -720,7 +728,7 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         updateClipboardActions();
         await finishFileOperation(view, {
             directory: destinationPath || '.', path: data.path || '', type: data.type || '',
-            message: `${clipboard.mode === 'move' ? 'Moved' : 'Copied'} ${data.display_path || data.path || clipboard.name}.`,
+            message: say(clipboard.mode === 'move' ? 'Moved {path}.' : 'Copied {path}.', { path: data.display_path || data.path || clipboard.name }),
         });
     }
 
@@ -731,10 +739,11 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         if (!(await canLeaveEditor())) return;
 
         const result = await showModal({
-            title: `Delete ${entry.type === 'dir' ? 'folder' : 'file'}?`,
+            title: entry.type === 'dir' ? 'Delete folder?' : 'Delete file?',
             message: entry.type === 'dir'
-                ? `Delete "${entry.name}" and all its contents? This cannot be undone.`
-                : `Delete "${entry.name}"? This cannot be undone.`,
+                ? 'Delete "{name}" and all its contents? This cannot be undone.'
+                : 'Delete "{name}"? This cannot be undone.',
+            messageParams: { name: entry.name },
             confirmLabel: 'Delete', danger: true,
             cancelLabel: 'Cancel',
         });
@@ -745,7 +754,7 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         await jsonPost('/api/files/delete', { path });
 
         await finishFileOperation(view, {
-            directory, message: `${entry.type === 'dir' ? 'Folder' : 'File'} deleted: ${entry.name}.`,
+            directory, message: say(entry.type === 'dir' ? 'Folder deleted: {name}.' : 'File deleted: {name}.', { name: entry.name }),
         });
     }
 
@@ -762,7 +771,7 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
             form.set('path', uploadPath);
             form.set('file', file);
 
-            showStatus(`Uploading ${file.name} into ${uploadPath}…`);
+            showStatus('Uploading {name} into {path}…', 'muted', { name: file.name, path: uploadPath });
 
             uploaded = await fetchJson('/api/files/upload', {
                 method: 'POST',
@@ -772,7 +781,7 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
 
         await finishFileOperation(view, {
             directory: uploadPath, path: uploaded.path || '', type: 'file',
-            message: `Upload complete: ${files.map(file => file.name).join(', ')} in ${uploadPath}.`,
+            message: say('Upload complete: {names} in {path}.', { names: files.map(file => file.name).join(', '), path: uploadPath }),
         });
     }
 
@@ -808,8 +817,8 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
             state.editorDirty = state.editorValue !== content;
             if (nameInput === document.activeElement) editor?.focus();
             nameInput?.remove();
-            previewPathEl.textContent = data.display_path || state.editorPath;
-            previewMetaEl.textContent = metaLine(formatBytes(data.size), 'editable');
+            words.path(data.display_path || state.editorPath);
+            words.meta(sizeLine(data.size, say('editable')));
             showStatus(state.editorDirty ? 'Saved. Newer edits are still unsaved.' : 'Saved.', 'success');
         } finally {
             state.editorSaving = false;
@@ -820,7 +829,7 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
             await loadDirectory(state.path || '.', { skipEditorReset: true, keepStatus: true });
         } catch (err) {
             if (editor === previewContentEl.querySelector('.files-editor')) {
-                showStatus(`Saved. Folder refresh failed: ${err instanceof Error ? err.message : String(err)}`, 'error');
+                showStatus(refreshFailed(say('Saved.'), err), 'error');
             }
         }
     }
@@ -833,11 +842,7 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         Object.assign(state, { selectedPath: '', selectedType: 'file', editorDirty: true, editorWritable: true, editorIsNew: true });
         renderList();
         updateEditorActions();
-        setPreview({
-            path: 'New file',
-            meta: 'Not saved yet',
-            node: renderEditor('', { isNew: true }),
-        });
+        setPreview({ path: say('New file'), meta: say('Not saved yet'), node: renderEditor('', { isNew: true }) });
         showPane('file', previewContentEl.querySelector('.files-editor-name'));
     }
 
@@ -860,7 +865,7 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
     });
 
     newDirBtn.addEventListener('click', () => {
-        createDirectory().catch(showError);
+        createDirectory().catch(showPathError);
     });
 
     // A new file's draft is dropped whole: nothing was written, so nothing is asked.
@@ -875,7 +880,7 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
     });
 
     pasteBtn.addEventListener('click', () => {
-        pasteClipboard().catch(showError);
+        pasteClipboard().catch(showPathError);
     });
 
     saveBtn.addEventListener('click', () => {
@@ -909,7 +914,7 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
     onFileDrag('drop', (event) => {
         dragDepth(0);
         hideContextMenu();
-        uploadFiles(event.dataTransfer.files).catch(showError);
+        uploadFiles(event.dataTransfer.files).catch(showUploadError);
     });
 
     contextMenuEl.addEventListener('click', (event) => {
@@ -930,10 +935,11 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
                     type: entry.type,
                 };
                 updateClipboardActions();
-                showStatus(`${action === 'move' ? 'Move' : 'Copy'} ready: ${entry.name} will be ${action === 'move' ? 'moved' : 'copied'} into the next folder where you press Paste.`);
+                showStatus(action === 'move' ? 'Move ready: {name} will be moved into the next folder where you press Paste.'
+                    : 'Copy ready: {name} will be copied into the next folder where you press Paste.', 'muted', { name: entry.name });
             }
         } else if (action === 'paste') {
-            pasteClipboard(destinationPath).catch(showError);
+            pasteClipboard(destinationPath).catch(showPathError);
         } else if (action === 'delete') {
             deleteSelectedEntry(path).catch(showError);
         }
@@ -956,13 +962,13 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         loadDirectory(state.path || '.').catch(showError);
     });
 
-    window.addEventListener('beforeunload', (event) => {
+    listen(window, 'beforeunload', (event) => {
         if (!state.editorDirty) return;
         event.preventDefault();
         event.returnValue = '';
     });
 
-    document.addEventListener('keydown', (event) => {
+    listen(document, 'keydown', (event) => {
         const active = document.activeElement;
         const inEditor = active && (
             active.classList?.contains('files-editor') ||
@@ -990,4 +996,5 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
 
     updateClipboardActions();
     loadDirectory('.', { useBackendDefault: true }).catch(showError);
+    return () => { while (disposers.length) disposers.pop()(); };
 }
