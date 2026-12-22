@@ -22,6 +22,7 @@ from ouroboros import dialogue_store as ds
 from ouroboros.checkpoint_waits import wait_episode
 from ouroboros.chat_annotations import HistoryPageReceipts, owner_row_receipt as _user_annotation
 from ouroboros.chat_uploads import attachment_views
+from ouroboros.context_timing import timed
 from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID, is_a2a_chat_id
 from ouroboros.deployment_policy import managed_model_roles, served_wait
 from ouroboros.dialogue_provenance import agent_note_text, declared_author
@@ -1407,7 +1408,7 @@ def _render_history_response(
         raise HistoryCursorError("history_around_invalid", 400)
     notes = notes_stamp(data_dir)  # before the annotations are read: a later change refuses ``after``
     project_chat_ids, project_source_refs, bindings_by_task, rooms, classified = (
-        _project_history_context(data_dir, thread_id, strict=exact)
+        timed("context", _project_history_context, data_dir, thread_id, strict=exact)
     )
     row_target = None
     if exact:
@@ -1427,12 +1428,12 @@ def _render_history_response(
     progress_path = data_dir / "logs" / "progress.jsonl"
     archive_dir = data_dir / "archive"
     view = room_view_fingerprint(thread_id, project_chat_ids, project_source_refs, bindings_by_task)
-    page = select_history_page(data_dir, thread_id, view, cursor,
+    page = timed("selection", select_history_page, data_dir, thread_id, view, cursor,
                                {"human": n_human, "progress": n_progress},
                                {"chat": chat_quota_predicate(row_matches_thread, _stored_chat_id),
                                 "progress": progress_quota_predicate(row_matches_thread, _stored_chat_id)},
                                {"human": _MAX_N_HUMAN, "progress": _MAX_N_PROGRESS},
-                               room_lens(data_dir, thread_id, project_chat_ids, project_source_refs, bindings_by_task),
+                               timed("lens", room_lens, data_dir, thread_id, project_chat_ids, project_source_refs, bindings_by_task),
                                notes, rooms.warm, around, (row_matches_thread, _stored_chat_id), row_target, repair)
     selections, before, recent = page["selections"], page["before"], page["recent"]
     order = _reading_order(selections["chat"][0])
@@ -1443,15 +1444,15 @@ def _render_history_response(
     from ouroboros.task_reads import TaskReads
 
     result_cache: Dict[Any, Any] = {_READS: TaskReads(data_dir, history_live=live)}  # each result read once, in batches
-    combined, chat_quota_rows, chat_gaps = _collect_chat_rows(
-        chat_path, archive_dir, n_human, row_matches_thread, receipts.rows,
+    combined, chat_quota_rows, chat_gaps = timed(
+        "rows", _collect_chat_rows, chat_path, archive_dir, n_human, row_matches_thread, receipts.rows,
         include_gaps=True, historical_terminals=historical_terminals,
         selected_entries=selections["chat"][0], entry_gaps=selections["chat"][2],
         projection_entries=page.get("projection_entries"),
         replay_evidence=replay_evidence, reads=result_cache[_READS],
     )
-    progress_rows, progress_quota_rows, progress_gaps = _collect_progress_rows(
-        progress_path, archive_dir, n_progress, row_matches_thread,
+    progress_rows, progress_quota_rows, progress_gaps = timed(
+        "rows", _collect_progress_rows, progress_path, archive_dir, n_progress, row_matches_thread,
         include_gaps=True,
         selected_entries=selections["progress"][0], entry_gaps=selections["progress"][2],
     )
@@ -1511,8 +1512,8 @@ def _render_history_response(
         parent_chat = rooms(parent) or rooms.lineage(parent).get("chat_id")
         if parent_chat is not None and row_matches_thread.evidence_matches(parent_chat, {"task_id": parent}):
             evidence_anchors.setdefault(parent, str(row.get("ts") or ""))
-    _annotate_terminal_task_truth(
-        messages, data_dir, result_cache=result_cache,
+    timed(
+        "truth", _annotate_terminal_task_truth, messages, data_dir, result_cache=result_cache,
         floor=floor, anchored_children=anchored_children,
         historical_terminals=historical_terminals, ending_rows=ending_rows,
         deferred_lineage=deferred_lineage,

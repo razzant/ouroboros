@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import pathlib
 import time
@@ -391,17 +392,21 @@ def cost_coverage(snapshot, txn, root, *, review_wave=None) -> dict:
     """
     from ouroboros.delegate_custody import TERMINAL_STATES
     from ouroboros.execution_domain import is_peer_ref
+    from ouroboros.usage_store import decode_attempts
 
     root = pathlib.Path(root).resolve()
     ledger_roots = {"": root}
     missing = set()
+    ids = {rid: session_attempt_id(rid) for rid, entry in snapshot["runs"].items() if not is_peer_ref(entry.engine_ref)}
+    receipts = {row["attempt_id"]: row for row in decode_attempts(txn.attempt_rows(
+        "attempt_id IN (SELECT value FROM json_each(?))", (json.dumps(list(ids.values())),)))} if ids else {}
     for rid, entry in sorted(snapshot["runs"].items()):
         if is_peer_ref(entry.engine_ref):
             continue  # paid and booked on the receiving Ouroboros, never on the sender's ledger or caps
         address = str(entry.ledger_root or "")
         if address not in ledger_roots:
             ledger_roots[address] = pathlib.Path(address).resolve()
-        receipt = txn.attempt(session_attempt_id(rid))
+        receipt = receipts.get(ids[rid])
         matching = (receipt is not None and receipt.get("kind") == "subscription_session" and receipt.get("state") == "settled"
                     and receipt.get("task_id") == entry.task_id
                     and receipt.get("root_task_id") == (entry.root_task_id or entry.task_id)

@@ -181,9 +181,12 @@ def test_status_details_and_launch_use_only_stored_places(clock, monkeypatch):
                    "ouroboros.place_projection.migration_problems", "ouroboros.consciousness_allowance.allowance_window"):
         monkeypatch.setattr(target, forbidden)
 
-    # One brief read of the stores for the places: open turns and the newest arrival come from the room index.
+    # The launch's one brief read of the stores for the places: open turns and the newest arrival, from the room index.
+    asked = []
+
     def brief_facts(root, rows, full=True):
         assert full is False, "status and launch must not read activity"
+        asked.append(full)
         return {place.place_id: {"rooms": [
             {"room_chat_id": 123, "unanswered_count": 1, "last_at": "2027-01-15T11:00:00Z"},
             {"room_chat_id": 124, "unanswered_count": 2, "last_at": "2027-01-15T12:00:00Z"}]} for place in rows}
@@ -199,19 +202,20 @@ def test_status_details_and_launch_use_only_stored_places(clock, monkeypatch):
     window = {**AVAILABLE, "spend_by_cause": [{"cause": "place:" + place.place_id, "usd": 1.25, "unmetered_calls": 0}]}
     monkeypatch.setattr(clock_module, "allowance_window", lambda *a, **kw: window)
     snapshot = clock.clock.status_snapshot()
-    assert snapshot["places_brief"] == [{"place_id": place.place_id, "label": "Research room", "state": "active", "unanswered": 3}]
+    assert snapshot["places_brief"] == [{"place_id": place.place_id, "label": "Research room", "state": "active"}]
     assert len(reads) == 1 and reads[0][0]["spent_24h_usd"] == 1.25
     assert reads[0][0]["notes"][0]["note_id"]
-    assert reads[0][0]["last_activity_at"] == "2027-01-15T12:00:00Z"
     assert not {"icon", "readiness", "account_candidates"} & reads[0][0].keys()
     reads.clear()
     panel = clock.clock.details_snapshot(True)
     assert len(reads) == 1 and "places" not in panel
+    assert asked == [], "a state read opens no store for the places: it walked every captured room for a number no one read"
     clock.root.joinpath("repo/prompts/CONSCIOUSNESS.md").write_text(
         "Places: {places}", encoding="utf-8")
     assert clock.clock.tick(clock.clock.next_wake_at) == "launched"
     text = clock.launches[-1]["text"]
     assert f"Research room [{place.place_id}]: active; open turns: 3; rooms: 2" in text
+    assert len(asked) == 1 and reads[-1][0]["last_activity_at"] == "2027-01-15T12:00:00Z"
     assert "note (owner): Watch releases." in text and "a place's rooms: configure_presence(action='inspect'," in text
 
 

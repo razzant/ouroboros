@@ -16,7 +16,9 @@ their median and tail. Never which room beyond that, a tag as sent, a cursor, te
 a HEAD, and a request answered before the route (an expired session's 401, a refused origin's 403).
 
 Separately, ``read_paths`` counts the reader's completed child replies and finished server builds in the
-same window. These are work timings, independent of whether the HTTP caller was still waiting."""
+same window. These are work timings, independent of whether the HTTP caller was still waiting. A child's entry
+also sums its own steps (``sections_ms``: the ``context_timing`` names of ``history._render_history_response``,
+``total`` the whole build)."""
 
 from __future__ import annotations
 
@@ -112,8 +114,8 @@ def _count(fields: dict, size: int, ms: int) -> None:
         _WINDOW["seconds"][next(label for label, bound in BUCKETS if bound is None or ms < bound)] += 1
 
 
-def count_read_path(path: Literal["child", "server"], elapsed: float) -> None:
-    """Count only the server's path label and elapsed seconds, without touching the response."""
+def count_read_path(path: Literal["child", "server"], elapsed: float, sections: dict | None = None) -> None:
+    """Count only the server's path label, elapsed seconds and the child's own steps, without touching the response."""
     with suppress(Exception):
         ms = round(elapsed * 1000)
         with _LOCK:
@@ -122,6 +124,9 @@ def count_read_path(path: Literal["child", "server"], elapsed: float) -> None:
             bucket["n"] += 1
             bucket["total_ms"] += ms
             bucket["max_ms"] = max(bucket["max_ms"], ms)
+            for name, spent in (sections or {}).items():
+                steps = bucket.setdefault("sections_ms", {})
+                steps[name] = steps.get(name, 0) + spent
 
 
 def drain() -> dict:

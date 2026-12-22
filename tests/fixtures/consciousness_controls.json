@@ -50,14 +50,12 @@
         {
           "place_id": "slack-acme",
           "label": "Slack · Acme",
-          "state": "active",
-          "unanswered": 2
+          "state": "active"
         },
         {
           "place_id": "tg-community",
           "label": "Telegram · Ouroboros community",
-          "state": "silent",
-          "unanswered": 0
+          "state": "silent"
         }
       ]
     }

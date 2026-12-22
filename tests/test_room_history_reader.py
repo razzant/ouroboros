@@ -104,6 +104,11 @@ def test_actual_reader_reuses_bytes_and_reports_fallback(isolated_runtime, reade
     # two after it was lost built in the server; the eight sent to it completed, the 409 refusal included.
     paths = drain()["read_paths"]
     assert (paths["server"]["n"], paths["child"]["n"]) == (7, 8)
+    steps = paths["child"].pop("sections_ms")
+    assert set(steps) == {"context", "lens", "selection", "rows", "truth", "total"}, "the page's own steps"
+    assert sum(steps.values()) - steps["total"] <= steps["total"] + 40, "no step inside another (1 ms of rounding a step)"
+    assert steps["total"] <= paths["child"]["total_ms"] + 8, "the child's own clock lies inside its dispatch"
+    assert "sections_ms" not in paths["server"]
     assert all(bucket["total_ms"] >= bucket["max_ms"] >= 0 for bucket in paths.values())
     assert drain() == {}
 
@@ -1063,6 +1068,8 @@ def test_worker_assembly_exception_still_reaches_the_controller(isolated_runtime
     responses = dict((meta["id"], (meta, body)) for meta, body in
                      (history_reader._receive(output), history_reader._receive(output)))
     assert responses[1] == ({"id": 1, "failed": True}, b"")
+    sections = responses[2][0].pop("sections_ms")
+    assert set(sections) == {"total"}  # this stub marks no step
     assert responses[2] == ({"id": 2, "status": 200, "cursor_kind": None}, b"{}")
 
 
@@ -1299,7 +1306,7 @@ def test_received_cursor_survives_body_loss_and_abandoned_reply_keeps_next_frame
     replies = io.BytesIO(stream((1, "after"), (2, "older")))
     reader._read_reply(replies)
     reader._read_reply(replies)
-    assert second.result(0) == (200, b"{}", "older") and not reader._requests
+    assert second.result(0) == (200, b"{}", "older", None) and not reader._requests
 
 
 def test_reader_diagnostics_accept_exact_fixed_crlf_and_lf_only(caplog):

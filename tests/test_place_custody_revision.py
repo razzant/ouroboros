@@ -546,7 +546,7 @@ def test_a_retry_after_a_lost_settlement_stays_with_the_author_that_holds_it(v2,
     assert settled(h, ref)["text"] == "Answer with the arrival." and len(h.agents) == 1
 
 
-def test_v2_never_waits_in_the_gate_and_leaves_nothing_behind(v2, monkeypatch):
+def test_v2_never_waits_in_the_gate_and_leaves_nothing_behind(v2, monkeypatch, caplog):
     from ouroboros.conversation_lease import PresenceTurnGate
     from ouroboros.presence_bindings import conversation_key
     from ouroboros.task_results import load_task_result
@@ -559,6 +559,7 @@ def test_v2_never_waits_in_the_gate_and_leaves_nothing_behind(v2, monkeypatch):
         assert h.host.presence_turns.live() == [] and inflight(h) == 0
         assert load_task_result(h.root, turn_ref(h, number)) is None
 
+    caplog.set_level("INFO", logger="ouroboros.gateway.host_service_places")
     # A conversation held by an author that takes no mail here (preparing, closing or remote).
     holder = gate.acquire(key)
     holder.bind_author("remote-author")
@@ -568,6 +569,7 @@ def test_v2_never_waits_in_the_gate_and_leaves_nothing_behind(v2, monkeypatch):
             "ok": False, "error": "presence_capacity_full: conversation", "code": "presence_capacity_full",
             "disposition": "retry", "field": "conversation", "retry_after": 1, "attachment_manifest": []}
         leaves_nothing(1)
+        assert "Presence door" not in caplog.text  # asked again every second until that turn ends: ordinary work
     finally:
         holder.release()
     # Every active slot is held by another conversation's author.
@@ -576,6 +578,7 @@ def test_v2_never_waits_in_the_gate_and_leaves_nothing_behind(v2, monkeypatch):
         busy = post(h, 2)
         assert busy.status_code == 429 and busy.json()["field"] == "capacity" and busy.json()["retry_after"] == 5
         leaves_nothing(2)
+        assert "Presence door: presence_capacity_full (429), retry_after=5" in caplog.text
         lease, refused = gate.try_admit(key)  # the refused pass released the conversation it had taken
         assert lease is None and refused == "capacity"
         h.script = [finish_call("Legacy done.")]
