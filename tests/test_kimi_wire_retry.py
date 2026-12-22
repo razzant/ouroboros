@@ -830,7 +830,7 @@ def test_wrapped_validator_keeps_distinct_reasons_with_same_field_name():
 
 
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
-@pytest.mark.parametrize("body_case", ["provider-size", "quoted-size", "billed"])
+@pytest.mark.parametrize("body_case", ["provider-size", "plain-cache-refusal-with-size", "quoted-size", "billed"])
 def test_returned_validator_uses_whole_reply_for_size(peer, monkeypatch, asynchronous, body_case):
     from ouroboros.loop_llm_call import _classify_empty_response
 
@@ -842,10 +842,14 @@ def test_returned_validator_uses_whole_reply_for_size(peer, monkeypatch, asynchr
     transcript = _sealed_transcript(route, server, asynchronous=asynchronous, text=text)
 
     def refuse():
-        _, error = _sealed_refusal(server.requests[-1][1], "serialized")
+        if body_case == "plain-cache-refusal-with-size":
+            _, body = _sealed_refusal(server.requests[-1][1], "exact")
+            error = {**body["error"], "type": "BadRequestError", "code": 400}
+        else:
+            _, error = _sealed_refusal(server.requests[-1][1], "serialized")
         reply = {**server.body, "choices": [], "error": error}
         reply.pop("usage")
-        if body_case == "provider-size":
+        if body_case in {"provider-size", "plain-cache-refusal-with-size"}:
             reply["detail"] = detail
         elif body_case == "billed":
             reply["usage"] = {"cost": 0.02}
@@ -867,35 +871,43 @@ def test_returned_validator_uses_whole_reply_for_size(peer, monkeypatch, asynchr
         error = usage["provider_error"]
         assert error["code"] == 400 and error["type"] == "BadRequestError" and error["kind"] == "provider_error"
         event = _classify_empty_response(usage, msg)
-        if body_case == "provider-size":
+        if body_case in {"provider-size", "plain-cache-refusal-with-size"}:
             assert error["message"] == detail and error["answer"]["basis"] == "frozen"
             assert event == ("remote_context_overflow", False, True)
         else:
             assert event[0] == "provider_body_error" and event[2]
 
 
-@pytest.mark.parametrize("has_message", [True, False], ids=["validator-sentence", "validator-no-sentence"])
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("shape", ["serialized", "serialized-no-msg", "structured-no-msg"])
 @pytest.mark.parametrize("provider_output_limit", [False, True], ids=["quoted-output-limit", "actual-output-limit"])
-def test_wrapped_validator_terminal_output_limit_comes_from_provider(peer, monkeypatch, provider_output_limit, has_message):
+def test_wrapped_validator_terminal_output_limit_comes_from_provider(peer, monkeypatch, provider_output_limit, shape, asynchronous):
     from ouroboros.loop_llm_call import classify_llm_exception
 
     server, _ = peer
-    row, model = FIXED[0]
+    row, model = FIXED[int(asynchronous)]
     route = _route(row, model, monkeypatch, server)
-    transcript = _sealed_transcript(route, server, asynchronous=False, text="The old report mentioned max_tokens.")
+    transcript = _sealed_transcript(route, server, asynchronous=asynchronous, text="The old report mentioned max_tokens.")
 
     def refuse():
+        if shape == "structured-no-msg":
+            status, body = _sealed_refusal(server.requests[-1][1], "detail")
+            body["detail"][0].pop("msg")
+            if provider_output_limit:
+                body["message"] = "max_tokens must not exceed 64."
+            return httpx.Response(status, json=body)
         status, body = _sealed_refusal(server.requests[-1][1], "serialized")
-        if not has_message:
+        if shape == "serialized-no-msg":
             body["message"] = body["message"].replace("'msg': 'Input should be a valid string', ", "")
         if provider_output_limit:
             body["detail"] = "max_tokens must not exceed 64."
         return httpx.Response(status, json=_wrap_validator_message(body, as_object=False))
 
     _install_response(monkeypatch, refuse)
-    with single_physical_send(lambda _: None), pytest.raises(openai.BadRequestError) as failure:
-        _chat(route, transcript, asynchronous=False, tools=TOOLS)
+    with single_physical_send(lambda _: None), pytest.raises(openai.APIStatusError) as failure:
+        _chat(route, transcript, asynchronous=asynchronous, tools=TOOLS)
     assert len(server.requests) == 1
+    assert failure.value.status_code == (422 if shape == "structured-no-msg" else 400)
     expected = "request_too_large" if provider_output_limit else "bad_request"
     assert classify_llm_exception(failure.value).kind == expected
 

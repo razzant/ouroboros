@@ -885,6 +885,17 @@ def test_one_reader_gives_each_party_of_an_answer_its_own_sentence_and_codes():
     assert size_refusal(bare, 400)[3] == "Failed to create completion. Text: ''"
 
 
+def test_only_structured_validator_input_is_omitted_from_testimony():
+    from ouroboros._usage_response import provider_answer
+
+    text = "max_tokens must not exceed 64."
+    item = {"type": "string_type", "loc": ["body", "messages", 3, "content"], "input": text}
+    for value, include, echo in ((item, False, True), (item, True, False), ({"input": text}, False, False)):
+        answer = provider_answer({"detail": [value]}, include_request_echoes=include)
+        assert answer.validator_echo is echo and answer.walk_complete
+        assert answer.said == (() if echo else (("", text, False),))
+
+
 @pytest.mark.parametrize(("status", "body", "kind", "basis", "speaker"), [
     (400, _VENICE_TYPED, "context_overflow", "typed", "Venice"),      # a typed size code one layer down
     (400, _SIGNATURE, "context_overflow", "frozen", "Anthropic"),     # only an earlier upstream attempt said size

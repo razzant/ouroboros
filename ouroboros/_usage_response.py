@@ -1009,7 +1009,7 @@ def provider_answer(source: Any, *, exclude_attempt_history: bool = False,
     def fields(node: dict):
         nonlocal validator_echo
         for key, value in node.items():
-            if not include_request_echoes and key == "input" and isinstance(node.get("loc"), list) and isinstance(node.get("msg"), str):
+            if key == "input" and not include_request_echoes and isinstance(node.get("loc"), list) and isinstance(node.get("msg", node.get("type")), str):
                 validator_echo = True
                 continue
             if not include_request_echoes and key in ("", "message", "detail", "error") and isinstance(value, str) and (match := _PYDANTIC_LOC.match(value)):
@@ -1094,15 +1094,15 @@ def provider_answer(source: Any, *, exclude_attempt_history: bool = False,
         top = payload["error"] if isinstance(payload, dict) and isinstance(payload.get("error"), (dict, str)) else payload
         prior_echo, validator_echo = validator_echo, False
         walk(top, "", False, states(top))
-        if validator_echo and top is not payload:
-            # The printed exception repeats the input. Read the envelope's own evidence separately instead.
-            sibling = {k: payload[k] for k in (*_ANSWER_CODE_KEYS, "message", "detail") if k in payload}
-            if isinstance(meta := payload.get("metadata"), dict):
+        if top is not payload:
+            # A sibling can state another reason without changing the error's own code or fields.
+            sibling = {k: payload[k] for k in (*_ANSWER_CODE_KEYS, "message", "detail")
+                       if k in payload and (validator_echo or k == "detail" and isinstance(payload[k], str))}
+            if validator_echo and isinstance(meta := payload.get("metadata"), dict):
                 sibling["metadata"] = {k: meta[k] for k in _ANSWER_CODE_KEYS if k in meta}
             if sibling:
                 walk(sibling, "", False, states(sibling))
-            if not isinstance(top, dict) or "code" not in top:
-                top = sibling
+            top = top if isinstance(top, dict) and "code" in top else sibling
         validator_echo |= prior_echo
         if not raised and isinstance(top, dict) and type(code := top.get("code")) is int and 100 <= code <= 599:
             status = code
