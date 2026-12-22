@@ -983,7 +983,7 @@ class RemoteEngineGateway(FactMirror, ClaudexorGateway):
                 before_post()  # staging can outlive the replay's first authority check
             if claimed:
                 self.admit_new(fresh=True)  # while custody can still close an unissued claim
-                staged["deadline"] = remote_deadline.note_posting(self, idempotency_key)
+                staged["deadline"] = remote_deadline.note_posting(self, idempotency_key, author_check=author_check)
             self._record_phase(idempotency_key, "posting", **({"expected_phase": "staging"} if indexed else {}))
             phase = "posting"
             if not claimed:

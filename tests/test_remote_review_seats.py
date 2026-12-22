@@ -993,13 +993,16 @@ def test_stop_after_staging_never_posts_a_remote_review(host, tmp_path, monkeypa
     assert not (host.remote_root / key).exists()
 
 
-@pytest.mark.parametrize("target, scope, held", [
-    pytest.param("review-parent", "cascade", True, id="ancestor-cascade"),
-    pytest.param("review-parent", "single", False, id="parent-single"),
-    pytest.param("other-root", "cascade", False, id="other-tree"),
+@pytest.mark.parametrize("target, scope, held, claimed", [
+    pytest.param("review-parent", "cascade", True, False, id="ancestor-cascade"),
+    pytest.param("review-parent", "cascade", True, True, id="claimed-cascade"),
+    pytest.param("review-parent", "single", False, False, id="parent-single"),
+    pytest.param("other-root", "cascade", False, False, id="other-tree"),
 ])
-def test_ancestor_stop_during_remote_permission_write(host, tmp_path, monkeypatch, target, scope, held):
-    from ouroboros import remote_deadline, subagents
+def test_ancestor_stop_during_remote_permission_write(host, tmp_path, monkeypatch, target, scope, held, claimed):
+    from ouroboros import remote_deadline, store, subagents
+    from ouroboros.delegate_engine_claims import opted_in
+    from ouroboros.delegate_invocation import CLAIM, CLAIM_RETURNED
     from ouroboros.cancel_intents import active_intent, cancel_pending, request_cancel
     from ouroboros.review_custody import _review_exception_projection, _ReviewAttemptHistory
     from ouroboros.review_execution import ReviewRouteUnavailable, SessionInvocation, run_delegated_review_session
@@ -1012,7 +1015,7 @@ def test_ancestor_stop_during_remote_permission_write(host, tmp_path, monkeypatc
         (root, "", root), (parent, root, root), (child, parent, root), ("other-root", "", "other-root"),
     ):
         write_task_result(data, task, "running", root_task_id=tree, parent_task_id=above, task_attempt=1)
-    host.state.update(start_bytes=[], start_claims=False, run_state="succeeded",
+    host.state.update(start_bytes=[], start_claims=claimed, run_state="succeeded",
                       primary_output={"text": "[]", "truncated": False})
     monkeypatch.setattr(subagents, "route_health", lambda *_a, **_kw: ("", ""))
     write, keys, state = remote_deadline._write, [], {}
@@ -1022,6 +1025,7 @@ def test_ancestor_stop_during_remote_permission_write(host, tmp_path, monkeypatc
         if not keys and record.get("posted"):
             key = record["invocation_id"]
             assert (host.remote_root / key / "work" / "f.txt").read_bytes() == b"v0\n"
+            assert bool(opted_in(custody.invocation_record(data, key))) is claimed
             assert not host.state["start_bytes"]
             request_cancel(data, target, scope=scope, reason="owner Stop", source="owner",
                            requested_by="owner", requested_stop_policy="immediate")
@@ -1060,7 +1064,17 @@ def test_ancestor_stop_during_remote_permission_write(host, tmp_path, monkeypatc
     assert refusal is not None
     facts, _, _, outcome, code = _review_exception_projection(refusal, state, _ReviewAttemptHistory(), {})
     assert (code, outcome, facts["review_failure_phase"]) == ("stopped", "not_dispatched", "authority")
-    assert refusal.unsent is True and not facts.get("engine_claim")
+    if claimed:
+        assert facts["engine_claim"] == "unsent" and custody.invocation_record(data, key)[CLAIM] is None
+        with store.open_store(data, write=False) as txn:
+            duty = txn.get_row(remote_retirement.RUNLESS_DUTIES, key)
+            closure = txn.get_row("custody_refused", key)["failure"]
+        assert duty == {"closure_event_id": closure["event_id"], "staged": True}
+        assert closure["expected_phase"] == "staging" and closure[CLAIM_RETURNED] is True
+        assert [row["action"] for row in remote_retirement.retire_runless(data, lambda: True)] == [
+            remote_retirement.RUNLESS_RETIRED]
+    else:
+        assert refusal.unsent is True and not facts.get("engine_claim")
     permit = remote_deadline.read(key)
     assert (permit["state"], permit["ended"], bool(permit.get("posted"))) == ("terminal", "stopped", True)
     assert custody.invocation_record(data, key)["state"] == "failed_definite"
