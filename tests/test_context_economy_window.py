@@ -1670,6 +1670,39 @@ def test_a_window_bounded_chosen_read_survives_next_host_rows_and_source_shrink(
     assert refused is (window < 400_000)
 
 
+def test_an_unasked_output_past_the_window_goes_out_at_once_and_max_keeps_its_view(main_call, monkeypatch, tmp_path):
+    """A Max conversation with less than the window's eighth left gets more output than fits. Its view leaves the next
+    request's own rows their room, so that request is sent as built: no refusal before the send, no recovery pass, and
+    the system text stays byte for byte what the provider cached."""
+    from ouroboros import loop
+    from ouroboros.tool_policy import initial_tool_schemas
+
+    ctx, gateway, tools, events, plan, windows = _native(main_call, monkeypatch, tmp_path, owner_mode="max", books=60_000)
+    windows.update({"account-a": 410_000, "account-b": 1_000_000})
+    built, schemas = plan(410_000), initial_tool_schemas(tools, context_mode="max")
+
+    def measured(rows):
+        return loop._measure_main_context_view(built, rows, schemas, "max", "high", "round:0")
+
+    start = measured(built.messages_for("max"))
+    room = start["capacity_total_tokens"] - start["response_reserve_tokens"] - start["estimated_input_tokens"]
+    ctx.messages[:] = [*built.messages_for("max"), {"role": "user", "content": "Earlier words. " * ((room - 40_000) * 4 // 15)}]
+    tools.override_handler("recent_tasks", lambda *_a, **_kw: "".join(f"step {n:06d} compiled\n" for n in range(25_000)))
+    first = _answer(ROUTE, {"role": "assistant", "content": "Looking.", "tool_calls": [
+        {"id": "log", "type": "function", "function": {"name": "recent_tasks", "arguments": "{}"}}]})
+    first["usage"]["input_tokens"] = measured(ctx.messages)["raw_input_tokens"]  # a provider's count anchors the next round
+    gateway.results = [first, _answer(ROUTE, {"role": "assistant", "content": "Seen."})]
+    gateway.dispatch = ["response_received"] * 2
+    text, _usage, _trace = _run(ctx, tools, events, built)
+    assert text == "Seen." and len(gateway.creates) == 2
+    before, after = (payload["messages"] for payload, _key in gateway.uploads)
+    shown = next(row["content"] for row in after if row.get("tool_call_id") == "log")
+    assert _view_json(shown)["delivery"]["limiters"] == ["physical_pressure"]
+    assert not {"context_fit_refused", "context_reclaim_emergency"} & {row.get("checkpoint_kind") for row in _drained(events)}
+    assert tools._ctx.active_context_mode == "max"
+    assert [row for row in before if row["role"] == "system"] == [row for row in after if row["role"] == "system"]
+
+
 def test_a_chosen_read_on_an_unknown_window_stays_whole_after_an_unmeasured_engine_refusal(
         main_call, monkeypatch, tmp_path):
     """Claudexor's private engine message is no provider-authored numeric limit. With no usable-input

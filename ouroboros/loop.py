@@ -715,10 +715,10 @@ def _record_transcript_prefix(ctx, messages, round_idx, accumulated_usage,
 
 
 def _measure_tool_result_batch(ctx, messages, schemas, *, round_id, next_send=None, trial_money=None):
-    """Measure on the adopted route, including a same-round fallback or rebind. For Main's own batch (``next_send``:
-    its round) ``send_tail`` prices, when asked, the rows that round's next send adds after ``messages``; not on
-    GigaChat, whose adapter re-encodes each result's text (``llm_gigachat._gigachat_function_result``) where this
-    canonical count does not follow it."""
+    """Measure on the adopted route, including a same-round fallback or rebind. For Main's own batch or a woken wait's
+    result (``next_send``: its round) ``send_tail`` prices, when asked, the rows the next send adds after ``messages``;
+    not on GigaChat, whose adapter re-encodes each result's text (``llm_gigachat._gigachat_function_result``) where
+    this canonical count does not follow it."""
     plan = getattr(ctx, "context_fit_plan", None)
     fit = _measure_main_context_view(
         plan, messages, schemas, getattr(ctx, "active_context_mode", "max"),
@@ -760,7 +760,7 @@ def _next_send_tail(limit: _RoundLimitContext, messages: list, measured: int, tr
         else:
             clock = pending_clock_row_tokens(getattr(slot, "task_metadata", None), task_type=limit.task_type)
             added = math.ceil((cost.raw_input_tokens + clock) * cost.measurement_density) - measured
-    except Exception:  # an unpriced send grows no page; the batch is delivered all the same
+    except Exception:  # an unpriced send grows no page and is left no room; the batch is delivered all the same
         log.debug("the next send's rows are not priced for this batch", exc_info=True)
         return None
     return added, cost.measurement_density

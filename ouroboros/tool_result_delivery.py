@@ -27,10 +27,10 @@ Two policies share the machinery:
     unasked page of a successful file read (its producer's typed ``read_view``)
     that the eighth cut may take the room a known window still holds beside
     every settled form and the rows the caller's next send adds (priced by the
-    measurement's ``send_tail``). A caller or route that prices no such rows
-    keeps the eighth. A host-store read or inline terminal keeps the batch on its original pricing and envelopes:
-    a larger minimum could credit a staged answer as read before a send. Other cut file pages warn up front.
-
+    measurement's ``send_tail``). Any other unasked body leaves those rows their
+    room too, or that send is refused. A caller or route that prices none keeps
+    the eighth. A host-store read or inline terminal keeps the batch on its original share and envelopes: a larger
+    minimum could credit a staged answer as read before a send. Other cut file pages warn up front.
 """
 
 from __future__ import annotations
@@ -717,7 +717,7 @@ def _measured_frame(
     limiters = [set() for _ in rows]
     # An unasked page that may grow past its share (``_may_grow``), in a known window whose caller prices its next
     # send: on its stand-in address until the batch settles, so a page shown whole saves no copy.
-    can_quote = bool(pages) and capacity is not None and callable(whole.get("send_tail"))
+    can_quote = capacity is not None and callable(whole.get("send_tail"))
     deferred = {i for i in pages if requests[i] is None} if can_quote else set()
 
     unasked = sum(request is None for request in requests)
@@ -802,16 +802,22 @@ def _measured_frame(
         receipt["measurements"] += 1
         return measure(candidate)
 
-    ordinary = {i for i in range(count) if requests[i] is None and i not in pages} if can_quote else set()
+    ordinary = {i for i in range(count) if requests[i] is None and i not in pages} if can_quote and pages else set()
+    # Where no page may grow, the next send's rows count against the window alone, and only if unasked bodies could hold
+    # their room: a cut can shorten one, and the batch, its share at most, outweighs the room it leaves. A price asks
+    # for another measurement of the whole request and several store reads: no small result with room to spare pays it.
+    taken = delta(minimum, whole) if wants else min(delta(minimum, whole), unsolicited_allowance)
+    crowded = (can_quote and not pages and taken > room - taken
+               and any(body_chars[i] for i in range(count) if requests[i] is None))
     # Even when no body is removable, the previous messages and the chosen forms still have a send cost.
-    price_batch = bool(deferred or ordinary)
+    price_batch = bool(deferred or ordinary) or crowded
     whole_fits = (room is None or p_whole + reserve <= capacity) and all(wants[i] >= len(texts[i]) for i in wants)
     complete = "complete" if room is not None else "capacity_unknown"
     # A cheap log beside a file says nothing about the cost of the whole send. Both shortcuts share this quote.
     whole_tail = _send_tail(whole) if whole_fits and price_batch else None
     if whole_tail is not None:
         whole_fits = p_whole + reserve + whole_tail <= capacity
-        if whole_fits and not ordinary:
+        if whole_fits and deferred and not ordinary:
             return rows, {**receipt, "status": complete, "send_tail_tokens": whole_tail}
     if (whole_fits and delta(minimum, whole) <= unsolicited_allowance
             and (low_input_only or p_whole + reserve <= boundary)):
@@ -899,7 +905,7 @@ def _measured_frame(
             if (rollback or price_batch and over <= 0 and body <= unsolicited_allowance
                     and not any(shown[i][1] for i in deferred)) and (tail := _send_tail(fit)) is not None:
                 physical += tail
-                body = max(0, _body_delta(empty, fit, density=fit["send_density"]))
+                body = max(0, _body_delta(empty, fit, density=fit["send_density"])) if pages else body
                 if not rollback:
                     cost = _neighbor_cost(ordinary, contents, floors, fit, empty, measure_batch) or 0
                     if cost > unsolicited_allowance:
@@ -967,15 +973,11 @@ def _measured_frame(
             settled, final, cost = settle(rollback=True)
     receipt["unsolicited_body_tokens"] = cost
     for i, (text, view) in settled.items():
-        row = rows[i]
-        row["result"] = text
-        if view is None:
-            for key in ("result_partial", "result_source_ref", "result_source_status", "result_source_view"):
-                row.pop(key, None)
-        else:
-            _mark_partial(row, sources[i], {**view, "requested": requests[i] is not None})
+        rows[i]["result"] = text
+        if view is not None:
+            _mark_partial(rows[i], sources[i], {**view, "requested": requests[i] is not None})
             if i in wants and allocation[i] < wants[i]:
-                row["result_source_view"]["cut_reason"] = "chosen_body_exceeds_usable_input"
+                rows[i]["result_source_view"]["cut_reason"] = "chosen_body_exceeds_usable_input"
     return _delivery_receipt(rows, names, texts, receipt, final, target, target_input, grown is not None)
 
 
