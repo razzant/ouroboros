@@ -724,7 +724,7 @@ def test_a_full_local_slot_is_worded_as_local_capacity_never_a_provider_outage(t
     assert send_provider_death_notice(ctx, 7, "t-slot", {**terminal_result_fields(usage), "terminal_origin": "model_final"})
     assert send_provider_death_notice(ctx, 7, "t-down", {"terminal_origin": "model_final", "terminal_provider_notice": "529"})
     (local, local_kw), (outage, outage_kw) = sent
-    assert "outage" not in local and "local model slot" in local
+    assert "outage" not in local and "the model queue could not start its last request" in local
     assert local_kw["progress_meta"]["notice"]["code"] == "local_model_capacity"
     assert outage.startswith("A model-provider outage stopped this task") and outage_kw["progress_meta"]["notice"]["code"] == "provider_outage"
 

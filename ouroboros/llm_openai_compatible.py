@@ -42,7 +42,7 @@ from ouroboros.llm_capability_policy import (
     _OPTIONAL_DROPPABLE_PARAMS,
     normalize_reasoning_effort,
 )
-from ouroboros.llm_routing import _resolve_or_provider, openrouter_chat_routing
+from ouroboros.llm_routing import _resolve_or_provider, local_server_route, openrouter_chat_routing
 from ouroboros.openrouter_attribution import (
     apply_chat_compression_policy,
     apply_pdf_engine_policy,
@@ -98,35 +98,6 @@ def _project_openai_family_system(target: Dict[str, Any], messages: List[Dict[st
     keep_marked = bool(target.get("supports_openrouter_extensions")) and supports_message_cache_control(
         str(target.get("resolved_model") or ""))
     return project_declared_system_prefix(target, messages, keep_marked=keep_marked)
-
-
-def local_server_route(target: Dict[str, Any]) -> bool:
-    """The local-server send-copy predicate (``llm_messages.split_local_system_prefix``): the built-in model, or a
-    compatible connection to the person's own llama.cpp, Ollama or vLLM, on a private host
-    (``server_window.private_host``) or a tailnet node; never a public gateway speaking the same API. The tailnet
-    widens this layout alone: discovery and root readers keep ``private_host``. Native Ollama projects in its lane."""
-    from ouroboros.server_window import private_host
-
-    provider = str(target.get("provider") or "").strip().lower()
-    base_url = str(target.get("base_url") or "")
-    return provider == "local" or provider == "openai-compatible" and (private_host(base_url) or _tailnet_host(base_url))
-
-
-def _tailnet_host(base_url: str) -> bool:
-    """A Tailscale or Headscale node: an address in RFC 6598's 100.64.0.0/10 or a MagicDNS name under ``ts.net``."""
-    import ipaddress
-    from urllib.parse import urlsplit
-
-    from ouroboros.server_window import host_address
-
-    try:
-        host = (urlsplit(base_url.strip()).hostname or "").lower().rstrip(".")
-    except ValueError:
-        return False
-    address = host_address(host)
-    if address is not None:
-        return address.version == 4 and address in ipaddress.ip_network("100.64.0.0/10")
-    return host.endswith(".ts.net")
 
 
 def local_endpoint(model: str, use_local: bool = False) -> str:

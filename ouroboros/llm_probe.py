@@ -14,6 +14,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 import json
 import re
+import time
 from typing import Any, Mapping, Optional
 
 from ouroboros._usage_response import _response_failed
@@ -280,18 +281,27 @@ BILLING_CREDIT_CODES = frozenset({
 })
 
 
-def controlled_probe_error(exc: BaseException, target: Optional[Mapping[str, Any]] = None) -> dict[str, Any]:
+def controlled_probe_error(exc: BaseException, target: Optional[Mapping[str, Any]] = None, *,
+                           earlier_send: bool = False) -> dict[str, Any]:
     """Map typed transport facts to one bounded, provider-neutral reason (a QwenCloud key's codes by its reference)."""
     from ouroboros.qwencloud import qwencloud_test_reason
     from ouroboros._usage_response import provider_answer
     from ouroboros.kimi_code import auth_hint, is_kimi_code, is_kimi_profile, refusal
+    from ouroboros.model_concurrency import ModelSlotTimeout, ModelSlotUnavailable
 
     status, code, error_type = _error_facts(exc)
     credit_codes = BILLING_CREDIT_CODES
     model_codes = {"model_not_found", "unknown_model"}
     kimi_refusal = refusal(status, provider_answer(exc))[0] if is_kimi_code(target) and status in {403, 429} else ""
 
-    if isinstance(exc, ProbeToolTestFailed):
+    if isinstance(exc, ModelSlotUnavailable):
+        cause = "The model queue was unavailable."
+        if isinstance(exc, ModelSlotTimeout):
+            stage = "the deadline expired after a slot was acquired" if exc.slot_acquired else "the slot wait expired"
+            cause = f"Requests at once per model: {stage}." if exc.queued else "Test timed out during preparation."
+        fate = "The next request was not sent. An earlier one was sent." if earlier_send else "The request was not sent."
+        reason = f"{cause} {fate} Try again shortly."
+    elif isinstance(exc, ProbeToolTestFailed):
         reason = exc.reason
     elif getattr(exc, "code", "") == "ollama_route_unsettled" and getattr(exc, "probe_reason", None):
         reason = exc.probe_reason
@@ -383,27 +393,41 @@ def _chat_rung_form(model: str, rung) -> dict[str, Any]:
     return form
 
 
-def _send_probe(target: dict[str, Any], candidate: dict[str, Any], dispatch,
-                sent: list) -> tuple[Any, dict[str, Any]]:
-    """``(reply, the form it answered)``; ``sent`` collects each tool form's API, dialect and effort. Direct OpenAI Chat
+def _send_probe(target: dict[str, Any], candidate: dict[str, Any], dispatch, modes: dict, *,
+                timeout: float) -> tuple[Any, dict[str, Any]]:
+    """``(reply, the form it answered)``; record the requested tool form and the last form to reach the sender. Direct OpenAI Chat
     walks its runtime's rungs (``_chat_rungs``), each next one only after the exact typed refusal the runtime advances on
     (``openai_chat_dispatch.exact_tool_dialect_rejection``), each its own accounted one-shot: a pass on the last rung
     confirms the tool call with reasoning off, not reasoning. Any other refusal, an unknown outcome or a broken
     connection ends the test as it is; the connection's chosen API never changes."""
+    from ouroboros.model_concurrency import model_call_scope
     from ouroboros.openai_chat_dispatch import exact_tool_dialect_rejection
 
     api = str(target.get("api_surface") or "")
+
+    def try_form(form, mode=None):
+        if mode is not None:
+            modes.setdefault("requested", mode)
+
+        def admitted_send(payload):
+            if mode is not None:
+                modes["applied"] = mode
+            return dispatch(payload)
+
+        # The SDK's separate I/O timeout begins at the sender. A tool-form retry gets its own finite slot wait.
+        with model_call_scope(str(form.get("model") or ""), test_timeout=timeout):
+            return accounted_one_shot(target, form, admitted_send, source="provider_test")
+
     if not (target.get("provider") == "openai" and api == "chat_completions"):
-        if "tools" in candidate:
-            sent.append({"api": api, "tool_dialect": "function", "effort": "provider_default",
-                         "rung": "requested_wire_form"})
-        return accounted_one_shot(target, candidate, dispatch, source="provider_test"), candidate
+        mode = ({"api": api, "tool_dialect": "function", "effort": "provider_default", "rung": "requested_wire_form"}
+                if "tools" in candidate else None)
+        return try_form(candidate, mode), candidate
     rungs = _chat_rungs()
     for index, rung in enumerate(rungs):
         form = _chat_rung_form(str(candidate.get("model") or ""), rung)
-        sent.append({"api": api, "tool_dialect": rung.tool_dialect, "effort": rung.effort, "rung": rung.reason_code})
         try:
-            return accounted_one_shot(target, form, dispatch, source="provider_test"), form
+            return try_form(form, {"api": api, "tool_dialect": rung.tool_dialect,
+                                   "effort": rung.effort, "rung": rung.reason_code}), form
         except Exception as refused:
             if not exact_tool_dialect_rejection(refused, rung.tool_dialect):
                 raise
@@ -411,11 +435,6 @@ def _send_probe(target: dict[str, Any], candidate: dict[str, Any], dispatch,
                 raise ProbeToolTestFailed("Tool calls refused by this API",
                                           getattr(refused, "status_code", None)) from refused
     raise AssertionError("unreachable: the last rung returns or raises")
-
-
-def _modes(sent: list) -> dict[str, Any]:
-    """The tool test's requested form and the one it ended on (``applied``), for the result and its log line."""
-    return {"requested": dict(sent[0]), "applied": dict(sent[-1])} if sent else {}
 
 
 def _route_facts(target: Mapping[str, Any], exc: Optional[BaseException] = None) -> dict[str, Any]:
@@ -502,11 +521,11 @@ def probe_provider_readiness(
     provider target; a tool test's result names its requested and applied API, dialect and effort. The owner pressed
     Test and waits for it: its sends are the owner's own action (``model_concurrency.owner_action_calls``), so on their
     own server's engine a background call gives way to it, as to the built-in model's Test."""
-    from ouroboros.model_concurrency import owner_action_calls
+    from ouroboros.model_concurrency import model_call_scope, owner_action_calls
 
     target: dict[str, Any] = {}
     remote_client = None
-    sent: list[dict[str, str]] = []
+    modes: dict[str, dict[str, str]] = {}
     tested: list[str] = []
     try:
         target = client._resolve_remote_target(model, settings=settings)
@@ -541,7 +560,8 @@ def probe_provider_readiness(
             no_proxy = transport_no_proxy()
             if is_ollama(target, no_proxy=no_proxy, before_send=True):
                 try:
-                    with _probe_scope("provider_test"), owner_action_calls():
+                    with (_probe_scope("provider_test"), owner_action_calls(),
+                          model_call_scope(model, test_timeout=timeout)):
                         chat_ollama(target, candidate["messages"], None, "none", PROVIDER_TEST_MAX_TOKENS, "auto",
                                     no_proxy=no_proxy, timeout=timeout,
                                     window=client.configured_window(target, settings))
@@ -609,7 +629,7 @@ def probe_provider_readiness(
                 return physical(payload)
 
         with owner_action_calls():
-            response, candidate = _send_probe(target, candidate, dispatch, sent)
+            response, candidate = _send_probe(target, candidate, dispatch, modes, timeout=timeout)
         responses = "input" in candidate
         expected = target["resolved_model"] if is_kimi_profile(target) else ""
         if not _valid_completion_envelope(response, provider, responses=responses, expected_model=expected):
@@ -631,12 +651,13 @@ def probe_provider_readiness(
             "ok": True,
             "status_code": 200,
             "exception_type": "",
-            **_modes(sent),
+            **modes,
             **_route_facts(target),
             **_tested_model(tested, target),
         }
     except Exception as exc:
-        return {**controlled_probe_error(exc, target), **_modes(sent), **_route_facts(target, exc),
+        failure = controlled_probe_error(exc, target, earlier_send="applied" in modes)
+        return {**failure, **modes, **_route_facts(target, exc),
                 **_tested_model(tested, target)}
     finally:
         close = getattr(remote_client, "close", None)
@@ -661,7 +682,6 @@ def upstream_transport_reachable(llm: Any, model: str, *, timeout: float, use_lo
                                  observed_after: Optional[float] = None, expected_route: Optional[dict] = None) -> dict:
     """Non-generating observation of the selected upstream, never a paid probe."""
     import logging
-    import time
     from ouroboros.deadline_utils import parse_deadline_ts
     from ouroboros.utils import utc_now_iso
     from ouroboros.provider_models import claudexor_engine_kwargs, parse_claudexor_model, provider_for_model

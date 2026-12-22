@@ -640,13 +640,8 @@ def keepalive_http_client(async_client: bool = False, *, follow_redirects: bool 
         None,
     )
     if cls is None:
-        # An SDK build without the Default client classes falls back to SDK
-        # default construction (no keepalive tuning) rather than failing the
-        # LLM client construction over a tuning concern.
-        return None
-    # Proxy-routed installs keep SDK default construction (env proxy mounts
-    # survive only without an explicit transport) and receive the trust bundle
-    # through ``verify``; everyone else gets it on the keepalive transport.
+        return None  # keep SDK default construction rather than fail over optional pool tuning
+    # Only the no-explicit-transport case keeps env proxy mounts; both paths use the trust bundle.
     kwargs: Dict[str, Any] = (
         verify_kwargs() if proxied
         else {"transport": remote_httpx_transport(async_client, limits=_sdk_pool_limits())}
@@ -656,29 +651,26 @@ def keepalive_http_client(async_client: bool = False, *, follow_redirects: bool 
     try:
         return cls(**kwargs)
     except TypeError:
-        # A future SDK generation whose Default client rejects the transport
-        # object falls back to SDK default construction the same way.
-        return None
+        return None  # an SDK that no longer accepts tuning also keeps its own construction
 
 
 _keyless_client_classes: Dict[Any, Any] = {}
 _queried_client_classes: Dict[Any, Any] = {}
 
 
+def _query_path_base(url):
+    path, mark, query = url.raw_path.partition(b"?")
+    return url if path.endswith(b"/") else url.copy_with(raw_path=path + b"/" + mark + query)
+
+
 def _queried_client_class(base):
-    """``base`` for a base URL with its own query, which the SDK would otherwise fold into the path: it
-    composes each request path after the base's raw path, query inside it, so ``?route=1`` meets
-    ``/chat/completions`` as the query ``route=1/chat/completions``. This form keeps the query as the tail
-    of its stored base URL, the bytes the address was saved with, and composes each path before it: order,
-    repeats and escapes reach the server as typed, and ``copy()``/``with_options()`` carry it with the base.
-    A request that adds query parameters of its own (``extra_query``, ``default_query``) takes the SDK's
-    merge, which keeps one value per name; no route here sets any."""
+    """Append the operation before the base query, not inside it as the stock SDK does. Query order, repeats
+    and escapes travel unchanged (also through ``copy()``/``with_options()``); the SDK would merge extra or
+    default query params by name, but these routes set neither."""
     queried = _queried_client_classes.get(base)
     if queried is None:
         class Queried(base):
-            def _enforce_trailing_slash(self, url):
-                path, mark, query = url.raw_path.partition(b"?")
-                return url if path.endswith(b"/") else url.copy_with(raw_path=path + b"/" + mark + query)
+            _enforce_trailing_slash = staticmethod(_query_path_base)
 
             def _prepare_url(self, url):
                 import httpx
@@ -696,13 +688,30 @@ def _queried_client_class(base):
 
 
 def _keeps_query_after_path(target: Dict[str, Any]) -> bool:
-    """The route whose metadata read keeps the base URL's query verbatim (``llm_ollama._discoverable`` and
-    ``_url``): a private compatible address that has one. Every other route keeps the SDK's composition."""
+    """Only private compatible base URLs keep the query their metadata read uses (``llm_ollama._url``)."""
     from ouroboros.server_window import private_host
 
     base_url = str(target.get("base_url") or "").strip()
     return bool(target.get("provider") == "openai-compatible" and "?" in base_url.partition("#")[0]
                 and private_host(base_url))
+
+
+def slot_base_url(target: Dict[str, Any], base: str) -> str:
+    """Serialize the capacity address as the HTTP transport does; permission identities are separate."""
+    import httpx
+    try:
+        url = httpx.URL(base)
+        native = (target.get("ollama_record") or {}).get("protocol") == "ollama"
+        if not native and _keeps_query_after_path(target):
+            url = _query_path_base(url) if url.query else url.copy_with(query=None)
+        elif not native and target.get("provider") != "anthropic":
+            # Stock OpenAI and GigaChat's HTTPX client append to the entire raw path, query included.
+            if not url.raw_path.endswith(b"/"):
+                url = url.copy_with(raw_path=url.raw_path + b"/")
+        # An authority with an empty path also sends a slash, even before a query.
+        return str(url.copy_with(raw_path=url.raw_path))
+    except (httpx.InvalidURL, ValueError):
+        return base  # parsing failure stays with the sender
 
 
 def ouroboros_client_headers() -> dict[str, str]:
@@ -735,20 +744,10 @@ def _profiled_client_class(base):
 
 
 def openai_client_class(target: Dict[str, Any], *, async_client: bool = False):
-    """The openai SDK client class for ``target``: ordinary, profiled, keyless or query-bearing as needed.
-
-    Only the route declares an endpoint keyless (``target["keyless"]``: the dedicated
-    OpenAI-compatible endpoint saved without a key, "Leave empty for no auth"); a key on
-    the target always wins. openai 2.x
-    refuses a blank key twice before any HTTP: construction raises "Missing credentials"
-    and each request "Could not resolve authentication method". A route that needs its key
-    and has none refuses here instead, typed (``credential_refusal.require_key``; a compatible route with no address,
-    ``require_endpoint``). The keyless form waives
-    the construction check and sends the SDK's own explicit ``Authorization`` omission
-    with every request, so no credential from any source (a key, the SDK's environment,
-    default headers) reaches the endpoint, and no placeholder key exists anywhere. A private compatible
-    base URL that carries its own query gets the query form (``_queried_client_class``), so the send
-    names the connection its metadata read named; the two forms compose.
+    """The SDK client for ``target``. Missing required address/key refuses before SDK defaults. Only a compatible
+    route explicitly saved without auth gets the keyless class, and a key always wins. That class waives openai 2.x's
+    blank-key construction check and explicitly omits ``Authorization`` on every request, including credentials
+    from the environment and default headers, with no placeholder. The private query form composes with it.
     """
     import openai
 
