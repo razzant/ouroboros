@@ -226,6 +226,7 @@ def test_a_pass_that_brought_nothing_does_not_repack_twice(world, monkeypatch):
         return run(repo, *args, **kw)
 
     monkeypatch.setattr(body_git_store, "_git", refused)
+    broken_commit(world, 1)  # asked for, and nobody has it: nothing came
     for n in range(body_git_store.PACKS + 1):
         world.one_more_pack(f"object {n}\n")
     assert world.pass_() == "failed" and len(collected) == 1
@@ -271,6 +272,52 @@ def test_a_pass_that_cannot_succeed_ends_at_the_first_object_nobody_brings(world
     assert asked == [("--filter=blob:none", fork.as_uri()), ("--no-filter", world.url)]
     assert world.row()["errors"][0].startswith("of 3 missing objects ")
 
+    git(tmp_path, "clone", "-q", "--bare", str(tmp_path / "gone.git"), str(tmp_path / "mirror.git"))
+    mirror, dead = (tmp_path / "mirror.git").as_uri(), (tmp_path / "dead.git").as_uri()
+    here = git(world.server, "rev-parse", f"{world.foreign('here')}:new/here.txt").stdout.strip()
+    there = [git(tmp_path / "gone.git", "rev-parse", f"{name}:new/{name}.txt").stdout.strip() for name in ("one", "two", "three")]
+    asked.clear()
+    remotes = [(address, "--no-filter") for address in (dead, world.url, mirror)]
+    assert list(body_git_store._not_brought(world.body, [*there, here], remotes)) == []
+    assert [address for _form, address in asked].count(dead) == 1, "no answer once is enough for one round"
+
+
+def test_the_update_source_is_asked_although_the_promise_names_its_repository_another_way(world, tmp_path):
+    """The SSH address a task fetched from may have no key here, while the app's own HTTPS one answers."""
+    ssh, https = "git@github.com:razzant/ouroboros.git", "https://github.com/razzant/ouroboros.git"
+    named = world.foreign("named")
+    git(world.body, "config", f"url.{world.url}.insteadOf", ssh)
+    world.filtered(f"{named}:refs/remotes/x/named", url=ssh)
+    git(world.body, "config", f"url.{world.url}.insteadOf", https)
+    git(world.body, "config", f"url.{(tmp_path / 'gone.git').as_uri()}.insteadOf", ssh)
+    (world.body / ".git" / "ouroboros-managed.json").write_text(json.dumps(
+        {"managed_repo_dir": str(world.body), "managed_remote_url": https}), encoding="utf-8")
+    assert world.pass_() == "done" and not world.marked() and world.reads(named, "named")
+
+
+def test_a_lost_commit_a_task_turns_to_during_the_pass_keeps_the_mark(world, monkeypatch):
+    world.filtered(f"{world.foreign('named')}:refs/remotes/x/named")
+    broken, walk = broken_commit(world, 1), body_git_store._missing
+
+    def turned_to(repo, *, every):
+        missing = walk(repo, every=every)
+        if every and git(repo, "branch", "--list", "task").stdout == "":
+            git(repo, "branch", "task", broken)
+        return missing
+
+    monkeypatch.setattr(body_git_store, "_missing", turned_to)
+    assert world.pass_() == "failed" and world.marked() and "1" * 40 in world.row()["errors"][0]
+
+
+def test_a_dead_fork_does_not_keep_the_mark_for_what_nothing_refers_to(world, tmp_path):
+    """While the update source answers it is not the network: that commit is Git's to drop, and the mark would stay for good."""
+    fork = tmp_path / "fork.git"
+    git(tmp_path, "clone", "-q", "--bare", str(world.server), str(fork))
+    git(fork, "config", "uploadpack.allowFilter", "true")
+    world.filtered(commit_on(fork, "idle"), url=fork.as_uri())
+    fork.rename(tmp_path / "gone.git")
+    assert world.pass_() == "done" and not world.marked() and not world.due()
+
 
 def test_each_of_two_remotes_brings_what_only_it_holds(world, tmp_path):
     """A server refuses a whole request over one object it lacks."""
@@ -286,9 +333,15 @@ def test_each_of_two_remotes_brings_what_only_it_holds(world, tmp_path):
 
 
 @pytest.mark.parametrize("moment", ["rev-list", "--unset-all"])
-def test_a_filtered_fetch_that_lands_during_the_pass_is_completed_too(world, monkeypatch, moment):
-    """During a walk: by this pass. After the last one, while the mark goes: by the next, which the late pack's note wakes."""
-    first, late = world.foreign("first"), world.foreign("late")
+def test_a_filtered_fetch_that_lands_during_the_pass_is_completed_too(world, tmp_path, monkeypatch, moment):
+    """During a walk: by this pass, also from an address it did not know. After the last one, while the mark goes: by the
+    next, which the late pack's note wakes, from the update source."""
+    fork = tmp_path / "fork.git"
+    git(tmp_path, "clone", "-q", "--bare", str(world.server), str(fork))
+    for key in ("uploadpack.allowFilter", "uploadpack.allowAnySHA1InWant"):
+        git(fork, "config", key, "true")
+    first, late = world.foreign("first"), commit_on(fork if moment == "rev-list" else world.server, "late")
+    where = fork.as_uri() if moment == "rev-list" else world.url
     world.filtered(f"{first}:refs/remotes/x/first")
     run, landed = body_git_store._git, []
 
@@ -296,7 +349,7 @@ def test_a_filtered_fetch_that_lands_during_the_pass_is_completed_too(world, mon
         if landed or moment not in args or (moment == "rev-list" and not kw.get("stdin")):  # the last walk: from every commit
             return run(repo, *args, **kw)
         seen = run(repo, *args, **kw) if moment == "rev-list" else None  # what lands now is not in it
-        landed.append(world.filtered(f"{late}:refs/remotes/x/late"))
+        landed.append(world.filtered(f"{late}:refs/remotes/x/late", url=where))
         return seen or run(repo, *args, **kw)
 
     monkeypatch.setattr(body_git_store, "_git", at_that_moment)

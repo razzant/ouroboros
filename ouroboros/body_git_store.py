@@ -13,19 +13,20 @@ pinned there is left to ``git gc`` (``subagent_worktrees``). Two ordinary events
 So a pass does two things. First ``git gc --auto`` in the foreground of this child: its own lock (``gc.pid``) has a stale
 check, and when to pack, what to prune and how long an unreachable object lives stay Git's rules and the repository's
 configuration. In a marked store it packs and prunes nothing: Git leaves what a filtered commit names out of its packs,
-held or not, and would drop it after two weeks as the remote's promise. One abandoned lock on any ref makes Git before 2.53 refuse as a whole: it then runs again without its
-steps on refs and reflogs, and the row names the lock, which stays, since nobody knows its owner is gone. A killed
-``git multi-pack-index expire`` leaves an index of packs on which every repack fails: that cache goes first.
+held or not, and after two weeks would drop it as the remote's promise although it is in use. Two things a killed Git
+command leaves would end every collection: a lock on one ref, on which Git before 2.53 gives up (it runs again without
+its steps on refs and reflogs, and the row names the lock, which stays: nobody knows its owner is gone), and a list of
+packs (``multi-pack-index``, a cache) that names a half-removed one (it goes first).
 
 Then a marked store is made whole: what any commit it holds needs and it lacks is brought from the remotes that promised
-it, and the mark goes once nothing is missing but what nothing in use needs and every remote said it does not have. In
-that order, since ``git gc`` in an unmarked store fails on the first missing object, and a commit that lost its promise
+it, and the mark goes once nothing is missing but what nothing in use needs and no remote that answers has. In that
+order, since ``git gc`` in an unmarked store fails on the first missing object, and a commit that lost its promise
 could not be read: not even an explicit fetch brings the rest once a ref names it. A pack Git marked (``.promisor``)
 counts as a mark, so what a filtered fetch still under way leaves behind is completed by the next pass, from the app's
 update source. So is an unmarked store in which the collection failed on a missing object (a mark taken off by hand).
 After objects came Git decides about a collection once more.
 
-A store that cannot be completed keeps its mark, is still collected, and its row says so (Storage, beside the program).
+A store that cannot be completed keeps its mark, is still packed, and its row says so (Storage, beside the program).
 Only a checkout the app manages (``ouroboros-managed.json``) is looked at: a developer's own clone, partial by choice
 or not, is theirs. The job has a lane of its own: a first pass over a neglected store reads all of it. A stop ends
 this child, not the Git it started, which finishes on its own while its lock keeps a second one away; the update door
@@ -132,7 +133,7 @@ def run(root: pathlib.Path, should_stop: Callable[[], bool]) -> Dict[str, Any]:
             brought, incomplete = _complete(repo, managed_update_remote_url(record))
         except GitRefused as exc:
             brought, incomplete = False, str(exc)
-        if brought and not incomplete:  # what it lacked may be why Git refused, and what came may crowd it: Git decides again
+        if brought:  # what it lacked may be why Git refused, and what came may crowd it: Git decides again
             collected, refused = _collect(repo)
     left, problems = _seen(repo), [problem for problem in (incomplete, refused) if problem]
     state, released = "done" if collected and not incomplete else "failed", max(0, before - left["packs"])
@@ -210,12 +211,22 @@ def _missing(repo: pathlib.Path, *, every: bool) -> List[str]:
     return [line[1:] for line in out.splitlines() if line.startswith("?")]
 
 
+def _marks(repo: pathlib.Path) -> Dict[str, str]:
+    """The keys in the repository's configuration that alone make Git fetch what it lacks, each with the remote it names:
+    a remote's own keys in their name, the old extension in its value, the old filter none."""
+    code, out, said = _git(repo, "config", "--local", "-z", "--get-regexp", _MARK_KEYS)
+    if code not in (0, 1):
+        raise GitRefused(f"the repository's configuration was not read: {said}")
+    entries = [entry.partition("\n")[::2] for entry in out.split("\0") if entry]
+    return {key: key.split(".", 1)[1].rpartition(".")[0] if key.startswith("remote.") else
+            value if key.startswith("extensions.") else "" for key, value in entries}
+
+
 def _not_brought(repo: pathlib.Path, names: List[str], remotes: List[Tuple[str, str]]) -> Iterator[Tuple[str, bool]]:
     """Ask the remotes for exactly these objects, in Git's own form for one it lacks (no history is negotiated). Yields
-    each object none of them brought, and whether every one said it does not have it: a remote that gave no answer may.
-    A server refuses a whole request over the first object it does not have, and names it: the other remotes are then
-    asked for that one, and all of them for the rest. No ref changes, whatever ``fetch.prune`` or a refspec in the
-    person's configuration says."""
+    each object none of them brought, and whether any of them answered that it does not have it. A server refuses a whole
+    request over the first object it does not have, and names it: the others are then asked for that one, and all that
+    answered for the rest. No ref changes, whatever ``fetch.prune`` or a refspec in the person's configuration says."""
     from supervisor.update_source import _git_network_bounded
 
     def lacks(wanted: List[str], remote: str, form: str) -> Optional[str]:
@@ -235,51 +246,42 @@ def _not_brought(repo: pathlib.Path, names: List[str], remotes: List[Tuple[str, 
             answers[remote] = lacks(left, *remote)
             if answers[remote] == "":
                 return
-        one = next(filter(None, answers.values()), left[0])
-        of_one = [answer if answer in (None, one) else lacks([one], *remote) for remote, answer in answers.items()]
-        if "" not in of_one:
-            yield one, None not in of_one
+        remotes = [remote for remote, answer in answers.items() if answer]
+        one = answers[remotes[0]] if remotes else left[0]
+        if not any(answers[remote] != one and lacks([one], *remote) == "" for remote in remotes):
+            yield one, bool(remotes)
         left.remove(one)
 
 
 def _complete(repo: pathlib.Path, source: str) -> Tuple[bool, str]:
-    """Bring what the store lacks and take its mark off: whether anything was asked for, and "" for a whole, unmarked
-    store, else why it is not one. The answer names no remote: its address may carry a credential."""
-    from ouroboros.repo_remotes import github_url_slug
-
-    code, out, said = _git(repo, "config", "--local", "-z", "--get-regexp", _MARK_KEYS)
-    if code not in (0, 1):
-        raise GitRefused(f"the repository's configuration was not read: {said}")
-    marks = [entry.partition("\n")[::2] for entry in out.split("\0") if entry]
-    # Each of these keys alone makes Git fetch what it lacks: a remote's names it in the key, the old form in its value.
-    promised = dict.fromkeys(key.split(".", 1)[1].rpartition(".")[0] if key.startswith("remote.") else value
-                             for key, value in marks if key != "core.partialclonefilter")
-    # Asking may add the other of a remote's two keys.
-    keys = dict.fromkeys([*(key for key, _ in marks), *(f"remote.{name}.{kind}" for name in promised
-                                                        for kind in ("partialclonefilter", "promisor"))])
-    # The update source last, unless it is one of them, and without a filter, which would mark the store again.
-    remotes = [(name, "--filter=blob:none") for name in promised if name]
-    if source and source not in promised and (
-            github_url_slug(source) not in {github_url_slug(name) for name in promised} - {""}):
-        remotes.append((source, "--no-filter"))
+    """Bring what the store lacks and take its mark off: whether anything came, and "" for a whole, unmarked store, else
+    why it is not one. The answer names no remote: its address may carry a credential."""
     asked: Set[str] = set()
     lost: Set[str] = set()  # nothing in use needs these and no remote has them: they hold no mark
     every = False  # what is in use first: one of those nobody brings keeps the mark, and the rest need not be asked for
-    while True:  # a commit or folder brought shows what it needs in turn
-        notes = set(_packs(repo).glob("pack-*.promisor"))
+    while True:  # a commit or folder brought shows what it needs in turn, and a task may fetch from a new address
+        notes, marks = set(_packs(repo).glob("pack-*.promisor")), _marks(repo)
         missing = [name for name in _missing(repo, every=every) if name not in lost]
         if not missing and every and notes == set(_packs(repo).glob("pack-*.promisor")):  # else a fetch landed meanwhile
             break
+        # The update source last, without a filter, which would mark the store again. Only the very same address is not
+        # asked twice: another way to the same repository (HTTPS beside SSH) may be the one that works here.
+        remotes = [(name, "--filter=blob:none") for name in dict.fromkeys(marks.values()) if name]
+        if source not in marks.values():
+            remotes.append((source, "--no-filter"))
         said_to_have_come = [(name, False) for name in missing[:1] if asked.issuperset(missing)]
         for name, nobody_has in said_to_have_come or _not_brought(repo, missing, remotes):
             if not (every and nobody_has):
-                return True, f"of {len(missing)} missing objects {name} could not be brought"
+                return False, f"of {len(missing)} missing objects {name} could not be brought"
             lost.add(name)
         asked.update(missing)
         every = every or not missing
-    for key in keys:
+    needed = _missing(repo, every=False) if lost else []  # a task may have turned to one of the lost since
+    if needed:
+        return False, f"of {len(needed)} missing objects {needed[0]} could not be brought"
+    for key in marks:
         if _git(repo, "config", "--local", "--unset-all", key)[0] not in (0, 5):  # 5: there is no such key
-            return bool(asked), "the repository's configuration could not be written"
+            return False, "the repository's configuration could not be written"
     # Without a mark a note means nothing, and each repack would keep a second full pack for it.
     kept = [note.name for note in notes if not _remove(note)]
-    return bool(asked), f"a pack's note could not be removed: {kept[0]}" if kept else ""
+    return bool(asked - lost), f"a pack's note could not be removed: {kept[0]}" if kept else ""
