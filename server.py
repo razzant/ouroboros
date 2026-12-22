@@ -36,9 +36,9 @@ from ouroboros.server_auth import (
     get_network_auth_startup_warning,
     validate_network_auth_configuration,
 )
-from ouroboros.server_entrypoint import (ResetLaunch, ServerAdmissionRefused, admit_data_root, bound_service_socket,
-                                         find_free_port, parse_server_args, raise_gc_threshold, reserved_service_ports,
-                                         shorten_switch_interval, unisolated_test_root, write_port_file)
+from ouroboros.server_entrypoint import (ResetLaunch, ServerAdmissionRefused, admit_data_root, bind_refusal_words,
+                                         bound_service_socket, find_free_port, parse_server_args, raise_gc_threshold,
+                                         reserved_service_ports, shorten_switch_interval, unisolated_test_root, write_port_file)
 from ouroboros.launcher_bootstrap import automatic_launch_allowed
 from ouroboros import body_adoption, display_projections, host_notice, places, server_boot, starlette_backport, store_switch
 from ouroboros.server_web import TEXT_COMPRESSION, ServedUI
@@ -1476,9 +1476,11 @@ def main() -> int:
         return 2
     server = _SignalStopServer(None)  # the config follows the port choice; the stop watcher must not
     server.watch_launcher_stop()  # wait for it: a launcher quit or exit from here on ends this start
-    actual_port = find_free_port(args.host, args.port, reserved=reserved_service_ports())
-    if actual_port != args.port:
-        log.info("Port %d busy on %s, using %d instead", args.port, args.host, actual_port)
+    try:
+        actual_port = find_free_port(args.host, args.port, reserved=reserved_service_ports())
+    except OSError as refusal:
+        log.error("Server not started: %s", bind_refusal_words(args, refusal))
+        return 2
     if _exit_signalled.is_set():
         log.info("Stop requested before the server started serving; exiting.")
         return 0
