@@ -332,30 +332,31 @@ def test_each_of_two_remotes_brings_what_only_it_holds(world, tmp_path):
     assert world.reads(here, "here") and world.reads(there, "there")
 
 
-@pytest.mark.parametrize("moment", ["rev-list", "--unset-all"])
+@pytest.mark.parametrize("moment", ["while a walk runs", "after its answer", "while the mark goes"])
 def test_a_filtered_fetch_that_lands_during_the_pass_is_completed_too(world, tmp_path, monkeypatch, moment):
-    """During a walk: by this pass, also from an address it did not know. After the last one, while the mark goes: by the
-    next, which the late pack's note wakes, from the update source."""
+    """By this pass, also from an address it did not know, whether its last walk saw what landed or not. After that walk:
+    by the next pass, which the late pack's note wakes, from the update source."""
+    walking = moment != "while the mark goes"
     fork = tmp_path / "fork.git"
     git(tmp_path, "clone", "-q", "--bare", str(world.server), str(fork))
     for key in ("uploadpack.allowFilter", "uploadpack.allowAnySHA1InWant"):
         git(fork, "config", key, "true")
-    first, late = world.foreign("first"), commit_on(fork if moment == "rev-list" else world.server, "late")
-    where = fork.as_uri() if moment == "rev-list" else world.url
+    first, late = world.foreign("first"), commit_on(fork if walking else world.server, "late")
+    where = fork.as_uri() if walking else world.url
     world.filtered(f"{first}:refs/remotes/x/first")
     run, landed = body_git_store._git, []
 
     def at_that_moment(repo, *args, **kw):
-        if landed or moment not in args or (moment == "rev-list" and not kw.get("stdin")):  # the last walk: from every commit
+        if landed or not (("rev-list" in args and kw.get("stdin")) if walking else "--unset-all" in args):  # the last walk
             return run(repo, *args, **kw)
-        seen = run(repo, *args, **kw) if moment == "rev-list" else None  # what lands now is not in it
+        seen = run(repo, *args, **kw) if moment == "after its answer" else None
         landed.append(world.filtered(f"{late}:refs/remotes/x/late", url=where))
         return seen or run(repo, *args, **kw)
 
     monkeypatch.setattr(body_git_store, "_git", at_that_moment)
     assert world.pass_() == "done" and landed and not world.marked()
-    assert world.reads(late, "late") is (moment == "rev-list") is not world.due()
-    assert moment == "rev-list" or world.pass_() == "done"
+    assert world.reads(late, "late") is walking is not world.due()
+    assert walking or world.pass_() == "done"
     assert world.reads(late, "late") and not world.due()
 
 

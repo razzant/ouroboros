@@ -12,11 +12,11 @@ pinned there is left to ``git gc`` (``subagent_worktrees``). Two ordinary events
 
 So a pass does two things. First ``git gc --auto`` in the foreground of this child: its own lock (``gc.pid``) has a stale
 check, and when to pack, what to prune and how long an unreachable object lives stay Git's rules and the repository's
-configuration. In a marked store it packs and prunes nothing: Git leaves what a filtered commit names out of its packs,
-held or not, and after two weeks would drop it as the remote's promise although it is in use. Two things a killed Git
-command leaves would end every collection: a lock on one ref, on which Git before 2.53 gives up (it runs again without
-its steps on refs and reflogs, and the row names the lock, which stays: nobody knows its owner is gone), and a list of
-packs (``multi-pack-index``, a cache) that names a half-removed one (it goes first).
+configuration. In a marked store it only packs, and no object expires: Git leaves what a filtered commit names out of
+its packs, held or not, and after two weeks would drop it as the remote's promise although it is in use. Two things a
+killed Git command leaves would end every collection: a lock on one ref, on which Git before 2.53 gives up (it runs
+again without its steps on refs and reflogs, and the row names the lock, which stays: nobody knows its owner is gone),
+and a list of packs (``multi-pack-index``, a cache) that names a half-removed one (it goes first).
 
 Then a marked store is made whole: what any commit it holds needs and it lacks is brought from the remotes that promised
 it, and the mark goes once nothing is missing but what nothing in use needs and no remote that answers has. In that
@@ -264,10 +264,12 @@ def _complete(repo: pathlib.Path, source: str) -> Tuple[bool, str]:
         missing = [name for name in _missing(repo, every=every) if name not in lost]
         if not missing and every and notes == set(_packs(repo).glob("pack-*.promisor")):  # else a fetch landed meanwhile
             break
-        # The update source last, without a filter, which would mark the store again. Only the very same address is not
-        # asked twice: another way to the same repository (HTTPS beside SSH) may be the one that works here.
-        remotes = [(name, "--filter=blob:none") for name in dict.fromkeys(marks.values()) if name]
-        if source not in marks.values():
+        # Read again: what the walk saw may have come from an address new since. The update source last, without a filter,
+        # which would mark the store again. Only the very same address is not asked twice: another way to the same
+        # repository (HTTPS beside SSH) may be the one that works here.
+        promised = dict.fromkeys(_marks(repo).values())
+        remotes = [(name, "--filter=blob:none") for name in promised if name]
+        if source not in promised:
             remotes.append((source, "--no-filter"))
         said_to_have_come = [(name, False) for name in missing[:1] if asked.issuperset(missing)]
         for name, nobody_has in said_to_have_come or _not_brought(repo, missing, remotes):
