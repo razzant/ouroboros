@@ -95,12 +95,19 @@ def world(tmp_path, monkeypatch):
 
 @pytest.fixture
 def asked(monkeypatch):
-    """The address of each request the job makes, in order."""
+    """The form and the address of each request the job makes, in order."""
     from supervisor import update_source
 
-    fetch, addresses = update_source._git_network_bounded, []
-    monkeypatch.setattr(update_source, "_git_network_bounded", lambda args, **kw: addresses.append(args[-1]) or fetch(args, **kw))
-    return addresses
+    fetch, requests = update_source._git_network_bounded, []
+    monkeypatch.setattr(update_source, "_git_network_bounded",
+                        lambda args, **kw: requests.append((args[3], args[-1])) or fetch(args, **kw))
+    return requests
+
+
+def broken_commit(world, n: int) -> str:
+    """A commit whose folder no store has, as a crash can leave one."""
+    return git(world.body, "hash-object", "-t", "commit", "-w", "--stdin", "--literally", data=(
+        f"tree {str(n) * 40}\nauthor t <t@example.invalid> 1 +0000\ncommitter t <t@example.invalid> 1 +0000\n\nx\n")).stdout.strip()
 
 
 @pytest.mark.parametrize("form", ["blob:none", "tree:0"])
@@ -155,15 +162,27 @@ def test_completing_a_store_changes_no_ref_whatever_the_persons_fetch_settings_s
 
 
 def test_a_broken_commit_nothing_refers_to_does_not_hold_the_mark(world, asked):
-    """A crash can leave one; no remote has what it names, the request for the rest must not fail with it, and what a
-    server said it does not have is not asked for again."""
+    """No remote has what it names: the request for the rest must not fail with it, and what a server said it does not
+    have is not asked for again."""
     named = world.foreign("named")
     world.filtered(f"{named}:refs/remotes/x/named")
     for n in (1, 2):
-        broken = f"tree {str(n) * 40}\nauthor t <t@example.invalid> 1 +0000\ncommitter t <t@example.invalid> 1 +0000\n\nx\n"
-        git(world.body, "hash-object", "-t", "commit", "-w", "--stdin", "--literally", data=broken)
+        broken_commit(world, n)
     assert world.pass_() == "done" and not world.marked() and world.reads(named, "named")
-    assert asked == [world.url] * 3, "what is in use, then each of the two until none is left"
+    assert asked == [("--filter=blob:none", world.url)] * 3, "what is in use, then each of the two until none is left"
+
+
+@pytest.mark.parametrize("holder", ["a reflog", "the index of a copy"])
+def test_what_only_a_reflog_or_a_copys_index_needs_keeps_the_mark(world, tmp_path, holder):
+    """``git gc`` walks these too: without the mark it would fail there for ever."""
+    world.filtered(world.foreign("named"))
+    if holder == "a reflog":
+        git(world.body, "branch", "moved", broken_commit(world, 1))
+        git(world.body, "branch", "-f", "moved", "HEAD")
+    else:
+        git(world.body, "worktree", "add", "-q", "--detach", str(tmp_path / "copy"))
+        git(tmp_path / "copy", "update-index", "--add", "--cacheinfo", f"100644,{'1' * 40},staged.txt")
+    assert world.pass_() == "failed" and world.marked() and "1" * 40 in world.row()["errors"][0]
 
 
 def test_as_many_packs_as_a_failed_pass_left_but_other_ones_wake_it(world):
@@ -231,7 +250,8 @@ def test_a_pass_that_cannot_succeed_ends_at_the_first_object_nobody_brings(world
     for name in ("one", "two", "three"):
         world.filtered(f"{commit_on(fork, name)}:refs/remotes/y/{name}", url=fork.as_uri())
     fork.rename(tmp_path / "gone.git")
-    assert world.pass_() == "failed" and world.marked() and asked == [fork.as_uri(), world.url]
+    assert world.pass_() == "failed" and world.marked()
+    assert asked == [("--filter=blob:none", fork.as_uri()), ("--no-filter", world.url)]
     assert world.row()["errors"][0].startswith("of 3 missing objects ")
 
 
@@ -269,8 +289,12 @@ def test_a_filtered_fetch_that_lands_during_the_pass_is_completed_too(world, mon
     assert world.reads(late, "late") and not world.due()
 
 
-def test_a_mark_taken_off_by_hand_leaves_a_store_the_pass_completes(world):
-    """Every collection fails there on the first missing object, so the store would only grow."""
+def test_a_mark_taken_off_by_hand_leaves_a_store_the_pass_completes(world, monkeypatch):
+    """Every collection fails there on the first missing object, so the store would only grow. With no promising remote
+    left the update source is asked: the official one, where the app's record names a former home or none."""
+    monkeypatch.setattr(git_ops, "OFFICIAL_UPDATE_REMOTE_URL", world.url)
+    (world.body / ".git" / "ouroboros-managed.json").write_text(json.dumps(
+        {"managed_repo_dir": str(world.body), "managed_remote_url": "https://github.com/joi-lab/ouroboros"}), encoding="utf-8")
     named = world.foreign("named")
     world.filtered(f"{named}:refs/remotes/x/named")
     git(world.body, "config", "--local", "--remove-section", f"remote.{world.url}")
@@ -286,7 +310,8 @@ def test_a_mark_taken_off_by_hand_leaves_a_store_the_pass_completes(world):
 
 
 @pytest.mark.parametrize("mark", [("remote.x.promisor", None), ("remote.x.partialclonefilter", "blob:none"),
-                                  ("extensions.partialClone", "x")], ids=["promisor", "filter", "extension"])
+                                  ("extensions.partialClone", "x"), ("core.partialCloneFilter", "blob:none")],
+                         ids=["promisor", "filter", "extension", "old filter"])
 def test_each_key_that_alone_makes_git_fetch_is_a_mark(world, mark):
     key, value = mark
     git(world.body, "config", "remote.x.url", world.url)
@@ -365,6 +390,11 @@ def test_a_damaged_checkout_inside_another_repository_never_reaches_that_one(wor
     assert len(world.row()["errors"]) == 2, "both halves of the pass say what stopped them"
 
 
+def test_gits_words_are_kept_without_a_credential_in_an_address(world):
+    said = body_git_store._git(world.body, "-C", "https://me:secret@host.invalid/x", "gc")[2]
+    assert "https://***@host.invalid/x" in said and "secret" not in said
+
+
 def test_a_failed_collection_is_not_repeated_at_every_look(world, monkeypatch):
     for n in range(body_git_store.PACKS + 1):
         world.one_more_pack(f"object {n}\n")
@@ -392,6 +422,7 @@ def test_packs_that_came_after_someone_elses_collection_count_from_none(world):
 def test_its_child_runs_the_git_the_server_chose_and_reaches_the_network_as_it_does(world, monkeypatch):
     """The maintenance child's environment is a short list; a bundled Git and a proxy are not on it."""
     given = {"OUROBOROS_GIT": "/app/git", "GIT_EXEC_PATH": "/app/core", "https_proxy": "http://proxy.invalid:1",
+             "CURL_CA_BUNDLE": "/app/ca.pem", "LOCALAPPDATA": "C:/app",
              mint_marker(INSTALL_SCOPE_PREFIX): "1"}  # Panic finds a process of this installation by its marker
     for name, value in {**given, "GIT_DIR": "/elsewhere", "OPENAI_API_KEY": "key"}.items():
         monkeypatch.setenv(name, value)
