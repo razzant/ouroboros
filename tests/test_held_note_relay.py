@@ -878,6 +878,52 @@ def test_a_once_admitted_send_withheld_after_its_wait_is_neither_resent_nor_move
     assert fallback_chain_allowed(SimpleNamespace(), usage["_last_llm_error_kind"], None, other) is True
 
 
+@pytest.mark.parametrize("failure", ["withheld", "unproven"])
+def test_a_letter_stays_owed_when_its_request_is_withheld_before_any_attempt(
+        world, monkeypatch, wire_env, sleeps, failure):
+    """A busy accounting store makes the reservation wait, so the links are read again before any attempt exists. With
+    the link gone the request is withheld there: an explicit pre-send no, so the letter it would have carried stays
+    staged behind the others, unclaimed. Another failure at that point, with no attempt either, still retires it."""
+    from ouroboros import queue_observation
+    from ouroboros import usage_accounting as ua
+    from ouroboros.extension_late_result import VERSION, LetterSend, _binding_path, binding_for_report
+    from ouroboros.physical_attempt_context import queue_wait_admission as bound_admission
+    from ouroboros.store import StoreBusy
+    from tests.test_stream_timeout_repeat import ok_wire
+
+    ref, other = "late-result-" + "a" * 64, "late-result-" + "b" * 64
+    binding = _binding_path(_root(world), ref)
+    binding.parent.mkdir(parents=True, exist_ok=True)
+    binding.write_text(json.dumps({"version": VERSION, "deadline_at": ""}), encoding="utf-8")
+    mail = {ref: {"text": "LETTER_TEXT"}, other: {"text": "another letter"}}
+    staged = SimpleNamespace(_late_result_mail=mail)  # all that restaging reads of the work's tool context
+    reader = SimpleNamespace(tools=SimpleNamespace(_ctx=staged), active_use_local=False)
+    letter = LetterSend(reader, _root(world), ref, {}, live_entry=mail[ref], frame="LETTER_TEXT: a later result.")
+    merge_scope, failed = ua._merge_scope, []
+
+    def fail_once(request):  # the reservation's first read inside the call's bound admission
+        if bound_admission() is not None and not failed:
+            failed.append(failure)
+            raise (StoreBusy("another writer", reason="contention") if failure == "withheld"
+                   else RuntimeError("unrelated failure"))
+        return merge_scope(request)
+
+    monkeypatch.setattr(ua, "_merge_scope", fail_once)
+    monkeypatch.setattr(queue_observation, "_sleep", lambda _seconds: _disconnect(world))
+    result, llm, usage, acting, accepted = _acting_call(world, monkeypatch, wire_env / "logs", ok_wire(),
+                                                        letter_send=letter)
+    assert failed == [failure] and "send_claim" not in binding_for_report(_root(world), ref)
+    if failure == "unproven":
+        assert list(mail) == [other]  # nothing says it was withheld, so it is not offered again
+        return
+    assert list(mail) == [other, ref]  # still owed its own send, behind the other waiting letter
+    assert result[0]["content"] == "Recovered answer." and len(llm.sent) == 1 and acting[1:] == accepted
+    sent = json.dumps(llm.sent[0]["messages"], ensure_ascii=False)
+    assert "ACCEPTED_TEXT" in sent and PENDING not in sent and "LETTER_TEXT" not in sent
+    [refused] = _refused(usage)
+    assert refused["provider_code"] == relay.LinkedRowsWithheld.code and "attempt_custody_state" not in refused
+
+
 def test_the_admission_holds_the_prepared_request_reads_only_and_follows_a_request_prepared_anew(world):
     """It is frozen from the request as prepared, not the acting list that request may alias: the actor withdrawing
     the row from that list later still leaves the old request refused once its link is gone. Refusal or not, it

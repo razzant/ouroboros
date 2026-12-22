@@ -1522,6 +1522,8 @@ def call_llm_with_retry(
             exchange = getattr(e, "tool_exchange_settle", None)
             if letter:
                 capture = _own_capture(physical_attempt_capture_from_exception(e), prior)
+                if isinstance(e, LinkedRowsWithheld) and getattr(e, "physical_attempt_capture", None) is None:
+                    letter.refused = True  # withheld before any attempt existed: an explicit pre-send no
                 if letter.settle(capture) and not (local_consideration or getattr(e, "credit_withheld_before_create", False)):
                     attempts.close(e, accumulated_usage)
                     _emit_main_llm_call_state(event_queue, call_identity, "failed", capture=capture)

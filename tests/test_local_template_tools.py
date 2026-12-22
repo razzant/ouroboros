@@ -665,14 +665,16 @@ def test_rebuilding_a_withheld_copy_after_a_tag_change(install_http, monkeypatch
     for tag, ending in (
         ("same-tag", "stands"), ("supports-tools", "stands"), ("same-tag", "unwaited"), ("supports-tools", "unwaited"),
         ("same-tag", "withdrawn-waiting"), ("same-tag", "withdrawn-reading"), ("supports-tools", "withdrawn-reading"),
-        ("supports-tools", "withdrawn-rebuilding"), ("same-tag", "stopped"), ("same-tag", "cancelled"))
+        ("busy-once", "stands"), ("busy-once", "withdrawn-reading"), ("supports-tools", "withdrawn-rebuilding"),
+        ("supports-tools", "withdrawn-rebuilt"), ("same-tag", "stopped"), ("same-tag", "cancelled"))
     for asynchronous in (False, True) if asynchronous or ending != "cancelled"])
 def test_after_its_last_tag_read_a_waited_copy_goes_on_only_by_its_callers_word(
         install_http, monkeypatch, data_root, tag, ending, asynchronous):  # noqa: F811
     """A copy without its catalogue reads its tag once more after its queue admitted it. When its call has waited, the
-    caller is asked again before anything follows that read: the chat of an unchanged tag, or the first read, the
-    reservation and the chat of the copy built anew for a changed one. A Stop or a cancellation that comes with that
-    word holds the chat as well. Nothing sent, the attempt is given back. A call that did not wait is asked nothing."""
+    caller is asked again before anything follows that read: its one repeat for a busy server, the chat of an unchanged
+    tag, or each read and the chat of the copy built anew for a changed one. A Stop or a cancellation that comes with
+    that word holds the chat as well. Nothing sent, the attempt is given back. A call that did not wait is asked
+    nothing."""
     import asyncio
 
     from ouroboros import _usage_wait, model_wait
@@ -683,6 +685,7 @@ def test_after_its_last_tag_read_a_waited_copy_goes_on_only_by_its_callers_word(
     server = install_http(_Ollama(["completion"], template_source="go_template"))
     target = _native_route(monkeypatch)
     prepared, confirmed, rebuilt = 3, 4, 7  # the requests made once each of these reads its tag
+    withdrawn_at = {"withdrawn-reading": confirmed, "withdrawn-rebuilding": confirmed + 1, "withdrawn-rebuilt": rebuilt}
     paths, asked, gone, stopped, caller = [], [], [], [], []
     mark, control = ua.mark_dispatched, model_wait.dispatch_control_reason
 
@@ -692,8 +695,10 @@ def test_after_its_last_tag_read_a_waited_copy_goes_on_only_by_its_callers_word(
             caller.append(asyncio.current_task())
         if tag == "supports-tools" and len(paths) == confirmed:
             server.shown["capabilities"] = ["completion", "tools"]
-        if len(paths) == {"withdrawn-reading": confirmed, "withdrawn-rebuilding": rebuilt}.get(ending):
+        if len(paths) == withdrawn_at.get(ending):
             gone.append(True)
+        if tag == "busy-once" and len(paths) == confirmed:
+            return httpx.Response(503, json={"error": "busy"})
         return server(request)
 
     def dispatched(*args, **kwargs):
@@ -726,18 +731,18 @@ def test_after_its_last_tag_read_a_waited_copy_goes_on_only_by_its_callers_word(
                     ending, LinkedRowsWithheld)):
                 chat(**args)
     reads = ["/api/version", "/api/ps", "/api/show"]
-    before_chat = [*reads, "/api/show", *reads * (tag == "supports-tools")]
+    before_chat = [*reads, "/api/show", *{"supports-tools": reads, "busy-once": ["/api/show"]}.get(tag, [])]
     rows = attempt_rows_in_start_order(data_root)
     if goes_on:
         assert paths == [*before_chat, "/api/chat", "/api/ps"]
         assert [bool(post.get("tools")) for post in server.posts] == [tag == "supports-tools"]
         assert [row["state"] for row in rows] == ["released"] * (tag == "supports-tools") + ["settled"]
-        assert set(asked) == ({prepared, confirmed, len(before_chat)} if ending == "stands" else set())
+        assert set(asked) == (set(range(prepared, len(before_chat) + 1)) if ending == "stands" else set())
     else:
-        held = {"withdrawn-waiting": prepared, "withdrawn-rebuilding": rebuilt}.get(ending, confirmed)
+        held = withdrawn_at.get(ending, prepared if ending == "withdrawn-waiting" else confirmed)
         assert paths == before_chat[:held] and asked[-1] == held, "nothing is read or sent past the word that held it"
         reason = {"stopped": "_PhysicalSendNotStarted", "cancelled": "PresendReadCancelled"}.get(
-            ending, "LinkedRowsWithheld" if tag == "same-tag" else "_WithheldCatalogueExpired")
+            ending, "_WithheldCatalogueExpired" if tag == "supports-tools" else "LinkedRowsWithheld")
         assert [(row["state"], row["reason"]) for row in rows] == [("released", f"before_dispatch_failed:{reason}")]
 
 

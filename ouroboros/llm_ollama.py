@@ -255,6 +255,8 @@ class OllamaUpgradeRequired(OllamaRouteUnsettledError):
 def _metadata(target, path, body=None):
     from ouroboros.transport_custody import is_loopback_base_url
     method = "POST" if body is not None else "GET"
+    if admit := waited_admission():
+        admit()  # after a wait, the caller's word comes before every read; the sender asks again before the chat
     try:
         response = yield method, path, body
     except httpx.HTTPError as cause:
@@ -981,8 +983,6 @@ def _confirm_catalogue(target, leave, withheld):
 
 
 def _build_copy(target, args, requested, leave, *, alternating=None, full=False):
-    if admit := waited_admission():
-        admit()  # a copy built after a wait: its caller's word before the server is read for it
     window, load = yield from _load_window(target, requested, leave=leave, refresh_locality=full)
     if alternating and names_go_template(target):
         raise OllamaRouteUnsettledError("Ollama's template changed before the alternating repair; request not sent")

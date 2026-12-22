@@ -921,9 +921,9 @@ class LetterSend:
     def settle(self, capture) -> bool:
         """After the send that may carry this letter raised: True when ``capture`` proves that attempt left unsent.
 
-        Only an explicitly known pre-send refusal keeps the letter waiting: that proven release, or its own
-        admission's no. A missing capture proves nothing, so any other end retires it, and a claim stays unless its
-        own attempt was proven unsent."""
+        Only an explicitly known pre-send refusal keeps the letter waiting: that proven release, or a ``refused``
+        no (its own admission's, or the host's before any attempt). A missing capture alone proves nothing, so any
+        other end retires it, and a claim stays unless its own attempt was proven unsent."""
         released = (capture is not None and capture.state == "released"
                     and (self.claim is None or self.claim.get("attempt_id") == capture.attempt_id))
         if self.claim is not None and released:

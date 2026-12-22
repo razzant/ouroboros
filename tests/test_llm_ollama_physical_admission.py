@@ -693,21 +693,19 @@ def test_a_connection_lost_while_its_send_waited_is_asked_nothing_more(
 
 
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
-@pytest.mark.parametrize("wait,before,after,withdrawn", [
-    pytest.param("slot", OllamaHTTP, OllamaHTTP, "", id="native"),
-    pytest.param("slot", OllamaHTTP, OllamaHTTP, "waiting", id="native-withdrawn"),
-    pytest.param("slot", GatewayHTTP, GatewayHTTP, "", id="compatible"),
-    pytest.param("slot", GatewayHTTP, GatewayHTTP, "waiting", id="compatible-withdrawn"),
-    pytest.param("accounting", GatewayHTTP, GatewayHTTP, "", id="accounting"),
-    pytest.param("accounting", GatewayHTTP, GatewayHTTP, "waiting", id="accounting-withdrawn"),
-    pytest.param("slot", OllamaHTTP, LlamaCppHTTP, "", id="replaced"),
-    pytest.param("slot", OllamaHTTP, LlamaCppHTTP, "reading", id="replaced-withdrawn"),
+@pytest.mark.parametrize("withdrawn", ["", "waiting", "first-read", "last-read"], ids=lambda when: when or "stands")
+@pytest.mark.parametrize("wait,before,after,last_read", [
+    pytest.param("slot", OllamaHTTP, OllamaHTTP, "/api/ps", id="native"),
+    pytest.param("slot", GatewayHTTP, GatewayHTTP, "/api/v0/models", id="compatible"),
+    pytest.param("accounting", GatewayHTTP, GatewayHTTP, "/api/v0/models", id="accounting"),
+    pytest.param("slot", OllamaHTTP, LlamaCppHTTP, "/props", id="replaced"),
 ])
 def test_a_send_that_waited_asks_its_caller_before_its_server_and_again_before_the_chat(
-        install_http, world, root, monkeypatch, asynchronous, wait, before, after, withdrawn):
-    """A caller that withdrew while its send waited leaves the server unasked. When the read after the wait finds
-    llama.cpp in Ollama's place, the request goes on over ``/v1`` with that read's verdict and a slot free at once;
-    its call has waited all the same, so a consent withdrawn during that read withholds this chat too."""
+        install_http, world, root, monkeypatch, asynchronous, wait, before, after, last_read, withdrawn):
+    """A caller that withdrew while its send waited leaves the server unasked. One that withdraws during the first
+    read after the wait gets no second one, and during the last no chat. When those reads find llama.cpp in Ollama's
+    place, the request goes on over ``/v1`` with their verdict and a slot free at once; its call has waited all the
+    same."""
     from ouroboros import usage_accounting as ua
     from ouroboros.physical_attempt_context import LinkedRowsWithheld, with_queue_wait_admission
 
@@ -720,7 +718,8 @@ def test_a_send_that_waited_asks_its_caller_before_its_server_and_again_before_t
 
     def admission():
         asked.append(len(paths))
-        if withdrawn == "waiting" or withdrawn == "reading" and len(paths) > waited[0]:
+        read = paths[waited[0]:]
+        if {"waiting": True, "first-read": read, "last-read": last_read in read}.get(withdrawn):
             raise LinkedRowsWithheld("withdrawn")
 
     install_http(handle)
@@ -739,8 +738,12 @@ def test_a_send_that_waited_asks_its_caller_before_its_server_and_again_before_t
     chats = [index for index, path in enumerate(paths) if path in ("/api/chat", "/v1/chat/completions")]
     assert len(chats) == (0 if withdrawn else 1)
     reached = chats[0] if chats else len(paths)  # the requests made when the chat was sent or withheld
-    assert (reached > waited[0]) is (withdrawn != "waiting"), "read again only under a consent that stands"
-    assert sorted(set(asked)) == sorted({waited[0], reached}), "asked where the wait ended and where the chat goes"
+    read = paths[waited[0]:reached]
+    if withdrawn in ("waiting", "first-read"):
+        assert len(read) == {"waiting": 0, "first-read": 1}[withdrawn], "no request follows its caller's withdrawal"
+    else:
+        assert read[-1] == last_read, "only the chat was left to send or withhold"
+    assert set(asked) == set(range(waited[0], reached + 1)), "asked before each read after the wait and before the chat"
     *_, last = attempt_rows_in_start_order(root)
     assert last["state"] == ("released" if withdrawn else "settled")
 
