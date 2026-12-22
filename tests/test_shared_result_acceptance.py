@@ -467,6 +467,16 @@ def test_excluded_and_ignored_files_are_disclosed_not_checked(tmp_path, monkeypa
     assert s.disposition("A") == "integrated"
 
 
+@pytest.mark.parametrize("args", [{}, {"decision": "accept", "reason": "the check needed no change"}], ids=["apply", "accept"])
+def test_either_decision_on_a_child_that_wrote_nothing_is_recorded_the_same_way(shared, args):
+    s = shared
+    s.admit("A")
+    assert s.finish("A")["status"] == "ready_no_changes"
+    out = s.integrate("A", **args)
+    assert out.startswith("OK: child A has no changes to apply.") and "Decision recorded: integrated" in out, out
+    assert (s.disposition("A"), s.verdict("A")["outcome"]) == ("integrated", "no_changes")
+
+
 @pytest.mark.parametrize("case, expected", [
     ("missing_reason", "TOOL_ARG_ERROR"),
     ("self_worktree", "INTEGRATE_ACCEPT_UNSUPPORTED"),

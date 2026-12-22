@@ -940,7 +940,7 @@ def _handle_external_workspace_integration(
 # (integrated or irrelevant) are decisions; conflicts, refusals and mismatches observe.
 # An explicit acceptance is a decision whose verdict keeps the observation beside it.
 _DECIDED_VERDICTS = frozenset({
-    "applied", "rejected", "verified_shared_workspace", "coop_already_in_tree",
+    "applied", "no_changes", "rejected", "verified_shared_workspace", "coop_already_in_tree",
     "verified_registered_outputs", "direct_result_observed", "accepted_shared_workspace",
 })
 
@@ -1105,26 +1105,30 @@ def _integrate_subagent_patch(
                 "decision='accept' records judgment on a shared external_workspace result only, so use apply "
                 "or reject. Nothing was recorded.")
 
-    if decision == "reject":
+    def decided(outcome: str, disposition: str, default_reason: str) -> Tuple[str, str]:
+        """The verdict and the recorded decision on a result of which this call applies nothing."""
         facts: List[str] = []
         result_sha = _child_result_sha256(child_result)
         verdict_path = _write_verdict(
-            ctx, child_task_id, outcome="rejected", reason=reason, files=touched,
+            ctx, child_task_id, outcome=outcome, reason=reason, files=touched,
             manifest=manifest, applied=False, conflicts=[], protected=[], lineage=lineage, failures=facts,
             child_result_sha256=result_sha, cancelled=cancelled,
         )
-        disposition_warning = _record_integration_disposition(
-            ctx, child_task_id, "irrelevant", reason or "rejected the child result after review", result_sha,
+        return verdict_path or "(unwritten)", _record_integration_disposition(
+            ctx, child_task_id, disposition, reason or default_reason, result_sha,
             lineage=lineage, verdict=verdict_path, unretained=facts,
         )
+
+    if decision == "reject":
+        verdict_path, recorded = decided("rejected", "irrelevant", "rejected the child result after review")
         selection = ("Direct effects remain in the folder; rejecting this result does not undo them."
                      if manifest.get("capture_kind") == "directory_direct" else
                      f"{len(touched)} intended path(s), none applied or staged by this call." if manifest.get("manifest_verified")
                      else f"Intended paths unknown ({manifest.get('note') or 'manifest unavailable'}); none applied or staged.")
         return (
             f"🚫 Rejected subagent patch from {child_task_id}. {selection} "
-            f"Verdict: {verdict_path or '(unwritten)'}. Reason: {reason or '(none)'}."
-            f"{_format_patch_exclusions(manifest)}{disposition_warning}"
+            f"Verdict: {verdict_path}. Reason: {reason or '(none)'}."
+            f"{_format_patch_exclusions(manifest)}{recorded}"
         )
 
     if manifest.get("capture_kind") == "directory_direct":
@@ -1138,12 +1142,17 @@ def _integrate_subagent_patch(
 
     status = str(manifest.get("status") or "")
     if status != ARTIFACT_STATUS_READY_WITH_CHANGES:
+        excluded = _format_patch_exclusions(manifest)
         if status in {"ready", "ready_no_changes"}:
-            return f"⚠️ INTEGRATE_NO_CHANGES: child {child_task_id} has no changes; nothing to apply.{_format_patch_exclusions(manifest)}"
+            # An older manifest's ``ready`` does not say that nothing changed; it may even carry a patch.
+            if excluded or status == "ready" or not manifest.get("manifest_verified"):
+                return f"⚠️ INTEGRATE_NO_CHANGES: child {child_task_id} has no changes; nothing to apply.{excluded}"
+            verdict_path, recorded = decided("no_changes", "integrated", "the child result has no changes to apply")
+            return f"OK: child {child_task_id} has no changes to apply. Verdict: {verdict_path}.{recorded}{note}"
         prefix = {"INTEGRATE_FILE_OUTPUTS_UNAVAILABLE": "⚠️ INTEGRATE_FILE_OUTPUTS_UNAVAILABLE",
                   "INTEGRATE_PATCH_CORRUPT": "⚠️ INTEGRATE_PATCH_CORRUPT"}.get(
                       manifest.get("capture_error_code"), "⚠️ INTEGRATE_CAPTURE_FAILED")
-        return f"{prefix}: child {child_task_id}: {manifest.get('note') or status}.{_format_patch_exclusions(manifest)}"
+        return f"{prefix}: child {child_task_id}: {manifest.get('note') or status}.{excluded}"
     from contextlib import ExitStack
     from ouroboros.workspace_capture_result import patch_for_decision
 
