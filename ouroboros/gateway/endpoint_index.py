@@ -157,6 +157,7 @@ HTTP_ENDPOINTS: tuple[str, ...] = (
     "GET /api/chat/search",
     "GET /api/chat/receipts",
     "GET /api/recall",
+    "POST /api/library",
     "GET /api/chat/archive",
     "GET /api/logs/{name}",
     "GET /api/logs/{name}/raw",
@@ -583,6 +584,9 @@ HTTP_SHAPES: dict[str, Shape] = {
         "200:ChatReceiptsResponse 400,503:ErrorResponse", query="chat_id pending",
         note="read-only, no read credit; pending (repeatable, 1..32) names rows live frames showed before their write "
              "(dialogue_retry.pending_key); answers those saved and shown in chat_id, as WS chat_row_saved does"),
+    "POST /api/library": Shape(
+        "200:LibraryPage|LibraryDocument 400,403,404,503:ErrorResponse", "LibraryRequest",
+        note="read-only, direct local UI only; acknowledge privacy before listing or opening; no-store"),
     "GET /api/recall": Shape(
         "200:RecallSearchResponse|RecallRowResponse 400,403,404,409,503:ErrorResponse",
         query="words room_id voice order date_from date_to count offset snapshot row",

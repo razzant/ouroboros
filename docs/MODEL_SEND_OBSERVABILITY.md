@@ -163,6 +163,10 @@ AND written beside the seal (so it survives log rotation with its subject):
 
 No secret bytes ever enter the fact — digests and offsets only.
 
+### Built-in Context reader
+
+The direct local **Context** page is separate from the optional widget and the Windows offline window. It searches this installation's usage ledger, newest insertions first, across all categories. It does not import historical ledgers or recover folded attempt IDs. Only the selected attempt's sealed redacted request is opened (64 MiB limit; for larger requests use the local command above). A receipt without input, a missing body and an unsupported shape are gaps. Source is the text projection, including role labels and rendered tool definitions, not a byte export: private reasoning, media and unrecognized parts are withheld. A settled ledger row is not a successful-generation claim. A replay can lose the display marker that distinguished a literal example from leading private text. The reader withholds ambiguous preambles and marks the omission. See CLIENT_CONTRACT §5 for access.
+
 ### Beautiful Context source map
 
 The retained attempt can carry `assembly_source_map` from the chosen context

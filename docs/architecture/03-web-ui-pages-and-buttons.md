@@ -1,6 +1,6 @@
 # 3. Web UI Pages & Buttons
 
-I serve desktop, browser, Docker, Telegram, phone and Linux fallback with one build-free SPA: rooms, composer, cards, widgets, dashboard, logs, costs, files, extensions and settings. [DESIGN](../DESIGN.md) owns visuals/interactions, [CLIENT_CONTRACT](../CLIENT_CONTRACT.md) client meaning. The browser paints host-stamped placement, outcome, receipts and liveness. Text, timing and client lists confer no authority.
+One SPA (no build): desktop, browser, Docker, Telegram, phone, Linux fallback. Rooms, composer, cards, widgets, dashboard, logs, costs, files, extensions, settings; local only: Context request history. [DESIGN](../DESIGN.md): visuals; [CLIENT_CONTRACT](../CLIENT_CONTRACT.md): meaning. The host stamps placement, outcome, receipts and liveness; text, timing and lists confer no authority.
 
 ### SPA shape and host bridges
 
@@ -133,6 +133,10 @@ Unread is the room's revision (`visible_revision`; Main `main_visible_revision`,
 `gateway/task_events.py` reads indexed dialogue and rotated logs; POST validates `TaskEventsRequest`. Immutable archive offsets or dialogue coordinates withstand late inserts. GET/`iter_task_events` rank by time. [CLIENT_CONTRACT §6](../CLIENT_CONTRACT.md#6-projects-and-tasks) owns catch-up and gaps. CLI follows to result/timeout, switching to GET only on initial 405. `/api/logs/chat|progress` tails `dialog.sqlite` (`_line`; 503 `migrating` until import counts settle).
 
 An inert room `task_evidence` preserves terminal results on reload even as the only terminal row visible; no chat quota, row identity or liveness. Quiz-bound `owner_wait` and Project question details project separately; one recorded answer ends both waits. Confirmed pauses leave task-keyed System rows (`pause_notices`, §5).
+
+### Context
+
+`library_pages.js` mounts `library_reader.js` only on a visit. Leaving discards the private view. The warning precedes even list reads. `gateway/library.py` admits direct local reads only (§4), offloads selection and serialization, and keeps search terms and IDs out of URLs. `reader_context.py` lists physical attempts from the usage store and opens the retained redacted request, not the model's answer. No model calls, indexer or history export.
 
 ### Files
 

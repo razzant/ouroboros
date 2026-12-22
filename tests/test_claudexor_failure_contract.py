@@ -289,6 +289,10 @@ def test_recovery_keeps_a_received_refusal_when_price_extraction_fails(setup, mo
     kept, = ledger_rows(root)
     assert kept == {**before, "revision": before["revision"] + 1,
                     "model_response": {"outcome": "failed", "cause": "overload", "status": 503}}
+    from ouroboros import reader_context
+
+    row, = reader_context.list_items(root, query='failed')['items']
+    assert row['id'] == reservation.attempt_id and 'Failed · Dispatched' in row['subtitle']
     assert kept["state"] == "dispatched" and kept.get("cost_usd") is None
     for stats in (_inspect(root, monkeypatch, route=MODEL), observe_route(root, monkeypatch, MODEL)):
         assert (stats["calls"], stats["open_calls"], stats["failed_calls"]) == (1, 0, 1)
@@ -298,6 +302,8 @@ def test_recovery_keeps_a_received_refusal_when_price_extraction_fails(setup, mo
     assert disposition == "settled" and gateway.reads == ["op-0"] and len(gateway.acks) == 1 and not gateway.creates
     stored = ua.settle_attempt(reservation, usage, cost_usd=cost, cost_final=final, expected_revision=kept["revision"])
     assert stored["cost_usd"] == 0.25 and stored["model_response"] == kept["model_response"]
+    settled, = reader_context.list_items(root, query='failed')['items']
+    assert settled['id'] == reservation.attempt_id and 'Failed · Settled' in settled['subtitle']
 
 
 def test_claudexor_duration_spans_create_through_result_read(setup, monkeypatch):
