@@ -10,6 +10,7 @@
  * `detail.place`) and whether a page is the one on screen (`onScreen(path)`, what a mounted page asks before a late
  * read repaints it). Each section keeps its own list, band words, landing, search, attention and doors. */
 
+import { patchChromeAttribute } from './i18n.js';
 import { bindScrollFade } from './scroll_fade.js';
 import { settingsPageFor } from './settings_pages.js';
 import { resetSecretReveals } from './settings_secrets.js';
@@ -76,13 +77,22 @@ export function createSectionLevels({ place, pane, layers = null, shown = () => 
             setResult(line, { text: `This page could not be shown: ${err?.message || err}`, tone: 'danger' });
         };
         if (!found) { failed(new Error('no page serves this address')); return; }
+        const retitle = () => {
+            if (level.literalTitle === undefined) level.el.setAttribute('aria-label', title(level.path));
+            else patchChromeAttribute(level.el, 'aria-label', null, level.literalTitle);
+            if (level === top()) onTitled(level);
+        };
+        const setLiteralTitle = (label) => {
+            if (level.closed || level.literalTitle === label) return;
+            level.literalTitle = label;
+            retitle();
+        };
         try {
-            Promise.resolve(found.mount(body, { path: level.path, row, view: level.view || '', ctx })).then((handle) => {
+            Promise.resolve(found.mount(body, { path: level.path, row, view: level.view || '', ctx: { ...ctx, setLiteralTitle } })).then((handle) => {
                 if (level.closed) { handle?.unmount?.(); return; }
                 level.handle = handle;
                 // A page that learns its name while it draws (a skill's form) is named again.
-                level.el.setAttribute('aria-label', title(level.path));
-                if (level === top()) onTitled(level);
+                retitle();
             }, failed);
         } catch (err) { failed(err); }
     }

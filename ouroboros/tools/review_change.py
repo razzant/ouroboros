@@ -1040,10 +1040,16 @@ def run_system_review(ctx: ToolContext, *, reviewer: str = "", effort: str = "",
     and ``usage``; ``BudgetExceeded`` propagates."""
     from dataclasses import replace
 
+    from ouroboros.deadline_utils import parse_deadline_ts
     from ouroboros.deep_self_review import SystemReviewAsk, _start_gap, run_deep_self_review
     from ouroboros.review_records import RECORDED_REVIEW_AUTHORITY, new_review_wave_id, reported_review_cost, review_failure_facts
+    from ouroboros.tools.review import _owner_deadline_at
     from ouroboros.usage_accounting import UsageScope, current_usage_scope, usage_scope
 
+    # The task's own deadline bounds the review whoever calls it (a tool call names none): an earlier
+    # explicit one is kept, a later or unreadable one never widens it.
+    deadline_at = min((at for at in (str(deadline_at or ""), _owner_deadline_at(ctx)) if parse_deadline_ts(at)),
+                      key=parse_deadline_ts, default=str(deadline_at or ""))
     row = system_review_row(reviewer, effort)
     ask = SystemReviewAsk(goal=str(goal or ""), author_questions=tuple(str(q) for q in author_questions if str(q or "").strip()),
                           reason=str(reason or ""))

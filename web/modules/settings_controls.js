@@ -132,6 +132,7 @@ const BOUND = new Map();         // row id -> the painters of that row on screen
 const ENTRY_QUEUES = new Map();  // list key -> the tail of its entry writes
 const HOST_STATES = new Map();   // host codec -> its last snapshot (`state`: on, off, or why it is neither)
 const SETTINGS_READS = new Set();
+const INTERVAL_WRITES = new Map();  // saved subject -> latest interval press and the timed-out choices still able to land
 
 /** Follow accepted full reads, optionally retiring facts on a genuine failure of the latest shared read. */
 export function onSettingsRead(listener, failed) {
@@ -262,7 +263,7 @@ export function forgetSettingRows() {
     settingsFlight = null;
     readFailed = false;
     firstRead = null;
-    [ROW_STATES, BOUND, ENTRY_QUEUES, HOST_STATES, SETTINGS_READS].forEach((map) => map.clear());
+    [ROW_STATES, BOUND, ENTRY_QUEUES, HOST_STATES, SETTINGS_READS, INTERVAL_WRITES].forEach((map) => map.clear());
 }
 
 /** What the setup contract already says about a row's control (`control.from: 'setup:<name>'`): an option list such
@@ -808,6 +809,58 @@ const fifo = (key, run) => {
 
 /** Send only the recipient answer; the caller receives the server's preview refusal unchanged. */
 export const writeConsent = (body) => fifo(CONFIRMATION_FIELD, () => saveAsApp({ [CONFIRMATION_FIELD]: body?.[CONFIRMATION_FIELD] }));
+
+/* ---- A computer's silence interval (CLIENT_CONTRACT §13; silent_period.js draws its strip) -----------------------------
+   One write per saved subject (the computer's name, destination and trust): what was pressed, whether its answer came
+   and what it said live here, never in a page. A page left before the answer and opened again holds still while the
+   write is out, then reads the settings again and says how it ended, once. The write is sent once, with the three
+   tokens of the read it was pressed on: no retry, no replay on a return and no Undo (the answer carries no receipt).
+   A later press can be refused while an earlier save can still land. Keep those facts separately. */
+
+/** The last interval write of a saved subject, or null. `tokens` are the conditions it was sent with.
+ *  `done` never rejects; `seen` means the page has handled the reply and its readback once. */
+export const intervalWrite = (subject) => INTERVAL_WRITES.get(subject)?.latest || null;
+
+/** The page has handled this press. Keep at most one unresolved write condition per offered interval. */
+export function settleIntervalWrite(write, mayLand) {
+    const state = INTERVAL_WRITES.get(write.subject);
+    if (state?.latest !== write) return;
+    state.latest = null;
+    if (mayLand) state.timeouts.set(write.sec, write.tokens);
+    if (!state.timeouts.size) INTERVAL_WRITES.delete(write.subject);
+}
+
+/** Read unresolved choices: a matching value or changed token settles its warning; null retires a replaced subject. */
+export function pendingIntervalChoices(subject, read = {}) {
+    const state = INTERVAL_WRITES.get(subject);
+    if (!state) return [];
+    for (const [sec, conditions] of state.timeouts) {
+        if (!read || read.value === sec || Object.entries(conditions).some(([key, old]) => {
+            const token = read.tokens?.[key];
+            return typeof token === 'string' && token !== '' && token !== old;
+        })) state.timeouts.delete(sec);
+    }
+    if (!state.latest && !state.timeouts.size) INTERVAL_WRITES.delete(subject);
+    return [...state.timeouts.keys()];
+}
+
+/** Send one interval press of a saved subject with the tokens of the read it was pressed on. Answers the write, or null
+ *  when nothing was sent because a press of the same subject is still out. */
+export function writeInterval({ subject, name, sec, tokens }, api = apiClient) {
+    if (!subject || intervalWrite(subject)?.answered === false) return null;
+    const state = INTERVAL_WRITES.get(subject) || { latest: null, timeouts: new Map() };
+    const write = { subject, name, sec, tokens, answered: false, seen: false };
+    write.done = new Promise((resolve) => resolve(api.engineConnectionSilentPeriod(name, { period_sec: sec, if_unchanged: tokens })))
+        .then((answer) => { write.answer = answer; }, (error) => { write.error = error; })
+        .then(() => {
+            settingsEpoch += 1;  // a read that left before this answer never puts the old interval back
+            write.answered = true;
+            return write;
+        });
+    state.latest = write;
+    INTERVAL_WRITES.set(subject, state);
+    return write;
+}
 
 function entryList(document) {
     let parsed = document;

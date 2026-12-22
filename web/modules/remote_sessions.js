@@ -7,15 +7,20 @@
  * - Each session on another computer has its own Details block (Runs on, "If MacBook Pro goes silent", Sent, Still to
  *   come, Started by, the files still there with "Let them go") and its own foot line while something is not confirmed
  *   (the ring and its word, never colour alone): two workers on one card keep two, an ended one keeps its history.
- * - A press says Applying… until its answer, then that answer's own word (applied, not applied and why, sent and not
- *   confirmed); the choice shown is always the one the engine confirmed.
+ * - A press says Applying… until its answer; then the session's record says where it stands (applied, not applied and
+ *   why, or not confirmed yet and still able to take effect, never sent unless it left), or without that record the
+ *   answer's own word. The choice shown is always the one the engine confirmed; pressed again, it keeps itself over a
+ *   press its record still holds for the other choice, and lengthens nothing. An answer and a listing are ordered by
+ *   the record's own number (`record_revision`), never by which arrived last; when nothing orders them, no choice and
+ *   no end are shown, and a press either holds is said as not known, until a read begun after the answer. An answer
+ *   whose `view` is empty carries no record.
  * - Under the room's bar, in flow: per computer, "<computer> unreachable since 18:38 · …" with Check (a group promises
- *   only what each of its sessions does); after Panic, "N sessions on <computer>: stop asked, not confirmed; …", said at
- *   once from what is known, never behind a read. Its provisional marks belong to those sessions, not later work.
+ *   only what each of its sessions does); after a Panic press, its unconfirmed receipt and the last known session facts
+ *   are said at once, never behind a read. Its provisional marks belong to those sessions, not later work.
  *   After a newer read or a reload, count only the stops Emergency Stop's record still owes (`owed_stops`).
  *
- * Every time is "no later than" or conditional: a confirmed deadline is the engine's promise, and only while that engine
- * runs and stops every process of the session (its `cgroup` boundary). One read serves every room, asking by id only
+ * A current deadline is the engine's promise, conditional on its running and stopping every process (`cgroup`). A lost
+ * connection or failed read leaves the last confirmed deadline. One read serves every room, asking by id only
  * the runs whose place or facts may still change, whether or not a computer is still saved (a removed computer's
  * sessions keep their history, and a stop still owed there is asked about until it is settled). Two sessions under one run id are said as that, never one's
  * policy or controls shown for the other. */
@@ -25,13 +30,13 @@ import { openConfirmDialog } from './confirm_dialog.js';
 import { patchRows, rowFrom, writeText } from './kept_rows.js';
 import { controlIcon } from './page_icons.js';
 import { restoreFocusWithoutReveal } from './scroll_fade.js';
+import { confirmedEnd, endWords, enforcingWords, hhmm, hhmmss, lastDeadlineWords, lastKnownEnd, pressMayHaveMoved,
+    pressNote, sessionPolicyPresentation, STOP_PRICE, stopAsked } from './silent_period.js';
 import { statusMarkHtml } from './status_mark.js';
 import { noticesBelow } from './toast.js';
 import { escapeHtmlAttr as esc } from './utils.js';
 import { fmt, tx, withPassiveLookups } from './i18n.js';
 
-export const STOP_AFTER_MIN = 15;
-export const APPLIES_NOW = 'Applies to this running session now.';
 const READ_EVERY_MS = 30_000;
 const READ_LIFETIME_MS = 20_000;  // one read: a later one never waits behind one that outlived it
 const ASK_AGAIN_MS = 2_000;  // a card naming a run no read answered yet asks at most this often
@@ -40,46 +45,31 @@ const RING = statusMarkHtml('remote-session-ring', { shape: 'ring', hue: 'ink' }
 
 /* ---- Words ---------------------------------------------------------------------------------------------------------- */
 
-/** "18:53" in this Mac's clock from epoch seconds; '' when unknown. */
-export function hhmm(epochSec) {
-    if (!Number.isFinite(Number(epochSec)) || epochSec === null) return '';
-    const at = new Date(Number(epochSec) * 1000);
-    return `${String(at.getHours()).padStart(2, '0')}:${String(at.getMinutes()).padStart(2, '0')}`;
-}
-/** "18:53:07": a confirmed deadline is said to its second (the contract's "stops no later than"). */
-export function hhmmss(epochSec) {
-    const minutes = hhmm(epochSec);
-    return minutes && `${minutes}:${String(new Date(Number(epochSec) * 1000).getSeconds()).padStart(2, '0')}`;
-}
 /** "in 11 min" from now (epoch ms); "now" once it is due. */
 export function inMinutes(epochSec, nowMs = Date.now()) {
     const left = Math.ceil((Number(epochSec) * 1000 - nowMs) / 60_000);
     return left > 0 ? fmt('in {n} min', { n: left }) : tx('now');
 }
-const live = (session) => !session?.ended;
-const confirmedEnd = (session) => (session?.confirmed && session.ends_at !== null && session.ends_at !== undefined ? session.ends_at : null);
+const live = (session) => !session?.ended && session?.state !== 'terminal';
 /** The end its engine promised for all of a session's work: confirmed, where a deadline stops every process (cgroup). */
-const promisedEnd = (session) => (session?.boundary === 'cgroup' ? confirmedEnd(session) : null);
+const promisedEnd = (session) => (session?.boundary === 'cgroup' && !session.engine_not_running ? confirmedEnd(session) : null);
+// A change in membership withdraws the count too. No individual session reply can recalculate the group.
+function notePanicChange(changes, a, b) {
+    const membership = live(a) !== live(b);
+    if (membership || (live(a) && (a.policy !== b.policy || promisedEnd(a) !== promisedEnd(b) || lastKnownEnd(a) !== lastKnownEnd(b)))) {
+        changes.set(a.computer, membership || changes.get(a.computer) === true);
+    }
+}
+const withoutPanicPromises = (lines, changes) => changes.size ? lines.map((line) => (line && changes.has(line.computer)
+    ? { ...line, unconfirmed: changes.get(line.computer) ? null : line.unconfirmed,
+        finishing: null, latest_end: null, ends_unknown: Math.max(1, Number(line.ends_unknown) || 0) } : line)) : lines;
+function invalidatePanicPromises(store, computers) {
+    store.panic = withoutPanicPromises(store.panic, computers);
+    if (store.panicPending) store.panicPending.lines = withoutPanicPromises(store.panicPending.lines, computers);
+}
 /** A recorded place that is another computer: never this one, never an unknown ''. */
 const elsewhere = (place) => typeof place === 'string' && place !== '' && place !== LOCAL;
 const panicTarget = (session) => JSON.stringify([session.computer, session.invocation_id, session.run_id]);
-
-const enforcingWords = (where) => fmt('{where} is stopping it: its deadline came', { where });
-
-/** What ends this session by itself, conditionally: the engine's confirmed deadline and what it stops then, or that
- *  none is confirmed yet. */
-export function endWords(session, where, { sentenceStart = false } = {}) {
-    const end = confirmedEnd(session);
-    if (session?.engine_not_running) return fmt(sentenceStart ? 'Engine not running on {where} — work there may continue, not confirmed'
-        : 'engine not running on {where} — work there may continue, not confirmed', { where });
-    if (session?.deadline_state === 'enforcing') return enforcingWords(where);
-    if (end === null) return tx(sentenceStart ? 'Its end is not confirmed yet' : 'its end is not confirmed yet');
-    const time = hhmm(end);
-    if (session.boundary === 'cgroup') return fmt('Permission ends at {time}; if the {where} engine is running, it stops this work', { time, where });
-    return fmt(session.boundary === 'marker'
-        ? 'Permission ends at {time}; the {where} engine then stops only its marked processes, and work started through other services may go on'
-        : 'Permission ends at {time}; whether the {where} engine then stops all of this work is not confirmed', { time, where });
-}
 
 // A start its engine accepted nothing for ends its record with that refusal's code (`remote_deadline.START_UNACCEPTED`).
 const START_UNACCEPTED = new Set(['run_deadline_unsupported', 'run_deadline_passed']);
@@ -112,131 +102,88 @@ export function endedWords(session) {
     case 'failed': return tx('failed there');
     case 'cancelled': return tx('cancelled there');
     case 'test_session': return tx('a test session, ended there');
-    default: return fmt('ended there ({code})', { code: word });
+    default: return word ? fmt('ended there ({code})', { code: word }) : tx('ended there');
     }
 }
 
 /** Where the session stands there, for its Runs on row. */
-function runsOnWords(session, end, where) {
-    if (session.ended) return endedWords(session);
+function runsOnWords(session, end, where, panicked) {
+    if (!live(session)) return endedWords(session);
+    if (session.listingStale) return end === null ? tx('deadline not confirmed yet') : lastDeadlineWords(hhmmss(end));
+    if (session.engine_not_running) return endWords(session, where);
     if (session.deadline_state === 'enforcing') return enforcingWords(where);
     if (session.deadline_state === 'unknown') return fmt('its deadline there is in a state this computer does not know ({state})',
         { state: session.deadline_word || tx('unnamed') });
     const time = hhmmss(end);
-    const words = end === null ? tx('deadline not confirmed yet') : fmt(session.boundary === 'cgroup' ? 'stops no later than {time}'
+    const words = end === null ? tx('deadline not confirmed yet') : lastKnownEnd(session, panicked) ? lastDeadlineWords(time)
+        : fmt(session.boundary === 'cgroup' ? 'stops no later than {time}'
         : session.boundary === 'marker' ? 'its deadline there is {time}; then only its marked processes stop'
             : 'its deadline there is {time}; whether all of it stops then is not confirmed', { time });
     return session.refused_code ? fmt('its engine did not accept the renewal ({code}); {deadline}',
         { code: session.refused_code, deadline: words }) : words;
 }
 
-/** Whether a Stop of the session is asked (the owner's, Panic's owed one, or this page's Panic): an intent, never a
- *  delivered stop, until its engine says it ended. */
-const stopAsked = (session, panicked = false) => Boolean(session?.stop_owed || session?.stop_requested || panicked);
-
 /** The card's always-visible line while something about the session is not confirmed, with its chip; null otherwise.
- *  `panicked`: this page pressed Panic, so a stop was asked whatever the last read said. */
-export function sessionLine(session, where, { panicked = false } = {}) {
+ *  `panicked`: the page attempted Panic; only the server's record knows if it was received. */
+export function sessionLine(session, where, { panicked = session?.panicked } = {}) {
     if (!session || session.deliveryOnly || !live(session)) return null;
-    const owed = stopAsked(session, panicked);
-    if (session.deadline_state === 'enforcing' && !owed && !session.unreachable_since) {
+    const recorded = stopAsked(session);
+    const stopping = recorded || panicked;
+    const stale = session.listingStale;
+    if (!stale && session.deadline_state === 'enforcing' && !stopping && !session.unreachable_since) {
         return { chip: tx('Stopping'), check: true, text: endWords(session, where) };
     }
-    if (session.refused_code && !(owed || session.engine_not_running || session.unreachable_since)) {
+    if (session.refused_code && !(stale || stopping || session.engine_not_running || session.unreachable_since)) {
         return { chip: tx('Unconfirmed'), check: true, text: fmt('Renewal not accepted there ({code}) · {end}', {
             code: session.refused_code, end: endWords(session, where),
         }) };
     }
-    if (!(owed || session.engine_not_running || session.unreachable_since)) return null;
-    const end = endWords(session, where);
-    return { chip: tx(owed ? 'Stop asked, not confirmed' : 'Unconfirmed'), check: true, text: session.unreachable_since
-        ? fmt('No answer since {time} · {end}', { time: hhmm(session.unreachable_since), end }) : end };
+    if (!(stale || stopping || session.engine_not_running || session.unreachable_since || session.deadline_state === 'unknown')) return null;
+    const end = endWords(session, where, { panicked });
+    const reported = session.unreachable_since ? fmt('No answer since {time} · {end}', { time: hhmm(session.unreachable_since), end }) : end;
+    const status = stale ? fmt('Could not refresh session status · {reported}', { reported }) : reported;
+    return { chip: tx(recorded ? 'Stop asked, not confirmed' : panicked ? 'Panic receipt unconfirmed' : 'Unconfirmed'), check: true,
+        text: stopping ? `${status}. ${tx(STOP_PRICE)}` : status };
 }
 
-/** "Finish on its own until": the saved time, else the next whole half hour at least two hours from now. */
-export function finishUntilOf(session, nowMs = Date.now()) {
-    if (session?.policy === 'finish_until' && Number.isFinite(Number(session.finish_until)) && session.finish_until) return Number(session.finish_until);
-    const half = 30 * 60;
-    return Math.ceil((nowMs / 1000 + 2 * 3600) / half) * half;
+/** What a press that may have moved a deadline leaves on its card until a read begun after it says: the old end is no
+ *  longer the engine's promise and no choice is confirmed. An answer's own `view` says better, when one came. */
+const UNCONFIRMED = Object.freeze({ ends_at: null, confirmed: false, refused_code: '' });
+// A terminal outcome without read-back attests to an end, with no cause or numbered permission record.
+const ENDED_WITHOUT_VIEW = Object.freeze({ ...UNCONFIRMED, state: 'terminal', record_revision: null });
+
+/** What a later read must show changed before a settled press note is out of date: the choice its engine confirmed, the
+ *  press its record holds (another window's, or this one settled there), or a Stop asked since. Never its end, which each
+ *  renewal moves. */
+const choiceSign = (session) => JSON.stringify(session ? [session.policy ?? null, session.finish_until ?? null,
+    Boolean(session.confirmed), Boolean(session.stop_owed), Boolean(session.stop_requested),
+    ...[session.change, session.pending_change].flatMap((change) =>
+        ['policy', 'finish_until', 'at', 'state', 'code'].map((key) => change?.[key] ?? null))] : null);
+
+/** The Details rows of one session, `[label, html]`; permission facts are projected by silent_period.js. */
+export function sessionRows(session, options = {}) {
+    return factRows(session, options).map(([name, value]) => [name, value]);
 }
 
-/** The words for `change`, the owner's last press its engine did not confirm: sent and not confirmed, or not applied and why. */
-export function changeWords(change) {
-    if (!change || typeof change !== 'object' || !change.state) return '';
-    const what = change.policy === 'finish_until' ? finishWords(change.finish_until) : stopWords();
-    const at = change.at ? ` ${fmt('at {time}', { time: hhmm(change.at) })}` : '';
-    if (change.state === 'unknown') return fmt('{what}, sent{at}: whether it applied there is not known; the deadline there has moved on since.', { what, at });
-    return change.state === 'unconfirmed'
-        ? fmt('{what}, sent{at}: its answer did not come, so it is not confirmed; the next read says whether it applies.', { what, at })
-        : fmt('{what}, asked{at}: not applied there{detail}.', { what, at, detail: parenthetical(change.code) });
-}
-
-const finishWords = (until) => fmt('Finish on its own until {time}', { time: hhmm(until) });
-const stopWords = () => fmt('Stop after {n} min', { n: STOP_AFTER_MIN });
-const parenthetical = (value) => (value ? ` (${value})` : '');
-
-const PRESSED = {
-    unreachable: 'Not applied: its computer did not answer',
-    conflict: 'Not applied: the deadline there changed meanwhile',
-    terminal: 'Not applied: it has ended there',
-    enforcing: 'Not applied: its deadline came, and it is being stopped there',
-    unknown: 'Not applied: its deadline there is in a state this computer does not know',
-    record_unavailable: 'Not applied: its engine could not save it; try again',
-    stopping: 'Not applied: its Stop was asked',
-    pending: 'Not applied: an earlier change sent there is not confirmed yet; the next read settles it',
-    moved: 'Sent, not confirmed: the deadline there moved on before this computer read it back; whether it applied is not known',
-    unbound: 'Not applied: this computer cannot prove which engine and store it runs on',
-    clock_unknown: 'Not applied: its engine\'s clock is not measured yet; try again',
-    record_busy: 'Not applied: its record on this computer could not be written; try again',
-    refused: 'Not applied: its engine refused it',
-    unconfirmed: 'Sent, not confirmed: its answer did not come; the next read says whether it applies',
-};
-/** What a press's answer says beside the choice: '' when the engine confirmed it (the choice then shows it). */
-export function pressWords(answer) {
-    const words = PRESSED[answer?.outcome];
-    return typeof words === 'string' ? `${tx(words)}${parenthetical(answer.message || answer.code)}.` : '';
-}
-
-/** A press whose request failed: this Mac's own refusal (4xx) changed nothing; anything else (no answer, a fault after
- *  it may have been sent) leaves its outcome unknown until the next read. */
-export function failedPressWords(error) {
-    const status = Number(error?.status) || 0;
-    const why = String(error?.message || error || '');
-    return status >= 400 && status < 500 ? fmt('Not applied: {why}', { why })
-        : fmt('Not confirmed: its answer did not come{detail}; the next read says what holds there.', { detail: parenthetical(why) });
-}
-
-/** The Details rows of one session, `[label, html]`; only facts the server sent. `note` is what this page's last press
- *  was answered, `asking` that a press waits for its answer, `panicked` that this page pressed Panic. */
-export function sessionRows(session, { computers = null, nowMs = Date.now(), note = '', asking = false, panicked = false } = {}) {
-    return factRows(session, { computers, nowMs, note, asking, panicked }).map(([name, value]) => [name, value]);
-}
-
-function factRows(session, { computers, nowMs = Date.now(), note = '', asking = false, releasing = false, panicked = false }) {
+function factRows(session, { computers, nowMs = Date.now(), note, asking = false, releasing = false,
+    panicked = session?.panicked }) {
     if (!session) return [];
     const where = computers ? (computers.engines || []).find((entry) => entry.name === session.computer)?.label || session.computer : session.computer;
     if (session.deliveryOnly) return [
         [tx('Runs on'), `${computerMarkHtml(session.computer, computers, { size: 12 })} · ${esc(tx('session permission not confirmed'))}`, 'place'],
         [tx('Returned'), esc(stillToComeWords(session, [], where)), 'return'],
     ];
-    const end = confirmedEnd(session);
-    const rows = [[tx('Runs on'), `${computerMarkHtml(session.computer, computers, { size: 12 })} · ${esc(runsOnWords(session, end, where))}`, 'place']];
+    const rows = [[tx('Runs on'), `${computerMarkHtml(session.computer, computers, { size: 12 })} · ${esc(runsOnWords(session, confirmedEnd(session), where, panicked))}`, 'place']];
     if (live(session)) {
-        const until = finishUntilOf(session, nowMs);
-        const stopped = stopAsked(session, panicked);  // its Stop was asked: nothing lengthens it, nothing is offered
-        const off = asking ? ' aria-busy="true" disabled' : stopped ? ' disabled' : '';
-        const choice = (policy, words, attrs = '') => `<button type="button" class="ui-segment${session.policy === policy ? ' active' : ''}" role="radio"`
-            + ` aria-checked="${session.policy === policy}" data-remote-policy="${policy}"${attrs}${off}>${esc(words)}</button>`;
-        const ends = endWords(session, where, { sentenceStart: true });
-        const said = note || (asking ? tx('Applying…') : stopped ? tx('Its Stop was asked: nothing lengthens it any more.')
-            : changeWords(session.change));
-        const policyLabel = fmt('If {computer} goes silent', { computer: MAC_NAME });
-        rows.push([policyLabel, `<div class="ui-segment-group remote-session-policy" role="radiogroup" aria-label="${esc(policyLabel)}"`
-            + ` data-remote-invocation="${esc(session.invocation_id)}">${choice('stop', stopWords())}`
-            + `${choice('finish_until', finishWords(until), ` data-until="${until}"`)}</div>`
-            + `<span class="remote-session-note">${esc(tx(APPLIES_NOW))} ${esc(ends)}.</span>`
-            + `<span class="ui-result" data-remote-result role="status" aria-live="polite"${(note || (!asking && !stopped && changeWords(session.change)))
-                ? ' data-tone="danger"' : ''}>${esc(said)}</span>`, 'policy']);
+        const { title, choices, guidance, result } = sessionPolicyPresentation(session, { where, nowSec: nowMs / 1000, asking, panicked, note });
+        const controls = choices.map(({ name, label, selected, keep, until, disabled }) =>
+            `<button type="button" class="ui-segment${selected ? ' active' : ''}" role="radio"`
+            + ` aria-checked="${selected}" data-remote-policy="${name}"${until === undefined ? '' : ` data-until="${until}"`}`
+            + `${keep ? ' data-remote-keep' : ''}${asking ? ' aria-busy="true"' : ''}${disabled ? ' disabled' : ''}>${esc(label)}</button>`).join('');
+        rows.push([title, `<div class="ui-segment-group remote-session-policy" role="radiogroup" aria-label="${esc(title)}"`
+            + ` data-remote-invocation="${esc(session.invocation_id)}">${controls}</div>`
+            + `<span class="remote-session-note">${esc(guidance)}</span>`
+            + `<span class="ui-result" data-remote-result role="status" aria-live="polite"${result.tone ? ` data-tone="${result.tone}"` : ''}>${esc(result.text)}</span>`, 'policy']);
     }
     const sent = sentWords(session.sent);
     if (sent) rows.push([tx('Sent'), esc(sent), 'sent']);
@@ -351,21 +298,24 @@ export function outageWords(sessions, where, nowMs = Date.now()) {
     const n = group.length;
     const what = n === 1 ? tx('this work') : fmt('these {n} sessions', { n });
     const status = end === null ? fmt('when it stops {what} is not confirmed yet', { what })
-        : fmt('its engine promised to stop {what} by {end}, {remaining}; not confirmed', { what, end: hhmm(end), remaining: inMinutes(end, nowMs) });
-    return fmt(group.some((session) => stopAsked(session)) ? '{where} unreachable since {since} · stop not confirmed, {status}'
+        : group.some((session) => lastKnownEnd(session, session.panicked)) ? fmt('last confirmed deadline for {what}: {end}', { what, end: hhmm(end) })
+            : fmt('its engine promised to stop {what} by {end}, {remaining}; not confirmed', { what, end: hhmm(end), remaining: inMinutes(end, nowMs) });
+    const reported = fmt(group.some((session) => stopAsked(session)) ? '{where} unreachable since {since} · stop not confirmed, {status}'
         : '{where} unreachable since {since} · {status}', { where, since: hhmm(since), status });
+    return group.some((session) => session.listingStale) ? fmt('Last reported: {reported}', { reported }) : reported;
 }
 
-/** Show the number permitted to finish separately from the latest stop bound for all sessions. */
+/** A page's Panic attempt gives no stop receipt. Its aggregate describes only the last known permissions. */
 export function panicLines(panic, label = (name) => name) {
-    return (Array.isArray(panic) ? panic : []).filter((line) => Number(line?.unconfirmed) > 0).map((line) => {
+    return (Array.isArray(panic) ? panic : []).filter((line) => line?.unconfirmed === null || Number(line?.unconfirmed) > 0).map((line) => {
+        const where = line.computer ? label(line.computer) : tx('a computer whose record cannot be read');
+        if (line.unconfirmed === null) return fmt('{where}: Panic receipt unconfirmed; number of sessions and stop time unknown', { where });
         const n = Number(line.unconfirmed);
         const finishing = Number(line.finishing) || 0;
-        const last = line.latest_end ? hhmmss(line.latest_end) : '';
-        const where = line.computer ? label(line.computer) : tx('a computer whose record cannot be read');
-        return fmt(n === 1 ? '{n} session on {where}: stop asked, not confirmed' : '{n} sessions on {where}: stop asked, not confirmed', { n, where })
-            + (finishing ? `; ${fmt('{n} allowed to finish on their own', { n: finishing })}` : '')
-            + (last ? `; ${fmt('the last stops no later than {last}', { last })}`
+        const last = line.latest_end && !(Number(line.ends_unknown) > 0) ? hhmmss(line.latest_end) : '';
+        return fmt(n === 1 ? '{n} session on {where}: Panic receipt unconfirmed' : '{n} sessions on {where}: Panic receipt unconfirmed', { n, where })
+            + (finishing ? `; ${fmt('previously allowed to finish on their own: {n}', { n: finishing })}` : '')
+            + (last ? `; ${fmt('latest recorded deadline: {last}', { last })}`
                 : finishing || Number(line.ends_unknown) > 0 ? `; ${tx('when the last stops is not confirmed yet')}` : '');
     });
 }
@@ -387,8 +337,10 @@ function storeFor(api) {
     let store = stores.get(api);
     if (!store) {
         store = { sessions: [], panic: [], at: 0, reading: null, since: 0, seq: 0, readingSeq: 0, adopted: 0, listeners: new Set(),
-            panicPending: null, panicTargets: new Set(), onPanic: null, onLanguage: null,
+            panicPending: null, panicTargets: new Set(), onPanic: null, onLanguage: null, offClose: null,
+            staleThrough: 0,  // a session needs its own observation from a listing begun after a loss or failure
             asking: new Set(), releasing: new Set(),  // independent actions by invocation across rooms
+            pressed: new Map(),  // invocation -> answer and its listing fence (adopt)
             pollOrder: new Set(),  // eligible visible ids in the order they are due to be asked
             owed: new Map(),  // computer -> stops Emergency Stop's own record still owes there (runs and run-id-less starts); null: unread
             places: new Map(),  // run id -> last addressed custody fact (place and return, not policy)
@@ -401,6 +353,9 @@ function storeFor(api) {
     return store;
 }
 const notify = (store) => { for (const listener of [...store.listeners]) listener(); };
+/** The session a press was for, as the page now holds it (after its answer's view, if one came); null if none is listed. */
+const sessionFor = (store, invocation) => store.sessions.find((session) => session.invocation_id === invocation)
+    || [...store.facts.values()].find((session) => session.invocation_id === invocation) || null;
 
 /** What came back for a run, from its own addressed record (`places`, asked by id) and for the session that record
  *  binds; never a live permission row's `returned`, which may be older than the delivery. undefined until it is read. */
@@ -431,9 +386,111 @@ function runsToAsk(store) {
     const batch = new Set([...store.pollOrder].slice(0, RUNS_PER_READ));
     return [...ids].filter((id) => batch.has(id));
 }
-function adopt(store, answer) {
-    store.sessions = (Array.isArray(answer?.sessions) ? answer.sessions : []).filter((session) => session?.run_id);
-    store.panic = Array.isArray(answer?.panic) ? answer.panic : [];
+// Identity and file facts from _listing, plus this page's observation order; permission merges do not replace them.
+const LISTING_ONLY = ['invocation_id', 'run_id', 'started_here', 'files_waiting', 'listingSeq'];
+// Marked beside the record, not written in it (remote_deadline._load), and never taken back: a Stop asked.
+const STOP_INTENTS = ['stop_owed', 'stop_requested'];
+/** Whether a press's answer carries a record (remote_deadline.view, never empty). */
+const isRecord = (view) => Boolean(view) && typeof view === 'object' && !Array.isArray(view) && Object.keys(view).length > 0;
+/** Where a copy of a record stands in that record's history: each write there numbers it (`record_revision`). A copy
+ *  without a number (missing or null: an older host, or a record not written since numbering began) orders nothing. */
+const revisionOf = (facts) => (Number.isSafeInteger(facts?.record_revision) && facts.record_revision > 0 ? facts.record_revision : null);
+const sameFacts = (a, b) => a === b || (Boolean(a) && Boolean(b) && typeof a === 'object' && typeof b === 'object'
+    && Object.keys(a).length === Object.keys(b).length && Object.keys(a).every((key) => sameFacts(a[key], b[key])));
+/** Which of two copies of one record was read later there: > 0 the answer, < 0 the listing, 0 the same write, NaN
+ *  unknown. Stop markers are read separately from the record; they cannot order the two copies. */
+function readOrder(listed, view) {
+    const [answered, read] = [revisionOf(view), revisionOf(listed)];
+    // A bare terminal outcome has no revision or cause to defend against a bound terminal record.
+    if (read === null && !live(listed) && !listed.ended && view.ended) return 1;
+    return answered !== null && read !== null ? answered - read : NaN;
+}
+/** Of the presses two copies hold, the one registered later there (each press replaces the one before it in its
+ *  record); the listing's when they are the same press. */
+const latestPress = (listed, answered) => (listed && answered && Number(answered.at) > Number(listed.at) ? answered : listed || answered || null);
+/** Two copies of one permission. Terminal cannot go back to live; Stop markers join independently of the revision.
+ *  The first copy owns membership and listing-only facts. Without an order the listing stands, except an overlapping
+ *  POST may have moved the end: expose neither its choice nor its end until a read begun after its answer. */
+function withPermissionView(listed, view, overlappingPress = true) {
+    if (!isRecord(view)) return listed;
+    const intents = Object.fromEntries(STOP_INTENTS.map((key) => [key, Boolean(listed[key] || view[key])]));
+    const order = live(listed) === live(view) ? readOrder(listed, view) : live(listed) ? 1 : -1;
+    if (order > 0) {
+        const permission = Object.fromEntries(Object.entries(view).filter(([key]) => !LISTING_ONLY.includes(key)));
+        return { ...listed, ...permission, ...intents, pending_change: view.pending_change ?? null, unordered: view.unordered === true };
+    }
+    if (order < 0 || !live(listed) || !overlappingPress || (order === 0 && Object.keys(view).every((key) => STOP_INTENTS.includes(key) || LISTING_ONLY.includes(key)
+        || sameFacts(view[key], listed[key])))) return { ...listed, ...intents };
+    return { ...listed, ...intents, ...UNCONFIRMED, change: latestPress(listed.change, view.change), pending_change: null, unordered: true };
+}
+
+function updateSessionFacts(store, merge) {
+    store.sessions = store.sessions.map(merge);
+    for (const [id, session] of store.facts) {
+        const facts = merge(session);
+        store.facts.set(id, facts);
+        if (!live(facts)) store.panicTargets.delete(panicTarget(facts));
+    }
+}
+/** Weigh the answer against the listing on screen and reads begun before it. A bare permission conflict confirms
+ *  refusal but cannot say whether the session still belongs in the computer's count. */
+function applyView(store, target, view, conflict) {
+    const { invocation_id: invocation, run_id: run } = target;
+    const different = new Map();
+    const membershipUnknown = conflict || store.pressed.get(invocation)?.membershipUnknown === true;
+    if (membershipUnknown || (view === ENDED_WITHOUT_VIEW && live(sessionFor(store, invocation) || target))) different.set(target.computer, true);
+    updateSessionFacts(store, (session) => {
+        if (session.invocation_id !== invocation) return session;
+        const facts = withPermissionView(session, view);
+        notePanicChange(different, session, facts);
+        return facts;
+    });
+    store.pressed.set(invocation, { seq: store.seq, run, view, different, membershipUnknown });
+    if (conflict && store.panicPending) store.panicPending.before = store.seq;
+    invalidatePanicPromises(store, different);
+}
+const sessionsByKey = (rows) => new Map(rows.map((row) => [panicTarget(row), row]));
+
+function observeSession(store, session, seq) {
+    const mark = store.pressed.get(session.invocation_id);
+    if (mark && seq > mark.seq) store.pressed.delete(session.invocation_id);
+    const facts = mark && seq <= mark.seq ? withPermissionView(session, mark.view) : session;
+    return { ...facts, listingSeq: Math.max(session.listingSeq || 0, seq) };
+}
+
+/** The newest-issued listing owns membership, file facts and counts. Any in-lifetime answer may reveal a higher record
+ *  revision, a terminal or a Stop, but can revise only the same bound session and never its listing-only facts. */
+function adopt(store, answer, seq) {
+    const rows = answer.sessions.filter((session) => session?.run_id);
+    // Keep the separate stop ledger. A reconciled row can invalidate a computer's aggregate, never recount it.
+    const different = new Map(), pending = new Map();
+    if (seq <= store.adopted) {
+        const reported = sessionsByKey(rows);
+        updateSessionFacts(store, (known) => {
+            const row = reported.get(panicTarget(known));
+            if (!row) return known;
+            const facts = observeSession(store, withPermissionView(known, row, false), seq);
+            notePanicChange(different, known, facts);
+            return facts;
+        });
+        invalidatePanicPromises(store, different);
+        return;
+    }
+    store.adopted = seq;
+    adoptListing(answer);
+    const known = sessionsByKey([...store.sessions, ...store.facts.values()]);
+    store.sessions = rows.map((session) => {
+        const prior = known.get(panicTarget(session));
+        const facts = observeSession(store, withPermissionView(session, prior, false), seq);
+        notePanicChange(different, session, facts);
+        if (store.panicPending && prior) notePanicChange(pending, prior, facts);
+        return facts;
+    });
+    // A read started before the POST can miss its session row and still carry its stale aggregate.
+    for (const mark of store.pressed.values()) if (seq <= mark.seq) {
+        for (const [computer, membership] of mark.different) if (membership) different.set(computer, true);
+    }
+    store.panic = withoutPanicPromises(answer.panic, different);
     store.owed = new Map((Array.isArray(answer?.connections) ? answer.connections : []).filter((row) => row?.name)
         .map((row) => [String(row.name), row.owed_stops.runs + row.owed_stops.starts]));
     for (const place of Array.isArray(answer?.places) ? answer.places : []) {
@@ -442,24 +499,28 @@ function adopt(store, answer) {
         store.places.set(id, place);
         if (place.computer) store.facts.delete(id);  // this batch answers its binding, including absence of a session
     }
-    const listed = new Map();  // run id -> how many listed sessions carry it
-    for (const session of store.sessions) listed.set(String(session.run_id), (listed.get(String(session.run_id)) || 0) + 1);
-    store.ambiguous = new Set([...listed].filter(([, n]) => n > 1).map(([id]) => id));
+    const listed = new Set();
+    store.ambiguous.clear();
     for (const session of store.sessions) {
         const id = String(session.run_id);
         const place = store.places.get(id);
-        if (place?.invocation_id && (place.invocation_id !== session.invocation_id || place.computer !== session.computer)) {
+        if (listed.has(id) || (place?.invocation_id && (place.invocation_id !== session.invocation_id || place.computer !== session.computer))) {
             store.ambiguous.add(id);
         }
+        listed.add(id);
         if (store.ambiguous.has(id) || place?.computer === LOCAL) store.facts.delete(id);
         else store.facts.set(id, session);
         if (!live(session)) store.panicTargets.delete(panicTarget(session));
     }
-    const keep = new Set([...store.sessions.map((session) => String(session.run_id)),
-        ...[...store.wanted.values()].flatMap((runs) => [...runs])]);
-    for (const map of [store.places, store.facts]) for (const id of [...map.keys()]) if (!keep.has(id)) map.delete(id);
+    const keep = new Set([...listed, ...[...store.wanted.values()].flatMap((runs) => [...runs])]);
+    for (const map of [store.places, store.facts]) for (const id of map.keys()) if (!keep.has(id)) map.delete(id);
+    for (const [id, mark] of store.pressed) if (seq > mark.seq && store.facts.get(String(mark.run))?.invocation_id !== id) store.pressed.delete(id);
+    if (store.panicPending) {
+        if (seq > store.panicPending.before) store.panicPending = null;
+        else store.panicPending.lines = withoutPanicPromises(store.panicPending.lines, pending);
+    }
 }
-/** One read, adopted only when no newer one was. A read that outlived its lifetime is never waited for, and one begun
+/** One bounded read. A read that outlived its lifetime is never waited for, and one begun
  *  no later than read `after` (the last one begun before Panic) is never joined. */
 function readSessions(store, api, { after = 0 } = {}) {
     if (store.reading && store.readingSeq > after && Date.now() - store.since < READ_LIFETIME_MS) return store.reading;
@@ -470,15 +531,9 @@ function readSessions(store, api, { after = 0 } = {}) {
         try {
             const answer = await withinRequestLifetime((signal) => api.engineConnections({ runs, signal }),
                 { lifetimeMs: READ_LIFETIME_MS });
-            // Only a complete answer changes what the page says (pagePoll), the newest one only.
             if (!completeListing(answer)) throw new Error('incomplete listing');
-            if (seq > store.adopted) {
-                store.adopted = seq;
-                adoptListing(answer);  // this computer's own name, with the answer's other facts
-                adopt(store, answer);
-                if (store.panicPending && seq > store.panicPending.before) store.panicPending = null;
-            }
-        } catch { /* the last answer stands; a card never claims more than it said */ }
+            adopt(store, answer, seq);
+        } catch { store.staleThrough = Math.max(store.staleThrough, seq); }
         if (store.reading === reading) store.reading = null;
         store.at = Date.now();
         notify(store);
@@ -495,8 +550,8 @@ function readSessions(store, api, { after = 0 } = {}) {
 // per half minute on an install with no remote computer, and every way of judging that wrong hid an unconfirmed
 // Emergency Stop (four review rounds, R19-R22); a read that always comes back heals any transient wrong answer on its
 // next tick. What a read may change on screen: only a complete answer (every member an array, the stop ledger read)
-// replaces the known lines and the cards' facts; a failed or non-2xx read, a body short of a member or an unread ledger
-// changes nothing, and an older answer never replaces a newer one (`adopted`).
+// replaces the known lines and the cards' facts. Failure keeps their content and marks its permission as last known.
+// Membership follows request order; a permission follows its own record (`adopt`).
 const wholeCount = (value) => Number.isInteger(value) && value >= 0;
 const completeListing = (answer) => Boolean(answer) && answer.stop_ledger_read === true
     && typeof answer.this_computer === 'string'  // the published shape names this computer: a body without it is short
@@ -528,7 +583,7 @@ const attribute = (node, name, value) => {
 
 function copyControl(button, fresh) {
     writeText(button, fresh.textContent);
-    for (const name of ['class', 'aria-checked', 'aria-busy', 'data-until']) attribute(button, name, fresh.getAttribute(name));
+    for (const name of ['class', 'aria-checked', 'aria-busy', 'data-until', 'data-remote-keep']) attribute(button, name, fresh.getAttribute(name));
     if (button.disabled !== fresh.disabled) button.disabled = fresh.disabled;
 }
 
@@ -582,7 +637,7 @@ function checkControl(line, computer, text, className) {
  * `latest()` is the room's newest state body (its `computers`); `page` holds the bar's note (Main) or status bar.
  */
 export function createRemoteSessions({ page, records = new Map(), latest = () => null, api = apiClient,
-    win = globalThis.window, ask = openConfirmDialog } = {}) {
+    win = globalThis.window, ws = null, ask = openConfirmDialog } = {}) {
     const doc = page?.ownerDocument;
     if (!doc) return { update() {}, destroy() {} };
     const store = storeFor(api);
@@ -608,7 +663,12 @@ export function createRemoteSessions({ page, records = new Map(), latest = () =>
             const returned = returnedFor(place, session);
             if (store.ambiguous.has(id)) out.set(`ambiguous:${id}`, { key: `ambiguous:${id}`, run: id });
             else if (session && elsewhere(session.computer)) {
-                out.set(session.invocation_id, { key: session.invocation_id, session: { ...session, returned } });
+                // A write still waiting, or its reply while this page still awaits a post-Panic read, cannot promise an end.
+                const panicked = store.panicTargets.has(panicTarget(session));
+                const moving = store.asking.has(session.invocation_id) || (store.panicPending && store.pressed.has(session.invocation_id) && panicked);
+                const listingStale = session.listingSeq <= store.staleThrough || store.pressed.get(session.invocation_id)?.membershipUnknown === true;
+                out.set(session.invocation_id, { key: session.invocation_id, session: { ...session, returned, panicked,
+                    listingStale, ...(moving ? { ends_at: null, refused_code: '' } : null) } });
             } else if (returned && elsewhere(place?.computer)) {
                 const key = `delivery:${id}`;
                 out.set(key, { key, session: { computer: place.computer, returned, deliveryOnly: true } });
@@ -625,9 +685,18 @@ export function createRemoteSessions({ page, records = new Map(), latest = () =>
         if (node !== cursor && !(cursor === null && node.parentElement === parent && !node.nextElementSibling)) parent.insertBefore(node, cursor);
         return node.nextElementSibling || null;
     };
-    const lastNote = (key) => {
+    // What a press said, until the first read begun after its answer: that read's facts then speak instead of a warning
+    // ("the next read says"), and of a settled refusal only once they show a fresh fact of its choice (`choiceSign`:
+    // another window's press, its record settling one, a Stop asked). A poll that shows nothing new keeps the refusal
+    // until the next press. A press whose answer carried its record says nothing here: that record's `change` speaks,
+    // and once a read begun after the press is adopted that record is current, so it is said beside a refusal that stays.
+    const lastNote = (key, session) => {
         const note = notes.get(key);
-        return !note ? '' : 'error' in note ? failedPressWords(note.error) : pressWords(note.answer);
+        const said = pressNote(note);
+        if (!note || session.listingSeq <= note.seq) return said;
+        if (said.tone === 'danger' && note.sign === choiceSign(session)) return { ...said, alone: false };
+        notes.delete(key);
+        return pressNote(null);
     };
 
     // Once one of a card's runs is on another computer, each delegated row names the computer its own recorded run
@@ -660,7 +729,7 @@ export function createRemoteSessions({ page, records = new Map(), latest = () =>
         const foot = record.footEl || null;
         const keys = new Set(entries.map((entry) => entry.key));
         const lines = new Map(entries.filter((entry) => entry.session).map((entry) => [entry.key,
-            sessionLine(entry.session, label(entry.session.computer), { panicked: store.panicTargets.has(panicTarget(entry.session)) })]).filter(([, said]) => said));
+            sessionLine(entry.session, label(entry.session.computer))]).filter(([, said]) => said));
         for (const node of ownChildren(details, 'remote-session-facts')) if (!keys.has(node.dataset?.remoteSession)) node.remove();
         for (const node of ownChildren(foot, 'remote-session-line')) if (!lines.has(node.dataset?.remoteSession)) node.remove();
         let cursor = details?.children?.[1] || null;
@@ -670,8 +739,8 @@ export function createRemoteSessions({ page, records = new Map(), latest = () =>
                 const block = keyed(details, 'remote-session-facts', key, 'dl');
                 block.classList.add('chat-live-facts');
                 cursor = placed(details, block, cursor);
-                const rows = session ? factRows(session, { computers, note: lastNote(key), asking: store.asking.has(key),
-                    releasing: store.releasing.has(key), panicked: store.panicTargets.has(panicTarget(session)) }) : [[tx('Runs on'),
+                const rows = session ? factRows(session, { computers, note: lastNote(key, session), asking: store.asking.has(key),
+                    releasing: store.releasing.has(key) }) : [[tx('Runs on'),
                     esc(fmt('{computer}: more than one session there carries this run id, so this computer cannot tell which is this one; nothing is offered for it',
                         { computer: computerLabelOf(placeOf(run)) })), 'place']];
                 patchRows(block, rows, factPainter);
@@ -704,10 +773,13 @@ export function createRemoteSessions({ page, records = new Map(), latest = () =>
             if (!silent.has(session.computer)) silent.set(session.computer, []);
             silent.get(session.computer).push(session);
         }
+        // A pending Emergency Stop adds its lines to what is known owed, never in place of it.
+        const panicWords = [...new Set([...(store.panicPending ? panicLines(store.panicPending.lines, label) : []),
+            ...owedPanicLines(store.owed, label)])];
+        // What waiting costs, once: the interval is each session's own, so no one time is said for all of them.
         const lines = [...[...silent].map(([computer, group]) => ({ computer, words: outageWords(group, label(computer)) })),
-            // A pending Emergency Stop adds its lines to what is known owed, never in place of it.
-            ...[...new Set([...(store.panicPending ? panicLines(store.panicPending.lines, label) : []),
-                ...owedPanicLines(store.owed, label)])].map((words) => ({ computer: '', words }))];
+            ...panicWords.map((words) => ({ computer: '', words })),
+            ...(panicWords.length ? [{ computer: '', words: tx(STOP_PRICE) }] : [])];
         if (!lines.length || !host) { removeBanner(); return; }
         if (!banner) {
             banner = doc.createElement('div');
@@ -745,27 +817,39 @@ export function createRemoteSessions({ page, records = new Map(), latest = () =>
         }
     }
 
-    // Keep the facts rather than their rendered text: the answer's word follows the interface language as well.
-    async function act(call, invocation = '') {
+    // Keep the facts rather than their rendered text: the answer's word follows the interface language as well. A note is
+    // stamped with the newest read begun by then, so only a read begun after it can say more, and with the choice it was
+    // said beside (`lastNote`). A press that may have moved a deadline (`moves`) stays unread, however it ended, until such
+    // a read is adopted (`applyView`): its own answer's `view` says where the session stands unless a listing is a later
+    // copy of its record; without one (no answer, a fault after it may have been sent, an outcome that does not say the
+    // press changed nothing) the card holds no end and no choice until that read, never an older one.
+    async function act(call, invocation = '', { moves = false } = {}) {
+        const target = invocation && sessionFor(store, invocation);
         if (invocation) notes.delete(invocation);
+        let note;
         try {
             const answer = await call();
-            if (invocation) notes.set(invocation, { answer });
-            if (invocation && answer?.view) {
-                for (const [id, session] of store.facts) if (session.invocation_id === invocation) store.facts.set(id, { ...session, ...answer.view });
-            }
+            // A record is a non-empty object (remote_deadline.view): an empty or malformed `view` carries none, and the
+            // answer is then said as one without its record.
+            note = { answer: answer && typeof answer === 'object' && 'view' in answer && !isRecord(answer.view) ? { ...answer, view: undefined } : answer };
         } catch (error) {
-            if (invocation) notes.set(invocation, { error });  // no answer is no refusal: unknown
+            note = { error };
         }
+        const view = note.answer?.view;
+        const conflict = moves && note.error?.status === 409;
+        if (target && (view || moves)) applyView(store, target, view || (note.answer?.outcome === 'terminal' ? ENDED_WITHOUT_VIEW
+            : pressMayHaveMoved(note) ? UNCONFIRMED : null), conflict);
+        if (invocation) notes.set(invocation, { ...note, seq: store.seq, sign: choiceSign(sessionFor(store, invocation)) });
     }
     async function setPermission(invocation, body) {
         store.asking.add(invocation);
-        const pending = act(() => api.remoteSessionPermission(invocation, body), invocation);
+        const pending = act(() => api.remoteSessionPermission(invocation, body), invocation, { moves: true });
         notify(store);
         try { await pending; } finally {
             store.asking.delete(invocation);
             notify(store);
-            await readSessions(store, api);
+            // Never join a read that began before the answer: it may still carry the session as it was.
+            await readSessions(store, api, { after: store.seq });
         }
     }
     async function releaseCopy(invocation) {
@@ -792,12 +876,15 @@ export function createRemoteSessions({ page, records = new Map(), latest = () =>
         await readSessions(store, api);
     }
     // The mounted radio keeps focus through a repaint, but a gesture cannot acquire the new offer on that node
-    // (or on the replacement under the pointer). Carry the pressed target and exact payload, never the translated label.
+    // (or on the replacement under the pointer). Carry the pressed target, its exact payload and whether it keeps the
+    // confirmed choice, never the translated label. The selected choice sends only while it keeps itself over a press
+    // its record still holds for the other (`data-remote-keep`).
     const policyControl = (event) => event.target?.closest?.('[data-remote-policy]');
     const permissionOffer = (button) => {
-        if (!button || button.disabled || button.getAttribute('aria-checked') === 'true') return null;
+        const keep = Boolean(button?.hasAttribute('data-remote-keep'));
+        if (!button || button.disabled || (button.getAttribute('aria-checked') === 'true' && !keep)) return null;
         const invocation = button.closest('[data-remote-invocation]')?.dataset.remoteInvocation;
-        return invocation ? { button, invocation, policy: button.dataset.remotePolicy, until: button.dataset.until } : null;
+        return invocation ? { button, invocation, policy: button.dataset.remotePolicy, until: button.getAttribute('data-until'), keep } : null;
     };
     let pointerOffer = null, keyOffer;
     const onPointerDown = (event) => {
@@ -820,8 +907,8 @@ export function createRemoteSessions({ page, records = new Map(), latest = () =>
             const offer = permissionOffer(button);
             // Keyboard/assistive clicks with no observed key press use the current offer. A held pointer or key must
             // still name the same command. A Stop/Panic read disables immediately, even during an unchanged gesture.
-            if (!offer || !page.contains(button) || (pressed !== undefined && (pressed?.button !== button
-                || pressed.invocation !== offer.invocation || pressed.policy !== offer.policy || pressed.until !== offer.until))) return;
+            if (!offer || !page.contains(button) || (pressed !== undefined && (pressed?.button !== button || pressed.invocation !== offer.invocation
+                || pressed.policy !== offer.policy || pressed.until !== offer.until || pressed.keep !== offer.keep))) return;
             const { invocation, policy, until } = offer;
             const body = policy === 'finish_until' ? { policy, finish_until: Number(until) } : { policy: 'stop' };
             if (!store.asking.has(invocation)) void setPermission(invocation, body);
@@ -847,7 +934,10 @@ export function createRemoteSessions({ page, records = new Map(), latest = () =>
     if (!store.onPanic) {
         store.onPanic = () => {
             const before = store.seq;  // every read begun so far may be held by a lost connection
-            store.panicPending = { before, lines: store.panic };
+            // A press pending or not read back may have changed a deadline and a Finish choice since the summary was read.
+            const moving = new Map(store.sessions.filter((session) => live(session)
+                && (store.asking.has(session.invocation_id) || store.pressed.has(session.invocation_id))).map((session) => [session.computer, false]));
+            store.panicPending = { before, lines: withoutPanicPromises(store.panic, moving) };
             for (const session of store.sessions) {
                 if (live(session) && session.started_here !== false) store.panicTargets.add(panicTarget(session));
             }
@@ -860,6 +950,10 @@ export function createRemoteSessions({ page, records = new Map(), latest = () =>
         win?.addEventListener?.('ouro:panic', store.onPanic);
         win?.addEventListener?.('ouro:language-changed', store.onLanguage);
     }
+    // The page's socket can close before the next scheduled read notices. Neither close nor reopen starts a read.
+    const onClose = () => { store.staleThrough = store.seq; notify(store); };
+    store.offClose ||= ws?.on?.('close', onClose);
+    if (ws?.isConnected?.() === false) onClose();
     // Every half minute the page's one timer reads the runs by id, never the cards' history (pagePoll).
     // A room that mounts says at once what the page already knows (its lines; its cards come with update()).
     paint();
@@ -889,6 +983,9 @@ export function createRemoteSessions({ page, records = new Map(), latest = () =>
             store.wanted.delete(room);
             pagePoll(store, api);
             if (!store.listeners.size) {
+                if (store.offClose) store.staleThrough = store.seq;  // connection history while no room listens is unknown
+                store.offClose?.();
+                store.offClose = null;
                 win?.removeEventListener?.('ouro:panic', store.onPanic);
                 win?.removeEventListener?.('ouro:language-changed', store.onLanguage);
             }

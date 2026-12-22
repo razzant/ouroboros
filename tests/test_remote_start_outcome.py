@@ -1,4 +1,5 @@
 """Remote start outcomes with in-memory records and inert stand-ins for all transport/effects."""
+import json
 import time
 from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
@@ -52,7 +53,7 @@ def test_remote_start_keeps_permission_and_copy_unless_nonstart_is_proven(monkey
 
     monkeypatch.setattr(ClaudexorGateway, 'start_run', post)
     if case == 'competing_mark':
-        def other_posting_mark(*_):
+        def other_posting_mark(*_, **_kw):
             records['inv']['posted'] = 200
             raise deadline._unsent('remote_start_stopped', 'this call did not POST', posted=100)
         monkeypatch.setattr(deadline, 'note_posting', other_posting_mark)
@@ -181,7 +182,7 @@ def _custody_store(monkeypatch, rows, emitted, on_staging=None):
     monkeypatch.setattr(delegate_custody, 'emit', emit)
 
 
-def _fresh_gateway(monkeypatch, records, effects):
+def _recording_gateway(monkeypatch, records):
     ref = dict(_REF)
     gateway = object.__new__(remote_engines.RemoteEngineGateway)
     gateway.tunnel, gateway.engine_ref, gateway._store_identity = ref, ref, 'store'
@@ -203,6 +204,11 @@ def _fresh_gateway(monkeypatch, records, effects):
     monkeypatch.setattr(deadline, 'stop_wanted', lambda *_: False)
     monkeypatch.setattr(remote_identity, 'installation_id', lambda: 'fixture-install')
     monkeypatch.setattr(model_wait, 'current_model_wait', lambda: None)
+    return gateway
+
+
+def _fresh_gateway(monkeypatch, records, effects):
+    gateway = _recording_gateway(monkeypatch, records)
     monkeypatch.setattr(remote_engines, 'admit_new_work', lambda *a, **k: effects.append('admit'))
     monkeypatch.setattr(gateway, '_prepare_start', lambda _request, _key, *, prepared_transfer=None: {
         '_staged_folder': {'created': True, 'folder': 'fixture'},
@@ -216,6 +222,300 @@ def _fresh_gateway(monkeypatch, records, effects):
 
     monkeypatch.setattr(ClaudexorGateway, 'start_run', post)
     return gateway
+
+
+def _saved_engine_settings(monkeypatch, gateway):
+    from ouroboros import remote_session_policy
+
+    ref = gateway.engine_ref
+    row = {'name': ref['connection'], 'ssh_host': ref['ssh_host'], 'engine_home': ref['engine_home'], 'trusted': True}
+    settings = {remote_engines.ENGINE_CONNECTIONS_KEY: [row],
+                remote_engines.TRUST_KEY: {row['name']: {'store': ref['store'], 'principal': ref['principal']}}}
+    monkeypatch.setattr(remote_session_policy, 'live_session_settings', lambda: (settings, None))
+    monkeypatch.setattr(remote_session_policy, '_live_session_document', lambda: None)
+    return row
+
+
+@pytest.mark.parametrize('case', ['before_transfer', 'removed', 'removal_unknown', 'existing_copy', 'direct_workspace',
+                                  'transfer_unconfirmed'])
+def test_remote_start_refusal_receipt_distinguishes_run_send_and_transfer(monkeypatch, case):
+    from ouroboros import delegate_continuation, engine_facts
+    from ouroboros.tools import delegate
+
+    records, effects = {}, []
+    gateway = _recording_gateway(monkeypatch, records)
+    row = _saved_engine_settings(monkeypatch, gateway)
+    monkeypatch.setattr(store, 'open_store', lambda *a, **k: nullcontext(_Txn({})))
+    monkeypatch.setattr(gateway, '_record_phase', lambda _, phase: effects.append(phase))
+    monkeypatch.setattr(gateway, 'serves', lambda *_: False)
+    monkeypatch.setattr(gateway, '_request', lambda *_a, **_k: pytest.fail('must not contact the control API'))
+    if case == 'before_transfer':
+        row['enabled'] = False
+
+    def transfer():
+        effects.append('transfer')
+        if case == 'transfer_unconfirmed':
+            raise ClaudexorUnavailable('remote_staging_unconfirmed', 'The remote host did not confirm the staged copy.')
+        row['enabled'] = False
+        if case == 'direct_workspace':
+            return {'prompt': 'no uploaded inputs'}
+        return {'prompt': 'p', '_staged_folder': {'created': case != 'existing_copy', 'folder': '/fixture/inv'}}
+
+    def cleanup(*_a, **_k):
+        effects.append('cleanup')
+        if case == 'removal_unknown':
+            raise ClaudexorUnavailable('remote_ssh_timeout', 'disconnected before cleanup answered')
+
+    monkeypatch.setattr(remote_engines, 'run_ssh', cleanup)
+    with pytest.raises(ClaudexorUnavailable) as exc:
+        gateway.start_run({}, idempotency_key='inv', prepared_transfer=transfer)
+    failure = exc.value
+    code = 'remote_staging_unconfirmed' if case == 'transfer_unconfirmed' else 'remote_engine_disabled'
+    assert failure.unsent is True and failure.code == code
+    assert effects == ([] if case == 'before_transfer' else ['staging', 'transfer'] + (
+        ['posting'] if case != 'transfer_unconfirmed' else []) + (
+        ['cleanup'] if case in {'removed', 'removal_unknown'} else []))
+    if case == 'before_transfer':
+        assert not records
+    else:
+        assert records['inv']['state'] == 'terminal' and records['inv']['ended'] == code
+        assert not records['inv'].get('posted')
+
+    monkeypatch.setattr(delegate_continuation, 'settle_pre_admission_continuation_rejection', lambda *a, **k: None)
+    monkeypatch.setattr(delegate, 'close_unsent_start', lambda *a: True)
+    monkeypatch.setattr(delegate, '_retire_orphaned_registration', lambda *a, **k: {})
+    monkeypatch.setattr(delegate.custody, 'custody_root', lambda _: 'fixture-drive')
+    monkeypatch.setattr(engine_facts, 'engine_pool_line', lambda: '')
+    result = delegate._settle_failed_start(
+        SimpleNamespace(task_id='task', task_metadata={}), gateway, failure, recovering=False, start_attempted=True,
+        requested=True, invocation_id='inv', owned_project_id='', project_persistent=False, history_facts=None,
+        registration_resolution=None, snapshot_id='')
+    receipt = json.loads(result.text)
+    assert receipt['reason'] == code and receipt['definitely_unrun'] is True and 'pending_invocation_id' not in receipt
+    detail = receipt['detail']
+    assert ('nothing was sent' in detail.lower()) is (case == 'before_transfer')
+    assert ('This call did not send a run-creation request.' in detail) is (case != 'before_transfer')
+    assert ('had already been staged' in detail) is (case in {'removed', 'removal_unknown', 'existing_copy'})
+    assert ('did not confirm the staged copy' in detail) is (case == 'transfer_unconfirmed')
+    assert ('was removed again' in detail) is (case == 'removed')
+    assert ('Removal of the staged copy at /fixture/inv could not be confirmed.' in detail) is (case == 'removal_unknown')
+
+
+@pytest.mark.parametrize('change, period', [
+    ('shorten', 3600), ('lengthen', 7200), ('withdraw-trust', None), ('replace-store', None), ('unreadable', None),
+    ('launch-only', 900), ('drop-disk-keep-launch', 900), ('test-session-consent', 900),
+])
+def test_legacy_posting_checks_live_trust_and_period_together(tmp_path, monkeypatch, change, period):
+    from ouroboros import config, remote_session_policy, settings_integrity
+
+    records, effects, emitted, reads = {}, [], [], []
+    gateway = _recording_gateway(monkeypatch, records)
+    monkeypatch.setattr(gateway, 'serves', lambda *_: False)
+    _custody_store(monkeypatch, _requested_rows(), emitted)
+    path = tmp_path / 'settings.json'
+    monkeypatch.setattr(config, 'SETTINGS_PATH', path)
+    subject = {key: _REF[key] for key in ('ssh_host', 'engine_home', 'store', 'principal')}
+    row = {'name': 'fixture', **{key: subject[key] for key in ('ssh_host', 'engine_home')}, 'trusted': True}
+    choice = {'period_sec': 7200, 'subject': subject}
+    connections, trust = remote_engines.ENGINE_CONNECTIONS_KEY, remote_engines.TRUST_KEY
+    trust_text = json.dumps({'fixture': {key: subject[key] for key in ('store', 'principal')}})
+    monkeypatch.delenv(connections, raising=False)
+    monkeypatch.delenv(trust, raising=False)
+    if change in ('launch-only', 'drop-disk-keep-launch'):
+        monkeypatch.setenv(trust, trust_text)
+    period_key = remote_session_policy.SILENT_PERIODS_KEY
+    settings = {connections: [row], period_key: json.dumps({'fixture': choice})}
+    if change != 'launch-only':
+        settings[trust] = trust_text  # a saved trust map is JSON text, as in a Settings write
+    path.write_text(config.serialize_settings(settings), encoding='utf-8')
+    if change == 'test-session-consent':
+        gateway.consent = (subject['store'], subject['principal'])
+
+    load, phase = settings_integrity.read_settings_json_strict, gateway._record_phase
+
+    def read_settings(source, *, behind_writer=False):
+        if source == path and behind_writer and 'transfer' in effects:
+            reads.append(tuple(effects))  # count the entry read, not its torn-write recovery behind the lock
+        return load(source, behind_writer=behind_writer)
+
+    def record_phase(key, name, **expected):
+        phase(key, name, **expected)
+        effects.append(name)
+        if name != 'posting':
+            return
+        assert records['inv']['period_sec'] == (900 if change == 'launch-only' else 7200)
+        assert not records['inv'].get('posted')
+        if change in ('shorten', 'lengthen'):
+            seconds = 3600 if change == 'shorten' else 14400
+            settings[period_key] = json.dumps({'fixture': {**choice, 'period_sec': seconds}})
+        if change in ('withdraw-trust', 'drop-disk-keep-launch', 'test-session-consent'):
+            settings.pop(trust)
+        if change == 'replace-store':
+            settings[trust] = json.dumps({'fixture': {'store': 'other-store', 'principal': subject['principal']}})
+        path.write_text('{' if change == 'unreadable' else config.serialize_settings(settings), encoding='utf-8')
+
+    def post(method, path, *, json_body, **_):
+        assert (method, path) == ('POST', '/v2/runs')
+        effects.append('post')
+        record = records['inv']
+        assert record['period_sec'] == period and json_body['deadline']['at'] == record['requested_at']
+        assert record['requested_local'] - record['posted'] == pytest.approx(period)
+        return {'runId': 'run', 'deadline': {**json_body['deadline'], 'revision': 0, 'state': 'armed'}}
+
+    def transfer():
+        effects.append('transfer')
+        return {'prompt': 'p', '_staged_folder': {'created': True, 'folder': '/fixture/inv'}}
+
+    monkeypatch.setattr(settings_integrity, 'read_settings_json_strict', read_settings)
+    monkeypatch.setattr(gateway, '_record_phase', record_phase)
+    monkeypatch.setattr(gateway, '_request', post)
+    monkeypatch.setattr(remote_workspace, 'remove_unstarted_folder', lambda *_: effects.append('release') or '')
+    if period is None:
+        with pytest.raises(ClaudexorUnavailable) as exc:
+            gateway.start_run({}, idempotency_key='inv', prepared_transfer=transfer)
+        failure = exc.value
+        assert failure.code == {'withdraw-trust': 'remote_engine_untrusted',
+                                'replace-store': 'remote_engine_identity_changed',
+                                'unreadable': 'remote_engine_settings_unreadable'}[change]
+        assert failure.unsent is True and deadline.start_proven_unrun(failure)
+        assert not records['inv'].get('posted') and records['inv']['state'] == 'terminal'
+    else:
+        assert gateway.start_run({}, idempotency_key='inv', prepared_transfer=transfer)['runId'] == 'run'
+        assert records['inv']['state'] == 'confirmed'
+    assert reads == [('staging', 'transfer', 'posting')]  # no second strict read after transfer
+    assert effects == ['staging', 'transfer', 'posting', 'release' if period is None else 'post']
+
+
+@pytest.mark.parametrize('change', ['before_issue', 'after_issue', 'expired_before_create', 'after_create_attempt',
+                                    'expired_after_create_attempt', 'paused_after_create_attempt', 'never'])
+def test_claim_admission_reports_the_dispatch_and_staging_it_observed(tmp_path, monkeypatch, change):
+    from ouroboros import delegate_custody as custody, delegate_invocation as inv, engine_facts, owner_pause, review_operation
+    from ouroboros.delegate_resume import checked_start
+    from ouroboros.gateways.claudexor import DaemonEndpoint
+    from ouroboros.gateways.claudexor_metadata import descriptor_stamp
+    from ouroboros.owner_pause import run_operation
+
+    records, effects = {}, []
+    gateway = _recording_gateway(monkeypatch, records)
+    gateway.custody_root = tmp_path
+    # The fixture already has a post-handshake ref and store. A gateway exposes that store only while its
+    # descriptor generation is current, even with this test's inert transport.
+    descriptor = tmp_path / 'control-api.json'
+    descriptor.write_text('{"generation": 1}', encoding='utf-8')
+    gateway._endpoint = DaemonEndpoint('127.0.0.1', 1, 'fixture-token', str(descriptor), descriptor_stamp(descriptor))
+    assert gateway.store_identity == 'store'
+    row = _saved_engine_settings(monkeypatch, gateway)
+    now = [time.time()]
+    monkeypatch.setattr(remote_engines, 'time', SimpleNamespace(time=lambda: now[0]))
+    sender = {'pid': 101, 'birth': 'fixture'}
+    monkeypatch.setattr(review_operation, 'controller_identity', lambda: sender)
+    monkeypatch.setattr(gateway, 'serves', lambda *_: False)
+    monkeypatch.setattr(remote_engines, 'run_ssh', lambda *_a, **_k: pytest.fail('no cleanup on the claim path'))
+
+    assert custody.emit(tmp_path, custody.START_REQUESTED, {**_REQUEST, 'run_id': '', 'root_task_id': 'task',
+        'request': {'prompt': 'p'}, 'engine_ref': gateway.engine_ref, 'daemon_store_id': 'store',
+        inv.MODE: True, inv.CLAIM_SENDER: sender})
+
+    def transfer():
+        effects.append('transfer')
+        return {'prompt': 'p', '_staged_folder': {'created': True, 'folder': '/fixture/inv'}, '_sent': {'files': 2}}
+
+    def posting(_body):
+        if change == 'before_issue':
+            row['trusted'] = False
+
+    claim_id, digest = 'sc-' + 'a' * 32, 'sha256:' + 'b' * 64
+    issued_bodies = []
+
+    def request(method, path, *, json_body, headers, expect_status):
+        assert method == 'POST' and headers['Idempotency-Key'] == 'inv'
+        assert json_body['prompt'] == 'p' and '_staged_folder' not in json_body and '_sent' not in json_body
+        if path == '/v2/start-claims/runs':
+            assert expect_status == 200
+            issued_bodies.append(dict(json_body))
+            effects.append('issue')
+            if change == 'after_issue':
+                row['trusted'] = False
+            if change == 'expired_before_create':
+                now[0] = deadline._epoch(json_body['deadline']['at']) + 1
+            return {'claimId': claim_id, 'storeId': 'store', 'operation': 'run.create', 'threadId': None,
+                    'requestDigest': digest, 'state': 'open', 'issuedAt': '2026-12-21T07:00:00Z'}
+        assert path == f'/v2/start-claims/{claim_id}/runs'
+        assert expect_status == (200, 202) and headers['X-Claudexor-Store-Identity'] == '1'
+        assert issued_bodies == [json_body], 'create uses the exact body that received the one claim'
+        effects.append('create')
+        if change.endswith('after_create_attempt'):
+            if change == 'after_create_attempt':
+                row['trusted'] = False
+            if change == 'expired_after_create_attempt':
+                now[0] = deadline._epoch(json_body['deadline']['at']) + 1
+            raise ClaudexorUnavailable('daemon_unreachable', 'create response did not arrive')
+        return {'runId': 'run', 'jobId': 'job', 'storeId': 'store', 'deadline': {**json_body['deadline'],
+                'state': 'armed', 'revision': 0}, 'runDir': '/fixture/run'}
+
+    monkeypatch.setattr(gateway, '_request', request)
+    if change == 'paused_after_create_attempt':
+        admitted = owner_pause.admitted_again
+
+        def pause_before_settle(**kwargs):
+            if 'create' in effects:
+                raise owner_pause.OwnerPauseRefused('owner_pause', held=True)
+            return admitted(**kwargs)
+
+        monkeypatch.setattr(owner_pause, 'admitted_again', pause_before_settle)
+
+    def start():
+        source = SimpleNamespace(drive_root=tmp_path, task_id='task', root_task_id='task')
+        return run_operation(source, checked_start(tmp_path, 'task', 'inv', lambda: gateway.start_run(
+            {}, idempotency_key='inv', prepared_transfer=transfer, posting=posting), first=True, claimed=True))
+
+    if change == 'never':
+        handle = start()
+        assert effects == ['transfer', 'issue', 'create']
+        assert handle['runId'] == 'run' and handle['storeId'] == 'store'
+        assert handle['remoteRunDir'] == '/fixture/run' and 'runDir' not in handle
+        assert records['inv']['run_id'] == 'run' and records['inv']['state'] == 'confirmed'
+        return
+
+    with pytest.raises(ClaudexorUnavailable) as exc:
+        start()
+    failure = exc.value
+    attempted = change.endswith('after_create_attempt')
+    expected_code = ('daemon_unreachable' if attempted else 'remote_start_stopped' if change == 'expired_before_create'
+                     else 'remote_engine_untrusted')
+    assert failure.code == expected_code and failure.engine_claim == 'unknown'
+    assert effects == ['transfer'] + ([] if change == 'before_issue' else ['issue']) + (['create'] if attempted else [])
+    assert 'nothing was sent' not in str(failure).lower() and 'had already been staged' in str(failure)
+    assert ('This call did not send a run-creation request.' in str(failure)) is not attempted
+    assert ('its outcome is unconfirmed' in str(failure)) is attempted
+    assert 'was removed' not in str(failure)
+    assert records['inv']['posted'] and records['inv']['state'] == 'unconfirmed'
+    saved = custody.invocation_record(tmp_path, 'inv')
+    assert saved['state'] == 'pending' and saved[inv.CLAIM_RETURNED] is True and not saved['run_id']
+    assert saved[inv.CLAIM] == (None if change == 'before_issue' else {
+        'claim_id': claim_id, 'store_id': 'store', 'operation': 'run.create', 'thread_id': None, 'request_digest': digest,
+    })
+    if attempted:
+        from ouroboros.tools import delegate
+
+        assert failure.claim_create_error.code == 'daemon_unreachable' and not deadline.start_proven_unrun(failure)
+        later = failure.__cause__
+        if change == 'paused_after_create_attempt':
+            assert isinstance(later, owner_pause.OwnerPauseRefused) and later.held
+        else:
+            assert later.code == ('remote_start_stopped' if change == 'expired_after_create_attempt' else 'remote_engine_untrusted')
+        monkeypatch.setattr(delegate.custody, 'custody_root', lambda _: tmp_path)
+        monkeypatch.setattr(engine_facts, 'engine_pool_line', lambda: '')
+        result = delegate._settle_failed_start(
+            SimpleNamespace(task_id='task', task_metadata={}), gateway, failure, recovering=False, start_attempted=True,
+            requested=True, invocation_id='inv', owned_project_id='', project_persistent=False, history_facts=None,
+            registration_resolution=None, snapshot_id='', drive=tmp_path, request_body={'prompt': 'p'},
+            authority=SimpleNamespace(investigation=False), inputs=SimpleNamespace(lineage=None, selected=[]))
+        receipt = json.loads(result.text)
+        assert receipt['reason'] == 'daemon_unreachable' and receipt['pending_invocation_id'] == 'inv'
+        assert not receipt.get('definitely_unrun') and 'its outcome is unconfirmed' in receipt['detail']
+        assert all(claim not in result.text.lower() for claim in ('nothing was sent', 'did not send', 'not created', 'nothing ran'))
+        assert custody.invocation_record(tmp_path, 'inv')['state'] == 'pending' and effects == ['transfer', 'issue', 'create']
 
 
 @pytest.mark.parametrize('case, closed', [
@@ -443,7 +743,8 @@ def test_claimed_panic_staging_can_close_offline_but_cannot_create_or_clean_now(
     with routing('inv', lambda *_a, **_k: pytest.fail('claim issue must not send')):
         with pytest.raises(ClaudexorUnavailable) as exc:
             gateway.start_run({}, idempotency_key='inv')
-    assert exc.value.code == 'remote_start_not_replayed' and effects == ['admit'] and not removals
+    # Readmit after the transfer returns, but custody already closed staging so no claim is issued.
+    assert exc.value.code == 'remote_start_not_replayed' and effects == ['admit', 'admit'] and not removals
     with store.open_store(tmp_path, write=False) as txn:
         duty = txn.get_row(retirement.RUNLESS_DUTIES, 'inv')
         assert duty['staged'] is True and duty['sender_returned'] is True
@@ -538,9 +839,9 @@ def test_posting_stop_closes_only_an_empty_exact_slot_after_the_checked_sender_i
             run_operation(SimpleNamespace(drive_root=tmp_path, task_id='task', root_task_id='task'),
                           checked_start(tmp_path, 'task', 'inv', lambda: gateway.start_run({}, idempotency_key='inv'),
                                         first=True, claimed=True))
-    # Admission first checks the staging recipient and then rechecks it before claim issue.
-    # Both are local reads; the transport sentinel above forbids either POST and no cleanup ran.
-    assert effects == ['admit', 'staging', 'posting', 'admit'] and not removals
+    # Local recipient reads before staging, before saving posting, and inside the claim callback.
+    # Custody still blocks issue/create (the transport sentinel above); no cleanup ran.
+    assert effects == ['admit', 'staging', 'admit', 'posting', 'admit'] and not removals
     assert records['inv']['state'] == 'unconfirmed'
     before = custody.invocation_record(tmp_path, 'inv')
     assert before.get(inv.CLAIM_RETURNED, False) is (proof in {'returned', 'damaged'})

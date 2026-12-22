@@ -188,6 +188,7 @@ HTTP_ENDPOINTS: tuple[str, ...] = (
     "POST /api/engine-connections/{name}/test-session",
     "POST /api/engine-connections/{name}/preflight",
     "POST /api/engine-connections/{name}/install",
+    "POST /api/engine-connections/{name}/silent-period",
     "POST /api/remote-sessions/{invocation}/permission",
     "POST /api/remote-sessions/{invocation}/release-copy",
     "GET /api/update/remote-impact",
@@ -841,6 +842,10 @@ HTTP_SHAPES: dict[str, Shape] = {
         note="Install Claudexor on an empty server after the owner's "
         "explicit press for the preflight shown (claudexor remote install --digest), then the engine checked again "
         "attach-only; installed is not running, signed in or trusted"),
+    "POST /api/engine-connections/{name}/silent-period": Shape(
+        "200:EngineSilentPeriodResponse 400,403,404,409,503:SettingsWriteRefusal", "EngineSilentPeriodRequest",
+        headers="X-Ouroboros-Surface X-Ouroboros-Actor X-Ouroboros-Task-Id",
+        note="save the new-session silence period for the currently trusted engine subject with shown Settings tokens"),
     "GET /api/engine-connections/ssh-hosts": Shape(
         "200:SshHostsResponse", note="concrete Host aliases of ~/.ssh/config for Add computer; nothing is contacted"),
     "POST /api/remote-sessions/{invocation}/permission": Shape(

@@ -223,10 +223,8 @@ const backToList = (ctx) => (note, added = '', warning = '') => {
 
 function mount(container, { path, ctx = {} }) {
     if (path === 'engines') return mountList(container, { ctx });
-    if (parseEnginePath(path)) {
-        const handle = mountEnginePage(container, { path, ctx, left: backToList(ctx) });
-        return handle.ready.then(() => handle);  // the shell titles the page once the read names its engine
-    }
+    // Back needs the disposer before any read can draw. The engine page titles itself through setLiteralTitle.
+    if (parseEnginePath(path)) return mountEnginePage(container, { path, ctx, left: backToList(ctx) });
     container.innerHTML = '<p class="settings-page-lead">No engine has this name.</p>';
     return null;
 }
