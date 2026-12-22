@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import shutil
 import subprocess
 from typing import NamedTuple
 
@@ -56,6 +57,10 @@ class World(NamedTuple):
 
     def packs(self) -> set:
         return {path.name for path in (self.body / ".git" / "objects" / "pack").glob("*.pack")}
+
+    def crowd(self, word: str = "object") -> None:
+        for n in range(body_git_store.PACKS + 1):
+            self.one_more_pack(f"{word} {n}\n")
 
     def one_more_pack(self, text: str) -> str:
         name = git(self.body, "hash-object", "-w", "--stdin", data=text).stdout.strip()
@@ -462,6 +467,70 @@ def test_a_store_is_collected_past_a_pack_whose_removal_was_killed(world):
     assert "unable to add cruft objects" in refused.stderr and len(world.packs()) > body_git_store.PACKS
 
     assert world.pass_() == "done" and len(world.packs()) <= 3 and not world.due() and not world.row()["errors"]
+
+
+def test_a_half_written_pack_goes_once_nobody_has_touched_it_for_an_hour(world, monkeypatch):
+    """A command ended by its time limit or an update leaves it, up to the size of the store; Git keeps it for two weeks."""
+    pack = world.body / ".git" / "objects" / "pack"
+    old, new = pack / "tmp_pack_old", pack / "tmp_pack_new"
+    for path in (old, new):
+        path.write_bytes(b"half a pack")
+    assert not world.due(), "someone may be writing them"
+    os.utime(old, (1700000000, 1700000000))
+    assert world.due() and world.pass_() == "done" and not world.due() and new.exists() and not old.exists()
+
+    os.utime(new, (1700000000, 1700000000))
+    monkeypatch.setattr(body_git_store, "_remove", lambda _path: False)
+    assert world.due() and world.pass_() == "done" and new.exists() and not world.due(), "one that stays is not asked for again"
+
+
+@pytest.fixture
+def disk(monkeypatch):
+    """The free bytes the job sees, in a list a test may change."""
+    free = [0]
+    monkeypatch.setattr(shutil, "disk_usage", lambda _path: shutil._ntuple_diskusage(1 << 50, 0, free[0]))
+    return free
+
+
+def test_without_room_for_the_new_packs_the_collection_waits_for_it(world, disk, monkeypatch):
+    """Git would fill the disk and leave it full with the pack it was writing."""
+    world.crowd()
+    left, run, started = world.packs(), body_git_store._git, []
+    monkeypatch.setattr(body_git_store, "_git", lambda repo, *args, **kw: started.append(args) or run(repo, *args, **kw))
+    disk[0] = needs = sum(map(int, git(world.body, "cat-file", "--batch-all-objects", "--batch-check=%(objectsize:disk)").stdout.split()))
+    assert world.pass_() == "failed" and world.packs() == left and not world.due()
+    assert world.row()["errors"][0].startswith("not collected: that writes up to ")
+    assert [args[0] for args in started] == ["cat-file"], "neither packed nor walked: a whole store lacks nothing"
+    disk[0] = needs + 1
+    assert world.due() and world.pass_() == "done" and len(world.packs()) <= 2 and not world.due()
+
+
+def test_a_marked_store_is_completed_though_there_is_no_room_to_collect_it(world, disk):
+    named = world.foreign("named")
+    world.filtered(f"{named}:refs/remotes/x/named")
+    world.crowd()
+    assert world.pass_() == "failed" and len(world.packs()) > body_git_store.PACKS and not world.due()
+    assert not world.marked() and world.reads(named, "named")
+    disk[0] = 1 << 40
+    assert world.due() and world.pass_() == "done" and len(world.packs()) <= 3
+
+
+@pytest.mark.parametrize("said, goes", [("fatal: sha1 file 'x' write error. Out of diskspace\nfatal: failed to run repack", True),
+                                        ("fatal: unable to add cruft objects\nfatal: failed to run repack", False)])
+def test_the_pack_a_collection_was_writing_goes_at_once_when_it_filled_the_disk(world, monkeypatch, said, goes):
+    pack, run = world.body / ".git" / "objects" / "pack", body_git_store._git
+    ours, theirs = pack / "tmp_pack_ours", pack / "tmp_pack_theirs"
+    theirs.touch()
+
+    def filled(repo, *args, **kw):
+        if "gc" not in args:
+            return run(repo, *args, **kw)
+        ours.write_bytes(b"half a pack")
+        return 128, "", said
+
+    monkeypatch.setattr(body_git_store, "_git", filled)
+    world.crowd()
+    assert world.pass_() == "failed" and theirs.exists() and ours.exists() is not goes and "repack" in world.row()["errors"][0]
 
 
 def test_what_a_killed_repack_left_goes_and_a_running_ones_files_stay(world):
