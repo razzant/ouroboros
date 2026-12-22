@@ -1118,12 +1118,11 @@ class _ModelInvocation:
                        if self.detail.get("state") == "cancelled" else result.get("problem") or {})
             identity = {"model_role": self.role, "operation_id": self.operation_id, "route": route}
             _note_limit_failure(problem)  # a provider limit asks the subscription census for a read
-            if problem.get("code") == "processing_unavailable" and _proved_processing_refusal(result):
+            if (processing_refusal := problem.get("code") == "processing_unavailable") and _proved_processing_refusal(result):
                 error = _ClaudexorProcessingRefused(problem, **identity)
             else:
                 error = ClaudexorModelError(problem, **identity)
-                if problem.get("code") == "processing_unavailable":
-                    error.processing_refusal_conflict = True
+                error.processing_refusal_conflict = processing_refusal
                 error.content_policy_denial = _typed_denial(self, result)
             error.physical_attempt_capture = self.capture
             error.usage = usage
